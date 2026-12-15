@@ -166,7 +166,24 @@ internal sealed class HostGameOutputObservation
     }
 
     private static string AppendFields(string response, string fields) =>
-        response[..^1] + (response.Length == 2 ? "" : ",") + fields[1..^1] + "}";
+        string.Concat(response.AsSpan(0, response.Length - 1), response.Length == 2 ? "" : ",", fields.AsSpan(1));
+
+    // Join both serialized objects directly into the final reply under the mailbox lock.
+    private static string AppendBoth(string response, string raw, string motors)
+    {
+        int prefix = response.Length - 1;
+        int length = prefix + (response.Length == 2 ? 0 : 1) + raw.Length - 2 + motors.Length;
+        return string.Create(length, (response, raw, motors), static (dst, parts) =>
+        {
+            int at = parts.response.Length - 1;
+            parts.response.AsSpan(0, at).CopyTo(dst);
+            if (parts.response.Length != 2) dst[at++] = ',';
+            parts.raw.AsSpan(1, parts.raw.Length - 2).CopyTo(dst[at..]);
+            at += parts.raw.Length - 2;
+            dst[at++] = ',';
+            parts.motors.AsSpan(1).CopyTo(dst[at..]);
+        });
+    }
 
     internal string TryAppendBinding(string response, object controller, int maximumMessageBytes)
     {
@@ -193,7 +210,7 @@ internal sealed class HostGameOutputObservation
         {
             if (_current is null || !ReferenceEquals(_current.Controller, controller) || (_pending & selected) == 0 ||
                 response.Length == 0 || response[^1] != '}') return response;
-            var candidate = response;
+            string? rawFields = null, motorFields = null;
             int delivered = 0;
             if (includeRaw && (_pending & RawPending) != 0)
             {
@@ -217,23 +234,19 @@ internal sealed class HostGameOutputObservation
                         physicalAcceptance = false
                     }
                 });
-                candidate = AppendFields(candidate, fields);
+                rawFields = fields;
                 delivered |= RawPending;
             }
             if (includeMotors && (_pending & MotorPending) != 0)
             {
-                var fields = JsonSerializer.Serialize(new
-                {
-                    gameFeedbackGeneration = _current.Generation,
-                    gameFeedbackRevision = _motorRevision,
-                    gameFeedbackLeft = (int)_motors.Left,
-                    gameFeedbackRight = (int)_motors.Right,
-                    gameFeedbackCompatibility = (int)_motors.Compatibility,
-                    gameFeedbackSdkSequence = _motorSdkSequence
-                });
-                candidate = AppendFields(candidate, fields);
+                motorFields = JsonSerializer.Serialize(new MotorReply(
+                    _current.Generation, _motorRevision, _motors.Left, _motors.Right,
+                    _motors.Compatibility, _motorSdkSequence), MotorReplyContext.Default.MotorReply);
                 delivered |= MotorPending;
             }
+            var candidate = rawFields is not null && motorFields is not null
+                ? AppendBoth(response, rawFields, motorFields)
+                : AppendFields(response, (rawFields ?? motorFields)!);
             if (Encoding.UTF8.GetByteCount(candidate) > maximumMessageBytes) return response;
             if ((delivered & MotorPending) != 0)
             {
@@ -245,6 +258,12 @@ internal sealed class HostGameOutputObservation
         }
     }
 }
+
+internal readonly record struct MotorReply(ulong gameFeedbackGeneration, ulong gameFeedbackRevision,
+    int gameFeedbackLeft, int gameFeedbackRight, int gameFeedbackCompatibility, uint gameFeedbackSdkSequence);
+
+[System.Text.Json.Serialization.JsonSerializable(typeof(MotorReply))]
+internal partial class MotorReplyContext : System.Text.Json.Serialization.JsonSerializerContext { }
 
 // Protocol facts: locked DualSense Edge USB profile and Linux hid-playstation
 // f24ba334afafc70c3149e9db9c0cf8ecc6d52a09. No upstream implementation is copied.

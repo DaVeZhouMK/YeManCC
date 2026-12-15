@@ -6,6 +6,11 @@ export function isGameCustomAutoMemoryExcluded(config, exe) {
   return !!exe && Array.isArray(config.autoMemoryExcluded) &&
     config.autoMemoryExcluded.some(key => typeof key === 'string' && key.toLowerCase() === exe);
 }
+export function allowsGameCustomAutoMemory(config, exe) {
+  return config.autoMemory === true &&
+    (config.autoMemoryExcluded === undefined || Array.isArray(config.autoMemoryExcluded)) &&
+    !isGameCustomAutoMemoryExcluded(config, exe);
+}
 const fixture = () => window.__fixture;
 export function gameProfileInputRevision(profile) { return JSON.stringify([profile?.padPersona,profile?.gyroOverride,profile?.gyroPreset,profile?.inputOverrides]); }
 const configListeners = new Set();

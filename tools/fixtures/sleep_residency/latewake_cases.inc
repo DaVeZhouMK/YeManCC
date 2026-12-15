@@ -1,5 +1,6 @@
 // Additional cases for the original residency consumer, using the SAME inert
 // namespace and the exact production decision/retry/sender definitions above.
+#include "sleep_cancel_ready.h"
 namespace sleep_timeout_fixture {
 static json lateScenarios=json::array();
 static void lateReset(){reset();g_sgRetrySleepTimeout=false;g_sgResleepEnabled=true;g_sgRetryEntryFailure=false;g_powerLifecycle=PowerLifecycle::Suspended;}
@@ -210,8 +211,12 @@ static void replayWin5LongDisplay(const json& input){
     sgSleepTimeoutRecordKernel(507,exitReason,exit,generation,false,true,identity);
     const bool displayExit=off.totalUs&&g_sgKernelCycles.recognizeIdleDisplayExit(
         {exit,generation,exitReason,off.totalUs,false,true,0,identity},true,0,0);
-    check(displayExit&&off.totalUs==raw.at("DurationInUs")&&g_sgKernelCycles.knownIdleDisplayExit(exit),
+    check(displayExit&&off.totalUs==raw.at("DurationInUs")&&sgKnownIdleDisplayExit(exit),
         "explicit no-sleep accounting must recognize even a long reason-1 display exit");
+    ++fixtureGeneration;
+    check(!sgKnownIdleDisplayExit(exit),"the same original timestamp cannot inherit a retired generation's display veto");
+    --fixtureGeneration;
+    check(sgKnownIdleDisplayExit(exit),"the retained display veto still belongs to its original generation");
     g_sgLastKernel507EventFileTime=exit;
     for(unsigned i=0;i!=2;++i){
         manualWakeCallback(exit,fixtureFileTime,true,true,displayExit);
@@ -317,6 +322,189 @@ static unsigned lateWakeNativeTests(const json& payload){
             {"order","controlled late window delivery, not observed in archive"},{"cycles",cycles}});
     std::ifstream longDisplayInput("win5_long_display_20261209.json");json longDisplay;longDisplayInput>>longDisplay;
     lateScenario("win5-long-screen-off-reason1-is-not-original-wake",[&]{replayWin5LongDisplay(longDisplay);},longDisplay);
+    std::ifstream audioDisplayInput("win5_audio_display_20261211.json");
+    json audioDisplay;
+    audioDisplayInput >> audioDisplay;
+    check(audioDisplay.is_array() && audioDisplay.size() == 2, "both Win5 audio display sessions are available for replay");
+    for (const auto& session : audioDisplay) {
+        lateScenario(session.at("id").get<std::string>(), [&] { replayWin5LongDisplay(session); }, session);
+    }
+    lateScenario("reason28-requires-open-actual-suspend-at-original-time",[]{
+        using namespace ymcc::sleeppower;
+        constexpr ULONGLONG at=134414867754432831ULL,age=30000ULL*10000ULL;
+        Dispatch dispatch;
+        const auto ingest=[&](ULONG type,ULONGLONG fileTime){
+            return dispatch.callback(type,1,[](const auto&){return true;},fileTime);
+        };
+        const auto admission=[&](ULONGLONG entry){
+            return kernelEntryAdmission(28,dispatch.corroboratesKernelEntry(entry,age));
+        };
+        check(ingest(PBT_APMQUERYSUSPEND,at-1)&&dispatch.pendingSuspend()&&
+            admission(at)==KernelEntryAdmission::DisplayOnly,"query cannot promote display entry");
+        check(ingest(PBT_APMSUSPEND,0)&&admission(at)==KernelEntryAdmission::DisplayOnly,
+            "untimed suspend cannot promote display entry");
+        check(ingest(PBT_APMSUSPEND,at+1)&&admission(at)==KernelEntryAdmission::DisplayOnly,
+            "late previous entry cannot borrow a newer native suspend");
+        check(admission(at+1)==KernelEntryAdmission::DisplayOnly,"unclaimed suspend cannot promote reason 28");
+        const auto awaiting=dispatch.pendingReplay();
+        const auto active=dispatch.forwarded(awaiting.sequence,awaiting.type,8);
+        check(active && admission(at+1)==KernelEntryAdmission::DisplayOnly,
+            "claimed suspend awaiting UI disposition cannot promote reason 28");
+        dispatch.complete(active,9);
+        check(admission(at+1)==KernelEntryAdmission::ControlSuspend&&
+            admission(at+1+age)==KernelEntryAdmission::ControlSuspend&&
+            admission(at+2+age)==KernelEntryAdmission::DisplayOnly,"actual suspend matches only its bounded forward window");
+        check(ingest(PBT_APMRESUMEAUTOMATIC,at+2)&&admission(at+1)==KernelEntryAdmission::DisplayOnly,
+            "resume closes corroboration before UI delivery");
+        check(ingest(PBT_APMQUERYSUSPEND,at+3)&&admission(at+4)==KernelEntryAdmission::DisplayOnly,
+            "new query cannot reactivate previous actual suspend");
+        check(ingest(PBT_APMSUSPEND,at+5),"fresh actual suspend arrives");
+        const auto ignored=dispatch.pendingReplay();
+        dispatch.complete(dispatch.forwarded(ignored.sequence,ignored.type,10),11,Dispatch::SuspendDisposition::Ignored);
+        check(admission(at+6)==KernelEntryAdmission::DisplayOnly,"ignored suspend cannot promote late reason 28 entry");
+        check(ingest(PBT_APMSUSPEND,at+7),"next actual suspend arrives");
+        const auto fresh=dispatch.pendingReplay();
+        dispatch.complete(dispatch.forwarded(fresh.sequence,fresh.type,12),13);
+        check(admission(at+8)==KernelEntryAdmission::ControlSuspend,"new accepted suspend may corroborate reason 28");
+    });
+    lateScenario("win5-ac-reason28-successor-current-admission-replay",[]{
+        using namespace ymcc::sleeppower;
+        // Win5 025305 archive, sleep-facts 57 (exact split/origin), 66
+        // (exact successor) and 64 (exact final exit). Both 506 IDs are absent.
+        static constexpr ULONGLONG origin=134414833961106892ULL,split=134414867754430513ULL,
+            next=134414867754432831ULL,finalExit=134414867828024797ULL,gen=9188,serial=31;
+        // Reconstruct the fields retained by sleep-facts:63, not the missing raw 506 XML.
+        const auto accounting=ymcc::sleep_residency::makeEvidence(R"(<EventData>
+            <Data Name="DurationInUs">7359904</Data><Data Name="ScreenOffDurationInUs">7359495</Data>
+            <Data Name="SleepEntered">false</Data><Data Name="SleepDurationInUs">0</Data>
+            <Data Name="IsCsSessionInProgressOnExit">false</Data>
+            <Data Name="HwDripsResidencyInUs">0</Data><Data Name="DripsResidencyInUs">0</Data>
+            <Data Name="BootId">1</Data><Data Name="ScenarioInstanceIdV2">3</Data>
+            <Data Name="ScenarioInstanceId">5</Data>
+            </EventData>)");
+        const auto off=ymcc::sleep_residency::confirmedIdleDisplayWithoutSleep(accounting);
+        check(off.totalUs==7359904&&off.screenOffUs==7359495,"archived accounting passes the final no-sleep parser");
+        const KernelCycleSample finalDisplay{finalExit,gen,1,off.totalUs,false,true,0,{1,3,5}};
+        check(!s0WakeAccountingAllowsPublication(finalExit,off.totalUs,0),
+            "final no-sleep 507 cannot seed the public wake before its 506 arrives");
+        check(!s0WakeAccountingAllowsPublication(finalExit,off.totalUs,origin)&&
+            !s0WakeAccountingAllowsPublication(finalExit,off.totalUs,finalExit)&&
+            !s0WakeAccountingAllowsPublication(finalExit,off.totalUs,finalExit+1),
+            "predecessor and successor suspend timestamps do not qualify the exit");
+        check(s0WakeAccountingAllowsPublication(finalExit,off.totalUs,next)&&
+            s0WakeAccountingAllowsPublication(finalExit,0,0),
+            "actual suspend inside the accounted interval and ordinary wake each preserve publication");
+        for(const auto type:{PBT_APMQUERYSUSPEND,PBT_APMSUSPEND}){
+            lateReset();
+            const auto generation=currentPowerGeneration();
+            check(!s0WakePublicationNative(generation,finalExit,off.totalUs)&&
+                s0WakePublicationNative(generation,finalExit,0),
+                "callback keeps ordinary publication but withholds explicit no-sleep 507 without a suspend");
+            const auto receipt=fixturePowerDispatch->window(type,fixtureTick,next);
+            fixturePowerDispatch->complete(receipt,fixtureTick);
+            check(!s0WakePublicationNative(generation+1,finalExit,off.totalUs)&&
+                !s0WakePublicationNative(generation,finalExit,off.totalUs,20)&&
+                g_sgOriginalPowerButtonWakeFileTime==0,
+                "retired generation and hibernate handoff cannot promote a button watermark");
+            check(s0WakePublicationNative(generation,finalExit,off.totalUs)==(type==PBT_APMSUSPEND)&&
+                g_sgOriginalPowerButtonWakeFileTime==(type==PBT_APMSUSPEND?finalExit:0),
+                "actual current suspend corroborates the 507 while Query, retired generation and handoff grant no wake fact");
+        }
+        for(const auto disposition:{Dispatch::SuspendDisposition::Ignored,Dispatch::SuspendDisposition::Accepted}){
+            lateReset();
+            const auto generation=currentPowerGeneration();
+            const auto receipt=fixturePowerDispatch->window(PBT_APMSUSPEND,fixtureTick,next);
+            check(!s0WakePublicationNative(generation,finalExit,off.totalUs)&&
+                !g_sgOriginalPowerButtonWakeFileTime,
+                "507 before UI completion cannot publish a manual wake using the pending suspend");
+            fixturePowerDispatch->complete(receipt,fixtureTick,disposition);
+            const bool accepted=disposition==Dispatch::SuspendDisposition::Accepted;
+            check(s0WakePublicationNative(generation,finalExit,off.totalUs)==accepted&&
+                g_sgOriginalPowerButtonWakeFileTime==(accepted?finalExit:0),
+                "507 after UI completion corroborates only an accepted suspend in the original interval");
+        }
+        for(const int order:{0,1,2}){
+            KernelCycleObservations cycle;
+            CancellationReady ready;
+            check(ready.bind(gen,origin-1,serial),"bind an existing cancellation Ready for the ingress control");
+            const auto entry=[&](ULONGLONG when,int reason,bool nativeSuspendBoundary=false){
+                const auto admission=cycle.record(506,{when,gen,reason},nativeSuspendBoundary);
+                if(vetoesCancellationReady(admission))ready.observeRevokingKernelEntry(when);
+                return admission;
+            };
+            const auto predecessorExit=[&]{cycle.record(507,{split,gen,28,0,true,false,0,{1,1,3}});};
+            check(entry(origin,12)==KernelEntryAdmission::DisplayOnly,"bare idle admission");
+            check(!cycle.latestControlSuspendEntryAt()&&!cycle.latestCancellationReadyVetoEntryAt()&&
+                ready.allowsCurrent(gen,serial),"bare display-off keeps both control paths admitted");
+            if(order==0)predecessorExit();
+            check(entry(next,28)==KernelEntryAdmission::DisplayOnly&&ready.allowsCurrent(gen,serial),
+                "unproven reason-28 successor stays display-only");
+            if(order==1)predecessorExit();
+            check(cycle.recognizeIdleDisplayExit(finalDisplay,true,0,0)&&
+                cycle.recheckIdleDisplayExit(finalExit,gen,1,true,0,0)&&cycle.knownIdleDisplayExit(finalExit,gen),
+                "final no-sleep accounting recognizes the exact display-only successor");
+            check(!cycle.recheckIdleDisplayExit(finalExit,gen,1,true,next,0)&&
+                !cycle.recheckIdleDisplayExit(finalExit,gen,1,false,0,0)&&
+                !cycle.recheckIdleDisplayExit(finalExit,gen,20,true,0,0),
+                "retained display proof cannot override a new Native boundary, uncertain ingress or an S4 handoff");
+            check(entry(next,28,true)==KernelEntryAdmission::ControlSuspend&&
+                cycle.controlSuspendEntryCurrent(gen,next)&&cycle.latestCancellationReadyVetoEntryAt()==next&&
+                !ready.allowsCurrent(gen,serial),"a matched Native suspend boundary promotes reason-28 to both deny paths");
+            cycle.record(507,{finalExit,gen,1,0,false,true,0,{1,3,5}});
+            check(!cycle.recognizeIdleDisplayExit(finalDisplay,true,0,0)&&
+                !cycle.recheckIdleDisplayExit(finalExit,gen,1,true,0,0)&&!cycle.knownIdleDisplayExit(finalExit,gen),
+                "final no-sleep accounting cannot override the later exact Native-backed admission");
+            entry(next,28);
+            check(cycle.latestControlSuspendEntryAt()==next&&!ready.allowsCurrent(gen,serial),
+                "duplicate ingress and final 507 cannot retroactively restore a revoked Ready");
+            entry(finalExit+1,1);
+            check(cycle.controlSuspendEntryCurrent(gen,finalExit+1)&&!cycle.controlSuspendEntryCurrent(gen,next)&&
+                !ready.allowsCurrent(gen,serial+1),"fresh explicit sleep supersedes the segment and remains denied");
+            check(entry(finalExit+2,-1)==KernelEntryAdmission::CancellationVetoOnly&&
+                cycle.latestControlSuspendEntryAt()==finalExit+1&&cycle.latestCancellationReadyVetoEntryAt()==finalExit+2,
+                "unknown reason vetoes Ready without admitting a Fan suspend");
+            check(!vetoesCancellationReady(cycle.record(506,{0,gen,28}))&&
+                !vetoesCancellationReady(cycle.record(507,{finalExit+3,gen,28})),"invalid original and 507 grant no entry decision");
+        }
+        for(const bool historical:{false,true}){
+            KernelCycleObservations cycle;
+            cycle.record(506,{origin,gen,12});
+            cycle.record(507,{finalExit,gen,1,0,false,true,0,{1,3,5}});
+            check(!cycle.recognizeIdleDisplayExit(finalDisplay,true,0,0),"out-of-order 507 cannot borrow the long predecessor");
+            if(historical)cycle.record(506,{finalExit+1,gen,1,0,false,false,0,{1,4}});
+            cycle.record(506,{next,gen,28,0,false,false,0,{1,3}});
+            check(cycle.recheckIdleDisplayExit(finalExit,gen,1,true,0,0)&&
+                !cycle.recheckIdleDisplayExit(finalExit,gen,5,true,0,0),
+                "late predecessor pairs only with this original exit, even after a successor");
+            cycle.record(506,{next,gen,1,0,false,false,0,{1,3}});
+            check(!cycle.recheckIdleDisplayExit(finalExit,gen,1,true,0,0)&&!cycle.knownIdleDisplayExit(finalExit,gen),
+                "same FILETIME with a conflicting entry reason invalidates retained display proof");
+        }
+    });
+    lateScenario("continued-user-age-rejects-conflicting-original-records",[]{
+        using namespace ymcc::sleeppower;
+        constexpr std::uint64_t gen=9188,origin=1000000000,split=origin+600000000,
+            tail=split+2318,finalExit=tail+900000000;
+        const KernelCycleSample records[]{
+            {origin,gen-1,1,0,false,false,0,{1,21}},
+            {split,gen-1,55,0,true,false,0,{1,21,22}},
+            {tail,gen-1,55,0,false,false,0,{1,22}},
+            {finalExit,gen,5,0,false,true,0,{1,22}}};
+        for(unsigned index=0;index<4;++index){
+            KernelCycleObservations cycle;
+            const auto ageOrigin=[&]{return cycle.continuedUserEntry(gen,tail+10000,tail,finalExit,5,2500).at;};
+            const int ids[]{506,507,506,507};
+            for(const unsigned i:{3U,2U,0U,1U})cycle.record(ids[i],records[i]);
+            auto parsed=records[1];parsed.sessionUs=(split-origin)/10;
+            cycle.observeSleepExit(parsed);
+            check(ageOrigin()==origin,"out-of-order exact originals still prove the user continuation");
+            cycle.record(ids[index],records[index]);
+            check(ageOrigin()==origin,"exact replay is not contradictory");
+            auto conflict=records[index];conflict.identity.scenarioV2=99;
+            cycle.record(ids[index],conflict);
+            check(!ageOrigin(),"a late conflicting original must invalidate the age proof");
+        }
+    });
     lateScenario("accepted-s0-wake-cannot-arm-steam-after-successor",[]{
         for(const auto change:{0,1,2,3}){
             lateReset();at(120001);
@@ -355,6 +543,30 @@ static unsigned lateWakeNativeTests(const json& payload){
         check(reads==6&&!afterFileTimeRead&&g_sgLastPowerButtonWakeEventFileTime==fixtureFileTime,
             "manual wake must arrive during the final sender clock reads");
         check(!apiCalls&&!sgSleepRetryActive(),"late manual wake must cancel without issuing or rescheduling a Windows call");
+    });
+    // Offsets in 100 ns from the original reason-5 exit, not callback time.
+    struct PostS4Case { const char* id; ULONGLONG resume,entry,button,durationUs; };
+    for(const auto& sample:std::array<PostS4Case,2>{{
+        {"Win5-9320-28508-28540",191123929,377311624,378442885,113985},
+        {"Win5-9644-30056-30082",83385734,3015724603ULL,3018832801ULL,311248}
+    }})lateScenario(sample.id,[&]{
+        check(sample.resume<sample.entry&&sample.entry<sample.button,"Win5 107 precedes short 506/507 pair");
+        const auto external=epoch+1200000ULL*10000;
+        const auto entry=external+sample.entry,button=external+sample.button;
+        at(1200000+(sample.button+9999)/10000);
+        g_sgOriginalHibernateIngress={currentPowerGeneration(),external+sample.resume};
+        sgSleepTimeoutRecordKernel(506,20,entry,fixtureGeneration);
+        g_sgLatestSleepEntryFileTime=g_sgLastKernel506EventFileTime=entry;
+        g_sgLastKernel506Reason=20;
+        sgSleepTimeoutRecordKernel(507,1,button,fixtureGeneration,false,true);
+        g_sgLastKernel507EventFileTime=button;
+        manualWakeCallback(button,fixtureFileTime,true,true,false,sample.durationUs);
+        s0WakeMessageNative(1,static_cast<LPARAM>(button));
+        check(g_sgLastPowerButtonWakeEventFileTime==button,"post-S4 manual exit remains authoritative");
+        s0WakeMessageNative(5,static_cast<LPARAM>(external));
+        advanceMs(3000);dispatch();
+        check(!apiCalls&&!sgSleepRetryActive()&&!timers.count(retryTimerId)&&!g_sgAutomaticSleepBudget.requests(),
+            "stale device exit after manual post-S4 wake cannot resleep");
     });
     lateScenario("S4-ingress-same-generation-vetoes-stale-507",[]{
         at(1200000);g_sgOriginalHibernateIngress={currentPowerGeneration(),fixtureFileTime+10000};
@@ -412,6 +624,16 @@ static unsigned lateWakeNativeTests(const json& payload){
                 g_sgAutomaticSleepBudget.requests()==0,"invalid current 507 timestamp never schedules or spends a retry");
         }
     });
+    lateScenario("manual507-explicit-no-sleep-awaits-corroboration",[]{
+        observe507(5,1200000);
+        advanceMs(2000);
+        const auto exit=fixtureFileTime;
+        manualWakeCallback(exit,exit,true,true,false,7359904);
+        check(g_sgLastPowerButtonWakeEventFileTime==exit&&g_sgOriginalPowerButtonWakeFileTime==0,
+            "explicit no-sleep 507 without corroboration can veto retries but cannot publish an original button wake");
+        sgDispatchSameModeRetry();
+        check(!apiCalls&&!monitorCalls&&!sgSleepRetryActive(),"the immediate veto survives withheld original wake publication");
+    });
     lateScenario("manual507-callback-before-UI-at-due-vetoes",[]{observe507(5,1200000);advanceMs(2000);manualCallback();sgDispatchSameModeRetry();check(!apiCalls&&!monitorCalls&&!sgSleepRetryActive(),"callback manual veto wins before queued UI wake branch");});
     lateScenario("manual507-within2second-grace-vetoes",[]{observe507(5,1200000);advanceMs(1999);manualCallback();s0WakeMessage(1,1);dispatch();check(!apiCalls&&!monitorCalls&&!sgSleepRetryActive(),"manual branch wins within original grace and cancels transaction");});
     lateScenario("manual507-after-shared-route-log-vetoes",[]{observe507(5,1200000);afterLog=[](const char* event){if(std::string(event)=="sleep-request-route")manualCallback();};dispatch();check(!apiCalls&&!monitorCalls,"callback before shared route preparation cannot be ignored");});
@@ -457,8 +679,81 @@ static unsigned lateWakeNativeTests(const json& payload){
     });
     lateScenario("manual507-during-privilege-preparation-vetoes",[]{observe507(5,1200000);afterPrivilege=[]{manualCallback();};dispatch();check(!apiCalls&&!monitorCalls,"privilege boundary cannot overtake callback manual veto");});
     lateScenario("manual507-during-detection-log-vetoes",[]{afterLog=[](const char* event){if(std::string(event)=="external-device-wake-evaluated")manualCallback();};observe507(5,1200000);dispatch();check(!sgSleepRetryActive()&&!apiCalls&&!monitorCalls,"actual dispatcher rejects callback human wake even if Evaluate had already cached eligible age before logging");});
+    lateScenario("button-display-exit-window-outruns-its-506",[]{
+        using namespace ymcc::sleep_residency;
+        const std::string fields=R"(<EventData>
+            <Data Name="DurationInUs">5000000</Data><Data Name="ScreenOffDurationInUs">4980000</Data>
+            <Data Name="SleepEntered">false</Data><Data Name="SleepDurationInUs">0</Data>
+            <Data Name="IsCsSessionInProgressOnExit">false</Data>)";
+        const auto absentCounters=makeEvidence(fields+"</EventData>");
+        const auto noSleepUs=confirmedIdleDisplayWithoutSleep(absentCounters).totalUs;
+        check(noSleepUs==5000000 && !absentCounters["values"].contains("DripsResidencyInUs") &&
+            !absentCounters["values"].contains("HwDripsResidencyInUs"),
+            "explicit final no-sleep accounting survives omitted DRIPS counters without fabricating zeros");
+        for(const std::string_view field : {
+            R"(<Data Name="DripsResidencyInUs">1</Data>)",
+            R"(<Data Name="HwDripsResidencyInUs">bad</Data>)",
+            R"(<Data Name="HwDripsResidencyInUs">0</Data><Data Name="HwDripsResidencyInUs">0</Data>)",
+            R"(<Data Name="SleepHwDripsResidencyInUs">1</Data>)",
+            R"(<Data Name="IsCsSessionInProgressOnExit">true</Data>)",
+            R"(<Data Name="SleepEntered">true</Data>)",
+            R"(<Data Name="SleepDurationInUs">50</Data>)"}) {
+            const auto conflicting=makeEvidence(fields+std::string(field)+"</EventData>");
+            check(!longScreenOffWithoutSleep(conflicting, 1).totalUs,
+                "conflicting final accounting cannot produce a long screen-off diagnosis");
+            check(!confirmedIdleDisplayWithoutSleep(conflicting).totalUs,
+                "invalid or conflicting 507 data cannot be used to classify a display-only exit");
+        }
+        const auto missingStage=makeEvidence(R"(<EventData>
+            <Data Name="DurationInUs">5000000</Data><Data Name="ScreenOffDurationInUs">4980000</Data>
+            <Data Name="IsCsSessionInProgressOnExit">false</Data></EventData>)");
+        check(!confirmedIdleDisplayWithoutSleep(missingStage).totalUs,
+            "missing explicit sleep status or duration cannot establish no-sleep accounting");
+        for(const bool boundaryKnown:{false,true}) for(const int type:{0,PBT_APMQUERYSUSPEND,PBT_APMSUSPEND}){
+            lateReset();at(120000);
+            const auto exit=fixtureFileTime;
+            const auto generation=currentPowerGeneration();
+            check(!g_sgKernelCycles.recognizeIdleDisplayExit(
+                {exit,generation,1,noSleepUs,false,true,0},boundaryKnown,0,0),
+                "the original 506 is still missing when final no-sleep accounting arrives");
+            manualWakeCallback(exit,exit,true,true,false,noSleepUs);
+            if(type){
+                const auto receipt=fixturePowerDispatch->window(type,fixtureTick,exit-10000);
+                fixturePowerDispatch->complete(receipt,fixtureTick);
+            }
+            s0WakeMessageNative(1,static_cast<LPARAM>(exit));
+            const bool corroborated=type==PBT_APMSUSPEND;
+            check(g_sgLastPowerButtonWakeEventFileTime==exit,
+                "the manual veto is kept regardless of the 506 order");
+            check((uiRecoveryCalls>0)==corroborated && (fanExitCalls>0)==corroborated &&
+                (monitorEntryTimerStops>0)==corroborated &&
+                g_sgOriginalPowerButtonWakeFileTime==(corroborated?exit:0),
+                "the window needs actual suspend evidence before treating an explicit no-sleep button exit as recovery");
+            if(!type){
+                sgSleepTimeoutRecordKernel(506,12,exit-50000000,generation);
+                check(g_sgKernelCycles.recheckIdleDisplayExit(exit,generation,1,true,0,0),
+                    "the late 506 confirms the retained display-only accounting even if the native boundary was initially unknown");
+            }
+        }
+        for(const int disposition:{0,1,2}){
+            lateReset();at(120000);
+            const auto exit=fixtureFileTime;
+            const auto generation=currentPowerGeneration();
+            const auto receipt=fixturePowerDispatch->window(PBT_APMSUSPEND,fixtureTick,exit-10000);
+            if(disposition){
+                using Disposition=ymcc::sleeppower::Dispatch::SuspendDisposition;
+                fixturePowerDispatch->complete(receipt,fixtureTick,disposition==2?Disposition::Accepted:Disposition::Ignored);
+            }
+            check(!g_sgKernelCycles.recognizeIdleDisplayExit({exit,generation,5,noSleepUs,false,true,0},false,0,0),
+                "retain non-button 507 accounting without a matching 506");
+            g_sgLastKernel507EventFileTime=exit;
+            s0WakeMessageNative(5,static_cast<LPARAM>(exit));
+            check((fanExitCalls>0)==(disposition==2),
+                "Fan's 507 delivery requires accepted suspend when the receipt explicitly reports no sleep");
+        }
+    });
     lateScenario("late-display-proof-during-window-log-is-not-a-sleep-wake",[]{
-        for (const int reason : {1,5}) for(const bool alreadyPublished:{false,true}) {
+        for(const int entryReason:{12,28}) for (const int reason : {1,5}) for(const bool alreadyPublished:{false,true}) {
             lateReset();at(120000);
             const auto exit=fixtureFileTime;
             g_sgLastKernel507EventFileTime=exit;
@@ -468,7 +763,7 @@ static unsigned lateWakeNativeTests(const json& payload){
             bool learned=false;
             afterLog=[&](const char* event){
                 if(std::string_view(event)!="s0-wake-message"||learned)return;
-                sgSleepTimeoutRecordKernel(506,12,exit-50000000,fixtureGeneration);
+                sgSleepTimeoutRecordKernel(506,entryReason,exit-50000000,fixtureGeneration);
                 learned=true;
                 if(alreadyPublished)check(g_sgKernelCycles.recognizeIdleDisplayExit(display,true,0,0),
                     "concurrent callback published exact display-only proof");
@@ -518,6 +813,22 @@ static unsigned lateWakeNativeTests(const json& payload){
             if(reason==1)check(g_sgLastPowerButtonWakeEventFileTime==exit,
                 "suppressing stale delivery does not erase the physical-button ingress receipt");
         }
+    });
+    lateScenario("old-button-receipt-cannot-qualify-same-time-successor",[]{
+        at(120000);
+        const auto exit=fixtureFileTime;
+        manualWakeCallback(exit,exit);
+        check(g_sgOriginalPowerButtonWakeFileTime==exit,"the previous generation published its valid button wake");
+        ++fixtureGeneration;
+        g_sgTask.generation=fixtureGeneration;
+        check(!g_sgKernelCycles.recognizeIdleDisplayExit(
+            {exit,fixtureGeneration,1,5000000,false,true,0},true,0,0),
+            "the current generation has explicit no-sleep accounting and its 506 is pending");
+        manualWakeCallback(exit,exit,true,true,false,5000000);
+        s0WakeMessageNative(1,static_cast<LPARAM>(exit));
+        check(g_sgLastPowerButtonWakeEventFileTime==exit&&
+            !uiRecoveryCalls&&!fanExitCalls&&!monitorEntryTimerStops,
+            "an equal FILETIME from a previous generation cannot authorize recovery or consume the entry timer");
     });
     lateScenario("same-time-display-proof-does-not-own-distinct-wake-receipt",[]{
         for(const bool differentGeneration:{false,true}) for(const int reason:{20,1}){
@@ -590,6 +901,23 @@ static unsigned lateWakeNativeTests(const json& payload){
     lateScenario("future-manual507-cannot-deliver-recovery",[&]{checkInvalidManual507(true);});
     lateScenario("manual507-UI-without-queued-retry-clears-origin",[]{at(1200000);manualCallback();s0WakeMessage(1,1);check(g_sgLastPowerButtonSleepIntentFileTime==0&&!sgSleepRetryActive()&&uiRecoveryCalls>0,"actual no-retry manual branch invokes only inert outside-scope UI recovery");});
     lateScenario("no-highfrequency-precondition-event-driven-only",[]{check(!g_sgFactMonitorEnabled.load(),"actual legacy fact-monitor preference default OFF");const auto reads=powerReads;at(1200000);check(!timerWrites&&!apiCalls&&powerReads==reads,"elapsed time alone adds no polling action");observe507(5,1200000);dispatch();requireSend();for(const auto& fact:facts)if(fact.first=="sleep-retry-request")check(fact.second.at("kind")=="unexpected-wake"&&fact.second.at("accepted")==true,"ordinary source facts retain actual sender acceptance");});
+    lateScenario("retained-idle-506-proof-rechecks-late-originals",[]{
+        using namespace ymcc::sleeppower;
+        constexpr std::uint64_t generation=771,entry=1000000000,exit=entry+50000000;
+        const KernelCycleSample display{exit,generation,1,5000000,false,true,0,{1,3,3}};
+        for(int contradiction=0;contradiction!=4;++contradiction){
+            KernelCycleObservations cycle;
+            cycle.record(506,{entry,generation,12,0,false,false,0,{1,3}});
+            check(cycle.recognizeIdleDisplayExit(display,true,0,0),"the original 506 and 507 establish the initial display-only result");
+            if(contradiction==1)cycle.record(506,{entry,generation,1,0,false,false,0,{1,3}});
+            if(contradiction==2)cycle.observeSleepExit({exit,generation,1,5000000,false,true,3000000,{1,3,3}});
+            const auto nativeSuspend=contradiction==3?entry+10000:0;
+            check(cycle.recheckIdleDisplayExit(exit,generation,1,true,nativeSuspend,0)==(contradiction==0),
+                "conflicting 506, positive residency, and a late actual boundary invalidate retained display-only attribution");
+            check(cycle.recognizeIdleDisplayExit(display,true,nativeSuspend,0)==(contradiction==0),
+                "replaying the same 507 cannot recreate invalidated display-only attribution");
+        }
+    });
     lateScenario("same-time-display-proof-keeps-each-exit-reason",[]{
         for(const bool pending:{false,true}){
             lateReset();at(120000);
@@ -609,6 +937,48 @@ static unsigned lateWakeNativeTests(const json& payload){
                 "same-time Reason=7 must not discard Reason=5 display evidence");
             check(!g_sgKernelCycles.recheckIdleDisplayExit(exit,generation,20,true,0,0),
                 "confirmed display exits cannot claim the same-time hibernate handoff");
+        }
+    });
+    lateScenario("older-no-sleep-507-is-not-a-wake-after-the-next-506",[]{
+        using namespace ymcc::sleeppower;
+        for(int mode=0;mode!=17;++mode){
+            lateReset();at(120000);
+            const auto exit=fixtureFileTime-20000,entry=exit-50000000;
+            const auto generation=fixtureGeneration;
+            const KernelCycleSample display{exit,generation,5,5000000,false,true,0,{1,3,3}};
+            g_sgKernelCycles.record(506,{exit+10000,generation,12,0,false,false,0,{1,4,{}}});
+            if(mode==6)check(!g_sgKernelCycles.recognizeIdleDisplayExit(display,true,0,0),
+                "retain exact negative evidence until the missing 506 arrives");
+            g_sgKernelCycles.record(506,{entry,mode==14?generation+1:generation,12,0,false,false,0,
+                {1,mode==1?std::optional<std::uint64_t>{}:std::optional<std::uint64_t>{mode==2?9u:3u},{}}});
+            if(mode==4)g_sgKernelCycles.record(507,{entry+10000,generation,28,0,true,false,0,{1,3,4}});
+            if(mode==5)g_sgKernelCycles.record(506,{exit,generation,12,0,false,false,0,{1,3,{}}});
+            if(mode==7)g_sgKernelCycles.record(507,{exit+11000,generation,5,0,false,true,0,{1,4,4}});
+            if(mode==8)g_sgKernelCycles.record(506,{entry,generation,12,0,false,false,0,{1,9,{}}});
+            if(mode==9)g_sgKernelCycles.record(506,{entry,generation,1,0,false,false,0,{1,3,{}}});
+            if(mode==10||mode==11){
+                g_sgKernelCycles.record(507,{exit,generation,5,0,false,true,0,{1,3,3}});
+                g_sgKernelCycles.record(507,{exit,generation,mode==10?20:5,0,false,true,0,{1,mode==10?3u:9u,3}});
+            }
+            if(mode==12)g_sgKernelCycles.record(506,{entry,generation,12,0,false,false,0,{1,3,{}}});
+            if(mode==13)g_sgKernelCycles.observeSleepExit({exit,generation,5,5000000,false,true,3000000,{1,3,3}});
+            if(mode==15)++fixtureGeneration; // Consumer advances after the old pair.
+            const bool proved=mode==6?g_sgKernelCycles.recheckIdleDisplayExit(exit,generation,5,true,0,0):
+                g_sgKernelCycles.recognizeIdleDisplayExit(display,true,mode==3?entry:0,0);
+            check(proved==(mode==0||mode==6||mode==7||mode==12||mode==15||mode==16),
+                "old exact display proof requires matching IDs without an intervening, Native or reversed-generation boundary");
+            check(sgKnownIdleDisplayExit(exit)==(proved&&mode!=15)&&!sgKnownIdleDisplayExit(0)&&!sgKnownIdleDisplayExit(exit+1),
+                "negative lookup requires the exact valid original timestamp, even after the consumer advances");
+            if(mode==16){
+                g_sgKernelCycles.record(507,{exit,generation+1,1,0,false,true,0,{1,3,3}});
+                check(!sgKnownIdleDisplayExit(exit),"a conflicting equal-time exit invalidates the old negative proof");
+                continue;
+            }
+            if(proved){
+                s0WakeMessageNative(5,static_cast<LPARAM>(exit));
+                check(!uiRecoveryCalls&&!fanExitCalls&&!sgSleepRetryActive()&&!apiCalls,
+                    "retained negative receipt suppresses the old window wake without recovery");
+            }
         }
     });
 

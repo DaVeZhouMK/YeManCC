@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cwctype>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <functional>
 #include <stdexcept>
@@ -18,7 +19,7 @@ inline void requireCurrent(const std::function<bool()>&current){if(current&&!cur
 inline constexpr std::size_t maxBytes=1U<<20;
 inline constexpr std::size_t profileWriteHeadroom=256; // bounded Layout/section growth by the profile API
 struct Handle {HANDLE value=INVALID_HANDLE_VALUE;explicit Handle(HANDLE v):value(v){}~Handle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}Handle(const Handle&)=delete;};
-struct Status {bool ok=true,changed=false,backupCreated=false;DWORD error=0;const char* code="ok";};
+struct Status {bool ok=true,changed=false,backupCreated=false;DWORD error=0;const char* code="ok";bool restored=false;};
 inline Status fail(const char*code,DWORD error=ERROR_INVALID_DATA){return {false,false,false,error,code};}
 struct Snapshot {bool missing=false;std::string bytes;};
 inline Status read(const std::wstring&path,Snapshot&out){
@@ -44,7 +45,7 @@ inline Status read(const std::wstring&path,Snapshot&out){
     return {};
 }
 enum class Encoding {Unmarked,Utf8Bom,Utf16LE,Utf16BE};
-inline Encoding encoding(const std::string&raw){
+inline Encoding encoding(std::string_view raw){
     if(raw.compare(0,3,"\xef\xbb\xbf")==0)return Encoding::Utf8Bom;
     if(raw.compare(0,2,"\xff\xfe")==0)return Encoding::Utf16LE;
     if(raw.compare(0,2,"\xfe\xff")==0)return Encoding::Utf16BE;
@@ -56,7 +57,7 @@ inline bool validWide(const std::wstring&text){
         else if(v>=0xdc00&&v<=0xdfff)return false;
     }return true;
 }
-inline Status decode(const std::string&raw,std::wstring&text){
+inline Status decode(std::string_view raw,std::wstring&text){
     const auto kind=encoding(raw);
     if(kind==Encoding::Utf8Bom){
         const auto n=static_cast<int>(raw.size()-3);if(!n)return {};
@@ -102,34 +103,9 @@ inline Status saveFirstBackup(const std::wstring&path,const std::string&bytes,bo
     return fail("RTSS_CONFIG_BACKUP_FAILED",error);
     } catch(...) {if(!closed)CloseHandle(file);DeleteFileW(temporary.c_str());throw;}
 }
-template<class Commit> Status normalize(const std::wstring&path,Commit&&commit,const std::function<bool()>&current={}){
-    requireCurrent(current);
-    Snapshot original;auto result=read(path,original);if(!result.ok||original.missing)return result;
-    if(original.bytes.size()>maxBytes-profileWriteHeadroom)return fail("RTSS_CONFIG_TOO_LARGE",ERROR_FILE_TOO_LARGE);
-    std::wstring text;result=decode(original.bytes,text);if(!result.ok)return result;
-    const auto kind=encoding(original.bytes);if(kind!=Encoding::Utf8Bom&&kind!=Encoding::Utf16BE)return {};
-    if(text.size()>(maxBytes-profileWriteHeadroom-2)/2)return fail("RTSS_CONFIG_TOO_LARGE",ERROR_FILE_TOO_LARGE);
-    const auto converted=utf16le(text);std::wstring roundtrip;result=decode(converted,roundtrip);
-    if(!result.ok||text!=roundtrip)return fail("RTSS_CONFIG_ENCODING_ROUNDTRIP_FAILED");
-    const auto backup=path+L".ymcc-encoding-original.bak";bool created=false;
-    requireCurrent(current);
-    result=saveFirstBackup(backup,original.bytes,created,current);if(!result.ok)return result;
-    Snapshot saved;result=read(backup,saved);if(!result.ok||saved.missing)return fail("RTSS_CONFIG_BACKUP_FAILED",result.error);
-    if(created&&saved.bytes!=original.bytes)return fail("RTSS_CONFIG_BACKUP_VERIFY_FAILED");
-    Snapshot observed;result=read(path,observed);if(!result.ok)return result;
-    if(observed.missing||observed.bytes!=original.bytes)return fail("RTSS_CONFIG_CHANGED");
-    // The main's existing unique-temp atomic writer is reused. This observed
-    // preimage check is not a cross-process compare-and-swap guarantee.
-    requireCurrent(current);
-    if(!commit(path,converted))return fail("RTSS_CONFIG_WRITE_FAILED",GetLastError());
-    Snapshot verified;result=read(path,verified);if(!result.ok)return result;
-    if(verified.missing||verified.bytes!=converted)return fail("RTSS_CONFIG_VERIFY_FAILED");
-    requireCurrent(current);
-    result.changed=true;result.backupCreated=created;return result;
-}
 inline std::wstring trim(std::wstring value){const auto space=[](wchar_t c){return c==0xfeff||iswspace(c)!=0;};std::size_t first=0,last=value.size();while(first<last&&space(value[first]))++first;while(last>first&&space(value[last-1]))--last;return value.substr(first,last-first);}
 inline bool equalAscii(const std::wstring&left,const wchar_t*right){std::wstring a=left,b=right;for(auto&c:a)if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';for(auto&c:b)if(c>=L'A'&&c<=L'Z')c+=L'a'-L'A';return a==b;}
-enum class ValueMatch {Missing, Mismatch, Match, Duplicate};
+enum class ValueMatch {Missing, Mismatch, Match, Duplicate, InvalidSection};
 inline ValueMatch uniqueValueMatch(const std::wstring& text,const wchar_t* section,const wchar_t* key,const std::wstring& wanted){
     bool active=false, sectionSeen=false, found=false, matches=false;
     std::size_t at=0;
@@ -141,7 +117,7 @@ inline ValueMatch uniqueValueMatch(const std::wstring& text,const wchar_t* secti
             const auto trimmed=trim(name);
             const bool boundary=close==line.size()-1&&!trimmed.empty();
             const bool target=equalAscii(trimmed,section);
-            if((active&&!boundary)||(target&&(!boundary||trimmed!=name)))return ValueMatch::Mismatch;
+            if((active&&!boundary)||(target&&(!boundary||trimmed!=name)))return ValueMatch::InvalidSection;
             active=boundary&&target;
             if(active){
                 if(sectionSeen)return ValueMatch::Duplicate;
@@ -159,9 +135,121 @@ inline ValueMatch uniqueValueMatch(const std::wstring& text,const wchar_t* secti
     }
     return !found?ValueMatch::Missing:matches?ValueMatch::Match:ValueMatch::Mismatch;
 }
+// Some unmarked OverlayEditor files have a NUL-filled tail after the final
+// newline. Keep the prefix byte-for-byte (including opaque ANSI bytes).
+// An embedded NUL, an incomplete final line or BOM-marked input goes to
+// the strict decoder unchanged.
+inline std::string_view overlayConfigText(std::string_view raw, Encoding kind) {
+    if (kind != Encoding::Unmarked) return raw;
+    const auto firstNul = raw.find('\0');
+    if (firstNul == std::string_view::npos || firstNul == 0 || raw[firstNul - 1] != '\n' ||
+        raw.find_first_not_of('\0', firstNul) != std::string_view::npos) return raw;
+    return raw.substr(0, firstNul);
+}
+// Visit the INI document from one stable snapshot. An empty key marks a section.
+template<class Visit> bool scanIni(const std::wstring& text, Visit&& visit) {
+    std::wstring section;
+    for (std::size_t at = 0; at < text.size();) {
+        const auto end = text.find(L'\n', at);
+        const auto line = trim(text.substr(at, end == std::wstring::npos ? end : end - at));
+        if (!line.empty() && line.front() != L';' && line.front() != L'#') {
+            if (line.front() == L'[') {
+                if (line.find(L']', 1) != line.size() - 1) return false;
+                section = trim(line.substr(1, line.size() - 2));
+                if (section.empty() || !visit(section, std::wstring{}, std::wstring{})) return false;
+            } else {
+                const auto equal = line.find(L'=');
+                if (equal == std::wstring::npos || section.empty()) return false;
+                const auto key = trim(line.substr(0, equal));
+                if (key.empty() || !visit(section, key, trim(line.substr(equal + 1)))) return false;
+            }
+        }
+        if (end == std::wstring::npos) break;
+        at = end + 1;
+    }
+    return !section.empty();
+}
+template<class Commit> Status replaceSnapshot(const std::wstring& path, const Snapshot& original,
+        const std::string& bytes, const wchar_t* backupSuffix, Commit&& commit,
+        const std::function<bool()>& current) {
+    bool created = false;
+    if (!original.missing) {
+        const auto backup = path + backupSuffix;
+        // Repeated repairs keep the first preimage without staging another copy.
+        requireCurrent(current);
+        Snapshot saved;
+        auto result = read(backup, saved);
+        if (!result.ok) return fail("RTSS_CONFIG_BACKUP_FAILED", result.error);
+        if (saved.missing) {
+            result = saveFirstBackup(backup, original.bytes, created, current);
+            if (!result.ok) return result;
+            Snapshot verifiedBackup;
+            result = read(backup, verifiedBackup);
+            if (!result.ok || verifiedBackup.missing) return fail("RTSS_CONFIG_BACKUP_FAILED", result.error);
+            if (created && verifiedBackup.bytes != original.bytes) return fail("RTSS_CONFIG_BACKUP_VERIFY_FAILED");
+        }
+    }
+    Snapshot observed;
+    auto result = read(path, observed);
+    if (!result.ok) return result;
+    if (observed.missing != original.missing || observed.bytes != original.bytes)
+        return fail("RTSS_CONFIG_CHANGED");
+    requireCurrent(current);
+    if (!commit(path, bytes)) return fail("RTSS_CONFIG_WRITE_FAILED", GetLastError());
+    Snapshot verified;
+    result = read(path, verified);
+    if (!result.ok) return result;
+    if (verified.missing || verified.bytes != bytes) return fail("RTSS_CONFIG_VERIFY_FAILED");
+    requireCurrent(current);
+    result.changed = true;
+    result.backupCreated = created;
+    return result;
+}
+// Package-owned default. The RTSS bridge persists the requested Layout after loading.
+inline constexpr char defaultOverlayConfig[] = "[Settings]\r\nLayout=Empty.ovl\r\n";
+template<class Commit> Status normalize(const std::wstring& path, Commit&& commit,
+        const std::function<bool()>& current = {}, bool repairCorrupt = false) {
+    requireCurrent(current);
+    Snapshot original;
+    auto result = read(path, original);
+    if (!result.ok || (original.missing && !repairCorrupt)) return result;
+    if (original.bytes.size() > maxBytes - profileWriteHeadroom)
+        return fail("RTSS_CONFIG_TOO_LARGE", ERROR_FILE_TOO_LARGE);
+    const auto kind = encoding(original.bytes);
+    const auto source = overlayConfigText(original.bytes, kind);
+    const bool padded = source.size() != original.bytes.size();
+    std::wstring text;
+    result = decode(source, text);
+    if (result.ok && (repairCorrupt || padded)) {
+        const auto match = uniqueValueMatch(text, L"Settings", L"Layout", L"");
+        if (match == ValueMatch::Duplicate) result = fail("RTSS_CONFIG_LAYOUT_DUPLICATE");
+        else if (match == ValueMatch::InvalidSection || (padded && match == ValueMatch::Missing) ||
+                 (repairCorrupt && !scanIni(text, [](const auto&, const auto&, const auto&) { return true; })))
+            result = fail("RTSS_CONFIG_ENCODING_INVALID");
+    }
+    if (!result.ok) {
+        if (!repairCorrupt) return result;
+        auto recovery = replaceSnapshot(path, original, defaultOverlayConfig,
+            L".ymcc-corrupt-original.bak", commit, current);
+        recovery.restored = recovery.ok;
+        return recovery;
+    }
+    if (!padded && kind != Encoding::Utf8Bom && kind != Encoding::Utf16BE) return {};
+    std::string replacement;
+    if (padded) replacement.assign(source);
+    else {
+        if (text.size() > (maxBytes - profileWriteHeadroom - 2) / 2)
+            return fail("RTSS_CONFIG_TOO_LARGE", ERROR_FILE_TOO_LARGE);
+        replacement = utf16le(text);
+        std::wstring roundtrip;
+        result = decode(replacement, roundtrip);
+        if (!result.ok || text != roundtrip) return fail("RTSS_CONFIG_ENCODING_ROUNDTRIP_FAILED");
+    }
+    return replaceSnapshot(path, original, replacement, L".ymcc-encoding-original.bak", commit, current);
+}
 inline Status verifyLayout(const std::wstring&path,const std::string&layout){
     Snapshot snapshot;auto result=read(path,snapshot);if(!result.ok)return result;if(snapshot.missing)return fail("RTSS_CONFIG_LAYOUT_MISSING",ERROR_FILE_NOT_FOUND);
-    std::wstring text;result=decode(snapshot.bytes,text);if(!result.ok)return result;
+    std::wstring text;result=decode(overlayConfigText(snapshot.bytes,encoding(snapshot.bytes)),text);if(!result.ok)return result;
     const auto match=uniqueValueMatch(text,L"Settings",L"Layout",std::wstring(layout.begin(),layout.end()));
     if(match==ValueMatch::Match)return {};
     if(match==ValueMatch::Duplicate)return fail("RTSS_CONFIG_LAYOUT_DUPLICATE");

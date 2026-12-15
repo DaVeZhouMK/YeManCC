@@ -38,9 +38,17 @@ struct SgWakeRecoveryBatch {
     bool waitingForNextWake = false;
     uint64_t wakeSleepSequence = 0;
     uint64_t wakeSuspendSerial = 0;
+    ULONGLONG completionKernelCutoff = 0;
     ULONGLONG wakeGameQueuedFileTime = 0;
+    ULONGLONG wakeGameOriginal507 = 0;
+    ULONGLONG wakeGameClassifiedAt = 0;
+    ULONGLONG gameWakeKernelCutoff() const noexcept {
+        const auto originalWake = wakeGameOriginal507 ? wakeGameOriginal507 : wakeGameClassifiedAt;
+        return originalWake ? originalWake : wakeGameQueuedFileTime;
+    }
     bool gameWakeKernelCurrent(ULONGLONG qualifiedEntryAt) const noexcept {
-        return !wakeGameQueuedFileTime||qualifiedEntryAt<=wakeGameQueuedFileTime;
+        const auto cutoff = gameWakeKernelCutoff();
+        return !cutoff || qualifiedEntryAt <= cutoff;
     }
     std::shared_ptr<ymcc::inputHost::sharedPower::Scope> userRepairPower;
     ULONGLONG userRepairQualifiedEntry=0;
@@ -76,7 +84,11 @@ static bool sgWakeGameRecoveryHasWork() {
 static unsigned long long g_sgLastGameWakeGeneration = 0;
 // The last explicit wake's zero-dispatch boundary outlives its work batch.
 // Cancellation or confirmation of one lease can replace that batch while idle.
-static std::optional<std::pair<uint64_t,uint64_t>> g_sgZeroDispatchWakeBoundary;
+struct SgZeroDispatchWakeBoundary {
+    std::pair<uint64_t,uint64_t> notification;
+    ULONGLONG kernelCutoff;
+};
+static std::optional<SgZeroDispatchWakeBoundary> g_sgZeroDispatchWakeBoundary;
 
 static std::wstring sgWakeRecoveryMarker(const SgWakeRecoveryEntry& e) {
     return e.dir + L"\\" + std::to_wstring(e.pid) + L".txt";
@@ -197,6 +209,19 @@ static bool sgCanceledSleepRecoveryEntryCurrent(const SgWakeRecoveryEntry& e) {
     const bool manual=fspath::exists(SG_MANUAL_DIR+L"\\"+std::to_wstring(e.pid)+L".txt",ec);
     return !ec&&!manual && sgCanceledSleepRecoveryBoundaryCurrent(e);
 }
+static void sgRecordS4GameLeaseReturn(unsigned long long generation, unsigned long long sleepOwnerGeneration,
+    DWORD pid, ULONGLONG processCreated, ULONGLONG originalWakeFileTime) noexcept {
+    if (!originalWakeFileTime) return;
+    try {
+        sgRecordFact("sleep-game-s4-lease-returned", {
+            {"generation", generation}, {"sleepOwnerGeneration", sleepOwnerGeneration},
+            {"pid", pid}, {"processCreated", std::to_string(processCreated)},
+            {"originalWakeFileTime100ns", std::to_string(originalWakeFileTime)},
+            {"basis", "zero-suspend-counts-and-marker-removed"}, {"mandatoryEvidence", true},
+            {"detailLogsRequired", false}
+        });
+    } catch (...) {}
+}
 static void sgQueueStrictWakeConfirmationUnlocked(const SgSleepTarget& target,unsigned long long generation,
     uint64_t sequence,uint64_t serial,std::string text,ULONGLONG originalWakeFileTime=0) {
     if (text.empty()) return;
@@ -238,6 +263,10 @@ static void sgQueueStrictWakeConfirmationUnlocked(const SgSleepTarget& target,un
     } else {
         SgWakeRecoveryBatch batch;
         batch.generation = generation;
+        batch.wakeSleepSequence = sequence;
+        batch.wakeSuspendSerial = serial;
+        batch.completionKernelCutoff = originalWakeFileTime ? originalWakeFileTime :
+            sgLatestKernelControlSuspendEntryFileTime();
         batch.started = GetTickCount64();
         batch.focusOnComplete = false;
         batch.canceledLeasesOnly = true;
@@ -249,6 +278,7 @@ static void sgQueueStrictWakeConfirmationUnlocked(const SgSleepTarget& target,un
 }
 static bool sgQueueCanceledSleepLeaseRecoveryUnlocked(const SgSleepTarget& target,
     unsigned long long generation,ULONGLONG canceledThrough,uint64_t boundarySequence,std::string retainedMarkerText) {
+    const auto suspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     if (!generation || generation!=currentPowerGeneration() || g_exitRequested.load(std::memory_order_acquire) ||
         g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready ||
         sgSleepRetryActive() || g_sleepPowerDispatch.pendingSuspend()) return false;
@@ -280,6 +310,9 @@ static bool sgQueueCanceledSleepLeaseRecoveryUnlocked(const SgSleepTarget& targe
         sgNotifyWork();return true; // A parked batch stays parked until public Ready.
     } else {
         SgWakeRecoveryBatch batch;batch.generation=generation;batch.started=GetTickCount64();
+        batch.wakeSleepSequence=boundarySequence;
+        batch.wakeSuspendSerial=suspendSerial;
+        batch.completionKernelCutoff=canceledThrough;
         batch.focusOnComplete=false;batch.canceledLeasesOnly=true;batch.entries.push_back(std::move(entry));
         // A stale-generation batch has no current action permit. Drop only its
         // volatile plan; all of its exact marker/owner debt remains untouched.
@@ -340,11 +373,15 @@ static SgWakeMarkerRetirement sgRetireAcceptedWakeMarkerUnlocked(
     }
     if (!stillCurrent()) return Retirement::Retained;
     if (text != e.markerText) return Retirement::Superseded;
-    const ymcc::sleepLegacyResume::File process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.pid));
+    const ymcc::sleepLegacyResume::File process(OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, e.pid));
     if (!process || nativeProcessCreatedFromHandle(process.get()) != e.created || !stillCurrent() ||
+        WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT ||
         !WakeGameResume::queryThreads(e.pid).allRunning()) return Retirement::Retained;
-    if (!sgReadResumeMarkerChecked(marker, text) || text != e.markerText || !stillCurrent())
-        return Retirement::Retained;
+    // The thread snapshot is keyed by PID. Keep the verified process handle
+    // alive and check it again before treating the snapshot as a confirmation.
+    if (!sgReadResumeMarkerChecked(marker, text) || text != e.markerText || !stillCurrent() ||
+        WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) return Retirement::Retained;
     std::error_code ec;
     if (!fspath::remove(marker, ec) || ec) return Retirement::Retained;
     sgForgetAcceptedWakeMarker(e.dir,e.pid,e.created,e.markerText);
@@ -397,6 +434,8 @@ static SgWakeRecoveryBatch sgWakeGameRecoveryTerminalBoundaryUnlocked() {
         terminal.wakeSleepSequence = g_sgWakeRecovery.wakeSleepSequence;
         terminal.wakeSuspendSerial = g_sgWakeRecovery.wakeSuspendSerial;
         terminal.wakeGameQueuedFileTime = g_sgWakeRecovery.wakeGameQueuedFileTime;
+        terminal.wakeGameOriginal507 = g_sgWakeRecovery.wakeGameOriginal507;
+        terminal.wakeGameClassifiedAt = g_sgWakeRecovery.wakeGameClassifiedAt;
     }
     return terminal;
 }
@@ -427,6 +466,8 @@ static void sgInterruptWakeGameRecoveryUnlocked() {
     if(batch.explicitWake&&!batch.gameWakeKernelCurrent(entry)){
         try{sgRecordFact("sleep-game-recovery-wake-superseded",{{"generation",batch.generation},
             {"stage","batch-dispatch"},{"wakeQueuedFileTime100ns",batch.wakeGameQueuedFileTime},
+            {"wakeOriginal507FileTime100ns",batch.wakeGameOriginal507},
+            {"wakeClassifiedFileTime100ns",batch.wakeGameClassifiedAt},
             {"laterQualified506FileTime100ns",entry}});}catch(...){}
     }
     if (sgWakeGameRecoveryCanWaitForNextWakeUnlocked()) {
@@ -525,19 +566,19 @@ static bool sgWriteWakeRecoveryMarker(DWORD pid, ULONGLONG created, unsigned lon
         "|epoch=" + std::to_string(sgNowEpoch()) + "|state=suspended|generation=" +
         std::to_string(generation) + "|origin=explicit-wake-recovery");
 }
-static void sgWakeRecoveryDiscoverFallback() {
-    if (!g_guardEnabled || !g_sgPauseResume) return;
+static bool sgWakeRecoveryDiscoverFallback() {
+    if (!g_guardEnabled || !g_sgPauseResume) return false;
     std::vector<std::wstring> excludes, whitelist, configured;
     {
         std::lock_guard<std::mutex> rulesLock(g_gameRulesMx);
         excludes = sgExcludes(); whitelist = sgGameWhitelist(); configured = nativeConfiguredGameExes();
     }
     DWORD session = 0;
-    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return false;
     // Reuse the same owning topology as nativeScanGame. Partial/unavailable
     // rows cannot authorize a recovery; do not invalidate or force a refresh.
     const auto topology = ymcc::processInventory::read();
-    if (topology->status != ymcc::processInventory::Status::Complete) return;
+    if (topology->status != ymcc::processInventory::Status::Complete) return false;
     unsigned admitted = 0;
     for (const auto& row : topology->rows) {
         const DWORD pid = row.pid;
@@ -586,6 +627,7 @@ static void sgWakeRecoveryDiscoverFallback() {
             break;
         }
     }
+    return true;
 }
 static bool sgBeginWakeGameRecovery(unsigned long long generation,const SgWorkItem* delivery=nullptr) {
     std::lock_guard<std::mutex> opLock(g_sgOpMtx);
@@ -595,7 +637,11 @@ static bool sgBeginWakeGameRecovery(unsigned long long generation,const SgWorkIt
     const auto wakeSuspendSerial = g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     const std::pair<uint64_t,uint64_t> wakeBoundary{wakeSleepSequence,wakeSuspendSerial};
     const auto queuedAt=delivery?delivery->wakeGameQueuedFileTime:0ULL;
-    const auto kernelCurrent=[&]{return !queuedAt||sgLatestKernelControlSuspendEntryFileTime()<=queuedAt;};
+    const auto original507=delivery?delivery->wakeGameOriginal507:0ULL;
+    const auto classifiedAt = delivery ? delivery->wakeGameClassifiedAt : 0ULL;
+    const auto originalWake = original507 ? original507 : classifiedAt;
+    const SgZeroDispatchWakeBoundary zeroDispatchBoundary{wakeBoundary, originalWake ? originalWake : queuedAt};
+    const auto kernelCurrent=[&]{return !delivery||delivery->gameWakeKernelCurrent(sgLatestKernelControlSuspendEntryFileTime());};
     if((delivery&&!delivery->wakeBoundaryMatches(wakeSleepSequence,wakeSuspendSerial))||!kernelCurrent())return false;
     const auto stillAdmitted = [&] {
         const auto phase = g_powerLifecycle.load(std::memory_order_acquire);
@@ -611,14 +657,16 @@ static bool sgBeginWakeGameRecovery(unsigned long long generation,const SgWorkIt
             power.generation != generation) return ymcc::sleeppower::SharedPowerV1{};
         return power;
     };
-    const bool crossedKernelBoundary=!g_sgWakeRecovery.gameWakeKernelCurrent(sgLatestKernelControlSuspendEntryFileTime());
+    const auto latestEntry=sgLatestKernelControlSuspendEntryFileTime();
+    const bool crossedKernelBoundary=!g_sgWakeRecovery.gameWakeKernelCurrent(latestEntry);
     const bool crossedSleepBoundary = crossedKernelBoundary ||
         g_sgWakeRecovery.crossedSleepBoundary(wakeSleepSequence, wakeSuspendSerial);
     const bool duplicateGeneration = g_sgLastGameWakeGeneration == generation;
     // Rebuild only when a newer sleep retired the zero-dispatch admission and
     // no exact snapshot from that explicit wake remains to continue.
     const bool rebuild = duplicateGeneration && g_sgZeroDispatchWakeBoundary &&
-        (*g_sgZeroDispatchWakeBoundary != wakeBoundary||crossedKernelBoundary) &&
+        (g_sgZeroDispatchWakeBoundary->notification != wakeBoundary ||
+         (g_sgZeroDispatchWakeBoundary->kernelCutoff && latestEntry > g_sgZeroDispatchWakeBoundary->kernelCutoff)) &&
         (!sgWakeGameRecoveryCanWaitForNextWakeUnlocked() ||
          std::none_of(g_sgWakeRecovery.entries.begin(), g_sgWakeRecovery.entries.end(),
             [](const auto& e) { return !e.done; }));
@@ -639,8 +687,11 @@ static bool sgBeginWakeGameRecovery(unsigned long long generation,const SgWorkIt
         batch.waitingForNextWake = false;
         batch.wakeSleepSequence = wakeSleepSequence;
         batch.wakeSuspendSerial = wakeSuspendSerial;
+        batch.completionKernelCutoff = zeroDispatchBoundary.kernelCutoff ? zeroDispatchBoundary.kernelCutoff : latestEntry;
         batch.wakeGameQueuedFileTime = queuedAt;
-        g_sgZeroDispatchWakeBoundary = wakeBoundary;
+        batch.wakeGameOriginal507 = original507;
+        batch.wakeGameClassifiedAt = classifiedAt;
+        g_sgZeroDispatchWakeBoundary = zeroDispatchBoundary;
         if (std::none_of(batch.entries.begin(), batch.entries.end(), [](const auto& e) {return !e.done;})) {
             batch.entries.clear(); // Keep the boundary for the next admitted wake.
             return true;
@@ -663,7 +714,10 @@ static bool sgBeginWakeGameRecovery(unsigned long long generation,const SgWorkIt
     g_sgWakeRecovery.explicitWake = true;
     g_sgWakeRecovery.wakeSleepSequence = wakeSleepSequence;
     g_sgWakeRecovery.wakeSuspendSerial = wakeSuspendSerial;
+    g_sgWakeRecovery.completionKernelCutoff = zeroDispatchBoundary.kernelCutoff ? zeroDispatchBoundary.kernelCutoff : latestEntry;
     g_sgWakeRecovery.wakeGameQueuedFileTime = queuedAt;
+    g_sgWakeRecovery.wakeGameOriginal507 = original507;
+    g_sgWakeRecovery.wakeGameClassifiedAt = classifiedAt;
     g_sgWakeRecovery.focusPower = captureFocusPower();
     g_sgWakeRecovery.started = GetTickCount64();
     g_sgWakeRecovery.manualState = sgReadFile(SG_DIR + L"\\quickapp_suspended.json");
@@ -680,8 +734,8 @@ static bool sgBeginWakeGameRecovery(unsigned long long generation,const SgWorkIt
     // A manual/old-generation marker is still an exact recovery target.
     // Retained owner/marker evidence (including unavailable marker IO) must
     // not turn an access failure or a filtered new manual pause into a scan.
-    if (g_sgWakeRecovery.entries.empty() && !ownedSleepTarget &&
-        !sgHasMarkerFiles(SG_SLEEP_LEASE_DIR) && !sgHasMarkerFiles(SG_MANUAL_DIR))
+    const bool fallbackChecked = g_sgWakeRecovery.entries.empty() && !ownedSleepTarget &&
+        !sgHasMarkerFiles(SG_SLEEP_LEASE_DIR) && !sgHasMarkerFiles(SG_MANUAL_DIR) &&
         sgWakeRecoveryDiscoverFallback();
     // Power ingress is independent of the game-operation lock. A wake that
     // lost admission while preparing targets has not spent this generation.
@@ -691,8 +745,13 @@ static bool sgBeginWakeGameRecovery(unsigned long long generation,const SgWorkIt
     }
     // Publish the prepared batch before recording optional diagnostics.
     g_sgLastGameWakeGeneration = generation;
-    g_sgZeroDispatchWakeBoundary = wakeBoundary;
-    g_sgWakeRecoveryPending.store(!g_sgWakeRecovery.entries.empty(), std::memory_order_release);
+    g_sgZeroDispatchWakeBoundary = zeroDispatchBoundary;
+    const bool hasTargets = !g_sgWakeRecovery.entries.empty();
+    g_sgWakeRecoveryPending.store(hasTargets, std::memory_order_release);
+    // A completed scan with no targets retires here without a worker tick.
+    // Consumers use the receipt to re-read presentation state in this wake.
+    if (!hasTargets && fallbackChecked)
+        postWakeGameRecoveryStatus(generation, wakeSleepSequence, wakeSuspendSerial, g_sgWakeRecovery.completionKernelCutoff);
     sgNotifyWork();
     try {
         sgRecordFact("sleep-game-recovery-queued", {
@@ -719,7 +778,11 @@ static bool sgSleepRepairPowerCurrent(unsigned long long generation,ULONGLONG in
 static bool sgBeginUserSleepGameRecoveryUnlocked(unsigned long long generation,
     const std::vector<SgWakeRecoveryEntry>& expected,const std::string& requestId,unsigned long long autoEpoch,
     const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& admission,ULONGLONG inspectedEntry) {
-    const auto current=[&]{return sgSleepRepairPowerCurrent(generation,inspectedEntry,admission);};
+    const auto sleepBoundary = g_sleepPowerDispatch.observedSleepBoundarySequence();
+    const auto current = [&] {
+        return sgSleepRepairPowerCurrent(generation,inspectedEntry,admission) &&
+            g_sleepPowerDispatch.observedSleepBoundarySequence() == sleepBoundary;
+    };
     if(!generation||generation!=currentPowerGeneration()||g_exitRequested.load()||
         g_powerLifecycle.load()!=PowerLifecycle::Ready||!g_inputReady.load()||sgSleepRetryActive()||
         sgWakeGameRecoveryHasWork()||expected.empty()||expected.size()>64||!current())return false;
@@ -753,6 +816,9 @@ static bool sgBeginUserSleepGameRecoveryUnlocked(unsigned long long generation,
     g_sgWakeRecoveryParked.store(false,std::memory_order_release);
     g_sgWakeRecovery.started=GetTickCount64();g_sgWakeRecovery.entries=std::move(entries);
     g_sgWakeRecovery.requestId=requestId;g_sgWakeRecovery.focusOnComplete=false;g_sgWakeRecovery.autoConfigEpoch=autoEpoch;
+    g_sgWakeRecovery.wakeSleepSequence = sleepBoundary;
+    g_sgWakeRecovery.wakeSuspendSerial = admission->power().suspendSerial;
+    g_sgWakeRecovery.completionKernelCutoff = inspectedEntry;
     g_sgWakeRecovery.userRepairPower=admission;
     g_sgWakeRecovery.userRepairQualifiedEntry=inspectedEntry;
     g_sgWakeRecoveryPending.store(true,std::memory_order_release);
@@ -1071,7 +1137,6 @@ static void sgWakeGameRecoveryTickUnlocked() {
         } else if (identityMatches) {
             threads = WakeGameResume::queryThreads(e.pid);
         }
-        process.reset();
         try { sgRecordFact("sleep-game-recovery-attempt", {
             {"generation", generation}, {"pid", e.pid}, {"processCreated", std::to_string(e.created)},
             {"owner", e.fallback ? "orphan-fallback" : e.dir == SG_MANUAL_DIR ? "manual" : "sleep"},
@@ -1086,22 +1151,28 @@ static void sgWakeGameRecoveryTickUnlocked() {
             if (focusQueryProcessIdentity(e.pid, nullptr, &createdNow) && createdNow == e.created &&
                 fileWorkCurrent() &&
                 (g_sgWakeRecovery.requestId.empty() || !sgMarkerIsSuspended(SG_MANUAL_DIR, e.pid)) &&
-                sgReadFile(marker) == e.markerText && files.current(fileWorkCurrent)) {
+                sgReadFile(marker) == e.markerText && files.current(fileWorkCurrent) &&
+                WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT) {
                 std::error_code ec;
                 const bool removed = fspath::remove(marker, ec);
                 if (removed && !ec) {
+                    process.reset();
                     finishMarker(); ++confirmed;
                     try { sgRecordFact("sleep-game-recovery-confirmed", {
                         {"generation", generation}, {"pid", e.pid}, {"processCreated", std::to_string(e.created)},
+                        {"sleepOwnerGeneration", e.sleepOwnerGeneration},
                         {"attempt", attempt + 1}, {"elapsedMs", elapsed}, {"final", final},
                         {"basis", runningManualMarker ? "running-manual-marker-zero-suspend-counts" :
                             confirmationOnly ? "prior-action-zero-suspend-counts" :
                             "current-attempt-zero-suspend-counts"}, {"markerRemoved", true}
                     }); } catch (...) {}
+                    if (e.strictConfirmation)
+                        sgRecordS4GameLeaseReturn(generation, e.sleepOwnerGeneration, e.pid, e.created,
+                            e.confirmationOriginalWakeFileTime);
                     if(accepted&&g_sgWakeRecovery.focusOnComplete&&!e.canceledLease&&
                        ymcc::sleeppower::powerObservationKnown(g_sgWakeRecovery.focusPower))
                         focusSingleResumedGame({e.pid}, e.created, g_sgWakeRecovery.focusPower,
-                            g_sgWakeRecovery.wakeSleepSequence);
+                            g_sgWakeRecovery.wakeSleepSequence, g_sgWakeRecovery.gameWakeKernelCutoff());
                 }
             }
         }
@@ -1136,6 +1207,9 @@ static void sgWakeGameRecoveryTickUnlocked() {
         // owner. Do not let the next sleep treat that lease as unowned.
         sgReconcileSleepGameFlagsAfterRecoveryCancel("wake-recovery-complete");
         auto requestId = std::move(g_sgWakeRecovery.requestId);
+        const auto sleepBoundary = g_sgWakeRecovery.wakeSleepSequence;
+        const auto suspendSerial = g_sgWakeRecovery.wakeSuspendSerial;
+        const auto kernelCutoff = g_sgWakeRecovery.completionKernelCutoff;
         // Hold only the dedup boundary after zero dispatch. A later explicit
         // wake in a new boundary can rediscover the still-owned exact leases.
         g_sgWakeRecovery = sgWakeGameRecoveryTerminalBoundaryUnlocked();
@@ -1146,7 +1220,7 @@ static void sgWakeGameRecoveryTickUnlocked() {
             {"attempt", attempt + 1}, {"pendingTargets", pending}, {"final", final},
             {"retainedTargets", pending}, {"manualPending", manualPending}, {"healthVerified", false}
         }); } catch (...) {}
-        postWakeGameRecoveryStatus();
+        postWakeGameRecoveryStatus(generation,sleepBoundary,suspendSerial,kernelCutoff);
     }
 }
 static void sgWakeGameRecoveryTick() {

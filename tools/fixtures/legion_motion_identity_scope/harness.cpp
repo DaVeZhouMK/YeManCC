@@ -29,7 +29,7 @@ void testDefaultVendorRejects(){reset();auto data=info();HidHidePhysicalIdentity
     auto accepted=physical();const auto gen=g_hidResolveCacheGeneration.load();
     require(executeProductionCacheFill(true,cacheKey(),HidResolveKind::Physical,accepted,ascii_lower(W2U(memory::devices[0].path)),memory::now,gen),"capture fill failed");
     require(executeProductionCacheFill(false,cacheKey(),HidResolveKind::Unsupported,{},ascii_lower(W2U(memory::devices[0].path)),memory::now,gen),"default fill failed");
-    g_hidHidePhysicalIdentity.physicalIdentity="unchanged-selected";hidHideObserveRawInputDevice(rawHandle());
+    g_hidHidePhysicalIdentity.physicalIdentity="unchanged-selected";hidHideObserveRawInputDevice(rawHandle(),nullptr,0);
     require(g_hidHidePhysicalIdentity.physicalIdentity=="unchanged-selected"&&memory::selectedTransitions==0&&memory::msiNotifications==0,"default Unsupported must not enter selected publication");
 }
 void testExactFourModels(){

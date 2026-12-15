@@ -3,17 +3,94 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import {execFileSync} from 'node:child_process';
+import {spawnSync} from 'node:child_process';
+import {createFixtureCaseScratch,hash} from './boot_modes_fixture/harness.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const require=createRequire(path.join(root,'package.json'));
 const {transformSync,build}=require('esbuild'),ts=require('typescript');
 const args=process.argv.slice(2);
-assert(args.length===0||((args.length===2||args.length===4)&&args[0]==='--evidence-dir'&&path.isAbsolute(args[1])&&(args.length===2||(args[2]==='--scope'&&['bridge','ccd'].includes(args[3])))),'Use --evidence-dir <absolute path> [--scope bridge|ccd]');
-const bridgeOnly=args.length===4,ccdOnly=bridgeOnly&&args[3]==='ccd';
-const out=args.length?args[1]:(process.env.YMCC_LEGACY_CPU_RETIRE_OUT||path.resolve(root,'../../../_scratch/legacy-power-pages-retirement-20261017'));
-fs.mkdirSync(out,{recursive:true});
+const explicit=args[0]==='--evidence-dir'?args[1]:process.env.YMCC_LEGACY_CPU_RETIRE_OUT;
+if(args[0]==='--evidence-dir'){
+ assert(explicit&&path.isAbsolute(explicit),'Expected absolute evidence directory');
+ args.splice(0,2);
+}
+assert(!args.length||(args.length===2&&args[0]==='--scope'&&['bridge','ccd'].includes(args[1])),
+ 'Use [--evidence-dir <absolute path>] [--scope bridge|ccd]');
+assert(!process.env.YMCC_CCD_FIXTURE_VCVARS&&!process.env.YMCC_CCD_FIXTURE_SDK,'CCD uses the shared offline workspace toolchain');
+const bridgeOnly=args.length===2,ccdOnly=bridgeOnly&&args[1]==='ccd';
+const reportName='retired-power-pages-test.json';
+const report=await withHwinfoFixtureOutput(explicit,'ccd',async directory=>{
+ const out=path.resolve(directory);
+ for(const name of [reportName,'native-pure','native-lifecycle']){
+  assert(!fs.lstatSync(path.join(out,name),{throwIfNoEntry:false}),'CCD evidence already exists: '+name);
+ }
+ const builds=[];
+ let result,failure;
+ try{result=await runChecks(out,builds);}catch(error){failure=error;}
+ const cleanupErrors=[];
+ for(const scratch of builds){
+  try{scratch.remove();}catch(error){cleanupErrors.push(error);}
+ }
+ if(cleanupErrors.length)throw new AggregateError(failure?[failure,...cleanupErrors]:cleanupErrors,
+  'CCD compiler scratch cleanup failed',{cause:failure??cleanupErrors[0]});
+ if(failure)throw failure;
+ for(const row of [result.nativeFixture,result.nativeLifecycle]){
+  assert(!fs.existsSync(row.ownedWorkDir),'CCD build directory not returned');
+  row.ownedWorkDir=path.dirname(row.ownedRunLog);
+  row.ownedObject=null;
+  row.build.retained=false;
+ }
+ if(explicit){
+  const bytes=JSON.stringify(result,null,2);
+  assert(Buffer.byteLength(bytes)<=1024*1024,'CCD receipt exceeds 1 MiB');
+  fs.writeFileSync(path.join(out,reportName),bytes,{flag:'wx'});
+ }
+ return result;
+});
+console.log(JSON.stringify(report,null,2));
+console.log('Legacy CPU inactive selftest: PASS');
+
+async function runChecks(out,builds){
+function compileCcd(kind,body){
+ const dir=path.join(out,'native-'+kind);
+ fs.mkdirSync(dir);
+ const scratch=createFixtureCaseScratch(dir);
+ builds.push(scratch);
+ const workDir=scratch.root,stem='ccd-native-'+kind;
+ const fixture=path.join(dir,stem+'.cpp'),exe=path.join(workDir,stem+'.exe'),obj=path.join(workDir,stem+'.obj');
+ const logStem=kind==='pure'?'ccd-native':stem;
+ const runLog=path.join(dir,logStem+'-run.log'),compileLog=path.join(dir,logStem+'-compile.log');
+ const {vc,env}=monitorWorkspaceMsvc(workDir);
+ fs.writeFileSync(fixture,body,{flag:'wx'});
+ const deadline=performance.now()+60000;
+ function invoke(program,argv,log){
+  const timeout=Math.floor(deadline-performance.now());
+  assert(timeout>0,'CCD compile and run deadline exceeded');
+  const child=spawnSync(program,argv,{env,cwd:dir,windowsHide:true,timeout,maxBuffer:1024*1024});
+  const output=Buffer.concat([child.stdout??Buffer.alloc(0),child.stderr??Buffer.alloc(0)]);
+  fs.writeFileSync(log,output,{flag:'wx'});
+  const failure=child.error??(child.status!==0||child.signal?Error('exit '+child.status+' signal '+child.signal):null);
+  if(failure)nativeCommandFailure(failure,log===runLog?output.toString('utf8'):'',fs.readFileSync(compileLog,'utf8'));
+ }
+ const includes=kind==='pure'?['deps/json','native','capabilities']:['deps/json'];
+ invoke(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2',fixture,
+  ...includes.map(folder=>'/I'+path.join(root,folder)),'/Fo'+obj,'/Fe'+exe],compileLog);
+ const fingerprint=file=>{
+  const stat=fs.lstatSync(file);
+  assert(stat.isFile()&&stat.nlink===1&&stat.size>0,'Missing or invalid CCD build artifact');
+  return {bytes:stat.size,sha256:hash(file)};
+ };
+ const identity=()=>({source:fingerprint(fixture),object:fingerprint(obj),executable:fingerprint(exe)});
+ const build=identity();
+ invoke(exe,[],runLog);
+ assert.deepEqual(identity(),build,'CCD build changed during execution');
+ assert.deepEqual(fs.readdirSync(workDir).sort(),[stem+'.exe',stem+'.obj']);
+ return {workDir,obj,runLog,build};
+}
 const read=file=>fs.readFileSync(path.join(root,file),'utf8');
 const normalize=value=>JSON.parse(JSON.stringify(value));
 const checks=[];
@@ -36,14 +113,7 @@ function runNativeCcdFixture(out){
   extractNative(source,'static bool ccdGenerationMatches(unsigned long long sweepGeneration,','static bool ccdGenerationCurrent(unsigned long long generation) {'),
   extractNative(source,'static bool ccdRestoreAllowed(const CcdRestoreRecord& record,','struct CcdRestoreResult {'),
  ];
- const stamp=new Date().toISOString().replace(/[:.]/g,'-')+'-'+process.pid+'-'+Math.random().toString(16).slice(2);
- const workDir=path.join(out,'native-pure-'+stamp);
- fs.mkdirSync(workDir,{recursive:true});
- const fixture=path.join(workDir,'ccd-native-pure.cpp');
- const exe=path.join(workDir,'ccd-native-pure.exe');
- const obj=path.join(workDir,'ccd-native-pure.obj');
- const compileLog=path.join(workDir,'ccd-native-compile.log');
- const runLog=path.join(workDir,'ccd-native-run.log');
+ // The same generated source is compiled in an owned build directory.
  const body=[
   ...String.raw`
 #define NOMINMAX
@@ -140,6 +210,7 @@ struct PowerPolicyWriteScope {
  bool publicationCurrent() const { return revision==9&&(!expireAfterPins||pinCalls<expireAfterPins); }
 };
 static void ipc_on(const char*,std::function<json(const json&)> fn){topologyHandler=fn;}
+#include "${path.join(root,'native/runtime_build_identity.h').replaceAll('\\','/')}"
 static void appendNativeLifecycleLog(const char* event,const json& row){auto copy=row;copy["event"]=event;capabilityRows.push_back(copy);}
 static void registerFixtureTopology(){
 `.split(String.fromCharCode(10)),
@@ -275,10 +346,12 @@ static void rotateOneLogFile(const std::wstring&,unsigned long long){}
  auto response=topologyHandler(power);
  check("actual_ipc_reports_legacy_masks_and_reason",response["performanceReason"]=="available"&&response["readerRevision"]=="ccd-independent-hardware-20261111-r3"&&response["readDiagnostics"]["legacySingleMaskRecords"]==2&&response["readDiagnostics"]["hardwareSampleCount"]==32&&response["readDiagnostics"]["activeLogical"]==32&&response["readDiagnostics"]["reportedCacheMasks"]==response["ccdMasks"]);
  check("native_capability_log_preserves_actual_diagnostics",capabilityRows.size()==1&&capabilityRows.back()["event"]=="machine-capability"&&capabilityRows.back()["capability"]=="cpu.ccd"&&capabilityRows.back()["ccdMasks"]==response["ccdMasks"]);
- topologyHandler(power);g_ccdLease.active=true;g_ccdLease.generation=1;topologyHandler(power);
+ topologyHandler(power);
  check("unchanged_probe_and_lease_do_not_repeat_capability_logs",capabilityRows.size()==1);
+ g_ccdLease.active=true;g_ccdLease.generation=1;auto leased=topologyHandler(power);topologyHandler(power);
+ check("changed_lease_has_one_current_capability_log",capabilityRows.size()==2&&capabilityRows.back()["lease"]==leased["lease"]&&leased["lease"]["active"]==true&&leased["lease"]["generation"]==1);
  configure(false);mixedArchitecture=true;response=topologyHandler(power);
- check("native_hidden_reason_is_durable_change",capabilityRows.size()==2&&response["performanceReason"]=="heterogeneous_efficiency_classes"&&!response["performanceSupported"].get<bool>());
+ check("native_hidden_reason_is_durable_change",capabilityRows.size()==3&&capabilityRows.back()["performanceReason"]==response["performanceReason"]&&response["performanceReason"]=="heterogeneous_efficiency_classes"&&!response["performanceSupported"].get<bool>());
  json visibility={{"schema",1},{"scope","global"},{"hybrid",false},{"visible",true},{"reason","visible"},{"readerRevision","ccd-real-mask-compat-20261110-r2"},{"multiCcdSource","amd_cpuid_80000026_and_l3"},{"supported",true},{"available",true},{"performanceSupported",true},{"logical",32},{"l3Domains",2},{"masks",{"0xFFFF","0xFFFF0000"}}};
  auto sendVisibility=[&](const json& row){return appendFrontendTrace({{"where","cpu-ccd-visibility"},{"message",row.dump()}});};
  check("actual_frontend_native_sink_accepts_ccd_trace",sendVisibility(visibility));
@@ -326,26 +399,7 @@ static void rotateOneLogFile(const std::wstring&,unsigned long long){}
   'check("restore_no_original",!ccdRestoreAllowed(noOriginal,100,0xff00));',
   'std::cout<<"failed="<<failed<<"\\n";return failed==0?0:1;}',
  ].join('\n');
- fs.writeFileSync(fixture,body,'utf8');
- const vcvars=process.env.YMCC_CCD_FIXTURE_VCVARS||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
- assert(fs.existsSync(vcvars),'MSVC vcvars64 missing');
- const bat=path.join(workDir,'build-ccd-native.cmd');
- const sdk=process.env.YMCC_CCD_FIXTURE_SDK||'C:\\Program Files (x86)\\Windows Kits\\10';
- const sdkVersion='10.0.26100.0';
- fs.writeFileSync(bat,[
-  '@echo off',
-  'cd /d "'+workDir+'"',
-  'call "'+vcvars+'" >nul',
-  'if errorlevel 1 exit /b 1',
-  'cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "'+fixture+'" /I"'+sdk+'\\Include\\'+sdkVersion+'\\ucrt" /I"'+sdk+'\\Include\\'+sdkVersion+'\\um" /I"'+sdk+'\\Include\\'+sdkVersion+'\\shared" /I"'+path.join(root,'deps/json')+'" /I"'+path.join(root,'native')+'" /I"'+path.join(root,'capabilities')+'" /Fo"'+obj+'" /Fe"'+exe+'" /link /LIBPATH:"'+sdk+'\\Lib\\'+sdkVersion+'\\um\\x64" /LIBPATH:"'+sdk+'\\Lib\\'+sdkVersion+'\\ucrt\\x64" > "'+compileLog+'" 2>&1',
-  'if errorlevel 1 exit /b 2',
-  '"'+exe+'" > "'+runLog+'" 2>&1',
- ].join('\r\n')+'\r\n','utf8');
- let failure=null;
- try{execFileSync('cmd.exe',['/d','/c',bat],{cwd:workDir,timeout:60000,stdio:'pipe'});}catch(error){failure=error;}
- nativeCommandFailure(failure,
-  fs.existsSync(runLog)?fs.readFileSync(runLog,'utf8'):'',
-  fs.existsSync(compileLog)?fs.readFileSync(compileLog,'utf8'):'');
+ const {workDir,obj,runLog,build}=compileCcd('pure',body);
  if(!fs.existsSync(runLog))throw new Error('native CCD fixture did not run: missing owned run log '+runLog);
  const output=fs.readFileSync(runLog,'utf8');
  const lines=output.split(/\r?\n/).filter(Boolean);
@@ -375,7 +429,7 @@ static void rotateOneLogFile(const std::wstring&,unsigned long long){}
  assert(applyToPidOwner.includes('result.ownerChanged++;'));
  assert(source.includes('ccdRestoreAllowed(record, created'));
  assert(source.includes('lastWrittenMask'));
- return {status:'PASS',checks:names.length,names,compiled:true,hardwareCalls:0,ownedWorkDir:workDir,ownedObject:obj,ownedRunLog:runLog};
+ return {status:'PASS',checks:names.length,names,compiled:true,hardwareCalls:0,ownedWorkDir:workDir,ownedObject:obj,ownedRunLog:runLog,build};
 }
 function runNativeCcdLifecycleFixture(out){
  const source=read('native/main.cpp');
@@ -392,14 +446,7 @@ function runNativeCcdLifecycleFixture(out){
   extractNative(source,'static void ccdShutdown() {','// SMT 开关的真正实现'),
  ];
  const handler=extractNative(source,'    ipc_on("cpu.setCcdMode"','    static ymcc::shellcleanup::Completions');
- const stamp=new Date().toISOString().replace(/[:.]/g,'-')+'-'+process.pid+'-'+Math.random().toString(16).slice(2);
- const workDir=path.join(out,'native-lifecycle-'+stamp);
- fs.mkdirSync(workDir,{recursive:true});
- const fixture=path.join(workDir,'ccd-native-lifecycle.cpp');
- const exe=path.join(workDir,'ccd-native-lifecycle.exe');
- const obj=path.join(workDir,'ccd-native-lifecycle.obj');
- const compileLog=path.join(workDir,'ccd-native-lifecycle-compile.log');
- const runLog=path.join(workDir,'ccd-native-lifecycle-run.log');
+ // Keep the lifecycle helper isolated from the pure checks.
  const body=[
   '#include <algorithm>','#include <atomic>','#include <cctype>','#include <cwchar>','#include <cwctype>','#include <filesystem>','#include <functional>','#include <iostream>','#include <mutex>','#include <string>','#include <unordered_map>','#include <unordered_set>','#include <vector>','#include '+JSON.stringify(path.join(root,'deps/json/json.hpp').replaceAll('\\','/')),
   'using DWORD = unsigned long;','using ULONGLONG = unsigned long long;','using ULONG_PTR = unsigned long long;','using DWORD_PTR = unsigned long long;','using HANDLE = void*;','using BOOL = int;','using LPVOID = void*;',
@@ -409,6 +456,7 @@ function runNativeCcdLifecycleFixture(out){
   'static std::vector<FakeProc> g_fakeProcs;',
   'static int g_fakeWrites=0; static int g_fakeWarn=0; static int g_fakeRestore=0; static bool g_fakeCreateFail=false; static DWORD g_fakeWait=WAIT_OBJECT_0;',
   'static unsigned g_powerEpoch=1; static bool g_revokeInTopology=false; static int g_inventoryReads=0; static std::function<void()> g_onSleep;',
+  'static bool holdingSettings=false,scannedWhileLocked=false;',
   'static bool g_fakeTakeover=false; static bool g_powerCurrent=true,g_revokeOnRead=false; static DWORD g_fakeTakeoverPid=0;',
   'static std::atomic<DWORD> g_gameCorePolicyPid{0}; static std::mutex g_gameCorePolicyMutex;',
   'static FakeProc* fakeProc(DWORD pid){for(auto& p:g_fakeProcs)if(p.pid==pid)return &p;return nullptr;}',
@@ -430,10 +478,21 @@ function runNativeCcdLifecycleFixture(out){
   'struct Revocation {unsigned epoch; explicit operator bool()const{return epoch!=0;} bool cancelled()const{return epoch!=g_powerEpoch;}};',
   'static Revocation observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& p){return {p.epoch};}',
   'namespace ymcc::processInventory {enum class Status {Complete}; struct Row{DWORD pid;std::wstring name;}; struct View{Status status=Status::Complete;std::vector<Row> rows;};',
-  'static int resolveQuery(){return 0;} static int currentTime=0; static auto read(int,int,int){++g_inventoryReads;auto r=std::make_shared<View>();for(auto& p:g_fakeProcs)r->rows.push_back({p.pid,L"fixture.exe"});return r;} }',
+  'static int resolveQuery(){return 0;} static int currentTime=0; static auto read(int,int,int){++g_inventoryReads;if(holdingSettings)scannedWhileLocked=true;auto r=std::make_shared<View>();for(auto& p:g_fakeProcs)r->rows.push_back({p.pid,L"fixture.exe"});return r;} }',
   'namespace ymcc::capabilities::tdp {constexpr auto ccdOperation="process_affinity",ccdEffectScope="test",ccdMechanism="fixture";constexpr bool ccdPhysicalPowerOff=false;}',
   'using json=nlohmann::json;struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};',
+  '#include "'+path.join(root,'native/runtime_build_identity.h').replaceAll('\\','/')+'"',
+  'static void appendNativeLifecycleLog(const char*,const json&){}',
   'struct PowerPolicyWriteScope{unsigned epoch;explicit PowerPolicyWriteScope(const json& a):epoch(a.at("powerScope").at(0).get<unsigned>()){check();}bool current()const{return g_powerCurrent&&epoch==g_powerEpoch;}void check()const{if(!current())throw PowerWriteAdmissionRejected("retired");}};',
+  '#include <optional>',
+  '#include <fstream>',
+  '#include "'+path.join(root,'native/settings_baseline.h').replaceAll('\\','/')+'"',
+  'static const std::wstring YM_SETTINGS_FILE=L"owned-primary.json";',
+  'static json savedCcd(int mode){return {{"schemaVersion",1},{"configurationBaseline",{{"id","ymcc-settings"},{"revision",1},{"legacyImported",true}}},{"cpu",{{"ccdMode",mode}}}};}',
+  'static int settingsReads=0;static bool revokeDuringRead=false;',
+  'static void replacePrimary(const std::string& raw){std::ofstream out(std::filesystem::path(YM_SETTINGS_FILE),std::ios::binary|std::ios::trunc);out<<raw;out.close();if(!out)throw std::runtime_error("fixture primary write failed");}',
+  'struct SettingsFileGuard{SettingsFileGuard(){holdingSettings=true;}~SettingsFileGuard(){holdingSettings=false;}};',
+  'static std::string ymSettingsReadRaw(const std::wstring& p){if(!holdingSettings||p!=YM_SETTINGS_FILE)throw std::runtime_error("not a guarded primary read");++settingsReads;if(revokeDuringRead)g_powerCurrent=false;std::ifstream in(std::filesystem::path(p),std::ios::binary);if(!in)throw std::runtime_error("fixture primary read failed");return std::string(std::istreambuf_iterator<char>(in),{});}',
   'struct CcdTopology{std::vector<std::string> ccdMasks;}; static CcdTopology detectCcdTopology(const std::function<bool()>&){if(g_revokeInTopology)g_powerCurrent=false;return {{"00ff","ff00"}};}',
   'static bool ccdTopologySupported(const CcdTopology&){return true;}static std::string toHexU(ULONG_PTR value){return std::to_string(value);}static ULONGLONG GetTickCount64(){return 10;}',
   'static std::function<json(const json&)> ccdHandler; static void ipc_on(const char*,std::function<json(const json&)> cb){ccdHandler=std::move(cb);}',
@@ -453,6 +512,22 @@ function runNativeCcdLifecycleFixture(out){
   'reset();g_powerEpoch=2;check("ccd_queued_old_ipc_cannot_reuse_new_ready",denied(req)&&g_ccdLease.generation==7&&g_fakeWrites==0);',
   'reset();g_revokeInTopology=true;check("ccd_topology_revoke_preserves_committed_lease",denied(req)&&g_ccdLease.generation==7&&g_ccdMasks.size()==1&&g_fakeWrites==0);',
   'reset();auto receipt=ccdHandler(req);check("ccd_current_ipc_commits_and_verifies",receipt.at("applied")==true&&g_ccdLease.generation==8&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
+  'auto startup=req;startup["origin"]="startup-restore";startup["mode"]=2;',
+  'check("ccd_manual_does_not_read_settings",settingsReads==0);',
+  'auto rejectChanged=[&](const char* name,std::string raw){reset();g_ccdLease={};replacePrimary(raw);auto stale=ccdHandler(startup);check(name,!stale.value("accepted",true)&&!g_ccdLease.active&&!g_ccdLease.generation&&g_ccdMode.load()==0&&g_ccdMasks.size()==1&&g_fakeWrites==0&&g_inventoryReads==0&&!g_ccdThread&&!holdingSettings);};',
+  'rejectChanged("ccd_saved_all_supersedes_queued_restore_without_a_lease",savedCcd(0).dump());',
+  'rejectChanged("ccd_saved_other_supersedes_queued_restore_without_a_lease",savedCcd(1).dump());',
+  'auto missing=savedCcd(2);missing["cpu"].erase("ccdMode");rejectChanged("ccd_missing_saved_preference",missing.dump());',
+  'auto future=savedCcd(2);future["schemaVersion"]=2;rejectChanged("ccd_future_primary_rejected",future.dump());',
+  'auto unstamped=savedCcd(2);unstamped.erase("configurationBaseline");rejectChanged("ccd_unconfirmed_primary_rejected",unstamped.dump());',
+  'auto badType=savedCcd(2);badType["cpu"]["ccdMode"]="2";rejectChanged("ccd_malformed_saved_preference",badType.dump());',
+  'rejectChanged("ccd_unreadable_primary_no_backup_restore","{");',
+  'replacePrimary(savedCcd(2).dump());reset();g_ccdLease={};revokeDuringRead=true;check("ccd_power_revoked_during_settings_check",denied(startup)&&!g_ccdLease.active&&g_fakeWrites==0&&!holdingSettings);revokeDuringRead=false;',
+  'reset();g_ccdLease={};auto restored=ccdHandler(startup);check("ccd_first_startup_restores_saved_mode",restored.at("accepted")==true&&g_ccdLease.generation==1&&g_ccdLease.mode==2&&g_ccdMode.load()==2);',
+  'check("ccd_settings_released_before_first_sweep",g_inventoryReads==1&&!scannedWhileLocked&&!holdingSettings);',
+  'auto repeated=ccdHandler(startup);check("ccd_startup_cannot_reclaim_existing_lease",!repeated.value("accepted",true)&&g_ccdLease.generation==1&&g_ccdMode.load()==2);',
+  'reset();g_ccdLease={};auto manual=ccdHandler(req);const auto manualWrites=g_fakeWrites;auto late=ccdHandler(startup);check("ccd_late_startup_preserves_new_manual_selection",manual.at("accepted")==true&&!late.value("accepted",true)&&g_ccdLease.generation==1&&g_ccdLease.mode==1&&g_ccdMode.load()==1&&g_fakeWrites==manualWrites);',
+  'reset();auto all=req;all["mode"]=0;auto released=ccdHandler(all);const auto allWrites=g_fakeWrites;auto afterAll=ccdHandler(startup);check("ccd_late_startup_preserves_explicit_all",released.at("accepted")==true&&!afterAll.value("accepted",true)&&g_ccdLease.generation==8&&g_ccdLease.mode==0&&g_ccdMode.load()==0&&g_fakeWrites==allWrites);',
   'reset();g_revokeOnRead=true;check("ccd_committed_but_retired_ipc_has_no_success_receipt",denied(req)&&g_ccdLease.generation==8&&g_fakeWrites==0&&g_ccdNeedsFull.load());',
   'int ticks=0;bool stoppedWhileDenied=false;g_onSleep=[&]{if(++ticks==1){stoppedWhileDenied=g_inventoryReads==1&&g_fakeWrites==0;g_revokeOnRead=false;g_powerCurrent=true;++g_powerEpoch;}else g_ccdStop.store(true);};ccdWorker(nullptr);check("ccd_worker_resumes_only_committed_policy_in_a_fresh_scope",stoppedWhileDenied&&g_inventoryReads==2&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
   'reset();ticks=0;g_ccdNeedsFull.store(true);g_revokeOnRead=true;g_onSleep=[&]{if(++ticks==1){g_revokeOnRead=false;g_powerCurrent=true;++g_powerEpoch;}else g_ccdStop.store(true);};ccdWorker(nullptr);check("ccd_mode_zero_interrupted_sweep_retries_without_losing_seen_targets",g_inventoryReads==2&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
@@ -462,27 +537,19 @@ function runNativeCcdLifecycleFixture(out){
   'reset();g_ccdThread=(HANDLE)(ULONG_PTR)1;g_ccdRunning.store(true);g_fakeWait=WAIT_TIMEOUT;g_ccdOriginal[100]={100,5,0xff00,0x00ff};ccdShutdown();check("timeout_keeps_handle_and_skips_restore",g_ccdThread==(HANDLE)(ULONG_PTR)1&&g_fakeRestore==0&&g_fakeWarn>=1);g_fakeWait=WAIT_OBJECT_0;ccdShutdown();check("later_confirmation_restores",g_ccdThread==nullptr&&g_fakeRestore==1);',
   'std::cout<<"failed="<<failed<<"\\n";return failed==0?0:1;}',
  ].join('\n');
- fs.writeFileSync(fixture,body,'utf8');
- const vcvars=process.env.YMCC_CCD_FIXTURE_VCVARS||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
- const sdk=process.env.YMCC_CCD_FIXTURE_SDK||'C:\\Program Files (x86)\\Windows Kits\\10';const sdkVersion='10.0.26100.0';
- const bat=path.join(workDir,'build-ccd-native-lifecycle.cmd');
- fs.writeFileSync(bat,['@echo off','cd /d "'+workDir+'"','call "'+vcvars+'" >nul','if errorlevel 1 exit /b 1','cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "'+fixture+'" /I"'+sdk+'\\Include\\'+sdkVersion+'\\ucrt" /I"'+sdk+'\\Include\\'+sdkVersion+'\\um" /I"'+sdk+'\\Include\\'+sdkVersion+'\\shared" /Fo"'+obj+'" /Fe"'+exe+'" /link /LIBPATH:"'+sdk+'\\Lib\\'+sdkVersion+'\\um\\x64" /LIBPATH:"'+sdk+'\\Lib\\'+sdkVersion+'\\ucrt\\x64" > "'+compileLog+'" 2>&1','if errorlevel 1 exit /b 2','"'+exe+'" > "'+runLog+'" 2>&1'].join('\r\n')+'\r\n','utf8');
- let failure=null;try{execFileSync('cmd.exe',['/d','/c',bat],{cwd:workDir,timeout:60000,stdio:'pipe'});}catch(error){failure=error;}
- nativeCommandFailure(failure,
-  fs.existsSync(runLog)?fs.readFileSync(runLog,'utf8'):'',
-  fs.existsSync(compileLog)?fs.readFileSync(compileLog,'utf8'):'');
+ const {workDir,obj,runLog,build}=compileCcd('lifecycle',body);
  if(!fs.existsSync(runLog))throw new Error('native lifecycle fixture did not run: missing owned run log '+runLog);
  const output=fs.readFileSync(runLog,'utf8');const lines=output.split(/\r?\n/).filter(Boolean);assert(lines.includes('failed=0'),output);
  const names=lines.filter(line=>line.endsWith('=PASS')).map(line=>line.slice(0,-5));
- return {status:'PASS',checks:names.length,names,compiled:true,hardwareCalls:0,ownedWorkDir:workDir,ownedObject:obj,ownedRunLog:runLog};
+ return {status:'PASS',checks:names.length,names,compiled:true,hardwareCalls:0,ownedWorkDir:workDir,ownedObject:obj,ownedRunLog:runLog,build};
 }
-function evaluate(file,imports){const module={exports:{}};vm.runInNewContext(transformSync(read(file),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console,require:name=>{assert(name in imports,'unexpected import '+name);return imports[name];}});return module.exports;}
+function evaluate(file,imports,extra={}){const module={exports:{}};vm.runInNewContext(transformSync(read(file),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console,AbortController,...extra,require:name=>{assert(name in imports,'unexpected import '+name);return imports[name];}});return module.exports;}
 // Compile the actual card once in this original case, then execute its setup and
 // render with real Vue refs/computeds/VNodes. Lifecycle/DOM/bridge ports are inert.
 // Slider is an import stub: this does not claim its input or viewport acceptance.
 let uvCardCompiled=null,uiReceiptConsumer=null;
-function undervoltCardConsumer(bridge){
- const vue=require('vue'),sfc=require('@vue/compiler-sfc');
+function undervoltCardConsumer(bridge,createTrial){
+ const vue=require('vue'),sfc=require('vue/compiler-sfc');
  const filename=path.join(root,'src/components/UndervoltCard.vue');
  if(!uvCardCompiled){
   const parsed=sfc.parse(read('src/components/UndervoltCard.vue'),{filename});assert.deepEqual(parsed.errors,[]);
@@ -494,6 +561,10 @@ function undervoltCardConsumer(bridge){
  const document={activeElement:{},querySelector:()=>null};
  const port={...vue,onMounted:fn=>hooks.mounted=fn,onActivated:fn=>hooks.activated=fn,onDeactivated:fn=>hooks.deactivated=fn,onBeforeUnmount:fn=>hooks.beforeUnmount=fn};
  const imports={'vue':port,'./Slider.vue':{__esModule:true,default:{name:'InertSlider'}},'@/bridge/cpuctl':bridge};
+ if(createTrial){
+  imports['@/bridge/keyFeedback']={captureKeyFeedbackAction:()=>null};
+  imports['@/bridge/undervoltRuntime']=createTrial({...port,inject:()=>null});
+ }
  class InertKeyboardEvent{constructor(key){this.key=key;this.defaultPrevented=false;}preventDefault(){this.defaultPrevented=true;}}
  const globals={document,KeyboardEvent:InertKeyboardEvent,CustomEvent:class{constructor(type,options){this.type=type;this.options=options;}},window:{addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener:(name,fn)=>{if(listeners.get(name)===fn)listeners.delete(name);}}};
  const load=code=>{const module={exports:{}};vm.runInNewContext(code,{...globals,module,exports:module.exports,console,require:name=>{assert(name in imports,'unexpected card import '+name);return imports[name];}});return module.exports;};
@@ -505,8 +576,8 @@ function undervoltCardConsumer(bridge){
  const buttons=()=>{const rows=[];walk(vnode(),node=>{if(node.type==='button')rows.push(node);});return rows;};
  const dependencies=new Set();
  const dependency=file=>{if(dependencies.has(file))return;dependencies.add(file);for(const child of require.cache[file]?.children??[])dependency(child.filename);};
- dependency(require.resolve('vue'));dependency(require.resolve('@vue/compiler-sfc'));
- uiReceiptConsumer={source:'src/components/UndervoltCard.vue',actualSetupAndCompiledTemplate:true,realVueReactivity:true,slider:'IMPORT_STUB_NO_SOURCE_READ',realDomViewportAndGamepadAcceptance:'NOT_RUN',runtimeDependencies:[...new Set([...(uiReceiptConsumer?.runtimeDependencies??[]),require.resolve('vue'),require.resolve('@vue/compiler-sfc'),...dependencies])].sort()};
+ dependency(require.resolve('vue'));dependency(require.resolve('vue/compiler-sfc'));
+ uiReceiptConsumer={source:'src/components/UndervoltCard.vue',actualSetupAndCompiledTemplate:true,realVueReactivity:true,slider:'IMPORT_STUB_NO_SOURCE_READ',realDomViewportAndGamepadAcceptance:'NOT_RUN',runtimeDependencies:[...new Set([...(uiReceiptConsumer?.runtimeDependencies??[]),require.resolve('vue'),require.resolve('vue/compiler-sfc'),...dependencies])].sort()};
  return {state,hooks,listeners,text,buttons,back:()=>{const event=new InertKeyboardEvent('Escape');listeners.get('keydown')?.(event);return event;}};
 }
 const policy=evaluate('src/bridge/legacyCpuFeaturePolicy.ts',{});
@@ -546,14 +617,30 @@ let runtimeRoot='G:\\YMCC-Test\\PowerControl';
 const shellReply=(program,args)=>{calls.shell.push([program,args]);if(args[0]==='uv'&&args[1]==='probe')return {exitCode:0,stdout:JSON.stringify(probeReply),stderr:''};if(args[0]==='uv'&&args[1]==='set')return {exitCode:uvExitCode,stdout:JSON.stringify(uvEchoRequest?{...uvSetReply,requested:{...uvSetReply.requested,value:Number(args[2])}}:uvSetReply),stderr:uvStderr};return {exitCode:0,stdout:'{}',stderr:''};};
 let ccdReadAdmitted=true,ccdReadCurrent=true;
 const ccdReadWire={powerScope:[1,0,0],powerPublicationRevision:9};
-const retained=evaluate('src/bridge/cpuctl.ts',{'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>ccdReadAdmitted?{wire:ccdReadWire,current:()=>ccdReadCurrent}:null},'./cpuCapabilityPolicy.generated':{CCD_MANUAL_CONTROL_ACTIVE:true,CPU_VOLTAGE_OFFSET_ACTIVE:true},'./ipc':{invoke:async(...args)=>{calls.native.push(args);if(args[0]==='app.powerControlDir')return runtimeRoot;if(args[0]==='cpu.setCcdMode')return ccdReply;return topology;}},'./api':{shell:{run:async(program,args)=>shellReply(program,args)}}});
+const retainedBridge=evaluate('src/bridge/cpuctl.ts',{'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>ccdReadAdmitted?{wire:ccdReadWire,current:()=>ccdReadCurrent}:null},'./cpuCapabilityPolicy.generated':{CCD_MANUAL_CONTROL_ACTIVE:true,CPU_VOLTAGE_OFFSET_ACTIVE:true},'./ipc':{invoke:async(...args)=>{calls.native.push(args);if(args[0]==='app.powerControlDir')return runtimeRoot;if(args[0]==='cpu.setCcdMode')return ccdReply;return topology;}},'./api':{shell:{run:async(program,args,timeout,cwd,admission)=>{if(args[1]==='set')assert.deepEqual(normalize(admission),{expectedPowerGeneration:1,expectedPowerSuspendSerial:0,expectedPowerNotificationSequence:0,expectedPowerPublicationRevision:9});return shellReply(program,args);}}}});
+const uvPermit={wire:ccdReadWire,current:()=>ccdReadCurrent};
+const retained={...retainedBridge,setUndervolt:(value,expected,scope=ccdReadWire.powerScope,permit=uvPermit)=>
+ retainedBridge.setUndervolt(value,expected,scope,permit)};
+await check('UV helper cannot start after the captured power publication retires',async()=>{
+ const count=calls.shell.length;
+ try{
+  const pending=retained.setUndervolt(-10);
+  ccdReadCurrent=false;
+  const result=await pending;
+  assert.equal(result.accepted,false);
+  assert.equal(calls.shell.length,count);
+ }finally{ccdReadCurrent=true;}
+});
 await check('CCD probe carries the original publication and rejects a retired reply',async()=>{
  const before=calls.native.length;
  try{
   ccdReadAdmitted=false;assert.equal((await retained.probeCcd()).reason,'power-transition');assert.equal(calls.native.length,before);
   ccdReadAdmitted=true;
-  const pending=retained.probeCcd();ccdReadCurrent=false;
-  assert.equal((await pending).reason,'power-transition');assert.deepEqual(normalize(calls.native.at(-1)),['cpu.topology',ccdReadWire]);
+  const controller=new AbortController();
+  const pending=retained.probeCcd(controller.signal);ccdReadCurrent=false;
+  assert.equal((await pending).reason,'power-transition');
+  assert.deepEqual(normalize(calls.native.at(-1).slice(0,2)),['cpu.topology',ccdReadWire]);
+  assert.equal(calls.native.at(-1)[2].signal,controller.signal);
  }finally{ccdReadAdmitted=ccdReadCurrent=true;}
 });
 await check('future gated CCD implementation retains validation and wire command',async()=>{assert.equal((await retained.probeCcd()).supported,true);const n=calls.native.length;assert.equal((await retained.setCcdMode(-1)).ok,false);assert.equal(calls.native.length,n);assert.equal((await retained.setCcdMode(2)).ok,true);assert.deepEqual(normalize(calls.native.at(-1)),['cpu.setCcdMode',{mode:2,...ccdReadWire}]);});
@@ -663,11 +750,116 @@ await check('CPU voltage unknown-command error retains both library candidates a
   await verifyUndervoltCardConsumer();
  }finally{uvSetReply=saved;uvExitCode=0;}
 });
+async function verifyTrialCard(base,intel,plane,deferred){
+ const vue=require('vue');
+ const exercise=async (probe,run)=>{
+  probeReply=probe;
+  const ready={known:true,phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:9};
+  const timers=new Set(),events=[];
+  let trial,pending,hold,token=1,probes=0;
+  const snapshot=(stage,extra={})=>({ok:true,token,stage,pending:stage==='pending',remaining:stage==='pending'?30:0,
+   error:'',saved:null,excluded:false,...extra});
+  const candidate={schema:1,enabled:true,value:0,identity:probe.identity,vendor:probe.vendor,unit:probe.unit};
+  let current=snapshot('pending',{candidate});
+  const power={
+   getSharedPowerLifecycle:()=>ready,onSharedPowerLifecycle:fn=>{fn(ready);return ()=>{};},
+   sharedPowerOperationKey:()=> '1:0:0',sharedPowerPublicationKey:()=> '1:0:0:9',
+   sharedPowerWriteScope:()=>ccdReadWire.powerScope,captureSharedPowerPublicationPermit:()=>uvPermit,
+  };
+  const ipc={on:()=>()=>{},async invoke(cmd,args){
+   events.push(cmd);
+   if(cmd==='cpu.undervolt.state')return current;
+   if(cmd==='cpu.undervolt.begin'){
+    assert.deepEqual(normalize(args),ccdReadWire);
+    token++;
+    return current=snapshot('applying');
+   }
+   assert.equal(args.token,token);
+   if(cmd==='cpu.undervolt.cancel'){token++;return current=snapshot('cancelled');}
+   assert.equal(cmd,'cpu.undervolt.arm');
+   assert.equal(args.receipt.accepted,true);
+   return current=snapshot('pending',{candidate:args.preference});
+  }};
+  const bridge={
+   probeUndervolt(){probes++;return retained.probeUndervolt();},
+   setUndervolt(...args){
+    assert.equal(args[3],uvPermit);
+    assert.deepEqual(normalize(args[2]),ccdReadWire.powerScope);
+    return hold?hold.promise:retainedBridge.setUndervolt(...args);
+   },
+  };
+  const scope=vue.effectScope();
+  const h=scope.run(()=>undervoltCardConsumer(bridge,port=>{
+   trial=evaluate('src/bridge/undervoltRuntime.ts',{vue:port,'./ipc':ipc,'./cpuctl':bridge,'./powerLifecycleState':power},
+    {setTimeout:fn=>{timers.add(fn);return fn;},clearTimeout:fn=>timers.delete(fn)});
+   return {...trial,applyUndervoltOffset:value=>pending=trial.applyUndervoltOffset(value)};
+  }));
+  try{
+   await trial.startUndervoltRuntime();h.hooks.mounted();h.hooks.activated();await vue.nextTick();await new Promise(resolve=>setImmediate(resolve));
+   const state=trial.undervoltState;
+   assert.equal(probes,1);assert(state.enabled&&state.ready);assert.equal(h.buttons().length,3);
+   const commit=async value=>{
+    pending=null;h.state.draft.value=value;h.state.commit(value);assert(pending);
+    await pending;await vue.nextTick();
+   };
+   await run({h,state,commit,trial,events,setHold:value=>{hold=value;}});
+  }finally{
+   trial.stopUndervoltRuntime();scope.stop();assert.equal(timers.size,0);
+  }
+ };
+ uvExitCode=6;uvEchoRequest=true;uvSetReply=base;
+ await exercise(amdProbe(),async({h,state,commit,events,setHold})=>{
+  await commit(-10);
+  assert.equal(state.receipt.accepted,false);assert.equal(state.value,0);
+  assert.equal(state.receipt.route.command,0x4C);assert.equal(state.receipt.failure.mailboxStatus,0xFF);
+  assert.match(h.text(),/本次请求未确认，本次不保存/);assert.match(h.text(),/无法回读/);
+  uvSetReply={...base,applicationState:'unknown',reason:'amd_uv_response_wait_mailbox_response',failure:{origin:'response_wait',stage:'mailbox_response',helperExitCode:6,mailboxStatus:null},attempts:[{...base.attempts[0],origin:'response_wait',mailboxStatus:null}]};
+  await commit(-10);assert.equal(state.receipt.applicationState,'unknown');assert.equal(state.receipt.failure.mailboxStatus,null);
+  uvSetReply={...base,requested:{...base.requested,value:-11}};uvEchoRequest=false;
+  await commit(-10);assert.equal(state.receipt,null);assert(!h.text().includes('MP1 0x4C'));
+  assert(!events.includes('cpu.undervolt.arm'));
+  uvEchoRequest=true;uvExitCode=0;
+  uvSetReply={...base,ok:true,accepted:true,applicationState:'unknown',reason:'smu_command_accepted_no_readback',failure:null,
+   attempts:[base.attempts[0],{transport:'rsmu',command:0x5D,origin:'firmware_response',mailboxStatus:1,accepted:true}],route:{transport:'rsmu',command:0x5D}};
+  await commit(-10);assert.equal(state.value,-10);assert(state.pending);assert.equal(state.remaining,30);
+  assert.equal(state.receipt.route.command,0x5D);assert.equal(state.receipt.observed,null);
+  assert.match(h.text(),/不代表实际偏移或稳定性已验证/);
+  h.hooks.deactivated();h.hooks.activated();await vue.nextTick();assert.equal(state.remaining,30);
+  const gate=deferred(),late=await retained.setUndervolt(-9);
+  setHold(gate);const old=commit(-9);await new Promise(resolve=>setImmediate(resolve));
+  assert(state.busy);assert(h.buttons()[2].props.disabled);
+  ccdReadCurrent=false;gate.resolve(late);await old;ccdReadCurrent=true;setHold(null);
+  assert.equal(state.receipt,null);assert.equal(state.value,-10);
+  assert.equal(events.filter(c=>c==='cpu.undervolt.arm').length,1);
+  await commit(-7);assert.equal(state.receipt.requested.value,-7);
+  await h.buttons()[2].props.onClick({});assert.equal(state.stage,'cancelled');assert(!state.pending);
+ });
+ uvSetReply=intel;uvExitCode=6;
+ await exercise(intelProbe({current:null,readback:false}),async({state,h,commit,events})=>{
+  await commit(-75);assert.equal(state.receipt.accepted,false);assert.equal(state.applicationState,'unknown');assert.equal(state.value,0);
+  assert.equal(state.receipt.planes.core.ioctl_written,true);assert.equal(state.receipt.planes.core.firmware_accepted,null);
+  assert.equal(state.receipt.planes.cache.readback_mv,null);assert(!events.includes('cpu.undervolt.arm'));
+  assert.match(h.text(),/本次请求未确认，本次不保存/);
+  uvSetReply={...intel,ok:true,accepted:true,reason:'uxtu_direct_write',planes:{core:plane(true),cache:plane(true)}};uvExitCode=0;
+  await commit(-75);assert.equal(state.value,-75);assert(state.pending);assert.equal(state.receipt.observed,null);
+  assert.match(h.text(),/不代表实际偏移或稳定性已验证/);
+ });
+ uiReceiptConsumer.runtime='src/bridge/undervoltRuntime.ts';
+ uiReceiptConsumer.legacyCard='NOT_RUN_REPLACED_BY_TRIAL_UI';
+}
 async function verifyUndervoltCardConsumer(){
  const original={reply:uvSetReply,probe:probeReply,exit:uvExitCode,echo:uvEchoRequest};let setOverride=null,probeOverride=null,h;
  const base={vendor:'amd',ok:false,accepted:false,operation:'static_offset',unit:'co_step',requested:{value:-10,scope:'amd_all_core',planes:[]},applicationState:'failed',applied:null,readback:false,observed:null,reason:'amd_uv_firmware_response_0xFF',verification:'no_readback',attempts:[{transport:'mp1',command:0x4C,origin:'firmware_response',mailboxStatus:0xFF,accepted:false}],route:{transport:'mp1',command:0x4C},failure:{origin:'firmware_response',stage:'response',helperExitCode:6,mailboxStatus:0xFF}};
  const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
  try{
+  const trialCard=read('src/components/UndervoltCard.vue').includes('@/bridge/undervoltRuntime');
+  const plane=(written,reason=written?'uxtu_direct_write':'write_failed')=>({ioctl_written:written,firmware_accepted:null,readback:false,readback_mv:null,reason});
+  const intel={vendor:'intel',ok:false,accepted:false,operation:'static_offset',unit:'mv',requested:{value:-75,scope:'intel_fivr_plane',planes:['core','cache']},applicationState:'unknown',applied:null,readback:false,observed:null,reason:'uxtu_direct_write_failed',verification:'no_readback',planes:{core:plane(true),cache:plane(false)}};
+  if(trialCard){
+   await verifyTrialCard(base,intel,plane,deferred);
+   uvSetReply=intel;uvExitCode=6;
+   await retained.setUndervolt(-75);
+  }else{
   probeReply=amdProbe();uvSetReply=base;uvExitCode=6;uvEchoRequest=true;
   h=undervoltCardConsumer({probeUndervolt:()=>probeOverride?probeOverride():retained.probeUndervolt(),setUndervolt:(value,target)=>setOverride?setOverride(value,target):retained.setUndervolt(value,target)});
   const opening=calls.shell.length;await h.state.activate();h.hooks.mounted();h.hooks.activated();assert.equal(calls.shell.length,opening+1,'open/activation only probe once');assert.equal(h.buttons().length,2,'receipt display adds no interactive controls');assert.equal(h.state.observed.value,null);assert.match(h.text(),/尚未提交本次请求/);
@@ -688,9 +880,8 @@ async function verifyUndervoltCardConsumer(){
   setOverride=()=>Promise.reject(new Error('private-helper-output'));h.state.draft.value=-8;await h.state.apply();assert.equal(h.state.receipt.value,null);assert.match(h.state.receiptText.value,/未取得.*有效回执/);assert(!h.text().includes('private-helper-output'));
   // Intel records are driver write observations, including a partial failure.
   h.hooks.deactivated();setOverride=null;probeReply=intelProbe({current:null,readback:false});await h.state.activate();h.state.draft.value=-75;
-  const plane=(written,reason=written?'uxtu_direct_write':'write_failed')=>({ioctl_written:written,firmware_accepted:null,readback:false,readback_mv:null,reason});
-  const intel={vendor:'intel',ok:false,accepted:false,operation:'static_offset',unit:'mv',requested:{value:-75,scope:'intel_fivr_plane',planes:['core','cache']},applicationState:'unknown',applied:null,readback:false,observed:null,reason:'uxtu_direct_write_failed',verification:'no_readback',planes:{core:plane(true),cache:plane(false)}};
   uvSetReply=intel;uvExitCode=6;await h.state.apply();assert.equal(h.state.receipt.value.accepted,false);assert.equal(h.state.receipt.value.applicationState,'unknown');assert.equal(h.state.baseline.value,0);assert.equal(h.state.observed.value,null);assert.match(h.text(),/请求 -75 mV 失败/);assert.match(h.text(),/核心请求已写入/);assert.match(h.text(),/缓存写入失败/);assert.match(h.state.error.value,/核心请求已写入.*缓存写入失败.*实际偏移未知/);assert.equal(h.state.receipt.value.planes.core.ioctl_written,true);assert.equal(h.state.receipt.value.planes.core.firmware_accepted,null);assert.equal(h.state.receipt.value.planes.cache.readback_mv,null);
+  }
   const partialLog=JSON.parse(calls.native.filter(row=>row[0]==='log.write').at(-1)[1].message.slice('[cpu.voltage-offset] '.length));assert.equal(partialLog.accepted,false);assert.equal(partialLog.applicationState,'unknown');assert.deepEqual(partialLog.planes,intel.planes);
   uvSetReply={...intel,applicationState:'failed',planes:{core:plane(false),cache:plane(false)}};const allFailed=await retained.setUndervolt(-75);assert.equal(allFailed.accepted,false);assert.equal(allFailed.applicationState,'unknown');assert.equal(allFailed.receipt.planes.core.ioctl_written,false);
   uvSetReply={...intel,requested:{...intel.requested,planes:['core']},planes:{core:plane(true)}};const interrupted=await retained.setUndervolt(-75);assert.equal(interrupted.accepted,false);assert.equal(interrupted.applicationState,'unknown');assert.equal(interrupted.receipt.planes.cache,undefined,'unattempted cache has no invented result');
@@ -699,9 +890,9 @@ async function verifyUndervoltCardConsumer(){
    uvSetReply={...intel,planes};const r=await retained.setUndervolt(-75);assert.equal(r.ok,false);assert.equal(r.receipt,undefined);assert.equal(r.route,undefined);assert.equal(r.reason,'invalid_receipt');
   }
   uvSetReply={...intel,requested:{...intel.requested,planes:[]},planes:{}};const empty=await retained.setUndervolt(-75);assert.deepEqual(normalize(empty.receipt.planes),{});assert.equal(empty.accepted,false);
-  uvSetReply={...intel,ok:true,accepted:true,reason:'uxtu_direct_write',planes:{core:plane(true),cache:plane(true)}};uvExitCode=0;await h.state.apply();assert.equal(h.state.baseline.value,-75);assert.equal(h.state.error.value,'');assert.equal(h.state.receipt.value.accepted,true);assert.match(h.state.receiptText.value,/驱动写请求已提交.*固件是否接受及实际偏移未知/);assert(!h.state.receiptText.value.includes('已接受'));assert.equal(h.state.observed.value,null);
+  uvSetReply={...intel,ok:true,accepted:true,reason:'uxtu_direct_write',planes:{core:plane(true),cache:plane(true)}};uvExitCode=0;if(!trialCard){await h.state.apply();assert.equal(h.state.baseline.value,-75);assert.equal(h.state.error.value,'');assert.equal(h.state.receipt.value.accepted,true);assert.match(h.state.receiptText.value,/驱动写请求已提交.*固件是否接受及实际偏移未知/);assert(!h.state.receiptText.value.includes('已接受'));assert.equal(h.state.observed.value,null);}
   for(const planes of [{core:plane(true)},{core:plane(true),cache:plane(false)}]){uvSetReply={...uvSetReply,planes};assert.equal((await retained.setUndervolt(-75)).receipt,undefined,'overall success cannot override missing/failed domain');}
- }finally{h?.hooks.beforeUnmount();if(h)assert.equal(h.listeners.size,0);uvSetReply=original.reply;probeReply=original.probe;uvExitCode=original.exit;uvEchoRequest=original.echo;}
+ }finally{ccdReadCurrent=true;h?.hooks.beforeUnmount();if(h)assert.equal(h.listeners.size,0);uvSetReply=original.reply;probeReply=original.probe;uvExitCode=original.exit;uvEchoRequest=original.echo;}
 }
 await check('CPU voltage diagnostic rejects malformed provenance and excludes raw stderr from ordinary log',async()=>{
  const saved=uvSetReply;uvExitCode=6;uvStderr='private-token=never-copy-this';uvSetReply={...saved,ok:false,accepted:false,applicationState:'failed',reason:'smu_write_failed_rc_6',failure:{origin:'firmware_response',stage:'response',helperExitCode:999,mailboxStatus:0xFD}};
@@ -773,6 +964,5 @@ for(const name of ['cpu','tdp'])await check('old named link '+name+' redirects s
 await check('startup and legacy URL redirects load the schedule and no other lazy page',()=>{assert(loaded.some(p=>p.endsWith('/PerformanceScheduleView.vue')));assert(loaded.every(p=>/\/(?:FanView|PerformanceScheduleView)\.vue$/.test(p)));});
 }
 const report={status:'PASS',passed:checks.length,routeRuntimeAcceptance:bridgeOnly?'NOT_RUN_BRIDGE_SCOPE':'EXECUTED',selection:ccdOnly?'ccd':bridgeOnly?'bridge':'all',checks,retiredPages:['/cpu','/tdp'],nativeHardwareCalls:0,externalHelpersStarted:0,installedSettingsWritten:0,productionPolicyActive:policy.LEGACY_CCD_UNDERVOLT_ACTIVE,futureBranchTestUsedFakeServices:true,loadedViewModules:loaded,guardedAutostartCalls:guardedCalls,nativeFixture,nativeLifecycle,uiReceiptConsumer,scope:ccdOnly?'Actual CCD bridge and extracted native pure/lifecycle helpers; all hardware/OS write ports mocked; UV/routes/real DOM NOT_RUN':bridgeOnly?'Actual inactive/test-only-active bridge, compiled UndervoltCard setup/template receipt consumers, startup guards and extracted native CCD pure/lifecycle functions; router runtime/real DOM/viewport/gamepad NOT_RUN; all OS/device services mocked':'Actual source modules, compiled UndervoltCard setup/template receipt consumers and Vue Router with memory history; real DOM/viewport/gamepad NOT_RUN; OS, IPC and filesystem mocked; no product/device run'};
-fs.writeFileSync(path.join(out,'retired-power-pages-test.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-
-console.log('Legacy CPU inactive selftest: PASS');
+return report;
+}

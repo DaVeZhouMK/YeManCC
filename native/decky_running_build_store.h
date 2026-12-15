@@ -57,6 +57,16 @@ inline bool load(State& state,const std::wstring& exe,const std::string& version
     state.primary=store::protectedRead(state.root,state.path);state.secondary=store::protectedRead(state.root,state.backup);
     const auto usable=[](const auto& x){return x.kind==updateconfig::Kind::ready||x.kind==updateconfig::Kind::missing;};
     if(!usable(state.primary)||!usable(state.secondary))return false;
+    // Both protected reads still run. Only the startup no-op can reuse one
+    // validation when the captured bytes are identical.
+    if (startupUnchanged && state.primary.kind == updateconfig::Kind::ready &&
+        state.secondary.kind == updateconfig::Kind::ready && !state.primary.raw.empty() &&
+        state.primary.raw == state.secondary.raw &&
+        running::alreadyObserved(state.primary.value, state.build, state.normalized)) {
+        if (!current()) return false;
+        *startupUnchanged = true;
+        return true;
+    }
     if(stage)*stage="history-merge";
     state.history=running::reconcile(state.primary.kind==updateconfig::Kind::missing?Json::object():state.primary.value,
         state.secondary.kind==updateconfig::Kind::missing?Json::object():state.secondary.value,state.build,state.normalized);

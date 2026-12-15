@@ -33,6 +33,7 @@ function load(name){if(cache.has(name))return cache.get(name).exports;const m={e
  const req=id=>{if(id==='vue')return vue;if(id==='./api')return {http:{request:async(url,options)=>{httpCalls.push({url,options});if(error)throw error;return reply;}}};
   if(id==='./ipc')return {isNativeRuntime:true,invoke:async(command,args)=>{assert.equal(command,'fanLog.write');if(diagnosticFailure)throw Error('fixture diagnostic IPC');rows.push(JSON.parse(JSON.stringify(args)));return {ok:true};}};
   if(id==='../bug-report/availability')return {BUG_REPORTING_AVAILABLE:false};
+  if(id==='./powerLifecycleState')return {captureSharedPowerPublicationPermit:()=>{throw Error('unexpected log setting change');}};
   if(id==='../bug-report/client')return {observeFanFault:()=>{throw Error('fixture bug reporting is disabled');}};
   if(id==='./fanDiagnostics')return load('fanDiagnostics');throw Error('UNREVIEWED_MODULE '+id);};
  new vm.Script('(function(require,module,exports){'+text+'\n})',{filename:files[name]}).runInContext(context)(req,m,m.exports);return m.exports;
@@ -82,6 +83,19 @@ await check('complete success keeps one compact receipt for every heartbeat',asy
     for(const name of ['request','receipt','response','status','ok','bodyCompleteObserved','bodyComplete','receiptValid'])assert.equal(Object.hasOwn(d,name),false);
   }
   assert(!JSON.stringify(rows).includes(heartbeatLease.leaseId));
+});
+await check('monitor heartbeat retains compact receipt, additional root evidence stays inline',async()=>{
+  const monitored={...heartbeatReply,monitorFan:{currentDutyPercent:55}};
+  reset(monitored);heartbeatRequestId(7);
+  assert.deepEqual(await adapter.heartbeat(heartbeatLease.leaseId),heartbeatLease);
+  assert.equal(row('api.response').heartbeatReceiptSchema,2);
+  assert.equal(rows.length,1);
+  reset({...monitored,hardwareWritesObserved:false});heartbeatRequestId(8);
+  await adapter.heartbeat(heartbeatLease.leaseId);
+  const response=row('api.response');
+  assert.equal(response.response.hardwareWritesObserved,false);
+  assert.equal(Object.hasOwn(response,'heartbeatReceiptSchema'),false);
+  assert.equal(httpCalls.length,1);
 });
 await check('different observations and legacy body completeness stay inline',async()=>{
   for(const [body,complete,knownId] of [

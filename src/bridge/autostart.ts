@@ -9,7 +9,7 @@
 import { setCcdMode, setUndervolt, uvPresetValue } from './cpuctl';
 import { LEGACY_CCD_UNDERVOLT_ACTIVE } from './legacyCpuFeaturePolicy';
 import { readSettingsSection, saveSettingsSection } from './settingsRepository';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 const FILE = 'C:\\SOFT\\YeMan\\PowerControl\\cpu_autostart.json';
 
@@ -62,20 +62,20 @@ export async function writeUvAutostart(enabled: boolean, preset: string, vendor:
 // 由 App.vue 在启动 30 秒后调用：按记录状态自行启用 CCD / 降压（不抛错，单条失败不影响另一条）
 export async function applyCpuAutostart(): Promise<void> {
   if (!LEGACY_CCD_UNDERVOLT_ACTIVE) return;
-  const power = getSharedPowerLifecycle(), key = sharedPowerOperationKey(power), scope = sharedPowerWriteScope(power);
-  const ccdPermit = captureSharedPowerPublicationPermit();
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const cfg = await readCpuAutostart();
-  if (cfg.ccd.enabled) {
+  if (cfg.ccd.enabled && permit.current()) {
     try {
       const mode = Number(cfg.ccd.mode);
-      if (Number.isInteger(mode) && mode >= 0) await setCcdMode(mode, ccdPermit);
+      if (Number.isInteger(mode) && mode >= 0) await setCcdMode(mode, permit);
     } catch {
       /* 忽略单条失败 */
     }
   }
-  if (cfg.uv.enabled && scope && key === sharedPowerOperationKey(getSharedPowerLifecycle())) {
+  if (cfg.uv.enabled && permit.current()) {
     try {
-      await setUndervolt(uvPresetValue(cfg.uv.vendor, cfg.uv.preset), undefined, scope);
+      await setUndervolt(uvPresetValue(cfg.uv.vendor, cfg.uv.preset), undefined, permit.wire.powerScope, permit);
     } catch {
       /* 忽略单条失败 */
     }

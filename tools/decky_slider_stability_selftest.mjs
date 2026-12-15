@@ -20,6 +20,7 @@ export function sliderStabilityTests(root,out){
 
  inputs.push(
   ['reentry-old-change','decky-plugin/src/index.tsx','if(ownsPerformanceInteraction()&&!disabled&&snapshot)','if(!disabled&&snapshot)','YMCC_SLIDER_SOURCE_OVERRIDE','decky_sidebar_slider_drag_selftest.mjs','a late slider change from the previous Big Picture page cannot enqueue an edit after reentry'],
+  ['power-old-release','decky-plugin/src/index.tsx','if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.end();','if(ownsPerformanceInteraction())performanceChoice.end();','YMCC_SLIDER_SOURCE_OVERRIDE','decky_sidebar_slider_drag_selftest.mjs','background intent: old power release cannot end current TDP drag'],
   ['reentry-old-release','decky-plugin/src/index.tsx','if(ownsPerformanceInteraction())performanceChoice.end();','performanceChoice.end();','YMCC_SLIDER_SOURCE_OVERRIDE','decky_sidebar_slider_drag_selftest.mjs','a previous page release cannot end the new page held TDP gesture'],
   ['unmount-keeps-authority','decky-plugin/src/index.tsx','performancePage.current.visible=false; performancePage.current={visible:false,focusClaimed:true}; if (menu.current?.timer) clearTimeout(menu.current.timer); menu.current = null; intents.detach();','if (menu.current?.timer) clearTimeout(menu.current.timer); menu.current = null;','YMCC_SLIDER_SOURCE_OVERRIDE','decky_sidebar_slider_drag_selftest.mjs','unmounted Content callbacks cannot edit the replacement Content in the same loaded plugin'],
   ['reentry-old-begin','decky-plugin/src/index.tsx','if(ownsPerformanceInteraction())performanceChoice.begin();','performanceChoice.begin();','YMCC_SLIDER_SOURCE_OVERRIDE','decky_sidebar_slider_drag_selftest.mjs','a previous page begin cannot cancel the replacement page released TDP deadline']
@@ -29,25 +30,51 @@ export function sliderStabilityTests(root,out){
   ['pages-share-intent-queue','decky-plugin/src/index.tsx','if(!intentsRef.current)intentsRef.current=createContentIntents();','if(!intentsRef.current)intentsRef.current=(window.__YMCC_FIXTURE_SHARED_INTENTS__??=createContentIntents());','YMCC_SLIDER_SOURCE_OVERRIDE','decky_sidebar_slider_drag_selftest.mjs','hiding a different QAM page cannot cancel the active page held TDP gesture']
  );
  inputs.push(
-  ['transport-unsent','decky-plugin/src/mirrorClient.ts','if(this.pending!==ownedPending||!ownsTransport()){','if(false){','YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE','decky_sidebar_client_selftest.mjs','a busy observer rebind cannot forward an old write into the replacement broker'],
-  ['transport-old-send-failure','decky-plugin/src/mirrorClient.ts','if(this.pending!==ownedPending||!ownsTransport())return;','','YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE','decky_sidebar_client_selftest.mjs','an old send throwing after rebind cannot close the new healthy broker'],
+  ['transport-unsent','decky-plugin/src/mirrorClient.ts','if(this.pending!==ownedPending||!ownsTransport()||!this.bindingStillPublished()){','if(!this.bindingStillPublished()){','YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE','decky_sidebar_client_selftest.mjs','a busy observer rebind cannot forward an old write into the replacement broker'],
+  ['transport-old-send-failure','decky-plugin/src/mirrorClient.ts',/catch \{(\r?\n[ \t]*)if\(this\.pending!==ownedPending\|\|!ownsTransport\(\)\)return;[ \t]*\r?\n[ \t]*(this\.disconnect\('发送失败，结果未确认)/g,'catch {$1$2','YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE','decky_sidebar_client_selftest.mjs','an old send throwing after rebind cannot close the new healthy broker'],
   ['transport-timeout-new-run','decky-plugin/src/mirrorClient.ts',"if(ownsTransport()&&this.snapshotWanted()&&this.pending===null)this.requestSnapshot(transport,snap.runId,'operation-timeout');","if(this.socket)this.requestSnapshot(this.socket,snap.runId,'operation-timeout');",'YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE','decky_sidebar_client_selftest.mjs','a timeout observer rebind cannot send the old run snapshot request through a new broker'],
   ['transport-timeout-hidden','decky-plugin/src/mirrorClient.ts','ownsTransport()&&this.snapshotWanted()&&this.pending===null','ownsTransport()&&this.pending===null','YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE','decky_sidebar_client_selftest.mjs','a timeout observer hiding the last page cannot restart paused passive snapshot demand']
  );
  // Validate every mutation before starting any original producer.
- const prepared=inputs.map(([name,relative,from,to,key,script,failure])=>{let source=fs.readFileSync(path.join(root,relative),'utf8');if(name==='layout-add-status-row'){const marker="status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''}";assert.equal(source.split(marker).length-1,1,name+' mutation anchor must be unique');const line=source.split('\n').find(l=>l.includes(marker));assert(line);source=source.replace(line,line+'\n      {!!performancePending&&<PanelSectionRow><div role="status">松开后 2 秒应用当前调整</div></PanelSectionRow>}');}else{assert.equal(source.split(from).length-1,1,name+' mutation anchor must be unique');source=source.replace(from,to);}
- if(name==='transport-unsent'){
-  // The final pre-send check also refuses a synchronously retired operation.
-  const finalFence='if(this.pending!==ownedPending||!ownsTransport()||!this.canSend(transport,unsent))return;';
-  assert.equal(source.split(finalFence).length,2,name+' final send fence must be unique');
-  source=source.replace(finalFence,'');
+ const prepared=inputs.map(([name,relative,from,to,key,script,failure])=>{let source=fs.readFileSync(path.join(root,relative),'utf8');if(name==='layout-add-status-row'){const marker="status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''}";assert.equal(source.split(marker).length-1,1,name+' mutation anchor must be unique');const line=source.split('\n').find(l=>l.includes(marker));assert(line);source=source.replace(line,line+'\n      {!!performancePending&&<PanelSectionRow><div role="status">松开后 2 秒应用当前调整</div></PanelSectionRow>}');}else{const count=typeof from==='string'?source.split(from).length-1:[...source.matchAll(from)].length;assert.equal(count,1,name+' mutation anchor must be unique');source=source.replace(from,to);}
+ if(name.startsWith('reentry-old-')){
+  // A fresh panel receipt also blocks retired callbacks after reentry.
+  // Remove both guards for this callback only. Keep the same-page power
+  // regression above independent of the page guard.
+  const unguarded='if(!ownsSliderSource())return;'+to;
+  assert.equal(source.split(unguarded).length,2,name+' combined ownership check must be unique');
+  source=source.replace(unguarded,to);
  }
- if(name==='transport-timeout-new-run'){
-  // Both admission and the final send check reject a stale run. Exercise the
-  // original timeout fault without changing other snapshot request sources.
-  const runFence='if(this.binding?.runId!==runId||!this.canSend(socket))return;';
-  assert.equal(source.split(runFence).length,3,name+' snapshot run fences changed');
-  source=source.replaceAll(runFence,"if((source!=='operation-timeout'&&this.binding?.runId!==runId)||!this.canSend(socket))return;");
+ if(name==='transport-unsent'){
+  // The terminal send checks also fence the retired mock transport.
+  // Keep the publication check between them intact.
+  const finalFence=/if\(this\.pending!==ownedPending\|\|!ownsTransport\(\)\)return;(\r?\n[ \t]*if\(!this\.bindingStillPublished\(\)\)\{\r?\n[ \t]*if\(this\.pending===ownedPending&&ownsTransport\(\)\)this\.rejectUnsentBinding\(unsent\);\r?\n[ \t]*return;\r?\n[ \t]*\}\r?\n[ \t]*)if\(!this\.canSend\(transport,unsent\)\)return;/g;
+  assert.equal([...source.matchAll(finalFence)].length,1,name+' final send checks must be unique');
+  source=source.replace(finalFence,'$1');
+  const afterSendCheck=/if\(this\.pending!==ownedPending\|\|!ownsTransport\(\)\)return;(?=\r?\n[ \t]*if\(!sameWriteView\(ownedPending,this\.state\.snapshot\)\))/g;
+  assert.equal([...source.matchAll(afterSendCheck)].length,1,name+' ownership before the game check must be unique');
+  source=source.replace(afterSendCheck,'');
+ }
+ if(name==='transport-timeout-new-run'||name==='transport-timeout-hidden'){
+  // Keep the probe, publication and socket checks for every source.
+  const admission='if(this.binding?.runId!==runId||!this.bindingStillPublished()||!this.canSend(socket))return;';
+  const finalFence='if(demandEpoch!==this.snapshotDemandEpoch||this.probe!==probe||!this.snapshotWanted()||this.binding?.runId!==runId||!this.canSend(socket))return;';
+  assert.equal(source.split(finalFence).length,2,name+' final snapshot fence must be unique');
+  if(name==='transport-timeout-new-run'){
+   assert.equal(source.split(admission).length,2,name+' snapshot admission fence must be unique');
+   const staleRun='this.binding?.runId!==runId';
+   const exceptTimeout="(source!=='operation-timeout'&&"+staleRun+")";
+   source=source.replace(admission,admission.replace(staleRun,exceptTimeout));
+   source=source.replace(finalFence,finalFence.replace(staleRun,exceptTimeout));
+  }else{
+   const beforeSteam='if(demandEpoch!==this.snapshotDemandEpoch||this.probe!==probe||!this.snapshotWanted())return;';
+   assert.equal(source.split(beforeSteam).length,2,name+' pre-observation fence must be unique');
+   const afterBinding='this.probe!==probe||!this.snapshotWanted())return;';
+   for(const fence of [beforeSteam,finalFence,afterBinding]){
+    assert.equal(source.split(fence).length,2,name+' timeout demand guard must be unique');
+    source=source.replace(fence,fence.replace('!this.snapshotWanted()',"(source!=='operation-timeout'&&!this.snapshotWanted())"));
+   }
+  }
  }
  if(name==='transport-timeout-hidden'){
   const restore=/(reject\(new Error\('操作结果未确认'\)\);\r?\n[ \t]*if\(expired\.tdp\)this\.noteTdp\(expired\.tdp,'reply-timeout'\);\r?\n[ \t]*if\(ownsTransport\(\)\)\{\r?\n[ \t]*this\.resumeDeferredOpening\(transportEpoch\);\r?\n)[ \t]*if\(ownsTransport\(\)\)this\.syncSnapshotDemand\(true\);\r?\n/g;

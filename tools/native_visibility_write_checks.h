@@ -815,7 +815,15 @@ static std::pair<unsigned,unsigned> expiredPreTargetReturnChecks(){
             g_inputHostSwitchRecoveryStartDeadline==originalDeadline && g_inputHostSwitchRecoveryStartRequestId==request);
     }
     g_inputHostPrepareMayHaveReachedHost=false;
-    for(const bool exited:{true,false}){
+    for(const std::string mode:{"carried","elite","steamdeck","dualsense-edge","failed-readback"}){
+      for(const bool exited:{true,false}){
+        const bool post=mode!="carried";
+        const bool badRead=mode=="failed-readback";
+        if(badRead&&!exited)continue;
+        const std::string persona=post&&!badRead?mode:"steamdeck";
+        g_realStickTest.virtualTargetPersona=persona;
+        g_inputHostReleaseQuarantined=false;g_inputHostStartBlocked=false;
+        g_inputHostFaultHoldsStart=false;
         wchar_t self[MAX_PATH]{};
         const DWORD selfSize=GetModuleFileNameW(nullptr,self,MAX_PATH);
         if(!selfSize || selfSize>=MAX_PATH){check("inert child executable path",false);break;}
@@ -831,24 +839,43 @@ static std::pair<unsigned,unsigned> expiredPreTargetReturnChecks(){
         if(exited)check("inert process exited before actual Stop",finishChild());
         g_virtualStartProtection.~VirtualStartProtection();new (&g_virtualStartProtection) ymcc::VirtualStartProtection();
         const auto now=inputHostStartProtectionNow();
-        const auto request=g_virtualStartProtection.admit("steamdeck",now-ymcc::VirtualStartProtection::maxMs).requestId;
+        const auto request=g_virtualStartProtection.admit(persona,now-ymcc::VirtualStartProtection::maxMs).requestId;
         g_inputHostSwitchRecoveryStartRequestId=request;g_inputHostSwitchRecoveryStartPower=3;
         g_inputHostSwitchRecoveryStartDeadline=now;
         g_inputHostProcess=child.hProcess;g_inputHostHello=true;g_inputHostTransportFault=true;
         g_inputHostEpoch=1;g_inputHostRunId="private-retired-hello";
         g_hidHideVisibilityJournal={};hidHideCarriedClear("fixture-stop-reset");
         g_hidHideVisibilityJournal.active=true;g_hidHideVisibilityJournal.transactionId="owned-expired-stop";
+        const std::wstring game=L"HID\\VID_045E&PID_028E&IG_00\\PRIVATE-OWNED";
         g_hidHideVisibilityJournal.hiddenByUs={owned};
-        check("actual Stop starts with only the old persona's carried key",hidHideHoldPhysicalTransaction("persona-changed"));
+        if(post){
+            g_hidHideVisibilityJournal.transactionId=g_inputHostRunId;
+            g_hidHideVisibilityJournal.hiddenByUs.push_back(game);
+        }else check("actual Stop starts with only the old persona's carried key",hidHideHoldPhysicalTransaction("persona-changed"));
         std::vector<std::wstring> hidden={owned,foreign};
+        if(post)hidden.push_back(game);
         unsigned writes=0,reads=0;bool afterExit=false;
         g_msiNativeForegroundTestIo.visibility=[&](const auto& key,bool hide){
             ++writes;afterExit=!g_inputHostProcess && g_inputHostSwitchRecoveryStartDeadline>inputHostStartProtectionNow();
-            if(hide || key!=owned)return false;
+            if(hide || (key!=owned&&(!post||key!=game)))return false;
             hidden.erase(std::remove(hidden.begin(),hidden.end(),key),hidden.end());return true;
         };
-        g_msiNativeForegroundTestIo.snapshot=[&](auto& snapshot){++reads;snapshot.valid=true;snapshot.hidden=hidden;return true;};
-        inputHostStopLocked("gpd-pre-hide-source-unproven");
+        g_msiNativeForegroundTestIo.snapshot=[&](auto& snapshot){++reads;snapshot.valid=!badRead;snapshot.hidden=hidden;return !badRead;};
+        inputHostStopLocked(post?"gpd-post-hide-cycle-unproven":"gpd-pre-hide-source-unproven");
+        if(post){
+            std::cout<<"POST_HIDE_EXPIRED persona="<<mode<<" exited="<<exited<<" writes="<<writes
+                <<" reads="<<reads<<" retained="<<g_hidHideVisibilityJournal.active
+                <<" quarantine="<<g_inputHostReleaseQuarantined<<" hidden="<<hidden.size()<<"\n";
+            check("post-hide Stop returns only current journal keys after confirmed exit",
+                writes==(exited?2u:0u)&&reads==unsigned(exited)&&afterExit==exited&&
+                hidden.size()==(exited?1u:3u)&&std::find(hidden.begin(),hidden.end(),foreign)!=hidden.end());
+            check("post-hide Stop requires readback and preserves failed ownership",
+                g_hidHideVisibilityJournal.active==(!exited||badRead)&&
+                g_inputHostReleaseQuarantined==(!exited||badRead)&&(g_inputHostProcess==nullptr)==exited);
+            check("post-hide return never reopens the original player budget",
+                g_inputHostSwitchRecoveryStartDeadline==now && g_inputHostSwitchRecoveryStartRequestId==request &&
+                !g_virtualStartProtection.canContinueExecution(request,persona,inputHostStartProtectionNow()));
+        }else
         check(exited?"actual Stop returns the carried key only after exact Host exit":
             "actual Stop retains carried ownership while Host exit is unconfirmed",
             writes==unsigned(exited) && reads==writes && afterExit==exited && !g_hidHideVisibilityJournal.active &&
@@ -860,6 +887,7 @@ static std::pair<unsigned,unsigned> expiredPreTargetReturnChecks(){
             if(g_inputHostProcess==child.hProcess){CloseHandle(child.hProcess);g_inputHostProcess=nullptr;}
         }
         CloseHandle(child.hThread);
+      }
     }
     g_hidHideVisibilityJournal={};g_msiNativeForegroundTestIo={};
     hidHideCarriedClear("fixture-complete");

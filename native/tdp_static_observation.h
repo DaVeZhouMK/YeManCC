@@ -94,6 +94,55 @@ inline bool successfulFloatingDetail(const char* event, const Json& detail) {
     return (rc == detail.end() || (rc->is_number_integer() && *rc == 0)) &&
         (ok == detail.end() || (ok->is_boolean() && ok->get<bool>()));
 }
+// Resident schedule preparation only. A subsequent result, failure, or retry
+// remains a separate full receipt even when it has the same operation ID.
+inline void compactSchedulePreparation(const char* event, Json& row) {
+    const std::string_view name(event);
+    const bool request=name=="tdp.request";
+    if(!request && name!="tdp.target-resolved" && name!="tdp.route-selected" && name!="tdp.lifecycle")return;
+    const auto source=row.find("source"), apply=row.find("apply");
+    if(source==row.end() || *source!="schedule" || apply==row.end() || !apply->is_boolean() || !apply->get<bool>())return;
+    for(const auto* key:{"schedulePrepV1","noProbeV1","error","rc","ok","ignored","stale","outcomeUnknown"})
+        if(row.contains(key))return;
+    if(name=="tdp.lifecycle"){
+        const auto step=row.find("lifecycleStep");
+        if(step==row.end() || (*step!="power-write-gate" && *step!="config-saved"))return;
+    }
+    const auto policy=row.find("policy"), limited=row.find("rangeLimited");
+    if(request){
+        if(policy!=row.end() || limited!=row.end())return;
+    }else if(policy==row.end() || *policy!="existing-target-in-device-range" ||
+             limited==row.end() || !limited->is_boolean() || limited->get<bool>())return;
+    const auto started=row.find("processStarted"), returned=row.find("hardwareCommandReturned"),
+        readback=row.find("readbackMatched");
+    if(started==row.end() || !started->is_boolean() || started->get<bool>() ||
+       returned==row.end() || *returned!="not-observed" ||
+       readback==row.end() || *readback!="not-observed")return;
+    try { row.emplace("schedulePrepV1",1); }
+    catch(const std::bad_alloc&) { return; }
+    row.erase(started);
+    row.erase(returned);
+    row.erase(readback);
+    if(!request)row.erase(policy);
+}
+// Routine detail only. The three defaults describe this receipt, not whether
+// another step in the same operation issued or verified a hardware command.
+inline void compactFloatingNoProbe(const char* event, Json& row) {
+    constexpr auto marker="noProbeV1";
+    const std::string_view name(event);
+    if (name!="tdp.lifecycle" && name!="tdp.request" && name!="tdp.target-resolved" &&
+        name!="tdp.route-selected" && name!="tdp.helper-result" && name!="tdp.completed") return;
+    const auto started=row.find("processStarted"), returned=row.find("hardwareCommandReturned"),
+        readback=row.find("readbackMatched");
+    if (started==row.end() || !started->is_boolean() || started->get<bool>() ||
+        returned==row.end() || *returned!="not-observed" || readback==row.end() ||
+        *readback!="not-observed" || row.contains(marker)) return;
+    try { row.emplace(marker,1); }
+    catch (const std::bad_alloc&) { return; }
+    row.erase(started);
+    row.erase(returned);
+    row.erase(readback);
+}
 inline void compactFloatingTimeOffset(Json& row) {
     constexpr auto marker = "timeOffsetV1";
     const auto schema = row.find("schemaVersion"), time = row.find("time"),

@@ -1,10 +1,7 @@
 // Current production settings projection and file read. All files are isolated.
-import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+import {readSettingsResult,replaySettings} from './fixtures/monitor_settings_replay.mjs';
 
 const source=String.raw`
 #include <fstream>
@@ -75,31 +72,40 @@ int main(int argc,char** argv) try {
 } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 2;}
 `;
 
-assert.equal(process.argv.length,2,'HWiNFO settings projection fixture takes no arguments');
+const selectors=new Map([
+  ['--fixture-policy-write-preimage',[/^PASS: manual preference changes during the write guard survive ON and OFF$/]],
+  ['--fixture-policy-write-boundaries',[/^PASS: policy producer boundary sweep cases=[1-9]\d*;/,/^PASS: policy receipt boundary sweep cases=[1-9]\d*;/]],
+  ['--fixture-policy-receipt-boundaries',[/^PASS: policy receipt boundary sweep cases=[1-9]\d*;/]],
+  ['--fixture-policy-final-readback',[/^PASS: stable policy receipt readback for ON and OFF, including initial absence and late changes$/,/^PASS: final settings readback checks$/]],
+]);
+const args=process.argv.slice(2);
+assert(args.every(arg=>selectors.has(arg))&&new Set(args).size===args.length,'Unknown or duplicate offline settings selection');
+assert(!args.includes('--fixture-policy-write-boundaries')||!args.includes('--fixture-policy-receipt-boundaries'),
+  'Receipt boundaries already included in write boundaries');
 const explicit=process.env.YMCC_HWINFO_PROJECTION_OUT;
-function runFixture(evidence){
- const receipt=evidence&&path.join(evidence,'RESULT.json');
- if(receipt)assert(!fs.existsSync(receipt),'Refusing to overwrite existing HWiNFO projection receipt');
- return withHwinfoFixtureOutput(undefined,'settings-projection',(out,env)=>{
-  const root=process.cwd().replaceAll('\\','/');
-  const owner=path.join(root,'native/monitor_hwinfo_manager.h'), before=fs.readFileSync(owner);
-  for(const key of Object.keys(env))if(/^(CL|_CL_|LINK|_LINK_|LIBPATH|VSCMD_DEBUG)$/i.test(key))delete env[key];
-  fs.writeFileSync(`${out}/fixture.cpp`,source);
-  const batch=`${out}/compile.cmd`;
-  fs.writeFileSync(batch,`@echo off\r\ncall "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DUNICODE /D_UNICODE /I"${root}/native" "${out}/fixture.cpp" /Fo"${out}/fixture.obj" /Fe"${out}/fixture.exe" /link advapi32.lib shell32.lib\r\nexit /b %errorlevel%\r\n`);
-  const options={cwd:out,env,encoding:'utf8',windowsHide:true,maxBuffer:4e6};
-  const check=(result,stage)=>{if(result.error)throw result.error;assert.equal(result.status,0,`${stage}\n${result.stdout??''}${result.stderr??''}`);};
-  check(spawnSync('cmd.exe',['/d','/s','/c',`""${batch}""`],{...options,windowsVerbatimArguments:true,timeout:60000}),'compile');
-  const resultFile=`${out}/result.json`;
-  check(spawnSync(`${out}/fixture.exe`,[`${out}/settings`,resultFile],{...options,timeout:30000}),'run');
-  const result=JSON.parse(fs.readFileSync(resultFile));
-  assert(result.ok===true&&result.cases.length===32&&result.cases.every(test=>test.ok===true),`Unexpected projection receipt: ${result.cases.length} cases`);
-  assert(fs.readFileSync(owner).equals(before),'Acquisition owner changed during compile/run');
-  result.sourceSha256=createHash('sha256').update(before).digest('hex');
-  result.scope='Current production SAX policy and bounded file acquisition, with isolated workspace files and a real sharing denial. No legacy equivalence, live configuration, or CPU benchmark.';
-  if(receipt)fs.writeFileSync(receipt,JSON.stringify(result,null,2),{flag:'wx'});
-  console.log(JSON.stringify({ok:true,cases:result.cases.length,sourceSha256:result.sourceSha256,scope:result.scope}));
- });
-}
-if(explicit)withHwinfoFixtureOutput(explicit,'settings-projection-receipt',runFixture);
-else runFixture(null);
+const result=args.length?replaySettings({
+  name:'settings-policy',explicit,inputs:['tools/monitor_hwinfo_settings_selftest.cpp'],
+  execute(out,run){
+    const cases=args.map(selector=>{
+      const lines=run([selector],45000).trim().split(/\r?\n/);
+      const expected=selectors.get(selector);
+      assert.equal(lines.length,expected.length,selector);
+      expected.forEach((pattern,i)=>assert.match(lines[i],pattern));
+      return {name:selector,ok:true,lines};
+    });
+    return {ok:true,cases,scope:'Selected in-memory policy fixture checks only. No live settings, devices or producer.'};
+  },
+}):replaySettings({
+  name:'settings-projection',explicit,inputs:[],source:()=>source,
+  execute(out,run){
+    const resultFile=path.join(out,'result.json');
+    run([path.join(out,'settings'),resultFile],30000);
+    const result=readSettingsResult(resultFile);
+    assert(result.ok===true&&result.cases.length===32&&result.cases.every(test=>test.ok===true),
+      'Unexpected projection receipt: '+result.cases.length+' cases');
+    result.scope='Current production SAX policy and bounded file acquisition, with isolated workspace files and a real sharing denial. No legacy equivalence, live configuration, or CPU benchmark.';
+    return result;
+  },
+});
+console.log(JSON.stringify({ok:result.ok,cases:result.cases.length,selected:args,sourceSha256:result.sourceSha256,
+  transientObjectBytes:result.build.objectBytes,scope:result.scope}));

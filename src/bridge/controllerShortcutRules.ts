@@ -331,6 +331,14 @@ export const CONTROLLER_SHORTCUT_ACTIONS: ControllerShortcutAction[] = [
     ],
   },
   {
+    id: 'audio.volumeAdjust', label: '调节音量', category: '性能', scope: 'native-global', available: true,
+    parameters: [
+      { id: 'direction', label: '调节方向', type: 'select', default: 'up', options: [{ value: 'up', label: '增大音量' }, { value: 'down', label: '减小音量' }] },
+      { id: 'amount', label: '每次调节', type: 'select', default: '1', options: amountOptions('%') },
+      { id: 'linearAcceleration', label: '线性加速', type: 'boolean', default: true },
+    ],
+  },
+  {
     id: 'performance.switchMode', label: '切换性能档位', category: '性能', scope: 'hybrid', available: false,
     parameters: [{ id: 'direction', label: '下一个档位方向', type: 'select', default: 'up', options: [{ value: 'up', label: '方向上' }, { value: 'down', label: '方向下' }] }],
   },

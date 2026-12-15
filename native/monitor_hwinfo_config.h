@@ -9,12 +9,30 @@
 #include <vector>
 
 namespace ymcc::hwinfo {
+inline constexpr auto sensorRollbackPending="unconfirmed-sensor-rollback-pending";
+inline constexpr auto sensorRollbackPendingDetail="HWiNFO was not restarted because sensor saving rollback is not confirmed";
+inline constexpr int sensorRollbackPendingCode=17;
 struct Error:std::runtime_error {
     int code; bool elevation; DWORD win32;
     Error(int c,const char* text,bool elevate=false,DWORD e=0):std::runtime_error(text),code(c),elevation(elevate),win32(e){}
 };
 inline void require(bool ok,const char* text){if(!ok)throw Error(8,text);}
-inline bool periodAllowed(unsigned p){return p==0||p==1000||p==1500||p==2000||p==3000;}
+inline bool periodAllowed(unsigned p){return p==0||p==500||p==1000||p==1500||p==2000||p==3000;}
+inline constexpr unsigned maxRetainedGlobalPeriodMs=3000;
+inline bool retainedGlobalPeriod(unsigned p){return p==500||(p>=1000&&p<=maxRetainedGlobalPeriodMs);}
+inline bool retainedScanPeriod(unsigned p){return p>=500&&p<=5000;}
+enum class PollPreset { Fast, Medium, Slow };
+struct PollIntervals { unsigned global, smart, ec; bool operator==(const PollIntervals&) const=default; };
+inline PollIntervals pollIntervals(PollPreset preset){
+    if(preset==PollPreset::Fast)return {500,500,500};
+    if(preset==PollPreset::Medium)return {1000,1000,1000};
+    return {3000,5000,5000};
+}
+inline const char* pollPresetName(PollPreset preset){return preset==PollPreset::Fast?"fast":preset==PollPreset::Medium?"medium":"slow";}
+inline std::optional<PollPreset> parsePollPreset(const std::string& value){
+    for(auto preset:{PollPreset::Fast,PollPreset::Medium,PollPreset::Slow})if(value==pollPresetName(preset))return preset;
+    return {};
+}
 inline std::wstring trim(std::wstring s){const auto a=s.find_first_not_of(L" \t\r\n\v\f");if(a==std::wstring::npos)return {};return s.substr(a,s.find_last_not_of(L" \t\r\n\v\f")-a+1);}
 inline std::wstring lower(std::wstring s){if(s.empty())return s;const auto count=LCMapStringEx(LOCALE_NAME_INVARIANT,LCMAP_LOWERCASE,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr,0);require(count>0,"INI key case mapping failed");std::wstring out(count,L'\0');require(LCMapStringEx(LOCALE_NAME_INVARIANT,LCMAP_LOWERCASE,s.data(),static_cast<int>(s.size()),out.data(),count,nullptr,nullptr,0)==count,"INI key case mapping failed");return out;}
 inline bool number(const std::wstring& raw,unsigned& n){auto s=trim(raw);if(s.empty())return false;std::uint64_t v=0;std::size_t i=s[0]==L'+'?1:0;if(i==s.size())return false;for(;i<s.size();++i){if(s[i]<L'0'||s[i]>L'9')return false;v=v*10+(s[i]-L'0');if(v>INT_MAX)return false;}n=static_cast<unsigned>(v);return true;}
@@ -61,12 +79,52 @@ inline std::string encodeIni(const Ini& ini,const std::wstring& text){
 struct Entry{std::wstring section,key,value,identity;std::size_t index;};
 inline std::optional<std::wstring> sectionOf(const std::wstring& line){const auto s=trim(line);if(s.empty()||s.front()!=L'[')return {};const auto end=s.find(L']');if(end==std::wstring::npos||end==1)return {};const auto tail=trim(s.substr(end+1));if(!tail.empty()&&tail[0]!=L';'&&tail[0]!=L'#')return {};return trim(s.substr(1,end-1));}
 inline std::vector<Entry> entries(const Ini& ini){
-    std::vector<Entry> out;std::map<std::wstring,bool> sections,seen;std::wstring section;
-    for(std::size_t i=0;i<ini.lines.size();++i){const auto& line=ini.lines[i];if(auto next=sectionOf(line)){section=*next;require(!section.empty(),"HWiNFO INI section is empty");require(!sections[lower(section)],"HWiNFO INI contains a repeated section");sections[lower(section)]=true;continue;}
+    std::vector<Entry> out;std::map<std::wstring,bool> sections,seen;std::wstring section,prefix;
+    for(std::size_t i=0;i<ini.lines.size();++i){const auto& line=ini.lines[i];if(auto next=sectionOf(line)){
+        section=std::move(*next);
+        require(!section.empty(),"HWiNFO INI section is empty");
+        prefix=lower(section);
+        require(sections.try_emplace(prefix,true).second,"HWiNFO INI contains a repeated section");
+        prefix+=L'\x1f';
+        continue;
+    }
         auto s=trim(line);if(s.empty()||s[0]==L';'||s[0]==L'#')continue;const auto eq=line.find(L'=');require(eq!=std::wstring::npos,"HWiNFO INI contains malformed syntax");const auto key=trim(line.substr(0,eq));require(!key.empty(),"HWiNFO INI key is empty");
-        require(!section.empty(),"HWiNFO INI contains a value outside a section");const auto identity=lower(section)+L'\x1f'+lower(key);require(!seen[identity],"HWiNFO INI contains a duplicate section/key pair");seen[identity]=true;out.push_back({section,key,line.substr(eq+1),identity,i});
+        require(!section.empty(),"HWiNFO INI contains a value outside a section");
+        auto identity=prefix+lower(key);
+        require(seen.try_emplace(identity,true).second,"HWiNFO INI contains a duplicate section/key pair");
+        out.push_back({section,key,line.substr(eq+1),std::move(identity),i});
     }require(!out.empty(),"HWiNFO INI has no confirmed values");return out;
 }
+inline constexpr auto globalPollKey=L"settings\x1fsensorinterval";
+inline constexpr auto smartPollKey=L"settings\x1fsmartscanrate";
+inline constexpr auto ecPollKey=L"settings\x1f" L"ecscanrate";
+inline PollIntervals readPollIntervals(const std::vector<Entry>& validated){
+    PollIntervals values{};
+    for(const auto& e:validated){
+        if(e.identity==globalPollKey)number(e.value,values.global);
+        if(e.identity==smartPollKey)number(e.value,values.smart);
+        if(e.identity==ecPollKey)number(e.value,values.ec);
+    }
+    return values;
+}
+inline PollIntervals readPollIntervals(const Ini& ini){return readPollIntervals(entries(ini));}
+inline std::optional<PollPreset> identifyPollPreset(PollIntervals values){
+    for(auto preset:{PollPreset::Fast,PollPreset::Medium,PollPreset::Slow})if(values==pollIntervals(preset))return preset;
+    return {};
+}
+// Verify the explicit inputs YMCC installs for shared-memory FPS/metrics.
+// Defaults or keys in another section do not prove this part of the INI.
+inline bool monitorInputSettingsMatch(const std::vector<Entry>& validated){
+    bool shared=false,presentMon=false,averaging=false;
+    for(const auto& e:validated){
+        unsigned n=0;
+        if(e.identity==L"settings\x1fsensorssm")shared=number(e.value,n)&&n==1;
+        if(e.identity==L"settings\x1fpresentmon")presentMon=number(e.value,n)&&n==1;
+        if(e.identity==L"settings\x1fsensoraveraginginterval")averaging=number(e.value,n)&&n==0;
+    }
+    return shared&&presentMon&&averaging;
+}
+inline bool monitorInputSettingsMatch(const Ini& ini){return monitorInputSettingsMatch(entries(ini));}
 inline Ini managedIni(std::optional<bool> snapshotPolling={}){
     // User-supplied stable background template, embedded in the YMCC image.
     // Historical Average is not consumed by YMCC, FanHost or our RTSS templates.
@@ -76,16 +134,28 @@ inline Ini managedIni(std::optional<bool> snapshotPolling={}){
     if(snapshotPolling)text+=std::string("SnapshotPolling=")+(*snapshotPolling?"1":"0")+"\r\n";
     auto ini=decodeIni(text);ini.encoding=Ini::Utf8;return ini;
 }
-inline std::string mergeIni(const Ini& source,const std::optional<Ini>& existing,unsigned requested=0){
+inline std::string mergeIni(const Ini& source,const std::optional<Ini>& existing,unsigned requested=0,std::optional<PollPreset> preset={}){
     require(periodAllowed(requested),"Unsupported HWiNFO polling interval");const auto desired=entries(source);const auto& target=existing?*existing:source;const auto current=entries(target);
+    const auto intervals=preset?pollIntervals(*preset):PollIntervals{};
+    if(preset)requested=intervals.global;
     auto lines=target.lines;std::map<std::wstring,Entry> positions;for(const auto&e:current)positions[e.identity]=e;
     std::map<std::wstring,std::vector<std::wstring>> missing;std::vector<std::wstring> order;std::map<std::wstring,std::wstring> spelling;bool periodSeen=false;
     const auto addMissing=[&](const std::wstring& section,const std::wstring& line){const auto key=lower(section);if(!missing.count(key)){order.push_back(key);spelling[key]=section;}missing[key].push_back(line);};
-    for(const auto&e:desired){auto value=e.value;const bool isPeriod=lower(e.section)==L"settings"&&lower(e.key)==L"sensorinterval";auto old=positions.find(e.identity);
-        if(isPeriod){periodSeen=true;unsigned n=0;if(requested)value=std::to_wstring(requested);else if(old!=positions.end()&&number(old->second.value,n)&&n>=1000&&n<=3000)value=old->second.value;require(number(value,n)&&n>=1000&&n<=3000,"HWiNFO period exceeds the monitor freshness budget");}
+    for(const auto&e:desired){auto value=e.value;const auto old=positions.find(e.identity);
+        const bool isPeriod=e.identity==globalPollKey, isSmart=e.identity==smartPollKey, isEc=e.identity==ecPollKey;
+        periodSeen|=isPeriod;
+        if(isPeriod||isSmart||isEc){
+            const auto selected=isPeriod?requested:preset?(isSmart?intervals.smart:intervals.ec):0;
+            unsigned n=0;
+            // A partial/custom profile is still a set of independent settings.
+            if(selected)value=std::to_wstring(selected);
+            else if(existing&&old!=positions.end()&&number(old->second.value,n)&&
+                (isPeriod?retainedGlobalPeriod(n):retainedScanPeriod(n)))continue;
+            if(isPeriod)require(number(value,n)&&retainedGlobalPeriod(n),"HWiNFO period exceeds the monitor freshness budget");
+        }
         const auto line=e.key+L'='+value;if(old!=positions.end())lines[old->second.index]=line;else addMissing(e.section,line);
     }
-    if(!periodSeen){const auto old=positions.find(L"settings\x1fsensorinterval");if(requested){const auto line=L"SensorInterval="+std::to_wstring(requested);if(old!=positions.end())lines[old->second.index]=line;else addMissing(L"Settings",line);}else if(old!=positions.end()){unsigned n=0;require(number(old->second.value,n)&&n>=1000&&n<=3000,"Unmanaged HWiNFO period exceeds the monitor freshness budget");}}
+    if(!periodSeen){const auto old=positions.find(globalPollKey);if(requested){const auto line=L"SensorInterval="+std::to_wstring(requested);if(old!=positions.end())lines[old->second.index]=line;else addMissing(L"Settings",line);}else if(old!=positions.end()){unsigned n=0;require(number(old->second.value,n)&&retainedGlobalPeriod(n),"Unmanaged HWiNFO period exceeds the monitor freshness budget");}}
     std::vector<std::wstring> merged;std::map<std::wstring,bool> finished;std::wstring section;
     const auto flush=[&](){if(section.empty())return;const auto k=lower(section);if(missing.count(k))for(const auto& line:missing[k])merged.push_back(line);finished[k]=true;};
     for(const auto&line:lines){if(auto next=sectionOf(line)){flush();section=*next;}merged.push_back(line);}flush();for(const auto& key:order)if(!finished[key]){merged.push_back(L"["+spelling[key]+L"]");for(const auto&line:missing[key])merged.push_back(line);}

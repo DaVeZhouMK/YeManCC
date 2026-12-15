@@ -1,22 +1,26 @@
 // Actual task-only Windows reads through the production native-picker adapter.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {execFile} from 'node:child_process';import {promisify} from 'node:util';import {randomUUID} from 'node:crypto';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {execFile} from 'node:child_process';import {promisify} from 'node:util';
+import {createFixtureCaseScratch,fixturePowerShellJobEnvironment} from './boot_modes_fixture/harness.mjs';
 import {freshFanEvidenceDir} from './ymcc_sim/global/fan-api-log-consumer/evidence-dir.mjs';
 const root=path.resolve(import.meta.dirname,'..'),req=createRequire(root+'/package.json'),{build}=req('esbuild'),exec=promisify(execFile);
 const explicit=process.env.YMCC_PICKER_READ_OUT;
-const out=freshFanEvidenceDir(explicit??path.join('G:/YeManCC-Work/Temp','ymcc-underlay-'+randomUUID()));
+const scratch=explicit===undefined?createFixtureCaseScratch():null;
+const out=scratch?.root??freshFanEvidenceDir(explicit);
 const power={powerScope:[3,1,5],powerPublicationRevision:7,check(){}};
 const pwsh=path.resolve(root,'../../../Environment/Toolchains/PowerShell/7.4.6/pwsh.exe');
 const admission={expectedPowerGeneration:3,expectedPowerSuspendSerial:1,expectedPowerNotificationSequence:5,expectedPowerPublicationRevision:7};
-fs.mkdirSync(out);
+if(!scratch)fs.mkdirSync(out);
 const sample=path.join(out,"图片' $input.png"),state=globalThis.__hudFileReader={picked:sample,calls:[],afterRead:null,afterPick:null};
-state.exec=async(program,args,timeoutMs,_cwd,authorization)=>{assert.equal(program,'powershell.exe');assert.equal(timeoutMs,15000);assert.deepEqual(authorization,admission);const decoded=Buffer.from(args.at(-1),'base64').toString('utf16le');assert(decoded.includes(Buffer.from(sample).toString('base64')));state.calls.push(decoded);const result=await exec(pwsh,args,{cwd:out,env:{...process.env,TEMP:out,TMP:out,TMPDIR:out},windowsHide:true,timeout:15000,maxBuffer:8*1024*1024}).then(r=>({exitCode:0,...r}),e=>({exitCode:e.code||1,stdout:e.stdout||'',stderr:e.stderr||''}));if(state.afterRead)state.afterRead(state.calls.length);return result;};
+state.exec=async(program,args,timeoutMs,_cwd,authorization)=>{assert.equal(program,'powershell.exe');assert.equal(timeoutMs,15000);assert.deepEqual(authorization,admission);const decoded=Buffer.from(args.at(-1),'base64').toString('utf16le');assert(decoded.includes(Buffer.from(sample).toString('base64')));state.calls.push(decoded);const result=await exec(pwsh,args,{cwd:out,env:{...fixturePowerShellJobEnvironment(out),PSModuleAnalysisCachePath:'NUL'},windowsHide:true,timeout:15000,maxBuffer:8*1024*1024}).then(r=>({exitCode:0,...r}),e=>({exitCode:e.code||1,stdout:e.stdout||'',stderr:e.stderr||''}));if(state.afterRead)state.afterRead(state.calls.length);return result;};
 const checks=[];try{
- const code=await build({absWorkingDir:root,entryPoints:['src/bridge/monitorHudUnderlayPicker.ts'],bundle:true,format:'esm',platform:'node',write:false,plugins:[{name:'read-only-native-fixture',setup(b){b.onResolve({filter:/^\.\/api$/},()=>({path:'api',namespace:'fixture'}));b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:`export const dialog={async openFile(filters,signal){if(!filters[0].extensions.includes('png'))throw Error('missing image filter');if(!signal)throw Error("missing signal");const s=globalThis.__hudFileReader;++s.picks;s.afterPick?.();return s.picked}};export const shell={run:(...args)=>globalThis.__hudFileReader.exec(...args)};`,loader:'js'}))}}]});
+ const code=await build({absWorkingDir:root,entryPoints:['src/bridge/monitorHudUnderlayPicker.ts'],bundle:true,format:'esm',platform:'node',write:false,plugins:[{name:'read-only-native-fixture',setup(b){b.onResolve({filter:/^\.\/api$/},()=>({path:'api',namespace:'fixture'}));b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:`export const dialog={async openFile(filters,signal,power){if(!filters[0].extensions.includes('png'))throw Error('missing image filter');if(!signal)throw Error("missing signal");const s=globalThis.__hudFileReader;++s.picks;s.checkDialogPower(power);s.afterPick?.();return s.picked}};export const shell={run:(...args)=>globalThis.__hudFileReader.exec(...args)};`,loader:'js'}))}}]});
  const {pickNativeHudUnderlayFile:read}=await import('data:text/javascript;base64,'+Buffer.from(code.outputFiles[0].contents).toString('base64'));
  state.picks=0;
+ state.checkDialogPower=wire=>assert.deepEqual(wire,{powerScope:power.powerScope,powerPublicationRevision:power.powerPublicationRevision});
  const signal=new AbortController().signal,pick=()=>read(()=>true,signal,power);
  assert.equal(await read(()=>true,signal),null);assert.equal(state.picks,0);checks.push('missing power scope never opens picker');
  let dialogCurrent=true;state.afterPick=()=>{dialogCurrent=false};assert.equal(await read(()=>dialogCurrent,signal,power),null);assert.equal(state.picks,1);assert.equal(state.calls.length,0);state.afterPick=null;checks.push('late dialog response starts no read');
+ checks.push('every admitted picker request carries the original Ready publication');
  state.picked=null;assert.equal(await pick(),null);assert.equal(state.calls.length,0);checks.push('cancelled picker performs no file read');state.picked=sample;
  for(const length of [0,57,4*1024*1024+37,12*1024*1024]){const input=Buffer.alloc(length,81);fs.writeFileSync(sample,input);state.calls=[];const file=await pick();assert.equal(file.size,length);assert.deepEqual(Buffer.from(await file.arrayBuffer()),input);assert.equal(state.calls.length,Math.max(1,Math.ceil(length/(4*1024*1024))));checks.push('exact bounded read '+length+' bytes');}
  fs.writeFileSync(sample,Buffer.alloc(12*1024*1024+1));state.calls=[];await assert.rejects(pick(),/12 MB/);assert.equal(state.calls.length,1);checks.push('oversized image rejected before reading bytes');
@@ -30,6 +34,6 @@ const checks=[];try{
 }catch(error){if(explicit)fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify({ok:false,checks,error:String(error)},null,2),{flag:'wx'});throw error;}
 finally{
  delete globalThis.__hudFileReader;
- if(fs.existsSync(sample))fs.unlinkSync(sample);
- if(!explicit)fs.rmdirSync(out);
+ if(scratch)scratch.remove();
+ else if(fs.existsSync(sample))fs.unlinkSync(sample);
 }

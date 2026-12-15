@@ -29,6 +29,60 @@ internal static class Program
         Console.WriteLine((passed ? "PASS " : "FAIL ") + name);
     }
     private static object NewMonitor() => Activator.CreateInstance(monitorType, true)!;
+    private static void CheckHeaders()
+    {
+        var read = monitorType.GetMethod("TryReadHeader", BindingFlags.NonPublic | BindingFlags.Static)!;
+        using var map = MemoryMappedFile.CreateNew(null, 1024);
+        using var view = map.CreateViewAccessor(0, 1024);
+        Check(view.Capacity == 1024, "explicit bounded view for end-of-section checks");
+        view.Write(0, 0x53695748U); view.Write(4, 2U); view.Write(8, 19U);
+        view.Write(12, 0x12345678abcdef01UL);
+        view.Write(20, 48U); view.Write(24, 392U); view.Write(28, 7U);
+        view.Write(32, 64U); view.Write(36, 316U); view.Write(40, 2U); view.Write(44, 3000U);
+        object? Header(MemoryMappedViewAccessor source)
+        {
+            object?[] args = [source, null];
+            return read.Invoke(null, args) is true ? args[1] : null;
+        }
+        using var shortView = map.CreateViewAccessor(0, 43, MemoryMappedFileAccess.Read);
+        Check(Header(shortView) is null, "truncated base header never overruns the view");
+        var stamp = Header(view)!;
+        object? Field(string key) => stamp.GetType().GetProperty(key)!.GetValue(stamp);
+        Check(Field("Signature") is 0x53695748U && Field("Version") is 2U && Field("Revision") is 19U &&
+            Field("PollTime") is 0x12345678abcdef01UL && Field("SensorOffset") is 48U &&
+            Field("SensorSize") is 392U && Field("SensorCount") is 7U && Field("ReadingOffset") is 64U &&
+            Field("ReadingSize") is 316U && Field("ReadingCount") is 2U && Field("PeriodMs") is 3000U,
+            "wire layout retains the unaligned 64-bit poll time and all header fields");
+        foreach (var (offset, invalid) in new (int, uint)[] { (0, 0), (32, 43), (36, 315), (40, 0),
+            (40, 100001), (36, uint.MaxValue), (32, uint.MaxValue), (40, 4) })
+        {
+            var old = view.ReadUInt32(offset);
+            view.Write(offset, invalid);
+            Check(Header(view) is null, $"invalid field {offset}={invalid} rejected");
+            view.Write(offset, old);
+        }
+        view.Write(4, 1U);
+        stamp = Header(view)!;
+        Check(Field("PeriodMs") is 0U, "legacy version ignores extension");
+        view.Write(4, 2U); view.Write(20, 44U);
+        stamp = Header(view)!;
+        Check(Field("PeriodMs") is 0U, "v2 without space before sensors ignores extension");
+        view.Write(20, 48U);
+        view.Write(64 + 284, 61d);
+        var label = Encoding.ASCII.GetBytes("CPU Package");
+        view.WriteArray(64 + 12, label, 0, label.Length);
+        using var monitor = (IDisposable)NewMonitor();
+        stamp = Header(view)!;
+        Check(Call(monitor, "ReadSnapshot", view, stamp, "header-fixture") is not null, "matching second header admits the sample");
+        foreach (var offset in new[] { 8, 12, 16, 20, 24, 28, 44 })
+        {
+            var old = view.ReadUInt32(offset);
+            view.Write(offset, old + 1);
+            Check(Call(monitor, "ReadSnapshot", view, stamp, "header-fixture") is null,
+                $"producer change at offset {offset} between reads rejects the sample");
+            view.Write(offset, old);
+        }
+    }
     private static float? Read(object monitor, string name)
     {
         var result = Call(monitor, "TryReadSnapshot", name);
@@ -39,8 +93,9 @@ internal static class Program
         public readonly string Name = @"Local\YMCC-Fan-MappingFixture-" + Guid.NewGuid().ToString("N");
         public readonly MemoryMappedFile Map;
         public readonly MemoryMappedViewAccessor Writer;
-        public Producer()
+        public Producer(string? name = null)
         {
+            if (name is not null) Name = name;
             Map = MemoryMappedFile.CreateNew(Name, 2048);
             Writer = Map.CreateViewAccessor();
             Writer.Write(0, 0x53695748U); Writer.Write(4, 2U); Writer.Write(8, 1U);
@@ -67,6 +122,49 @@ internal static class Program
         string dll = Path.GetFullPath(args[0]);
         var host = AssemblyLoadContext.Default.LoadFromAssemblyPath(dll);
         monitorType = host.GetType("YeManFanHost.HWiNFOTemperatureMonitor", true)!;
+        CheckHeaders();
+        {
+            var names = (string[])monitorType.GetField("SharedMemoryNames", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+            var saved = names.ToArray();
+            var monitor = NewMonitor();
+            try
+            {
+                for (int i = 0; i < names.Length; i++)
+                    names[i] = @"Local\YMCC-Late-" + Guid.NewGuid().ToString("N");
+                var poll = monitorType.GetMethod("Poll", Flags)!.CreateDelegate<Action<object?>>(monitor);
+                int healthy = 0;
+                float? temperature = null;
+                Set(monitor, "sampleReceived", (Action<float?>)(value => temperature = value));
+                Set(monitor, "healthySampleReceived", (Action)(() => healthy++));
+                poll(null);
+                var n = Environment.GetEnvironmentVariable("YMCC_TEST_MISSING_MAP_COST") == "1" ? 4096 : 2;
+                var bytes = GC.GetAllocatedBytesForCurrentThread();
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
+                for (int j = 0; j < n; j++) poll(null);
+                var ms = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
+                if (n > 2) Console.WriteLine(JsonSerializer.Serialize(new { n, names.Length, bytes, ms }));
+                Check(healthy == 0 && temperature is null && Get(monitor, "lastPollError") is null &&
+                    Get(monitor, "cachedMapping") is null, "absent sources do not create health, mappings or errors");
+                using var late = new Producer(names[^1]);
+                poll(null);
+                Check(healthy == 1 && temperature == 61f, "late producer in last slot is delivered on next poll");
+                late.LabelsAndValues(true); // Move CPU Package to slot 1 before installing Tctl in slot 0.
+                var label = Encoding.ASCII.GetBytes("CPU (Tctl/Tdie)\0");
+                late.Writer.WriteArray(76, label, 0, label.Length);
+                late.Writer.Write(348, 75d);
+                poll(null);
+                poll(null);
+                late.Writer.Write(348, 89d);
+                poll(null);
+                Check(healthy == 4 && temperature == 89f, "same-time Tctl value stays live with stable label");
+                var suffix = Encoding.ASCII.GetBytes(" Power\0");
+                late.Writer.WriteArray(76 + label.Length - 1, suffix, 0, suffix.Length);
+                poll(null);
+                Check(healthy == 5 && temperature == 82f, "changed Tctl suffix excludes power and restores package");
+            }
+            finally { ((IDisposable)monitor).Dispose(); saved.CopyTo(names, 0); }
+        }
         using (var producer = new Producer())
         {
             var monitor = NewMonitor();

@@ -339,7 +339,8 @@ try {
     # change its default bin path. Never copy a stale/default-platform output.
     $hostDest = Join-Path $NativeBuild 'InputHost'
     New-Item -ItemType Directory -Force -Path $hostDest | Out-Null
-    & dotnet build $inputHostProj -c Release --nologo --output $hostDest
+    # Quick export verifies every portable PDB document, including JSON source generator output.
+    & dotnet build $inputHostProj -c Release --nologo --output $hostDest -p:EmitCompilerGeneratedFiles=true
     if ($LASTEXITCODE -ne 0) { throw "InputHost build failed: exit=$LASTEXITCODE" }
     # 2026-09-16 用户裁决「不需要就去掉」：原先这里会把锁定版 HIDMaestro 运行时（外部
     # Migration-Backup 里的 HIDMaestroTest 目录）的 WinRT 投影复制进 InputHost 导出 lane，

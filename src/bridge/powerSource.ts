@@ -14,7 +14,7 @@ export interface PowerSourceSnapshot {
 let sourceVersion = 0, generation = 0, nativeRevision = -1;
 let nativeMode: PowerSourceMode | null | undefined, nativeBattery: boolean | null = null;
 let suspended = false, readEpoch = 0, attemptedVersion = -1;
-type ReadyReadScope = { generation: number; suspendSerial: number; notice: number | undefined; admissionRevision: number };
+type ReadyReadScope = { generation: number; suspendSerial: number; notice: number | undefined; admissionRevision: number; publicationRevision: number | undefined };
 let readyReadScope: ReadyReadScope | null = null;
 let readInFlight: { promise: Promise<boolean>; reconcile: boolean; epoch: number; abort: AbortController } | null = null;
 const sourceMode = ref<PowerSourceMode | null>(null);
@@ -43,7 +43,8 @@ function currentReadyReadScope(scope: ReadyReadScope | null): scope is ReadyRead
   const power = getSharedPowerLifecycle();
   return !!power && power.scopeReadbackPending !== true && isUiPowerReady(power) &&
     power.generation === scope.generation && (power.suspendSerial ?? 0) === scope.suspendSerial &&
-    power.observedNotificationSequence === scope.notice && (power.admissionRevision ?? 0) === scope.admissionRevision;
+    power.observedNotificationSequence === scope.notice && (power.admissionRevision ?? 0) === scope.admissionRevision &&
+    power.publicationRevision === scope.publicationRevision;
 }
 function canReadSource(): boolean {
   // The public cache advances before all subscribers see the new scope.
@@ -167,7 +168,8 @@ export async function readPowerSourceMode(): Promise<PowerSourceMode | null> {
     const current = readyReadScope;
     // Keep the caller on the shared read only within the same physical wake.
     if (!origin || !current || origin.generation !== current.generation || origin.suspendSerial !== current.suspendSerial) return null;
-    if (origin.notice === current.notice && origin.admissionRevision === current.admissionRevision) break;
+    if (origin.notice === current.notice && origin.admissionRevision === current.admissionRevision &&
+        origin.publicationRevision === current.publicationRevision) break;
     // A waiter can reach the replacement before the queued foreground owner.
     // Share that owner's fresh read when visible; hidden readers stay passive.
     reconcile = isUiVisible();
@@ -184,6 +186,7 @@ export function startForegroundPowerSourceRefresh(onForegroundSnapshot: SourceHa
   let lifecycleKey = '';
   let notificationSequence: number | undefined;
   let admissionRevision: number | undefined;
+  let publicationRevision: number | undefined;
   const retireRead = (): void => {
     // Detach the foreground wait and shared transport before abort can reenter.
     ++visibilityEpoch; ++readEpoch;
@@ -243,15 +246,16 @@ export function startForegroundPowerSourceRefresh(onForegroundSnapshot: SourceHa
     const nextAdmissionRevision = state.admissionRevision ?? 0;
     const admissionRevoked = admissionRevision !== undefined && nextAdmissionRevision !== admissionRevision;
     const key = `${state.generation}:${blocked}:${nextSerial}`;
-    const noticeOnly = key === lifecycleKey && !admissionRevoked;
-    if (noticeOnly && notificationSequence === state.observedNotificationSequence) return;
+    const sameScope = key === lifecycleKey && !admissionRevoked;
+    if (sameScope && notificationSequence === state.observedNotificationSequence && publicationRevision === state.publicationRevision) return;
     const suspendChanged = lifecycleKey !== '' && nextSerial !== suspendSerial;
     lifecycleKey = key;
     suspendSerial = nextSerial;
     notificationSequence = state.observedNotificationSequence;
     admissionRevision = nextAdmissionRevision;
-    readyReadScope = blocked ? null : { generation: state.generation, suspendSerial, notice: notificationSequence, admissionRevision };
-    if (noticeOnly && (blocked || (!readInFlight && sourceMode.value !== null))) return;
+    publicationRevision = state.publicationRevision;
+    readyReadScope = blocked ? null : { generation: state.generation, suspendSerial, notice: notificationSequence, admissionRevision, publicationRevision };
+    if (sameScope && (blocked || (!readInFlight && sourceMode.value !== null))) return;
     // The public owner also supersedes source data cached before it subscribed.
     const generationChanged = !scopePending && state.generation !== generation;
     if (generationChanged) {
@@ -266,7 +270,7 @@ export function startForegroundPowerSourceRefresh(onForegroundSnapshot: SourceHa
     }
     if (!blocked) request();
   }, {
-    observeSuspendSerial: true, observeNotificationSequence: true,
+    observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true,
     onReadyRecheck: () => {
       if (!active || !isUiVisible() || !currentReadyReadScope(readyReadScope)) return;
       // Even a refresh of known state can invalidate the source on failure.

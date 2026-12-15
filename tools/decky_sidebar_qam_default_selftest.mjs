@@ -10,7 +10,7 @@ const patcherSource=tar('package/src/utils/patcher.ts'),navigationSource=tar('pa
 const evaluate=(text,globals={})=>{const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console:{debug(){},warn(){},error(){},info(){}},...globals});return module.exports;};
 const patcher=evaluate(patcherSource),helper=evaluate(fs.readFileSync(path.join(root,'decky-plugin/src/qamDefaultTab.ts'),'utf8'));
 const id=100019,cases=[];const check=(name,fn)=>{fn();cases.push(name);};
-function fixture({around=true}={}){
+function fixture({around=true,refuseNavigation=false}={}){
  const events=[],selections=[],connectionChecks=[];
  const enums={None:0,Main:1,QuickAccess:2},tabs={Settings:4,Friends:3,Decky:999,Notifications:0};
  const Menu=vm.runInNewContext(source+';h;',{i:enums,n:tabs,a:{Gn(){},fm:fn=>fn},m:{Pf:class{Init(){}}},p:{oy:{GamepadUIAudio:{PlayNavSound:sound=>events.push(sound)}}},c:{PN:{OpenSideMenu:'open',CloseSideMenu:'close'}},d:{y:{ReportTrackedAction:()=>{}}},g:{LN:{SetQAMFriendsChatExpanded(){}}},console:{info(){}}});
@@ -19,6 +19,10 @@ function fixture({around=true}={}){
  const Router={WindowStore:windowStore};
  const navigation=evaluate(navigationSource,{window:host,require:name=>{if(name==='../logger')return {default:class{warn(){}error(){}},__esModule:true};if(name==='../webpack')return {findModuleExport:()=>Router};throw Error('Unexpected navigation import '+name);}});
  const dfl={...patcher,...navigation,Router,replacePatch:around?patcher.replacePatch:undefined};
+ if(refuseNavigation)dfl.replacePatch=(target,...args)=>{
+  if(target===dfl.Navigation)throw Error('no Navigation replacePatch');
+  return patcher.replacePatch(target,...args);
+ };
  function addWindow({vr=false,gamepad=true,primary=false}={}){
   const w={IsAnyVRWindow:()=>vr,IsGamepadUIWindow:()=>gamepad};w.MenuStore=new Menu(w);
   // Emulate Steam's actual immutable own MobX bound action; leave it intact throughout.
@@ -38,6 +42,171 @@ check('native main-menu toggle retains its original selected tab and sound count
 check('explicit false toggle neither opens nor selects',()=>{const f=fixture();f.menu.ToggleSideMenu(2,false);assert.equal(f.menu.GetOpenSideMenu(),0);assert.equal(f.selections.length,0);f.h.dispose();});
 check('explicit true toggle opens once and repeated true does not steal active navigation',()=>{const f=fixture();f.menu.ToggleSideMenu(2,true);f.menu.OpenQuickAccessMenu(3,false);const n=f.selections.length;f.menu.ToggleSideMenu(2,true);assert.equal(f.menu.GetQuickAccessTab(),3);assert.equal(f.selections.length,n);assert.deepEqual(f.events,['open']);f.h.dispose();});
 check('generic Decky Navigation OpenSideMenu selects console once before opening',()=>{const f=fixture();f.dfl.Navigation.OpenSideMenu(2);assert.equal(f.menu.GetQuickAccessTab(),id);assert.equal(f.menu.GetOpenSideMenu(),2);assert.deepEqual(f.selections,[[id,false]]);f.h.dispose();});
+check('Navigation chooses the tab on the same window that receives the opening during focus handoff',()=>{
+ const f=fixture(),overlay=f.addWindow();let reads=0;
+ f.host.SteamUIStore.GetFocusedWindowInstance=()=>++reads===1?overlay:f.main;
+ f.focus(overlay);
+ try{
+  f.dfl.Navigation.OpenSideMenu(2);
+  assert.deepEqual([reads,overlay.MenuStore.GetOpenSideMenu(),overlay.MenuStore.GetQuickAccessTab(),f.menu.GetOpenSideMenu(),f.menu.GetQuickAccessTab()],[1,2,id,0,4]);
+  assert.deepEqual(f.selections,[[id,false]]);assert.deepEqual(f.events,['open']);
+  assert.equal(f.connectionChecks.length,1);assert.equal(f.connectionChecks[0].menu,2);
+ }finally{f.h.dispose();}
+});
+check('explicit Navigation destinations require only the Decky focus lookup',()=>{
+ const f=fixture();let reads=0;
+ f.host.SteamUIStore.GetFocusedWindowInstance=()=>{reads++;return f.main;};
+ try{
+  f.dfl.Navigation.OpenSideMenu(1);
+  f.dfl.Navigation.OpenQuickAccessMenu(5);
+  assert.equal(reads,2);assert.deepEqual(f.selections,[[5]]);assert.equal(f.menu.GetQuickAccessTab(),5);
+  assert.equal(f.connectionChecks.length,1);
+ }finally{f.h.dispose();}
+});
+check('a failed route cannot select the next independent direct opening',()=>{
+ const f=fixture(),patch=f.dfl.Navigation.OpenSideMenu.__deckyPatch,original=patch.original;
+ const failure=Error('navigation failed');patch.original=()=>{throw failure;};
+ try{
+  assert.throws(()=>f.dfl.Navigation.OpenSideMenu(2),error=>error===failure);
+  assert.equal(f.selections.length,0);assert.equal(f.connectionChecks.length,0);
+  f.menu.OpenSideMenu(2);
+  assert.equal(f.menu.GetQuickAccessTab(),4);assert.equal(f.connectionChecks.length,1);
+ }finally{patch.original=original;f.h.dispose();}
+});
+check('nested generic openings keep separate ownership and direct openings stay native',()=>{
+ const f=fixture(),other=f.addWindow();let nested=false;
+ f.host.SteamUIStore.GetFocusedWindowInstance=()=>{
+  if(nested)return other;
+  nested=true;f.dfl.Navigation.OpenSideMenu(2);return f.main;
+ };
+ try{
+  f.dfl.Navigation.OpenSideMenu(2);
+  assert.equal(f.menu.GetQuickAccessTab(),id);assert.equal(other.MenuStore.GetQuickAccessTab(),id);
+  assert.equal(f.connectionChecks.length,2);assert.deepEqual(f.events,['open','open']);
+  f.menu.CloseSideMenus();f.menu.OpenQuickAccessMenu(5);
+  assert.equal(f.menu.GetQuickAccessTab(),5);
+ }finally{f.h.dispose();}
+});
+check('an explicit native tab opened while focus resolves cannot consume the outer request',()=>{
+ const f=fixture(),other=f.addWindow();let nested=false;
+ f.host.SteamUIStore.GetFocusedWindowInstance=()=>{
+  if(nested)return other;
+  nested=true;f.dfl.Navigation.OpenQuickAccessMenu(5);return f.main;
+ };
+ try{
+  f.dfl.Navigation.OpenSideMenu(2);
+  assert.deepEqual([other.MenuStore.GetQuickAccessTab(),f.menu.GetQuickAccessTab()],[5,id]);
+  assert.deepEqual(f.selections,[[5],[id,false]]);
+  assert.equal(f.connectionChecks.length,2);assert.deepEqual(f.events,['open','open']);
+ }finally{f.h.dispose();}
+});
+for(const action of ['performance','main','side'])check('direct '+action+' while resolving focus cannot consume a Decky opening',()=>{
+ const f=fixture(),other=f.addWindow();let reads=0;
+ const resolve=()=>{
+  ++reads;
+  if(action==='performance')other.MenuStore.OpenQuickAccessMenu(5);
+  else other.MenuStore.OpenSideMenu(action==='main'?1:2);
+  return f.main;
+ };
+ f.host.SteamUIStore.GetFocusedWindowInstance=resolve;
+ try{
+  f.dfl.Navigation.OpenSideMenu(2);
+  assert.deepEqual([other.MenuStore.GetQuickAccessTab(),f.menu.GetQuickAccessTab()],[action==='performance'?5:4,id]);
+  assert.equal(reads,1);assert.equal(f.host.SteamUIStore.GetFocusedWindowInstance,resolve);
+  assert.equal(other.MenuStore.GetOpenSideMenu(),action==='main'?1:2);assert.equal(f.menu.GetOpenSideMenu(),2);
+  assert.deepEqual(f.events,['open','open']);
+  assert.equal(f.connectionChecks.length,action==='main'?1:2);
+ }finally{f.h.dispose();}
+});
+for(const inherited of [false,true])check('successive Decky navigation reads focus once and restores the '+(inherited?'inherited':'own')+' resolver',()=>{
+ const f=fixture(),overlay=f.addWindow();let reads=0,selected=f.main;
+ const resolve=function(){++reads;assert.equal(this,f.host.SteamUIStore);return selected;};
+ const source={GetFocusedWindowInstance:resolve};
+ const store=f.host.SteamUIStore=inherited?Object.create(source):source;
+ try{
+  for(let i=0;i<100;i++){
+   selected=i%2?f.main:overlay;f.focus(selected);
+   f.dfl.Navigation.OpenSideMenu(2);
+   assert.equal(selected.MenuStore.GetQuickAccessTab(),id);
+   assert.equal(selected.MenuStore.GetOpenSideMenu(),2);
+   assert.equal(f.connectionChecks.length,i+1);
+   assert.equal(store.GetFocusedWindowInstance,resolve);
+   assert.equal(Object.hasOwn(store,'GetFocusedWindowInstance'),!inherited);
+   selected.MenuStore.CloseSideMenus();selected.MenuStore.OpenQuickAccessMenu(4,false);
+  }
+  assert.equal(reads,100);assert.equal(f.events.length,200);
+ }finally{f.h.dispose();}
+});
+check('an internal focus lookup cannot reserve the navigation for its own direct native call',()=>{
+ const f=fixture(),other=f.addWindow(),store=f.host.SteamUIStore;
+ let reads=0;
+ const resolve=function(){
+  if(++reads===2)return other;
+  this.GetFocusedWindowInstance().MenuStore.OpenQuickAccessMenu(5);
+  return f.main;
+ };
+ store.GetFocusedWindowInstance=resolve;
+ try{
+  f.dfl.Navigation.OpenSideMenu(2);
+  assert.deepEqual([reads,other.MenuStore.GetQuickAccessTab(),f.menu.GetQuickAccessTab()],[2,5,id]);
+  assert.equal(store.GetFocusedWindowInstance,resolve);
+  assert.deepEqual(f.events,['open','open']);assert.equal(f.connectionChecks.length,2);
+ }finally{f.h.dispose();}
+});
+check('a throwing focus resolver preserves Decky fallback and never leaves an observation',()=>{
+ const f=fixture(),other=f.addWindow();let calls=0;
+ const resolve=()=>{++calls;other.MenuStore.OpenQuickAccessMenu(5);throw Error('focus unavailable');};
+ f.host.SteamUIStore.GetFocusedWindowInstance=resolve;
+ try{
+  f.dfl.Navigation.OpenSideMenu(2);
+  assert.equal(f.host.SteamUIStore.GetFocusedWindowInstance,resolve);
+  assert.deepEqual([calls,other.MenuStore.GetQuickAccessTab(),f.menu.GetQuickAccessTab()],[1,5,id]);
+  assert.deepEqual(f.events,['open','open']);assert.equal(f.connectionChecks.length,2);
+ }finally{f.h.dispose();}
+});
+check('an immutable resolver never selects the old window when focus changes',()=>{
+ const f=fixture(),other=f.addWindow();let calls=0;
+ const resolve=()=>++calls===1?other:f.main;
+ Object.defineProperty(f.host.SteamUIStore,'GetFocusedWindowInstance',{value:resolve,writable:false,configurable:false});
+ try{
+  f.dfl.Navigation.OpenSideMenu(2);
+  assert.equal(f.host.SteamUIStore.GetFocusedWindowInstance,resolve);
+  assert.equal(other.MenuStore.GetQuickAccessTab(),other.MenuStore.GetOpenSideMenu()===2?id:4);
+  assert.deepEqual(f.events,['open']);assert.equal(f.connectionChecks.length,1);
+  f.menu.CloseSideMenus();f.dfl.Navigation.OpenSideMenu(2);
+  assert.equal(f.menu.GetQuickAccessTab(),id);
+ }finally{f.h.dispose();}
+});
+check('a foreign Decky resolver patch added during focus survives return and unload',()=>{
+ const f=fixture(),store=f.host.SteamUIStore;
+ let foreign,seen=0;
+ const resolve=()=>{
+  if(!foreign)foreign=patcher.afterPatch(store,'GetFocusedWindowInstance',(_args,receiver)=>{seen++;return receiver;});
+  return f.main;
+ };
+ store.GetFocusedWindowInstance=resolve;
+ try{
+  f.dfl.Navigation.OpenSideMenu(2);
+  assert.equal(f.menu.GetQuickAccessTab(),id);assert.equal(foreign.original,resolve);
+  f.h.dispose();assert.equal(store.GetFocusedWindowInstance(),f.main);assert.equal(seen,1);
+ }finally{f.h.dispose();foreign?.unpatch();}
+ assert.equal(store.GetFocusedWindowInstance,resolve);
+});
+check('unload during focus resolution leaves the in-flight Steam navigation intact',()=>{
+ const f=fixture();
+ f.host.SteamUIStore.GetFocusedWindowInstance=()=>{f.h.dispose();return f.main;};
+ f.dfl.Navigation.OpenSideMenu(2);
+ assert.equal(f.menu.GetOpenSideMenu(),2);assert.equal(f.menu.GetQuickAccessTab(),4);
+ assert.equal(f.connectionChecks.length,0);assert.equal(f.selections.length,0);
+});
+for(const options of [{around:false},{refuseNavigation:true}])check('partial patch APIs retain the navigation fallback '+JSON.stringify(options),()=>{
+ const f=fixture(options);
+ try{
+  assert.equal(f.h.active,true);f.dfl.Navigation.OpenSideMenu(2);
+  assert.equal(f.menu.GetQuickAccessTab(),id);assert.equal(f.menu.GetOpenSideMenu(),2);
+  assert.deepEqual(f.events,['open']);assert.equal(f.connectionChecks.length,options.around===false?0:1);
+ }finally{f.h.dispose();}
+});
 check('Decky Navigation opening the default Decky entry goes directly to console',()=>{const f=fixture();f.dfl.Navigation.OpenQuickAccessMenu(999);assert.equal(f.menu.GetQuickAccessTab(),id);assert.equal(f.menu.GetOpenSideMenu(),2);assert.deepEqual(f.selections,[[id]]);f.h.dispose();});
 check('Decky Navigation with no requested tab defaults to console',()=>{const f=fixture();f.dfl.Navigation.OpenQuickAccessMenu();assert.equal(f.menu.GetQuickAccessTab(),id);assert.equal(f.menu.GetOpenSideMenu(),2);f.h.dispose();});
 check('explicit native Navigation target such as notifications or performance is retained',()=>{for(const key of [0,3,4,5,6,7,90001]){const f=fixture();f.dfl.Navigation.OpenQuickAccessMenu(key);assert.equal(f.menu.GetQuickAccessTab(),key);assert.equal(f.menu.GetOpenSideMenu(),2);f.h.dispose();}});

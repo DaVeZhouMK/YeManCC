@@ -87,11 +87,13 @@ const mocks = {
         return structuredClone(f.oemCatalog ?? { schemaVersion: 1, deviceClass: 'unsupported', supported: false, keys: [] });
       }
       if (method === 'power.lifecycle') {
-        if (window.__fixture.powerReadUnavailable) throw new Error('Lost public power read');
+        const f = window.__fixture;
+        if (f.powerReadUnavailable && options?.signal !== f.shortcutReadSignal) throw new Error('Lost shared reconcile read');
         return structuredClone(window.__fixture.power);
       }
       if (method === 'input.shortcutRuntime.get') {
         const f = window.__fixture;
+        f.shortcutReadSignal = options?.signal;
         const reply = { active: false, persona: 'disabled', virtualEnabled: false, gyroEnabled: false, ...f.shortcut };
         if (f.dropShortcut) {
           f.dropShortcut = false;
@@ -165,8 +167,9 @@ const entry = `
   import { externalControllerPriorityPresentation, virtualOutputPresentation } from './src/bridge/virtualOutputStatus';
   import { notifyOverride } from '@/bridge/gameInputOverride';
   ${shortcutPowerOnly || priorityPowerOnly ? `import { onInputShortcutRuntime } from './src/bridge/inputShortcutRuntimeState';
-  import { onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile } from './src/bridge/powerLifecycleState';
-  window.__observeShortcut = () => onInputShortcutRuntime(value => { window.__fixture.observedShortcut = value; });
+  import { getSharedPowerLifecycleDiagnostics, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile } from './src/bridge/powerLifecycleState';
+  window.__observeShortcut = listener => onInputShortcutRuntime(value => { window.__fixture.observedShortcut = value; listener?.(value); });
+  window.__sharedPowerReads = () => getSharedPowerLifecycleDiagnostics().counters.readStarted ?? 0;
   window.__confirmPower = () => requestSharedPowerLifecycleReconcile('shortcut-foreground');` : ''}
   const settings = normalizeSettings({ input: {
     revision: 7,
@@ -331,13 +334,47 @@ try {
   } else if (shortcutPowerOnly) {
     const reads=()=>page.evaluate(()=>window.__fixture.requests.filter(method=>method==='input.shortcutRuntime.get').length);
     const activePersona=()=>page.locator('.persona-btn.active').textContent();
-    const powerReads=()=>page.evaluate(()=>window.__fixture.requests.filter(method=>method==='power.lifecycle').length);
+    const powerReads=()=>page.evaluate(()=>window.__sharedPowerReads());
     const power=patch=>page.evaluate(patch=>{
       const f=window.__fixture;Object.assign(f.power,patch);
       window.__emit('power.lifecycleChanged',structuredClone(f.power));
     },patch);
     await page.waitForFunction(()=>window.__fixture.requests.includes('input.shortcutRuntime.get'));
     await page.evaluate(()=>{window.__offShortcut=window.__observeShortcut();});
+    if (process.argv.includes('--shortcut-late-notice')) {
+      await page.evaluate(()=>{
+        const f=window.__fixture;
+        f.powerReadUnavailable=false;
+        f.heldShortcutReturned=false;
+        f.releaseShortcut=null;
+        f.holdShortcut=true;
+        f.shortcut={active:true,persona:'elite',virtualEnabled:true,gyroEnabled:false};
+        window.__offLateShortcut=window.__observeShortcut(value=>{
+          if(value?.persona==='elite')f.sawRetiredShortcut=true;
+        });
+        delete f.sawRetiredShortcut;
+        window.__emit('input.shortcutRuntime',f.shortcut);
+      });
+      await page.waitForFunction(()=>typeof window.__fixture.releaseShortcut==='function');
+      await page.evaluate(()=>{
+        const f=window.__fixture;
+        Object.assign(f.power,{phase:'suspended',hardwareWritesAllowed:false,suspendSerial:8,observedNotificationSequence:21,publicationRevision:21});
+        f.releaseShortcut();
+      });
+      await page.waitForFunction(()=>window.__fixture.heldShortcutReturned===true);
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      assert.equal(await page.evaluate(()=>window.__fixture.sawRetiredShortcut),undefined,'late Native runtime must stay hidden while sleep broadcast is pending');
+      assert.equal(await activePersona(),'SteamDeck');
+      await page.evaluate(()=>{window.__fixture.shortcut={active:true,persona:'dualsense-edge',virtualEnabled:true,gyroEnabled:false};});
+      await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:22,publicationRevision:22});
+      await page.waitForFunction(()=>window.__fixture.observedShortcut?.persona==='dualsense-edge');
+      await page.evaluate(()=>window.__offLateShortcut());
+      assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
+      await page.evaluate(()=>{window.__unmount();window.__offShortcut();window.__offQueuedPowerProbe();});
+      assert.equal(await page.evaluate(()=>window.__fixture.events['input.shortcutRuntime'].size),0);
+      assert.deepEqual(errors,[]);
+      console.log(JSON.stringify({status:'PASS',cases:['late-sleep-notice-rejects-retired-shortcut-and-wake-recovers'],hardwareCalls:0}));
+    } else {
     const initial=await reads();
     await page.evaluate(()=>{
       const f=window.__fixture;f.holdShortcut=true;
@@ -404,7 +441,7 @@ try {
     const confirmDuringRead=async()=>{
       const before=await powerReads();
       await page.evaluate(()=>window.__confirmPower());
-      await page.waitForFunction(count=>window.__fixture.requests.filter(method=>method==='power.lifecycle').length>count,before);
+      await page.waitForFunction(count=>window.__sharedPowerReads()>count,before);
     };
     await confirmDuringRead();
     await page.evaluate(()=>{const f=window.__fixture;f.dropShortcut=true;const expire=f.expireShortcut;f.expireShortcut=null;expire();});
@@ -418,7 +455,7 @@ try {
     assert.equal(await reads(),initial+15,'an independent confirmation after the failed retry remains eligible');
     await page.evaluate(()=>{window.__fixture.queueShortcutOnConfirmation=true;window.__confirmPower();});
     await page.waitForFunction(()=>window.__fixture.observedShortcut?.persona==='elite',null,{timeout:2000})
-      .catch(()=>assert.fail('same-fanout confirmation must repair the queued shortcut read even when subsequent public reads fail'));
+      .catch(()=>assert.fail('same-fanout confirmation must repair the queued shortcut read even when subsequent shared reconciliation reads fail'));
     assert.equal(await reads(),initial+17,'queued shortcut confirmation permits exactly one repair');
     assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
     assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.filter(method=>method==='input.shortcutRuntime.clear')),[]);
@@ -426,6 +463,7 @@ try {
     assert.equal(await page.evaluate(()=>window.__fixture.events['input.shortcutRuntime'].size),0);
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({status:'PASS',cases:['single-read-for-page-and-shared-observer','same-scope-ready-repairs-failed-read','old-reply-cannot-replace-current-runtime','same-scope-ready-repairs-incomplete-read','failed-retry-does-not-loop','later-confirmation-still-recovers','new-native-notice-rearms-one-confirmation','lost-runtime-reply-expires-and-uses-retained-confirmation','pending-retry-does-not-chain-another-retry','independent-confirmation-recovers-after-retry','same-fanout-confirmation-survives-queued-read','last-observer-releases-listener'],initialReads:initial,totalReads:await reads(),hardwareCalls:0}));
+    }
   } else {
   if (!frontendIsolationOnly) {
   await checked(false);assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);

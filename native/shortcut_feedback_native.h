@@ -30,7 +30,8 @@ static void nativeShortcutFeedback(const std::string& action,const char* state,c
         (void)gamepadSerialTryPostEvent("input.shortcutFeedback",result,power,revision);
     } catch (...) {} // An unavailable notification must not replay an action.
 }
-static void nativeShortcutFeedbackFromResult(const std::string& event,const json& data) {
+static void nativeShortcutFeedbackFromResult(const std::string& event,const json& data,
+    unsigned long long revision) {
     if(!data.is_object()||!data.contains("ok")||!data["ok"].is_boolean())return;
     const bool ok=data["ok"].get<bool>();
     if(event=="gamepad.brightness") {
@@ -40,10 +41,10 @@ static void nativeShortcutFeedbackFromResult(const std::string& event,const json
             const int value=data["value"].get<int>();
             const bool remembered=!data.contains("preferenceSaved") || data["preferenceSaved"]==true;
             nativeShortcutFeedback("display.brightnessAdjust",remembered?"applied":"pending","亮度",
-                "亮度已调整为 "+std::to_string(value)+(remembered?"%。":"%，但开机全局偏好未保存。"),{{"text",std::to_string(value)+"%"},{"number",value},{"unit","%"}},0,0,scope);
+                "亮度已调整为 "+std::to_string(value)+(remembered?"%。":"%，但开机全局偏好未保存。"),{{"text",std::to_string(value)+"%"},{"number",value},{"unit","%"}},0,revision,scope);
         } else if(data.value("planValueSaved",json(false))==true) {
-            nativeShortcutFeedback("display.brightnessAdjust","pending","亮度","亮度已保存到电源计划，当前生效尚未确认。",json::object(),0,0,scope);
-        } else nativeShortcutFeedback("display.brightnessAdjust","failed","亮度","亮度未确认调整，请检查当前电源方案和显示设备。",json::object(),0,0,scope);
+            nativeShortcutFeedback("display.brightnessAdjust","pending","亮度","亮度已保存到电源计划，当前生效尚未确认。",json::object(),0,revision,scope);
+        } else nativeShortcutFeedback("display.brightnessAdjust","failed","亮度","亮度未确认调整，请检查当前电源方案和显示设备。",json::object(),0,revision,scope);
     }
     // Automatic mouse policy transitions use the existing pop-up notice carrier.
 }

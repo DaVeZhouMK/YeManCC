@@ -119,6 +119,8 @@ inline TrackedSourceScopes trackedSourceScopesImpl(const Lines& lines,
     std::array<std::map<std::uint32_t,std::conditional_t<byteLines,ByteBinding,Binding>>,2> bindings;
     std::array<bool,2> removed{};
     std::array<std::map<std::pair<std::uint32_t,std::uint32_t>,TrackedProcessRow>,2> live;
+    // Until a running-list removal separates the inventories, live[1] owns both.
+    bool sharedInventory=true;
     std::optional<std::string> selectedPathKey;
     unsigned scanned=0;
     for(const auto& line:lines){
@@ -134,13 +136,22 @@ inline TrackedSourceScopes trackedSourceScopesImpl(const Lines& lines,
                 if(result.inventories[i].complete)live[i].clear();
                 if(bind)bindings[i].clear();
             }
+            sharedInventory=result.inventories[0].complete&&result.inventories[1].complete;
             removed.fill(false);continue;
         }
         if(remove){
             const auto end=text.find(" from running list",7);std::uint32_t app=0;
             if(end!=std::string_view::npos&&appId(text.substr(7,end-7),app)){
-                if(result.inventories[0].complete)
+                if(sharedInventory){
+                    const auto first=live[1].lower_bound({app,0});
+                    if(first!=live[1].end()&&first->first.first==app){
+                        for(const auto& entry:live[1])
+                            if(entry.first.first!=app)live[0].insert(live[0].end(),entry);
+                        sharedInventory=false;
+                    }
+                }else if(result.inventories[0].complete){
                     for(auto i=live[0].begin();i!=live[0].end();)if(i->first.first==app)i=live[0].erase(i);else ++i;
+                }
                 if(bind&&bindings[0].erase(app))removed[0]=true;
             }
             continue;
@@ -157,9 +168,10 @@ inline TrackedSourceScopes trackedSourceScopesImpl(const Lines& lines,
         const auto key=std::make_pair(app,static_cast<std::uint32_t>(pid));
         if(drop){
             for(std::size_t i=0;i<2;++i){
-                if(result.inventories[i].complete)live[i].erase(key);
+                if((i||!sharedInventory)&&result.inventories[i].complete)live[i].erase(key);
                 if(bind&&pid==selectedPid&&bindings[i].erase(app))removed[i]=true;
             }
+            if(live[1].empty()&&result.inventories[1].complete&&result.inventories[0].complete)sharedInventory=true;
             continue;
         }
         constexpr std::string_view marker=" as a tracked process ";if(action.compare(end,marker.size(),marker)!=0)continue;
@@ -189,7 +201,7 @@ inline TrackedSourceScopes trackedSourceScopesImpl(const Lines& lines,
         if(decoded.fullGameIdKnown)decoded.fullGameId=full;
         // Each scope computes its own conflict before the final consumer takes the row.
         const std::size_t lastScope=result.inventories[1].complete?1:0;
-        for(std::size_t i=0;i<=lastScope;++i){
+        for(std::size_t i=sharedInventory?1:0;i<=lastScope;++i){
             if(!result.inventories[i].complete)continue;
             auto& entries=live[i];
             const auto previous=entries.lower_bound(key);
@@ -209,6 +221,10 @@ inline TrackedSourceScopes trackedSourceScopesImpl(const Lines& lines,
             if(entries.size()>32){result.inventories[i].complete=false;
                 result.inventories[i].reason="steam-tracker-live-process-limit";entries.clear();}
         }
+        if(sharedInventory&&!result.inventories[1].complete){
+            result.inventories[0]=result.inventories[1];
+            sharedInventory=false;
+        }
         if(!bind&&!result.inventories[0].complete&&!result.inventories[1].complete)return result;
     }
     for(std::size_t i=0;i<2;++i){
@@ -226,6 +242,7 @@ inline TrackedSourceScopes trackedSourceScopesImpl(const Lines& lines,
             for(auto& item:live[i])rows.push_back(std::move(item.second));
         }
     }
+    if(sharedInventory)result.inventories[0]=result.inventories[1];
     return result;
 }
 inline TrackedSourceScopes trackedSourceScopes(const std::vector<std::string>& lines,

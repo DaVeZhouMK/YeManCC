@@ -24,8 +24,22 @@ struct ModelRecipe {
 };
 inline std::string field(const std::string& value){return std::to_string(value.size())+":"+value;}
 inline std::string fingerprint(const ModelRecipe& recipe) {
-    return field(recipe.deviceClass)+field(recipe.gyroMatrixId)+field(recipe.accelMatrixId)+
-        field(probe::canonical(recipe.gyroSha256))+field(probe::canonical(recipe.accelSha256))+"model-native-v1";
+    std::string key;
+    // Allow room for five length prefixes and the format suffix.
+    key.reserve(recipe.deviceClass.size()+recipe.gyroMatrixId.size()+recipe.accelMatrixId.size()+
+        recipe.gyroSha256.size()+recipe.accelSha256.size()+48);
+    const auto appendField=[&](const std::string& value) {
+        key+=std::to_string(value.size());
+        key+=':';
+        key+=value;
+    };
+    appendField(recipe.deviceClass);
+    appendField(recipe.gyroMatrixId);
+    appendField(recipe.accelMatrixId);
+    appendField(probe::canonical(recipe.gyroSha256));
+    appendField(probe::canonical(recipe.accelSha256));
+    key+="model-native-v1";
+    return key;
 }
 struct Source {
     inventory::Kind kind=inventory::Kind::Gyro;

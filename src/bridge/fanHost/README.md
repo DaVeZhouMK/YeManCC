@@ -86,3 +86,11 @@ sourceFanMode 的收据由 ../fanApi.ts 校验完整布尔字段及 sourceFanGen
 ## 用户控制意图与自动开启准入（2026-11-04）
 用户授权自动开启与手动点击共用原安全恢复通道；当前支持路线不以保存Version/EC附加值否决同机。首个PID-less曲线/预设保持原意图/截止并绑定确切startup进程；本地Suspended也查远端终态。Host恢复成功仍须最终原生可写，不把Host Ready或路线controlReady当写成功。原五消费者46/92/167断言/34/43软件通过，物理未验收；页面pending→侧栏明确OFF的取消门仍待分层，不改重复ON合并。详见[本轮实际正反证据](G:/YeManCC-Work/Testing/YMCC/Evidence/Fan-AfterSleep-FirstEnable-20261104/admission-forward-reverse/REPORT.zh-CN.md)。
 <!-- /FAN-CONTROL-INTENT-ADMISSION-20261104 -->
+
+## ROG 重启后风扇无法启用（2026-12-12）
+
+正式启动经 `app.prepareFormalFanSession` 准备当前用户的会话目录和令牌。当前用户拥有的对象若仅带额外的继承允许项，按 `native/fan_session_acl.h` 的条件修复。拒绝时 `fan-lifecycle.log` 写入 `fan-session-acl-refused`，查看同次启动的 `object`、`reason`、`ownerClass` 和写入进程创建时间。
+
+现场初次和重启后的 Native 磁盘哈希匹配正式 0.0.47。重启包记录了 Host 在正式会话权限检查处退出。后续包的 Native 磁盘哈希匹配 0.0.47 权限修复测试包，仍记录 `FAN_SESSION_ACL_FOREIGN_OWNER`。同一错误码覆盖两种情况，一是对象所有者不在可信集合，二是对象由 SYSTEM 或 Administrators 拥有且需要修复继承权限。定位仍需要该次拒绝的对象及所有者类别。045 和 046 的 ASUS 专用会话代码及两个 ACL 校验方法一致，故障首发版本仍待同机证据确认。
+
+正式 0.0.49-1 安装包已核验包含权限准备调用及细分诊断字段。用受影响 ROG 的常用 Windows 账号复测后，先用导出清单定位本次启动，再关联 `fan-lifecycle.log` 的拒绝记录与 `fan-api.log` 的启用结果。旧包如果缺少 `ownerClass`，保留未知。按新回执确定修复分支，真机验收覆盖重启后启用、实际控扇和交还 OEM。历史比对和回归见[复核报告](G:/YeManCC-Work/Testing/YMCC/Evidence/FanAclPrepare-ROGRecheck-20261212/REPORT.zh-CN.md)。

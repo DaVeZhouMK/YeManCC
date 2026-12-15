@@ -3,6 +3,16 @@
 #include <iostream>
 using namespace ymcc::huddrag;
 int main(){nlohmann::json cases=nlohmann::json::array();bool ok=true;auto check=[&](const char* n,bool b){cases.push_back({{"name",n},{"ok",b}});ok&=b;};
+const nlohmann::json originalPower={{"powerScope",{1,2,3}},{"powerPublicationRevision",7}};
+check("gesture retains its original power publication",sameGesturePowerPublication(originalPower,originalPower));
+auto laterPower=originalPower;laterPower["powerPublicationRevision"]=8;
+check("same sleep scope cannot reauthorize an earlier gesture",!sameGesturePowerPublication(originalPower,laterPower));
+laterPower=originalPower;laterPower["powerScope"][2]=4;
+check("new sleep notification denies an earlier gesture",!sameGesturePowerPublication(originalPower,laterPower));
+laterPower=originalPower;laterPower.erase("powerPublicationRevision");
+check("missing publication cannot authorize a gesture",!sameGesturePowerPublication(laterPower,originalPower)&&!sameGesturePowerPublication(laterPower,laterPower));
+laterPower=originalPower;laterPower["powerPublicationRevision"]=7.0;
+check("malformed publication does not compare equal",!sameGesturePowerPublication(originalPower,laterPower));
 for(bool touch:{false,true}){
  Gesture g;check("mouse/touch are draggable by default",!g.position.locked&&g.begin(1,touch,25,30,12,12,100));
  check("jitter does not move",!g.move(1,28,33,0,0,500,300).moved&&!g.dragging());

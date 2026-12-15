@@ -2,9 +2,20 @@
 // gate, cache admission and both carrier producers must progress from native ticks.
 // No CPU sampling, hardware, external process, game or installed runtime touched.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-const root=process.cwd(),req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),out=path.resolve(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/desktop-output-20261011');
-const b=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorAppliedTdp.ts';export * from './src/bridge/steamHudRelay.ts';export * from './src/bridge/desktopHudOwner.ts';export * from './src/bridge/monitorHudModel.ts';export {createMonitorDataHub} from './src/bridge/monitorData.ts'`},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert-native-for-cache-admission',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>a.importer.endsWith('monitorData.ts')?{path:a.path,namespace:'fake'}:null);b.onLoad({filter:/.*/,namespace:'fake'},a=>({loader:'ts',contents:a.path==='./ipc'?'export async function invoke(){throw Error("Native I/O forbidden")}':'export const fs={async readTextFile(){throw Error("File I/O forbidden")}}'}));}}]});
-const file=path.join(out,'background-clock-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);const m=await import('file:///'+file.replaceAll('\\','/')+'?'+Date.now());const cases=[],check=(n,f)=>{f();cases.push(n)},flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
+import {withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+const args=process.argv.slice(2);
+assert(!args.length||args.length===2&&args[0]==='--out-dir'&&args[1],'Expected --out-dir <fresh directory>');
+if(args.length)await withFreshFixtureOutput(args[1],run);
+else await run();
+
+async function run(out){
+const root=process.cwd(),req=createRequire(path.join(root,'package.json')),{build}=req('esbuild');
+const b=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorAppliedTdp.ts';export * from './src/bridge/steamHudRelay.ts';export * from './src/bridge/desktopHudOwner.ts';export * from './src/bridge/monitorHudModel.ts';export {createMonitorDataHub} from './src/bridge/monitorData.ts'`},bundle:true,platform:'node',format:'cjs',write:false,plugins:[{name:'inert-native-for-cache-admission',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>a.importer.endsWith('monitorData.ts')?{path:a.path,namespace:'fake'}:null);b.onLoad({filter:/.*/,namespace:'fake'},a=>({loader:'ts',contents:a.path==='./ipc'?'export function on(){return ()=>{}} export async function invoke(){throw Error("Native I/O forbidden")}':'export const fs={async readTextFile(){throw Error("File I/O forbidden")}}'}));}}]});
+const mod={exports:{}};
+new Function('module','exports','require',b.outputFiles[0].text)(mod,mod.exports,req);
+const m=mod.exports;
+const cases=[],check=(n,f)=>{f();cases.push(n)},flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
 {
  let now=0;const timers=new Map(),values=[];let id=0;const f=m.createLatestDisplayFeed(0,{now:()=>now,key:String,setTimer:(fn,ms)=>{timers.set(++id,{fn,ms});return id},clearTimer:id=>timers.delete(id)});const off=f.subscribe(v=>values.push(v));f.push(1);now=1000;f.advance();
  check('Latest display gate flushes on a native heartbeat even if the browser callback is never executed',()=>{assert.deepEqual(values,[0,1]);assert.equal(timers.size,0)});
@@ -37,10 +48,29 @@ const file=path.join(out,'background-clock-under-test.mjs');fs.writeFileSync(fil
  for(let i=0;i<10;i++){now+=1000;owner.advance();await flush();}
  check('Desktop data/deadman refresh uses native ticks, with no browser refresh timer and one shared demand',()=>{assert.equal(frames.length,11);assert.equal(acquired,1);assert.equal(timers.size,0)});await owner.dispose();assert.equal(acquired,0);
 }
-const native=fs.readFileSync('native/main.cpp','utf8');const start=native.indexOf('static void monitorHudPulseTick()'),end=native.indexOf('static ymcc::desktophud::Carrier',start),clock=native.slice(start,end);
-check('Native display clock reads ONLY cached monitorSnapshotServeFn and has no sensor/process enumeration API',()=>{assert(clock.includes('monitorSnapshotServeFn()'));assert(!/monitorReadHWiNFO|CreateToolhelp32Snapshot|ShellExecute|CreateProcess/.test(clock));assert(clock.includes('KillTimer'));assert(clock.includes('g_monitorHudPulseDeadline'))});
+const native=fs.readFileSync('native/main.cpp','utf8');
+function definition(signature){
+ const start=native.indexOf(signature+' {');
+ assert(start>=0,'Missing '+signature);
+ const end=native.indexOf('\n}',start);
+ assert(end>start,'Incomplete '+signature);
+ return native.slice(start,end+2);
+}
+const tick=definition('static void monitorHudPulseTick()');
+const current=definition('static bool monitorHudPulseCurrent()');
+const retire=definition('static void monitorHudPulseRetire(bool expired=false)');
+check('Native HUD tick reads the compact cache between two lease checks',()=>{
+ const read=tick.indexOf('monitorSnapshotServeFn(true)');
+ assert(read>0&&tick.slice(0,read).includes('!monitorHudPulseCurrent()')&&tick.slice(read).includes('!monitorHudPulseCurrent()'));
+ assert(!/monitorReadHWiNFO|CreateToolhelp32Snapshot|ShellExecute|CreateProcess/.test(tick+current+retire));
+ assert(current.includes('GetTickCount64()>=g_monitorHudPulseDeadline')&&current.includes('monitorHudPulseRetire(true)'));
+ assert(retire.includes('KillTimer(g_hwnd,MONITOR_HUD_PULSE_TIMER_ID)'));
+});
 const entry=fs.readFileSync('src/monitorHudOutputEntry.ts','utf8');check('Dedicated HUD document has no main App/router/scheduler/hardware acquisition import',()=>{
  const imports=Array.from(entry.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g),match=>match[1]);
  assert(imports.length>0);assert(!imports.some(module=>/(?:^|\/)(?:App(?:\.vue)?|router|scheduler|monitorData|yeman)(?:[.\/]|$)/.test(module)));
 });
-const report={passed:cases.length,cases,scope:'Exact production admission/feed/carrier functions with inert native calls and NO executed browser timer callbacks. Native cache-only clock statically checked. Actual minimized main-WebView integration still requires runtime acceptance; no CPU measurement.'};fs.writeFileSync(path.join(out,'BACKGROUND-CLOCK-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+const report={passed:cases.length,cases,scope:'Exact production admission/feed/carrier functions with inert native calls and NO executed browser timer callbacks. Native cache-only clock statically checked. Actual minimized main-WebView integration still requires runtime acceptance; no CPU measurement.'};
+if(out)writeBootFixtureFile(out,'BACKGROUND-CLOCK-SELFTEST.json',JSON.stringify(report,null,2));
+console.log(JSON.stringify(report,null,2));
+}

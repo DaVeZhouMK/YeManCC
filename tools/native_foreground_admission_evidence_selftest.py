@@ -56,6 +56,59 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
             self.assertEqual(result['zipSha256'], hashlib.sha256(path.read_bytes()).hexdigest())
             return result, result['commonEvidence'].get('nativeForegroundAdmission')
 
+    def test_source_discovery_replay_rejects_omitted_or_changed_rotation_projection(self):
+        from copy import deepcopy
+        from log_lane_audit import lane_audit_decision_summary
+        from verify_log_decision_summary import verify_native_source_discovery
+
+        field = 'nativeSourceDiscoveryIntakeV1'
+        row = dict(WRITER, event='native-foreground-isolation', edge=23, producerPowerGeneration=3,
+                   phase='deferred', reason='native-source-not-unique', time='2026-12-12T12:00:00',
+                   verificationScope='config-and-cycle-command-only', externalInputBlocked='unverified',
+                   admissionBlocker='no-native-game-source', nativeSourceDiscoveryCompleteV1=True,
+                   nativeSourceEvaluationV1='same-edge-rescan')
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-source-replay-') as directory:
+            path = Path(directory) / 'source.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt',
+                                 f'processId=37\nexportOperation={json.dumps(OPERATION)}\n')
+                archive.writestr('native-lifecycle.log.1', line(row))
+                archive.writestr('native-detail.log', line(row))
+                archive.writestr('nested/native-lifecycle.log', line(row))
+            item = audit_zip(path, {'baseEvents': []})
+            report = dict(archives=[item], laneAuditDecisionSummary=lane_audit_decision_summary([item], {}))
+            projection = item['commonEvidence']['nativeForegroundAdmission'][field]
+            self.assertEqual(projection['sourceEvaluationV1']['rowsByBlockerAndState'],
+                             {'no-native-game-source': {'same-edge-rescan': 1}})
+            self.assertEqual(verify_native_source_discovery(report, [path])['countsByState'], {'verified': 1})
+
+            missing = deepcopy(report)
+            del missing['laneAuditDecisionSummary']['inputs'][0][field]
+            self.assertEqual(verify_native_source_discovery(missing, [path])['countsByState'],
+                             {'native-source-summary-projection-mismatch': 1, 'verified': 1})
+            del missing['archives'][0]['commonEvidence']['nativeForegroundAdmission'][field]
+            self.assertEqual(verify_native_source_discovery(missing, [path])['countsByState'],
+                             {'native-source-projection-mismatch': 1})
+
+            omitted_input = deepcopy(report)
+            omitted_input['laneAuditDecisionSummary']['inputs'].clear()
+            self.assertEqual(verify_native_source_discovery(omitted_input, [path])['countsByState'],
+                             {'native-source-summary-projection-mismatch': 1, 'verified': 1})
+            duplicate_input = deepcopy(report)
+            entries = duplicate_input['laneAuditDecisionSummary']['inputs']
+            entries.append(deepcopy(entries[0]))
+            self.assertEqual(verify_native_source_discovery(duplicate_input, [path])['countsByState'],
+                             {'native-source-summary-projection-mismatch': 1, 'verified': 1})
+
+            changed = deepcopy(report)
+            changed_item = changed['archives'][0]
+            changed_projection = changed_item['commonEvidence']['nativeForegroundAdmission'][field]
+            locator = changed_projection['firstLocationByBlockerAndState']['no-native-game-source']['reported-complete']
+            locator['byteOffset'] += 1
+            changed['laneAuditDecisionSummary'] = lane_audit_decision_summary([changed_item], {})
+            self.assertEqual(verify_native_source_discovery(changed, [path])['countsByState'],
+                             {'native-source-projection-mismatch': 1})
+
     def test_exact_cross_rotation_join_with_raw_locators_and_no_time_inference(self):
         old = line(overlay()) + line(anchor())
         other = line(worker(writerProcessCreation100ns='10'))
@@ -90,8 +143,10 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
         bounds = tuple(local_stamp(t + sec) for sec in ('24', '40'))
         start = b''.join(map(line, [anchor(time=t+'25'), self.surface_row('presented','26'), overlay(time=t+'26')]))
         hidden = line(self.surface_row('hidden','41', powerGeneration=4, carrierVisible=False, reason='original-close-action'))
-        active = (line(worker(time=t+'27')) + hidden + line(self.surface_row('hide-request','41')) +
-                  line(self.surface_row('surface-return','41', originalParentRestored=False)) +
+        active = (line(worker(time=t+'27')) + hidden +
+                  line(self.surface_row('hide-request','41', entrypoint='summon-shortcut', dismissUs=746)) +
+                  line(self.surface_row('surface-return','41', originalParentRestored=False,
+                                        hresult=-2147467259, prepareReturnUs=0, retargetUs=918)) +
                   line(self.surface_row('hide-request','30', power=4)) +
                   line(self.surface_row('hidden','30', writerProcessCreation100ns='10')) +
                   line(self.surface_row([], '30')))
@@ -105,8 +160,34 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
         close, = surface['receiptExamplesByPhase']['hidden']
         self.assertEqual((close['windowRelation'],close['observedPowerGeneration'],close['carrierVisible']), ('at-or-after',4,False))
         self.assertEqual(close['locator']['rawLineSha256'], hashlib.sha256(hidden).hexdigest())
-        self.assertFalse(surface['receiptExamplesByPhase']['surface-return'][0]['originalParentRestored'])
+        returned, = surface['receiptExamplesByPhase']['surface-return']
+        self.assertFalse(returned['originalParentRestored'])
+        self.assertEqual((returned['reportedRetargetHresult'], returned['reportedPrepareReturnUs'],
+                          returned['reportedRetargetUs']), (-2147467259, 0, 918))
+        dismiss, = surface['receiptExamplesByPhase']['hide-request']
+        self.assertEqual((dismiss['recordedAfterDispatch'], dismiss['reportedEntrypoint'],
+                          dismiss['reportedDismissUs']), (True, 'summon-shortcut', 746))
+        overview = evidence['examples'][0]['surfaceSessionV1']
+        self.assertEqual(overview['rowsByPhase'], surface['rowsByPhase'])
+        overview_close, = overview['receiptExamplesByPhase']['hidden']
+        self.assertEqual(overview_close['windowRelation'], 'whole-retained-index')
+        self.assertEqual(overview_close['locator'], close['locator'])
         self.assertEqual(window['surfaceSessionContextV1']['rowsByPhase'], {'presented':1, 'hide-request':1})
+        self.assertFalse(evidence['gameInputProven'])
+
+    def test_surface_restore_failures_require_exact_binding_and_low_writer(self):
+        records = [anchor(), overlay(), worker(), self.surface_row('presented', '26'),
+                   self.surface_row('display-child-restore-incomplete', '41'),
+                   self.surface_row('surface-return-exception', '41'),
+                   self.surface_row('surface-return-exception', '41', writerProcessCreation100ns='10'),
+                   self.surface_row('display-child-restore-incomplete', '41', session=99, token=8)]
+        _, evidence = self.run_zip([('native-lifecycle.log', b''.join(map(line, records))),
+            ('native-detail.log', line(self.surface_row('surface-return-exception', '41')))])
+        binding = evidence['examples'][0]['surfaceSessionV1']
+        self.assertEqual(binding['rowsByPhase'], {'presented': 1, 'display-child-restore-incomplete': 1,
+                                                  'surface-return-exception': 1})
+        witness, = binding['receiptExamplesByPhase']['surface-return-exception']
+        self.assertEqual(witness['locator']['rawLineSha256'], hashlib.sha256(line(records[5])).hexdigest())
         self.assertFalse(evidence['gameInputProven'])
 
     def test_surface_target_conflicts_are_indexed_beyond_receipt_samples(self):
@@ -366,6 +447,86 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
         self.assertEqual(witness['rawLineSha256'], hashlib.sha256(first).hexdigest())
         self.assertIsNone(admission)
 
+    def test_main_window_selection_is_low_lane_context_not_an_overlay_anchor(self):
+        from native_foreground_admission_evidence import MAX_UI_REQUEST_EXAMPLES, local_stamp
+        t = '2026-12-08T12:20:'
+        bounds = tuple(local_stamp(t + sec) for sec in ('24', '40'))
+        row = dict(WRITER, event='summon-isolation-selected', time=t+'25',
+                   entrypoint='foreground-main-window', mode='light-no-game')
+        raw = line(row)
+        prefix = (line(dict(row, writerProcessCreation100ns='123')) + line(dict(row, time=t+'40')) +
+                  line(dict(row, entrypoint=None)) + line(dict(row, mode='original')))
+        report, admission = self.run_zip([('native-lifecycle.log', prefix + raw * (MAX_UI_REQUEST_EXAMPLES + 2)),
+                                          ('native-detail.log', raw), ('nested/native-lifecycle.log', raw)],
+                                         action_window=bounds)
+        low, detail = report['commonEvidence']['isolationWindowLanePresenceV1']['members']
+        self.assertNotIn('mainWindowSelectionContextV1', detail)
+        self.assertIsNone(admission)
+        view = low['mainWindowSelectionContextV1']
+        self.assertEqual((view['rows'], len(view['examples']), view['examplesOmitted']),
+                         (MAX_UI_REQUEST_EXAMPLES + 2, MAX_UI_REQUEST_EXAMPLES, 2))
+        witness = view['examples'][0]['rawLocation']
+        self.assertEqual((witness['line'], witness['byteOffset'], witness['byteLength'], witness['rawLineSha256']),
+                         (5, len(prefix), len(raw), hashlib.sha256(raw).hexdigest()))
+
+    def test_detail_presence_witnesses_keep_exact_writer_and_original_rotation_bytes(self):
+        from check_win5_isolation_field import retained_detail_overlap
+        from native_foreground_admission_evidence import local_stamp
+
+        t = '2026-12-08T12:20:'
+        names = ('baselinePress', 'overlayOpen', 'overlayPress', 'overlayClose', 'returnPress', 'exportRequested')
+        clock = tuple((key, local_stamp(t + sec)) for key, sec in zip(names, ('24', '25', '28', '30', '35', '40')))
+        row = dict(WRITER, event='fixture-sample')
+        during = line(dict(row, time=t+'26'), b'\r\n')
+        after = line(dict(row, time=t+'33'))
+        undated = line(row)
+        prefix = line(dict(row, time=t+'23')) + line(dict(row, time=t+'26', writerProcessCreation100ns='123'))
+        raw = prefix + during * 3 + after + undated + line(dict(row, time=t+'40'))
+        result, _ = self.run_zip([('native-lifecycle.log', raw), ('native-detail.log.1', raw)],
+                                 action_window=(clock[0][1], clock[-1][1]), operator_clock=clock)
+        low, detail = result['commonEvidence']['isolationWindowLanePresenceV1']['members']
+        self.assertNotIn('detailPresenceWitnessesV1', low)
+        candidates = ['overlay-input-leak', 'post-close-input-return']
+        view, = retained_detail_overlap(dict(exportWriterKnown=True, members=[detail]), candidates)
+        self.assertEqual((view['inWindowRows'], view['undatedRows']), (4, 1))
+        samples = view['detailPresenceWitnessesV1']
+        self.assertEqual([sample['possibleOverlapWindows'] for sample in samples],
+                         [[candidates[0]], [candidates[1]], candidates])
+        self.assertNotIn('timeLocal', samples[-1])
+        for sample, expected, number, offset in zip(samples, (during, after, undated), (3, 6, 7),
+                (len(prefix), len(prefix + during * 3), len(prefix + during * 3 + after))):
+            ref = sample['rawLocation']
+            self.assertEqual(ref['archiveSha256'], result['zipSha256'])
+            self.assertEqual((ref['member'], ref['archiveEntryOccurrence']), ('native-detail.log.1', 0))
+            self.assertEqual((ref['line'], ref['byteOffset'], ref['byteLength']), (number, offset, len(expected)))
+            self.assertEqual(ref['rawLineSha256'], hashlib.sha256(expected).hexdigest())
+
+    def test_duplicate_main_window_only_members_require_archive_review_before_recapture(self):
+        from check_win5_isolation_field import next_isolation_evidence
+        from native_foreground_admission_evidence import admission_local_window, local_stamp
+
+        t = '2026-12-08T12:20:'
+        bounds = tuple(local_stamp(t + sec) for sec in ('24', '40'))
+        raw = line(dict(WRITER, event='summon-isolation-selected', time=t+'25',
+                        entrypoint='foreground-main-window', mode='light-no-game'))
+        for second in ('native-lifecycle.log.1', 'native-lifecycle.log'):
+            with self.subTest(second=second):
+                result, evidence = self.run_zip([('native-lifecycle.log', raw), (second, raw)], action_window=bounds)
+                common = result['commonEvidence']
+                window = admission_local_window(evidence, *bounds)
+                report = dict(fieldIdentity=dict(runningNativeBuildV1=dict(state='matching-same-writer-executing-marker')),
+                              archiveReadCoverageComplete=result['memberReadCoverageComplete'], admissionWindowV1=window,
+                              isolationWindowLanePresenceV1=common['isolationWindowLanePresenceV1'])
+                decision = next_isolation_evidence(report)
+                if second == 'native-lifecycle.log':
+                    self.assertEqual(window['state'], 'ambiguous-native-low-members')
+                    self.assertEqual(decision['state'], 'resolve-low-frequency-admission-index-before-recapture')
+                    self.assertNotIn('mainWindowSelectionReviewV1', decision)
+                else:
+                    self.assertEqual(decision['state'], 'verify-game-overlay-entry-before-recapture')
+                self.assertEqual(decision['highFrequency'], 'keep-off')
+                self.assertFalse(decision['physicalOutcomeProven'])
+
     def test_bad_writer_epoch_and_wrong_lane_do_not_complete_join(self):
         active = line(anchor()) + line(overlay()) + line(worker(isolationPower=4)) + line(worker(pid=38))
         result,e = self.run_zip([('native-lifecycle.log',active),('native-detail.log.1',line(worker()))])
@@ -444,13 +605,15 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
 
     def test_lease_link_uses_producer_power_not_later_envelope_and_not_game_proof(self):
         terminal = dict(WRITER, event='native-foreground-isolation', phase='restored', edge=23,
-                        producerPowerGeneration=3, powerGeneration=4, externalInputBlocked='unverified',
-                        verificationScope='config-and-cycle-command-only')
+                        producerPowerGeneration=3, powerGeneration=4, refreshAttemptEdge=42, externalInputBlocked='unverified',
+                        verificationScope='config-and-cycle-command-only',
+                        nativeRefreshWriter={'attemptId': 'refresh-42-a'})
         wrong = dict(terminal, phase='restore-failed', producerPowerGeneration=4, powerGeneration=3)
         old = dict(terminal, phase='hide-wait'); del old['producerPowerGeneration']
         special = dict(terminal, phase='before-hide', helperOperation='selected-xusb-post-hide-port-cycle')
         obsolete = dict(terminal, phase='restored-config', writerProcessCreation100ns='10')
-        compact = dict(terminal, phase='config-returned', foregroundStaticScopesV1=1, foregroundProofLimitsV1=1)
+        compact = dict(terminal, phase='config-returned', refreshAttemptEdge=True, foregroundStaticScopesV1=1, foregroundProofLimitsV1=1)
+        compact['nativeRefreshWriter'] = {'attemptId': '..'}
         del compact['verificationScope'], compact['externalInputBlocked']
         conflict = dict(compact, phase='refresh-completed', externalInputBlocked='unverified')
         active = b''.join(map(line,[anchor(), overlay(), worker(), terminal, wrong, old, special, obsolete, compact, conflict]))
@@ -458,6 +621,11 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
         x, = e['examples']
         self.assertEqual(e['leasePhasesOnLinkedEdges'],{'restored':1,'config-returned':1})
         self.assertEqual([(r['phase'], r['locator']['line']) for r in x['leaseObservations']], [('restored',4),('config-returned',9)])
+        self.assertEqual(x['edge'], 23)
+        self.assertEqual(x['leaseObservations'][0]['refreshAttemptEdge'], 42)
+        self.assertEqual(x['leaseObservations'][0]['refreshAttemptId'], 'refresh-42-a')
+        self.assertNotIn('refreshAttemptEdge', x['leaseObservations'][1])
+        self.assertNotIn('refreshAttemptId', x['leaseObservations'][1])
         self.assertFalse(e['workerTerminalProven'] or e['gameInputProven'])
 
     def test_unlinked_lease_diagnostics_preserve_raw_rows_without_promoting_an_action(self):
@@ -562,6 +730,68 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
         self.assertEqual(x['leaseObservations'][0]['phase'],'restored')
         self.assertFalse(e['workerTerminalProven'] or e['gameInputProven'])
 
+    def test_game_source_refresh_wait_uses_low_lane_and_original_lease_key(self):
+        attempt_id = '37-134411627182416114-100-58'
+        wait = dict(WRITER, event='native-foreground-isolation', edge=23, producerPowerGeneration=3,
+                    powerGeneration=4, phase='game-source-refresh-wait', reason='current-same-root-game-interface',
+                    foregroundStaticScopesV1=1, foregroundProofLimitsV1=1,
+                    refreshAttemptEdge=24, nativeRefreshWriter={'attemptId': attempt_id})
+        terminal = dict(wait, phase='refresh-completed', reason='same-helper-terminal-receipt')
+        prefix = b''.join(map(line, [anchor(), overlay(), worker()]))
+        raw_wait = line(wait, b'\r\n')
+        controls = [dict(wait, producerPowerGeneration=4), dict(wait, edge=24), dict(wait, pid=38),
+                    dict(wait, writerProcessCreation100ns='10'), dict(wait, reason='other-reason')]
+        _, evidence = self.run_zip([
+            ('native-lifecycle.log', prefix + raw_wait + b''.join(map(line, [terminal, *controls]))),
+            ('native-detail.log', raw_wait),
+        ])
+        candidate, = evidence['examples']
+        stage, = candidate['leaseStageObservations']
+        completed, = candidate['leaseObservations']
+        self.assertEqual(evidence['leaseStagesOnLinkedEdges'], {'game-source-refresh-wait': 1})
+        self.assertEqual(stage['role'], 'game-source-refresh-pending')
+        self.assertIsNone(stage['admissionBlocker'])
+        for witness in (stage, completed):
+            self.assertEqual(witness['refreshAttemptEdge'], 24)
+            self.assertEqual(witness['refreshAttemptId'], attempt_id)
+        where = stage['locator']
+        self.assertEqual((where['member'], where['line'], where['byteOffset'], where['byteLength'],
+                          where['rawLineSha256']),
+                         ('native-lifecycle.log', 4, len(prefix), len(raw_wait), hashlib.sha256(raw_wait).hexdigest()))
+        self.assertFalse(evidence['workerTerminalProven'] or evidence['gameInputProven'])
+
+    def test_refresh_wait_pair_rejects_ambiguous_attempt_or_member_order(self):
+        from native_foreground_admission_evidence import admission_local_window, local_stamp
+        t = '2026-12-08T12:20:'
+        bounds = tuple(local_stamp(t + second) for second in ('24', '40'))
+        wait = dict(WRITER, event='native-foreground-isolation', edge=23, producerPowerGeneration=3,
+                    powerGeneration=4, phase='game-source-refresh-wait', reason='current-same-root-game-interface',
+                    foregroundStaticScopesV1=1, foregroundProofLimitsV1=1, time=t+'27',
+                    helperOperation='game-interface-refresh', refreshAttemptEdge=24,
+                    nativeRefreshWriter={'attemptId': 'attempt-123'})
+        terminal = dict(wait, phase='refresh-completed', reason='same-helper-terminal-receipt', time=t+'28')
+        prefix = b''.join(map(line, [anchor(time=t+'25'), overlay(time=t+'26'), worker(time=t+'26')]))
+        for state, active, rotation in (
+                ('refresh-completed', [wait, terminal], []),
+                ('refresh-failed', [wait, dict(terminal, phase='refresh-failed')], []),
+                ('terminal-not-retained-for-pair', [wait, dict(terminal, nativeRefreshWriter={'attemptId': 'other'}),
+                                                    dict(terminal, producerPowerGeneration=4)], []),
+                ('ambiguous-retained-receipts', [wait, terminal, terminal], []),
+                ('different-retained-members', [terminal], [wait]),
+                ('terminal-not-after-wait-in-member', [terminal, wait], [])):
+            with self.subTest(state=state):
+                members = [('native-lifecycle.log', prefix + b''.join(map(line, active)))]
+                if rotation:
+                    members.append(('native-lifecycle.log.1', b''.join(map(line, rotation))))
+                _, audit = self.run_zip(members, action_window=bounds)
+                field = admission_local_window(audit, *bounds)
+                result = field['candidate']['gameSourceRefreshAttemptsV1']
+                self.assertEqual(result['countsByState'], {state: 1})
+                example, = result['examples']
+                self.assertEqual(example['refreshAttemptId'], 'attempt-123')
+                self.assertEqual(example['refreshAttemptEdge'], 24)
+                self.assertFalse(audit['workerTerminalProven'] or audit['gameInputProven'])
+
     def test_inventory_blocker_is_only_reported_for_an_exact_deferred_stage(self):
         common = dict(WRITER, event='native-foreground-isolation', edge=23, producerPowerGeneration=3,
                       powerGeneration=4, foregroundStaticScopesV1=1, foregroundProofLimitsV1=1)
@@ -577,6 +807,33 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
                          [blocker, None, None, None, None])
         self.assertEqual(x['leaseObservations'], [])
         self.assertFalse(e['workerTerminalProven'] or e['gameInputProven'])
+
+    def test_native_source_blockers_require_matching_deferred_reason(self):
+        common = dict(WRITER, event='native-foreground-isolation', edge=23, producerPowerGeneration=3,
+                      powerGeneration=4, foregroundStaticScopesV1=1, foregroundProofLimitsV1=1)
+        empty = 'no-native-game-source'
+        root = 'native-root-not-unique-or-unrecognized'
+        mixed = 'mixed-msi-native-and-dinput-sources'
+        coarse = 'native-source-not-unique'
+        rows = [anchor(), overlay(), worker()]
+        for phase, reason, blocker in (
+                ('deferred', coarse, empty), ('deferred', coarse, empty), ('deferred', coarse, root),
+                ('deferred', mixed, mixed), ('deferred', coarse, mixed), ('deferred', coarse, None),
+                ('deferred', mixed, empty), ('source-recheck-queued', coarse, root),
+                ('deferred', coarse, 'unknown-source'), ('deferred', coarse, [])):
+            rows.append(dict(common, phase=phase, reason=reason, admissionBlocker=blocker))
+        _, result = self.run_zip([('native-lifecycle.log', b''.join(map(line, rows)))])
+        example, = result['examples']
+        self.assertEqual([w['admissionBlocker'] for w in example['leaseStageObservations']],
+                         [empty, empty, root, mixed, None, None, None, None, None, None])
+        self.assertEqual(example['leaseObservations'], [])
+        self.assertFalse(result['workerTerminalProven'] or result['gameInputProven'])
+        _, unlinked = self.run_zip([('native-lifecycle.log', b''.join(map(line, rows[3:])))])
+        group, = unlinked['unlinkedLeaseReceiptsV1']['groups']
+        self.assertEqual({key: value['rows'] for key, value in group['nativeSourceBlockersV1'].items()},
+                         {empty: 2, root: 1, mixed: 1})
+        self.assertEqual(group['nativeSourceBlockersV1'][empty]['firstEncountered']['locator']['line'], 1)
+        self.assertEqual(unlinked['examples'], [])
 
     def test_native_reader_registration_readback_is_a_stage_not_return_or_input_proof(self):
         from native_foreground_admission_evidence import admission_local_window, local_stamp
@@ -648,7 +905,11 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
         receipt = dict(WRITER, event='native-foreground-isolation', edge=23, producerPowerGeneration=3,
                        powerGeneration=4, foregroundStaticScopesV1=1, foregroundProofLimitsV1=1)
         prep = [dict(receipt, phase='before-hide', time=t+'27')] * (MAX_WORKER_EXAMPLES + 3)
-        returned = [dict(receipt, phase='restored', time=t+sec) for sec in ('40', '30', '41', '29', '42')]
+        returned = [dict(receipt, phase='restored', time=t+sec, refreshAttemptEdge=attempt)
+                    for sec, attempt in zip(('40', '30', '41', '29', '42'), (24, 25, 26, False, 24))]
+        returned[0]['nativeRefreshWriter'] = {'attemptId': 'refresh-24-a'}
+        returned[4]['nativeRefreshWriter'] = {'attemptId': 'refresh-24-b'}
+        returned[3]['nativeRefreshWriter'] = {'attemptId': 'a' * 101}
         waited = [dict(receipt, phase='restore-wait', time=t+'28')] * (MAX_WORKER_EXAMPLES + 3)
         before_return = dict(receipt, phase='before-return', time=t+'39')
         failed = dict(receipt, phase='restore-refresh-unverified', time='invalid')
@@ -672,6 +933,10 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
             self.assertEqual(group['examplesOmitted'], int(relation == 'at-or-after'))
             self.assertEqual([x['locator']['rawLineSha256'] for x in group['examples']],
                              [hashlib.sha256(line(returned[i])).hexdigest() for i in indexes])
+            self.assertEqual([x.get('refreshAttemptEdge') for x in group['examples']],
+                             [25, None] if relation == 'in-window' else [24, 24])
+            self.assertEqual([x.get('refreshAttemptId') for x in group['examples']],
+                             [None, None] if relation == 'in-window' else ['refresh-24-a', 'refresh-24-b'])
         self.assertNotIn('leasePhaseWindowEvidenceV1', evidence['examples'][0])
         # Same receipts cannot be bound to an ambiguous summon.
         _, ambiguous = self.run_zip([('native-lifecycle.log', b''.join(map(line, [*rows, rows[0]])))],
@@ -783,6 +1048,108 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
                                  [g for g in groups if g['windowRelation'] == 'in-window'])
                 self.assertFalse(decision['physicalOutcomeProven'])
                 self.assertEqual(decision['highFrequency'], 'keep-off')
+
+    def test_source_blocker_survives_caps_and_rejected_overlay_without_attribution(self):
+        from check_win5_isolation_field import next_isolation_evidence
+        from log_lane_audit import lane_audit_decision_summary
+        from native_foreground_admission_evidence import admission_local_window, local_stamp
+
+        t = '2026-12-08T12:20:'
+        bounds = tuple(local_stamp(t + sec) for sec in ('24', '40'))
+        clock = tuple(zip(('overlayOpen', 'overlayPress', 'overlayClose'),
+                          (local_stamp(t + sec) for sec in ('26', '29', '35'))))
+        a, o, w = anchor(time=t+'25'), overlay(time=t+'26'), worker(time=t+'27')
+        base = dict(WRITER, event='native-foreground-isolation', edge=23, producerPowerGeneration=3,
+                    phase='deferred', reason='native-source-not-unique', time=t+'28',
+                    verificationScope='config-and-cycle-command-only', externalInputBlocked='unverified')
+        stage = dict(base, admissionBlocker='no-native-game-source')
+        cache = dict(captured=True, readContextStable=True, readWindowCurrent=True, readAgeMs=0,
+                     inputSource='none', connectedMask=0, live=False)
+        incomplete = dict(stage, nativeSourceDiscoveryCompleteV1=False, inputBoundary=cache,
+                          nativeSourceEvaluationV1='regular')
+        complete = dict(stage, nativeSourceDiscoveryCompleteV1=True, inputBoundary=dict(captured=False),
+                        nativeSourceEvaluationV1='same-edge-rescan')
+        invalid = dict(stage, nativeSourceDiscoveryCompleteV1=1, inputBoundary=dict(cache, connectedMask=False),
+                       nativeSourceEvaluationV1=['same-edge-rescan'])
+        tail = [base]*20 + [stage, incomplete, complete, invalid, dict(stage, time=t+'40'),
+                           dict(stage, writerProcessCreation100ns='10'), dict(stage, desktopMouse=True)]
+        identity = dict(runningNativeBuildV1=dict(state='matching-same-writer-executing-marker'))
+        for prefix, expected in (([a, o, w], 'linked'), ([o, w], 'rejected'), ([w], 'missing')):
+            with self.subTest(link=expected):
+                audit, evidence = self.run_zip([('native-lifecycle.log', b''.join(map(line, prefix + tail))),
+                                            ('native-detail.log', line(stage))], action_window=bounds, operator_clock=clock)
+                discovery = evidence['nativeSourceDiscoveryIntakeV1']
+                self.assertEqual(discovery['rowsByBlockerAndState'], {'no-native-game-source': {
+                    'not-reported': 2, 'reported-incomplete': 1, 'reported-complete': 1, 'unverified': 1}})
+                loc = discovery['firstLocationByBlockerAndState']['no-native-game-source']['reported-incomplete']
+                self.assertEqual(loc['rawLineSha256'], hashlib.sha256(line(incomplete)).hexdigest())
+                cache_intake = discovery['noNativeGameSourceCacheV1']
+                self.assertEqual(cache_intake['rowsByState'], {'not-reported': 2, 'reported-current-empty-cache': 1,
+                    'reported-not-captured': 1, 'unverified': 1})
+                self.assertEqual(cache_intake['firstLocationByState']['reported-current-empty-cache'], loc)
+                paired = cache_intake['sameRowByDiscoveryAndCacheV1']
+                self.assertEqual(paired['rowsByState'], {
+                    'not-reported': {'not-reported': 2},
+                    'reported-incomplete': {'reported-current-empty-cache': 1},
+                    'reported-complete': {'reported-not-captured': 1},
+                    'unverified': {'unverified': 1}})
+                self.assertEqual(paired['firstLocationByState']['reported-incomplete']['reported-current-empty-cache'], loc)
+                self.assertEqual(paired['firstLocationByState']['reported-complete']['reported-not-captured']['rawLineSha256'],
+                                 hashlib.sha256(line(complete)).hexdigest())
+                summary = lane_audit_decision_summary([audit], {})['inputs'][0]['nativeSourceDiscoveryIntakeV1']
+                self.assertEqual(summary, dict(discovery, memberReadCoverageComplete=True))
+                window = admission_local_window(evidence, *bounds)
+                if expected == 'linked':
+                    candidate = window['candidate']
+                    self.assertTrue(all(x['admissionBlocker'] is None for x in candidate['leaseStageObservations']))
+                    groups = candidate['leasePhaseWindowEvidenceV1']['groups']
+                    decision = next_isolation_evidence(dict(fieldIdentity=identity,
+                        archiveReadCoverageComplete=True, admissionWindowV1=window,
+                        operatorCycleV1=dict(retainedOverlayJoinV1='anchors-and-worker-retained',
+                            operatorObservationV1=dict(phaseObservationsV1=dict(rows=[
+                                dict(symptom='game-responded-in-overlay')])),
+                            retainedReceiptClockV1=dict(indexedLeaseClockGroupsV1=candidate['operatorClockLeaseGroupsV1']))))
+                    self.assertEqual(decision['state'], 'review-same-edge-low-frequency-native-source-blockers')
+                    self.assertEqual(decision['highFrequency'], 'keep-off')
+                    self.assertFalse(decision['physicalOutcomeProven'])
+                    reviewed, = decision['linkedNativeSourceReviewV1']['groups']
+                    receipt = reviewed['nativeSourceBlockersV1'][stage['admissionBlocker']]
+                    self.assertEqual(receipt['rows'], 4)
+                    self.assertEqual(receipt['firstEncountered']['locator']['rawLineSha256'],
+                                     hashlib.sha256(line(stage)).hexdigest())
+                else:
+                    decision = next_isolation_evidence(dict(fieldIdentity=identity,
+                        archiveReadCoverageComplete=True, admissionWindowV1=window))
+                    review = decision['unjoinedNativeSourceReviewV1']
+                    key = 'rejectedOverlayGroups' if expected == 'rejected' else 'missingOverlayGroups'
+                    during, = review[key]
+                    self.assertEqual(during['windowRelation'], 'in-window')
+                    self.assertEqual(decision['highFrequency'], 'keep-off')
+                    self.assertNotIn('leaseStageObservations', window.get('candidate', {}))
+                    context = 'unjoinedNativeSourceStagesV1' if expected == 'rejected' else 'unlinkedLeaseReceiptsV1'
+                    groups = window[context]['groups']
+                self.assertEqual({g['windowRelation'] for g in groups}, {'in-window', 'at-or-after'})
+                during, = (g for g in groups if g['windowRelation'] == 'in-window')
+                witness = during['nativeSourceBlockersV1']['no-native-game-source']
+                self.assertEqual(witness['rows'], 4)
+                self.assertEqual(witness['firstEncountered']['locator']['rawLineSha256'],
+                                 hashlib.sha256(line(stage)).hexdigest())
+                pairs = witness['sameRowByDiscoveryAndCacheV1']
+                self.assertEqual(set(pairs), {'not-reported', 'reported-incomplete', 'reported-complete', 'unverified'})
+                self.assertEqual(pairs['reported-complete']['reported-not-captured']['rows'], 1)
+                evaluations = witness['sourceEvaluationV1']
+                self.assertEqual({key: item['rows'] for key, item in evaluations.items()},
+                                 {'regular': 1, 'same-edge-rescan': 1, 'unverified': 1})
+                self.assertEqual(evaluations['same-edge-rescan']['firstEncountered']['locator']['rawLineSha256'],
+                                 hashlib.sha256(line(complete)).hexdigest())
+                scans = witness['discoveryCompletenessV1']
+                self.assertEqual(set(scans), {'reported-incomplete', 'reported-complete', 'unverified'})
+                for state, raw in (('reported-incomplete', incomplete), ('reported-complete', complete),
+                                   ('unverified', invalid)):
+                    self.assertEqual(scans[state]['rows'], 1)
+                    self.assertEqual(scans[state]['firstEncountered']['locator']['rawLineSha256'],
+                                     hashlib.sha256(line(raw)).hexdigest())
+                self.assertFalse(evidence['workerTerminalProven'] or evidence['gameInputProven'])
 
     def test_bounded_rollback_cause_survives_the_ordinary_phase_sample_cap(self):
         from native_foreground_admission_evidence import admission_local_window, local_stamp
@@ -940,6 +1307,37 @@ class NativeForegroundAdmissionTests(unittest.TestCase):
         self.assertEqual(e['state'], 'byte-location-unresolved')
         self.assertEqual(e['rowsWithoutByteLocator'], 1)
         self.assertEqual(e['examples'], [])
+
+    def test_unlinked_stage_coverage_gap_is_not_an_empty_capture(self):
+        from check_win5_isolation_field import next_isolation_evidence
+        from native_foreground_admission_evidence import admission_local_window, local_stamp
+
+        t = '2026-12-08T12:20:'
+        bounds = tuple(local_stamp(t + sec) for sec in ('24', '40'))
+        row = dict(WRITER, event='native-foreground-isolation', edge=23, producerPowerGeneration=3,
+                   phase='deferred', reason='native-source-not-unique', admissionBlocker='no-native-game-source',
+                   time=t+'27', verificationScope='config-and-cycle-command-only', externalInputBlocked='unverified')
+        identity = dict(runningNativeBuildV1=dict(state='matching-same-writer-executing-marker'))
+        for has_locator in (False, True):
+            with self.subTest(has_locator=has_locator):
+                index = AdmissionEvidence(row_limit=1)
+                retained = index.select(row, low=True, writer_relation='export-writer')
+                if has_locator:
+                    retained[2] = dict(member='native-lifecycle.log', line=1,
+                                       rawLineSha256=hashlib.sha256(line(row)).hexdigest())
+                index.select(row, low=True, writer_relation='export-writer')
+                evidence = index.summarize(export_writer_known=True, action_window=bounds)
+                window = admission_local_window(evidence, *bounds)
+                decision = next_isolation_evidence(dict(fieldIdentity=identity,
+                    archiveReadCoverageComplete=True, admissionWindowV1=window))
+                expected = dict(rowsOverLimit=1, rowsWithoutByteLocator=int(not has_locator))
+                self.assertEqual(window['leaseStageCoverage'], expected)
+                self.assertEqual(decision['leaseStageCoverage'], expected)
+                self.assertEqual(decision['state'], 'review-unlinked-low-frequency-downstream-before-recapture'
+                                 if has_locator else 'resolve-low-frequency-lease-stage-index-before-recapture')
+                self.assertEqual(decision['highFrequency'], 'keep-off')
+                self.assertFalse(decision['physicalOutcomeProven'])
+                self.assertEqual('unjoinedNativeSourceReviewV1' in decision, has_locator)
 
     def test_legacy_bad_shape_missing_anchor_and_budget(self):
         legacy = anchor(); del legacy['summonGeneration']

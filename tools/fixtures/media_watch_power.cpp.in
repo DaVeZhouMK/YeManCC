@@ -42,7 +42,10 @@ static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexce
 static json ingress(json args){const std::string cmd="gameMedia.watch";
 /* WATCH_INGRESS */
 return args;}
+static ULONGLONG watchTick=1000;
+#define GetTickCount64() watchTick
 static auto handler=/* WATCH_HANDLER */;
+#undef GetTickCount64
 static unsigned checks=0;
 static void check(bool value,const char* reason){++checks;if(!value)throw std::runtime_error(reason);}
 static fs::path file(const fs::path& dir,std::wstring_view name,bool aged=true){
@@ -119,12 +122,65 @@ int wmain(int argc,wchar_t** argv){try{
     check(handler(stopIntent)==true&&unregistrations==3,"Stop did not release the passive owner");
     const auto nextReceipt=handler(ingress(passive));
     check(handler(ingress(maintenance(receipt)))==false&&fs::exists(old),"Old owner cleaned under a new registration");
+    const auto stalePart=file(temps,L"00000000000000000000000000000007.part");
+    const auto heldPart=CreateFileW(stalePart.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    check(heldPart!=INVALID_HANDLE_VALUE,"Could not deny delete sharing on the fixture fragment");
+    json lockedPartSweep;
+    try{lockedPartSweep=handler(ingress(maintenance(nextReceipt)));}catch(...){CloseHandle(heldPart);throw;}
+    CloseHandle(heldPart);
+    check(lockedPartSweep==false&&fs::exists(stalePart)&&!fs::exists(old),"Locked temporary fragment incorrectly acknowledged completed maintenance");
+    file(assets,old.filename().wstring());
+    ++snapshot.publicationRevision;
+    const auto heldOrphan=CreateFileW(old.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    check(heldOrphan!=INVALID_HANDLE_VALUE,"Could not deny delete sharing on the fixture orphan");
+    json lockedSweep;
+    try{lockedSweep=handler(ingress(maintenance(nextReceipt)));}catch(...){CloseHandle(heldOrphan);throw;}
+    CloseHandle(heldOrphan);
+    check(lockedSweep==false&&fs::exists(old),"Locked orphan incorrectly acknowledged completed maintenance");
+    ++snapshot.publicationRevision;
     file(assets,preserved.filename().wstring());
     fired=false;ticketOnly=false;revokeWhenRemoved={old,preserved};
     check(handler(ingress(maintenance(nextReceipt)))==false&&fired&&remaining({old,preserved})==1,"Revoked sweep incorrectly reported completion");
-    check(handler(ingress(maintenance(nextReceipt)))==true&&remaining({old,preserved})==0&&registrations==4,"Next Ready did not finish on the same passive owner");
+    check(handler(ingress(maintenance(nextReceipt)))==true&&remaining({old,preserved})==0&&!fs::exists(stalePart)&&fs::exists(resume)&&registrations==4,"Next Ready did not finish on the same passive owner or disturbed resumable data");
     file(assets,old.filename().wstring());
     check(handler(ingress(maintenance(nextReceipt)))==true&&fs::exists(old),"Completed maintenance was swept again");
+    auto retry=maintenance(nextReceipt);retry["capacityRetry"]=true;
+    watchTick+=59999;
+    check(handler(ingress(retry))==false&&fs::exists(old),"Capacity retry bypassed the sweep interval");
+    ++watchTick;
+    check(handler(ingress(retry))==true&&!fs::exists(old)&&fs::exists(resume)&&fs::exists(fresh),"Same publication did not reclaim only the newly eligible orphan");
+    file(assets,old.filename().wstring());watchTick+=60000;
+    const auto retiredRetry=ingress(retry);++snapshot.publicationRevision;
+    check(handler(retiredRetry)==false&&fs::exists(old),"Capacity retry borrowed a newer power publication");
+    const auto sample=root/L"current.jpg";
+    {std::ofstream out(sample,std::ios::binary);out.write("\xff\xd8\xff\xe0",4);}
+    const auto entry=store->publish(store->resolve({{"appId",570}}),sample,true);
+    const auto active=store->assetPath(entry.at("assets").at("static"));
+    fs::last_write_time(active,fs::file_time_type::clock::now()-std::chrono::hours(48));
+    size_t entries=0;
+    for(const auto& ignored:fs::directory_iterator(assets)){(void)ignored;++entries;}
+    // The real scan bound includes foreign entries, which the sweep must leave alone.
+    for(;entries<8193;++entries)file(assets,L"foreign-"+std::to_wstring(entries)+L".txt",false);
+    const auto beforeCapacity=ymcc::media::capacity::inspect(root);
+    check(!beforeCapacity.cacheKnown,"Fixture did not reach the real capacity scan bound");
+    auto currentRetry=maintenance(nextReceipt);currentRetry["capacityRetry"]=true;
+    check(handler(ingress(currentRetry))==true&&!fs::exists(old),"Current-publication retry did not remove the old orphan");
+    const auto afterCapacity=ymcc::media::capacity::inspect(root);
+    check(afterCapacity.cacheKnown&&afterCapacity.owned>=4,"Capacity did not become readable after the sweep");
+    check(fs::exists(active)&&fs::exists(resume)&&fs::exists(fresh)&&fs::exists(assets/L"foreign-8192.txt"),"Capacity recovery touched protected or foreign files");
+    file(assets,old.filename().wstring());file(assets,preserved.filename().wstring());
+    const auto heldPartial=CreateFileW(old.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    check(heldPartial!=INVALID_HANDLE_VALUE,"Could not deny delete sharing for partial sweep");
+    json partialSweep,blockedRetry;
+    try{
+        watchTick+=60000;partialSweep=handler(ingress(currentRetry));
+        watchTick+=60000;blockedRetry=handler(ingress(currentRetry));
+    }catch(...){CloseHandle(heldPartial);throw;}
+    CloseHandle(heldPartial);
+    check(!fs::exists(preserved)&&fs::exists(old)&&fs::exists(active)&&fs::exists(resume),"Partial sweep did not preserve the published file, resume data and locked orphan");
+    check(partialSweep==true,"Capacity retry discarded actual cleanup progress because another file was locked");
+    check(blockedRetry==false,"Incomplete retry with no removals falsely reported progress");
+    file(assets,old.filename().wstring());
     check(handler(ingress({{"enabled",false}}))==true&&unregistrations==4,"Passive owner leaked after maintenance");
     // The real Store mutex cannot be obtained until after the original permit is retired.
     ymcc::media::atomicWrite(root/L"config"/L"game-media.json",json::object());
@@ -140,5 +196,5 @@ int wmain(int argc,wchar_t** argv){try{
     });
     waiting.get();permit.store(false);held.reset();
     check(sweep.get()["examined"]==0&&fs::exists(old),"Store inspected invalid index after permission retired while waiting");
-    std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;
+    std::cout<<json{{"allPassed",true},{"checks",checks},{"scanBoundRecovery",{{"entriesBefore",entries},{"beforeKnown",beforeCapacity.cacheKnown},{"afterKnown",afterCapacity.cacheKnown},{"activePreserved",fs::exists(active)}}}}.dump()<<'\n';return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

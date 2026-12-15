@@ -544,6 +544,41 @@ def tdp_time_offset_projection(value):
     return {'state': 'restored', 'timeWithOffset': f"{base}{'-' if offset < 0 else '+'}{hours:02}:{minutes:02}"}
 
 
+def tdp_schedule_preparation_projection(value):
+    if not isinstance(value, dict) or 'schedulePrepV1' not in value:
+        return None
+    event = value.get('event')
+    if (value.get('source') != 'schedule' or value.get('apply') is not True or
+            event not in ('tdp.request','tdp.target-resolved','tdp.route-selected','tdp.lifecycle') or
+            (event == 'tdp.lifecycle' and value.get('lifecycleStep') not in ('config-saved','power-write-gate')) or
+            any(type(value.get(k)) is not int or value[k] != 1 for k in ('schedulePrepV1','schemaVersion')) or
+            any(k in value for k in ('noProbeV1','error','rc','ok','ignored','stale','outcomeUnknown')) or
+            ('rangeLimited' in value if event == 'tdp.request' else value.get('rangeLimited') is not False)):
+        return {'state':'invalid-envelope'}
+    defaults = dict(processStarted=False, hardwareCommandReturned='not-observed', readbackMatched='not-observed')
+    present = sorted((defaults.keys() | {'policy'}) & value.keys())
+    if present:
+        return {'state':'conflicting-inline-fields', 'fields':present}
+    if event != 'tdp.request':
+        defaults['policy'] = 'existing-target-in-device-range'
+    return {'state':'restorable', 'restoredFields':defaults}
+
+
+def tdp_floating_no_probe_projection(value):
+    if not isinstance(value, dict) or 'noProbeV1' not in value:
+        return None
+    if (value.get('source') != 'autofloat' or
+            value.get('event') not in ('tdp.lifecycle','tdp.request','tdp.target-resolved','tdp.route-selected',
+                                       'tdp.helper-result','tdp.completed') or
+            any(type(value.get(k)) is not int or value[k] != 1 for k in ('schemaVersion','noProbeV1'))):
+        return {'state':'invalid-envelope'}
+    defaults = dict(processStarted=False, hardwareCommandReturned='not-observed', readbackMatched='not-observed')
+    present = sorted(defaults.keys() & value.keys())
+    if present:
+        return {'state':'conflicting-inline-fields', 'fields':present}
+    return {'state':'restorable', 'restoredFields':defaults}
+
+
 def tdp_helper_start_context_projection(value):
     marker = 'helperStartContextV1'
     if not isinstance(value, dict) or value.get('event') != 'tdp.helper-start' or marker not in value:
@@ -794,7 +829,39 @@ def steam_light_lease_receipt_projection(value):
 
 TARGET_RETURN_RECORD_SCOPE_MARKER = 'returnRecordScopeV1'
 TARGET_RETURN_MIRROR_MEMBER = re.compile(r'virtual-gamepad(?:\.log(?:\.(?:prev|previous|[0-9]+))?|\.(?:prev|previous|[0-9]+)\.log)')
-VIRTUAL_GAMEPAD_SAMPLES_MEMBER = re.compile(r'virtual-gamepad-samples\.log(?:\.[0-9]+)?')
+VIRTUAL_GAMEPAD_SAMPLES_MEMBER = re.compile(r'virtual-gamepad-samples(?:\.log(?:\.(?:prev|previous|[0-9]+))?|\.(?:prev|previous|[0-9]+)\.log)')
+TICK_REASON_EVENT = 'input-capture-tick-cost'
+TICK_REASON_MARKER = 'zeroTickReasonsV1'
+TICK_REASON_GROUPS = {
+    'callbackProvenance': ('elapsedReasons', 'cycleReasons'),
+    'legacyCycleProvenance': ('preHostCpuUs', 'sampleLogCpuUs'),
+}
+TICK_REASON_KEYS = ('valid', 'no-scope', 'start-disabled', 'end-disabled', 'wrong-thread',
+                    'backwards-elapsed', 'start-cycles-unavailable', 'end-cycles-unavailable',
+                    'backwards-cycles')
+
+
+def tick_reason_eligible(row):
+    if not isinstance(row, dict) or row.get('event') != TICK_REASON_EVENT:
+        return False
+    if any(not isinstance(row.get(field), dict) for field in TICK_REASON_GROUPS):
+        return False
+    schema = row['callbackProvenance'].get('scopeSchema')
+    return type(schema) is int and schema == 1
+
+
+def tick_reason_projection(row):
+    if not isinstance(row, dict) or TICK_REASON_MARKER not in row:
+        return None
+    marker = row[TICK_REASON_MARKER]
+    if (type(marker) is not int or marker != 1 or not tick_reason_eligible(row)
+            or any(key in row and row[key] is not True for key in ('ok', 'success'))
+            or any(name in row[field] for field, names in TICK_REASON_GROUPS.items() for name in names)):
+        return {'state': 'invalid-or-conflicting-marker'}
+    return {'state': 'restorable', 'omittedFields': {
+        field: {name: dict.fromkeys(TICK_REASON_KEYS, 0) for name in names}
+        for field, names in TICK_REASON_GROUPS.items()}}
+
 TARGET_RETURN_RECORD_SCOPE = {
     'scope': 'target-and-owned-physical-write-ahead;current-owner-settlement;R3-bounded-cold-return',
     'historyOnly': True, 'currentAdmission': False, 'gameInputVerified': False,
@@ -1731,44 +1798,72 @@ BACKEND_COST_DESCRIPTION = {
 }
 
 
-def backend_cost_routes_projection(value):
+def backend_cost_routes_projection(value, *, validate_only=False):
     if not isinstance(value, dict) or value.get('event') != 'input-capture-tick-cost':
         return None
     block = value.get('gpBackendCost')
     if not isinstance(block, dict) or block.get('schema') != BACKEND_COST_V3:
         return None
-    invalid = {'state': 'invalid-v3-shape'}
+    def invalid(path, reason):
+        result = {'state': 'invalid-v3-shape'}
+        if validate_only:
+            result['issue'] = dict(path=path, reason=reason)
+        return result
+
     if block.keys() != {'schema', 'xinputWrappers', *BACKEND_COST_STANDALONE}:
-        return invalid
+        return invalid('gpBackendCost', 'block-fields')
 
     def uint(n, limit=(1 << 64) - 1):
         return type(n) is int and 0 <= n <= limit
 
-    def snapshot(s):
-        counters = {'n', 'sumUs', 'maxUs', 'success', 'nonSuccess', 'otherCodeCount'}
-        if not isinstance(s, dict) or s.keys() != counters | {'meanUs', 'lastOtherCodeU32', 'resultCodes'}:
-            return False
+    def snapshot_issue(s, path):
+        counters = ('n', 'sumUs', 'maxUs', 'success', 'nonSuccess', 'otherCodeCount')
+        if not isinstance(s, dict) or s.keys() != {*counters, 'meanUs', 'lastOtherCodeU32', 'resultCodes'}:
+            return invalid(path, 'snapshot-fields')
+        for key in counters:
+            if not uint(s[key]):
+                return invalid(path+'.'+key, 'invalid-counter')
         codes = s['resultCodes']
-        return (all(uint(s[k]) for k in counters) and (s['meanUs'] is None or uint(s['meanUs'])) and
-                (s['lastOtherCodeU32'] is None or uint(s['lastOtherCodeU32'], 0xffffffff)) and
-                isinstance(codes, list) and len(codes) <= BACKEND_COST_DESCRIPTION['resultCodeCapacityPerRoute'] and
-                all(isinstance(c, dict) and c.keys() == {'codeU32', 'n'} and uint(c['codeU32'], 0xffffffff)
-                    and uint(c['n']) and c['n'] > 0 for c in codes))
+        # Only check fields derived from the same drained snapshot. Independent
+        # counters can legitimately straddle windows and need not sum to n.
+        if not (s['meanUs'] is None if not s['n'] else
+                uint(s['meanUs']) and s['meanUs'] == s['sumUs'] // s['n']):
+            return invalid(path+'.meanUs', 'mean-mismatch')
+        if not (s['lastOtherCodeU32'] is None if not s['otherCodeCount'] else
+                uint(s['lastOtherCodeU32'], 0xffffffff)):
+            return invalid(path+'.lastOtherCodeU32', 'overflow-mismatch')
+        if not isinstance(codes, list) or len(codes) > BACKEND_COST_DESCRIPTION['resultCodeCapacityPerRoute']:
+            return invalid(path+'.resultCodes', 'invalid-histogram')
+        seen = set()
+        for i, c in enumerate(codes):
+            if not (isinstance(c, dict) and c.keys() == {'codeU32', 'n'} and uint(c['codeU32'], 0xffffffff)
+                    and uint(c['n']) and c['n'] > 0):
+                return invalid(f'{path}.resultCodes[{i}]', 'invalid-code-count')
+            if c['codeU32'] in seen:
+                return invalid(f'{path}.resultCodes[{i}].codeU32', 'duplicate-code')
+            seen.add(c['codeU32'])
 
     wrappers = block['xinputWrappers']
     if not isinstance(wrappers, dict) or wrappers.keys() - set(BACKEND_COST_SOURCES):
-        return invalid
-    for purposes in wrappers.values():
+        return invalid('xinputWrappers', 'invalid-sources')
+    for source, purposes in wrappers.items():
         if not isinstance(purposes, dict) or not purposes or purposes.keys() - set(BACKEND_COST_PURPOSES):
-            return invalid
-        for apis in purposes.values():
-            if (not isinstance(apis, dict) or not apis or apis.keys() - set(BACKEND_COST_APIS) or
-                    not all(snapshot(route) for route in apis.values())):
-                return invalid
+            return invalid('xinputWrappers.'+source, 'invalid-purposes')
+        for purpose, apis in purposes.items():
+            path = f'xinputWrappers.{source}.{purpose}'
+            if not isinstance(apis, dict) or not apis or apis.keys() - set(BACKEND_COST_APIS):
+                return invalid(path, 'invalid-apis')
+            for api, route in apis.items():
+                if issue := snapshot_issue(route, path+'.'+api):
+                    return issue
     for field in BACKEND_COST_STANDALONE:
         route = block[field]
-        if not ((type(route) is int and route == 0) or snapshot(route)):
-            return invalid
+        if type(route) is int and route == 0:
+            continue
+        if issue := snapshot_issue(route, field):
+            return issue
+    if validate_only:
+        return {'state': 'valid-v3'}
     # Keep the raw record intact; only exact V3 wrapper omissions expand to V2 zero tokens.
     complete = {src: {purpose: {api: wrappers.get(src, {}).get(purpose, {}).get(api, 0)
                                  for api in BACKEND_COST_APIS} for purpose in BACKEND_COST_PURPOSES}
@@ -3829,6 +3924,58 @@ def input_activity_proof_projection(value, *, ledger=None):
     return {'state': 'restorable', 'restoredActivityFields': dict(ACTIVITY_PROOF_DEFAULTS)}
 
 
+HELD_ZERO_COUNTS = ('downs', 'ups', 'repeatDowns', 'orphanUps', 'deltaSum', 'positiveDelta', 'negativeDelta')
+
+
+def input_held_counts_projection(value, *, proof=None, recognize_inline=False):
+    if not isinstance(value, dict) or value.get('event') != 'input-signal-activity':
+        return None
+    marked = 'heldOnlyZeroCountsV1' in value
+    if not marked and not recognize_inline:
+        return None
+    if marked and (type(value['heldOnlyZeroCountsV1']) is not int or value['heldOnlyZeroCountsV1'] != 1):
+        return {'state': 'unsupported-schema'}
+    proof = proof if proof is not None else input_activity_proof_projection(value)
+    if not proof or proof['state'] != 'restorable':
+        return {'state': 'unqualified-proof'} if marked else None
+
+    def zero(obj, key):
+        return type(obj.get(key)) is int and obj[key] == 0
+
+    def queue_ok(obj):
+        return (isinstance(obj, dict) and type(obj.get('schemaVersion')) is int and obj['schemaVersion'] == 1 and
+                obj.get('callingThreadQueueReadOk') is True and
+                'callingThreadQueueError' in obj and obj['callingThreadQueueError'] is None)
+
+    invalid = {'state': 'invalid-window'} if marked else None
+    rows = value.get('eventRows')
+    if (not isinstance(rows, list) or not 1 <= len(rows) <= 64 or len(rows) != value.get('totalRows') or
+            value.get('selfSendBatches') != [] or not queue_ok(value.get('keyboardModifiers')) or
+            not queue_ok(value.get('keyStateEvidence')) or
+            not all(zero(value, k) for k in ('recordedEvents', 'diagnosticFailures', 'unknownSelfSourceBatches',
+                                            'rawMouseCallbacksNotDecoded'))):
+        return invalid
+    for item in rows:
+        if not isinstance(item, dict) or not zero(item, 'events'):
+            return invalid
+        channel = item.get('channel')
+        if channel in ('YMCC-SendInput-request', 'YMCC-SendInput-count-prefix-assumption'):
+            held, unused = 'selfHeldAssumption', 'observedHeld'
+        elif channel in ('existing-low-level-keyboard', 'existing-raw-keyboard', 'existing-low-level-mouse'):
+            held, unused = 'observedHeld', 'selfHeldAssumption'
+        else:
+            return invalid
+        if item.get(held) is not True or unused not in item or item[unused] is not None:
+            return invalid
+        if marked and any(k in item for k in HELD_ZERO_COUNTS):
+            return {'state': 'conflicting-inline-counts'}
+        if not marked and not all(zero(item, k) for k in HELD_ZERO_COUNTS):
+            return None
+    if not marked:
+        return {'state': 'inline'}
+    return {'state': 'restorable', 'itemCount': len(rows), 'zeroFieldsPerItem': dict.fromkeys(HELD_ZERO_COUNTS, 0)}
+
+
 def _annotate_input_edge_projections(record, value):
     projection = input_edge_item_projection(value)
     if projection is not None:
@@ -3930,6 +4077,9 @@ def payload_records(name, data, file_id, fmt, *, steam_export_context=None, incl
                         proof = input_activity_proof_projection(row['value'], ledger=ledger)
                         if proof is not None:
                             row['inputActivityProofLimitsV1'] = proof
+                        held = input_held_counts_projection(row['value'], proof=proof)
+                        if held is not None:
+                            row['inputHeldOnlyZeroCountsV1'] = held
                     if native_projection_stream and steam_export_context is not None:
                         reason, relation = _steam_game_link_export_relation(row['value'], steam_export_context, raw)
                         if relation is not None:
@@ -3955,7 +4105,14 @@ def payload_records(name, data, file_id, fmt, *, steam_export_context=None, incl
                         if projection is not None:
                             row['tdpHelperStartContext'] = projection
                     if tdp_stream:
+                        if canonical_name(name) == 'tdp.log':
+                            projection = tdp_schedule_preparation_projection(row['value'])
+                            if projection is not None:
+                                row['tdpSchedulePreparation'] = projection
                         if canonical_name(name) == 'tdp-detail.log':
+                            projection = tdp_floating_no_probe_projection(row['value'])
+                            if projection is not None:
+                                row['tdpFloatingNoProbe'] = projection
                             projection = tdp_time_offset_projection(row['value'])
                             if projection is not None:
                                 row['tdpTimeOffset'] = projection
@@ -3986,6 +4143,9 @@ def payload_records(name, data, file_id, fmt, *, steam_export_context=None, incl
                         if projection is not None:
                             row['gyroCalibrationStorage'] = projection
                     if virtual_periodic_stream:
+                        projection = tick_reason_projection(row['value'])
+                        if projection is not None:
+                            row['tickReasonMaps'] = projection
                         projection = periodic_keyboard_modifiers_projection(row['value'])
                         if projection is not None:
                             row['periodicKeyboardModifiers'] = projection

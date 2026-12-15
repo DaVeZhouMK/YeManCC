@@ -11,6 +11,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'receipt-contract.ps1')
+function Get-SleepEngineToolchainSnapshot([string[]]$Files) {
+  $snapshot = @()
+  foreach ($file in $Files) {
+    $item = Get-Item -LiteralPath $file -ErrorAction Stop
+    $snapshot += [pscustomobject]@{ path = $item.FullName; sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash.ToLowerInvariant() }
+  }
+  @($snapshot | Sort-Object path -Unique)
+}
 $evidencePath = [IO.Path]::GetFullPath($EvidenceRoot)
 if (Test-Path -LiteralPath $evidencePath) { throw 'FRESH_EVIDENCE_DIRECTORY_REQUIRED' }
 New-Item -ItemType Directory -Path $evidencePath | Out-Null
@@ -33,6 +41,12 @@ function Invoke-OwnedEngine([string]$GroupMode, [string]$ToolDll, [string]$Runti
   $startInfo.RedirectStandardError = $true
   $startInfo.WorkingDirectory = $execution
   foreach ($argument in @($ToolDll,$PayloadRoot,$ExpectedHostSha256,$execution,$repoRoot,$GroupMode,[string]$ExpectedBackendSha256)) { $startInfo.ArgumentList.Add($argument) }
+  $runtimeRoot = Split-Path -Parent $Runtime
+  $startInfo.Environment['DOTNET_ROOT'] = $runtimeRoot
+  $startInfo.Environment['DOTNET_ROOT_X64'] = $runtimeRoot
+  $startInfo.Environment['DOTNET_MULTILEVEL_LOOKUP'] = '0'
+  $startInfo.Environment['DOTNET_CLI_HOME'] = $localData
+  $startInfo.Environment['NUGET_PACKAGES'] = $env:NUGET_PACKAGES
   $startInfo.Environment['LOCALAPPDATA'] = $localData
   $startInfo.Environment['TEMP'] = $temporary
   $startInfo.Environment['TMP'] = $temporary
@@ -78,11 +92,51 @@ try {
   if ($beforeHash -ne $ExpectedHostSha256.ToLowerInvariant()) { throw 'EXPLICIT_HOST_HASH_MISMATCH' }
   $backendBefore = (Get-FileHash -Algorithm SHA256 -LiteralPath $backendDll).Hash.ToLowerInvariant()
   if ($ExpectedBackendSha256 -and $backendBefore -ne $ExpectedBackendSha256.ToLowerInvariant()) { throw 'EXPLICIT_BACKEND_HASH_MISMATCH' }
-  $runtime = (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source
+  $workspaceRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..'))
+  $sdkPinPath = Join-Path $repoRoot 'global.json'
+  $sdkPin = Get-Content -LiteralPath $sdkPinPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $sdkVersion = [string]$sdkPin.sdk.version
+  if ($sdkVersion -notmatch '^\d+\.\d+\.\d+$' -or $sdkPin.sdk.rollForward -ne 'disable') { throw 'MAINLINE_DOTNET_SDK_PIN_INVALID' }
+  $dotnetRoot = Join-Path $workspaceRoot ('Environment\Toolchains\dotnet-sdk\' + $sdkVersion)
+  $runtime = Join-Path $dotnetRoot 'dotnet.exe'
+  $compiler = Join-Path $dotnetRoot ('sdk\' + $sdkVersion + '\Roslyn\bincore\csc.dll')
+  $toolchainManifestPath = Join-Path $workspaceRoot 'Environment\Manifests\ymcc-build-tools-sdk-pin-20261108.json'
+  $toolchainManifest = Get-Content -LiteralPath $toolchainManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (-not (Test-Path -LiteralPath $runtime -PathType Leaf) -or -not (Test-Path -LiteralPath $compiler -PathType Leaf) -or
+      $toolchainManifest.mainlineSdkPin.sdkVersion -ne $sdkVersion -or $toolchainManifest.mainlineSdkPin.rollForward -ne 'disable' -or
+      $toolchainManifest.mainlineSdkPin.sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $sdkPinPath).Hash.ToLowerInvariant() -or
+      $toolchainManifest.dotnetHost.sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $runtime).Hash.ToLowerInvariant() -or
+      $toolchainManifest.sdkCompiler.sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $compiler).Hash.ToLowerInvariant()) { throw 'PINNED_DOTNET_TOOLCHAIN_MISMATCH' }
+  $toolchainFiles = @($sdkPinPath,$toolchainManifestPath,$runtime,$compiler)
+  $dotnetHome = Join-Path $evidencePath 'dotnet-home'
+  $dotnetTemp = Join-Path $evidencePath 'dotnet-temp'
+  $dotnetAppData = Join-Path $evidencePath 'dotnet-appdata'
+  $dotnetLocalAppData = Join-Path $evidencePath 'dotnet-localappdata'
+  $nugetHttpCache = Join-Path $evidencePath 'nuget-http-cache'
+  $nugetPackages = Join-Path $workspaceRoot 'Environment\Dependency-Caches\nuget-hc-candidate-global-packages'
+  if (-not (Test-Path -LiteralPath $nugetPackages -PathType Container)) { throw 'PINNED_NUGET_CACHE_MISSING' }
+  New-Item -ItemType Directory -Path $dotnetHome,$dotnetTemp,$dotnetAppData,$dotnetLocalAppData,$nugetHttpCache -Force | Out-Null
+  $env:DOTNET_ROOT = $dotnetRoot
+  $env:DOTNET_ROOT_X64 = $dotnetRoot
+  $env:DOTNET_MULTILEVEL_LOOKUP = '0'
+  $env:DOTNET_CLI_HOME = $dotnetHome
+  $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
+  $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
+  $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+  $env:NUGET_PACKAGES = $nugetPackages
+  $env:NUGET_HTTP_CACHE_PATH = $nugetHttpCache
+  $env:APPDATA = $dotnetAppData
+  $env:LOCALAPPDATA = $dotnetLocalAppData
+  $env:TEMP = $dotnetTemp
+  $env:TMP = $dotnetTemp
+  $env:PATH = $dotnetRoot + [IO.Path]::PathSeparator + $env:PATH
+  $selectedSdk = (@(& $runtime --version 2>&1) -join "`n").Trim()
+  if ($LASTEXITCODE -ne 0 -or $selectedSdk -ne $sdkVersion) { throw 'PINNED_DOTNET_SDK_SELECTION_MISMATCH' }
   $sourceBefore = @(Get-SleepEngineSourceSnapshot -SourceRoot $PSScriptRoot)
+  $toolchainBefore = @(Get-SleepEngineToolchainSnapshot -Files $toolchainFiles)
   $sourceBefore | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidencePath 'source-before.json') -Encoding utf8
   $buildRoot = Join-Path $evidencePath 'build'
-  & $runtime build (Join-Path $PSScriptRoot 'SleepEngineProbe.csproj') -c Release --artifacts-path $buildRoot --disable-build-servers -p:NuGetAudit=false -v quiet *> (Join-Path $evidencePath 'build.log')
+  & $runtime build (Join-Path $PSScriptRoot 'SleepEngineProbe.csproj') -c Release --artifacts-path $buildRoot --disable-build-servers -p:NuGetAudit=false -p:RestoreSources="$nugetPackages" -v quiet *> (Join-Path $evidencePath 'build.log')
   if ($LASTEXITCODE -ne 0) { throw 'SLEEP_ENGINE_PROBE_BUILD_FAILED' }
   $toolDll = Join-Path $buildRoot 'bin/SleepEngineProbe/release/SleepEngineProbe.dll'
   if (-not (Test-Path -LiteralPath $toolDll -PathType Leaf)) { throw 'SLEEP_ENGINE_PROBE_OUTPUT_MISSING' }
@@ -133,11 +187,17 @@ try {
     mainMachineGateBypassed = $false; productionMainGateExercised = $false; realHostMainStarted = $false
   })
   $sourceAfter = @(Get-SleepEngineSourceSnapshot -SourceRoot $PSScriptRoot)
+  $toolchainAfter = @(Get-SleepEngineToolchainSnapshot -Files $toolchainFiles)
   $sourceAfter | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidencePath 'source-after.json') -Encoding utf8
   $sourceVerdict = Test-SleepEngineSourceSnapshots -Before $sourceBefore -After $sourceAfter
   $report | Add-Member -Force -NotePropertyName sourceInputs -NotePropertyValue @($sourceBefore)
   $report | Add-Member -Force -NotePropertyName sourceInputsAfter -NotePropertyValue @($sourceAfter)
   $report | Add-Member -Force -NotePropertyName sourceStability -NotePropertyValue $sourceVerdict
+  $toolchainVerdict = Test-SleepEngineSourceSnapshots -Before $toolchainBefore -After $toolchainAfter
+  $report | Add-Member -NotePropertyName toolchain -NotePropertyValue ([ordered]@{
+    sdkVersion = $selectedSdk; before = $toolchainBefore; after = $toolchainAfter; stability = $toolchainVerdict
+  })
+  if (-not $toolchainVerdict.unchanged) { $report.status = 'FAIL'; $report.failure = 'TOOLCHAIN_CHANGED_DURING_BUILD_OR_RUN' }
   if (-not $sourceVerdict.unchanged) { $report.status = 'FAIL'; $report.failure = 'SOURCE_CHANGED_DURING_BUILD_OR_RUN'; $report | Add-Member -Force -NotePropertyName failurePhase -NotePropertyValue 'consumer' }
   if (-not $report.wrapperVerification.hostUnchanged -or -not $report.process.naturalExitObservedByParent) { $report.status = 'FAIL'; $report.failure = 'HOST_IDENTITY_OR_NATURAL_EXIT_NOT_CONFIRMED' }
   $exitCode = if ($report.status -eq 'PASS') { 0 } elseif ($report.status -eq 'INCOMPLETE') { 10 } else { 1 }

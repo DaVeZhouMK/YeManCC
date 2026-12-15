@@ -183,11 +183,14 @@ int wmain(int argc,wchar_t** argv) {
     check("all tools absent preserves configured diagnostic root",select(developmentApp,absent/L"PowerControl")==absent.wstring());
     wchar_t executable[MAX_PATH];GetModuleFileNameW(nullptr,executable,MAX_PATH);
     unsigned index=0;
+    std::vector<std::filesystem::path> childCopies;
     auto processCase=[&](const char* label,json spec,N expected,S::State expectedState=S::Failed) {
         const auto tree=output/(L"fake root 中文 & 100% with spaces "+std::to_wstring(++index));
         const auto redist=tree/L"PowerControl"/L"redist";
         std::filesystem::create_directories(redist);
-        std::filesystem::copy_file(executable,redist/L"HIDMaestroSetup.exe",std::filesystem::copy_options::overwrite_existing);
+        const auto childCopy=redist/L"HIDMaestroSetup.exe";
+        std::filesystem::copy_file(executable,childCopy,std::filesystem::copy_options::overwrite_existing);
+        childCopies.push_back(childCopy);
         std::ofstream(tree/L"case.json")<<spec.dump();
         if(spec.value("oldSamePid",false)) {
             std::ofstream(tree/L"report.json")<<json{{"batch","GP-PREREQ-2"},{"ownerPid",GetCurrentProcessId()},
@@ -268,6 +271,13 @@ int wmain(int argc,wchar_t** argv) {
     check("setup tool launch failure cannot prove HidHide failure",missing.state()==ymcc::GamepadDriverSetup::Failed&&missing.hidHideNotice()==N::Unverified);
     check("failed launch no retry",!missing.poll());
     g_completedSnapshots.push_back(gamepadDriverSetupSnapshot());
+    // The launcher has observed every child exit. Keep the case reports and
+    // retire only the executable copies produced by this successful run.
+    for(const auto& childCopy : childCopies) {
+        std::filesystem::remove(childCopy);
+    }
+    check("completed child executable copies removed",
+        std::ranges::none_of(childCopies, [](const auto& childCopy) { return std::filesystem::exists(childCopy); }));
     std::ofstream(output/L"native-results.json")<<json{{"passed",true},{"checks",checks.size()},{"cases",checks},{"completedSnapshots",g_completedSnapshots},{"deviceOperations",0}}.dump(2);
     std::cout<<"HIDHIDE_SETUP_NOTICE_NATIVE_PASS checks="<<checks.size()<<" deviceOperations=0\n";
 }

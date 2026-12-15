@@ -55,9 +55,21 @@ class StaticWakeFieldTest(unittest.TestCase):
                          ['restore-device-identity-unconfirmed'] * 4 + [None])
         self.assertNotIn('private target', json.dumps(observations))
 
+    def test_armed_query_rejections_do_not_disclose_device_text(self):
+        for code in ('wake-armed-unrecognized-output', 'wake-armed-empty-output-unproven',
+                     'wake-armed-embedded-nul', 'wake-armed-invalid-label-format', 'wake-armed-invalid-utf8',
+                     'wake-armed-label-conversion-failed', 'wake-armed-label-not-in-inventory'):
+            raw = b''.join(fact('static-wake-scan-result', dict(ok=False,
+                                status=dict(restorePending=0, lastError=error)))
+                           for error in (code, code + ' private target'))
+            rows = audit(archive(raw))['sameWriterObservations']
+            self.assertEqual([row.get('reportedStatusErrorTag') for row in rows], [code, None])
+            self.assertNotIn('private target', json.dumps(rows))
+
     def test_restore_distinct_identity_reasons_are_exact_allowlist_tags(self):
         for stage in ('restore-read', 'restore-prewrite-read', 'restore-write', 'restore-readback'):
-            for reason in ('device-label-not-found', 'device-label-not-unique', 'device-instance-id-mismatch'):
+            for reason in ('device-label-not-found', 'device-label-not-unique', 'device-instance-id-mismatch',
+                      'device-instance-present-original-label-missing'):
                 with self.subTest(stage=stage, reason=reason):
                     prefix = f'{stage}: {reason}'
                     raw = b''.join(fact('static-wake-restore-result', dict(ok=False,
@@ -97,9 +109,14 @@ class StaticWakeFieldTest(unittest.TestCase):
         pacing = dict(minimumGapMs=16, admittedReads=0, requestedWaitMs=0,
                       scope='discovery-collection-and-between-observations-only;snapshot-loads-unpaced;'
                             'not-CPU-time;strict-readback-and-restore-unpaced')
+        phases = dict(discovery=dict(admittedReads=1, requestedWaitMs=0),
+                      betweenObservations=dict(admittedReads=1, requestedWaitMs=16))
+        split = pacing | dict(admittedReads=2, requestedWaitMs=16, phases=phases)
         key = 'reportedOperationMetricsV1'
         for action, data, expected in (
                 ('restore', pacing, {'collectionReadPacing': pacing}),
+                ('restore', split, {'collectionReadPacing': split}),
+                ('restore', pacing | dict(phases=phases), {'collectionReadPacing': pacing}),
                 ('scan', pacing, None),
                 ('restore', pacing | dict(scope='unknown'), None),
                 ('restore', pacing | dict(requestedWaitMs=True), None),
@@ -195,6 +212,16 @@ class StaticWakeFieldTest(unittest.TestCase):
         self.assertEqual(unknown_error[key], dict(softwareSnapshot=dict(
             loaderInvocations=479, stoppedOnGlobalFailure=True, firstFailureTag='other-unclassified')))
         self.assertNotIn(key, bad_metrics)
+        for stop in ('operation-canceled', 'operation-deadline-180s', 'private path'):
+            snapshot = dict(loadAttempts=2, stoppedOnGlobalFailure=False,
+                            attemptScope=software['attemptScope'], operationStop=stop)
+            record = fact('static-wake-restore-result', dict(
+                operationEvidence=payload | dict(softwareSnapshot=snapshot)))
+            metrics = audit(archive(record))['sameWriterObservations'][0][key]['softwareSnapshot']
+            expected = dict(loaderInvocations=2, stoppedOnGlobalFailure=False)
+            if stop != 'private path':
+                expected['operationStop'] = stop
+            self.assertEqual(metrics, expected)
 
     def test_disjoint_work_timing_requires_qualified_complete_aggregates(self):
         timing = dict(scope='disjoint-call-uptime;may-include-suspension;not-CPU-time',
@@ -212,6 +239,59 @@ class StaticWakeFieldTest(unittest.TestCase):
                     workTimingV1=timing | changes)))
                 result, = audit(archive(row))['sameWriterObservations']
                 self.assertEqual(result['reportedOperationMetricsV1'].get('workTimingV1'), expected)
+
+    def test_snapshot_purposes_partition_existing_totals(self):
+        total = dict(calls=3, elapsedMs=70)
+        split = dict(planning=dict(calls=1, elapsedMs=10), strict=dict(calls=2, elapsedMs=60))
+        for changes in ({}, dict(strict=None), dict(strict=dict(calls=1, elapsedMs=60)),
+                        dict(planning=dict(calls=True, elapsedMs=10)), dict(extra={}),
+                        dict(strict=dict(calls=2, elapsedMs=59))):
+            with self.subTest(changes=changes):
+                timing = dict(scope='disjoint-call-uptime;may-include-suspension;not-CPU-time',
+                              softwareSnapshot=total | dict(byPurpose=split | changes),
+                              write=dict(calls=0, elapsedMs=0), journalPersist=dict(calls=0, elapsedMs=0))
+                row = fact('static-wake-scan-result', dict(operationEvidence=dict(
+                    action='scan', elapsedMs=70, elapsedScope='operation-uptime;may-include-suspension;not-CPU-time',
+                    workTimingV1=timing)))
+                result, = audit(archive(row))['sameWriterObservations']
+                snapshot = result['reportedOperationMetricsV1']['workTimingV1']['softwareSnapshot']
+                self.assertEqual(snapshot, total if changes else total | dict(byPurpose=split))
+
+    def test_snapshot_phase_counts_are_nested_and_ordered(self):
+        phases = dict(callerNames=dict(calls=3, elapsedMs=10), command=dict(calls=3, elapsedMs=55),
+                      parse=dict(calls=2, elapsedMs=5))
+        total = dict(calls=3, elapsedMs=70)
+        for changes in ({}, dict(command=None), dict(parse=dict(calls=4, elapsedMs=0)),
+                        dict(callerNames=dict(calls=2, elapsedMs=0)), dict(parse=dict(calls=0, elapsedMs=1)),
+                        dict(command=dict(calls=True, elapsedMs=0)), dict(parse=dict(calls=2, elapsedMs=6))):
+            with self.subTest(changes=changes):
+                timing = dict(scope='disjoint-call-uptime;may-include-suspension;not-CPU-time',
+                              softwareSnapshot=total | dict(phases=phases | changes),
+                              write=dict(calls=0, elapsedMs=0), journalPersist=dict(calls=2, elapsedMs=30))
+                row = fact('static-wake-restore-result', dict(operationEvidence=dict(
+                    action='restore', elapsedMs=100, elapsedScope='operation-uptime;may-include-suspension;not-CPU-time',
+                    workTimingV1=timing)))
+                result, = audit(archive(row))['sameWriterObservations']
+                snapshot = result['reportedOperationMetricsV1']['workTimingV1']['softwareSnapshot']
+                self.assertEqual(snapshot, total if changes else total | dict(phases=phases))
+
+    def test_timer_cancellation_qualifies_due_and_check_without_synthesizing_legacy_values(self):
+        timing = dict(clock='windows-boot-tick-ms', dueTickMs=60000, checkedTickMs=180000,
+                      armedGeneration=7, armedSuspendSerial=0, armedNotificationSequence=0,
+                      scopeCurrentAtCheck=True, continuationPresent=True, revocationObserved=True)
+        cases = ((timing, 120000), (timing | dict(dueTickMs=200000), -20000),
+                 (None, None), (timing | dict(checkedTickMs=180002), None),
+                 (timing | dict(continuationPresent=False), None),
+                 (timing | dict(revocationObserved=False), None),
+                 (timing | dict(armedGeneration=True), None))
+        for evidence, expected in cases:
+            with self.subTest(evidence=evidence):
+                row = fact('static-wake-delay-canceled', dict(reason='admission-retired', timerAdmission=evidence),
+                           observedTickMs=180001)
+                result, = audit(archive(row))['sameWriterObservations']
+                self.assertEqual(result['reason'], 'admission-retired')
+                actual = result.get('timerAdmission')
+                self.assertEqual(actual, None if expected is None else evidence | dict(checkedMinusDueMs=expected))
 
     def test_ordered_restore_and_followup_scan_across_rotation(self):
         rows = [
@@ -256,6 +336,9 @@ class StaticWakeFieldTest(unittest.TestCase):
             rows[:3] + [fact('static-wake-delay-canceled', dict(reason='admission-retired'))] + rows[3:],
             rows[:3] + [fact('static-wake-scan-start', dict(trigger='manual'))] + rows[3:],
             rows[:3] + [rows[3].replace(b'"generation": 7', b'"generation": 8')] + rows[4:],
+            rows[:1] + [rows[1].replace(b'"generation": 7', b'"generation": 8')] + rows[2:],
+            rows[:4] + [fact('static-wake-scan-result', dict(ok=True, generation=8), observedTickMs=60930)],
+            rows[:4] + [fact('static-wake-scan-result', dict(ok=True, generation='invalid'), observedTickMs=60930)],
             rows[:4] + [rows[4].replace(b'"1234"', b'"1334"')],
             rows[:4] + [fact('static-wake-scan-result', dict(ok=True), observedTickMs=800)],
             rows[:1] + [rows[1].replace(b'"restorePending": 0', b'"restorePending": 1')] + rows[2:],
@@ -339,6 +422,28 @@ class StaticWakeFieldTest(unittest.TestCase):
         self.assertEqual(audit(archive(elapsed))['sameWriterStartupScreeningV1']['state'], 'not-established')
         unknown = fact('static-wake-scan-result', dict(ok=False), writerPid=None)
         self.assertEqual(audit(archive(armed + unknown))['sameWriterStartupScreeningV1']['state'], 'not-established')
+
+    def test_startup_screening_recognizes_a_direct_scan_result(self):
+        key = 'sameWriterStartupScreeningV1'
+        arm = fact('static-wake-delay-armed', dict(trigger='startup', generation=7, delayMs=60000))
+        scan = dict(trigger='delayed-boot-or-confirmed-wake', generation=7)
+        for ok in (True, False):
+            with self.subTest(ok=ok):
+                result = fact('static-wake-scan-result', dict(generation=7, ok=ok), observedTickMs=64000)
+                raw = arm + fact('static-wake-scan-start', scan, observedTickMs=60916) + result
+                review = audit(archive(raw))[key]
+                self.assertEqual(review['state'], 'startup-scan-result-observed')
+                self.assertIs(review['scanReportedOk'], ok)
+                self.assertEqual(review['observedArmToScanMs'], 60016)
+                self.assertEqual([loc['line'] for loc in review['locators']], [1, 2, 3])
+        for details, tick in ((scan | {'trigger': 'manual'}, 60916), (scan | {'generation': 8}, 60916),
+                              (scan, 60899), (scan, 64001)):
+            with self.subTest(details=details, tick=tick):
+                raw = arm + fact('static-wake-scan-start', details, observedTickMs=tick) + result
+                self.assertEqual(audit(archive(raw))[key]['state'], 'not-established')
+        raw = arm + fact('static-wake-scan-start', scan, observedTickMs=60916) + result
+        self.assertEqual(audit(archive(raw + fact('static-wake-scan-result', {}, writerPid=None)))[key]['state'],
+                         'not-established')
 
     def test_automatic_prerequisite_evidence_is_separate_from_scan_and_history(self):
         start = fact('static-wake-auto-restore-start', dict(trigger='scan-prerequisite', restorePending=1585))
@@ -470,6 +575,15 @@ class StaticWakeFieldTest(unittest.TestCase):
         self.assertEqual(result['reportedScanBlocker'], 'restore-pending')
         self.assertEqual(result['statusCounts']['restorePending'], 1585)
         self.assertEqual(report['eventCounts']['same-writer']['static-wake-auto-skipped'], 2)
+
+    def test_cancel_reasons_preserve_known_source_and_legacy_label(self):
+        reasons = ('coordinator-gate-closed', 'kernel-power-506', 'setting-off',
+                   'manual-operation', 'sleep-setting-off-or-exit', 'arbitrary text')
+        rows = b''.join(fact('static-wake-delay-canceled', {'reason': reason}, observedTickMs=900 + i)
+                        for i, reason in enumerate(reasons))
+        report = audit(archive(rows))
+        self.assertEqual([row['reason'] for row in report['sameWriterObservations']],
+                         [*reasons[:-1], None])
 
     def test_candidate_distinguishes_disk_running_and_export_identity(self):
         candidate = BytesIO()

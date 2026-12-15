@@ -241,6 +241,33 @@ inline constexpr std::array<std::uint16_t, 9> hats{
 
 } // namespace detail
 
+// Own the validated report map by value. It stays valid when a Device moves
+// into its cache and is replaced with that Device on a source change.
+class PreparedLayout {
+    static constexpr std::uint8_t buttonRole = detail::RoleCount;
+    Profile profile_ = Profile::Unknown;
+    std::uint32_t reportBytes_ = 0, dataIndices_ = 0, buttonFirst_ = 0;
+    std::array<std::uint8_t, 22> rolesByIndex_{};
+
+    friend DecodeStatus decode(const PreparedLayout&, const Report&, Frame&) noexcept;
+public:
+    [[nodiscard]] Profile profile() const noexcept { return profile_; }
+
+    [[nodiscard]] static PreparedLayout prepare(const Descriptor& d) noexcept {
+        detail::Layout layout;
+        if (!detail::auditedLayout(d, layout)) return {};
+        PreparedLayout prepared;
+        prepared.profile_ = layout.profile;
+        prepared.reportBytes_ = d.reportBytes;
+        prepared.dataIndices_ = d.dataIndices;
+        prepared.buttonFirst_ = layout.buttons->dataFirst;
+        prepared.rolesByIndex_.fill(buttonRole);
+        for (unsigned role = 0; role < detail::RoleCount; ++role)
+            prepared.rolesByIndex_[layout.axes[role]->dataFirst] = static_cast<std::uint8_t>(role);
+        return prepared;
+    }
+};
+
 [[nodiscard]] inline Profile qualify(const Descriptor& d) noexcept {
     detail::Layout layout;
     return detail::auditedLayout(d, layout) ? layout.profile : Profile::Unknown;
@@ -254,45 +281,37 @@ inline constexpr std::array<std::uint16_t, 9> hats{
     return qualify(d) != Profile::Unknown;
 }
 
-[[nodiscard]] inline DecodeStatus decode(const Descriptor& d, const Report& report,
+[[nodiscard]] inline DecodeStatus decode(const PreparedLayout& layout, const Report& report,
                                          Frame& out) noexcept {
-    detail::Layout layout;
-    if (!detail::auditedLayout(d, layout)) return DecodeStatus::RejectedDescriptor;
-    if (report.bytes != d.reportBytes || report.reportId != 0)
+    if (layout.profile_ == Profile::Unknown) return DecodeStatus::RejectedDescriptor;
+    if (report.bytes != layout.reportBytes_ || report.reportId != 0)
         return DecodeStatus::RejectedReport;
-    if (report.data.size() > d.dataIndices) return DecodeStatus::RejectedData;
+    if (report.data.size() > layout.dataIndices_) return DecodeStatus::RejectedData;
 
     Frame frame;
     std::array<std::uint32_t, detail::RoleCount> values{};
     std::uint32_t seen = 0, haveValues = 0;
-    const auto& b = *layout.buttons;
     for (const auto& item : report.data) {
-        if (item.index >= d.dataIndices) return DecodeStatus::RejectedData;
+        if (item.index >= layout.dataIndices_) return DecodeStatus::RejectedData;
         const auto bit = std::uint32_t{1} << item.index;
         if (seen & bit) return DecodeStatus::RejectedData;
         seen |= bit;
-        if (item.index >= b.dataFirst && item.index <= b.dataLast) {
+        const auto role = layout.rolesByIndex_[item.index];
+        if (role == PreparedLayout::buttonRole) {
             if (item.down) {
-                const auto usage = b.usageFirst + item.index - b.dataFirst;
+                const auto button = item.index - layout.buttonFirst_;
                 frame.buttonUsages = static_cast<std::uint16_t>(frame.buttonUsages |
-                    (std::uint32_t{1} << (usage - 1)));
-                if (usage <= detail::buttonMasks.size())
+                    (std::uint32_t{1} << button));
+                if (button < detail::buttonMasks.size())
                     frame.pad.wButtons = static_cast<std::uint16_t>(frame.pad.wButtons |
-                        detail::buttonMasks[usage - 1]);
+                        detail::buttonMasks[button]);
             }
             continue;
         }
-        bool found = false;
-        for (unsigned r = 0; r < detail::RoleCount; ++r) {
-            if (layout.axes[r]->dataFirst != item.index) continue;
-            if (item.value > (r == detail::Hat ? 8u : 65535u))
-                return DecodeStatus::OutOfRange;
-            values[r] = item.value;
-            haveValues |= std::uint32_t{1} << r;
-            found = true;
-            break;
-        }
-        if (!found) return DecodeStatus::RejectedData;
+        if (item.value > (role == detail::Hat ? 8u : 65535u))
+            return DecodeStatus::OutOfRange;
+        values[role] = item.value;
+        haveValues |= std::uint32_t{1} << role;
     }
     // HidP_GetData omits UP buttons, but never omit any required value (even Z).
     if (haveValues != ((std::uint32_t{1} << detail::RoleCount) - 1))
@@ -308,11 +327,17 @@ inline constexpr std::array<std::uint16_t, 9> hats{
     frame.valid = {true, true, true, true, true, true, false, false};
     frame.triggerMode = TriggerMode::CombinedZPartial;
     frame.combinedTriggerRaw = values[detail::Z];
-    // LT/RT remain zero AND invalid. Parent preserves native LT/RT; do not
-    // present these zeros as proved releases or infer two triggers from Z.
+    // LT/RT remain zero and invalid. The virtual output may project one
+    // side from the combined Z via the separate source and Host checks.
     frame.independentTriggers = false;
     out = frame;
     return DecodeStatus::PartialCombinedTrigger;
+}
+
+// Compatibility entry for one-off decoding. Bound devices reuse their map.
+[[nodiscard]] inline DecodeStatus decode(const Descriptor& d, const Report& report,
+                                         Frame& out) noexcept {
+    return decode(PreparedLayout::prepare(d), report, out);
 }
 
 // No held state, epoch, ownership, timer, transport, device API or BUS owner.

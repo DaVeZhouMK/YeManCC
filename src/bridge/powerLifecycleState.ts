@@ -16,8 +16,10 @@ export interface SharedPowerLifecycleSnapshot {
   resumeReady?:boolean;
   /** The current committed wake requires the renderer to reset input edges. */
   gamepadUiRestart?:boolean;
-  /** Monotonic invalidation of the game menu's pause observation. */
+  /** Monotonic completion revision for the current admitted sleep boundary. */
   gameWakeRecoveryRevision?:number;
+  /** Native ordering witness for an explicit withdrawal, consumed before replay. */
+  gameWakeRecoveryRevokedThrough?:number;
   /** False denies admission even if the retained diagnostic phase is Ready. */
   known?:boolean;
   publicationRevision?:number;
@@ -27,6 +29,8 @@ export interface SharedPowerLifecycleSnapshot {
   scopeReadbackPending?:true;
   /** Renderer-local revocation marker, independent of the Native write scope. */
   admissionRevision?:number;
+  /** This Native publication also belonged to an earlier renderer admission. */
+  publicationAdmissionReused?:true;
 }
 /** Presentation Ready is independent of device/input/hardware admission. */
 export function isUiPowerReady(state:SharedPowerLifecycleSnapshot|null|undefined):boolean {
@@ -78,6 +82,25 @@ export function captureSharedPowerPublicationPermit(read = getSharedPowerLifecyc
   } };
 }
 
+/** Identity for observations bound to a single admitted Native publication. */
+export function sharedPowerPublicationKey(power: SharedPowerLifecycleSnapshot | null): string | undefined {
+  const permit = captureSharedPowerPublicationPermit(() => power);
+  return permit ? `${permit.operationKey}:${permit.wire.powerPublicationRevision}` : undefined;
+}
+
+/** Semantic navigation uses presentation Ready and the original Native read scope. */
+export function gamepadUiActionPowerCurrent(provenance: unknown, power: SharedPowerLifecycleSnapshot | null): boolean {
+  if (!provenance || typeof provenance !== 'object' || !power || !isUiPowerReady(power)) return false;
+  const { inputPowerScope, inputPowerPublicationRevision } = provenance as Record<string, unknown>;
+  return Array.isArray(inputPowerScope) && inputPowerScope.length === 3 &&
+    inputPowerScope.every(value => Number.isSafeInteger(value) && value >= 0) &&
+    inputPowerScope[0] > 0 && inputPowerScope[0] === power.generation &&
+    inputPowerScope[1] === power.suspendSerial && inputPowerScope[2] === power.observedNotificationSequence &&
+    typeof inputPowerPublicationRevision === 'number' && Number.isSafeInteger(inputPowerPublicationRevision) &&
+    inputPowerPublicationRevision >= 0 && typeof power.publicationRevision === 'number' &&
+    power.publicationRevision >= inputPowerPublicationRevision;
+}
+
 /** Delivery can prove only that an existing Ready scope matches the producer. */
 export function gyroTelemetryReceiptCurrent(receipt: unknown, power: SharedPowerLifecycleSnapshot | null): boolean {
   if (!receipt || typeof receipt !== 'object' || !isUiPowerReady(power)) return false;
@@ -125,6 +148,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
   let snapshot:SharedPowerLifecycleSnapshot|null=null;
   let readbackFloor:{generation:number;suspendSerial:number;notificationSequence:number;fencedReady:boolean;legacyReady?:true;legacyPending?:true}|null=null;
   let directDenial:DirectDenial|null=null;
+  let denialRevision=0;
   let stops:Array<()=>void>=[],epoch=0,observation=0,committedGeneration=0;
   let readyObservation=0;
   function advanceObservation(fanOnly=false) {
@@ -223,6 +247,8 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     if(denied.hardwareWritesAllowed===true)denied.hardwareWritesAllowed=false;
     if(denied.inputReady===true)denied.inputReady=false;
     if(denied.gamepadUiRestart===true)denied.gamepadUiRestart=false;
+    delete denied.gameWakeRecoveryRevision;
+    delete denied.gameWakeRecoveryRevokedThrough;
     delete denied.fanWakeGeneration;
     delete denied.fanStartupWakeGeneration;
     delete denied.fanStartupWakeBoundary;
@@ -232,21 +258,58 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     const denyF5=state.resumeReady===true||(state.phase==='resuming'&&state.resumeReady!==false);
     if(state.scopeReadbackPending&&!denyF5&&state.hardwareWritesAllowed!==true&&state.inputReady!==true&&state.gamepadUiRestart!==true&&
       state.fanWakeGeneration===undefined&&state.fanStartupWakeGeneration===undefined&&
-      state.fanStartupWakeBoundary===undefined)return state;
+      state.fanStartupWakeBoundary===undefined&&state.gameWakeRecoveryRevision===undefined)return state;
     return clearRecoveryAdmission({...state,scopeReadbackPending:true});
   }
   function scopedPowerView(state:SharedPowerLifecycleSnapshot):SharedPowerLifecycleSnapshot {
     return coversReadbackFloor(state)?state:withoutScopedAdmission(state);
   }
   let admissionRevision=0;
+  // Revisions are monotonic across wakes. Only the admitted wake exposes its completion.
+  let lastGameWake: {revision:number; generation:number; suspendSerial:number|undefined; withdrawn?:true}|undefined;
+  // Retain the last admitted stamp across listener lifetimes. A later subscriber
+  // can receive old broadcasts even if it was absent during the revocation.
+  let admittedPublication: {stamp:string; admission:number; reused:boolean}|undefined;
+  function markPublicationAdmission(value:SharedPowerLifecycleSnapshot) {
+    delete value.publicationAdmissionReused;
+    if(value.known!==true||value.scopeReadbackPending||!ordinal(value.publicationRevision))return;
+    const scope=sharedPowerWriteScope(value);
+    if(!scope)return;
+    const stamp=`${scope.join(':')}:${value.publicationRevision}`;
+    const previous=admittedPublication;
+    const reused=previous?.stamp===stamp&&(previous.reused||previous.admission!==admissionRevision);
+    admittedPublication={stamp,admission:admissionRevision,reused};
+    if(reused)value.publicationAdmissionReused=true;
+  }
   function publish(value:SharedPowerLifecycleSnapshot,previous=snapshot&&scopedPowerView(snapshot)) {
     value=scopedPowerView(value);
     // A nested Ready can end this fanout before every listener sees the denial.
     if(isSharedPowerLifecycleAdmitted(previous)&&!isSharedPowerLifecycleAdmitted(value))++admissionRevision;
     value={...value,admissionRevision};
-    const priorGameWake=snapshot?.gameWakeRecoveryRevision??0;
-    if((value.gameWakeRecoveryRevision??0)<priorGameWake)value={...value,gameWakeRecoveryRevision:priorGameWake};
-    const gameWakeChanged=(value.gameWakeRecoveryRevision??0)>priorGameWake;
+    markPublicationAdmission(value);
+    const gameWakeRevision=value.gameWakeRecoveryRevision??0;
+    const admitted=isSharedPowerLifecycleAdmitted(value);
+    const priorRevision=lastGameWake?.revision??0;
+    const sameGameWake=lastGameWake?.generation===value.generation&&lastGameWake.suspendSerial===value.suspendSerial;
+    const revokedThrough=value.gameWakeRecoveryRevokedThrough;
+    delete value.gameWakeRecoveryRevokedThrough;
+    const withdrawsGameWake=admitted&&value.gameWakeRecoveryRevision===0&&
+      (revokedThrough===undefined?sameGameWake:revokedThrough>=priorRevision);
+    const gameWakeAdvanced=admitted&&gameWakeRevision>priorRevision;
+    if(gameWakeAdvanced){
+      lastGameWake={revision:gameWakeRevision,generation:value.generation,suspendSerial:value.suspendSerial};
+    }else if(withdrawsGameWake){
+      lastGameWake={revision:revokedThrough??priorRevision,generation:value.generation,
+        suspendSerial:value.suspendSerial,withdrawn:true};
+      delete value.gameWakeRecoveryRevision;
+    }else if(!admitted||!sameGameWake||lastGameWake?.withdrawn||gameWakeRevision!==priorRevision){
+      delete value.gameWakeRecoveryRevision;
+      if(admitted&&sameGameWake&&!lastGameWake?.withdrawn&&snapshot?.gameWakeRecoveryRevision===priorRevision&&
+        snapshot.observedNotificationSequence===value.observedNotificationSequence){
+        value.gameWakeRecoveryRevision=priorRevision;
+      }
+    }
+    const gameWakeChanged=gameWakeAdvanced||(withdrawsGameWake&&previous?.gameWakeRecoveryRevision!==undefined);
     if(value.known!==false&&value.phase==='ready')committedGeneration=Math.max(committedGeneration,value.generation);
     const changed=!same(previous,value);
     const scopeChanged=!!snapshot&&snapshot.observedNotificationSequence!==value.observedNotificationSequence;
@@ -335,8 +398,10 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       ...(typeof state.hardwareWritesAllowed==='boolean'?{hardwareWritesAllowed:state.hardwareWritesAllowed}:{}),
       ...(typeof state.resumeReady==='boolean'?{resumeReady:state.resumeReady}:{}),
       ...(typeof state.gamepadUiRestart==='boolean'?{gamepadUiRestart:state.gamepadUiRestart}:{}),
-      ...(state.known===true&&ordinal(state.gameWakeRecoveryRevision)&&state.gameWakeRecoveryRevision>0?
+      ...(state.known===true&&ordinal(state.gameWakeRecoveryRevision)?
         {gameWakeRecoveryRevision:state.gameWakeRecoveryRevision}:{}),
+      ...(state.known===true&&state.gameWakeRecoveryRevision===0&&ordinal(state.gameWakeRecoveryRevokedThrough)?
+        {gameWakeRecoveryRevokedThrough:state.gameWakeRecoveryRevokedThrough}:{}),
       ...(typeof state.known==='boolean'?{known:state.known}:{}),
       ...(state.publicationRevision!==undefined?{publicationRevision:state.publicationRevision}:{}),
       ...(ordinal(state.observedNotificationSequence)?{observedNotificationSequence:state.observedNotificationSequence}:{}),
@@ -345,7 +410,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
   }
   // Publications and reads describe native current state, including same-gen
   // corrections. Terminal-generation protection applies only to legacy hints.
-  function acceptAuthority(value:unknown,origin:'event'|'shared-read'|'direct-readback',readVersion=requestVersion):'known'|'unknown'|'stale' {
+  function acceptAuthority(value:unknown,origin:'event'|'shared-read'|'direct-readback',readVersion=requestVersion,gameRevisionAtStart=lastGameWake?.revision??0):'known'|'unknown'|'stale' {
     const event=origin==='event',directRead=origin==='direct-readback';
     // An absent reply is a transport failure, not an explicit Native denial.
     if(!value||typeof value!=='object'||Array.isArray(value))return 'stale';
@@ -427,7 +492,12 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     const admitted=!unknown&&isSharedPowerLifecycleAdmitted(current);
     // A denial may carry Native's current counter but must not consume the
     // completion edge before consumers are allowed to resume in this scope.
-    if(current&&(!admitted||!stamped||(readbackFloor&&!coversReadback)))delete current.gameWakeRecoveryRevision;
+    if(current&&(!admitted||!stamped||(readbackFloor&&!coversReadback)||
+      (current.gameWakeRecoveryRevision===0&&current.gameWakeRecoveryRevokedThrough===undefined&&
+        origin!=='event'&&gameRevisionAtStart!==(lastGameWake?.revision??0)))){
+      delete current.gameWakeRecoveryRevision;
+      delete current.gameWakeRecoveryRevokedThrough;
+    }
     const advancesDenial=!!directDenial&&stamped&&(revision>directDenial.revision||sequence>directDenial.sequence||
       current!.generation>directDenial.generation||(serial??-1)>directDenial.suspendSerial);
     const restoresWrites=!!directDenial?.writes&&admitted;
@@ -460,6 +530,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     if(withdrawsEvidence){
       // Two projections can share a stamp across a withdrawal. A queued
       // copy of the old grant cannot distinguish itself from a renewed grant.
+      ++denialRevision;
       directDenial={generation:current!.generation,suspendSerial:serial??previous!.suspendSerial!,sequence,revision,
         writes:withdrawsWrites||directDenial?.writes===true,
         f5:withdrawsF5||directDenial?.f5===true,fanWake:withdrawsFanWake||directDenial?.fanWake===true,
@@ -487,6 +558,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         ordinal(denied.suspendSerial)&&ordinal(denied.publicationRevision)&&ordinal(denied.observedNotificationSequence)&&
         (isSharedPowerLifecycleAdmitted(previous)||hasF5(previous)||previous.fanWakeGeneration!==undefined||previous.fanStartupWakeGeneration!==undefined);
       if(revokesCachedEvidence){
+        ++denialRevision;
         directDenial={generation:denied.generation,suspendSerial:denied.suspendSerial!,
           sequence:denied.observedNotificationSequence!,revision:denied.publicationRevision!,
           writes:isSharedPowerLifecycleAdmitted(previous)||directDenial?.writes===true,
@@ -614,6 +686,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       if(owner!==epoch||!active())return;
       queued=false;if(!needsRead())return;
       const attempt=new AbortController(),version=observation,readyVersion=readyObservation,requested=requestVersion;
+      const gameRevisionAtStart=lastGameWake?.revision??0;
       const readScope=sharedPowerWriteScope(snapshot&&scopedPowerView(snapshot));
       inFlight=attempt;
       const ownsRead=()=>owner===epoch&&active()&&inFlight===attempt;
@@ -627,7 +700,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         settledRead=attempt;
         if(version!==observation){record('read','superseded',value,requested);if(needsRead())followup=true;return;}
         const prior=snapshot;
-        const outcome=acceptAuthority(value,'shared-read',requested);
+        const outcome=acceptAuthority(value,'shared-read',requested,gameRevisionAtStart);
         if(!ownsRead())return;
         count(outcome==='known'?'readKnown':outcome==='unknown'?'readUnknown':'readStale');record('read',outcome,value,requested);
         readAccepted=outcome==='known';
@@ -676,8 +749,9 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
   // the broadcast. Fold its ordered receipt into this same authority.
   function beginSharedPowerLifecycleReadback({confirmReady=false}:{confirmReady?:boolean}={}) {
     const owner=epoch,requested=requestVersion,startedAtObservation=observation,denialAtStart=directDenial;
+    const denialRevisionAtStart=denialRevision;
     const fanProofAtStart=fanSuspendProof;
-    const admissionAtStart=admissionRevision;
+    const admissionAtStart=admissionRevision,gameRevisionAtStart=lastGameWake?.revision??0;
     return (value:unknown):void=>{
       if(owner!==epoch||!active())return;
       const current=decode(value);
@@ -687,8 +761,10 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
          current.generation<(snapshot?.generation??0)||current.suspendSerial<(snapshot?.suspendSerial??-1))return;
       const sameStamp=!!snapshot&&current.generation===snapshot.generation&&current.suspendSerial===snapshot.suspendSerial&&
         current.observedNotificationSequence===notificationSequence&&current.publicationRevision===publicationRevision;
-      // A shared read can restore the same stamp without advancing observation.
-      const sameReadScope=sameStamp&&startedAtObservation===observation&&denialAtStart===directDenial;
+      // Shared reads can withdraw and restore the same stamp without advancing
+      // observation. The revision still changes when both denial pointers are null.
+      const sameReadScope=sameStamp&&startedAtObservation===observation&&
+        denialRevisionAtStart===denialRevision&&denialAtStart===directDenial;
       const closesWrites=sameReadScope&&isSharedPowerLifecycleAdmitted(snapshot)&&!isSharedPowerLifecycleAdmitted(current);
       const closesF5=sameReadScope&&hasF5(snapshot)&&
         (current.resumeReady===false||current.known===false||current.notificationPending===true);
@@ -701,10 +777,15 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       if(sameStamp&&!closesWrites&&!closesF5&&!closesFanWake&&!closesFanStartup){
         // Native can finish game recovery without a new power publication. A
         // same-scope receipt may advance that fact, but cannot renew admission.
-        const gameRevision=current.gameWakeRecoveryRevision??0;
-        if(snapshot&&admissionAtStart===admissionRevision&&gameRevision>(snapshot.gameWakeRecoveryRevision??0)&&
+        const gameRevision=current.gameWakeRecoveryRevision;
+        const revokedThrough=current.gameWakeRecoveryRevokedThrough;
+        const lastRevision=lastGameWake?.revision??0;
+        const withdraws=gameRevision===0&&sameReadScope&&
+          (revokedThrough===undefined?gameRevisionAtStart===lastRevision:revokedThrough>=lastRevision);
+        const advances=gameRevision!==undefined&&gameRevision>(snapshot?.gameWakeRecoveryRevision??0);
+        if(snapshot&&admissionAtStart===admissionRevision&&(withdraws||advances)&&
           isSharedPowerLifecycleAdmitted(scopedPowerView(snapshot))&&isSharedPowerLifecycleAdmitted(current))
-          publish({...snapshot,gameWakeRecoveryRevision:gameRevision});
+          publish({...snapshot,gameWakeRecoveryRevision:gameRevision,gameWakeRecoveryRevokedThrough:revokedThrough});
         return;
       }
       if(confirmReady&&isSharedPowerLifecycleAdmitted(current)&&!closesF5&&!closesFanWake&&!closesFanStartup){
@@ -745,6 +826,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         receipt=current;
       }
       if(closesWrites||closesF5||closesFanWake||closesFanStartup){
+        ++denialRevision;
         newDenial=directDenial={generation:current.generation,suspendSerial:current.suspendSerial,
           sequence:current.observedNotificationSequence,revision:current.publicationRevision,
           writes:closesWrites||directDenial?.writes===true,f5:closesF5||directDenial?.f5===true,
@@ -763,7 +845,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         retired=detachRead();
         retryStep=0;cancelRetry();
       }
-      const outcome=acceptAuthority(receipt,'direct-readback',requested);
+      const outcome=acceptAuthority(receipt,'direct-readback',requested,gameRevisionAtStart);
       retired?.abort();
       if(owner!==epoch||!active())return;
       record('direct-readback',outcome,value,requested);
@@ -924,6 +1006,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
       delete state.resumeReady;
       delete state.gamepadUiRestart;
       delete state.gameWakeRecoveryRevision;
+      delete state.gameWakeRecoveryRevokedThrough;
       // An obsolete hint cannot invalidate an in-flight read for the current scope.
       if(state.publicationRevision!==undefined&&state.publicationRevision<publicationRevision||
         state.generation<Math.max(snapshot?.generation??0,readbackFloor?.generation??0))return;
@@ -970,6 +1053,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
         fan.resumeReady=false;
         fan.gamepadUiRestart=false;
         delete fan.gameWakeRecoveryRevision;
+        delete fan.gameWakeRecoveryRevokedThrough;
         const scope={generation:fan.generation,suspendSerial:fan.suspendSerial,sequence:fan.observedNotificationSequence,
           revision:fan.publicationRevision,fanGeneration:fan.fanWakeGeneration};
         const previous=latestFanOnlyWake;
@@ -1121,7 +1205,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
             webViewRecoveryGeneration=generation;
             // A new renderer recovery must not inherit the old IPC backoff.
             retryStep=0;cancelRetry();
-          }
+          }else if(webViewRecoveryGeneration>0)return;
           // The old renderer's read cannot confirm this recovery. Free the
           // shared slot even if the old IPC never returns to this document.
           advanceObservation();
@@ -1156,7 +1240,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
     ++admissionRevision;
     const retired=detachRead(),releases=stops.splice(0);
     webViewRecoveryGeneration=0;
-    snapshot=null;readbackFloor=directDenial=null;committedGeneration=0;publicationRevision=-1;notificationSequence=-1;authoritySeen=orderedAuthoritySeen=false;requestVersion=reconcileVersion=0;hints.clear();retryStep=0;
+    snapshot=null;lastGameWake=undefined;readbackFloor=directDenial=null;committedGeneration=0;publicationRevision=-1;notificationSequence=-1;authoritySeen=orderedAuthoritySeen=false;requestVersion=reconcileVersion=0;hints.clear();retryStep=0;
     latestFanOnlyWake=dispatchingFanOnlyWake=null;
     fanSuspendProof=null;
     fanCloseGeneration=fanCloseKinds=0;
@@ -1208,3 +1292,20 @@ export const isSharedFanSuspendSuperseded=shared.isSharedFanSuspendSuperseded;
 export const getSharedPowerLifecycleDiagnostics=shared.getSharedPowerLifecycleDiagnostics;
 export const beginSharedPowerLifecycleReadback=shared.beginSharedPowerLifecycleReadback;
 export const getSharedPowerAdmissionRevision=shared.getSharedPowerAdmissionRevision;
+
+/** Confirm a completed consumer operation against the original Ready publication. */
+export async function confirmSharedPowerPublication(
+  permit: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted || !permit.current()) return false;
+  const accept = beginSharedPowerLifecycleReadback({ confirmReady: true });
+  const fact = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, { timeoutMs: 3000, signal });
+  if (signal?.aborted) return false;
+  accept(fact);
+  const [generation, suspendSerial, notificationSequence] = permit.wire.powerScope;
+  return permit.current() && fact?.known === true && isSharedPowerLifecycleAdmitted(fact) &&
+    fact.generation === generation && fact.suspendSerial === suspendSerial &&
+    fact.observedNotificationSequence === notificationSequence &&
+    fact.publicationRevision === permit.wire.powerPublicationRevision;
+}

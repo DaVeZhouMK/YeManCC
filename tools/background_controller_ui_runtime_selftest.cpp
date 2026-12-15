@@ -16,6 +16,8 @@
 #include "../native/xinput_identity_refresh_policy.h"
 #include "../native/controller_isolation_hid_reader.h"
 #include "../native/controller_hid_source_lane.h"
+#include "../native/controller_hid_source.h"
+#include "../native/presentation_power_scope.h"
 #if defined(YMCC_ISOLATION_HID_OBSERVE_INCLUDE)
 #include "../native/sleep_power_dispatch.h"
 #include "../native/sleep_power_state.h"
@@ -35,8 +37,18 @@ static std::array<unsigned,4> g_xinputSlotIdentityResolvedEpoch{3,0,0,0};
 static std::array<std::shared_ptr<const std::string>,4> g_axisCalibrationXinputKeys;
 static std::array<ymcc::input::identityRefresh::Slot,4> g_xinputFeedbackIdentity;
 struct Snapshot {std::string inputSource="xinput";bool readContextStable=true;
-    std::uint64_t readPowerGeneration=1,readTopologyGeneration=2,readIdentityGeneration=3,commonHidReportSequence=0;XINPUT_GAMEPAD pad{};};
+    std::uint64_t readPowerGeneration=1,readTopologyGeneration=2,readIdentityGeneration=3,commonHidReportSequence=0;XINPUT_GAMEPAD pad{};
+    ymcc::sleeppower::SharedPowerV1 sharedPower;};
 static Snapshot g_inputCaptureGamepadSnapshot;
+static ymcc::sleeppower::SharedPowerV1 backgroundUiPower=[] {
+    ymcc::sleeppower::SharedPowerV1 value;
+    value.generation=1;value.flags=ymcc::sleeppower::kKnown;value.publicationRevision=1;
+    g_inputCaptureGamepadSnapshot.sharedPower=value;
+    return value;
+}();
+[[maybe_unused]] static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t) {
+    *out=backgroundUiPower;return 1;
+}
 static XINPUT_GAMEPAD g_curPad{};static WORD g_curW=0;
 static std::atomic<bool> g_inputReleaseRequired{false};
 static bool g_gamepadAxisNeutralAdmissionRequired=false;
@@ -45,6 +57,8 @@ static bool enabled=true,fse=true,fseKnown=true;
 static unsigned overlaySettingsReads=0,platformReads=0;
 static ULONGLONG backgroundUiTick=10000;
 static ULONGLONG backgroundUiTestTick(){return backgroundUiTick;}
+static LONG backgroundUiMessageTick=0;
+static LONG backgroundUiTestMessageTime(){return backgroundUiMessageTick;}
 static const char* overlaySettingsCostFile=nullptr;
 static bool gameOverlayEnabled(){
     ++overlaySettingsReads;
@@ -63,7 +77,10 @@ static bool gameOverlayEnabled(){
 }
 struct Carrier {bool shown=false;bool active()const{return shown;}};
 static Carrier g_gameOverlay;
-namespace ymcc::bootmode {struct Platform {bool activeKnown=true,active=true;};static Platform readPlatform(){++platformReads;return {fseKnown,fse};}}
+#include <optional>
+namespace ymcc::bootmode {
+static std::optional<bool> readInputActive(){++platformReads;if(!fseKnown)return {};return fse;}
+}
 static std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
 static std::string W2U(const std::wstring& s){std::string out;for(wchar_t c:s)out.push_back(static_cast<char>(c));return out;}
 static std::vector<json> logs;
@@ -74,7 +91,9 @@ static void gamepadEval(){++evaluations;}
 #include <initguid.h>
 #include <devpkey.h>
 #define GetTickCount64 backgroundUiTestTick
+#define GetMessageTime backgroundUiTestMessageTime
 #include "../native/background_controller_ui_runtime.h"
+#undef GetMessageTime
 #undef GetTickCount64
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"hid.lib")
@@ -888,7 +907,8 @@ static bool hardwareWriteAllowed(){return g_hardwareWriteGate&&g_powerLifecycle=
 namespace ymccBackgroundUi {
 static bool fseActive(){return fixtureFse;}
 using ::ymccBackgroundUi::lane;
-using ::ymccBackgroundUi::context;
+using ::ymccBackgroundUi::physicalContext;
+using ::ymccBackgroundUi::reportPower;
 }
 #if defined(YMCC_ISOLATION_HID_RAW_BATCH_INCLUDE)
 static std::atomic<bool> g_externalPriorityVirtualSuspended{false};
@@ -1031,6 +1051,7 @@ static void checkActualPermitPort(){
 enum class YmccFamily {Other,Gpd};
 static struct {YmccFamily family=YmccFamily::Gpd;std::string_view deviceClass="HandheldCompanion.Devices.GPDWin5";} g_machineIdentity;
 static std::atomic<bool> g_inputHostMatchedSteamDeck{false};
+static std::atomic<bool> g_inputHostRequestedPersonaMatchesBound{false};
 namespace ymccCommonHid {
 using Sample=ymcc::commonhid::Sample;
 static std::uint64_t dispatchGeneration=0;
@@ -1109,6 +1130,244 @@ static void checkCachedRawSticks(){
     g_win5WakeReaderHost=oldWakeHost;g_realStickTest.virtualTargetEnabled=oldEnabled;
 #endif
 }
+#if defined(YMCC_ISOLATION_HID_RAW_FENCE_INCLUDE)
+static void checkCombinedTriggers() {
+    using namespace ymcc::commonhid;
+    const Epoch epoch{1,2,3,4,0};
+    Lane raw;
+    Sample sample{};
+    sample.observedTick=100;
+    sample.completeBasic=true;
+    const bool oldEnabled=g_realStickTest.virtualTargetEnabled;
+    const bool oldMatched=g_inputHostRequestedPersonaMatchesBound.exchange(true);
+    const bool oldMatchedSteamDeck=g_inputHostMatchedSteamDeck.load();
+    g_realStickTest.virtualTargetEnabled=true;
+    const auto host=fixtureHost;
+    const auto oldFamily=g_machineIdentity.family;
+    const auto oldClass=g_machineIdentity.deviceClass;
+    const auto observe=[&](std::uint32_t z) {
+        sample.combinedTriggerRaw=z;
+        sample.combinedTriggerHost=ymccCommonHid::matchedCombinedTriggerHost();
+        ++sample.sequence;
+        raw.observe(epoch,sample);
+    };
+    const auto read=[&](XINPUT_GAMEPAD native={},bool allowed=true) {
+        return ymccCommonHid::readCombinedTriggerFallback(raw,epoch,native,allowed);
+    };
+    const auto checkAxes=[&](BYTE lt,BYTE rt,const char* description) {
+        XINPUT_GAMEPAD output{};
+        output.sThumbRX=-12000;
+        const auto projected=read(output);
+        check(projected.apply(host,output) && projected.sequence==sample.sequence &&
+            output.bLeftTrigger==lt && output.bRightTrigger==rt && output.sThumbRX==-12000,description);
+    };
+    Sample ignored;
+    for(auto family : {YmccFamily::Gpd,YmccFamily::Other}) {
+        g_machineIdentity.family=family;
+        g_machineIdentity.deviceClass=family==YmccFamily::Gpd?oldClass:"independent-non-Win5-device";
+        for(const auto* persona : {"steamdeck","dualsense-edge","elite"}) {
+            // Simulate a matched requested/bound Host using its published flags.
+            g_inputHostMatchedSteamDeck=std::string_view(persona)=="steamdeck";
+            const std::string target=std::string(persona)+": ";
+            observe(36224);
+            check(!raw.read(epoch,true,XINPUT_GAMEPAD{},ignored),(target+"trigger-only report leaves Raw buttons and sticks unselected").c_str());
+            checkAxes(27,0,(target+"single LT restores a partial left trigger").c_str());
+            checkAxes(27,0,(target+"cached report preserves a held LT").c_str());
+            observe(32768);
+            check(!read().host,(target+"center releases LT").c_str());
+            observe(19968);
+            checkAxes(0,100,(target+"single RT restores a partial right trigger").c_str());
+            observe(32768);
+            check(!read().host,(target+"center releases RT").c_str());
+            for(const bool cachedLeft:{true,false}){
+                const auto z=cachedLeft?65535u:0u;
+                observe(z);
+                checkAxes(cachedLeft?255:0,cachedLeft?0:255,(target+"raw single trigger initially held").c_str());
+                XINPUT_GAMEPAD same{};
+                if(cachedLeft)same.bLeftTrigger=171;else same.bRightTrigger=171;
+                check(!read(same).host,(target+"matching independent signal wins without disproving a hold").c_str());
+                checkAxes(cachedLeft?255:0,cachedLeft?0:255,(target+"same-side hold survives loss of native input").c_str());
+                same.bLeftTrigger=120;same.bRightTrigger=200;
+                check(!read(same).host,(target+"simultaneous independent signals are never projected").c_str());
+                checkAxes(cachedLeft?255:0,cachedLeft?0:255,(target+"native pair alone is not evidence of opposite-only input").c_str());
+                XINPUT_GAMEPAD opposite{};
+                opposite.wButtons=XINPUT_GAMEPAD_B;
+                opposite.sThumbLY=14000;
+                if(cachedLeft)opposite.bRightTrigger=171;else opposite.bLeftTrigger=171;
+                check(!read(opposite).host,(target+"independent opposite trigger wins").c_str());
+                auto released=opposite;
+                released.bLeftTrigger=released.bRightTrigger=0;
+                check(!read(released).apply(host,released)&&!released.bLeftTrigger&&!released.bRightTrigger&&
+                    released.wButtons==XINPUT_GAMEPAD_B&&released.sThumbLY==14000,
+                    (target+(cachedLeft?"old LT cannot replay after native RT release":"old RT cannot replay after native LT release")).c_str());
+                check(raw.hasSample()&&!raw.selected(),(target+"retiring one projection preserves raw lane selection").c_str());
+                raw.observe(epoch,sample);
+                check(!read().host,(target+"repeated sequence cannot resurrect an old trigger").c_str());
+                observe(z);
+                checkAxes(cachedLeft?255:0,cachedLeft?0:255,(target+"new report restores held trigger even at the same magnitude").c_str());
+                observe(32768);
+            }
+        }
+    }
+    g_machineIdentity.family=oldFamily;
+    g_machineIdentity.deviceClass=oldClass;
+    observe(65535);
+    checkAxes(255,0,"positive endpoint is full LT");
+    observe(0);
+    checkAxes(0,255,"zero endpoint is full RT, not a missing combined axis");
+    observe(65536);
+    check(!read().host,"outside the qualified unsigned range supplies no axis");
+    observe(15360);
+    auto native=XINPUT_GAMEPAD{};
+    native.bLeftTrigger=77;
+    check(!read(native).host,"native LT already present: leave the whole pair alone");
+    native.bLeftTrigger=0;native.bRightTrigger=123;
+    check(!read(native).host,"native RT already present: leave the whole pair alone");
+    native.bLeftTrigger=77;
+    check(!read(native).host && !read().apply(host,native) && native.bLeftTrigger==77 && native.bRightTrigger==123,
+        "the native simultaneous pair takes precedence at read and submission");
+    auto otherEpoch=epoch;++otherEpoch.occupant;
+    check(!ymccCommonHid::readCombinedTriggerFallback(raw,otherEpoch,{},true).host,"retired physical occupant has no fallback");
+    check(!read({},false).host,"exit FSE or revoked source admission disables the fallback");
+    check(!read().apply(host+1,ignored.pad),"a prepared fallback cannot cross the submission Host epoch");
+    ++fixtureHost;
+    check(!read().host,"a Host change cannot borrow the old held report");
+    fixtureHost=host;
+    g_inputHostRequestedPersonaMatchesBound=false;
+    check(!read().host,"a mismatched persona cannot borrow the combined axis");
+    g_inputHostRequestedPersonaMatchesBound=true;
+    sample.independentTriggers=true;observe(36224);
+    check(!read().host,"combined recovery never overrides independent HID triggers");
+    sample.independentTriggers=false;sample.isolationSharedRead=true;observe(36224);
+    check(!read().host,"shared isolation reader has no combined fallback");
+    raw.clear();
+    check(!read().host,"retired Raw lane has no cached trigger");
+    g_inputHostMatchedSteamDeck=oldMatchedSteamDeck;
+    g_inputHostRequestedPersonaMatchesBound=oldMatched;
+    g_realStickTest.virtualTargetEnabled=oldEnabled;
+}
+
+// A prepared binding must survive repeated, independent changes to every role.
+// Both supported report shapes use deliberately permuted indices and caps.
+static json checkCombinedSignalLayout() {
+    using namespace ymcc::controllerhid;
+    using ymcc::commonhid::Epoch;
+    using SignalVector=std::array<int,7>;
+    const auto signals=[](const XINPUT_GAMEPAD& p) -> SignalVector {
+        return {p.sThumbLX,p.sThumbLY,p.sThumbRX,p.sThumbRY,p.bLeftTrigger,p.bRightTrigger,p.wButtons};
+    };
+    const Epoch epoch{1,2,3,4,0};
+    json evidence=json::array();
+    for (unsigned buttonCount : {10u,16u}) {
+        constexpr std::array<unsigned,6> usages{0x30,0x31,0x33,0x34,0x32,0x39};
+        const auto indices=buttonCount==10 ? std::array<unsigned,6>{3,1,4,2,5,0}
+                                           : std::array<unsigned,6>{4,3,0,1,2,5};
+        constexpr std::array<unsigned,6> collections{2,2,1,1,3,0};
+        std::array<ValueCaps,6> axes{};
+        std::array<DataPoint,6> neutral{};
+        for (unsigned role=0;role<usages.size();++role) {
+            const bool hat=role==5;
+            auto& cap=axes[usages.size()-1-role];
+            cap.page=1;
+            cap.usageFirst=cap.usageLast=usages[role];
+            cap.dataFirst=cap.dataLast=indices[role];
+            cap.linkCollection=collections[role];
+            cap.bitSize=hat?4:16;
+            cap.reportCount=1;
+            cap.logicalMin=hat?1:0;
+            cap.logicalMax=hat?8:65535;
+            cap.isAbsolute=true;
+            neutral[role]={indices[role],hat?0u:32768u,false};
+        }
+        ButtonCaps buttons{};
+        buttons.page=9;
+        buttons.usageFirst=1;
+        buttons.usageLast=buttonCount;
+        buttons.dataFirst=6;
+        buttons.dataLast=5+buttonCount;
+        buttons.isRange=buttons.isAbsolute=true;
+        const unsigned reportBytes=buttonCount==10?15:16;
+        const Descriptor descriptor{0xBEEF,0x1234,1,5,reportBytes,6+buttonCount,4,6,1,axes,{&buttons,1}};
+        const auto prepared=PreparedLayout::prepare(descriptor);
+        check(prepared.profile()==(buttonCount==10?Profile::XusbCombinedZ10Buttons:Profile::XusbCombinedZ16Buttons),
+            "prepare both supported layouts using roles, not VID/PID or index order");
+        // A modified descriptor must fail qualification. The earlier prepared
+        // copy owns its indices, so decoding remains independent of the caps.
+        auto& z=axes[1];
+        const auto validZ=z;
+        z.dataFirst=z.dataLast=indices[2];
+        check(PreparedLayout::prepare(descriptor).profile()==Profile::Unknown,"reject LT and right-stick X sharing a data index");
+        z=validZ;z.linkCollection=collections[2];
+        check(PreparedLayout::prepare(descriptor).profile()==Profile::Unknown,"reject combined Z in the right-stick collection");
+        z=validZ;z.usageFirst=z.usageLast=0x35;
+        check(PreparedLayout::prepare(descriptor).profile()==Profile::Unknown,"reject an unsupported Rz substitution");
+        Frame frame;
+        ymcc::commonhid::Lane testLane;
+        std::uint64_t reportSequence=0;
+        constexpr std::uint64_t host=23;
+        const auto verify=[&](const char* signal,std::span<const DataPoint> points,SignalVector expected) {
+            const Report report{reportBytes,0,points};
+            check(decode(prepared,report,frame)==DecodeStatus::PartialCombinedTrigger,"cached map decodes independently of the original caps");
+            check(frame.completeBasic && !frame.independentTriggers && !frame.valid.lt && !frame.valid.rt,
+                "raw combined capability remains distinct from independent triggers");
+            testLane.observe(epoch,{frame.pad,++reportSequence,100,false,true,frame.combinedTriggerRaw,false,host});
+            auto output=frame.pad;
+            const auto projected=testLane.readCombinedTrigger(epoch,host,output);
+            projected.apply(host,output);
+            const auto actual=signals(output);
+            check(actual==expected,"only the independently stimulated signal may change");
+            evidence.push_back({{"buttonCount",buttonCount},{"signal",signal},{"sequence",reportSequence},
+                {"combinedZ",frame.combinedTriggerRaw},{"expected",expected},{"actual",actual}});
+        };
+        constexpr std::array<const char*,7> names{"LX","LY","RX","RY","LT","RT","hat"};
+        for (unsigned signal=0;signal<names.size();++signal) {
+            const auto role=signal==5?4:signal==6?5:signal;
+            auto points=neutral;
+            points[role].value=signal==5?19968:signal==6?3:signal==4?36224:40960;
+            SignalVector expected{};
+            expected[signal]=signal==4?27:signal==5?100:signal==6?XINPUT_GAMEPAD_DPAD_RIGHT:
+                (signal==1 || signal==3?-8192:8192);
+            verify(names[signal],points,expected);
+            verify("release",neutral,{});
+        }
+        for (unsigned button=0;button<buttonCount;++button) {
+            std::array<DataPoint,7> points{};
+            std::copy(neutral.begin(),neutral.end(),points.begin());
+            points.back()={6+button,0,true};
+            constexpr std::array<int,10> expectedButtons{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_B,XINPUT_GAMEPAD_X,XINPUT_GAMEPAD_Y,
+                XINPUT_GAMEPAD_LEFT_SHOULDER,XINPUT_GAMEPAD_RIGHT_SHOULDER,XINPUT_GAMEPAD_BACK,XINPUT_GAMEPAD_START,
+                XINPUT_GAMEPAD_LEFT_THUMB,XINPUT_GAMEPAD_RIGHT_THUMB};
+            verify("button",points,{0,0,0,0,0,0,button<10?expectedButtons[button]:0});
+            check(frame.buttonUsages==(1u<<button),"extended button usages remain independent of the canonical trigger and stick channels");
+        }
+        std::array<DataPoint,7> held{};
+        std::copy(neutral.begin(),neutral.end(),held.begin());
+        held[0].value=40960;
+        held[1].value=24576;
+        held[2].value=24576;
+        held[3].value=40960;
+        held[5].value=3;
+        held.back()={6,0,true};
+        constexpr int heldButtons=XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_RIGHT;
+        held[4].value=36224;
+        verify("LT with other signals held",held,{8192,8192,-8192,-8192,27,0,heldButtons});
+        held[4].value=19968;
+        verify("RT with other signals held",held,{8192,8192,-8192,-8192,0,100,heldButtons});
+        held[4].value=32768;
+        verify("trigger release with other signals held",held,{8192,8192,-8192,-8192,0,0,heldButtons});
+        auto malformed=neutral;
+        malformed[4].index=malformed[2].index;
+        check(decode(prepared,{reportBytes,0,malformed},frame)==DecodeStatus::RejectedData,
+            "reject a report that supplies both fields under the same index");
+        check(decode(prepared,{reportBytes,0,{neutral.data(),4}},frame)==DecodeStatus::MissingValue,
+            "reject a report missing the required combined Z and hat");
+        check(decode(prepared,{reportBytes,1,neutral},frame)==DecodeStatus::RejectedReport,
+            "reject a report with another report ID");
+        verify("release",neutral,{});
+    }
+    return evidence;
+}
+#endif
 static void checkColdFseReader(){
     auto& port=reader.port();
     g_win5WakeReaderHost=0;
@@ -1785,6 +2044,7 @@ int main(int argc,char** argv)try {
                      std::string_view(argv[1])=="--isolation-hid-coalesced-reader" ||
                      std::string_view(argv[1])=="--isolation-hid-first-report" ||
                      std::string_view(argv[1])=="--isolation-hid-win5-kept-wake")){
+            json combinedSignalCases;
             if(std::string_view(argv[1])=="--isolation-hid-pending-reader")pendingIsolationReader::checkPendingReader();
             else if(std::string_view(argv[1])=="--isolation-hid-coalesced-reader")pendingIsolationReader::checkCoalescedReader();
             else if(std::string_view(argv[1])=="--isolation-hid-first-report")pendingIsolationReader::checkFirstReportReader();
@@ -1792,10 +2052,18 @@ int main(int argc,char** argv)try {
                 pendingIsolationReader::checkWin5WakeReader();
                 pendingIsolationReader::checkColdFseReader();
                 pendingIsolationReader::checkCachedRawSticks();
+#if defined(YMCC_ISOLATION_HID_RAW_FENCE_INCLUDE)
+                pendingIsolationReader::checkCombinedTriggers();
+                combinedSignalCases=pendingIsolationReader::checkCombinedSignalLayout();
+#endif
                 pendingIsolationReader::checkOriginalPermitSelection();
             }
             json result{{"checks",checks},{"scope","actual isolation reader observation and shared dispatch with fake HID I/O"},{"physicalInput",false}};
             if(std::string_view(argv[1])=="--isolation-hid-win5-kept-wake")result["selectedCase"]=argv[1];
+            if(!combinedSignalCases.is_null()) {
+                result["signalOrder"]={"LX","LY","RX","RY","LT","RT","buttons"};
+                result["combinedSignalCases"]=std::move(combinedSignalCases);
+            }
             std::cout<<result.dump()<<'\n';return 0;
         }
 #endif
@@ -1835,6 +2103,7 @@ int main(int argc,char** argv)try {
     check(!eligible()&&overlaySettingsReads==4&&platformReads==1,"active overlay still honors settings changes");
     g_gameOverlay.shown=false;enabled=true;fseKnown=false;backgroundUiTick=sampled+1000;
     check(!eligible()&&overlaySettingsReads==5&&platformReads==2,"expired negative keeps the original refresh path");
+    check(!freshInactiveFse(backgroundUiTick),"unknown status cannot prove an inactive desktop");
     check(!eligible()&&overlaySettingsReads==6&&platformReads==2,"unknown platform never suppresses the fresh settings read");
     fseKnown=true;fse=true;backgroundUiTick+=1000;
     check(eligible()&&overlaySettingsReads==7&&platformReads==3,"live FSE becomes eligible at the existing expiry");
@@ -1842,7 +2111,7 @@ int main(int argc,char** argv)try {
     using namespace ymcc::input::identityRefresh;
     g_xinputFeedbackIdentity[0].observe({true,true,false,false,L"actual-selected-source",Kind::Physical,3,3,1,1});
     Epoch e;check(context(e)&&e.slot==0&&e.episode,"actual production context with current physical proof");
-    const auto rearm=[&] {lane.clear();lane.observe(e,{});XINPUT_GAMEPAD p{};p.wButtons=XINPUT_GAMEPAD_A;lane.observe(e,p);};
+    const auto rearm=[&] {reportPower=g_inputCaptureGamepadSnapshot.sharedPower;lane.clear();lane.observe(e,{});XINPUT_GAMEPAD p{};p.wButtons=XINPUT_GAMEPAD_A;lane.observe(e,p);};
     rearm();{BackgroundControllerUiScope scope;check(g_curW==XINPUT_GAMEPAD_A&&g_curPad.wButtons==g_curW,"UI sees raw state");
         check(g_inputCaptureGamepadSnapshot.pad.wButtons==0,"BUS snapshot untouched");}
     check(g_curW==0&&g_curPad.wButtons==0,"original tuple restored at scope exit");
@@ -1884,7 +2153,28 @@ int main(int argc,char** argv)try {
     ++power;check(!context(e),"old power snapshot excluded");--power;
     ++g_xinputTopologyEpoch;check(!context(e),"old topology snapshot excluded");--g_xinputTopologyEpoch;
     g_inputCaptureGamepadSnapshot.readContextStable=false;check(!context(e),"unstable read excluded");g_inputCaptureGamepadSnapshot.readContextStable=true;
-    check(context(e),"context restored");rearm();invalidate();check(!lane.hasSample()&&devices.empty(),"device event clears cache and held state");
+    check(context(e),"context restored");rearm();
+    ++backgroundUiPower.publicationRevision;
+    g_inputCaptureGamepadSnapshot.sharedPower=backgroundUiPower;
+    {BackgroundControllerUiScope scope;
+        check(scope.substituted()&&scope.power().publicationRevision==1,"diagnostic publication preserves original held HID scope");}
+    cacheEpoch=e;
+    ++backgroundUiPower.observedNotificationSequence;
+    check(!context(e),"a physical snapshot from before notification cannot authorize Raw capture");
+    g_inputCaptureGamepadSnapshot.sharedPower=backgroundUiPower;
+    {BackgroundControllerUiScope scope;
+        check(!scope.substituted()&&!lane.hasSample(),"new same-generation notification retires cached HID input");}
+    check(context(e),"context after notification");
+    RAWINPUT delayed{};
+    delayed.header.dwType=RIM_TYPEHID;
+    delayed.header.dwSize=sizeof(delayed);
+    delayed.header.hDevice=reinterpret_cast<HANDLE>(std::uintptr_t{42});
+    delayed.data.hid.dwSizeHid=15;
+    delayed.data.hid.dwCount=1;
+    backgroundUiMessageTick=static_cast<LONG>(backgroundUiTick-1);
+    check(!backgroundControllerUiCapture(&delayed,sizeof(delayed))&&devices.empty()&&evaluations==0,
+        "Raw packet queued before the new notification is rejected before device lookup");
+    rearm();invalidate();check(!lane.hasSample()&&devices.empty(),"device event clears cache and held state");
     RAWINPUT raw{};raw.header.dwType=RIM_TYPEHID;raw.header.dwSize=sizeof(raw);raw.data.hid.dwSizeHid=15;
     check(!backgroundControllerUiCapture(&raw,sizeof(raw)),"zero report count rejected");raw.data.hid.dwCount=0xffffffffu;
     check(!backgroundControllerUiCapture(&raw,sizeof(raw)),"overflow count rejected");raw.data.hid.dwCount=1;

@@ -9,12 +9,12 @@
 #include <optional>
 #include <string>
 #include "desktop_mouse_diagnostics.h"
+#include "desktop_mouse_fse_recovery.h"
 #include "json.hpp"
 
 namespace ymcc::desktopMouse {
 constexpr std::uint64_t InputSilenceLimitMs=400;
-enum Action { LeftClick, RightClick, MiddleClick };
-struct Event {enum Kind { Move, Wheel, Down, Up }; Kind kind; Action action; int x,y; bool positionOnly;};
+#include "events.inc"
 constexpr unsigned Xbox=1;
 struct Frame {std::uint64_t tick=0;struct {std::uint64_t power=91;unsigned kind=Xbox;} source;bool fresh(ULONGLONG)const{return true;}};
 }
@@ -32,6 +32,7 @@ static unsigned reads=0,positions=0,wakes=0,firstWakes=0,guiReads=0,focusReads=0
 static bool ymccOnClip=false,ymccOnHit=false;
 static unsigned ymccForegroundReads=0;
 static unsigned buttonOutputs=0;
+static std::array<DWORD,4> clickPackets{};
 static POINT pos{20,20};
 static HWND active=window(1),targetWindow=window(1),originWindow=window(1),capture=nullptr,foreground=window(1);
 static std::atomic<int> g_mousePolicyMode{1};
@@ -72,7 +73,7 @@ static bool desktopMouseSourceCurrent(const Frame&){return sourceCurrent;}
 static bool desktopMouseFocusCurrent(const Context&){++focusReads;return foregroundMatches;}
 static bool desktopMouseAuthorityCurrent(){return gameClear;}
 static bool nativeDesktopMouseSupported() noexcept {return win5Board;}
-static int desktopMouseSend(const Event&){++buttonOutputs;return 1;}
+static bool desktopMouseQueueTouchKeyboard(){return false;}
 
 static BOOL cursorInfo(CURSORINFO* out){++reads;out->flags=flags;out->hCursor=shape?reinterpret_cast<HCURSOR>(1):nullptr;return cursorKnown;}
 static BOOL cursorPos(POINT* out){*out=pos;return TRUE;}
@@ -108,8 +109,12 @@ static HWINEVENTHOOK installHook(DWORD,DWORD,HMODULE,WINEVENTPROC,DWORD,DWORD,DW
 }
 static BOOL removeHook(HWINEVENTHOOK){++hookRemovals;return TRUE;}
 static UINT send(UINT count,INPUT* input,int size){
-    if(count!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE||input->mi.dwFlags!=
-       (MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))return 0;
+    if(count!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE)return 0;
+    if(input->mi.dwFlags!=(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK)){
+        if(buttonOutputs>=clickPackets.size())return 0;
+        clickPackets[buttonOutputs++]=input->mi.dwFlags;
+        return 1;
+    }
     ++wakes;
     if(failSubmit)return 0;
     pos={input->mi.dx*1000/65536,input->mi.dy*800/65536};return 1;
@@ -135,6 +140,24 @@ static UINT send(UINT count,INPUT* input,int size){
 #define UnhookWinEvent ::removeHook
 #include "consumer.inc"
 
+// Run the real exit block against the same cursor cache and packet sink as movement.
+static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
+static unsigned reoffers=0,exits=0;
+static void nativeDesktopMouseReofferAfterReturn(std::nullptr_t){++reoffers;}
+static void appendNativeLifecycleLog(const char*,const nlohmann::json& detail){
+    if(detail.at("stage")=="exit-observed")++exits;
+}
+static void observeXbox(FseExitObservation& fse,std::optional<bool> xboxActive,bool sameFocus=true,bool samePower=true){
+    const struct Power {std::uint64_t generation=91,suspendSerial=1;} power;
+    const auto epoch=g_desktopMouseFocusEpoch.load(),safety=g_desktopMouseSafety.load();
+    const bool fseOnly=true,windowChangedWithoutEvent=false;
+    const auto current=[&]{return sameFocus;};
+    const auto sharedPowerLifecycleCurrent=[&](Power){return samePower;};
+    const bool freshFseExit=fse.observe(epoch,power.generation,power.suspendSerial,1,now,
+        xboxActive.has_value(),xboxActive.value_or(false),true);
+#include "exit.inc"
+}
+
 int main(int argc,char** argv){
     unsigned total=0,failed=0;
     const auto check=[&](bool ok,const char* name){++total;if(!ok)++failed;std::cout<<(ok?"PASS ":"FAIL ")<<name<<'\n';};
@@ -152,6 +175,7 @@ int main(int argc,char** argv){
         g_desktopMouseCursorHookWindow=nullptr;g_mouseCursorHook=nullptr;
         queuedHookMessages=hookInstalls=hookRemovals=0;hookInstallAllowed=true;
         reads=positions=wakes=firstWakes=guiReads=focusReads=buttonOutputs=0;
+        clickPackets={};reoffers=exits=0;
         ymccOnClip=ymccOnHit=false;ymccForegroundReads=0;
     };
     const auto move=[](bool positionOnly=false){guiReads=0;return desktopMouseDispatch({Event::Move,LeftClick,2,0,positionOnly},{});};
@@ -432,6 +456,44 @@ int main(int argc,char** argv){
     check(wakes==4&&reads==7,"a relight episode still has at most two attempts");
     for(unsigned i=0;i<250;++i){now+=8;unboundMove();}
     check(wakes==4&&reads==7,"exhausted relight does not check or retry on elapsed time with a live hook");
+    for(const auto button:{LeftClick,RightClick}){
+        reset(1,"CabinetWClass");win5Board=true;g_desktopMouseContext.exclusiveDesktop=true;
+        FseExitObservation fse;
+        observeXbox(fse,true);
+        flags=CURSOR_SUPPRESSED;failSubmit=true;
+        for(unsigned i=0;i<128;++i){now+=8;unboundMove();}
+        check(wakes==2&&reads==3&&!exits,"Xbox continuous motion exhausts both rejected wakes before exit");
+        const auto priorEpoch=g_desktopMouseCursorEpoch.load();
+        for(unsigned i=0;i<3;++i){
+            auto stale=fse;
+            if(i==0)observeXbox(stale,std::nullopt);
+            else observeXbox(stale,false,i!=1,i!=2);
+        }
+        check(!reoffers&&!exits&&priorEpoch==g_desktopMouseCursorEpoch,
+            "unconfirmed, focus-stale and power-stale Xbox exits do not rearm");
+        failSubmit=false;
+        observeXbox(fse,false);
+        observeXbox(fse,false);
+        check(reoffers==1&&exits==1&&reads==3&&wakes==2&&g_desktopMouseCursorEpoch==priorEpoch+1,
+            "verified Xbox exit only schedules once and never reads or injects at idle");
+        now+=8;
+        check(unboundMove(true)&&reads==3&&wakes==2,"position-only motion keeps the Xbox recovery available");
+        const auto x=pos.x;
+        now+=8;
+        check(unboundMove()&&wakes==3&&reads==4&&pos.x==x+2,
+            "same-focus Xbox exit restores the next eligible movement without releasing the stick");
+        flags=CURSOR_SHOWING;
+        for(unsigned i=0;i<256;++i){now+=8;unboundMove();}
+        check(wakes==3&&reads==5,"recovered Xbox motion stops checking after its confirmation");
+        const auto click=[&](Event::Kind kind){return desktopMouseDispatchUnbound({kind,button,0,0,false},{});};
+        const DWORD down=button==LeftClick?MOUSEEVENTF_LEFTDOWN:MOUSEEVENTF_RIGHTDOWN;
+        const DWORD up=button==LeftClick?MOUSEEVENTF_LEFTUP:MOUSEEVENTF_RIGHTUP;
+        check(click(Event::Down)&&buttonOutputs==1&&clickPackets[0]==down,
+            "recovered Xbox feed submits the requested mouse button down");
+        sourceCurrent=false;
+        check(click(Event::Up)&&!click(Event::Down)&&buttonOutputs==2&&clickPackets[1]==up,
+            "retiring the Xbox source delivers the matching up and blocks new downs");
+    }
     reset(1,"CabinetWClass");win5Board=true;g_desktopMouseContext.exclusiveDesktop=true;
     const auto noiseStarted=now;
     check(unboundMove()&&reads==1&&!wakes,"Win5 observes the first movement before cursor event bursts");
@@ -665,9 +727,11 @@ int main(int argc,char** argv){
         rows()[0]["requestTickMs"]==now-28&&rows()[0]["api"]=="SetCursorPos",
         "only the first accepted position publishes its startup and output clocks");
     check(rows()[0]["requestPowerGeneration"]==91,"first submission preserves the original request power");
-    reset(1,"CabinetWClass");arm();
+    reset(1,"CabinetWClass");g_desktopMouseRouteFacts.armFirstMove(now-20,now-10,now,91,true);
     check(desktopMouseDispatch({Event::Move,LeftClick,2,0,false},{now})&&rows().size()==2&&rows()[1]["api"]=="SendInput",
         "accepted wake can be the first distinct-point submission");
+    check(rows()[0]["requestMode"]=="auto"&&rows()[1]["requestMode"]=="on",
+        "first submissions preserve the original automatic and manual request modes");
     reset(1,"CabinetWClass");arm();g_desktopMouseRouteFacts.cancelFirstMove();
     check(unbound(2,true)&&rows().size()==2,"stopped feed cannot publish a first move");
     arm();g_domainLogEnabled[1]=false;

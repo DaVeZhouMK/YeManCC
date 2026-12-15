@@ -16,7 +16,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {runWithWallBudget,validateWallBudget,readBudgetWorker,validateLegacyRequest,readLegacyRequest} from './execution-budget.mjs';
-import {runProcess} from '../global/runner.mjs';
+import {executeAdapter,runAdapters,runProcess,verdictFor} from '../global/runner.mjs';
+import {createFixtureCaseScratch} from '../../boot_modes_fixture/harness.mjs';
 const repo=path.resolve(import.meta.dirname,'../../..'),core=path.resolve(process.env.YMCC_SIM_CORE_ROOT??'G:/YeManCC-Work/Testing/YMCC');
 const root=path.resolve(process.env.YMCC_BUDGET_TEST_ROOT??path.join(core,'Evidence/Build/execution-budget-tests'));
 const inside=(parent,file)=>{const relative=path.relative(parent,file);return relative!==''&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep);};
@@ -62,6 +63,336 @@ else{
  own=owned;worker=entry;
 }
 const run=(mode,budgetMs=10000)=>runWithWallBudget([mode,...(mode==='modeless-run-plan'?['--mode','run']:[])],{repoRoot:repo,coreRoot:core,workerEntry:worker,budgetMs,outDir:own});
+if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT)nodeTest('managed cache identity binds configuration but not the allocated run name',async()=>{
+ const {parseOptions,selectCases,fingerprintSelectedCase}=await import('./cli.mjs');
+ const options=parseOptions(['--mode','run','--test','steam.contact-source']);
+ const {adapters:[adapter]}=await selectCases(options);
+ const runs=path.join(core,'Evidence/Build/Sim/Runs');
+ const saved=new Map(['YMCC_SIM_MANAGED_RUN','YMCC_SIM_IDENTITY_CONTROL'].map(k=>[k,process.env[k]]));
+ const fingerprint=(dir,run=dir)=>{
+  process.env.YMCC_SIM_MANAGED_RUN=path.join(runs,dir);
+  const value=fingerprintSelectedCase(adapter,null,options,null,path.join(runs,run,'child'));
+  return value.manifest.options.environmentIdentity;
+ };
+ try{
+  const current=fingerprint('original');
+  assert.equal(fingerprint('next'),current);
+  assert.notEqual(fingerprint('other','next'),current);
+  assert.notEqual(fingerprint('../other'),current);
+  process.env.YMCC_SIM_IDENTITY_CONTROL=crypto.randomUUID();
+  assert.notEqual(fingerprint('next'),current);
+ }finally{
+  for(const [key,value] of saved)if(value===undefined)delete process.env[key];else process.env[key]=value;
+ }
+});
+if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT)nodeTest('managed fixture storage rejects overflow, redirection and reuse without touching history',()=>{
+ const scratch=createFixtureCaseScratch();
+ try{
+  const script=String.raw`
+   $ErrorActionPreference='Stop'
+   . ./tools/ymcc_sim/optimization/fixture-storage.ps1
+   $limits=Get-FixtureStoragePolicy
+   $limits.root=Join-Path $env:TEMP 'Sim'
+   $limits.runBytes=16
+   $limits.maxBytes=32
+   $limits.runEntries=4
+   $limits.maxEntries=16
+   function Get-FixtureStoragePolicy { $limits }
+   function Get-FixtureWriterMutexName { 'Local\YMCC-Storage-Test-'+$PID }
+   function Need($ok,$message){if(!$ok){throw $message}}
+   function Reject([scriptblock]$op,$reason){
+    try{& $op}catch{if($_.Exception.Message -like "*$reason*"){return};throw}
+    throw "Unexpected admission: $reason"
+   }
+   $runDir=Join-Path $limits.root 'Runs\new'
+   $bytes=Join-Path $runDir 'raw'
+   $empty=Get-FixtureStorageStatus -Details
+   Need ($empty.canReserveRun -and $empty.canStartWriter -and !(Test-Path $limits.root)) 'empty writer status or unexpected files'
+   Need ($empty.writerMutex -eq 'absent' -and $empty.standaloneWriter -eq 'absent' -and !$empty.usage.largestFiles.Count) 'unexpected idle state'
+   $absent=Get-FixtureNativeToolchain $env:TEMP
+   Need ($absent.missingOrRedirected.Count -eq 4 -and !(Test-Path $absent.selected)) 'missing SDK probe wrote files'
+   foreach($part in $absent.missingOrRedirected){
+    $inputFile=Join-Path $absent.selected $part
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($inputFile))
+    [IO.File]::WriteAllText($inputFile,'synthetic only')
+   }
+   $legacy=Get-FixtureNativeToolchain $env:TEMP
+   Need ($legacy.usesLegacyLocation -and !$legacy.cleanupAllowed -and !$legacy.missingOrRedirected.Count) 'legacy SDK not protected'
+   [void][IO.Directory]::CreateDirectory($legacy.preferred)
+   $partial=Get-FixtureNativeToolchain $env:TEMP
+   Need (!$partial.usesLegacyLocation -and $partial.missingOrRedirected.Count -eq 4) 'incomplete SDK mixed with legacy'
+   [IO.Directory]::Delete($legacy.preferred,$false)
+   $null=New-Item -ItemType Junction -Path $legacy.preferred -Target $legacy.selected
+   try{Reject {Get-FixtureNativeToolchain $env:TEMP} 'UNSAFE_DIRECTORY'}
+   finally{[IO.Directory]::Delete($legacy.preferred,$false)}
+   $env:YMCC_SIM_MANAGED_RUN=$limits.root
+   Reject {Get-FixtureScratchParent} 'INVALID_RUN'
+   Remove-Item Env:YMCC_SIM_MANAGED_RUN
+   Need ((Get-FixtureScratchParent) -eq (Join-Path $limits.root 'Temp')) 'scratch not managed'
+   $marker=Join-Path $limits.root '.monitor-writer.lock'
+   [IO.File]::WriteAllText($marker,'do not replace')
+   try{
+    $busy=Get-FixtureStorageStatus -CheckWriters
+    Need ($busy.standaloneWriter -eq 'present' -and $busy.canReserveRun -and !$busy.canStartWriter) 'marker not visible'
+    Reject {Invoke-FixtureStorageRun $runDir {throw 'ran'}} 'FIXTURE_STORAGE_BUSY'
+    Need (!(Test-Path $runDir) -and [IO.File]::ReadAllText($marker) -eq 'do not replace') 'pre-existing lock or output changed'
+   }finally{[IO.File]::Delete($marker)}
+   Invoke-FixtureStorageRun $runDir {
+    $busy=Get-FixtureStorageStatus -Details
+    Need ($busy.writerMutex -eq 'present' -and !$busy.canStartWriter) 'writer not visible'
+    [IO.File]::WriteAllBytes($bytes,[byte[]]::new(16))
+   }
+   Need ((Get-FixtureStorageStatus -Details).writerMutex -eq 'absent') 'writer not released'
+   $env:YMCC_SIM_MANAGED_RUN=$runDir
+   Need ((Get-FixtureScratchParent) -eq $runDir) 'nested scratch left run'
+   Remove-Item Env:YMCC_SIM_MANAGED_RUN
+   Need ((Get-FixtureStorageStatus).canReserveRun) 'exact limit rejected'
+   Reject {Invoke-FixtureStorageRun $runDir {throw 'ran'}} 'exists'
+   [IO.File]::AppendAllText($bytes,'x')
+   Reject {Assert-FixtureRunBudget $runDir} 'RUN_BYTES'
+   Reject {Invoke-FixtureStorageRun (Join-Path $limits.root 'Runs\blocked') {throw 'ran'}} 'TOTAL_BYTES'
+   Need ((Get-Item $bytes).Length -eq 17) 'history changed'
+   $limits.maxBytes=100
+   $limits.runBytes=32
+   foreach($n in 1..3){[IO.File]::WriteAllText((Join-Path $runDir $n),'')}
+   Reject {Assert-FixtureRunBudget $runDir} 'RUN_ENTRIES'
+   $limits.maxEntries=8
+   Need ((Get-FixtureStorageStatus).blockedBy -eq 'TOTAL_ENTRIES') 'entry admission'
+   $limits.maxEntries=32
+   $limits.minimumFreeBytes=100TB
+   $low=Get-FixtureStorageStatus -CheckWriters
+   Need ($low.blockedBy -eq 'FREE_SPACE' -and !$low.canStartWriter) 'free space admission'
+   $limits.minimumFreeBytes=0
+   $temp=Join-Path $limits.root 'Temp'
+   [IO.Directory]::Delete($temp,$false)
+   $null=New-Item -ItemType Junction -Path $temp -Target $runDir
+   try{Reject {Get-FixtureStorageStatus} 'UNSAFE_DIRECTORY'}
+   finally{[IO.Directory]::Delete($temp,$false)}
+   Invoke-FixtureStorageRun (Join-Path $limits.root 'Runs\fresh') {}
+   Need ((Test-Path $temp) -and (Get-Item $bytes).Length -eq 17) 'missing temp recovery'
+   foreach($i in 1..6){
+    $extra=[IO.Directory]::CreateDirectory((Join-Path $limits.root "Runs\sample$i"))
+    [IO.File]::WriteAllBytes((Join-Path $extra.FullName 'raw'),[byte[]]::new($i))
+   }
+   $alias=Join-Path $temp 'external'
+   $null=New-Item -ItemType Junction -Path $alias -Target $runDir
+   try{
+    $snapshot=Get-FixtureStorageStatus -Details
+    $details=$snapshot.usage
+    Need ($details.bytes -eq 38 -and $details.byArea.Runs.bytes -eq 38 -and $details.files -eq 10) 'incorrect area totals'
+    Need ($details.skippedLinks -eq 1 -and $details.byArea.Temp.bytes -eq 0) 'junction counted twice'
+    Need ($details.byType.Other.bytes -eq 38 -and $details.byType.Other.files -eq 10) 'extensionless files or junction accounting'
+    Need ($details.tempDirectoryCount -eq 0 -and !$details.largestTemp.Count) 'junction counted as temporary directory'
+    Need ($details.runCount -eq 7 -and ($details.largestRuns.bytes -join ',') -eq '17,6,5,4,3') 'run breakdown ordering'
+    Need (($details.largestFiles.bytes -join ',') -eq '17,6,5,4,3' -and $details.largestFiles[0].path -eq 'Runs\new\raw') 'bounded file listing'
+    Need ($snapshot.capacity.remainingEntries -eq 32-$details.entries) 'incorrect headroom'
+    Need ($snapshot.capacity.requiredEntriesForRun -eq 7 -and $snapshot.capacity.entryMargin -eq 32-$details.entries-7) 'incorrect entry reservation'
+    Need ($details.entries -eq ($details.byArea.Values | Measure-Object entries -Sum).Sum) 'entry totals differ'
+    Need ((Measure-FixtureTree $limits.root 3 -Details).truncated) 'missing capped scan flag'
+    $oldBytes=$limits.maxBytes
+    $limits.maxBytes=$details.bytes+$limits.runBytes
+    $limits.maxEntries=$details.entries+7
+    $exact=Get-FixtureStorageStatus -Details
+    Need ($exact.capacity.entryMargin -eq 0 -and $exact.canReserveRun) 'exact reservation must fit'
+    $limits.maxEntries--
+    $short=Get-FixtureStorageStatus -Details
+    Need ($short.capacity.entryMargin -eq -1 -and $short.blockedBy -eq 'TOTAL_ENTRIES') 'missing entry not reported'
+    $limits.maxBytes=$oldBytes
+    $limits.maxEntries=3
+    $limited=Get-FixtureStorageStatus -Details
+    Need (!$limited.canReserveRun -and $null -eq $limited.capacity.remainingMiB -and $limited.capacity.remainingEntries -eq 0) 'truncated scan reported capacity'
+    Need ($null -eq $limited.capacity.entryMargin) 'truncated scan reported exact entry margin'
+    $limits.maxEntries=32
+   }finally{[IO.Directory]::Delete($alias,$false)}
+   $limits.maxEntries=64
+   foreach($i in 1..6){
+    $nested=[IO.Directory]::CreateDirectory((Join-Path $temp "sample$i\nested"))
+    [IO.File]::WriteAllBytes((Join-Path $nested.FullName 'raw'),[byte[]]::new(2*$i))
+   }
+   $details=(Get-FixtureStorageStatus -Details).usage
+   Need ($details.tempDirectoryCount -eq 6 -and ($details.largestTemp.bytes -join ',') -eq '12,10,8,6,4') 'temp breakdown ordering'
+   Need ($details.byArea.Temp.bytes -eq 42 -and $details.largestTemp[0].entries -eq 3 -and $details.largestTemp[0].files -eq 1) 'nested temp accounting'
+   Need ($details.mostEntriesTemp.Count -eq 5 -and $details.mostEntriesTemp[0].name -eq 'sample1') 'entry ranking tie break'
+   Need ($details.bytes -eq 80 -and ($details.largestRuns.bytes -join ',') -eq '17,6,5,4,3') 'same name in Runs and Temp merged'
+   [IO.File]::WriteAllBytes((Join-Path $temp 'sample1\nested\check.OBJ'),[byte[]]::new(11))
+   [IO.File]::WriteAllBytes((Join-Path $runDir 'check.obj'),[byte[]]::new(7))
+   [IO.File]::WriteAllBytes((Join-Path $temp 'check.obj.log'),[byte[]]::new(4))
+   [IO.File]::WriteAllBytes((Join-Path $limits.root 'Cache\test.json'),[byte[]]::new(3))
+   $details=(Get-FixtureStorageStatus -Details).usage
+   $objects=$details.byType.Objects
+   Need ($objects.files -eq 2 -and $objects.bytes -eq 18 -and $objects.tempBytes -eq 11 -and $objects.runBytes -eq 7) 'object grouping or area split'
+   Need ($details.mostEntriesTemp[0].entries -eq 4 -and $details.mostEntriesTemp[0].name -eq 'sample1') 'temp entry ranking'
+   Need ($details.mostEntriesRuns.Count -eq 5 -and $details.mostEntriesRuns[0].name -eq 'new') 'run entry ranking'
+   Need ($details.byType.Logs.bytes -eq 4 -and $details.byType.Reports.bytes -eq 3 -and !$details.byType.Reports.runBytes) 'suffix and cache grouping'
+   Need ($details.byType.Count -eq 10 -and ($details.byType.Values | Measure-Object bytes -Sum).Sum -eq $details.bytes) 'bounded type totals'
+   Need (($details.byType.Values | Measure-Object files -Sum).Sum -eq $details.files) 'type file count'
+   Need (!(Measure-FixtureTree $limits.root 64).PSObject.Properties['byType']) 'details leaked into polling'
+   Need ($details.repeatedTempNames.Count -eq 1 -and $details.repeatedTempNames[0].name -eq 'raw' -and $details.repeatedTempNames[0].files -eq 6 -and $details.repeatedTempNames[0].bytes -eq 42) 'same-name totals must exclude Runs and singletons'
+   [IO.File]::WriteAllBytes((Join-Path $temp 'check.obj'),[byte[]]::new(40))
+   $groups=(Get-FixtureStorageStatus -Details).usage.repeatedTempNames
+   Need (($groups.bytes -join ',') -eq '51,42' -and $groups[0].files -eq 2) 'case folding and descending same-name totals'
+   Need (!(Measure-FixtureTree $limits.root 64).PSObject.Properties['repeatedTempNames']) 'name grouping leaked into polling'
+   Reject {Invoke-FixtureStorageRun (Join-Path $limits.root 'outside') {throw 'ran'}} 'INVALID_RUN'
+   `;
+  const env={...process.env,TEMP:scratch.root,TMP:scratch.root,TMPDIR:scratch.root,PSModuleAnalysisCachePath:'NUL'};
+  const probe=childProcess.spawnSync('pwsh.exe',['-NoProfile','-NonInteractive','-Command',script],{cwd:repo,env,encoding:'utf8',windowsHide:true,timeout:15000});
+  assert.equal(probe.status,0,probe.error?.message??probe.stderr);
+ }finally{scratch.remove();}
+});
+if(!filterSpecified)nodeTest('budget disk admission precedes every evidence directory write',async t=>{
+ const stop=Error('controlled first directory write');
+ const mkdir=t.mock.method(fs,'mkdirSync',()=>{throw stop;});
+ const outDir=path.join(core,'Evidence','disk-admission-'+crypto.randomUUID());
+ const options={repoRoot:repo,coreRoot:core,workerEntry:fileURLToPath(import.meta.url),budgetMs:10000,outDir};
+ const blockBytes=4096n,minimumBlocks=768n*1024n*1024n/blockBytes;
+ let blocks=minimumBlocks-1n;
+ const stat=t.mock.method(fs,'statfsSync',(ancestor,opts)=>{
+  assert.equal(ancestor,path.dirname(outDir));assert.equal(opts.bigint,true);
+  return {bavail:blocks,bsize:blockBytes};
+ });
+ await assert.rejects(runWithWallBudget([],options),/BUDGET_INSUFFICIENT_DISK_SPACE: availableBytes=805302272, minimumBytes=805306368/);
+ assert.equal(mkdir.mock.callCount(),0);
+ blocks=minimumBlocks;
+ await assert.rejects(runWithWallBudget([],options),error=>error===stop);
+ assert.equal(mkdir.mock.callCount(),1);
+ stat.mock.mockImplementation(()=>{throw Error('controlled volume query failure');});
+ await assert.rejects(runWithWallBudget([],options),/controlled volume query failure/);
+ assert.equal(mkdir.mock.callCount(),1);
+ assert.equal(fs.existsSync(outDir),false);
+});
+if(!filterSpecified)nodeTest('case disk admission rechecks the same volume before the next case',async t=>{
+ const stop=Error('controlled first case directory write');
+ const mkdir=t.mock.method(fs,'mkdirSync',()=>{throw stop;});
+ const runDir=path.join(core,'Evidence','case-disk-admission-'+crypto.randomUUID());
+ let blocks=196608n;
+ const stat=t.mock.method(fs,'statfsSync',(ancestor,options)=>{
+  assert.equal(ancestor,path.dirname(runDir));assert.equal(options.bigint,true);
+  return {bavail:blocks,bsize:4096n};
+ });
+ await assert.rejects(executeAdapter({id:'first'},{repoRoot:repo,runDir}),error=>error===stop);
+ --blocks;
+ await assert.rejects(executeAdapter({id:'second'},{repoRoot:repo,runDir}),/BUDGET_INSUFFICIENT_DISK_SPACE/);
+ assert.equal(stat.mock.callCount(),2);
+ assert.equal(mkdir.mock.callCount(),1);
+ assert.equal(fs.existsSync(runDir),false);
+});
+if(!filterSpecified)nodeTest('batch disk admission refuses to claim a run without space',async t=>{
+ const mkdir=t.mock.method(fs,'mkdirSync',()=>{});
+ const write=t.mock.method(fs,'writeFileSync',()=>{});
+ const stat=t.mock.method(fs,'statfsSync',()=>({bavail:196607n,bsize:4096n}));
+ const runDir=path.join(core,'Evidence','batch-disk-admission-'+crypto.randomUUID());
+ const adapter={id:'first',domain:'lifecycle',kind:'node',scope:'source-contract',path:'tools/ymcc_sim/global/runner.mjs',args:[],profiles:['desktop'],evidenceInputs:[],timeoutMs:1000,blockedReason:'inert synthetic control'};
+ const events=[];
+ const options={repoRoot:repo,runDir,onProgress:event=>events.push(event)};
+ for(const reason of ['BUDGET_INSUFFICIENT_DISK_SPACE','BUDGET_EVIDENCE_VOLUME_UNAVAILABLE']){
+  if(reason==='BUDGET_EVIDENCE_VOLUME_UNAVAILABLE')stat.mock.mockImplementation(()=>{throw Error('controlled volume query failure');});
+  const [result]=await runAdapters([adapter],options);
+  assert.deepEqual([result.status,result.reason,result.attemptedThisRun,result.evidenceDir],['NOT_RUN_DISK_SPACE',reason,false,undefined]);
+  assert.deepEqual(verdictFor({results:[result],selectedCount:1}),{status:'BLOCKED',exitCode:10});
+ }
+ assert.deepEqual(events,[]);
+ assert.equal(mkdir.mock.callCount(),0);
+ assert.equal(write.mock.callCount(),0);
+ assert.equal(fs.existsSync(runDir),false);
+});
+if(!filterSpecified)nodeTest('frozen joint disk stop preserves completed rows and does not claim Decky evidence', async t => {
+ const {runFrozenJointAdapters}=await import('../global/cli.mjs');
+ const controller={id:'controller.coordinator-lifecycle'},monitor={id:'lifecycle.monitor-notice-real-webview'};
+ const decky=[{id:'plugins.decky-persistent-lifecycle'},{id:'plugins.decky-owned-runtime-lifecycle'}];
+ const all=[controller,monitor,...decky],error=Object.assign(Error('controlled disk stop'),{code:'BUDGET_INSUFFICIENT_DISK_SPACE'});
+ const mkdir=t.mock.method(fs,'mkdirSync',()=>{});
+ const stat=t.mock.method(fs,'statfsSync',()=>({bavail:196607n,bsize:4096n}));
+ for(const jointTriage of [false,true])for(const controllerStops of [false,true]){
+  const deckyDir=path.join(core,'Evidence',`disk-decky-${crypto.randomUUID()}`),calls=[];
+  const results=await runFrozenJointAdapters(all,{jointTriage,onProgress:()=>{}},{controller},{decky:deckyDir},{
+   execute:async row=>{calls.push(row.id);if(controllerStops)throw error;return {id:row.id,status:'PASS'};},
+   run:async rows=>{calls.push(...rows.map(row=>row.id));return rows.map(row=>({id:row.id,status:'PASS'}));},
+  });
+  assert.deepEqual(results.map(row=>row.id),all.map(row=>row.id));
+  const completed=controllerStops?0:2;
+  assert.deepEqual(calls,all.slice(0,controllerStops?1:2).map(row=>row.id));
+  assert.ok(results.slice(0,completed).every(row=>row.status==='PASS'));
+  assert.ok(results.slice(completed).every(row=>row.status==='NOT_RUN_DISK_SPACE'&&row.reason===error.code&&row.executedThisRun===false));
+  assert.equal(fs.existsSync(deckyDir),false);
+ }
+ assert.equal(stat.mock.callCount(),2);
+ assert.equal(mkdir.mock.callCount(),0);
+ stat.mock.mockImplementation(()=>({bavail:196608n,bsize:4096n}));
+ for(const [jointTriage,monitorStatus,dispatch] of [[false,'FAIL',true],[true,'FAIL',false],[true,'PASS',true],[false,'NOT_RUN_DISK_SPACE',false]]){
+  const deckyDir=path.join(core,'Evidence',`disk-decky-${crypto.randomUUID()}`),calls=[];
+  const mkdirBefore=mkdir.mock.callCount();
+  const results=await runFrozenJointAdapters(all,{jointTriage,onProgress:()=>{}},{controller},{decky:deckyDir},{
+   execute:async row=>{calls.push(row.id);return {id:row.id,status:'PASS'};},
+   run:async (rows,options)=>{
+    calls.push(...rows.map(row=>row.id));
+    if(rows[0]===decky[0])assert.equal(options.runDir,deckyDir);
+    return rows.map(row=>({id:row.id,status:row===monitor?monitorStatus:'PASS',reason:error.code}));
+   },
+  });
+  assert.deepEqual(calls,(dispatch?all:all.slice(0,2)).map(row=>row.id));
+  assert.equal(mkdir.mock.callCount()-mkdirBefore,Number(dispatch));
+  assert.deepEqual(results.map(row=>row.status),['PASS',monitorStatus,...decky.map(()=>dispatch?'PASS':monitorStatus==='FAIL'?'NOT_RUN':'NOT_RUN_DISK_SPACE')]);
+ }
+});
+
+if(!filterSpecified)nodeTest('disk admission preserves prior case evidence and skips remaining cases',async t=>{
+ const mkdir=t.mock.method(fs,'mkdirSync',()=>{}),writes=new Map();
+ t.mock.method(fs,'writeFileSync',(file,contents)=>writes.set(file,JSON.parse(contents)));
+ const stat=t.mock.method(fs,'statfsSync',()=>({bavail:stat.mock.callCount()<2?196608n:196607n,bsize:4096n}));
+ const runDir=path.join(core,'Evidence','disk-stop-'+crypto.randomUUID());
+ const adapters=['first','second','third'].map(id=>({id,domain:'lifecycle',kind:'node',scope:'source-contract',path:'tools/ymcc_sim/global/runner.mjs',args:[],profiles:['desktop'],evidenceInputs:[],timeoutMs:1000,blockedReason:'inert synthetic control'}));
+ const results=await runAdapters(adapters,{repoRoot:repo,runDir});
+ assert.deepEqual(results.map(row=>row.status),['BLOCKED','NOT_RUN_DISK_SPACE','NOT_RUN_DISK_SPACE']);
+ assert.equal(stat.mock.callCount(),3);
+ assert.deepEqual(verdictFor({results,selectedCount:3}),{status:'BLOCKED',exitCode:10});
+ const progress= writes.get(path.join(runDir,'progress.json'));
+ assert.deepEqual(progress.results.map(row=>row.receiptPath??null),['cases/first/result.json',null,null]);
+ assert.equal(writes.get(path.join(runDir,'cases','first','result.json')).reason,'inert synthetic control');
+ assert.equal(writes.size,2);
+ assert.ok(mkdir.mock.calls.every(call=>!['second','third'].includes(path.basename(call.arguments[0]))));
+ assert.equal(fs.existsSync(runDir),false);
+});
+if(!filterSpecified)nodeTest('budget receipt staging preserves a replacement before publication or cleanup',async t=>{
+ for(const phase of ['publish-final','remove-temporary'])await t.test(phase,async c=>{
+  const scratch=createFixtureCaseScratch(path.join(core,'Workspace'));c.after(()=>scratch.remove());
+  const {openSync,closeSync,linkSync}=fs,sentinel='replacement pending bytes';
+  let stagedFd,temporary,originalBytes,replacements=0;
+  const replace=()=>{
+   const retired=temporary+'.retired';
+   originalBytes=fs.readFileSync(temporary);
+   fs.renameSync(temporary,retired);
+   fs.writeFileSync(temporary,sentinel,{flag:'wx'});replacements++;
+   // The scratch remover rejects hard links; keep only the final alias, if published.
+   fs.unlinkSync(retired);
+  };
+  c.mock.method(fs,'openSync',(file,...args)=>{
+   const fd=openSync(file,...args);
+   if(temporary===undefined&&typeof file==='string'&&path.basename(file).startsWith('budget-context.json.')&&file.endsWith('.pending')){temporary=file;stagedFd=fd;}
+   return fd;
+  });
+  c.mock.method(fs,'closeSync',fd=>{
+   closeSync(fd);
+   if(fd===stagedFd){stagedFd=undefined;if(phase==='publish-final')replace();}
+  });
+  c.mock.method(fs,'linkSync',(source,destination)=>{
+   linkSync(source,destination);
+   if(source===temporary&&phase==='remove-temporary')replace();
+  });
+  const {exitCode,result}=await runWithWallBudget([],{repoRoot:repo,coreRoot:core,budgetMs:2000,outDir:scratch.root,workerEntry:path.join(scratch.root,'deliberately-unavailable.mjs')});
+  assert.equal(replacements,1);assert.equal(stagedFd,undefined);
+  const final=path.join(result.runDir,'budget-context.json');
+  if(phase==='publish-final')assert.equal(fs.existsSync(final),false);
+  else assert.deepEqual(fs.readFileSync(final),originalBytes);
+  assert.equal(fs.readFileSync(temporary,'utf8'),sentinel);
+  assert.equal(exitCode,10);assert.equal(result.status,'INCOMPLETE_RECORDING');assert.equal(result.processStarted,false);
+  assert.equal(result.recording.errors[0].stage,phase);
+  assert.equal(result.recording.errors[0].code,'RECEIPT_STAGING_IDENTITY_CHANGED');
+  assert.equal(fs.existsSync(path.join(result.runDir,'budget-arguments.json')),false);
+  const saved=JSON.parse(fs.readFileSync(path.join(result.runDir,'execution-budget.json'),'utf8'));
+  assert.equal(saved.recording.errors[0].stage,phase);
+  assert.deepEqual(fs.readdirSync(result.runDir).filter(name=>name.endsWith('.pending')),[path.basename(temporary)]);
+ });
+});
 test('invalid owned command creates no run directory',async()=>{
  const outDir=path.join(own,'invalid-owned-command');
  for(const command of [null,{executable:42,args:[],sourceInputs:[worker]},
@@ -85,6 +416,26 @@ test('normal owned work produces current result, one guard and a finite shared b
  const {exitCode,result}=await run('normal');assert.equal(exitCode,0);assert.equal(result.status,'PASS_SELECTED_SCOPE');assert.equal(result.ownedJob.jobDisposed,true);assert.equal(result.actualPassedThisRun,1);
  assert.equal(result.resourceZeroVerified,true);assert.equal(result.ownedJob.activeProcessesFinal,0);assert.equal(result.ownedJob.zeroObservedBeforeDispose,true);assert.equal(result.ownedJob.cleanupError,null);assert.equal(result.ownedJob.rootExitCode,0);
  assert.equal(result.resourceNaturalZeroVerified,true);
+ for(const name of ['budget-context.json','budget-arguments.json','execution-budget.json']){
+  const raw=fs.readFileSync(path.join(result.runDir,name),'utf8');
+  assert.equal(raw,JSON.stringify(JSON.parse(raw))+'\n');
+ }
+});
+test('local budget guard binds child scratch to its G drive run directory',async()=>{
+ const outside={Temp:path.join(own,'inherited-temp'),NODE_V8_COVERAGE:path.join(own,'inherited-coverage'),NODE_COMPILE_CACHE:path.join(own,'inherited-cache'),psmoduleanalysiscachepath:path.join(own,'inherited-module-cache')};
+ const saved=Object.fromEntries(Object.keys(outside).map(key=>[key,process.env[key]]));
+ const entry=path.join(own,'child-environment.mjs');
+ fs.writeFileSync(entry,`console.log(JSON.stringify(Object.fromEntries(['TEMP','TMP','TMPDIR','NODE_V8_COVERAGE','NODE_COMPILE_CACHE','NODE_DISABLE_COMPILE_CACHE','PSModuleAnalysisCachePath','POWERSHELL_TELEMETRY_OPTOUT'].map(key=>[key,process.env[key]??null]))));`,{flag:'wx'});
+ try{
+  Object.assign(process.env,outside);
+  const {exitCode,result}=await runWithWallBudget([],{repoRoot:repo,coreRoot:core,budgetMs:10000,outDir:own,command:{executable:process.execPath,args:[entry],sourceInputs:[entry]}});
+  assert.equal(exitCode,0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(result.runDir,'budget.stdout.log'),'utf8').trim().split(/\r?\n/).at(-1)),{
+   TEMP:result.runDir,TMP:result.runDir,TMPDIR:result.runDir,NODE_V8_COVERAGE:'',NODE_COMPILE_CACHE:null,NODE_DISABLE_COMPILE_CACHE:'1',
+   PSModuleAnalysisCachePath:path.join(result.runDir,'ps-module-analysis-cache'),POWERSHELL_TELEMETRY_OPTOUT:'1'
+  });
+  for(const [key,value] of Object.entries(outside)){assert.equal(process.env[key],value);assert.equal(fs.existsSync(value),false);}
+ }finally{for(const [key,value] of Object.entries(saved))if(value===undefined)delete process.env[key];else process.env[key]=value;}
 });
 test('a stale PASS-shaped file cannot mask the actual nonzero child exit',async()=>{
  const {exitCode,result}=await run('bad-exit');assert.equal(exitCode,2);assert.equal(result.status,'FAIL');

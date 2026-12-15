@@ -13,6 +13,7 @@ static std::uint64_t registrationGeneration=1,dispatchGeneration=0;
 static std::atomic<bool> uiRetirementPending{false};
 static ULONGLONG registrationFloor=0,epochStarted=0;
 static Epoch cacheEpoch;
+static ymcc::sleeppower::SharedPowerV1 rawCachePower, rawReportPower;
 static HANDLE boundDevice=nullptr;
 enum class InspectionStage : unsigned {
     Unobserved, DeviceInfoRead, NotGamepadCollection, DeviceNameSize, DeviceNameRead,
@@ -51,6 +52,7 @@ struct Device {
     RID_DEVICE_INFO info{};
     HIDP_CAPS caps{};
     ULONG maxData=0;
+    ymcc::controllerhid::PreparedLayout reportLayout;
     std::vector<BYTE> preparsed;
     std::vector<ymcc::controllerhid::ValueCaps> values;
     std::vector<ymcc::controllerhid::ButtonCaps> buttons;
@@ -113,7 +115,7 @@ static bool eligible(EligibilityEvidence* evidence=nullptr) {
 }
 static bool context(Epoch& e,std::wstring* path=nullptr) {
     ymcc::backgroundui::Epoch current;
-    if(!ymccBackgroundUi::context(current,path))return false;
+    if(!ymccBackgroundUi::physicalContext(current,path))return false;
     e={current.power,current.topology,current.identity,current.episode,current.slot};
     return true;
 }
@@ -266,7 +268,8 @@ static Device inspect(HANDLE handle,const std::wstring& slotPath,unsigned slot) 
             v.ReportID,v.BitSize,v.ReportCount,v.BitField,v.LogicalMin,v.LogicalMax,
             v.IsRange!=FALSE,v.IsAbsolute!=FALSE,v.IsAlias!=FALSE,v.HasNull!=FALSE});
     }
-    if(!ymcc::controllerhid::qualified(d.descriptor()))return reject(InspectionStage::DescriptorUnsupported);
+    d.reportLayout=ymcc::controllerhid::PreparedLayout::prepare(d.descriptor());
+    if(d.reportLayout.profile()==ymcc::controllerhid::Profile::Unknown)return reject(InspectionStage::DescriptorUnsupported);
     d.maxData=HidP_MaxDataListLength(HidP_Input,prep);
     d.ready=d.maxData>=d.caps.NumberInputDataIndices && d.maxData<=64;
     if(d.ready)d.inspectionStage=InspectionStage::Ready;
@@ -279,7 +282,7 @@ static Device inspect(HANDLE handle,const std::wstring& slotPath,unsigned slot) 
 static void invalidate() {
     isolationDirect::withdraw();
     // Caller owns the original reader mutex, including registration/removal.
-    lane.clear();devices.clear();boundDevice=nullptr;cacheEpoch={};epochStarted=0;
+    lane.clear();devices.clear();boundDevice=nullptr;cacheEpoch={};rawCachePower={};rawReportPower={};epochStarted=0;
     ++registrationGeneration;++dispatchGeneration;
     registrationFloor=GetTickCount64();
 }
@@ -368,11 +371,29 @@ static bool win5WakeRawAllowed(std::uint64_t queuedTick=~std::uint64_t{0}) {
     return !g_sleepPowerDispatch.pendingSuspend() && queuedTick>floorTick;
 }
 
+static bool win5VirtualOutputEligible() {
+    return g_realStickTest.virtualTargetEnabled &&
+        g_machineIdentity.family==YmccFamily::Gpd && g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5" &&
+        !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire);
+}
+
+static std::uint64_t matchedCombinedTriggerHost() {
+    // The current physical source and its audited report map determine
+    // support. A matched virtual Host is required for the projected values.
+    return g_realStickTest.virtualTargetEnabled &&
+        !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) &&
+        g_inputHostRequestedPersonaMatchesBound.load(std::memory_order_acquire) ? inputHostEpochToken() : 0;
+}
+
+static ymcc::commonhid::CombinedTriggerFallback readCombinedTriggerFallback(ymcc::commonhid::Lane& raw,
+    const Epoch& source,const XINPUT_GAMEPAD& native,bool allowed) {
+    return allowed ? raw.readCombinedTrigger(source,matchedCombinedTriggerHost(),native)
+                   : ymcc::commonhid::CombinedTriggerFallback{};
+}
+
 static unsigned applyWin5CachedRawSticks(const Epoch& source,const XINPUT_GAMEPAD& native,Sample* raw,bool allowed) {
     // Reuse the admitted FSE source; this never grants a new reader or changes a retained wake.
-    const auto host=raw && allowed && g_realStickTest.virtualTargetEnabled &&
-        g_machineIdentity.family==YmccFamily::Gpd && g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5" &&
-        !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) &&
+    const auto host=raw && allowed && win5VirtualOutputEligible() &&
         g_inputHostMatchedSteamDeck.load(std::memory_order_acquire) ? inputHostEpochToken() : 0;
     static ymcc::commonhid::CachedRawStickHandoff handoff;
     return handoff.apply(host && host!=g_win5WakeReaderHost.load(std::memory_order_acquire)?host:0,source,native,raw);
@@ -383,6 +404,9 @@ static bool commonControllerHidRead(XINPUT_GAMEPAD& pad,CommonControllerHidRead&
     using namespace ymccCommonHid;
     Epoch e;Sample sample;
     const bool contextKnown=sourceEligible && context(e);
+    if (lane.hasSample() && !ymcc::presentationpower::current(&readSharedSystemPower,rawReportPower)) {
+        lane.clear();
+    }
     EligibilityEvidence eligibility;
     const bool allowed=contextKnown && eligible(&eligibility);
     const bool cold=isolationDirect::coldScene();
@@ -410,9 +434,15 @@ static bool commonControllerHidRead(XINPUT_GAMEPAD& pad,CommonControllerHidRead&
         !contextKnown?ReadObservation::ContextUnavailable:!allowed?ReadObservation::SessionInactive:
         used?ReadObservation::Selected:!lane.hasSample()?ReadObservation::AwaitingHid:ReadObservation::OriginalRetained;
     observeRead(observation,e,contextKnown,allowed,used,lane.hasSample(),&eligibility);
+    // A trigger-only report can feed the virtual target without selecting its cached sticks or buttons.
+    const auto combinedTrigger=readCombinedTriggerFallback(lane,e,pad,
+        rawAllowed && allowed && !directUsed && (wakeFallback || samplesAllowed));
     if(used) {
         pad=inputCanonicalizeGamepad(sample.pad);
-        receipt={sample.sequence,sample.observedTick,sample.independentTriggers,sample.completeBasic,sample.combinedTriggerRaw,sample.isolationSharedRead,nativeStickMask};
+        receipt={sample.sequence,sample.observedTick,sample.independentTriggers,sample.completeBasic,sample.combinedTriggerRaw,sample.isolationSharedRead,nativeStickMask,
+            directUsed ? ymcc::sleeppower::SharedPowerV1{} : rawReportPower,combinedTrigger};
+    } else {
+        receipt.combinedTriggerFallback=combinedTrigger;
     }
     static bool previous=false;
     static bool previousShared=false;
@@ -508,15 +538,22 @@ static bool commonControllerHidCapture(RAWINPUT* raw,UINT packetBytes) {
         const DWORD queueAge=static_cast<DWORD>(now)-static_cast<DWORD>(GetMessageTime());
         const auto queuedTick=queueAge<=now?now-queueAge:0;
         Epoch e;
+        ymcc::sleeppower::SharedPowerV1 rawPower;
         {std::lock_guard lock(g_gamepadReadMx);
             // A retired packet is handled here; do not replay through the
             // older UI Raw path even if the direct port is still returning.
             if(!win5WakeRawAllowed(queuedTick)){observePipeline(PipelineStage::RetiredBatch);return true;}
-            if(!context(e)){observePipeline(PipelineStage::ContextUnavailable);lane.clear();return false;}
+            rawPower=g_inputCaptureGamepadSnapshot.sharedPower;
+            if (!context(e) || rawPower.generation!=e.power ||
+                !ymcc::presentationpower::current(&readSharedSystemPower,rawPower)) {
+                observePipeline(PipelineStage::ContextUnavailable);
+                lane.clear();
+                return false;
+            }
             if(!eligible()){observePipeline(PipelineStage::SessionInactive);lane.clear();return false;}}
-        {std::lock_guard lock(g_gamepadReadMx);if(!(cacheEpoch==e)) {
+        {std::lock_guard lock(g_gamepadReadMx);if (!(cacheEpoch==e) || !ymcc::presentationpower::current(rawCachePower,rawPower)) {
             const bool replaced=cacheEpoch.power!=0;
-            lane.clear();devices.clear();boundDevice=nullptr;cacheEpoch=e;
+            lane.clear();devices.clear();boundDevice=nullptr;cacheEpoch=e;rawCachePower=rawPower;
             epochStarted=replaced?now:registrationFloor;
         }}
         if(boundDevice && deviceHandle!=boundDevice){observePipeline(PipelineStage::OtherSource);return false;}
@@ -559,7 +596,7 @@ static bool commonControllerHidCapture(RAWINPUT* raw,UINT packetBytes) {
             const bool parsed=HidP_GetData(HidP_Input,data.data(),&n,
                 reinterpret_cast<PHIDP_PREPARSED_DATA>(device.preparsed.data()),p,bytes)==HIDP_STATUS_SUCCESS && n<=64;
             if(parsed)for(ULONG i=0;i<n;++i)points[i]={data[i].DataIndex,data[i].RawValue,data[i].On!=FALSE};
-            valid[report]=parsed && ymcc::controllerhid::decoded(ymcc::controllerhid::decode(device.descriptor(),
+            valid[report]=parsed && ymcc::controllerhid::decoded(ymcc::controllerhid::decode(device.reportLayout,
                 {bytes,static_cast<unsigned char>(p[0]),{points.data(),n}},frames[report]));
             if(!valid[report])observePipeline(PipelineStage::ParseRejected);
         }
@@ -570,12 +607,21 @@ static bool commonControllerHidCapture(RAWINPUT* raw,UINT packetBytes) {
                 // A same-epoch registration or a newer reentrant packet also
                 // retires the old batch suffix, without replay through UI.
                 if(!win5WakeRawAllowed(queuedTick) || packetRegistration!=registrationGeneration || packetDispatch!=dispatchGeneration){observePipeline(PipelineStage::RetiredBatch);return true;}
+                if (!ymcc::presentationpower::current(&readSharedSystemPower,rawPower)) {
+                    lane.clear();
+                    observePipeline(PipelineStage::RetiredBatch);
+                    return true;
+                }
                 if(valid[report] && context(current) && current==e && eligible()) {
                     if(!boundDevice)boundDevice=deviceHandle;
                     if(boundDevice==deviceHandle) {
-                        lane.observe(e,{frames[report].pad,++sequence,now,frames[report].independentTriggers,frames[report].completeBasic,frames[report].combinedTriggerRaw});
+                        rawReportPower=rawPower;
+                        lane.observe(e,{frames[report].pad,++sequence,now,frames[report].independentTriggers,
+                            frames[report].completeBasic,frames[report].combinedTriggerRaw,false,matchedCombinedTriggerHost()});
                         observePipeline(PipelineStage::Observed,sequence);
-                        const ymcc::backgroundui::Epoch ui{e.power,e.topology,e.identity,e.occupant,e.slot};
+                        const ymcc::backgroundui::Epoch ui{e.power,e.topology,e.identity,e.occupant,e.slot,
+                            rawPower.suspendSerial,rawPower.observedNotificationSequence};
+                        ymccBackgroundUi::reportPower=rawPower;
                         ymccBackgroundUi::lane.observe(ui,frames[report].pad);
                     }
                 } else {rejectSelected(deviceHandle,false);}

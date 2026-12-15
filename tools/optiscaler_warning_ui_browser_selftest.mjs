@@ -41,7 +41,7 @@ const mocks={
  '@/bridge/losslessRuntimeState': `export const retainLosslessObservation=()=>()=>{},readLosslessProgram=async()=>({ok:true})`,
  '@/bridge/yeman': `
  export const launchSteamAddon=async()=>{throw Error('Out-of-scope Steam action')};
- export function captureTaskBatchPower(){const revision=window.__fixture.powerRevision??0;return {check(){if((window.__fixture.powerRevision??0)!==revision)throw Error('fixture power retired');}}}
+ export function captureTaskBatchPower(signal,retired,original){const revision=window.__fixture.powerRevision??0;return {check(){if((window.__fixture.powerRevision??0)!==revision||(original&&!original.current()))throw Error('fixture power retired');}}}
  export async function executePowerScoped(p,a,isCurrent,power){if(!power)throw Error('original permit required');power.check();if(isCurrent&&!isCurrent())throw Error('target retired');window.__fixture.executions.push({path:p,args:a});return true;}
  `,
  '@/bridge/quickActionLock': `export const tryAcquireQuickAction=()=>()=>{}`,
@@ -49,10 +49,25 @@ const mocks={
  '@/bridge/api': `export const fs={exists:async()=>false,getFileIcon:async()=>null},shell={execute:async(p,a)=>{window.__fixture.executions.push({path:p,args:a});return true},open:async()=>true},dialog={openFile:async()=>{window.__fixture.filePickers++;return 'D:\\\\Fixture\\\\Game.exe'}},registry={read:async()=>96,write:async()=>true},display={getModes:async()=>({modes:[]}),setMode:async()=>{},setTopology:async()=>{}},proc={terminateTree:async()=>{}},windowApi={openTaskView:async()=>{}}`,
  '@/bridge/music': `import {ref} from 'vue';export const folder=ref(''),baseUrl=ref(''),tracks=ref([]),index=ref(0),playing=ref(false),mode=ref('order'),error=ref(''),currentName=ref(''),hasFolder=ref(false),volume=ref(1),muted=ref(false);export const chooseFolder=async()=>{},scanFolder=async()=>{},togglePlay=()=>{},playNext=()=>{},playPrev=()=>{},setMode=()=>{},setVolume=()=>{},persistVolume=()=>{},toggleMute=()=>{}`,
 };
+mocks['@/bridge/powerLifecycleState']=`
+ export const getSharedPowerLifecycle=()=>({...window.__power,known:true,publicationRevision:window.__fixture?.powerRevision??0});
+ export const isSharedPowerLifecycleAdmitted=p=>p?.hardwareWritesAllowed===true;
+ export const sharedPowerOperationKey=p=>isSharedPowerLifecycleAdmitted(p)?'3:2:4':undefined;
+ export const sharedPowerWriteScope=p=>isSharedPowerLifecycleAdmitted(p)?[3,2,4]:null;
+ export const onSharedPowerLifecycle=()=>()=>{};
+ export const beginSharedPowerLifecycleReadback=()=>()=>{};
+ export function captureSharedPowerPublicationPermit(){
+  const publication=getSharedPowerLifecycle().publicationRevision;
+  return {wire:{powerScope:[3,2,4],powerPublicationRevision:publication},current:()=>getSharedPowerLifecycle().publicationRevision===publication};
+ }
+`;
 for(const name of ['AppIcon','InlineIcon','GameCustomProfilePanel','GameRulePanel','GameTrainerMenu','GameLosslessMenu'])mocks[`@/components/${name}.vue`]=`import {defineComponent,h} from 'vue';export default defineComponent({setup:()=>()=>h('span')})`;
 mocks['@/components/Dropdown.vue']=`import {defineComponent,h} from 'vue';export default defineComponent({setup(_, {expose}){expose({closeMenu(){}});return ()=>h('span')}})`;
 mocks['@/bridge/settingsRepository'] += `;export const saveQuickAppList=async()=>{throw Error('Out-of-scope app list write')},QuickAppListChanged='fixture:quick-app-list';`;
-mocks['@/bridge/music'] += `;export const modeSaving=ref(false);`;
+mocks['@/bridge/settingsRepository'] += `;export const captureQuickAppListPower=()=>null;`;
+mocks['@/bridge/music'] += `;export const modeSaving=ref(false),captureMusicWritePower=()=>null;`;
+mocks['@/bridge/api'] += `;export const powerLifecycle={get:async()=>{throw Error('Out-of-scope power read')}};`;
+mocks['@/bridge/api'] += `;const pickFile=dialog.openFile;dialog.openFile=async(filters,signal,wire)=>{const f=window.__fixture;f.pickerWire=wire;if(f.delayPicker)await new Promise(resolve=>{window.__finishPicker=resolve});return pickFile()};`;
 const styles=[];
 const bundle=await build({stdin:{contents:`import {createApp} from 'vue';import Top from './src/components/GameQuickActions.vue';import View from './src/views/QuickAppView.vue';
  import {bindKeyFeedbackDocument,publishKeyFeedbackSettings,withKeyFeedbackInputPower} from '@/bridge/keyFeedback';
@@ -104,6 +119,20 @@ try{
  const cues=()=>page.evaluate(()=>window.__feedbackMessages.map(m=>m.data.cue));
  const sendBack=()=>page.evaluate(()=>window.__back());
  const restartOnly=process.argv.includes('--restart-power-only');
+ const manualOnly=process.argv.includes('--manual-picker-power-only');
+ if(manualOnly)for(const mode of ['top','view']){
+  await load(mode,{game:null,delayPicker:true});
+  if(mode==='top')await page.evaluate(()=>window.__policyUpdate(null));
+  await begin();await choose();
+  if(mode==='view')await page.getByRole('button',{name:'手动选择',exact:true}).click();
+  await page.waitForFunction(()=>typeof window.__finishPicker==='function');
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.pickerWire),{powerScope:[3,2,4],powerPublicationRevision:0});
+  await page.evaluate(()=>{window.__fixture.powerRevision=1;window.__finishPicker()});
+  await page.waitForFunction(()=>window.__done);
+  assert.deepEqual(await page.evaluate(()=>({scans:window.__fixture.scans,installs:window.__fixture.installs})),{scans:[],installs:[]});
+  cases.push(`${mode}: original picker publication; late path cannot reach analyze or install`);
+ }
+ if(!manualOnly)
  for(const height of [720,800])for(const mode of ['top','view']){
   await page.setViewportSize({width:1280,height});
   for (const retired of [false,true]) {
@@ -113,7 +142,6 @@ try{
    await launch.waitFor();
    if(retired)await page.evaluate(()=>{window.__fixture.powerRevision=1;});
    await launch.click();
-   if(retired&&mode==='view')await page.getByLabel('重启游戏失败',{exact:true}).getByRole('button',{name:'知道了',exact:true}).click();
    await page.waitForFunction(()=>window.__done);
    assert.deepEqual(await page.evaluate(()=>({installs:window.__fixture.installs.length,executions:window.__fixture.executions})),
     {installs:1,executions:retired?[]:[{path:'D:\\Fixture\\Game.exe',args:[]}]});
@@ -159,7 +187,7 @@ try{
   if(mode==='view')await page.getByRole('button',{name:'知道了',exact:true}).click();await page.waitForFunction(()=>window.__done);
   assert.equal(await page.evaluate(()=>window.__fixture.installs.length),0);assert.equal(await page.getByRole('button',{name:'我了解风险，仍然导入',exact:true}).count(),0);cases.push(`${mode}: incomplete scan remains blocked`);
  }
- if(!restartOnly){
+ if(!restartOnly&&!manualOnly){
  for(const mode of ['top','view']){
   await page.setViewportSize({width:420,height:640});await load(mode);await begin();await choose();
   await page.getByRole('button',{name:'我了解风险，仍然导入',exact:true}).waitFor();

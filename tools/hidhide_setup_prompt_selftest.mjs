@@ -183,7 +183,7 @@ try {
   const confirm=page.getByRole('button',{name:'确定',exact:true});
   const cancel=page.getByRole('button',{name:'取消',exact:true});
   async function fresh(query=''){await page.goto(url+query);await page.waitForFunction(()=>window.__fixture?.mounted);await page.locator('#previous-focus').focus()}
-  async function emit(state){await page.evaluate(state=>window.__fixture.emit(state),state)}
+  async function emit(state){await page.evaluate(state=>window.__fixture.emitSetup(state),state)}
   async function ready(){await page.evaluate(()=>window.__fixture.ready())}
   async function action(action,stamp){await page.evaluate(([action,stamp])=>window.__fixture.action(action,stamp),[action,stamp])}
   const failure={driverSetup:3,hidHideSetupNotice:2,driverSetupRedistDir:policy.DEFAULT_GAMEPAD_REDIST_DIRECTORY};
@@ -235,8 +235,11 @@ try {
     await dialog.waitFor({state:'hidden'});await feedback([],1);
     await openPrompt('?open-hold=1');await action('confirm');await dialog.getByRole('button',{name:'正在打开…'}).waitFor();
     await page.evaluate(()=>{window.__fixture.power('suspending',2);window.__fixture.power('ready',3);window.__fixture.releaseOpen()});
-    await dialog.waitFor({state:'hidden'});await feedback([],1);
-    cases.push('stale input, mute, mute/re-enable and power turnover do not replay feedback at 1280x'+height);
+    await confirm.waitFor();await feedback([],1);
+    await page.evaluate(()=>window.__fixture.openHold=false);
+    await confirm.click();await dialog.waitFor({state:'hidden'});
+    assert.equal(await page.evaluate(()=>window.__fixture.opened.length),2);
+    cases.push('stale input and mute suppress feedback, retired folder receipt leaves the prompt for explicit retry at 1280x'+height);
 
     await openPrompt('?open-hold=1');await action('confirm');await dialog.getByRole('button',{name:'正在打开…'}).waitFor();
     await page.evaluate(()=>{
@@ -293,19 +296,19 @@ try {
   assert.deepEqual(await page.evaluate(()=>window.__fixture.opened),[custom]);cases.push('custom install root and keyboard confirmation');
 
   await fresh('?cached-pending=1&late-ready=1');await dialog.waitFor();assert((await dialog.textContent()).includes('管理员权限'));await cancel.click();await dialog.waitFor({state:'hidden'});
-  cases.push('cached pending replay establishes baseline before current terminal-state query');
+  cases.push('cached controller replay cannot supersede the setup owner status read');
 
   await fresh();await ready();await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.hidden')));
   const orderedFailure={...failure,driverSetupSession:'out-of-order-terminal'};
   await page.evaluate(state=>window.__fixture.emitSetup(state),orderedFailure);
-  await emit({driverSetup:1,hidHideSetupNotice:0,driverSetupSession:orderedFailure.driverSetupSession});
-  await emit({driverSetup:5,hidHideSetupNotice:0,driverSetupSession:orderedFailure.driverSetupSession});
+  await page.evaluate(state=>window.__fixture.emit(state),{driverSetup:1,hidHideSetupNotice:0,driverSetupSession:orderedFailure.driverSetupSession});
+  await page.evaluate(state=>window.__fixture.emit(state),{driverSetup:5,hidHideSetupNotice:0,driverSetupSession:orderedFailure.driverSetupSession});
   await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.shown')));await dialog.waitFor();await cancel.click();await dialog.waitFor({state:'hidden'});
   cases.push('terminal setup event survives delayed pending/slow controller snapshots while hidden');
 
   await fresh();await ready();await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.hidden')));
   await page.evaluate(()=>window.__fixture.emitSetup({driverSetup:2,hidHideSetupNotice:0,driverSetupSession:'out-of-order-healthy'}));
-  await emit({driverSetup:1,hidHideSetupNotice:0,driverSetupSession:'out-of-order-healthy'});
+  await page.evaluate(state=>window.__fixture.emit(state),{driverSetup:1,hidHideSetupNotice:0,driverSetupSession:'out-of-order-healthy'});
   await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.shown')));assert.equal(await dialog.count(),0);
   cases.push('healthy terminal result also rejects delayed nonterminal snapshots');
 
@@ -365,7 +368,7 @@ try {
   cases.push('2000 duplicate/noisy state events cannot reopen a dismissed prompt or launch anything');
 
   const timeoutPage=await browser.newPage();timeoutPage.on('pageerror',e=>errors.push(e.message));await timeoutPage.clock.install();
-  await timeoutPage.goto(url+'?open-hold=1');await timeoutPage.waitForFunction(()=>window.__fixture?.mounted);await timeoutPage.evaluate(()=>window.__fixture.ready());await timeoutPage.evaluate(state=>window.__fixture.emit(state),failure);
+  await timeoutPage.goto(url+'?open-hold=1');await timeoutPage.waitForFunction(()=>window.__fixture?.mounted);await timeoutPage.evaluate(()=>window.__fixture.ready());await timeoutPage.evaluate(state=>window.__fixture.emitSetup(state),failure);
   const timeoutDialog=timeoutPage.getByRole('alertdialog');await timeoutDialog.waitFor();
   await timeoutPage.evaluate(()=>{const button=document.querySelector('[data-gp-scope="hidhide-install"] button.confirm');button.click();button.click()});
   assert.equal(await timeoutPage.evaluate(()=>window.__fixture.opened.length),1);
@@ -379,7 +382,7 @@ try {
   await timeoutPage.evaluate(state=>window.__fixture.emitSetup(state),failure);await timeoutPage.getByRole('alertdialog').waitFor();await timeoutPage.getByRole('button',{name:'取消',exact:true}).click();await timeoutPage.getByRole('alertdialog').waitFor({state:'hidden'});
   cases.push('initial status-query timeout preserves the authoritative setup-event fallback');
 
-  await timeoutPage.goto(url+'?open-hold=1');await timeoutPage.waitForFunction(()=>window.__fixture?.mounted);await timeoutPage.evaluate(()=>window.__fixture.ready());await timeoutPage.evaluate(state=>window.__fixture.emit(state),failure);await timeoutPage.getByRole('alertdialog').waitFor();await timeoutPage.getByRole('button',{name:'确定',exact:true}).click();
+  await timeoutPage.goto(url+'?open-hold=1');await timeoutPage.waitForFunction(()=>window.__fixture?.mounted);await timeoutPage.evaluate(()=>window.__fixture.ready());await timeoutPage.evaluate(state=>window.__fixture.emitSetup(state),failure);await timeoutPage.getByRole('alertdialog').waitFor();await timeoutPage.getByRole('button',{name:'确定',exact:true}).click();
   await timeoutPage.evaluate(()=>window.__fixture.message({event:'webview.recovering',data:{reason:'fixture renderer recovery'}}));await timeoutPage.getByRole('status').waitFor();
   assert.equal(await timeoutPage.getByRole('button',{name:'确定',exact:true}).isDisabled(),false);await timeoutPage.getByRole('button',{name:'取消',exact:true}).click();await timeoutPage.getByRole('alertdialog').waitFor({state:'hidden'});
   cases.push('actual IPC recovery rejects pending folder request without locking the prompt');await timeoutPage.close();

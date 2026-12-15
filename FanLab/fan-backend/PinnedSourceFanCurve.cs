@@ -38,7 +38,39 @@ namespace YeManFanBackend.Capabilities
         private int belowCount;                                     // counter while below threshold
 
         private readonly double sourceTjmax;
+        private readonly Func<double>? readLiveTrip;
         private readonly Func<DateTime> utcNow;
+        // Detached numerical state only. No catalog identity or transport is inherited.
+        internal PinnedSourceFanCurve(double[] duties, int width, double[] history,
+            bool latched, DateTime lastHitUtc, int safeCount, double hysteresis,
+            TimeSpan cooldown, int releaseSamples, Func<double> liveTrip, Func<DateTime> clock)
+        {
+            ArgumentNullException.ThrowIfNull(liveTrip);
+            ArgumentNullException.ThrowIfNull(clock);
+            ArgumentNullException.ThrowIfNull(history);
+            ArgumentNullException.ThrowIfNull(duties);
+            if (width is < 0 or > 4 || history.Length > 4 ||
+                history.Any(t => !double.IsFinite(t) || t < 0 || t > 100))
+                throw new ArgumentException("Invalid temperature window");
+            if (!double.IsFinite(hysteresis) || hysteresis < 0 || cooldown < TimeSpan.Zero ||
+                releaseSamples < 1 || safeCount < 0 || safeCount >= releaseSamples ||
+                (!latched && safeCount != 0) ||
+                (latched && (lastHitUtc == default || lastHitUtc.Kind != DateTimeKind.Utc)))
+                throw new ArgumentException("Invalid thermal protection state");
+            SetFanSpeed((double[])duties.Clone());
+            aggressivity = width;
+            avgTemp = new List<double>(history);
+            tjLatch = latched;
+            tjLastHitUtc = lastHitUtc;
+            belowCount = safeCount;
+            TjHysteresisC = hysteresis;
+            TjCooldown = cooldown;
+            TjReleaseSamples = releaseSamples;
+            readLiveTrip = liveTrip;
+            utcNow = clock;
+            fanMode = PinnedSourceFanMode.Software;
+        }
+
         public PinnedSourceFanCurve(PinnedFanDescriptor source, Func<DateTime>? clock = null)
         {
             ArgumentNullException.ThrowIfNull(source);
@@ -80,12 +112,27 @@ namespace YeManFanBackend.Capabilities
 
         public double GetFanSpeed(double temp)
         {
+            if (readLiveTrip is null) return EvaluateAtTrip(temp, sourceTjmax);
+            RequireLiveSample(temp);
+            return EvaluateAtTrip(temp, readLiveTrip());
+        }
+
+        private static void RequireLiveSample(double temp)
+        {
+            if (!double.IsFinite(temp) || temp < 0 || temp > 100)
+                throw new ArgumentOutOfRangeException(nameof(temp));
+        }
+
+        // Keep the latch on the curve, not on a particular threshold reading.
+        internal double EvaluateAtTrip(double temp, double tjmax)
+        {
+            if (!double.IsFinite(tjmax) || tjmax <= 0)
+                throw new ArgumentOutOfRangeException(nameof(tjmax));
             // Clamp temp to our curve range
             if (double.IsNaN(temp)) return 0.0;
             temp = Math.Clamp(temp, 0.0, 100.0);
 
             // Trip latch if we hit or exceed Tjmax
-            double tjmax = sourceTjmax;
             if (temp >= tjmax)
             {
                 if (!tjLatch)
@@ -165,7 +212,10 @@ namespace YeManFanBackend.Capabilities
 
         public void SetTemperature(double temp)
         {
-            if (temp < 0 || temp > 100)
+            // Abort the live update before an invalid sample can poison the window
+            // or a stale average can count towards releasing the thermal latch.
+            if (readLiveTrip is not null) RequireLiveSample(temp);
+            else if (temp < 0 || temp > 100)
                 return;
 
             // Keep at most `aggressivity` samples (1..4)

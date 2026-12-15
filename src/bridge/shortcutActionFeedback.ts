@@ -17,7 +17,7 @@ export interface ShortcutActionFeedback {
   powerGeneration: number;
   powerScope?: SharedPowerWriteScope;
   powerPublicationRevision?: number;
-  value?: { text: string; number?: number; unit?: string };
+  value?: { text: string; number?: number; unit?: string; min?: number; max?: number };
   presentation: { fullscreen: true; leftMonitor: true };
 }
 
@@ -52,6 +52,12 @@ export function normalizeShortcutActionFeedback(raw: unknown, now = Date.now()):
     result.value = { text: value.value.text };
     if (typeof value.value.number === 'number' && Number.isFinite(value.value.number)) result.value.number = value.value.number;
     if (text(value.value.unit, 16)) result.value.unit = value.value.unit;
+    const {min, max} = value.value;
+    if (typeof min === 'number' && typeof max === 'number' &&
+        Number.isFinite(min) && Number.isFinite(max) && min < max) {
+      result.value.min = min;
+      result.value.max = max;
+    }
   }
   return result;
 }

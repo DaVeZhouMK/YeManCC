@@ -31,16 +31,44 @@ static class Checks {
  public static int Main(string[] args){try{
   var dll=Path.GetFullPath(args[0]);var resolver=new AssemblyDependencyResolver(dll);AssemblyLoadContext.Default.Resolving+=(_,n)=>resolver.ResolveAssemblyToPath(n) is {} p?AssemblyLoadContext.Default.LoadFromAssemblyPath(p):null;
   host=AssemblyLoadContext.Default.LoadFromAssemblyPath(dll);backend=host.GetType("YeManFanHost.RealHcBackend",true)!;host.GetType("YeManFanHost.Program",true)!.GetProperty("IsSelfTestProcess",F)!.SetValue(null,true);
-  var method=backend.GetMethod("VerifyActiveCurveSession",F)!;var instructions=Instructions(method);
+  var method=backend.GetMethod("VerifyLeasedCurveSession",F)!;
+  var instructions=Instructions(method);
+  Check("engine and compatibility entry share the leased verifier",()=>{
+   var engine=host.GetType("YeManFanHost.FanHostEngine",true)!;
+   foreach(var entry in new[]{engine.GetMethod("Heartbeat",F)!,backend.GetMethod("VerifyActiveCurveSession",F)!})
+    Require(Instructions(entry).Count(x=>method.Equals(x.Method))==1,entry.Name+" bypassed leased verifier");
+  });
   var delegateNews=instructions.Count(x=>x.Op==OpCodes.Newobj&&x.Method?.DeclaringType is {} t&&typeof(Delegate).IsAssignableFrom(t));
   var wrappers=instructions.Count(x=>x.Method is MethodInfo m&&(m.Name is "OnStaBounded" or "OnStaPowerBounded")&&!m.IsGenericMethod&&m.GetParameters()[0].ParameterType==typeof(Action));
-  var genericCalls=instructions.Count(x=>x.Method is MethodInfo m&&m.Name=="OnStaPowerBounded"&&m.IsGenericMethod&&m.GetGenericArguments().Single()==typeof(bool));
+  var genericCalls=instructions.Count(x=>x.Method is MethodInfo m&&m.DeclaringType==backend&&m.Name=="OnStaBoundedCore"&&m.IsGenericMethod&&m.GetGenericArguments().Single()==typeof(bool));
+  Check("leased verifier captures power once without a closure",()=>{
+   Require(instructions.Count(x=>x.Method?.Name=="Capture")==1,"leased power capture changed");
+   Require(!instructions.Any(x=>x.Op==OpCodes.Newobj&&x.Method?.DeclaringType?.Name.Contains("DisplayClass",StringComparison.Ordinal)==true),"leased verifier allocates a closure");
+  });
   var field=backend.GetField("heartbeatVerificationWork",F);
   Check("steady verifier has no per-call delegate construction in IL",()=>Require(delegateNews==0,$"delegate constructors per public method IL={delegateNews}"));
+  Check("the power-aware STA forwarder does not wrap the cached heartbeat again",()=>{
+   var entry=backend.GetMethods(F).Single(m=>m.Name=="OnStaPowerBounded"&&m.IsGenericMethodDefinition).MakeGenericMethod(typeof(bool));
+   var body=Instructions(entry);
+   var captures=body.Count(x=>x.Op==OpCodes.Newobj && x.Method?.DeclaringType is {} t &&
+      (typeof(Delegate).IsAssignableFrom(t)||t.Name.Contains("DisplayClass",StringComparison.Ordinal)));
+   Require(captures==0,$"additional closure/delegate constructors in STA forwarder={captures}");
+   Require(body.Count(x=>x.Method?.Name=="Capture")==1,"power capture changed");
+   Require(body.Count(x=>x.Method?.Name=="OnStaBoundedCore")==1,"missing common STA queue");
+  });
   Check("steady verifier avoids the Action-to-Func adapter",()=>Require(wrappers==0&&genericCalls==1,$"Action wrapper calls={wrappers}, bool generic calls={genericCalls}"));
   Check("cached work is a readonly per-backend Func<bool>",()=>Require(field is not null&&!field.IsStatic&&field.IsInitOnly&&field.FieldType==typeof(Func<bool>),"missing immutable backend-owned work binding"));
   using var fixture=new Fixture();var b=fixture.Backend;
   var bound=field?.GetValue(b) as Delegate;
+  Check("expired verification cannot read the device or poison the next live request",()=>{
+   var before=fixture.Device.Reads;
+   var epoch=Get(b,"suspendGateEpoch");
+   try{Call(b,"VerifyLeasedCurveSession",Environment.TickCount64-1,epoch);throw new InvalidOperationException("expired lease accepted");}
+   catch(Exception e)when(e.GetType().Name=="ExpiredHeartbeatAdmission"){}
+   Require(fixture.Device.Reads==before,"expired lease reached device");
+   Call(b,"VerifyLeasedCurveSession",Environment.TickCount64+15000,epoch);
+   Require(fixture.Device.Reads==before+1&&ReferenceEquals(bound,field?.GetValue(b)),"live verification did not reuse work");
+  });
   Check("bound work belongs to the current Backend",()=>Require(bound is not null&&ReferenceEquals(bound.Target,b),"work target is not this backend"));
   var threads=new HashSet<int>();var operations=new List<string>();
   backend.GetProperty("Diagnostic",F)!.SetValue(b,(Action<string,object?>)((name,data)=>{if(name=="hc-operation.begin"){lock(threads){threads.Add(Environment.CurrentManagedThreadId);var op=data?.GetType().GetProperty("operation")?.GetValue(data) as string;operations.Add(op??"missing");}}}));

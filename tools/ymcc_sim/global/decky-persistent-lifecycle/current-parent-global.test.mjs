@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
+import {createFixtureCaseScratch,displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 import {OBSERVER_PUBLICATION_GENERATOR} from '../../../fixtures/steam_session_observer_publication.mjs';
 import {OWNED_SOURCES} from './owned-adapter.mjs';
 import {validateCurrentEnvelope,validateBaselineReceipt,aggregateSeven,coverageMap,allocateBudget,sourceMap,naturalExit,verifyCurrentDisk,parentDeclaration,legacyMigration,EXACT_25,REQUIREMENTS,JS_REGRESSIONS,NATIVE_REGRESSIONS,BUDGETS,currentChildToolPins} from './current-parent-global.mjs';
@@ -124,11 +125,22 @@ if(requiredStageFilterText!==undefined){
  if(!Array.isArray(requested)||requested.length===0||requested.some(name=>typeof name!=='string')||new Set(requested).size!==requested.length)throw Error('YMCC_PARENT_GLOBAL_CASE_FILTER_INVALID');
  // Synthetic disk receipts exercise the exported production admission, never a producer.
  let budgetControlSequence=0;
+ let budgetScratch;
+ function budgetFixtureRoot(){
+  const core='G:/YeManCC-Work/Testing/YMCC',explicit=process.env.YMCC_PARENT_GLOBAL_CONTROL_RESULT;
+  if(explicit===undefined){
+   budgetScratch??=createFixtureCaseScratch(path.join(core,'Workspace'));
+   return budgetScratch.root;
+  }
+  const evidence=path.join(core,'Evidence');
+  assert(path.isAbsolute(explicit),'DIRECTED_CONTROL_EVIDENCE_MUST_BE_ABSOLUTE');
+  const outputRoot=displayOwnerDirectory(path.dirname(explicit)),relative=path.relative(evidence,outputRoot);
+  assert(relative&&relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative),'DIRECTED_CONTROL_CORE_EVIDENCE_REQUIRED');
+  return displayOwnerDirectory(path.join(outputRoot,'fixtures'));
+ }
  function budgetControl({raw=true,parentRemainingMs=458684,allocatedMs=Math.min(240000,parentRemainingMs),editRequest=()=>{},editTerminal=()=>{},editResult=()=>{}}={}){
-  const repo=path.resolve(import.meta.dirname,'../../../..'),coreEvidence=path.resolve(repo,'../../../Testing/YMCC/Evidence');
-  assert(process.env.YMCC_PARENT_GLOBAL_CONTROL_RESULT,'DIRECTED_CONTROL_EVIDENCE_REQUIRED');
-  const outputRoot=path.dirname(path.resolve(process.env.YMCC_PARENT_GLOBAL_CONTROL_RESULT));assert(outputRoot.startsWith(coreEvidence+path.sep),'DIRECTED_CONTROL_CORE_EVIDENCE_REQUIRED');
-  const directory=path.join(outputRoot,'fixtures',String(++budgetControlSequence).padStart(3,'0'));fs.mkdirSync(directory,{recursive:true});
+  const root=budgetFixtureRoot();fs.mkdirSync(root,{recursive:true});
+  const directory=path.join(root,String(++budgetControlSequence).padStart(3,'0'));fs.mkdirSync(directory);
   const write=(name,value)=>{const file=path.join(directory,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,typeof value==='string'?value:JSON.stringify(value)+'\n',{flag:'wx'});return file;};
   const pin=file=>({path:file,bytes:fs.statSync(file).size,sha256:crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')});
   const source=pin(write('control/source.h','SYNTHETIC metadata-only source')),program=pin(write('program.fixture','SYNTHETIC never executed')),helper=pin(write('helper.fixture','SYNTHETIC never executed')),launcher=pin(write('launcher.fixture','SYNTHETIC never executed'));
@@ -443,6 +455,7 @@ if(requiredStageFilterText!==undefined){
   catch(error){results.push({name,passed:false,error:String(error?.message??error)});throw error;}
  });
  test.after(()=>{
+  budgetScratch?.remove();
   console.log('YMCC_PARENT_GLOBAL_REQUIRED_STAGE_CONTROL_RAW '+JSON.stringify({schemaVersion:1,scope:'REQUIRED_STAGE_FACTORY_CONTROLS_ONLY',selectedNames,actualNames,selectedCount:selectedNames.length,actualCount:actualNames.length,controls:results,businessExecuted:false,parentExecuted:false,baselineExecuted:false}));
   assert.deepEqual(actualNames,selectedNames);assert.equal(results.length,selectedNames.length);
  });
@@ -457,7 +470,7 @@ assert.equal(hash(seal.actualEvidence.run.path),seal.actualEvidence.run.sha256,'
 const original=read(seal.actualEvidence.run.path),clone=()=>structuredClone(original);
 const processReceipt=()=>({exitCode:2,elapsedMs:40000,timeoutMs:285000,error:null,signal:null,timedOut:false,outputTruncated:false});
 const controls=[];
-function check(name,fn){test(name,()=>{fn();controls.push({name,passed:true});});}
+function check(name,fn){test(name,t=>{fn(t);controls.push({name,passed:true});});}
 let sharedDeclaration;
 const declareParent=()=>sharedDeclaration??=parentDeclaration(repo);
 check('original immutable r5 25/7 INCOMPLETE envelope is accepted only as selected child',()=>{
@@ -648,8 +661,10 @@ for(const [name,change]of [
  ['a raw legacy flag cannot waive current proof',r=>{delete r.deferredResourceExecution;r.allowLegacy=true;r.sourcePredatesDeferredResource=true;}]
 ])check('joint deferred boundary refuses '+name,()=>{const r=jointDeferredEnvelope();change(r);assert.throws(()=>validateCurrentOriginal(r,jointDeferredRun()));});
 check('joint deferred boundary retains original producerFAIL instead of forcing missing new success evidence',()=>{const r=jointDeferredEnvelope();r.cases[0].passed=false;r.passed=false;r.passedCount--;delete r.deferredResourceExecution;const summary=validateCurrentOriginal(r,{...jointDeferredRun(),runExit:1,status:'fail'});assert.equal(summary.failed,1);});
-check('joint deferred boundary proof reads original owned raw and rejects identities or nested edits',()=>{
- const base=path.join(core,'Workspace/DeckyParentGlobal-20261023');fs.mkdirSync(base,{recursive:true});const dir=fs.mkdtempSync(path.join(base,'deferred-proof-control-')),file=path.join(dir,'runtime-fixtures/deferred-resource-branch/result.json');fs.mkdirSync(path.dirname(file),{recursive:true});
+check('joint deferred boundary proof reads original owned raw and rejects identities or nested edits',t=>{
+ const scratch=createFixtureCaseScratch(path.join(core,'Workspace')),dir=scratch.root;
+ t.after(()=>scratch.remove());
+ const file=path.join(dir,'runtime-fixtures/deferred-resource-branch/result.json');fs.mkdirSync(path.dirname(file),{recursive:true});
  const r=jointDeferredEnvelope();r.deferredResourceExecution.image=path.join(dir,'FixtureSteam/steam.exe').replaceAll('\\','/').toLowerCase();r.deferredResourceExecution.raw=file;
  const child={pid:123,sourceImage:r.deferredResourceExecution.image,elapsedMs:10000,cases:Object.fromEntries(r.cases.filter(row=>row.afterDeferredBootstrap).map(row=>[row.afterDeferredBootstrap.variant,row.afterDeferredBootstrap]))};
  fs.writeFileSync(file,JSON.stringify(child));assert.equal(verifyDeferredResourceProof(r,dir).raw.sha256,hash(file));

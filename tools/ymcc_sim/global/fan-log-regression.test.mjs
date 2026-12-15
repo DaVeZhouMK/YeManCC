@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createFanLogFixture, LOG_EVIDENCE, main, runFanLogRegression, UNAVAILABLE_HANDSHAKE, VirtualClock } from './fan-log-regression.mjs';
+import {fixtureScratchParent} from '../../boot_modes_fixture/harness.mjs';
+import {preparePerformanceEvidence} from '../../fixtures/performance_entry_evidence.mjs';
+import { createFanFixtureTranspilation, createFanLogFixture, LOG_EVIDENCE, main, runFanLogRegression, UNAVAILABLE_HANDSHAKE, VirtualClock } from './fan-log-regression.mjs';
 
 let result;
 const baseline = () => result ??= runFanLogRegression();
@@ -39,6 +41,47 @@ test('post-denial 12029 runs the production transport decoder and preserves cont
   assert.equal(item.trace[failedRead].endpoint, '/api/state');
   assert.equal(item.trace[failedRead].transportPhase, 'send');
   assert(!item.trace.slice(denied + 1, failedRead).some(row => row.state === 'starting'));
+});
+
+test('fan.unavailable-receipt-reason: ACL refusal or missing reason still retires the owned host without control', async () => {
+  // 20261209-222445 follow-up ZIP, SHA-256 f0cbe30e44220cee1c19a8f15a5079d9337d8a564f8b5806d65616b9559ce93b,
+  // yeman-fan-host-runtime.log:12 (startup.handshake.details). Missing reason is a synthetic control.
+  const aclReason = 'InvalidOperationException: Fan Host 会话令牌 ACL 不允许私有能力使用';
+  const transpilation = createFanFixtureTranspilation();
+  for (const [reason, expectedReason] of [[aclReason, aclReason], [undefined, '握手未确认设备支持']]) {
+    const f = createFanLogFixture({ handshake: { ...UNAVAILABLE_HANDSHAKE, reason } }, transpilation);
+    for (const attempts of [1, 2]) {
+      const { error } = await f.explicitAttempt();
+      assert(error instanceof f.errorClass);
+      assert.equal(error.errorCode, 'FAN_DEVICE_GATE_DENIED');
+      assert.equal(error.status, 409);
+      assert(error.message.endsWith(expectedReason));
+      await f.clock.advance(60000);
+      assert.deepEqual(f.stats(), { starts: attempts, stops: attempts, explicitRequests: attempts,
+        alive: false, state: 'stopped', curveWrites: 0, handshakes: attempts, pendingTimers: 0 });
+      assert.deepEqual(f.requests.map(({ endpoint, method }) => [method, endpoint]),
+        Array(attempts).fill(['POST', '/api/handshake']));
+      assert(!f.host.calls.some(call => ['open', 'events', 'acquire', 'enable', 'preset', 'resume'].includes(call)));
+      const denials = f.diagnostics.filter(row => row.event === 'lifecycle.start-device-gate-denied');
+      assert.deepEqual(denials.map(row => row.details.reason), Array(attempts).fill(expectedReason));
+    }
+    f.setDetail(false);
+    const from = f.diagnostics.length;
+    const { error } = await f.explicitAttempt();
+    assert.equal(error?.errorCode, 'FAN_DEVICE_GATE_DENIED');
+    assert(error.message.endsWith(expectedReason));
+    await f.clock.advance(60000);
+    const rows = f.diagnostics.slice(from);
+    assert(!rows.some(row => row.event === 'lifecycle.start-device-gate-denied'));
+    const low = rows.filter(row => row.event === 'lifecycle.start-device-gate-refused');
+    assert.deepEqual(low.map(row => ({ ...row.details })), [
+      { caller: 'fanHost-lifecycle', reason: 'FAN_DEVICE_GATE_DENIED', generation: 1 },
+    ]);
+    assert.deepEqual(f.stats(), { starts: 3, stops: 3, explicitRequests: 3,
+      alive: false, state: 'stopped', curveWrites: 0, handshakes: 3, pendingTimers: 0 });
+    assert.deepEqual(f.violations, []);
+    assert(f.sourcesUnchanged());
+  }
 });
 
 test('receipt fingerprints the actual unmodified production modules and distinguishes mock from CLR root cause', async () => {
@@ -85,7 +128,7 @@ test('virtual clock does not change process globals or wait in real time', async
 });
 
 test('node entry writes only an explicit caller output and supplies runner-readable evidence', async t => {
-  const temp = path.resolve('G:/YeManCC-Work/Temp');
+  const temp = fixtureScratchParent();
   assert.equal(path.relative(temp, fs.realpathSync.native(temp)), '');
   const dir = fs.mkdtempSync(path.join(temp, 'ymcc-fan-log-regression-'));
   const output = path.join(dir, 'fan-log-result.json');
@@ -105,6 +148,11 @@ test('node entry writes only an explicit caller output and supplies runner-reada
 test('node entry rejects out-of-workspace and unprepared output before writing', async t => {
   const writes = t.mock.method(fs, 'writeFileSync', () => { throw new Error('UNEXPECTED_TEST_WRITE'); });
   await assert.rejects(main(['--output', 'G:/YeManCC-Work-outside/fan-log-result.json']), /evidence output must stay within the workspace/);
-  await assert.rejects(main(['--output', 'G:/YeManCC-Work/Temp/not-created-fan-log-test/fan-log-result.json']), /output directory must already exist/);
+  await assert.rejects(main(['--output', 'G:/YeManCC-Work/Temp/not-created-fan-log-test/fan-log-result.json']), /FIXTURE_STORAGE_OUTPUT_ESCAPE/);
+  const missing=path.join(fixtureScratchParent(),'not-created-fan-log-test');
+  await assert.rejects(main(['--output',path.join(missing,'fan-log-result.json')]), /output directory must already exist/);
+  const save=preparePerformanceEvidence(missing,'fan-log-result.json');
+  assert.throws(()=>save('\u4e2d'.repeat(Math.ceil(16*1024*1024/3))),/FIXTURE_STORAGE_FILE_BYTES/);
+  assert(!fs.existsSync(missing));
   assert.equal(writes.mock.callCount(), 0);
 });

@@ -175,6 +175,60 @@ static bool noTrackedMenuPid(const facts::TrackerSnapshot& observed,DWORD pid) n
     };
     return pid&&absent(source->processLifetime)&&absent(source->runningList);
 }
+// Some launchers log "..\bin\game.exe". This is only a constraint on an
+// existing receiver, never a tracker binding or permission to publish a card.
+static DWORD relativeMenuApp(const facts::TrackerSnapshot& observed,DWORD pid){
+    const auto* source=observed.parsedSource.get();
+    const auto& game=observed.key.observation.selectedGame;
+    if(!pid||pid!=game.pid||game.exactPath.empty()||observed.status!=facts::TrackerStatus::ParserUnknown||
+       !observed.observation.metadataComplete||!source||!source->sourceRevision||
+       source->sourceRevision!=observed.observation.sourceRevision||observed.earliestLocalSecond.empty())return 0;
+    // Both inventories live in this immutable snapshot. Reuse only the path
+    // comparison; each scope must still establish identity and uniqueness.
+    std::string_view matchedLauncher,matchedChild;
+    const auto match=[&](const facts::TrackerScopeProjection& scope)->DWORD{
+        if(!scope.inventory.complete||scope.binding.status!="unknown")return 0;
+        const auto& rows=scope.inventory.members;
+        const auto child=std::find_if(rows.begin(),rows.end(),[&](const auto& row){return row.pid==pid;});
+        if(child==rows.end()||child->identityConflict||!child->fullGameIdKnown||!child->appid||
+           child->appid>0xffffffu||child->fullGameId!=child->appid||child->at<observed.earliestLocalSecond||
+           child->at>observed.latestLocalSecond||!child->path.starts_with("..\\")||
+           child->path.find_first_of(":/\0",3,3)!=std::string::npos||child->path.find("..",3)!=std::string::npos)return 0;
+        unsigned matches=0;
+        for(const auto& row:rows){
+            if(&row==&*child)continue;
+            if(row.pid==pid)return 0;
+            if(row.appid!=child->appid||!row.pid||row.identityConflict||!row.fullGameIdKnown||
+               row.fullGameId!=child->fullGameId||!row.sourceLine||row.sourceLine>=child->sourceLine||
+               row.at.empty()||row.at>child->at||row.path.size()<4||row.path.compare(1,2,":\\")!=0)continue;
+            if(row.path==matchedLauncher&&child->path==matchedChild){
+                if(++matches>1)return 0;
+                continue;
+            }
+            const auto file=row.path.rfind('\\');
+            const auto parent=row.path.rfind('\\',file-1);
+            if(parent==std::string::npos||file<=parent+1||file+1>=row.path.size())continue;
+            const auto length=parent+1+(child->path.size()-3);
+            if(length>32767||length<game.exactPath.size())continue;
+            std::string path;
+            path.reserve(length);
+            path.append(row.path,0,parent+1).append(child->path,3);
+            if(path.find('\0')!=std::string::npos)continue;
+            std::wstring wide(path.size(),L'\0');
+            const int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path.data(),static_cast<int>(path.size()),
+                wide.data(),static_cast<int>(wide.size()));
+            if(count>0&&static_cast<size_t>(count)==game.exactPath.size()&&
+               CompareStringOrdinal(wide.data(),count,game.exactPath.data(),count,TRUE)==CSTR_EQUAL){
+                if(++matches>1)return 0;
+                matchedLauncher=row.path;
+                matchedChild=child->path;
+            }
+        }
+        return matches==1?child->appid:0;
+    };
+    const auto app=match(source->processLifetime);
+    return app&&app==match(source->runningList)?app:0;
+}
 static json run(DWORD account,json request,const std::function<bool()>& allowed,
     ULONGLONG coldDeadline,unsigned long long requestRevision,const NativeSteamQamOrigin* origin) {
     const auto earlyRefusal=[](const char* reason,const char* stage=nullptr){
@@ -315,6 +369,10 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
                 {"flightSequence",std::to_string(association.requestReceipt.flightSequence)},
                 {"readsStarted",association.requestReceipt.readsStarted},{"gamePid",game.pid},
                 {"gameCreated",std::to_string(game.created)},{"originalRequestRevision",std::to_string(requestRevision)}};
+            if (association.kind == GameSteamContext::ConsumerStatus::ObservedNegative &&
+                association.observation && association.observation->status == facts::TrackerStatus::ParserUnknown) {
+                result["menuGameAssociation"]["parserOutcomeV1"] = "unknown-binding";
+            }
         }
         return result;
     };
@@ -392,8 +450,19 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     if(read.contains("menuGameBrowsers")&&read["menuGameBrowsers"].is_array())
         hostSelection.uiRowCount=read["menuGameBrowsers"].size();
     if(!current())return cancelled();
-    if(!read.is_object()||read.value("ok",json())!=true||read.value("mutated",json())!=false)
-        return refused("steam-menu-game-ui-unavailable");
+    if(!read.is_object()||read.value("ok",json())!=true||read.value("mutated",json())!=false){
+        const char* stage="qam-inspect-failed";
+        if(read.is_object()&&read.value("ok",json())==false&&read.value("mutated",json())==false){
+            const auto why=read.find("reason");
+            if(why!=read.end()){
+                if(*why=="live-busy")stage="qam-inspect-busy";
+                else if(*why=="live-timeout"||*why=="live-ui-read-timeout"||
+                        (*why=="live-read-unavailable"&&read.value("menuReadTimedOut",json())==true))stage="qam-inspect-timeout";
+                else if(*why=="steam-menu-game-read-unavailable")stage="qam-inspect-unavailable";
+            }
+        }
+        return refused("steam-menu-game-ui-unavailable",stage);
+    }
     const auto accountField=read.find("observedAccount");
     if(accountField==read.end()||!accountField->is_number_unsigned()||*accountField>MAXDWORD)
         return refused("steam-menu-game-ui-unavailable");
@@ -426,12 +495,16 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
             }
         }
     }catch(...){} // The initial sample never authorizes dispatch.
-    // A missing log row can only qualify an already registered Type 2 host
-    // for this one foreground gesture. Keep native-ID collisions out of it.
+    // A missing log row can only qualify an existing exact receiver for this
+    // foreground gesture. The held host must prove both the game and Steam PID.
     const auto fallback=[&]{if(!current())return cancelled();if(mustKeepGame)return refused("steam-menu-game-original-route-lost");return finishWithContext(steamLiveRequest(account,request,current));};
     const bool existingOnly=negative&&origin&&origin->source==Source::Foreground&&
-        request.value("operation",json())=="menu.button"&&request.value("menu",json())=="quick-access"&&
-        noTrackedMenuPid(*association.observation,game.pid);
+        request.value("operation",json())=="menu.button"&&request.value("menu",json())=="quick-access";
+    DWORD relativeApp=0;
+    if(existingOnly&&!noTrackedMenuPid(*association.observation,game.pid)){
+        relativeApp=relativeMenuApp(*association.observation,game.pid);
+        if(!relativeApp)return refused("steam-menu-game-not-tracked","menu-game-tracker-association");
+    }
     if(negative&&!existingOnly)return origin?refused("steam-menu-game-not-tracked","menu-game-tracker-association"):fallback();
     const bool freshAssociation=!negative&&association.kind==Kind::ObservedAssociation&&trackedGame->provenance.sourceReadThisFlight;
     facts::TrackerIdentity tracker=negative?facts::TrackerIdentity{}:
@@ -484,8 +557,9 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
             if(app&&app<=MAXDWORD)hostObservation.reportedAppid=static_cast<DWORD>(app);
             std::uint64_t id=0;if(!pid||pid>MAXDWORD||!browser||browser>MAXDWORD||!app||app>MAXDWORD||
                !ymcc::sleepsteam::unsignedDecimal(row["gameid64"].get<std::string>(),id))continue;
+            if(relativeApp&&(app!=relativeApp||id!=relativeApp))continue;
             const facts::TrackerIdentity expected=existingOnly?facts::TrackerIdentity{static_cast<std::uint32_t>(app),id}:tracker;
-            if(existingOnly?(!facts::fullShortcutIdentity(id)||!exactGameId(expected.appid,id)):
+            if(existingOnly?(!exactGameId(expected.appid,id)):
                 !menuRegistrationCandidate(tracker,lockedNativeQam,static_cast<std::uint32_t>(app),id))continue;
             const bool pinOlder=pinOlderShortcut&&sameCardOverlayRegistration(tracker,static_cast<std::uint32_t>(app),id);
             auto candidate=process->inspectHost(static_cast<DWORD>(pid),expected,
@@ -550,11 +624,20 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
         constexpr ULONGLONG limit=ymcc::screenpads::kMenuSignalMaxMs;
         // A page click must still present the verified game before it can dispatch.
         const auto presentationReserve=pageQam?pageFocusConfirmMs+30:0;
-        const auto budget=limit-recheckMs-presentationReserve;
-        if(!awaitMenuPublication(true,GetTickCount64(),origin->edgeTick,budget,current,
+        const auto recheckReserve=recheckMs+presentationReserve;
+        const auto remainingForPublication=[&](ULONGLONG sampledAt) {
+            FILETIME wall{};
+            GetSystemTimePreciseAsFileTime(&wall);
+            const auto stamp=(static_cast<std::uint64_t>(wall.dwHighDateTime)<<32)|wall.dwLowDateTime;
+            const auto edge=menuGestureWire(origin->edgeTime,origin->edgeTick,stamp,sampledAt,limit);
+            const auto remaining=edge?edge->deadline-edge->issuedAt:0;
+            return remaining>recheckReserve?remaining-recheckReserve:0;
+        };
+        // Use the same two clocks as dispatch before spending its reserve.
+        if(!awaitMenuPublication(remainingForPublication(GetTickCount64()),current,
             [&](std::uint32_t ms){publicationPaused=true;Sleep(ms);}))return cancelled();
         const auto started=GetTickCount64();
-        if(publicationPaused&&started>=origin->edgeTick&&started-origin->edgeTick<=budget-350){
+        if(publicationPaused&&remainingForPublication(started)>=350){
             publication["browserRecheck"]="attempted";
             if(pendingExactHost)publication["browserRecheckBasis"]=existingOnly?
                 "existing-exact-host-command-unavailable":"fresh-exact-host-command-unavailable";
@@ -582,7 +665,13 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
                 if(mutated!=false||!ok.is_boolean())return "invalid-reply";
                 if(ok==false){
                     const auto why=next.find("reason");
-                    return why!=next.end()&&*why=="live-busy"?"busy":"read-failed";
+                    if(why!=next.end()){
+                        if(*why=="live-busy")return "busy";
+                        if(*why=="live-timeout"||*why=="live-ui-read-timeout"||
+                           (*why=="live-read-unavailable"&&next.value("menuReadTimedOut",json())==true))return "timeout";
+                        if(*why=="steam-menu-game-read-unavailable")return "unavailable";
+                    }
+                    return "read-failed";
                 }
                 const auto recheckedAccount=next.find("observedAccount");
                 if(recheckedAccount==next.end()||!recheckedAccount->is_number_unsigned()||*recheckedAccount!=account)
@@ -694,11 +783,21 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
         if(!admitted())return cancelled();
     }
     // Measure the remaining dispatch reserve after any page presentation.
-    if(probePublication){
-        const bool needsPublication=!publicationPaused&&publicationPending&&host->fact!=facts::RegistrationFact::NativeTrackerShortcutBrowserBoundToHeldGame;
-        if(!awaitMenuPublication(needsPublication,GetTickCount64(),origin->edgeTick,
-            ymcc::screenpads::kMenuSignalMaxMs,admitted,[&](std::uint32_t ms){publicationPaused=true;Sleep(ms);}))return cancelled();
-    }else if(!admitted())return cancelled();
+    if(!admitted())return cancelled();
+    if(probePublication&&!publicationPaused&&publicationPending&&
+        host->fact!=facts::RegistrationFact::NativeTrackerShortcutBrowserBoundToHeldGame){
+        // The wire deadline uses the tighter clock. Use that same budget for
+        // optional waiting so a wall-clock lead cannot consume a live gesture.
+        FILETIME wall{};
+        GetSystemTimePreciseAsFileTime(&wall);
+        const auto stamp=(static_cast<std::uint64_t>(wall.dwHighDateTime)<<32)|wall.dwLowDateTime;
+        constexpr auto limit=ymcc::screenpads::kMenuSignalMaxMs;
+        const auto edge=menuGestureWire(origin->edgeTime,origin->edgeTick,stamp,GetTickCount64(),limit);
+        if(!edge)return refused("steam-qam-game-edge-expired","qam-before-publication-wait");
+        const auto remaining=edge->deadline-edge->issuedAt;
+        if(!awaitMenuPublication(remaining,admitted,
+            [&](std::uint32_t ms){publicationPaused=true;Sleep(ms);}))return cancelled();
+    }
     // The existing common transport retains dispatch uncertainty/no replay.
     if(origin){
         // Read the same wall clock as the original gesture. A coarser sample can predate a fresh edge.
@@ -706,7 +805,7 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
         const auto stamp=(static_cast<std::uint64_t>(wall.dwHighDateTime)<<32)|wall.dwLowDateTime;
         const auto sampledAt=GetTickCount64();
         const auto edge=menuGestureWire(origin->edgeTime,origin->edgeTick,stamp,sampledAt,ymcc::screenpads::kMenuSignalMaxMs);
-        if(!edge)return refused("steam-qam-game-edge-expired");
+        if(!edge)return refused("steam-qam-game-edge-expired","qam-before-live-dispatch");
         request["qamEdge"]={{"issuedAt",edge->issuedAt},{"deadline",edge->deadline}};
         popupGestureWindow=ymcc::menupopup::GestureWindow{sampledAt,edge->deadline-edge->issuedAt};
     }

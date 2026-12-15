@@ -54,7 +54,15 @@ function Assert-YmccReleaseZipVersion([string]$ZipPath, [string]$ManifestPath, [
   if ($ExpectedVersion -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
     throw 'EXPORT_VERSION_READBACK_FAILED: invalid release version.'
   }
-  $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+  # The export wrapper can run in Windows PowerShell with inherited module paths.
+  $zipPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ZipPath)
+  $sha256 = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($zipPath)
+    try {
+      $zipHash = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+    } finally { $stream.Dispose() }
+  } finally { $sha256.Dispose() }
   if ([string]$external.version -cne $ExpectedVersion -or [string]$external.sha256 -ine $zipHash) {
     throw 'EXPORT_VERSION_READBACK_FAILED: external manifest and complete ZIP differ.'
   }

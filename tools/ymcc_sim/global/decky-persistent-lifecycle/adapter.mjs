@@ -23,7 +23,7 @@ export function readDeckyPersistentDeclarationInputs(repoRoot){
    'src/bridge/deckySidebar.ts','src/bridge/api.ts','src/bridge/steamInstallationFacts.ts','src/bridge/sleepRecovery.ts',
    'src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json',
    'tools/decky_binding_runtime_selftest.cpp','tools/decky_binding_runtime_selftest.mjs','tools/decky_binding_client_selftest.cpp','tools/decky_binding_client_selftest.mjs','native/decky_binding_client.h','native/decky_binding_process_owner.h','native/decky_binding_worker.h','native/decky_binding_worker_entry.h',
-   'tools/fixtures/decky_mirror_host_fixture.mjs','tools/fixtures/decky_game_memory_store.mjs',
+   'tools/fixtures/decky_mirror_host_fixture.mjs','tools/fixtures/decky_game_memory_store.mjs','tools/boot_modes_fixture/harness.mjs','src/bridge/powerLifecycleState.ts',
    ...lifecycleContract.features[0].sourceInputs,
    'tools/decky_binding_cancel_selftest.cpp','tools/decky_sidebar_bootstrap_selftest.cpp','native/decky_sidebar_async_http.h','tools/decky_sidebar_runtime_selftest.cpp','tools/decky_sidebar_recovery_selftest.cpp','tools/decky_sidebar_crash_breaker_selftest.cpp','tools/decky_sidebar_health_close_selftest.cpp','tools/decky_sidebar_health_selftest.cpp',
    'tools/decky_sidebar_client_selftest.mjs','tools/decky_sidebar_host_selftest.mjs','tools/decky_sidebar_hang_recovery_selftest.mjs','tools/decky_sidebar_stability_matrix_selftest.mjs','tools/decky_loader_official_selftest.mjs','tools/decky_sidebar_safety_selftest.mjs'

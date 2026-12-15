@@ -56,11 +56,12 @@ if($native.Contains($fanDeliveryAnchor)){
         $native.Substring($deliveryStart,$publishStart-$deliveryStart)+
         (Get-ProductionFunction $deliveryPublish)
 }
-foreach($symbol in @('g_gamepadUiWakeGeneration','g_gameWakeRecoveryRevision')){
+$wakeProjectionStorage=''
+foreach($symbol in @('g_gamepadUiWakeGeneration','g_gameWakeRecoveryCompletion')){
     if(!$sharedSnapshot.Contains($symbol)){continue}
-    $wakeState=[regex]::Matches($native,('(?m)^static std::atomic<uint64_t> '+[regex]::Escape($symbol)+'\{[^\r\n]+;'))
+    $wakeState=[regex]::Matches($native,('(?m)^static (?:std::atomic<uint64_t>|ymcc::sleeppower::GameWakeCompletion) '+[regex]::Escape($symbol)+'[^\r\n]*;'))
     if($wakeState.Count -ne 1){throw "production wake projection storage missing/ambiguous: $symbol"}
-    $sharedSnapshot=$wakeState[0].Value+"`n"+$sharedSnapshot
+    $wakeProjectionStorage+=$wakeState[0].Value+"`n"
 }
 $queueWithContinuation='static void fanHostQueueSuspend(const char* reason,unsigned long long generation,bool resumeUnstarted) {'
 if($native.Contains($queueWithContinuation)){
@@ -93,6 +94,10 @@ if($native.Contains($closeContinuation)){
     $publish=(Get-ProductionFunction $closeContinuation)+"`n"+$publish
 }
 $publish+="`n"+(Get-ProductionFunction 'static FanReadyDelivery fanHostScheduleEmergencyResume(unsigned long long sharedGeneration) {')
+$sessionDisplayBranches=[regex]::Matches($native,'(?ms)^            if\(IsEqualGUID\(pbs->PowerSetting,ymcc::idle::sessionDisplay\).*?^            \}')
+if($sessionDisplayBranches.Count -ne 1){throw 'production session display branch missing or ambiguous'}
+$sessionDisplay=$sessionDisplayBranches[0].Value
+$publish+="`nstatic void dispatchSessionDisplay(const FixtureDisplaySetting* pbs) {`n$sessionDisplay`n}`n"
 $s4Admit=Get-ProductionFunction 'static bool sgAdmitS4Wake(unsigned long long callbackGeneration,ULONGLONG eventFileTime'
 $s4Handler=[regex]::Match($native,'(?ms)^    case WM_SG_S4_WAKE:(?<body>.*?)^    case WM_SG_RESUME_GAME_FOCUS:').Groups['body'].Value
 if(!$s4Handler){throw 'production S4 handler missing'}
@@ -128,7 +133,7 @@ $fanRevocation=if($sharedSnapshot.Contains('sharedPowerFanRecoveryRevoked(')){
     (Get-ProductionFunction 'static bool sharedPowerFanRecoveryRevoked(const ymcc::sleeppower::SharedPowerV1& latest, const json& state) {')+"`n"
 }else{''}
 $sharedSnapshot='static bool fanStartupWakeCurrent(const ymcc::sleeppower::SharedPowerV1&,unsigned long long,ULONGLONG);'+"`n"+
-    (Get-ProductionFunction 'static unsigned long long fanPublishedWakeGeneration(')+"`n"+$fanRevocation+$fanPublicationPrefix+$sharedSnapshot
+    (Get-ProductionFunction 'static unsigned long long fanPublishedWakeGeneration(')+"`n"+$fanRevocation+$wakeProjectionStorage+$fanPublicationPrefix+$sharedSnapshot
 # Bind the outer switch arm first, then close the policy at its actual invocation.
 # An inner eight-space lambda terminator is not the policy terminator.
 $s0Arms=[regex]::Matches($native,'(?ms)^    case WM_SG_S0_WAKE: \{\r?\n(?<body>.*?)^    \}\r?$(?=\n    case WM_SG_S4_WAKE: \{)')
@@ -140,6 +145,9 @@ $readyStart=$native.IndexOf('static bool powerLifecycleMatches(', [StringCompari
 $readyEnd=$native.IndexOf('static bool commitPowerResumeGate(', [StringComparison]::Ordinal)
 if($readyStart -lt 0 -or $readyEnd -le $readyStart){throw 'production Ready receipt helpers missing'}
 $ready=$native.Substring($readyStart,$readyEnd-$readyStart)
+if($ready.Contains('sgKernelEventSupersededByS4(')){
+    $ready='static bool sgKernelEventSupersededByS4(unsigned long long,ULONGLONG,bool);'+"`n"+$ready
+}
 $latestEntryCall='sgKernelPowerWakePredatesLatestEntry('
 if($ready.Contains($latestEntryCall) -or $s0Case.Groups['before'].Value.Contains($latestEntryCall) -or $s0Case.Groups['after'].Value.Contains($latestEntryCall)){
     $timeoutPath=Join-Path $ProjectRoot 'native/sleep_timeout_native.inc'
@@ -204,6 +212,9 @@ if($factClose -le $factOpen){throw 'production Fan kernel fact braces missing'}
 $fact=$factCase.Substring($factOpen+1,$factClose-$factOpen-1)
 if($publish -match 'commitPowerResume|g_powerLifecycle.store|g_powerGeneration.store|gamepad.restart|scheduleResumeTransaction'){throw 'private Fan wake changed shared recovery'}
 $publish+=$publicReadyCode
+if($publish.Contains('sgS4WakeEntryConflict(')){
+    $publish=(Get-ProductionFunction 'static const char* sgS4WakeEntryConflict(ULONGLONG original107) {')+"`n"+$publish
+}
 $entryNeedles=@('fanHostObserveKernelEntry(generation,eventFileTime)','g_fanPhysicalWake.recordSleep(generation,eventFileTime)')
 $wakeStamp='g_fanPhysicalWake\.recordWake\(generation,eventFileTime,sgSleepRetryActive\(\),startupUntil,\s+suspendSerial,boundary\.sequence\)'
 if($native -notmatch $wakeStamp){throw 'production startup wake missing the original public boundary stamp'}
@@ -220,7 +231,8 @@ $readyPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_ready.inc'
 $snapshotPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_shared_snapshot.inc'
 $jointDefines=@()
 $jointSources=@()
-$cppStandard='/std:c++17'
+# KernelCycleIdentity uses C++20 defaulted comparisons in every selection.
+$cppStandard='/std:c++20'
 if($SharedInputAdmission){
     $jointFrame=Get-ProductionFunction 'static bool inputHostFrameSharedPowerCurrent(InputFrameSubmission& frame) noexcept {'
     $jointFramePath=Join-Path $EvidenceRoot 'fan_shared_input_native_frame.inc'
@@ -229,7 +241,6 @@ if($SharedInputAdmission){
         $p=Join-Path $ProjectRoot $_; @{path=$p;sha256=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash}
     }
     $jointDefines=@('/DYMCC_FAN_SHARED_INPUT_ADMISSION')
-    $cppStandard='/std:c++20'
 }
 [IO.File]::WriteAllText($snapshotPath,$sharedSnapshot,$utf8)
 [IO.File]::WriteAllText($gatesPath,$gates,$utf8)

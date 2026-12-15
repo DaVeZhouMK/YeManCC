@@ -4,12 +4,13 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
+import {bootFixtureChildEnvironment,displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
 const args=process.argv.slice(2),options=new Map();
 const ephemeral=args[0]==='--ephemeral';
 if(ephemeral)args.shift();
 for(let i=0;i<args.length;i+=2){
   assert(['--out','--sdk-root','--baseline-dir'].includes(args[i])&&args[i+1]&&!options.has(args[i]));
-  options.set(args[i],path.resolve(args[i+1]));
+  options.set(args[i],displayOwnerDirectory(args[i+1]));
 }
 const explicitOut=options.get('--out'),sdk=options.get('--sdk-root'),before=options.get('--baseline-dir');
 assert(sdk&&ephemeral!==Boolean(explicitOut),'Pass --sdk-root and either --out or leading --ephemeral');
@@ -33,12 +34,14 @@ const files=[mainFile,clientFile,helper,'native/rtss/profile_power.h','native/mo
 const inputHashes=Object.fromEntries(files.map(file=>[file,createHash('sha256').update(fs.readFileSync(file)).digest('hex')]));
 function runFixture(out){
 try { fs.mkdirSync(out); } catch (error) { if(error.code!=='EEXIST')throw error; }
+displayOwnerDirectory(out);
 assert(fs.lstatSync(out).isDirectory()&&fs.readdirSync(out).length===0,'Fixture output must be an empty ordinary directory');
 // The first exclusive write also prevents two runs from sharing an empty slot.
 fs.writeFileSync(path.join(out,'fixture.cpp'),source,{flag:'wx'});
 fs.writeFileSync(path.join(out,'INPUT.json'),JSON.stringify(inputHashes,null,2),{flag:'wx'});
 const bin=path.join(sdk,'vc/bin/Hostx64/x64'),version='10.0.26100.0';
-const env={...process.env,TEMP:out,TMP:out,TMPDIR:out,Path:bin+';'+path.join(process.env.SystemRoot,'System32'),
+const inherited=Object.fromEntries(Object.entries(process.env).filter(([name])=>!['PATH','INCLUDE','LIB','LIBPATH'].includes(name.toUpperCase())));
+const env={...bootFixtureChildEnvironment(out,inherited),Path:bin+';'+path.join(process.env.SystemRoot,'System32'),VSCMD_SKIP_SENDTELEMETRY:'1',
   INCLUDE:path.join(sdk,'vc/include')+';'+['ucrt','shared','um','winrt','cppwinrt'].map(s=>path.join(sdk,'sdk/Include',version,s)).join(';'),
   LIB:['vc/lib/x64','sdk/Lib/'+version+'/ucrt/x64','sdk/Lib/'+version+'/um/x64'].map(s=>path.join(sdk,s)).join(';')};
 const build=(name,input,target,options=[])=>{
@@ -72,26 +75,26 @@ return {out,before:!!before,checks:result.checks.length,failed};
 }
 
 function cleanOwnedSlot(out,owner){
-  assert.equal(fs.realpathSync(out),out,'Fixture slot was redirected');
+  displayOwnerDirectory(out);
   const current=fs.lstatSync(out,{bigint:true});
-  assert(current.isDirectory()&&current.dev===owner.dev&&current.ino===owner.ino,'Fixture slot was replaced');
+  assert(current.isDirectory()&&current.dev===owner.dev&&current.ino===owner.ino&&current.birthtimeNs===owner.birthtimeNs,'Fixture slot was replaced');
   const items=fs.readdirSync(out,{withFileTypes:true});
   assert(items.every(item=>item.isFile()),'Unexpected non-file in fixture slot; refusing to delete');
   let bytes=0;
-  for(const item of items){
+  const ownedFiles=items.map(item=>{
     const file=path.join(out,item.name);
     const stat=fs.lstatSync(file);
-    assert(stat.isFile()&&fs.realpathSync(file)===file,'Fixture file was redirected');
+    assert(stat.isFile()&&stat.nlink===1&&!path.relative(file,fs.realpathSync.native(file)),'Fixture file was redirected or shared');
     bytes+=stat.size;
-    fs.unlinkSync(file);
-  }
+    return file;
+  });
+  for(const file of ownedFiles)fs.unlinkSync(file);
   fs.rmdirSync(out);
   return {files:items.length,bytes};
 }
 
 if(ephemeral){
-  const scratch=path.win32.normalize('G:/YeManCC-Work/Temp');
-  assert(process.platform==='win32'&&fs.realpathSync(scratch)===scratch,'Expected the ordinary G workspace Temp directory');
+  const scratch=displayOwnerDirectory('G:/YeManCC-Work/Temp');
   const out=fs.mkdtempSync(path.join(scratch,'rtss-profile-'));
   const owner=fs.lstatSync(out,{bigint:true});
   let result,cleanup;

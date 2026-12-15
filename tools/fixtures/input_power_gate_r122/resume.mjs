@@ -6,6 +6,18 @@ import {extract,sha} from '../msi_owned_return_retired_io/source-binding.mjs';
 import {calibrationToolchainPreamble} from '../hc_reviewed_calibration/toolchain.mjs';
 import {startOwnedRawProducer,rawProgramLauncherDeclaration} from '../../ymcc_sim/global/decky-persistent-lifecycle/raw-owned-producer.mjs';
 
+export const inputResumeHeaders = [
+ 'sleep_power_dispatch.h', 'sleep_power_state.h', 'sleep_power_observation.h',
+ 'sleep_wake_admission.h', 'recovery_resume_commit.h', 'recovery_power_boundary.h',
+];
+
+export function inputResumeNativeToolFiles(repo, inventory) {
+ // This selection launches a native build and fixture, with no browser harness.
+ const browserPackages = path.join(repo, 'tools/release-check-host/node_modules').toLowerCase() + path.sep;
+ return inventory.files.map(({path: file}) => file)
+  .filter(file => !path.resolve(file).toLowerCase().startsWith(browserPackages));
+}
+
 export function prepareInputResumeSource(main,template){
  const bindings=[],take=name=>{const marker='[[maybe_unused]] static bool '+name+'(',at=main.indexOf(marker);if(at<0)return extract(main,'function',name,'native/main.cpp',bindings);const begin=at+'[[maybe_unused]] '.length,rows=[],code=extract(main.slice(begin),'function',name,'native/main.cpp',rows);for(const row of rows){row.startUtf8Byte+=Buffer.byteLength(main.slice(0,begin));row.endUtf8ByteExclusive+=Buffer.byteLength(main.slice(0,begin));row.attributeOmitted='[[maybe_unused]]';bindings.push(row);}return code;},structure=name=>extract(main,'struct',name,'native/main.cpp',bindings);
  const powerEnum=main.match(/^enum class PowerLifecycle\s*:\s*uint8_t\s*\{[^\n]+\};$/m);assert(powerEnum);
@@ -57,7 +69,7 @@ export function prepareInputResumeSource(main,template){
    const body=extract(sig+windowText.slice(windowText.indexOf('{')),'function','diagnosticProjectionWindow','native/main.cpp',[]).slice(sig.length);
    assert(body.includes('sleepPowerProjectionPostConsumed(w);'));
    bindings.push({symbol:'kSharedPowerStateMessage',kind:'case',file:'native/main.cpp',beginUtf8Byte:Buffer.byteLength(main.slice(0,start)),bodySha256:sha(body),onlyCaseHeaderAdaptedForBalancedExtractor:true});
-   if(parts.PUBLIC_PROJECTION.includes('g_gameWakeRecoveryRevision'))declarations.push(line('static std::atomic<uint64_t> g_gameWakeRecoveryRevision{'));
+   if(parts.PUBLIC_PROJECTION.includes('g_gameWakeRecoveryCompletion'))declarations.push(line('static ymcc::sleeppower::GameWakeCompletion g_gameWakeRecoveryCompletion;'));
    parts.PUBLIC_PUBLISHER=declarations.join('\n')+'\n'+queue+publishQueue+parts.PUBLIC_PUBLISHER+'\n'+take('sleepPowerProjectionPostConsumed');
    parts.PUBLIC_PROJECTION_WINDOW=sig+body;
    parts.RESET_PUBLIC_PROJECTION='sleepPowerProjectionPostConsumed(kSharedPowerProjectionPostReceipt);';
@@ -72,7 +84,7 @@ export async function runInputResumeFixture({repo,out,selectedCase,mainFile=path
  const started=performance.now();assert(!fs.existsSync(out),'INPUT_RESUME_FRESH_OUTPUT_REQUIRED');fs.mkdirSync(out,{recursive:true});
  const save=(name,data)=>fs.writeFileSync(path.join(out,name),typeof data==='string'||Buffer.isBuffer(data)?data:JSON.stringify(data,null,2)+'\n',{flag:'wx'});
  assert(path.isAbsolute(mainFile)&&path.isAbsolute(headerRoot),'INPUT_RESUME_ABSOLUTE_SOURCE_REQUIRED');
- const headers=['sleep_power_dispatch.h','sleep_power_state.h','sleep_power_observation.h','sleep_wake_admission.h','recovery_resume_commit.h'];
+ const headers=inputResumeHeaders;
  const sourcePaths=[...headers.map(name=>'native/'+name),'native/main.cpp','deps/json/json.hpp','tools/input_power_gate_r122_selftest.mjs','tools/fixtures/input_power_gate_r122/resume.mjs','tools/fixtures/input_power_gate_r122/resume.cpp','tools/fixtures/msi_owned_return_retired_io/source-binding.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'];
  const observedPath=relative=>relative==='native/main.cpp'?mainFile:headers.some(name=>relative==='native/'+name)?path.join(headerRoot,path.basename(relative)):path.join(repo,relative);
  const bytes=new Map(sourcePaths.map(relative=>[relative,fs.readFileSync(observedPath(relative))]));
@@ -92,24 +104,38 @@ export async function runInputResumeFixture({repo,out,selectedCase,mainFile=path
  const pin=file=>{const value=fs.readFileSync(file);return {path:fs.realpathSync(file),bytes:value.length,sha256:sha(value)};};
  const unique=rows=>[...new Map(rows.map(row=>[path.resolve(row.path).toLowerCase(),row])).values()];
  const launcher=rawProgramLauncherDeclaration({...process.env,YMCC_SIM_RAW_PROGRAM_PWSH:powershell});
- const tools=unique([process.execPath,process.env.ComSpec??'C:/Windows/System32/cmd.exe',vc,...launcher.files,...nativeTools.files.map(row=>row.path)].map(pin));
+ const nativeFiles=inputResumeNativeToolFiles(repo,nativeTools);
+ const tools=unique([process.execPath,process.env.ComSpec??'C:/Windows/System32/cmd.exe',vc,...launcher.files,...nativeFiles].map(pin));
  save('TOOL-CLOSURE.json',tools);
  const sourceInputs=unique([...bytes].map(([relative])=>pin(observedPath(relative))).concat([pin(nativeToolsFile),pin(path.join(repo,'tools/ymcc_sim/global/host-process.ps1')),pin(path.join(repo,'tools/ymcc_sim/global/decky-persistent-lifecycle/raw-owned-producer.mjs')),...['fixture.cpp','json.hpp',...headers,'build.cmd'].map(name=>pin(path.join(out,name)))]));
  if(prepareOnly){const result={schemaVersion:1,status:'PREPARED_ORIGINAL_INPUT_RESUME_ONLY',out,mainObserved:pin(mainFile),compiled:pin(path.join(out,'fixture.cpp')),selectedCase:selectedCase??null,compiles:0,executions:0,fullParentExecuted:false,sourceReady:false,canonicalId:'controller.unified-standard-input',originalEntry:'tools/input_power_gate_r122_selftest.mjs',sourceInputs,sourceHashes:[...bytes].map(([relative])=>pin(observedPath(relative))),tools};save('PREPARED.json',result);return result;}
- const ownerArgs=['-NoLogo','-NoProfile','-NonInteractive','-Command','([Diagnostics.Process]::GetProcessById('+process.pid+')).StartTime.ToUniversalTime().Ticks.ToString()'];
- const owner=spawnSync(powershell,ownerArgs,{windowsHide:true,encoding:'utf8',timeout:5000});
- save('OWNER-IDENTITY-PROCESS.json',{program:pin(powershell),args:ownerArgs,pid:owner.pid,exitCode:owner.status,signal:owner.signal,error:owner.error?.message??null,stdout:owner.stdout,stderr:owner.stderr,scope:'Read-only producer birth query; not a business case'});
- assert.equal(owner.status,0,'INPUT_RESUME_OWNER_IDENTITY_FAILED');const ownerStartTicks=owner.stdout.trim();assert(/^\d{17,20}$/.test(ownerStartTicks));
- const call=async(name,program,args,timeout)=>{
-  const begin=performance.now(),allocatedAtEpochMs=Date.now(),parentBudgetMs=150000,parentRemainingBeforeMs=parentBudgetMs-(allocatedAtEpochMs-startedEpochMs);
-  assert(parentRemainingBeforeMs>3000,'INPUT_RESUME_PARENT_BUDGET_EXHAUSTED');
-  const producer=startOwnedRawProducer({id:name,program,args,cwd:out,env:process.env,powershell,ownerStartTicks,host:path.join(repo,'tools/ymcc_sim/global/host-process.ps1'),directory:path.join(out,name+'-owned'),stdoutPath:path.join(out,name+'.stdout.log'),stderrPath:path.join(out,name+'.stderr.log'),allocatedAtEpochMs,parentStartedAtEpochMs:startedEpochMs,parentBudgetMs,originalBudgetMs:timeout,parentRemainingBeforeMs,deadlineEpochMs:allocatedAtEpochMs+Math.min(timeout,parentRemainingBeforeMs),cleanupReserveMs:2000,sourceInputs,toolArtifacts:unique([...tools,...(name==='execute'?[pin(exe)]:[])]),toolCleanupPolicy:name==='compile'?{kind:'MSVC_VCTIP_AFTER_ROOT_EXIT',maximumProcesses:1,program:pin(path.join(path.dirname(nativeTools.native.compiler),'vctip.exe'))}:null});
-  const proof=await producer.wait();const row={name,program,args,pid:proof.pid??null,exitCode:proof.exitCode,signal:proof.signal??null,error:proof.error,timeoutMs:timeout,elapsedMs:performance.now()-begin,proof};save(name+'-PROCESS.json',row);processes.push(row);
-  assert.equal(proof.error,null,'INPUT_RESUME_PROCESS_COLLECTION_FAILED');assert.equal(proof.rawExecution?.job?.activeProcessesFinal,0,'INPUT_RESUME_JOB_ZERO_REQUIRED');assert(name==='compile'?['NATURAL','DECLARED_TOOL_FINALIZATION'].includes(proof.rawExecution?.completion?.kind):proof.rawExecution?.completion?.kind==='NATURAL','INPUT_RESUME_QUALIFIED_COMPLETION_REQUIRED');
-  return {status:proof.exitCode,stdout:fs.readFileSync(path.join(out,name+'.stdout.log'),'utf8')};
- };
- const build=await call('compile',process.env.ComSpec??'C:/Windows/System32/cmd.exe',['/d','/c',path.join(out,'build.cmd')],60000);assert.equal(build.status,0,'INPUT_RESUME_COMPILE_FAILED');
- const run=await call('execute',exe,selectedCase?[selectedCase]:[],15000);assert(run.status===0||run.status===1||run.status===2,'INPUT_RESUME_UNEXPECTED_EXIT');
+ const scratch = fs.mkdtempSync(path.join(fs.realpathSync.native(out), 'tmp-'));
+ const redirected = new Set(['TEMP', 'TMP', 'TMPDIR', 'ESBUILD_TEMP_DIR', 'NODE_DISABLE_COMPILE_CACHE', 'VSCMD_SKIP_SENDTELEMETRY']);
+ const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !redirected.has(key.toUpperCase())));
+ Object.assign(childEnv, {
+  TEMP: scratch, TMP: scratch, TMPDIR: scratch, ESBUILD_TEMP_DIR: scratch,
+  NODE_DISABLE_COMPILE_CACHE: '1', VSCMD_SKIP_SENDTELEMETRY: '1',
+ });
+ let run;
+ try {
+  const ownerArgs=['-NoLogo','-NoProfile','-NonInteractive','-Command','([Diagnostics.Process]::GetProcessById('+process.pid+')).StartTime.ToUniversalTime().Ticks.ToString()'];
+  const owner=spawnSync(powershell,ownerArgs,{env:childEnv,windowsHide:true,encoding:'utf8',timeout:5000});
+  save('OWNER-IDENTITY-PROCESS.json',{program:pin(powershell),args:ownerArgs,pid:owner.pid,exitCode:owner.status,signal:owner.signal,error:owner.error?.message??null,stdout:owner.stdout,stderr:owner.stderr,scope:'Read-only producer birth query; not a business case'});
+  assert.equal(owner.status,0,'INPUT_RESUME_OWNER_IDENTITY_FAILED');const ownerStartTicks=owner.stdout.trim();assert(/^\d{17,20}$/.test(ownerStartTicks));
+  const call=async(name,program,args,timeout)=>{
+   const begin=performance.now(),allocatedAtEpochMs=Date.now(),parentBudgetMs=150000,parentRemainingBeforeMs=parentBudgetMs-(allocatedAtEpochMs-startedEpochMs);
+   assert(parentRemainingBeforeMs>3000,'INPUT_RESUME_PARENT_BUDGET_EXHAUSTED');
+   const producer=startOwnedRawProducer({id:name,program,args,cwd:out,env:childEnv,powershell,ownerStartTicks,host:path.join(repo,'tools/ymcc_sim/global/host-process.ps1'),directory:path.join(out,name+'-owned'),stdoutPath:path.join(out,name+'.stdout.log'),stderrPath:path.join(out,name+'.stderr.log'),allocatedAtEpochMs,parentStartedAtEpochMs:startedEpochMs,parentBudgetMs,originalBudgetMs:timeout,parentRemainingBeforeMs,deadlineEpochMs:allocatedAtEpochMs+Math.min(timeout,parentRemainingBeforeMs),cleanupReserveMs:2000,sourceInputs,toolArtifacts:unique([...tools,...(name==='execute'?[pin(exe)]:[])]),toolCleanupPolicy:name==='compile'?{kind:'MSVC_VCTIP_AFTER_ROOT_EXIT',maximumProcesses:1,program:pin(path.join(path.dirname(nativeTools.native.compiler),'vctip.exe'))}:null});
+   const proof=await producer.wait();const row={name,program,args,pid:proof.pid??null,exitCode:proof.exitCode,signal:proof.signal??null,error:proof.error,timeoutMs:timeout,elapsedMs:performance.now()-begin,proof};save(name+'-PROCESS.json',row);processes.push(row);
+   assert.equal(proof.error,null,'INPUT_RESUME_PROCESS_COLLECTION_FAILED');assert.equal(proof.rawExecution?.job?.activeProcessesFinal,0,'INPUT_RESUME_JOB_ZERO_REQUIRED');assert(name==='compile'?['NATURAL','DECLARED_TOOL_FINALIZATION'].includes(proof.rawExecution?.completion?.kind):proof.rawExecution?.completion?.kind==='NATURAL','INPUT_RESUME_QUALIFIED_COMPLETION_REQUIRED');
+   return {status:proof.exitCode,stdout:fs.readFileSync(path.join(out,name+'.stdout.log'),'utf8')};
+  };
+  const build=await call('compile',process.env.ComSpec??'C:/Windows/System32/cmd.exe',['/d','/c',path.join(out,'build.cmd')],60000);assert.equal(build.status,0,'INPUT_RESUME_COMPILE_FAILED');
+  run=await call('execute',exe,selectedCase?[selectedCase]:[],15000);assert(run.status===0||run.status===1||run.status===2,'INPUT_RESUME_UNEXPECTED_EXIT');
+ } finally {
+  assert.equal(fs.realpathSync.native(scratch), scratch, 'INPUT_RESUME_TEMP_REDIRECTED');
+  fs.rmSync(scratch, { recursive: true });
+ }
  let behavior=null;if(run.status!==2)behavior=JSON.parse(run.stdout);
  const sourceDrift=[...bytes].filter(([relative,value])=>sha(fs.readFileSync(observedPath(relative)))!==sha(value)).map(([relative])=>relative);
  const result={schemaVersion:1,passed:run.status===0&&sourceDrift.length===0,status:sourceDrift.length?'FAIL_INPUT_RESUME_SOURCE_DRIFT':run.status===0?'PASS_SCOPED_INPUT_RESUME':'FAIL_SCOPED_INPUT_RESUME',behavior,processes,sourceDrift,elapsedMs:performance.now()-started,selectedCase:selectedCase??null,defaultPowerProfilesExecuted:false,fullParentExecuted:false,actualOsOrDevices:false};

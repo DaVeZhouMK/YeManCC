@@ -366,19 +366,26 @@ const registrationCode=stripTypeScriptTypes(between(front,'export async function
 const admissionCode=stripTypeScriptTypes(between(front,'function taskShellAdmission(', 'export function captureTaskBatchPower('));
 const registration=new Function('ports',`const {getTaskDef,join,PC_DIR,fs,resolveAssetAbsolutePath,shell,taskPath,taskExistsAtPath}=ports;const BOOT_CONTROL_CENTER_TASK = 'fixture-control-center';const isRtssBootTaskName = name => {assertNetwork(name); return false;}; const systemLogonTaskKind = name => {assertNetwork(name); return null;}; function assertNetwork(name) {if(name !== 'Steamcommunity_302') throw Error('unexpected non-network task');}${admissionCode}${registrationCode};return createTask;`);
 const bootFrontChecks=[];
-for(const mode of ['create-and-save','ordinary-rollback','ambiguous-save','queued-old-scope','queued-old-publication','stale-parent-publication','retired-after-apply','cold-first-ready','cold-abort','native-denial-before-register','malformed-after-create']){
+for(const mode of ['create-and-save','ordinary-rollback','ambiguous-save','queued-old-scope','queued-old-publication','stale-parent-publication','retired-after-apply','cold-first-ready','cold-abort','default-retired-before-write','default-retired-after-write','saved-on-task-missing','saved-on-task-disabled','saved-off-task-missing','native-denial-before-register','malformed-after-create']){
  const ready={known:true,phase:'ready',generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:8,admissionRevision:1,hardwareWritesAllowed:true};
  const deny={...ready,phase:'suspending',hardwareWritesAllowed:false};
- let power=mode.startsWith('cold-')?deny:ready, present=['ordinary-rollback','ambiguous-save','retired-after-apply'].includes(mode)?2:0, enabled=0;
+ let power=mode.startsWith('cold-')?deny:ready, present=['ordinary-rollback','ambiguous-save','retired-after-apply','saved-on-task-disabled'].includes(mode)?2:0, enabled=0;
+ const savedPreference=mode.startsWith('saved-')?mode.startsWith('saved-on-'):undefined;
  const coordinated=mode==='ordinary-rollback'?2:0;
- let releaseRead, releases=0, listener, saved=0, restores=0, events=0, shellCalls=0;
+ let releaseRead, releaseSettings, settingsReads=0, taskWrites=0, releases=0, listener, saved=0, restores=0, events=0, shellCalls=0;
+ let markSettingsEntered;
+ const settingsEntered=new Promise(resolve=>{markSettingsEntered=resolve;});
  const scope=s=>s?.known&&s.hardwareWritesAllowed?[s.generation,s.suspendSerial,s.observedNotificationSequence]:null;
  const createTask=registration({getTaskDef:()=>({xml:'task.xml',asset:'task.exe'}),join:(a,b)=>a+b,PC_DIR:'fixture/',fs:{exists:async()=>true},resolveAssetAbsolutePath:x=>x,taskPath:x=>x,taskExistsAtPath:async()=>true,shell:{run:async(program,args,_timeout,_tdp,admission)=>{
   ++shellCalls;assert.equal(program,'schtasks');assert(!args.includes('/F'));
   assert.deepEqual(admission,{expectedPowerGeneration:4,expectedPowerSuspendSerial:7,expectedPowerNotificationSequence:11,expectedPowerPublicationRevision:power.publicationRevision});
   present=enabled=2;return {exitCode:0};
  }}});
- const api=bootMake({loadSettings:async()=>({startupDesired:{}}),getSettingsGeneration:()=>1,assertSettingsGeneration:g=>assert.equal(g,1),getSettingsRecoveryState:()=>({status:'ready'}),createTask,
+ const api=bootMake({loadSettings:async()=>{
+  ++settingsReads;
+  if(mode==='default-retired-before-write'&&settingsReads===1)await new Promise(resolve=>{releaseSettings=resolve;markSettingsEntered();});
+  return {startupDesired:{networkAccelerationOnBoot:savedPreference}};
+ },getSettingsGeneration:()=>1,assertSettingsGeneration:g=>assert.equal(g,1),getSettingsRecoveryState:()=>({status:'ready'}),createTask,
   getSharedPowerLifecycle:()=>power,isSharedPowerLifecycleAdmitted:s=>!!scope(s),sharedPowerWriteScope:scope,sharedPowerOperationKey:s=>scope(s)&&[...scope(s),s.admissionRevision].join(':'),
   beginSharedPowerLifecycleReadback:()=>v=>{power=v;},onSharedPowerLifecycle:fn=>{listener=fn;fn(power);return()=>{++releases;};},
   window:{dispatchEvent:()=>{++events;}},CustomEvent:class {},
@@ -393,7 +400,7 @@ for(const mode of ['create-and-save','ordinary-rollback','ambiguous-save','queue
    assert.equal(cmd,'updateAccel.bootTask');
    if(mode.startsWith('queued-old-')&&!releaseRead)await new Promise(resolve=>{releaseRead=resolve;});
    assert.deepEqual(args.powerScope,[4,7,11]);assert.equal(args.powerPublicationRevision,power.publicationRevision);
-   if('enabled' in args){enabled=args.enabled?2:0;if(mode==='retired-after-apply')power={...ready,publicationRevision:9};if(mode==='malformed-after-create')return {ok:true,present,enabled};}
+   if('enabled' in args){++taskWrites;enabled=args.enabled?2:0;if(mode==='retired-after-apply'||mode==='default-retired-after-write')power={...ready,publicationRevision:9};if(mode==='malformed-after-create')return {ok:true,present,enabled};}
    if('restore' in args){++restores;assert.equal(args.expectedPresent,present);assert.equal(args.expectedEnabled,enabled);assert.equal(args.expectedCoordinated,coordinated);enabled=args.restore;}
    return {ok:true,present,enabled,coordinated};
   }});
@@ -402,6 +409,19 @@ for(const mode of ['create-and-save','ordinary-rollback','ambiguous-save','queue
   assert.equal(shellCalls,0);
   if(mode==='cold-abort')controller.abort();else { power=ready;listener(power); }
   await running;assert.equal(releases,1);
+ }else if(mode==='default-retired-before-write'){
+  const result=api.ensureNetworkAccelerationStartupDefault(new AbortController().signal);
+  await settingsEntered;assert(releaseSettings);
+  power={...ready,publicationRevision:9};listener(power);
+  releaseSettings();await result;
+  assert.equal(settingsReads,2);assert.equal(taskWrites,1);
+ }else if(mode==='default-retired-after-write'){
+  await assert.rejects(api.ensureNetworkAccelerationStartupDefault(new AbortController().signal));
+  assert.equal(settingsReads,1);assert.equal(taskWrites,1);assert.equal(enabled,2);
+ }else if(mode.startsWith('saved-')){
+  await api.ensureNetworkAccelerationStartupDefault(new AbortController().signal);
+  assert.equal(releases,1);
+  assert.equal(enabled,savedPreference?2:0);
  }else if(mode.startsWith('queued-old-')){
   const first=api.setNetworkAccelerationStartup(true),second=api.setNetworkAccelerationStartup(false);
   const both=Promise.allSettled([first,second]);await Promise.resolve();assert(releaseRead);
@@ -413,11 +433,12 @@ for(const mode of ['create-and-save','ordinary-rollback','ambiguous-save','queue
  }else if(mode==='create-and-save')await api.setNetworkAccelerationStartup(true);
  else if(mode==='malformed-after-create')await assert.rejects(api.setNetworkAccelerationStartup(true),/回执未确认/);
  else await assert.rejects(api.setNetworkAccelerationStartup(true));
- const success=mode==='create-and-save'||mode==='cold-first-ready';
+ const requiresRegistration=['create-and-save','cold-first-ready','default-retired-before-write','default-retired-after-write','saved-on-task-missing'].includes(mode);
+ const success=(requiresRegistration&&mode!=='default-retired-after-write')||mode==='saved-on-task-disabled';
  assert.equal(events,success?1:0,mode);
  assert.equal(saved,success||mode==='ambiguous-save'?1:0,mode);
  assert.equal(restores,mode==='ordinary-rollback'?1:0,mode);
- assert.equal(shellCalls,success||mode==='malformed-after-create'?1:0,mode);
+ assert.equal(shellCalls,requiresRegistration||mode==='malformed-after-create'?1:0,mode);
  if(mode==='malformed-after-create')assert.equal(enabled,2,'an unconfirmed receipt cannot authorize compensation');
  if(mode==='retired-after-apply')assert.equal(enabled,2,'submitted task write settles without stale rollback');
  if(mode==='queued-old-publication'){

@@ -14,7 +14,7 @@ export async function runSoftwareBridge(out){
   absWorkingDir:root,bundle:true,platform:'node',format:'esm',write:false,metafile:true,
   plugins:[{name:'owned-ipc',setup(build){
    build.onResolve({filter:/^(\.\/ipc|bridge-memory-ipc)$/},()=>({path:'bridge-memory-ipc',namespace:'owned-ipc'}));
-   build.onLoad({filter:/.*/,namespace:'owned-ipc'},()=>({contents:"export const calls=[];export const on=()=>()=>{};export async function invoke(command,args){calls.push({command,args:structuredClone(args)});return command==='shell.execute'?true:{ok:true,state:{known:true,installed:true,running:true,enabled:true,selected:true,preset:'owned',output:'owned',reason:''}};}",loader:'js'}));
+   build.onLoad({filter:/.*/,namespace:'owned-ipc'},()=>({contents:"export const calls=[];export const on=()=>()=>{};export async function invoke(command,args){calls.push({command,args:structuredClone(args)});return command==='power.lifecycle'?{known:true,phase:'ready',hardwareWritesAllowed:true,generation:4,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1}:command==='shell.execute'?true:{ok:true,state:{known:true,installed:true,running:true,enabled:true,selected:true,preset:'owned',output:'owned',reason:''}};}",loader:'js'}));
   }}]
  });
  const file=path.join(out,'software-bridge.mjs');fs.writeFileSync(file,compiled.outputFiles[0].text,{flag:'wx'});
@@ -28,12 +28,12 @@ export async function runSoftwareBridge(out){
  await api.shell.execute('owned.exe',['a'],context,{wire,current:()=>true});expected.push({command:'shell.execute',args:{program:'owned.exe',args:['a'],bootContext:context,...wire}});
  await assert.rejects(api.fxSound.setEnabled(true),/FXSOUND_POWER_NOT_READY/);
  const permit={wire,current:()=>true};
- await api.fxSound.setEnabled(true,undefined,undefined,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,...wire}});
- await api.fxSound.setEnabled(true,4,undefined,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,expectedGeneration:4,...wire}});
- await api.fxSound.setEnabled(true,undefined,context,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,bootContext:context,...wire}});
- await api.fxSound.setEnabled(true,4,context,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,expectedGeneration:4,bootContext:context,...wire}});
+ await api.fxSound.setEnabled(true,undefined,undefined,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,...wire}},{command:'power.lifecycle',args:{}});
+ await api.fxSound.setEnabled(true,4,undefined,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,expectedGeneration:4,...wire}},{command:'power.lifecycle',args:{}});
+ await api.fxSound.setEnabled(true,undefined,context,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,bootContext:context,...wire}},{command:'power.lifecycle',args:{}});
+ await api.fxSound.setEnabled(true,4,context,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,expectedGeneration:4,bootContext:context,...wire}},{command:'power.lifecycle',args:{}});
  assert.deepEqual(api.calls,expected);
- const inputs=evidenceInputs(compiled.metafile).filter(file=>!file.startsWith('owned-ipc:')),result={status:'PASS',actualRequests:6,sourceHashes:fingerprints(inputs),
+ const inputs=evidenceInputs(compiled.metafile).filter(file=>!file.startsWith('owned-ipc:')),result={status:'PASS',actualRequests:api.calls.length,sourceHashes:fingerprints(inputs),
   nativeEndpoint:'NOT_RUN in bridge scope',realEffects:0};
  fs.writeFileSync(path.join(out,'software-bridge-result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});return result;
 }

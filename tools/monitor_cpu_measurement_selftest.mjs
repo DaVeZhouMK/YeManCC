@@ -6,7 +6,7 @@ const source=fs.readFileSync('native/main.cpp','utf8'),prior=fs.readFileSync(pat
 const cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i,a);return s.slice(i,j);};
 const sampler=cut(source,'static double nativeCpuUsagePct(','static bool nativeBatteryStatus('),beforeSampler=cut(prior,'static double nativeCpuUsagePct(','static bool nativeBatteryStatus(');
 const structure=cut(source,'struct NativeMonitorHw {','\n};')+'\n};',publisher=cut(source,'static std::string nativeMonitorTopPayloadText(','static void nativeMonitorLoop()');
-const lane=cut(source,'        json coreUsage = json::array(); bool cpuUsageValid = false;','        const auto fpsLimit =');
+const lane=cut(source,'        json coreUsage; bool cpuUsageValid = false;','        const double cpuUsage = top ? nativeCpuUsagePct(&coreUsage, &cpuUsageValid) : 0.0;')+'        const double cpuUsage = top ? nativeCpuUsagePct(&coreUsage, &cpuUsageValid) : 0.0;';
 const priorLane=cut(prior,'        json coreUsage;','        const auto fpsLimit =');
 const r=root.replaceAll('\\','/'),base=path.join(task,'before/native/monitor_cpu_deltas.h').replaceAll('\\','/');
 const code=String.raw`

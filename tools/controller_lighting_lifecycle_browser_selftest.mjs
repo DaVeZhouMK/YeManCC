@@ -42,8 +42,8 @@ replace("import{createApp,h}from'vue';import Card","import{createApp,h,KeepAlive
 replace('window.mount=(scenario)=>','window.unmount=()=>{app?.unmount();app=undefined};window.mount=(scenario)=>');
 replace("app=createApp({render:()=>h(Card)});app.mount('#app')", "app=createApp({setup(){const shown=ref(true);window.showCard=()=>shown.value=true;window.hideCard=()=>shown.value=false;return()=>window.__useKeepAlive?h(KeepAlive,null,()=>shown.value?h(Card):null):h(Card)}});app.mount('#app')");
 replace('vibrationAvailable:false,physicalPrimarySlot:-1','vibrationAvailable:!!window.__allowVibration,physicalPrimarySlot:-1');
-replace('loadSettings(){return structuredClone(window.f.settings)}',
- 'loadSettings(){const result=structuredClone(window.f.settings);if(window.__deferSettings)return await new Promise(resolve=>window.__pendingSettings.push(()=>resolve(result)));return result}');
+replace('return structuredClone(window.f.settings)};export async function saveSettingsSection',
+ 'const result=structuredClone(window.f.settings);if(window.__deferSettings)await new Promise(resolve=>window.__pendingSettings.push(resolve));scope.check();return result};export async function saveSettingsSection');
 
 const apiPath=path.join(repo,'src/bridge/api.ts'),apiBefore=fs.readFileSync(apiPath);
 const ipcMemory=String.raw`export function on(){return ()=>{}}

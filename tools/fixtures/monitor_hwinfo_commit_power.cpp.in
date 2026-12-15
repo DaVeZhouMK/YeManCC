@@ -20,16 +20,24 @@ struct Configuration {
         if(revokeOnPlan)retired=true;
         return "[Settings]\r\nSensorsSM=1\r\n";
     }
-    void writeAtomic(const std::wstring& p,const std::string& bytes,bool keep=false,const std::function<void()>& guard={}) {
+    void writeAtomic(const std::wstring& p,const std::string& bytes,bool keep=false,const std::function<void()>& guard={},
+                     const std::function<void()>& validateReplacement={}) {
         if(p==destination)++targetWrites;
-#if FIXTURE_SCOPED
+#if FIXTURE_REPLACEMENT_GUARD
+        projected::writeAtomic(p,bytes,keep,guard,validateReplacement);
+#elif FIXTURE_SCOPED
         projected::writeAtomic(p,bytes,keep,guard);
 #else
         projected::writeAtomic(p,bytes,keep);
 #endif
         if(revokeOnVerify&&p==destination&&!retired){
             retired=true;
-            throw Error(5,"fixture: replacement succeeded; verify read locked",false,ERROR_SHARING_VIOLATION);
+            const Error locked(5,"fixture: replacement succeeded; verify read locked",false,ERROR_SHARING_VIOLATION);
+#if FIXTURE_REPLACEMENT_GUARD
+            throw ConfigVerificationLocked(locked);
+#else
+            throw locked;
+#endif
         }
     }
 // ACTUAL_CONFIGURE
@@ -66,11 +74,13 @@ static bool revoked=false,onAssert=false,onLaunch=false;
 static unsigned shellCalls=0,affinityCalls=0;
 static BOOL shell(SHELLEXECUTEINFOW* info){
     ++shellCalls;if(onLaunch)revoked=true;
-    info->hProcess=CreateEventW(nullptr,TRUE,FALSE,nullptr);return info->hProcess!=nullptr;
+    const HANDLE current=GetCurrentProcess();
+    return DuplicateHandle(current,current,current,&info->hProcess,PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0);
 }
 static BOOL affinity(HANDLE,DWORD_PTR){++affinityCalls;return TRUE;}
 struct Operations {
-    Handle producer;
+    Handle producer,sensorImagePin;
+    std::uint64_t launchedBirth100ns=0;
     std::function<bool()> cancelled=[]{return revoked;};
     bool interrupted(){return cancelled();}
     void assertStopped(){if(onAssert)revoked=true;}
@@ -154,8 +164,10 @@ int main(int argc,char**argv){
         const auto status=tryCode([&]{a.launch(path(L"never-launch.exe"));});
         check("retire during final producer check blocks Shell launch",status==15&&shellCalls==0&&affinityCalls==0);
         onAssert=false;revoked=false;shellCalls=affinityCalls=0;onLaunch=true;
+        a.sensorImagePin=Handle(CreateEventW(nullptr,TRUE,FALSE,nullptr));
+        const bool pinned=bool(a.sensorImagePin);
         const auto next=tryCode([&]{a.launch(path(L"never-launch.exe"));});
-        check("retire after Shell launch retains process but skips additional affinity mutation",next==0&&shellCalls==1&&affinityCalls==0&&bool(a.producer));
+        check("retire after Shell launch retains process but skips additional affinity mutation",next==0&&shellCalls==1&&affinityCalls==0&&bool(a.producer)&&pinned&&!a.sensorImagePin);
     }
     {
         const auto attempt=[](bool exists){return tryCode([&]{

@@ -21,6 +21,7 @@ export interface PredownloadDependencies {
   online(): boolean;
   canRun?(): boolean;
   capturePolicyScope?(): () => boolean;
+  capturePolicyReadScope?(): () => boolean;
   readPolicy(): Promise<PredownloadPolicy>;
   captureWritePermit?(): PredownloadWritePermit | null;
   setEnabled(enabled: boolean, permit?: PredownloadWritePermit): Promise<PredownloadPolicy>;
@@ -114,7 +115,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     if (policy) return;
     const ticket = revision;
     if (!loading) loading = (async () => {
-      const current = deps.capturePolicyScope?.() ?? (() => true);
+      const current = deps.capturePolicyReadScope?.() ?? deps.capturePolicyScope?.() ?? (() => true);
       let saved: PredownloadPolicy;
       try { saved = await deps.readPolicy(); }
       catch (error) { if (!current()) return 'retired' as const; throw error; }
@@ -323,7 +324,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
       }
     } finally {
       running = false;
-      if (retryRetiredRead && deps.canRun?.() !== false) arm(1000);
+      if (retryRetiredRead && (policy ? deps.canRun?.() !== false : canReadBackPolicy())) arm(1000);
       else scheduleNext();
     }
   }

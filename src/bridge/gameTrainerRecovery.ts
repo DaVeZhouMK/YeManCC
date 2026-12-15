@@ -3,8 +3,10 @@ import { getPolicyGame, subscribePolicyGameStatus } from './gamePolicyTarget';
 import { canAutoPrepareTrainer, getGameTrainerState, getReadyGameTrainer, restoreReadyGameTrainer, subscribeGameTrainerState, trainerTaskKey } from './gameTrainer';
 import { getSettingsGeneration } from './settingsRepository';
 import { subscribeTrainerLifecycle } from './trainerLifecycle';
+import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from './powerLifecycleState';
 
 const RECOVERY_POLL_MS = 5000;
+type RecoveryPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
 let leases = 0;
 let stopShared: (() => void) | null = null;
 let refreshShared: (() => void) | null = null;
@@ -21,7 +23,7 @@ export function startGameTrainerRecovery(): () => void {
     let stopped = false, paused = true, epoch = 0, misses = 0, recoveryKey = '', cacheFaulted = false;
     let wakeReadRetry = false, wakeReadDebt = '';
     let timer: ReturnType<typeof setTimeout> | null = null;
-    let checking: { identity: string; generation: number; continuedWake: boolean; rechecked: boolean } | null = null;
+    let checking: { identity: string; generation: number; continuedWake: boolean; rechecked: boolean; permit: RecoveryPermit } | null = null;
     const recover = (continuedWake = false) => {
       if (timer !== null) clearTimeout(timer);
       timer = null;
@@ -41,13 +43,15 @@ export function startGameTrainerRecovery(): () => void {
       const selected = identity(target), key = JSON.stringify([selected, generation]);
       if (key !== recoveryKey) { recoveryKey = key; misses = 0; cacheFaulted = false; wakeReadDebt = ''; }
       if (cacheFaulted) return;
-      if (checking?.identity === selected && checking.generation === generation) return;
+      if (checking?.identity === selected && checking.generation === generation && checking.permit.current()) return;
+      const permit = captureSharedPowerPublicationPermit();
+      if (!permit?.current()) { ++epoch; checking = null; return; }
       const retryReadFault = wakeReadRetry;
       wakeReadRetry = false;
       let retry = false, readFault = false;
       const observed = ++epoch;
-      const attempt = checking = { identity: selected, generation, continuedWake, rechecked: false };
-      const isCurrent = () => !stopped && !paused && epoch === observed && generation === getSettingsGeneration()
+      const attempt = checking = { identity: selected, generation, continuedWake, rechecked: false, permit };
+      const isCurrent = () => !stopped && !paused && permit.current() && epoch === observed && generation === getSettingsGeneration()
         && isGameStatusCurrent() && isCurrentGameTarget(target) && identity(getPolicyGame()) === selected;
       void restoreReadyGameTrainer(detectedGameName(target), target.path, {
         processTarget: target, isTargetCurrent: isCurrent,
@@ -94,6 +98,10 @@ export function startGameTrainerRecovery(): () => void {
         wakeReadDebt = ''; cacheFaulted = false; recover(true);
       }
     });
+    const stopPowerPublication = onSharedPowerLifecycle(() => {
+      const attempt = checking;
+      if (attempt && !attempt.permit.current()) recover(attempt.continuedWake);
+    }, { observePublicationRevision: true });
     let receivedInitial = false;
     const stopGame = subscribePolicyGameStatus(() => { receivedInitial = true; recover(); });
     const stopTrainer = subscribeGameTrainerState(() => recover());
@@ -103,7 +111,7 @@ export function startGameTrainerRecovery(): () => void {
     stopShared = () => {
       stopped = true; ++epoch; refreshShared = null;
       if (timer !== null) clearTimeout(timer);
-      stopGame(); stopTrainer(); stopReadiness(); stopLifecycle();
+      stopGame(); stopTrainer(); stopReadiness(); stopPowerPublication(); stopLifecycle();
       window.removeEventListener('ui-settings:changed', refresh);
     };
   }

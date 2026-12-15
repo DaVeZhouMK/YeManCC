@@ -320,6 +320,34 @@ await check('graceful stop refuses legacy unbound running-only state',async()=>{
 for(const intent of [undefined,{}, {userInitiated:false},{userInitiated:'true'}]) await check('show Big Picture requires fresh explicit intent '+JSON.stringify(intent),async()=>{const sent=[];const owner=createSteamUi({invoke:async(...args)=>{sent.push(args);return {ok:true}},running:async()=>true});await assert.rejects(owner.showBigPicture({...desktop,mode:'bigpicture'},intent),/手动点击/);assert.equal(sent.length,0)});
 for(const mode of ['desktop','unknown','stopped']) await check('show Big Picture never changes '+mode+' mode',async()=>{let sent=0;const owner=createSteamUi({invoke:async()=>{sent++;return {ok:true}},running:async()=>true});await assert.rejects(owner.showBigPicture({...desktop,mode},{userInitiated:true}));assert.equal(sent,0)});
 await check('Big Picture status show uses only the fixed current-instance native command',async()=>{const sent=[];const owner=createSteamUi({invoke:async(command,args)=>{sent.push({command,args});return {ok:true}},running:async()=>true});await owner.showBigPicture({...desktop,mode:'bigpicture'},{userInitiated:true});assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{command:'steam.ui.showBigPicture',args:{pid:123,birth:'456',userInitiated:true}}])});
+for (const command of ['steam.uiMode.set', 'steam.ui.showBigPicture']) {
+  await check(command + ' binds the exact publication and suppresses a retired submission cue', async () => {
+    const sent = [];
+    let current = true, submitted = 0, release;
+    const owner = createSteamUi({
+      invoke: async (cmd, args) => {
+        sent.push({ cmd, args });
+        return new Promise(resolve => { release = resolve; });
+      },
+      running: async () => { throw Error('Unexpected running-state fallback'); },
+    });
+    const intent = { userInitiated: true, power: { powerScope: [2, 3, 4], publicationRevision: 10,
+      check() { if (!current) throw Error('publication retired'); } }, onSubmitted: () => submitted++ };
+    const start = () => command === 'steam.uiMode.set' ? owner.switchMode(desktop, 'bigpicture', intent) :
+      owner.showBigPicture({ ...desktop, mode: 'bigpicture' }, intent);
+    const pending = start();
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ cmd: command, args: {
+      ...(command === 'steam.uiMode.set' ? { mode: 'bigpicture' } : {}),
+      pid: 123, birth: '456', userInitiated: true, powerScope: [2, 3, 4], powerPublicationRevision: 10,
+    } }]);
+    current = false;
+    release({ ok: true, requestedMode: 'bigpicture' });
+    await assert.rejects(pending, /publication retired/);
+    await assert.rejects(start(), /publication retired/);
+    assert.equal(submitted, 0);
+    assert.equal(sent.length, 1);
+  });
+}
 const record={ok:modeSize.pass,cases,passed:cases.length,modeSize,realSteamOperations:0};
 if(output)fs.writeFileSync(output,JSON.stringify(record,null,2),{flag:'wx'});
 console.log(JSON.stringify(record,null,2));

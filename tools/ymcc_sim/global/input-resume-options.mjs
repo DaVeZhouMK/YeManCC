@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {rawProgramLauncherDeclaration} from './decky-persistent-lifecycle/raw-owned-producer.mjs';
+import {inputResumeHeaders,inputResumeNativeToolFiles} from '../../fixtures/input_power_gate_r122/resume.mjs';
 
 export const INPUT_RESUME_ID='controller.unified-standard-input';
 export const INPUT_RESUME_CASE='keep-resubscription';
@@ -38,7 +39,7 @@ export function configureInputResumeAdapter(adapter,selection,repoRoot){
  const mainSha256=crypto.createHash('sha256').update(fs.readFileSync(main)).digest('hex');
  if(selection.expectedMainSha256&&mainSha256!==selection.expectedMainSha256)throw Error('INPUT_RESUME_MAIN_IDENTITY_MISMATCH');
  const sources=[...sourceNames],external=[];
- for(const file of [main,...['sleep_power_dispatch.h','sleep_power_state.h','sleep_power_observation.h','sleep_wake_admission.h'].map(name=>path.join(headerRoot,name))]){
+ for(const file of [main,...inputResumeHeaders.map(name=>path.join(headerRoot,name))]){
   if(!fs.statSync(file).isFile())throw Error('INPUT_RESUME_SOURCE_FILE_REQUIRED');
   const relative=path.relative(repoRoot,file);
   if(relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative))external.push(path.resolve(file));else sources.push(relative.replaceAll('\\','/'));
@@ -48,7 +49,7 @@ export function configureInputResumeAdapter(adapter,selection,repoRoot){
  const powershell=process.env.YMCC_SIM_RAW_PROGRAM_PWSH??'G:/YeManCC-Work/Environment/Toolchains/PowerShell/7.4.6/pwsh.exe';
  const launcher=rawProgramLauncherDeclaration({...process.env,YMCC_SIM_RAW_PROGRAM_PWSH:powershell});
  const vc=process.env.YMCC_VCVARS64??'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
- const tools=[process.execPath,process.env.ComSpec??'C:/Windows/System32/cmd.exe',vc,...launcher.files,...native.files.map(row=>row.path)];
+ const tools=[process.execPath,process.env.ComSpec??'C:/Windows/System32/cmd.exe',vc,...launcher.files,...inputResumeNativeToolFiles(repoRoot,native)];
  return {...adapter,title:'Original retained-writer input-resume consumer: '+selection.caseName,path:'tools/input_power_gate_r122_selftest.mjs',
   args:['--resume-only','--case',selection.caseName,'--main',main,'--expected-main-sha256',mainSha256,'--header-root',headerRoot,'--out','{outDir}/input-resume'],
   timeoutMs:180000,resultFiles:['input-resume/RESULT.json'],evidenceInputs:[...new Set(sources)],artifactInputs:[...new Set([...external,...tools])],

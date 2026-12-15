@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { compactFanStatus } from '../src/views/fanStatusText.ts';
 
 const cases = [
+  ['metadata timeout', 'FAN_INITIALIZATION_TIMEOUT: 风扇初始化超时', '风扇初始化超时'],
   ['session ACL', 'Fan Host 设备门拒绝：InvalidOperationException: Fan Host 会话令牌 ACL 不允许私有能力使用', '风扇会话权限异常'],
   ['formal startup foreign owner', 'FAN_SESSION_ACL_FOREIGN_OWNER', '风扇会话权限异常'],
   ['formal startup foreign allow', '启动风扇失败：FAN_SESSION_ACL_FOREIGN_ALLOW', '风扇会话权限异常'],

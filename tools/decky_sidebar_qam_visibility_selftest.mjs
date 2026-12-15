@@ -58,25 +58,32 @@ function harness({navPresent=false,documentHidden=false,visible=false,apiMissing
   }
   const DFL={PanelSection:'PanelSection',PanelSectionRow:'PanelSectionRow',SliderField:'SliderField',DropdownItem:'DropdownItem',ToggleField:'ToggleField',Router:{},useQuickAccessVisible:legacy.useQuickAccessVisible};
   const module={exports:{}};
-  const context=vm.createContext({module,exports:module.exports,SP_REACT:React,DFL,window,Event,WebSocket:Socket,crypto:{randomUUID:()=> 'ui-client-test'},structuredClone,console:{warn:value=>errors.push(String(value)),error:value=>errors.push(String(value)),log:()=>{}},setTimeout:window.setTimeout,clearTimeout:window.clearTimeout});
+  let businessClones=0;
+  const clone=value=>{
+    if(value?.snapshot?.runId&&typeof value.connected==='boolean')businessClones++;
+    return structuredClone(value);
+  };
+  const context=vm.createContext({module,exports:module.exports,SP_REACT:React,DFL,window,Event,WebSocket:Socket,crypto:{randomUUID:()=> 'ui-client-test'},structuredClone:clone,console:{warn:value=>errors.push(String(value)),error:value=>errors.push(String(value)),log:()=>{}},setTimeout:window.setTimeout,clearTimeout:window.clearTimeout});
   context.performance={now};
   let plugin,error;
   try{vm.runInContext(code,context);plugin=module.exports.default();}catch(failure){error=failure;}
-  function steamModeReader(script){
+  function steamModeReader(script,{backendOpen=false}={}){
     let modeChanged,nextRead=4,registrations=0;
     const hooks={qamBrowserViewPatch:{hasUnpatched:false},tabs:[{id:999}]};
     window.top=window;
     window.location=context.location={origin:'https://steamloopback.host'};
     window.DeckyPluginLoader={tabsHook:hooks,deckyState:{publicState:()=>({versionInfo:{current:'v3.3.1'}})}};
     window.__TABS_HOOK_INSTANCE=hooks;
+    if(backendOpen)window.DeckyBackend={ws:{readyState:1}};
     window.SteamClient=context.SteamClient={UI:{GetUIMode:()=>nextRead,RegisterForUIModeChanged:fn=>{registrations++;modeChanged=fn;}}};
     const modeGet=vm.runInContext(script,context);
     return {read:()=>modeGet({operation:'ui.mode.get'}),observe:value=>modeChanged(value),setReply:value=>{nextRead=value;},registrations:()=>registrations};
   }
-  function render(panel=primary){
+  function render(panel=primary,beforeCommit){
     assert.ok(plugin,error?.message);assert(mounted.has(panel));
     ({slots,effects}=panel);cursor=0;
     const tree=plugin.content.type();
+    beforeCommit?.();
     if(panel.node){assert(tree.props.ref);tree.props.ref.current=panel.node;}
     for(const effect of effects){if(effect?.pending){effect.cleanup?.();effect.pending=false;effect.cleanup=effect.callback();}}
     return tree;
@@ -84,7 +91,7 @@ function harness({navPresent=false,documentHidden=false,visible=false,apiMissing
   function retire(panel){if(mounted.delete(panel))for(const effect of panel.effects)effect?.cleanup?.();}
   function secondPanel(node){
     const panel={slots:[],effects:[],node};mounted.add(panel);
-    return {render:()=>render(panel),unmount:()=>retire(panel)};
+    return {render:beforeCommit=>render(panel,beforeCommit),clones:()=>businessClones,unmount:()=>retire(panel)};
   }
   function unmount(){for(const panel of mounted)retire(panel);plugin?.onDismount();}
   function replaceBootstrap(fields){window.__YMCC_DECKY_MIRROR__={...window.__YMCC_DECKY_MIRROR__,...fields};}
@@ -255,6 +262,61 @@ await check('same-run reconnect cannot reuse a QAM ready commit before React com
   }finally{h.unmount();}
   assert.equal(h.timers.size,0);
 });
+for(const edge of ['ac-dc','same-generation-ready','ac-dc-ac','unknown'])await check('panel commit follows power change '+edge,()=>{
+  const h=harness({visible:true,panelNode:{isConnected:true}});
+  const native={provenance:{kind:'ymcc-native',pid:123},performancePowerRevision:7};
+  try{
+    h.render();h.seed(native);h.render();
+    assert.equal(h.panelState(),'native-ready-commit');
+    const sent=h.sockets[0].sent.length,timers=h.timers.size;
+    const next=edge==='same-generation-ready'?{...native,performancePowerRevision:8}:
+      {...native,powerSource:edge==='unknown'?null:'dc'};
+    h.seed({...next,revision:2});
+    const current=edge==='ac-dc-ac'?native:next;
+    if(edge==='ac-dc-ac')h.seed({...current,revision:3});
+    assert.equal(h.panelState(),'committed','old power controls still await a new React commit');
+    h.render();assert.equal(h.panelState(),'native-ready-commit');
+    h.seed({...current,revision:4});
+    assert.equal(h.panelState(),'native-ready-commit','unchanged power keeps the current receipt');
+    assert.equal(h.sockets[0].sent.length,sent);assert.equal(h.timers.size,timers);
+  }finally{h.unmount();}
+  assert.equal(h.timers.size,0);
+});
+for(const edge of ['switch','restart','exit','launch','switch-back'])await check('native-ready-commit follows the current game after '+edge,()=>{
+  const h=harness({visible:true,panelNode:{isConnected:true}});
+  const provenance={kind:'ymcc-native',pid:123};
+  const card=(name,birth)=>({label:name,identity:JSON.stringify([name,name+'.exe',101,birth,1]),fields:{}});
+  const first=card('first','10100'),second=card('second','10200');
+  const origin=edge==='launch'?null:first;
+  const next=edge==='launch'?first:edge==='exit'?null:edge==='restart'?card('first','10101'):second;
+  try{
+    h.render();h.seed({provenance,game:origin});h.render();
+    assert.equal(h.panelState(),'native-ready-commit');
+    const sent=h.sockets[0].sent.length,timers=h.timers.size;
+    h.seed({provenance,game:next,revision:2});
+    if(edge==='switch-back')h.seed({provenance,game:first,revision:3});
+    assert.equal(h.panelState(),'committed','old game must lose its ready receipt before the next layout commit');
+    h.render();assert.equal(h.panelState(),'native-ready-commit');
+    const game=edge==='switch-back'?first:next;
+    h.seed({provenance,game:game?{...game,label:'updated'}:null,revision:4});
+    assert.equal(h.panelState(),'native-ready-commit','same target remains continuously ready');
+    assert.equal(h.sockets[0].sent.length,sent);assert.equal(h.timers.size,timers);
+  }finally{h.unmount();}
+  assert.equal(h.timers.size,0);
+});
+await check('new native snapshot producer needs a new QAM ready commit',()=>{
+  const h=harness({visible:true,panelNode:{isConnected:true}});
+  try{
+    h.render();h.seed({provenance:{kind:'ymcc-native',pid:123}});h.render();
+    assert.equal(h.panelState(),'native-ready-commit');
+    h.seed({revision:2,provenance:{kind:'ymcc-native',pid:124}});
+    assert.equal(h.panelState(),'committed','A changed native producer must retire the previous ready commit');
+    h.render();
+    assert.equal(h.panelState(),'native-ready-commit');
+    assert.equal(h.sockets.length,1);
+  }finally{h.unmount();}
+  assert.equal(h.timers.size,0);
+});
 await check('same-run bootstrap replacement retires the old ready proof before notification',()=>{
   const h=harness({visible:true,panelNode:{isConnected:true}});
   const native={kind:'ymcc-native',pid:123};
@@ -275,13 +337,64 @@ await check('same-run bootstrap replacement retires the old ready proof before n
   }finally{h.unmount();}
   assert.equal(h.timers.size,0);
 });
+await check('power renewal during QAM replacement requires the attached panel to commit',()=>{
+  const oldRoot={isConnected:true},h=harness({visible:true,panelNode:oldRoot});
+  const native={provenance:{kind:'ymcc-native',pid:123},performancePowerRevision:7};
+  try{
+    h.render();h.seed(native);h.render();
+    const successor=h.secondPanel({isConnected:true});
+    const sent=h.sockets[0].sent.length,timers=h.timers.size;
+    successor.render(()=>h.seed({...native,revision:2,performancePowerRevision:8}));
+    assert.equal(h.panelState(),'committed','neither page has committed the renewed power view');
+    h.render();assert.equal(h.panelState(),'native-ready-commit');
+    oldRoot.isConnected=false;
+    assert.equal(h.panelState(),'committed','detached node cannot qualify the replacement');
+    h.unmountPrimary();
+    successor.render();
+    assert.equal(h.panelState(),'native-ready-commit');
+    assert.equal(h.sockets[0].sent.length,sent);assert.equal(h.timers.size,timers);
+    successor.unmount();
+    assert.equal(h.panelState(),'unobserved');
+  }finally{h.unmount();}
+  assert.equal(h.timers.size,0);
+});
+await check('a snapshot arriving between QAM render and subscription reaches the successor',()=>{
+  const h=harness({visible:true,panelNode:{isConnected:true}});
+  try{
+    h.render();h.seed();seedMonitor(h);h.render();
+    const successor=h.secondPanel({isConnected:true});
+    const first=successor.render(()=>seedMonitor(h,{enabled:false,revision:3}));
+    assert.equal(monitorToggles(first)[0].props.checked,true);
+    assert.equal(monitorToggles(successor.render())[0].props.checked,false,'layout subscription must catch a newer publication');
+    successor.unmount();
+  }finally{h.unmount();}
+});
 await check('unmounting the old QAM Content keeps the successor commit and subscription',()=>{
   const firstNode={isConnected:true},h=harness({visible:true,panelNode:firstNode});
   try{
     h.render();h.seed({provenance:{kind:'ymcc-native',pid:123}});h.render();
     assert.equal(h.panelState(),'native-ready-commit');
     const [socket]=h.sockets,before=socket.sent.length;
-    const successor=h.secondPanel({isConnected:true});successor.render();successor.render();
+    const successor=h.secondPanel({isConnected:true}),beforeClones=successor.clones();
+    successor.render();successor.render();
+    assert.equal(successor.clones()-beforeClones,1,'unchanged visible mount should detach one business snapshot');
+    const beforeDisplay=successor.clones();
+    const patch=(status,running,revision=1)=>socket.emit('message',{type:'snapshot',displayOnly:true,runId:'run-1',
+      snapshot:{runId:'run-1',revision,generation:1,gameSteam:{schemaVersion:1,game:null,steam:{status,currentSource:false,processValidated:false}},
+        ...(running===undefined?{}:{losslessProgram:{known:true,running}})}});
+    const label=tree=>JSON.stringify(tree,(_key,value)=>typeof value==='function'?undefined:value).match(/小黄鸭(?:已运行|未运行|状态待确认)/)?.[0];
+    for(let i=0;i<20;i++)patch(i%2?'unknown':'pending');
+    const metadataClones=successor.clones()-beforeDisplay;
+    for(let i=0;i<20;i++)patch('unknown',!!(i%2));
+    const lampClones=successor.clones()-beforeDisplay-metadataClones;
+    console.log(JSON.stringify({displayCost:{panels:2,updatesPerKind:20,metadataClones,lampClones}}));
+    patch('pending',false,0);
+    assert.equal(label(h.render()),'小黄鸭已运行');
+    assert.equal(label(successor.render()),'小黄鸭已运行');
+    patch('pending',false);
+    assert.equal(label(successor.render()),'小黄鸭未运行');
+    assert.equal(h.panelState(),'native-ready-commit');
+    assert.deepEqual([metadataClones,lampClones],[0,0],'only display facts changed, no complete business copy');
     firstNode.isConnected=false;
     assert.equal(h.panelState(),'native-ready-commit','The successor owns the only attached ready commit');
     h.unmountPrimary();
@@ -295,8 +408,18 @@ await check('unmounting the old QAM Content keeps the successor commit and subsc
     assert.equal(h.sockets.length,1);assert.equal(socket.closed,false);assert.equal(h.timers.size,0);
   }finally{h.unmount();}
 });
-await check('hidden loader context runs one bounded connection probe without retaining business demand',async()=>{
-  const h=harness();let completed=0;
+await check('verified hidden connection does not imply a QAM commit before or after visible demand',async()=>{
+  const h=harness({panelNode:{isConnected:true}});let completed=0;
+  const mode=h.steamModeReader(fs.readFileSync(path.join(root,'native/steam_live.js'),'utf8'),{backendOpen:true});
+  async function observePanel(state){
+    const reply=await mode.read();
+    assert.equal(reply.ok,true);
+    assert.equal(reply.deckyBackendConnected,true);
+    assert.equal(reply.deckyHooksInstalled,true);
+    assert.equal(reply.deckyClientConnected,true);
+    assert.equal(reply.deckyClientVerified,true);
+    assert.equal(reply.deckyQamPanelState,state);
+  }
   try{
     h.events.set('ymcc-decky-connection-result',()=>{completed++;});
     h.render();assert.equal(h.sockets.length,1);const s=h.sockets[0];s.emit('open',{});
@@ -305,10 +428,59 @@ await check('hidden loader context runs one bounded connection probe without ret
     assert.deepEqual(s.sent.map(p=>p.requestSource),['socket-open-probe','demand-stop']);assert.equal(s.sent[1].subscribe,false);
     assert.equal(s.closed,false);assert.equal(h.timers.size,0);assert.equal(h.navCalls(),0);assert.equal(h.documentListeners(),0);
     assert.deepEqual(h.connectCalls,[{version:2,name:'ymcc-sidebar'}]);
+    await observePanel('unobserved');
+    h.setVisible(true);h.render();
+    await observePanel('committed');
+    h.seed({revision:2,provenance:{kind:'ymcc-native',pid:123}});
+    await observePanel('committed');
+    h.render();await observePanel('native-ready-commit');
+    h.setVisible(false);h.render();await observePanel('unobserved');
+    assert.deepEqual(s.sent.map(p=>[p.command,p.requestSource,p.subscribe]),[
+      ['snapshot','socket-open-probe',undefined],['snapshot','demand-stop',false],
+      ['snapshot','demand-start',undefined],['snapshot','demand-stop',false],
+    ]);
+    assert.equal(h.sockets.length,1);assert.equal(s.closed,false);assert.equal(h.timers.size,0);
   }finally{h.events.delete('ymcc-decky-connection-result');h.unmount();}
   assert.equal(h.sockets[0].closed,true);assert.equal(h.timers.size,0);
 });
-await check('visible loader context opens the original production client once, without deprecated navigation lookup',()=>{const h=harness({visible:true});h.render();assert.equal(h.sockets.length,1);assert.equal(h.navCalls(),0);h.render();assert.equal(h.sockets.length,1);assert.equal(h.connectCalls.length,1);h.unmount();assert.equal(h.timers.size,0);});
+await check('native QAM event and delayed panel mount share the replacement binding without mistaking its probe for readiness',async()=>{
+  const h=harness({panelNode:{isConnected:true}}),native={kind:'ymcc-native',pid:123};
+  const mode=h.steamModeReader(fs.readFileSync(path.join(root,'native/steam_live.js'),'utf8'),{backendOpen:true});
+  let completions=0;
+  try{
+    h.events.set('ymcc-decky-connection-result',()=>{completions++;});
+    const [old]=h.sockets;old.emit('open');settleConnectionProbe(old);
+    await new Promise(setImmediate);assert.equal(completions,1);assert.equal(h.timers.size,0);
+    const before=old.sent.length;
+    h.replaceBootstrap({token:'UI-TEST-REPLACEMENT'});
+    h.events.get('ymcc-decky-connection-check')();
+    assert.equal(old.closed,true);assert.equal(old.sent.length,before);assert.equal(h.sockets.length,2);
+    const current=h.sockets[1];current.emit('open');
+    const [probe]=current.sent;assert.equal(probe.requestSource,'socket-open-probe');assert.match(probe.probeId,/^probe:/);
+    assert.equal((await mode.read()).deckyQamPanelState,'unobserved');
+    h.setVisible(true);h.render();
+    assert.equal(current.sent.length,1,'Mounting the real panel must share the in-flight probe');
+    assert.equal(h.panelState(),'committed');
+    const deliver=(socket,ready,revision)=>socket.emit('message',{type:'snapshot',runId:'run-1',probeId:probe.probeId,
+      snapshot:{runId:'run-1',generation:1,revision,ready,powerSource:'ac',game:null,provenance:native,
+        fan:{enabled:false,supported:false,preset:'balanced',choices:[],canToggle:false}}});
+    deliver(old,true,2);await new Promise(setImmediate);
+    assert.equal(completions,1);assert.equal((await mode.read()).deckyClientVerified,false);
+    deliver(current,false,2);await new Promise(setImmediate);
+    const verified=await mode.read();assert.equal(verified.deckyClientVerified,true);assert.equal(verified.deckyQamPanelState,'committed');
+    assert.equal(completions,2);assert.equal(current.sent.length,1);
+    h.seed({revision:3,provenance:native});assert.equal(h.panelState(),'committed');
+    h.render();assert.equal((await mode.read()).deckyQamPanelState,'native-ready-commit');
+    h.bootstrapEvent();assert.equal(h.sockets.length,2);assert.equal(completions,2);
+    h.setVisible(false);h.render();assert.equal(h.panelState(),'unobserved');
+    assert.deepEqual(current.sent.map(p=>[p.command,p.requestSource,p.subscribe]),[
+      ['snapshot','socket-open-probe',undefined],['snapshot','demand-stop',false],
+    ]);
+    assert.equal(h.timers.size,0);
+  }finally{h.events.delete('ymcc-decky-connection-result');h.unmount();}
+  assert(h.sockets.every(socket=>socket.closed));assert.equal(h.timers.size,0);
+});
+await check('visible loader context opens the original production client once, without deprecated navigation lookup',()=>{const h=harness({visible:true});h.render();assert.equal(h.sockets.length,1);assert.equal(h.navCalls(),0);h.render();assert.equal(h.connectCalls.length,1);h.unmount();assert.equal(h.timers.size,0);});
 await check('hiding loader context stops business subscription on the retained socket',()=>{const h=harness({visible:true});try{h.render();h.seed();const s=h.sockets[0];h.setVisible(false);h.render();assert.equal(s.closed,false);assert.equal(s.sent.at(-1).requestSource,'demand-stop');assert.equal(s.sent.at(-1).subscribe,false);assert.equal(h.timers.size,0);}finally{h.unmount();}});
 await check('reopened layout cannot report native readiness from a prior opening',()=>{
   const node={isConnected:true},h=harness({visible:true,panelNode:node});

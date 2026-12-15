@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -8,8 +7,13 @@ import {getExtraAdapters} from '../extra-adapters.mjs';
 import {MAX_ARTIFACT_INPUTS,validateAdapters} from '../runner.mjs';
 import {ID,MODULE,REPO,SELFTEST,DEFAULT_TOOLCHAIN,TOOLCHAIN_ENV,resolveToolchain,getPnpAbsenceAdapters} from './adapter.mjs';
 import {run,verifyResult} from './run.mjs';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
 
-const missing=path.join(os.tmpdir(),'ymcc-pnp-missing-'+process.pid);
+function fixture(t){
+ const scratch=createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace');
+ t.after(()=>scratch.remove());
+ return scratch.root;
+}
 const configuredToolchain=process.env[TOOLCHAIN_ENV]??DEFAULT_TOOLCHAIN;
 test('exact front-door registration has source and frozen compiler/linker inputs in both profiles',()=>{
  const matches=getExtraAdapters(REPO,{selectedIds:[ID]}).filter(row=>row.id===ID);
@@ -26,7 +30,8 @@ test('exact front-door registration has source and frozen compiler/linker inputs
  for(const row of toolchain.frozen) assert(adapter.artifactInputs.includes(row.path));
  assert.equal(toolchain.frozen.length,280);
 });
-test('explicit absolute toolchain override wins and missing/relative captures refuse without fallback',()=>{
+test('explicit absolute toolchain override wins and missing/relative captures refuse without fallback',t=>{
+ const missing=path.join(fixture(t),'missing');
  assert.equal(resolveToolchain({env:{[TOOLCHAIN_ENV]:configuredToolchain}}).root,fs.realpathSync(configuredToolchain));
  assert.throws(()=>resolveToolchain({env:{[TOOLCHAIN_ENV]:'relative'}}),/ABSOLUTE/);
  assert.throws(()=>resolveToolchain({env:{[TOOLCHAIN_ENV]:missing}}),/ENOENT/);
@@ -36,9 +41,9 @@ test('explicit absolute toolchain override wins and missing/relative captures re
  assert.throws(()=>run(['--out',missing+'-out'],{env:{[TOOLCHAIN_ENV]:missing},spawn(){called=true;}}),/ENOENT/);
  assert.equal(called,false);
 });
-test('wrapper launches the existing selftest child and propagates its real failure code',()=>{
+test('wrapper launches the existing selftest child and propagates its real failure code',t=>{
  let called=false;
- const out=missing+'-child';
+ const out=path.join(fixture(t),'missing-child');
  const exit=run(['--out',out],{spawn(executable,args,options){
   called=true;assert.equal(executable,process.execPath);
   assert.deepEqual(args,[path.join(REPO,SELFTEST),'--out',path.resolve(out),'--toolchain',fs.realpathSync(configuredToolchain)]);
@@ -49,11 +54,11 @@ test('wrapper launches the existing selftest child and propagates its real failu
  assert.throws(()=>run(['--out','relative']),/ABS_FRESH/);
  assert.throws(()=>run(['--out',REPO]),/fresh/);
 });
-test('acceptance uses pass, variants and fences, without interpreting the historical status label',()=>{
+test('acceptance uses pass, variants and fences, without interpreting the historical status label',t=>{
  const toolchain=resolveToolchain();
  const names=['Release','Checked','negative-enum-error-absent','negative-property-error-absent','negative-observed-id-authority-alphabet','negative-forget-family','negative-ps-unclassified-absent'];
  const required=[null,null,'enumeration/error-before-first','property/read-error','id/opaque-colon-before-live-target','family/new-epoch-0','ps/unclassified-generic-root'];
- const privateRoot=fs.mkdtempSync(path.join(os.tmpdir(),'ymcc-pnp-verifier-'));
+ const privateRoot=fixture(t),missing=path.join(privateRoot,'missing-input');
  const artifact=file=>{const bytes=fs.readFileSync(file);return {path:file,bytes:bytes.length,sha256:crypto.createHash('sha256').update(bytes).digest('hex')};};
  const positiveNames=[...required.slice(2),...Array.from({length:119},(_,index)=>'positive-contract-'+index)];
  const variants=names.map((variant,index)=>{
@@ -69,7 +74,6 @@ test('acceptance uses pass, variants and fences, without interpreting the histor
  });
  const receipt={pass:true,status:'historical-label',sourceCurrent:true,selectedHostRulesCurrent:true,capturedToolchain:toolchain.root,
   variants,boundToolchainInputs:[artifact(toolchain.frozen[0].path)],scope:{deviceApisExecuted:false,productOrHostExecuted:false,deviceServiceDriverOrSteamOperations:false}};
- try {
  verifyResult(receipt,toolchain);
  verifyResult({...receipt,status:'a different historical label'},toolchain);
  assert.throws(()=>verifyResult({...receipt,pass:false},toolchain));
@@ -81,5 +85,4 @@ test('acceptance uses pass, variants and fences, without interpreting the histor
  assert.match(field.regressionInputs.meaning,/not captured G3E node identity/);
  assert.throws(()=>verifyResult({...receipt,variants:receipt.variants.map((row,index)=>index===6?{...row,cases:2}:row)},toolchain),/count|one case/i);
  assert.throws(()=>verifyResult({...receipt,variants:receipt.variants.map((row,index)=>index===6?{...row,requiredCase:'wrong-case'}:row)},toolchain),/selector/i);
- } finally { fs.rmSync(privateRoot,{recursive:true,force:true}); }
 });

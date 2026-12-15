@@ -4,6 +4,29 @@
 param([Parameter(Mandatory=$true)][string]$EvidenceDir,[ValidateSet("all","lossless","trainer","overlay","custom-touch","virtual-click-start")][string]$Scope="all",[string]$ToolManifest='',
  [string]$VirtualStartNativeReceipt='', [string]$VirtualStartNativeReceiptSha256='')
 $ErrorActionPreference='Stop'
+$repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..'))
+$workspace='G:\YeManCC-Work'
+$EvidenceDir=[IO.Path]::GetFullPath($EvidenceDir)
+$comparison=[StringComparison]::OrdinalIgnoreCase
+if(-not $EvidenceDir.StartsWith($workspace+'\',$comparison) -or
+   $EvidenceDir.Equals($repo,$comparison) -or $EvidenceDir.StartsWith($repo.TrimEnd('\')+'\',$comparison)){
+ throw 'UI evidence must be inside G:\YeManCC-Work and outside source'
+}
+$current=$workspace
+foreach($part in (@('') + $EvidenceDir.Substring($workspace.Length+1).Split('\'))){
+ if($part){
+  if($part -match '[<>:"|?*%\x00-\x1f]|[. ]$|^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|CONIN\$|CONOUT\$) *(?:\.|$)'){
+   throw 'Invalid UI evidence directory'
+  }
+  $current=[IO.Path]::Combine($current,$part)
+ }
+ try{$entry=Get-Item -LiteralPath $current -Force -ErrorAction Stop}
+ catch [System.Management.Automation.ItemNotFoundException]{continue}
+ if(-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+  throw 'UI evidence requires ordinary directories'
+ }
+}
+if(Test-Path -LiteralPath $EvidenceDir){throw 'UI evidence directory must be fresh'}
 $replayVirtualStart=$PSBoundParameters.ContainsKey('VirtualStartNativeReceipt') -or $PSBoundParameters.ContainsKey('VirtualStartNativeReceiptSha256')
 if($replayVirtualStart){
  if(-not $PSBoundParameters.ContainsKey('Scope') -or $Scope -cne 'virtual-click-start' -or !$VirtualStartNativeReceipt -or $VirtualStartNativeReceiptSha256 -cnotmatch '^[a-f0-9]{64}$'){throw 'UI_VIRTUAL_START_REPLAY_REQUIRES_RECEIPT_AND_PIN'}
@@ -13,22 +36,25 @@ if($replayVirtualStart){
  if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($receiptBytes)).ToLowerInvariant() -cne $VirtualStartNativeReceiptSha256){throw 'UI_VIRTUAL_START_REPLAY_RECEIPT_IDENTITY'}
 }
 $uiToolEnvKeys=@('YMCC_UI_TOOL_MANIFEST','YMCC_UI_TOOL_HELPER_URL','YMCC_SIM_BROWSER_RUNTIME_ENTRY','ESBUILD_BINARY_PATH','NODE_OPTIONS','NODE_PATH','PLAYWRIGHT_NODEJS_PATH','PSModulePath','YMCC_UI_SCOPE','YMCC_UI_VIRTUAL_START_REPLAY_SHA256')
+$uiTempKeys=@('TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR')
+$uiCacheKeys=@('NODE_COMPILE_CACHE','NODE_V8_COVERAGE','NODE_REDIRECT_WARNINGS')
+$uiToolEnvKeys+=$uiTempKeys+$uiCacheKeys+@('NODE_DISABLE_COMPILE_CACHE','PSModuleAnalysisCachePath')
 $uiToolEnvironment=@{};foreach($key in $uiToolEnvKeys){$uiToolEnvironment[$key]=[Environment]::GetEnvironmentVariable($key,'Process')}
 # The outer owned Job remains supplied by the shared runner; this pins only this script and its tool children.
 $env:PSModulePath=$PSHOME+[IO.Path]::DirectorySeparatorChar+'Modules'
 if($PSBoundParameters.ContainsKey('Scope')){$env:YMCC_UI_SCOPE=$Scope}
 $scopeEffective=if($env:YMCC_UI_SCOPE){$env:YMCC_UI_SCOPE}else{'all'}
-$repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..'))
-$EvidenceDir=[IO.Path]::GetFullPath($EvidenceDir)
-if($EvidenceDir.StartsWith($repo.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'UI evidence must be outside source'}
-if(Test-Path -LiteralPath $EvidenceDir){throw 'UI evidence directory must be fresh'}
-New-Item -ItemType Directory -Path $EvidenceDir,(Join-Path $EvidenceDir 'site'),(Join-Path $EvidenceDir 'evidence') | Out-Null
 $uiToolManifest=if($ToolManifest){[IO.Path]::GetFullPath($ToolManifest)}else{Join-Path $PSScriptRoot 'toolchain-inputs.json'}
 $uiToolHelper=Join-Path $PSScriptRoot 'tool-inputs.mjs'
 $uiToolSpec=Get-Content -LiteralPath $uiToolManifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $uiNodeSpec=$uiToolSpec.executables.node
 $node=if($uiNodeSpec.repoRelative){[IO.Path]::GetFullPath((Join-Path $repo $uiNodeSpec.repoRelative))}else{[IO.Path]::GetFullPath($uiNodeSpec.path)}
 if((Get-FileHash -LiteralPath $node -Algorithm SHA256).Hash.ToLowerInvariant() -ne $uiNodeSpec.sha256){throw 'UI_NODE_BOOTSTRAP_HASH_MISMATCH'}
+New-Item -ItemType Directory -Path $EvidenceDir | Out-Null
+foreach($key in $uiTempKeys){[Environment]::SetEnvironmentVariable($key,$EvidenceDir,'Process')}
+foreach($key in $uiCacheKeys){[Environment]::SetEnvironmentVariable($key,$null,'Process')}
+$env:NODE_DISABLE_COMPILE_CACHE='1'
+$env:PSModuleAnalysisCachePath=Join-Path $EvidenceDir 'ps-module-analysis-cache'
 $env:YMCC_UI_TOOL_MANIFEST=$uiToolManifest
 $env:YMCC_UI_TOOL_HELPER_URL=([Uri]$uiToolHelper).AbsoluteUri
 $env:YMCC_SIM_BROWSER_RUNTIME_ENTRY=$uiToolSpec.playwrightCreateRequireAnchor
@@ -54,6 +80,7 @@ try {
  $stage='tool-preflight'
  & $node $uiToolHelper --phase pre --repo-root $repo --evidence-dir $EvidenceDir --manifest $uiToolManifest --powershell-path ([Environment]::ProcessPath) *> (Join-Path $EvidenceDir 'tool-preflight.log')
  if($LASTEXITCODE -ne 0){throw 'UI_TOOL_PREFLIGHT_FAILED'}
+ New-Item -ItemType Directory -Path (Join-Path $EvidenceDir 'site'),(Join-Path $EvidenceDir 'evidence') | Out-Null
  Copy-SimUiTemplateSnapshot -Snapshot $templateBefore -Destination $EvidenceDir
  if($replayVirtualStart){
   $stage='virtual-start-replay-admission'
@@ -99,7 +126,23 @@ try {
  foreach($property in $build.sourceHashes.PSObject.Properties){$sourceHashes[$property.Name]=$property.Value}
  # Keep the exact pre-copy identities instead of hashing newer templates.
  $status='PASS'
-} catch { $failure=[ordered]@{stage=$stage;code=$(if($stage -eq 'virtual-start-replay-admission'){'UI_VIRTUAL_START_REPLAY_FIRST_REQUEST_UNPROVEN'}else{'UI_NAVIGATION_OR_SOURCE_RECEIPT_FAILED'});exceptionType=$_.Exception.GetType().FullName} }
+} catch {
+ $failure=[ordered]@{stage=$stage;code='UI_NAVIGATION_OR_SOURCE_RECEIPT_FAILED';exceptionType=$_.Exception.GetType().FullName}
+ if($stage -eq 'virtual-start-replay-admission'){
+  $failure.code='UI_VIRTUAL_START_REPLAY_FIRST_REQUEST_UNPROVEN'
+ }elseif($stage -eq 'tool-preflight'){
+  $failure.code='UI_TOOL_PREFLIGHT_FAILED'
+  $preflightPath=Join-Path $EvidenceDir 'tool-preflight.json'
+  if(Test-Path -LiteralPath $preflightPath -PathType Leaf){
+   try {
+    $preflight=Get-Content -LiteralPath $preflightPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if($preflight.status -ceq 'FAIL' -and $preflight.error -cmatch '^(UI_TOOL_[A-Z0-9_]+)(:|$)'){
+     $failure['toolReason']=$Matches[1]
+    }
+   }catch{$failure['toolReason']='UI_TOOL_PREFLIGHT_RECEIPT_UNREADABLE'}
+  }
+ }
+}
 finally {
  $env:YMCC_UI_SOURCE_ROOT=$previousRoot
  if($server){

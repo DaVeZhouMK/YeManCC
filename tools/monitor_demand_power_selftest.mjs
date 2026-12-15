@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import {importMonitorBundle,monitorMemoryTemp,monitorReportJson,resolveHwinfoOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 const root=process.cwd(), workspace=path.resolve('G:/YeManCC-Work');
 assert(process.argv.length<=3,'Usage: node monitor_demand_power_selftest.mjs [existing evidence directory]');
 function plainDirectory(dir){
@@ -14,7 +15,8 @@ function plainDirectory(dir){
  }
 }
 plainDirectory(root);
-const out=process.argv[2]===undefined?null:path.resolve(process.argv[2]);
+monitorMemoryTemp();
+const out=process.argv[2]===undefined?null:resolveHwinfoOutput(process.argv[2]);
 if(out)assert.notEqual(path.relative(workspace,out),'','Use an evidence subdirectory');
 const target=out?path.join(out,'FRONTEND.json'):null;
 function verifyOutput(){
@@ -25,15 +27,18 @@ function verifyOutput(){
 verifyOutput();
 const { build }=createRequire(path.join(root,'package.json'))('esbuild');
 const mocks={
- './ipc':'export const isNativeRuntime=false;export function on(){return()=>{}}export async function invoke(){throw Error("unexpected IPC")}',
+ './ipc':'export const isNativeRuntime=false;export function on(){return()=>{}}export async function invoke(...args){return globalThis.monitorDemandPowerFixture.invoke(...args)}',
  './api':'export const fs={};export const windowApi={};',
+ './powerLifecycleState': `export { sharedPowerWriteScope, sharedPowerOperationKey } from ${JSON.stringify(path.join(root,'src/bridge/powerLifecycleState.ts'))};
+   export const getSharedPowerLifecycle=()=>globalThis.monitorDemandPowerFixture?.power??null;
+   export const onSharedPowerLifecycle=()=>()=>{};`,
  './monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export function subscribeMonitorTdpState(){return()=>{}}',
 };
-const result=await build({stdin:{resolveDir:root,loader:'ts',contents:"export {createMonitorDataHub} from './src/bridge/monitorData.ts'"},bundle:true,write:false,platform:'node',format:'esm',plugins:[{name:'monitor-power-local',setup(b){
+const result=await build({stdin:{resolveDir:root,loader:'ts',contents:"export {createMonitorDataHub,readMonitorSnapshot,subscribeMonitorSnapshot} from './src/bridge/monitorData.ts'"},bundle:true,write:false,platform:'node',format:'esm',plugins:[{name:'monitor-power-local',setup(b){
  b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'inert'}:undefined);
- b.onLoad({filter:/.*/,namespace:'inert'},a=>({contents:mocks[a.path],loader:'ts'}));
+ b.onLoad({filter:/.*/,namespace:'inert'},a=>({contents:mocks[a.path],loader:'ts',resolveDir:root}));
 }}]});
-const {createMonitorDataHub}=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].text).toString('base64'));
+const {createMonitorDataHub,readMonitorSnapshot,subscribeMonitorSnapshot}=await importMonitorBundle(result,'monitor-demand-power');
 const flush=async()=>{for(let i=0;i<30;++i)await Promise.resolve();};
 const ready=(generation,seq)=>({known:true,phase:'ready',hardwareWritesAllowed:true,generation,suspendSerial:generation-1,
  observedNotificationSequence:seq,publicationRevision:seq,notificationPending:false});
@@ -65,6 +70,7 @@ check('Explicit native retirement cannot retry while held',()=>{assert.equal(of(
 setPower(ready(2,5));await flush();
 check('New Ready reconciles retained demand once',()=>{assert.equal(of('monitor.start').length,2);assert.deepEqual(of('monitor.start').at(-1)[1].powerScope,[2,1,5]);assert(hub.applied().top);});
 blockTake=true;await hub.read();await flush();
+check('Snapshot read carries its original power scope',()=>assert.deepEqual(of('monitor.snapshot').at(-1)[1],{powerScope:[2,1,5]}));
 check('Takeover uses its original scope and relay epoch',()=>assert.deepEqual(of('monitor.takeover').at(-1)[1],{powerScope:[2,1,5],powerPublicationRevision:5,epoch:2}));
 setPower(null);resolveTake({ok:true,cleaned:true});await flush();
 check('Late receipt cannot certify cleanup in retired scope',()=>assert.equal(hub.takeover(),'pending'));
@@ -89,18 +95,70 @@ check('Stop still runs during hold without borrowing power',()=>{assert.deepEqua
  power=ready(1,1);
  const old=reader.read(),oldJoin=reader.read();
  power=ready(2,2); // Getter advances before any consumer notification.
- const newJoin=reader.read();
- assert.equal(replies.length,1);
+ const fresh=reader.read(),newJoin=reader.read();
+ assert.equal(replies.length,2,'the old read must not block a current Ready read');
+ power={...power,publicationRevision:3};replies[1].resolve(view(72,1));
+ assert.equal((await newJoin)?.session,72);
  replies[0].resolve(view(71,1));
- const retired=await Promise.all([old,oldJoin,newJoin]);
- check('a coalesced Ready boundary retires the old snapshot for all waiters without accepting its session',()=>{
-  assert.deepEqual(retired,[null,null,null]);assert.equal(reader.session(),null);
+ check('late replies cannot replace the session confirmed under the successor Ready',()=>{
+  assert.equal(reader.session(),72);
  });
- const fresh=reader.read();power={...power,publicationRevision:3};replies[1].resolve(view(72,1));
+ const retired=await Promise.all([old,oldJoin]);
+ assert.deepEqual(retired,[null,null]);
  const freshValue=await fresh;
  check('same-scope publication changes do not retire a fresh shared snapshot',()=>{
   assert.equal(freshValue?.session,72);assert.equal(reader.session(),72);
  });
+}
+{
+ let power=ready(1,1);
+ const replies=[];
+ const reader=createMonitorDataHub({now:()=>now,readTextFile:async()=>{throw Error('Unexpected fallback');},
+  mutationPower:{current:()=>power,watch:()=>()=>{}},invoke:(cmd,args,options)=>{
+   assert.equal(cmd,'monitor.snapshot');
+   return new Promise(resolve=>replies.push({resolve,signal:options.signal}));
+  }});
+ const first=reader.read();
+ power=ready(2,2);
+ const second=reader.read();
+ power=ready(3,3);
+ assert.equal(await reader.read(),null);
+ check('repeated Ready changes cap unresolved monitor requests',()=>{
+  assert.equal(replies.length,2);
+  assert(replies.every(reply=>reply.signal.aborted));
+ });
+ replies[0].resolve(null);await first;
+ const third=reader.read();assert.equal(replies.length,3);
+ replies[2].resolve(null);await third;
+ replies[1].resolve(null);await second;
+ assert.equal(reader.pendingReads(),0);
+}
+{
+ const calls=[];
+ const now=Date.now();
+ const packet=(session,tdpW)=>({schema:1,available:true,session,relayEpoch:2,generation:6,seq:1,collectedAt:now,
+   heartbeatAt:now,hwinfoOkAt:now,topActive:false,fpsActive:false,top:JSON.stringify({ts:now,tdpW})});
+ const fixture=globalThis.monitorDemandPowerFixture={power:ready(1,1),invoke(cmd,args,options){
+   assert.equal(cmd,'monitor.snapshot');
+   return new Promise(resolve=>calls.push({resolve,signal:options.signal}));
+ }};
+ const views=[];
+ const unsubscribe=subscribeMonitorSnapshot(view=>views.push(view?.top?.tdpW??null));
+ const oldCaller=new AbortController();
+ const old=readMonitorSnapshot(oldCaller.signal);
+ fixture.power=ready(2,2);
+ const current=readMonitorSnapshot();
+ assert.equal(calls.length,2);
+ assert(calls[0].signal.aborted);
+ oldCaller.abort();
+ check('late abort from the old monitor caller cannot retire a fresh Ready read',()=>assert(!calls[1].signal.aborted));
+ calls[1].resolve(packet(72,30));
+ assert.equal((await current)?.session,72);
+ calls[0].resolve(packet(71,10));
+ assert.equal(await old,null);
+ check('only the fresh monitor read reaches the production display feed',()=>assert.deepEqual(views,[null,30]));
+ unsubscribe();
+ delete globalThis.monitorDemandPowerFixture;
 }
 // The production hub must not issue a second demand write while one is pending.
 {
@@ -135,6 +193,10 @@ check('Stop still runs during hold without borrowing power',()=>{assert.deepEqua
  });
 }
 const report={allPassed:true,checks:tests.length,tests};
+const receipt=monitorReportJson(report);
 verifyOutput();
-if(target)fs.writeFileSync(target,JSON.stringify(report,null,2),{flag:'wx'});
+if(target)await withHwinfoFixtureOutput(out,'monitor-demand-power',()=>{
+ verifyOutput();
+ fs.writeFileSync(target,receipt,{flag:'wx'});
+});
 console.log(JSON.stringify(report));

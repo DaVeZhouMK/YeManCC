@@ -1,5 +1,6 @@
-import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';
 import {normalizeCompletionContract,completionContractFingerprint,verifyExecutionCompletion,completionProofMatchesContract,verifySavedExecutionCompletion,knownSettingsCompletionContract} from './index.mjs';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
 const contract={schemaVersion:1,rules:[{prefix:'suite: ',suffix:' cases passed',minimum:26}]};
 const complete=(stdout='suite: 26 cases passed\n')=>({exitCode:0,stdout,stderr:'',signal:null,timedOut:false});
 test('actual terminal summary is required even when a partial process returns zero',()=>{
@@ -21,7 +22,8 @@ test('same declared contract must have actual recorded proof, never a renamed ol
  const proof=verifyExecutionCompletion(complete(),contract);assert(completionProofMatchesContract(proof,contract));assert(!completionProofMatchesContract(null,contract));assert(!completionProofMatchesContract(proof,{schemaVersion:1,rules:[{line:'other marker'}]}));
 });
 test('raw streams are rechecked and changed, missing or forged-positive logs cannot certify execution',t=>{
- const base=fs.realpathSync(os.tmpdir()),dir=fs.mkdtempSync(path.join(base,'ymcc-completion-'));t.after(()=>{assert.equal(path.dirname(fs.realpathSync(dir)),base);assert(path.basename(dir).startsWith('ymcc-completion-'));fs.rmSync(dir,{recursive:true,force:true});});
+ const scratch=createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace'),{root:dir}=scratch;
+ t.after(()=>scratch.remove());
  const data=complete();const row={...data,completionProof:verifyExecutionCompletion(data,contract)};fs.writeFileSync(path.join(dir,'stdout.log'),data.stdout);fs.writeFileSync(path.join(dir,'stderr.log'),'');
  assert.equal(verifySavedExecutionCompletion(row,dir).status,'PASS');fs.writeFileSync(path.join(dir,'stdout.log'),'suite: 27 cases passed\n');assert.equal(verifySavedExecutionCompletion(row,dir).code,'COMPLETION_STREAM_CHANGED');fs.writeFileSync(path.join(dir,'stdout.log'),data.stdout);assert.equal(verifySavedExecutionCompletion(row,dir).status,'PASS');fs.unlinkSync(path.join(dir,'stderr.log'));assert.equal(verifySavedExecutionCompletion(row,dir).status,'FAIL');
 });

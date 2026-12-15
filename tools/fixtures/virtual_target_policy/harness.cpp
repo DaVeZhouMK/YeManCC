@@ -36,6 +36,7 @@ int main(){
  const Row machines[]={
   {"VALVE","JUPITER","",true},{"VALVE","GALILEO","",true},
   {"Valve","unknown","Jupiter",true},{"Valve","unknown","Galileo",true},
+  {"Valve","Jupiter","Jupiter",true},{"Valve","Galileo","Galileo",true},
   {"VALVE","FREMONT","",false},{"VALVE","UNKNOWN","",false},
   {"MICRO-STAR INTERNATIONAL CO., LTD.","MS-1T91","CLAW 8 AI+ A2VM",false},
   {"ASUSTEK COMPUTER INC.","RC73XA","",false},{"GPD","G1618-05","GPD WIN 5",false},
@@ -70,6 +71,7 @@ int main(){
    const auto before=stored.dump();const bool blocked=row.realDeck&&std::string(preset)=="steamdeck";
    nativeInputShortcutToggle("input.virtualGamepadToggle",preset,nullptr);
    check(lastReceipt.value("ok",false)==!blocked,"actual shortcut consumer policy");
+   if(blocked)check(lastReceipt.value("reason",std::string{})==ymcc::input::virtualTargetPolicy::kSteamDeckSelfOutputBlocked,"self-output has its own shortcut rejection reason");
    check(g_inputShortcutRuntime.active()==!blocked,"rejected shortcut does not commit candidate");
    check(refreshCalls==(blocked?0:1),"rejected shortcut cannot refresh output");
    check(closeCalls==(!blocked&&std::string(preset)=="steamdeck"?1:0),"rejected shortcut no environment action");
@@ -96,9 +98,13 @@ int main(){
    const auto projection=projectTarget({{"persona",persona},{"buttonMappingEnabled",true},{"gyroEnabled",true}});
    check(!projection.enabled && !projection.gyro,"saved virtual persona does not activate on old HidHide");
    reset(MachineIdentity{},"disabled");
+   // The shortcut reads the persisted selection, not the host's configured string.
+   stored={{"outputTarget",{{"persona","disabled"},{"buttonMappingEnabled",false},{"gyroEnabled",false}}}};
    nativeInputShortcutToggle("input.virtualGamepadToggle",persona,nullptr);
    check(!lastReceipt.value("ok",true) && refreshCalls==0 && closeCalls==0,"old HidHide blocks shortcut before side effects");
+   check(lastReceipt.value("reason",std::string{})==kHidHideDriverTooOld,"driver rejection must not mask a bad test preset");
    reset(MachineIdentity{},persona);
+   stored={{"outputTarget",{{"persona",persona},{"buttonMappingEnabled",true},{"gyroEnabled",false}}}};
    nativeInputShortcutToggle("input.virtualGamepadToggle",persona,nullptr);
    check(lastReceipt.value("ok",false)&&!lastReceipt.value("enabled",true),"old HidHide does not block shortcut OFF");
  }

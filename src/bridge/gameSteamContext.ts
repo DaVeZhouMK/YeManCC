@@ -1,5 +1,6 @@
 import { getCurrentGame, isCurrentGameTarget, subscribeGameTargetReadiness, type GameTargetIdentity } from './gamedetect';
 import { invoke, on } from './ipc';
+import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 
 import {target,same,unknown,decode,type GameSteamTarget,type GameSteamContext} from './gameSteamContextModel';
 export type {GameSteamTarget,GameSteamGame,GameSteamObservation,GameSteamContext,CachedSteamAssociation,GameSteamContextResponse} from './gameSteamContextModel';
@@ -7,7 +8,7 @@ export type {GameSteamTarget,GameSteamGame,GameSteamObservation,GameSteamContext
 export interface GameSteamContextReaderDeps {
   getGame(): GameTargetIdentity | null;
   isGameCurrent(game: GameTargetIdentity): boolean;
-  invoke<T>(command: string, args: { expectedGame: GameSteamTarget }, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<T>;
+  invoke<T>(command: string, args: { expectedGame: GameSteamTarget; powerScope: SharedPowerWriteScope }, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<T>;
   subscribeInvalidation?(callback: () => void): () => void;
 }
 export interface GameSteamContextReader {
@@ -55,8 +56,16 @@ export function createGameSteamContextReader(deps: GameSteamContextReaderDeps): 
       const game = { ...captured, processValidated: false as const };
       if (options?.signal?.aborted) return Promise.resolve(unknown(game, 'consumer-cancelled'));
       if (disposed || subscriptionFailed) return Promise.resolve(unknown(game, disposed ? 'reader-disposed' : 'invalidation-subscription-failed'));
+      const power = getSharedPowerLifecycle();
+      const powerScope = sharedPowerWriteScope(power);
+      const powerKey = sharedPowerOperationKey(power);
+      if (!powerScope || !powerKey || power?.scopeReadbackPending) return Promise.resolve(unknown(game, 'shared-power-unavailable'));
+      const powerCurrent = () => {
+        const live = getSharedPowerLifecycle();
+        return !live?.scopeReadbackPending && sharedPowerOperationKey(live) === powerKey;
+      };
       const admittedEpoch = epoch;
-      const key = JSON.stringify([command, captured.pid, captured.processCreated, captured.path, captured.identityGeneration]);
+      const key = JSON.stringify([command, captured.pid, captured.processCreated, captured.path, captured.identityGeneration, powerKey]);
       const join = (entry: Pending): Promise<GameSteamContext> => {
         return new Promise(resolve => {
           let finished = false;
@@ -83,19 +92,26 @@ export function createGameSteamContextReader(deps: GameSteamContextReaderDeps): 
       const entry: Pending = { promise: undefined!, cancellation, subscribers: new Set(), settled: false };
       const request: Promise<GameSteamContext> = Promise.resolve().then(async (): Promise<GameSteamContext> => {
         let result: GameSteamContext;
-        if (disposed || cancellation.signal.aborted || epoch !== admittedEpoch || !current(captured)) return unknown(current(captured) ? game : null, 'request-invalidated');
+        if (disposed || cancellation.signal.aborted || epoch !== admittedEpoch || !current(captured) || !powerCurrent()) return unknown(current(captured) ? game : null, 'request-invalidated');
         try {
-          result = decode(await deps.invoke<unknown>(command, { expectedGame: { ...captured } }, { signal: cancellation.signal, timeoutMs: 3000 }), captured);
+          result = decode(await deps.invoke<unknown>(command, { expectedGame: { ...captured }, powerScope }, { signal: cancellation.signal, timeoutMs: 3000 }), captured);
         } catch { result = unknown(game, 'context-query-failed'); }
-        const stillCurrent = current(captured);
-        if (!stillCurrent) return unknown(null, 'game-context-changed');
-        if (disposed || epoch !== admittedEpoch) return unknown(game, disposed ? 'reader-disposed' : 'request-invalidated');
+        if (!current(captured)) return unknown(null, 'game-context-changed');
+        if (disposed || epoch !== admittedEpoch || !powerCurrent()) return unknown(game, disposed ? 'reader-disposed' : 'request-invalidated');
         return result;
       }).finally(() => { entry.settled = true; cancellations.delete(cancellation); if (pending.get(key) === entry) pending.delete(key); });
       entry.promise = request; pending.set(key, entry);
       // One completion handler per IPC. Cancelled consumers leave this Set
       // immediately instead of accumulating closures on a lost IPC promise.
-      const complete = (value: GameSteamContext) => { for (const finish of [...entry.subscribers]) finish(value); };
+      const complete = (value: GameSteamContext) => {
+        if (!entry.subscribers.size) return;
+        // Sleep or source invalidation can run between transport settlement and delivery.
+        if (!current(captured)) value = unknown(null, 'game-context-changed');
+        else if (disposed || epoch !== admittedEpoch || !powerCurrent()) {
+          value = unknown(game, disposed ? 'reader-disposed' : 'request-invalidated');
+        }
+        for (const finish of [...entry.subscribers]) finish(value);
+      };
       void request.then(complete, () => complete(unknown(game, 'context-query-failed')));
       return join(entry);
   };

@@ -345,6 +345,8 @@ int wmain(int argc,wchar_t** argv){
     check("fresh IPC survives a diagnostic-only publication advance",fresh.value("ok",false));
 #if FIXTURE_SCOPED
     const auto ordinary=ymcc::rtssconfigevidence::replies().snapshot();
+    const auto ordinaryExport=ymcc::rtssconfigevidence::capture(L"",GetTickCount64(),
+        [](const std::string& bytes){return decodeWindowsConfigText(bytes);});
     withProof(args);
     args["refreshFrameLimitUi"]=true;
     args["requireFrameLimitUi"]=true;
@@ -379,6 +381,8 @@ int wmain(int argc,wchar_t** argv){
     const auto exported=ymcc::rtssconfigevidence::capture(L"",GetTickCount64(),
         [](const std::string& bytes){return decodeWindowsConfigText(bytes);});
     check("manual export retains one latest frame-limit reply across ordinary reloads",
+          ordinaryExport.value("frameLimitReplyCacheV1",0)==1&&!ordinaryExport.contains("latestFrameLimitReply")&&
+          exported.value("frameLimitReplyCacheV1",0)==1&&
           exported.at("nativeReplies").at(0).value("profileReloadRequest", "")==std::string("profile-only")&&
           exported.value("latestFrameLimitReply",json{})==explicitLimit.at(0));
     auto retiringArgs=args;
@@ -503,6 +507,10 @@ int wmain(int argc,wchar_t** argv){
                "owned matching window receives the exact packet without claiming refreshed UI",delivered&&cleanExit);
     }
 #endif
-    std::ofstream(fspath::path(argv[2]))<<json({{"ok",ok},{"checks",checks},{"scope","Actual native runner/IPC and profile helper; owned mock SDK DLL and waitable handles. No RTSS process, live profiles or devices."}}).dump(2);
+    json result={{"ok",ok},{"checks",checks},{"scope","Actual native runner/IPC and profile helper; owned mock SDK DLL and waitable handles. No RTSS process, live profiles or devices."}};
+#if FIXTURE_SCOPED
+    result["frameLimitExportSnapshots"]={{"ordinaryReload",ordinaryExport},{"retainedFrameLimit",exported}};
+#endif
+    std::ofstream(fspath::path(argv[2]))<<result.dump(2);
     return ok?0:1;
 }

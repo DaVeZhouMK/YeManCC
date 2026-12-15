@@ -29,13 +29,26 @@ import { runOriginalMsiLifecycleProof } from './msi-lifecycle-proof.mjs';
 import { runOriginalMsiManualProof } from './msi-manual-proof.mjs';
 import { runOriginalMsiReplayProof } from './msi-replay-proof.mjs';
 
-import { parseArgs, prepareFreshEvidence, resolveInputs, resolveWriteBaseline, BlockedInputError, baselineRelativeRoot } from './inputs.mjs';
+import { parseArgs, resolveInputs, resolveWriteBaseline, BlockedInputError, baselineRelativeRoot } from './inputs.mjs';
+import { displayOwnerDirectory } from '../../../boot_modes_fixture/harness.mjs';
 
 export { getOneXFanCoexistenceAdapters } from './adapter.mjs';
 
 const moduleRoot = path.dirname(fileURLToPath(import.meta.url));
 
 const defaultRepo = path.resolve(moduleRoot, '../../../..');
+
+function prepareFreshEvidence(value, repo) {
+  if(typeof value!=='string'||!value.trim())throw Error('--evidence-dir is required');
+  const out=displayOwnerDirectory(value);
+  const inside=(root,dir)=>{const rel=path.relative(root,dir);return !path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep);};
+  if([defaultRepo,repo].some(root=>inside(root,out)||inside(out,root)))throw Error('Evidence directory must be separate from the source tree: '+out);
+  if(fs.lstatSync(out,{throwIfNoEntry:false}))throw Error('Evidence directory already exists: '+out);
+  fs.mkdirSync(path.dirname(out),{recursive:true});
+  displayOwnerDirectory(out);
+  fs.mkdirSync(out);
+  return out;
+}
 
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
@@ -82,7 +95,7 @@ export function execute(options) {
   if(options.prepareParentBuildOnly===true){if(options.prepareOnly||options.preparedParentBuild)throw Error('Parent build preparation cannot execute or resume');return prepareParentBuild({repoRoot:repo,evidenceDir:options.evidenceDir,requestPin:{path:options.parentBuildRequest,sha256:options.parentBuildRequestSha256}});}
   let preparedContext=options.preparedParentBuild?verifyPreparedParentBuild({repoRoot:repo,manifestPin:{path:options.preparedParentBuild,sha256:options.preparedParentBuildSha256},toolLoadPlan:options.toolLoadPlan,toolLoadPlanSha256:options.toolLoadPlanSha256,executionStartedMs}):null;
   if(preparedContext&&path.resolve(options.evidenceDir)!==preparedContext.evidenceDir)throw Error('PARENT_BUILD_EVIDENCE_DIRECTORY_MISMATCH');
-  const out=preparedContext?preparedContext.evidenceDir:prepareFreshEvidence(options.evidenceDir);
+  const out=preparedContext?preparedContext.evidenceDir:prepareFreshEvidence(options.evidenceDir,repo);
   if(options.prepareOnly===true)return prepareFirstInvocation({...options,evidenceDir:out}).then(result=>{fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2));return result;});
   let toolGate;
   try { toolGate=installToolPolicyPlan({...options,repoRoot:repo}); }

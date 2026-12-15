@@ -24,7 +24,8 @@ foreach ($run in $pages.workflow_runs) {
     $artifactPages = Get-ApiPages "repos/$Repository/actions/runs/$($run.id)/artifacts?per_page=100"
     $name = "release-preparation-$Tag-$($run.id)"
     $matches = @($artifactPages.artifacts | Where-Object {
-        $_.name -ceq $name -and $_.expired -eq $false -and $_.size_in_bytes -gt 0
+        $_.name -ceq $name -and $_.expired -is [bool] -and !$_.expired -and
+            [string]$_.id -cmatch '^[1-9][0-9]*\z' -and [string]$_.size_in_bytes -cmatch '^[1-9][0-9]*\z'
     })
     if ($matches.Count -eq 1) {
         [pscustomobject]@{ status = 'GITHUB_FULL_PREPARATION_VERIFIED'; commit = $ExpectedCommit; tag = $Tag; runId = $run.id; artifactId = $matches[0].id }

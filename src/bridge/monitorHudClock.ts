@@ -4,12 +4,13 @@ type HudClockPowerScope=readonly [number,number,number];
 export interface HudClockDeps {
   nonce():string;now():number;publicationRevision():number|undefined;
   currentPowerKey():string|null;
+  confirmPowerPublication?(signal:AbortSignal):Promise<void>;
   invoke<T>(command:string,args:Record<string,unknown>,signal?:AbortSignal):Promise<T>;
   setTimer(fn:()=>void,ms:number):unknown;clearTimer(id:unknown):void;
   pulse(snapshot:unknown,current:()=>boolean):void;failed(reason:string):void;
 }
 export function createHudClock(deps:HudClockDeps) {
-  type Lease={nonce:string;enabled:boolean;failed:boolean;startDeadline:number;startTimer:unknown;
+  type Lease={nonce:string;enabled:boolean;failed:boolean;startDeadline:number;startTimer:unknown;confirmation:{controller:AbortController;publication:number}|null;
     ack:{deadline:number;timer:unknown;controller:AbortController}|null};
   let current:Lease|null=null,ended=false,lastAckAt=-Infinity,users=0;
   let powerScope:HudClockPowerScope|null=null, powerKey:string|null=null;
@@ -21,6 +22,7 @@ export function createHudClock(deps:HudClockDeps) {
   }
   function clear(own:Lease) {
     if(own.startTimer!==null)deps.clearTimer(own.startTimer);own.startTimer=null;
+    const confirmation=own.confirmation;own.confirmation=null;confirmation?.controller.abort();
     retireAck(own);
   }
   function fail(own:Lease,reason:string) {
@@ -30,6 +32,7 @@ export function createHudClock(deps:HudClockDeps) {
   }
   function enabled(own:Lease) {
     own.enabled=true;if(own.startTimer!==null)deps.clearTimer(own.startTimer);own.startTimer=null;
+    const confirmation=own.confirmation;own.confirmation=null;confirmation?.controller.abort();
   }
   function renew(own:Lease) {
     lastAckAt=deps.now();
@@ -47,20 +50,51 @@ export function createHudClock(deps:HudClockDeps) {
     const own=current;current=null;
     if(own){clear(own);disable(own.nonce);}
   }
-  function start() {
+  function start(retry?:{deadline:number}) {
     if(current||!users||ended||powerScope===null||powerKey===null||deps.currentPowerKey()!==powerKey)return;
     const nonce=deps.nonce();if(!/^[a-zA-Z0-9-]{16,80}$/.test(nonce))throw Error('Invalid native HUD clock nonce');
-    const own:Lease={nonce,enabled:false,failed:false,startDeadline:deps.now()+3000,startTimer:null,ack:null};
+    const publication=deps.publicationRevision();
+    const own:Lease={nonce,enabled:false,failed:false,startDeadline:retry?.deadline??deps.now()+3000,startTimer:null,confirmation:null,ack:null};
     current=own;lastAckAt=-Infinity;
-    own.startTimer=deps.setTimer(()=>fail(own,'原生 HUD 时钟启用超时。'),3000);
-    void deps.invoke<boolean>('monitor.hudPulse.set',{enabled:true,nonce,powerScope,powerPublicationRevision:deps.publicationRevision()}).then(ok=>{
+    const remaining=own.startDeadline-deps.now();
+    if(remaining<=0){fail(own,'原生 HUD 时钟启用超时。');return;}
+    own.startTimer=deps.setTimer(()=>fail(own,'原生 HUD 时钟启用超时。'),remaining);
+    void deps.invoke<boolean>('monitor.hudPulse.set',{enabled:true,nonce,powerScope,powerPublicationRevision:publication}).then(async ok=>{
       if(!owns(own)){if(ok)disable(nonce);return;}
       // A timely native pulse may already have satisfied startup independently.
       if(!own.enabled&&deps.now()>=own.startDeadline){fail(own,'原生 HUD 时钟启用超时。');return;}
-      if(ok)enabled(own);else fail(own,'原生 HUD 时钟启用失败。');
+      if(ok){enabled(own);return;}
+      // Enable needs an exact publication, but pulses and ACKs are operation-scoped.
+      // Only an explicit refusal may retry, once, without extending the original deadline.
+      if(ok===false&&!own.enabled&&!retry&&publication!==undefined){
+        if(deps.publicationRevision()===publication&&deps.confirmPowerPublication){
+          // Native can reject the old revision before WebView receives the new publication.
+          const confirmation=own.confirmation={controller:new AbortController(),publication};
+          try{await deps.confirmPowerPublication(confirmation.controller.signal);}
+          catch{/* The shared owner may still receive a broadcast while the read is pending. */}
+          if(!owns(own))return;
+          own.confirmation=null;
+          if(own.enabled)return;
+          if(deps.now()>=own.startDeadline){fail(own,'原生 HUD 时钟启用超时。');return;}
+        }
+        const latest=deps.publicationRevision();
+        if(latest!==undefined&&latest>publication){
+          retire();start({deadline:own.startDeadline});return;
+        }
+      }
+      fail(own,'原生 HUD 时钟启用失败。');
     }).catch(()=>fail(own,'原生 HUD 时钟启用未确认。'));
   }
   return {
+    observeReadyPublication() {
+      const own=current;
+      if(!own||!owns(own)||!own.confirmation)return;
+      const latest=deps.publicationRevision();
+      if(latest!==undefined&&latest>own.confirmation.publication){
+        // The shared broadcast already supplied the publication this read was waiting for.
+        own.confirmation.controller.abort();
+      }
+    },
     setPower(scope:HudClockPowerScope|null,key:string|null) {
       if(ended||powerKey===key)return;
       powerScope=scope;powerKey=key;
@@ -87,7 +121,9 @@ export function createHudClock(deps:HudClockDeps) {
       }
       if(own.ack&&deps.now()>=own.ack.deadline){fail(own,'原生 HUD 时钟续期回执超时。');return false;}
       deps.pulse(event.snapshot,()=>owns(own));
-      if(!owns(own)||own.ack||deps.now()-lastAckAt<1000)return true;
+      if(!owns(own)||own.ack)return true;
+      const elapsed=deps.now()-lastAckAt;
+      if(elapsed>=0&&elapsed<1000)return true;
       renew(own);
       return true;
     },

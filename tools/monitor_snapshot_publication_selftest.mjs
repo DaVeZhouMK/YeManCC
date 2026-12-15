@@ -4,7 +4,7 @@ import fs from 'node:fs';import path from 'node:path';import crypto from 'node:c
 const root=process.cwd(),task=path.resolve(process.env.YMCC_MONITOR_PUBLICATION_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/snapshot-boundary-repair-20261016');fs.mkdirSync(task,{recursive:true});
 const before=fs.readFileSync(path.join(task,'before/native/main.cpp'),'utf8'),after=fs.readFileSync('native/main.cpp','utf8');
 function extract(source,signature){const start=source.indexOf(signature);assert(start>=0,signature);const tail=source.slice(start),masked=tail.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,m=>' '.repeat(m.length));let depth=0;for(let i=masked.indexOf('{');i<masked.length;i++){if(masked[i]==='{')depth++;if(masked[i]==='}'&&!--depth)return tail.slice(0,i+1);}throw Error('missing end '+signature);}
-const signatures=['static void monitorWriteSnapshotGuarded(','static void monitorSnapshotPublish(','static void monitorSnapshotPublishFrames(','static json monitorSnapshotServeFn()'];
+const signatures=['static void monitorWriteSnapshotGuarded(','static void monitorSnapshotPublish(','static void monitorSnapshotPublishFrames(','static json monitorSnapshotServeFn('];
 const stateStart=after.indexOf('struct MonitorSnapshotState {'),stateEnd=after.indexOf('\n};',stateStart);assert(stateStart>=0&&stateEnd>stateStart);const state=after.slice(stateStart,stateEnd+3);
 const prelude=String.raw`
 #include <string>

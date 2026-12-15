@@ -40,5 +40,18 @@ assert.deepEqual(fs.readFileSync(out+'/HEADER-CASES.json'),fs.readFileSync('tool
 for(const row of native){const helper=helperResults.after.cases.find(x=>x.name===row.name);assert(helper);assert.equal(row.accepted,helper.accepted,row.name);if(!row.accepted){assert.equal(row.rowCopyCalls,0,row.name);assert.equal(row.rowCopyBytes,0,row.name)}else{assert.equal(row.cpuPowerValid,true,row.name);assert.equal(row.cpuPower,42,row.name);}}
 const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');const source=fs.readFileSync('native/main.cpp','utf8'),start=source.indexOf('static bool monitorParseHWiNFOView('),end=source.indexOf('static bool monitorReadHWiNFO(',start);
 const compiledParser=source.slice(start,end).replace('memcpy(parseScratch.data(), view + before.readingOffset, copyBytes);','memcpy(parseScratch.data(), view + before.readingOffset, copyBytes);++rowCopyCalls;rowCopyBytes+=copyBytes;');assert(fs.readFileSync(out+'/native-budget.cpp','utf8').includes(compiledParser),'Actual compiled parser no longer matches current source');
-const result={ok:true,compiledParserMatchesCurrentSource:true,cases:native.length,baselineMismatchNames:helperResults.before.mismatches.map(x=>x.name),currentMismatches:helperResults.after.mismatches.length,native,sourcePins:{nativeParser:crypto.createHash('sha256').update(source.slice(start,end)).digest('hex'),currentHelper:sha(current),frozenProbe:sha(original),caseFixture:sha('tools/fixtures/hwinfo_header_budget_cases.json')},actualNativeParserAndHelperProbe:true,realNamedMappings:true,realHwinfoHardwareOrRegistryChanged:false,cpuTimingOrPercentageMeasured:false};fs.writeFileSync(out+'/HEADER-PARITY-RESULT.json',JSON.stringify(result,null,2));console.log(JSON.stringify({ok:true,cases:result.cases,baselineMismatchNames:result.baselineMismatchNames,currentMismatches:0,validNativeCases:native.filter(x=>x.accepted).length,rejectedBeforeRowCopy:native.filter(x=>!x.accepted&&x.rowCopyCalls===0).length},null,2));
+const retiredObjects = [];
+if (explicit) {
+    const objectPath = path.join(out, 'native-budget.obj');
+    const object = fs.lstatSync(objectPath);
+    assert(object.isFile() && object.nlink === 1 &&
+        path.relative(objectPath, fs.realpathSync.native(objectPath)) === '', 'Unexpected native build object');
+    retiredObjects.push({ name: 'native-budget.obj', bytes: object.size, sha256: sha(objectPath) });
+    const currentObject = fs.lstatSync(objectPath);
+    assert.equal(currentObject.ino, object.ino, 'Native build object was replaced');
+    assert.equal(currentObject.ctimeMs, object.ctimeMs, 'Native build object changed');
+    fs.unlinkSync(objectPath);
+    assert(!fs.existsSync(objectPath), 'Native build object remains');
+}
+const result={ok:true,retiredObjects,compiledParserMatchesCurrentSource:true,cases:native.length,baselineMismatchNames:helperResults.before.mismatches.map(x=>x.name),currentMismatches:helperResults.after.mismatches.length,native,sourcePins:{nativeParser:crypto.createHash('sha256').update(source.slice(start,end)).digest('hex'),currentHelper:sha(current),frozenProbe:sha(original),caseFixture:sha('tools/fixtures/hwinfo_header_budget_cases.json')},actualNativeParserAndHelperProbe:true,realNamedMappings:true,realHwinfoHardwareOrRegistryChanged:false,cpuTimingOrPercentageMeasured:false};fs.writeFileSync(out+'/HEADER-PARITY-RESULT.json',JSON.stringify(result,null,2));console.log(JSON.stringify({ok:true,cases:result.cases,baselineMismatchNames:result.baselineMismatchNames,currentMismatches:0,validNativeCases:native.filter(x=>x.accepted).length,rejectedBeforeRowCopy:native.filter(x=>!x.accepted&&x.rowCopyCalls===0).length},null,2));
 });

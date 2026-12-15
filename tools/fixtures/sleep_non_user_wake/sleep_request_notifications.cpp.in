@@ -15,6 +15,7 @@
 #include "sleep_kernel_cycle.h"
 #include "sleep_power_observation.h"
 #include "sleep_request_fallback.h"
+#include "sleep_timeout_policy.h"
 using json=nlohmann::json;
 @@ENUMS@@
 enum class SgSleepMode { Unknown, S3, S4, ButtonPolicyUnconfirmed, ButtonActionNotSleep };
@@ -80,14 +81,25 @@ static bool readKnown=true,hardwareGate=false,g_guardEnabled=true;
 static std::atomic<ULONGLONG> g_sgLastPowerButtonWakeEventFileTime{0},g_sgLastKernel506EventFileTime{0},g_sgLastPowerButtonSleepIntentFileTime{1000000000ULL};
 static std::atomic<ULONGLONG> g_sgLatestUserSleepEntryFileTime{0},g_sgOriginalPowerButtonWakeFileTime{0},g_sgClosedSleepIntentFileTime{0};
 static bool g_sgRetryInProgress=true,g_sgRetryEntryFailure=true,g_sgRetrySleepTimeout=true,g_sgResleepEnabled=true;
-static bool g_entryFailureExpanded=false,abnormalPermitted=true,timeoutPermitted=true,success=false;
+static bool g_entryFailureExpanded=false,abnormalPermitted=true,success=false;
 static ULONGLONG g_entryFailureQuickDeadline=0,g_entryFailureInterruptedAt=0,g_entryFailureNewOffFileTime=0;
-static struct {SgRetryKind retryKind=SgRetryKind::EntryFailure;ULONGLONG retryEntryFileTime=0;}g_sgTask;
+static constexpr ULONGLONG SG_S0_ENTRY_FAILURE_WINDOW_MS = 30000ULL;
+static bool g_sgRepairEligible=false;
+static struct {
+    SgRetryKind retryKind=SgRetryKind::EntryFailure;
+    ULONGLONG retryEntryFileTime=0,generation=0;
+    SgSleepMode mode=SgSleepMode::S3;
+}g_sgTask;
 static ULONGLONG nowFile=2000000000ULL,originalIntent=1000000000ULL;
+static ymcc::sleeptimeout::Window g_sgSleepTimeoutWindow;
+static ymcc::sleeppower::KernelCycleIdentity g_sgSleepTimeoutButtonIdentity;
+static constexpr ULONGLONG timeoutDue=3400000000ULL, timeoutExpiry=3700000000ULL;
 static ymcc::sleeprequest::CompletionWitness g_sgRetryWindowsSuccessAtAdmission;
 static std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
+static std::atomic<ULONGLONG> g_sgObservedNonUserWakeFileTime{0};
+static std::atomic<ULONGLONG> g_sgLastKernel507EventFileTime{0};
 static ULONGLONG sgSleepTimeoutSuccessfulExitTime(){return success?nowFile:0;}
-static unsigned apiCalls=0,privilegeCalls=0,capabilityCalls=0;
+static unsigned apiCalls=0,privilegeCalls=0,capabilityCalls=0,postCapabilityClockReads=0;
 static std::string injectStage,injectAction;
 static bool injected=false,unsupportedFirst=false,dispatchLogged=false,timeoutActionChecked=false;
 static DWORD fixtureCapabilityError=ERROR_SUCCESS,privilegeError=ERROR_SUCCESS;
@@ -103,14 +115,25 @@ static bool hardwareWriteAllowed(){
         applyInjection("shared-read-after-button-action");
     return hardwareGate&&!g_sleepPowerDispatch.pendingSuspend()&&!g_exitRequested.load();
 }
-static ULONGLONG sgNowFileTime(){if(dispatchLogged)applyInjection("preflight-clock");return nowFile;}
+static bool advanceCallClock=false;
+static ULONGLONG apiEntryClock=0;
+static ULONGLONG sgNowFileTime(){
+    if(advanceCallClock)++nowFile;
+    if(dispatchLogged)applyInjection("preflight-clock");
+    if(dispatchLogged&&capabilityCalls==3){
+        ++postCapabilityClockReads;
+        if(postCapabilityClockReads==2)applyInjection("before-call-clock");
+        if(postCapabilityClockReads==3)applyInjection("entry-final-quick-clock");
+    }
+    return nowFile;
+}
 @@KERNEL_ENTRY@@
 static ULONGLONG sgSleepTimeoutOriginalIntent(){return originalIntent;}
-static bool sgSleepTimeoutDispatchWindowCurrent(ULONGLONG){return timeoutPermitted;}
+@@TIMEOUT_WINDOW_CURRENT@@
 static bool sgSleepTimeoutSuccessAfter(ULONGLONG){return success;}
 static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG,ULONGLONG){return false;} // Covered by the joined kernel fixture.
 static bool sgSleepTimeoutDispatchPermitted(){
-    const bool allowed=timeoutPermitted&&sgPowerButtonSleepMode()==SgSleepMode::S3;
+    const bool allowed=sgSleepTimeoutDispatchWindowCurrent(nowFile)&&sgPowerButtonSleepMode()==SgSleepMode::S3;
     timeoutActionChecked=dispatchLogged;
     return allowed;
 }
@@ -119,6 +142,7 @@ static bool sgExternalDeviceWakeIntentAge(ULONGLONG& age){age=0;return wakeEvide
 static bool sgAbnormalPermitted(){return abnormalPermitted;}
 static bool sgAbnormalDispatchReady(){return abnormalPermitted;}
 @@USER_VETO@@
+@@CONTINUED_WAKE@@
 @@RESULT@@
 static std::atomic<ymcc::sleeprequest::Mode> g_sgAutomaticSleepTarget{ymcc::sleeprequest::Mode::None};
 static void ingress(ULONG code){g_sleepPowerDispatch.callback(code,1234,[](const auto&){return true;});}
@@ -128,6 +152,7 @@ static void applyInjection(const char* where){
     else if(injectAction=="resume")ingress(PBT_APMRESUMEAUTOMATIC);
     else if(injectAction=="query-failed")ingress(PBT_APMQUERYSUSPENDFAILED);
     else if(injectAction=="diagnostic")++g_sharedPowerPublicationRevision;
+    else if(injectAction=="resume-phase"){g_powerLifecycle=PowerLifecycle::Resuming;++g_sharedPowerPublicationRevision;}
     else if(injectAction=="serial")++g_sharedPowerSuspendSerial;
     else if(injectAction=="unknown")readKnown=false;
     else if(injectAction=="generation")++fixtureGeneration;
@@ -137,11 +162,22 @@ static void applyInjection(const char* where){
     }
     else if(injectAction=="record-successor-506")g_sgKernelCycles.record(506,{originalIntent+1,currentPowerGeneration(),1});
     else if(injectAction=="record-same-506")g_sgKernelCycles.record(506,{originalIntent,currentPowerGeneration(),1});
+    else if(injectAction=="conflicting-button"||injectAction=="duplicate-button"){
+        g_sgLatestUserSleepEntryFileTime=originalIntent;
+        g_sgKernelCycles.record(506,{originalIntent,currentPowerGeneration(),1});
+        g_sgKernelCycles.record(506,{originalIntent,currentPowerGeneration(),injectAction=="duplicate-button"?1:3});
+    }
     else if(injectAction=="publish-successor-506")g_sgLatestSleepEntryFileTime=originalIntent+1;
     else if(injectAction=="human")g_sgLastPowerButtonWakeEventFileTime=originalIntent+1;
+    else if(injectAction=="original-button")g_sgOriginalPowerButtonWakeFileTime=originalIntent+1;
+    else if(injectAction=="same-time-button")g_sgOriginalPowerButtonWakeFileTime=originalIntent;
+    else if(injectAction=="prior-button")g_sgOriginalPowerButtonWakeFileTime=originalIntent-1;
     else if(injectAction=="replace-intent")g_sgLastPowerButtonSleepIntentFileTime=originalIntent+1;
     else if(injectAction=="off")g_guardEnabled=false;
+    else if(injectAction=="disable-entry-retry")g_sgRetryEntryFailure=false;
     else if(injectAction=="abnormal-retired")abnormalPermitted=false;
+    else if(injectAction=="timeout-window-expired")nowFile=timeoutExpiry;
+    else if(injectAction=="timeout-window-last-tick")nowFile=timeoutExpiry-1;
     else if(injectAction=="success")success=true;
     else if(injectAction=="screen-off")g_entryFailureNewOffFileTime=g_entryFailureInterruptedAt+1;
     else if(injectAction=="kernel-reentry")g_sgLastKernel506EventFileTime=g_entryFailureInterruptedAt+1;
@@ -159,8 +195,9 @@ static void applyInjection(const char* where){
 }
 static bool sgPrepareSleepPrivilege(SgSystemSleepRequestResult& value){++privilegeCalls;value.shutdownPrivilegeEnabled=privilegeError==ERROR_SUCCESS;value.shutdownPrivilegeError=privilegeError;value.privilegeRequired=true;applyInjection("privilege");return value.shutdownPrivilegeEnabled;}
 static void sgRecordFact(const char* name,const json& value){facts.push_back({{"event",name},{"details",value}});if(std::string_view(name)=="sleep-request-dispatch")dispatchLogged=true;applyInjection(name);}
-static BOOL WINAPI fixtureCapabilities(PSYSTEM_POWER_CAPABILITIES caps){++capabilityCalls;*caps={};caps->AoAc=TRUE;caps->SystemS3=TRUE;applyInjection("capabilities");if(fixtureCapabilityError){SetLastError(fixtureCapabilityError);return FALSE;}return TRUE;}
+static BOOL WINAPI fixtureCapabilities(PSYSTEM_POWER_CAPABILITIES caps){++capabilityCalls;*caps={};caps->AoAc=TRUE;caps->SystemS3=TRUE;applyInjection(capabilityCalls==1?"capabilities":"final-capabilities");if(capabilityCalls==3)applyInjection("second-route-capability-read");if(fixtureCapabilityError){SetLastError(fixtureCapabilityError);return FALSE;}return TRUE;}
 static BOOLEAN WINAPI fixtureSuspend(BOOLEAN hibernate,BOOLEAN force,BOOLEAN disableWake){
+    apiEntryClock=nowFile;
     if(hibernate||force||disableWake)throw std::runtime_error("original suspend arguments changed");++apiCalls;applyInjection("api-return");
     if(unsupportedFirst&&apiCalls==1){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
     if(suspendError){SetLastError(*suspendError);return FALSE;}
@@ -197,9 +234,12 @@ static void reset(){
     g_sgLastPowerButtonWakeEventFileTime=g_sgLastKernel506EventFileTime=0;g_sgLastPowerButtonSleepIntentFileTime=originalIntent;
     g_sgLatestUserSleepEntryFileTime=g_sgOriginalPowerButtonWakeFileTime=g_sgClosedSleepIntentFileTime=0;
     g_sgRetryInProgress=g_sgRetryEntryFailure=g_sgRetrySleepTimeout=g_sgResleepEnabled=true;g_sgTask.retryKind=SgRetryKind::EntryFailure;
-    g_entryFailureExpanded=false;abnormalPermitted=timeoutPermitted=true;success=false;
+    g_entryFailureExpanded=false;abnormalPermitted=true;success=false;
+    nowFile=2000000000ULL;g_sgSleepTimeoutWindow={};
+    g_sgSleepTimeoutButtonIdentity={};g_sgContinuedWake={};
+    g_sgTask.generation=currentPowerGeneration();
     g_entryFailureQuickDeadline=g_entryFailureInterruptedAt=g_entryFailureNewOffFileTime=0;
-    g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::None;apiCalls=privilegeCalls=capabilityCalls=0;
+    g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::None;apiCalls=privilegeCalls=capabilityCalls=postCapabilityClockReads=0;
     injectStage.clear();injectAction.clear();injected=unsupportedFirst=dispatchLogged=timeoutActionChecked=false;facts.clear();
     fixtureCapabilityError=privilegeError=ERROR_SUCCESS;suspendError.reset();
     activePlan=&sleepPlan;planReadFails=false;
@@ -208,14 +248,22 @@ static void reset(){
     acActionAccess=dcActionAccess=ERROR_SUCCESS;
     wakeEvidenceCurrent=true;
     g_sgTask.retryEntryFileTime=0;g_sgLatestSleepEntryFileTime=0;g_sgKernelCycles.reset();
+    g_sgObservedNonUserWakeFileTime=0;g_sgLastKernel507EventFileTime=0;
 }
 static void run(const char* name,const std::function<void()>& prepare,bool allow,bool staged=false,unsigned expectedCalls=MAXDWORD,std::optional<ExpectedRoute> route={}){
+    advanceCallClock=false;apiEntryClock=0;
     reset();prepare();const auto oldAssertions=assertions;const auto oldFailures=failures.size();
+    if(g_sgTask.retryKind==SgRetryKind::SleepTimeout){
+        nowFile=timeoutDue;
+        expect(g_sgSleepTimeoutWindow.arm(originalIntent,originalIntent)&&g_sgSleepTimeoutWindow.request(nowFile),"timeout-window-admits-original-intent-at-240-seconds");
+    }
     const auto observed=g_sleepPowerDispatch.observedSequence();const auto gen=fixtureGeneration.load();
     const auto intentBefore=staged ? 0ULL : g_sgTask.retryKind==SgRetryKind::SleepTimeout
         ? sgSleepTimeoutOriginalIntent() : g_sgLastPowerButtonSleepIntentFileTime.load();
     const auto result=sgRequestSystemSleep(ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode::Sleep,staged);
-    if(injectStage=="shared-read-after-button-action"||injectStage=="entry-final-action-recheck")
+    if(injectStage=="shared-read-after-button-action"||injectStage=="entry-final-action-recheck"||
+       injectStage=="preflight-clock"||injectStage=="entry-final-quick-clock"||injectStage=="before-call-clock"||
+       injectStage=="second-route-capability-read"||injectStage=="api-return")
         expect(injected,"final-policy-race-injection-ran");
     expect(result.accepted==allow,"sender-result-respects-current-original-attempt");
     expect(apiCalls==(expectedCalls==MAXDWORD?(allow?1u:0u):expectedCalls),"no-api-call-after-new-notification-or-original-veto");
@@ -223,12 +271,16 @@ static void run(const char* name,const std::function<void()>& prepare,bool allow
     else if(!allow)expect(result.requestError==ERROR_CANCELLED,"cancelled-request-is-explicit-not-success");
     expect(result.target!=ymcc::sleeprequest::Mode::Hibernate,"ordinary-route-never-hibernates");
     const std::string caseName(name);
+    // Each action check samples and confirms the applicable plan indexes.
+    // EntryFailure checks at dispatch, between the capability reads, and after the second read.
+    constexpr unsigned entryActionReadsPerSource=3*2;
     if(caseName=="unused-dc-button-edit-keeps-ac-retry")
-        expect(injected&&acActionReads==4&&dcActionReads==0,"known-ac-validates-only-current-action-in-both-passes");
+        expect(injected&&acActionReads==entryActionReadsPerSource&&dcActionReads==0,"known-ac-validates-only-current-action-in-all-three-checks");
     if(caseName=="stable-dc-uses-dc-sleep-action")
-        expect(dcActionReads==4&&acActionReads==0,"known-dc-validates-only-current-action-in-both-passes");
+        expect(dcActionReads==entryActionReadsPerSource&&acActionReads==0,"known-dc-validates-only-current-action-in-all-three-checks");
     if(caseName=="unknown-source-agreeing-sleep-actions-keep-retry")
-        expect(acActionReads==4&&dcActionReads==4,"unknown-source-confirms-both-actions-in-both-passes");
+        expect(acActionReads==entryActionReadsPerSource&&dcActionReads==entryActionReadsPerSource,
+               "unknown-source-confirms-both-actions-in-all-three-checks");
     const auto& emitted=facts.back().at("details");
     const auto& emittedAttempts=emitted.at("attempts");
     unsigned counted=0;
@@ -240,7 +292,8 @@ static void run(const char* name,const std::function<void()>& prepare,bool allow
         const auto& logged=step.at("apiCall");
         seen.at(port)=true;
         expect(receipt.called==!logged.is_null(),"returned-typed-call-belongs-to-actual-api");
-        if(!receipt.called){expect(receipt.callSerial==0,"unissued-route-has-no-call-identity");continue;}
+        if(!receipt.called){expect(receipt.callSerial==0,"unissued-route-has-no-call-identity");
+            expect(receipt.beforeCallFileTime==0,"unissued-route-has-no-api-entry-clock");continue;}
         ++counted;
         expect(receipt.callSerial==lastCallSerial+1,"one-unique-serial-per-actual-api-not-clock-or-route");
         lastCallSerial=receipt.callSerial;
@@ -248,6 +301,11 @@ static void run(const char* name,const std::function<void()>& prepare,bool allow
         expect(logged.at("callSerial")==receipt.callSerial&&logged.at("generation")==receipt.generation&&logged.at("notificationSequence")==receipt.notificationSequence,"export-and-return-refer-to-same-call");
         expect(logged.at("accepted")==receipt.accepted&&logged.at("win32Error")==receipt.win32Error,"typed-return-keeps-raw-api-result");
         expect(logged.at("preflightFileTime")==receipt.preflightFileTime&&logged.at("returnedFileTime")==receipt.returnedFileTime,"identity-retains-existing-api-time-witness");
+        expect(logged.at("beforeCallFileTime")==receipt.beforeCallFileTime&&receipt.beforeCallFileTime!=0,
+               "receipt-preserves-api-entry-clock");
+        if(advanceCallClock)expect(receipt.preflightFileTime<receipt.beforeCallFileTime&&
+            receipt.beforeCallFileTime==apiEntryClock&&apiEntryClock<receipt.returnedFileTime,
+            "api-entry-clock-distinct-from-preflight-and-return");
     }
     expect(counted==apiCalls,"returned-receipt-count-is-counted-windows-calls");
     for(unsigned i=0;i<seen.size();++i)if(!seen[i])expect(!result.apiCalls.at(i).called&&result.apiCalls.at(i).callSerial==0,"unselected-target-remains-empty");
@@ -286,6 +344,16 @@ int main(int argc,char** argv){
     test("new-pbt-during-final-dispatch-log",[]{injectStage="sleep-request-dispatch";injectAction="pending";},false);
     test("suspending-original-retry",[]{g_powerLifecycle=PowerLifecycle::Suspending;},true);
     test("suspended-original-retry",[]{},true);
+    test("suspended-call-clock",[]{advanceCallClock=true;},true);
+    test("entry-before-call-conflicting-button",[]{g_sgTask.retryEntryFileTime=originalIntent;injectStage="before-call-clock";injectAction="conflicting-button";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("entry-before-call-duplicate-button",[]{g_sgTask.retryEntryFileTime=originalIntent;injectStage="before-call-clock";injectAction="duplicate-button";},true);
+    test("unexpected-final-conflicting-button",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;g_sgTask.retryEntryFileTime=originalIntent;injectStage="shared-read-after-button-action";injectAction="conflicting-button";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("unexpected-final-duplicate-button",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;g_sgTask.retryEntryFileTime=originalIntent;injectStage="shared-read-after-button-action";injectAction="duplicate-button";},true);
+    test("before-call-clock-button",[]{injectStage="before-call-clock";injectAction="human";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("before-call-clock-suspend",[]{injectStage="before-call-clock";injectAction="pending";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("before-call-clock-entry",[]{injectStage="before-call-clock";injectAction="record-successor-506";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("before-call-clock-entry-with-cutoff",[]{g_sgTask.retryEntryFileTime=originalIntent;injectStage="before-call-clock";injectAction="record-successor-506";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("before-call-clock-same-entry",[]{injectStage="before-call-clock";injectAction="record-same-506";},true);
     test("resuming-original-retry",[]{g_powerLifecycle=PowerLifecycle::Resuming;},true);
     test("ready-original-retry",[]{g_powerLifecycle=PowerLifecycle::Ready;hardwareGate=true;},true);
     test("pending-before-helper",[]{ingress(PBT_APMSUSPEND);},false);
@@ -318,6 +386,15 @@ int main(int argc,char** argv){
     test("unexpected-wake-final-shared-read-source-roundtrip",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;injectStage="shared-read-after-button-action";injectAction="ac-dc-roundtrip";},false);
     test("timeout-final-shared-read-switches-to-dc-hibernate",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;sleepPlanDc=2;injectStage="shared-read-after-button-action";injectAction="switch-to-dc";},false);
     test("final-shared-read-same-source-sample-keeps-retry",[]{injectStage="shared-read-after-button-action";injectAction="same-source-sample";},true);
+    test("entry-final-capabilities-switches-to-dc-hibernate",[]{sleepPlanDc=2;injectStage="final-capabilities";injectAction="switch-to-dc";},false);
+    test("timeout-final-capabilities-source-roundtrip",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;injectStage="final-capabilities";injectAction="ac-dc-roundtrip";},false);
+    test("final-capabilities-same-source-sample-keeps-retry",[]{injectStage="final-capabilities";injectAction="same-source-sample";},true);
+    test("entry-final-capabilities-edits-active-button-to-hibernate",[]{injectStage="final-capabilities";injectAction="edit-ac-button";},false);
+    test("entry-second-route-capability-read-edits-button-to-hibernate",[]{
+        injectStage="second-route-capability-read";injectAction="edit-ac-button";
+    },false);
+    test("unexpected-wake-final-capabilities-replaces-active-plan",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;injectStage="final-capabilities";injectAction="hibernate-plan";},false);
+    test("timeout-final-capabilities-edits-active-button-to-hibernate",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;injectStage="final-capabilities";injectAction="edit-ac-button";},false);
     test("entry-final-shared-read-replaces-sleep-plan",[]{injectStage="shared-read-after-button-action";injectAction="hibernate-plan";},false);
     test("unexpected-wake-final-shared-read-edits-button-action",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;injectStage="shared-read-after-button-action";injectAction="edit-ac-button";},false);
     test("timeout-final-shared-read-replaces-sleep-plan",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;injectStage="shared-read-after-button-action";injectAction="hibernate-plan";},false);
@@ -327,6 +404,10 @@ int main(int argc,char** argv){
     test("kernel-reentry-during-final-action-recheck",[]{g_entryFailureExpanded=true;g_entryFailureInterruptedAt=originalIntent+10;injectStage="entry-final-action-recheck";injectAction="kernel-reentry";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
     test("unexpected-wake-evidence-replaced-during-final-action-recheck",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;injectStage="entry-final-action-recheck";injectAction="wake-evidence-replaced";},false);
     test("entry-final-shared-read-records-successor-506",[]{g_sgTask.retryEntryFileTime=originalIntent;injectStage="shared-read-after-button-action";injectAction="record-successor-506";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("entry-final-quick-clock-records-successor-506",[]{g_entryFailureExpanded=true;g_entryFailureQuickDeadline=nowFile+1000;g_sgTask.retryEntryFileTime=originalIntent;injectStage="entry-final-quick-clock";injectAction="record-successor-506";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("entry-final-quick-clock-disables-entry-retry",[]{g_entryFailureExpanded=true;g_entryFailureQuickDeadline=nowFile+1000;injectStage="entry-final-quick-clock";injectAction="disable-entry-retry";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("entry-final-quick-clock-switches-to-dc-hibernate",[]{g_entryFailureExpanded=true;g_entryFailureQuickDeadline=nowFile+1000;sleepPlanDc=2;injectStage="entry-final-quick-clock";injectAction="switch-to-dc";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("entry-final-quick-clock-records-same-506",[]{g_entryFailureExpanded=true;g_entryFailureQuickDeadline=nowFile+1000;g_sgTask.retryEntryFileTime=originalIntent;injectStage="entry-final-quick-clock";injectAction="record-same-506";},true);
     test("unexpected-wake-final-shared-read-records-successor-506",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;g_sgTask.retryEntryFileTime=originalIntent;injectStage="shared-read-after-button-action";injectAction="record-successor-506";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
     test("entry-same-original-506-keeps-retry",[]{g_sgTask.retryEntryFileTime=originalIntent;injectStage="shared-read-after-button-action";injectAction="record-same-506";},true);
     test("entry-no-cutoff-retains-published-506-veto",[]{injectStage="shared-read-after-button-action";injectAction="publish-successor-506";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
@@ -345,6 +426,12 @@ int main(int argc,char** argv){
     test("original-generation-veto",[]{injectStage="sleep-request-dispatch";injectAction="generation";},false);
     test("original-kind-veto",[]{injectStage="sleep-request-dispatch";injectAction="kind";},false);
     test("timeout-nonready-retry",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;},true);
+    test("timeout-window-expires-during-preflight-clock",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;injectStage="preflight-clock";injectAction="timeout-window-expired";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("timeout-window-last-tick-during-preflight-clock",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;injectStage="preflight-clock";injectAction="timeout-window-last-tick";},true,false,1,ExpectedRoute{ERROR_SUCCESS,{ERROR_SUCCESS}});
+    test("timeout-human-wake-during-preflight-clock",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;injectStage="preflight-clock";injectAction="human";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("timeout-power-source-changes-during-preflight-clock",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;sleepPlanDc=2;injectStage="preflight-clock";injectAction="switch-to-dc";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("timeout-resume-phase-during-preflight-clock",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;injectStage="preflight-clock";injectAction="resume-phase";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
+    test("timeout-diagnostic-during-preflight-clock",[]{g_sgTask.retryKind=SgRetryKind::SleepTimeout;injectStage="preflight-clock";injectAction="diagnostic";},true,false,1,ExpectedRoute{ERROR_SUCCESS,{ERROR_SUCCESS}});
     test("unexpected-wake-nonready-retry",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;},true);
     test("staged-nonready-retry",[]{},true,true);
     test("new-notification-between-original-fallbacks",[]{unsupportedFirst=true;injectStage="api-return";injectAction="pending";},false,false,1);
@@ -360,7 +447,18 @@ int main(int argc,char** argv){
     test("route-api-rejected-with-cancel-code",[]{suspendError=ERROR_CANCELLED;},false,false,1,ExpectedRoute{ERROR_CANCELLED,{ERROR_CANCELLED}});
     test("route-api-accepted-pending",[]{},true,false,1,ExpectedRoute{ERROR_SUCCESS,{ERROR_SUCCESS}});
     test("route-fallback-rejected-then-accepted",[]{unsupportedFirst=true;},true,false,2,ExpectedRoute{ERROR_SUCCESS,{ERROR_NOT_SUPPORTED,ERROR_SUCCESS}});
+    test("fallback-original-button",[]{unsupportedFirst=true;injectStage="api-return";injectAction="original-button";},
+         false,false,1,ExpectedRoute{ERROR_CANCELLED,{ERROR_NOT_SUPPORTED,std::nullopt}});
+    test("fallback-same-time-button",[]{unsupportedFirst=true;injectStage="api-return";injectAction="same-time-button";},
+         false,false,1,ExpectedRoute{ERROR_CANCELLED,{ERROR_NOT_SUPPORTED,std::nullopt}});
+    test("fallback-prior-button",[]{unsupportedFirst=true;injectStage="api-return";injectAction="prior-button";},
+         true,false,2,ExpectedRoute{ERROR_SUCCESS,{ERROR_NOT_SUPPORTED,ERROR_SUCCESS}});
     test("route-fallback-rejected-then-cancelled-before-call",[]{unsupportedFirst=true;injectStage="api-return";injectAction="pending";},false,false,1,ExpectedRoute{ERROR_CANCELLED,{ERROR_NOT_SUPPORTED,std::nullopt}});
+    test("manual-wake-after-rejected-route-vetoes-fallback",[]{
+        unsupportedFirst=true;
+        injectStage="api-return";
+        injectAction="human";
+    },false,false,1,ExpectedRoute{ERROR_CANCELLED,{ERROR_NOT_SUPPORTED,std::nullopt}});
     test("called-rejection-without-win32-code",[]{suspendError=ERROR_SUCCESS;},false,false,1,ExpectedRoute{ERROR_GEN_FAILURE,{ERROR_SUCCESS}});
     test("api-return-after-public-generation-changed",[]{suspendError=ERROR_ACCESS_DENIED;injectStage="api-return";injectAction="generation";},false,false,1,ExpectedRoute{ERROR_ACCESS_DENIED,{ERROR_ACCESS_DENIED}});
     test("api-return-after-new-physical-intent",[]{injectStage="api-return";injectAction="new-intent";},true,false,1,ExpectedRoute{ERROR_SUCCESS,{ERROR_SUCCESS}});

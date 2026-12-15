@@ -1,0 +1,83 @@
+#include <windows.h>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include "json.hpp"
+#include "sleep_power_revocation.h"
+
+using json=nlohmann::json;
+using namespace ymcc::sleeppower;
+using IpcFn=std::function<json(const json&)>;
+enum class RtssOverlayOperation { None, Exclusions, Start, Prepare, Load, Visibility };
+struct PowerWriteAdmissionRejected : std::runtime_error { using std::runtime_error::runtime_error; };
+static SharedPowerV1 snapshot;
+static RevocationMirrors mirrors;
+static std::atomic<bool> g_exitRequested=false;
+static bool changeInOperation=false, changeInOwner=false, historicalReply=false, invalidOwner=false;
+static unsigned calls=0, writes=0, remoteCalls=0;
+static int __cdecl readPower(SharedPowerV1* out,std::uint32_t){*out=snapshot;return 1;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& out){return capturePower(readPower,out);}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return powerCurrent(readPower,value);}
+static bool captureTdpPowerPublication(const json& args,SharedPowerV1& out){return captureSharedPowerLifecycle(out)&&args.at("revision")==out.publicationRevision;}
+static auto observeSharedPowerRevocation(const SharedPowerV1& value){return mirrors.observe(readPower,value);}
+static std::function<bool()> rtssBootOwnerCheck(const json& args){
+    if(!args.value("boot",false))return {};
+    return []{if(changeInOwner)++snapshot.publicationRevision;return !invalidOwner;};
+}
+struct NativeRtssOverlayPower {
+    void* transport;
+    SharedPowerV1 original;
+    std::shared_ptr<const RevocationMirrors::Registration> ingress;
+    std::function<bool()> owner;
+};
+static void* sharedNativeRemotePowerTransport(){return nullptr;}
+static std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
+namespace ymcc::rtssconfigevidence {
+enum class Stage { Exclusions, Start, Prepare, Load, OsdOn, OsdOff };
+struct Recorder { void note(Stage,const json&,ULONGLONG,const std::string&){} };
+static Recorder& replies(){static Recorder value;return value;}
+}
+static json operation(const std::function<bool()>& current,const NativeRtssOverlayPower* remote=nullptr){
+    ++calls;
+    if(changeInOperation)++snapshot.publicationRevision;
+    if(remote&&remote->owner())++remoteCalls;
+    if(current())++writes;
+    return {{"ok",true},{"bridgeRequestSent",historicalReply}};
+}
+static json nativeRtssPrepareExclusions(const std::wstring&,const std::function<bool()>& current){return operation(current);}
+static json nativeRtssStart(const std::wstring&,const std::function<bool()>& current){return operation(current);}
+static json nativeRtssPrepareOverlay(const std::wstring&,const std::wstring&,const std::function<bool()>& current,bool){return operation(current);}
+static json nativeRtssLoadOverlay(const std::wstring&,const std::string&,const std::function<bool()>& current,const NativeRtssOverlayPower* remote){return operation(current,remote);}
+static json nativeRtssSetOsdVisible(const std::wstring&,bool,const std::function<bool()>& current,const NativeRtssOverlayPower* remote){return operation(current,remote);}
+
+/* EXACT_MAIN_BINDER */
+
+static bool rejected(const IpcFn& invoke,const json& args){
+    try{invoke(args);return false;}catch(const PowerWriteAdmissionRejected& error){return std::string(error.what())=="RTSS_OVERLAY_POWER_EXPIRED";}
+}
+int main(){
+    snapshot.generation=2;snapshot.flags=kKnown|kHardwareAllowed;snapshot.publicationRevision=7;
+    const auto request=[](bool boot=true){return json{{"boot",boot},{"revision",snapshot.publicationRevision},{"visible",true}};};
+    const auto run=[](RtssOverlayOperation kind,const json& args){return bindRtssOverlayRequest(kind,args)(args);};
+    auto args=request();
+    assert(run(RtssOverlayOperation::Visibility,args).at("ok")==true&&writes==1&&remoteCalls==1);
+    const auto queued=bindRtssOverlayRequest(RtssOverlayOperation::Start,args);
+    ++snapshot.publicationRevision;
+    assert(rejected(queued,args)&&calls==1);
+    args=request();changeInOwner=true;
+    assert(rejected(bindRtssOverlayRequest(RtssOverlayOperation::Start,args),args)&&calls==1);
+    changeInOwner=false;changeInOperation=true;
+    for(auto kind:{RtssOverlayOperation::Start,RtssOverlayOperation::Exclusions,RtssOverlayOperation::Prepare,RtssOverlayOperation::Load,RtssOverlayOperation::Visibility}){
+        args=request();assert(rejected(bindRtssOverlayRequest(kind,args),args)&&writes==1&&remoteCalls==1);
+    }
+    historicalReply=true;
+    const auto reply=run(RtssOverlayOperation::Load,request());
+    assert(reply.at("ok")==false&&reply.at("bridgeRequestSent")==true&&reply.at("errorCode")=="RTSS_OVERLAY_POWER_EXPIRED");
+    assert(writes==1&&remoteCalls==1);
+    historicalReply=false;
+    assert(run(RtssOverlayOperation::Visibility,request(false)).at("ok")==true&&writes==2&&remoteCalls==2);
+    changeInOperation=false;args=request();
+    const auto revoked=bindRtssOverlayRequest(RtssOverlayOperation::Start,args);mirrors.revoke();
+    assert(rejected(revoked,args)&&writes==2);
+    std::cout<<"PASS: 11 RTSS binding cases\n";
+}

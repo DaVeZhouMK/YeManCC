@@ -24,7 +24,7 @@ $D = Get-SimDefaults
 $testPowerShell = Join-Path $PSHOME 'pwsh.exe'
 if(-not (Test-Path -LiteralPath $testPowerShell -PathType Leaf)){throw 'This test suite requires the current PowerShell 7 runtime'}
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'tool-gate' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = New-SimSuiteOutputDirectory $OutDir
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 # the frozen pre-fix revision is discovered, not hardcoded: newest prewrite-*\domains\sleep\sleep_domain.ps1
 $frozen = ''
@@ -77,15 +77,14 @@ function Invoke-Tool {
     return [ordered]@{ exitCode = $null; timeout = $false; launchFailed = $true; output = ''; error = $_.Exception.Message; seq = $seq }
   }
   $code = $LASTEXITCODE
-  [IO.File]::WriteAllText($outFile, $merged, [Text.UTF8Encoding]::new($false))
+  Write-SimNewEvidenceText $outFile $merged
   return [ordered]@{ exitCode = $code; timeout = $false; launchFailed = $false; output = $merged; error = ''; seq = $seq }
 }
 
 function Start-Stub {
   param([int]$Port, [string]$State)
   $log = Join-Path $OutDir "stub-$State-$stamp.jsonl"
-  if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
-  $p = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', (Join-Path $testsDir 'stub_host.ps1'), '-Port', "$Port", '-State', $State, '-LogPath', $log) -PassThru -WindowStyle Hidden
+  $p = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', ('"{0}"' -f (Join-Path $testsDir 'stub_host.ps1')), '-Port', "$Port", '-State', $State, '-LogPath', ('"{0}"' -f $log)) -PassThru -WindowStyle Hidden
   for ($i = 0; $i -lt 40; $i++) {
     if (Test-SimPort $Port) { break }
     Start-Sleep -Milliseconds 250
@@ -154,8 +153,8 @@ foreach ($case in @(@{ id = 'T7'; state = 'gate-open'; label = 'hardware gate OP
                     @{ id = 'T8'; state = 'gate-unknown'; label = 'hardware gate UNKNOWN (field absent)' })) {
   $port = 8871
   $stub = Start-Stub -Port $port -State $case.state
-  $tokenFile = Join-Path $OutDir "stub-token-$stamp.session"
-  [IO.File]::WriteAllText($tokenFile, ([guid]::NewGuid().ToString('N')), [Text.UTF8Encoding]::new($false))
+  $tokenFile = Join-Path $OutDir "stub-token-$($case.id)-$stamp.session"
+  Write-SimNewEvidenceText $tokenFile ([guid]::NewGuid().ToString('N'))
   $res = Invoke-Tool -ScriptPath (Join-Path $simRoot 'domains\sleep\sleep_domain.ps1') -ToolArgs @('-Mode', 'forms', '-Attach', '-AcknowledgeAttachRestart', '-Port', "$port", '-SessionTokenPath', $tokenFile, '-EvidenceDir', (Join-Path $OutDir 'gate-evidence'))
   $posts = Get-StubPostCount $stub.log
   Stop-Stub $stub
@@ -168,14 +167,14 @@ foreach ($case in @(@{ id = 'T7'; state = 'gate-open'; label = 'hardware gate OP
 $portSafe = 8872
 $stubSafe = Start-Stub -Port $portSafe -State 'gate-safe'
 $tokenFile2 = Join-Path $OutDir "stub-token-safe-$stamp.session"
-[IO.File]::WriteAllText($tokenFile2, ([guid]::NewGuid().ToString('N')), [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $tokenFile2 ([guid]::NewGuid().ToString('N'))
 $gateSafe = Test-SimActionGate -Base "http://127.0.0.1:$portSafe" -Token 'x' -Kind 'external'
 Stop-Stub $stubSafe
 Add-Case 'T9' 'gate-safe control: masked state read allows actions' ([bool]$gateSafe.allowed) 'allowed=true' ("allowed={0} reason={1}" -f $gateSafe.allowed, $gateSafe.reason) 'control'
 
 # ---------------------------------------------------------------- T10: historical log hit (SIM-4)
 $logPath = Join-Path $OutDir "hist-$stamp.log"
-[IO.File]::WriteAllText($logPath, "old line generation=111 suspend accepted`n", [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $logPath "old line generation=111 suspend accepted`n"
 $snap = Get-SimLogSnapshot -Paths @($logPath)
 $hist = Get-SimLogMatchesSince -Path $logPath -FromOffset $snap.files[$logPath].length -Pattern 'suspend' -ExpectedMarkers @('111') -RequireMarker
 [IO.File]::AppendAllText($logPath, "fresh line generation=222 suspend accepted`n", [Text.UTF8Encoding]::new($false))
@@ -232,7 +231,7 @@ $report = [ordered]@{
   TOOL_GATE = $verdict
 }
 $jsonPath = Join-Path $OutDir ("tool-gate-$stamp.json")
-[IO.File]::WriteAllText($jsonPath, ($report | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $jsonPath ($report | ConvertTo-Json -Depth 8)
 Write-Host ''
 Write-Host ("cases={0} failed={1}" -f @($script:Cases).Count, $failed.Count) -ForegroundColor $(if ($failed.Count) { 'Red' } else { 'Green' })
 Write-Host ("TOOL_GATE={0}" -f $verdict) -ForegroundColor $(if ($verdict -eq 'PASS') { 'Green' } else { 'Red' })

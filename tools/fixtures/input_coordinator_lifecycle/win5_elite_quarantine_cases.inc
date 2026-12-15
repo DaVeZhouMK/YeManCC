@@ -11,7 +11,6 @@ static void fullPipeWin5EliteQuarantineCase(){
  const auto birthSpawns=fullPipeSpawnCount;
  fullPipeFault="output-stop-once";
  startFirst(2,"elite");
- fixtureWin5OriginalOnEdge();
  const auto oldTicket=g_virtualStartProtection.view(startProtectionClock).requestId;
  const auto oldEpoch=g_inputHostEpoch;
  const auto oldRun=g_inputHostRunId;
@@ -36,7 +35,9 @@ static void fullPipeWin5EliteQuarantineCase(){
  const auto commit=[&](const json& before,const json& next){
   require(writeTarget(before,next).value("ok",false),"Win5 user intent is admitted by the original settings writer");
   inputCaptureRefreshRealStickSettings(true);
-  fixtureWin5OriginalOnEdge();
+  require(g_realStickTest.virtualTargetEnabled==(next["input"]["outputTarget"]["persona"]!="disabled"),
+      "effective settings apply without a synthetic gamepad callback");
+  if(g_realStickTest.virtualTargetEnabled)fullPipeConfirmInactiveDesktopMouse();
  };
 
  const auto oldOn=document(),off=targetDocument("disabled",revision(oldOn));

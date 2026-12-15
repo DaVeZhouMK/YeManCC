@@ -24,6 +24,11 @@ function check(label:string,fn:()=>void){fn();checks++;console.log('PASS '+label
 const flush=async()=>{for(let i=0;i<30;i++)await Promise.resolve();};
 await m.ensureUpdateManager();const task=m.prepareUpdate({background:true});await flush();
 await m.probeBackgroundSuccessor(power);
+check('successor manifest carries the same original scope and publication as the target write',()=>{
+ const request=calls.find(call=>call.cmd==='app.checkUpdate');
+ assert.deepEqual(request?.args.powerScope,power.wire.powerScope);
+ assert.equal(request?.args.powerPublicationRevision,power.wire.powerPublicationRevision);
+});
 check('successor hint is durable before cancelling an incomplete old version',()=>{assert.equal(hints[0].args.version,B.version);assert.deepEqual(hints[0].args.powerScope,power.wire.powerScope);assert.equal(hints[0].args.powerPublicationRevision,19);assert.ok(calls.indexOf(hints[0])<calls.findIndex(x=>x.cmd==='app.cancelUpdateDownload'));assert.equal(downloads.length,1);});
 manifest=C;await m.probeBackgroundSuccessor(power);
 check('several releases arriving during cancellation collapse to the newest target',()=>{assert.equal(hints[1].args.version,C.version);assert.equal(downloads.length,1);});
@@ -110,7 +115,15 @@ check('same-scope metadata change does not invalidate the already started downlo
 assert.equal(await fresh,true);
 m.updateInfo.value=A;Object.assign(m.updateSnapshot,{phase:'available',stage:'download'});
 const staleOnly=m.prepareUpdate({background:true});await flush();const stale=downloads.at(-1)!;
+const progress=(patch:Record<string,unknown>)=>receive({data:{event:'update.progress',data:{operationId:stale.args.operationId,...patch}}});
+progress({phase:'downloading',downloadedBytes:1024,percent:25});
+check('current owned download can publish progress',()=>assert.equal(m.updateSnapshot.downloadedBytes,1024));
 publish(3,2,5,false);publish(3,2,6);await flush();
+progress({phase:'failed',downloadedBytes:2048,error:'old scope terminal frame',downloadActive:false});
+check('retired unsolicited progress cannot overwrite bytes or report failure during successor Ready',()=>{
+ assert.equal(m.updateSnapshot.phase,'downloading');assert.equal(m.updateSnapshot.downloadedBytes,1024);assert.equal(m.updateSnapshot.error,'');
+ assert.equal(m.prepareUpdate({background:true}),staleOnly,'retired event does not release the native owner');
+});
 receive({data:{event:'update.progress',data:{operationId:stale.args.operationId,phase:'downloaded',stage:'install',version:A.version,sha256:A.sha256,background:true,percent:100}}});
 check('an old transfer cannot publish Ready even without a successor',()=>assert.equal(m.updateSnapshot.phase,'downloading'));
 response(stale.id,'verified A before suspend');assert.equal(await staleOnly,false);

@@ -65,7 +65,23 @@ for(const [name,packet,at]of [['extended HW deadline',{...p.hardwareWait,fpsVali
 check('frame deadline cannot be extended by transport',()=>assert.equal(m.presentedFrameTime({...p.hardwareNext,frameTimeValidUntil:n+8500}),null));
 check('orphan FPS deadline cannot masquerade as a legacy packet',()=>assert.equal(m.fpsDisplayFresh({ts:n+1000,pid:77,fps:120,fpsValidUntil:n+9000},n+1000,false),false));
 check('orphan FPS period cannot masquerade as a legacy packet',()=>assert.equal(m.fpsDisplayFresh({ts:n+1000,pid:77,fps:120,fpsPollPeriodMs:3000},n+1000,false),false));
-check('orphan low period is rejected by the actual payload parser/model',()=>{const v=admit({ts:n+1000,pid:77,fps:120,fps1:88,fps1PollPeriodMs:3000},n+1000);assert.equal(m.hudFromUniformSnapshot(v,n+1000).values.fps1,null)});
+check('orphan low period cannot provide a fresh LOW observation', () => {
+  const at = n + 1000;
+  const view = admit({ts: at, pid: 77, fps: 120, fps1: 88, fps1PollPeriodMs: 3000}, at);
+  assert.equal(view?.fps?.fps1PollPeriodMs, 3000);
+  assert.equal(m.fps1DisplayFresh(view.fps, at, false, view.collectedAt), false);
+  assert.equal(m.hudMetricAvailable(m.hudFromUniformSnapshot(view, at), 'fps1'), false);
+});
+check('orphan low period cannot display LOW on an admitted main FPS payload', () => {
+  const at = n + 3100;
+  const packet = {...p.hardwareWait, fps1Source: undefined, fps1ObservedAt: undefined,
+    fps1ValidUntil: undefined, fps1PollPeriodMs: 3000};
+  const view = admit(packet, at);
+  assert.equal(view.fps.fps1PollPeriodMs, 3000);
+  const hud = m.hudFromUniformSnapshot(view, at);
+  assert.equal(hud.values.fps, 120);
+  assert.equal(hud.values.fps1, null);
+});
 if(!browserMode){
   console.log(JSON.stringify({ok:true,input:current?'current Native compilation':'pinned historical Native receipt',
     nativeChecks:current?native.checks.length:'NOT_RUN',modelChecks:checks.length,browser:'NOT_RUN'}));

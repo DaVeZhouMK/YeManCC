@@ -171,6 +171,7 @@ struct Control {
     std::optional<StartupLogGap> startupLogGap; // mx; latest unbound Startup only.
     std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> gameLogNotice;
     unsigned long long sequence=0,observationSequence=0;std::uint64_t latestPower=0,deferredWake=0,capacityDeferredWake=0;
+    std::uint64_t runningLossWakeRelay=0; // One queue nudge per current deferred wake, under mx.
     Identity observedTarget{},observedSteam{};unsigned long long observedRules=0;
     bool targetObserved=false,steamObserved=false,bindingQualified=false;
     std::shared_ptr<SleepSteamRecovery::CaptureRequest> boundSleepRequest;
@@ -412,7 +413,7 @@ static ymcc::steamOriginal::WakeProof wakeProof(unsigned long long generation,un
     proof.observedGeneration=observed.generation;proof.observedEpoch=observed.configEpoch;
     proof.requestedGeneration=observed.requestGeneration;proof.requested=observed.uiWakeRequested;
     proof.eventFileTime=observed.eventFileTime;proof.observedBoundaryFileTime=observed.boundaryFileTime;
-    proof.eventId=observed.eventId;proof.latestEntryEpoch=nativeWake.kernelSleepEntry.configEpoch;
+    proof.latestEntryEpoch=nativeWake.kernelSleepEntry.configEpoch;
     proof.latestEntryFileTime=nativeWake.kernelSleepEntry.eventFileTime;
     proof.admitted=admission.value("status",std::string{})=="admitted";
     proof.confirmed=ymcc::sleeprecovery::flag(admission,"kernelWakeConfirmed");
@@ -424,6 +425,7 @@ static ymcc::steamOriginal::WakeProof wakeProof(unsigned long long generation,un
         return it!=admission.end()&&it->is_string()&&ymcc::sleepsteam::unsignedDecimal(it->get<std::string>(),value);};
     if(!decimalField("eventFileTime",proof.admissionFileTime)||!decimalField("boundaryFileTime",proof.boundaryFileTime))return {};
     const auto source=admission.value("source",std::string{});
+    proof.eventId=observed.eventForAdmission(generation,source=="kernel-power-507-reason-1");
     proof.sourceMatched=(proof.eventId==507&&source=="kernel-power-507-reason-1")||
         (proof.eventId==107&&source=="kernel-power-107-target-5");
     return g_sleepRecoveryAutoConfigEpoch.load()==epoch&&proof.valid(generation,epoch,sgNowFileTime())?
@@ -457,10 +459,11 @@ static ymcc::steamOriginal::LegacyWakeProof legacyWakeProof(unsigned long long g
         if(proof.sourceMatched)proof.completedEventFileTime=nativeWake.completedResume.eventFileTime;
     }else if(ymcc::sleeprecovery::flag(admission,"kernelWakeConfirmed")&&ymcc::sleeprecovery::flag(admission,"proofFresh")){
         const auto& observed=nativeWake.kernelWake;
+        const auto eventId=observed.eventForAdmission(generation,source=="kernel-power-507-reason-1");
         proof.sourceMatched=decimalField("eventFileTime",proof.eventFileTime)&&observed.configEpoch==epoch&&
             observed.eventFileTime==proof.eventFileTime&&observed.requestGeneration==generation&&observed.uiWakeRequested&&
-            ((observed.eventId==507&&source=="kernel-power-507-reason-1")||
-             (observed.eventId==107&&source=="kernel-power-107-target-5"));
+            ((eventId==507&&source=="kernel-power-507-reason-1")||
+             (eventId==107&&source=="kernel-power-107-target-5"));
     }
     if(nativeWake.kernelSleepEntry.configEpoch==epoch)
         proof.latestEntryFileTime=nativeWake.kernelSleepEntry.eventFileTime;
@@ -712,11 +715,15 @@ static void armStartupFreshCompletion(const std::shared_ptr<Control>& c,const st
     }
 }
 
-static void enqueue(const std::shared_ptr<Control>& c,Trigger kind,unsigned long long generation=0){
+static void enqueue(const std::shared_ptr<Control>& c,Trigger kind,unsigned long long generation=0,
+    bool fromRunningLoss=false){
     if(!c)return;
     const auto isPower=[](Trigger trigger){return trigger==Trigger::Wake||trigger==Trigger::SuspendCapture;};
     CommandRetirement retiredCommand;
     {std::lock_guard<std::mutex> lock(c->mx);if(c->stop)return;
+        if(fromRunningLoss&&(kind!=Trigger::Wake||!generation||c->latestPower!=generation||
+            c->deferredWake!=generation||c->runningLossWakeRelay==generation||c->active.load()||
+            c->sequence==ULLONG_MAX))return;
         if(isPower(kind)){
             if(!generation||generation<c->latestPower)return;
             c->latestPower=generation;
@@ -731,7 +738,12 @@ static void enqueue(const std::shared_ptr<Control>& c,Trigger kind,unsigned long
                 if(isPower(item.kind)&&item.generation<generation){obsolete=i;break;}
             }
             if(obsolete==count){
-                if(kind==Trigger::Wake)c->capacityDeferredWake=generation;
+                if(kind==Trigger::Wake){
+                    c->capacityDeferredWake=generation;
+                    // The freed slot will carry the original Wake. Coalesce
+                    // duplicate loss hints while it waits, just as when queued.
+                    if(fromRunningLoss)c->runningLossWakeRelay=generation;
+                }
                 return;
             }
         }
@@ -749,6 +761,7 @@ static void enqueue(const std::shared_ptr<Control>& c,Trigger kind,unsigned long
             c->pending.back()=std::move(next);
         }
         if(kind==Trigger::Wake)c->capacityDeferredWake=0;
+        if(fromRunningLoss)c->runningLossWakeRelay=generation;
         if(c->observationSequence!=ULLONG_MAX)++c->observationSequence;
     }c->cv.notify_all();if(c->observationEvent)SetEvent(c->observationEvent.get());
 }
@@ -1101,7 +1114,12 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
         return;
     }
     if(pending.kind==Trigger::Wake&&(g_powerLifecycle.load()!=PowerLifecycle::Ready||!sharedSleepWakeClassified(pending.generation))){
-        {std::lock_guard<std::mutex> lock(c->mx);c->deferredWake=pending.generation;}
+        {
+            std::lock_guard<std::mutex> lock(c->mx);
+            // Tracking can return after the next wake has already registered.
+            if(c->stop||pending.generation!=c->latestPower)return;
+            c->deferredWake=pending.generation;
+        }
         publish(c,{{"phase","waiting-power-ready"},{"reason","wake-observed-before-power-commit"}});return;
     }
     const auto proof=pending.kind==Trigger::Wake&&!legacy?wakeProof(pending.generation,configEpoch):ymcc::steamOriginal::WakeProof{};
@@ -1802,44 +1820,108 @@ static void steamOriginalRecoveryGameLogChanged(std::shared_ptr<const ymcc::stea
 }
 // Advisory from one already completed ordinary Steam UI read. Native flags,
 // reference/record/roles, account and action rights are re-read by the worker.
-static void steamOriginalRecoveryRunningLost(DWORD gamePid,ULONGLONG gameBirth,DWORD steamPid,ULONGLONG steamBirth,
-    const std::string& gameId,std::uint32_t appid,ULONGLONG configEpoch,ULONGLONG rulesEpoch){
+// The result describes hint disposition only, never worker dispatch or repair.
+static const char* steamOriginalRecoveryRunningLost(DWORD gamePid,ULONGLONG gameBirth,DWORD steamPid,ULONGLONG steamBirth,
+    const std::string& gameId,std::uint32_t appid,ULONGLONG configEpoch,ULONGLONG rulesEpoch,ULONGLONG observedPower){
     try{
-        const auto c=SteamOriginalRecovery::current();if(!c||!c->enabled.load())return;
-        if(c->active.load()){steamOriginalRecoveryObserveHint();return;}
-        if(SteamOriginalRecovery::currentStartupContinuation(c))return;
+        // Steam UI may complete after the next wake with the same Steam and game processes.
+        if(!observedPower||currentPowerGeneration()!=observedPower||g_powerLifecycle.load()!=PowerLifecycle::Ready)return "power-changed";
+        const auto c=SteamOriginalRecovery::current();if(!c||!c->enabled.load())return "owner-unavailable";
+        if(c->active.load()){steamOriginalRecoveryObserveHint();return "active-observe-requested";}
+        if(SteamOriginalRecovery::currentStartupContinuation(c))return "startup-pending";
         if(!appid||gameId!=std::to_string((std::uint64_t(appid)<<32)|0x02000000ULL)||
             g_exitRequested.load()||!g_sleepRecoveryAutoEnabled.load()||g_powerLifecycle.load()!=PowerLifecycle::Ready||
-            !configEpoch||g_sleepRecoveryAutoConfigEpoch.load()!=configEpoch||!rulesEpoch||g_gameRulesEpoch.load()!=rulesEpoch)return;
+            !configEpoch||g_sleepRecoveryAutoConfigEpoch.load()!=configEpoch||!rulesEpoch||g_gameRulesEpoch.load()!=rulesEpoch)return "scope-refused";
         NativeGameSelectionReceipt selected;
-        if(!nativeValveReadCachedSelection(&selected)||!nativeValveSelectionCurrent(selected)||
-            selected.target.game.pid!=gamePid||selected.target.game.processCreated!=gameBirth||
-            selected.target.rulesEpoch!=rulesEpoch)return;
+        if(!nativeValveReadCachedSelection(&selected)||selected.powerGeneration!=observedPower||
+            !nativeValveSelectionCurrent(selected)||selected.target.game.pid!=gamePid||selected.target.game.processCreated!=gameBirth||
+            selected.target.rulesEpoch!=rulesEpoch)return "selection-changed";
         SteamOriginalRecovery::CommandRetirement retired;
-        {std::lock_guard<std::mutex> lock(c->mx);
-            if(c->stop||c->active.load()||!c->bindingQualified||c->sequence==ULLONG_MAX||
-                c->boundGame.pid!=gamePid||c->boundGame.birth!=gameBirth||
+        {std::unique_lock<std::mutex> lock(c->mx);
+            if(c->stop||c->sequence==ULLONG_MAX)return "owner-unavailable";
+            if(c->active.load())return "worker-busy";
+            if(currentPowerGeneration()!=observedPower||c->latestPower>observedPower)return "power-changed";
+            if(!c->bindingQualified||c->boundGame.pid!=gamePid||c->boundGame.birth!=gameBirth||
                 c->boundSteam.pid!=steamPid||c->boundSteam.birth!=steamBirth||
-                _wcsicmp(c->boundGame.path.c_str(),selected.target.game.path.c_str())!=0||
-                c->boundGameId!=gameId||c->boundAppId!=appid||
-                c->pending.size()>=16)return;
-            // observedPair reads only the exact Steam/game keys; no parent is invented.
-            const SteamOriginalRecovery::Scope scope{{},c->boundGame,c->boundSteam,rulesEpoch};
+                !std::equal(selected.target.game.path.begin(),selected.target.game.path.end(),
+                    c->boundGame.path.begin(),c->boundGame.path.end(),[](wchar_t observed,wchar_t canonical){
+                        return std::towlower(observed==L'/'?L'\\':observed)==canonical;
+                    })||
+                c->boundGameId!=gameId||c->boundAppId!=appid)return "binding-refused";
+            // Borrow the locked identities for deduplication. Only an admitted
+            // notice needs to own the paths after the queue lock is released.
             const ymcc::steamOriginal::Event event{ymcc::steamOriginal::Trigger::RunningLost,0,c->sequence+1};
-            if(c->legacyAdmission.observedPair(scope,event.trigger)&&c->admission.observedPair(scope,event.trigger))return;
+            if(c->legacyAdmission.observedPair(c->boundGame,c->boundSteam,event.trigger)&&
+                c->admission.observedPair(c->boundGame,c->boundSteam,event.trigger)){
+                const auto generation=selected.powerGeneration;
+                if(!generation||c->deferredWake!=generation||c->latestPower!=generation)return "no-deferred-wake";
+                if(c->runningLossWakeRelay==generation)return "relay-already-used";
+                lock.unlock();
+                if(currentPowerGeneration()!=generation||!sharedSleepWakeClassified(generation))return "wake-not-current";
+                // Shared Ready can precede admission. Do not spend the only
+                // relay (or reserve a full-queue slot) on that intermediate wake.
+                {
+                    std::lock_guard<std::mutex> powerLock(SleepRecoveryAuto::mx);
+                    const auto& state=SleepRecoveryAuto::state;
+                    const auto status=state.wakeAdmission.find("status");
+                    if(state.generation!=generation||state.configEpoch!=configEpoch)return "wake-not-current";
+                    if(status==state.wakeAdmission.end()||*status!="admitted")return "wake-not-admitted";
+                    if(!SleepRecoveryAuto::wakeOperationAllowedLocked(generation,configEpoch))return "wake-operation-refused";
+                }
+                // Either original route may have the only usable witness.
+                // Never retain it across the queue or substitute it for worker checks.
+                if(!SteamOriginalRecovery::wakeProof(generation,configEpoch).eventFileTime&&
+                    !SteamOriginalRecovery::legacyWakeProof(generation,configEpoch).eventFileTime)return "wake-proof-unavailable";
+                const auto original=SleepSteamRecovery::capturedFor(generation);
+                if(!original.request||original.game.pid!=gamePid||original.game.created!=gameBirth||
+                    original.client.pid!=steamPid||original.client.created!=steamBirth||
+                    !nativeValveSelectionCurrent(selected))return "capture-or-selection-changed";
+                // Requeue the existing Wake. The worker still checks the captured
+                // target, live proof and both admission ledgers before dispatch.
+                SteamOriginalRecovery::enqueue(c,ymcc::steamOriginal::Trigger::Wake,generation,true);
+                return "wake-relay-requested";
+            }
             if(c->runningLossNotice)SteamOriginalRecovery::retireRunningLossLocked(c,c->runningLossNotice->sequence);
-            if(c->runningLossNotice&&c->runningLossNotice->game==scope.game&&
-                c->runningLossNotice->steam==scope.steam&&c->runningLossNotice->gameId==gameId)return;
-            for(const auto& pending:c->pending)if(pending.kind==ymcc::steamOriginal::Trigger::RunningLost)return;
+            const auto queued=std::find_if(c->pending.begin(),c->pending.end(),[](const auto& pending){
+                return pending.kind==ymcc::steamOriginal::Trigger::RunningLost;
+            });
+            // runningLossCurrent also rejects a retired selection, configuration
+            // or rules within one wake. Never replace a continuation or let a
+            // delayed hint roll any of those versions back.
+            const auto& prior=c->runningLossNotice;
+            bool replaceQueued=false;
+            if(queued!=c->pending.end()&&prior&&queued->sequence==prior->sequence&&
+                !queued->startupFresh&&!queued->startupCommand){
+                const auto oldIdentity=prior->selection.target.identityGeneration;
+                const auto newIdentity=selected.target.identityGeneration;
+                replaceQueued=prior->powerGeneration<observedPower||
+                    (prior->powerGeneration==observedPower&&oldIdentity<=newIdentity&&
+                     prior->configEpoch<=configEpoch&&prior->rulesEpoch<=rulesEpoch&&
+                     (oldIdentity<newIdentity||prior->configEpoch<configEpoch||prior->rulesEpoch<rulesEpoch)&&
+                     g_sleepRecoveryAutoConfigEpoch.load()==configEpoch&&g_gameRulesEpoch.load()==rulesEpoch);
+            }
+            // Replacing a stale advisory needs no new slot. Ordinary hints
+            // still cannot displace unrelated work or reserve wake capacity.
+            if(!replaceQueued){
+                if(queued!=c->pending.end()||(prior&&prior->game==c->boundGame&&
+                    prior->steam==c->boundSteam&&prior->gameId==gameId))return "loss-pending";
+                if(c->pending.size()>=16)return "queue-full";
+            }
             SteamOriginalRecovery::RunningLossNotice notice{event.sequence,configEpoch,rulesEpoch,selected.powerGeneration,
                 c->boundGame,c->boundSteam,gameId,appid,std::move(selected)};
-            c->pending.push_back({ymcc::steamOriginal::Trigger::RunningLost,0,event.sequence});
+            SteamOriginalRecovery::Pending next{ymcc::steamOriginal::Trigger::RunningLost,0,event.sequence};
+            if(replaceQueued){
+                // Keep earlier power events ahead of the successor observation.
+                std::rotate(queued,queued+1,c->pending.end());
+                c->pending.back()=std::move(next);
+            }else c->pending.push_back(std::move(next));
             c->runningLossNotice=std::move(notice);c->sequence=event.sequence;
             SteamOriginalRecovery::cancelStartupFreshLocked(c,retired);
             if(c->observationSequence!=ULLONG_MAX)++c->observationSequence;
         }
         c->cv.notify_all();if(c->observationEvent)SetEvent(c->observationEvent.get());
-    }catch(...){ /* Optional hint cannot escape into the ordinary reader. */ }
+        return "loss-queued";
+    }catch(...){return "hint-exception";}
 }
 static void steamOriginalRecoveryBindingReady(){
     const auto c=SteamOriginalRecovery::current();if(!c)return;

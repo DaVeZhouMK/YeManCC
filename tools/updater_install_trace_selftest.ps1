@@ -89,6 +89,14 @@ function Run-Case([string]$scenario,[string]$expectedError,[string]$expectedRoll
     if ($success -or $scenario -ceq 'after-handshake-exit') {
         @{pid=200;phase='started';token=$handshakeToken} | ConvertTo-Json | Set-Content -LiteralPath $handshakePath
     }
+    if ($scenario -in 'wrong-case-token','wrong-child','stale-marker') {
+        $handshakeTimeoutSeconds=1
+        $candidate=@{pid=200;phase='started';token=$handshakeToken}
+        if ($scenario -eq 'wrong-case-token') { $candidate.token=$handshakeToken.ToUpperInvariant() }
+        if ($scenario -eq 'wrong-child') { $candidate.pid=201 }
+        if ($scenario -eq 'stale-marker') { $candidate.token='old-operation' }
+        $candidate | ConvertTo-Json | Set-Content -LiteralPath $handshakePath
+    }
     $lock=$null
     if ($scenario -eq 'blocked-write') {
         [IO.File]::WriteAllText($trace,'locked')
@@ -129,6 +137,9 @@ Run-Case 'launch-fails' 'startup-launch' 'succeeded' 'started'
 Run-Case 'early-exit' 'startup-exited' 'succeeded' 'started'
 Run-Case 'after-handshake-exit' 'startup-exited' 'succeeded' 'started'
 Run-Case 'timeout' 'handshake-timeout' 'succeeded' 'started'
+Run-Case 'wrong-case-token' 'handshake-timeout' 'succeeded' 'started'
+Run-Case 'wrong-child' 'handshake-timeout' 'succeeded' 'started'
+Run-Case 'stale-marker' 'handshake-timeout' 'succeeded' 'started'
 Run-Case 'blocked-child' 'handshake-timeout' 'blocked-child' 'not-attempted'
 Run-Case 'identity-missing' 'handshake-timeout' 'blocked-child' 'not-attempted'
 Run-Case 'stop-returned-live' 'handshake-timeout' 'blocked-child' 'not-attempted'
@@ -137,7 +148,7 @@ Run-Case 'rollback-fails' 'startup-exited' 'failed' 'not-attempted'
 Run-Case 'relaunch-fails' 'startup-exited' 'succeeded' 'failed'
 Run-Case 'parent-timeout' 'parent-exit-unconfirmed' 'not-required' 'not-attempted'
 Run-Case 'parent-invalid' 'parent-exit-unconfirmed' 'not-required' 'not-attempted'
-Write-Output 'PASS: 14 parent exit, startup, rollback and trace-write cases'
+Write-Output 'PASS: 17 parent exit, startup, rollback and trace-write cases'
 
 & {
     foreach ($name in @('Initialize-YmccModuleJournalJson','Assert-YmccRecoveryDepth','Assert-YmccRecoveryDocument',

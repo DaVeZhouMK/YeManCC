@@ -1,4 +1,5 @@
-import { fs, shell, settingsStore, type RunResult } from './api';
+import { fs, shell, settingsStore, type RunResult, type ShellIntentAdmission } from './api';
+import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 import { invoke } from './ipc';
 import { loadSettings, updateSettings } from './settingsRepository';
 import { assertBootPreferenceOwner, captureBootPreferenceWrite, rememberOrdinaryAppearancePreferences, type BootPreferenceWrite } from './bootModeGlobalPreferences';
@@ -41,17 +42,19 @@ interface UseRelease { ok: boolean; minimumHoldPending?: boolean; editorProtecte
 interface UseTicket { ok: boolean; token: string; pid: number; birth: string; backendPath: string; }
 type EnsureWake = 'completed' | 'canceled' | 'timeout';
 interface EnsureObservation { wake: Promise<EnsureWake>; close(): void; }
+type AppearancePower = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
 interface Dependencies {
+  captureObservationPower?(): AppearancePower | null;
   loadBootPreferences?(): Promise<Record<string, any>>;
-  rememberBootPreferences?(states: Partial<Record<AppearanceThemeName, boolean>>): Promise<void>;
+  rememberBootPreferences?(states: Partial<Record<AppearanceThemeName, boolean>>, power?: AppearancePower): Promise<void>;
   idlePolicy?(): Promise<IdlePolicy>;
-  beginUse?(options?: BootPreferenceWrite): Promise<UseTicket>;
-  ensureUse?(token: string, options?: BootPreferenceWrite): Promise<{ ok: boolean; completionEvent?: number }>;
+  beginUse?(options?: BootPreferenceWrite, power?: AppearancePower): Promise<UseTicket>;
+  ensureUse?(token: string, options?: BootPreferenceWrite, power?: AppearancePower): Promise<{ ok: boolean; completionEvent?: number }>;
   observeEnsure?(token: string): EnsureObservation;
   endUse?(token: string): Promise<UseRelease>;
   location(): Promise<{ directory: string }>;
   exists(path: string): Promise<boolean>;
-  run(program: string, args: string[], timeoutMs: number, options?: BootPreferenceWrite): Promise<RunResult>;
+  run(program: string, args: string[], timeoutMs: number, options?: BootPreferenceWrite, admission?: ShellIntentAdmission): Promise<RunResult>;
   hidden(program: string, args: string[]): Promise<{ ok: boolean }>;
   delay(ms: number): Promise<void>;
 }
@@ -92,9 +95,16 @@ export function createSteamAppearance(deps: Dependencies) {
   let useTicket: UseTicket | null = null;
   let scriptLocation: Promise<string> | undefined;
   const reconciled = new Set<string>();
-  type Operation = { write: BootPreferenceWrite; expired: boolean };
-  const captureOperation = (options: BootPreferenceWrite): Operation => ({ write: captureBootPreferenceWrite(options), expired: false });
+  type Operation = { write: BootPreferenceWrite; expired: boolean; power?: AppearancePower | null };
+  const captureOperation = (options: BootPreferenceWrite = {}): Operation => {
+    const write = captureBootPreferenceWrite(options);
+    return { write, expired: false, power: write.bootContext ? undefined : deps.captureObservationPower?.() };
+  };
+  function requirePower(power: Operation['power']): void {
+    if (power !== undefined && !power?.current()) throw new Error('电源状态已变化，请重新操作 Steam 外观');
+  }
   async function requireCurrent(operation?: Operation): Promise<void> {
+    requirePower(operation?.power);
     if (!operation?.write.bootContext) return;
     if (!operation.expired) {
       try {
@@ -106,13 +116,14 @@ export function createSteamAppearance(deps: Dependencies) {
     throw Error('BOOT_APPEARANCE_REQUEST_EXPIRED');
   }
   const owned = <T>(operation: Operation | undefined, work: () => Promise<T>, beforeWork?: () => void): Promise<T> => {
-    if (!operation?.write.bootContext) {
+    if (!operation?.write.bootContext && operation?.power === undefined) {
       beforeWork?.();
       return work();
     }
     return (async () => {
       await requireCurrent(operation);
       beforeWork?.();
+      requirePower(operation?.power);
       const result = await work();
       await requireCurrent(operation);
       return result;
@@ -123,14 +134,14 @@ export function createSteamAppearance(deps: Dependencies) {
     if (!['ordinary', 'boot-mode', 'runtime'].includes(origin)) throw new Error('外观写入来源无效');
     return origin;
   }
-  async function rememberPreference(result: AppearanceResult, states: Partial<Record<AppearanceThemeName, boolean>>, origin: string, targetId?: string): Promise<AppearanceResult> {
+  async function rememberPreference(result: AppearanceResult, states: Partial<Record<AppearanceThemeName, boolean>>, origin: string, targetId?: string, operation?: Operation): Promise<AppearanceResult> {
     if (origin !== 'ordinary' || !result.ok && result.saved !== true) return result;
     if (!result.snapshot || targetId && result.snapshot.targetId !== targetId ||
         Object.entries(states).some(([name, enabled]) => result.snapshot!.themes.find(row => row.name === name)?.configured !== enabled))
       return { ...result, ok: false, preferenceSaved: false, preferenceReason: '开机全局外观偏好未保存：外观保存回执与本次选择不符' };
     try {
       if (!deps.rememberBootPreferences) throw new Error('全局偏好保存入口不可用');
-      await deps.rememberBootPreferences(states);
+      await owned(operation, () => deps.rememberBootPreferences!(states, operation?.power ?? undefined));
       return { ...result, preferenceSaved: true };
     } catch (error) {
       return { ...result, preferenceSaved: false, preferenceReason: '开机全局外观偏好未保存：' + (error instanceof Error ? error.message : String(error)) };
@@ -168,7 +179,8 @@ export function createSteamAppearance(deps: Dependencies) {
       return;
     }
     await requireCurrent(operation);
-    const ticket = await deps.beginUse(operation?.write);
+    requirePower(operation?.power);
+    const ticket = await deps.beginUse(operation?.write, operation?.power ?? undefined);
     // Retain the exact ticket before the post-await check, so stale requests
     // still release their acquired lease through the ordinary finally path.
     useTicket = ticket;
@@ -185,8 +197,9 @@ export function createSteamAppearance(deps: Dependencies) {
       return dir + '\\steam-appearance.ps1';
     })().catch(error => { scriptLocation = undefined; throw error; });
   }
-  type Observation = { requireCurrent?: () => void; beforeDispatch?: (policy: IdlePolicy) => void };
+  type Observation = { requireCurrent?: () => void; beforeDispatch?: (policy: IdlePolicy) => void; power?: AppearancePower };
   const observedApplyRevisions = new WeakMap<AppearanceSnapshot, number>();
+  const observationPower = new WeakMap<AppearanceSnapshot, AppearancePower>();
   function applyRevision(policy: IdlePolicy | undefined, snapshot: AppearanceSnapshot) {
     const revision = policy?.automaticAppliedRevision;
     return validPolicy(policy) && policy.pid === snapshot.steamPid && policy.birth === snapshot.steamBirth &&
@@ -207,8 +220,7 @@ export function createSteamAppearance(deps: Dependencies) {
     observation?.requireCurrent?.();
     if (!policy?.supported || policy.sharedSteamReadProtocol !== 1 || !policy.processQuery || !/^Local\\YMCC\.CssInventory\.[a-f0-9]{32}$/.test(policy.processQuery))
       throw new Error('Steam 公共读取组件与外观脚本不配套，请完整更新 YMCC 和 PowerControl');
-    if (expectedUse && (useTicket !== expectedUse || policy.pid !== expectedUse.pid || policy.birth !== expectedUse.birth ||
-        ((action === 'Refresh' || action === 'ScopedRefresh' || action === 'ScopedApply' || action === 'ScopedReload') && !validPolicy(policy))))
+    if (expectedUse && (useTicket !== expectedUse || policy.pid !== expectedUse.pid || policy.birth !== expectedUse.birth || !validPolicy(policy)))
       throw new Error('Steam 会话已变化，未继续确认美化后台');
     args.push('-ProcessQuery', policy.processQuery, '-SessionPid', String(policy.pid), '-SessionBirth', policy.birth);
 
@@ -221,9 +233,19 @@ export function createSteamAppearance(deps: Dependencies) {
     const defaultTimeout = action === 'Status' ? 22000 : 45000;
     const output = await owned(operation, () => {
       observation?.beforeDispatch?.(policy);
+      observation?.requireCurrent?.();
+      const requestedTimeout = timeoutMs ? Math.min(defaultTimeout, timeoutMs) : defaultTimeout;
+      const wire = (observation?.power ?? operation?.power)?.wire;
+      if (wire) {
+        const [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence] = wire.powerScope;
+        return deps.run('powershell.exe', args, requestedTimeout, undefined, {
+          expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence,
+          expectedPowerPublicationRevision: wire.powerPublicationRevision,
+        });
+      }
       return operation?.write.bootContext
-        ? deps.run('powershell.exe', args, timeoutMs ? Math.min(defaultTimeout, timeoutMs) : defaultTimeout, operation.write)
-        : deps.run('powershell.exe', args, timeoutMs ? Math.min(defaultTimeout, timeoutMs) : defaultTimeout);
+        ? deps.run('powershell.exe', args, requestedTimeout, operation.write)
+        : deps.run('powershell.exe', args, requestedTimeout);
     }, observation?.requireCurrent);
     observation?.requireCurrent?.();
     let result: AppearanceResult;
@@ -252,11 +274,11 @@ export function createSteamAppearance(deps: Dependencies) {
     if (output.exitCode !== 0 && result.ok) throw new Error('外观控制执行失败');
     return result;
   }
-  async function read(operation?: Operation, singleWait = false, current?: () => boolean, beforeStatusDispatch?: () => void) {
+  async function read(operation?: Operation, singleWait = false, current?: () => boolean, beforeStatusDispatch?: () => void, power?: AppearancePower) {
     const requireObservation = current && (() => { if (!current()) throw new Error('Appearance observation retired'); });
     let statusPolicy: IdlePolicy | undefined;
     const observation: Observation | undefined = singleWait
-      ? { requireCurrent: requireObservation, beforeDispatch: policy => { statusPolicy = policy; beforeStatusDispatch?.(); } }
+      ? { requireCurrent: requireObservation, power, beforeDispatch: policy => { statusPolicy = policy; beforeStatusDispatch?.(); } }
       : requireObservation && { requireCurrent: requireObservation };
     // Only a legacy busy response needs the short shell retry on a UI read.
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -265,6 +287,7 @@ export function createSteamAppearance(deps: Dependencies) {
       requireObservation?.();
       if (result.ok && result.snapshot) {
         const snapshot = result.snapshot;
+        if (power) observationPower.set(snapshot, power);
         if (snapshot.steamRunning && snapshot.backendReady && snapshot.packOwned && !snapshot.packError &&
             (!snapshot.configuredMatchesBackend || snapshot.packRepairRequired || snapshot.backendReloadRequired)) {
           const revision = applyRevision(statusPolicy, snapshot);
@@ -295,14 +318,24 @@ export function createSteamAppearance(deps: Dependencies) {
   async function ensureReady(initial?: AppearanceSnapshot, operation?: Operation) {
     let snapshot = initial || await read(operation);
     if (!snapshot.steamRunning) return snapshot;
-    await useBackend(snapshot, operation);
+    const target = snapshot.targetId?.toLowerCase();
+    let identified = snapshot.steamPid !== undefined || snapshot.steamBirth !== undefined;
+    await useBackend(snapshot, operation, identified);
+    if (!useTicket) throw new Error('无法确认常驻美化后台');
+    const expectedUse = useTicket;
+    const requireStartupScope = (state: AppearanceSnapshot) => {
+      // Older helpers omit both identity fields. Never downgrade a known session.
+      identified ||= state.steamPid !== undefined || state.steamBirth !== undefined;
+      if (!state.steamRunning || identified && (state.steamPid !== expectedUse.pid || state.steamBirth !== expectedUse.birth))
+        throw new Error('Steam 会话已变化，请重新读取外观状态');
+      if (target && state.targetId?.toLowerCase() !== target) throw new Error('加载器主题目录已改变，请重新读取当前目录后再套用预设');
+    };
     if (snapshot.backendReady) {
       if (!snapshot.backendReloadRequired) return snapshot;
       // The verified loader can reread a new/updated theme without starting a
       // native helper or taking ownership from an open Desktop editor.
-      const loaded = await request('Reload', { expectedRevision: snapshot.revision, targetId: snapshot.targetId }, undefined, operation);
-      if (loaded.snapshot?.targetId && loaded.snapshot.targetId.toLowerCase() !== snapshot.targetId?.toLowerCase())
-        throw new Error('加载器主题目录已改变，请重新读取当前目录后再套用预设');
+      const loaded = await request('Reload', { expectedRevision: snapshot.revision, targetId: snapshot.targetId }, undefined, operation, expectedUse);
+      if (loaded.snapshot) requireStartupScope(loaded.snapshot);
       if (!loaded.ok || !loaded.snapshot || !loaded.snapshot.backendReady || loaded.snapshot.backendReloadRequired
         || loaded.snapshot.targetId?.toLowerCase() !== snapshot.targetId?.toLowerCase()
         || loaded.reloaded !== true || loaded.previousRevision !== snapshot.revision || !loaded.snapshot.configuredMatchesBackend)
@@ -312,13 +345,11 @@ export function createSteamAppearance(deps: Dependencies) {
     if (!snapshot.linked && snapshot.backendProcessCount === 0) throw new Error('自定义外观后台配置缺失，请修复 YMCC 外观组件');
     // The fixed native helper is created suspended and placed in the use Job.
     // No detached shell.hidden launch, including on a partial/old native update.
-    if (!useTicket) throw new Error('无法确认常驻美化后台');
-    const expectedUse = useTicket;
     // Subscribe before invoking Ensure: the helper can finish before the IPC reply.
     const observation = operation?.write.bootContext ? undefined : deps.observeEnsure?.(expectedUse.token);
     let started: number, wake: EnsureWake | undefined;
     try {
-      const ensured = await owned(operation, () => deps.ensureUse!(expectedUse.token, operation?.write));
+      const ensured = await owned(operation, () => deps.ensureUse!(expectedUse.token, operation?.write, operation?.power ?? undefined));
       if (!ensured.ok) throw new Error('无法确认常驻美化后台');
       started = performance.now();
       if (observation && ensured.completionEvent === 1) wake = await owned(operation, () => observation.wake);
@@ -343,12 +374,12 @@ export function createSteamAppearance(deps: Dependencies) {
       try {
         // Startup already has its own bounded retry window; do not multiply
         // it by read()'s mutex retries or leave the UI waiting indefinitely.
-        const result = await request('Status', undefined, Math.max(1, Math.min(7000, Math.floor(remaining))), operation, wake ? expectedUse : undefined);
+        const result = await request('Status', undefined, Math.max(1, Math.min(7000, Math.floor(remaining))), operation, expectedUse);
         if (!result.ok || !result.snapshot) throw new Error(result.message || '无法读取外观状态');
         snapshot = result.snapshot;
       }
       catch (error) { if (/Theme operation busy/i.test((error as Error).message)) continue; throw error; }
-      if (initial?.targetId && snapshot.targetId?.toLowerCase() !== initial.targetId.toLowerCase()) throw new Error('加载器主题目录已改变，请重新读取当前目录后再套用预设');
+      requireStartupScope(snapshot);
       if (snapshot.backendReady && !snapshot.backendReloadRequired) return snapshot;
     }
     throw new Error(snapshot.note || '美化后端尚未就绪；请稍后读取状态并重新应用');
@@ -385,8 +416,8 @@ export function createSteamAppearance(deps: Dependencies) {
   }
   const changedStates = (current: Readonly<AppearanceSnapshot>, intent: Changes): Changes => Object.fromEntries(
     Object.entries(intent).filter(([name, enabled]) => current.themes.find(row => row.name === name)?.configured !== enabled));
-  async function rememberCurrent(current: AppearanceSnapshot, intent: Changes, origin = 'ordinary') {
-    return preferenceMessage(await rememberPreference({ ok: true, saved: true, snapshot: current, message: '选择已与配置一致，无需重复写入' }, intent, origin, current.targetId));
+  async function rememberCurrent(current: AppearanceSnapshot, intent: Changes, origin = 'ordinary', operation?: Operation) {
+    return preferenceMessage(await rememberPreference({ ok: true, saved: true, snapshot: current, message: '选择已与配置一致，无需重复写入' }, intent, origin, current.targetId, operation));
   }
   async function applyCurrent(current: AppearanceSnapshot, intent: Changes, patch: Changes, origin: string, operation?: Operation) {
     await useBackend(current, operation);
@@ -397,21 +428,28 @@ export function createSteamAppearance(deps: Dependencies) {
     if (baseline.targetId?.toLowerCase() !== current.targetId?.toLowerCase()) throw new Error('加载器主题目录已改变，请重新读取');
     if (baseline.backendReady && baseline.backendReloadRequired) baseline = await ensureReady(baseline, operation);
     const requested = firstTakeover ? { ...Object.fromEntries(current.themes.map(theme => [theme.name, theme.configured])), ...patch } : patch;
-    const result = await rememberPreference(await request('Apply', { expectedRevision: baseline.revision, states: requested }, undefined, operation), intent, origin, current.targetId);
+    const result = await rememberPreference(await request('Apply', { expectedRevision: baseline.revision, states: requested }, undefined, operation), intent, origin, current.targetId, operation);
     return preferenceMessage(result.ok ? await settlePreset(result, operation) : result);
   }
   function applySelection(current: AppearanceSnapshot, intent: Changes, origin: string, operation: Operation) {
     const changed = changedStates(current, intent), hasChanges = Object.keys(changed).length > 0;
     if (!hasChanges && current.packPrepared !== false && !current.packRepairRequired && !current.foreignActiveCount)
-      return rememberCurrent(current, intent, origin);
+      return rememberCurrent(current, intent, origin, operation);
     return applyCurrent(current, intent, hasChanges ? changed : intent, origin, operation);
   }
   return {
-    read: (current?: () => boolean, beforeStatusDispatch?: () => void) => read(undefined, true, current, beforeStatusDispatch),
+    read: async (current?: () => boolean, beforeStatusDispatch?: () => void) => {
+      if (!deps.captureObservationPower) return read(undefined, true, current, beforeStatusDispatch);
+      const power = deps.captureObservationPower();
+      if (!power?.current()) throw new Error('Appearance observation retired');
+      return read(undefined, true, () => current?.() !== false && power.current(), beforeStatusDispatch, power);
+    },
     reconcileExisting: (snapshot: AppearanceSnapshot, current?: () => boolean, canDispatch?: () => boolean) => serialized<AppearanceReconcileResult>(async () => {
       let dispatched = false;
       // A click can veto an unstarted repair, but its dispatched receipt still matters.
-      const isCurrent = () => current?.() !== false && (dispatched || canDispatch?.() !== false);
+      const power = observationPower.get(snapshot);
+      const powerCurrent = () => !deps.captureObservationPower || power?.current() === true;
+      const isCurrent = () => powerCurrent() && current?.() !== false && (dispatched || canDispatch?.() !== false);
       if (!isCurrent()) return;
       const key = [snapshot.steamPid, snapshot.steamBirth, snapshot.targetId, snapshot.revision, snapshot.backendReloadRequired, snapshot.packRepairRequired,
         snapshot.themes.map(row => String(row.backendEnabled)).join(',')].join(':');
@@ -426,6 +464,7 @@ export function createSteamAppearance(deps: Dependencies) {
       };
       try {
         return await request('Reconcile', {expectedRevision:snapshot.revision,targetId:snapshot.targetId}, undefined, undefined, undefined, {
+          power,
           requireCurrent: () => { if (!isCurrent()) throw retired; },
           beforeDispatch: policy => {
             // No new query or retry. Skipping does not spend the anomaly key.
@@ -438,7 +477,7 @@ export function createSteamAppearance(deps: Dependencies) {
           },
         });
       } catch (error) {
-        if (error === retired || (!dispatched && !isCurrent())) return;
+        if (error === retired || !powerCurrent() || (!dispatched && !isCurrent())) return;
         if (error === superseded) return 'superseded';
         if (!dispatched) markAttempt();
         throw error;
@@ -458,8 +497,12 @@ export function createSteamAppearance(deps: Dependencies) {
       }
       return {ok:current.backendReady && current.configuredMatchesBackend,snapshot:current,message:'已释放外观请求，CSS 后台保持常驻'};
     }),
-    start: () => serialized(() => ensureReady()),
+    start: () => {
+      const operation = captureOperation();
+      return serialized(() => ensureReady(undefined, operation), operation);
+    },
     submitDraft: async (targetId: string, states: Changes, mode: 'selection' | 'preferences', onCurrent: (current: AppearanceSnapshot) => void, observed?: Readonly<AppearanceSnapshot> | null) => {
+      const operation = captureOperation();
       const intent = { ...states };
       validateIntent(intent);
       return serialized(async () => {
@@ -472,31 +515,31 @@ export function createSteamAppearance(deps: Dependencies) {
             !observed.backendReloadRequired && !observed.packRepairRequired && !observed.foreignActiveCount && observed.themes.every(row => row.installed && !row.error) &&
             Object.entries(intent).some(([name, enabled]) => observed.themes.find(row => row.name === name)?.configured !== enabled)) {
           const patch = changedStates(observed, intent);
-          await useBackend(observed, undefined, true);
+          await useBackend(observed, operation, true);
           if (!useTicket) throw new Error('无法确认常驻美化后台');
           scopedUse = useTicket;
-          const result = await request('ScopedApply', { targetId, expectedRevision: observed.revision, states: patch }, undefined, undefined, scopedUse);
+          const result = await request('ScopedApply', { targetId, expectedRevision: observed.revision, states: patch }, undefined, operation, scopedUse);
           if (!result.applyPreflightChanged) {
             if (result.snapshot && (result.snapshot.targetId?.toLowerCase() !== targetId || !result.snapshot.steamRunning ||
                 result.snapshot.steamPid !== scopedUse.pid || result.snapshot.steamBirth !== scopedUse.birth))
               throw new Error('外观应用的回执目录或 Steam 会话不符，请重新读取');
             if (!result.snapshot) throw new Error(result.message || '外观应用未确认，请重新读取');
-            const saved = await rememberPreference(result, patch, 'ordinary', result.snapshot.targetId);
-            return preferenceMessage(saved.ok ? await settlePreset(saved) : saved);
+            const saved = await rememberPreference(result, patch, 'ordinary', result.snapshot.targetId, operation);
+            return preferenceMessage(saved.ok ? await settlePreset(saved, operation) : saved);
           }
         }
         // Ordinary drafts are bound to a directory, not to a stale UI revision.
         // The script independently checks this fresh revision before writing.
-        const current = await read();
+        const current = await read(operation);
         const matches = !!targetId && current.targetId?.toLowerCase() === targetId;
         onCurrent(current);
         if (!matches) throw new Error(mode === 'preferences' ? '主题目录已变化，未补写旧全局偏好' : '加载器主题目录已改变，未跨目录提交旧选择');
         if (scopedUse && (!current.steamRunning || current.steamPid !== scopedUse.pid || current.steamBirth !== scopedUse.birth))
           throw new Error('Steam 会话已变化，请重新读取外观状态');
-        if (mode === 'preferences') return rememberCurrent(current, intent);
+        if (mode === 'preferences') return rememberCurrent(current, intent, 'ordinary', operation);
         const patch = changedStates(current, intent);
-        return Object.keys(patch).length ? applyCurrent(current, patch, patch, 'ordinary') : rememberCurrent(current, intent);
-      });
+        return Object.keys(patch).length ? applyCurrent(current, patch, patch, 'ordinary', operation) : rememberCurrent(current, intent, 'ordinary', operation);
+      }, operation);
     },
     reset: async (mode: 'preset' | 'previous' = 'preset', options: BootPreferenceWrite = {}, observed?: Readonly<AppearanceSnapshot> | null) => {
       const operation = captureOperation(options), origin = writeOrigin(operation.write);
@@ -522,7 +565,7 @@ export function createSteamAppearance(deps: Dependencies) {
           }
         }
         const states = Object.fromEntries(acknowledged.snapshot?.themes.map(row => [row.name, row.configured]) || []);
-        const saved = await rememberPreference(acknowledged, states, origin, scopedTarget ? acknowledged.snapshot?.targetId : current?.targetId);
+        const saved = await rememberPreference(acknowledged, states, origin, scopedTarget ? acknowledged.snapshot?.targetId : current?.targetId, operation);
         // Reload only supports a prepared YMCC pack. Restoring the original
         // files relinquishes ownership and must not take them over again.
         if (mode === 'previous' && saved.ok && saved.snapshot?.packOwned === false && saved.snapshot.backendReloadRequired && saved.snapshot.steamRunning)
@@ -559,82 +602,89 @@ export function createSteamAppearance(deps: Dependencies) {
         return applySelection(current, intent, 'boot-mode', operation);
       }, operation);
     },
-    refresh: (beforeDispatch?: () => void, observed?: Readonly<AppearanceSnapshot> | null) => serialized(async () => {
-      const shownTarget = observed?.targetId && /^[a-f\d]{16}$/i.test(observed.targetId) ? observed.targetId.toLowerCase() : undefined;
-      const shownSteam = observed?.steamRunning && observed.steamPid && observed.steamBirth && /^[1-9]\d{0,19}$/.test(observed.steamBirth)
-        ? { pid: observed.steamPid, birth: observed.steamBirth } : undefined;
-      const shownScopeChanged = (snapshot: AppearanceSnapshot) =>
-        !!(shownTarget && snapshot.targetId?.toLowerCase() !== shownTarget ||
-          shownSteam && (!snapshot.steamRunning || snapshot.steamPid !== shownSteam.pid || snapshot.steamBirth !== shownSteam.birth));
-      const requireShownScope = (snapshot: AppearanceSnapshot) => {
-        if (shownScopeChanged(snapshot)) throw new Error('Steam 会话或主题目录已变化，请重新读取外观状态');
-      };
-      const scopedTarget = observed?.controlProtocol === 2 && observed.refreshScopeProtocol === 1 && shownSteam &&
-        observed.backendReady && observed.packPrepared === true && observed.packOwned === true && !observed.packError &&
-        !observed.packRepairRequired && !observed.foreignActiveCount && !observed.backendReloadRequired ? shownTarget : undefined;
-      const dispatch = async () => {
-        if (!useTicket) throw new Error('无法确认常驻美化后台');
-        const result = await request(scopedTarget ? 'ScopedRefresh' : 'Refresh', scopedTarget ? { targetId: scopedTarget } : undefined,
-          undefined, undefined, useTicket, { beforeDispatch });
-        if (scopedTarget && (result.snapshot || result.ok || result.saved) && result.snapshot?.targetId?.toLowerCase() !== scopedTarget)
-          throw new Error('外观重新应用的回执目录不符，请重新读取');
-        return result;
-      };
-      if (scopedTarget && observed) {
-        await useBackend(observed, undefined, true);
-        const result = await dispatch();
-        // Only an explicit no-write preflight result can enter the slow path.
-        if (!result.refreshPreparationRequired) return result;
-        if (result.refreshReload) {
-          const scope = result.refreshReload, ticket = useTicket;
-          if (!ticket || scope.targetId.toLowerCase() !== scopedTarget || scope.steamPid !== ticket.pid || scope.steamBirth !== ticket.birth)
-            throw new Error('Steam 会话或主题目录已变化，请重新读取外观状态');
-          const loaded = await request('ScopedReload', { targetId: scopedTarget, expectedRevision: scope.revision },
-            undefined, undefined, ticket);
-          const state = loaded.snapshot;
-          if (!loaded.ok || typeof loaded.reloaded !== 'boolean' || loaded.previousRevision !== scope.revision || !state ||
-              !state.steamRunning || state.steamPid !== ticket.pid || state.steamBirth !== ticket.birth || state.targetId?.toLowerCase() !== scopedTarget ||
-              !state.backendReady || state.backendReloadRequired !== false || state.packPrepared !== true || state.packOwned !== true ||
-              state.packError || state.packRepairRequired || state.foreignActiveCount)
-            throw new Error(loaded.message || '现有 CSSLoader 重读主题未确认');
-          const final = await dispatch();
-          if (final.refreshPreparationRequired) throw new Error(final.message || '外观环境尚未就绪，请重新读取外观状态');
-          return final;
+    refresh: (beforeDispatch?: () => void, observed?: Readonly<AppearanceSnapshot> | null) => {
+      const operation = captureOperation();
+      return serialized(async () => {
+        const shownTarget = observed?.targetId && /^[a-f\d]{16}$/i.test(observed.targetId) ? observed.targetId.toLowerCase() : undefined;
+        const shownSteam = observed?.steamRunning && observed.steamPid && observed.steamBirth && /^[1-9]\d{0,19}$/.test(observed.steamBirth)
+          ? { pid: observed.steamPid, birth: observed.steamBirth } : undefined;
+        const shownScopeChanged = (snapshot: AppearanceSnapshot) =>
+          !!(shownTarget && snapshot.targetId?.toLowerCase() !== shownTarget ||
+            shownSteam && (!snapshot.steamRunning || snapshot.steamPid !== shownSteam.pid || snapshot.steamBirth !== shownSteam.birth));
+        const requireShownScope = (snapshot: AppearanceSnapshot) => {
+          if (shownScopeChanged(snapshot)) throw new Error('Steam 会话或主题目录已变化，请重新读取外观状态');
+        };
+        const scopedTarget = observed?.controlProtocol === 2 && observed.refreshScopeProtocol === 1 && shownSteam &&
+          observed.backendReady && observed.packPrepared === true && observed.packOwned === true && !observed.packError &&
+          !observed.packRepairRequired && !observed.foreignActiveCount && !observed.backendReloadRequired ? shownTarget : undefined;
+        const dispatch = async () => {
+          if (!useTicket) throw new Error('无法确认常驻美化后台');
+          const result = await request(scopedTarget ? 'ScopedRefresh' : 'Refresh', scopedTarget ? { targetId: scopedTarget } : undefined,
+            undefined, operation, useTicket, { beforeDispatch });
+          if (scopedTarget && (result.snapshot || result.ok || result.saved) && result.snapshot?.targetId?.toLowerCase() !== scopedTarget)
+            throw new Error('外观重新应用的回执目录不符，请重新读取');
+          return result;
+        };
+        if (scopedTarget && observed) {
+          await useBackend(observed, operation, true);
+          const result = await dispatch();
+          // Only an explicit no-write preflight result can enter the slow path.
+          if (!result.refreshPreparationRequired) return result;
+          if (result.refreshReload) {
+            const scope = result.refreshReload, ticket = useTicket;
+            if (!ticket || scope.targetId.toLowerCase() !== scopedTarget || scope.steamPid !== ticket.pid || scope.steamBirth !== ticket.birth)
+              throw new Error('Steam 会话或主题目录已变化，请重新读取外观状态');
+            const loaded = await request('ScopedReload', { targetId: scopedTarget, expectedRevision: scope.revision },
+              undefined, operation, ticket);
+            const state = loaded.snapshot;
+            if (!loaded.ok || typeof loaded.reloaded !== 'boolean' || loaded.previousRevision !== scope.revision || !state ||
+                !state.steamRunning || state.steamPid !== ticket.pid || state.steamBirth !== ticket.birth || state.targetId?.toLowerCase() !== scopedTarget ||
+                !state.backendReady || state.backendReloadRequired !== false || state.packPrepared !== true || state.packOwned !== true ||
+                state.packError || state.packRepairRequired || state.foreignActiveCount)
+              throw new Error(loaded.message || '现有 CSSLoader 重读主题未确认');
+            const final = await dispatch();
+            if (final.refreshPreparationRequired) throw new Error(final.message || '外观环境尚未就绪，请重新读取外观状态');
+            return final;
+          }
         }
-      }
-      const current = await read();
-      if (!scopedTarget && shownScopeChanged(current))
-        return { ok: false, snapshot: current, message: 'Steam 会话或主题目录已变化，未重新应用外观' };
-      requireShownScope(current);
-      if (scopedTarget && (!useTicket || current.steamPid !== useTicket.pid || current.steamBirth !== useTicket.birth))
-        throw new Error('Steam 会话或主题目录已变化，请重新读取外观状态');
-      await useBackend(current, undefined, !!shownSteam);
-      const snapshot = await prepare(current, true, undefined, requireShownScope);
-      requireShownScope(snapshot);
-      if (!snapshot.steamRunning) return { ok: true, saved: true, snapshot, message: 'YMCC 预设已保存，启动 Steam 后生效' };
-      // Prepare can already have settled the backend. Dispatch still checks
-      // the existing ticket against a fresh native policy before applying.
-      assertControlProtocol(snapshot);
-      if (!useTicket || !snapshot.backendReady || snapshot.backendReloadRequired) requireShownScope(await ensureReady(snapshot));
-      const result = await dispatch();
-      if (result.refreshPreparationRequired) throw new Error(result.message || '外观环境尚未就绪，请重新读取外观状态');
-      return result;
-    }),
+        const current = await read(operation);
+        if (!scopedTarget && shownScopeChanged(current))
+          return { ok: false, snapshot: current, message: 'Steam 会话或主题目录已变化，未重新应用外观' };
+        requireShownScope(current);
+        if (scopedTarget && (!useTicket || current.steamPid !== useTicket.pid || current.steamBirth !== useTicket.birth))
+          throw new Error('Steam 会话或主题目录已变化，请重新读取外观状态');
+        await useBackend(current, operation, !!shownSteam);
+        const snapshot = await prepare(current, true, operation, requireShownScope);
+        requireShownScope(snapshot);
+        if (!snapshot.steamRunning) return { ok: true, saved: true, snapshot, message: 'YMCC 预设已保存，启动 Steam 后生效' };
+        // Prepare can already have settled the backend. Dispatch still checks
+        // the existing ticket against a fresh native policy before applying.
+        assertControlProtocol(snapshot);
+        if (!useTicket || !snapshot.backendReady || snapshot.backendReloadRequired) requireShownScope(await ensureReady(snapshot, operation));
+        const result = await dispatch();
+        if (result.refreshPreparationRequired) throw new Error(result.message || '外观环境尚未就绪，请重新读取外观状态');
+        return result;
+      }, operation);
+    },
   };
 }
 export const steamAppearance = createSteamAppearance({
+  captureObservationPower: () => captureSharedPowerPublicationPermit(),
   loadBootPreferences: loadSettings,
-  rememberBootPreferences: async states => {
+  rememberBootPreferences: async (states, power) => {
+    const check = () => {
+      if (power && !power.current()) throw new Error('电源状态已变化，请重新操作 Steam 外观');
+    };
     const unchanged = new Error('No ordinary appearance preference delta');
     try {
       await updateSettings(settings => {
         if (!rememberOrdinaryAppearancePreferences(settings, states as Record<string, boolean>)) throw unchanged;
-      }, { origin: 'runtime' });
+      }, { origin: 'runtime' }, power ? { ...power.wire, check, confirm: async () => check() } : undefined);
     } catch (error) { if (error !== unchanged) throw error; }
   },
   idlePolicy: () => invoke<IdlePolicy>('steamAppearance.idlePolicy', {}, { timeoutMs: 3000 }),
-  beginUse: (options = {}) => { const write = captureBootPreferenceWrite(options);return invoke<UseTicket>('steamAppearance.beginUse', write.bootContext ? { origin: write.origin, bootContext: write.bootContext } : {}, { timeoutMs: 4000 }); },
-  ensureUse: (token, options = {}) => { const write = captureBootPreferenceWrite(options);return invoke<{ ok: boolean; completionEvent?: number }>('steamAppearance.ensureUse', { token, ...(write.bootContext ? { origin: write.origin, bootContext: write.bootContext } : {}) }, { timeoutMs: 4000 }); },
+  beginUse: (options = {}, power) => { const write = captureBootPreferenceWrite(options);return invoke<UseTicket>('steamAppearance.beginUse', write.bootContext ? { origin: write.origin, bootContext: write.bootContext } : power?.wire ?? {}, { timeoutMs: 4000 }); },
+  ensureUse: (token, options = {}, power) => { const write = captureBootPreferenceWrite(options);return invoke<{ ok: boolean; completionEvent?: number }>('steamAppearance.ensureUse', { token, ...(write.bootContext ? { origin: write.origin, bootContext: write.bootContext } : power?.wire ?? {}) }, { timeoutMs: 4000 }); },
   observeEnsure: token => {
     let close: () => void = () => {};
     const eventName = 'ipc:steamAppearance.ensureFinished';
@@ -652,6 +702,6 @@ export const steamAppearance = createSteamAppearance({
   },
   endUse: token => invoke<UseRelease>('steamAppearance.endUse', { token }, { timeoutMs: 3000 }),
   location: settingsStore.location, exists: fs.exists,
-  run: (program, args, timeoutMs, options) => shell.run(program, args, timeoutMs, undefined, undefined, options?.bootContext), hidden: shell.hidden,
+  run: (program, args, timeoutMs, options, admission) => shell.run(program, args, timeoutMs, undefined, admission, options?.bootContext), hidden: shell.hidden,
   delay: ms => new Promise(resolve => setTimeout(resolve, ms)),
 });

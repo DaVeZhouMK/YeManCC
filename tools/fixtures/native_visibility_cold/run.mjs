@@ -3,37 +3,15 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {calibrationToolchainPreamble} from '../hc_reviewed_calibration/toolchain.mjs';
+import {displayOwnerDirectory} from '../../boot_modes_fixture/harness.mjs';
 
 // Called by the existing foreground-shield adapter. Actual cold consumer and
 // durable Session/store run; only OS/device effect ports in fixture.cpp are inert.
 export function runNativeVisibilityCold({repo,workspace,output,execute,selection='candidate-selected'}) {
-    if(selection!=='candidate-selected'){validateColdEmptyTailSelection(selection);return runEmptyTailSelected({repo,workspace,output,execute,selection});}
-    const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    const directory=path.join(workspace,'cold'),snapshot=path.join(directory,'source');
-    fs.mkdirSync(snapshot,{recursive:true});
-    fs.cpSync(path.join(repo,'native'),path.join(snapshot,'native'),{recursive:true});
-    fs.mkdirSync(path.join(snapshot,'deps/json'),{recursive:true});
-    fs.copyFileSync(path.join(repo,'deps/json/json.hpp'),path.join(snapshot,'deps/json/json.hpp'));
-    fs.copyFileSync(path.join(repo,'tools/fixtures/native_visibility_cold/fixture.cpp'),path.join(snapshot,'fixture.cpp'));
-    const header=fs.readFileSync(path.join(snapshot,'native/native_visibility_cold_runtime.h'),'utf8');
-    const anchor='    const Context context{currentPowerGeneration(),g_inputHostVirtualIntentRevision.load(std::memory_order_acquire),';
-    assert.equal(header.split(anchor).length,2,'Unique actual cold Context anchor');
-    fs.writeFileSync(path.join(snapshot,'candidate_cold.h'),header,{flag:'wx'});
-    fs.writeFileSync(path.join(snapshot,'baseline_cold.h'),header.replace(anchor,'    pending=true; // historical false debt before live-context rejection\n'+anchor),{flag:'wx'});
-    const pins=['candidate_cold.h','baseline_cold.h','fixture.cpp'].map(relative=>({path:relative,sha256:hash(path.join(snapshot,relative))}));
-    const argumentsList=['/nologo','/std:c++20','/EHsc','/utf-8','/W4','/Od','/MD',
-        '/I'+snapshot,'/I'+path.join(snapshot,'native'),'/I'+path.join(snapshot,'deps/json'),path.join(snapshot,'fixture.cpp'),
-        '/Fo'+path.join(directory,'fixture.obj'),'/Fe'+path.join(directory,'Fixture.exe'),
-        '/sourceDependencies',path.join(directory,'dependencies.json')];
-    const command=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+
-        'where cl.exe > toolpaths.txt\r\nwhere link.exe >> toolpaths.txt\r\n'+
-        'cl '+argumentsList.map(value=>'"'+value+'"').join(' ')+'\r\nexit /b %errorlevel%\r\n';
-    fs.writeFileSync(path.join(directory,'build.cmd'),command,{flag:'wx'});
-    const build=execute('cold-build','cmd.exe',['/d','/c',path.join(directory,'build.cmd')],directory,120000);
-    assert.equal(build.status,0,'Actual cold consumer compile: '+path.join(output,'cold-build.log'));
-    const deps=JSON.parse(fs.readFileSync(path.join(directory,'dependencies.json'),'utf8').replace(/^\uFEFF/,''));
-    const inputs=[...new Set([deps.Data.Source,...deps.Data.Includes])].map(file=>({path:file,sha256:hash(file)}));
-    const tools=fs.readFileSync(path.join(directory,'toolpaths.txt'),'utf8').trim().split(/\r?\n/).map(file=>({path:file,sha256:hash(file)}));
+    const emptyTail=selection!=='candidate-selected';
+    if(emptyTail)validateColdEmptyTailSelection(selection);
+    const {directory,receipt,finish}=buildColdConsumer({repo,workspace,execute,emptyTail});
+    if(emptyTail)return runEmptyTailSelected({output,execute,selection,directory,receipt,finish});
     const positive=execute('cold-positive',path.join(directory,'Fixture.exe'),['candidate-selected',path.join(directory,'positive')],directory,30000);
     assert.equal(positive.status,0,'Actual cold cases: '+path.join(output,'cold-positive.log'));
     const cases=[...(positive.stdout??'').matchAll(/^CASE (.+)$/gm)].map(match=>match[1].trim());
@@ -43,11 +21,9 @@ export function runNativeVisibilityCold({repo,workspace,output,execute,selection
     const negative=execute('cold-false-pending-negative',path.join(directory,'Fixture.exe'),['baseline-hostlive',path.join(directory,'negative')],directory,30000);
     assert.equal(negative.status,23,'Original false-pending counterexample must fail semantically');
     assert.deepEqual([...(negative.stdout??'').matchAll(/^FAIL (.+)$/gm)].map(match=>match[1].trim()),['empty-schema2-host-live-must-not-create-pending']);
-    for(const row of pins)assert.equal(hash(path.join(snapshot,row.path)),row.sha256);
-    for(const row of [...inputs,...tools])assert.equal(hash(row.path),row.sha256,'Cold compiled input changed: '+row.path);
+    const sourceCopyCleanup=finish();
     const result={passed:true,cases,checks:Number(summary[2]),negative:{expectedExit:23,actualExit:negative.status,assertion:'empty-schema2-host-live-must-not-create-pending'},
-        sourcePins:pins,actualCompilerInputs:inputs,tools,arguments:argumentsList,sourceSnapshot:snapshot,executable:{path:path.join(directory,'Fixture.exe'),sha256:hash(path.join(directory,'Fixture.exe'))},
-        realDeviceIo:false,hardwarePassed:false,productMainExecuted:false};
+        ...receipt,sourcePins:receipt.sourcePins.map(row=>({...row,path:path.relative(receipt.sourceSnapshot,row.path)})),sourceCopyCleanup};
     fs.writeFileSync(path.join(output,'cold-result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
     return result;
 }
@@ -65,44 +41,77 @@ export function validateColdEmptyTailSelection(selection){
         'Unknown/empty cold empty-tail selector');
     return selection;
 }
-function runEmptyTailSelected({repo,workspace,output,execute,selection}){
+function buildColdConsumer({repo,workspace,execute,emptyTail}){
     const directory=path.join(workspace,'cold'),snapshot=path.join(directory,'source');
-    fs.mkdirSync(snapshot,{recursive:true});
-    fs.cpSync(path.join(repo,'native'),path.join(snapshot,'native'),{recursive:true});
-    fs.mkdirSync(path.join(snapshot,'deps/json'),{recursive:true});
-    fs.copyFileSync(path.join(repo,'deps/json/json.hpp'),path.join(snapshot,'deps/json/json.hpp'));
-    fs.copyFileSync(path.join(repo,'tools/fixtures/native_visibility_cold/fixture.cpp'),path.join(snapshot,'fixture.cpp'));
-    const header=fs.readFileSync(path.join(snapshot,'native/native_visibility_cold_runtime.h'),'utf8').replaceAll('\r\n','\n');
-    const branchStart='    // An empty persisted set has no remaining path or device action to return.\n';
+    const nativeCopy=displayOwnerDirectory(path.join(snapshot,'native'));
+    const headerName='native_visibility_cold_runtime.h';
+    const nativeSource=displayOwnerDirectory(path.join(repo,'native'));
+    const headerSource=ordinarySource(path.join(nativeSource,headerName),'file');
+    const jsonSource=ordinarySource(path.join(repo,'deps/json/json.hpp'),'file');
+    const fixtureSource=ordinarySource(path.join(repo,'tools/fixtures/native_visibility_cold/fixture.cpp'),'file');
+    const fullHeader=fs.readFileSync(headerSource,'utf8').replaceAll('\r\n','\n');
+    const bootEntry='\nstruct InputHostBootConfigAttempt {\n';
+    assert.equal(fullHeader.split(bootEntry).length,2,'Unique boot retry boundary');
+    const header=fullHeader.slice(0,fullHeader.indexOf(bootEntry));
+    assert(header.endsWith('    return ymcc::inputHost::nativeVisibilityReturn::pending;\n}\n'));
+    const branchStart='    if(!migration && duty.paths.empty()){\n';
     const branchEnd='    const auto validScope=[&](){\n';
-    const context='    const Context context{currentPowerGeneration(),g_inputHostVirtualIntentRevision.load(std::memory_order_acquire),';
-    const guard='if(!current(context,recordedStartup) || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent())';
-    assert.equal(header.split(branchStart).length,2);assert.equal(header.split(branchEnd).length,2);
-    assert.equal(header.split(context).length,2);assert.equal(header.split(guard).length,2);
-    const begin=header.indexOf(branchStart),end=header.indexOf(branchEnd,begin);
-    assert(end>begin&&header.slice(begin,end).includes('if(!migration && duty.paths.empty())'));
-    // Reverse this precise new branch only; no archived Evidence dependency.
-    const before=header.slice(0,begin)+header.slice(end);
+    const context='    const Context context=bootContext?*bootContext:Context{currentPowerGeneration(),g_inputHostVirtualIntentRevision.load(std::memory_order_acquire),';
+    const guard='if(!currentScope(recordedStartup) || !ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent())';
+    assert.equal(header.split(context).length,2,'Unique actual cold Context anchor');
     const bodies={
         'candidate_cold.h':header,
         'baseline_cold.h':header.replace(context,'    pending=true; // historical false debt before live-context rejection\n'+context),
-        'before_empty_tail_cold.h':before,
-        'current_removed_empty_tail_cold.h':header.replace(guard,'if(!ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent())'),
     };
+    if(emptyTail){
+        assert.equal(header.split(branchStart).length,2);assert.equal(header.split(branchEnd).length,2);
+        assert.equal(header.split(guard).length,2);
+        const begin=header.indexOf(branchStart),end=header.indexOf(branchEnd,begin);
+        assert(end>begin&&header.slice(begin,end).includes(guard));
+        bodies['before_empty_tail_cold.h']=header.slice(0,begin)+header.slice(end);
+        bodies['current_removed_empty_tail_cold.h']=header.replace(guard,'if(!ymcc::inputHost::targetReturnRuntime::physicalWritersQuiescent())');
+    }
+    fs.mkdirSync(snapshot,{recursive:true});
+    fs.cpSync(nativeSource,nativeCopy,{recursive:true,errorOnExist:true,force:false,filter:source=>Boolean(ordinarySource(source))});
+    const copiedDirectories=inventorySourceCopies(nativeCopy);
+    fs.mkdirSync(path.join(snapshot,'deps/json'),{recursive:true});
+    fs.copyFileSync(jsonSource,path.join(snapshot,'deps/json/json.hpp'));
+    fs.copyFileSync(fixtureSource,path.join(snapshot,'fixture.cpp'));
+    assert.equal(fs.readFileSync(path.join(nativeCopy,headerName),'utf8').replaceAll('\r\n','\n'),fullHeader,
+        'Cold source changed during snapshot');
     for(const [name,body] of Object.entries(bodies))fs.writeFileSync(path.join(snapshot,name),body,{flag:'wx'});
     const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    const sourcePins=[...Object.keys(bodies),'fixture.cpp'].map(name=>({path:path.join(snapshot,name),sha256:hash(path.join(snapshot,name))}));
-    const argumentsList=['/nologo','/std:c++20','/EHsc','/utf-8','/W4','/Od','/MD','/DYMCC_NATIVE_VISIBILITY_EMPTY_TAIL_TEST',
+    const sourcePins=[...Object.keys(bodies),'fixture.cpp',path.join('native',headerName)]
+        .map(name=>({path:path.join(snapshot,name),sha256:hash(path.join(snapshot,name))}));
+    const argumentsList=['/nologo','/std:c++20','/EHsc','/utf-8','/W4','/Od','/MD',...(emptyTail?['/DYMCC_NATIVE_VISIBILITY_EMPTY_TAIL_TEST']:[]),
         '/I'+snapshot,'/I'+path.join(snapshot,'native'),'/I'+path.join(snapshot,'deps/json'),path.join(snapshot,'fixture.cpp'),
         '/Fo'+path.join(directory,'fixture.obj'),'/Fe'+path.join(directory,'Fixture.exe'),'/sourceDependencies',path.join(directory,'dependencies.json')];
     const command=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+
         'where cl.exe > toolpaths.txt\r\nwhere link.exe >> toolpaths.txt\r\ncl '+argumentsList.map(value=>'"'+value+'"').join(' ')+'\r\nexit /b %errorlevel%\r\n';
     fs.writeFileSync(path.join(directory,'build.cmd'),command,{flag:'wx'});
-    const build=execute('cold-empty-tail-build','cmd.exe',['/d','/c',path.join(directory,'build.cmd')],directory,120000);
+    const build=execute(emptyTail?'cold-empty-tail-build':'cold-build','cmd.exe',['/d','/c',path.join(directory,'build.cmd')],directory,120000);
     assert.equal(build.status,0,'Actual selected cold consumer compile');
     const deps=JSON.parse(fs.readFileSync(path.join(directory,'dependencies.json'),'utf8').replace(/^\uFEFF/,''));
     const inputs=[...new Set([deps.Data.Source,...deps.Data.Includes])].map(file=>({path:file,sha256:hash(file)}));
     const tools=fs.readFileSync(path.join(directory,'toolpaths.txt'),'utf8').trim().split(/\r?\n/).map(file=>({path:file,sha256:hash(file)}));
+    const exe=path.join(directory,'Fixture.exe');
+    const executable={path:exe,sha256:hash(exe)};
+    const pins=[...sourcePins,...inputs,...tools,executable];
+    return {directory,receipt:{sourcePins,actualCompilerInputs:inputs,tools,arguments:argumentsList,sourceSnapshot:snapshot,
+        executable,bootRetryEntryCompiled:false,realDeviceIo:false,hardwarePassed:false,productMainExecuted:false},finish(){
+        for(const row of pins)assert.equal(hash(row.path),row.sha256,'Cold input changed: '+row.path);
+        return pruneUnusedCopies(copiedDirectories,pins);
+    }};
+}
+
+function ordinarySource(file,kind){
+    const entry=fs.lstatSync(file);
+    assert((entry.isFile()||(!kind&&entry.isDirectory()))&&!entry.isSymbolicLink()&&
+        path.relative(file,fs.realpathSync.native(file))==='', 'Cold fixture source is redirected or not an ordinary input: '+file);
+    return file;
+}
+
+function runEmptyTailSelected({output,execute,selection,directory,receipt,finish}){
     const scopes=selection==='empty-tail'?['empty-tail','baseline-empty-tail','mutation-current-empty-tail']:[selection];
     const executions=[];
     for(const scope of scopes){
@@ -124,11 +133,52 @@ function runEmptyTailSelected({repo,workspace,output,execute,selection}){
         }
         executions.push({selection:scope,expectedExit,actualExit:run.status,cases,checks:pass,failed:fail});
     }
-    for(const row of [...sourcePins,...inputs,...tools])assert.equal(hash(row.path),row.sha256,'Selected cold input changed: '+row.path);
+    const sourceCopyCleanup=finish();
     const result={passed:true,selection,cases:executions[0].cases,checks:executions[0].checks.length,executions,
-        sourcePins,actualCompilerInputs:inputs,tools,arguments:argumentsList,sourceSnapshot:snapshot,
-        executable:{path:path.join(directory,'Fixture.exe'),sha256:hash(path.join(directory,'Fixture.exe'))},
-        beforeGeneratedFromNewBranchOnly:true,realDeviceIo:false,hardwarePassed:false,productMainExecuted:false};
+        ...receipt,sourceCopyCleanup,beforeGeneratedFromNewBranchOnly:true};
     fs.writeFileSync(path.join(output,'cold-empty-tail-result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
     return result;
+}
+
+function inventorySourceCopies(root){
+    const directories=[];
+    function visit(dir){
+        const identity=fs.lstatSync(displayOwnerDirectory(dir),{bigint:true});
+        const files=[];
+        for(const entry of fs.readdirSync(dir,{withFileTypes:true})){
+            const file=path.join(dir,entry.name);
+            if(entry.isDirectory())visit(file);
+            else if(entry.isFile())files.push({file,identity:fs.lstatSync(file,{bigint:true})});
+        }
+        directories.push({dir,identity,files});
+    }
+    visit(root);
+    return directories;
+}
+
+function pruneUnusedCopies(directories,pins){
+    // Keep compiler inputs and explicit pins; unlink only unchanged files recorded in this run's copy.
+    const retained=new Set(pins.map(row=>fs.realpathSync.native(row.path).toLowerCase()));
+    const sourceCopyCleanup={files:0,bytes:0};
+    const sameIdentity=(a,b)=>['dev','ino','birthtimeNs','mtimeNs','size'].every(key=>a[key]===b[key]);
+    const unused=[];
+    for(const {dir,identity,files} of directories){
+        const owner=fs.lstatSync(displayOwnerDirectory(dir),{bigint:true});
+        assert(sameIdentity(identity,owner),'Cold source copy changed before cleanup: '+dir);
+        for(const {file,identity:copied} of files){
+            if(retained.has(file.toLowerCase()))continue;
+            const current=fs.lstatSync(file,{bigint:true});
+            assert(current.isFile()&&current.nlink===1n&&sameIdentity(copied,current),'Cold copied input changed: '+file);
+            unused.push({dir,file,identity:current});
+        }
+    }
+    for(const {dir,file,identity} of unused){
+        displayOwnerDirectory(dir);
+        const current=fs.lstatSync(file,{bigint:true});
+        assert(current.isFile()&&current.nlink===1n&&sameIdentity(identity,current),'Cold copied input changed: '+file);
+        fs.unlinkSync(file);
+        sourceCopyCleanup.files++;
+        sourceCopyCleanup.bytes+=Number(current.size);
+    }
+    return sourceCopyCleanup;
 }

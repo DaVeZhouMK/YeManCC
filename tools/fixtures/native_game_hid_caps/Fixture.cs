@@ -23,6 +23,8 @@ internal static class Boundary
     internal static bool Timing;
     internal static bool ColdLifetime;
     internal static long ClockMs;
+    internal const long UtcOrigin=134416600000000007;
+    internal static int UtcReads;
     internal static long DisableDelayMs=17;
     internal static int ObservationLocates;
     internal static string ClockFault="";
@@ -115,6 +117,7 @@ internal static class Fixture
     {
         var label="timing-"+fault+"-"+clockFault+(disableElapsedMs==17?"":"-disable-"+disableElapsedMs);
         Boundary.Reset(new(label,Fault:fault,FailProof:0));Boundary.Timing=true;Boundary.ClockMs=1000;Boundary.ClockFault=clockFault;Boundary.DisableDelayMs=disableElapsedMs;
+        Boundary.UtcReads=0;
         var facts=new MsiNativePortCycle.GameRefreshFacts();
         var previous=Console.Out;using var capture=new StringWriter();Console.SetOut(capture);
         Exception? error=null;
@@ -137,7 +140,9 @@ internal static class Fixture
         Check(Boundary.Disabled==(unentered?0:1) && Boundary.Enabled==(success?1:0),label+" original mutation counts");
         Check(success?error is null:error?.GetType().Name==(fault=="admission-throw"?"ApplicationException":fault=="admission-false"?"HidAuthorityChangedException":"InvalidOperationException"),label+" original success or exception preserved");
         Check(facts.DisableCallEntered==!unentered && facts.EnableCallEntered==success,label+" original entered flags");
-        void Duration(long? actual,long? expected,string name)=>Check(actual==(clockFault.Length==0?expected:null),label+" "+name+" exact monotonic ms or null");
+        var monotonicFailed=clockFault is "timestamp" or "elapsed";
+        Check(Boundary.UtcReads==(unentered?0:2),label+" UTC reads bracket entered calls only");
+        void Duration(long? actual,long? expected,string name)=>Check(actual==(monotonicFailed?null:expected),label+" "+name+" exact monotonic ms or null");
         Duration(facts.DisableCallElapsedMs,unentered?null:disableElapsedMs,"disable excludes observation");
         Duration(facts.DisableFailureObservationElapsedMs,observed?7+(statusEntered?11:0)+(postEntered?13:0):null,"whole observation");
         if(observed){
@@ -160,11 +165,37 @@ internal static class Fixture
             Check(Encoding.UTF8.GetByteCount(output)<=2048,label+" unchanged failure byte cap");
             if(output.StartsWith(prefix,StringComparison.Ordinal)){
                 using var parsed=JsonDocument.Parse(output[prefix.Length..]);diagnostic=parsed.RootElement.Clone();
-                Check(diagnostic.Value.GetProperty("TimingClock").GetString()=="monotonic" && diagnostic.Value.GetProperty("DisableCallElapsedMs").ValueKind==(unentered || clockFault.Length>0?JsonValueKind.Null:JsonValueKind.Number),label+" serialized timing presence");
+                Check(diagnostic.Value.GetProperty("TimingClock").GetString()=="monotonic" && diagnostic.Value.GetProperty("DisableCallElapsedMs").ValueKind==(unentered || monotonicFailed?JsonValueKind.Null:JsonValueKind.Number),label+" serialized timing presence");
+                var hasUtc=diagnostic.Value.TryGetProperty("DisableCallUtc",out var utc);
+                Check(hasUtc==!unentered,label+" no bounds before admission");
+                if(hasUtc){
+                    string? Expected(long ms,string faultName)=>clockFault==faultName?null:
+                        (Boundary.UtcOrigin+ms*TimeSpan.TicksPerMillisecond).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    Check(utc.GetProperty("BeforeFileTime").GetString()==Expected(1000,"utc-before") &&
+                          utc.GetProperty("AfterFileTime").GetString()==Expected(1000+disableElapsedMs,"utc-after"),
+                          label+" UTC labels preserve seventh digit and exclude observation");
+                }
             }
         }
         Results.Add(new{scenario=label,clockFault,disableElapsedMs,refreshSucceeded=error is null,exception=error?.GetType().FullName,Boundary.Disabled,Boundary.Enabled,diagnostic,calls=Boundary.Calls.ToArray()});
+        if(success && clockFault.Length==0)CheckTimingRecordLimit(facts);
         Boundary.Timing=false;Boundary.ClockFault="";
+    }
+    private static void CheckTimingRecordLimit(MsiNativePortCycle.GameRefreshFacts facts)
+    {
+        const string prefix="YMCC_MSI_GAME_AUTHORITY_DIAGNOSTIC ";
+        // Artificial padding only for the byte cap, not a valid Stage for Native.
+        facts.Stage="";
+        var originalFields=JsonSerializer.SerializeToNode(facts)!.AsObject();
+        Check(originalFields.Remove("DisableCallUtc"),"byte cap fixture starts with UTC bounds");
+        facts.Stage=new string('x',2046-prefix.Length-Encoding.UTF8.GetByteCount(originalFields.ToJsonString()));
+        originalFields["Stage"]=facts.Stage;
+        var original=prefix+originalFields.ToJsonString();
+        var previous=Console.Out;using var capture=new StringWriter();Console.SetOut(capture);
+        try{facts.WriteFailure(null);facts.WriteFailure(null);}
+        finally{Console.SetOut(previous);}
+        Check(capture.ToString()==original+capture.NewLine && Encoding.UTF8.GetByteCount(original)==2046,
+              "optional UTC bounds cannot displace original full failure record");
     }
     // Only the original OS/SDK boundaries are inert: every case enters actual Run9.
     private static void RunGpdRoot(Scenario scenario,int expected,int factories,int conversions,int cycles)
@@ -394,6 +425,7 @@ internal static class Fixture
             }
             foreach(var fault in new[]{"admission-false","admission-throw","success","disable-throw","observe-ok","locate-error","locate-mismatch","locate-throw","status-error","status-throw","post-locate-error","post-locate-mismatch","post-locate-throw"})RunTiming(fault);
             foreach(var clockFault in new[]{"timestamp","elapsed"})foreach(var fault in new[]{"success","disable-throw","observe-ok"})RunTiming(fault,clockFault);
+            foreach(var clockFault in new[]{"utc-before","utc-after"})foreach(var fault in new[]{"success","disable-throw","observe-ok"})RunTiming(fault,clockFault);
             foreach(var duration in new long[]{65370,65378})RunTiming("observe-ok",disableElapsedMs:duration);
         }
         var report=new{productionCompensationScope="rog-pid1b4c-exact-owned-node",passed=Failures.Count==0,assertions,cases=Results.Count,failures=Failures,results=Results,baseline,selection=coldLifetimeOnly?"gpd-cold-lifetime":gpdRootOnly?"gpd-root-cycle":timingOnly?"timing":"default",realHardwareAccess=false,realSdkLoaded=false,productMainExecuted=false};
@@ -482,6 +514,18 @@ namespace Nefarius.Utilities.DeviceManagement.Extensions
 
 internal static partial class MsiNativePortCycle
 {
+    private static class DateTime
+    {
+        internal static System.DateTime UtcNow{
+            get{
+                if(!Boundary.Timing)return System.DateTime.UtcNow;
+                ++Boundary.UtcReads;
+                if(Boundary.ClockFault==(Boundary.Disabled==0?"utc-before":"utc-after"))
+                    throw new ArithmeticException("inert wall clock failure");
+                return System.DateTime.FromFileTimeUtc(Boundary.UtcOrigin+Boundary.ClockMs*TimeSpan.TicksPerMillisecond);
+            }
+        }
+    }
     // Optional lifecycle import: no OS wait; an unexpected call refuses execution.
     private static uint WaitForCycleCancellation(SafeWaitHandle handle,uint milliseconds)
     { Boundary.Calls.Add("cancel-wait-inert");return Boundary.ColdLifetime?(Boundary.Case.Fault=="cancel-signaled"||Boundary.Prepared&&Boundary.Case.Fault=="after-prepare-cancel"?0u:Boundary.Case.Fault=="cancel-wait-failed"?uint.MaxValue:0x102u):uint.MaxValue; }

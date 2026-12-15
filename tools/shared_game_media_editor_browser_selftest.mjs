@@ -158,6 +158,36 @@ try{
   const choose=async(name,label)=>{await trigger(name).click();await visibleList.getByRole('option',{name:label,exact:true}).click();};
   await page.waitForFunction(()=>document.querySelector('#artwork-wallpaper-preview video')?.currentTime>8.25);
   check(!await popup.isVisible(),'no playback form before explicit open');
+  const controls=page.locator('.shared-wallpaper-modes button');
+  const controlRects=()=>controls.evaluateAll(buttons=>buttons.map(button=>{
+   const {x,y,width,height}=button.getBoundingClientRect();
+   return {x,y,width,height,hit:button.contains(document.elementFromPoint(x+width/2,y+height/2))};
+  }));
+  const refreshWallpaper=(mode,active=false)=>page.evaluate(({mode,active})=>{
+   const entry=selectedActionGame.gameMedia;
+   entry.wallpaperMode=mode;
+   snapshot.mediaDownloads=active?{active:{[entry.key]:{phase:'downloading',bytes:4,totalBytes:10}}}:{};
+   renderSharedWallpaperPreview();
+  },{mode,active});
+  await launch.scrollIntoViewIfNeeded();
+  const fixedRects=await controlRects();
+  check(fixedRects.length===3&&fixedRects.every(rect=>rect.hit),'all three controls are visible and hit-testable');
+  await refreshWallpaper('dynamic',true);
+  check(await page.locator('#shared-wallpaper-download-status').getAttribute('data-status')==='downloading'&&await page.locator('#shared-wallpaper-download-status').isVisible(),'download progress is visible alongside the controls');
+  check(JSON.stringify(await controlRects())===JSON.stringify(fixedRects),'download progress moved or covered wallpaper controls');
+  const {x,y,width,height}=fixedRects[2];
+  await page.mouse.move(x+width/2,y+height/2);
+  await page.mouse.down();
+  await refreshWallpaper('static');
+  check(JSON.stringify(await controlRects())===JSON.stringify(fixedRects),'static refresh moved or hid wallpaper controls');
+  await page.mouse.up();
+  check(await popup.isVisible()&&await focused(trigger('start-mode')),'playback click was lost during the change to static');
+  await refreshWallpaper('dynamic',true);
+  await refreshWallpaper('static');
+  check(await popup.isVisible()&&await focused(trigger('start-mode')),'refresh closed the playback dialog or stole its focus');
+  await popup.getByRole('button',{name:'返回',exact:true}).click();
+  check(!await popup.isVisible()&&await focused(launch),'closing playback settings returns focus in static mode');
+  await refreshWallpaper('dynamic');
   await page.locator('#artwork-wallpaper-preview').focus();await pad('navigate-down');await pad('navigate-right');
   await page.waitForTimeout(180);await pad('navigate-right');check(await focused(launch),'controller navigation reaches playback from the wallpaper');
   await pad('accept');check(await popup.isVisible()&&await focused(trigger('start-mode')),'A opens the real modal and focuses playback form');
@@ -215,7 +245,7 @@ try{
  const remaining=await page.evaluate(()=>{const v=document.querySelector('#artwork-wallpaper-preview video'),p=__LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries['steam-570'].playback;return Math.max(1,Math.round(Math.min(v.duration,p.end)-p.start));});check(await page.locator('#shared-wallpaper-duration-hint').textContent()==='本片播放约 '+remaining+' 秒','duration label uses actual remaining clip metadata');
  await page.evaluate(()=>{__LIBRARY_H5_FIXTURE__.latency=80;const skip=document.getElementById('shared-wallpaper-skip'),length=document.getElementById('shared-wallpaper-length');skip.value='15';skip.dispatchEvent(new Event('change'));skip.value='5';skip.dispatchEvent(new Event('change'));length.value='30';length.dispatchEvent(new Event('change'));});
  await page.waitForFunction(()=>{const p=__LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries['steam-570'].playback;return p.start===5&&p.end===35;});check(true,'rapid changes save latest combined selection');
- await page.waitForFunction(()=>!sharedWallpaperBusy&&sharedWallpaperPendingPlayback.size===0);await page.locator('#shared-wallpaper-playback-back').click();await page.locator('[data-shared-wallpaper-mode="static"]').click();await page.waitForFunction(()=>document.querySelector('#artwork-wallpaper-preview img'));check(!await page.locator('#shared-wallpaper-playback-open').isVisible(),'static mode hides video controls');check(await page.locator('.shared-wallpaper-modes').isVisible(),'type selection remains available');await page.screenshot({path:root+'/preview/editor-static-1440x1100.png'});
+ await page.waitForFunction(()=>!sharedWallpaperBusy&&sharedWallpaperPendingPlayback.size===0);await page.locator('#shared-wallpaper-playback-back').click();await page.locator('[data-shared-wallpaper-mode="static"]').click();await page.waitForFunction(()=>document.querySelector('#artwork-wallpaper-preview img'));check(await page.locator('#shared-wallpaper-playback-open').isVisible(),'static mode keeps playback settings available');check(await page.locator('.shared-wallpaper-modes').isVisible(),'type selection remains available');await page.screenshot({path:root+'/preview/editor-static-1440x1100.png'});
  check(await page.locator('[data-shared-wallpaper-mode=static]').textContent()==='静态壁纸'&&await page.locator('[data-shared-wallpaper-mode=dynamic]').textContent()==='动态壁纸','wallpaper buttons use complete names');
  await page.evaluate(async()=>{const media=__LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries['steam-570'];media.wallpaperMode='static';media.asset=media.assets.static;media.previewUrl=media.staticPreviewUrl;document.querySelector('#edit-modal').classList.add('hidden');snapshot=await invoke('mediaState');editDraft=null;openEdit(mergedGames().find(game=>!game.mediaOnly));});
  await page.waitForFunction(()=>document.querySelector('#artwork-wallpaper-preview img')?.naturalWidth>0);check(await page.locator('[data-shared-wallpaper-mode=static]').getAttribute('aria-pressed')==='true','opening editor honors the saved static choice with cached video present');check(await page.locator('#artwork-wallpaper-preview video').count()===0,'saved static mode releases the video preview');check(await page.evaluate(()=>__LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries['steam-570'].wallpaperMode==='static'),'automatic preview never changes saved wallpaper choice');

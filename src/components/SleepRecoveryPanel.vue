@@ -2,7 +2,7 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import { on } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerPublicationKey } from '@/bridge/powerLifecycleState';
 import { getAutomaticSleepRecovery, getPendingAutomaticSleepRecoverySave, setAutomaticSleepRecovery, type AutomaticSleepRecoveryStatus } from '@/bridge/sleepRecovery';
 
 const props = defineProps<{ disabled?: boolean }>();
@@ -36,7 +36,8 @@ let save: object | undefined;
 let unsubscribe: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
 let lastStatusRevision = 0;
-const currentScope = () => sharedPowerOperationKey(getSharedPowerLifecycle());
+const statusScopeKey = sharedPowerPublicationKey;
+const currentScope = () => statusScopeKey(getSharedPowerLifecycle());
 function statusIsFresh(value: AutomaticSleepRecoveryStatus): boolean {
   const revision = value.statusRevision;
   return revision === undefined ? lastStatusRevision === 0
@@ -61,20 +62,24 @@ async function refresh(confirmOnFailure = false, fromConfirmation = false): Prom
   const scope = currentScope();
   if (!active || !scope || scope !== powerScope.value || saving.value || read) return;
   if (confirmOnFailure) statusReadPending = true;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const expectedAfterSave = pendingSaveReadback;
   const owner = read = { controller: new AbortController(), acceptRecheck: !fromConfirmation, rechecked: false };
   // The confirmation that launched the read also fans out to this subscriber.
   if (fromConfirmation) queueMicrotask(() => { owner.acceptRecheck = true; });
   let retry = false;
   try {
-    const value = await getAutomaticSleepRecovery(owner.controller.signal);
+    const value = await getAutomaticSleepRecovery(permit, owner.controller.signal);
     if (read !== owner || currentScope() !== scope) return;
-    if (expectedAfterSave !== undefined && !value.ok) throw new Error('Save readback unavailable');
+    if (!value.ok) throw new Error('自动修复状态暂未确认');
     if (!statusIsFresh(value)) return;
     adoptDirectStatus(value);
     statusReadPending = false;
-    pendingSaveReadback = undefined;
-    if (expectedAfterSave === undefined || value.enabled === expectedAfterSave) error.value = '';
+    if (expectedAfterSave === undefined || value.enabled === expectedAfterSave) {
+      pendingSaveReadback = undefined;
+      error.value = '';
+    }
   } catch (e) {
     if (read !== owner || currentScope() !== scope) return;
     if (expectedAfterSave === undefined) error.value = (e as Error).message;
@@ -82,7 +87,7 @@ async function refresh(confirmOnFailure = false, fromConfirmation = false): Prom
     else if (confirmOnFailure) {
       cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(confirmed => {
         cancelConfirmation = undefined;
-        if (statusReadPending && sharedPowerOperationKey(confirmed) === scope && currentScope() === scope) void refresh(false, true);
+        if (statusReadPending && statusScopeKey(confirmed) === scope && currentScope() === scope) void refresh(false, true);
       });
     }
   }
@@ -96,12 +101,14 @@ async function refresh(confirmOnFailure = false, fromConfirmation = false): Prom
 async function change(value: boolean, accepted: () => void): Promise<void> {
   const scope = currentScope();
   if (!active || !scope || scope !== powerScope.value || saving.value || props.disabled || value === enabled.value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   retireRead();
   const owner = save = {};
   let awaitingReceipt = true;
   saving.value = true; emit('saving', true); error.value = '';
   try {
-    const result = await setAutomaticSleepRecovery(value);
+    const result = await setAutomaticSleepRecovery(value, {}, permit);
     awaitingReceipt = false;
     if (save !== owner || currentScope() !== scope) return;
     if (!result.ok) throw new Error('自动修复开关保存失败，请重试。');
@@ -137,7 +144,7 @@ function activate(): void {
   }
   unsubscribe = on<AutomaticSleepRecoveryStatus>('sleep.recovery-auto', value => {
     const power = getSharedPowerLifecycle();
-    if (!active || saving.value || !power || !powerScope.value || sharedPowerOperationKey(power) !== powerScope.value) return;
+    if (!active || saving.value || !power || !powerScope.value || statusScopeKey(power) !== powerScope.value) return;
     if (!statusIsFresh(value)) return;
     // The status identifies a recovery task, so a genuine settings update can
     // still carry an earlier task generation. Re-read it without retiring a current read.
@@ -146,10 +153,17 @@ function activate(): void {
       if (value.generation < power.generation) void refresh();
       return;
     }
-    retireRead(); adoptDirectStatus(value); error.value = '';
+    const expectedAfterSave = pendingSaveReadback;
+    retireRead();
+    adoptDirectStatus(value);
+    if (expectedAfterSave !== undefined && value.enabled !== expectedAfterSave) {
+      pendingSaveReadback = expectedAfterSave;
+    } else {
+      error.value = '';
+    }
   });
   stopPower = onSharedPowerLifecycle(power => {
-    const scope = sharedPowerOperationKey(power);
+    const scope = statusScopeKey(power);
     if (scope === powerScope.value) return;
     powerScope.value = scope;
     retireRead(); status.value = null; error.value = '';
@@ -157,8 +171,9 @@ function activate(): void {
   }, {
     observeSuspendSerial: true,
     observeNotificationSequence: true,
+    observePublicationRevision: true,
     onReadyRecheck(confirmed) {
-      const scope = sharedPowerOperationKey(confirmed);
+      const scope = statusScopeKey(confirmed);
       if (!active || !statusReadPending || cancelConfirmation || !scope || scope !== powerScope.value || currentScope() !== scope) return;
       if (read) {
         if (read.acceptRecheck) read.rechecked = true;
@@ -169,6 +184,8 @@ function activate(): void {
 function deactivate(): void {
   active = false;
   retireRead(); save = undefined; powerScope.value = undefined;
+  status.value = null;
+  error.value = '';
   unsubscribe?.(); unsubscribe = undefined;
   stopPower?.(); stopPower = undefined;
   if (saving.value) emit('saving', false);

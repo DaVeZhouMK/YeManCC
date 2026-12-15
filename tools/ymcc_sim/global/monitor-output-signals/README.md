@@ -1,22 +1,30 @@
 # Monitor output consumers
 
-`getMonitorOutputAdapters()` in adapter.mjs is pure static metadata. The parent registers `sensor.monitor-output-signals` once. The standalone entry is:
+The parent registers `sensor.monitor-output-signals` once. For a temporary, offline model and routing check from the mainline, run:
 
 ```powershell
-node tools/ymcc_sim/global/monitor-output-signals/index.mjs --evidence-dir D:/path/to/fresh-output-evidence
+node tools/monitor_output_templates_selftest.mjs
 ```
+
+The offline command creates an owned workspace scratch directory and removes it on success or failure. To keep the bundle, report and documents, set `YMCC_MONITOR_MODEL_OUT` to a fresh workspace Temp, Build or Evidence subdirectory. Existing output names are rejected before building. This offline command does not run the browser, the retained template adapter or the full UI tool checks.
+
+For the registered adapter, supply a fresh evidence directory and retain its receipts:
+
+```powershell
+node tools/ymcc_sim/global/monitor-output-signals/index.mjs --evidence-dir G:/YeManCC-Work/Testing/YMCC/Evidence/MonitorOutput-Fresh
+```
+
+The adapter requires all declared Node and UI tools, including the exact Edge runtime. A missing or changed file blocks verification even when the offline model succeeds.
 
 The adapter executes a reviewed existing control-clock self-test plus actual dedicated HUD/notice entry pages with the real Vue renderer. It does not execute the native application, a real Host, devices, installed resources, user settings, live game identity, OS input or native desktop windows. Browser pages live only on their own random loopback port; all product network/IPC/settings/Steam/RTSS/native calls are explicit memory ports. Other browser requests are rejected. No historical Build directory is needed.
 
 The continuous fixture uses actual monitorOutput, coordinator, desktopHudOwner, createHudSampleSource, createHudClock, monitorHudOutputEntry, renderer and layout lane. Native create/ready/frame/layout/painted/close replies are injected, while the product consumers and lease/state logic remain unchanged. It confirms shown/one source/one clock reference and zero source/clock references after close. Separate pages check wrong identities, stale or repeated frames, hide and disposal, exact-owner close on transport expiry, pending layout ACK/next-sequence resubmission, late duplicate ACK after disposal, layout refusal, multiple windows and fresh-nonce reconnection. The actual notice entry checks admitted confirmed values, expiry, replay after hide and disposed callbacks. Layout tests call the real monitorLayout functions only; no claim about the entire App layout is made.
 
-retained.mjs copies the original control-clock test into owned evidence and redirects only its legacy output path and compiler entry hook. All 163 original assert/check call expressions remain unchanged. The original 33 clock checkpoints include a final monitorHudHost source-text check, explicitly labelled source-contract rather than executed host behavior. This is 32 retained behavior checks plus one source contract. With the 68 template cases and 13 browser checks this is 114 checkpoints: 112 behavioral and two source contracts (Host text and OVL text). They are not entire-module coverage counts. The three metadata rejection controls and preset metadata/selector guard receipts are separate and are not counted as extra product behavior.
+The retained worker runs the existing clock and template suites. It binds their output to the caller's evidence directory and redirects the reviewed compiler entry. It also verifies the OVL file identity and its owned copy. Template cases, including any failures, are assembled before a single exclusive report write. Use the actual receipt for case counts; static Host and OVL checks do not count as live application behavior.
 
-The template expectation follow-up is resolved. Each run executes all 68 original template cases with per-case failure reporting before migration: 67 pass and the sole failure is the old label-order expectation. Its raw failure remains historical evidence. The adapter migrates exactly one label metadata assertion from 简约/精简/标准/详细 to 精简/简约/标准/详细 in the evidence copy. A strict reviewed stable-ID/label/default/field contract is checked first; metadata is never accepted by copying observed output into the expected array. All 68 cases then pass, and the suite is part of runnable acceptance. All original behavior assertions remain unchanged. The control-clock test retains all 163 original assert/check expressions; the template retains 145 expressions with only that one metadata literal migration (its containing check body naturally contains the same literal change).
+The legacy label assertion may be corrected only in the owned evidence copy after the exact historical failure. An already-current assertion must be preserved without changes. Four negative controls check ID/label mismatch, visual order, default preset and a field swap with unchanged count. An unrelated exception cannot satisfy a negative control.
 
-The actual MonitorOutputSettings selector expressions/functions are extracted from the current SFC and executed with real Vue reactivity, the actual model and memory prefs/persist. They confirm default simple at visual index 1 and selection at all four indices. The actual template uses the same options array for ticks. This source/template visual mapping is not counted as a full component/browser mount. The October 14 document requires default simple/21 independent fields, not default-first order. Detailed's built-in ready-only field count is currently 39; the original different input of old all-fields migration still preserves its original 40-field assertion, which passes unchanged. No new fixed 40-field guard was invented for the distinct ready-only preset.
-
-Wrong ID/label mapping, unreviewed visual order and wrong default ID are rejected by three separate memory-only migration controls. The old full-case report, migrated report, consumer fragments, exact source hashes and every case result are emitted. Any other original or migrated behavioral failure fails the adapter; it is no longer excluded.
+The preset guard compiles the actual Vue preset button loop and executes the component's choice and reset handlers against the model with in-memory settings, lifecycle and feedback ports. It checks the four field vectors against the independent reference in `tools/fixtures/monitor_hud_presets.mjs`, bank isolation, A/simple and B/minimal defaults, repeated clicks and retirement before saving. This is not a full component or browser mount. Historical selections in the October 14 document are not the current field contract.
 
 The report separates source associations, exact compiled inputs and named consumer operations. sourceHashes bind current product and tooling bytes, checked again before success. Missing result, nonzero retained execution, a browser case failure or source drift fails the selected adapter. Each browser case has a five-second deadline; the retained worker and global adapter also have bounded deadlines. No CPU/FPS pressure or physical monitoring claim follows from virtual clock counts.
 

@@ -1,6 +1,6 @@
 import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} from 'node:url';
 export const MODULE='tools/ymcc_sim/global/fan-pending-acquisition-consumer',CASE_ID='fan.pending-acquisition-consumer',REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
-export function moduleSources(){return ['adapter.mjs','run.mjs','worker.mjs','worker.ps1','spec.json','toolchain-inputs.json','runner.test.mjs','README.md'].map(name=>MODULE+'/'+name);}
+export function moduleSources(){return ['adapter.mjs','run.mjs','worker.mjs','worker.ps1','spec.json','toolchain-inputs.json','runner.test.mjs','README.md'].map(name=>MODULE+'/'+name).concat('tools/boot_modes_fixture/harness.mjs');}
 const launcher={path:'G:/YeManCC-Work/Environment/Toolchains/PowerShell/7.4.6/pwsh.exe',sha256:'ea5596296a0b6f1261c84c7edee40f27879aefc63f005ed541c440b73e382503'};
 const windowsPath=value=>path.win32.normalize(value).toLowerCase();
 export function pendingTools(repo=REPO){

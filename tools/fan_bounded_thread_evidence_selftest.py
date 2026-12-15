@@ -53,7 +53,7 @@ def run_fixture(out,source,mode,sdk,feed):
     text=text[:start]+fields+text[start:]
     sample=block(text,'    internal void WriteRuntimeDiagnostics()')
     metered=sample.replace('var nowTimestamp = Stopwatch.GetTimestamp();','var nowTimestamp = RuntimeThreadProbeTimestampForFixture;').replace('var nowCpu = process.TotalProcessorTime;','var nowCpu = TimeSpan.FromMilliseconds(RuntimeThreadProbeCpuMsForFixture);').replace('var attributionTimestamp = Stopwatch.GetTimestamp();','var attributionTimestamp = RuntimeThreadProbeTimestampForFixture;')
-    needle='                diagnostics.Write("host.runtime-sample", new';assert metered.count(needle)==1
+    needle='                diagnostics.Write("host.runtime-sample", ';assert metered.count(needle)==1
     metered=metered.replace(needle,'                RuntimeThreadProbeDetailsForFixture++;'+nl+needle)
     text=text.replace(sample,metered)
     collector=block(text,'    private (object[] HotThreads, object[] ThreadsAdded, int ThreadsRemovedCount)')

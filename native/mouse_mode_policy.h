@@ -66,6 +66,15 @@ struct EmptyGameProof {
   return remaining(now,ruleEpoch,powerEpoch,inventoryEpoch)!=0;
  }
 };
+// Compare process age in FILETIME units once, then keep the deadline on the
+// monotonic clock. Re-observing the same process does not extend its window.
+inline std::uint64_t desktopColdStartDeadline(std::uint64_t created,std::uint64_t wallNow,
+                                              std::uint64_t tickNow) noexcept {
+ constexpr std::uint64_t ticksPerMs=10000, startupMs=5000;
+ if(!created||wallNow<created)return 0;
+ const auto age=(wallNow-created)/ticksPerMs;
+ return age<startupMs?tickNow+startupMs-age:0;
+}
 inline const char* name(Mode m){return m==Mode::Auto?"auto":m==Mode::On?"on":"off";}
 inline Mode mode(const std::string& s){return s=="auto"?Mode::Auto:s=="on"?Mode::On:Mode::Off;}
 // The process image already lives in an immutable ForegroundImageIdentity.
@@ -101,12 +110,14 @@ struct Context {
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
  bool desktopDeckKnown=true;
  bool foregroundPending=false;
+ std::uint64_t desktopColdStartAt=0;
  std::uint64_t desktopProofWaitUntil=0; // retain an already running Auto provider only
  std::uint64_t foregroundRetryAt=0; // one asynchronous retry of this identity stamp
  std::uint64_t joyVisibilityEpoch=0; // a return completion changes the decision input even with the same foreground
  std::uint64_t desktopFocusEpoch=0;
  int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted; negative means output must stop
  std::uint64_t exclusiveSource=0;
+ bool exclusiveOwnerBlocked=false;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
@@ -177,6 +188,7 @@ inline Decision decide(Mode m,const Context& c){
  if(m==Mode::On)return {true,"manual","manual_on"};
  if(c.desktopOnly){
   if(c.game&&c.identityKnown&&!c.explorer)return {false,"game","game_foreground"};
+  if(c.exclusiveDesktop&&c.desktopColdStartAt)return {false,"unknown","foreground_process_starting"};
   if(c.identityKnown&&c.customRulesKnown&&c.customRule>0)
    return {true,"desktop","mouse_whitelist_foreground"};
   return {true,"desktop","desktop_foreground"};
@@ -229,7 +241,7 @@ struct Deps {
  std::function<Json(bool,const std::function<bool()>&)> apply;
  // A release-only boundary also works during SD transition, never enables Steam.
  std::function<Json()> release;
- std::function<void(const Json&)> publish;
+ std::function<void(Json&&)> publish;
  // Reuse a confirmed state while its provider and effective decision are unchanged.
  // Explicit requests, Steam handoffs and failed/unknown reads still use IO.
  std::function<bool(const Json&)> retainConfirmedState;
@@ -240,6 +252,7 @@ struct Deps {
  std::function<FocusRebind(const Context&,const std::function<bool()>&)> desktopFocus{};
  std::function<std::uint64_t()> desktopProofClock{};
  std::function<NoticePowerScope()> captureNoticePower{};
+ std::function<void(const Json&, const Json&)> logPublication{};
 };
 class Runtime {
  struct RequestGuard {
@@ -258,7 +271,7 @@ class Runtime {
  std::atomic<std::uint64_t> focusRevision{1};
  std::atomic<std::uint64_t> backendEpoch{1};
  NoticePowerScope lastPublishedNoticePower{}; // Policy worker only.
- std::atomic<bool> forced{false};bool dirty=true,sample=false;std::uint64_t settled=0,sequence=0,lastPublicationRevision=0;Json last=Json::object(),history=Json::array();std::size_t historyStart=0;
+ std::atomic<bool> forced{false};bool dirty=true,sample=false,desktopRetryAvailable=false;std::uint64_t settled=0,sequence=0,lastPublicationRevision=0;Json last=Json::object(),history=Json::array();std::size_t historyStart=0;
  static std::uint64_t wall(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();}
  static bool confirmedReceipt(const Json& value){
   return value.value("ok",false)&&value.value("stateKnown",false)&&
@@ -283,6 +296,7 @@ class Runtime {
   auto nextPeriodic=std::chrono::steady_clock::now()+std::chrono::seconds(1);
   while(!stopping.load()){
    bool sampleOnly=false;
+   bool retryAvailable=false;
     const auto pendingDeadline=focusExpired?nextPeriodic:std::min(nextPeriodic,focusDue);
     const auto waitDeadline=deps.desktopDeadline?std::min(pendingDeadline,deps.desktopDeadline()):pendingDeadline;
    {std::unique_lock lock(mx);cv.wait_until(lock,waitDeadline,[&]{return dirty||sample||stopping.load();});
@@ -290,6 +304,7 @@ class Runtime {
      const bool desktopTimedOut=waitDeadline<pendingDeadline&&now>=waitDeadline;
      const bool focusTimedOut=!focusExpired&&now>=focusDue;
      sampleOnly=(sample||desktopTimedOut)&&!dirty&&!focusTimedOut&&now<nextPeriodic;sample=false;dirty=false;
+    retryAvailable=std::exchange(desktopRetryAvailable,false);
     if(!sampleOnly)nextPeriodic=now+std::chrono::seconds(1);}
    if(stopping.load())break;
    if(deps.desktopSample)deps.desktopSample();
@@ -300,6 +315,11 @@ class Runtime {
    }
    const auto noticePower=deps.captureNoticePower?deps.captureNoticePower():NoticePowerScope{};
    const auto context=deps.observe();
+   // Renewed evidence can leave the context unchanged. A late signal after
+   // a confirmed start can rely on normal context and backend-epoch checks.
+   if(retryAvailable&&m!=Mode::Off&&context.desktopOnly&&context.exclusiveDesktop&&
+      !context.exclusiveOwnerBlocked&&
+      (confirmedStateEpoch!=backendEpoch.load()||!confirmedState.value("on",false)))first=true;
    // Virtual revocation is independent of an expired mouse-enable request.
    if(guard&&guard->expired.load()&&!context.virtualStopPending){
     std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;
@@ -618,12 +638,18 @@ class Runtime {
   result["classificationRulesEpoch"]=context.rulesEpoch;result["gameTargetPid"]=context.gameTargetPid;
   result["observedAt"]=wall();
   if(context.steam){result["provider"]="steam";result["controlAllowed"]=false;result["stateKnown"]=false;result["verification"]="unobserved";result["mappingVerified"]=false;}
+  Json pendingRequest;
+  if(auto it=result.find("desktopMousePendingRequestV1");it!=result.end()){
+   pendingRequest=std::move(*it);
+   result.erase(it);
+  }
   std::uint64_t publishedEpoch=0;
   {std::lock_guard lock(mx);if(backendEpoch.load()!=expectedEpoch)return 0;
    if(revision.load()!=rev||selected.load()!=m||(expectedFocus&&focusRevision.load()!=expectedFocus))return 0;
    if(fresh)backendEpoch.fetch_add(1);publishedEpoch=backendEpoch.load();result["sequence"]=++sequence;last=result;lastPublicationRevision=rev;settled=rev;Json next={{"at",result["observedAt"]},{"mode",name(m)},{"scene",d.scene},{"reason",d.reason},{"ok",result.value("ok",false)},{"on",result.value("on",false)},{"sequence",sequence}};if(history.size()<64)history.push_back(std::move(next));else{history[historyStart]=std::move(next);historyStart=(historyStart+1)%64;}cv.notify_all();}
   lastPublishedNoticePower=noticePower;
-  if(deps.publish)deps.publish(result);
+  if(deps.logPublication)deps.logPublication(result,pendingRequest);
+  if(deps.publish)deps.publish(std::move(result));
   return publishedEpoch;
  }
 public:
@@ -631,6 +657,10 @@ public:
  void start(Deps value,Mode initial){if(worker.joinable())return;deps=std::move(value);selected.store(initial);stopping.store(false);worker=std::thread([this]{run();});}
  void wake(){revision.fetch_add(1);{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
  void desktopProviderAvailable(){{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
+ void desktopInputRetryAvailable(){
+  {std::lock_guard lock(mx);desktopRetryAvailable=true;dirty=true;}
+  cv.notify_all();
+ }
  void foregroundChanged(){
   {std::lock_guard lock(mx);focusRevision.fetch_add(1);dirty=true;}
   cv.notify_all();

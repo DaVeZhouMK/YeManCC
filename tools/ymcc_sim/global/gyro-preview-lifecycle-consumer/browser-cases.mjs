@@ -19,10 +19,27 @@ export async function browserCases(buildDir,out,tools,spec,{only}={}){
  else if(id==='native-disconnect-and-manual-policy'){await shoot();await call('patch',{enabled:false});check((await snap()).playing==='true','GYRO_OFF_DOES_NOT_INVENT_MANUAL_STOP_POLICY');const before=await snap();await call('native',false);await call('step',8);const s=await snap();check(s.playing==='true','NATIVE_DISCONNECT_RETAINS_SOURCE_MANUAL_GAME_SEMANTICS');check(noNewWrites(before,s),'NATIVE_DISCONNECT_STOPS_ONLY_FEEDBACK');}
  else if(id==='late-capability-after-stop'){await start();check((await snap()).capPending===1,'CAPABILITY_IS_ACTUALLY_PENDING');await call('click','.gyro-play-button');await call('resolve','cap');await call('step',8);const s=await snap();check(s.playing==='false'&&pulses(s).length===0&&!s.body.includes('震动可用'),'LATE_CAPABILITY_CANNOT_REACTIVATE_EXITED_SESSION');}
  else if(id==='late-pulse-after-exit'){await shoot();const before=await snap();check(before.pulsePending===1,'PULSE_IS_ACTUALLY_PENDING');await call('click','.gyro-play-button');await call('unmount');check(noNewWrites(before,await snap()),'EXIT_DOES_NOT_WRITE');await call('resolve','pulse');const s=await snap();check(noNewWrites(before,s),'LATE_PULSE_MUST_NOT_WRITE_AFTER_SETTLEMENT',s.calls);check(s.raf===0&&s.widths===0&&s.ipc===0,'LATE_PULSE_DOES_NOT_REOWN_SESSION');}
- else if(id==='same-scope-late-pulse'){await shoot();const before=await snap();check(before.pulsePending===1,'PULSE_IS_ACTUALLY_PENDING');await call('power',{publicationRevision:4});await call('resolve','pulse',false);check(noNewWrites(before,await snap()),'POWER_REPLACEMENT_DOES_NOT_REPLAY_OLD_PULSE');await call('step',20);const s=await snap();check(pulses(s).slice(pulses(before).length).some(c=>c.args.powerPublicationRevision===4)&&zeros(s).length===0,'NEW_INPUT_PULSE_USES_NEW_PUBLICATION',s.calls);}
+ else if(id==='same-scope-late-pulse'){await shoot();const before=await snap();check(before.pulsePending===1,'PULSE_IS_ACTUALLY_PENDING');await call('key','Space',false);await call('power',{publicationRevision:4});
+  await call('native',true,true,{inputReceiptPowerPublicationRevision:3},true);await call('step',20);
+  check(noNewWrites(before,await snap()),'OLD_PUBLICATION_PAD_CANNOT_FIRE');
+  await call('native',true,true,{inputReceiptPowerPublicationRevision:5});await call('step',8);
+  check(noNewWrites(before,await snap()),'FUTURE_PUBLICATION_PAD_CANNOT_FIRE');
+  await call('native',true,false,{inputReceiptPowerScope:[7,2,10]});await call('native',true,true);await call('step',8);
+  check(noNewWrites(before,await snap()),'OLD_SCOPE_NEUTRAL_CANNOT_REARM_CURRENT_TRIGGER');
+  await call('native',true,false);await call('step',2);await call('native',true,true);await call('step',20);const s=await snap();check(pulses(s).slice(pulses(before).length).some(c=>c.args.powerPublicationRevision===4)&&zeros(s).length===0,'NEW_INPUT_PULSE_USES_NEW_PUBLICATION',s.calls);
+  check(s.pulsePending===2,'NEW_PULSE_CAN_START_WHILE_OLD_REPLY_IS_HELD');
+  await call('resolveFirstPulse',false);await call('step',8);
+  const whileNewPending=await snap();
+  check(whileNewPending.pulsePending===1&&noNewWrites(s,whileNewPending),'OLD_REPLY_CANNOT_FREE_THE_NEW_SEND_SLOT');
+  check(whileNewPending.body.includes('震动可用'),'OLD_PULSE_FAILURE_CANNOT_CHANGE_CURRENT_HAPTIC_STATUS');
+  await call('resolve','pulse');
+  check(noNewWrites(s,await snap()),'LATE_PULSE_REPLY_CANNOT_SEND_A_WRITE');}
  else if(id==='ready-scope-replaces-live-play'){
   await shoot();const before=await snap();check(before.pulsePending===1,'OLD_PULSE_HELD');
-  await call('power',{generation:8,suspendSerial:3,observedNotificationSequence:12,publicationRevision:4});
+  await call('power',{generation:8,suspendSerial:3,observedNotificationSequence:12,publicationRevision:4},false);
+  await call('native',true,true);
+  check((await snap()).calls.filter(c=>c.command==='power.lifecycle').length>before.calls.filter(c=>c.command==='power.lifecycle').length,
+    'NEW_SCOPE_PAD_REQUESTS_READBACK_WITHOUT_A_POWER_NOTIFICATION');
   await call('resolve','pulse',false);await call('step',12);
   const retired=await snap();check(retired.playing==='false'&&retired.raf===1,'READY_TO_READY_STOPS_PLAY_BUT_NOT_RENDERING');
   check(noNewWrites(before,retired),'OLD_INPUT_AND_PULSE_NOT_REPLAYED');

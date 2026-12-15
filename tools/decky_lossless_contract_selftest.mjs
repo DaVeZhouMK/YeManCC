@@ -48,7 +48,7 @@ await check('launch refusal preserves configured ON while keeping process and ac
 });
 const runId='b'.repeat(32),peer={connection:'7',runId,connected:true};
 async function hostFixture(options={}){
- const host=await createMirrorHostFixture(options);host.ready();let sequence=0;
+ const host=await createMirrorHostFixture({scopedAudioPower:!!options.losslessOwner,...options});host.ready();let sequence=0;
  host.read=async()=>{host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return host.replies.filter(r=>r.message.type==='snapshot').at(-1)?.message.snapshot;};
  host.set=async(value,snapshot)=>{sequence++;const before=host.replies.length,s=snapshot??await host.read();
   host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'game.setField',runId,id:'lossless:'+sequence,clientId:'lossless',sequence,generation:s.generation,revision:s.revision,identity:s.game.identity,args:{field:'losslessScaling',value}}});
@@ -101,7 +101,7 @@ await check('production host drops previous game and power-stage cached display 
     // Native-not-ready retains same-game display, never write admissions.
     assert.equal(snapshot.ready,false);assert.equal(snapshot.actions.game,false);
     const denied=await host.set('off',initial);assert.equal(denied.ok,false);
-    assert.match(denied.error,/状态已变化|状态正在恢复/);
+    assert.match(denied.error,/状态已变化|状态正在恢复|电源状态尚未就绪/);
     assert.equal(snapshot.gameAdmission,undefined);assert.equal(snapshot.controlAdmission,undefined);
    }
   }finally{pending.resolve();host.stop();await flush();}
@@ -130,9 +130,12 @@ await check('program lamp remains available without a confirmed game and does no
    assert.equal(late.counts.frameReads,readCount,'the display-only process result must not reread frame settings');
    assert.equal(programReads,1);
    if(hidden){assert.equal(late.replies.length,replies);continue;}
-   const after=late.replies.slice(replies).filter(r=>r.message.type==='snapshot').at(-1)?.message.snapshot;
-   assert(after?.ready);assert.equal(after.revision,before.revision);assert.deepEqual(after.actions,before.actions);
-   assert.equal(after.game,null);assert.equal(after.losslessProgram.running,true);
+   const updates=late.replies.slice(replies).filter(r=>r.message.type==='snapshot');
+   assert.equal(updates.length,1);
+   const update=updates[0].message, after=update.snapshot;
+   assert.equal(update.displayOnly,true);assert.equal(after.revision,before.revision);assert.equal(after.generation,before.generation);
+   for(const key of ['ready','actions','game'])assert.equal(Object.hasOwn(after,key),false);
+   assert.deepEqual(after.losslessProgram,{known:true,running:true});
   }finally{pending.resolve();late.stop();await flush();}
  }
 });
@@ -234,23 +237,24 @@ await check('production host converges open close and removal observations throu
 await check('actual Y-panel buttons open close remove and reopen using the shared original owner',async()=>{
  const owner=createOriginalLosslessMemoryOwner(),game={...target,name:'Game'},ui=createLosslessTopActions(owner,game);
  try{
-  await ui.refresh();let toggle=ui.find('lossless-scaling'),remove=ui.find('lossless-remove');
-  assert.equal(toggle.props['data-gp-col'],'0');assert.equal(remove.props['data-gp-col'],'1');
-  assert.equal(ui.text(toggle).startsWith('一键开启小黄鸭'),true);assert.equal(toggle.props.disabled,false);
-  assert.equal(ui.navigate('lossless-scaling',1),'trainer-menu');assert.equal(ui.navigate('lossless-remove',1),'speed-factor');
-  assert.equal(ui.navigate('trainer-menu',-1),'lossless-scaling');assert.equal(ui.navigate('speed-factor',-1),'lossless-remove');
-  const starting=toggle.props.onClick();assert.equal(ui.find('lossless-scaling').props.disabled,true);
-  await toggle.props.onClick();await starting;await ui.refresh();toggle=ui.find('lossless-scaling');
+  await ui.refresh();let toggle=ui.find('lossless-scaling');
+  assert.equal(toggle.props['data-gp-col'],'1');
+  assert.match(ui.text(toggle),/一键插帧-小黄鸭.*未运行/);assert.equal(toggle.props.disabled,false);
+  assert.equal(ui.navigate('lossless-scaling',1),'speed-factor');assert.equal(ui.navigate('speed-factor',-1),'lossless-scaling');
+  toggle.props.onClick();assert.equal(ui.find('lossless-scaling').props.disabled,true);
+  toggle.props.onClick();await flush();await ui.refresh();toggle=ui.find('lossless-scaling');
   assert.equal(owner.stats().events.filter(e=>e==='original-launch').length,1);
-  assert.equal(owner.stats().running,true);assert.equal(ui.text(toggle).startsWith('一键关闭小黄鸭'),true);
-  await toggle.props.onClick();await ui.refresh();assert.equal(owner.stats().running,false);assert.equal(owner.stats().profilePresent,true);
-  remove=ui.find('lossless-remove');assert.equal(remove.props.disabled,false);await remove.props.onClick();await ui.refresh();
-  assert.equal(owner.stats().profilePresent,false);assert.equal(ui.find('lossless-remove').props.disabled,true);
-  toggle=ui.find('lossless-scaling');assert.equal(toggle.props.disabled,false);await toggle.props.onClick();await ui.refresh();
+  assert.equal(owner.stats().running,true);assert.match(ui.text(toggle),/已运行/);
+  toggle.props.onClick();let menu=ui.losslessMenu();assert.equal(menu.props.disabled,false);
+  await menu.props.onAction('off',null);await ui.refresh();assert.equal(owner.stats().running,false);assert.equal(owner.stats().profilePresent,true);
+  ui.find('lossless-scaling').props.onClick();await flush();await ui.refresh();
+  ui.find('lossless-scaling').props.onClick();menu=ui.losslessMenu();assert.equal(menu.props.removable,true);
+  await menu.props.onAction('remove',null);await ui.refresh();assert.equal(owner.stats().profilePresent,false);assert.equal(ui.losslessMenu(),undefined);
+  toggle=ui.find('lossless-scaling');assert.equal(toggle.props.disabled,false);toggle.props.onClick();await flush();await ui.refresh();
   assert.equal(owner.stats().running,true);assert.equal(owner.stats().profilePresent,true);assert.equal(ui.events.filter(e=>e[0]==='status'&&e[1].error).length,0);
   ui.raw.policyGame.value=null;const count=owner.stats().events.length;
-  assert.equal(ui.find('lossless-scaling').props.disabled,true);assert.equal(ui.find('lossless-remove').props.disabled,true);
-  await ui.find('lossless-scaling').props.onClick();await ui.find('lossless-remove').props.onClick();assert.equal(owner.stats().events.length,count);assertInert(owner);
+  assert.equal(ui.find('lossless-scaling').props.disabled,true);assert.equal(ui.losslessMenu(),undefined);
+  ui.find('lossless-scaling').props.onClick();await flush();assert.equal(owner.stats().events.length,count);assertInert(owner);
  }finally{ui.stop();}
 });
 const requested=[],args=process.argv.slice(2);

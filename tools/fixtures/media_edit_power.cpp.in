@@ -6,7 +6,7 @@ static bool retireAtCommit=false;
 static void revoke();
 static BOOL WINAPI fixtureMove(LPCWSTR from,LPCWSTR to,DWORD flags){
     const auto ok=::MoveFileExW(from,to,flags);
-    if(ok&&retireAtCommit&&std::wstring_view(to).ends_with(L"\game-media.json")){
+    if(ok&&retireAtCommit&&std::wstring_view(to).ends_with(L"\\game-media.json")){
         retireAtCommit=false;revoke();
     }
     return ok;
@@ -118,6 +118,8 @@ int wmain(int argc,wchar_t** argv){try{
     denied(proof,"power policy write scope expired");
     proof["powerScope"]=scope;
     auto playback=request;playback["action"]="playback-failed";playback["powerScope"]=scope;
+    denied(ingress("gameMedia.edit",playback),"media edit power permit required");
+    playback["powerPublicationRevision"]=snapshot.publicationRevision;
     denied(ingress("gameMedia.edit",playback),"media-stale-playback");
     replaceDuringStage=true;denied(proof,"media-power-superseded");
     check(sawTransition,"Did not reach staged commit fence");
@@ -150,7 +152,15 @@ int wmain(int argc,wchar_t** argv){try{
     throwInDescription=throwInEvent=false;
     auto failed=playback;failed["key"]=normalImport.at("key");failed["assetId"]=normalImport.at("assets").at("static").at("id");failed["slot"]="static";
     failed["bindingRevision"]=normalImport.at("bindingRevision");failed=json::parse(failed.dump());
-    auto stale=ingress("gameMedia.edit",failed);++snapshot.publicationRevision;denied(stale,"media-power-transition");
+    failed["powerPublicationRevision"]=snapshot.publicationRevision;
+    auto stale=ingress("gameMedia.edit",failed);++snapshot.publicationRevision;
+    denied(ingress("gameMedia.edit",failed),"media-power-transition");
+    denied(stale,"media-power-transition");
+    failed["powerPublicationRevision"]=snapshot.publicationRevision;
+    replaceDuringStage=true;sawTransition=false;
+    denied(ingress("gameMedia.edit",failed),"media-power-superseded");
+    check(sawTransition,"Playback failure did not reach the staged commit check");
+    replaceDuringStage=false;failed["powerPublicationRevision"]=snapshot.publicationRevision;
     fixtureServer.real=std::make_unique<ymcc::media::Server>(readSharedSystemPower);
     const auto served=fixtureServer.real->exposeSlot(*store,normalImport,"static");
     check(head(served)==200,"fixture import was not served before committed failure");
@@ -162,6 +172,7 @@ int wmain(int argc,wchar_t** argv){try{
     const auto ready=import(makeImport(575));
     failed["key"]=ready.at("key");failed["assetId"]=ready.at("assets").at("static").at("id");failed["bindingRevision"]=ready.at("bindingRevision");
     const auto readyDescriptions=descriptions;
+    failed["powerPublicationRevision"]=snapshot.publicationRevision;
     const auto maintenance=handler(ingress("gameMedia.edit",failed));
     check(!maintenance.value("mediaDeliveryRetired",false)&&maintenance.value("retryAt",0ll)>0&&!maintenance.contains("url")&&descriptions==readyDescriptions,"ready maintenance became playback preview");
     std::cout<<json{{"allPassed",true},{"checks",checks}}.dump()<<'\n';return 0;

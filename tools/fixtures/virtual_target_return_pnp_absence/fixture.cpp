@@ -58,7 +58,12 @@ struct Reader {
 };
 J failures=J::array(),cases=J::array(),observation=J::object();unsigned checks=0;std::string current,caseFilter;bool filtered=false;
 void check(bool ok,const char* message){++checks;if(!ok)failures.push_back({{"case",current},{"message",message}});}
-void expect(const proof::Result& r,proof::State state,proof::Reason reason,unsigned count,DWORD win32=0,CONFIGRET cr=CR_SUCCESS){observation["result"]={{"state",proof::stateName(r.state)},{"reason",proof::reasonName(r.reason)},{"scanned",r.scannedNodes},{"win32Error",r.win32Error},{"configurationReturn",r.configurationReturn}};check(r.state==state,"tri-state matches required proof");check(r.reason==reason,"failure or completion reason is exact");check(r.scannedNodes==count,"bounded scanned-node count is exact");check(r.win32Error==win32,"Win32 diagnostic is preserved");check(r.configurationReturn==cr,"CM diagnostic is preserved");check(r.absent()==(state==proof::State::Absent),"absence accessor never promotes unknown/present");}
+void expect(const proof::Result& r,proof::State state,proof::Reason reason,unsigned count,DWORD win32=0,CONFIGRET cr=CR_SUCCESS){
+    observation["result"]={{"state",proof::stateName(r.state)},{"reason",proof::reasonName(r.reason)},{"scanned",r.scannedNodes},{"win32Error",r.win32Error},{"configurationReturn",r.configurationReturn},
+        {"targetAbsenceFamilyMatchV1",r.familyMatch?J(r.familyMatch):J(nullptr)}};
+    check((r.familyMatch!=nullptr)==(reason==proof::Reason::SupportedFamilyPresent),"only a validated supported match reports a rule");
+    check(r.state==state,"tri-state matches required proof");check(r.reason==reason,"failure or completion reason is exact");check(r.scannedNodes==count,"bounded scanned-node count is exact");check(r.win32Error==win32,"Win32 diagnostic is preserved");check(r.configurationReturn==cr,"CM diagnostic is preserved");check(r.absent()==(state==proof::State::Absent),"absence accessor never promotes unknown/present");
+}
 void shape(Reader& r){observation["reader"]={{"opens",r.opens},{"enumerations",r.enums},{"idReads",r.ids},{"propertyReads",r.properties},{"closes",r.closes},{"abi",r.abi},{"trace",r.trace}};check(r.abi,"actual verify passes only expected read ABI and broad-present flags");check(r.opens<=1&&r.closes<=1,"single set lifetime without retries or double close");check(r.enums<=proof::maxNodes+1&&r.ids<=proof::maxNodes&&r.properties<=proof::maxNodes,"enumeration and node reads stay within fixed caps");}
 void run(const std::string& name,const std::function<void()>& body){if(filtered&&name!=caseFilter)return;current=name;observation=J::object();const auto start=checks;const auto before=failures.size();try{body();}catch(const std::exception& e){failures.push_back({{"case",name},{"exception",e.what()}});}cases.push_back({{"case",name},{"checks",checks-start},{"pass",before==failures.size()},{"observation",observation}});}
 Reader with(Node n){Reader r;r.nodes.push_back(std::move(n));return r;}
@@ -76,9 +81,20 @@ int main(int argc,char** argv){
     const std::vector<std::wstring> unrelated={L"ROOT\\HIDMAESTRO_OTHER",L"ROOT\\HIDMAESTROXUSB_OTHER",L"HID\\VID_28DE&PID_1205",L"USB\\VID_28DE&PID_12050",L"USB\\VID_28DE&PID_1206",L"USB\\VID_28DE&PID_1205&MI_00",L"USB\\VID_28DE&PID_1205&REV_0200&mi_03",L"USB\\VID_28DE&PID_1205&X&MI_00&Y",L" ROOT\\HIDMAESTRO ",L"USB\\VID_28DE&PID_1205_EXTRA",L"ACPI\\\u4e2d\u6587",std::wstring(L"ACPI\\")+wchar_t(0xd83d)+wchar_t(0xde00)};
     for(std::size_t i=0;i<unrelated.size();++i)run("absence/non-target-namespace-"+std::to_string(i),[&,i]{auto r=with(hw(unrelated[i]));absent(r,1);});
     const std::vector<std::wstring> supported={L"ROOT\\HIDMAESTRO",L"root\\hidmaestro",L"ROOT\\HIDMAESTROXUSB",L"root\\hidmaestroxusb",L"USB\\VID_28DE&PID_1205",L"usb\\vid_28de&pid_1205&rev_0200",L" USB\\VID_28DE&PID_1205 ",L"\tUSB\\VID_28DE&PID_1205\r\n",L"\u3000USB\\VID_28DE&PID_1205\u00a0",L"USB\\VID_28DE&PID_1205&OTHER"};
-    for(std::size_t i=0;i<supported.size();++i)run("family/new-epoch-"+std::to_string(i),[&,i]{auto r=with(hw(supported[i]));expect(proof::verify({oldId},r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);check(r.properties==1&&r.enums==1,"new family blocks without requiring old exact-id reuse");});
+    for(std::size_t i=0;i<supported.size();++i)run("family/new-epoch-"+std::to_string(i),[&,i]{
+        auto r=with(hw(supported[i]));const auto match=proof::verify({oldId},r);
+        expect(match,proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);
+        check(r.properties==1&&r.enums==1,"new family blocks without requiring old exact-id reuse");
+        check(match.familyMatch&&std::string_view(match.familyMatch)==(i<2?"hidmaestro-root":i<4?"hidmaestro-xusb":"steam-deck-composite"),"exact hardware rule");
+    });
     run("family/after-unrelated-node",[]{Reader r;r.nodes={Node{},hw(L"ROOT\\HIDMAESTROXUSB",L"ROOT\\HIDMAESTROXUSB\\NEW",2)};expect(proof::verify({oldId},r),proof::State::Present,proof::Reason::SupportedFamilyPresent,2);shape(r);});
-    run("family/multiple-hardware-values",[]{Node n=hw(L"IGNORED\\DEVICE");n.hardware=multi({L"PCI\\UNRELATED",L"ROOT\\HIDMAESTRO",L"HID\\UNRELATED"});auto r=with(n);expect(proof::verify({oldId},r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);});
+    run("family/multiple-hardware-values",[]{Node n=hw(L"IGNORED\\DEVICE");n.hardware=multi({L"PCI\\UNRELATED",L"ROOT\\HIDMAESTRO",L"HID\\UNRELATED"});auto r=with(n);expect(proof::verify({oldId},r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);
+        n.hardware=multi({L"ROOT\\HIDMAESTROXUSB",L"ROOT\\HIDMAESTRO"});auto a=with(n);
+        const auto first=proof::verify({oldId},a);
+        check(first.familyMatch&&std::string_view(first.familyMatch)=="hidmaestro-xusb","first rule is stable across multiple valid hardware values");
+        auto bad=with(n);bad.destroyFails=true;
+        expect(proof::verify({oldId},bad),proof::State::Unknown,proof::Reason::CleanupFailed,1,ERROR_INVALID_HANDLE);
+    });
     run("family/elite-field-reused-root",[]{
         // G3E field200333 input-host-xbox-sdk.log:13,30: two Host epochs, same SWD ID and HardwareIds.
         const std::string id="SWD\\HIDMAESTRO_VID_045E_PID_0B00&IG_00\\HM_0000";
@@ -165,7 +181,8 @@ int main(int argc,char** argv){
         auto n=hw(L"ROOT\\VID_054C&PID_0DF2",L"ROOT\\HIDCLASS\\HM_NEW_ROOT_ONLY");n.hardware=multi({L"ROOT\\HIDMAESTRO",L"ROOT\\VID_054C&PID_0DF2"});auto r=with(n);
         expect(proof::verifyPsProfile(r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);check(r.properties==1,"root-only PS evidence comes from its hardware profile");
     });
-    run("ps/ps-hardware-only",[]{auto r=with(hw(L"ROOT\\VID_054C&PID_0DF2"));expect(proof::verifyPsProfile(r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);});
+    run("ps/ps-hardware-only",[]{auto r=with(hw(L"ROOT\\VID_054C&PID_0DF2"));expect(proof::verifyPsProfile(r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);
+        check(observation["result"]["targetAbsenceFamilyMatchV1"]=="ps-hardware","hardware match distinguished from instance fallback");});
     run("ps/case-insensitive-hardware",[]{auto r=with(hw(L" root\\vid_054c&pid_0df2&rev_0100 "));expect(proof::verifyPsProfile(r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);});
     run("ps/multiple-hardware-values",[]{auto n=hw(L"IGNORED");n.hardware=multi({L"PCI\\UNRELATED",L"ROOT\\VID_054C&PID_0DF2&REV_0200",L"HID\\UNRELATED"});auto r=with(n);expect(proof::verifyPsProfile(r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);});
     run("ps/unclassified-generic-root",[]{
@@ -173,7 +190,8 @@ int main(int argc,char** argv){
         check(std::string(proof::reasonName(proof::Reason::UnclassifiedProfileRoot))=="ps-profile-undetermined-virtual-root","PS unknown diagnostic is exact");
     });
     run("ps/new-hm-root-without-property",[]{Node n;n.id=L"ROOT\\HIDCLASS\\HM_FUTURE_SHAPE";auto r=with(n);expect(proof::verifyPsProfile(r),proof::State::Unknown,proof::Reason::UnclassifiedProfileRoot,1);shape(r);check(r.properties==1&&r.enums==2,"missing profile on a new HM root cannot prove absence");});
-    run("ps/known-instance-without-property",[]{Node n;n.id=L"root\\vid_054c&pid_0df2\\NEW";auto r=with(n);expect(proof::verifyPsProfile(r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);check(r.properties==1,"known PS instance survives a missing hardware property without exact history");});
+    run("ps/known-instance-without-property",[]{Node n;n.id=L"root\\vid_054c&pid_0df2\\NEW";auto r=with(n);expect(proof::verifyPsProfile(r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);check(r.properties==1,"known PS instance survives a missing hardware property without exact history");
+        check(observation["result"]["targetAbsenceFamilyMatchV1"]=="ps-instance","missing hardware property uses instance match");});
     const std::vector<std::wstring> otherProfiles={L"USB\\VID_28DE&PID_1205&REV_0200",L"ROOT\\HIDMAESTROXUSB"};
     for(std::size_t i=0;i<otherProfiles.size();++i)run("ps/other-profile-only-"+std::to_string(i),[&,i]{
         const auto n=hw(otherProfiles[i]);auto r=with(n);expect(proof::verifyPsProfile(r),proof::State::Absent,proof::Reason::CompleteAbsence,1);shape(r);check(r.enums==2&&r.closes==1,"PS absence requires normal enumeration end and cleanup");

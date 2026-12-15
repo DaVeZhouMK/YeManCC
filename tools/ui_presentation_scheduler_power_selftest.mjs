@@ -470,24 +470,60 @@ const report={status:results.every(r=>r.pass)?'PASS':'FAIL',scope:'actual shared
 
 }
 
-async function mediaPowerSource(args){assert(args.length===4||args.length===5);assert.equal(args[0],'--media-power-case');assert.equal(args[2],'--out');assert(path.isAbsolute(args[3]));const names=['sequence-held-read','denial-ready','generation-change','metadata-only','startup-sequence','held-recheck','late-failure','stop','coalesced-ready','same-scope-readmission','recheck-observer-suspend'];const which=args[1];assert(which==='all'||names.includes(which),'Unknown public media power case');const prepareOnly=args.length===5;assert(!prepareOnly||args[4]==='--prepare-only');const out=args[3];assert(!fs.existsSync(out));fs.mkdirSync(out,{recursive:true});
+async function mediaPowerSource(args) {
+ const receiptOnly = args.length === 3 && args[2] === '--receipt-only';
+ assert(receiptOnly || ((args.length === 4 || (args.length === 5 && args[4] === '--prepare-only')) &&
+   args[2] === '--out' && path.isAbsolute(args[3])), 'Expected --out <absolute path> [--prepare-only] or --receipt-only');
+ const names = ['sequence-held-read','denial-ready','generation-change','metadata-only','startup-sequence','held-recheck',
+   'late-failure','stop','coalesced-ready','same-scope-readmission','reused-stamp-progress','recheck-observer-suspend'];
+ const which = args[1];
+ assert(which === 'all' || names.includes(which), 'Unknown public media power case');
+ const out = args[3];
+ if (!receiptOnly) {
+  assert(!fs.existsSync(out));
+  fs.mkdirSync(out,{recursive:true});
+ }
 const loaded=[];const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const mocks={ipc:"export class IpcRemoteError extends Error{};export function invoke(name,args){if(name!=='power.lifecycle')throw Error('unexpected native '+name);return globalThis.__mediaPowerRead()}export function on(name,callback){const fn=e=>callback(e.detail);window.addEventListener('ipc:'+name,fn);return()=>window.removeEventListener('ipc:'+name,fn)}",uiSettings:"export const getUiSetting=name=>name==='steamWallpaperDownloadCpuThreshold'?15:true;export const setUiSettings=async()=>{throw Error('settings write forbidden')};export const uiSettingsLoaded=()=>true;",wallpaperPowerPolicy:"export const wallpaperPowerBlocked=()=>false;export const wallpaperPowerReason=()=>'';export const subscribeWallpaperPowerChanged=()=>()=>{};"};
 const result=await build({entryPoints:[path.join(root,'tools/shared_game_media_downloads_selftest.ts')],bundle:true,write:false,metafile:true,format:'esm',platform:'node',tsconfig:path.join(root,'tsconfig.json'),plugins:[{name:'memory-only-lower-ports-and-readback',setup(b){b.onLoad({filter:/[\\/]src[\\/]bridge[\\/](ipc|uiSettings|wallpaperPowerPolicy)\.ts$/},args=>{const name=path.basename(args.path,'.ts');return{contents:mocks[name],loader:'ts'};});b.onLoad({filter:/\.(?:ts|js|mjs)$/},args=>{const bytes=fs.readFileSync(args.path);loaded.push({path:args.path,bytes:bytes.length,sha256:sha(bytes)});return{contents:bytes.toString('utf8'),loader:args.path.endsWith('.ts')?'ts':'js',resolveDir:path.dirname(args.path)};});}}]});
-fs.writeFileSync(path.join(out,'MEDIA-POWER.mjs'),result.outputFiles[0].contents,{flag:'wx'});fs.writeFileSync(path.join(out,'MEDIA-POWER-GRAPH.json'),JSON.stringify({root,which,loaded,metafile:result.metafile,inertPorts:mocks,bundle:{bytes:result.outputFiles[0].contents.length,sha256:sha(result.outputFiles[0].contents)}},null,2)+'\n',{flag:'wx'});
-for(const item of loaded)if(sha(fs.readFileSync(item.path))!==item.sha256)throw Error('source drift '+item.path);
-if(!prepareOnly){const savedArgv=process.argv;try{process.argv=[process.execPath,path.join(out,'MEDIA-POWER.mjs'),'--public-power-case',which,'--out',out];const {pathToFileURL}=await import('node:url');await import(pathToFileURL(path.join(out,'MEDIA-POWER.mjs')));}finally{process.argv=savedArgv;}}
+ const bundle = result.outputFiles[0].contents;
+ const verifyInputs = () => {
+  for (const item of loaded) assert.equal(sha(fs.readFileSync(item.path)), item.sha256, 'source drift ' + item.path);
+ };
+ if (!receiptOnly) {
+  fs.writeFileSync(path.join(out,'MEDIA-POWER.mjs'),bundle,{flag:'wx'});
+  fs.writeFileSync(path.join(out,'MEDIA-POWER-GRAPH.json'),JSON.stringify({root,which,loaded,metafile:result.metafile,inertPorts:mocks,bundle:{bytes:bundle.length,sha256:sha(bundle)}},null,2)+'\n',{flag:'wx'});
+ }
+ verifyInputs();
+ if (args[4] === '--prepare-only') return;
+ const savedArgv = process.argv;
+ try {
+  const options = receiptOnly ? ['--receipt-only'] : ['--out',out];
+  process.argv = [process.execPath, 'MEDIA-POWER.mjs', '--public-power-case', which, ...options];
+  const { pathToFileURL } = await import('node:url');
+  await import(receiptOnly
+    ? 'data:text/javascript;base64,' + Buffer.from(bundle).toString('base64')
+    : pathToFileURL(path.join(out,'MEDIA-POWER.mjs')).href);
+ } finally {
+  process.argv = savedArgv;
+ }
+ verifyInputs();
 }
 
 async function mediaIpcSource(args){
  assert(args.length===4||args.length===5);assert.equal(args[0],'--media-ipc-case');assert.equal(args[2],'--out');assert(path.isAbsolute(args[3]));
- const names=['policy-lost-return','policy-remote-failure','policy-retry-deadline','policy-retry-revoked-by-sleep','policy-failure-observer-suspend','policy-denied-terminal','policy-read-confirms-same-intent','policy-latest-setting','policy-confirmed-then-queued-notice','policy-confirmed-then-queued-sleep','manual-start-across-suspend','manual-timeout','manual-reply-crosses-notification','stop-bridge-loss','wake-status-read-lost','checkpoint-scope-retirement','wake-status-ready-recheck','wake-status-duplicate-push','wake-status-checkpoint-unreadable','policy-read-crosses-notice','policy-read-timeout-new-notice','pending-ingress-replaces-lost-power-read','settings-during-suspend','read-abort-reentrant-ready','wake-status-ac-after-ready'],which=args[1];assert(which==='all'||names.includes(which),'Unknown actual media IPC case');const prepareOnly=args.length===5;assert(!prepareOnly||args[4]==='--prepare-only');const out=args[3];assert(!fs.existsSync(out));fs.mkdirSync(out,{recursive:true});
+ const mode=args[4];
+ assert(mode===undefined||mode==='--prepare-only'||mode==='--receipt-only','Unknown media IPC output mode');
+ const names=['policy-reply-older-than-progress','policy-lost-return','policy-remote-failure','policy-retry-deadline','policy-retry-revoked-by-sleep','policy-failure-observer-suspend','policy-denied-terminal','policy-read-confirms-same-intent','policy-latest-setting','policy-confirmed-then-queued-notice','policy-confirmed-then-queued-sleep','manual-start-across-suspend','manual-timeout','manual-reply-crosses-notification','stop-bridge-loss','wake-status-read-lost','checkpoint-scope-retirement','wake-status-ready-recheck','wake-status-duplicate-push','wake-status-checkpoint-unreadable','policy-read-crosses-notice','policy-read-timeout-new-notice','pending-ingress-replaces-lost-power-read','settings-during-suspend','read-abort-reentrant-ready','wake-status-ac-after-ready'],which=args[1];assert(which==='all'||names.includes(which),'Unknown actual media IPC case');const out=args[3];assert(!fs.existsSync(out));fs.mkdirSync(out,{recursive:true});
  const ts=req('typescript'),testPath=path.join(root,'tools/shared_game_media_downloads_selftest.ts'),test=fs.readFileSync(testPath,'utf8'),tree=ts.createSourceFile(testPath,test,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS),functions=tree.statements.filter(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='publicMediaIpcCase');assert.equal(functions.length,1);const body=functions[0].getText(tree);const loaded=[],sha=b=>crypto.createHash('sha256').update(b).digest('hex');
  const mocks={uiSettings:"export const getUiSetting=name=>name==='steamWallpaperDownloadCpuThreshold'?15:true;export const setUiSettings=async()=>{throw Error('settings write forbidden')};export const uiSettingsLoaded=()=>true;",wallpaperPowerPolicy:"export const wallpaperPowerBlocked=()=>globalThis.__wallpaperBlocked===true;export const wallpaperPowerReason=()=>wallpaperPowerBlocked()?'wallpaper-power-unknown':'';export const subscribeWallpaperPowerChanged=listener=>{const changed=()=>listener(wallpaperPowerBlocked());window.addEventListener('fixture:wallpaper-power',changed);return()=>window.removeEventListener('fixture:wallpaper-power',changed);};"};
  const code="import{strict as assert}from'node:assert';import{MediaDownloads}from'./src/bridge/gameMediaDownloads';import{getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle}from'./src/bridge/powerLifecycleState';import{rejectAllPending}from'./src/bridge/ipc';\n"+body+"\nexport{MediaDownloads,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle,rejectAllPending,publicMediaIpcCase};";
  const result=await build({stdin:{contents:code,resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,format:'cjs',platform:'node',plugins:[{name:'actual-ipc-and-memory-preferences-only',setup(b){b.onLoad({filter:/[\\/]src[\\/]bridge[\\/](uiSettings|wallpaperPowerPolicy)\.ts$/},a=>({contents:mocks[path.basename(a.path,'.ts')],loader:'ts'}));b.onLoad({filter:/\.ts$/},a=>{const bytes=fs.readFileSync(a.path);loaded.push({path:a.path,bytes:bytes.length,sha256:sha(bytes)});return{contents:bytes.toString('utf8'),loader:'ts',resolveDir:path.dirname(a.path)};});}}]});
- fs.writeFileSync(path.join(out,'IPC-BUNDLE.cjs'),result.outputFiles[0].contents,{flag:'wx'});fs.writeFileSync(path.join(out,'IPC-GRAPH.json'),JSON.stringify({loaded,fixture:{path:testPath,sha256:sha(Buffer.from(test)),functionSha256:sha(Buffer.from(body)),functionText:body},metafile:result.metafile,inertPorts:mocks,bundleSha256:sha(result.outputFiles[0].contents)},null,2)+'\n',{flag:'wx'});
- if(prepareOnly)return;const results=[];const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();};
+ if(mode!=='--receipt-only') {
+  fs.writeFileSync(path.join(out,'IPC-BUNDLE.cjs'),result.outputFiles[0].contents,{flag:'wx'});
+ }
+ fs.writeFileSync(path.join(out,'IPC-GRAPH.json'),JSON.stringify({loaded,fixture:{path:testPath,sha256:sha(Buffer.from(test)),functionSha256:sha(Buffer.from(body)),functionText:body},metafile:result.metafile,inertPorts:mocks,bundleSha256:sha(result.outputFiles[0].contents)},null,2)+'\n',{flag:'wx'});
+ if(mode==='--prepare-only')return;const results=[];const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();};
  for(const name of which==='all'?names:[which]){
   let now=0,serial=0;const timers=new Map(),consumerTimers=new Set(),messages=[],handlers=[];
   class Target extends EventTarget{live=new Map();addEventListener(n,f,o){super.addEventListener(n,f,o);if(!this.live.has(n))this.live.set(n,new Set());this.live.get(n).add(f);}removeEventListener(n,f,o){super.removeEventListener(n,f,o);this.live.get(n)?.delete(f);}}

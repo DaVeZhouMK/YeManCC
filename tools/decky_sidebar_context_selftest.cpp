@@ -45,12 +45,12 @@ int main(int argc,char** argv){
         ymcc::deckymirror::ContextHandleSlot slot;
         Runtime runtime; // Joins before captured state, slot, and manual children are destroyed.
         auto lease=[&]{const DWORD pid=selected.load();if(!pid)return std::string("mirror-bootstrap-context-unavailable");ymcc::deckymirror::ObservedProcess observed(pid);slot.replace(observed.release());return std::string{};};
-        runtime.initialize({executable,home,[&]{++validations;return std::string{};},
-            [&](const auto&){changed.notify_all();},
-            [&]{{std::lock_guard lock(mutex);++refreshes;}changed.notify_all();return lease();},
-            [&]{++renewals;},[]{},
-            [&]{int attempt;{std::lock_guard lock(mutex);attempt=++preparations;}changed.notify_all();return attempt<3?std::string("mirror-bootstrap-context-unavailable"):lease();},
-            [&]{return slot.take();}});
+        runtime.initialize({.executable=executable,.home=home,.preflight=[&]{++validations;return std::string{};},
+            .changed=[&](const auto&){changed.notify_all();},
+            .refreshBinding=[&]{{std::lock_guard lock(mutex);++refreshes;}changed.notify_all();return lease();},
+            .beginPending=[&]{++renewals;},.cancelPending=[]{},
+            .prepareBinding=[&]{int attempt;{std::lock_guard lock(mutex);attempt=++preparations;}changed.notify_all();return attempt<3?std::string("mirror-bootstrap-context-unavailable"):lease();},
+            .takeContextProcess=[&]{return slot.take();}});
         auto wait=[&](const auto& predicate,int milliseconds){std::unique_lock lock(mutex);return changed.wait_for(lock,std::chrono::milliseconds(milliseconds),predicate);};
         check(!runtime.requestBindingRefresh(1),"default opt-in off rejects demand");
         runtime.observeSteam(1);runtime.setEnabled(true);
@@ -90,8 +90,8 @@ int main(int argc,char** argv){
         {
             std::atomic<int> prepares{0},validates{0};
             Runtime rejected;
-            rejected.initialize({executable,home,[&]{++validates;return std::string{};},[&](const auto&){changed.notify_all();},[]{return std::string{};},[]{},[]{},
-                [&]{++prepares;return std::string("mirror-bootstrap-owner-mismatch");},[]{return static_cast<HANDLE>(nullptr);}});
+            rejected.initialize({.executable=executable,.home=home,.preflight=[&]{++validates;return std::string{};},.changed=[&](const auto&){changed.notify_all();},.refreshBinding=[]{return std::string{};},.beginPending=[]{},.cancelPending=[]{},
+                .prepareBinding=[&]{++prepares;return std::string("mirror-bootstrap-owner-mismatch");},.takeContextProcess=[]{return static_cast<HANDLE>(nullptr);}});
             rejected.observeSteam(1);rejected.setEnabled(true);
             check(wait([&]{return rejected.snapshot().phase=="unavailable";},2000),"owner mismatch is a terminal startup failure");
             Sleep(1200);check(prepares==1&&validates==1&&!rejected.snapshot().bindingRetry&&!rejected.snapshot().pid,"security failure cannot retry or create loader");
@@ -100,8 +100,8 @@ int main(int argc,char** argv){
         {
             std::atomic<int> prepares{0},validates{0};
             Runtime replacedResource;
-            replacedResource.initialize({executable,home,[&]{return ++validates==1?std::string{}:std::string("resource-hash-mismatch");},[&](const auto&){changed.notify_all();},[]{return std::string{};},[]{},[]{},
-                [&]{return ++prepares==1?std::string("mirror-bootstrap-context-unavailable"):std::string{};},[]{return static_cast<HANDLE>(nullptr);}});
+            replacedResource.initialize({.executable=executable,.home=home,.preflight=[&]{return ++validates==1?std::string{}:std::string("resource-hash-mismatch");},.changed=[&](const auto&){changed.notify_all();},.refreshBinding=[]{return std::string{};},.beginPending=[]{},.cancelPending=[]{},
+                .prepareBinding=[&]{return ++prepares==1?std::string("mirror-bootstrap-context-unavailable"):std::string{};},.takeContextProcess=[]{return static_cast<HANDLE>(nullptr);}});
             replacedResource.observeSteam(1);replacedResource.setEnabled(true);
             check(wait([&]{return replacedResource.snapshot().reason=="resource-hash-mismatch";},3500),"delayed ready binding cannot launch a changed resource");
             Sleep(1200);check(prepares==2&&validates==2&&!replacedResource.snapshot().pid&&!replacedResource.snapshot().bindingRetry,"final resource check fails closed without another retry");

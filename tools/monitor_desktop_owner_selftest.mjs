@@ -1,7 +1,7 @@
 // Production desktop owner/router/source/protocol/coordinator. Inert native API
 // and virtual timers, NOT WebView/native pixels/physical mouse acceptance.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {monitorMemoryTemp,importMonitorBundle} from './fixtures/hwinfo_fixture_output.mjs';
 const root=process.cwd(),workspace='G:/YeManCC-Work';
 assert(!process.env.ESBUILD_BINARY_PATH,'Unset ESBUILD_BINARY_PATH for this fixture');
 function workspaceFile(file){
@@ -9,7 +9,7 @@ function workspaceFile(file){
  assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith(`..${path.sep}`)&&fs.statSync(physical).isFile(),'Dependency must resolve inside the workspace');
  return physical;
 }
-await withHwinfoFixtureOutput(null,'hud-desktop-owner',async out=>{
+await (async out=>{
 const req=createRequire(path.join(root,'package.json')),esbuild=workspaceFile(req.resolve('esbuild'));
 const scoped={TEMP:out,TMP:out,TMPDIR:out,ESBUILD_BINARY_PATH:workspaceFile(createRequire(esbuild).resolve(`@esbuild/win32-${process.arch}/esbuild.exe`))};
 const previous=Object.fromEntries(Object.keys(scoped).map(key=>[key,process.env[key]]));
@@ -17,7 +17,7 @@ Object.assign(process.env,scoped);let stop;
 try {
 const {build,stop:stopBuild}=req(esbuild);stop=stopBuild;
 const b=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/desktopHudOwner.ts';export * from './src/bridge/monitorHudCarrierRouter.ts';export * from './src/bridge/monitorHudSampleSource.ts';export * from './src/bridge/desktopHudProtocol.ts';export * from './src/bridge/monitorOutputCoordinator.ts';export * from './src/bridge/monitorHudModel.ts'`},bundle:true,format:'esm',platform:'node',write:false});
-const m=await import(`data:text/javascript;base64,${Buffer.from(b.outputFiles[0].text).toString('base64')}`);const cases=[];
+const m=await importMonitorBundle(b,'hud-desktop-owner');const cases=[];
 const check=(n,f)=>{f();cases.push(n)},flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve();};
 {
  let now=10000,scope=null,listener,closes=0,samples=0;
@@ -54,8 +54,63 @@ const check=(n,f)=>{f();cases.push(n)},flush=async()=>{for(let i=0;i<20;i++)awai
  await owner.dispose();
 }
 function harness(options={}){let now=10000,id=0,listener=null,users=0;const timers=new Map(),calls=[],packets=[];const target={pid:100,processCreated:'123456789'};
-const owner=m.createDesktopHudOwner({target:()=>target,nonce:()=> 'desktop-session-000001',now:()=>now,sample:()=>m.hudFromUniformSnapshot(null,now),acquire:()=>{users++;return()=>{users--}},invoke:async(cmd,args)=>{calls.push([cmd,structuredClone(args)]);if(cmd==='desktopHud.status')return options.status?.()??{available:true,id:0};if(cmd==='desktopHud.retireCreate'&&options.retireCreate)return options.retireCreate;if(cmd==='desktopHud.create'){if(options.delayedCreate)return options.delayedCreate;if(options.earlyReady)listener('desktopHud.ready',{id:7,nonce:args.nonce});return {id:7,nonce:args.nonce}}if(cmd==='desktopHud.frame'){packets.push(args.frame);if(options.autoPaint)queueMicrotask(()=>listener('desktopHud.painted',{id:7,nonce:args.nonce,seq:args.frame.seq}));return options.rejectFrame!==true}if(cmd==='desktopHud.close'){if(options.close)return options.close;if(options.failClose)throw Error('lost close');return true}throw Error('Unexpected '+cmd)},observe:cb=>{listener=cb;return()=>{listener=null}},setTimer:(fn,ms)=>{timers.set(++id,{fn,at:now+ms});return id},clearTimer:k=>timers.delete(k)});
+const owner=m.createDesktopHudOwner({...options.interactions,target:()=>target,nonce:()=> 'desktop-session-000001',now:()=>now,sample:()=>m.hudFromUniformSnapshot(null,now),acquire:()=>{users++;return()=>{users--}},invoke:async(cmd,args)=>{calls.push([cmd,structuredClone(args)]);if(cmd==='desktopHud.status')return options.status?.()??{available:true,id:0};if(cmd==='desktopHud.retireCreate'&&options.retireCreate)return options.retireCreate;if(cmd==='desktopHud.create'){if(options.delayedCreate)return options.delayedCreate;if(options.earlyReady)listener('desktopHud.ready',{id:7,nonce:args.nonce});return {id:7,nonce:args.nonce}}if(cmd==='desktopHud.frame'){packets.push(args.frame);if(options.autoPaint)queueMicrotask(()=>listener('desktopHud.painted',{id:7,nonce:args.nonce,seq:args.frame.seq}));return options.rejectFrame!==true}if(cmd==='desktopHud.close'){if(options.close)return options.close;if(options.failClose)throw Error('lost close');return true}throw Error('Unexpected '+cmd)},observe:cb=>{listener=cb;return()=>{listener=null}},setTimer:(fn,ms)=>{timers.set(++id,{fn,at:now+ms});return id},clearTimer:k=>timers.delete(k)});
 return {owner,calls,packets,timers,users:()=>users,setNow:value=>{now=value},send:(name,value={})=>listener?.(name,{id:7,nonce:'desktop-session-000001',...value}),advance(ms){const end=now+ms;while(timers.size){const [k,t]=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];if(t.at>end)break;now=t.at;timers.delete(k);t.fn()}now=end}};}
+{
+ const writes=[];
+ const wire={powerScope:[10,2,3],powerPublicationRevision:42};
+ const h=harness({autoPaint:true,interactions:{
+  captureFramePower:()=>wire.powerScope,
+  interactionPower:event=>event.powerPublicationRevision===wire.powerPublicationRevision?{...wire,check:()=>{}}:null,
+  placementChanged:async value=>{writes.push(['placement',value.dragRevision]);},
+  templateChanged:async (_target,revision)=>{writes.push(['template',revision]);},
+ }});
+ const prefs=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:'A'});
+ assert(await h.owner.available());
+ const opening=h.owner.setVisible(true,prefs);await flush();h.send('desktopHud.ready');await flush();
+ assert((await opening).confirmed);
+ const oldFrame=h.packets.at(-1).seq;
+ h.owner.reconcileVisibilityAfterPowerChange(false,true);
+ h.owner.reconcileVisibilityAfterPowerChange(true,false);
+ h.advance(1000);await flush();
+ const freshFrame=h.packets.at(-1).seq;
+ assert(freshFrame>oldFrame);
+ const send=(seq)=>{
+  const source={...wire,seq,sourceTemplate:'A',sourceRevision:0,sourcePosition:prefs.ymcc.position};
+  h.send('desktopHud.placement',{...source,sourcePlacement:{dragLocked:false,dragRevision:0},placement:{dragLocked:false,dragRevision:101,dragX:.2,dragY:.3}});
+  h.send('desktopHud.template',{...source,template:'B',revision:101});
+ };
+ send(oldFrame);await flush();
+ check('Same Native power stamp cannot grant writes to gestures from before the local hold',()=>assert.deepEqual(writes,[]));
+ send(freshFrame);await flush();
+ check('New frame gestures on the reused stamp still reach settings',()=>assert.deepEqual(writes,[['placement',101],['template',101]]));
+ await h.owner.dispose();
+}
+for(const boot of [true,false]){
+ const h=harness({autoPaint:true});
+ const wire={powerScope:[2,1,3],powerPublicationRevision:42};
+ const bootContext={input:{revision:1},extensions:{bootModes:{schema:1}}};
+ const current=Object.assign(async()=>true,{...(boot?{bootContext}:{}),startupPower:{wire,current:()=>true}});
+ assert(await h.owner.available());
+ const opening=h.owner.setVisible(true,m.normalizeMonitorOutput(),current);await flush();
+ h.send('desktopHud.ready');await flush();
+ assert((await opening).confirmed);
+ h.advance(1000);await flush();
+ check(`Desktop ${boot?'startup':'explicit output'} creation and first frame carry the original publication; later frames do not`,()=>{
+  const create=h.calls.find(([cmd])=>cmd==='desktopHud.create')?.[1];
+  const frames=h.calls.filter(([cmd])=>cmd==='desktopHud.frame').map(([,args])=>args);
+  for(const args of [create,frames[0]]){
+   assert.deepEqual(args.powerScope,wire.powerScope);assert.equal(args.powerPublicationRevision,42);
+   assert.equal(args.origin,boot?'boot-mode':undefined);assert.deepEqual(args.bootContext,boot?bootContext:undefined);
+  }
+  assert(frames.length>=2);assert(!Object.hasOwn(frames[1],'powerPublicationRevision'));
+ });
+ assert((await h.owner.setVisible(false,m.normalizeMonitorOutput(),current)).confirmed);
+ const close=h.calls.find(([cmd])=>cmd==='desktopHud.close')?.[1];
+ assert.equal(close.closeTriggerV1,'output-switch');
+ assert.deepEqual(close.powerScope,wire.powerScope);assert.equal(close.powerPublicationRevision,42);
+ await h.owner.dispose();
+}
 {
  const prefs=m.normalizeMonitorOutput(),nativeBusy={available:true,id:0,hiddenConfirmed:true,createIdle:false,createRevision:9};
  let status=nativeBusy,steamOpen=0;const commands=[];
@@ -179,7 +234,7 @@ return {owner,calls,packets,timers,users:()=>users,setNow:value=>{now=value},sen
  h.send('desktopHud.ready');h.setNow(15000);resolveCreate({id:7,nonce:'desktop-session-000001'});
  const opened=await opening;await new Promise(setImmediate);
  check('A Create descriptor at the RPC deadline is reclaimed exactly, never activated or sampled',()=>{
-  assert(!opened.confirmed);assert.deepEqual(h.calls.filter(([cmd])=>cmd==='desktopHud.close'),[['desktopHud.close',{hudId:7,nonce:'desktop-session-000001'}]]);
+  assert(!opened.confirmed);assert.deepEqual(h.calls.filter(([cmd])=>cmd==='desktopHud.close'),[['desktopHud.close',{hudId:7,nonce:'desktop-session-000001',closeTriggerV1:'unadopted-create'}]]);
   assert.equal(h.packets.length,0);assert.equal(h.users(),0);assert(!h.owner.inspect().owned);assert(!h.owner.inspect().creating);assert.equal(h.timers.size,0);
  });
  await h.owner.dispose();
@@ -231,7 +286,7 @@ return {owner,calls,packets,timers,users:()=>users,setNow:value=>{now=value},sen
  const ack=await opening;await new Promise(setImmediate);
  check('A current-owner read that finishes at the opening deadline cannot adopt the already returned descriptor',()=>{
   assert(!ack.confirmed);assert.equal(h.packets.length,0);assert.equal(h.users(),0);
-  assert.deepEqual(h.calls.filter(([cmd])=>cmd==='desktopHud.close'),[['desktopHud.close',{hudId:7,nonce:'desktop-session-000001'}]]);
+  assert.deepEqual(h.calls.filter(([cmd])=>cmd==='desktopHud.close'),[['desktopHud.close',{hudId:7,nonce:'desktop-session-000001',closeTriggerV1:'unadopted-create'}]]);
  });
  await h.owner.dispose();
 }
@@ -287,7 +342,7 @@ return {owner,calls,packets,timers,users:()=>users,setNow:value=>{now=value},sen
 }
 {
  const h=harness();await h.owner.available();const p=h.owner.setVisible(true,m.normalizeMonitorOutput());await flush();h.advance(12000);await flush();assert(!(await p).confirmed);
- check('Creation timeout closes own native object, does not collect data indefinitely',()=>{assert.equal(h.users(),0);assert.equal(h.timers.size,0);assert(h.calls.some(([c])=>c==='desktopHud.close'))});await h.owner.dispose();
+ check('Creation timeout closes own native object, does not collect data indefinitely',()=>{assert.equal(h.users(),0);assert.equal(h.timers.size,0);assert(h.calls.some(([c,a])=>c==='desktopHud.close'&&a.closeTriggerV1==='opening-timeout'))});await h.owner.dispose();
 }
 {
  let samples=0,tdps=0,demands=0,reads=0,cb=null,tcb=null;const source=m.createHudSampleSource({subscribeSnapshot:fn=>{samples++;cb=fn;return()=>samples--},subscribeTdp:fn=>{tdps++;tcb=fn;return()=>tdps--},readOnce:async()=>{reads++;return null},acquire:()=>{demands++;return()=>demands--},now:()=>10000});
@@ -326,6 +381,29 @@ for(const hudClosed of [true,false]){
   assert(!receipt.ok);assert.equal(receipt.confirmedOff,'ymcc');assert.match(receipt.reason,/caps unavailable.*RTSS hide not acknowledged/);
  });
 }
+for(const retireBeforeDispatch of [false,true]){
+ let live=true,cleanup,dispatches=0;
+ const original={wire:{powerScope:[2,1,3],powerPublicationRevision:42},current:()=>live};
+ const current=Object.assign(async()=>live,{startupPower:original});
+ const coordinator=m.createMonitorOutputCoordinator({
+  capabilities:async()=>({steam:false,ymcc:true,ymccGlobal:true}),ensureRtss:async()=>{},
+  setSteam:async()=>assert.fail('desktop switch must not write Steam settings'),
+  setYmcc:async()=>({confirmed:true}),
+  setRtss:async(show,prefs,guard)=>{
+   if(show)return {confirmed:true};
+   return new Promise(resolve=>{cleanup=async()=>{
+    assert.equal(guard.startupPower,original);
+    if(await guard())++dispatches;
+    resolve({confirmed:live});
+   }});
+  },
+ });
+ assert((await coordinator.apply(m.normalizeMonitorOutput({output:'rtss',enabled:true}))).ok);
+ assert((await coordinator.apply(m.normalizeMonitorOutput({output:'ymcc',ymccCarrier:'desktop',enabled:true}),current)).ok);
+ assert.equal(typeof cleanup,'function');
+ live=!retireBeforeDispatch;await cleanup();await flush();
+ check(`background RTSS retirement retains its origin; retired=${retireBeforeDispatch}`,()=>assert.equal(dispatches,retireBeforeDispatch?0:1));
+}
 for(const run of ['show','revoked-off']){
  const calls=[];let valid=true;
  const coordinator=m.createMonitorOutputCoordinator({ownsYmcc:()=>true,
@@ -356,7 +434,7 @@ for(const run of ['show','revoked-off']){
 {
  let closed=null;const deps={target:()=>null,nonce:()=> 'recovery-session-00000001',now:()=>10000,sample:()=>m.hudFromUniformSnapshot(null),acquire:()=>()=>{},observe:()=>()=>{},setTimer:()=>0,clearTimer:()=>{},invoke:async(cmd,args)=>{if(cmd==='desktopHud.status')return {available:true,id:41,nonce:'previous-main-source-00001'};if(cmd==='desktopHud.close'){closed=args;return true}throw Error('Unexpected')}};
  const owner=m.createDesktopHudOwner(deps);assert(!(await owner.available()));check('Reloaded owner reports pre-existing native HUD as uncertain, not absent',()=>assert(owner.visible()));
- assert((await owner.setVisible(false,m.normalizeMonitorOutput())).confirmed);check('Reloaded main source closes exact native descriptor before another route can open',()=>assert.deepEqual(closed,{hudId:41,nonce:'previous-main-source-00001'}));await owner.dispose();
+ assert((await owner.setVisible(false,m.normalizeMonitorOutput())).confirmed);check('Reloaded main source closes exact native descriptor before another route can open',()=>assert.deepEqual(closed,{hudId:41,nonce:'previous-main-source-00001',closeTriggerV1:'output-switch'}));await owner.dispose();
 }
 {
  const port={available:async()=>true,visible:()=>true,state:()=> 'unknown',setVisible:async()=>({confirmed:false})};const hidden={available:async()=>false,visible:()=>false,state:()=> 'hidden',setVisible:async()=>({confirmed:true})};
@@ -368,4 +446,4 @@ const report={passed:cases.length,cases,physicalMousePassVerified:false,actualNa
   for(const [key,value] of Object.entries(previous))value===undefined?delete process.env[key]:process.env[key]=value;
  }
 }
-});
+})(monitorMemoryTemp());

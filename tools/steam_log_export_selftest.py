@@ -880,11 +880,12 @@ def rotation_source(source=None, selection="rotation", archive_phase=None):
     name={'rotation':'steam_log_export_rotation.cpp','snapshot-context':'steam_log_export_snapshot_context.cpp','attempt-files':'steam_log_export_attempt_files.cpp'}[selection]
     tests=(ROOT/'tools/fixtures'/name).read_text(encoding='utf-8-sig')
     if selection=='rotation':
-        tests=tests.replace('/* ACTUAL_DOMAIN_LOG_SOURCE_BOUNDARY */', '\n'.join(extract(text, signature) for signature in (
-            'static int domainLogStreamIndex(', 'static bool domainLogExportSourceBoundary(')),1)
+        tests=tests.replace('/* ACTUAL_DOMAIN_LOG_SOURCE_BOUNDARY */',
+                            extract(text,'static bool domainLogExportSourceBoundary('),1)
         for path, field, token in (
             ('virtualGamepadLogPath', 'virtualGamepadWriterBoundary', 'VIRTUAL_GAMEPAD'),
             ('virtualGamepadSamplePath', 'virtualGamepadSamplesWriterBoundary', 'VIRTUAL_GAMEPAD_SAMPLES'),
+            ('gyroSamplePath', 'gyroMotionSamplesWriterBoundary', 'GYRO_SAMPLES'),
             ('focusTraceLogPath', 'focusTraceWriterBoundary', 'FOCUS_TRACE'),
         ):
             begin=text.index('[](const auto& capture){',text.index('{'+path+', '))
@@ -922,6 +923,8 @@ def rotation_source(source=None, selection="rotation", archive_phase=None):
         prelude = prelude.replace('#include "log_export_evidence.h"',
             '#include "log_jsonl_boundary.h"\n#define private public\n#include "buffered_domain_log.h"\n'
             '#undef private\n#include "log_export_evidence.h"', 1)
+    prelude += '\nstatic ymcc::logging::BufferedDomainLog g_domainLogStreams[5];\n'
+    prelude += extract(text,'static int domainLogStreamIndex(') + '\n'
     return prefix+prelude+'\n'+ports+helper+unports+'\n'+tests
 
 
@@ -1013,11 +1016,21 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
         virtual_checks = []
         lanes = {'virtual-gamepad.log': ('expected-virtual.log', 'virtualGamepadWriterBoundary'),
                  'virtual-gamepad-samples.log': ('expected-virtual-samples.log', 'virtualGamepadSamplesWriterBoundary'),
+                 'gyro-motion-samples.log': ('expected-gyro-samples.log', 'gyroMotionSamplesWriterBoundary'),
                  'virtual-gamepad-samples.log.1': ('expected-virtual-samples.log.1', None)}
         fields = {field for _, field in lanes.values() if field}
         view = audit_zip(path, {'baseEvents': []})['commonEvidence']['copyObservationEvidence']
         with zipfile.ZipFile(path) as z:
-            snapshot = json.loads(z.read('log-export-snapshot.json'))['files']
+            receipt = json.loads(z.read('log-export-snapshot.json'))
+            snapshot = receipt['files']
+            for key, member, count in (('gyroSampleOpenV1','gyro-motion-samples.log',3),
+                                       ('virtualSampleOpenV1','virtual-gamepad-samples.log',2)):
+                opening = receipt[key]
+                row, = (item for item in snapshot if item['entry'] == member)
+                virtual_checks.append(dict(member=member, receipt=key, passed=(
+                    opening['listIndex']==row['listIndex'] and opening['flushReturned'] is True and
+                    opening['calls']==opening['streamAcceptedLines']==count and
+                    opening['scope']==member+';writer-cumulative-after-source-open;not-durability')))
             for name, (expected_file, field) in lanes.items():
                 retained = z.read(name)
                 declaration, = (row for row in snapshot if row['entry'] == name)

@@ -5,12 +5,13 @@ import {isDeepStrictEqual} from 'node:util';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
+import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
 import {MANIFEST_FILE,LEGACY_ARTIFACT_FLOOR,INTEGRITY_CASES,sha,validateArtifactManifest,verifyBaseline,
  copyBaseline,applyIntegrityFault,auditVariant,classifyIntegrityRun,snapshotArtifacts} from './hc_capability_catalog_integrity.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 if(![4,5].includes(process.argv.length)||process.argv[2]!=='--out'||process.argv.length===5&&process.argv[4]!=='--lighting-only')throw Error('Usage: --out isolated-evidence-directory [--lighting-only]');
 const lightingOnly=process.argv[4]==='--lighting-only';
-const out=path.resolve(process.argv[3]),rel=path.relative(repo,out);
+const out=displayOwnerDirectory(process.argv[3]),rel=path.relative(repo,out);
 if(!rel||(!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel)))throw Error('Evidence must be outside production source');
 if(fs.existsSync(out)&&fs.readdirSync(out).length)throw Error('Evidence directory must be new or empty');
 fs.mkdirSync(out,{recursive:true});

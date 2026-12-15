@@ -13,6 +13,18 @@ inline std::string inputInteractionBlock(const Json& context,std::uint32_t appid
         interactive.value("overlayOrVrWindow",Json())!=Json(false)||interactive.value("menuOpen",Json())!=Json(0)||interactive.value("menuSuppressed",Json())!=Json(false))return "steam-interactive-ui-active-or-unknown";
     return {};
 }
+inline bool controllerRowsExact(const Json& controllers) {
+    if(controllers.size()>16)return false;
+    std::set<std::uint64_t> indexes;
+    for(const auto& controller:controllers){
+        if(!controller.is_object()||!controller.contains("index")||!controller["index"].is_number_integer()||
+           !controller.contains("type")||!controller["type"].is_number_integer())return false;
+        const auto index=number(controller,"index"),type=number(controller,"type");
+        if(index>=0xffffffffULL||type>0xffffffffULL||controller["index"]!=Json(index)||
+           controller["type"]!=Json(type)||!indexes.insert(index).second)return false;
+    }
+    return true;
+}
 // Only the internal original-PID window handoff may consume this read-only
 // positive guard. Neither UI focus nor this guard proves game input/Continue.
 inline std::string pidWindowReturnBlock(const Json& steam,std::uint32_t appid) {
@@ -24,9 +36,7 @@ inline std::string pidWindowReturnBlock(const Json& steam,std::uint32_t appid) {
     const auto id=number(focus,"appid");if(focus["appid"]!=Json(id)||id>0xffffffffULL)return "steam-pid-return-focus-unknown";if(id!=0&&id!=769&&id!=413080&&id!=appid)return "steam-other-app-focused";
     const auto controllers=context.find("controllers");
     if(!flag(context,"controllerListValid")||controllers==context.end()||!controllers->is_array()||controllers->empty()||controllers->size()>16)return "steam-controller-not-observed";
-    std::set<std::uint64_t> indexes;
-    for(const auto& c:*controllers)if(!c.is_object()||!c.contains("index")||!c["index"].is_number_integer()||!c.contains("type")||!c["type"].is_number_integer()||
-        c["index"]!=Json(number(c,"index"))||c["type"]!=Json(number(c,"type"))||number(c,"index")>=0xffffffffULL||number(c,"type")>0xffffffffULL||!indexes.insert(number(c,"index")).second)return "steam-controller-list-not-exact";
+    if(!controllerRowsExact(*controllers))return "steam-controller-list-not-exact";
     return inputInteractionBlock(context,appid);
 }
 // A native focus/config observation is NOT evidence that the original game
@@ -68,13 +78,18 @@ inline Json inputVerdict(const Json& steam,const Binding& binding,const Json& as
     const auto focusID=focus->find("appid");if(focusID==focus->end()||!focusID->is_number_integer()||*focusID!=Json(number(*focus,"appid")))return result;
     if(!flag(*context,"controllerListValid")||!context->contains("controllers")||!(*context)["controllers"].is_array()){
         result["status"]="waiting-controller";result["reason"]="steam-controller-not-observed";return result;}
+    if(!controllerRowsExact((*context)["controllers"])){
+        result["status"]="waiting-controller";result["reason"]="steam-controller-list-not-exact";return result;
+    }
+    const auto overlay=focus->find("overlayAppid");
+    const bool overlayClear=overlay!=focus->end()&&overlay->is_number_integer()&&*overlay==Json(0);
     if((*context)["controllers"].empty()){
         // Window-only preparation while the exact original OS window is ALREADY
         // current and native association is still Running4. Never borrow this
         // exception to focus a different/paused game or claim controller health.
         const auto focused=number(*focus,"appid");
         if(capturedAtSuspend&&associationCurrent&&localCurrentRunning&&originalWindowFocused&&foregroundAllowed&&
-            focus->value("overlayAppid",Json())==Json(0)&&(focused==binding.appid||focused==0||focused==769||focused==413080)&&
+            overlayClear&&(focused==binding.appid||focused==0||focused==769||focused==413080)&&
             inputInteractionBlock(*context,binding.appid).empty()){
             result["status"]="waiting-controller";result["reason"]="steam-controller-not-observed";result["windowPreparationReason"]="steam-original-window-reassert-before-controller-reconnect";
             result["requireOriginalWindowReturn"]=true;result["controllerReconnectPending"]=true;result["windowPreparationRepairable"]=true;return result;
@@ -86,11 +101,10 @@ inline Json inputVerdict(const Json& steam,const Binding& binding,const Json& as
     const auto interactionBlock=inputInteractionBlock(*context,binding.appid);
     if(!interactionBlock.empty()){result["status"]="waiting-interaction";result["reason"]=interactionBlock;return result;}
     const bool cachedOriginal=number(*focus,"appid")==binding.appid;
-    if(cachedOriginal&&originalWindowFocused){result["status"]="context-current";result["reason"]="steam-input-context-current-unverified";result["contextMatched"]=true;return result;}
+    if(cachedOriginal&&originalWindowFocused&&overlayClear){result["status"]="context-current";result["reason"]="steam-input-context-current-unverified";result["contextMatched"]=true;return result;}
     if(!capturedAtSuspend){result["status"]="blocked";result["reason"]="steam-original-target-not-captured-at-suspend";return result;}
     if(!foregroundAllowed){result["status"]="blocked";result["reason"]="steam-input-foreground-owned-by-user-or-unknown";return result;}
-    const auto overlay=focus->find("overlayAppid");
-    if(overlay==focus->end()||!overlay->is_number_integer()||*overlay!=Json(0)){result["status"]="blocked";result["reason"]="steam-overlay-focus-active-or-unknown";return result;}
+    if(!overlayClear){result["status"]="blocked";result["reason"]="steam-overlay-focus-active-or-unknown";return result;}
     const auto focused=number(*focus,"appid");if(!cachedOriginal&&focused!=0&&focused!=769&&focused!=413080){result["status"]="blocked";result["reason"]="steam-other-app-focused";return result;}
     // Cached Steam focus can survive while Windows foreground belongs to Steam.
     // Only the native caller's verified original OS instance can satisfy this.

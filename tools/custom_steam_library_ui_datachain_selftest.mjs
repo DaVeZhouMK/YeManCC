@@ -242,6 +242,56 @@ run('unmatched-media-records-stay-distinct-and-cleared-id-stays-cleared',()=>{
  assert.equal(mergeContext.gameDisplayName({directoryName:'The Legend of Zelda Tears of the kingdom',primaryExecutable:'D:/GAME/Zelda/totk_xlate.exe',primaryProductName:'totk_xlate'}),'The Legend of Zelda Tears of the kingdom');
  assert.equal(mergeContext.gameDisplayName({directoryName:'Collection 12345',primaryExecutable:'D:/GAME/Collection 12345/Sifu.exe',primaryProductName:'Sifu'}),'Sifu','A valid PE title was replaced by an unrelated directory name');
 });
+run('legacy-local-title-repair-preserves-the-saved-override',()=>{
+ const dirty='Pok\u00C3\u00A9mon Pokopia PC&#x20;',clean='Pok\u00E9mon Pokopia PC';
+ const game={override:{name:dirty},steam:{formalName:'Pok\u00E9mon Pokopia'}};
+ const editor=source.split(/\r?\n/).find(line=>line.startsWith('function editorIdentityName('));
+ assert(editor);vm.runInContext(editor,mergeContext);
+ assert.equal(mergeContext.gameDisplayName(game),clean);
+ assert.equal(mergeContext.editorIdentityName(game),clean);
+ assert.equal(game.override.name,dirty);
+ assert.equal(mergeContext.gameDisplayName({primaryProductName:dirty}),clean);
+ for(const cached of [{resolvedIdentity:{formalName:dirty}},{steam:{formalName:dirty}},{directoryName:dirty},
+  {directoryName:dirty,primaryProductName:'totk_xlate',primaryExecutable:'D:/GAME/title/totk_xlate.exe'}]){
+  const saved=JSON.stringify(cached);
+  assert.equal(mergeContext.gameDisplayName(cached),clean);
+  if(!cached.primaryProductName)assert.equal(mergeContext.editorIdentityName(cached),clean);
+  assert.equal(JSON.stringify(cached),saved,'repair must not rewrite cached names or identity');
+ }
+ const native={steamNative:true,steam:{formalName:'Official &#x20;'}};
+ assert.equal(mergeContext.gameDisplayName(native),'Official &#x20;','native Steam formal title must remain verbatim');
+ assert.equal(mergeContext.editorIdentityName(native),'Official &#x20;','native editor keeps its source title');
+ assert.equal(mergeContext.gameDisplayName({primaryProductName:'Pok\u00E9mon & \u5B9D\u53EF\u68A6'}),'Pok\u00E9mon & \u5B9D\u53EF\u68A6');
+ assert.equal(mergeContext.gameDisplayName({primaryProductName:'Literal &lt; &#x20; title'}),'Literal &lt; &#x20; title');
+});
+function nameCandidateRows(game,candidates){
+ const select={replaceChildren(){},appendChild(){}};
+ const context=vm.createContext({$:()=>select,document:{createElement:()=>({})},nativeEditorMissingPrimary:()=>false,
+  candidateDataFor:()=>candidates,refreshWorkspaceDropdown(){},repairLegacyTitleText:mergeContext.repairLegacyTitleText,
+  isNativeSteamGame:mergeContext.isNativeSteamGame});
+ vm.runInContext(source.slice(source.indexOf('function renderIdentityNameCandidates('),source.indexOf('function cloneEditGame(')),context);
+ context.renderIdentityNameCandidates(game);
+ return select._nameRows;
+}
+run('name-candidate-local-formal-title',()=>{
+ const dirty='Pok\u00C3\u00A9mon Pokopia PC&#x20;';
+ const game={steam:{formalName:dirty}};
+ assert.equal(nameCandidateRows(game,[])[0].name,'Pok\u00E9mon Pokopia PC');
+ assert.equal(game.steam.formalName,dirty);
+ assert.equal(nameCandidateRows({...game,steamNative:true},[])[0].name,dirty);
+});
+run('name-candidate-ambiguous-id',()=>{
+ const game={primaryProductName:'Same title'};
+ const a={name:'Same title',steamAppId:'570'},b={name:'same title',appId:730};
+ assert.equal(nameCandidateRows(game,[a,b])[0].steamAppId,'');
+ assert.equal(nameCandidateRows(game,[b,a])[0].steamAppId,'');
+ assert.equal(String(nameCandidateRows(game,[a,{...a,steamAppId:570}])[0].steamAppId),'570');
+ const dirty='Pok\u00C3\u00A9mon Pokopia PC&#x20;',clean='Pok\u00E9mon Pokopia PC';
+ const cached={name:dirty,steamAppId:4455590},current={name:clean,steamAppId:570};
+ const local={primaryProductName:clean};
+ assert.equal(nameCandidateRows(local,[cached,current])[0].steamAppId,'');
+ assert.equal(nameCandidateRows(local,[cached])[0].steamAppId,'','display repair alone cannot establish identity');
+});
 run('card-selection-does-not-rebuild-or-copy-the-entire-library',()=>{
  const state=mergeFixture(2);mergeContext.snapshot=state;const game=mergeContext.mergedGames()[0];vm.runInContext('var actualMerged=mergedGames;var selectionMergeReads=0;mergedGames=()=>{++selectionMergeReads;return actualMerged();};',mergeContext);
  assert.equal(mergeContext.isPageSelected(game),true);assert.equal(mergeContext.selectionMergeReads,0);
@@ -354,17 +404,20 @@ for (const variant of ['no-alias','other-exe','pending','native-source','new-pla
 function manualRefreshFixture() {
   let listener, invokeCount=0, refreshCount=0;
   const notices=[], requests=[];
-  const button={disabled:false,classList:{toggle(){}},setAttribute(){}};
-  const labels={'#refresh-artwork-button':button,'#refresh-artwork-label':{}};
+  const button={disabled:false,classList:{toggle(){}},setAttribute(){},matches:()=>button.disabled,closest:()=>null};
+  const labels={'#refresh-artwork-button':button,'#refresh-artwork-label':{},'#library-view':{classList:{contains:()=>false}}};
   const fixture=vm.createContext({
     window:{chrome:{webview:{addEventListener(type,callback){assert.equal(type,'message');listener=callback;}}}},
     isWorkspaceRecord:context.isWorkspaceRecord,snapshot:{dataRoot:'D:/Fixture'},
     silentRefreshEpoch:0,silentRefreshClosed:false,manualRefreshProgress:{phase:'idle',current:0,total:0},manualRefreshOwner:null,
-    libraryNotice:{},busyOwner:null,cancelInFlight:false,
+    libraryNotice:{},busyOwner:null,cancelInFlight:false,document:{body:{}},openWorkspaceDropdownState:null,
+    isVisuallyPresent:target=>target===button,activeWorkspaceModal:()=>null,workspaceDropdownCurrent:()=>false,
+    librarySidebarState:()=>({page:'library'}),
     $(id){return labels[id];},clearNotice(){},
     setBusy(visible,title,detail,owner){fixture.busyOwner=visible?owner:null;},
     invoke(command){assert.equal(command,'prepare');++invokeCount;return new Promise((resolve,reject)=>requests.push({resolve,reject}));},
-    preserveNewerEditorMedia(value){return value;},libraryRenderAllowed(){return false;},silentRenderPending:false,
+    preserveNewerEditorMedia(value){return value;},libraryRenderAllowed(){return true;},silentRenderPending:false,
+    renderEntry(){},renderLibrary(){},reportUiError(kind,error){assert.fail(kind+': '+error.message);},
     scheduleCardOperationState(){},scheduleSilentRefresh(){++refreshCount;},
     setScrapeProgressToast(){},finishScrapeProgressToast(message){notices.push(message);},
     showNotice(message){notices.push(message);},showError(error){notices.push(error.message);}
@@ -373,11 +426,13 @@ function manualRefreshFixture() {
   const load=(start,end,includeEnd=false)=>{const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert(a>=0&&b>a);vm.runInContext(source.slice(a,b+(includeEnd?end.length:0)),fixture);};
   load('function renderArtworkRefreshControl(', '\nfunction ');
   load('function scrapeProgressText(', '\nfunction ');
+  load('function workspaceInputTarget(', '\nfunction workspaceDropdownOptionAvailable(');
   load('async function startNonBlockingRefresh(', '\nasync function openLibraryView(');
   load('function captureSteamActionContext(', '\nfunction closeSteamCommit(');
   load("window.chrome.webview.addEventListener('message', event => {", '\n});',true);
   return {
-    start:()=>fixture.startNonBlockingRefresh(),
+    start:()=>fixture.startNonBlockingRefresh(button),
+    startWithoutTarget:()=>fixture.startNonBlockingRefresh(),
     emit(event, fields={}, mode='manual-refresh'){listener({data:{event,scrape:{mode,batchId:'fixture-batch',items:{}},...fields}});},
     reply(queued=false){requests.shift().resolve({dataRoot:'D:/Fixture',scrape:{batchId:'ack-snapshot'},scrapeRequest:{started:!queued,queued}});},
     fail(){requests.shift().reject(Error('prepare acknowledgement lost'));},
@@ -386,6 +441,11 @@ function manualRefreshFixture() {
     get invokes(){return invokeCount;},get refreshes(){return refreshCount;},notices
   };
 }
+const invalidRefresh = manualRefreshFixture();
+await invalidRefresh.startWithoutTarget();
+run('manual-refresh-without-input-target-does-not-dispatch',()=>{
+  assert.equal(invalidRefresh.invokes,0);assert.equal(invalidRefresh.phase,'idle');
+});
 for(const [event,phase,fields] of [
   ['scrape-queue-started','running',{total:5}],
   ['scrape-progress','running',{current:2,total:5,round:2,roundCurrent:1,roundTotal:3}],
@@ -428,7 +488,8 @@ for(const command of ['commit','deleteFromSteam','refreshSteamArtwork']){
       performance:{now:()=>0},window:{setTimeout(fn){timers.push(fn);return 1;}},
       cancelInFlight:false,libraryNotice:{},notice:{},
       clearNotice(){},setBusy(visible,title,detail,owner){fixture.busyOwner=visible?owner:null;},
-      async invoke(request){calls.push(request);if(request===command)throw Error('fixture write failure');if(request==='plan')return new Promise(resolve=>replies.push(resolve));return {dataRoot:'D:/Fixture',committedAccounts:1};},
+      async invoke(request){assert(['state','plan'].includes(request));calls.push(request);if(request==='plan')return new Promise(resolve=>replies.push(resolve));return {dataRoot:'D:/Fixture',committedAccounts:1};},
+      editorOpen:()=>false,
       libraryRenderAllowed(){return focused;},applyLibrarySnapshot(state,options){writes.push([state.committedAccounts,options.deferRender]);fixture.snapshot=state;},
       syncOpenEditorMedia(){},renderSilentSnapshot(){},
       $(id){assert.equal(id,'#library-view');return {classList:{contains(){return false;}}};},
@@ -440,7 +501,8 @@ for(const command of ['commit','deleteFromSteam','refreshSteamArtwork']){
     for(const [start,end] of [['async function runBusy(', '\nasync function startNonBlockingRefresh('],['function captureSteamActionContext(', '\nfunction admitWorkspaceActionReply('],['function scheduleSilentRefresh(', '\nfunction resumeSilentRefresh(']]){
       const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert(a>=0&&b>a);vm.runInContext(source.slice(a,b),fixture);
     }
-    assert.equal(await fixture.runBusy(command,'Fixture',''),false);
+    const submit=async request=>{assert.equal(request,command);calls.push(request);throw Error('fixture write failure');};
+    assert.equal(await fixture.runBusy(command,'Fixture','',{},'',undefined,undefined,undefined,submit),false);
     if(command==='commit'){
       assert.deepEqual(calls,[command,'state']);assert.deepEqual(writes,[[1,true]]);assert.equal(timers.length,0);
     }else{

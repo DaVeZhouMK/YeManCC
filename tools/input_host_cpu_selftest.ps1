@@ -22,6 +22,9 @@ function Run-Dotnet([string[]]$Arguments){
 Run-Dotnet @('build',(Join-Path $repo 'InputHost\YeManInputHost.csproj'),'-c','Release','--artifacts-path',(Join-Path $OutDir 'host-artifacts'),'--output',(Join-Path $OutDir 'host'),'--nologo')
 Run-Dotnet @('build',(Join-Path $repo 'tools\input_host_cpu_selftest\InputHostCpuSelftest.csproj'),'-c','Release','--artifacts-path',(Join-Path $OutDir 'runner-artifacts'),'--output',(Join-Path $OutDir 'runner'),'--nologo')
 $candidate=Join-Path $OutDir 'host\YeManInputHost.dll'
-Run-Dotnet @((Join-Path $OutDir 'runner\InputHostCpuSelftest.dll'),$BaselineAssembly,$candidate,(Join-Path $OutDir 'cpu-helper-ab-evidence.json'))
+$runtimeConfig=Join-Path $OutDir 'host\YeManInputHost.runtimeconfig.json'
+$tiered=(Get-Content -LiteralPath $runtimeConfig -Raw | ConvertFrom-Json).runtimeOptions.configProperties.'System.Runtime.TieredCompilation'
+if($tiered -isnot [bool] -or $tiered){throw 'INPUT_HOST_TIERED_COMPILATION_NOT_DISABLED'}
+Run-Dotnet @('exec','--runtimeconfig',$runtimeConfig,(Join-Path $OutDir 'runner\InputHostCpuSelftest.dll'),$BaselineAssembly,$candidate,(Join-Path $OutDir 'cpu-helper-ab-evidence.json'))
 foreach($flag in @('--selftest-protocol','--selftest-virtual-output-admission','--selftest-elite-state','--selftest-steamdeck-state','--selftest-edge-wire','--selftest-endpoint-fence','--selftest-backend-advisory')){Run-Dotnet @($candidate,$flag)}
 Write-Output ('PASS InputHost helper parity + lifecycle checks + seven production selftest entries; output='+$OutDir)

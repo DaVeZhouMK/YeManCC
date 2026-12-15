@@ -29,6 +29,20 @@
       "release": "physicalFeedbackStopTarget",
       "ready": "nativePhysicalFeedbackReady",
       "consumer": "nativePhysicalFeedbackStart"
+    },
+    {
+      "token": 3,
+      "kind": "Neptune",
+      "id": "controller.feedback.neptune.physical",
+      "frozenReferences": [
+        "Controllers/IController.cs",
+        "Controllers/Steam/NeptuneController.cs"
+      ],
+      "writer": "neptune_source::MotorEndpoint::send",
+      "release": "physicalFeedbackStopTarget",
+      "ready": "neptune_source::current",
+      "consumer": "nativePhysicalFeedbackStart",
+      "gameOnly": true
     }
   ],
   "gameOutputCallbackBound": false,
@@ -113,6 +127,13 @@
           "msi-dinput"
         ],
         "writerCapabilityId": "controller.feedback.msi-dinput.physical"
+      },
+      {
+        "inputCapabilityId": "controller.input.neptune.standard",
+        "actualInputAliases": [
+          "neptune-hid"
+        ],
+        "writerCapabilityId": "controller.feedback.neptune.physical"
       }
     ],
     "consumers": [
@@ -188,7 +209,8 @@
       "contract": "capabilities/CONTROLLER-XBOX-XINPUT-RUMBLE-RECEIPT.json",
       "supportedPhysicalSources": [
         "controller.feedback.xinput.physical",
-        "controller.feedback.msi-dinput.physical"
+        "controller.feedback.msi-dinput.physical",
+        "controller.feedback.neptune.physical"
       ],
       "softwareAcceptanceEvidenceRecordedSeparately": true,
       "physicalAcceptance": false,

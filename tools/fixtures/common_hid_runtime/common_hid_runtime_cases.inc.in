@@ -82,12 +82,13 @@ static void commonRuntimeCases(const char* projection=nullptr) {
     }
     ButtonCaps b;b.page=9;b.usageFirst=1;b.usageLast=10;b.dataFirst=5;b.dataLast=14;
     b.linkUsagePage=1;b.linkUsage=5;b.bitField=2;b.isRange=b.isAbsolute=true;d.buttons.push_back(b);
-    check(qualified(d.descriptor()),"complete synthetic standard XUSB descriptor");
+    d.reportLayout=PreparedLayout::prepare(d.descriptor());
+    check(d.reportLayout.profile()!=Profile::Unknown,"complete synthetic standard XUSB descriptor");
     const HANDLE h=reinterpret_cast<HANDLE>(std::uintptr_t{7});
-    devices.clear();devices.emplace(h,std::move(d));cacheEpoch=e;epochStarted=0;boundDevice=nullptr;
+    devices.clear();devices.emplace(h,std::move(d));cacheEpoch=e;rawCachePower=g_inputCaptureGamepadSnapshot.sharedPower;epochStarted=0;boundDevice=nullptr;
     const auto fixtureDevice=devices.at(h);
-    const auto prepare=[&] {devices.clear();devices.emplace(h,fixtureDevice);cacheEpoch=e;epochStarted=0;boundDevice=h;lane.clear();};
-    const auto seed=[&] {lane.clear();lane.observe(e,{{XINPUT_GAMEPAD_A},++sequence,GetTickCount64(),false});};
+    const auto prepare=[&] {devices.clear();devices.emplace(h,fixtureDevice);cacheEpoch=e;rawCachePower=g_inputCaptureGamepadSnapshot.sharedPower;epochStarted=0;boundDevice=h;lane.clear();};
+    const auto seed=[&] {lane.clear();rawReportPower=g_inputCaptureGamepadSnapshot.sharedPower;lane.observe(e,{{XINPUT_GAMEPAD_A},++sequence,GetTickCount64(),false});};
     testReports[0]={{0,32768,false},{1,32768,false},{2,32768,false},{3,32768,false},{4,32768,false},{15,0,false},{5,1,true}};
     testReports[1]={{0,32768,false},{1,32768,false},{2,32768,false},{3,32768,false},{4,32768,false},{15,0,false}};
     constexpr auto offset=offsetof(RAWINPUT,data)+offsetof(RAWHID,bRawData);

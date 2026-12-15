@@ -29,7 +29,7 @@ import {
 } from '@/bridge/yeman';
 import { detectGame, getCurrentGame, isGameStatusCurrent, subscribeGameStatus, subscribeGameTargetReadiness, type DetectedGame } from '@/bridge/gamedetect';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
-import { onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 
 const rtssOn = ref(false);
 const monOn = ref(false);
@@ -216,6 +216,8 @@ function startGameWatch(request: PendingRtssRequest): void {
 // DC 电池模式锁帧任务已移除（锁帧节能完全交给自动浮动优化），保留 FPS 上限档位常量不再需要 dcOpts
 
 async function refresh() {
+  const powerKey = rtssPagePowerKey();
+  if (!powerKey) return;
   if (!rtssPageActive || rtssPageDisposed || !getUiVisibilityState().visible || busy.value) return;
   const request = ++refreshRevision;
   const revision = overlayRevision;
@@ -229,7 +231,7 @@ async function refresh() {
     readRtssMonitorState(),
     readBootRtssState(), readRtssZoom(),
   ]);
-  if (request !== refreshRevision) return;
+  if (request !== refreshRevision || rtssPagePowerKey() !== powerKey) return;
   if (!busy.value && backendReadRevision === backendRevision && rtssRes.status === 'fulfilled') rtssOn.value = rtssRes.value;
   if (!busy.value && revision === overlayRevision) {
     if (monitorRes.status === 'rejected') {
@@ -248,6 +250,13 @@ async function refresh() {
   if (zoomReadRevision === zoomRevision && zoomRes.status === 'fulfilled') zoomPct.value = zoomRes.value * 20;
 }
 
+function rtssPagePowerKey() {
+  const power = getSharedPowerLifecycle();
+  if (power?.known !== true || power.scopeReadbackPending) return;
+  const scope = sharedPowerOperationKey(power);
+  return scope === undefined ? undefined : JSON.stringify([scope, power.publicationRevision]);
+}
+
 async function toggleRtssOn(enable: boolean, accepted: () => void) {
   if (busy.value || !rtssPageCurrent(rtssRequestEpoch)) return;
   errMsg.value = '';
@@ -256,16 +265,18 @@ async function toggleRtssOn(enable: boolean, accepted: () => void) {
     if (request) await doToggleRtssOff(request);
   } else {
     cancelGameWatch();
-    const epoch = rtssRequestEpoch;
+    const request = captureRtssPageOperation();
+    if (!request) return;
     busy.value = true;
     try {
-      await toggleRtss(true, async () => rtssPageCurrent(epoch));
-      if (rtssPageCurrent(epoch)) {
+      await toggleRtss(true, async () => request.current(), false, request.power);
+      if (request.current()) {
         ++backendRevision;
-        rtssOn.value = true; accepted();
+        rtssOn.value = true;
+        accepted();
       }
     } catch (e) {
-      if (rtssPageCurrent(epoch)) errMsg.value = 'RTSS 启动失败：' + (e as Error).message;
+      if (request.current()) errMsg.value = 'RTSS 启动失败：' + (e as Error).message;
     } finally {
       busy.value = false;
     }
@@ -290,35 +301,52 @@ async function doToggleRtssOff(request: PendingRtssRequest) {
     busy.value = false;
   }
 }
-async function onOverlay(v: 'W' | 'L' | 'J', event: MouseEvent) {
-  if (busy.value || confirmingReset.value || !rtssPageCurrent(rtssRequestEpoch) || (v === overlay.value && monOn.value)) return;
+function captureRtssPageOperation() {
   const epoch = rtssRequestEpoch;
+  if (!rtssPageCurrent(epoch)) return null;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return null;
+  const current = () => rtssPageCurrent(epoch) && permit.current();
+  try {
+    return { current, power: captureRtssOverlayPower(undefined, permit) };
+  } catch {
+    return null;
+  }
+}
+
+async function onOverlay(v: 'W' | 'L' | 'J', event: MouseEvent) {
+  if (busy.value || confirmingReset.value || (v === overlay.value && monOn.value)) return;
+  const request = captureRtssPageOperation();
+  if (!request) return;
   const accepted = captureKeyFeedbackAction(event);
   ++overlayRevision;
   errMsg.value = '';
   busy.value = true;
   try {
-    const result = await setOverlayLayout(v, undefined, async () => rtssPageCurrent(epoch));
-    if (!rtssPageCurrent(epoch)) return;
+    const result = await setOverlayLayout(v, undefined, async () => request.current(), request.power);
+    if (!request.current()) return;
     overlay.value = v;
     monOn.value = true; // Choosing a visible template also enables monitoring.
     accepted?.();
     monitorHint.value = result.mode === 'live' ? '监控样式已完整切换，无需重启' : '监控样式已保存，将在 RTSS 启动后生效';
     setTimeout(() => (monitorHint.value = ''), 6000);
   } catch (e) {
-    if (rtssPageCurrent(epoch)) errMsg.value = '布局切换失败：' + (e as Error).message;
+    if (request.current()) errMsg.value = '布局切换失败：' + (e as Error).message;
   } finally {
     busy.value = false;
   }
 }
 
 async function toggleMonitor(enable: boolean, accepted: () => void) {
-  if (busy.value) return;
+  if (busy.value || confirmingReset.value) return;
+  const request = captureRtssPageOperation();
+  if (!request) return;
   ++overlayRevision;
   errMsg.value = '';
   busy.value = true;
   try {
-    const result = await setOverlayLayout(enable ? overlay.value : 'off');
+    const result = await setOverlayLayout(enable ? overlay.value : 'off', undefined, async () => request.current(), request.power);
+    if (!request.current()) return;
     monOn.value = enable;
     accepted();
     monitorHint.value = result.mode === 'live'
@@ -326,7 +354,7 @@ async function toggleMonitor(enable: boolean, accepted: () => void) {
       : '监控状态已保存，将在 RTSS 启动后生效';
     setTimeout(() => (monitorHint.value = ''), 6000);
   } catch (e) {
-    errMsg.value = '监控切换失败：' + (e as Error).message;
+    if (request.current()) errMsg.value = '监控切换失败：' + (e as Error).message;
   } finally {
     busy.value = false;
   }
@@ -490,11 +518,13 @@ if (globalRefreshKey) {
 
 onMounted(() => nextTick(refresh));
 async function onBootMirrorChanged() {
+  const powerKey = rtssPagePowerKey();
+  if (!powerKey) return;
   if (!rtssPageActive || rtssPageDisposed || !getUiVisibilityState().visible || bootTaskWriting) return;
   const revision = ++bootTaskRevision;
   try {
     const state = await readBootRtssState();
-    if (revision === bootTaskRevision) tasks.bootRtss = state;
+    if (revision === bootTaskRevision && rtssPagePowerKey() === powerKey) tasks.bootRtss = state;
   } catch {
   }
 }
@@ -508,11 +538,22 @@ onMounted(() => {
     // A show event can refresh presentation, but cannot revive a write.
     else if (source !== 'initial') refreshRtssOnReturn();
   });
+  let previousPowerKey = rtssPagePowerKey();
+  stopRtssReadPower = onSharedPowerLifecycle(() => {
+    const powerKey = rtssPagePowerKey();
+    if (powerKey === previousPowerKey) return;
+    previousPowerKey = powerKey;
+    ++refreshRevision;
+    ++bootTaskRevision;
+    refreshPendingOnIdle = false;
+    if (powerKey) refreshRtssOnReturn();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
 });
 onActivated(() => {
   rtssPageActive = true;
   refreshRtssOnReturn();
 });
+let stopRtssReadPower: (() => void) | null = null;
 let refreshPendingOnIdle = false;
 function refreshRtssOnReturn() {
   if (!rtssPageActive || rtssPageDisposed || !getUiVisibilityState().visible) return;
@@ -540,6 +581,8 @@ onUnmounted(() => {
   deactivateRtssPage();
   stopUiVisibility?.();
   stopUiVisibility = null;
+  stopRtssReadPower?.();
+  stopRtssReadPower = null;
 });
 </script>
 

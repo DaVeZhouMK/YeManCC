@@ -16,5 +16,37 @@ test('unexpected IPC, nonboolean preference, unrelated storage and duplicate cal
 test('ACK fault requires exactly one actual consumer commit anchor',()=>{assert.equal(faultSource(spec.fault.before,spec.fault),spec.fault.after);assert.throws(()=>faultSource('',spec.fault));assert.throws(()=>faultSource(spec.fault.before+spec.fault.before,spec.fault));});
 test('only effective original112 state assertion counts as fault detection',()=>{const row={exitCode:1,error:null,signal:null},stderr='AssertionError [ERR_ASSERTION]: false !== true\n    at file:///owned/'+spec.currentDesign.script+':112:3';assert.equal(verifyAssertion(row,stderr,spec).line,112);for(const text of ['SyntaxError compile failure','TimeoutError selector',stderr.replace(':112:',':94:')])assert.throws(()=>verifyAssertion(row,text,spec));assert.throws(()=>verifyAssertion({...row,error:'ETIMEDOUT'},stderr,spec));});
 
-import path from 'node:path';import os from 'node:os';import {spawnSync} from 'node:child_process';import {fileURLToPath} from 'node:url';
-test('unchanged shared IO guard refuses root mkdir but permits diagnostic child',()=>{const evidence=fs.mkdtempSync(path.join(os.tmpdir(),'ymcc-wake-guard-')),shared=fileURLToPath(new URL('../fan-monitor-browser-consumer/',import.meta.url)),tool=JSON.parse(fs.readFileSync(path.join(shared,'toolchain-inputs.json'),'utf8'));try{const config=path.join(evidence,'config.json');fs.writeFileSync(config,JSON.stringify({caseRoot:evidence,toolFile:path.join(shared,'toolchain-inputs.json'),readRoots:tool.runtimeReadRoots,snapshotRoot:evidence}));const code="const fs=require('node:fs'),path=require('node:path');const root="+JSON.stringify(evidence)+";fs.promises.mkdir(root,{recursive:true}).then(()=>{throw Error('ROOT_SHOULD_REJECT')}).catch(async e=>{if(!e.message.startsWith('FAN_BROWSER_FORBIDDEN:'))throw e;await fs.promises.mkdir(path.join(root,'diagnostic'),{recursive:true});fs.writeFileSync(path.join(root,'diagnostic','owned.txt'),'owned');});";const child=spawnSync(tool.nodeExecutable,['--require',path.join(shared,'io.cjs'),'-e',code],{env:{...process.env,YMCC_FAN_BROWSER_BOUNDARY:config},windowsHide:true,encoding:'utf8',timeout:10000});assert.equal(child.status,0,child.stderr);const observed=JSON.parse(fs.readFileSync(path.join(evidence,'boundary-observation.json'),'utf8'));assert.equal(observed.denied.length,1);assert(observed.denied[0].startsWith('fsp.mkdir@'));assert.equal(fs.readFileSync(path.join(evidence,'diagnostic','owned.txt'),'utf8'),'owned');assert.equal(observed.browserLaunched,0);assert.equal(observed.serversCreated,0);}finally{fs.rmSync(evidence,{recursive:true,force:true});}});
+import path from 'node:path';import {spawnSync} from 'node:child_process';import {fileURLToPath} from 'node:url';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
+import {allocateScratch,cleanupScratch} from '../fan-monitor-browser-consumer/scratch.mjs';
+import {parseArgs,runWakeUi,wakeUiJobEnvironment,finishWakeUiScratch} from './run.mjs';
+import {moduleSources} from './adapter.mjs';
+const workspace='G:/YeManCC-Work/Testing/YMCC/Workspace';
+test('workspace-only entry and owned cleanup preserve unconfirmed Job files',async t=>{
+ const {root,remove}=createFixtureCaseScratch(workspace);t.after(remove);
+ assert(moduleSources().includes('tools/boot_modes_fixture/harness.mjs'));
+ const fresh=path.join(root,'fresh'),outside='C:/never-create-'+path.basename(root);
+ assert.equal(parseArgs(['--evidence-dir',fresh]).root,fresh);
+ assert.throws(()=>parseArgs(['--evidence-dir',outside]),/inside G:/);
+ await assert.rejects(runWakeUi(outside),/inside G:/);
+ const target=path.join(root,'target'),alias=path.join(root,'alias');fs.mkdirSync(target);fs.symlinkSync(target,alias,'junction');
+ const identity=fs.lstatSync(alias,{bigint:true});
+ try{
+  await assert.rejects(runWakeUi(path.join(alias,'fresh')),/ordinary directories/);
+  assert.deepEqual(fs.readdirSync(target),[]);
+ }finally{
+  const now=fs.lstatSync(alias,{bigint:true});
+  assert(now.isSymbolicLink()&&now.dev===identity.dev&&now.ino===identity.ino&&now.birthtimeNs===identity.birthtimeNs);
+  fs.unlinkSync(alias);
+ }
+ const scratch=allocateScratch(root);
+ try{
+  const poison='C:/unowned',env=wakeUiJobEnvironment(scratch.root,{tMp:poison,node_path:poison,node_compile_cache:poison,PSMODULEANALYSISCACHEPATH:poison});
+  assert(!Object.values(env).includes(poison));assert.equal(env.TMP,scratch.root);
+  assert.equal(env.PSModuleAnalysisCachePath,path.join(scratch.root,'ps-module-analysis-cache'));
+  const retained=await finishWakeUiScratch(scratch,root,{launchAttempted:true,jobReturned:false});
+  assert.equal(retained.retainedForUnconfirmedJob,true);assert(fs.existsSync(scratch.root));
+  assert.equal((await finishWakeUiScratch(scratch,root,{launchAttempted:true,jobReturned:true})).cleaned,true);
+ }finally{if(fs.existsSync(scratch.root))cleanupScratch(scratch,root);}
+});
+test('unchanged shared IO guard refuses root mkdir but permits diagnostic child',t=>{const {root:evidence,remove}=createFixtureCaseScratch(workspace);t.after(remove);const shared=fileURLToPath(new URL('../fan-monitor-browser-consumer/',import.meta.url));const config=path.join(evidence,'config.json');fs.writeFileSync(config,JSON.stringify({caseRoot:evidence,toolFile:path.join(shared,'toolchain-inputs.json'),readRoots:[],snapshotRoot:evidence}));const code="const fs=require('node:fs'),path=require('node:path');const root="+JSON.stringify(evidence)+";fs.promises.mkdir(root,{recursive:true}).then(()=>{throw Error('ROOT_SHOULD_REJECT')}).catch(async e=>{if(!e.message.startsWith('FAN_BROWSER_FORBIDDEN:'))throw e;await fs.promises.mkdir(path.join(root,'diagnostic'),{recursive:true});fs.writeFileSync(path.join(root,'diagnostic','owned.txt'),'owned');});";const child=spawnSync(process.execPath,['--require',path.join(shared,'io.cjs'),'-e',code],{env:{...wakeUiJobEnvironment(evidence),YMCC_FAN_BROWSER_BOUNDARY:config},windowsHide:true,encoding:'utf8',timeout:10000});assert.equal(child.status,0,child.stderr);const observed=JSON.parse(fs.readFileSync(path.join(evidence,'boundary-observation.json'),'utf8'));assert.equal(observed.denied.length,1);assert(observed.denied[0].startsWith('fsp.mkdir@'));assert.equal(fs.readFileSync(path.join(evidence,'diagnostic','owned.txt'),'utf8'),'owned');assert.equal(observed.browserLaunched,0);assert.equal(observed.serversCreated,0);});

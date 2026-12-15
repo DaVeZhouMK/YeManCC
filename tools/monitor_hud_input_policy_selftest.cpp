@@ -50,7 +50,8 @@ struct CarrierTestAccess {
         screeninput::Runtime unusedRuntime; // Gate only; no independent input apartment.
         bool hold=true;
         Carrier carrier;
-        Config cfg;cfg.inputRuntime=&unusedRuntime;cfg.radialHoldEnabled=[&]{return hold;};cfg.radialSummon=[](int,int){};
+        unsigned summons=0;
+        Config cfg;cfg.inputRuntime=&unusedRuntime;cfg.radialHoldEnabled=[&]{return hold;};cfg.radialSummon=[&](int,int){++summons;};
         carrier.initialize(nullptr,std::move(cfg));
         auto s=std::make_shared<Carrier::State>();s->owner=&carrier;s->id=1;s->nonce="input-policy-test";
         s->global=true;s->ready=true;s->width=160;s->height=48;s->monitor=MonitorFromWindow(target,MONITOR_DEFAULTTOPRIMARY);
@@ -63,9 +64,9 @@ struct CarrierTestAccess {
         expect(hudinput::registerTouchPassthrough(s->hwnd),"actual carrier registers touch passthrough");
         const POINT center{screen.left+(screen.right-screen.left)/2,screen.top+(screen.bottom-screen.top)/2};
         const POINT away{center.x,screen.top+(screen.bottom-screen.top)*3/4};
-        const auto apply=[&](bool crosshair,bool locked){
+        const auto apply=[&](bool crosshair,bool locked,bool keepRevision=false){
             const auto version=s->seq+1;
-            Json appearance={{"crosshair",crosshair?"dot":"none"},{"dragLocked",locked},{"dragRevision",version}};
+            Json appearance={{"crosshair",crosshair?"dot":"none"},{"dragLocked",locked},{"dragRevision",keepRevision?s->drag.position.revision:version}};
             Json frame={{"hudId",s->id},{"nonce",s->nonce},{"show",true},{"seq",version},{"expiresAt",wallNow()+7000},
                         {"data",{{"source","ymcc-uniform"}}},{"preferences",{{"ymcc",appearance}}}};
             expect(carrier.frame(s->id,s->nonce,frame),"native HUD accepts settings frame");
@@ -107,7 +108,20 @@ struct CarrierTestAccess {
             verify(true,true,false);
         }else expect(false,"unlocked panel HWND for the in-flight drag case");
         apply(false,true);verify(false,true,true);
-        apply(true,true);verify(true,true,false);
+        // A crosshair-only change must withdraw even an already armed wheel hold.
+        const HWND wheel=s->inputWindow;
+        if(wheel){
+            SendMessageW(wheel,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(12,12));
+            s->radialDownAt=GetTickCount64()-700;
+            SendMessageW(s->hwnd,WM_TIMER,Carrier::holdTimer,0);
+            expect(s->radialContact&&s->radialArmed,"locked panel arms the wheel before crosshair activation");
+            apply(true,true,true);
+            expect(!s->radialContact&&!s->radialArmed&&!s->mouseContact&&GetCapture()!=wheel,"crosshair alone cancels the armed hold");
+            SendMessageW(s->hwnd,WM_TIMER,Carrier::holdTimer,0);
+            if(s->inputWindow==wheel)SendMessageW(wheel,WM_LBUTTONUP,0,MAKELPARAM(12,12));
+            expect(!summons&&!s->radialArmed,"late timer and release cannot summon the wheel");
+            verify(true,true,false);
+        }else expect(false,"locked panel HWND for wheel hold");
         apply(true,false);verify(true,false,true);
         carrier.shutdown();
         return passed;

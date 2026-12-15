@@ -25,6 +25,9 @@ struct Response {
     DWORD chunk = 3;
     bool availableAtEof = false;
     DWORD prepareMs = 0, sendMs = 0, receiveMs = 0, availableMs = 0, readMs = 0;
+    DWORD availableError = 0;
+    std::wstring contentRange;
+    bool stallUntilReceiveTimeout = false;
 };
 struct TimeoutSetting {
     HINTERNET handle;
@@ -33,6 +36,7 @@ struct TimeoutSetting {
 static std::vector<Response> responses;
 static std::wstring finalUrl;
 static size_t requests = 0, queries = 0, reads = 0, offset = 0, closes = 0, sends = 0, receives = 0;
+static size_t responseQueries = 0;
 static std::vector<TimeoutSetting> settings;
 static size_t failTimeoutCall = 0, receiveTimeoutSetting = 0;
 // Only WinHTTP phase ports advance this monotonic clock. Wall-clock/cache
@@ -48,7 +52,7 @@ static void reset(const std::string& url, std::vector<Response> values) {
 static HINTERNET WINAPI open(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD) { return reinterpret_cast<HINTERNET>(1); }
 static HINTERNET WINAPI connect(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD) { return reinterpret_cast<HINTERNET>(2); }
 static HINTERNET WINAPI request(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD) {
-    ++requests; offset = 0; clock += current().prepareMs; return reinterpret_cast<HINTERNET>(3);
+    ++requests; offset = responseQueries = 0; clock += current().prepareMs; return reinterpret_cast<HINTERNET>(3);
 }
 static BOOL WINAPI close(HINTERNET) { ++closes; return TRUE; }
 static BOOL WINAPI timeouts(HINTERNET handle, int, int, int, int receive) {
@@ -86,14 +90,21 @@ static BOOL WINAPI queryHeaders(HINTERNET, DWORD key, LPCWSTR, LPVOID value, LPD
         *static_cast<DWORD*>(value) = *current().length; *size = sizeof(DWORD); return TRUE;
     }
     if (key == WINHTTP_QUERY_RETRY_AFTER && !current().retryAfter.empty()) return wideValue(current().retryAfter, value, size);
+    if (key == WINHTTP_QUERY_CONTENT_RANGE && !current().contentRange.empty()) return wideValue(current().contentRange, value, size);
     if (key == WINHTTP_QUERY_RAW_HEADERS_CRLF) return wideValue(L"HTTP/1.1 fixture\r\n\r\n", value, size);
     SetLastError(ERROR_WINHTTP_HEADER_NOT_FOUND); return FALSE;
 }
 static BOOL WINAPI available(HINTERNET, LPDWORD bytes) {
     ++queries; clock += current().availableMs;
+    if (current().stallUntilReceiveTimeout) {
+        clock += settings.back().receive;
+        SetLastError(ERROR_WINHTTP_TIMEOUT);
+        return FALSE;
+    }
+    if (current().availableError) { SetLastError(current().availableError); return FALSE; }
     // A broken EOF loop fails deterministically rather than spinning until a
     // wall-clock deadline. One read of zero is a complete unknown-size body.
-    if (queries > current().body.size() + 4) { SetLastError(ERROR_WINHTTP_CONNECTION_ERROR); return FALSE; }
+    if (++responseQueries > current().body.size() + 4) { SetLastError(ERROR_WINHTTP_CONNECTION_ERROR); return FALSE; }
     *bytes = offset < current().body.size() ? static_cast<DWORD>(current().body.size() - offset) : (current().availableAtEof ? 8 : 0);
     return TRUE;
 }
@@ -129,7 +140,9 @@ static int WSAAPI dnsReceive(SOCKET, char* buffer, int size, int, sockaddr*, int
     if (response.size() > static_cast<size_t>(size)) return SOCKET_ERROR;
     std::memcpy(buffer,response.data(),response.size()); return static_cast<int>(response.size());
 }
-static void WINAPI sleep(DWORD) { }
+static void WINAPI sleep(DWORD ms) {
+    if (!responses.empty() && responses.front().stallUntilReceiveTimeout) clock += ms;
+}
 }
 #define GetNetworkParams httpPorts::networkParams
 #define socket httpPorts::dnsSocket
@@ -176,6 +189,8 @@ int wmain(int argc, wchar_t** argv) { try {
     auto test = [&](const std::string& name, const std::function<void()>& action) {
         resetReusableHttpSession(); g_metadataBackoffs.clear(); g_workerDataRoot = root/std::to_wstring(cases.size())/L"data";
         g_fastMetadataMode = false; g_optionalArtworkDeadline = 0; g_identityNetworkDeadline = 0;
+        g_wallpaperCatalogRequest = false;
+        g_steamAcceleratorStatus.localHostCache["steamstore-a.akamaihd.net"] = false;
         httpPorts::dnsEnabled = false; httpPorts::dnsQueries = 0; httpPorts::dnsRequest.clear(); httpPorts::dnsReceiveMs = 0;
         for (const auto* host : {"store.steampowered.com", "shared.steamstatic.com"}) g_steamAcceleratorStatus.localHostCache[host] = false;
         try { action(); cases.push_back({{"name",name},{"passed",true}}); }
@@ -244,6 +259,144 @@ int wmain(int argc, wchar_t** argv) { try {
         httpPorts::Response r; r.receiveError = ERROR_WINHTTP_SECURE_FAILURE; httpPorts::reset(metadata,{r});
         fails([&] { httpGet(metadata,{},64,false,"steam",""); },false);
         check(httpPorts::requests == 1, "Certificate validation failure retried");
+    });
+    for (const std::string mode : {"whole","whole-no-length","segments","wrong-hash","truncated","oversize",
+                                  "range-on-whole","bad-range","oversize-range","late-whole","other-provider"}) {
+        test("gallery-" + mode, [&] {
+            namespace console = custom_steam_library::console_video;
+            const auto* original = console::byId(mode=="other-provider" ? "13-sentinels" : "pokemon-pokopia-nintendo-gallery-1");
+            check(original!=nullptr,"missing pinned gallery source");
+            auto offer=*original;
+            const std::string first(consoleSegmentBytes,'a'),tail="last segment",full=first+tail;
+            const std::vector<unsigned char> expected(full.begin(),full.end());
+            const auto digest=sha256(expected);
+            offer.bytes=expected.size();
+            offer.sha256=digest;
+            httpPorts::Response a,b;
+            a.body=full;
+            a.chunk=b.chunk=65536;
+            if(mode=="wrong-hash")a.body[0]='b';
+            if(mode=="truncated")a.body.pop_back();
+            if(mode=="oversize")a.body.push_back('x');
+            if(mode=="range-on-whole")a.contentRange=L"bytes 0-3/4";
+            if(mode=="segments"||mode=="bad-range"||mode=="late-whole"||mode=="oversize-range"){
+                a.status=206;a.body=first;
+                const auto total=std::to_wstring(full.size());
+                a.contentRange=L"bytes 0-"+std::to_wstring(first.size()-1)+L"/"+total;
+                if(mode=="bad-range")a.contentRange=L"bytes 1-3/4";
+                if(mode=="oversize-range")a.body.push_back('x');
+                b.status=mode=="late-whole"?200:206;b.body=tail;
+                if(b.status==206)b.contentRange=L"bytes "+std::to_wstring(first.size())+L"-"+std::to_wstring(full.size()-1)+L"/"+total;
+                b.length=static_cast<DWORD>(b.body.size());
+            }
+            if(mode!="whole-no-length")a.length=static_cast<DWORD>(a.body.size());
+            httpPorts::reset(std::string(offer.url),{a,b});
+            const bool valid=mode=="whole"||mode=="whole-no-length"||mode=="segments";
+            std::vector<unsigned char> result;
+            bool rejected=false;
+            try { result=downloadConsoleVideo(offer); }
+            catch(const HttpTransportError& e){if(valid||e.code()!=ERROR_INVALID_DATA)throw;rejected=true;}
+            catch(const std::runtime_error& e){
+                if(valid||!std::string_view(e.what()).starts_with("console-wallpaper-"))throw;
+                rejected=true;
+            }
+            check(valid?result==expected:rejected,"gallery body was accepted or rejected incorrectly");
+            check(httpPorts::requests==((mode=="segments"||mode=="late-whole")?2u:1u),"unexpected gallery retry");
+            if(mode=="oversize"||mode=="oversize-range"||mode=="other-provider")
+                check(httpPorts::reads==0,"declared oversize body was read");
+        });
+    }
+    for (bool alias : {true,false}) test(alias ? "catalog-alias-12002-return" : "catalog-native-12002-reconnect", [&] {
+        g_wallpaperCatalogRequest = true;
+        g_steamAcceleratorStatus.localHostCache["steamstore-a.akamaihd.net"] = alias;
+        const auto url = custom_steam_library::network_policy::steamAppDetailsUrl("3259780","us");
+        httpPorts::Response timeout;
+        timeout.availableError = ERROR_WINHTTP_TIMEOUT;
+        timeout.availableMs = 6000;
+        auto second=timeout;
+        second.sendMs=8000;
+        second.availableMs=3500;
+        httpPorts::reset(url,{timeout,second,{}});
+        json log=json::array();
+        const auto result=httpGet(url,{},1024,false,"steam",{},&log);
+        check(result.status==200 && httpPorts::requests==3 && log.size()==3,"Catalog recovery attempt count");
+        const auto local = std::string("https://steamstore-a.akamaihd.net")+url.substr(url.find('/',8));
+        check(log[0]["requestUrl"]==(alias?local:url) && log[1]["requestUrl"]==url &&
+              log[2]["requestUrl"]==(alias?local:url),"Catalog did not recheck recovered local alias after public timeout");
+        check(log[0]["win32Error"]==12002 && log[1]["win32Error"]==12002 &&
+              log[1]["freshSession"]==true && log[2]["freshSession"]==true,"Reused poisoned catalog session");
+        if(alias)check(std::any_of(httpPorts::settings.begin(),httpPorts::settings.end(),
+            [](const auto& setting){return setting.receive==5000;}),"No time reserved for last catalog reconnect");
+    });
+    for(DWORD status:{502u,504u,429u,503u})test("catalog-alias-timeout-then-"+std::to_string(status),[&]{
+        g_wallpaperCatalogRequest=true;
+        g_steamAcceleratorStatus.localHostCache["steamstore-a.akamaihd.net"]=true;
+        const auto url=custom_steam_library::network_policy::steamAppDetailsUrl("3259780","us");
+        const auto alias=std::string("https://steamstore-a.akamaihd.net")+url.substr(url.find('/',8));
+        httpPorts::Response first,gateway;
+        first.stallUntilReceiveTimeout=true;
+        gateway.status=status;
+        if(status==503)gateway.retryAfter=L"60";
+        httpPorts::reset(url,{first,gateway,{}});
+        const auto start=httpPorts::tick();
+        json log=json::array();
+        const auto result=httpGet(url,{},1024,false,"steam",{},&log);
+        check(log.at(0).at("requestUrl")==alias&&log.at(0).at("win32Error")==12002&&
+              log.at(1).at("requestUrl")==url&&log.at(1).at("status")==status,"missing fallback to native");
+        if(status==429||status==503){
+            check(result.status==status&&httpPorts::requests==2&&log.at(1).at("retryDeferred")==true,
+                  "catalog retried during provider wait");
+            return;
+        }
+        check(result.status==200&&httpPorts::requests==3&&log.at(2).at("requestUrl")==alias&&
+              log.at(2).at("freshSession")==true&&httpPorts::tick()-start<24000,
+              "catalog retried a failed gateway instead of reconnecting the local alias");
+    });
+    for(int stalls:{1,2})test("catalog-native-full-receive-timeout-"+std::to_string(stalls),[&]{
+        g_wallpaperCatalogRequest=true;
+        const auto url=custom_steam_library::network_policy::steamAppDetailsUrl("3259780","us");
+        httpPorts::Response stall;
+        stall.stallUntilReceiveTimeout=true;
+        std::vector<httpPorts::Response> sequence(stalls,stall);
+        sequence.emplace_back().body=R"({"3259780":{"success":true,"data":{"steam_appid":3259780}}})";
+        httpPorts::reset(url,std::move(sequence));
+        const auto start=httpPorts::tick();
+        json log=json::array();
+        const auto item=getJson(url,"steam",&log).at("3259780");
+        check(item.at("success")==true&&httpPorts::requests==size_t(stalls+1)&&
+              log.size()==httpPorts::requests&&log.back().at("freshSession")==true,"native stalled body lost reconnect");
+        check(httpPorts::tick()-start<24000&&log[0].at("win32Error")==12002,"native reconnect exceeded catalog deadline");
+    });
+    for(const std::string mode:{"html","broken","empty-object","exhausted","wrong-id","absent"})test("catalog-body-"+mode,[&]{
+        g_wallpaperCatalogRequest=true;
+        g_fastMetadataMode=true;
+        g_steamAcceleratorStatus.localHostCache["steamstore-a.akamaihd.net"]=true;
+        const auto url=custom_steam_library::network_policy::steamAppDetailsUrl("3259780","us");
+        httpPorts::Response first,second;
+        first.body="<html>temporary upstream error</html>";
+        if(mode=="broken")first.body=R"({"3259780":{"success":)";
+        if(mode=="empty-object")first.body="{}";
+        if(mode=="wrong-id")first.body=R"({"3259780":{"success":true,"data":{"steam_appid":570}}})";
+        if(mode=="absent")first.body=R"({"3259780":{"success":false}})";
+        second.body=R"({"3259780":{"success":true,"data":{"steam_appid":3259780}}})";
+        if(mode=="exhausted")second=first;
+        httpPorts::reset(url,{first,second});
+        json log=json::array();
+        const auto fetch=[&]{return getJson(url,"steam",&log);};
+        if(mode=="exhausted"){
+            fails(fetch,true);
+            check(httpPorts::requests==3 && !loadMetadataBackoff(url).empty(),"invalid catalog budget/backoff");
+            return;
+        }
+        const auto item=fetch().at("3259780");
+        if(mode=="wrong-id"||mode=="absent"){
+            check(httpPorts::requests==1 && (mode=="absent" ? item.at("success")==false : item.at("data").at("steam_appid")==570),
+                "identity or explicit absence was replaced by a transport retry");
+            return;
+        }
+        check(item.at("data").at("steam_appid")==3259780 && httpPorts::requests==2 && log.size()==2 &&
+              log[0]["ok"]==false && log[1]["freshSession"]==true && log[1]["requestUrl"]==url &&
+              loadMetadataBackoff(url).empty(),"catalog error document did not switch to canonical");
     });
     test("network-deadline-send-exhaustion-stops-before-receive", [&] {
         httpPorts::Response r; r.sendMs = 10000; httpPorts::reset(metadata,{r});

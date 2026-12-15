@@ -108,7 +108,7 @@ const runId='d'.repeat(32),peer={connection:'1',runId},cases=[];let sequence=0;
 const args=process.argv.slice(2).filter(arg=>arg!=='--stdout');
 const requestedCases=new Set();for(let i=0;i<args.length;i+=2){const name=args[i+1];assert(args[i]==='--case'&&name&&!requestedCases.has(name),'Use unique exact --case names');requestedCases.add(name);}const notRun=[];
 const flush=async()=>{for(let i=0;i<200;i++)await Promise.resolve();};const stripLegacyProfile=(value)=>{const copy=JSON.parse(JSON.stringify(value));for(const key of ['acMode','dcMode','corePolicyEnabled','corePolicyMode','hyperThreadPolicyEnabled','hyperThreadPolicy','tdpMax','cpuPreset','coreMode','fpsTarget','cpuTarget','tdpStrategy'])delete copy[key];return copy;};
-async function fixture(initial,options={}){const f=await createMirrorHostFixture({initial,...options});f.ready();f.read=async()=>{f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return f.replies.at(-1).message.snapshot;};f.edit=async(command,field,value,expected)=>{const s=expected??await f.read(),n=++sequence;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command,runId,clientId:'newcontrols',id:'newcontrols:'+n,sequence:n,generation:s.generation,revision:s.revision,identity:command==='frame.setField'?s.game?.identity??'':undefined,args:{field,value}}});await flush();return f.replies.findLast(r=>r.message.id==='newcontrols:'+n)?.message;};return f;}
+async function fixture(initial,options={}){const f=await createMirrorHostFixture({initial,scopedAudioPower:true,...options});f.ready();f.read=async()=>{f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return f.replies.at(-1).message.snapshot;};f.edit=async(command,field,value,expected)=>{const s=expected??await f.read(),n=++sequence;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command,runId,clientId:'newcontrols',id:'newcontrols:'+n,sequence:n,generation:s.generation,revision:s.revision,identity:command==='frame.setField'?s.game?.identity??'':undefined,args:{field,value}}});await flush();return f.replies.findLast(r=>r.message.id==='newcontrols:'+n)?.message;};return f;}
 async function check(name,fn){if(requestedCases.size&&!requestedCases.has(name)){notRun.push(name);return;}await fn();cases.push(name);}
 await check('ordered mirror mutation refuses incomplete Ready and accepts a fresh action',async()=>{
  let direct;
@@ -122,7 +122,8 @@ await check('ordered mirror mutation refuses incomplete Ready and accepts a fres
   assert.equal(refused?.ok,false,'cached Ready cannot validate an incomplete mutation receipt');
   assert.equal(f.counts.globalFrameSaves,0);assert.equal(f.counts.frameApplies,0);
   direct=undefined;
-  assert.equal((await f.edit('frame.setField','acFps','90'))?.result?.applied,true);
+  const fresh=await f.edit('frame.setField','acFps','90');
+  assert.equal(fresh?.result?.applied,true,JSON.stringify(fresh));
   assert.equal(f.counts.globalFrameSaves,1);assert.equal(f.counts.frameApplies,1);
  }finally{f.stop();}
 });
@@ -203,7 +204,7 @@ await check('global touchpads remain editable under dedicated-input and original
   for(const withGame of [true,false]){
     const data=seed();data.entries['game.exe']={...profile(),padPersona:'elite',gyroOverride:'racing',gyroPreset:'racing'};
     const f=await fixture(data);
-    f.state.gamepadState={virtualOutput:{state:'starting',requestedPersona:'elite',startProtection:{locked:true,requestId:81,phase:'pending',persona:'elite',remainingMs:30000,elapsedMs:0,maxMs:30000,settleMs:10000}}};
+    f.setControllerFrame({virtualOutput:{state:'starting',requestedPersona:'elite',startProtection:{locked:true,requestId:81,phase:'pending',persona:'elite',remainingMs:30000,elapsedMs:0,maxMs:30000,settleMs:10000}}});
     if(!withGame){f.state.game=null;f.gameChanged();}
     const before=structuredClone(f.memory.raw()),input=structuredClone(f.state.input),release=f.memory.lock.tryAcquireQuickAction('original-dedicated-profile');
     try{
@@ -235,7 +236,8 @@ await check('an in-flight touchpad save never takes or releases the YMCC cross-v
   const fields=adapter.touchpadMirrorFields('disabled',false,state),source=adapter.touchpadMirrorSource('disabled',false,state);
   let finishSave,entered=false;const pendingSave=new Promise(resolve=>{finishSave=resolve;});
   const actions=adapter.createTouchpadMirrorActions({allowed:()=>true,read:async()=>({persona:'disabled',virtualEnabled:false,state,fields,source}),
-    power:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true}),
+    capturePower:()=>({wire:{powerScope:[1,0,0],powerPublicationRevision:1},current:()=>true}),
+    power:async()=>({generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,known:true,phase:'ready',hardwareWritesAllowed:true}),
     acquire:lock.tryAcquireQuickAction,set:async patch=>{entered=true;await pendingSave;return {...state,...patch};}});
   const saving=actions.execute({field:'summonPosition',value:'same'},{generation:1,revision:1,controlAdmission:{touchpads:source},checkpoint:()=>{}});
   await flush();assert.equal(entered,true);assert.equal(lock.isQuickActionBusy(),false);
@@ -285,7 +287,153 @@ await check('a committed FPS edit cannot dispatch an old apply across a new powe
  let owner;const f=await fixture(undefined,{readHooks:{frameCommit:async()=>{owner.state.power.generation++;owner.powerChanged();}}});owner=f;
  const r=await f.edit('frame.setField','acFps','90');assert.equal(r.ok,true);assert.equal(r.result.saved,true);assert.equal(r.result.applied,false);assert.equal(r.result.pending,true);assert.equal(f.state.globalFrames.ac.fps,90);assert.equal(f.counts.globalFrameSaves,1);assert.equal(f.counts.frameApplies,0);f.stop();
 });
+await check('Decky FPS keeps its original publication from relay refresh through RTSS acknowledgement',async()=>{
+ for(const stage of ['refresh','apply','current']){
+   let armed=false,owner,entered,release;
+   const atBoundary=new Promise(resolve=>{entered=resolve;});
+   const hold=new Promise(resolve=>{release=resolve;});
+   const f=await fixture(undefined,{readHooks:{
+     frames:async()=>{if(stage==='refresh'&&armed){armed=false;entered();await hold;}},
+     frameApply:async()=>{if(stage==='apply'){entered();await hold;}return true;},
+   }});owner=f;
+   try{
+     const snapshot=await f.read();
+     if(stage==='refresh'){armed=true;f.scheduleChanged();}
+     const completion=f.edit('frame.setField','acFps','90',snapshot);
+     if(stage!=='current'){
+       await Promise.race([atBoundary,completion.then(()=>{throw Error('FPS boundary not reached: '+stage);})]);
+       owner.state.power={...owner.state.power,publicationRevision:owner.state.power.publicationRevision+1};
+       owner.powerChanged();release();
+     }
+     await completion;
+     await flush();
+     const result=f.replies.findLast(row=>row.message.id==='newcontrols:'+sequence)?.message;
+     if(stage==='refresh'){
+       assert.equal(result?.ok,false,'original relay publication retired before the write');
+       assert.equal(f.counts.globalFrameSaves,0);
+       assert.equal(f.counts.frameApplies,0);
+     }else{
+       assert.equal(result?.result?.saved,true);
+       assert.equal(result.result.applied,stage==='current','late RTSS success cannot confirm the old request');
+       assert.equal(result.result.pending,stage!=='current');
+       assert.equal(f.counts.globalFrameSaves,1);
+       assert.equal(f.counts.frameApplies,1);
+     }
+   }finally{release();f.stop();}
+ }
+});
+await check('a queued global FPS save cannot borrow a later Ready publication',async()=>{
+ let owner,permit;const f=await fixture(undefined,{readHooks:{frameBeforeCommit:async power=>{
+   permit=power;owner.state.power.publicationRevision++;owner.powerChanged();
+ }}});owner=f;
+ try{const before=structuredClone(f.state.globalFrames);const r=await f.edit('frame.setField','acFps','90');
+   assert.equal(r?.ok,false);assert.equal(permit?.powerPublicationRevision,1);
+   assert.deepEqual(structuredClone(f.state.globalFrames),before);assert.equal(f.counts.globalFrameSaves,0);assert.equal(f.counts.frameApplies,0);
+ }finally{f.stop();}
+});
+await check('dedicated FPS save carries its original publication through the atomic write',async()=>{
+ const f=await fixture(seed());
+ try{
+   const r=await f.edit('frame.setField','acFps','45');assert.equal(r?.result?.applied,true,JSON.stringify(r));
+   const writes=f.memory.calls.filter(([verb])=>verb==='write');assert(writes.length>0);
+   for(const [, , options] of writes){
+     assert.equal(options.requireExactPowerPublication,true);
+     assert.equal(options.powerPublicationRevision,1);
+     assert.deepEqual(structuredClone(options.powerScope),[f.state.power.generation,0,0]);
+   }
+ }finally{f.stop();}
+});
 
+for(const feature of ['touchpad','monitor'])await check('Decky '+feature+' retains its publication through relay dispatch',async()=>{
+ let armed=false,advanced=false,f;
+ const args=feature==='monitor'?{enabled:false}:{field:'layout',value:'off'};
+ const command=feature==='monitor'?'monitor.setEnabled':'touchpad.setField';
+ f=await fixture(undefined,{readHooks:{relayClone:value=>{
+   if(armed&&JSON.stringify(value)===JSON.stringify(args)){
+     armed=false;advanced=true;
+     f.state.power={...f.state.power,publicationRevision:f.state.power.publicationRevision+1};
+     f.emit('power.lifecycleChanged',structuredClone(f.state.power));
+   }
+   return structuredClone(value);
+ }}});
+ try{
+   const send=async view=>{
+     const id='sleep-publication:'+ ++sequence;
+     f.emit('deckySidebar.mirrorRequest',{...peer,request:{command,runId,clientId:'sleep-publication',id,sequence,
+       generation:view.generation,revision:view.revision,args}});
+     await flush();
+     return f.replies.findLast(row=>row.message.id===id)?.message;
+   };
+   const snapshot=await f.read();armed=true;
+   const retired=await send(snapshot);
+   assert(advanced,'publication advanced at the relay-to-owner dispatch boundary');
+   assert.equal(f.getSharedPower()?.publicationRevision,f.state.power.publicationRevision);
+   const saves=()=>feature==='monitor'?f.counts.monitorSaves:f.counts.touchpadSaves;
+   assert.equal(retired?.ok,false,'the old request must retire before saving');
+   assert.equal(saves(),0);
+   assert.equal((await send(await f.read()))?.result?.applied,true,'a fresh user request can apply');
+   assert.equal(saves(),1);
+ }finally{f.stop();}
+});
+await check('Decky monitor retains the saved preference when its display acknowledgement arrives late',async()=>{
+ const f=await fixture();
+ let finish;
+ try{
+   f.state.monitorApplyHook=()=>new Promise(resolve=>{finish=resolve;});
+   const snapshot=await f.read(),id='monitor-late:'+ ++sequence;
+   f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'monitor.setEnabled',runId,clientId:'monitor-late',id,sequence,
+     generation:snapshot.generation,revision:snapshot.revision,args:{enabled:false}}});
+   await flush();
+   assert.equal(f.state.monitor.enabled,false);
+   assert.equal(f.counts.monitorSaves,1);
+   assert.equal(f.counts.monitorApplies,1);
+   assert.equal(typeof finish,'function');
+   f.state.power={...f.state.power,publicationRevision:f.state.power.publicationRevision+1};
+   f.emit('power.lifecycleChanged',structuredClone(f.state.power));
+   assert.equal(f.getSharedPower()?.publicationRevision,f.state.power.publicationRevision);
+   finish({ok:true,applied:'off',phase:'done'});await flush();
+   const reply=f.replies.findLast(row=>row.message.id===id)?.message;
+   assert.equal(reply?.result?.saved,true);
+   assert.equal(reply.result.applied,false);
+   assert.equal(reply.result.pending,true);
+   assert.equal(f.counts.monitorSaves,1);
+   assert.equal(f.counts.monitorApplies,1);
+ }finally{finish?.({ok:false});f.stop();}
+});
+await check('Decky touchpad write refuses a superseded exact Ready publication',async()=>{
+ let owner,wire;const f=await fixture(undefined,{readHooks:{touchpadBeforeSave:permit=>{
+   wire=structuredClone(permit?.wire);owner.state.power.publicationRevision++;owner.powerChanged();
+ }}});owner=f;
+ try{
+   const r=await f.edit('touchpad.setField','layout','off');
+   assert.equal(r?.ok,false);assert.equal(f.counts.touchpadSaves,0);
+   assert.deepEqual(wire,{powerScope:[f.state.power.generation,0,0],powerPublicationRevision:1});
+ }finally{f.stop();}
+});
+await check('Decky touchpad late committed receipt does not claim application',async()=>{
+ let owner;const f=await fixture(undefined,{readHooks:{touchpadAfterSave:()=>{
+   owner.state.power.publicationRevision++;owner.powerChanged();
+ }}});owner=f;
+ try{
+   const r=await f.edit('touchpad.setField','layout','off');
+   assert.equal(r?.result?.saved,true);assert.equal(r.result.applied,false);assert.equal(r.result.pending,true);
+   assert.equal(f.counts.touchpadSaves,1);assert.equal(f.state.touchpads.layout,'off');
+ }finally{f.stop();}
+});
+await check('touchpad sender does not replace the supplied Ready permit',async()=>{
+ const sent=[];
+ const owner=load(fs.readFileSync(path.join(root,'src/bridge/screenTouchpads.ts'),'utf8'),{
+   './ipc':{isNativeRuntime:true,invoke:async(command,args)=>{sent.push([command,structuredClone(args)]);return {ok:false,settingsSaved:true};}},
+   './powerLifecycleState':{getSharedPowerLifecycle:()=>{throw Error('Original permit must not be replaced');}},
+   './screenTouchpadDefaults':screenOriginal(), './bootModeGlobalPreferences':{},
+ });
+ const wire={powerScope:[7,2,9],powerPublicationRevision:12};let current=true;
+ const permit={wire,current:()=>current};
+ assert.equal((await owner.screenTouchpadsSet({summonPosition:'same'},'steamdeck',permit)).settingsSaved,true);
+ current=false;
+ await assert.rejects(owner.screenTouchpadsSet({summonPosition:'same'},'steamdeck',permit),/电源状态已变化/);
+ assert.deepEqual(sent,[['screenTouchpads.set',{persona:'steamdeck',config:{summonPosition:'same',summonPlacementVersion:1},...wire}]]);
+});
 assert(!requestedCases.size||cases.length===requestedCases.size,'Unknown original frame case selection');
 if(!process.argv.includes('--stdout')){
   const {validation}=await import('./fixtures/decky_task_paths.mjs');

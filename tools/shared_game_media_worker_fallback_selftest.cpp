@@ -1,42 +1,119 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <winsock2.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <windns.h>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 // Test-only socket adapter: the production HTTPS allowlist still runs first.
 // All network reads, HTTP framing and timeouts use the real WinHTTP engine.
 static INTERNET_PORT fixturePort = 0;
+static std::wstring fixtureSystemDirectory;
+static thread_local std::wstring fixtureRequestHost;
+static bool injectStoreReadTimeout=false;
+static bool unavailablePeerInfo=false;
+static bool useProductTimeouts=false;
+static BOOL WINAPI fixtureQueryOption(HINTERNET handle,DWORD option,LPVOID buffer,LPDWORD bytes){
+  if(unavailablePeerInfo&&option==WINHTTP_OPTION_CONNECTION_INFO){
+    SetLastError(ERROR_WINHTTP_INVALID_OPTION);
+    return FALSE;
+  }
+  return WinHttpQueryOption(handle,option,buffer,bytes);
+}
+static thread_local DNS_RECORD fixtureStoreRecord{};
+static DNS_STATUS fixtureDnsQuery(PCWSTR name,WORD type,DWORD flags,PVOID,PDNS_RECORD* result,PVOID) {
+  if(std::wstring_view(name)!=L"store.steampowered.com"||type!=DNS_TYPE_A||
+     !(flags&DNS_QUERY_NO_HOSTS_FILE))return ERROR_INVALID_PARAMETER;
+  fixtureStoreRecord.wType=DNS_TYPE_A;
+  fixtureStoreRecord.Data.A.IpAddress=0x0b0200c0; // 192.0.2.11; never used on the wire.
+  *result=&fixtureStoreRecord;
+  return ERROR_SUCCESS;
+}
+static void fixtureDnsFree(PDNS_RECORD,DNS_FREE_TYPE) {}
+static UINT WINAPI fixtureSystemDirectoryRead(LPWSTR buffer, UINT size) {
+  if(fixtureSystemDirectory.empty()) return GetSystemDirectoryW(buffer,size);
+  if(size<=fixtureSystemDirectory.size()) return static_cast<UINT>(fixtureSystemDirectory.size()+1);
+  std::copy(fixtureSystemDirectory.cbegin(),fixtureSystemDirectory.cend(),buffer);
+  buffer[fixtureSystemDirectory.size()]=L'\0';
+  return static_cast<UINT>(fixtureSystemDirectory.size());
+}
 static bool supervisedFixture = false;
+static bool stallFirstBody = false;
 static std::function<void()> afterRead;
+static std::function<void(DWORD)> observeOldVideo;
 static std::function<void()> afterPublication;
 static HINTERNET WINAPI fixtureOpen(LPCWSTR agent, DWORD, LPCWSTR, LPCWSTR, DWORD flags) {
   return WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
                      WINHTTP_NO_PROXY_BYPASS, flags);
 }
-static HINTERNET WINAPI fixtureConnect(HINTERNET session, LPCWSTR, INTERNET_PORT, DWORD reserved) {
+static HINTERNET WINAPI fixtureConnect(HINTERNET session, LPCWSTR host, INTERNET_PORT, DWORD reserved) {
+  fixtureRequestHost=host;
   return WinHttpConnect(session, L"127.0.0.1", fixturePort, reserved);
 }
 static HINTERNET WINAPI fixtureRequest(HINTERNET connection, LPCWSTR verb, LPCWSTR path,
     LPCWSTR version, LPCWSTR referer, LPCWSTR* types, DWORD flags) {
-  return WinHttpOpenRequest(connection, verb, path, version, referer, types,
-                            flags & ~WINHTTP_FLAG_SECURE);
+  auto request=WinHttpOpenRequest(connection, verb, path, version, referer, types,
+                                 flags & ~WINHTTP_FLAG_SECURE);
+  if(request&&!fixtureSystemDirectory.empty()) {
+    const auto header=L"X-Fixture-Route: "+fixtureRequestHost;
+    WinHttpAddRequestHeaders(request,header.c_str(),DWORD(-1),WINHTTP_ADDREQ_FLAG_ADD);
+  }
+  return request;
 }
-static BOOL WINAPI fixtureTimeouts(HINTERNET handle, int, int, int, int) {
+static BOOL WINAPI fixtureTimeouts(HINTERNET handle, int resolve, int connect, int send, int receive) {
+  if (!fixtureSystemDirectory.empty() && resolve == 3000) {
+    WinHttpAddRequestHeaders(handle, L"X-Fixture-Loopback: 1", DWORD(-1), WINHTTP_ADDREQ_FLAG_ADD);
+  }
+  if(useProductTimeouts)return WinHttpSetTimeouts(handle,resolve,connect,send,receive);
   const int timeout = supervisedFixture ? 15000 : 1000;
   return WinHttpSetTimeouts(handle, timeout, timeout, timeout, timeout);
 }
 static BOOL WINAPI fixtureOption(HINTERNET handle, DWORD option, LPVOID data, DWORD size) {
+  if(option==WINHTTP_OPTION_RESOLUTION_HOSTNAME &&
+     std::wstring_view(static_cast<const wchar_t*>(data))==L"192.0.2.11")
+    return WinHttpAddRequestHeaders(handle,L"X-Fixture-Bypass: 1",DWORD(-1),WINHTTP_ADDREQ_FLAG_ADD);
+  if (option == WINHTTP_OPTION_RESOLUTION_HOSTNAME &&
+      std::wstring_view(static_cast<const wchar_t*>(data)) == L"127.0.0.1") {
+    WinHttpAddRequestHeaders(handle, L"X-Fixture-Pinned-Loopback: 1", DWORD(-1), WINHTTP_ADDREQ_FLAG_ADD);
+  }
   if (option == WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) {
+    if(useProductTimeouts){
+      const auto header=L"X-Fixture-Response-Ms: "+std::to_wstring(*static_cast<DWORD*>(data));
+      WinHttpAddRequestHeaders(handle,header.c_str(),DWORD(-1),WINHTTP_ADDREQ_FLAG_ADD);
+      return WinHttpSetOption(handle,option,data,size);
+    }
     DWORD accelerated = supervisedFixture ? 15000 : 1000;
     return WinHttpSetOption(handle, option, &accelerated, sizeof accelerated);
   }
   return WinHttpSetOption(handle, option, data, size);
 }
 static BOOL WINAPI fixtureRead(HINTERNET request, LPVOID buffer, DWORD count, LPDWORD read) {
+  if(useProductTimeouts&&fixtureRequestHost.starts_with(L"video.")){
+    DWORD ms=0,size=sizeof ms;
+    if(!WinHttpQueryOption(request,WINHTTP_OPTION_RECEIVE_TIMEOUT,&ms,&size)||ms!=15000)
+      throw std::runtime_error("HLS body lost normal receive timeout");
+  }
+  if(injectStoreReadTimeout && fixtureRequestHost==L"store.steampowered.com"){
+    injectStoreReadTimeout=false;
+    SetLastError(ERROR_WINHTTP_TIMEOUT);
+    return FALSE;
+  }
+  if(stallFirstBody&&observeOldVideo){
+    wchar_t url[1024]{};DWORD bytes=sizeof url;
+    if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,url,&bytes)&&std::wstring_view(url).ends_with(L"/old-selection.mp4"))
+      observeOldVideo(0);
+  }
   const auto ok = WinHttpReadData(request, buffer, count, read);
+  if(ok&&*read&&observeOldVideo){
+    wchar_t url[1024]{};DWORD bytes=sizeof url;
+    if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,url,&bytes)&&
+       (std::wstring_view(url).ends_with(L"/old-selection.mp4")||std::wstring_view(url).ends_with(L"/old-part.m4s")))
+      observeOldVideo(*read);
+  }
   if (ok && *read && afterRead) { auto action = std::move(afterRead); afterRead = {}; action(); }
   return ok;
 }
@@ -48,6 +125,7 @@ static BOOL WINAPI fixturePower(LPSYSTEM_POWER_STATUS status) {
 #define WinHttpOpenRequest fixtureRequest
 #define WinHttpSetTimeouts fixtureTimeouts
 #define WinHttpSetOption fixtureOption
+#define WinHttpQueryOption fixtureQueryOption
 #define WinHttpReadData fixtureRead
 #define GetSystemPowerStatus fixturePower
 #include "shared_game_media.h"
@@ -55,24 +133,35 @@ namespace ymcc::media {
 class ObservedFixtureStore : public Store {
 public:
  using Store::Store;
- Json publish(const Json& args,const fs::path& source,bool manual,const std::function<bool()>& current={}){
-  auto result=Store::publish(args,source,manual,current);
+ Json publish(const Json& args,const fs::path& source,bool manual,const std::function<bool()>& current={},
+              const std::function<void()>& requireSelectedDownload={}){
+  auto result=Store::publish(args,source,manual,current,requireSelectedDownload);
   if(!manual&&afterPublication)afterPublication();
   return result;
  }
 };
 }
 #define Store ObservedFixtureStore
+#define GetSystemDirectoryW fixtureSystemDirectoryRead
+#pragma push_macro("DnsRecordListFree")
+#undef DnsRecordListFree
+#define DnsRecordListFree fixtureDnsFree
+#define DnsQuery_W fixtureDnsQuery
 #include "shared_game_media_download_worker.h"
+#undef DnsQuery_W
+#pragma pop_macro("DnsRecordListFree")
+#undef GetSystemDirectoryW
 #undef Store
 #undef WinHttpOpen
 #undef WinHttpConnect
 #undef WinHttpOpenRequest
 #undef WinHttpSetTimeouts
 #undef WinHttpSetOption
+#undef WinHttpQueryOption
 #undef WinHttpReadData
 #undef GetSystemPowerStatus
 #include "shared_game_media_download_supervisor.h"
+#include "shared_game_media_video_request.h"
 #include <iostream>
 using namespace ymcc::media;
 using namespace ymcc::media::downloads;
@@ -112,6 +201,34 @@ int wmain(int argc,wchar_t**argv){try{
  const bool paired=mode=="pair-page-fails"||mode=="cached-pair-page-fails"||mode=="pair-page-recover"||mode=="pair-no-video-poster-fails"||mode=="pair-no-poster-video-fails";
  const bool cached=mode.starts_with("cached-static-")||mode.starts_with("cached-pair-")||mode.starts_with("slot-");const bool resume=mode=="cached-static-recover"||mode=="pair-page-recover";
  if(fs::exists(root)!=resume)throw std::runtime_error(resume?"existing owned recovery root required":"fresh root required");fs::create_directories(root);
+ const bool hero=mode.starts_with("hero-")||mode.starts_with("cached-static-hero-");
+ const bool storeWake=mode.starts_with("store-route-wake-");
+ if(hero || mode.starts_with("route-") || mode.starts_with("artwork-route-") || mode.starts_with("store-route-")){
+  const auto system=root/L"fixture-system";
+  fs::create_directories(system/L"drivers"/L"etc");
+  std::ofstream hosts(system/L"drivers"/L"etc"/L"hosts");
+  if(mode=="route-local") hosts<<"192.0.2.42 video.st.dl.eccdnx.com\n::1 video.st.dl.eccdnx.com\n";
+  if(!hero&&mode!="route-mp4-late-302"&&mode!="route-wake-absent"&&mode!="route-wake-unknown")
+    hosts<<"127.0.0.1 video.st.dl.eccdnx.com\n";
+  unavailablePeerInfo=mode=="route-peer-unavailable"||mode=="route-hls-unconfirmed-peer"||
+                      mode=="route-wake-absent"||mode=="route-wake-unknown"||
+                      (storeWake&&mode!="store-route-wake-mapped");
+  if(mode=="store-route-mapped"||mode=="route-claim-refresh"){
+   hosts<<"127.0.0.1 store.steampowered.com\n";
+   injectStoreReadTimeout=true;
+  }else if(mode.starts_with("store-route-") && mode!="store-route-native"&&(!storeWake||mode=="store-route-wake-mapped"))
+   hosts<<"127.0.0.1 steamstore-a.akamaihd.net\n";
+  // Both names may be mapped by 302. The dedicated video alias must win.
+  useProductTimeouts=mode.starts_with("route-hls-playlist-");
+  if(mode=="route-hls-playlist-unknown")unavailablePeerInfo=true;
+  if(mode=="route-local" || mode=="route-local-original" || (useProductTimeouts&&mode!="route-hls-playlist-single"))
+    hosts<<"127.0.0.1 video.akamai.steamstatic.com\n";
+  if(mode=="route-hls-direct-unavailable")
+   hosts<<"192.0.2.42 video.akamai.steamstatic.com video.fastly.steamstatic.com\n";
+  if(mode.starts_with("artwork-route-")||mode.starts_with("hero-302-"))
+   hosts<<"127.0.0.1 shared.st.dl.eccdnx.com shared.akamai.steamstatic.com\n";
+  fixtureSystemDirectory=(mode=="route-wake-unknown"||mode=="store-route-wake-unknown"?system/L"missing":system).wstring();
+ }
  const auto resultPath=root/(cached||paired?wide("result-"+mode+".json"):L"result.json");if(fs::exists(resultPath))throw std::runtime_error("fresh result required");
  if(mode=="publication-guards"){auto report=publicationGuards(root);atomicWrite(resultPath,report);std::cout<<report.dump()<<std::endl;return 0;}
  Queue q(root);Store store(root);const Json target={{"appId",570},{"name","worker real transport regression"},{"verified",true}};Json original=Json::object();
@@ -132,7 +249,72 @@ int wmain(int argc,wchar_t**argv){try{
   q.result(oldToken,"steam-570",true,"not-game-or-no-video");q.update(oldToken,[](Json& j){j["jobs"]["steam-777"]["attempts"]=3;j["jobs"]["steam-777"]["automaticElapsedMs"]=1234;j["jobs"]["steam-777"]["autoStopped"]=true;j["jobs"]["steam-777"]["state"]="unavailable";j["jobs"]["steam-777"]["lastError"]="media-http-502";});q.end(oldToken,"complete");
   original=store.resolve(target);atomicWrite(root/L"demo-stopped-before-retry.json",{{"entry",original},{"queue",q.document()}});q.requestSupplement(true,"steam-570");
  }
- q.enqueue(Json::array({target}));const auto token=q.start();const auto started=GetTickCount64();const auto limits=mode=="slow-bytes"||mode=="slow-metadata"||mode=="session"?Limits{90000,500,mode=="session"?1400ull:6000ull}:Limits{};
+ if(mode=="route-claim-refresh")q.enqueue(Json::array({{{"appId",730},{"verified",true}}}));
+ if(useProductTimeouts){
+   auto old=Json{{"appId",730},{"verified",true},{"state","pending"},{"attempts",automaticAttemptLimit-1},
+                 {"catalogSource","steam-native"},{"networkRecoveryUsed",true}};
+   atomicWrite(root/L"config"/L"game-media-downloads.json",{{"schemaVersion",1},{"enabled",true},{"jobs",{{"steam-730",old}}}});
+   const auto prior=q.start();
+   const auto claim=q.claim(prior);
+   MediaNetworkObservation missed;
+   missed.taskStartedAt=claim.at("taskStartedAt");
+   missed.routes[MediaNetworkObservation::videoNative].requests=1;
+   missed.routes[MediaNetworkObservation::videoNative].lastWin32=ERROR_WINHTTP_TIMEOUT;
+   q.result(prior,"steam-730",false,"media-network-request-failed-12002",0,{}, {}, {},TimeoutStage::transfer,nullptr,{},&missed);
+   q.end(prior,"completed");
+   const auto stopped=q.document();
+   if(!waitingForLoopback("steam-730",stopped.at("jobs").at("steam-730"))||q.delay()!=-1)
+     throw std::runtime_error("prior task not waiting for a local transfer");
+   atomicWrite(root/L"prior.json",stopped);
+   q.enqueue(Json::array({target}));
+   q.requestSupplement(true,"steam-570");
+   Sleep(16);
+ }
+ if(mode.starts_with("route-wake-")||storeWake){
+   auto pending=target;
+   pending.update(Json{{"state","pending"},{"attempts",automaticAttemptLimit-1},{"networkRecoveryUsed",true}});
+   atomicWrite(root/L"config"/L"game-media-downloads.json",{{"schemaVersion",1},{"enabled",true},{"jobs",{{"steam-570",pending}}}});
+ }
+ uint64_t oldBytes=0,replacedAt=0;
+ const auto select=[&](const std::string& name,int id=570){
+   const auto key="steam-"+std::to_string(id);
+   auto entry=store.resolve({{"appId",id}});
+   const auto url="https://video.akamai.steamstatic.com/store_trailers/"+std::to_string(id)+"/"+name+".mp4";
+   const auto revision=entry.at("bindingRevision");
+   atomicWrite(root/L"cache"/L"jobs"/L"media-video-search"/wide(key+".json"),
+       {{"entryKey",key},{"appId",id},{"bindingRevision",revision},{"searchToken",name},
+        {"createdAt",now()},{"nativePowerPublication","fixture"},
+        {"candidates",Json::array({{{"id","0"},{"url",url},{"title",name}}})}});
+   selectVideoForDownload(root,{{"key",key},{"appId",id},{"bindingRevision",revision},
+       {"searchToken",name},{"candidateId","0"}},{},[]{return true;},"fixture");
+ };
+ if(mode.starts_with("route-replace-")){
+   store.registerEntry(target);
+   stallFirstBody=mode=="route-replace-blocked";
+   if(stallFirstBody)supervisedFixture=true;
+   if(mode=="route-replace-other"||stallFirstBody)store.registerEntry({{"appId",730},{"verified",true}});
+   if(mode=="route-replace-manual"||mode=="route-replace-other"||stallFirstBody)select("old-selection");
+   observeOldVideo=[&](DWORD count){
+     oldBytes+=count;
+     if(!replacedAt){
+       select("new-selection",mode=="route-replace-other"||stallFirstBody?730:570);
+       replacedAt=GetTickCount64();
+       atomicWrite(root/L"new-request.json",q.document());
+     }
+   };
+ }
+ q.enqueue(Json::array({target}));
+ if(mode=="route-hls-last"){
+   q.enqueue(Json::array({{{"appId",730},{"verified",true}}}));
+   q.requestSupplement(true,"steam-570");q.requestSupplement(true,"steam-730");
+ }
+ const auto token=q.start();
+ if(mode=="route-hls-last"){
+   auto sibling=q.claim(token);
+   if(stringField(sibling,"key")!="steam-730")throw std::runtime_error("missing first sibling");
+   q.result(token,"steam-730",true);
+ }
+ const auto started=GetTickCount64();const auto limits=mode=="slow-bytes"||mode=="slow-metadata"||mode=="session"?Limits{90000,500,mode=="session"?1400ull:6000ull}:Limits{};
  HANDLE inventoryBegin=nullptr,inventoryTried=nullptr,inventoryDone=nullptr;std::thread inventory;
  std::atomic<bool> inventoryBlocked{false},inventoryEntered{false},publicationObserved{false};
  struct JoinInventory{std::thread& thread;HANDLE& begin;HANDLE& tried;HANDLE& done;~JoinInventory(){afterPublication={};if(begin)SetEvent(begin);if(thread.joinable())thread.join();for(const auto event:{begin,tried,done})if(event)CloseHandle(event);}}joinInventory{inventory,inventoryBegin,inventoryTried,inventoryDone};
@@ -150,11 +332,20 @@ int wmain(int argc,wchar_t**argv){try{
 #ifdef YMCC_MEDIA_OLD_WORKER
  const auto code=Worker(root,token,GetCurrentProcess()).run();
 #else
- const auto code=Worker(root,token,GetCurrentProcess(),{},{},limits).run();
+ struct FixturePermit final : ymcc::sleeppower::task::Permit {
+  bool current() noexcept override { return true; }
+  HANDLE event() const noexcept override { return nullptr; }
+ };
+ const auto code=Worker(root,token,GetCurrentProcess(),{},{},limits,std::make_shared<FixturePermit>()).run();
 #endif
 if(inventory.joinable())inventory.join();afterPublication={};
 const auto e=Store(root).resolve({{"appId",570}});const auto settled=q.document();
 if(mode=="cached-pair-fail")for(int n=0;n<20;++n)q.enqueue(Json::array({target}));
 Json report={{"ok",true},{"mode",mode},{"workerCode",code},{"elapsedMs",GetTickCount64()-started},{"entry",e},{"state",q.snapshot()},{"jobs",settled["jobs"]},{"afterRepeatedInventory",q.document()},{"originalEntry",original},{"publicationObserved",publicationObserved.load()},{"inventoryBlockedUntilAcknowledgement",inventoryBlocked.load()},{"concurrentInventoryCompleted",inventoryEntered.load()}};
+if(observeOldVideo){
+ if(mode=="route-replace-other"||stallFirstBody)report["other"]=store.resolve({{"appId",730}});
+ report["oldBytes"]=oldBytes;report["replacementMs"]=replacedAt?GetTickCount64()-replacedAt:0;
+ observeOldVideo={};
+}
 atomicWrite(resultPath,report);std::cout<<report.dump()<<std::endl;return 0;
  }catch(const std::exception&e){std::cerr<<e.what()<<std::endl;return 2;}}

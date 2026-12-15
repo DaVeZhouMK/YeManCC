@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -47,6 +48,8 @@ static std::function<void()> beforeWatchSend;
 static std::function<void(int)> afterWatchSend;
 static std::vector<int> watchTargets;
 static void fixtureWatchSend(const json& message,int id){delivered.push_back(message);watchTargets.push_back(id);if(afterWatchSend)afterWatchSend(id);}
+static void nativeShortcutFeedbackFromResult(const std::string& event,const json& data,unsigned long long revision);
+static std::size_t fixtureShortcutChildCount();
 static void ipc_emit(const std::string& event,const json& data={}){
 #if defined(SERIAL_OWNER_FIXTURE) || defined(SERIAL_POWER_FIXTURE) || defined(SERIAL_CONFIG_FIXTURE) || defined(SERIAL_MEDIA_FIXTURE)
 fixtureMayThrowEmit();
@@ -55,9 +58,18 @@ if(GetCurrentThreadId()!=uiThread){++wrongApartment;return;}
  if(event=="controller.axisCalibration.changed"&&data.contains("observerId")){
   if(beforeWatchSend)beforeWatchSend();fixtureWatchSend({{"event",event},{"data",data}},0);
   if(afterWatchSend)fixtureWatchSend({{"event",event},{"data",data}},1);
+ }else if(event=="gamepad.brightness"){
+  nativeShortcutFeedbackFromResult(event,data,0);
+  if(beforeWatchSend)beforeWatchSend();
+  fixtureWatchSend({{"event",event},{"data",data}},0);
+ }else if(event=="input.shortcutAction"||event=="gamepad.tdp-delta"){
+  if(beforeWatchSend)beforeWatchSend();
+  fixtureWatchSend({{"event",event},{"data",data}},0);
+  for(std::size_t i=0;i<fixtureShortcutChildCount();++i)fixtureWatchSend({{"event",event},{"data",data}},static_cast<int>(i+1));
  }else delivered.push_back({{"event",event},{"data",data}});
 }
 static void ipc_emit_owned_gyro_telemetry(std::string event,json data){ipc_emit(event,data);}
+static void ipc_emit_shortcut_feedback(const json& data,unsigned long long){ipc_emit("input.shortcutFeedback",data);}
 struct UiCostSerialScope{explicit UiCostSerialScope(const char*){}};
 #ifdef SERIAL_CONFIG_FIXTURE
 static std::vector<json> fixtureLifecycleLogs;
@@ -114,6 +126,15 @@ static unsigned fixtureSerialJobsRun=0;
 static bool gamepadSerialSubmit(std::function<void()> job,SerialJobKind kind=SerialJobKind::YmccOwn,std::uint64_t=0){
  if(!job||g_exitRequested.load(std::memory_order_acquire))return false;
  fixtureSerialJobs.push_back({kind,std::move(job)});return true;
+}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&);
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&);
+namespace ymcc::logging {
+struct NativeLogFailureEvidence {
+ enum Kind { preparationException };
+ void record(Kind,const char*) noexcept {}
+};
+static NativeLogFailureEvidence& nativeLogFailureEvidence(){static NativeLogFailureEvidence fixture;return fixture;}
 }
 /*PRODUCTION_CURRENT_POWER_SUBMIT*/
 static bool fixtureSubmitAction(std::function<void()> job,SerialJobKind kind=SerialJobKind::YmccOwn){
@@ -179,27 +200,35 @@ struct RevocationMirrors {struct Registration { unsigned captured; explicit oper
 }
 static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){return ymcc::sleeppower::RevocationMirrors::Registration{ymcc::sleeppower::fixtureRevocation};}
 static ymcc::sleeppower::SharedPowerV1 fixturePower=[] { ymcc::sleeppower::SharedPowerV1 power;power.generation=1;power.suspendSerial=2;power.observedNotificationSequence=3;power.publicationRevision=7;power.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return power; }();
-static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){out=fixturePower;return true;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){out=fixturePower;out.generation=g_powerGeneration.load(std::memory_order_acquire);return ymcc::sleeppower::powerAdmitted(out);}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& s){
- return s.generation==fixturePower.generation&&s.suspendSerial==fixturePower.suspendSerial&&s.observedNotificationSequence==fixturePower.observedNotificationSequence;
+ return s.generation==g_powerGeneration.load(std::memory_order_acquire)&&s.suspendSerial==fixturePower.suspendSerial&&s.observedNotificationSequence==fixturePower.observedNotificationSequence;
 }
-static ymcc::sleeppower::SharedPowerV1 readSharedSystemPower(){return fixturePower;}
-namespace ymcc {
-static bool shortcutActionDeliveryCurrent(const std::string&,const json&,decltype(&readSharedSystemPower)){return true;}
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t bytes) noexcept {
+ if(!out||bytes!=sizeof(*out))return 0;
+ *out=fixturePower;out->generation=currentPowerGeneration();return 1;
 }
-static bool radialShortcutFeedbackDocumentCurrent(const json&){throw std::runtime_error("unexpected radial feedback");}
+#include "shortcut_action_protocol.h"
+#include "shortcut_feedback_native.h"
+#include "shortcut_frontend_button.h"
+/*PRODUCTION_FRONTEND_RECEIPT*/
+static bool radialShortcutFeedbackDocumentCurrent(const json& data){return data.value("actionId",std::string{})!="radial.summon";}
 static bool radialSummonDeliveryCurrent(const json&){throw std::runtime_error("unexpected radial summon");}
 struct UiCostIpcScope{explicit UiCostIpcScope(const char*){}};
 static bool g_view=true;
 struct FixtureAxisChild{bool view=true;};
 static FixtureAxisChild axisChild;
 static std::vector<std::pair<int,FixtureAxisChild*>> g_children;
+static std::size_t fixtureShortcutChildCount(){return g_children.size();}
 static bool ipc_post_json(int id,const json& message,const std::string&,std::optional<std::wstring>* wire,
                          const std::function<bool()>& current){
- if(message.at("event")!="controller.axisCalibration.changed"||!message.at("data").contains("observerId"))
+ if(message.at("event")!="mouseMode.changed"&&message.at("event")!="gamepad.mouse-toggle"&&message.at("event")!="gamepad.brightness"&&message.at("event")!="input.frontendButton"&&
+    message.at("event")!="input.shortcutAction"&&message.at("event")!="gamepad.tdp-delta"&&
+    (message.at("event")!="controller.axisCalibration.changed"||
+    (!message.at("data").contains("observerId")&&!message.at("data").contains("sessionId"))))
   throw std::runtime_error("unexpected IPC");
  if(GetCurrentThreadId()!=uiThread){++wrongApartment;return false;}
- if(wire&&!wire->has_value()){wire->emplace(L"fixture-cached-watch-wire");if(beforeWatchSend)beforeWatchSend();}
+ if(wire&&!wire->has_value()){wire->emplace(L"fixture-cached-watch-wire");if(beforeWatchSend&&message.at("data").value("reason",std::string{})!="center-power-expired")beforeWatchSend();}
  if(current&&!current())return false;
  fixtureWatchSend(message,id);return true;
 }
@@ -517,14 +546,97 @@ int main(int argc,char** argv){if(argc!=2)return 2;uiThread=GetCurrentThreadId()
  observe(requestWatch("watch-B"));workerTick(3000,0,0);++ymcc::sleeppower::fixtureRevocation;pump();check("same-stamp sticky revocation rejects queued frame",delivered.size()==count);
  observe(requestWatch("watch-B"));workerTick(3000,0,0);pump();check("fresh watch delivers after revocation",delivered.size()==count+1);
  count=delivered.size();observe({{"active",false},{"watchId","watch-B"}});workerTick(4000,0,0);pump();check("stopped observer sends no frames",delivered.size()==count);
- auto armCenter=[&](const char* id){auto& s=latest;s.pad={};s.readStartedTick=s.readCompletedTick=GetTickCount64();center={};center.active=true;center.id=id;center.source=binding(s,GetTickCount64());center.revision=4;center.started=GetTickCount64();center.power.emplace(json{{"powerScope",{fixturePower.generation,fixturePower.suspendSerial,fixturePower.observedNotificationSequence}}});centerActive.store(true);};
- std::thread centerWorker([&]{auto& s=latest;armCenter("center-test");for(int i=0;i<32;++i){Sleep(6);s.readAttemptSequence++;s.readStartedTick=s.readCompletedTick=GetTickCount64();tick(s);}center.started=GetTickCount64()-2201;s.readAttemptSequence++;s.readStartedTick=s.readCompletedTick=GetTickCount64();tick(s);});centerWorker.join();pump();check("center terminal crosses UI thread",delivered.size()==count+1&&delivered.back()["data"].value("ok",false)&&delivered.back()["data"]["sampleCount"]>=30&&!centerActive.load());
+ auto armCenter=[&](const char* id){auto& s=latest;s.pad={};s.readStartedTick=s.readCompletedTick=GetTickCount64();center={};center.active=true;center.id=id;center.source=binding(s,GetTickCount64());center.revision=4;center.started=GetTickCount64();center.power.emplace(json{{"powerScope",{fixturePower.generation,fixturePower.suspendSerial,fixturePower.observedNotificationSequence}},{"powerPublicationRevision",fixturePower.publicationRevision}});centerActive.store(true);};
+ std::thread centerWorker([&]{auto& s=latest;armCenter("center-test");for(int i=0;i<32;++i){while(center.lastStored&&GetTickCount64()-center.lastStored<5)Sleep(1);s.readAttemptSequence++;s.readStartedTick=s.readCompletedTick=GetTickCount64();tick(s);}center.started=GetTickCount64()-2201;s.readAttemptSequence++;s.readStartedTick=s.readCompletedTick=GetTickCount64();tick(s);});centerWorker.join();pump();check("center terminal crosses UI thread",delivered.size()==count+1&&delivered.back()["data"].value("ok",false)&&delivered.back()["data"]["sampleCount"]>=30&&!centerActive.load());
  for(bool notification:{false,true}){
   const char* id=notification?"old-notification":"old-suspend";count=delivered.size();armCenter(id);
   if(notification)++fixturePower.observedNotificationSequence;else ++fixturePower.suspendSerial;
   tick(latest);pump();
   check(id,delivered.size()==count+1&&delivered.back()["data"]["sessionId"]==id&&delivered.back()["data"]["reason"]=="center-power-expired"&&!centerActive.load());
  }
+ const auto queueCenterResult=[&](const char* id){
+  armCenter(id);center.count=32;center.started=GetTickCount64()-2201;
+  latest.readStartedTick=latest.readCompletedTick=GetTickCount64();tick(latest);
+ };
+ const auto canceledCenter=[&](const char* id){return delivered.size()==count+1&&
+  delivered.back()["data"].value("sessionId",std::string{})==id&&
+  delivered.back()["data"].value("reason",std::string{})=="center-power-expired"&&
+  !delivered.back()["data"].contains("sampleCount");};
+ count=delivered.size();queueCenterResult("queued-before-suspend");++fixturePower.suspendSerial;pump();
+ check("queued center result expires on new suspend",canceledCenter("queued-before-suspend"));
+ count=delivered.size();queueCenterResult("revoke-before-wire");
+ beforeWatchSend=[] {++ymcc::sleeppower::fixtureRevocation;};pump();beforeWatchSend={};
+ check("center result revoked during wire delivery settles without samples",canceledCenter("revoke-before-wire"));
+ const auto postMouseNotice=[&](const char* event){
+  gamepadSerialPostOwnedEvent(event,{{"noticePowerScope",{fixturePower.generation,fixturePower.suspendSerial,
+       fixturePower.observedNotificationSequence}},{"on",true}});
+ };
+ count=delivered.size();postMouseNotice("mouseMode.changed");++fixturePower.suspendSerial;pump();
+ check("old mouse mode notice is dropped after suspend",delivered.size()==count);
+ count=delivered.size();postMouseNotice("gamepad.mouse-toggle");
+ bool mouseWirePrepared=false;
+ beforeWatchSend=[&] {mouseWirePrepared=true;++fixturePower.observedNotificationSequence;};pump();beforeWatchSend={};
+ check("old mouse toggle is dropped at final wire delivery",mouseWirePrepared&&delivered.size()==count);
+ count=delivered.size();postMouseNotice("mouseMode.changed");++fixturePower.publicationRevision;pump();
+ check("current mouse notice survives diagnostic publication",delivered.size()==count+1);
+ count=delivered.size();gamepadSerialPostOwnedEvent("mouseMode.changed",{{"on",false}});pump();
+ check("unscoped mouse cleanup still reaches UI",delivered.size()==count+1);
+ const auto postBrightness=[&]{
+  gamepadSerialPostEvent("gamepad.brightness",{{"ok",true},{"value",42},
+   {"powerScope",{currentPowerGeneration(),fixturePower.suspendSerial,fixturePower.observedNotificationSequence}}});
+ };
+ count=delivered.size();postBrightness();++fixturePower.suspendSerial;pump();
+ check("queued brightness receipt expires on new suspend",delivered.size()==count);
+ count=delivered.size();postBrightness();
+ bool brightnessWirePrepared=false;
+ beforeWatchSend=[&] {brightnessWirePrepared=true;++fixturePower.observedNotificationSequence;};pump();beforeWatchSend={};
+ check("brightness receipt expires during wire preparation",brightnessWirePrepared&&delivered.size()==count);
+ count=delivered.size();watchTargets.clear();postBrightness();g_children.emplace_back(1,&axisChild);
+ afterWatchSend=[] (int id) {if(id==0)++fixturePower.observedNotificationSequence;};pump();afterWatchSend={};g_children.clear();
+ check("notification during main brightness post blocks child and derived feedback",
+  watchTargets==std::vector<int>{0}&&delivered.size()==count+1&&delivered.back()["event"]=="gamepad.brightness");
+ count=delivered.size();postBrightness();
+ beforeWatchSend=[] {++fixturePower.publicationRevision;};pump();beforeWatchSend={};
+ check("brightness receipt and feedback survive diagnostic publication",
+  delivered.size()==count+2&&delivered[count]["event"]=="gamepad.brightness"&&
+  delivered[count+1]["event"]=="input.shortcutFeedback"&&
+  delivered[count+1]["data"]["powerScope"]==delivered[count]["data"]["powerScope"]);
+ const auto emitFrontendReceipt=[&](const auto& power){
+  nativeFrontendButtonReceipt(ymcc::FrontendButton::SteamQuickAccess,true,"steam-native-button-sent",json(),&power);
+ };
+ count=delivered.size();const auto expiredFrontend=fixturePower;++fixturePower.observedNotificationSequence;
+ emitFrontendReceipt(expiredFrontend);pump();
+ check("old frontend button result cannot acquire a new feedback scope",delivered.size()==count);
+ count=delivered.size();emitFrontendReceipt(fixturePower);++fixturePower.publicationRevision;pump();
+ check("frontend button receipt and prompt expire when publication advances while queued",delivered.size()==count);
+ count=delivered.size();emitFrontendReceipt(fixturePower);
+ bool frontendWirePrepared=false;
+ beforeWatchSend=[&]{frontendWirePrepared=true;++fixturePower.suspendSerial;};pump();beforeWatchSend={};
+ check("frontend button receipt expires at final send",frontendWirePrepared&&delivered.size()==count);
+ count=delivered.size();emitFrontendReceipt(fixturePower);pump();
+ check("current frontend button receipt and prompt share the same exact permit",delivered.size()==count+2&&
+  delivered[count]["event"]=="input.frontendButton"&&delivered[count+1]["event"]=="input.shortcutFeedback"&&
+  delivered[count]["data"]["powerScope"]==delivered[count+1]["data"]["powerScope"]&&
+  delivered[count]["data"]["powerPublicationRevision"]==delivered[count+1]["data"]["powerPublicationRevision"]);
+ const auto postShortcut=[&](const char* event){
+  gamepadSerialPostEvent(event,{{"powerScope",{currentPowerGeneration(),fixturePower.suspendSerial,
+      fixturePower.observedNotificationSequence}},{"powerPublicationRevision",fixturePower.publicationRevision}});
+ };
+ count=delivered.size();postShortcut("input.shortcutAction");
+ beforeWatchSend=[] {++fixturePower.observedNotificationSequence;};pump();beforeWatchSend={};
+ check("shortcut action drops on notification during wire preparation",delivered.size()==count);
+ count=delivered.size();postShortcut("gamepad.tdp-delta");
+ beforeWatchSend=[] {++fixturePower.publicationRevision;};pump();beforeWatchSend={};
+ check("TDP shortcut drops on publication revision during wire preparation",delivered.size()==count);
+ count=delivered.size();postShortcut("input.shortcutAction");
+ beforeWatchSend=[] {++fixturePower.publicationRevision;};pump();beforeWatchSend={};
+ check("ordinary shortcut accepts a diagnostic publication revision",delivered.size()==count+1);
+ count=delivered.size();watchTargets.clear();postShortcut("gamepad.tdp-delta");g_children.emplace_back(1,&axisChild);
+ afterWatchSend=[](int id){if(id==0)++fixturePower.suspendSerial;};pump();afterWatchSend={};g_children.clear();
+ check("TDP shortcut stops cached wire before child after a suspend",watchTargets==std::vector<int>{0}&&delivered.size()==count+1);
+ count=delivered.size();watchTargets.clear();postShortcut("input.shortcutAction");g_children.emplace_back(1,&axisChild);
+ pump();g_children.clear();
+ check("current shortcut action still reaches both receivers",watchTargets==std::vector<int>({0,1})&&delivered.size()==count+2);
  count=delivered.size();std::thread savedWorker([]{applySavedNotification();});savedWorker.join();pump();check("Apply saved notification uses same UI lane",delivered.size()==count+1);
  count=delivered.size();observe(requestWatch("wire"));workerTick(1000,2000,0);
  beforeWatchSend=[] {++fixturePower.observedNotificationSequence;};pump();beforeWatchSend={};

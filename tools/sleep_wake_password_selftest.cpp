@@ -24,7 +24,7 @@ struct FakePowerApi {
     DWORD ac = 0, dc = 0;
     bool yemanActive = true;
     int reads = 0, writes = 0, queries = 0, activations = 0;
-    int failReadAt = 0, failWriteAt = 0, failActivateAt = 0;
+    int failReadAt = 0, failWriteAt = 0, failActivateAt = 0, switchAwayAtQuery = 0;
     bool ignoreEnabling = false;
     std::vector<std::pair<bool, DWORD>> written;
     DWORD read(bool plugged, DWORD& value) {
@@ -38,7 +38,10 @@ struct FakePowerApi {
         if (plugged) ac = value; else dc = value;
         return ERROR_SUCCESS;
     }
-    DWORD activeIsYeman(bool& active) { ++queries; active = yemanActive; return ERROR_SUCCESS; }
+    DWORD activeIsYeman(bool& active) {
+        ++queries;if(queries==switchAwayAtQuery)yemanActive=false;
+        active = yemanActive; return ERROR_SUCCESS;
+    }
     DWORD reactivateYeman() {
         check(yemanActive, "Never activate YMCC while another scheme is active");
         if (++activations == failActivateAt) return ERROR_ACCESS_DENIED;
@@ -61,7 +64,7 @@ int wmain(int argc, wchar_t** argv) {
             check(api.reads == 0 && api.writes == 0 && !Snapshot{}.enabled(), "No constructor/default IO");
             cases.push_back("Default state is off and constructing the domain performs zero system reads or writes");
             const auto result = apply(api, true);
-            check(result.ok && result.state.ac == 1 && result.state.dc == 1 && result.reactivated && api.queries == 1 && api.activations == 1, "Enable AC/DC=1");
+            check(result.ok && result.state.ac == 1 && result.state.dc == 1 && result.reactivated && api.queries == 2 && api.activations == 1, "Enable AC/DC=1");
             check(api.written == std::vector<std::pair<bool, DWORD>>{{true, 1}, {false, 1}}, "Exactly AC and DC written");
             cases.push_back("User enable stores AC=DC=1, reads back and reapplies the already active YMCC plan once");
             const auto disabled = apply(api, false);
@@ -78,8 +81,16 @@ int wmain(int argc, wchar_t** argv) {
         }
         {
             FakePowerApi api; const auto result = apply(api, false);
-            check(result.ok && !result.changed && api.writes == 0 && api.queries == 1 && api.activations == 1, "No unnecessary apply");
+            check(result.ok && !result.changed && api.writes == 0 && api.queries == 2 && api.activations == 1, "No unnecessary apply");
             cases.push_back("An explicit matching request avoids writes but reapplies the active YMCC plan once");
+        }
+        {
+            FakePowerApi api;api.switchAwayAtQuery=2;
+            const auto result=apply(api,true);
+            check(result.ok&&result.state.ac==1&&result.state.dc==1&&!result.reactivated&&
+                result.reactivationError==ERROR_SUCCESS&&api.queries==2&&api.activations==0&&!api.yemanActive,
+                "A plan change during the first active-plan probe must not be reversed by the stale gesture");
+            cases.push_back("The final pre-reactivation active-plan probe preserves a newly selected plan");
         }
         {
             FakePowerApi api; api.dc = 1;

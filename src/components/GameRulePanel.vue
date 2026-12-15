@@ -7,6 +7,7 @@ import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/contr
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { editGameRule, gameRuleNameFromPath, getGameRules, type GameRuleList, type GameRulesSnapshot } from '@/bridge/gameRules';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, feedbackOnGamepadReturn, sendKeyFeedback } from '@/bridge/keyFeedback';
 
 const props = defineProps<{ game: DetectedGame | null; open: boolean }>();
@@ -84,7 +85,8 @@ function captureRuleAction(event: MouseEvent | KeyboardEvent) {
   const button = event.currentTarget;
   if (!(button instanceof HTMLElement) || !visibleOwner(button)) return null;
   const owner = ownerEpoch;
-  return { button, power: captureKeyFeedbackActivationPower(event), current: () => props.open && owner === ownerEpoch };
+  return { button, power: captureKeyFeedbackActivationPower(event), permit: captureSharedPowerPublicationPermit(),
+    current: () => props.open && owner === ownerEpoch };
 }
 type RuleAction = NonNullable<ReturnType<typeof captureRuleAction>>;
 
@@ -113,7 +115,8 @@ function openEditor(kind: EditorKind, event: MouseEvent): void {
 }
 
 async function writeRule(kind: GameRuleList, rule: string, present: boolean, action: RuleAction): Promise<void> {
-  if (!action.current() || !visibleOwner(action.button) || !canEdit()) return;
+  const permit = action.permit;
+  if (!permit?.current() || !action.current() || !visibleOwner(action.button) || !canEdit()) return;
   const before = rules.value;
   if (before[kind].includes(rule) === present) return;
   const removedIndex = present ? -1 : before[kind].indexOf(rule);
@@ -125,8 +128,8 @@ async function writeRule(kind: GameRuleList, rule: string, present: boolean, act
   ++readEpoch;
   busy.value = true;
   try {
-    const result = await editGameRule(kind, rule, present, before);
-    if (!action.current()) return;
+    const result = await editGameRule(kind, rule, present, before, permit);
+    if (!action.current() || !permit.current()) return;
     rules.value = result.snapshot;
     if (!present && !result.snapshot[kind].includes(rule)) void nextTick(() => restoreRemovedFocus(kind, removedIndex, action));
     if (result.status === 'conflict') {
@@ -148,7 +151,7 @@ async function writeRule(kind: GameRuleList, rule: string, present: boolean, act
   } catch (e) {
     if (action.current()) {
       ready.value = false;
-      status('', `保存名单失败：${(e as Error).message}`);
+      if (permit.current()) status('', `保存名单失败：${(e as Error).message}`);
     }
   } finally {
     busy.value = false;
@@ -157,7 +160,7 @@ async function writeRule(kind: GameRuleList, rule: string, present: boolean, act
 }
 
 function restoreRemovedFocus(kind: GameRuleList, removedIndex: number, action: RuleAction): void {
-  if (!action.current() || editorOpen.value !== kind ||
+  if (!action.current() || !action.permit?.current() || editorOpen.value !== kind ||
       (document.activeElement !== action.button && document.activeElement !== document.body)) return;
   const editor = panel.value?.querySelector<HTMLElement>(`[data-gp-rule-editor-kind="${kind}"]`);
   if (!editor || !visibleOwner(editor)) return;
@@ -198,21 +201,22 @@ async function summonTouchKeyboard(event: FocusEvent): Promise<void> {
 
 async function chooseRuleExecutable(event: MouseEvent): Promise<void> {
   const action = captureRuleAction(event);
-  if (!editorOpen.value || !action || !canEdit()) return;
+  const permit = action?.permit;
+  if (!editorOpen.value || !action || !permit?.current() || !canEdit()) return;
   const kind = editorOpen.value;
   let picked: string | null;
   pickerBusy.value = true;
   try {
     picked = await dialog.openFile([
       { name: '可执行程序', extensions: ['exe'] },
-    ]);
+    ], undefined, permit.wire);
   } catch (e) {
-    if (action.current()) status('', `打开程序选择器失败：${(e as Error).message}`);
+    if (action.current() && permit.current()) status('', `打开程序选择器失败：${(e as Error).message}`);
     return;
   } finally {
     pickerBusy.value = false;
   }
-  if (picked && action.current() && visibleOwner(action.button)) saveDraft(kind, picked, action, true);
+  if (picked && action.current() && permit.current() && visibleOwner(action.button)) saveDraft(kind, picked, action, true);
 }
 
 function focusOpenedBody(): void {

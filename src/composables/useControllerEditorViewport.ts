@@ -7,7 +7,7 @@ const DESIGN_WIDTH = 1280;
 const DESIGN_HEIGHT = 720;
 export function controllerEditorScale(width: number, height: number): number {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 1;
-  return Math.max(1, Math.min(width / DESIGN_WIDTH, height / DESIGN_HEIGHT));
+  return Math.max(0.625, Math.min(width / DESIGN_WIDTH, height / DESIGN_HEIGHT));
 }
 
 /** Event-driven local zoom; it never changes the shell or runs per input frame. */

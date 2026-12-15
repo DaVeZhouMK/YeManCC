@@ -45,7 +45,11 @@ inline Limit parseGlobal(std::string_view text) {
     std::uint32_t value = 0, denominator = 1;
     while (!text.empty()) {
         const auto end = text.find('\n');
-        auto line = trim(text.substr(0, end));
+        auto line = text.substr(0, end);
+        if (end != text.npos && !line.empty() && line.back() == '\r') line.remove_suffix(1);
+        // Reject a hidden line boundary before trimming or skipping comments.
+        if (line.find('\r') != line.npos) return {};
+        line = trim(line);
         if (end == text.npos) text = {}; else text.remove_prefix(end + 1);
         if (line.empty() || line.front() == ';' || line.front() == '#') continue;
         if (line.front() == '[') {

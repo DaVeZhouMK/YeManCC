@@ -77,7 +77,10 @@ static std::unique_ptr<ymcc::sleeppower::remote::NativeRemoteRuntimeGate> remote
 #define g_sgCancellationReady (*cancellationReadyStorage)
 #define g_sharedNativeRemotePowerRuntimeGate (*remoteGateStorage)
 static void desktopMouseBoundary() noexcept {}
+struct InertLogonEndpoint { void requestStop() noexcept {} };
+static InertLogonEndpoint g_systemLogonEndpoint, g_networkLogonEndpoint;
 @@DISPATCH_FACTORY@@
+static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept { return 0; }
 @@READER@@
 @@CURRENT_ACCESSORS@@
 static RevocationMirrors::Registration* beforeModule=nullptr;
@@ -129,7 +132,21 @@ int main(int argc,char** argv){
  run("native-failed-post",[]{auto registration=watch(capture());require(!g_sleepPowerDispatch.callback(PBT_APMSUSPEND,++serial,[](const auto&){return false;}),"original transport failure is retained");require(registration.cancelled()&&signaled(registration)&&g_sleepPowerDispatch.hasPending(),"failed post cannot lose synchronous revocation");});
  run("native-reentrant-window",[]{Dispatch::Receipt queued;g_sleepPowerDispatch.callback(PBT_APMRESUMEAUTOMATIC,++serial,[&](auto value){queued=value;return true;});auto active=g_sleepPowerDispatch.forwarded(queued.sequence,queued.type);auto registration=watch(capture());auto nested=g_sleepPowerDispatch.window(PBT_APMRESUMECRITICAL,++serial);require(!nested&&registration.cancelled()&&signaled(registration),"reentrant window revokes even when no consumer receipt is returned");g_sleepPowerDispatch.complete(active,++serial);auto pending=g_sleepPowerDispatch.pendingReplay();require(bool(pending),"original reentrant delivery debt stays available");});
  run("late-forwarded-ready",[]{Dispatch::Receipt receipt;g_sleepPowerDispatch.callback(PBT_APMRESUMEAUTOMATIC,++serial,[&](auto value){receipt=value;return true;});auto applied=g_sleepPowerDispatch.forwarded(receipt.sequence,receipt.type);g_sleepPowerDispatch.complete(applied,++serial);auto fresh=watch(capture());auto stale=g_sleepPowerDispatch.forwarded(receipt.sequence,receipt.type);require(!stale&&!fresh.cancelled()&&!signaled(fresh),"late forwarded Ready cannot revoke the fresh current registration");g_sleepPowerDispatch.complete(applied,++serial);require(!fresh.cancelled(),"duplicate old completion cannot revoke current registration");});
- run("query-cancel-same-generation",[]{const auto generation=g_powerGeneration.load();auto old=watch(capture());g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,++serial,[](auto){return false;});SharedPowerV1 rejected;require(!captureSharedPowerLifecycle(rejected)&&signaled(old),"query pending synchronously closes old lease admission");auto cancel=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,++serial);g_sleepPowerDispatch.complete(cancel,++serial);auto fresh=watch(capture());require(g_powerGeneration.load()==generation&&old.cancelled()&&signaled(old)&&!fresh.cancelled(),"same-generation Ready creates a fresh event and never revives old cancellation");});
+ run("query-cancel-same-generation",[]{
+  const auto generation=g_powerGeneration.load();auto old=watch(capture());
+  const auto before=old.activeRevision();
+  require(before&&*before==g_sharedPowerRevocations.revocationRevision(),"registration binds current revocation revision");
+  g_sharedPowerPublicationRevision.fetch_add(1);
+  require(watch(capture()).activeRevision()==before,"ordinary publication keeps the same registration revision");
+  g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,++serial,[](auto){return false;});
+  SharedPowerV1 rejected;require(!captureSharedPowerLifecycle(rejected)&&signaled(old),"query pending synchronously closes old lease admission");
+  auto cancel=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,++serial);g_sleepPowerDispatch.complete(cancel,++serial);
+  auto fresh=watch(capture());
+  require(g_powerGeneration.load()==generation&&old.cancelled()&&signaled(old)&&!fresh.cancelled(),"same-generation Ready creates a fresh event and never revives old cancellation");
+  require(!old.activeRevision()&&fresh.activeRevision()&&fresh.activeRevision()!=before,"only replacement registration owns new revision");
+  fresh.cancel();
+  require(!fresh.activeRevision()&&!RevocationMirrors::Registration{}.activeRevision(),"local cancel and empty registration have no active revision");
+ });
  run("close-gate-order",[]{
   const auto old=capture();auto registration=watch(old);beforeModule=&registration;
   closeHardwareWriteGate("fixture");
@@ -172,7 +189,24 @@ int main(int argc,char** argv){
  });
  run("move-and-middle-unregister",[]{auto stamp=capture();auto first=watch(stamp),middle=watch(stamp),last=watch(stamp);SyncDuplicate oldMiddle(middle.event());middle.reset();require(WaitForSingleObject(oldMiddle.handle,0)==WAIT_OBJECT_0&&!first.cancelled()&&!last.cancelled(),"middle unlink cancels only its own event");RevocationMirrors::Registration moved=std::move(first);require(!first&&moved&&!moved.cancelled(),"move keeps the same event without signalling it");SyncDuplicate previousLast(last.event());last=std::move(moved);require(!moved&&last&&!last.cancelled()&&WaitForSingleObject(previousLast.handle,0)==WAIT_OBJECT_0,"move assignment retires the old destination before taking the new registration");g_sharedPowerRevocations.revoke();require(last.cancelled()&&signaled(last),"moved registration remains linked to Native revocation");});
  run("registration-outlives-owner",[]{auto stamp=capture();auto owner=std::make_unique<RevocationMirrors>();auto registration=owner->observe(&readSharedSystemPower,stamp);require(bool(registration),"private owner admits a same-process captured Native ticket");SyncDuplicate duplicate(registration.event());owner.reset();require(registration.cancelled()&&WaitForSingleObject(duplicate.handle,0)==WAIT_OBJECT_0,"owner destruction cancels outstanding registration while its state stays alive");registration.reset();});
- run("concurrent-register-revoke",[]{const auto stamp=capture();std::atomic<unsigned> accepted{0};std::thread creator([&]{for(unsigned i=0;i<200;++i){auto value=observeSharedPowerRevocation(stamp);if(value)++accepted;}});std::thread revoker([&]{for(unsigned i=0;i<200;++i)g_sharedPowerRevocations.revoke();});creator.join();revoker.join();auto last=watch(capture());g_sharedPowerRevocations.revoke();require(last.cancelled()&&signaled(last),"concurrent registration/unlink/revocation leaves a usable owner and no lost final cancellation");});
+ run("concurrent-register-revoke",[]{
+  const auto stamp=capture();
+  std::atomic<unsigned> mismatches{0};
+  std::thread creator([&]{
+   for(unsigned i=0;i<200;++i){
+    auto value=observeSharedPowerRevocation(stamp);
+    const auto version=value.activeRevision();
+    if(!version)continue;
+    std::this_thread::yield();
+    if(value.cancelled()&&g_sharedPowerRevocations.revocationRevision()==*version)++mismatches;
+   }
+  });
+  std::thread revoker([&]{for(unsigned i=0;i<200;++i)g_sharedPowerRevocations.revoke();});
+  creator.join();revoker.join();
+  require(!mismatches.load(),"a cancellation traversal cannot consume a registration made under its new revision");
+  auto last=watch(capture());g_sharedPowerRevocations.revoke();
+  require(last.cancelled()&&signaled(last),"concurrent registration/unlink/revocation leaves a usable owner and no lost final cancellation");
+ });
  run("twenty-original-dispatch-cycles",[]{const auto generation=g_powerGeneration.load();for(unsigned i=0;i<20;++i){auto old=watch(capture());auto receipt=g_sleepPowerDispatch.window(PBT_APMRESUMEAUTOMATIC,++serial);require(signaled(old),"every actual received cycle cancels its old event");g_sleepPowerDispatch.complete(receipt,++serial);auto fresh=watch(capture());require(!fresh.cancelled()&&old.cancelled(),"new explicit registration remains usable after old cancellation");}require(g_powerGeneration.load()==generation,"mirror cycles never own or advance Native power generation");});
  if(cases.empty()){std::cerr<<"UNKNOWN_SHARED_POWER_REVOCATION_CASE\n";return 2;}
  dispatchStorage.reset();mirrorStorage.reset();require(nativeEventsCreated==nativeEventsClosed&&nativeCloseFailed==0,"every owned Native event is closed exactly once");require(duplicatesCreated==duplicatesClosed,"every exported synchronization duplicate is returned");

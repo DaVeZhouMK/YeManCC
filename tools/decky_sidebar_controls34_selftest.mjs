@@ -6,7 +6,10 @@ const {MirrorClient}=load(fs.readFileSync(path.join(root,'decky-plugin/src/mirro
 const flush=async()=>{for(let i=0;i<300;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const frameOnly=process.argv.includes('--frame-only'),audioOnly=process.argv.includes('--audio-only');
-const results=[];async function check(name,run){if(frameOnly && !/^(frame\.setField|96 FPS|Stale frame)/.test(name) || audioOnly && !/FxSound/i.test(name))return;await run();results.push(name);}
+const selectedCaseIndex=process.argv.indexOf('--case');
+const selectedCase=selectedCaseIndex<0?null:process.argv[selectedCaseIndex+1];
+if(selectedCaseIndex>=0)assert(selectedCase&&!frameOnly&&!audioOnly,'Pass one exact Controls34 case');
+const results=[];async function check(name,run){if(selectedCase&&selectedCase!==name)return;if(frameOnly && !/^(frame\.setField|96 FPS|Stale frame)/.test(name) || audioOnly && !/FxSound/i.test(name))return;await run();results.push(name);}
 async function fixture(options={}){
  const start=deferred(),apply=deferred(),calls=[],fan={active:false,preset:'balanced'},timers=new Map();let counter=0,now=0,host;
  const runId='f'.repeat(32),peer={connection:'1',runId};
@@ -128,26 +131,65 @@ for(const [command,args,count]of [
 });
 
 
-for(const dedicated of [false,true])await check('reverse controller result proves exactly one '+(dedicated?'EXE profile write':'global input CAS')+' and one original native dispatch',async()=>{
- const initial=seed();if(!dedicated)delete initial.entries['game.exe'];const f=await fixture({withGame:true,initial});try{
-  const before=structuredClone(f.host.memory.view()),savedInput=structuredClone(f.host.state.input),p=f.client.mutate('game.setField',{field:'padPersona',value:'elite'},f.client.snapshot().snapshot);await flush();const result=await p;await flush();
-  assert.equal(result.saved,true);assert.equal(result.applied,false);assert.equal(result.pending,true);assert.equal(f.host.counts.shortcutClears,1);
-  assert.equal(f.host.counts.saves,dedicated?1:0);assert.equal(f.host.counts.inputSaves,dedicated?0:1);
-  if(dedicated){assert.equal(f.host.memory.view().entries['game.exe'].padPersona,'elite');assert.deepEqual(f.host.state.input,savedInput);}else{assert.equal(f.host.state.input.outputTarget.persona,'elite');assert.equal(f.host.memory.view().entries['game.exe'],undefined);}
-  assert.deepEqual(structuredClone(f.host.memory.view().rtss),before.rtss);assert.deepEqual(structuredClone(f.host.memory.view().entries['other.exe']),before.entries['other.exe']);
-  assert.equal(f.client.snapshot().snapshot.game.fields.padPersona.value,'elite');
-  const packet=f.socket.sent.findLast(r=>r.command==='game.setField');f.host.emit('deckySidebar.mirrorRequest',{connection:'1',runId:packet.runId,request:packet});await flush();
-  assert.equal(f.host.counts.shortcutClears,1);assert.equal(f.host.counts.saves,dedicated?1:0);assert.equal(f.host.counts.inputSaves,dedicated?0:1);
- }finally{f.stop();assert.equal(f.timers.size,0);}
+for (const dedicated of [false, true]) await check(`reverse controller result uses one global input CAS and one native dispatch (dedicated profile: ${dedicated})`, async () => {
+ const initial = seed();
+ if (!dedicated) delete initial.entries['game.exe'];
+ const f = await fixture({withGame:true, initial});
+ try {
+  const before = structuredClone(f.host.memory.view());
+  const operation = f.client.mutate('game.setField', {field:'padPersona', value:'elite'}, f.client.snapshot().snapshot);
+  await flush();
+  const result = await operation;
+  await flush();
+  assert.equal(result.saved, true);
+  assert.equal(result.applied, false);
+  assert.equal(result.pending, true);
+  assert.equal(f.host.counts.shortcutClears, 1);
+  assert.equal(f.host.counts.saves, 0);
+  assert.equal(f.host.counts.inputSaves, 1);
+  assert.equal(f.host.state.input.outputTarget.persona, 'elite');
+  assert.deepEqual(structuredClone(f.host.memory.view()), before);
+  assert.equal(f.client.snapshot().snapshot.game.fields.padPersona.value, 'elite');
+  const packet = f.socket.sent.findLast(r => r.command === 'game.setField');
+  f.host.emit('deckySidebar.mirrorRequest', {connection:'1', runId:packet.runId, request:packet});
+  await flush();
+  assert.equal(f.host.counts.shortcutClears, 1);
+  assert.equal(f.host.counts.saves, 0);
+  assert.equal(f.host.counts.inputSaves, 1);
+ } finally {
+  f.stop();
+  assert.equal(f.timers.size, 0);
+ }
 });
-await check('same dedicated controller reselection dispatches the original YMCC input owner once without another file write',async()=>{
- const initial=seed();Object.assign(initial.entries['game.exe'],{padPersona:'elite',gyroOverride:'off',gyroPreset:'fps'});const f=await fixture({withGame:true,initial});try{
-  const before=structuredClone(f.host.memory.view()),p=f.client.mutate('game.setField',{field:'padPersona',value:'elite'},f.client.snapshot().snapshot);await flush();const result=await p;
-  assert.equal(result.saved,false);assert.equal(result.pending,true);assert.equal(result.applied,false);assert.equal(f.host.counts.shortcutClears,1);assert.equal(f.host.counts.saves,0);assert.equal(f.host.counts.inputSaves,0);assert.deepEqual(structuredClone(f.host.memory.view()),before);
- }finally{f.stop();assert.equal(f.timers.size,0);}
+await check('dedicated game input remains saved without dispatch when its Ready publication is replaced after commit', async () => {
+ let f;
+ const initial = seed();
+ Object.assign(initial.entries['game.exe'], {padPersona:'elite', gyroOverride:'off', gyroPreset:'fps'});
+ f = await fixture({withGame:true, initial, scopedAudioPower:true, readHooks:{inputCommit:() => {
+  f.host.state.power.publicationRevision++;
+ }}});
+ try {
+  const before = structuredClone(f.host.memory.view());
+  const operation = f.client.mutate('game.setField', {field:'padPersona', value:'elite'}, f.client.snapshot().snapshot);
+  await flush();
+  const result = await operation;
+  await flush();
+  assert.equal(result.saved, true);
+  assert.equal(result.pending, true);
+  assert.equal(result.applied, false);
+  assert.equal(f.host.counts.shortcutClears ?? 0, 0);
+  assert.equal(f.host.counts.saves, 0);
+  assert.equal(f.host.counts.inputSaves, 1);
+  assert.equal(f.host.state.input.outputTarget.persona, 'elite');
+  assert.deepEqual(structuredClone(f.host.memory.view()), before);
+  assert.equal(f.socket.sent.filter(r => r.command === 'game.setField').length, 1);
+ } finally {
+  f.stop();
+  assert.equal(f.timers.size, 0);
+ }
 });
 await check('actual client receives saved-pending when its own committed input starts native protection, without a resend',async()=>{
- let f;const hooks={inputCommit:async()=>{f.host.state.gamepadState={virtualOutput:{state:'starting',requestedPersona:'elite',startProtection:{locked:true,requestId:81,phase:'pending',persona:'elite',remainingMs:30000,elapsedMs:0,maxMs:30000,settleMs:10000}}};f.host.emit('gamepad.state',f.host.state.gamepadState);}};
+ let f;const hooks={inputCommit:async()=>{f.host.setControllerFrame({virtualOutput:{state:'starting',requestedPersona:'elite',startProtection:{locked:true,requestId:81,phase:'pending',persona:'elite',remainingMs:30000,elapsedMs:0,maxMs:30000,settleMs:10000}}});f.host.emit('gamepad.state',f.host.state.gamepadState);}};
  f=await fixture({readHooks:hooks});try{
   const p=f.client.mutate('global.setField',{field:'padPersona',value:'elite'},f.client.snapshot().snapshot);await flush();const result=await p;await flush();
   assert.equal(result.saved,true);assert.equal(result.applied,false);assert.equal(result.pending,true);assert.equal(f.client.snapshot().busy,false);assert.equal(f.client.snapshot().snapshot.virtualController.locked,true);assert.equal(f.host.counts.inputSaves,1);assert.equal(f.socket.sent.filter(r=>r.command==='global.setField').length,1);
@@ -392,4 +434,5 @@ await check('actual FxSound TSX reflects ON and remains disabled for unknown or 
  assert.equal(renderFxToggle({connected:false}).audio.props.disabled,true);
  assert.equal(renderFxToggle({busy:true}).audio.props.disabled,true);
 });
+if(selectedCase)assert.deepEqual(results,[selectedCase],'Unknown Controls34 case');
 if(!audioOnly)fs.writeFileSync(path.join(task,frameOnly?'validation/CONTROLS34-FRAME-ONLY.json':'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);

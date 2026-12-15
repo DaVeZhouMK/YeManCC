@@ -16,6 +16,8 @@ static std::wstring POWER_CONTROL_DIR=L"G:/inert/PowerControl";
 static unsigned calls=0;
 static bool fail=false;
 static std::function<void()> step;
+static ymcc::hwinfo::Result fixtureResult;
+static json managementEvents=json::array();
 static ymcc::hwinfo::Request seen;
 static ymcc::sleeppower::SharedPowerV1 power;
 static ymcc::sleeppower::RevocationMirrors mirrors;
@@ -23,7 +25,9 @@ static int __cdecl readPower(ymcc::sleeppower::SharedPowerV1* p,std::uint32_t by
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::capturePower(readPower,p);}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p){return ymcc::sleeppower::powerCurrent(readPower,p);}
 static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& p){return mirrors.observe(readPower,p);}
-static void appendNativeLifecycleLog(const char*,const json&){}
+static void appendNativeLifecycleLog(const char* event,const json& receipt){
+    managementEvents.push_back({{"event",event},{"receipt",receipt}});
+}
 static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.end());}
 namespace ymcc::hwinfo {
 static Result fixtureRun(Request request,std::function<bool()> cancelled,bool,const sleeppower::RevocationMirrors::Registration* =nullptr){
@@ -31,14 +35,27 @@ static Result fixtureRun(Request request,std::function<bool()> cancelled,bool,co
     if(fail)throw std::runtime_error("fixture");
     if(step)step();
     if(cancelled())return {15,false,ERROR_CANCELLED,"fixture cancelled",{}};
-    return {};
+    return fixtureResult;
 }
 }
 // MANAGER_SCOPE
 #define run fixtureRun
 // MANAGER_BODY
 #undef run
+#ifndef YMCC_BASELINE
+static unsigned statusCalls=0,probeCalls=0;
+namespace ymcc::hwinfo {
+static Json fixtureStatus(const std::wstring& = {},bool probe=false){
+    ++statusCalls;
+    if(probe)++probeCalls;
+    if(step)step();
+    return {{"statusRead",true}};
+}
+}
+#define monitorSettingsStatus fixtureStatus
+#endif
 // REQUEST_BINDING
+#undef monitorSettingsStatus
 static std::pair<std::string,IpcFn> registered;
 static void ipc_on(const std::string& key,IpcFn fn){registered={key,std::move(fn)};}
 static struct {int family=0;} g_machineIdentity;
@@ -70,6 +87,112 @@ int main(int argc,char** argv){
     before=calls;old=bind();++power.publicationRevision;r=old(json::object());check("diagnostic-only revision preserves work",r["ok"]==true&&calls==before+1);
     step=[]{mirrors.revoke();};r=bind()(json::object());step={};check("registered permit stays revoked during producer work",r["code"]==15&&!g_monitorHWiNFOManagementPending);
     r=bind()(json::object());check("fresh ingress works after previous retirement",r["ok"]==true&&!g_monitorHWiNFOManagementPending);
+#ifndef YMCC_BASELINE
+    const auto logged=[](std::size_t first,const char* event,const char* operation,const char* key,const json& value){
+        if(managementEvents.size()!=first+1)return false;
+        const auto& record=managementEvents.at(first);
+        const auto& receipt=record.at("receipt");
+        return record.at("event")==event&&receipt.value("settingsOperation",std::string{})==operation&&
+            receipt.value("requestOrigin",std::string{})=="explicit-management"&&
+            receipt.contains(key)&&receipt.at(key)==value;
+    };
+    auto logStart=managementEvents.size();
+    const auto stamp=[](json a){
+        a["powerScope"]=json::array({power.generation,power.suspendSerial,power.observedNotificationSequence});
+        a["powerPublicationRevision"]=power.publicationRevision;
+        return a;
+    };
+    before=calls;r=bind()(stamp({{"mode","apply-preset"},{"pollPreset","slow"}}));
+    check("dropdown applies a preset via the optional reconciliation path",r["ok"]==true&&calls==before+1&&seen.restart&&seen.reconcilePreset&&seen.preset==ymcc::hwinfo::PollPreset::Slow);
+    check("preset receipt identifies the requested profile without duplicating the event",
+        logged(logStart,"hwinfo-management-complete","apply-preset","requestedPollPreset","slow"));
+    before=calls;r=bind()({{"mode","restart"},{"pollPreset","slow"}});
+    check("explicit preset restart does not reconcile",r["ok"]==true&&calls==before+1&&seen.restart&&!seen.reconcilePreset);
+    before=calls;
+    for(const auto& malformed:json::array({json{{"mode","apply-preset"}},json{{"mode","apply-preset"},{"pollPreset","fast"},{"sensorSaving",false}},
+        json{{"mode","apply-preset"},{"pollPreset","fast"},{"periodMs",500}},json{{"mode","apply-preset"},{"pollPreset","fast"},{"executable",""}}})){
+        bool rejected=false;try{bind()(malformed);}catch(...){rejected=true;}
+        check("apply preset rejects every non-preset setting",rejected&&calls==before&&!g_monitorHWiNFOManagementPending);
+    }
+    for(const bool saving:{true,false}){
+        logStart=managementEvents.size();
+        before=calls;r=bind()(stamp({{"mode","apply-saving"},{"sensorSaving",saving}}));
+        check("switch applies only its boolean via saving reconciliation",r["ok"]==true&&calls==before+1&&
+            seen.restart&&seen.reconcileSensorSaving&&!seen.reconcilePreset&&seen.sensorSaving==saving);
+        check("saving receipt identifies both on and off",
+            logged(logStart,"hwinfo-management-complete","apply-saving","requestedSensorSaving",saving));
+    }
+    fixtureResult.code=16;fixtureResult.dataReady=true;
+    logStart=managementEvents.size();r=bind()(stamp({{"mode","apply-saving"},{"sensorSaving",true}}));
+    check("explicit readback failure is not reported as deferred recovery",
+        r["code"]==16&&logged(logStart,"hwinfo-management-failed","apply-saving","requestedSensorSaving",true)&&
+        managementEvents.back()["receipt"]["configurationConfirmed"]==false&&managementEvents.back()["receipt"]["dataReady"]==true);
+    logStart=managementEvents.size();
+    ymcc::hwinfo::Request recovery;recovery.recoverOnly=true;
+    nativeHWiNFOManage(std::move(recovery),HWiNFOQueuedPower::capture());
+    check("automatic recovery keeps its deferred-event contract",managementEvents.size()==logStart+1&&
+        managementEvents.back()["event"]=="hwinfo-recovery-launch-deferred"&&
+        managementEvents.back()["receipt"]["requestOrigin"]=="automatic-recovery"&&
+        !managementEvents.back()["receipt"].contains("settingsOperation"));
+    fixtureResult={};
+    before=calls;r=bind()({{"mode","restart"},{"sensorSaving",false}});
+    check("explicit saving restart does not reconcile",r["ok"]==true&&calls==before+1&&seen.restart&&!seen.reconcileSensorSaving);
+    before=calls;
+    for(const auto& malformed:json::array({json{{"mode","apply-saving"}},json{{"mode","apply-saving"},{"sensorSaving",1}},
+        json{{"mode","apply-saving"},{"sensorSaving",true},{"pollPreset","fast"}},
+        json{{"mode","apply-saving"},{"sensorSaving",true},{"periodMs",0}},
+        json{{"mode","apply-saving"},{"sensorSaving",false},{"executable",""}}})){
+        bool rejected=false;try{bind()(malformed);}catch(...){rejected=true;}
+        check("apply saving rejects any missing, non-boolean or conflicting input",rejected&&calls==before&&!g_monitorHWiNFOManagementPending);
+    }
+    const json apply={{"mode","apply-preset"},{"pollPreset","slow"}};
+    const auto verifyDenied=[&](const char* name,const json& args){
+        const auto count=calls;
+        const auto answer=bind()(args);
+        check(name,answer["code"]==15&&calls==count&&!g_monitorHWiNFOManagementPending);
+    };
+    verifyDenied("explicit apply requires the renderer power stamp",apply);
+    const auto previous=stamp(apply);
+    ++power.generation;++power.suspendSerial;++power.observedNotificationSequence;++power.publicationRevision;
+    mirrors.revoke();
+    verifyDenied("late apply at fresh ingress cannot borrow the wake permit",previous);
+    const auto oldPublication=stamp(apply);
+    ++power.publicationRevision;
+    verifyDenied("stale publication at ingress denies explicit apply",oldPublication);
+    auto malformed=stamp(apply);malformed["powerScope"][0]=double(power.generation);
+    verifyDenied("non-integer power scope cannot authorize an apply",malformed);
+    auto admitted=bind(); const auto current=stamp(apply);
+    ++power.publicationRevision;
+    r=admitted(current);
+    check("accepted apply survives a later metadata-only revision",r["ok"]==true);
+    const json status={{"mode","status"}},probe={{"mode","probe-settings"}};
+    const auto readDenied=[&](const IpcFn& work,const json& value){
+        try{work(value);}catch(const std::runtime_error& error){
+            return std::string_view(error.what())=="HWINFO_SETTINGS_POWER_EXPIRED";
+        }
+        return false;
+    };
+    auto retiredProbe=stamp(probe),retiredStatus=stamp(status);
+    ++power.generation;++power.observedNotificationSequence;mirrors.revoke();
+    const bool probeDenied=readDenied(bind(),retiredProbe);
+    const bool statusDenied=readDenied(bind(),retiredStatus);
+    check("read ingress rejects pre-wake renderer requests before reading",probeDenied&&statusDenied&&statusCalls==0);
+    auto priorStatus=stamp(status),priorProbe=stamp(probe);
+    ++power.publicationRevision;
+    check("read-only status tolerates a metadata-only publication",bind()(priorStatus)["statusRead"]==true);
+    const auto probesBeforeStalePublication=probeCalls;
+    check("manual probe requires its original publication at ingress",
+        readDenied(bind(),priorProbe)&&probeCalls==probesBeforeStalePublication);
+    const auto count=probeCalls;
+    check("fresh manual probe reads once",bind()(stamp(probe))["statusRead"]==true&&probeCalls==count+1);
+    auto queued=bind();auto queuedStatus=stamp(status);
+    mirrors.revoke();
+    check("retired queued status cannot use a new Ready",readDenied(queued,queuedStatus));
+    step=[]{mirrors.revoke();};
+    const bool revokeDuringProbe=readDenied(bind(),stamp(probe));
+    step={};
+    check("probe result is discarded after revocation during read",revokeDuringProbe);
+#endif
     std::ofstream(argv[1])<<json({{"ok",ok},{"checks",checks},{"scope","Production IPC binding, manager and revocation registration; producer operations are inert."}}).dump(2);
     return ok?0:1;
 }

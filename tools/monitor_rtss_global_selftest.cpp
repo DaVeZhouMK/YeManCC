@@ -53,6 +53,10 @@ int main(int argc, char** argv) {
     }
     check("explicit zero is unlimited", parseGlobal("[Framerate]\nLimit=0\n").valid && parseGlobal("[Framerate]\nLimit=0\n").fps == 0);
     check("fractional denominator retained", parseGlobal("[Framerate]\nLimit=59940\nLimitDenominator=1000\n").fps == 59.94);
+    check("mixed CRLF and LF remain valid", parseGlobal("[Framerate]\r\nLimit=120\nLimitDenominator=1\r\n").fps == 120);
+    constexpr auto hiddenSection = "[Framerate]\r\nLimit=120\r\n; old profile\r[Framerate]\rLimit=65\r";
+    check("bare CR cannot hide a second Framerate section", !parseGlobal(hiddenSection).valid);
+    check("trailing bare CR is not CRLF", !parseGlobal("[Framerate]\nLimit=120\r").valid);
     for (const auto& input : {"", "Limit=0\n", "[Other]\nLimit=0\n", "[Framerate]\n", "[Framerate]\nLimit=\n", "[Framerate]\nLimit=-60\n", "[Framerate]\nLimit=+60\n", "[Framerate]\nLimit=120garbage\n", "[Framerate]\nLimit=120.5\n", "[Framerate]\nLimit=NaN\n", "[Framerate]\nLimit=1000001\n", "[Framerate]\nLimit=0\nLimit=120\n", "[Framerate]\nLimit=0\n[Framerate]\nLimit=120\n", "[Framerate]\nLimit=120\nLimitDenominator=0\n", "[Framerate]\nLimit=120\nLimitDenominator=-1\n", "[Framerate]\nLimit=120\nLimitDenominator=\n", "[Framerate]\nLimit=120\nLimitDenominator=1\nLimitDenominator=1\n", "[Framerate]\nLimit=120\n[broken", "[Framerate]garbage\nLimit=0\n", "[Framerate]\nLimit=0;bad\n"}) check("malformed config remains unknown", !parseGlobal(input).valid);
     check("embedded NUL rejected", !parseGlobal(std::string("[Framerate]\nLimit=0\n\0x", 22)).valid);
     check("oversized parser input rejected", !parseGlobal(std::string(kMaxGlobalBytes + 1, 'x')).valid);
@@ -64,6 +68,10 @@ int main(int argc, char** argv) {
     auto confirmed = [&](double value) { check("first observation pending", !sample().valid); const auto x=sample(); check("second stable observation confirmed", x.valid && x.fps==value && x.ts==now); };
     write("[Framerate]\nLimit=120\nLimitDenominator=1\n"); confirmed(120);
     auto x=sample(); check("unchanged config reobserved with own fresh timestamp", x.valid && x.fps==120 && x.ts==now);
+    write(hiddenSection);
+    check("ambiguous Global retires the old cap immediately", !sample().valid);
+    check("ambiguous Global stays unknown after confirmation interval", !sample().valid);
+    write("[Framerate]\nLimit=120\nLimitDenominator=1\n"); confirmed(120);
     // Keep mtime and size identical: content observation must still see a change.
     FILETIME sameTime{}; { Handle f(path); FileState s{}; assert(state(f.value,s)); sameTime=s.written; }
     write("[Framerate]\nLimit=060\nLimitDenominator=1\n");

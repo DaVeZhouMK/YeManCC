@@ -2,11 +2,18 @@ import { normalizeMonitorOutput, type MonitorOutput, type MonitorOutputPreferenc
 import { captureRtssOsdIntent } from './rtssOsdIntent';
 export type AppliedMonitorOutput = MonitorOutput | 'off' | 'unknown';
 export interface OutputAck { confirmed: boolean; reason?: string; }
-export type MonitorOutputCurrent = (() => Promise<boolean>) & { readonly bootContext?: import('./bootModeGlobalPreferences').BootPreferenceContext };
+export type MonitorOutputCurrent = (() => Promise<boolean>) & {
+  readonly bootContext?: import('./bootModeGlobalPreferences').BootPreferenceContext;
+  readonly startupPower?: Pick<NonNullable<ReturnType<typeof import('./powerLifecycleState').captureSharedPowerPublicationPermit>>, 'wire' | 'current'>;
+};
+export function monitorHudAdmissionArgs(current?: MonitorOutputCurrent) {
+  return current?.bootContext ? {origin:'boot-mode',bootContext:structuredClone(current.bootContext),...current.startupPower?.wire}
+    : current?.startupPower?.wire ?? {};
+}
 export interface MonitorOutputDeps {
   // Existing adapter registration only; no capability or availability IO.
   ownsYmcc?(): boolean;
-  capabilities(preferences:MonitorOutputPreferences): Promise<{ steam: boolean; ymcc: boolean; steamAbsent?:boolean; ymccOwned?:boolean; ymccGlobal?:boolean }>;
+  capabilities(preferences:MonitorOutputPreferences, current?:MonitorOutputCurrent): Promise<{ steam: boolean; ymcc: boolean; steamAbsent?:boolean; ymccOwned?:boolean; ymccGlobal?:boolean }>;
   ensureRtss(current?: MonitorOutputCurrent): Promise<void>;
   setSteam(position: number, current?: MonitorOutputCurrent): Promise<OutputAck>;
   setRtss(show: boolean, preferences: MonitorOutputPreferences, current?: MonitorOutputCurrent): Promise<OutputAck>;
@@ -26,6 +33,13 @@ export interface MonitorOutputApplyResult {
 export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
   let queue: Promise<unknown> = Promise.resolve();
   let rtssDebt:(()=>boolean)|undefined,rtssRetirement:Promise<void>|undefined;
+  type RtssRetirementRequest = {
+    debt: () => boolean;
+    prefs: MonitorOutputPreferences;
+    current: MonitorOutputCurrent;
+  };
+  let activeRtssRetirement: RtssRetirementRequest | undefined;
+  let pendingRtssRetirement: RtssRetirementRequest | undefined;
   const rememberRtssOutput=()=>{rtssDebt=captureRtssOsdIntent();};
   const setRtss=async(show:boolean,prefs:MonitorOutputPreferences,current?:MonitorOutputCurrent)=>{
     // A failed show can have made a partial write. Keep the retirement duty
@@ -40,19 +54,32 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
   };
   function retireRtssAfterCustom(prefs:MonitorOutputPreferences,current?:MonitorOutputCurrent){
     const debt=rtssDebt;
-    if(!debt||rtssRetirement)return;
+    if(!debt)return;
     if(!debt()){rtssDebt=undefined;return;}
+    if (rtssRetirement) {
+      // Preserve a newer scoped HUD apply while the old hide settles.
+      if (current?.startupPower?.current()) pendingRtssRetirement = { debt, prefs, current };
+      return;
+    }
     // Submit into the same RTSS write queue used by the standalone page. A
     // newer explicit enable may supersede this cleanup before it can write.
     const mayRetire:MonitorOutputCurrent=Object.assign(async()=>
       rtssDebt===debt&&debt()&&(!current||await current())&&rtssDebt===debt&&debt(),
-      {bootContext:current?.bootContext});
+      {bootContext:current?.bootContext,startupPower:current?.startupPower});
+    activeRtssRetirement = { debt, prefs, current: mayRetire };
     rtssRetirement=setRtss(false,prefs,mayRetire).then(ack=>{
       if(!ack.confirmed)throw Error(ack.reason||'RTSS 游戏 OSD 关闭未确认');
     }).catch(error=>{
-      if(!debt())return; // Superseded, not a failed close of the new OSD.
+      if (!debt() || current?.startupPower?.current() === false) return;
       try{deps.reportRtssRetirementFailure?.(String(error instanceof Error?error.message:error));}catch{/* diagnostics only */}
-    }).finally(()=>{rtssRetirement=undefined;});
+    }).finally(() => {
+      rtssRetirement = undefined;
+      activeRtssRetirement = undefined;
+      const pending = pendingRtssRetirement;
+      pendingRtssRetirement = undefined;
+      if (pending && rtssDebt === pending.debt && pending.debt() && pending.current.startupPower?.current())
+        retireRtssAfterCustom(pending.prefs, pending.current);
+    });
   }
   const run = async (raw: MonitorOutputPreferences, current?: MonitorOutputCurrent): Promise<MonitorOutputApplyResult> => {
     const prefs = normalizeMonitorOutput(raw); let phase = 'preflight', changed = false;
@@ -61,6 +88,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
     let ymccClose:OutputAck|undefined;
     try {
       if(current)await requireCurrent();
+      if (prefs.output !== 'ymcc') pendingRtssRetirement = undefined;
       if(prefs.output==='ymcc'&&!prefs.enabled){
         phase='hide-ymcc';changed=true;
         try{ymccClose=await owned(()=>deps.setYmcc(false,prefs,current));}
@@ -80,7 +108,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
       phase='preflight';
       let caps:Awaited<ReturnType<MonitorOutputDeps['capabilities']>>;
       if(current)await requireCurrent();
-      try { caps=await deps.capabilities(prefs); }
+      try { caps=await deps.capabilities(prefs,current); }
       catch(error){
         if(prefs.enabled)throw error;
         // OFF does not start or switch backends. A missing capability reply
@@ -150,9 +178,21 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
       return { ok: false, applied: 'unknown', phase, reason: (!prefs.enabled?'关闭未全部确认；':changed ? '切换中断，当前显示状态待核对；未继续启用目标。' : '未切换输出。') + String(error instanceof Error ? error.message : error) };
     }
   };
-  return { rememberRtssOutput, apply(raw: MonitorOutputPreferences, current?: MonitorOutputCurrent) {
-    // Snapshot at enqueue: a later slider or toggle must not mutate this intent.
-    const prefs = normalizeMonitorOutput(raw);
-    const result = queue.then(() => run(prefs,current)); queue = result.catch(() => {}); return result;
-  } };
+  return {
+    rememberRtssOutput,
+    resumeRtssRetirement(prefs: MonitorOutputPreferences, current: MonitorOutputCurrent, readyAfterBoundary: boolean) {
+      if (prefs.output !== 'ymcc' || !current.startupPower?.current()) return;
+      if (!readyAfterBoundary) {
+        // A publication can revoke the queued successor before it enters RTSS.
+        const previous = pendingRtssRetirement ?? activeRtssRetirement;
+        if (!previous || previous.debt !== rtssDebt || previous.current.startupPower?.current() !== false) return;
+      }
+      retireRtssAfterCustom(prefs, current);
+    },
+    apply(raw: MonitorOutputPreferences, current?: MonitorOutputCurrent) {
+      // Snapshot at enqueue: a later slider or toggle must not mutate this intent.
+      const prefs = normalizeMonitorOutput(raw);
+      const result = queue.then(() => run(prefs,current)); queue = result.catch(() => {}); return result;
+    },
+  };
 }

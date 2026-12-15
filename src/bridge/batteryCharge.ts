@@ -4,10 +4,9 @@ import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { reportFrontendError } from '@/robust/frontendDiagnostics';
 import type { DropdownOption } from '@/components/Dropdown.vue';
 import { captureBootPreferenceWrite, type BootPreferenceWrite } from './bootModeGlobalPreferences';
-import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
+import { confirmSharedPowerPublication, getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 interface BatteryChargePublication {powerScope: SharedPowerWriteScope; powerPublicationRevision: number}
-export function captureBatteryChargePublication(): {key: string; stamp: BatteryChargePublication} | null {
-  const power=getSharedPowerLifecycle();
+export function captureBatteryChargePublication(power = getSharedPowerLifecycle()): {key: string; stamp: BatteryChargePublication} | null {
   if(power?.known!==true||power.scopeReadbackPending)return null;
   const key=sharedPowerOperationKey(power),powerScope=sharedPowerWriteScope(power),powerPublicationRevision=power.publicationRevision;
   return key&&powerScope&&powerPublicationRevision!==undefined&&Number.isSafeInteger(powerPublicationRevision)&&powerPublicationRevision>=0
@@ -75,17 +74,27 @@ const preferenceArgs = (options: BootPreferenceWrite) => {
     ...(submitted.bootContext === undefined ? {} : { bootContext: submitted.bootContext }) };
 };
 export type BatteryChargeReadSource = 'settings-edge' | 'settings-poll' | 'settings-retry' | 'boot-capture' | 'boot-preflight';
+export class BatteryChargeReadRetired extends Error {
+  constructor(readonly publication: number) {
+    super('电源状态已变化，旧充电读取未发布');
+  }
+}
 export const batteryCharge = {
   get: async (signal?: AbortSignal, readSource?: BatteryChargeReadSource) => {
     const original = captureBatteryChargePublication();
     if (!original) throw new Error('电源状态尚未就绪，暂不能读取充电状态');
     const state = await request('get', { ...original.stamp, ...(readSource ? { readSource } : {}) }, signal);
-    const live = captureBatteryChargePublication();
-    if (!live || live.key !== original.key || live.stamp.powerPublicationRevision !== original.stamp.powerPublicationRevision)
-      throw new Error('电源状态已变化，旧充电读取未发布');
+    const current = () => {
+      const live = captureBatteryChargePublication();
+      return !signal?.aborted && live?.key === original.key &&
+        live.stamp.powerPublicationRevision === original.stamp.powerPublicationRevision;
+    };
+    if (!await confirmSharedPowerPublication({ wire: original.stamp, current }, signal) || !current()) {
+      throw new BatteryChargeReadRetired(original.stamp.powerPublicationRevision);
+    }
     return state;
   },
   refresh: (origin: BatteryChargePublication) => request('refresh', { ...origin }),
   set: (fence: string, target: number, options: BootPreferenceWrite = {}, origin?: BatteryChargePublication) => request('set', { fence, target, ...preferenceArgs(options), ...origin }),
-  release: (options: BootPreferenceWrite = {}) => request('release', preferenceArgs(options)),
+  release: (options: BootPreferenceWrite = {}, origin?: BatteryChargePublication) => request('release', { ...preferenceArgs(options), ...origin }),
 };

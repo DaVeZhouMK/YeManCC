@@ -5,6 +5,7 @@ import {
   validateGameTarget,
   type DetectedGame,
 } from './gamedetect';
+import { getSharedPowerLifecycle, sharedPowerOperationKey } from './powerLifecycleState';
 
 export interface LockedGameTarget extends DetectedGame {
   lockGeneration: number;
@@ -16,7 +17,11 @@ type GameIdentity = Pick<DetectedGame, 'pid' | 'processCreated'> &
 
 let lockedTarget: LockedGameTarget | null = null;
 let lockGeneration = 0;
-let validationInFlight: { generation: number; promise: Promise<LockedGameTarget | null> } | null = null;
+let validationInFlight: { generation: number; powerKey: string; promise: Promise<LockedGameTarget | null> } | null = null;
+
+function currentPowerKey(): string | undefined {
+  return sharedPowerOperationKey(getSharedPowerLifecycle());
+}
 
 function cloneTarget(target: LockedGameTarget | null): LockedGameTarget | null {
   return target ? { ...target } : null;
@@ -59,13 +64,21 @@ export function unlockGameTarget(expectedGeneration?: number): boolean {
 
 export async function validateLockedGameTarget(): Promise<LockedGameTarget | null> {
   const current = lockedTarget;
-  if (!current) return null;
-  if (validationInFlight?.generation === current.lockGeneration) return validationInFlight.promise;
+  const powerKey = currentPowerKey();
+  if (!current || !powerKey) return null;
+  const deliver = (result: LockedGameTarget | null) => {
+    // A shared validation can settle just before the original scope is revoked.
+    return powerKey === currentPowerKey() && lockedTarget?.lockGeneration === current.lockGeneration ? result : null;
+  };
+  if (validationInFlight?.generation === current.lockGeneration && validationInFlight.powerKey === powerKey) {
+    return deliver(await validationInFlight.promise);
+  }
   const promise = (async () => {
     try {
       // Never pass the old PID back to the recognition arbiter.
       const detected = await validateGameTarget(current);
-      if (lockGeneration !== current.lockGeneration || lockedTarget?.lockGeneration !== current.lockGeneration) return null;
+      if (powerKey !== currentPowerKey() || lockGeneration !== current.lockGeneration ||
+          lockedTarget?.lockGeneration !== current.lockGeneration) return null;
       if (!detected || !isGameTargetSame(current, detected) || !isCurrentGameTarget(detected)) {
         unlockGameTarget(current.lockGeneration);
         return null;
@@ -78,9 +91,9 @@ export async function validateLockedGameTarget(): Promise<LockedGameTarget | nul
       return null;
     }
   })();
-  validationInFlight = { generation: current.lockGeneration, promise };
+  validationInFlight = { generation: current.lockGeneration, powerKey, promise };
   try {
-    return await promise;
+    return deliver(await promise);
   } finally {
     // An old request must not remove the newer lock's in-flight validation.
     if (validationInFlight?.promise === promise) validationInFlight = null;
@@ -91,9 +104,14 @@ export async function captureAndLockGameTarget(
   target?: DetectedGame | null,
   reason: 'manual' | 'action' = 'action',
 ): Promise<LockedGameTarget | null> {
+  const powerKey = currentPowerKey();
+  if (!powerKey) return null;
   const existing = lockedTarget;
   if (existing) {
-    if (!target || isGameTargetSame(existing, target)) return validateLockedGameTarget();
+    if (!target || isGameTargetSame(existing, target)) {
+      return validateLockedGameTarget().then(checked =>
+        powerKey === currentPowerKey() && lockedTarget?.lockGeneration === existing.lockGeneration ? checked : null);
+    }
     // Only a confirmed different current target can replace this capture.
     // Dirty/unknown transport state alone must not discard the old lock.
     if (!isCurrentGameTarget(target)) return null;
@@ -101,8 +119,10 @@ export async function captureAndLockGameTarget(
   }
   const generation = lockGeneration;
   const candidate = target || getCurrentGame() || await refreshGameStatusStrict();
-  if (lockGeneration !== generation || !candidate || !isCurrentGameTarget(candidate)) return null;
+  if (powerKey !== currentPowerKey() || lockGeneration !== generation ||
+      !candidate || !isCurrentGameTarget(candidate)) return null;
   const checked = await validateGameTarget(candidate);
-  if (lockGeneration !== generation || !checked || !isGameTargetSame(candidate, checked) || !isCurrentGameTarget(checked)) return null;
+  if (powerKey !== currentPowerKey() || lockGeneration !== generation || !checked ||
+      !isGameTargetSame(candidate, checked) || !isCurrentGameTarget(checked)) return null;
   return lockGameTarget(checked, reason);
 }

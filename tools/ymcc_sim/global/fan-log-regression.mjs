@@ -185,8 +185,18 @@ export function createFanLogFixture({ repoRoot = defaultRepo, handshake = UNAVAI
   }
   const product = load('src/bridge/fanHost.ts'), fanApi = load('src/bridge/fanApi.ts');
   const { NoIoHost } = load('tools/fixtures/fan_no_io_host.ts');
-  load('src/bridge/fanDiagnostics.ts').adoptFanDiagnosticLoggingState(true);
+  const setDetail = load('src/bridge/fanDiagnostics.ts').adoptFanDiagnosticLoggingState;
+  setDetail(true);
   const host = new NoIoHost(), wire = new fanApi.HttpFanApiAdapter('http://fan-log.invalid');
+  let countedCalls = 0, curveWrites = 0, handshakes = 0;
+  function callCounts() {
+    while (countedCalls < host.calls.length) {
+      const call = host.calls[countedCalls++];
+      if (call === 'enable' || call === 'preset') curveWrites++;
+      if (call === 'handshake') handshakes++;
+    }
+    return {curveWrites, handshakes};
+  }
   const inertState = host.getState.bind(host);
   host.handshake = async () => { host.calls.push('handshake'); return wire.handshake(); };
   host.getState = async () => {
@@ -223,11 +233,11 @@ export function createFanLogFixture({ repoRoot = defaultRepo, handshake = UNAVAI
     life, host, clock, diagnostics, violations, requests, api, wire,
     errorClass: fanApi.FanApiError,
     diagnosticsModule: load('src/bridge/fanDiagnostics.ts'),
+    setDetail,
     async explicitAttempt() { explicitRequests++; return clock.outcome(life.apply(CURVE)); },
     async failedStateRead() { failStateRead = true; const result = await clock.outcome(life.getState()); failStateRead = false; return result; },
     stats: () => ({ starts, stops, explicitRequests, alive: alive !== null, state: life.state,
-      curveWrites: host.calls.filter(call => call === 'enable' || call === 'preset').length,
-      handshakes: host.calls.filter(call => call === 'handshake').length, pendingTimers: clock.tasks.size }),
+      ...callCounts(), pendingTimers: clock.tasks.size }),
     sourceInputs: () => [...loaded.values()].sort((a, b) => a.path.localeCompare(b.path)),
     sourcesUnchanged: () => [...loaded.values()].every(item => sha256(fs.readFileSync(path.join(root, item.path), 'utf8')) === item.sha256),
   };

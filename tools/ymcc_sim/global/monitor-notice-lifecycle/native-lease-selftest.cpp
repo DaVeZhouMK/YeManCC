@@ -56,11 +56,17 @@ namespace ymcc::desktophud {struct CarrierTestAccess {
 using json=Json;
 #include "monitor_notice_log.h"
 static std::vector<Json> noticeDiagnosticReceipts;
-static void appendNativeLifecycleLog(const char* event,Json value){value["event"]=event;noticeDiagnosticReceipts.push_back(std::move(value));}
+static unsigned long long fixturePublication=11,fixtureRevocation=1;
+static bool advancePublicationAtReserveLog=false;
+static void appendNativeLifecycleLog(const char* event,Json value){
+ if(advancePublicationAtReserveLog&&value.value("stage",std::string{})=="native-reserved"){
+  advancePublicationAtReserveLog=false;++fixturePublication;
+ }
+ value["event"]=event;noticeDiagnosticReceipts.push_back(std::move(value));
+}
 #include "notice-log-helper.inc"
 static Carrier g_monitorNoticeCarrier;
 // Deterministic shared-power port; the projected IPC and Carrier are production code.
-static unsigned long long fixturePublication=11,fixtureRevocation=1;
 struct PowerWriteAdmissionRejected : std::runtime_error {using std::runtime_error::runtime_error;};
 class PowerPolicyWriteScope {
  unsigned long long publication,revocation;
@@ -173,6 +179,16 @@ int wmain(int argc,wchar_t** argv){
   bool retired=false,shape=false;try{nativeHandlers.at("monitorNotice.create")(create);}catch(const std::exception& e){retired=std::string(e.what()).find("lease retired or replaced")!=std::string::npos;}
   try{nativeHandlers.at("monitorNotice.retire")({{"hudId",1},{"nonce",a}});}catch(...){shape=true;}
   need(retired&&shape,"Exact main request admission was bypassed");
+  // Metadata alone does not revoke an installed owner, but cannot complete
+  // enrollment using an older reservation publication.
+  advancePublicationAtReserveLog=true;expired=false;
+  try{nativeHandlers.at("monitorNotice.reserve")(reserve);}catch(const PowerWriteAdmissionRejected&){expired=true;}
+  need(expired&&!advancePublicationAtReserveLog&&CarrierTestAccess::retired(g_monitorNoticeCarrier),
+       "Superseded reservation returned success or left its lease active");
+  auto fresh=reserve;fresh["powerPublicationRevision"]=fixturePublication;
+  const auto replacement=nativeHandlers.at("monitorNotice.reserve")(fresh)["leaseId"].get<unsigned long long>();
+  need(replacement==lease+2&&nativeHandlers.at("monitorNotice.retire")({{"leaseId",replacement},{"nonce",a}})["resourcesDestroyed"],
+       "Fresh reservation could not replace the exact retired lease");
  });
  }
 #endif

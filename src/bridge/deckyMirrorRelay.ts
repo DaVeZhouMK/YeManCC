@@ -4,6 +4,7 @@ import { validSteamObservation, type SteamRunningObservation } from '../../decky
 import type { MirrorSnapshot } from '../../decky-plugin/src/mirrorClient';
 import type { GameMirrorAdmission } from './deckyGameActions';import type { MirrorMutationContext } from './deckyFanActions';
 import type { PowerLifecycleState } from './api';
+import type { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 import type { ContinuousPerformanceReadStage, GameCustomDisplayReadStage } from './performanceSchedule';
 export interface MirrorControlAdmission {audioOptimization?:string;performance?:string;frames?:string;touchpads?:string;global?:string;monitor?:string;trainer?:string;}
@@ -12,7 +13,8 @@ export const mirrorPowerScope=(power:{generation:number;suspendSerial?:number;ob
   JSON.stringify([power.generation,power.suspendSerial,power.observedNotificationSequence]);
 export interface MirrorPeer { connection: string; runId: string; connected?: boolean; revision?: number; connectionRevision?:number; }
 export interface MirrorRequest extends MirrorPeer { request: { command: string; runId: string; id?: string; clientId?: string; [key: string]: unknown }; }
-export interface RelayMutationContext extends MirrorMutationContext { nativePeer?:{connection:string;runId:string;connectionRevision:number}; revision:number; gameIdentity?:string; gameAdmission?:GameMirrorAdmission; controlAdmission?:MirrorControlAdmission; }
+export type MirrorGameActionPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+export interface RelayMutationContext extends MirrorMutationContext { nativePeer?:{connection:string;runId:string;connectionRevision:number}; revision:number; gameIdentity?:string; gameAdmission?:GameMirrorAdmission; controlAdmission?:MirrorControlAdmission; gameActionPermit?:MirrorGameActionPermit; performancePowerPermit?:MirrorGameActionPermit; framePowerPermit?:MirrorGameActionPermit; globalControlPowerPermit?:MirrorGameActionPermit; }
 export type MirrorReadStage = 'audio'|'profile'|'power'|'powerSource'|'schedule'|'performance'|'topology'|'gyro'|'frames'|'touchpads'|'global'|'monitor'|'input';
 const invalidationSources=["audio","monitor","input","touchpads","frames","schedule","profile","game","power","fan","controller","steam","trainer","speed","lossless","action","unspecified","steam-observation","snapshot-request","peer-revision"] as const;
 export type MirrorInvalidationSource=typeof invalidationSources[number];
@@ -34,9 +36,29 @@ export interface RelayDeps {
   // Borrowed for this synchronous call; the observer owns any retained values.
   observeSteam?: (observation:Readonly<SteamRunningObservation>) => boolean;
   readMutationPower?: (load:()=>Promise<PowerLifecycleState>)=>Promise<PowerLifecycleState>;
-  execute?: (command:string,args:Record<string,unknown>,context:RelayMutationContext) => Promise<{saved:boolean;applied:boolean;pending?:boolean;notice:string}>;
+  captureMutationPowerPermit?:()=>MirrorGameActionPermit|null;
+  execute?: (command:string,args:Record<string,unknown>,context:RelayMutationContext) => Promise<MutationResult>;
 }
+type MutationResult = {saved:boolean;applied:boolean;pending?:boolean;notice:string};
+type MutationResponse = {type:'reply';runId:string;id?:string} &
+  ({ok:true;result:MutationResult;notice:string}|{ok:false;error:string});
+type MutationReceipt = {signature:string;response:Promise<MutationResponse>;powerPermit?:MirrorGameActionPermit|null};
+type RefusedProbe = {id:string;sourceEpoch:number;started:number};
+type RecoveryLease = {refusedProbe?:RefusedProbe};
+
 export class ReadOnlyMirrorRelay {
+  private async sendMutationReceipt(event: MirrorRequest, receipt: MutationReceipt) {
+    const response = await receipt.response;
+    if (!this.matches(event)) return;
+    if (response.ok && response.result.applied && receipt.powerPermit?.current() === false) {
+      const notice = '电源状态已变化，操作的当前应用状态待确认';
+      await this.deps.reply(event.connection, {
+        ...response, notice, result: {...response.result, applied:false, pending:true, notice},
+      }).catch(() => false);
+      return;
+    }
+    await this.deps.reply(event.connection, response).catch(() => false);
+  }
   private peer: MirrorPeer | null = null;
   private epoch = 0;
   private sourceEpoch = 0;
@@ -50,14 +72,17 @@ export class ReadOnlyMirrorRelay {
   private demandEpoch = 0;
   private queuedDemandEpoch: number | null = null;
   private stopObserve: (() => void) | null = null;
+  private changingObserver = false;
+  private deferredDemand = false;
+  private deferredProbe?:string;
   private cache: MirrorSnapshot | null = null;
   // Bounded receipts offered to this authenticated peer; never client-supplied source data.
-  private offeredSnapshots = new Map<number,{snapshot:MirrorSnapshot;pending:number;delivered:boolean}>();
+  private offeredSnapshots = new Map<number,{snapshot:MirrorSnapshot;pending:number;delivered:boolean;coversSubscription:boolean}>();
   private controlAdmissions = new WeakMap<MirrorSnapshot,MirrorControlAdmission>();
   private gameAdmissions = new WeakMap<MirrorSnapshot,GameMirrorAdmission>();
   private powerAdmissions = new WeakMap<MirrorSnapshot,string>();
   private recoveryTimer:ReturnType<typeof setTimeout>|null=null;
-  private recoveryLease:object|null=null;
+  private recoveryLease:RecoveryLease|null=null;
   private recoveryAttempt=0;
   private readFault=false;
   private freshReadRequested=false;
@@ -65,14 +90,16 @@ export class ReadOnlyMirrorRelay {
   private readTask: Promise<MirrorSnapshot | null> | null = null;
   private retireRead: (() => void) | null = null;
   private probeRead: {id:string;sourceEpoch:number;demandEpoch:number} | null = null;
+  private latestProbeId?:string;
+  private latestProbeStarted=0;
   private cacheSourceEpoch = -1;
   private deliveries = new Map<string,Promise<void>>();
   private pendingDisplay: {snapshot:MirrorSnapshot;sourceEpoch:number} | null = null;
-  private snapshotRetry: {snapshot:MirrorSnapshot;probeId?:string;timer:ReturnType<typeof setTimeout>} | null = null;
+  private snapshotRetry: {snapshot:MirrorSnapshot;probeId?:string;ordinary:boolean;timer:ReturnType<typeof setTimeout>} | null = null;
   private disposed = false;
   private mutationBusy = false;
   private mutationPower:{controller:AbortController;fan:boolean}|null=null;
-  private clients = new Map<string,{highest:number;receipts:Map<number,{signature:string;response:Promise<Record<string,unknown>>}>}>();
+  private clients = new Map<string,{highest:number;receipts:Map<number,MutationReceipt>}>();
   private clientRun = '';
   private transportRevision = -1;
   private readSequence = 0;
@@ -133,16 +160,30 @@ export class ReadOnlyMirrorRelay {
   private startObserving(): boolean {
     if (this.stopObserve) return true;
     const demandEpoch = this.demandEpoch;
-    try { this.stopObserve = this.deps.observe(source => { if (demandEpoch === this.demandEpoch) this.invalidate(source); }); return true; }
-    catch { this.detach(); return false; }
+    this.changingObserver=true;
+    try {
+      const stop=this.deps.observe(source => { if (demandEpoch === this.demandEpoch) this.invalidate(source); });
+      if(demandEpoch!==this.demandEpoch||this.disposed){stop();return false;}
+      this.stopObserve=stop;
+      return true;
+    } catch {
+      if(demandEpoch===this.demandEpoch)this.detach();
+      return false;
+    } finally {this.changingObserver=false;}
   }
   private stopObserving(): void {
     const stop = this.stopObserve; this.stopObserve = null;
-    try { stop?.(); } catch { /* Transport and recovery cleanup must still complete. */ }
+    if(!stop)return;
+    this.changingObserver=true;
+    try { stop(); } catch { /* Transport and recovery cleanup must still complete. */ }
+    finally {this.changingObserver=false;}
   }
   private pauseDemand(): void {
     this.snapshotDemandPaused = true;
-    if (this.requested || this.stopObserve) {
+    this.deferredProbe=undefined;
+    this.latestProbeId=undefined;
+    if (this.requested || this.stopObserve || this.changingObserver || this.deferredDemand) {
+      this.deferredDemand=false;
       this.revokeMutationPowerRead(true);
       this.requested = false; this.demandEpoch++; this.dirty = true; this.sourceEpoch++;
       this.pendingDisplay=null; this.deliveries.clear();
@@ -211,11 +252,14 @@ export class ReadOnlyMirrorRelay {
     const delays=[250,1000,3000,10000,30000];
     const delay=delays[Math.min(this.recoveryAttempt,delays.length-1)];
     this.recoveryAttempt=Math.min(this.recoveryAttempt+1,delays.length);
-    const epoch=this.epoch,demandEpoch=this.demandEpoch,lease={};this.recoveryLease=lease;
+    const epoch=this.epoch,demandEpoch=this.demandEpoch,lease:RecoveryLease={};this.recoveryLease=lease;
     this.recoveryTimer=(this.deps.schedule??setTimeout)(()=>{
       if(this.recoveryLease!==lease||epoch!==this.epoch||demandEpoch!==this.demandEpoch)return;
       this.recoveryTimer=null;this.recoveryLease=null;
-      if(this.requested&&!this.disposed&&!this.mutationBusy){this.dirty=true;void this.push();}
+      if(this.requested&&!this.disposed&&!this.mutationBusy){
+        this.dirty=true;void this.push();
+        if(lease.refusedProbe)this.replyAfterRecovery(lease.refusedProbe);
+      }
     },delay);
   }
   private detach(): void {
@@ -225,17 +269,35 @@ export class ReadOnlyMirrorRelay {
     this.epoch++; this.sourceEpoch++; this.demandEpoch++; this.stopObserving(); this.deliveries.clear(); this.offeredSnapshots.clear();
     this.pendingDisplay=null;
     this.activeReadChange=null;
+    // Release callers waiting on the old peer even if its owner IO stalls.
+    this.retireRead?.();
     this.retireRead=null;
     this.probeRead=null;
+    this.deferredDemand=false;
+    this.deferredProbe=undefined;
+    this.latestProbeId=undefined;
     this.firstDemandRead=true;this.freshReadRequested=false;this.deferredSnapshot=null;this.peer = null; this.cache = null; this.readTask = null; this.dirty = true; this.requested = false; this.snapshotDemandPaused = false; this.revision = 0;
   }
-  private snapshot(): Promise<MirrorSnapshot | null> {
+  private snapshot(probeId?:string): Promise<MirrorSnapshot | null> {
     if (!this.peer || this.disposed) return Promise.resolve(null);
     if (!this.dirty && this.cache) return Promise.resolve(this.cache);
+    // Publish the nonce before any owner can synchronously resend or replace it.
+    if(probeId&&probeId===this.latestProbeId&&(this.probeRead?.id!==probeId||this.probeRead.sourceEpoch!==this.sourceEpoch||this.probeRead.demandEpoch!==this.demandEpoch))
+      this.probeRead={id:probeId,sourceEpoch:this.sourceEpoch,demandEpoch:this.demandEpoch};
     if (this.readTask) return this.readTask;
     const epoch = this.epoch; const peer = this.peer;
     let unstable=false,reportRetriedRead=false,retired=false;
-    const retirement=new Promise<null>(resolve=>{this.retireRead=()=>{retired=true;resolve(null);};});
+    // Publish the shared task before invoking any owner. A synchronous
+    // replacement must never be overwritten when the original read returns.
+    let complete!:(value:MirrorSnapshot|null)=>void,fail!:(reason:unknown)=>void;
+    const result=new Promise<MirrorSnapshot|null>((resolve,reject)=>{
+      complete=resolve;fail=reject;
+      this.retireRead=()=>{retired=true;resolve(null);};
+    });
+    const task=result.finally(()=>{
+      if(this.readTask===task){this.readTask=null;this.retireRead=null;this.probeRead=null;if(unstable)this.recoverRead();}
+    });
+    this.readTask=task;
     const work = (async () => {
       const inlineLimit=3;
       let lastReadDemandEpoch=this.demandEpoch;
@@ -315,10 +377,8 @@ export class ReadOnlyMirrorRelay {
       unstable=true;
       return this.deferredView();
     })();
-    const task=Promise.race([work,retirement]).finally(() => {
-      if (this.readTask === task) {this.readTask=null;this.retireRead=null;this.probeRead=null;if(unstable)this.recoverRead();}
-    });
-    this.readTask = task; return task;
+    void work.then(complete,fail);
+    return task;
   }
   private sameSliderSource(previous:MirrorSnapshot|undefined,current:MirrorSnapshot,command:string):boolean {
     if(!previous || !previous.ready || !current.ready || previous.runId!==current.runId || previous.generation!==current.generation ||
@@ -327,6 +387,7 @@ export class ReadOnlyMirrorRelay {
     if(command==='fan.setChoice')return previous.actions?.fan===true && current.actions?.fan===true &&
       previous.fan.canToggle===true && current.fan.canToggle===true && same(previous.fan,current.fan);
     if(this.powerAdmissions.get(previous)!==this.powerAdmissions.get(current))return false;
+    if(command==='performance.setControls' && previous.performancePowerRevision!==current.performancePowerRevision)return false;
     const field=command==='performance.setControls'?'performance':command==='frame.setField'?'frames':null;
     if(!field || previous.actions?.[field]!==true || current.actions?.[field]!==true || !previous[field] || !current[field] || !same(previous[field],current[field]))return false;
     const source=this.controlAdmissions.get(previous)?.[field],fresh=this.controlAdmissions.get(current)?.[field];
@@ -355,18 +416,52 @@ export class ReadOnlyMirrorRelay {
     const retry=this.snapshotRetry;this.snapshotRetry=null;
     if(retry)(this.deps.cancel??clearTimeout)(retry.timer);
   }
+  private recoveredProbeCurrent({id,sourceEpoch,started}:RefusedProbe,delayMs=0):boolean {
+    if(sourceEpoch!==this.sourceEpoch||id!==this.latestProbeId)return false;
+    const elapsed=(this.deps.now??Date.now)()-started;
+    return elapsed>=0&&elapsed+delayMs<15000;
+  }
+  // A rejected unavailable reply lost its nonce, not its ordinary subscription.
+  // Join the recovery already in flight, or use its result if the refusal was late.
+  private replyAfterRecovery(refused:RefusedProbe):void {
+    const {id,sourceEpoch}=refused;
+    if(sourceEpoch!==this.sourceEpoch||id!==this.latestProbeId)return;
+    const send=(snapshot:MirrorSnapshot|null)=>{
+      if(!this.recoveredProbeCurrent(refused))return;
+      // A second fault may already have scheduled the next owner read.
+      // Carry only its nonce, never the failed payload or a new deadline.
+      if(this.recoveryLease){this.recoveryLease.refusedProbe=refused;return;}
+      if(snapshot?.provenance?.kind==='ymcc-native'&&this.stableSnapshotCurrent(snapshot,sourceEpoch))
+        void this.push(id,undefined,{snapshot,sourceEpoch,refused});
+    };
+    if(this.readTask)void this.readTask.then(send).catch(()=>{});
+    else send(this.cache);
+  }
   private retrySnapshotDelivery(snapshot:MirrorSnapshot,sourceEpoch:number,probeId?:string):void {
+    // Two openings can share a read while an intent keeps demand alive.
+    // A late refusal for the retired probe must not take the only resend.
     if(!this.stableSnapshotCurrent(snapshot,sourceEpoch))return;
     const prior=this.snapshotRetry;
-    if(prior?.snapshot===snapshot){if(probeId)prior.probeId=probeId;return;}
+    // A shared timer may already be nearly due. Only a new timer needs
+    // the full delay left in the opening's original response window.
+    const delayMs=250;
+    if(probeId&&!this.recoveredProbeCurrent({id:probeId,sourceEpoch,started:this.latestProbeStarted},
+      prior?.snapshot===snapshot?0:delayMs))return;
+    if(prior?.snapshot===snapshot){
+      if(probeId)prior.probeId=probeId;else prior.ordinary=true;
+      return;
+    }
     this.stopSnapshotRetry();
     // A rejected read-only payload gets one send on the current peer. Do not
     // rerun owners, reset the client deadline or retry an uncertain receipt.
-    const retry={snapshot,probeId,timer:(this.deps.schedule??setTimeout)(()=>{
+    const retry={snapshot,probeId,ordinary:!probeId,timer:(this.deps.schedule??setTimeout)(()=>{
       if(this.snapshotRetry!==retry)return;
       this.snapshotRetry=null;
-      void this.push(retry.probeId,undefined,{snapshot,sourceEpoch});
-    },250)};
+      // A delayed timer can outlive the opening. Check its original lease
+      // inside the delivery task, just as for a recovered read.
+      const refused=retry.probeId?{id:retry.probeId,sourceEpoch,started:this.latestProbeStarted}:undefined;
+      void this.push(retry.probeId,undefined,{snapshot,sourceEpoch,refused,ordinary:retry.ordinary});
+    },delayMs)};
     this.snapshotRetry=retry;
   }
   // The host may have assembled its view before the relay has accepted it.
@@ -403,7 +498,7 @@ export class ReadOnlyMirrorRelay {
     if(this.deliveries.size){this.pendingDisplay??={snapshot,sourceEpoch};return;}
     void this.push(undefined,{snapshot,sourceEpoch});
   }
-  private async push(probeId?:string,display?:{snapshot:MirrorSnapshot;sourceEpoch:number},retry?:{snapshot:MirrorSnapshot;sourceEpoch:number}): Promise<void> {
+  private async push(probeId?:string,display?:{snapshot:MirrorSnapshot;sourceEpoch:number},retry?:{snapshot:MirrorSnapshot;sourceEpoch:number;refused?:RefusedProbe;ordinary?:boolean}): Promise<void> {
     const peer = this.peer; const epoch = this.epoch, demandEpoch = this.demandEpoch;
     if (!peer || !this.requested) return;
     const retained=display??retry;
@@ -414,9 +509,7 @@ export class ReadOnlyMirrorRelay {
       // Both cached and never-stable sources share the one fault observation.
       snapshot=this.cache&&!this.dirty?this.cache:this.deferredView();
     }else {
-      const read=this.snapshot();
-      if(probeId&&read===this.readTask&&(this.probeRead?.id!==probeId||this.probeRead.sourceEpoch!==this.sourceEpoch||this.probeRead.demandEpoch!==demandEpoch))
-        this.probeRead={id:probeId,sourceEpoch:this.sourceEpoch,demandEpoch};
+      const read=this.snapshot(probeId);
       snapshot=await read;
       // A power edge can retire the old read while the same sidebar still
       // wants this probe. Join its replacement without sending a stale reply
@@ -425,7 +518,7 @@ export class ReadOnlyMirrorRelay {
       while(!snapshot&&probeId&&this.requested&&demandEpoch===this.demandEpoch&&epoch===this.epoch){
         const next=this.readTask;
         if(!next||next===previous)break;
-        if(this.probeRead?.sourceEpoch!==this.sourceEpoch||this.probeRead.demandEpoch!==demandEpoch)
+        if(probeId===this.latestProbeId&&(this.probeRead?.sourceEpoch!==this.sourceEpoch||this.probeRead.demandEpoch!==demandEpoch))
           this.probeRead={id:probeId,sourceEpoch:this.sourceEpoch,demandEpoch};
         previous=next;
         snapshot=await next;
@@ -441,6 +534,13 @@ export class ReadOnlyMirrorRelay {
     let delivery:Promise<void>;
     delivery = Promise.resolve().then(async () => {
       if (this.requested && demandEpoch === this.demandEpoch && epoch === this.epoch && this.matches(peer) && (!retained||this.stableSnapshotCurrent(snapshot,retained.sourceEpoch))) {
+        if(retry?.refused&&!this.recoveredProbeCurrent(retry.refused)){
+          // The nonce expired, but an independently refused subscription may
+          // still need this same snapshot. Reuse ordinary delivery coalescing.
+          if(retry.ordinary&&!this.offeredSnapshots.get(snapshot.revision)?.coversSubscription)
+            await this.push(undefined,undefined,{snapshot,sourceEpoch:retry.sourceEpoch});
+          return;
+        }
         // A source event can retire a settled read before this delivery runs.
         // Preserve the nonce, but only a current read can prove readiness.
         let outgoing=snapshot;
@@ -462,16 +562,25 @@ export class ReadOnlyMirrorRelay {
           }
           return;
         }
-        if(!offer){offer={snapshot:outgoing,pending:0,delivered:false};this.offeredSnapshots.set(outgoing.revision,offer);}
+        if(!offer){offer={snapshot:outgoing,pending:0,delivered:false,coversSubscription:false};this.offeredSnapshots.set(outgoing.revision,offer);}
         offer.pending++;
         while(this.offeredSnapshots.size>8)this.offeredSnapshots.delete(this.offeredSnapshots.keys().next().value!);
         const sourceEpoch=this.sourceEpoch;
+        const recovering=!!probeId&&!retry&&this.recoveryLease!==null;
         const sent=await this.deps.reply(peer.connection, { type: 'snapshot', runId: peer.runId, snapshot:outgoing, ...(probeId?{probeId}:{}) }).catch(() => undefined);
         offer.pending--;offer.delivered=offer.delivered||sent===true;
         if(sent===true){
+          // The client discards retired probe replies even if the broker
+          // accepted them. Only a live reply can replace a refused push.
+          if(!probeId||this.recoveredProbeCurrent({id:probeId,sourceEpoch,started:this.latestProbeStarted}))
+            offer.coversSubscription=true;
           const queued=this.snapshotRetry;
-          if(queued?.snapshot===outgoing&&(!queued.probeId||queued.probeId===probeId))this.stopSnapshotRetry();
-        }else if(sent===false&&!retry&&(probeId||!offer.delivered))this.retrySnapshotDelivery(outgoing,sourceEpoch,probeId);
+          if(offer.coversSubscription&&queued?.snapshot===outgoing&&(!queued.probeId||queued.probeId===probeId))this.stopSnapshotRetry();
+        }else if(sent===false&&!retry&&(probeId||!offer.coversSubscription)){
+          if(recovering&&probeId&&probeId===this.latestProbeId&&sourceEpoch===this.sourceEpoch){
+            this.replyAfterRecovery({id:probeId,sourceEpoch,started:this.latestProbeStarted});
+          }else this.retrySnapshotDelivery(outgoing,sourceEpoch,probeId);
+        }
         // Separate ordinary/probe deliveries may share this same snapshot. A
         // failed sibling cannot revoke a pending or successful delivery.
         if(!offer.delivered&&offer.pending===0&&this.offeredSnapshots.get(outgoing.revision)===offer)this.offeredSnapshots.delete(outgoing.revision);
@@ -498,17 +607,42 @@ export class ReadOnlyMirrorRelay {
     if (snapshotRequest) {
       const {subscribe,steam,probeId}=event.request;
       if(subscribe===false){this.pauseDemand();return;}
+      // Include synchronous observer setup and any deferred handoff in the
+      // original probe window. A duplicate must never extend that window.
+      const probeStarted=typeof probeId==='string'
+        ?probeId===this.latestProbeId?this.latestProbeStarted:(this.deps.now??Date.now)()
+        :0;
       if(steam!==undefined){
         if(!validSteamObservation(steam))return;
         try { if(this.deps.observeSteam?.(steam)) this.markSnapshotDirty('steam-observation'); }
         catch { return; }
       }
       if(probeId!==undefined&&(typeof probeId!=='string'||!/^probe:[A-Za-z0-9_-]{1,80}:\d{1,16}$/.test(probeId)))return;
+      // A later probe can start before a nested request resumes. Only the
+      // newest probe may claim the existing delivery retry.
+      if(typeof probeId==='string')this.deferredProbe=this.changingObserver?probeId:undefined;
+      // Consume borrowed Steam facts synchronously in arrival order. Only
+      // defer observer setup, and never retain a mutable peer across the wait.
+      if(this.changingObserver){
+        const demand=this.demandEpoch,owner=this.peer;
+        this.deferredDemand=true;
+        await Promise.resolve();
+        if(this.disposed||this.demandEpoch!==demand||this.peer!==owner)return;
+        if(probeId){
+          if(this.deferredProbe!==probeId)return;
+          this.deferredProbe=undefined;
+        }
+        this.deferredDemand=false;
+        if(this.requested&&!probeId)return;
+      }
       // HUD ready can resend the same nonce while its owner read is in flight.
       // A duplicate in the same source epoch must not retire that read.
       const sameProbe=probeId&&this.probeRead?.id===probeId&&this.probeRead.sourceEpoch===this.sourceEpoch&&this.probeRead.demandEpoch===this.demandEpoch;
       if(probeId&&!sameProbe)this.markSnapshotDirty('snapshot-request');
       if (!this.startObserving()) return;
+      if(typeof probeId==='string'&&probeId!==this.latestProbeId){
+        this.latestProbeId=probeId;this.latestProbeStarted=probeStarted;
+      }
       this.snapshotDemandPaused = false;
       const resumed=!this.requested;
       if(resumed){this.firstDemandRead=true;this.diagnostic('snapshot-demand',{subscribe:true,demandEpoch:this.demandEpoch});}
@@ -556,8 +690,7 @@ export class ReadOnlyMirrorRelay {
     const prior = client?.receipts.get(sequence);
     if (prior) {
       if (signature !== prior.signature) { await failure('请求编号已用于不同操作，未重放'); return; }
-      const response = await prior.response;
-      if (this.matches(event)) await this.deps.reply(event.connection,response).catch(() => false);
+      await this.sendMutationReceipt(event, prior);
       return;
     }
     if (client && sequence <= client.highest) { await failure('该操作已处理或过期，请重新读取状态'); return; }
@@ -570,10 +703,22 @@ export class ReadOnlyMirrorRelay {
     const demandEpoch=this.demandEpoch;
     const demandCurrent=()=>demandEpoch===this.demandEpoch&&!this.snapshotDemandPaused;
     if(!demandCurrent()){await failure('侧栏读取已暂停，请重新读取后操作');return;}
+    const field=(args as Record<string,unknown>).field;
+    const scopedGameAction=command==='game.setField'&&(field==='losslessScaling'||field==='trainer'||field==='speedFactor'||field==='profile');
+    const scopedPerformance = command === 'performance.setControls';
+    const scopedFrame = command === 'frame.setField';
+    const scopedGlobalControl = command === 'touchpad.setField' || command === 'monitor.setEnabled' ||
+      command === 'audioOptimization.setEnabled' || command === 'global.setField' ||
+      (command === 'game.setField' && (field === 'padPersona' || field === 'gyroEnabled' || field === 'gyroPreset'));
+    const requiresPowerPermit = scopedGameAction || scopedPerformance || scopedFrame || scopedGlobalControl;
+    const powerPermit = requiresPowerPermit ? this.deps.captureMutationPowerPermit?.() : undefined;
+    if (requiresPowerPermit && (!powerPermit || powerPermit.wire.powerScope[0] !== request.generation)) {
+      await failure('电源状态尚未就绪，请重新读取后操作');return;
+    }
     const peerRevision=this.transportRevision; const epoch=this.epoch,powerEpoch=this.powerEpoch; const snapshot = await this.snapshot();
     if (!this.matches(event) || epoch !== this.epoch) return;
     if(!demandCurrent()){await failure('侧栏读取已暂停，请重新读取后操作');return;}
-    if (powerEpoch!==this.powerEpoch) { await failure('状态已变化，请重新读取后操作'); return; }
+    if (powerEpoch!==this.powerEpoch || powerPermit&&!powerPermit.current()) { await failure('状态已变化，请重新读取后操作'); return; }
     if (!snapshot) return;
     const fanMutation = command === 'fan.setEnabled' || command === 'fan.setPreset' || command === 'fan.setChoice';
     const independentFan = fanMutation && snapshot.actions?.fan === true && snapshot.fan.canToggle === true;
@@ -596,8 +741,7 @@ export class ReadOnlyMirrorRelay {
     const raced = this.clients.get(clientId)?.receipts.get(sequence);
     if (raced) {
       if (signature !== raced.signature) { await failure('请求编号已用于不同操作，未重放'); return; }
-      const response = await raced.response;
-      if (this.matches(event)) await this.deps.reply(event.connection,response).catch(() => false);
+      await this.sendMutationReceipt(event, raced);
       return;
     }
     if (this.mutationBusy) { await failure('已有镜像操作正在执行，请稍候'); return; }
@@ -610,6 +754,7 @@ export class ReadOnlyMirrorRelay {
       // A coalesced suspend can keep the generation while retiring the public
       // admission. Fan requests keep their dedicated power checks above.
       if(!fanMutation&&powerEpoch!==this.powerEpoch)throw new Error('MIRROR_POWER_SCOPE_CHANGED');
+      if(powerPermit&&!powerPermit.current())throw new Error('MIRROR_POWER_SCOPE_CHANGED');
     };
     const powerAdmission=this.powerAdmissions.get(snapshot);
     const readPower:RelayMutationContext['readPower']=load=>{
@@ -624,12 +769,15 @@ export class ReadOnlyMirrorRelay {
     };
     this.mutationPower = {controller:mutationPower,fan:fanMutation};
     this.mutationBusy = true; client.highest = sequence;
-    const receipt = Promise.resolve().then(async () => {
+    const response = Promise.resolve().then(async (): Promise<MutationResponse> => {
       try {
         if(!demandCurrent())return {type:'reply',runId:event.runId,id:request.id,ok:false,error:'侧栏读取已暂停，请重新读取后操作'};
         checkpoint();
         const result = await this.deps.execute!(command,structuredClone(args) as Record<string,unknown>,
-          {generation:snapshot.generation,revision:snapshot.revision,gameIdentity:command === 'performance.setControls'||command === 'game.setField'||command === 'frame.setField'||command === 'global.setField' ? snapshot.game?.identity??'' : undefined,gameAdmission:command === 'game.setField' ? this.gameAdmissions.get(snapshot) : undefined,controlAdmission:this.controlAdmissions.get(snapshot),nativePeer,checkpoint,readPower});
+          {generation:snapshot.generation,revision:snapshot.revision,gameIdentity:command === 'performance.setControls'||command === 'game.setField'||command === 'frame.setField'||command === 'global.setField' ? snapshot.game?.identity??'' : undefined,gameAdmission:command === 'game.setField' ? this.gameAdmissions.get(snapshot) : undefined,controlAdmission:this.controlAdmissions.get(snapshot),nativePeer,checkpoint,readPower,gameActionPermit:scopedGameAction ? powerPermit ?? undefined : undefined,
+            performancePowerPermit:scopedPerformance ? powerPermit ?? undefined : undefined,
+            framePowerPermit:scopedFrame ? powerPermit ?? undefined : undefined,
+            globalControlPowerPermit:scopedGlobalControl ? powerPermit ?? undefined : undefined});
         return {type:'reply',runId:event.runId,id:request.id,ok:true,result,notice:result.notice};
       } catch(error) {
         const sourceChanged=['GAME_MIRROR_SOURCE_CHANGED','PERFORMANCE_MIRROR_SOURCE_CHANGED','FRAME_MIRROR_SOURCE_CHANGED'].includes(String((error as {message?:unknown})?.message));
@@ -645,11 +793,11 @@ export class ReadOnlyMirrorRelay {
         if (!this.disposed && this.peer) this.invalidateFresh();
       }
     });
-    client.receipts.set(sequence,{signature,response:receipt});
+    const receipt = {signature, response, powerPermit};
+    client.receipts.set(sequence, receipt);
     // Keep a high-water mark after evicting old completed outcomes, so they cannot replay.
     if (client.receipts.size > 32) client.receipts.delete(client.receipts.keys().next().value!);
-    const response = await receipt;
-    if (this.matches(event)) await this.deps.reply(event.connection,response).catch(() => false);
+    await this.sendMutationReceipt(event, receipt);
   }
   dispose(): void { this.disposed = true; this.detach(); }
 }

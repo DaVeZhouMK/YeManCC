@@ -1,14 +1,35 @@
 // Offline native parser and actual high-frequency recorder; no hardware reads.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-const root=process.cwd(),task=path.resolve(process.env.YMCC_GPU_MEMORY_EVIDENCE_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/amd-vram-three-machine-20261016'),out=task+'/evidence';fs.mkdirSync(out,{recursive:true});
-// Regenerate the current native parser/publisher fixture; a retained historical
-// generated file must not silently test a different production revision.
-const parserOut=task+'/parser';fs.mkdirSync(parserOut,{recursive:true});
-const generation=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs'],{cwd:root,env:{...process.env,YMCC_MONITOR_MEMORY_OUT:parserOut},windowsHide:true,encoding:'utf8',timeout:30000,maxBuffer:3e6});
-assert.equal(generation.status,0,generation.stdout+generation.stderr);
-const main=fs.readFileSync('native/main.cpp','utf8'),generated=fs.readFileSync(parserOut+'/memory-publication.cpp','utf8'),prefix=generated.slice(0,generated.indexOf('int main(int argc,char**argv)'));
-const sig='static void monitorRecordDetailedSnapshot(long long nowMs,unsigned long long pollTime,unsigned long long periodMs,bool periodKnown,bool readable,bool healthy,const ymcc::monitorgpu::Device* selectedGpu,const NativeMonitorHw& hw){',start=main.indexOf(sig),end=main.indexOf('\n// Fan lifecycle evidence',start);assert(start>=0&&end>start);const hook=main.slice(start,end);
+import {fileURLToPath} from 'node:url';
+import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
+import {createHash} from 'node:crypto';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+import {compileMonitorObject} from './ymcc_sim/global/monitor-input/compile-output.mjs';
+
+export function runGpuMemoryEvidence(requested){
+return withHwinfoFixtureOutput(requested,'gpu-memory-evidence',(task,env)=>{
+assert.equal(fs.readdirSync(task).length,0,'GPU evidence directory must be empty');
+env=bootFixtureChildEnvironment(task,env);
+const root=process.cwd(),out=path.join(task,'evidence');
+fs.mkdirSync(out);
+const digest=data=>createHash('sha256').update(data).digest('hex');
+const inputs=['native/main.cpp','native/monitor_detail_log.h','native/monitor_gpu_memory_evidence.h','native/monitor_presented_target.h',
+ 'tools/monitor_memory_publication_selftest.mjs','tools/monitor_gpu_memory_evidence_selftest.mjs',
+ 'tools/fixtures/hwinfo_fixture_output.mjs','tools/fixtures/monitor_workspace_msvc.mjs',
+ 'tools/ymcc_sim/global/monitor-input/compile-output.mjs','tools/boot_modes_fixture/harness.mjs'];
+const snapshot=()=>Object.fromEntries(inputs.map(file=>[file,digest(fs.readFileSync(file))]));
+const pins=snapshot();
+const generation=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs','--emit-source'],
+ {cwd:root,env,windowsHide:true,encoding:'utf8',timeout:30000,maxBuffer:3e6});
+assert.ifError(generation.error);
+assert.equal(generation.status,0,generation.stderr);
+const main=fs.readFileSync('native/main.cpp','utf8'),generated=generation.stdout;
+assert.equal(digest(main),pins['native/main.cpp']);
+const marker='int main(int argc,char**argv)';
+assert.equal(generated.split(marker).length,2,'Expected exactly one parser test entry');
+const prefix=generated.slice(0,generated.indexOf(marker));
+const start=main.indexOf('static void monitorRecordDetailedSnapshot(',main.indexOf('struct MonitorDetailSnapshotCapture {')),end=main.indexOf('\n// Fan lifecycle evidence',start);assert(start>=0&&end>start);const hook=main.slice(start,end);
 const stateStart=main.indexOf('struct MonitorSnapshotState {'),stateEnd=main.indexOf('\n};',stateStart);assert(stateStart>=0&&stateEnd>stateStart);
 const state=main.slice(stateStart,stateEnd+3);
 const captureStart=main.indexOf('struct MonitorDetailSnapshotCapture {');assert(captureStart>0&&captureStart<start);
@@ -20,6 +41,14 @@ const harness=String.raw`
 #include "${root}/native/monitor_snapshot_contract.h"
 #include <mutex>
 #include "${root}/native/monitor_gpu_memory_evidence.h"
+#include "${root}/native/sleep_power_state.h"
+#include "${root}/native/sleep_fact_log_record.h"
+static ymcc::sleeppower::SharedPowerV1 currentPower=[]{
+ ymcc::sleeppower::SharedPowerV1 p;p.generation=1;p.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return p;
+}();
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p){
+ return ymcc::sleeppower::samePowerRevocation(p,currentPower);
+}
 static bool failEvidenceAllocation=false;static bool countEvidenceAllocations=false;static std::size_t evidenceAllocations=0;
 void* operator new(std::size_t n){if(failEvidenceAllocation){failEvidenceAllocation=false;throw std::bad_alloc();}if(countEvidenceAllocations)++evidenceAllocations;if(auto* p=std::malloc(n?n:1))return p;throw std::bad_alloc();}
 void operator delete(void* p)noexcept{std::free(p);}void operator delete(void* p,std::size_t)noexcept{std::free(p);}
@@ -49,6 +78,7 @@ static unsigned long long nativeMonitorSessionId(){return 1;}
 __CAPTURE__
 static MonitorDetailSnapshotCapture monitorSnapshotRecordForDetail(long long now,unsigned pid,json counters){
  ++cacheReads;
+ g_monitorSnapshot.collectionPower=currentPower;
  g_monitorSnapshot.valid=detailCache.value("available",false);
  g_monitorSnapshot.generation=detailCache.value("generation",0ULL);g_monitorSnapshot.seq=detailCache.value("seq",0ULL);
  g_monitorSnapshot.collectedAt=detailCache.value("collectedAt",0LL);g_monitorSnapshot.heartbeatAt=detailCache.value("heartbeatAt",0LL);
@@ -191,14 +221,29 @@ int main(int argc,char**argv){assert(argc==2);json checks=json::array(),examples
 
  }
  detailCache={{"schema",1},{"available",true},{"collectedAt",1700000000000LL},{"session",1},{"generation",1},{"seq",1},{"top",rawTop(hw).dump()},{"fps",nullptr}};
- monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw);
+ const auto power=currentPower;
+ hw.fpsSensorIndex=1;hw.fps=120;hw.displayedSensorIndex=2;hw.displayedFps=0;
+ strcpy_s(hw.fpsTargetCaption.data(),hw.fpsTargetCaption.size(),"PresentMon [private_title.BIN]");
+ strcpy_s(hw.displayedTargetCaption.data(),hw.displayedTargetCaption.size(),"PresentMon [private_launcher.exe]");
+ const auto record=[&]{monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw,true,L"private_title.bin","not-requested",power);};
+ record();
  check("detail gate off returns before copying cache or scheduling work",cacheReads==0&&jobs.empty()&&saved.empty());
- detailOn=true;monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw);
+ detailOn=true;++currentPower.generation;record();
+ check("revoked collection does not copy or queue diagnostic data",cacheReads==0&&jobs.empty()&&saved.empty());
+ currentPower=power;record();
  check("enabled evidence uses the existing asynchronous queue",cacheReads==1&&jobs.size()==1&&saved.empty());
- for(unsigned i=0;i<100;++i)monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw);
+ for(unsigned i=0;i<100;++i)record();
  check("same-second retries do not copy or serialize diagnostic evidence",cacheReads==1&&jobs.size()==1);
  auto job=std::move(jobs.front());jobs.clear();job();const auto row=json::parse(saved.back());
  check("actual recorder routes memory proof to the high-frequency record",row["event"]=="monitor-data-snapshot"&&row["lane"]=="high-frequency"&&row["gpuMemoryEvidence"]==e);
+ const auto& fpsEvidence=row.at("hwinfoFpsEvidence");
+ const auto& selected=fpsEvidence.at("selectedRowsV1");
+ check("FPS evidence separates matching bin from foreign exe and distinguishes zero",
+    selected["gameIsBin"]==true&&fpsEvidence["presented"]=="usable-row"&&fpsEvidence["displayed"]=="foreign-target"&&
+    selected["presented"]["captionKind"]=="bin"&&selected["presented"]["atLeastOneFps"]==true&&
+    selected["displayed"]["captionKind"]=="exe"&&selected["displayed"]["atLeastOneFps"]==false);
+ check("FPS evidence omits captions and stays outside the uniform cache",
+    saved.back().find("private_")==std::string::npos&&!row.at("snapshot").contains("hwinfoFpsEvidence"));
  check("actual recorder attaches zero eligible temperature candidates only to detail",row["cpuTemperatureCandidateEvidence"]["eligible"]==0&&row["cpuTemperatureCandidateEvidence"]["selectedTemperatureValid"]==false&&!json::parse(row["snapshot"]["top"].get<std::string>()).contains("cpuTemperatureCandidateEvidence"));
  check("detail reports selected GPU temperature separately from other admitted groups",row["gpuTemperatureEvidence"]["selectedGpuPresent"]==true&&row["gpuTemperatureEvidence"]["selectedGpuTemperatureValid"]==false&&row["gpuTemperatureEvidence"]["otherGpuGroupsWithTemperature"]==0);
  const auto splitGpu=capture({{"GPU Power","W",60,1},{"GPU Temperature","C",53,2,1}});
@@ -209,14 +254,55 @@ int main(int argc,char**argv){assert(argc==2);json checks=json::array(),examples
  check("evidence and full record remain well inside existing byte caps",e.dump().size()<2048&&saved.back().size()+1<=32768);
  check("logging never calls another capacity reader",row["gpuMemoryEvidence"]["capacityQueried"]==false&&row["gpuMemoryEvidence"]["source"]=="existing-hwinfo-row-pass");
  detailTick=2000;detailCache["collectedAt"]=1700000001000LL;
- monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw);
+ record();
  auto replacedJob=std::move(jobs.front());jobs.clear();replacedJob();
  check("a replaced unified cache cannot receive another iteration's memory evidence",json::parse(saved.back())["gpuMemoryEvidence"]["omitted"]==true);
+ check("a replaced cache never inherits another game's FPS evidence",!json::parse(saved.back()).contains("hwinfoFpsEvidence"));
  check("a replaced cache cannot receive another iteration's temperature evidence",json::parse(saved.back())["cpuTemperatureCandidateEvidence"]["reason"]=="snapshot-replaced-before-diagnostic"&&json::parse(saved.back())["gpuTemperatureEvidence"]["reason"]=="snapshot-replaced-before-diagnostic");
  auto defaultHw=capture(amd,false);defaultHw.gpuReadings.retainMemoryEvidence([](uint32_t){return ymcc::monitormemory::D3DMemory{};});
  check("missing same-group D3D evidence stays unknown",ymcc::monitordetail::gpuMemoryEvidence(defaultHw.gpuReadings.best(),true,defaultHw.gpuReadings)["d3dDedicatedUsedMb"].is_null());
  json result={{"ok",failures==0},{"checks",checks},{"examples",examples},{"recordBytes",saved.back().size()+1},{"evidenceBytes",e.dump().size()},{"hardwareReads",false},{"newThreads",false},{"newPollingTimers",false}};std::ofstream(argv[1])<<result.dump(2);std::cout<<"GPU memory diagnostic: "<<checks.size()<<" checks, "<<failures<<" failed\n";return failures?2:0;
 }
 `;
-fs.writeFileSync(out+'/evidence.cpp',prefix+harness+'\n'+directCapture+'\n'+hook+'\n'+tests);fs.writeFileSync(out+'/build.cmd',calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 "${out}/evidence.cpp" /Fo"${out}/evidence.obj" /Fe"${out}/evidence.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/evidence.exe" "${task}/EVIDENCE-RESULT.json"\r\nexit /b %errorlevel%\r\n`);
-const run=spawnSync('cmd.exe',['/d','/c',out+'/build.cmd'],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:3e6});fs.writeFileSync(out+'/BUILD.log',(run.stdout||'')+(run.stderr||''));console.log(((run.stdout||'')+(run.stderr||'')).slice(-4500));if(run.status!==0)process.exitCode=2;
+const cpp=path.join(out,'evidence.cpp'),resultFile=path.join(task,'EVIDENCE-RESULT.json');
+const body=prefix+harness+'\n'+directCapture+'\n'+hook+'\n'+tests;
+fs.writeFileSync(cpp,body,{flag:'wx'});
+const started=performance.now();
+let log='';
+try{
+ const linkObject=compileMonitorObject(out,'evidence',(objectFile,scratchEnv)=>{
+  const {vc,env:compilerEnv}=monitorWorkspaceMsvc(scratchEnv.TEMP);
+  const built=spawnSync(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/W4','/I'+root+'/native','/I'+root+'/deps/json',
+   cpp,'/Fo'+objectFile,'/Fe'+path.join(out,'evidence.exe')],
+   {cwd:out,env:compilerEnv,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:3e6});
+  log=(built.stdout??'')+(built.stderr??'');
+  assert.ifError(built.error);
+  assert.equal(built.status,0,log.slice(-4500));
+  return built;
+ });
+ const remaining=Math.floor(45000-(performance.now()-started));
+ assert(remaining>0,'GPU evidence compile exhausted the run budget');
+ const run=spawnSync(path.join(out,'evidence.exe'),[resultFile],{cwd:out,env,windowsHide:true,timeout:remaining,encoding:'utf8',maxBuffer:3e6});
+ log+=(run.stdout??'')+(run.stderr??'');
+ assert.ifError(run.error);
+ assert.equal(run.status,0,log.slice(-4500));
+ const raw=fs.readFileSync(resultFile);
+ const result=JSON.parse(raw);
+ assert(result.ok===true&&Array.isArray(result.checks)&&result.checks.length&&result.checks.every(c=>c.ok===true));
+ assert(result.hardwareReads===false&&result.newThreads===false&&result.newPollingTimers===false);
+ assert.deepEqual(snapshot(),pins,'GPU fixture inputs changed during execution');
+ assert.equal(digest(fs.readFileSync(cpp)),digest(body));
+ if(requested)fs.writeFileSync(path.join(out,'binding.json'),JSON.stringify({
+  pins,generatedSha256:digest(body),resultSha256:digest(raw),linkObject
+ })+'\n',{flag:'wx'});
+ console.log('GPU memory diagnostic:',result.checks.length,'checks; reclaimed object bytes:',linkObject.bytes);
+ return result;
+}finally{
+ fs.writeFileSync(path.join(out,'BUILD.log'),log,{flag:'wx'});
+}
+});
+}
+if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ assert.equal(process.argv.length,2,'Use YMCC_GPU_MEMORY_EVIDENCE_OUT for a fresh explicit output');
+ runGpuMemoryEvidence(process.env.YMCC_GPU_MEMORY_EVIDENCE_OUT);
+}

@@ -7,12 +7,18 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
 import { performance } from 'node:perf_hooks';
+import {importBootMemoryModule,launchBootBrowser,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
 const root = process.cwd(), req = createRequire(path.join(root, 'package.json'));
 const { build } = req('esbuild'), { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
-const out = path.resolve(root, '../../../Build/Tasks/YMCC-Steam-HUD-Probe/templates-tdp-content-20261010/performance');
-fs.mkdirSync(out, { recursive: true });
+const output=process.env.YMCC_MONITOR_CPU_OUT;
+assert(output?.trim(),'Set YMCC_MONITOR_CPU_OUT to a fresh simulator directory');
 const seconds = Number(process.env.YMCC_CPU_SECONDS || 20), rounds = Number(process.env.YMCC_CPU_ROUNDS || 2);
 assert(seconds >= 15 && rounds >= 2, 'Acceptance needs >=15 seconds and >=2 repeats; do not lower for a passing result');
+await withBrowserFixtureOutput(output,async out=>{
+const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR;
+assert(runtime,'Set YMCC_UI_BROWSER_MODULE_DIR to the workspace browser tools node_modules directory');
+const {chromium}=createRequire(path.join(runtime,'_monitor-perf.cjs'))('playwright');
 const budget = { nodeMapAndSerializeP95Ms: 1, browserWholeProcessSingleCorePercent: 1, displayIntervalMs: 1000 };
 const workloads = [
   { id: 'idle', label: 'Static common HUD baseline', fields: 'default', cores: 16, frames: 24, period: 0 },
@@ -80,10 +86,8 @@ const bundle = await build({ stdin: { resolveDir: root, loader: 'ts', contents: 
     });
   } }] });
 const html = '<!doctype html><meta charset="utf-8"><title>OFFLINE CPU gate — fixture only</title><style>body{background:#263042;margin:0;padding:20px}'+styles.join('\n')+'</style><div id="app"></div><script>'+bundle.outputFiles[0].text.replaceAll('</script','<\\/script')+'</script>';
-fs.writeFileSync(path.join(out,'cpu-fixture.html'),html);
 const nodeBundle = await build({stdin:{loader:'ts',resolveDir:root,contents:`export * from './src/bridge/monitorHudModel.ts'`},bundle:true,platform:'node',format:'esm',write:false});
-const modelFile=path.join(out,'cpu-model.mjs');fs.writeFileSync(modelFile,nodeBundle.outputFiles[0].text);
-const model=await import('file:///'+modelFile.replaceAll('\\','/'));
+const model=await importBootMemoryModule('cpu-model',nodeBundle.outputFiles[0].contents);
 const snapshot={schema:1,session:1,generation:1,seq:1,hwDown:false,top:{ts:100000,tdpW:28.4,tempC:65,cpuUsage:43,freqMhz:4350,gpuPowerW:112,gpuClockMhz:2480,hasBattery:true,batteryPercent:76,chargeW:-32,remainMin:94,hwDown:false},fps:{ts:100000,fps:117,fps1:89,gpu:86}};
 const nodeResults=[];
 for(const workload of ['uniform-map-serialize','fixture-3-fields','fixture-15-fields-16cores','fixture-29-fields-128cores-120frames']){
@@ -99,14 +103,13 @@ for(const workload of ['uniform-map-serialize','fixture-3-fields','fixture-15-fi
  const percentile=(a,p)=>a.slice().sort((a,b)=>a-b)[Math.ceil(a.length*p)-1];
  nodeResults.push({workload,samples:100*perBatch,samplesPerBatch:perBatch,packetBytes:bytes,cpuMsPerSample:(delta.user+delta.system)/1000/(100*perBatch),cpuBatchP95MsPerSample:percentile(batchCpu,.95),wallBatchP95MsPerSample:percentile(batchWall,.95),elapsedMs:elapsed});
 }
-const runtime='C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const {chromium}=createRequire(path.join(runtime,'_monitor-perf.cjs'))('playwright');
 const server=createServer((req,res)=>{res.setHeader('Content-Type','text/html;charset=utf-8');res.end(html)});
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const url='http://127.0.0.1:'+server.address().port+'/',browserResults=[],errors=[],discardedSamples=[];
-let browser,report;
+let browserRun,report;
 try{
- browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+ browserRun=await launchBootBrowser(()=>chromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});
+ const {browser}=browserRun;
  const context=await browser.newContext({viewport:{width:1920,height:1080}}),child=await context.newPage(),owner=await context.newPage();
  for(const page of [owner,child])page.on('pageerror',e=>errors.push(e.message));
  await child.goto(url+'?role=child');await owner.goto(url+'?role=owner');
@@ -142,14 +145,15 @@ try{
   else assert.equal(sent,0);
   const row={round,workload:w.id,label:w.label,elapsedMs:ms,inputs:statsAfter.inputs-statsBefore.inputs,sent,received,totalCpuMs,totalCpuMsPerSecond:totalCpuMs/(ms/1000),totalSingleCorePercent:totalCpuMs/ms*100,rendererSingleCorePercent:rendererCpuMs/ms*100,taskMsPerSecond:(after.taskSeconds-before.taskSeconds)*1000/(ms/1000),perProcess};
   browserResults.push(row);console.log(JSON.stringify(row));
-  if(round===1)await child.screenshot({path:path.join(out,'cpu-'+w.id+'.png'),fullPage:true});
+  if(round===1)writeBootFixtureFile(out,'cpu-'+w.id+'.png',await child.screenshot({type:'png',fullPage:true}));
  }
  assert.equal(errors.length,0,errors.join('\n'));
  const idle=Math.max(...browserResults.filter(r=>r.workload==='idle').map(r=>r.totalSingleCorePercent));
  report={suite:'Offline YMCC HUD low-CPU gate',date:'2026-10-10',budget,accepted:nodeResults.every(r=>r.cpuBatchP95MsPerSample<=budget.nodeMapAndSerializeP95Ms&&r.wallBatchP95MsPerSample<=budget.nodeMapAndSerializeP95Ms)&&browserResults.every(r=>r.totalSingleCorePercent<=budget.browserWholeProcessSingleCorePercent),environment:{os:os.platform(),cpu:os.cpus()[0].model,logicalCpuCount:os.cpus().length,browser:await browser.version(),viewport:'1920x1080',secondsPerSample:seconds,rounds},nodeResults,browserResults,idleMaxSingleCorePercent:idle,scope:'Synthetic dynamic source with production latest-only gate, real BroadcastChannel transport, bounded packet admission and production Vue HUD. Node uniform mapping uses an in-memory real-schema snapshot. CPU includes all processes of our own headless browser, not the user desktop. NOT real hardware acquisition/native WebView2/Steam/Decky/2077 end-to-end acceptance.',discardedSamples,actualUnifiedHardwareCpuAcceptance:false,actualGameCpuAcceptance:false,counters:'CDP SystemInfo.getProcessInfo cumulative CPU seconds delta, summed across all browser processes. Percent = CPU delta / wall delta * 100, single-core equivalent; NOT divided by logical core count. CDP TaskDuration is supplemental. Node p95 is across 5000-sample batches (larger batches mitigate coarse Windows CPU counters); not a single-sample p95.',errors};
- fs.writeFileSync(path.join(out,'CPU-PERFORMANCE.json'),JSON.stringify(report,null,2));
+ writeBootFixtureFile(out,'CPU-PERFORMANCE.json',JSON.stringify(report,null,2));
  console.log(JSON.stringify({accepted:report.accepted,reportPath:path.join(out,'CPU-PERFORMANCE.json'),nodeResults},null,2));
  assert(report.accepted,'Hard low-CPU gate failed; do not loosen it or claim acceptance');
  await owner.evaluate(()=>window.__cpuStop());await child.evaluate(()=>window.__cpuStop());
-}catch(e){fs.writeFileSync(path.join(out,'CPU-PERFORMANCE-FAILED.json'),JSON.stringify({error:String(e),budget,nodeResults,browserResults,discardedSamples,errors,accepted:false},null,2));throw e;}
-finally{if(browser)await browser.close();await new Promise(r=>server.close(r));}
+}catch(e){writeBootFixtureFile(out,'CPU-PERFORMANCE-FAILED.json',JSON.stringify({error:String(e),budget,nodeResults,browserResults,discardedSamples,errors,accepted:false},null,2));throw e;}
+finally{try{await browserRun?.close();}finally{await new Promise(r=>server.close(r));}}
+});

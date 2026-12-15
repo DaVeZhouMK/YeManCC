@@ -660,9 +660,11 @@ public:
         // A historical capture deadline cannot hide a newer removal/update.
         out.boundary_=mainReadTailPort().nowFileTime();
         if(!out.boundary_||out.boundary_<receipt.birth)return out;
+        out.primaryFrom_=mainReadTailPort().localSecond(receipt.birth);
+        out.primaryThrough_=mainReadTailPort().localSecond(out.boundary_);
         auto primary=std::make_shared<ymcc::sleepsteam::NativePrimaryProcessInventory>(
             ymcc::sleepsteam::nativePrimaryProcessInventoryText(*out.consoleSource_->observation.bytes,
-                mainReadTailPort().localSecond(receipt.birth),mainReadTailPort().localSecond(out.boundary_)));
+                out.primaryFrom_,out.primaryThrough_));
         out.primary_=primary;
         if(!current()||!primary->complete)return out;
         out.sourcesComplete_=true;

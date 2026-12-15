@@ -33,7 +33,35 @@ struct SP_DEVINFO_DATA{DWORD cbSize=0;DEVINST DevInst=0;};
 struct SP_DEVICE_INTERFACE_DATA{DWORD cbSize=0;DWORD index=0;};
 struct SP_DEVICE_INTERFACE_DETAIL_DATA_W{DWORD cbSize;wchar_t DevicePath[1];};
 struct HIDD_ATTRIBUTES{DWORD Size=0;USHORT VendorID=0,ProductID=0;};
-struct HIDP_CAPS{USAGE UsagePage=0,Usage=0;};
+struct HIDP_CAPS{USAGE UsagePage=0,Usage=0;USHORT InputReportByteLength=0;};
+struct RAWINPUT { struct { struct { DWORD dwSizeHid,dwCount; BYTE bRawData[1]; } hid; } data; };
+// This identity fixture observes devices without a raw report. Never simulate a successful publication.
+namespace ymcc::neptune_source {
+inline bool collection(unsigned vid,unsigned pid,unsigned page,unsigned usage){
+    return vid==0x28DE && pid==0x1205 && page==0xFFFF && usage==1;
+}
+inline bool chassis(){return false;}
+inline bool localUsb(DEVINST){return false;}
+struct Sample { unsigned publication{},pad{}; ULONGLONG tick{},power{},topology{},identity{},revision{}; };
+inline std::mutex gate;
+inline bool ambiguous=false;
+inline HANDLE source=nullptr;
+inline std::string sourcePath;
+inline Sample latest;
+inline ULONGLONG revision=0;
+inline std::atomic<ULONGLONG> publishedRevision{0};
+}
+namespace ymcc::neptune_input {
+struct Decoded { unsigned input{}; explicit operator bool()const{return false;} };
+inline Decoded decodeWindowsInput(const BYTE*,UINT,UINT){throw std::logic_error("unexpected Neptune packet");}
+inline unsigned standardGamepad(unsigned){throw std::logic_error("unexpected Neptune conversion");}
+}
+namespace ymcc::sleeppower {
+inline bool capturePowerObservation(bool(*)(),unsigned&){throw std::logic_error("unexpected power capture");}
+}
+inline bool readSharedSystemPower(){return false;}
+inline ULONGLONG currentPowerGeneration(){return 0;}
+inline std::atomic<unsigned> g_xinputTopologyEpoch{0},g_xinputSlotIdentityEpoch{0};
 struct GUID{};static GUID kYeManGuidDeviceInterfaceHid;
 enum class YmccFamily{Unknown,LenovoLegionGo,Other};
 struct MachineIdentity{YmccFamily family=YmccFamily::LenovoLegionGo;std::string deviceClass="HandheldCompanion.Devices.LegionGoTablet";};
@@ -116,6 +144,6 @@ static std::array<std::atomic<unsigned>,2> g_gpSelectedGenerationRejects{};
 template<class A,class B>void legionMotionSelectedIdentityChanging(const A&,const B&){++memory::selectedTransitions;}
 template<class A>bool msiDinputObservePhysicalXinputReturn(const A&,ULONGLONG){++memory::msiNotifications;return false;}
 template<class A>void msiForegroundIsolationObserveNative(const A&){++memory::msiNotifications;}
-template<class A>void msiNativeForegroundObserveSource(const A&,std::uint64_t){++memory::msiNotifications;}
+template<class A>void msiNativeForegroundObserveSource(const A&,std::uint64_t,bool){++memory::msiNotifications;}
 
 template<class Identity>static void hidHideLogPhysicalIdentityObservation(const Identity&,std::uint64_t,bool,const char*){} // Existing fixture logging effect boundary.

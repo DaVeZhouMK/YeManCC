@@ -27,9 +27,11 @@ export function createMonitorControlFeed(port: ControlFeedPorts) {
   let lease: Lease | null = null;
   const send = (command: string, args: object) => { void port.invoke(command, args).catch(() => {}); };
   const currentLease = (own: Lease) => lease === own && own.key === sharedPowerOperationKey(port.current());
-  async function confirm(command: string, args: object, current: () => boolean): Promise<boolean> {
+  async function confirm(command: string, args: () => object | undefined, current: () => boolean): Promise<boolean> {
     for (let attempt = 0; attempt < 2 && current(); ++attempt) {
-      try { if (await port.invoke(command, args) === true) return true; } catch { /* Retry only while current. */ }
+      const request = args();
+      if (!request) return false;
+      try { if (await port.invoke(command, request) === true) return true; } catch { /* Retry only while current. */ }
     }
     return false;
   }
@@ -41,11 +43,15 @@ export function createMonitorControlFeed(port: ControlFeedPorts) {
   function register(own: Lease) {
     const state=port.current();
     if(own.key!==sharedPowerOperationKey(state))return;
-    const powerPublicationRevision=state?.publicationRevision;
     own.registering = true;
     own.registrationRetryAt = port.monotonicNow() + own.registrationDelay;
     own.registrationDelay = Math.min(own.registrationDelay * 2, CONTROL_FEED_MAX_REGISTRATION_RETRY_MS);
-    void confirm('monitor.controlFeed.set', { nonce: own.nonce, enabled: true, scope: own.scope, powerPublicationRevision },
+    void confirm('monitor.controlFeed.set', () => {
+      // A publication can advance while this same-scope registration waits for its reply.
+      const live = port.current();
+      if (sharedPowerOperationKey(live) !== own.key) return;
+      return { nonce: own.nonce, enabled: true, scope: own.scope, powerPublicationRevision: live?.publicationRevision };
+    },
       () => currentLease(own) && !own.registered).then(ok => {
       if (!currentLease(own)) return;
       own.registering = false;
@@ -108,7 +114,7 @@ export function createMonitorControlFeed(port: ControlFeedPorts) {
     current.registered = true;
     current.lastPacketAt = port.monotonicNow();
     let usable = false;
-    void confirm('monitor.controlFeed.ack', { nonce: current.nonce, observedAt: at }, () => currentLease(current)).then(ok => {
+    void confirm('monitor.controlFeed.ack', () => ({ nonce: current.nonce, observedAt: at }), () => currentLease(current)).then(ok => {
       if (!currentLease(current)) return;
       if (ok && usable) current.silenceDelay = CONTROL_FEED_SILENCE_MS;
       if (!ok && packet.snapshot === null && at >= current.observedAt) repair(current);

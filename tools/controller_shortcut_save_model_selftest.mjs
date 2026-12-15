@@ -1,6 +1,15 @@
 // Exercises production normalization, validation, field-preserving storage and merge helpers.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {createHash} from 'node:crypto';
-const root=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(root,'package.json')),out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerShortcutFullAudit-20261031/model');fs.mkdirSync(out,{recursive:true});
+import {withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+const requested=process.argv[2];
+assert(process.argv.length===2||(process.argv.length===3&&requested.trim()&&!requested.startsWith('--')),
+ 'Expected an optional simulator output directory');
+if(requested===undefined)run();
+else withFreshFixtureOutput(requested,run);
+function run(out){
+const save=(name,value)=>{if(out)writeBootFixtureFile(out,name,JSON.stringify(value,null,2));};
+const root=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(root,'package.json'));
 const bundle=require('esbuild').buildSync({stdin:{contents:"export * from './src/bridge/controllerShortcutRules';export * from './src/bridge/controllerShortcutStorage';export * from './src/bridge/bootModeSharedShortcuts';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text;const module={exports:{}};new Function('module','exports','require',bundle)(module,module.exports,require);const p=module.exports;
 const checks=[],failures=[];function check(ok,name,details){checks.push({name,pass:!!ok});if(!ok)failures.push({name,details})}const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b),clone=structuredClone;
 const actions=p.CONTROLLER_SHORTCUT_ACTIONS.filter(a=>a.available),defaults=p.NATIVE_DEFAULT_SHORTCUTS.map(d=>p.nativeDefaultRule(d.defaultKey));
@@ -49,4 +58,5 @@ for(const mode of ['once','toggle']){const rule={...sequenceRule,params:{...sequ
 for(const [name,patch] of [['empty',{steps:[]}],['wait only',{steps:[{delayMs:2000}]}],['zero hold',{steps:[{...chord('KeyS'),holdMs:0}]}],['hold too short',{steps:[{...chord('KeyS'),holdMs:39}]}],['hold too long',{steps:[{...chord('KeyS'),holdMs:2001}]}],['unknown key',{steps:[chord('KeyUnknown')]}],['duplicate chord key',{steps:[chord('KeyS','KeyS')]}],['wait too long',{steps:[chord('KeyS'),{delayMs:60001}]}],['repeat too large',{repeatCount:101}],['unknown mode',{mode:'forever'}],['too many steps',{steps:Array.from({length:33},()=>chord('KeyS'))}]])check(p.validateControllerShortcutRules([{...sequenceRule,params:{key:'KeyS',keySequence:JSON.stringify({...sequence,...patch})}}],catalog).length>0,'invalid keyboard sequence rejects '+name);
 check(p.validateControllerShortcutRules([{...sequenceRule,trigger:'repeat',params:{key:'KeyS',keySequence:JSON.stringify({...sequence,mode:'toggle'})}}],catalog).length>0,'loop output cannot be toggled by every repeat frame');
 
-const report={pass:!failures.length,defaultCount:defaults.length,visibleActionCount:actions.length,variantCount:positive.length,checks,failures,sourceHashes:Object.fromEntries(sourceFiles.map(f=>[f,createHash('sha256').update(fs.readFileSync(path.join(root,f))).digest('hex')])),productionSettingsWritten:false};fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify(report,null,2));fs.writeFileSync(path.join(out,'POSITIVE-VARIANTS.json'),JSON.stringify(positive,null,2));console.log(JSON.stringify({checks:checks.length,defaults:defaults.length,visibleActions:actions.length,positiveVariants:positive.length,failures:failures.length,examples:failures.slice(0,12)},null,2));assert.equal(failures.length,0,'Production save model audit failed');
+const report={pass:!failures.length,defaultCount:defaults.length,visibleActionCount:actions.length,variantCount:positive.length,checks,failures,sourceHashes:Object.fromEntries(sourceFiles.map(f=>[f,createHash('sha256').update(fs.readFileSync(path.join(root,f))).digest('hex')])),productionSettingsWritten:false};save('ACCEPTANCE.json',report);save('POSITIVE-VARIANTS.json',positive);console.log(JSON.stringify({checks:checks.length,defaults:defaults.length,visibleActions:actions.length,positiveVariants:positive.length,failures:failures.length,examples:failures.slice(0,12)},null,2));assert.equal(failures.length,0,'Production save model audit failed');
+}

@@ -3,8 +3,10 @@
 运行：
 
 ```powershell
-node tools/controller_axis_calibration_delivery_selftest.mjs --out "D:/验证输出/校对投递"
+node tools/controller_axis_calibration_delivery_selftest.mjs --out "G:/YeManCC-Work/Testing/YMCC/Evidence/校对投递"
 ```
+
+输出路径必须是 `G:/YeManCC-Work` 内尚不存在的绝对路径。编译和运行使用本轮目录保存临时文件。实际结果符合预期且源码复核通过后，夹具删除 `delivery.obj`，在 `summary.json` 的 `removedBuildFiles` 中记录相对路径、字节数和 SHA-256。原始结果、日志和依赖图供后续复核。
 
 测试从当前 `native/controller_axis_calibration_runtime.h` 提取实际 `observe`、`tick`、来源校验、轴心会话及 Apply 通知语句，并从 `native/main.cpp` 提取实际 `gamepadSerialPostOwnedEvent` 和 `WM_GAMEPAD_SERIAL_EVENT` 消费分支。
 

@@ -85,13 +85,17 @@ export function hasBlockingFanTransition(remote: FanState): boolean {
     || remote.powerState === 'Resuming' || remote.powerOperationStatus === 'pending'
     || remote.powerOperationStatus === 'executing';
 }
-export function awaitsPublicFanResumeGrant(remote: FanState, generation: number): boolean {
+export function supersededPublicFanResumeAttempt(remote: FanState, generation: number): number | undefined {
   return generation > 0 && remote.powerOperationGeneration === generation && remote.resumePhaseGeneration === generation
     && typeof remote.powerOperationAttempt === 'number' && Number.isSafeInteger(remote.powerOperationAttempt) && remote.powerOperationAttempt > 0
-    && remote.resumeAwaitingPublicGrant === true && remote.powerOperationStatus === 'superseded'
+    && remote.powerOperationStatus === 'superseded'
     && remote.powerOperationOutcome === 'public-power-superseded' && remote.state === 'AwaitingControl'
     && remote.resumePhase === 'AwaitingControl' && remote.powerState === 'On' && remote.controlAccepting === false
-    && remote.unknownState === false && remote.hcCloseCleanupPending === false && remote.closeCalled === false;
+    && remote.unknownState === false && remote.hcCloseCleanupPending === false && remote.closeCalled === false
+    ? remote.powerOperationAttempt : undefined;
+}
+export function awaitsPublicFanResumeGrant(remote: FanState, generation: number): boolean {
+  return remote.resumeAwaitingPublicGrant === true && supersededPublicFanResumeAttempt(remote, generation) !== undefined;
 }
 export function hasFailedFanOperation(remote: FanState, generation: number): boolean {
   // Explicit OFF cancels that older resume; it is not a fault preventing a

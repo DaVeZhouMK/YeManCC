@@ -1,6 +1,10 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {bootFixtureChildEnvironment,createFixtureCaseScratch} from '../../boot_modes_fixture/harness.mjs';
+import {validateRadialHostOutput} from './radial-host-tool-scope/index.mjs';
 import {getControllerCoordinatorPipeAdapters,CASE_SPECS} from './controller-coordinator-pipe/adapter.mjs';
 import {getGpuMemoryAdapters} from './gpu-memory-signals/adapter.mjs';
 import {getSignalAdapters} from './signal-adapters.mjs';
@@ -50,6 +54,22 @@ test('native radial tools are scoped, both selected runtime guards and the devel
  calls=0;hostCalls=0;const blocked=register({selectedIds:guarded,readRadialTools:read});assert.equal(calls,1);assert.equal(hostCalls,1);
  for(const id of guarded){const row=blocked.find(r=>r.id===id);assert.equal(row.blockedReason,declared.blockedReason);assert.deepEqual(row.artifactInputs,[]);assert(!row.inputRegistrationDeferred);}
  for(const id of hosts){const row=blocked.find(r=>r.id===id);assert.equal(row.blockedReason,hostTools.blockedReason);assert.deepEqual(row.artifactInputs,[]);assert(!row.inputRegistrationDeferred);}
+});
+test('radial Host CLI rejects implicit, out-of-workspace and occupied outputs before tool admission',t=>{
+ const scratch=createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace');
+ t.after(()=>scratch.remove());
+ const output=path.join(scratch.root,'radial.json'),bundle=output+'.bundle.cjs';
+ const run=args=>spawnSync(process.execPath,[path.join(repo,'tools/radial_host_selftest.mjs'),...args],{
+  cwd:scratch.root,env:bootFixtureChildEnvironment(scratch.root),encoding:'utf8',windowsHide:true,timeout:5000,
+ });
+ const reject=(args,reason)=>{const child=run(args);assert.equal(child.status,1,child.stderr);assert.match(child.stderr,reason);};
+ reject([],/RADIAL_HOST_EXPLICIT_JSON_OUTPUT_REQUIRED/);
+ reject(['G:/outside-radial.json'],/must be inside/);
+ assert.equal(validateRadialHostOutput(output),output);
+ fs.writeFileSync(bundle,'existing owner',{flag:'wx'});
+ reject([output],/RADIAL_HOST_FRESH_OUTPUT_REQUIRED/);
+ assert.deepEqual(fs.readdirSync(scratch.root),[path.basename(bundle)]);
+ assert.equal(fs.readFileSync(bundle,'utf8'),'existing owner');
 });
 test('malformed scope selectors cannot silently bypass registration input gates',()=>{
  for(const selectedIds of [null,'name',[1],['']]){

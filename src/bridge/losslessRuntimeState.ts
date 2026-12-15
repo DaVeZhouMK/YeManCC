@@ -27,7 +27,7 @@ export class LosslessStateOwner {
   private flight:{work:Promise<LosslessRuntimeReceipt>;retire:()=>void;retired:()=>boolean}|null=null;
   private epoch=0;private lastObservedAt=0;
   private listeners=new Set<()=>void>();
-  constructor(private detect:()=>Promise<LosslessRuntimeReceipt>,private canRead=()=>true){}
+  constructor(private detect:(retired:()=>boolean)=>Promise<LosslessRuntimeReceipt>,private canRead=()=>true){}
   get revision(){return this.epoch;}
   subscribe(cb:()=>void){this.listeners.add(cb);return ()=>{this.listeners.delete(cb);};}
   private changed(){for(const cb of [...this.listeners]){try{cb();}catch{}}}
@@ -41,7 +41,12 @@ export class LosslessStateOwner {
   accept(value:LosslessRuntimeReceipt){if(!this.storeObservation(value))return;this.epoch++;this.changed();}
   invalidate(retire=false){
     this.epoch++;this.document=null;
-    if(retire&&this.flight){const old=this.flight;this.flight=null;old.retire();}
+    if(retire)this.retireRead();
+  }
+  retireRead(){
+    const old=this.flight;
+    this.flight=null;
+    old?.retire();
   }
   async refresh():Promise<void>{
     const previous=this.document;
@@ -61,7 +66,7 @@ export class LosslessStateOwner {
     const retired=new Promise<LosslessRuntimeReceipt>(resolve=>{retire=()=>{retiredLocally=true;resolve(invalidatedObservation);};});
     const work=Promise.race([retired,Promise.resolve().then(async()=>{
       if(retiredLocally||!this.canRead())return invalidatedObservation;
-      const value=await this.detect();
+      const value=await this.detect(()=>retiredLocally);
       if(retiredLocally||!this.canRead())return invalidatedObservation;
       if(epoch===this.epoch&&value!==invalidatedObservation)this.storeObservation(value);
       return this.document??invalidatedObservation;
@@ -73,10 +78,11 @@ export class LosslessStateOwner {
 let consumers=0,gamePresent=false,suspended=true,resident=0;
 let observedScope:PowerScope|null=null;
 let observedAdmissionRevision=0;
-const owner=new LosslessStateOwner(async()=>{
+const owner=new LosslessStateOwner(async retired=>{
   const powerAtRead=watchPowerRevision;
   const configurationAtRead=configurationRevision;
   const value=await losslessRuntime.detect();
+  if(retired())return invalidatedObservation;
   if(!resident)return value.reason==='power-not-ready'?invalidatedObservation:value;
   const power=getSharedPowerLifecycle();
   if(!isSharedPowerLifecycleAdmitted(power)||!power)return invalidatedObservation;
@@ -90,13 +96,14 @@ const owner=new LosslessStateOwner(async()=>{
   ]);
   if(order===0&&powerAtRead===watchPowerRevision&&configurationAtRead===configurationRevision)recoverWatch(power);
   return order===0?value:invalidatedObservation;
-},()=>{
+},canReadRuntime);
+function canReadRuntime():boolean {
   // Before the resident owner mounts, direct discovery is guarded by Native.
   if(!resident)return true;
   const power=getSharedPowerLifecycle();
   return !suspended&&!!observedScope&&!!power&&isSharedPowerLifecycleAdmitted(power)&&
     (power.admissionRevision??0)===observedAdmissionRevision&&compareScope(scopeOf(power),observedScope)===0;
-});
+}
 let configured='',configurationRevision=0,watchPowerRevision=0,configuring=Promise.resolve();
 let watchRecoveryRevision=-1,desiredWatch='';
 let watchReply:{controller:AbortController;readyConfirmed:boolean}|null=null;
@@ -163,17 +170,11 @@ export function startLosslessRuntimeOwner():()=>void {
   let pending:RuntimeEvent|null=null;
   let readmissionFloor=0;
   let deniedRevision:number|undefined,ambiguousRevision:number|undefined;
-  let verification:{again:boolean}|null=null;
+  let verification:{again:boolean;publication:number|undefined}|null=null;
   let lastVerificationHint=-1;
-  const forward=(value:RuntimeEvent)=>{
-    if(value.powerPublicationRevision!==ambiguousRevision){owner.accept(value);return;}
-    // Native readback can restore the exact denied stamp. Such a push cannot
-    // identify which side of the denial observed it; use it only as demand.
-    const hint=value.observedAt??0;
-    if(hint<=lastVerificationHint||(!gamePresent&&!consumers))return;
-    lastVerificationHint=hint;
-    if(verification){verification.again=true;return;}
-    const work=verification={again:false};
+  const verifyObservation=()=>{
+    const publication=getSharedPowerLifecycle()?.publicationRevision;
+    const work=verification={again:false,publication};
     const run=async()=>{
       do{
         work.again=false;
@@ -182,6 +183,16 @@ export function startLosslessRuntimeOwner():()=>void {
       if(verification===work)verification=null;
     };
     void run();
+  };
+  const forward=(value:RuntimeEvent)=>{
+    if(value.powerPublicationRevision!==ambiguousRevision){owner.accept(value);return;}
+    // Native readback can restore the exact denied stamp. Such a push cannot
+    // identify which side of the denial observed it; use it only as demand.
+    const hint=value.observedAt??0;
+    if(hint<=lastVerificationHint||(!gamePresent&&!consumers))return;
+    lastVerificationHint=hint;
+    if(verification){verification.again=true;return;}
+    verifyObservation();
   };
   residentStops=[()=>{verification=null;},on<RuntimeEvent>('lossless.runtime',value=>{
       if(!hasPowerScope(value)||!Number.isSafeInteger(value.powerPublicationRevision)||value.powerPublicationRevision<0)return;
@@ -216,6 +227,11 @@ export function startLosslessRuntimeOwner():()=>void {
         // An unchanged OFF is already a safe cleanup, even at a new boundary.
         if(watchRetry!==null||(watchReply!==null&&!held&&(gamePresent||consumers>0))){cancelWatchRetry();configured='';}
         owner.invalidate(true);configure();
+      }else if(!held&&verification&&verification.publication!==snapshot.publicationRevision){
+        // A new Ready can satisfy the outstanding verification on its own.
+        verification=null;
+        owner.retireRead();
+        if(gamePresent||consumers>0)verifyObservation();
       }
       if(pending){
         const order=compareScope(pending,next);
@@ -225,7 +241,7 @@ export function startLosslessRuntimeOwner():()=>void {
           if(value.powerPublicationRevision>=readmissionFloor)forward(value);
         }
       }
-    },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:recoverWatch})];
+    },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true,onReadyRecheck:recoverWatch})];
   requestSharedPowerLifecycleReconcile('lossless-runtime-owner');
   configure();}
   let stopped=false;
@@ -235,10 +251,21 @@ export function retainLosslessObservation():()=>void {
   consumers++;owner.invalidate();configure();let ended=false;
   return ()=>{if(ended)return;ended=true;consumers=Math.max(0,consumers-1);configure();};
 }
-export const readLosslessRuntime=()=>owner.read();
+export async function readLosslessRuntime():Promise<LosslessRuntimeReceipt> {
+  const powerRevision=watchPowerRevision, hadResident=resident>0;
+  const value=await owner.read();
+  // All consumers, including direct profile/runtime reads, share this fence.
+  // Neither a cached Promise nor same-scope readmission renews an old receipt.
+  return powerRevision===watchPowerRevision&&hadResident===(resident>0)&&canReadRuntime()
+    ?value:invalidatedObservation;
+}
 // All consumers reuse the same YMCC observation; never interpret UIA/config as liveness.
 export async function readLosslessProgram():Promise<LosslessProgramState> {
+  const powerRevision=watchPowerRevision, hadResident=resident>0;
   const value=await readLosslessRuntime();
+  // Cached reads also cross an await before reaching the program consumer.
+  if(powerRevision!==watchPowerRevision||hadResident!==(resident>0)||!canReadRuntime())
+    return {known:false,running:false};
   return {known:value.known,running:value.known&&value.running};
 }
 export const losslessRuntimeRevision=()=>owner.revision;

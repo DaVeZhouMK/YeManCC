@@ -15,6 +15,7 @@ export interface GameProfileAutoMemoryDeps {
   powerReady: () => boolean;
   ready: () => boolean;
   admissionKey: () => string;
+  publicationRevision?: () => number | undefined;
   load: (admit: () => boolean, signal: AbortSignal) => Promise<GameCustomConfig>;
   subscribeConfig: (listener: (config: GameCustomConfig) => void) => () => void;
   subscribeGame: (listener: () => void) => () => void;
@@ -31,7 +32,7 @@ const LOST_WRITE_HINT_RECHECK_MS = [1000, 2000, 4000] as const;
 /** Duplicate observations never create or rewrite a profile. */
 export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
   type Candidate = { target: GameCustomProfileTarget; name: string; key: string; admission: string; lifetime: number; optInEpoch: number; controller: AbortController };
-  type ConfigRead = { lifetime: number; generation: number; revision: number; powerScope: string; controller: AbortController; started: boolean; rechecked: boolean };
+  type ConfigRead = { lifetime: number; generation: number; revision: number; powerScope: string; publication: number | undefined; controller: AbortController; started: boolean; rechecked: boolean };
   type ConfigReadConfirmation = { read: ConfigRead; cancel?: () => void };
   type WriteDebt = { ticket: number; checks: number };
   type Attempt = { key: string; failedIn?: string; debt?: WriteDebt };
@@ -39,6 +40,7 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
   type WriteProbe = { debt: WriteDebt; controller: AbortController; timer?: ReturnType<typeof setTimeout> };
   let active = false, lifetime = 0, enabled = false, configGeneration = -1;
   let excluded = new Set<string>();
+  let confirmedEntries: GameCustomConfig['entries'] = {};
   let observed = '', handled: Attempt | null = null, loading: ConfigRead | null = null;
   let pending: Candidate | null = null, inFlight: Candidate | null = null;
   let restoreDebt: RestoreDebt | null = null;
@@ -54,13 +56,15 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
     const target = targetFor(game);
     return target ? JSON.stringify(target) : '';
   };
-  const admitted = (candidate: Candidate) => !candidate.controller.signal.aborted && active && lifetime === candidate.lifetime && enabled && candidate.optInEpoch === optInEpoch &&
-    !excluded.has(candidate.target.exe) && deps.ready() && candidate.admission === deps.admissionKey() &&
-    configGeneration === candidate.target.generation && deps.generation() === candidate.target.generation &&
-    keyFor(deps.game()) === candidate.key;
-  const configReadCurrent = (read: ConfigRead) => !read.controller.signal.aborted && active && read.lifetime === lifetime &&
+  const ownsProfile = (candidate: Candidate) => active && lifetime === candidate.lifetime && enabled && candidate.optInEpoch === optInEpoch &&
+    !excluded.has(candidate.target.exe) && configGeneration === candidate.target.generation &&
+    deps.generation() === candidate.target.generation && keyFor(deps.game()) === candidate.key;
+  const admitted = (candidate: Candidate) => ownsProfile(candidate) && !candidate.controller.signal.aborted &&
+    deps.ready() && candidate.admission === deps.admissionKey();
+  const configReadScopeCurrent = (read: ConfigRead) => !read.controller.signal.aborted && active && read.lifetime === lifetime &&
     read.generation === deps.generation() && read.revision === configRevision &&
     deps.powerReady() && read.powerScope === deps.admissionKey();
+  const configReadCurrent = (read: ConfigRead) => configReadScopeCurrent(read) && read.publication === deps.publicationRevision?.();
   function cancelReadConfirmation() {
     const confirmation = readConfirmation;
     readConfirmation = null;
@@ -86,7 +90,7 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
       handled?.failedIn === deps.admissionKey() && handled?.key === JSON.stringify(target) ? handled.debt : undefined;
   }
   function currentWriteDebt(): WriteDebt | undefined {
-    if (!loading && readDebt && readDebt.ticket > Math.max(settledThrough, readRetriedThrough) && configReadCurrent(readDebt.read))
+    if (!loading && readDebt && readDebt.ticket > Math.max(settledThrough, readRetriedThrough) && configReadScopeCurrent(readDebt.read))
       return readDebt;
     const debt = currentCreateDebt();
     return debt && debt.ticket > Math.max(settledThrough, createRetriedThrough) ? debt : undefined;
@@ -137,7 +141,7 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
     if (!active) return;
     // Native cannot issue a newer ticket while the previous write is running.
     // A terminal hint can only request a fresh scoped read, once per ticket.
-    if (readDebt && !configReadCurrent(readDebt.read)) readDebt = null;
+    if (readDebt && !configReadScopeCurrent(readDebt.read)) readDebt = null;
     if (!loading && readDebt && readDebt.ticket <= settledThrough && readDebt.ticket > readRetriedThrough) {
       readRetriedThrough = readDebt.ticket;
       readDebt = null;
@@ -159,8 +163,13 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
         const admit = () => admitted(candidate);
         let restore = restoreDebt?.key === candidate.key ? restoreDebt : null;
         if (!restore) {
+          const revisionAtCreate = configRevision;
           const created = await deps.create(candidate.target, candidate.name, { automatic: true, admit, signal: candidate.controller.signal });
-          if (created && admit()) {
+          const confirmed = confirmedEntries[candidate.target.exe];
+          // A later publication can retire the profile before the create receipt arrives.
+          const stillEnabled = !!confirmed && confirmed.enabled !== false;
+          if (created && ownsProfile(candidate) &&
+              (stillEnabled || (configRevision === revisionAtCreate && admit()))) {
             restore = restoreDebt = { key: candidate.key, exe: candidate.target.exe };
           }
         }
@@ -195,9 +204,12 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
   function observe() {
     if (!active) return;
     // Ready can reopen the same public scope. It cannot renew an old operation.
-    if (loading && !configReadCurrent(loading)) retireConfigRead();
+    if (loading && !configReadCurrent(loading)) {
+      // A known write ticket retains its settlement budget across publication changes.
+      if (readDebt?.read !== loading || !configReadScopeCurrent(loading)) retireConfigRead();
+    }
     if (readConfirmation && !configReadCurrent(readConfirmation.read)) cancelReadConfirmation();
-    if (readDebt && !configReadCurrent(readDebt.read)) readDebt = null;
+    if (readDebt && !configReadScopeCurrent(readDebt.read)) readDebt = null;
     if (inFlight && !inFlight.controller.signal.aborted && !admitted(inFlight)) {
       handled = null;
       inFlight.controller.abort();
@@ -218,6 +230,7 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
   }
   function accept(config: GameCustomConfig) {
     ++configRevision;
+    confirmedEntries = config.entries;
     cancelReadConfirmation();
     const raw = config.autoMemoryExcluded;
     const next = config.autoMemory === true && (raw === undefined || Array.isArray(raw));
@@ -231,7 +244,8 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
   function reload(canConfirm = true): void {
     if (loading || readDebt || readConfirmation || !active || !deps.powerReady()) return;
     const read: ConfigRead = { lifetime, generation: deps.generation(), revision: configRevision,
-      powerScope: deps.admissionKey(), controller: new AbortController(), started: false, rechecked: false };
+      powerScope: deps.admissionKey(), publication: deps.publicationRevision?.(),
+      controller: new AbortController(), started: false, rechecked: false };
     loading = read;
     const admit = () => configReadCurrent(read);
     let readFailed = false;
@@ -270,6 +284,7 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
     start() {
       if (active) return;
       active = true; ++lifetime; configGeneration = -1; enabled = false; observed = ''; handled = null;
+      confirmedEntries = {};
       settledThrough = readRetriedThrough = createRetriedThrough = 0;
       stops = [deps.subscribeConfig(accept), deps.subscribeGame(observe), deps.subscribeReady(observe, () => {
         if (configGeneration === deps.generation()) return;
@@ -287,6 +302,7 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
     stop() {
       active = false; ++lifetime; pending = null;
       restoreDebt = null;
+      confirmedEntries = {};
       retireConfigRead();
       cancelWriteProbe();
       inFlight?.controller.abort();
@@ -305,6 +321,7 @@ const autoMemory = createGameProfileAutoMemory({
     const power = getSharedPowerLifecycle();
     return JSON.stringify([power?.generation, power?.observedNotificationSequence, power?.suspendSerial, power?.admissionRevision]);
   },
+  publicationRevision: () => getSharedPowerLifecycle()?.publicationRevision,
   load: (admit, signal) => loadGameCustomConfig('read-only', { requireReady: true, displayCurrent: admit, signal, forAutoMemory:true }),
   subscribeConfig: onGameCustomConfigChanged,
   subscribeWriteSettled: onGameCustomWriteSettled,
@@ -313,7 +330,7 @@ const autoMemory = createGameProfileAutoMemory({
   subscribeGame: listener => subscribePolicyGameStatus(listener),
   subscribeReady: (listener, onReadyRecheck) => {
     const stops = [subscribeGameTargetReadiness(listener),
-      onSharedPowerLifecycle(listener, { observeNotificationSequence: true, observeSuspendSerial: true, onReadyRecheck })];
+      onSharedPowerLifecycle(listener, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true, onReadyRecheck })];
     return () => { for (const stop of stops) stop(); };
   },
   create: createGameCustomProfile,

@@ -11,7 +11,7 @@ $D = Get-SimDefaults
 $testPowerShell = Join-Path $PSHOME 'pwsh.exe'
 if(-not (Test-Path -LiteralPath $testPowerShell -PathType Leaf)){throw 'This test suite requires the current PowerShell 7 runtime'}
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'regressions' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = New-SimSuiteOutputDirectory $OutDir
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $script:Cases = New-Object System.Collections.ArrayList
 # 注意：函数名不得用 R（PS 内置别名 r -> Invoke-History，别名优先于函数，会静默空转）
@@ -21,8 +21,7 @@ function Check-R([string]$id, [string]$name, [bool]$ok, [string]$actual) {
 }
 function Stub([int]$Port, [string]$State) {
   $log = Join-Path $OutDir "stub-$State-$stamp.jsonl"
-  if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
-  $p = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', (Join-Path $testsDir 'stub_host.ps1'), '-Port', "$Port", '-State', $State, '-LogPath', $log) -PassThru -WindowStyle Hidden
+  $p = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', ('"{0}"' -f (Join-Path $testsDir 'stub_host.ps1')), '-Port', "$Port", '-State', $State, '-LogPath', ('"{0}"' -f $log)) -PassThru -WindowStyle Hidden
   Start-Sleep -Milliseconds 1500
   return [ordered]@{ proc = $p; log = $log; port = $Port; alive = (-not $p.HasExited) }
 }
@@ -140,7 +139,7 @@ $verdict = if ($failed.Count -eq 0 -and -not $fakeGreen) { 'PASS' } else { 'FAIL
 $report = [ordered]@{ at = (Get-Date).ToString('o'); cases = @($script:Cases); failed = $failed.Count; expectedCases = $expectedCases; fakeGreen = [bool]$fakeGreen; verdict = $verdict
   note = 'R1–R10 永久回归负例（每条都能 FAIL）；realSleepPerformed=false；沙箱宿主自启自清' }
 $jf = Join-Path $OutDir ("regressions-$stamp.json")
-[IO.File]::WriteAllText($jf, ($report | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $jf ($report | ConvertTo-Json -Depth 8)
 if ($fakeGreen) { Write-Host ("regressions: FAKE-GREEN cases={0} expected={1}（套件自身空转，判 FAIL）" -f @($script:Cases).Count, $expectedCases) -ForegroundColor Red }
 Write-Host ("regressions: cases={0}/{1} failed={2} -> {3}" -f @($script:Cases).Count, $expectedCases, $failed.Count, $verdict) -ForegroundColor $(if ($verdict -eq 'PASS') { 'Green' } else { 'Red' })
 Write-Host ("report=" + $jf)

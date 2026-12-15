@@ -44,6 +44,34 @@ inline json cpuTemperatureEvidence(const json& cache,long long nowMs) {
     else {evidence["topTimestampState"]="observed";evidence["topSampleAgeMs"]=nowMs-static_cast<long long>(at);}
     return evidence;
 }
+inline json frameEvidence(const json& cache,long long nowMs) {
+    const auto it=cache.find("fps");
+    if(it==cache.end()||!it->is_string()||it->get_ref<const std::string&>().empty())
+        return {{"packet","not-present"}};
+    const auto& text=it->get_ref<const std::string&>();
+    if(text.size()>64*1024)return {{"packet","byte-limit"}};
+    const auto packet=json::parse(text,nullptr,false);
+    if(!packet.is_object())return {{"packet","not-a-json-object"}};
+    // Only report recognized source tags and time windows, never identity or samples.
+    const auto field=[&](const char* key,std::initializer_list<const char*> allowed){
+        const std::string name=key;
+        const auto source=packet.find(name+"Source");
+        const char* tag="unknown";
+        if(source!=packet.end())for(const auto candidate:allowed)if(*source==candidate)tag=candidate;
+        const auto time=[&](const char* suffix)->long long {
+            const auto t=packet.find(name+suffix);
+            if(t==packet.end()||!t->is_number_integer()||*t<=0||*t>9007199254740991LL)return 0;
+            return t->get<long long>();
+        };
+        const auto at=time("ObservedAt"),end=time("ValidUntil");
+        const auto value=packet.find(key);
+        return json{{"source",tag},{"hasValue",value!=packet.end()&&value->is_number()&&*value>=0&&*value<=1000000},
+            {"window",!at||end<=at?"unknown":at>nowMs?"future":nowMs>=end?"expired":"within"}};
+    };
+    return {{"packet","parsed"},
+        {"avg",field("fps",{"hwinfo-presented","hwinfo-displayed","hwinfo-lossless-presented","hwinfo-lossless-displayed"})},
+        {"low",field("fps1",{"hwinfo-presented-1percent-low","hwinfo-displayed-1percent-low"})}};
+}
 inline json snapshot(const json& cache,const json& machine,const json& settings,long long nowMs,const char* settingsStatus) {
     const bool hasRtss=settings.is_object()&&settings.contains("rtss")&&settings["rtss"].is_object();
     const bool hasPrefs=hasRtss&&settings["rtss"].contains("monitorOutput")&&settings["rtss"]["monitorOutput"].is_object();
@@ -88,6 +116,7 @@ inline json snapshot(const json& cache,const json& machine,const json& settings,
     for(auto it=meta.begin();it!=meta.end();)if(it.value().is_string())it=meta.erase(it);else ++it;
     for(const auto* key:{"top","fps"}){const auto it=cache.find(key);const bool present=it!=cache.end()&&it->is_string()&&!it->get_ref<const std::string&>().empty();meta[std::string(key)+"Present"]=present;meta[std::string(key)+"Bytes"]=present?it->get_ref<const std::string&>().size():0;}
     meta["cpuTemperatureEvidenceV1"]=cpuTemperatureEvidence(cache,nowMs);
+    meta["frameEvidenceV1"]=frameEvidence(cache,nowMs);
     json age=nullptr;
     if(cache.is_object()&&cache.contains("collectedAt")&&cache["collectedAt"].is_number_integer()){const auto at=cache["collectedAt"].get<long long>();if(at>0&&at<=nowMs)age=nowMs-at;}
     return {{"schemaVersion",2},{"observedAtMs",nowMs},{"evidenceScope","bounded-export-metadata-only-raw-snapshots-in-detailed-log"},

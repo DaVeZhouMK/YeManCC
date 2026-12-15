@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <cwctype>
 #include <memory>
@@ -8,8 +9,14 @@
 #include "mouse_mode_foreground_rules.h"
 namespace ymcc::mousePolicy {
 inline std::wstring lower(std::wstring s){std::transform(s.begin(),s.end(),s.begin(),[](wchar_t c){return static_cast<wchar_t>(towlower(c));});return s;}
-inline std::string foregroundUtf8(const std::wstring& text){
+inline std::string foregroundUtf8(std::wstring_view text){
  if(text.empty())return {};
+ // Class names fit in 128 UTF-16 units; UTF-8 needs at most three bytes per unit.
+ if(text.size()<=128){
+  char bytes[128*3];
+  const int written=WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),bytes,sizeof(bytes),nullptr,nullptr);
+  if(written>0)return std::string(bytes,static_cast<std::size_t>(written));
+ }
  const int size=WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);
  if(size<=0)return {};std::string result(size,'\0');
  if(WideCharToMultiByte(CP_UTF8,0,text.data(),static_cast<int>(text.size()),result.data(),size,nullptr,nullptr)!=size)return {};
@@ -31,6 +38,13 @@ struct ForegroundImageIdentity {
  std::string utf8;
  std::wstring decoded;
 };
+// Raw image observed by the game's native process scanner. The caller keeps
+// the publication alive during observe(); reuse still requires a held process.
+struct ObservedGameImage {
+ DWORD pid{};
+ std::uint64_t created{};
+ std::wstring_view path;
+};
 // An image fact may outlive its acquisition handle. Reuse requires the birth
 // of a newly held process; window and session admission are always separate.
 class ForegroundObserver {
@@ -47,24 +61,32 @@ class ForegroundObserver {
   DWORD session=0,ownSession=0;
   return ProcessIdToSessionId(pid_,&session)&&ProcessIdToSessionId(GetCurrentProcessId(),&ownSession)&&session==ownSession;
  }
- bool acquire(DWORD pid,const std::shared_ptr<const ForegroundImageIdentity>& previous){
+ bool acquire(DWORD pid,const std::shared_ptr<const ForegroundImageIdentity>& previous, ObservedGameImage game){
   reset();process_=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);if(!process_)return false;
   pid_=pid;FILETIME birth{},end{},kernel{},user{};
   const auto readBirth=[&]{return GetProcessTimes(process_,&birth,&end,&kernel,&user)!=FALSE;};
   const auto created=[&]{return (std::uint64_t(birth.dwHighDateTime)<<32)|birth.dwLowDateTime;};
   const bool checkPrevious=previous&&previous->pid==pid&&previous->created;
-  if(checkPrevious){
+  const bool checkGame=game.pid==pid&&game.created&&!game.path.empty();
+  if(checkPrevious||checkGame){
    if(!readBirth()){reset();return false;}
-   if(created()==previous->created){
+   if(checkPrevious&&created()==previous->created){
     if(!identityCurrent()){reset();return false;}
     image_=previous;return true;
    }
   }
-  // A successful query supplies the path and its exact length.
-  wchar_t path[32768];DWORD size=32768;
-  if(!QueryFullProcessImageNameW(process_,0,path,&size)||!size||
-     (!checkPrevious&&!readBirth())||!identityCurrent()){reset();return false;}
-  auto image=lower(std::wstring(path,size));auto utf8=foregroundUtf8(image);
+  std::wstring_view observedPath;
+  wchar_t path[32768];
+  if(checkGame&&created()==game.created){
+   observedPath=game.path;
+  }else{
+   DWORD size=32768;
+   if(!QueryFullProcessImageNameW(process_,0,path,&size)||!size||
+      (!checkPrevious&&!checkGame&&!readBirth())){reset();return false;}
+   observedPath={path,size};
+  }
+  if(!identityCurrent()){reset();return false;}
+  auto image=lower(std::wstring(observedPath));auto utf8=foregroundUtf8(image);
   if(utf8.empty()){reset();return false;}
   auto decoded=decodeForegroundImage(utf8);
   image_=std::make_shared<const ForegroundImageIdentity>(ForegroundImageIdentity{
@@ -82,7 +104,7 @@ class ForegroundObserver {
  }
  std::shared_ptr<const ForegroundImageIdentity> imageIdentity()const{return image_;}
  Context observe(bool steam,bool inspectIdentity=true,HWND expectedWindow=nullptr,DWORD expectedPid=0,
-  const std::shared_ptr<const ForegroundImageIdentity>& previous={}){
+  const std::shared_ptr<const ForegroundImageIdentity>& previous={},ObservedGameImage game={}){
   Context c{};c.steam=steam;
   // Off/manual On need only the ownership boundary. Drop any former Auto lease.
   if(steam||!inspectIdentity){reset();return c;}
@@ -94,7 +116,7 @@ class ForegroundObserver {
   if(expectedWindow&&(h!=expectedWindow||pid!=expectedPid)){reset();return c;}
   c.ymcc=pid==GetCurrentProcessId();
   if(c.ymcc){reset();return c;}
-  if((!image_||pid_!=pid||!live())&&!acquire(pid,previous))return c;
+  if((!image_||pid_!=pid||!live())&&!acquire(pid,previous,game))return c;
   if(!sameSession()){reset();return c;}
   if(windows_.empty()){
    wchar_t windows[MAX_PATH]{};const auto size=GetWindowsDirectoryW(windows,MAX_PATH);

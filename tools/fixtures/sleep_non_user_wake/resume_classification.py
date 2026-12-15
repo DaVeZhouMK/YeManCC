@@ -83,6 +83,8 @@ static void publishSharedPowerLifecycle(const char*);
 '''
     if tagged:
         ports += '\n'+'\n'.join(declarations)+'\n'
+    if 'steamOverlayStartupIdentityPublished();' in actual:
+        ports += '\nstatic void steamOverlayStartupIdentityPublished() noexcept {}\n'
     if 'notifySharedMediaSleepPower();' in actual:
         ports += '\nstatic void notifySharedMediaSleepPower() noexcept {}\n'
     elif 'if(ymcc::sleeppower::task::allowed())notifySharedMediaDownloadsPower();' in actual:
@@ -202,6 +204,11 @@ def prepare(c):
     kernel=(root/'sleep_kernel_cycle_native.inc').read_text(encoding='utf-8-sig')
     assert timeout.count('#include "sleep_kernel_cycle_native.inc"')==1
     timeout=timeout.replace('#include "sleep_kernel_cycle_native.inc"',kernel)
+    if 'static const char* sgS4WakeEntryConflict(' in source:
+        conflict=c['function']('sgS4WakeEntryConflict')
+        assert f.count(conflict)==1
+        f=f.replace(conflict,'')
+        timeout+='\n'+conflict+'\n'
     p=p.replace('static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;\n','')
     standby_stub='void sgMarkUserStandby(const char*,int,ULONGLONG){}'
     assert p.count(standby_stub)==1, 'expected one standby diagnostic stub'
@@ -223,7 +230,7 @@ def prepare(c):
     a=p.index('struct {bool active() const {return false;}} g_sgSleepTimeoutWindow;');b=p.index('static void sgAbnormalArm',a)
     p=p[:a]+'''static bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG);
 static bool sgSleepTimeoutCurrent();
-static void sgSleepTimeoutStop(const char*) noexcept;
+static void sgSleepTimeoutStop(const char*, const char* handoffVetoAtStop=nullptr) noexcept;
 static void sgSleepTimeoutArm(int,ULONGLONG);
 static bool sgSleepTimeoutDispatchPermitted();
 static bool sgSleepTimeoutDispatchWindowCurrent(ULONGLONG at);
@@ -251,7 +258,7 @@ static bool sgSleepTimeoutJoinEntry(int,ULONGLONG);
       'if(id==SG_RESUME_CLASSIFY_TIMER_ID){classificationTimerDue=nowTick+delay;return id;}if(id==SG_SLEEP_TIMEOUT_TIMER_ID){timeoutTimerDue=nowTick+delay;return id;}if(id==SG_MONITOR_ENTRY_FAILURE_TIMER_ID){monitorTimerDue=nowTick+delay;return id;}')
     p=p.replace('if(id==SG_MONITOR_ENTRY_FAILURE_TIMER_ID){monitorTimerDue=0;return TRUE;}',
       'if(id==SG_RESUME_CLASSIFY_TIMER_ID){classificationTimerDue=0;return TRUE;}if(id==SG_SLEEP_TIMEOUT_TIMER_ID){timeoutTimerDue=0;return TRUE;}if(id==SG_MONITOR_ENTRY_FAILURE_TIMER_ID){monitorTimerDue=0;return TRUE;}')
-    p=replace_function(p,'handlePowerResumeNotification','static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* =nullptr);')
+    p=replace_function(p,'handlePowerResumeNotification','static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* =nullptr,bool=false,ULONGLONG=0);')
     p=replace_function(p,'sgBeginModernStandbyIntent','static void sgBeginModernStandbyIntent();')
     p=replace_function(p,'sgQueueWork','''static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept;
 static SgWorkItem fixtureWorkReceipt(SgWork kind,ULONGLONG gen){
@@ -266,7 +273,7 @@ static SgWorkItem fixtureWorkReceipt(SgWork kind,ULONGLONG gen){
  }return item;
 }
 std::vector<SgWorkItem> actualWakeQueue;
-void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const SgWorkItem* proof=nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr){if(w==SgWork::Suspend){++suspendQueued;return;}actualWakeQueue.push_back(proof?*proof:fixtureWorkReceipt(w,g));}''')
+void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const SgWorkItem* proof=nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr,bool gameReadyOnly=false){if(w==SgWork::Suspend){++suspendQueued;return;}auto item=proof?*proof:fixtureWorkReceipt(w,g);if(!proof)item.wakeGameReadyOnly=gameReadyOnly;actualWakeQueue.push_back(item);}''')
     p+='''
 void sgClearSleepTarget(){frozen=false;}
 void inputCaptureSuspendSensorsForPower(){}
@@ -288,7 +295,7 @@ void publishPowerResumeReady(ULONGLONG g,PowerResumeBoundary boundary,PowerResum
 }
 '''
     p,f,publication_binding=bind_shared_publication(c,p,f)
-    common=function('handlePowerResumeNotification').replace('SgWorkItem* originalS4=nullptr','SgWorkItem* originalS4',1);begin=function('sgBeginModernStandbyIntent')
+    common=function('handlePowerResumeNotification').replace('SgWorkItem* originalS4=nullptr,bool gameReadyOnly=false,ULONGLONG classifiedWakeAt=0','SgWorkItem* originalS4,bool gameReadyOnly,ULONGLONG classifiedWakeAt',1);begin=function('sgBeginModernStandbyIntent')
     if 'struct SgSleepTimeoutObservation {' in timeout:
         abort=function('sgAbortSleepIntent')
         abort_stop='sgSleepTimeoutStop(reason ? reason : "sleep-intent-canceled");'
@@ -359,6 +366,8 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
         preludes.append(prefix[a:end])
     if any('powerConsumer(' in block for block in preludes):
         p+='\nstatic const auto powerConsumer=[](const char*,const auto& action){action();};\n'
+    if new:
+        p+='\nstatic ULONGLONG fixtureForwardedInteractive=0;\n'
     for name,code in [('resumeAutomatic','PBT_APMRESUMEAUTOMATIC'),('resumeInteractive','PBT_APMRESUMESUSPEND'),('resumeCritical','PBT_APMRESUMECRITICAL')]:
         before=body(h,name);o=before.index('{')
         if new:
@@ -367,9 +376,12 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
             admission='const auto type=static_cast<ULONG>(w);\n'+prefix[admission_start:admission_end]
         else:
             admission='const bool resumeClassificationHeld=false;'
+        ingress='g_sleepPowerDispatch.window(w,nowTick,nowFile)' if new else 'g_sleepPowerDispatch.window(w,nowTick)'
+        if new and name=='resumeInteractive':
+            ingress='fixtureForwardedInteractive ? g_sleepPowerDispatch.forwarded(std::exchange(fixtureForwardedInteractive,0),w,nowTick) : '+ingress
         prelude='''const ULONG w='''+code+''';
-const auto powerReceipt='''+('g_sleepPowerDispatch.window(w,nowTick,nowFile)' if new else 'g_sleepPowerDispatch.window(w,nowTick)')+''';
-struct Done {ymcc::sleeppower::Dispatch::Receipt r;~Done(){g_sleepPowerDispatch.complete(r,nowTick);}} done{powerReceipt};
+const auto powerReceipt='''+ingress+''';
+struct Done {ymcc::sleeppower::Dispatch::Receipt r;bool resumeSuperseded=false;~Done(){g_sleepPowerDispatch.complete(r,nowTick);}} sharedPowerDeliveryCompletion{powerReceipt};
 '''+admission+'\nsgSleepTimeoutPowerBroadcast(w);\n'+'\n'.join(preludes)+'\n'
         h=replace_function(h,name,before[:o+1]+'\n'+prelude+before[o+1:])
     p='#include \"sleep_wake_admission.h\"\n'+p

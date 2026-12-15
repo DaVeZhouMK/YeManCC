@@ -27,6 +27,9 @@ int main(){try{
  {MemoryPorts p;p.state.status=SERVICE_START_PENDING;const auto r=ensure(p);check(r.ok&&p.starts==0&&p.sleeps==1,"existing pending start is observed not restarted");}
  {MemoryPorts p;p.state.status=SERVICE_STOP_PENDING;const auto r=ensure(p);check(!r.ok&&!p.starts&&!p.sleeps,"stop pending is left alone");}
  {MemoryPorts p;p.state.status=SERVICE_START_PENDING;p.startFinishes=false;const auto r=ensure(p);check(!r.ok&&r.reason=="service-start-pending"&&p.tick<=2500&&p.reads<=53,"pending observation is strictly bounded");}
+ {MemoryPorts p;const auto r=ensure(p,[]{return false;});check(!r.ok&&r.reason=="service-power-expired"&&!p.reads&&!p.enables&&!p.starts,"stale publication suppresses service repair");}
+ {MemoryPorts p;p.state.startType=SERVICE_DISABLED;p.state.status=SERVICE_STOPPED;const auto r=ensure(p,[&]{return p.enables==0;});check(!r.ok&&r.changed&&r.reason=="service-power-expired"&&p.enables==1&&!p.starts,"revocation after service config preserves change and denies start");}
+ {MemoryPorts p;p.state.status=SERVICE_STOPPED;const auto r=ensure(p,[&]{return p.sleeps==0;});check(!r.ok&&r.changed&&r.reason=="service-power-expired"&&p.starts==1&&p.sleeps==1,"revocation interrupts pending observation without retry or rollback");}
  {const auto state=ymcc::bootmode::platformObservation(true,true,true,false);check(state.known&&state.supported&&!state.active&&state.activeKnown,"supported desktop remains available");}
  {const auto state=ymcc::bootmode::platformObservation(true,true,false,true);check(state.known&&state.supported&&state.active,"active FSE is not masked by support hint");}
  {const auto state=ymcc::bootmode::platformObservation(false,true,false,true);check(state.known&&state.supported&&state.active,"active export can prove availability independently");}

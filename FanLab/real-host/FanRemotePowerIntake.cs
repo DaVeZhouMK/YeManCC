@@ -22,6 +22,10 @@ internal sealed partial class FanHostEngine
     }
     private readonly object remoteIntakeGate = new();
     private readonly Dictionary<(ulong Low, ulong High), ImportedPowerEntry> importedPower = [];
+    // Membership snapshots only, under remoteIntakeGate. Never cache Current,
+    // return eligibility or delivery. Keep historical offers for exact rejection.
+    private ImportedPowerEntry[]? returnCandidates;
+    private (ulong Low, ulong High, ImportedPowerEntry[] Entries)? resumeCandidates;
     private int drainingRemoteReturns;
     private long remoteReturnSignals;
 
@@ -68,6 +72,8 @@ internal sealed partial class FanHostEngine
             root.InstallSettlementOwner(DrainRemotePowerReturns, sender);
             var entry = new ImportedPowerEntry(offer, root);
             importedPower.Add(key, entry);
+            returnCandidates = null;
+            if (root.Purpose == RemotePowerPurpose.FanResume) resumeCandidates = null;
             return entry;
         }
         catch { root.Dispose(); throw; }
@@ -108,12 +114,21 @@ internal sealed partial class FanHostEngine
         lock (remoteIntakeGate)
         {
             var key = child.Binding.Request;
-            var parents = importedPower.Values.Where(row => row.Scope.Purpose == RemotePowerPurpose.FanResume &&
-                row.Scope.Binding.Request.Low == key.Low && row.Scope.Binding.Request.High == key.High)
-                .ToArray();
+            if (resumeCandidates is not { } candidates || candidates.Low != key.Low || candidates.High != key.High)
+            {
+                var request = key;
+                var matches = importedPower.Values.Where(row => row.Scope.Purpose == RemotePowerPurpose.FanResume &&
+                    row.Scope.Binding.Request.Low == request.Low && row.Scope.Binding.Request.High == request.High).ToArray();
+                candidates = (key.Low, key.High, matches);
+                resumeCandidates = candidates;
+            }
+            var parents = candidates.Entries;
             if (parents.Length == 0) return null; // Original independent manual FanWrite, no resume parent.
-            return parents.LastOrDefault(row => !row.Finalized && child.IsWriteChildOf(row.Scope))?.Scope
-                ?? throw FanRemotePowerContext.Superseded();
+            // A finalized parent still distinguishes a stale child from a
+            // manual write. Resolve newest first, with fresh checks every time.
+            for (var i = parents.Length - 1; i >= 0; i--)
+                if (!parents[i].Finalized && child.IsWriteChildOf(parents[i].Scope)) return parents[i].Scope;
+            throw FanRemotePowerContext.Superseded();
         }
     }
 
@@ -134,14 +149,22 @@ internal sealed partial class FanHostEngine
                 observedSignal = Volatile.Read(ref remoteReturnSignals);
                 progressed = false;
                 ImportedPowerEntry[] entries;
-                lock (remoteIntakeGate) entries = importedPower.Values.Where(row => !row.Finalized)
-                    .OrderByDescending(row => row.Scope.Purpose == RemotePowerPurpose.FanWrite).ToArray();
+                lock (remoteIntakeGate)
+                {
+                    entries = returnCandidates ??= importedPower.Values.Where(row => !row.Finalized)
+                        .OrderByDescending(row => row.Scope.Purpose == RemotePowerPurpose.FanWrite).ToArray();
+                }
                 foreach (var entry in entries)
                 {
                     RemotePowerSettlementV1 receipt;
                     if (!entry.Scope.TryPrepareFinalReturn(out receipt)) continue;
                     var delivery = entry.Scope.SendPreparedFinalReturn(receipt);
-                    lock (remoteIntakeGate) { entry.Delivery = delivery; entry.Finalized = true; }
+                    lock (remoteIntakeGate)
+                    {
+                        entry.Delivery = delivery;
+                        entry.Finalized = true;
+                        returnCandidates = null;
+                    }
                     // Exact import survives through SendSettlement. Disposing a
                     // child only now releases its parent borrower, child first.
                     entry.Scope.Dispose();

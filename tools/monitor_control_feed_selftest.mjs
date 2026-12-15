@@ -8,7 +8,8 @@ import { createRequire } from 'node:module';
 const root = process.cwd(), workspace = path.resolve('G:/YeManCC-Work');
 assert(process.argv.length <= 3, 'Usage: node monitor_control_feed_selftest.mjs [fresh report directory]');
 const requested = process.argv[2] === undefined ? null : path.resolve(process.argv[2]);
-const scratchParent = path.join(workspace, 'Temp');
+import {createFixtureCaseScratch,fixtureScratchParent,bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 function plain(target, directory) {
   const rel = path.relative(workspace, target);
   assert(!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep), 'Path must stay inside G:/YeManCC-Work');
@@ -26,15 +27,10 @@ function verifyReportDir() {
   assert(!fs.lstatSync(requested, {throwIfNoEntry:false}), 'Report directory must be new');
 }
 plain(root, true);
-plain(scratchParent, true);
 verifyReportDir();
-const vc = path.resolve(process.env.YMCC_CONTROL_TEST_CL || path.join(scratchParent, 'SleepSdk6/vc/bin/Hostx64/x64/cl.exe'));
-plain(vc, false);
-const vcBin = path.dirname(vc), sdk = path.join(scratchParent, 'SleepSdk6/sdk');
-plain(path.join(vcBin, 'link.exe'), false);
-const include = (process.env.INCLUDE || [path.join(vcBin, '../../../include'), ...['ucrt','shared','um','winrt'].map(part => path.join(sdk, 'Include/10.0.26100.0', part))].join(';')).split(';').filter(Boolean).map(dir => path.resolve(dir));
-const libraries = (process.env.LIB || [path.join(vcBin, '../../../lib/x64'), ...['ucrt','um'].map(part => path.join(sdk, 'Lib/10.0.26100.0', part, 'x64'))].join(';')).split(';').filter(Boolean).map(dir => path.resolve(dir));
-for (const dir of [...include, ...libraries]) plain(dir, true);
+const {vc,env:compilerEnv}=monitorWorkspaceMsvc(fixtureScratchParent(),{
+  compiler:process.env.YMCC_CONTROL_TEST_CL,include:process.env.INCLUDE,lib:process.env.LIB
+});
 const tools = lockBundledNodeTools(root);
 const { build, stop } = createRequire(import.meta.url)(tools.compilerEntry);
 let bundle;
@@ -169,6 +165,29 @@ const afterStopReadback = beginReadback();
 release5(); const afterStop = calls.length;
 afterStopReadback(freshRead());
 assert.equal(calls.length, afterStop, 'stopped readback cannot re-register');
+{
+  let live = { ...state, publicationRevision: 100 };
+  const registrations = [];
+  const feed = createMonitorControlFeed({
+    current: () => live,
+    watchPower: listener => { listener(live); return () => {}; },
+    watchPacket: () => () => {},
+    invoke: async (_command, args) => {
+      if (!args.enabled) return true;
+      registrations.push(args);
+      if (registrations.length === 1) live = { ...live, publicationRevision: 101 };
+      return args.powerPublicationRevision === live.publicationRevision;
+    },
+    decode: () => undefined, now: () => now, monotonicNow: () => now,
+    nonce: () => 'same-registration',
+  });
+  const release = feed.subscribe(() => {});
+  await flush();
+  assert.deepEqual(registrations.map(args => [args.nonce, args.powerPublicationRevision]),
+    [['same-registration', 100], ['same-registration', 101]],
+    'same-scope registration retry must use the newly published stamp');
+  release();
+}
 const release6 = subscribe(value => deliveries.push(value.top.tdpW));
 const initial = enables().at(-1);
 await flush();
@@ -256,7 +275,11 @@ static ymcc::sleeppower::RevocationMirrors mirrors;
 static int __cdecl readPower(SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(active))return 0;*out=active;return 1;}
 static auto observeSharedPowerRevocation(const SharedPowerV1& old){return mirrors.observe(readPower,old);}
 static bool captureSharedPowerLifecycle(SharedPowerV1& out) { out=active;return ymcc::sleeppower::powerAdmitted(out); }
-static bool sharedPowerLifecycleCurrent(const SharedPowerV1& captured) { return ymcc::sleeppower::samePowerRevocation(captured,active); }
+static bool republishDuringLifecycleRead=false;
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& captured) {
+    if(std::exchange(republishDuringLifecycleRead,false))++active.publicationRevision;
+    return ymcc::sleeppower::samePowerRevocation(captured,active);
+}
 static bool monitorProducerTimeRepresentable(unsigned long long t){return t>0&&t<9007199254740ULL;}
 static int g_hwnd=1, g_view=1, posts=0, deliveries=0;
 static bool acceptWindow=true,acceptBrowser=true;
@@ -309,11 +332,16 @@ int main(){
   auto collect=[&](unsigned long long at){cached={{"available",true},{"topActive",true},{"top","{}"},
     {"generation",5ULL},{"hwinfoOkAt",static_cast<long long>(at*1000)}};monitorControlCollected(active,5,at*1000,at);};
   auto ack=[&](const std::string& nonce,unsigned long long at){return monitorControlAck({{"nonce",nonce},{"observedAt",at*1000}});};
-  collect(19);assert(posts==0);assert(arm(old));
+  collect(19);assert(posts==0);
+  republishDuringLifecycleRead=true;
+  assert(!arm(old)&&!republishDuringLifecycleRead&&!g_monitorControlWanted.load()&&g_monitorControlLease.nonce.empty());
+  assert(arm(old));
   acceptWindow=false;collect(19);assert(!g_monitorControlQueued);acceptWindow=true;
   collect(19);collect(20);assert(posts==2); // One queued window message; latest sample wins.
   acceptBrowser=false;monitorControlDeliver();assert(!g_monitorControlLease.pending);acceptBrowser=true;
   collect(20);monitorControlDeliver();assert(deliveries==2&&lastDelivery["data"]["observedAt"]==20000);
+  assert(lastDelivery["event"]=="monitor.controlFeed.sample"&&lastDelivery["data"]["nonce"]==old&&
+      lastDelivery["data"]["snapshot"]==cached);
   collect(21);monitorControlDeliver();assert(deliveries==2);
   monotonicNow=6000;collect(21);monitorControlDeliver();assert(deliveries==3&&lastDelivery["data"]["snapshot"].is_null());
   monotonicNow=18000;collect(20);monitorControlDeliver();assert(deliveries==3);
@@ -394,16 +422,12 @@ int main(){
   std::cout<<"Control feed native: PASS (11 focused checks)\n";
 }
 `;
-const work = fs.mkdtempSync(path.join(scratchParent, 'control-feed-'));
-plain(work, true);
+const scratch=createFixtureCaseScratch(),work=scratch.root;
 let buildLog, nativeLog;
 try {
   const cpp = path.join(work, 'feed.cpp'), exe = path.join(work, 'feed.exe');
   fs.writeFileSync(cpp, fixture, {flag:'wx'});
-  const blocked = new Set(['cl','_cl_','link','_link_','libpath','temp','tmp','tmpdir','path','include','lib']);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !blocked.has(key.toLowerCase())));
-  const system = path.join(process.env.SystemRoot || 'C:/Windows', 'System32');
-  Object.assign(env, { TEMP:work, TMP:work, TMPDIR:work, PATH:[vcBin,system].join(';'), INCLUDE:include.join(';'), LIB:libraries.join(';') });
+  const env=bootFixtureChildEnvironment(work,compilerEnv);
   const opts = { cwd:work, env, encoding:'utf8', windowsHide:true };
   const result = spawnSync(vc, ['/nologo','/std:c++20','/utf-8','/EHsc','/MT',cpp,`/I${root}/deps/json`,`/I${root}/native`,
     `/Fo:${path.join(work,'feed.obj')}`,`/Fe:${exe}`], {...opts,timeout:45000});
@@ -421,9 +445,8 @@ try {
     assert(/^feed\.(?:cpp|obj|exe|pdb|ilk)$/i.test(name),'Unexpected scratch entry: '+name);
     plain(file,false);
     bytes+=fs.statSync(file).size;++count;
-    fs.unlinkSync(file);
   }
-  fs.rmdirSync(work);
+  scratch.remove();
   console.log(`Reclaimed ${count} temporary files / ${bytes} bytes; residual=${fs.existsSync(work)}`);
 }
 if (requested) {

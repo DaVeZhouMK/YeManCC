@@ -622,6 +622,21 @@ class Extractor:
             payload = payload if p else data
             item = self.emit(payload, p, member, lines, {"role": role, "reportBoundary": "unknown"}, event)
             if item:
+                if role == "sleep-facts":
+                    pid = data.get("writerPid")
+                    birth = data.get("writerProcessCreation100ns")
+                    sequence = data.get("writerSequence")
+                    writer_known = (data.get("writerIdentityStatus") == "pid-and-process-creation-known" and
+                                    type(pid) is int and 0 < pid < 1 << 32 and
+                                    isinstance(birth, str) and re.fullmatch(r"[1-9][0-9]{0,19}", birth) and
+                                    int(birth) < 1 << 64)
+                    item["journalWriter"] = "unknown"
+                    if writer_known:
+                        item["journalWriter"] = {field: self.value(data, (field,), (), member, lines)
+                                                 for field in ("writerPid", "writerProcessCreation100ns")}
+                        if type(sequence) is int and 0 < sequence < (1 << 64) - 1:
+                            item["journalWriter"]["writerSequence"] = self.value(
+                                data, ("writerSequence",), (), member, lines)
                 envelope_times = self.clocks(data, (), member, lines)
                 for t in envelope_times:
                     t["scope"] = "log-envelope"

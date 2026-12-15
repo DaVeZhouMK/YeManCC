@@ -41,7 +41,7 @@ function holdOnce() {
 }
 
 async function fixture() {
-  const fx = { calls: [], writes: [], plan: new Map(), errors: [], encoded: '', commit: 'success', power: ready, durableCommits: 0 };
+  const fx = { calls: [], writes: [], plan: new Map(), errors: [], encoded: '', commit: 'success', power: ready, durableCommits: 0, activeSchemeReads: 0 };
   const window = new EventTarget();
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
   let receive;
@@ -67,7 +67,12 @@ async function fixture() {
         if (fx.commit === 'success') { fx.encoded = args.content; fx.durableCommits++; }
         await fx.afterCommitGate?.hold();
         return { ok: fx.commit !== 'reject', content: fx.encoded };
-      case 'power.activeScheme': return fx.activeScheme === undefined ? scheme : fx.activeScheme;
+      case 'power.activeScheme':
+        if (++fx.activeSchemeReads === 2) await fx.beforeFirstWriteGate?.hold();
+        return fx.activeScheme === undefined ? scheme : fx.activeScheme;
+      case 'power.listSchemes':
+        await fx.listGate?.hold();
+        return fx.schemeListReply ?? { ok: true, code: 0, schemes: [scheme.toUpperCase()] };
       case 'registry.read': return fx.plan.get(`${args.path}|${args.name}`) ?? null;
       case 'shell.run': {
         assert.equal(args.program, 'powercfg');
@@ -83,6 +88,7 @@ async function fixture() {
         assert.equal(args.expectedPowerNotificationSequence, ready.observedNotificationSequence);
         assert.equal(args.expectedPowerSuspendSerial, ready.suspendSerial);
         assert.equal(args.requireSleepPowerPlanEnabled, true);
+        assert.equal(args.expectedSleepPowerPlanActiveScheme, scheme);
         fx.writes.push(args);
         const name = verb === '/setacvalueindex' ? 'ACSettingIndex' : 'DCSettingIndex';
         if (!fx.ignoreFirstWrite || fx.writes.length !== 1)
@@ -99,6 +105,10 @@ async function fixture() {
       fx.calls.push(message);
       queueMicrotask(async () => {
         const { id } = message;
+        if (message.cmd === 'power.listSchemes' && fx.schemeListUnavailable) {
+          receive({ data: { id, error: 'unknown: power.listSchemes' } });
+          return;
+        }
         try { receive({ data: { id, result: await dispatch(message) } }); }
         catch (error) { fx.errors.push(error.message); receive({ data: { id, error: error.message } }); }
       });
@@ -274,6 +284,22 @@ const wakeTimerAcPolicy = `SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings\\
 const wakeTimerAcIndex = `SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\${scheme}\\238c9fa8-0aad-41ed-83f4-97be242c8f20\\${wakeTimer}|ACSettingIndex`;
 const wroteWakeTimerAc = fx => fx.writes.some(({args}) => args[0] === '/setacvalueindex' && args[3] === wakeTimer);
 
+for (const policy of [0, 1]) await check(`Policy ${policy} arriving during active-plan confirmation prevents dispatch`, async ({fx,optimize}) => {
+  fx.plan.set(wakeTimerAcIndex, 1);
+  fx.beforeFirstWriteGate = holdOnce();
+  const batch = optimize();
+  await Promise.race([fx.beforeFirstWriteGate.entered, batch.then(() => { throw Error('Batch finished before confirming the active plan'); })]);
+  fx.plan.set(wakeTimerAcPolicy, policy);
+  fx.beforeFirstWriteGate.release();
+  const result = await batch;
+  assert.equal(wroteWakeTimerAc(fx), false);
+  assert.equal(fx.plan.get(wakeTimerAcIndex), 1);
+  assert.equal(fx.writes.length, 11);
+  assert.equal(result.ok, policy === 0);
+  if (policy === 0) assert.match(result.skipped[0].reason, /系统策略/);
+  else assert.match(result.failed[0].detail, /系统策略设为 1/);
+});
+
 await check('Conflicting AC policy is not hidden by a matching stored index', async ({fx,optimize}) => {
   fx.plan.set(wakeTimerAcPolicy, 1);
   fx.plan.set(wakeTimerAcIndex, 0);
@@ -311,6 +337,28 @@ for (const [policy, ignoreFirstWrite, error] of [
   assert.equal(result.failed.length, 1);
   assert.match(result.failed[0].detail, error);
 });
+
+const countSchemeLists = fx => fx.calls.filter(({cmd}) => cmd === 'power.listSchemes').length;
+const countLegacyLists = fx => fx.calls.filter(({cmd,args}) => cmd === 'shell.run' && args.args[0] === '/list').length;
+await check('Native plan list avoids the CLI', async ({fx,optimize}) => {
+  assert.equal((await optimize()).ok, true);
+  assert.equal(countSchemeLists(fx), 1);
+  assert.equal(countLegacyLists(fx), 0);
+});
+await check('Old Native uses the legacy plan list', async ({fx,optimize}) => {
+  fx.schemeListUnavailable = true;
+  assert.equal((await optimize()).ok, true);
+  assert.equal(countSchemeLists(fx), 1);
+  assert.equal(countLegacyLists(fx), 1);
+});
+for (const receipt of [{ ok: false, code: 5 }, { ok: true, code: 0, schemes: ['invalid'] }]) {
+  await check(`Failed plan enumeration stops before writes: ${JSON.stringify(receipt)}`, async ({fx,optimize}) => {
+    fx.schemeListReply = receipt;
+    await assert.rejects(optimize(), /电源计划列表/);
+    assert.equal(countLegacyLists(fx), 0);
+    assert.equal(fx.writes.length, 0);
+  });
+}
 
 const report = { passed: cases.every(c => c.passed), withoutGuard, withoutPublication, cases,
   bundleSha256: createHash('sha256').update(compiled.outputFiles[0].text).digest('hex'),

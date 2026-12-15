@@ -9,8 +9,9 @@ export class WallpaperForeground {
   private navigationRoot:Element|null=null;
   private navigationObserver:MutationObserver|null=null;
   private recheckTimer:number|null=null;
-  private recheck:{receipt:(veto:string|null,settled:boolean)=>void;attempt:number;saverReset?:true}|null=null;
+  private recheck:{receipt:(veto:string|null,settled:boolean)=>void;attempt:number;revision?:number;saverReset?:true;awaitMount?:boolean}|null=null;
   private stopped=false;
+  private detached=false;
   private listeners=new Set<(force:boolean)=>void>();
   private cleanups=new Set<()=>void>();
   private view:Window|null;
@@ -60,6 +61,8 @@ export class WallpaperForeground {
         const work=this.recheck;
         if(work&&!work.saverReset&&work.attempt>focusSettlementDelays.length){work.saverReset=true;work.attempt=0;}
         if(this.advanceForegroundRecheck())return;
+        // Saver teardown can restore document focus without a Window focus event.
+        if(!work&&!this.focused&&!this.frozen&&this.doc.visibilityState==='visible'&&this.documentFocused())this.focused=true;
       }
       this.publish();
     };
@@ -88,26 +91,71 @@ export class WallpaperForeground {
     if(this.recheck){this.pauseForegroundRecheck();this.advanceForegroundRecheck();return;}
     if(!this.focused){this.focused=true;this.publish();}
   }
-  private pauseForegroundRecheck(){if(this.recheckTimer===null)return;this.view?.clearTimeout(this.recheckTimer);this.recheckTimer=null;}
-  cancelForegroundRecheck(){this.recheck=null;this.pauseForegroundRecheck();}
-  recheckAfterMenuOpen(){
-    // After the finite checks end, a real menu opening can observe silent
-    // focus restoration. It neither starts work nor grants native admission.
-    if(!this.recheck||this.recheck.attempt<=focusSettlementDelays.length)return;
-    this.advanceForegroundRecheck();
+  private pauseForegroundRecheck(){
+    if(this.recheckTimer===null)return;
+    // A delay already scheduled against this hint consumes one slot even
+    // when a freeze, visibility change or route teardown cancels it early.
+    const timer=this.recheckTimer;
+    this.recheckTimer=null;
+    // Cancelling the last delay also skips its callback, which normally
+    // marks the exhausted window. A later distinct hint can then take over.
+    if(this.recheck&&++this.recheck.attempt===focusSettlementDelays.length)
+      ++this.recheck.attempt;
+    this.view?.clearTimeout(timer);
   }
-  recheckFromNativeHint(receipt:(veto:string|null,settled:boolean)=>void){
+  cancelForegroundRecheck(){this.recheck=null;this.pauseForegroundRecheck();}
+  parkUntilMount(receipt:(veto:string|null,settled:boolean)=>void,revision?:number){
     if(this.stopped)return;
+    const work=this.recheck;
+    if(work&&work.attempt>focusSettlementDelays.length&&(revision===undefined||revision!==work.revision))
+      this.cancelForegroundRecheck();
+    this.pauseForMount(receipt,revision);
+  }
+  private pauseForMount(receipt:(veto:string|null,settled:boolean)=>void,revision?:number){
+    this.pauseForegroundRecheck();
+    this.nativeCurrent=false;
+    // A synchronous unmount can happen inside publish() or receipt().
+    // Retire that callback's work even if a new surface mounts immediately.
+    this.recheck={attempt:0,...this.recheck,receipt,revision,awaitMount:true};
+  }
+  resumeOnMount(){
+    this.detached=false;
+    if(!this.recheck?.awaitMount)return;
+    this.recheck.awaitMount=false;this.advanceForegroundRecheck();
+  }
+  recheckAfterMenuOpen(){
+    // A menu opening can observe silent focus restoration for a parked hint.
+    // Use the existing receipt and leave the settlement timer untouched.
+    const work=this.recheck;
+    if(!work||this.recheckTimer!==null)return;
+    this.advanceForegroundRecheck(work.receipt);
+  }
+  recheckFromNativeHint(receipt:(veto:string|null,settled:boolean)=>void,revision?:number){
+    if(this.stopped)return;
+    if(this.detached||this.recheck?.awaitMount){
+      this.parkUntilMount(receipt,revision);
+      return;
+    }
     // CEF can settle focus or visibility without dispatching a DOM edge.
     // A new native hint may finish the pending check, but not extend it.
     if(this.recheck){
       const exhausted=this.recheck.attempt>focusSettlementDelays.length;
-      if(this.advanceForegroundRecheck(receipt)||!exhausted)return;
+      const duplicate=revision!==undefined&&revision===this.recheck.revision;
+      if(this.advanceForegroundRecheck(receipt)||duplicate)return;
+      if(!exhausted){
+        // Keep the existing timer and attempt count, but attribute delayed
+        // focus to the latest numbered hint rather than the first one.
+        if(revision!==undefined){
+          this.recheck.revision=revision;
+          this.recheck.receipt=receipt;
+        }
+        return;
+      }
     }
-    this.recheck={receipt,attempt:0};this.advanceForegroundRecheck();
+    this.recheck={receipt,attempt:0,revision};this.advanceForegroundRecheck();
   }
   private advanceForegroundRecheck(renewedReceipt?: (veto:string|null,settled:boolean)=>void){
-    const work=this.recheck;if(!work||this.recheckTimer!==null&&!renewedReceipt)return false;
+    const work=this.recheck;if(!work||work.awaitMount||this.recheckTimer!==null&&!renewedReceipt)return false;
     const veto=this.localVeto(),settled=work.attempt>0;
     if(veto===null||veto==='window-blurred'&&this.documentFocused()){
       this.cancelForegroundRecheck();this.focused=true;this.nativeCurrent=false;
@@ -141,25 +189,37 @@ export class WallpaperForeground {
     this.recheckTimer=timer;return false;
   }
   private publish(force=false){if(!this.stopped)for(const listener of this.listeners)listener(force);}
+  private advanceOnPageReturn(event:Event){
+    // Visibility and thaw can both observe focus before the pending timer.
+    const receipt=event.isTrusted&&this.recheckTimer!==null?this.recheck?.receipt:undefined;
+    return this.advanceForegroundRecheck(receipt);
+  }
   private visibility=(event:Event)=>{
     if(this.doc.visibilityState==='hidden'){this.pauseForegroundRecheck();this.nativeCurrent=false;}
-    else if(this.advanceForegroundRecheck())return;
+    else if(this.advanceOnPageReturn(event))return;
     else if(event.isTrusted&&!this.focused&&this.documentFocused()){this.focused=true;this.publish(true);return;}
     this.publish();
   };
   private blur=()=>{
     // If the document already reported focus loss, a delayed blur confirms it;
     // it must not cancel the pending return hint based on the old Window flag.
-    if(this.recheck&&!this.screensaver&&!this.frozen&&this.doc.visibilityState!=='hidden'&&
+    if(this.recheck&&!this.recheck.awaitMount&&!this.screensaver&&!this.frozen&&this.doc.visibilityState!=='hidden'&&
       this.documentFocused())this.cancelForegroundRecheck();
     if(!this.focused&&!this.nativeCurrent)return;
     this.focused=false;this.nativeCurrent=false;this.publish();
   };
   private focus=()=>{
-    this.pauseForegroundRecheck();if(this.advanceForegroundRecheck())return;
-    // A focus event on a parked document does not establish a new visible
-    // interval. Its trailing blur must not revoke a native return hint.
-    if(!this.frozen&&this.doc.visibilityState!=='hidden')this.focused=true;
+    // Visibility, thaw and saver exit already resume the parked hint.
+    if(this.frozen||this.doc.visibilityState==='hidden')return;
+    if(this.screensaver){this.focused=true;return;}
+    // Window focus can precede document focus. Keep the original deadline
+    // until the document can actually consume the hint.
+    if(this.recheck&&(this.recheckTimer!==null||this.recheck.attempt>focusSettlementDelays.length)){
+      this.advanceForegroundRecheck(this.recheck.receipt);
+      return;
+    }
+    if(this.advanceForegroundRecheck())return;
+    this.focused=true;
     this.publish();
   };
   private suspend=()=>{
@@ -182,13 +242,22 @@ export class WallpaperForeground {
     // Resume and persisted pageshow can describe the same thaw. Revoke and
     // force fresh proof once; the companion event can still observe late focus.
     this.frozen=false;if(wasFrozen)this.nativeCurrent=false;
-    if(this.advanceForegroundRecheck())return;
+    if(this.advanceOnPageReturn(event))return;
     // A trusted page return can restore document focus without a Window edge.
     const regainedFocus=!this.recheck&&event.isTrusted&&!this.focused&&this.doc.visibilityState!=='hidden'&&this.documentFocused();
     if(regainedFocus)this.focused=true;
     this.publish(wasFrozen||regainedFocus);
   };
-  subscribe(listener:(force:boolean)=>void){if(this.stopped)return()=>{};this.listeners.add(listener);return()=>{this.listeners.delete(listener);};}
+  subscribe(listener:(force:boolean)=>void){
+    if(this.stopped)return()=>{};
+    this.listeners.add(listener);
+    return()=>{
+      if(!this.listeners.delete(listener)||this.listeners.size)return;
+      this.detached=true;
+      const work=this.recheck;
+      if(work)this.pauseForMount(work.receipt,work.revision);
+    };
+  }
   get retired(){return this.stopped;}
   // A terminal document replacement may precede React unmount. Both routes
   // release the same effect exactly once; temporary suspension does neither.

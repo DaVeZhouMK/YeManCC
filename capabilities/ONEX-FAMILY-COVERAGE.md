@@ -10644,3 +10644,13 @@ TDP、手动CCD进程亲和性、静态CPU偏移仍由原CPU/实际拓扑与通�
 本交付状态文字为冻结后导航更新，包内仍是冻结时的导航文字；不为导航状态另开编译。下一有界源码迁移依据见 `G:\YeManCC-Work\Testing\YMCC\Evidence\HC-Code-Capability-Upgrade-20261031\Codex\HC-CODEX-062-ONEX-FAMILY-AUDIT\reviewer\HID-INIT-AUDIT-INTAKE.json`：X1Mini/Apex的collection/framing、4000ms初始等待、200ms重配与真实取消归还需完整核对，尚未修改/入包。
 
 
+## 2026-12-14 X2 Mini Pro 背键双通道（覆盖旧的仅键盘结论）
+
+固定 HC f2e58468 的 OneXPlayerX2MiniPro.cs 同时声明 M1/M2 的 F15/F16 与厂商 0x22/0x23。仅此机型使用 OneXRearRoute.h：左右键各自首次按下选择来源，厂商报告不重复发布键盘侧的状态。X2、OneXPlayer3 的厂商路径不变，AIR 不继承 Mini Pro 协议。
+
+onex-x2-owner 的 miniLeftRoute/miniRightRoute：0 未定，1 键盘，2 厂商。miniRearProcessStates 为进程累计状态集合：位值 1/2/4/8 分别表示观察过空、左、右、双键；非计数，不证明按键时序或 Steam 消费。
+
+225204 现场包 0.0.47.0，PID 6820，创建时间戳 134417257943744009。focus-trace.log 同进程 8 个 input-edge-window：低级钩子回调计数为 0；Raw Keyboard 有 F15、F16 各 5 组按下/松开。仅 Mini Pro 补接这组零句柄、零 extraInfo、扫描码 102/103、WM_KEYDOWN/UP + flags 0/1 的 WM_INPUT，复用键盘合并和去重。零句柄不证明物理来源，不能据此放宽其他机型。
+
+onex_rear_suppression_selftest.mjs 可接收这 20 条事件 JSON 数组，编译采集函数、实际规则、oemBackHookRecompute 和 oemVirtualPublishKeyboard。用真实 OemVirtualKeyboardSample 检查 10 次按压编号、左右各 4 种 Raw 与钩子重叠顺序、模拟睡眠撤销及唤醒后另一侧新按压。钩子键态与电源快照由测试注入，快捷键投递用替身，不证明真实睡眠或 Steam 接收；旧应用夹具缺历史快照，尚未通过。
+

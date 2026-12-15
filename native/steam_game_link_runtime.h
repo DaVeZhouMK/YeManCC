@@ -375,8 +375,10 @@ static json discoveryEvidence() {
         {"gameIdentitySource","ymcc-unique-game-valve"},{"selectionRead","cached-observation"},
         {"processValidatedAtSelectionRead",false},{"acceptedCandidateCount",0},{"unresolvedCandidateCount",0}};
 }
-static Game discoverGame(const Client& client,DWORD session,json& evidence,NativeGameSelectionReceipt* admittedSelection=nullptr) {
+static Game discoverGame(const Client& client,DWORD session,json& evidence,NativeGameSelectionReceipt* admittedSelection=nullptr,
+    std::pair<DWORD,ULONGLONG>* windowMiss=nullptr) {
     if(admittedSelection)*admittedSelection={};
+    if(windowMiss)*windowMiss={};
     evidence=discoveryEvidence();
     NativeGameSelectionReceipt selection;
     const char* selectionRefusal=nullptr;
@@ -398,6 +400,8 @@ static Game discoverGame(const Client& client,DWORD session,json& evidence,Nativ
     const auto ownWindow=focusFindWindowForPid(game.pid,nullptr,&lookupStage);
     const char* windowRejection=nullptr;
     if(!ownWindow||!focusIsRestorableExactWindow(ownWindow,game.pid,&windowRejection)){
+        if(windowMiss&&!ownWindow&&lookupStage&&std::string_view(lookupStage)=="window-no-eligible-candidate")
+            *windowMiss={game.pid,game.created};
         evidence["reason"]="running-link-selected-window-unavailable";
         if(!ownWindow) logpolicy::noteBindingStageV1(evidence,lookupStage?lookupStage:"window-no-eligible-candidate");
         else logpolicy::noteBindingStageV1(evidence,windowRejection?windowRejection:"window-candidate-rejected");
@@ -572,7 +576,7 @@ struct ObservationScope {
 };
 
 static void discoverIdleGame(const std::shared_ptr<Control>& c,unsigned long long epoch,DWORD session,
-    Client& client,Game& game,json& binding,NativeGameSelectionReceipt& selectedIdentity) {
+    Client& client,Game& game,json& binding,NativeGameSelectionReceipt& selectedIdentity,waitpolicy::Policy& waitPolicy) {
     NativeGameNoGameReceipt noGame;
     NativeGameSelectionReceipt targetHint;
     const bool qualifiedEmpty=nativeValveCaptureNoGame(&noGame);
@@ -593,7 +597,11 @@ static void discoverIdleGame(const std::shared_ptr<Control>& c,unsigned long lon
     json clientDiagnostic;client=discoverClient(epoch,&clientDiagnostic);
     noteStartupClientDiscovery(c,clientDiagnostic);
     // This hint only gates work. Re-read the selection after the Steam call.
-    if(SleepSteamRecovery::validSession(client))game=discoverGame(client,session,binding,&selectedIdentity);
+    if(SleepSteamRecovery::validSession(client)){
+        std::pair<DWORD,ULONGLONG> windowMiss{};
+        game=discoverGame(client,session,binding,&selectedIdentity,&windowMiss);
+        if(windowMiss.first)waitPolicy.windowMissing(windowMiss.first,windowMiss.second);
+    }
     else{logpolicy::noteBindingStageV1(binding,"client-unavailable");game={};}
 }
 static void run(const std::shared_ptr<Control>& c) {
@@ -692,7 +700,7 @@ static void run(const std::shared_ptr<Control>& c) {
                 }
                 json binding;NativeGameSelectionReceipt selectedIdentity;
                 {StartupDiscoveryDiagnosticScope discoveryDiagnostic(c);
-                    discoverIdleGame(c,epoch,session,client,game,binding,selectedIdentity);
+                    discoverIdleGame(c,epoch,session,client,game,binding,selectedIdentity,waitPolicy);
                 }
                 const bool revokedSameGame=game.pid&&std::any_of(revokedOriginals.begin(),revokedOriginals.end(),[&](const RevokedOriginal& value){return SleepSteamRecovery::sameGameIdentity(value.game,game);});
                 if(revokedSameGame||revokedOriginals.size()>=16){binding["reason"]="running-link-revoked-original-not-rebound";binding["revokedOriginalBlocked"]=true;logpolicy::noteBindingStageV1(binding,revokedSameGame?"revoked-original":"revocation-capacity");game={};}
@@ -938,11 +946,13 @@ static void run(const std::shared_ptr<Control>& c) {
                     e.configEpoch,currentRecordRulesEpoch);
                 detail["originalRecoveryQualificationReadyHintOffered"]=true;
             }
-            if(originalRecoveryIdentityReady(e,privateRecordIdentity,client.account,appid,gameId,
+            if(nativeRecordReadGeneration&&nativeRecordReadGeneration==capturePower&&
+                originalRecoveryIdentityReady(e,privateRecordIdentity,client.account,appid,gameId,
                     state.configEpoch(),currentRecordRulesEpoch,UiStatus::NotRunning,nativeGroupRole)){
-                steamOriginalRecoveryRunningLost(game.pid,game.created,client.pid,client.created,gameId,appid,
-                    e.configEpoch,currentRecordRulesEpoch);
+                const auto outcome=steamOriginalRecoveryRunningLost(game.pid,game.created,client.pid,client.created,gameId,appid,
+                    e.configEpoch,currentRecordRulesEpoch,nativeRecordReadGeneration);
                 detail["originalRecoveryRunningLossHintOffered"]=true;
+                try{detail.emplace("runningLossHintV1",outcome);}catch(...){}
             }
             if(detail.contains("nativeFocusFeedback"))detail["nativeFocusFeedback"]["originalIdentityBracketMatched"]=originalIdentityBracketMatched;
             if(detail.contains("overlayProviderCacheDiagnostic")){

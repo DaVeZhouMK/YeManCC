@@ -148,6 +148,25 @@ struct Sample {
     Descriptor descriptor;
     std::string layout;
 };
+// One synchronous worker callback owns both slots. Never cache an empty conversion.
+class DeviceIdCache {
+    struct Entry {
+        std::wstring path;
+        GUID guid{};
+        std::string value;
+    };
+    std::array<Entry,2> entries_{};
+public:
+    const std::string& resolve(const Sample& sample, std::string (*utf8)(const std::wstring&)) {
+        auto& entry=entries_[sample.kind==Kind::Gyro ? 0 : 1];
+        const auto& source=sample.descriptor;
+        if(entry.value.empty() || entry.path!=source.devicePath || !IsEqualGUID(entry.guid,source.id)) {
+            auto value=source.devicePath.empty() ? "sensorapi:"+guidString(source.id) : utf8(source.devicePath);
+            entry={source.devicePath,source.id,std::move(value)};
+        }
+        return entry.value;
+    }
+};
 struct Options {
     bool wantGyro=true, wantAccel=true, clawHidCompatible=false;
     UINT64 generation=0;
@@ -290,6 +309,9 @@ class Provider {
         if (gyro<0 && accel<0) { state->diag(state->options.explicitPair?"explicit-motion-source-pair-not-selected":"no-unambiguous-motion-source",HRESULT_FROM_WIN32(ERROR_NOT_FOUND)); return; }
         std::array<int,2> indices{gyro,accel};
         std::array<int,2> selectedLayouts{-1,-1};
+        // Inventory and slot assignments are fixed for this worker generation.
+        std::array<std::vector<Layout>,2> slotLayouts;
+        std::array<Sample,2> samples;
         std::array<TimestampGate,2> clocks{};
         const ULONGLONG started=GetTickCount64();
         ULONGLONG lastAccelRead=0;
@@ -308,8 +330,9 @@ class Provider {
                 hr=sensors[index]->GetData(&report); // Only this dedicated cancellable COM thread.
                 if(FAILED(hr)||!report || state->stopping()) continue;
                 const Kind kind=slot==0 ? Kind::Gyro : Kind::Accel;
-                const bool compat=state->options.clawHidCompatible && namedPhysical(inventory[index].name,kind);
-                const auto candidates=layouts(kind,compat);
+                auto& candidates=slotLayouts[slot];
+                if(candidates.empty())
+                    candidates=layouts(kind,state->options.clawHidCompatible && namedPhysical(inventory[index].name,kind));
                 std::array<double,3> axes{};
                 int layout=selectedLayouts[slot];
                 if(layout>=0) {
@@ -320,8 +343,18 @@ class Provider {
                 }
                 UINT64 timestamp100ns=0;
                 if(!timestamp(report.Get(),timestamp100ns) || !clocks[slot].admit(timestamp100ns)) continue;
-                selectedLayouts[slot]=layout; // Layout only signed after a complete real reading.
-                Sample sample{kind,axes,timestamp100ns,state->options.generation,GetTickCount64(),inventory[index],candidates[layout].name};
+                auto& sample=samples[slot];
+                sample.axes=axes;
+                sample.timestamp100ns=timestamp100ns;
+                sample.receiptTick=GetTickCount64();
+                if(selectedLayouts[slot]<0) {
+                    // Commit immutable metadata only after a complete, fresh reading.
+                    selectedLayouts[slot]=layout;
+                    sample.kind=kind;
+                    sample.generation=state->options.generation;
+                    sample.descriptor=inventory[index];
+                    sample.layout=candidates[layout].name;
+                }
                 if(!state->stopping() && state->options.sample) state->options.sample(sample);
                 fresh=anySample=true;
             }

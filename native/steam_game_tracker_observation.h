@@ -338,6 +338,7 @@ class SteamProcessGroupObservation final {
     std::shared_ptr<const SteamLogSourceView> gameSource_,consoleSource_;
     std::shared_ptr<const TrackerParsedSource> parsed_;
     std::shared_ptr<const ymcc::sleepsteam::NativePrimaryProcessInventory> primary_;
+    std::string primaryFrom_,primaryThrough_;
     std::shared_ptr<const ProcessGroupCapture> capture_;
     SteamProcessGroupObservation()=default;
 public:
@@ -351,6 +352,9 @@ public:
     const std::shared_ptr<const SteamLogSourceView>& consoleSource()const noexcept{return consoleSource_;}
     const std::shared_ptr<const TrackerParsedSource>& parsedSource()const noexcept{return parsed_;}
     const std::shared_ptr<const ymcc::sleepsteam::NativePrimaryProcessInventory>& nativePrimary()const noexcept{return primary_;}
+    bool matchesPrimaryWindow(const std::string& from,const std::string& through)const noexcept{
+        return primary_&&primaryFrom_==from&&primaryThrough_==through;
+    }
     const std::shared_ptr<const ProcessGroupCapture>& processCapture()const noexcept{return capture_;}
 };
 enum class TrackerPeekStatus { CachedHistoricalAssociation, Pending, Unknown };

@@ -177,8 +177,25 @@ for(const viaSetter of [false,true])await test('native show reconciles fully mis
  await flush();
  assert.equal(f.calls.length,2,'repeating the visible setter must not add a read');
 });
+await test('document show reconciles a cycle missed after an earlier Ready while hidden',async()=>{
+ const f=await fixture();
+ const documentEdge=async state=>{f.document.visibilityState=state;f.document.dispatchEvent(new Event('visibilitychange'));await flush();};
+ await documentEdge('hidden');
+ await f.publish(ready(2));
+ assert.equal(f.life.isUiVisible(),false);
+ assert.equal(f.life.getUiVisibilityState().powerGeneration,2);
+ const before=f.calls.length;
+ f.port.state=ready(3);
+ await documentEdge('visible');
+ assert.equal(f.calls.length,before+1,'an earlier hidden Ready cannot cover a later completely missed cycle');
+ await f.nextRead();
+ assert.equal(f.life.getUiVisibilityState().powerGeneration,3);
+ assert.equal(f.life.isUiVisible(),true);
+ await documentEdge('visible');
+ assert.equal(f.calls.length,before+1,'a duplicate visible event must not issue a second read');
+});
 const sharedPowerCoverage=uiOnly?{executed:false,cases:0,status:'NOT_RUN_DIRECTED_UI_SELECTION'}:await runSharedPowerCases({root,build,test});
-assert.equal(cases.length,uiOnly?29:49,'default and directed selections are mutually exclusive');
+assert.equal(cases.length,uiOnly?30:50,'default and directed selections are mutually exclusive');
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const semanticChanges=[
  {original:'native Ready without inputReady cannot reopen the renderer',current:'native Ready without inputReady displays UI without hardware authorization',basis:'User authorized system Ready and device inputReady separation; UI presentation is not a hardware capability.'},
@@ -186,6 +203,6 @@ const semanticChanges=[
  {original:'failed native read waits for another existing edge',current:'failed native read observes capped backoff despite existing-edge storms',basis:'Shared source owns 1/2/5/15/30-second retry; ordinary focus cannot bypass it.'},
  {original:'H5 legacy events work without a native reader',current:'H5 without a common subscription does not consume raw power events',basis:'Only the shared source consumes system power; unsubscribed H5 cannot invent system transitions.'}
 ];
-const result={pass:true,cases:cases.length,checks:cases,selection:{mode:uiOnly?'ui-consumers-only':'default',uiCases:29,sharedCases:uiOnly?0:20},scope:'Actual UI consumer and shared source together; only ipc.invoke/on, DOM and logical clock mocked; no hardware or system sleep',semanticChanges,sharedPowerCoverage,sourceHashes:{'src/bridge/uiLifecycle.ts':sha(source),'src/App.vue':sha(app),'src/bridge/powerLifecycleState.ts':sha(sharedBytes),'tools/fixtures/ui_shared_power_cases.mjs':sha(fs.readFileSync(path.join(root,'tools/fixtures/ui_shared_power_cases.mjs'))),'tools/ui_power_recovery_selftest.mjs':sha(fs.readFileSync(import.meta.filename))}};
+const result={pass:true,cases:cases.length,checks:cases,selection:{mode:uiOnly?'ui-consumers-only':'default',uiCases:30,sharedCases:uiOnly?0:20},scope:'Actual UI consumer and shared source together; only ipc.invoke/on, DOM and logical clock mocked; no hardware or system sleep',semanticChanges,sharedPowerCoverage,sourceHashes:{'src/bridge/uiLifecycle.ts':sha(source),'src/App.vue':sha(app),'src/bridge/powerLifecycleState.ts':sha(sharedBytes),'tools/fixtures/ui_shared_power_cases.mjs':sha(fs.readFileSync(path.join(root,'tools/fixtures/ui_shared_power_cases.mjs'))),'tools/ui_power_recovery_selftest.mjs':sha(fs.readFileSync(import.meta.filename))}};
 result.observedBuilds=receipt();
 if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-recovery.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));

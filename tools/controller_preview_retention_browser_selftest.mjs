@@ -4,24 +4,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {launchBootBrowser,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
 import { buildEditorPreview } from './controller_shortcut_editor_preview.mjs';
-const repo=process.cwd(),out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerEditorLag-20261025/retention');
-fs.mkdirSync(out,{recursive:true});
-const settingsPath=path.join(out,'memory-settings.json');
-fs.writeFileSync(settingsPath,JSON.stringify({input:{},gamepad:{enabled:true,bDoubleMinimize:false,startDoubleF7:false,tdpShortcut:false,fpsShortcut:false,killGame:false,openKeyboard:false,returnDesktop:false,mouseToggle:false,mouseBackend:'joyxoff'},quickApps:{apps:[]}}));
-await buildEditorPreview({settingsPath,out:path.join(out,'actual-editor')});
-const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_retention.cjs')('playwright');
-const browser=await chromium.launch({channel:'msedge',headless:true}),checks=[],errors=[];
+const requested=process.argv[2]??process.env.YMCC_UI_BROWSER_OUT;
+await withBrowserFixtureOutput(requested,async out=>{
+const repo=process.cwd();
+const memorySettings={input:{},gamepad:{enabled:true,bDoubleMinimize:false,startDoubleF7:false,tdpShortcut:false,fpsShortcut:false,killGame:false,openKeyboard:false,returnDesktop:false,mouseToggle:false,mouseBackend:'joyxoff'},quickApps:{apps:[]}};
+const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR;
+assert(runtime,'Set YMCC_UI_BROWSER_MODULE_DIR to the workspace browser tools node_modules directory');
+const {chromium}=createRequire(path.join(runtime,'_retention.cjs'))('playwright');
+const {html,manifest}=await buildEditorPreview({memorySettings});
+if(requested)writeBootFixtureFile(out,'source-manifest.json',JSON.stringify(manifest,null,2));
+const run=await launchBootBrowser(()=>chromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});
+const {browser}=run,checks=[],errors=[];
 function check(ok,name){assert(ok,name);checks.push(name)}
 try{
  const page=await browser.newPage({viewport:{width:1280,height:720},reducedMotion:'no-preference'});page.on('pageerror',error=>errors.push(String(error)));
- await page.goto(pathToFileURL(path.join(out,'actual-editor/editor.html')).href);await page.locator('.rule-row').first().waitFor();
+ const url='http://ymcc-fixture.invalid/editor';
+ await page.route('**/*',route=>route.request().url()===url?route.fulfill({contentType:'text/html; charset=utf-8',body:html}):route.abort());
+ await page.goto(url);await page.locator('.rule-row').first().waitFor();
  await page.evaluate(async()=>{const p=window.__editorPreview;p.settings.input.buttonMapping.rules.shortcutRules=[
  {id:'pad',inputs:[{source:'controller',code:'a'}]},
  {id:'key1',inputs:[{source:'keyboard',code:'ControlLeft'},{source:'keyboard',code:'KeyK'}]},
  {id:'key2',inputs:[{source:'keyboard',code:'ControlLeft'},{source:'keyboard',code:'KeyJ'}]},
  ].map(rule=>({...rule,origin:'custom',enabled:true,actionId:'keyboard.letter',params:{key:'KeyJ'},trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150}));await p.setCatalog('two')});
+ await page.evaluate(()=>{
+  const p=window.__editorPreview,send=p.state;
+  p.state=value=>send({inputReceiptPowerScope:[1,0,0],inputReceiptPowerPublicationRevision:1,...value});
+ });
  const customRows=page.locator('.rule-row').filter({hasText:'键盘 · J'});
  const select=async index=>{await customRows.nth(index).click();await page.locator('.action-manage-cancel').click();await page.mouse.move(1,1);await page.evaluate(()=>document.activeElement.blur())};
  const savedBefore=await page.evaluate(()=>JSON.stringify(window.__editorPreview.settings));
@@ -64,6 +75,10 @@ try{
  check(await page.evaluate(()=>JSON.stringify(window.__editorPreview.settings))===savedBefore,'all preview input/selection/navigation preserves original rules');
  check(await page.evaluate(()=>window.__editorPreview.writes===0&&window.__editorPreview.nativeWrites===0),'retention checks never write production settings or inject native input');
  check(errors.length===0,'no runtime exceptions');
- const sources=['src/components/ControllerKeyboardPreview.vue','src/components/ControllerDeviceDiagram.vue'];fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:true,checks,errors,resolutions:[[1280,720],[1280,800]],settingsWritten:false,nativeInputInjected:false,sources:Object.fromEntries(sources.map(file=>[file,crypto.createHash('sha256').update(fs.readFileSync(path.join(repo,file))).digest('hex')]))},null,2));
+ const sources=['src/components/ControllerKeyboardPreview.vue','src/components/ControllerDeviceDiagram.vue'];if(requested)writeBootFixtureFile(out,'ACCEPTANCE.json',JSON.stringify({pass:true,checks,errors,resolutions:[[1280,720],[1280,800]],settingsWritten:false,nativeInputInjected:false,sources:Object.fromEntries(sources.map(file=>[file,crypto.createHash('sha256').update(fs.readFileSync(path.join(repo,file))).digest('hex')]))},null,2));
  console.log('PASS '+checks.length+' actual editor static-artwork, live-input and focus retention checks');
-}finally{await browser.close()}
+}catch(error){
+ writeBootFixtureFile(out,'FAILED.json',JSON.stringify({pass:false,checks,errors,error:String(error)}));
+ throw error;
+}finally{await run.close()}
+});

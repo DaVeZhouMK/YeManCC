@@ -2,7 +2,7 @@
 namespace YeManCC.Capabilities;
 internal static class HcControllerGameFeedbackCapabilityCatalog
 {
-    internal const string CatalogSha256 = "ec609fdb31e5b2320d1dd067ee5eadf1b2ea4b89988a61d6f48175c17bfee041";
+    internal const string CatalogSha256 = "b01506c8169cd2c854e48d251050d93b67bf030eb607a2ca2901797c96b56965";
     internal static ushort ResolveToken(string profileIdentity) => profileIdentity switch { "dualsense-edge" => (ushort)1, "steam-deck-composite" => (ushort)2, "xbox-elite-v2" => (ushort)3, _ => (ushort)0 };
 }
 

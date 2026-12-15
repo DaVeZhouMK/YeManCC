@@ -13,6 +13,7 @@
 #include <chrono>
 #include "settings_baseline.h"
 #include "sleep_power_revocation.h"
+#include "shortcut_action_protocol.h"
 #include "desktop_mouse_deck_proof.h"
 #include "steam_monitor_settings.h"
 #include "settings_upgrade_recovery.h"
@@ -226,7 +227,8 @@ static bool hasBattery(){return true;}
 static unsigned fixtureRequests=0,fixtureRestores=0;
 static Json fixtureResponse,fixtureLastRequest;
 static std::function<void()> fixtureBeforeReturn;
-static Json request(const std::wstring&,const std::wstring&,const Json& input,const std::function<bool()>& = {},const char* = nullptr){
+static Json request(const std::wstring&,const std::wstring&,const Json& input,const std::function<bool()>& owner = {},const char* = nullptr,const std::function<bool()>& start = {}){
+ if((owner&&!owner())||(start&&!start()))throw std::logic_error("expired request reached the charge device port");
  ++fixtureRequests;fixtureLastRequest=input;if(fixtureBeforeReturn)fixtureBeforeReturn();return fixtureResponse;
 }
 static void restoreAtStartup(const std::wstring&,const std::wstring&){++fixtureRestores;}
@@ -291,7 +293,7 @@ static int runUiPreferenceCas(int argc,char** argv,bool keyFeedback) {
   YM_SETTINGS_FILE=(owned/(keyFeedback?L"key-feedback-test.json":L"wallpaper-position-test.json")).wstring();
   YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
   const auto request=json::parse(argv[5]);
-  if(!keyFeedback){
+  {
    inputRuntimePowerFixture::ready();
    const auto retireOnFlush=request.value("fixtureRetireOnFlush",0);
    if(retireOnFlush>0)inputFlush=[remaining=retireOnFlush](HANDLE) mutable {
@@ -299,10 +301,10 @@ static int runUiPreferenceCas(int argc,char** argv,bool keyFeedback) {
    };
   }
   auto wire=request;
-  if(!keyFeedback)wire.erase("fixtureRetireOnFlush");
+  wire.erase("fixtureRetireOnFlush");
   const auto receipt=request.is_object()&&request.value("legacy",false)
     ? json{{"status",ymSettingsWriteDocument(request.at("next").dump(),nullptr,&request.at("before"))?"changed":"write-failed"}}
-    : keyFeedback?ymSettingsWriteKeyFeedbackLevel(request)
+    : keyFeedback?ymSettingsWriteKeyFeedbackLevel(wire)
     : wire.contains("channel")?ymSettingsWriteWallpaperTuning(wire):ymSettingsWriteWallpaperPosition(wire);
   std::cout<<json{{"pid",GetCurrentProcessId()},{"receipt",receipt}}.dump()<<'\n';return 0;
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
@@ -311,6 +313,9 @@ static int runUiPreferenceCas(int argc,char** argv,bool keyFeedback) {
 static std::map<std::string,std::function<json(const json&)>> chargeHandlers;
 static void ipc_on(const std::string& name,std::function<json(const json&)> handler){chargeHandlers[name]=std::move(handler);}
 // SETTINGS_BASELINE_CHARGE_REGISTRATION
+static json invokeFixtureBatteryCharge(const char* op,const json& args){
+ // SETTINGS_BASELINE_CHARGE_DISPATCH
+}
 // SETTINGS_BASELINE_DISPLAY_MEMBERS
 static DEVMODEW fixtureDisplayCurrent{};
 static std::vector<DisplayModeInfo> fixtureDisplayModes;
@@ -362,7 +367,7 @@ static thread_local ymcc::sleeppower::SharedPowerV1 g_gamepadSerialReady;
 // SETTINGS_BASELINE_BRIGHTNESS_BODY
 [[maybe_unused]] static void keyFeedbackRequest(std::wstring_view,const ymcc::sleeppower::SharedPowerV1&){}
 static json fixtureShortcutEvents=json::array();
-static unsigned long long currentPowerGeneration(){return 0;}
+static unsigned long long currentPowerGeneration(){ymcc::sleeppower::SharedPowerV1 power;return captureSharedPowerLifecycle(power)?power.generation:0;}
 [[maybe_unused]] static void ipc_emit(const char* event,const json& value){fixtureShortcutEvents.push_back({{"event",event},{"value",value}});}
 [[maybe_unused]] static thread_local unsigned long long g_gamepadSerialActionPower=0;
 [[maybe_unused]] static bool gamepadSerialTryPostEvent(const std::string& event,const json& value,unsigned long long power,unsigned long long revision){
@@ -1026,7 +1031,7 @@ static int runUpgradeBoundaries(int argc,char** argv){
  try{
   need(argc==4||argc==5,"upgrade-boundaries requires defaults, exact scope, fresh root and optional case");
   const std::string selected=argc==5?argv[4]:"";
-  const std::vector<std::string> names={"deep-extension","limit-extension","legacy-schema-key","near-size-limit","over-depth","defaults-invalid","fresh-defaults-required","archive-failure","busy-release","updater-state-guard","legacy-migration-busy","legacy-backup-busy","legacy-stage-failure","legacy-publish-busy","legacy-canonical-backup-wins","legacy-canonical-main-wins","legacy-backup-only"};
+  const std::vector<std::string> names={"deep-extension","limit-extension","legacy-schema-key","near-size-limit","over-depth","defaults-invalid","fresh-defaults-required","archive-failure","busy-release","updater-state-guard","legacy-migration-busy","legacy-backup-busy","legacy-stage-failure","legacy-publish-busy","legacy-canonical-backup-wins","legacy-canonical-main-wins","legacy-backup-only","boot-performance-preferences","damaged-primary-boot-ownership"};
   need(selected.empty()||std::find(names.begin(),names.end(),selected)!=names.end(),"unknown upgrade-boundaries exact case");
   std::ifstream input(argv[1]);json defaults;input>>defaults;need(!input.fail(),"defaults fixture input");
   owned=std::filesystem::path(argv[3]);need(owned.is_absolute()&&!std::filesystem::exists(owned),"owned root must be fresh");
@@ -1042,11 +1047,42 @@ static int runUpgradeBoundaries(int argc,char** argv){
     for(int i=0;i<depth;++i)leaf=json{{"next",leaf}};saved["future"]=leaf;
    }
    if(name=="legacy-schema-key")saved["schema"]={{"legacyModule",99}};
+   if(name=="boot-performance-preferences"){
+    saved["cpu"]["ccdMode"]=2;
+    need(defaults["gamepad"]["mouseMode"]=="auto"&&defaults["gamepad"]["mouseBackend"]=="ymcc","unexpected shipped mouse defaults");
+    saved["gamepad"]["mouseMode"]="off";
+    saved["gamepad"]["mouseBackend"]="joyxoff";
+    saved["cpu"]["ccdMode"]=2;
+    saved["performanceSchedule"]["hyperThreadPolicy"]="off";
+    saved["performanceSchedule"]["profiles"]["ac"]["balanced"]["coreMode"]="only-big";
+    saved["performanceSchedule"]["profiles"]["dc"]["balanced"]["coreMode"]="only-small";
+    auto& boot=saved["extensions"]["bootModes"];
+    boot={{"schema",1},{"revision",3},{"current","xbox-steam"}};
+    boot["global"]["display"]["brightness"]=50;
+    int level=60;
+    for(const auto* mode:{"xbox","steam","xbox-steam"})
+      boot["scenes"][mode]["overrides"]["display"]["brightness"]=level+=10;
+   }
    if(name=="near-size-limit"){
     saved["future"]=std::string("x");saved["future"]=std::string(ymcc::settingsUpgrade::kMaximum-saved.dump().size()+1,'x');
     need(saved.dump().size()==ymcc::settingsUpgrade::kMaximum,"exact settings size boundary");
    }
    put(primary,saved.dump());put(backup,"{bad-backup");
+   if(name=="damaged-primary-boot-ownership"){
+    saved["cpu"]["ccdMode"]=2;
+    auto& schedule=saved["performanceSchedule"];
+    schedule["configured"]=true;schedule["enabled"]=false;schedule["suspended"]=false;
+    schedule["profiles"]["ac"]["balanced"]["coreMode"]="only-big";
+    schedule["profiles"]["dc"]["balanced"]["coreMode"]="only-small";
+    auto& ext=saved["extensions"];
+    ext["bootModes"]={{"schema",1},{"boot","xbox-steam"}};
+    ext["bootModesStartupResult"]={{"boot","fixture-boot"}};
+    ext["bootModesIdentityMigration"]={{"to","fixture-boot"}};
+    for(const auto* key:{"bootModesAppliedBoot","bootModesActiveBoot","bootModesClaimWriteId","bootModesDeferredBoot","bootModesGlobalClaimBoot"})
+     ext[key]="fixture-boot";
+    ext["unrelated"]={{"keep",true}};
+    put(primary,"{bad-main");put(backup,saved.dump());
+   }
    if(name=="legacy-canonical-backup-wins"||name=="legacy-canonical-main-wins"||name=="legacy-backup-only"){
     const auto legacy=owned/L"legacy",canonical=owned/L"canonical";
     need(std::filesystem::create_directory(legacy)&&std::filesystem::create_directory(canonical),"pair directories");
@@ -1174,6 +1210,20 @@ static int runUpgradeBoundaries(int argc,char** argv){
     need(result["status"]=="repaired","old data prevents repair");const auto bytes=raw(primary);const auto repaired=ymcc::settingsBaseline::parseDocument(bytes);
     need(repaired.is_object()&&ymcc::settingsBaseline::supported(repaired)&&bytes.size()<=ymcc::settingsUpgrade::kMaximum&&bytes==raw(backup),"published settings pair unreadable or oversized");
     need(repaired["deckyContextCleanup"]["history"]=="unconfirmed","recovery grants spent cleanup budget");
+    if(name=="boot-performance-preferences"){
+     need(result["source"]=="primary"&&result["automaticHardwareDeactivated"]==false,"damaged backup displaced a valid primary");
+     for(const auto* section:{"cpu","gamepad","performanceSchedule"})
+       need(repaired[section]==saved[section],"repair reset saved CPU or mouse preferences");
+     need(repaired["extensions"]["bootModes"]==saved["extensions"]["bootModes"],"repair changed the four boot modes");
+     need(repaired["cpu"]["ccdMode"]==2,"valid primary lost its saved CCD mode");
+    }
+    if(name=="damaged-primary-boot-ownership"){
+     need(result["source"]=="backup"&&result["automaticHardwareDeactivated"]==true,"damaged primary did not enter backup safe recovery");
+     auto suspended=saved["performanceSchedule"];suspended["suspended"]=true;
+     need(repaired["performanceSchedule"]==suspended,"recovered manual performance can reapply or lost saved banks");
+     need(!repaired["cpu"].contains("ccdMode"),"damaged primary recovery retained an armed CCD startup preference");
+     need(repaired["extensions"]==json{{"unrelated",{{"keep",true}}}},"recovered backup retained four-mode claims or lost unrelated data");
+    }
     if(name=="deep-extension"||name=="limit-extension")need(repaired["future"]==saved["future"]&&repaired["music"]["volume"]==0.29,"compatible extension or preference discarded");
     if(name=="over-depth"||name=="near-size-limit"){
      need(!repaired.contains("future"),"unusable or overflowing legacy content retained");
@@ -1239,6 +1289,19 @@ static int run(const json& defaults){
  write(valid);
  reg_battery_charge();
  need(chargeHandlers.size()==4&&ymcc::batterycharge::fixtureRestores==0,"isolated registration loaded or restored the real charge component");
+ inputRuntimePowerFixture::ready();
+#if defined(YMCC_SETTINGS_CHARGE_QUEUE_FIXTURE)
+ {
+  const auto args=json::parse(R"({"powerScope":[7,3,19],"powerPublicationRevision":11})");
+  const auto request=chargeQueueFixture::bindBatteryChargeRequest("get",args);
+  const auto before=ymSettingsReadRaw(YM_SETTINGS_FILE);
+  const auto calls=ymcc::batterycharge::fixtureRequests;
+  inputRuntimePowerFixture::nextPublication();
+  need(!request(args).value("ok",true)&&ymcc::batterycharge::fixtureRequests==calls&&ymSettingsReadRaw(YM_SETTINGS_FILE)==before,
+   "queued charge read crossed its original publication or changed settings");
+  inputRuntimePowerFixture::ready();
+ }
+#endif
  for(const char* mode:{"global","xbox","steam","xbox-steam"}){
   auto saved=defaults;
   auto& boot=saved["extensions"]["bootModes"];
@@ -1250,7 +1313,7 @@ static int run(const json& defaults){
   auto& response=ymcc::batterycharge::fixtureResponse;
   response={{"schema",1},{"ok",true},{"supported",true},{"managed",true},{"requestedLimit",60},{"currentLimit",60},{"verification","readback"}};
   ymcc::batterycharge::fixtureRequests=0;
-  write(saved.dump());const auto result=chargeHandlers.at("battery.charge.set")(chargeArgs);
+  write(saved.dump());const auto result=invokeFixtureBatteryCharge("set",chargeArgs);
   auto committed=ymSettingsReadUnlocked();
   need(committed["extensions"]["bootModes"]["global"]["charge"]["enabled"]==true&&committed["extensions"]["bootModes"]["global"]["charge"]["limit"]==60,
    "ordinary charge success did not update global startup preference");
@@ -1260,49 +1323,49 @@ static int run(const json& defaults){
    "ordinary charge preference erased a scene, peer key or revision");
   auto runtimeArgs=chargeArgs;runtimeArgs["origin"]="boot-mode";
   write(saved.dump());const auto runtimeBefore=ymSettingsReadRaw(YM_SETTINGS_FILE);
-  const auto runtime=chargeHandlers.at("battery.charge.set")(runtimeArgs);
+  const auto runtime=invokeFixtureBatteryCharge("set",runtimeArgs);
   need(runtime.value("ok",false)&&ymSettingsReadRaw(YM_SETTINGS_FILE)==runtimeBefore,"boot charge restoration overwrote ordinary global preference");
   response["requestedLimit"]=100;response["currentLimit"]=100;
   auto full=chargeArgs;full["target"]=100;
-  write(saved.dump());chargeHandlers.at("battery.charge.set")(full);committed=ymSettingsReadUnlocked();
+  write(saved.dump());invokeFixtureBatteryCharge("set",full);committed=ymSettingsReadUnlocked();
   need(committed["extensions"]["bootModes"]["global"]["charge"]["enabled"]==false&&committed["extensions"]["bootModes"]["global"]["charge"]["limit"]==100,
    "firmware's managed 100 percent was recorded as an active charge cap");
   response["managed"]=false;response["requestedLimit"]=100;response["currentLimit"]=100;response["verification"]="unmanaged";
-  write(saved.dump());const auto released=chargeHandlers.at("battery.charge.release")(json::object());committed=ymSettingsReadUnlocked();
+  write(saved.dump());const auto released=invokeFixtureBatteryCharge("release",json::object());committed=ymSettingsReadUnlocked();
   need(released.value("ok",false)&&released.value("preferenceSaved",false)&&committed["extensions"]["bootModes"]["global"]["charge"]["enabled"]==false&&committed["extensions"]["bootModes"]["global"]["charge"]["limit"]==100,
    "ordinary charge release did not remember unmanaged global intent");
   response["managed"]=true;response["requestedLimit"]=60;response["currentLimit"]=60;response["verification"]="readback";
   write(saved.dump());const auto deniedBefore=ymSettingsReadRaw(YM_SETTINGS_FILE);const auto requestsBefore=ymcc::batterycharge::fixtureRequests;
   HANDLE denied=CreateFileW(YM_SETTINGS_FILE.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
   need(denied!=INVALID_HANDLE_VALUE,"charge preference replacement denial setup failed");
-  const auto partial=chargeHandlers.at("battery.charge.set")(chargeArgs);CloseHandle(denied);
+  const auto partial=invokeFixtureBatteryCharge("set",chargeArgs);CloseHandle(denied);
   need(partial.value("ok",false)&&partial.contains("preferenceSaved")&&!partial["preferenceSaved"].get<bool>()&&ymSettingsReadRaw(YM_SETTINGS_FILE)==deniedBefore,
    "charge preference IO failure masked accepted device state or reported a future save");
   need(ymcc::batterycharge::fixtureRequests==requestsBefore+1,"preference failure retried or rolled back the device operation");
   write(saved.dump());response["ok"]=false;const auto refusedBefore=ymSettingsReadRaw(YM_SETTINGS_FILE);
-  chargeHandlers.at("battery.charge.set")(chargeArgs);
+  invokeFixtureBatteryCharge("set",chargeArgs);
   need(ymSettingsReadRaw(YM_SETTINGS_FILE)==refusedBefore,"failed charge operation changed future global intent");response["ok"]=true;
   auto invalid=chargeArgs;invalid["origin"]="invalid-origin";const auto invalidCalls=ymcc::batterycharge::fixtureRequests;bool rejected=false;
-  try{chargeHandlers.at("battery.charge.set")(invalid);}catch(const std::invalid_argument&){rejected=true;}
+  try{invokeFixtureBatteryCharge("set",invalid);}catch(const std::invalid_argument&){rejected=true;}
   need(rejected&&ymcc::batterycharge::fixtureRequests==invalidCalls,"invalid charge origin reached the device owner");
   response["managed"]=true;response["requestedLimit"]=60;response["currentLimit"]=60;response["verification"]="readback";
   saved["extensions"]["bootModes"]["global"]["charge"]["enabled"]=true;saved["extensions"]["bootModes"]["global"]["charge"]["limit"]=60;
   write(saved.dump());const auto unchangedBefore=ymSettingsReadRaw(YM_SETTINGS_FILE);
-  const auto unchanged=chargeHandlers.at("battery.charge.set")(chargeArgs);
+  const auto unchanged=invokeFixtureBatteryCharge("set",chargeArgs);
   need(unchanged.value("preferenceSaved",false)&&ymSettingsReadRaw(YM_SETTINGS_FILE)==unchangedBefore,"matching global charge preference was not an honest no-op");
   response["requestedLimit"]=70;response["currentLimit"]=70;
-  const auto mismatch=chargeHandlers.at("battery.charge.set")(chargeArgs);
+  const auto mismatch=invokeFixtureBatteryCharge("set",chargeArgs);
   need(mismatch.value("ok",false)&&mismatch.contains("preferenceSaved")&&!mismatch["preferenceSaved"].get<bool>()&&ymSettingsReadRaw(YM_SETTINGS_FILE)==unchangedBefore,
    "mismatched device acknowledgement changed the ordinary boot preference");
   response["requestedLimit"]=60;response["currentLimit"]=60;
   response["managed"]=false;
-  const auto unmanaged=chargeHandlers.at("battery.charge.set")(chargeArgs);
+  const auto unmanaged=invokeFixtureBatteryCharge("set",chargeArgs);
   need(unmanaged.value("ok",false)&&unmanaged.contains("preferenceSaved")&&!unmanaged["preferenceSaved"].get<bool>()&&ymSettingsReadRaw(YM_SETTINGS_FILE)==unchangedBefore,
    "an unowned sub-100 readback became a saved ordinary charge preference");
   response["managed"]=true;
   saved["extensions"]["bootModes"]["global"]["charge"]["limit"]=80;write(saved.dump());
   ymcc::batterycharge::fixtureBeforeReturn=[&]{auto peer=ymSettingsReadUnlocked();peer["extensions"]["peerDuringDeviceOperation"]={{"keep",99}};write(peer.dump());};
-  const auto merged=chargeHandlers.at("battery.charge.set")(chargeArgs);ymcc::batterycharge::fixtureBeforeReturn=nullptr;
+  const auto merged=invokeFixtureBatteryCharge("set",chargeArgs);ymcc::batterycharge::fixtureBeforeReturn=nullptr;
   committed=ymSettingsReadUnlocked();
   need(merged.value("preferenceSaved",false)&&committed["extensions"]["peerDuringDeviceOperation"]["keep"]==99&&committed["extensions"]["bootModes"]["global"]["charge"]["limit"]==60,
    "charge projection replaced a concurrent peer extension with a stale snapshot");
@@ -1311,7 +1374,7 @@ static int run(const json& defaults){
   auto saved=defaults;
   if(schema!=0)saved["extensions"]["bootModes"]={{"schema",schema},{"revision",9007199254740991LL},{"global",{{"charge",{{"enabled",false},{"limit",80}}}}}};
   write(saved.dump());const auto before=ymSettingsReadRaw(YM_SETTINGS_FILE);
-  const auto result=chargeHandlers.at("battery.charge.set")({{"fence",std::string(64,'a')},{"target",60}});
+  const auto result=invokeFixtureBatteryCharge("set",{{"fence",std::string(64,'a')},{"target",60}});
   need(result.value("ok",false)&&result.value("preferenceSaved",false)==(schema==0)&&ymSettingsReadRaw(YM_SETTINGS_FILE)==before,
    "missing/future/exhausted boot document produced a false charge preference save or changed retained bytes");
  }
@@ -1389,14 +1452,14 @@ static int run(const json& defaults){
   resetBrightness();fixtureBrightnessApplyCode=ERROR_ACCESS_DENIED;write(saved.dump());nativeApplyBrightness(1,true,5);
   need(fixtureBrightnessEvents.size()==1&&!fixtureBrightnessEvents[0]["value"].value("ok",true)&&fixtureBrightnessEvents[0]["value"].value("planValueSaved",false)&&fixtureBrightnessEvents[0]["value"].value("preferenceSaved",false)&&ymSettingsReadUnlocked()["extensions"]["bootModes"]["global"]["display"]["brightness"]==55,
    "brightness durable plan save was confused with current application");
-  fixtureShortcutEvents=json::array();nativeShortcutFeedbackFromResult("gamepad.brightness",fixtureBrightnessEvents[0]["value"]);
+  fixtureShortcutEvents=json::array();nativeShortcutFeedbackFromResult("gamepad.brightness",fixtureBrightnessEvents[0]["value"],GamepadSerialEvent::captureRevision());
   need(fixtureShortcutEvents.size()==1&&fixtureShortcutEvents[0]["value"]["state"]=="pending","plan-only brightness receipt became an applied monitor notification");
   resetBrightness();write(saved.dump());const auto bytes=ymSettingsReadRaw(YM_SETTINGS_FILE);
   HANDLE denied=CreateFileW(YM_SETTINGS_FILE.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);need(denied!=INVALID_HANDLE_VALUE,"brightness preference denial setup failed");
   nativeApplyBrightness(1,true,5);CloseHandle(denied);
   need(fixtureBrightnessEvents.size()==1&&fixtureBrightnessEvents[0]["value"].value("ok",false)&&!fixtureBrightnessEvents[0]["value"].value("preferenceSaved",true)&&fixtureBrightnessWrites==1&&ymSettingsReadRaw(YM_SETTINGS_FILE)==bytes,
    "brightness preference failure changed native application truth, replayed power write or overwrote settings");
-  fixtureShortcutEvents=json::array();nativeShortcutFeedbackFromResult("gamepad.brightness",fixtureBrightnessEvents[0]["value"]);
+  fixtureShortcutEvents=json::array();nativeShortcutFeedbackFromResult("gamepad.brightness",fixtureBrightnessEvents[0]["value"],GamepadSerialEvent::captureRevision());
   need(fixtureShortcutEvents.size()==1&&fixtureShortcutEvents[0]["value"]["state"]=="pending","missing brightness future preference became a fully applied notice");
   for(const char* deniedAt:{"hardware","lease","source","read"}){
    resetBrightness();write(saved.dump());
@@ -1895,8 +1958,11 @@ static int runControllerLightingScope(int argc,char** argv) {
   const auto lighting=[](json& root)->json&{return root["gamepad"]["feedback"]["lighting"];};
   lighting(before)={{"ownership","ymcc"},{"enabled",true},{"off",false},{"mode","breathing"},{"brightness",65},{"speed",55},{"color","#111111"}};
   registerWriteHandler();need(static_cast<bool>(lightingWriteHandler),"guarded lighting IPC command absent");
+  usePublicationFixture=true;
+  inputRuntimePowerFixture::ready();
   auto next=before;lighting(next)["brightness"]=76;lighting(next)["speed"]=81;lighting(next)["enabled"]=false;next["ui"]["unrelated"]=true;
-  const auto args=[&](const char* scope){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",before},{"content",next.dump()},{"scope",scope}};};
+  const auto args=[&](const char* scope){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",before},{"content",next.dump()},{"scope",scope},
+   {"powerScope",json::array({7,3,19})},{"powerPublicationRevision",11ULL}};};
   int cases=0;
   const auto rejects=[&](const json& peer,const char* field,const json& patch=json::object()){
    auto request=args(field);request.update(patch);
@@ -1922,9 +1988,12 @@ static int runControllerLightingScope(int argc,char** argv) {
    need(reply.value("ok",false)&&disk()==peer&&json::parse(reply["content"].get<std::string>())==peer,"lighting must commit only its field to the current document");
    ++cases;
   }
-  usePublicationFixture=true;
-  inputRuntimePowerFixture::ready();
-  auto request=args("brightness");request["powerScope"]=json::array({7,3,19});
+  auto request=args("brightness");
+  request.erase("powerPublicationRevision");request.erase("powerScope");
+  seed(before);effectCalls.clear();
+  need(lightingWriteHandler(request).value("reason","")=="invalid-settings-power-scope"&&disk()==before&&writes==0&&effectCalls.empty(),"missing lighting scope admitted");
+  ++cases;
+  request["powerScope"]=json::array({7,3,19});
   seed(before);effectCalls.clear();
   need(lightingWriteHandler(request).value("reason","")=="invalid-settings-power-scope"&&disk()==before&&writes==0,"partial scope admitted");
   ++cases;
@@ -2004,6 +2073,61 @@ static int runMonitorUnderlayScope(int argc,char** argv) {
    need(reply.value("ok",false)&&disk()==peer&&json::parse(reply["content"].get<std::string>())==peer,"guard altered siblings or lost scoped selection");
    ++cases;
   }
+  const auto bootPrefs=[](json& doc)->json&{return doc["extensions"]["bootModes"]["global"]["monitor"]["preferences"];};
+  auto base=before;
+  base["extensions"]["bootModes"]={{"schema",1},{"revision",8},{"current","steam"}};
+  bootPrefs(base)=monitor(before);
+  base["extensions"]["bootModes"]["scenes"]["steam"]["overrides"]["monitor"]["preferences"]=monitor(before);
+  for(const auto* bank:{"B","A"}){
+   auto snapshot=base;
+   bootPrefs(snapshot)["ymccTemplate"]=bank;
+   if(std::string_view(bank)=="A")bootPrefs(snapshot)["ymcc"]=bootPrefs(snapshot)["ymccTemplates"]["A"];
+   auto peer=snapshot;
+   bootPrefs(peer)["ymcc"]["radius"]=17;
+   peer["extensions"]["bootModes"]["revision"]=9;
+   auto proposed=next;
+   proposed["extensions"]["bootModes"]["global"]["display"]["brightness"]=93;
+   seed(peer);effectCalls.clear();
+   const auto reply=monitorUnderlayWriteHandler(request(snapshot,proposed));
+   monitor(peer)["ymcc"]["underlayImage"]=wanted;
+   monitor(peer)["ymccTemplates"]["B"]["underlayImage"]=wanted;
+   bootPrefs(peer)["ymccTemplates"]["B"]["underlayImage"]=wanted;
+   if(std::string_view(bank)=="B")bootPrefs(peer)["ymcc"]["underlayImage"]=wanted;
+   peer["extensions"]["bootModes"]["revision"]=10;
+   need(reply.value("ok",false)&&disk()==peer&&json::parse(reply["content"].get<std::string>())==peer,
+    "scoped image import must update only the matching global bank and keep unrelated edits");
+   ++cases;
+  }
+  {auto peer=base;bootPrefs(peer)["ymccTemplates"]["B"]["underlayImage"]="data:image/webp;base64,CCA=";reject(peer,request(base,next));}
+  {auto peer=base;bootPrefs(peer)["ymccTemplateResets"]["B"]=5;reject(peer,request(base,next));}
+  {auto peer=base;bootPrefs(peer).erase("ymcc");reject(peer,request(base,next));}
+  {auto peer=base;peer["extensions"]["bootModes"]["revision"]=9007199254740991LL;reject(peer,request(base,next));}
+  for(const auto* missing:{"ymccTemplates","ymcc"}){
+   auto legacy=base;
+   bootPrefs(legacy).erase(missing);
+   seed(legacy);effectCalls.clear();
+   const auto reply=monitorUnderlayWriteHandler(request(legacy,next));
+   monitor(legacy)["ymcc"]["underlayImage"]=wanted;
+   monitor(legacy)["ymccTemplates"]["B"]["underlayImage"]=wanted;
+   auto& prefs=bootPrefs(legacy);
+   auto& existing=prefs.contains("ymcc")?prefs["ymcc"]:prefs["ymccTemplates"]["B"];
+   existing["underlayImage"]=wanted;
+   legacy["extensions"]["bootModes"]["revision"]=9;
+   need(reply.value("ok",false)&&disk()==legacy,"legacy global underlay shape was lost");
+   ++cases;
+  }
+  {
+   auto alreadySaved=base;
+   auto& prefs=bootPrefs(alreadySaved);
+   prefs["ymcc"]["underlayImage"]=wanted;
+   prefs["ymccTemplates"]["B"]["underlayImage"]=wanted;
+   seed(alreadySaved);effectCalls.clear();
+   const auto reply=monitorUnderlayWriteHandler(request(alreadySaved,next));
+   monitor(alreadySaved)["ymcc"]["underlayImage"]=wanted;
+   monitor(alreadySaved)["ymccTemplates"]["B"]["underlayImage"]=wanted;
+   need(reply.value("ok",false)&&disk()==alreadySaved,"unchanged global image bumped the mode revision");
+   ++cases;
+  }
   for(const auto* missing:{"powerScope","powerPublicationRevision"}){
    auto args=request(before,next);args.erase(missing);reject(before,args,false);
   }
@@ -2057,6 +2181,55 @@ static int runMonitorEditorScope(int argc, char** argv) {
    cases.push_back(name);
   };
   reject("switched bank",switched,request(before,next));
+  {
+   auto stale=before;
+   monitor(stale)["ymccVisibility"]="game-running";
+   monitor(stale)["ymcc"]["visibility"]="game-running";
+   auto& modes=stale["extensions"]["bootModes"];
+   modes["schema"]=1; modes["revision"]=5;
+   auto& prefs=modes["global"]["monitor"]["preferences"];
+   prefs["ymccVisibility"]="always";prefs["ymcc"]["visibility"]="always";
+   auto repaired=stale;
+   auto& updated=repaired["extensions"]["bootModes"];
+   updated["revision"]=6;
+   auto& saved=updated["global"]["monitor"]["preferences"];
+   saved["ymccVisibility"]="game-running";saved["ymcc"]["visibility"]="game-running";
+   const auto args=request(stale,repaired);
+   auto peer=stale;monitor(peer)["ymccVisibility"]="game-focused";
+   reject("timing repair after a live change",peer,args);
+   peer=stale;peer["extensions"]["bootModes"]["revision"]=7;
+   reject("timing repair after a mode change",peer,args);
+   auto unrelated=repaired;unrelated["music"]["volume"]=37;
+   reject("timing repair with unrelated change",stale,request(stale,unrelated));
+   seed(stale);
+   need(monitorEditorWriteHandler(args).value("ok",false),"timing-only boot repair rejected");
+   need(disk()["extensions"]["bootModes"]==updated,"timing-only repair not committed");
+   auto volumePeer=stale;
+   volumePeer["music"]["volume"]=37;
+   seed(volumePeer);
+   const auto mergedReceipt=monitorEditorWriteHandler(args);
+   need(mergedReceipt.value("ok",false),"timing repair rejected unrelated volume edit");
+   const auto mergedDisk=disk();
+   need(mergedDisk.at("music").at("volume")==37 && mergedDisk.at("extensions").at("bootModes")==updated,
+        "timing repair overwrote unrelated volume edit");
+   need(json::parse(mergedReceipt.at("content").get<std::string>())==mergedDisk,
+        "timing repair returned stale volume");
+   for (const bool missingModule : {false,true}) {
+    auto partial=stale;
+    auto& source=partial["extensions"]["bootModes"];
+    if (missingModule) source["global"].erase("monitor");
+    else source["global"]["monitor"].erase("preferences");
+    auto completed=partial;
+    auto& target=completed["extensions"]["bootModes"];
+    target["global"]["monitor"]["preferences"]["ymccVisibility"]="game-running";
+    target["revision"]=6;
+    if (missingModule) target["unresolvedGlobal"]=json::array({"monitor"});
+    seed(partial);
+    need(monitorEditorWriteHandler(request(partial,completed)).value("ok",false),"missing HUD preference rejected");
+    need(disk()["extensions"]["bootModes"]==target,"partial HUD repair changed other fields");
+   }
+   cases.push_back("timing-only boot repair");
+  }
   auto statusBefore=before;
   monitor(statusBefore)["gamepadStatusEnabled"]=true;
   monitor(statusBefore)["gamepadStatusPosition"]={{"x",.2},{"y",.3},{"revision",7}};
@@ -2491,6 +2664,50 @@ int run(int argc,char** argv){try{
  bool deepArchived=false;for(const auto& [file,bytes]:files)if(file.starts_with(YM_SETTINGS_FILE+L".before-auto-recovery-"))deepArchived=bytes==deep;
  need(deepArchived,"deep source is truncated or deleted instead of preserved");pass("deep documents have bounded parse/default/reconstruction and exact raw archives");
  registerWriteHandler();
+ {
+  usePublicationFixture=true;
+  inputRuntimePowerFixture::ready();
+  auto before=defaults;before["cpu"]["ccdMode"]=0;before["cpu"]["fixtureSibling"]=23;
+  const auto submit=[&](const json& lease,int mode){
+   auto next=before;next["cpu"]["ccdMode"]=mode;
+   return writeHandler({{"path",W2U(YM_SETTINGS_FILE)},{"baseline",before},{"content",next.dump()},
+    {"powerScope",json::array({7,3,19})},{"powerPublicationRevision",11ULL},{"expectedCcdLease",lease}});
+  };
+  seed(before);files[YM_SETTINGS_BACKUP_FILE]=defaults.dump();effectCalls.clear();const auto unchanged=files;
+  const auto reject=[&](long long generation,int mode){
+   const auto result=submit({{"generation",generation},{"mode",mode}},mode);
+   need(result.value("reason","")=="ccd-lease-changed"&&!result.value("ok",true),"retired CCD selection reached writer");
+   need(files==unchanged&&writes==0&&effectCalls.empty(),"retired CCD selection touched files or effects");
+  };
+  g_ccdLease={true,9,0};reject(8,1);reject(0,0);
+  g_ccdLease={true,10,1};reject(8,1);reject(10,2);reject(-1,1);
+  need(submit({{"generation",10},{"mode",1}},1).value("ok",false)&&disk()["cpu"]["ccdMode"]==1&&
+       disk()["cpu"]["fixtureSibling"]==23,"current CCD selection did not persist alone");
+  before=disk();g_ccdLease={};
+  need(submit({{"generation",0},{"mode",0}},0).value("ok",false)&&disk()["cpu"]["ccdMode"]==0,
+       "unleased all-cores preference could not be saved");
+  usePublicationFixture=false;
+ }
+ pass("CCD preference writes match the active generation and preserve newer selections");
+ {
+  usePublicationFixture=true;inputRuntimePowerFixture::ready();
+  seed(defaults);files[YM_SETTINGS_BACKUP_FILE]=defaults.dump();effectCalls.clear();
+  const auto unchanged=files;
+  auto proposed=defaults;proposed["extensions"]["bootModesClaimWriteId"]="rejected-test-claim";
+  json args={{"path",W2U(YM_SETTINGS_FILE)},{"content",proposed.dump()},{"baseline",defaults},
+   {"guardBootMode",true},{"expectedInputRevision",defaults.at("input").at("revision")},
+   {"powerScope",json::array({7,3,19})},{"powerPublicationRevision",10ULL}};
+  const auto refused=writeHandler(args);
+  need(!refused.value("ok",true)&&refused.value("reason","")=="settings-power-superseded"&&
+       !refused.value("writeStarted",true),"missing pre-writer rejection evidence for boot claim");
+  need(files==unchanged&&writes==0&&effectCalls.empty(),"denied claim affected storage or refresh");
+  args["powerPublicationRevision"]=11ULL;
+  const auto accepted=writeHandler(args);
+  need(accepted.value("ok",false)&&!accepted.contains("writeStarted")&&
+       disk()["extensions"]["bootModesClaimWriteId"]=="rejected-test-claim","new boot publication did not commit");
+  usePublicationFixture=false;
+ }
+ pass("boot claim distinguishes refusal before the writer from a late or uncertain response");
  for(const auto* failed:{"wallpaper-preference","steam-controller-cursor","steam-menu-game","sleep","fxsound","input-refresh","shortcut-snapshot","shortcut-event","gesture"}){
   seed(defaults);auto submitted=defaults;submitted["music"]["volume"]=0.41;submitted["ui"]["fixtureChanged"]=true;
   effectCalls.clear();failingEffect=failed;

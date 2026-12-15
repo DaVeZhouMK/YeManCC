@@ -8,6 +8,8 @@ function countClone(value){if(activeCloneObservation&&value&&typeof value==='obj
  if('runId' in value&&'revision' in value&&'fan' in value)activeCloneObservation.fullSnapshot++;
  if('view' in value&&'patch' in value)activeCloneObservation.intentDraft++;
  if('performanceProjection' in activeCloneObservation&&'sourceRevision' in value&&Array.isArray(value.controls))activeCloneObservation.performanceProjection++;
+ if('queueProjection' in activeCloneObservation&&'runId' in value&&'revision' in value&&value.performance&&!('fan' in value))activeCloneObservation.queueProjection++;
+ if('fanDraft' in activeCloneObservation&&'value' in value&&value.snapshot?.fan)activeCloneObservation.fanDraft++;
 }return structuredClone(value);}
 function load(file,modules={},globals={}){const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(file,'utf8'),{loader:file.endsWith('tsx')?'tsx':'ts',format:'cjs',jsxFactory:'SP_REACT.createElement',jsxFragment:'SP_REACT.Fragment'}).code,{module,exports:module.exports,structuredClone:countClone,console,...globals,require:n=>{assert(Object.hasOwn(modules,n),'Unexpected import '+n);return modules[n];}});return module.exports;}
 const allowedSelectors=new Set(['--speed-only','--background-only','--entry-focus-only','--menu-actions-only','--fan-observers-only']);
@@ -33,7 +35,9 @@ const attachEntryRefs=(type,props)=>{if(!withEntryFocus)return;if(type==='Perfor
 const react={Fragment:'Fragment',createElement:(type,props,...children)=>{attachEntryRefs(type,props);return {type,props:props||{},children};},useState(initial){const i=cursor++;if(!(i in hooks))hooks[i]=typeof initial==='function'?initial():initial;const ownerHooks=hooks;return[ownerHooks[i],v=>{ownerHooks[i]=typeof v==='function'?v(ownerHooks[i]):v;}];},useRef(initial){const i=cursor++;return hooks[i]??={current:initial};},useEffect(fn,deps){const i=cursor++,old=hooks[i];if(!old||!deps||deps.some((v,i)=>v!==old[i])){hooks[i]=deps;effects.push(()=>{cleanups.get(i)?.();const cleanup=fn();if(typeof cleanup==='function')cleanups.set(i,cleanup);else cleanups.delete(i);});}}};
 const schedule=function(fn,ms){if(this!==undefined)throw TypeError('Illegal invocation');timers.set(++id,{fn,at:now+ms});return id;},cancel=function(i){if(this!==undefined)throw TypeError('Illegal invocation');timers.delete(i);};
 react.useLayoutEffect=react.useEffect;
- class Client{setPassiveDemand(){}waitForBootstrap(){return()=>{};}snapshot(){return structuredClone(state);}performanceIntentSnapshot(){return state.connected&&state.snapshot?.ready?state.snapshot:null;}isBusy(){return state.busy;}subscribe(fn){const notify=()=>fn(this.snapshot());listeners.add(notify);notify();return()=>listeners.delete(notify);}subscribePerformanceIntent(fn,when){return this.subscribe(()=>{if(when())fn(this.performanceIntentSnapshot());});}setVisible(){}setIntentPending(){}bootstrapChanged(){}dispose(){}mutate(command,args,expected){assert.equal(expected.revision,state.snapshot.revision,'stale transport receipt');mutations.push({command,args:structuredClone(args),revision:expected.revision});return Promise.resolve();}}
+ class Client{setPassiveDemand(){}waitForBootstrap(){return()=>{};}snapshot(){return structuredClone(state);}performanceIntentSnapshot(){return state.connected&&state.snapshot?.ready?state.snapshot:null;}isBusy(){return state.busy;}subscribe(fn){const notify=()=>fn(this.snapshot());listeners.add(notify);notify();return()=>listeners.delete(notify);}fanIntentState(){return this.snapshot();}
+  subscribeFanIntent(fn,when){return this.subscribe(s=>{if(when())fn(s);});}
+  subscribePerformanceIntent(fn,when){return this.subscribe(()=>{if(when())fn(this.performanceIntentSnapshot());});}setVisible(){}setIntentPending(){}bootstrapChanged(){}dispose(){}mutate(command,args,expected){assert.equal(expected.revision,state.snapshot.revision,'stale transport receipt');mutations.push({command,args:structuredClone(args),revision:expected.revision});return Promise.resolve();}}
 const fanQueues=[];const observedFan={...fan,FanChoiceDebounce:class extends fan.FanChoiceDebounce{constructor(deps){super(deps);fanQueues.push(this);}}};
 const sockets=[];class Socket{constructor(){this.listeners=new Map();this.opened=false;this.closed=false;sockets.push(this);}addEventListener(name,fn){const a=this.listeners.get(name)||[];a.push(fn);this.listeners.set(name,a);}emit(name,data){if(name==='open')this.opened=true;for(const fn of this.listeners.get(name)||[])fn(name==='message'?{data:JSON.stringify(data)}:{});}send(raw){const v=JSON.parse(raw);requests.push(v);if(v.command!=='snapshot')mutations.push({command:v.command,args:v.args,revision:v.revision,id:v.id});}close(){this.closed=true;this.emit('close');}}
 const steamModel=real?load(path.join(root,'decky-plugin/src/steamRunningContext.ts')):null;const nativeClient=real?load(process.env.YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/mirrorClient.ts'),{'./performanceModel':model,'./steamRunningContext':steamModel,'../../src/bridge/gameSteamContextModel':load(path.join(root,'src/bridge/gameSteamContextModel.ts'))}):null;
@@ -72,6 +76,7 @@ await check('fan observer: choosing isolates a failed display subscriber',async(
    try{for(let i=0;i<updates;i++){
     display.state.snapshot.losslessProgram={known:true,running:i%2===1};
     socket.emit('message',{type:'snapshot',runId:display.state.snapshot.runId,displayOnly:true,snapshot:display.state.snapshot});
+    assert(display.find('ButtonItem',i%2?'小黄鸭已运行':'小黄鸭未运行'),'lamp must repaint while a slider is held');
    }}finally{activeCloneObservation=undefined;}
    activeCloneObservation=repeated;
    try{for(let i=0;i<updates;i++)socket.emit('message',{type:'snapshot',runId:display.state.snapshot.runId,displayOnly:true,snapshot:display.state.snapshot});}
@@ -89,7 +94,7 @@ await check('fan observer: choosing isolates a failed display subscriber',async(
    assert.equal(hasIntent(),false);assert.equal(display.mutations.length,0);
   }finally{display.close();}
  }
- for(const counts of observations)assert.deepEqual(counts,{clientState:updates,fullSnapshot:0,intentDraft:0,performanceProjection:0},'Cosmetic updates should copy only the visible UI state');
+ for(const counts of observations)assert.deepEqual(counts,{clientState:0,fullSnapshot:0,intentDraft:0,performanceProjection:0},'Lamp repaints must not clone controls or pending edits');
  const h=harness(true),choice=h.fanQueues[0];let later=0;
  const stop=choice.subscribe(()=>{throw Error('injected display failure');});choice.subscribe(()=>later++);
  try{assert.doesNotThrow(()=>h.find('SliderField','风扇控制').props.onChange(2));assert.equal(later,1);h.hide();h.advance(1999);assert.equal(h.mutations.length,0);h.advance(1);assert.equal(h.mutations.length,1);h.reply();await new Promise(r=>setImmediate(r));assert.equal(choice.hasWork(),false);assert.equal(h.clientState().snapshot,null);assert.equal(h.timers.size,0);}finally{stop();h.close();}
@@ -129,6 +134,30 @@ await check('fan observer: plugin unload cancels pending work despite cancellati
 
 });
 // Whole-sidebar command consumer: stable dropdown source vs unrelated publications.
+await check('menu actions: unchanged target does not duplicate full snapshots on refresh',async()=>{
+ const h=allMenusHarness(),clones={clientState:0,fullSnapshot:0,intentDraft:0},updates=100;
+ try{
+  h.find('AnchoredDropdown','触摸板').props.onMenuWillOpen(()=>{});
+  const original=h.find('AnchoredDropdown','触摸板').props;
+  assert.equal(original.opened,true);
+  activeCloneObservation=clones;
+  try{
+   for(let i=0;i<updates;i++){
+    h.state.snapshot.monitor.enabled=!h.state.snapshot.monitor.enabled;
+    h.state.snapshot.revision++;h.publish();
+   }
+  }finally{activeCloneObservation=undefined;}
+  assert.equal(h.find('AnchoredDropdown','触摸板').props.opened,true);
+  assert.equal(h.mutations.length,0);
+  original.onChange({data:'dual'});original.onChange({data:'dual'});
+  assert.equal(h.mutations.length,1);
+  assert.equal(h.mutations[0].revision,h.state.snapshot.revision);
+  assert.equal(h.mutations[0].args.value,'dual');
+  h.reply();await new Promise(r=>setImmediate(r));
+  console.log('MENU_REFRESH_CLONE_OBSERVATION '+JSON.stringify({updates,...clones}));
+  assert.equal(clones.fullSnapshot,0,'unrelated revisions should not duplicate the menu snapshot');
+ }finally{h.close();assert.equal(h.timers.size,0);}
+});
 function allMenusHarness(){const h=controllerMenuHarness(true),s=h.state.snapshot;s.actions.touchpads=true;s.touchpads={persona:'steamdeck',fields:{layout:{value:'single',supported:true,choices:[{data:'off',label:'关闭'},{data:'single',label:'单触摸板'},{data:'dual',label:'双触摸板'}]},singleMode:{value:'mouse',supported:true,choices:[{data:'mouse',label:'鼠标'},{data:'wasd',label:'WASD'}]},specialMask:{value:'1',supported:true,choices:[{data:'1',label:'只开启Steam'},{data:'0',label:'关闭'}]},rearMask:{value:'10',supported:true,choices:[{data:'10',label:'L5/R5'},{data:'0',label:'关闭'}]}}};s.game.fields.speedFactor={value:'1',supported:true,choices:[{data:'1',label:'1×'},{data:'2',label:'2×'}]};s.performance.controls.push({key:'hyperThreadMode',label:'超线程',kind:'choice',value:'default',enabled:true,choices:[{data:'default',label:'默认'},{data:'on',label:'开启'},{data:'off',label:'关闭'}]});h.publish();return h;}
 const panelMenus=[['触摸板','touchpad.setField','layout','dual'],['触摸板映射','touchpad.setField','singleMode','wasd'],['专用按键','touchpad.setField','specialMask','0'],['背部按键','touchpad.setField','rearMask','0'],['游戏变速','game.setField','speedFactor','2'],['虚拟手柄','game.setField','padPersona','elite'],['陀螺仪预设','game.setField','gyroPreset','racing'],['锁帧上限','frame.setField','acCeiling','60']];
 for(const [label,command,field,value]of panelMenus)await check('menu actions: '+label+' stays open during unrelated snapshots and sends the current intended choice once',async()=>{const h=allMenusHarness();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});const owned=h.find('AnchoredDropdown',label).props;assert.equal(owned.opened,true);for(let i=0;i<12;i++){h.state.snapshot.revision++;h.state.snapshot.monitor.enabled=!h.state.snapshot.monitor.enabled;h.state.snapshot.performance.sourceRevision='telemetry-'+i;h.publish();assert.equal(h.find('AnchoredDropdown',label).props.opened,true,'Unrelated publication must not retract '+label);}h.find('AnchoredDropdown',label).props.onChange({data:value});assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].command,command);assert.equal(h.mutations[0].args.field,field);assert.equal(h.mutations[0].args.value,value);assert.equal(h.mutations[0].revision,h.state.snapshot.revision);owned.onChange({data:value});assert.equal(h.mutations.length,1);h.reply();await new Promise(r=>setImmediate(r));h.close();assert.equal(h.timers.size,0);});
@@ -161,12 +190,44 @@ for(const boundary of ['hide','unmount','unload'])await check('entry focus: '+bo
 await check('entry focus: an open native menu is never interrupted by initial TDP focus',()=>{const h=harness(true,true);h.find('AnchoredDropdown','锁帧上限').props.onMenuWillOpen(()=>{});h.entry.flush();assert.equal(h.entry.calls.length,0);h.find('AnchoredDropdown','锁帧上限').props.onCancel();h.nodes();h.entry.flush();assert.equal(h.entry.calls.length,0);h.close();assert.equal(h.mutations.length,0);});
 await check('entry focus: actual PerformanceControls routes only TDP to its native outer focus ref',()=>{const h=harness(),props=h.find('PerformanceControls').props,rootRef={current:null},navRef={current:null};const react={Fragment:'Fragment',createElement:(type,props,...children)=>({type,props:props??{},children}),useState:()=>[null,()=>{}],useEffect(){}};const ui=load(process.env.YMCC_PERFORMANCE_CONTROL_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/PerformanceControls.tsx'),{'./performanceModel':model,'./AnchoredDropdown':{AnchoredDropdown:'Dropdown'}},{SP_REACT:react,DFL:{SliderField:'SliderField',PanelSectionRow:'Row',ToggleField:'Toggle'}});const view={...props.view,controls:[...props.view.controls,{key:'bias',label:'CPU/GPU',kind:'slider',min:0,max:100,step:5,value:50,enabled:true}]};const nodes=(()=>{const visit=n=>Array.isArray(n)?n.flatMap(visit):n&&typeof n==='object'?[n,...visit(n.children)]:[];return visit(ui.PerformanceControls({...props,view,entryElementRef:rootRef,entryNavRef:navRef}));})();const marked=nodes.filter(n=>n.props['data-ymcc-focus-target']==='tdp');assert.equal(marked.length,1);assert.equal(marked[0].props.ref,rootRef);const sliders=nodes.filter(n=>n.type==='SliderField');assert.equal(sliders[0].props.navRef,navRef);assert.equal(Object.hasOwn(sliders[1].props,'navRef'),false,'Other sliders must retain Steam native refs');assert.equal(h.mutations.length,0);h.close();});
 // Same actual entry/client consumer, now closing a view is not cancellation.
+for(const edge of ['late-begin','late-change','no-value','repaint'])await check('background intent: slider power ownership '+edge,async()=>{
+ const h=harness(true);
+ try{
+  const refresh=rev=>{h.state.snapshot.performancePowerRevision=rev;h.state.snapshot.revision++;h.publish();};
+  refresh(10);
+  const old=h.find('PerformanceControls').props;
+  if(edge==='no-value'||edge==='repaint')old.begin();
+  refresh(edge==='repaint'?10:11);
+  const current=h.find('PerformanceControls').props;
+  current.change('tdp',25);
+  if(edge==='late-begin')old.begin();
+  if(edge==='late-change')old.change('tdp',26);
+  if(edge==='repaint'){h.advance(2500);assert.equal(h.mutations.length,0);old.end();}
+  h.advance(1999);assert.equal(h.mutations.length,0);
+  h.advance(1);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,25);
+  h.reply();await new Promise(r=>setImmediate(r));
+ }finally{h.close();}
+});
+await check('background intent: old power release cannot end current TDP drag',async()=>{
+ const h=harness(true);
+ try{
+  h.state.snapshot.performancePowerRevision=10;h.state.snapshot.revision++;h.publish();
+  const old=h.find('PerformanceControls').props;old.begin();old.change('tdp',24);
+  h.state.snapshot.performancePowerRevision=11;h.state.snapshot.revision++;h.publish();
+  const current=h.find('PerformanceControls').props;current.begin();current.change('tdp',25);
+  old.end();h.advance(2500);
+  assert.equal(h.mutations.length,0,'old release cannot submit a held draft');
+  current.end();h.advance(2000);
+  assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,25);
+  h.reply();await new Promise(r=>setImmediate(r));
+ }finally{h.close();}
+});
 for(const boundary of ['hide','unmount'])await check('background intent: '+boundary+' keeps one TDP submission at exactly two seconds',async()=>{
  const h=harness(true),p=h.find('PerformanceControls').props;p.begin();p.change('tdp',25);p.end();h.advance(500);h[boundary]();h.advance(1499);assert.equal(h.mutations.length,0);h.advance(1);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,25);
  h.reply();await new Promise(r=>setImmediate(r));h.state.snapshot.revision++;h.state.snapshot.performance.controls[0].value=25;h.state.snapshot.performance.sourceRevision='background';h.publish();assert.equal(h.clientState().busy,false);assert.equal(h.clientState().snapshot,null,'no hidden business stream after settlement');h.advance(60000);assert.equal(h.mutations.length,1);h.close();assert.equal(h.timers.size,0);
 });
 await check('background intent: closing a held TDP gesture commits its last explicit value without accepting stale callbacks',async()=>{
- const h=harness(true),clones={clientState:0,fullSnapshot:0,intentDraft:0},steps=121;
+ const h=harness(true),clones={clientState:0,fullSnapshot:0,intentDraft:0,performanceProjection:0,queueProjection:0},steps=121;
  h.state.snapshot.generation++;h.state.snapshot.revision++;h.publish();
  const p=h.find('PerformanceControls').props;p.begin();
  let row=p;
@@ -175,10 +236,10 @@ await check('background intent: closing a held TDP gesture commits its last expl
    assert.equal(row.draft.tdp,value,'each mounted render reflects the current drag value');
  }}finally{activeCloneObservation=undefined;}
  assert.equal(h.find('PerformanceControls').props.draft.tdp,25);
- const refreshClones={clientState:0,fullSnapshot:0,intentDraft:0},updates=100;
+ const refreshClones={clientState:0,fullSnapshot:0,intentDraft:0,performanceProjection:0,queueProjection:0},updates=100;
  try{activeCloneObservation=refreshClones;for(let i=0;i<updates;i++){h.state.snapshot.revision++;h.publish();}}finally{activeCloneObservation=undefined;}
  h.hide();p.change('tdp',29);p.end();
- const hiddenClones={clientState:0,fullSnapshot:0,intentDraft:0},requests=h.requests.length;
+ const hiddenClones={clientState:0,fullSnapshot:0,intentDraft:0,performanceProjection:0,queueProjection:0},requests=h.requests.length;
  try{activeCloneObservation=hiddenClones;for(let i=0;i<updates;i++){h.state.snapshot.revision++;h.publish();}}finally{activeCloneObservation=undefined;}
  assert.equal(h.requests.length,requests,'Hidden rendering must not create snapshot demand');
  h.advance(1999);assert.equal(h.mutations.length,0);h.advance(1);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,25);assert.equal(h.mutations[0].revision,h.state.snapshot.revision);assert.equal(h.requests.at(-1).generation,h.state.snapshot.generation);
@@ -193,11 +254,72 @@ await check('background intent: closing a held TDP gesture commits its last expl
  assert.equal(refreshClones.fullSnapshot,0,'TDP refresh must not retain a whole sidebar snapshot');
  assert.equal(hiddenClones.clientState,0,'A hidden QAM view must not clone background TDP snapshots');
  assert.equal(hiddenClones.fullSnapshot,0);
+ for(const [row,n] of [[clones,1],[refreshClones,updates],[hiddenClones,updates]]){
+  assert.equal(row.performanceProjection,n,'one detached performance copy per queue and source snapshot');
+  assert.equal(row.queueProjection,0,'the queue must not deep-copy a second detached projection');
+ }
 });
 await check('background intent: reopening before submission edits the retained intent rather than duplicating it',async()=>{
+ const timings=[];
+ for(const slider of ['tdp','fan']){
+  const panel=harness(true);
+  try{
+   const isFan=slider==='fan';
+   const field=isFan?panel.find('SliderField','风扇控制').props:panel.find('PerformanceControls').props;
+   const begin=isFan?field.onChangeStart:field.begin,end=isFan?field.onChangeComplete:field.end;
+   begin();
+   if(isFan)field.onChange(2);else field.change('tdp',25);
+   end();
+   assert.equal(panel.timers.size,1);
+   const retired=[...panel.timers.values()][0].fn;
+   panel.advance(1500);begin();panel.advance(400);end();
+   assert.equal(panel.timers.size,1);
+   const active=[...panel.timers.keys()][0];
+   panel.advance(100);retired();
+   const premature=panel.mutations.length;
+   panel.advance(1899);
+   timings.push({slider,premature,at1999:panel.mutations.length,retained:panel.timers.has(active)});
+   panel.advance(1);
+   assert.equal(panel.mutations.length,1);
+   assert.equal(panel.mutations[0].command,isFan?'fan.setChoice':'performance.setControls');
+   panel.reply();await new Promise(resolve=>setImmediate(resolve));
+  }finally{panel.close();assert.equal(panel.timers.size,0);}
+ }
+ console.log('SLIDER_RELEASE_TIMING '+JSON.stringify(timings));
+ for(const timing of timings)assert.deepEqual(timing,{slider:timing.slider,premature:0,at1999:0,retained:true},'retired callbacks must not shorten the latest release delay');
  const h=harness(true),p=h.find('PerformanceControls').props;p.change('tdp',25);h.unmount();h.advance(500);h.show();const fresh=h.find('PerformanceControls').props;assert.equal(fresh.draft.tdp,25);fresh.change('tdp',24);h.advance(1999);assert.equal(h.mutations.length,0);h.advance(1);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,24);h.reply();await new Promise(r=>setImmediate(r));h.close();assert.equal(h.timers.size,0);
 });
 for(const boundary of ['hide','unmount'])await check('background intent: '+boundary+' keeps the fan timer and native reply alive',async()=>{
+ const panel=harness(true),steps=121,updates=100;
+ const count=()=>({clientState:0,fullSnapshot:0,fanDraft:0});
+ const drag=count(),hidden=count(),dispatch=count();
+ const drafts=[];
+ const off=panel.fanQueues[0].subscribe(()=>drafts.push(panel.fanQueues[0].snapshot()?.value));
+ try{
+  const start=panel.requests.length;
+  const slider=()=>panel.find('SliderField','风扇控制').props;
+  slider().onChangeStart();activeCloneObservation=drag;
+  for(let i=0;i<steps;i++){
+   const value=2+i%2;
+   slider().onChange(value);
+   assert.equal(slider().value,value);
+  }
+  activeCloneObservation=undefined;off();slider().onChangeComplete();panel[boundary]();
+  activeCloneObservation=hidden;
+  for(let i=0;i<updates;i++){panel.state.snapshot.revision++;panel.publish();}
+  assert.equal(panel.requests.length,start);
+  panel.advance(1999);assert.equal(panel.mutations.length,0);
+  activeCloneObservation=dispatch;panel.advance(1);activeCloneObservation=undefined;
+  assert.equal(panel.mutations.length,1);assert.equal(panel.mutations[0].command,'fan.setChoice');
+  assert.equal(panel.mutations[0].args.choice,'balanced');
+  assert.equal(panel.mutations[0].revision,panel.state.snapshot.revision);
+  panel.reply();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(panel.clientState().snapshot,null);
+  console.log('FAN_DRAFT_CLONES '+JSON.stringify({boundary,steps,updates,drag,hidden,dispatch,notifications:drafts.length,empty:drafts.filter(v=>!v).length}));
+  for(const observed of [drag,hidden,dispatch])assert.deepEqual(observed,count(),'fan intent must not copy the full sidebar');
+  assert.equal(drafts.length,steps,'new fan values replace the draft without a spurious empty state');
+  assert(drafts.every((v,i)=>v===(i%2?'aggressive':'balanced')));
+ }finally{activeCloneObservation=undefined;off();panel.close();assert.equal(panel.timers.size,0);}
  const h=harness(true),p=h.find('SliderField','风扇控制').props;p.onChangeStart();p.onChange(2);p.onChangeComplete();h[boundary]();h.advance(1999);assert.equal(h.mutations.length,0);h.advance(1);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].command,'fan.setChoice');assert.equal(h.mutations[0].args.choice,'balanced');h.reply();await new Promise(r=>setImmediate(r));assert.equal(h.clientState().snapshot,null);h.close();assert.equal(h.timers.size,0);
 });
 for(const kind of ['frame','monitor','power','input','lossless','audio','trainer','profile','touchpad','performanceToggle'])await check('background intent: accepted '+kind+' command receives its native result after unmount',async()=>{

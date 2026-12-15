@@ -20,7 +20,7 @@ export function parseRetainedClockResult(stdout){
 }
 export function runRetained(out,{ids=['control-clock'],templateMode='original',templateArtifact,toolAuthority}={}){const results=[];const tools=toolAuthority??lockMonitorToolScope(root,{templateArtifact});verifyMonitorToolScope(tools);
  for(const spec of retained.filter(item=>ids.includes(item.id))){const dir=path.join(out,spec.id);fs.mkdirSync(dir,{recursive:true});const file=path.join(root,spec.source),original=fs.readFileSync(file,'utf8');let text=original;
- if(spec.id==='control-clock')text=bindRetainedClockOutput(text,dir);
+ if(spec.id==='control-clock'||spec.id==='templates')text=bindRetainedClockOutput(text,dir);
  let templateCopy=null,artifactRedirection=null;
  if(spec.id==='templates'){
   templateCopy=copyTemplateArtifact(templateArtifact??resolveTemplateArtifact(root),dir);
@@ -40,14 +40,7 @@ export function runRetained(out,{ids=['control-clock'],templateMode='original',t
  }
  const before=assertionCalls(original),after=assertionCalls(text),remaining=[...after];
  for(const call of before){const expected=metadataChanges.length?call.replace(OLD_LABEL_ASSERT,NEW_LABEL_ASSERT):call;const index=remaining.indexOf(expected);if(index<0)throw Error('ORIGINAL_ASSERTION_CHANGED:'+call);remaining.splice(index,1);}
- if(spec.id==='templates'){
-  const old="const cases = []; const check = (label, fn) => { fn(); cases.push(label); };";
-  const next="const cases = []; const __fullCases=[]; const check = (label, fn) => { try{fn();__fullCases.push({label,status:'PASS'});}catch(error){__fullCases.push({label,status:'FAIL',error:error.message,stack:error.stack});} cases.push(label); };";
-  if(text.split(old).length!==2)throw Error('TEMPLATE_CASE_REPORTER_CHANGED');text=text.replace(old,next);
-  text=text.replace("const cases = [];","await __verifyPresetContract(m,out); const cases = [];");
-  text=text.replace('passed: cases.length','passed: __fullCases.filter(c=>c.status===\'PASS\').length');
-  text+="\nconst __fullReport={...report,status:__fullCases.every(c=>c.status==='PASS')?'PASS':'FAIL',passed:__fullCases.filter(c=>c.status==='PASS').length,failed:__fullCases.filter(c=>c.status==='FAIL').length,fullCases:__fullCases};fs.writeFileSync(path.join(out,'TEMPLATE-MODEL-SELFTEST.json'),JSON.stringify(__fullReport,null,2));process.exitCode=__fullReport.failed?1:0;\n";
- }
+ if(spec.id==='templates')text=bindTemplateReport(text);
 
  const script=path.join(dir,'retained.mjs');const prefix=(spec.id==='templates'?'import{verifyPresetContract as __verifyPresetContract}from '+JSON.stringify(pathToFileURL(path.join(root,'tools/ymcc_sim/global/monitor-output-signals/preset-contract.mjs')).href)+';\n':'')+'import {auditedBuild as __auditedBuild,finalizeRetainedToolRuntime as __finalizeToolRuntime} from '+JSON.stringify(pathToFileURL(path.join(root,'tools/ymcc_sim/global/monitor-output-signals/retained-runtime.mjs')).href)+';\n';
  fs.writeFileSync(script,prefix+text+"\n__finalizeToolRuntime();\n");const run=spawnSync(process.execPath,[script],{cwd:root,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024,
@@ -67,4 +60,20 @@ export function runRetained(out,{ids=['control-clock'],templateMode='original',t
  executionMeaning:spec.id==='control-clock'?'Named refcount clock/desktop/relay operations; final monitorHudHost text assertion remains source-contract only':'Formal pure model/coordinator with injected routing deps; no Steam runtime behavior'});
  }
  return results;
+}
+
+export function bindTemplateReport(text) {
+  const old="const cases = []; const check = (label, fn) => { fn(); cases.push(label); };";
+  const next="const cases = []; const __fullCases=[]; const check = (label, fn) => { try{fn();__fullCases.push({label,status:'PASS'});}catch(error){__fullCases.push({label,status:'FAIL',error:error.message,stack:error.stack});} cases.push(label); };";
+  if(text.split(old).length!==2)throw Error('TEMPLATE_CASE_REPORTER_CHANGED');text=text.replace(old,next);
+  text=text.replace("const cases = [];","await __verifyPresetContract(m,out); const cases = [];");
+  const count = 'passed: cases.length';
+  if (text.split(count).length !== 2) throw Error('TEMPLATE_CASE_COUNT_CHANGED');
+  text = text.replace(count, "passed: __fullCases.filter(c=>c.status==='PASS').length, " +
+   "failed: __fullCases.filter(c=>c.status==='FAIL').length, fullCases: __fullCases, " +
+   "status: __fullCases.every(c=>c.status==='PASS')?'PASS':'FAIL'");
+  const writer = "write('TEMPLATE-MODEL-SELFTEST.json',";
+  if (text.split(writer).length !== 2) throw Error('TEMPLATE_REPORT_WRITER_CHANGED');
+  text = text.replace(writer, "process.exitCode=report.failed?1:0;\n"+writer);
+  return text;
 }

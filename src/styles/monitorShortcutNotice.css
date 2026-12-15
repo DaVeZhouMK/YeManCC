@@ -5,7 +5,8 @@
 .shortcut-notice-title{display:block;min-width:0;font-size:23px;font-weight:550;line-height:1.35;overflow-wrap:anywhere}
 .shortcut-notice-result{display:block;max-width:220px;font-size:35.25px;font-weight:600;line-height:1.15;color:var(--accent);text-align:right;overflow-wrap:anywhere}
 .shortcut-notice-track{height:6px;flex:none;margin:23px 0 0;border-radius:6px;background:color-mix(in srgb,var(--text) 15%,transparent);overflow:hidden}
-.shortcut-notice-track i{display:block;height:100%;border-radius:inherit;background:var(--accent)}
+.shortcut-notice-track i{display:block;width:100%;height:100%;border-radius:inherit;background:var(--accent);transform-origin:left center;transition:transform 85ms linear}
+@media(prefers-reduced-motion:reduce){.shortcut-notice-track i{transition:none}}
 .shortcut-notice-message{margin:14px 0 0;padding:0 0 0 46px;font-size:17px;font-weight:400;line-height:1.5;color:var(--text);overflow-wrap:anywhere}
 .shortcut-notice--attention .shortcut-notice-result{font-size:23px;max-width:190px}
 

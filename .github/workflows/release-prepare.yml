@@ -57,6 +57,7 @@ jobs:
           path: |
             ${{ runner.temp }}/release-runner-compatibility.json
             ${{ runner.temp }}/release-msvc.json
+            ${{ runner.temp }}/updater-release/receipt.json
             ${{ runner.temp }}/release-preflight-*.json
             ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/ExportIdentity
             ${{ env.YEMAN_WORKSPACE_ROOT }}/Build/Validation/DeckyUpdate/OfficialLoader

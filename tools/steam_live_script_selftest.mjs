@@ -168,7 +168,7 @@ if (caseFilter === 'api-descriptors') {
   await test("retired proven receiver refuses before navigation",async()=>{const f=routeFixture({retired:true});assert.throws(()=>f.run(),/window-changed/);assert.equal(f.calls.length,0);});
   for(const [name,options] of Object.entries({throw:{throwNavigation:true},async:{asyncNavigation:true},unconfirmed:{unchangedRoute:true}}))
     await test("uncertain navigation "+name+" remains mutated without replay",async()=>{const f=routeFixture(options);assert.throws(()=>f.run());assert.equal(f.calls.length,1);assert.equal(f.consumer.state().mutated,true);});
-  await test("return helper is wired only after inspect exits and before original button",async()=>{const branch=source.slice(source.indexOf("    if ([\u0027menu.button\u0027"),source.indexOf("    if (request.operation === \u0027settings.get\u0027"));const inspect=branch.indexOf("if (request.operation === \u0027menu.inspect\u0027)"),call=branch.indexOf("returnMenuGameToRunning(receiver,menuTarget)"),button=branch.indexOf("await bounded(w[handler]())");assert(inspect>=0&&call>inspect&&button>call);assert(branch.slice(call-100,call).includes("request.operation===\u0027menu.button\u0027&&request.menu===\u0027quick-access\u0027"));assert.equal(source.split("returnMenuGameToRunning(receiver,menuTarget)").length,2);});
+  await test("return helper is wired only after inspect exits and before original button",async()=>{const branch=source.slice(source.indexOf("    if ([\u0027menu.button\u0027"),source.indexOf("    if (request.operation === \u0027settings.get\u0027"));const inspect=branch.indexOf("if (request.operation === \u0027menu.inspect\u0027)"),call=branch.indexOf("returnMenuGameToRunning(receiver,menuTarget)"),button=branch.indexOf("const dispatched=strictGame?Reflect.apply(button,w,[]):w[handler]()");assert(inspect>=0&&call>inspect&&button>call);assert(branch.slice(call-100,call).includes("request.operation===\u0027menu.button\u0027&&request.menu===\u0027quick-access\u0027"));assert.equal(source.split("returnMenuGameToRunning(receiver,menuTarget)").length,2);});
   directedEvidence={caseFilter,defaultGroupExecuted:false,productionExecution:"exact production return helper; surrounding call site checked",sourcePath,sourceSha256:createHash("sha256").update(sourceBytes).digest("hex"),facts,navigationTerminal:"inert",realSteamMutated:false,wholeNativeOrVisualAcceptance:false};
 } else if (caseFilter === 'light-gamepad-lease') {
   const started = performance.now(), owner = 'a'.repeat(32), otherOwner = 'b'.repeat(32);
@@ -1507,6 +1507,101 @@ await test('Decky mode snapshot reads the current offline account without online
 const modeDeclaration=fs.readFileSync('native/steam_live_script.h','utf8').match(/^inline constexpr const char kUiModeScript\[\] =\s*((?:R"YMSTEAM\([\s\S]*?\)YMSTEAM"\s*)+);/m);
 assert(modeDeclaration,'embedded mode declaration missing');
 const embeddedMode=[...modeDeclaration[1].matchAll(/R"YMSTEAM\(([\s\S]*?)\)YMSTEAM"/g)].map(m=>m[1]).join('');
+for(const [label,script] of Object.entries({source,'embedded-mode':embeddedMode}))await test(label+': retained mode watcher honors unknown readback without resubscribing',async()=>{
+ const f=fixture({source:script});
+ f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};
+ const watch={version:1,id:'retained',entries:3,mode:'bigpicture',revision:8,lastRaw:4,active:true};
+ const original=watch.observe=value=>{
+  if(value!==4&&value!==7)return;
+  if(value===4&&watch.mode!=='bigpicture')watch.entries++;
+  watch.mode=value===4?'bigpicture':'desktop';watch.lastRaw=value;watch.revision++;
+ };
+ f.window.__ymccSteamUiModeWatch=watch;
+ let registrations=0,raw=99;
+ f.steamClient.UI={GetUIMode:async()=>raw,RegisterForUIModeChanged:()=>{registrations++;}};
+ const read=()=>f.fn({operation:'ui.mode.get'});
+ assert.equal((await read()).mode,'unknown');
+ assert.equal(watch.lastRaw,99);
+ raw=4;
+ assert.equal((await read()).modeEpoch,'retained:3');
+ original(7);original(4);
+ assert.equal((await read()).modeEpoch,'retained:4');
+ assert.equal(registrations,0);assert.equal(watch.observe,original);
+});
+for(const [label,script] of Object.entries({source,'embedded-mode':embeddedMode}))await test(label+': newer unknown mode invalidates an in-flight Big Picture observation',async()=>{
+ const f=fixture({source:script});
+ f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};
+ let notify,finish,reads=0;
+ f.steamClient.UI={
+  RegisterForUIModeChanged:cb=>{notify=cb;return {};},
+  GetUIMode:()=>++reads===1?new Promise(resolve=>{finish=resolve;}):Promise.resolve(4)
+ };
+ const read=()=>f.fn({operation:'ui.mode.get'});
+ const pending=read();
+ notify(4);notify(99);finish(4);
+ const stale=await pending;
+ assert.equal(stale.mode,'unknown');assert.equal(stale.rawMode,99);
+ assert.equal(f.window.__ymccSteamUiModeWatch.mode,'unknown','unknown cannot retain a live Big Picture confirmation');
+ assert(!stale.deckyClientVerified);
+ const current=await read();
+ assert.equal(current.mode,'bigpicture');assert.equal(current.modeEpoch,stale.modeEpoch);
+ notify(7);notify(99);notify(4);
+ assert.equal(f.window.__ymccSteamUiModeWatch.entries,2,'desktop to Big Picture still advances the session');
+ assert.equal(reads,2);
+});
+for(const [label,script] of Object.entries({source,'embedded-mode':embeddedMode}))await test(label+': Decky mode event survives timeout without granting readiness',async()=>{
+ const timers=new Map();
+ const f=fixture({source:script,globals:{
+  setTimeout:(cb,ms)=>{timers.set(cb,ms);return cb;},clearTimeout:id=>timers.delete(id)
+ }});
+ f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};
+ let notify,finish,reads=0,subscriptions=0;
+ f.steamClient.UI={
+  RegisterForUIModeChanged:cb=>{notify=cb;++subscriptions;return {};},
+  GetUIMode:()=>++reads===1?new Promise(resolve=>{finish=resolve;}):Promise.resolve(4)
+ };
+ const read=()=>f.fn({operation:'ui.mode.get'});
+ const pending=read();
+ notify(7);notify(4);
+ const watch=f.window.__ymccSteamUiModeWatch;
+ assert.equal(watch.entries,1);
+ assert.deepEqual([...timers.values()],[4000]);
+ timers.keys().next().value();
+ const expired=await pending;
+ assert.equal(expired.reason,'live-timeout');assert(!expired.ok&&!expired.deckyClientVerified);
+ assert.equal(timers.size,0);assert(!f.window.__ymccSteamLiveBusy);
+ const current=await read();
+ assert(current.ok);assert.equal(current.mode,'bigpicture');assert.equal(current.modeEpoch,watch.id+':1');
+ finish(7);await Promise.resolve();await Promise.resolve();
+ assert.equal(watch.mode,'bigpicture');assert.equal(watch.entries,1);
+ assert.equal(subscriptions,1);assert.equal(reads,2);assert.equal(timers.size,0);
+});
+for(const [label,script] of Object.entries({source,'embedded-mode':embeddedMode}))await test(label+': Decky mode timeout releases the slot and ignores late replies',async()=>{
+ const timers=new Map();
+ const f=fixture({source:script,globals:{
+  setTimeout:(cb,ms)=>{timers.set(cb,ms);return cb;},clearTimeout:id=>timers.delete(id)
+ }});
+ f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};
+ let finish,subscriptions=0,reads=0;
+ f.steamClient.UI={
+  RegisterForUIModeChanged:()=>{++subscriptions;return {};},
+  GetUIMode:()=>++reads===1?new Promise(resolve=>{finish=resolve;}):Promise.resolve(4)
+ };
+ const read=()=>f.fn({operation:'ui.mode.get'});
+ const pending=read();
+ assert.deepEqual([...timers.values()],[4000]);
+ assert.equal((await read()).reason,'live-busy');
+ timers.keys().next().value();
+ const expired=await pending;
+ assert.equal(expired.reason,'live-timeout');assert.equal(expired.mutated,false);
+ assert.equal(timers.size,0);assert(!f.window.__ymccSteamLiveBusy);
+ const restored=await read();
+ assert(restored.ok);const watch=f.window.__ymccSteamUiModeWatch;
+ assert.equal(watch.mode,'bigpicture');const revision=watch.revision;
+ finish(7);await Promise.resolve();await Promise.resolve();
+ assert.equal(watch.mode,'bigpicture');assert.equal(watch.revision,revision);
+ assert.equal(subscriptions,1);assert.equal(reads,2);assert.equal(timers.size,0);
+});
 for(const [label,script] of Object.entries({source,'embedded-mode':embeddedMode}))await test(label+': Decky current-user proof revokes immediately and recovers only on current readback',async()=>{
  const f=fixture({source:script});f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};f.steamClient.UI={GetUIMode:async()=>4};
  let account=42,callback,loginCallback,currentRegistrations=0,loginRegistrations=0;

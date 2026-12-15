@@ -1,6 +1,6 @@
 // Display-only wire contract shared by YMCC, Steam and the desktop HUD.
 // No hardware/setting APIs. Authentication belongs to the native mirror broker.
-import { boundedHudData, normalizeMonitorOutput, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
+import { boundedHudData, normalizeHudDisplayPreferences, type HudData, type HudDisplayPreferences } from './monitorHudModel';
 export const HUD_PROTOCOL = 1;
 export const HUD_LEASE_MS = 6000;
 export interface HudGameBinding {
@@ -10,16 +10,21 @@ export interface HudGameBinding {
 export interface HudReady {type:'hud-ready';protocol:1;runId:string;snapshotRefresh?:false;}
 export interface HudFrame {
   type:'hud';protocol:1;runId:string;session:string;seq:number;operation:number;show:boolean;
-  expiresAt:number;game:HudGameBinding|null;preferences:MonitorOutputPreferences;data:HudData;
+  expiresAt:number;game:HudGameBinding|null;preferences:HudDisplayPreferences;data:HudData;
 }
 export interface HudClientStatus {
   capable:boolean;game:HudGameBinding|null;shown:boolean;hiddenConfirmed:boolean;session:string|null;operation:number;
   reason:string;
 }
+function validHudGameId(value:unknown):boolean {
+  if(typeof value!=='string'||!/^\d{1,20}$/.test(value))return false;
+  const id=BigInt(value);
+  return id>0n&&id<=0xffffffffffffffffn;
+}
 export function validHudGameBinding(value:unknown):value is HudGameBinding {
   const b=value as HudGameBinding, integer=(n:unknown,min=1)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=min&&n<=0xffffffff;
   return !!b && ['appId','overlayPid','overlayBrowserId','ownerBrowserId','overlayNativeAppId'].every(k=>integer(b[k as keyof HudGameBinding])) && integer(b.overlayBrowserType,0) &&
-    [b.gameId,b.browserGameId].every(v=>typeof v==='string'&&/^\d{1,20}$/.test(v)&&BigInt(v)>0n&&BigInt(v)<=0xffffffffffffffffn) &&
+    validHudGameId(b.gameId)&&validHudGameId(b.browserGameId) &&
     b.overlayTitle==='SP Overlay: '+b.overlayPid+'/'+b.overlayBrowserId+'/'+b.overlayBrowserType;
 }
 export function validHudStatus(value:unknown):value is HudClientStatus {
@@ -36,9 +41,9 @@ export function admitHudFrame(raw:unknown, runId:string, now:number, lastSeq:num
     v.expiresAt<=now||v.expiresAt>now+HUD_LEASE_MS+1000||v.data?.source!=='ymcc-uniform'||typeof v.data.stale!=='boolean'||
     !v.data.values||typeof v.data.values!=='object'||Array.isArray(v.data.values)||(v.data.freshUntil!==undefined&&(!v.data.freshUntil||typeof v.data.freshUntil!=='object'||Array.isArray(v.data.freshUntil)))||
     !Array.isArray(v.data.coreUsage)||!Array.isArray(v.data.coreClocks)||!Array.isArray(v.data.frameTimes))return null;
-  const preferences=normalizeMonitorOutput(v.preferences,false);
-  if(v.show&&(!preferences.enabled||preferences.output!=='ymcc'||!validHudGameBinding(v.game)))return null;
-  if(v.game!==null&&!validHudGameBinding(v.game))return null;
+  const preferences=normalizeHudDisplayPreferences(v.preferences);
+  if(v.show&&(!preferences.enabled||preferences.output!=='ymcc'))return null;
+  if((v.show||v.game!==null)&&!validHudGameBinding(v.game))return null;
   return {type:'hud',protocol:HUD_PROTOCOL,runId,session:v.session,seq:v.seq,operation:v.operation,show:v.show,
     expiresAt:v.expiresAt,game:v.game?{...v.game}:null,preferences,data:boundedHudData(v.data)};
 }

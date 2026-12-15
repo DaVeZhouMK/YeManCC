@@ -17,7 +17,7 @@ function extract(begin, end) {
     return main.slice(a, b);
 }
 const before = fs.readFileSync(baseline, 'utf8');
-const after = extract('static json monitorSnapshotServeFn()', 'static bool nativeMonitorOutputsExist();');
+const after = extract('static json monitorSnapshotServeFn(', 'static bool nativeMonitorOutputsExist();');
 const state = extract('struct MonitorSnapshotState {', '\n};') + '\n};';
 const pulse = extract('static void monitorHudPulseTick()', 'static ymcc::desktophud::Carrier g_desktopMonitorHud;');
 const declarations = `

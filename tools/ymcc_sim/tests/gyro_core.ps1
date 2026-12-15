@@ -9,7 +9,7 @@ $simRoot = Split-Path -Parent $testsDir
 . (Join-Path $simRoot 'lib\sim_core.ps1')
 $D = Get-SimDefaults
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'gyro-core' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = New-SimSuiteOutputDirectory $OutDir
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $script:Cases = New-Object System.Collections.ArrayList
 function G([string]$id, [string]$name, [bool]$ok, [string]$actual) {
@@ -104,9 +104,9 @@ $expectedCases = 6
 $fakeGreen = (@($script:Cases).Count -ne $expectedCases)
 $verdict = if ($failed.Count -eq 0 -and -not $fakeGreen) { 'PASS' } else { 'FAIL' }
 $jf = Join-Path $OutDir ("gyro-core-$stamp.json")
-[IO.File]::WriteAllText($jf, ([ordered]@{ at = (Get-Date).ToString('o'); cases = @($script:Cases); failed = $failed.Count; expectedCases = $expectedCases; fakeGreen = [bool]$fakeGreen; verdict = $verdict
+Write-SimNewEvidenceText $jf ([ordered]@{ at = (Get-Date).ToString('o'); cases = @($script:Cases); failed = $failed.Count; expectedCases = $expectedCases; fakeGreen = [bool]$fakeGreen; verdict = $verdict
   observationScope = $observationScope; provenance = $provenanceIdentity; producerEvidence = $producerIdentity; producerResult = $producer; fullGyroCapabilityAccepted = $false; installedGyroAccepted = $false; physicalSensorAccepted = $false
-  note = 'S1–S3/S12 core 只读部分；合成注入需 App+钩子（owner W3），本脚本不做注入' } | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
+  note = 'S1–S3/S12 core 只读部分；合成注入需 App+钩子（owner W3），本脚本不做注入' } | ConvertTo-Json -Depth 20)
 if ($fakeGreen) { Write-Host ("gyro-core: FAKE-GREEN cases={0} expected={1}（套件自身空转，判 FAIL）" -f @($script:Cases).Count, $expectedCases) -ForegroundColor Red }
 Write-Host ("gyro-core: cases={0}/{1} failed={2} -> {3}" -f @($script:Cases).Count, $expectedCases, $failed.Count, $verdict) -ForegroundColor $(if ($verdict -eq 'PASS') { 'Green' } else { 'Red' })
 Write-Host ("report=" + $jf)

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import {captureBootFixturePng,displayOwnerDirectory,launchBootBrowser,reserveBootFixtureReport,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+import {captureBootFixturePng,fixtureOutputDirectory,launchBootBrowser,reserveBootFixtureReport,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
@@ -27,17 +27,25 @@ const feedbackOnly=choicesOnly||slidersOnly||masterOnly;
 if([selected,steamAllOnly,presetOnly,choicesOnly,slidersOnly,masterOnly,wakeOnly].filter(Boolean).length>1)throw Error('Select exactly one screen scope');
 if(process.argv.slice(2).some(arg=>!['--auto-hide-relative-only','--steam-all-only','--preset-defaults-only','--master-feedback-only','--choice-feedback-only','--slider-feedback-only','--wake-readback-only'].includes(arg)))throw Error('Unknown screen touchpad case selection');
 if(requestedOut!==undefined){
- out=displayOwnerDirectory(requestedOut);
+ out=fixtureOutputDirectory(requestedOut);
  fs.mkdirSync(out,{recursive:true});
  reserveBootFixtureReport(out,reportName,'Screen touchpad browser',{suite:'screen-touchpads-browser'},[],{screenshots:true});
 }
 if(process.env.SELENIUM_REMOTE_URL)throw Error('Screen touchpad browser fixture requires a local browser');
 const css=[fs.readFileSync(path.join(root,'src/styles/tokens.css'),'utf8')],cases=[],errors=[];
 const mocks={
- 'feedback-power':`export const getSharedPowerLifecycle=()=>window.__fixture.padPower;
+ 'feedback-power':`export const getSharedPowerLifecycle=()=>({known:true,publicationRevision:1,...window.__fixture.padPower});
  export const isUiPowerReady=state=>state?.phase==='ready';
  export const sharedPowerWriteScope=state=>isUiPowerReady(state)?[state.generation,state.suspendSerial,state.observedNotificationSequence]:null;
  export const sharedPowerOperationKey=state=>sharedPowerWriteScope(state)?.join(':');
+ export function captureSharedPowerPublicationPermit(){const state=getSharedPowerLifecycle(),powerScope=sharedPowerWriteScope(state);return powerScope?{wire:{powerScope,powerPublicationRevision:state.publicationRevision},current:()=>{const live=getSharedPowerLifecycle();return sharedPowerOperationKey(live)===sharedPowerOperationKey(state)&&live.publicationRevision===state.publicationRevision;}}:null;}
+ export async function confirmSharedPowerPublication(permit,signal){
+  if(signal?.aborted||!permit?.current())return false;
+  await Promise.resolve();
+  const live=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(live);
+  return !signal?.aborted&&permit.current()&&live.known===true&&!live.scopeReadbackPending&&
+   !!scope&&scope.every((part,i)=>part===permit.wire.powerScope[i])&&live.publicationRevision===permit.wire.powerPublicationRevision;
+ }
  export function onSharedPowerLifecycle(fn,options){const listener=()=>fn(getSharedPowerLifecycle());const recheck=()=>options?.onReadyRecheck?.(getSharedPowerLifecycle());window.addEventListener('fixture:pad-power',listener);window.addEventListener('fixture:pad-recheck',recheck);listener();return()=>{window.removeEventListener('fixture:pad-power',listener);window.removeEventListener('fixture:pad-recheck',recheck);};}`,
  '@/router':`export const ROUTES=[];`,
  '@/bridge/uiSettings':`export function getUiSetting(key){return key==='windowPlacement'?(window.__windowPlacement||'right'):undefined} export async function loadUiSettings(){}` ,
@@ -45,6 +53,7 @@ const mocks={
  '@/bridge/yeman':`export async function summonGet(){return {enabled:true}}`,
  '@/robust/frontendDiagnostics':`export function reportFrontendError(){} export function reportFrontendTrace(){} export function observeGamepadOverlaySessionEntry(){}`,
  '@/bridge/ipc':`export const isNativeRuntime=true;
+export class IpcRemoteError extends Error {}
  export function emitNativeEvent(type,detail){window.dispatchEvent(new CustomEvent('native:'+type,{detail}))}
  export function on(type,fn){const cb=e=>fn(e.detail);window.addEventListener('ipc:'+type,cb);return ()=>window.removeEventListener('ipc:'+type,cb)}
  function padState(persona){const f=window.__fixture;return {...structuredClone(f.padProfiles[persona]),persona,ok:true,available:true,visible:f.padProfiles[persona].enabled,
@@ -61,7 +70,10 @@ const mocks={
   return state;
  }
  if(type==='screenTouchpads.set'){
-  f.savedPads.push(structuredClone(args));
+  const {powerScope,...request}=args;
+  const p=f.padPower;
+  if(JSON.stringify(powerScope)!==JSON.stringify([p.generation,p.suspendSerial,p.observedNotificationSequence]))throw Error('Bad touchpad write scope in browser fixture');
+  f.savedPads.push(structuredClone(request));
   const outcome=f.holdMaster ? await new Promise(resolve=>f.finishMaster=resolve) : 'ok';
   if(outcome==='failed')return {ok:false,settingsSaved:false,reason:'settings-write-failed'};
   if(outcome==='wrong-value')return {...padState(args.persona),settingsSaved:true};
@@ -95,7 +107,7 @@ const f=window.__fixture;f.sounds=[];f.holdMaster=true;
 f.pressMaster=element=>withKeyFeedbackInputPower([7,2,11],undefined,()=>withGamepadActivation(element,()=>element.click()));
 window.addEventListener('native:keyFeedback.sound',event=>f.sounds.push(event.detail));
 bindKeyFeedbackDocument('pad-master',readKeyFeedback(undefined));` : ''}
-createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{if((args.path==='@/bridge/powerLifecycleState'&&/[/\\](ScreenTouchpadsSettings|SteamDeckMouseSensitivity)\.vue$/.test(args.importer))||(feedbackOnly&&args.path==='./powerLifecycleState'&&args.importer.endsWith('keyFeedback.ts')))return {path:'feedback-power',namespace:'mock'};const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(path.normalize(args.path)===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
+createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{if((args.path==='@/bridge/powerLifecycleState'&&/[/\\](ScreenTouchpadsSettings|SteamDeckMouseSensitivity)\.vue$/.test(args.importer))||(args.path==='./powerLifecycleState'&&/(?:steamDeckMouse|screenTouchpads)\.ts$/.test(args.importer))||(feedbackOnly&&args.path==='./powerLifecycleState'&&args.importer.endsWith('keyFeedback.ts')))return {path:'feedback-power',namespace:'mock'};const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(path.normalize(args.path)===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>${css.join('\n')}body{margin:0;padding:20px;background:var(--bg-solid);color:var(--text);font-family:system-ui}section{max-width:520px}button.focused,input.focused{outline:2px solid var(--accent)}</style><div id="app"></div><script src="/fixture.js"></script></html>`;
 const server=createServer((r,res)=>{res.setHeader('Content-Type',r.url==='/fixture.js'?'text/javascript':'text/html;charset=utf-8');res.end(r.url==='/fixture.js'?bundle.outputFiles[0].text:html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));
 let browserRun;

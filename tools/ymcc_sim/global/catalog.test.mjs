@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { buildCatalog } from './catalog.mjs';
+import { createFixtureCaseScratch } from '../../boot_modes_fixture/harness.mjs';
 
 function fixture(t, files = {}) {
-  const temporaryParent = fs.realpathSync(os.tmpdir());
-  const root = fs.mkdtempSync(path.join(temporaryParent, 'ymcc-catalog-'));
+  const scratch = createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace');
+  const { root } = scratch;
+  t.after(() => scratch.remove());
   const write = (name, content) => {
     const absolute = path.resolve(root, name);
     assert.ok(absolute.startsWith(root + path.sep));
@@ -16,12 +17,6 @@ function fixture(t, files = {}) {
   };
   write('package.json', JSON.stringify({ type: 'module', scripts: { 'test:fan': 'node NEVER_EXECUTE.mjs' } }, null, 2));
   for (const [file, content] of Object.entries(files)) write(file, content);
-  t.after(() => {
-    const target = fs.realpathSync(root);
-    assert.equal(path.dirname(target), temporaryParent);
-    assert.ok(path.basename(target).startsWith('ymcc-catalog-'));
-    fs.rmSync(target, { recursive: true, force: true });
-  });
   return { root, write, catalog: adapters => buildCatalog({ repoRoot: root, adapters }) };
 }
 const find = (catalog, kind, operation) => catalog.surfaces.find(surface => surface.kind === kind && surface.operation === operation);

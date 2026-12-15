@@ -38,7 +38,42 @@ type SummonRegistrationResult = SummonCandidate & {
 const game = ref<DetectedGame | null>(null);
 const summonCandidate = ref<SummonCandidate | null>(null);
 const gameIdentifying = ref(false);
+import { windowApi } from '@/bridge/api';
+import { createSimulationEditorWidth } from '@/bridge/simulationEditorWidth';
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
 const gameRuleMenu = ref<'quick' | null>(null);
+import {pinGameLayout,releaseGameLayout,gameBaseWidth} from '@/bridge/gameMenuLayout';
+const docked = ref(false);
+watch(docked,()=>nextTick(()=>window.dispatchEvent(new Event('ymcc-game-layout'))));
+const owner = 'game-menu-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+let requested = false;
+const width = createSimulationEditorWidth(
+  () => requested ? captureSharedPowerPublicationPermit() : null,
+  async permit => {
+    const scale=pinGameLayout(owner);
+    if((scale-1)*gameBaseWidth.value<319.5){releaseGameLayout(owner);return {ok:false};}
+    try{
+      const r = await windowApi.controllerEditorWidth(owner,true,scale,permit);
+      if(!r.ok){releaseGameLayout(owner);return r;}
+      for(let i=0;i<8&&requested&&innerWidth-gameBaseWidth.value<320;i++)
+        await new Promise(resolve=>setTimeout(resolve,20));
+      docked.value = !!(requested && permit.current() && innerWidth-gameBaseWidth.value>=320);
+      if(!docked.value){
+        await windowApi.controllerEditorWidth(owner,false);
+        releaseGameLayout(owner);
+        return {ok:false};
+      }
+      return r;
+    }catch(e){releaseGameLayout(owner);throw e;}
+  },
+  async () => { docked.value=false; try{return await windowApi.controllerEditorWidth(owner,false);}finally{releaseGameLayout(owner);} }
+);
+watch(gameRuleMenu, value => {
+  requested=!!value && screen.availWidth>=innerHeight*1.18 && !!document.querySelector('#ymcc-game-dock') && !/[?&]__ymccChild=/.test(location.hash);
+  if(!requested)docked.value=false;
+  void width();
+});
+onUnmounted(()=>{ requested=false; void width.drain(); });
 type QuickActions = typeof import('@/components/GameQuickActions.vue')['default'];
 const quickActions = shallowRef<QuickActions | null>(null);
 const quickPanel = shallowRef<InstanceType<QuickActions> | null>(null);
@@ -461,6 +496,8 @@ onUnmounted(() => {
       <small class="game-recognition-hint"><span class="controller-key controller-key--small game-action-key game-action-key-y" data-controller-key="Y">Y</span>菜单</small>
     </button>
 
+    <!-- The dock lives in the same App mount. Resolve it after the root is attached. -->
+    <Teleport defer to="#ymcc-game-dock" :disabled="!docked">
     <div v-if="gameRuleMenu" ref="gameRulePanelEl" class="game-recognition-popover" data-gp-modal>
       <div v-if="gameRuleMenu === 'quick'" class="game-rule-panel game-quick-panel">
         <component
@@ -471,15 +508,18 @@ onUnmounted(() => {
           :open="gameRuleMenu === 'quick'"
           @status="({ message, error }) => { statusMsg = message || ''; errMsg = error || ''; }"
           @close-request="closeQuickMenu"
-        />
+        >
+          <template #feedback>
+            <div v-if="statusMsg || errMsg" class="game-banner-feedback" :class="{ error: !!errMsg }"
+                 :role="errMsg ? 'alert' : 'status'" :title="errMsg || statusMsg">{{ errMsg || statusMsg }}</div>
+          </template>
+        </component>
         <p v-else-if="quickLoadFailed" class="game-recognition-message error" role="alert">游戏菜单加载失败</p>
         <p v-else class="game-recognition-message" role="status">加载中…</p>
       </div>
 
-      <div v-if="statusMsg || errMsg" class="game-recognition-message" :class="{ error: !!errMsg }">
-        {{ errMsg || statusMsg }}
-      </div>
     </div>
+    </Teleport>
   </div>
 </template>
 
@@ -591,6 +631,13 @@ onUnmounted(() => {
 .game-rule-add-row input:focus-visible, .game-rule-add-row button:focus-visible, .game-rule-actions button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .game-recognition-message { margin-top: 8px; color: var(--ok); font-size: 11px; }
 .game-recognition-message.error { color: var(--danger); }
+.game-banner-feedback {
+  position:absolute;bottom:calc(100% + 2px);left:12px;max-width:calc(100% - 24px);
+  box-sizing:border-box;padding:0 7px;border-radius:5px;background:rgba(6,14,23,.9);
+  color:#8ce8b3;font-size:12px;font-weight:500;line-height:18px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:none;
+}
+.game-banner-feedback.error { color:#ffa3a3; }
 @media (max-width: 620px) {
   .game-recognition-status { width: 188px; min-width: 120px; }
 }

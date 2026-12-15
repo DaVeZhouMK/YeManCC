@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { displayOwnerDirectory, fixturePowerShellJobEnvironment } from "../../../boot_modes_fixture/harness.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepo = path.resolve(here, "../../../..");
@@ -11,7 +12,7 @@ const sourceFiles = [
   "FanLab/RuntimeDependencyContract.cs", "FanLab/DeviceCoreSharedDependencies.cs",
   "FanLab/real-host/Program.cs", "FanLab/real-host/YeManFanHost.csproj", "FanLab/LightSetter/YeManLightSetter.csproj",
   "deps/ymcc-device-core-runtime/profile.json", "deps/ymcc-device-core-runtime/upstream.runtime.json",
-  "tools/hc-device-runtime/verify-runtime.ps1", "tools/ymcc_sim/global/host-process.ps1",
+  "tools/hc-device-runtime/verify-runtime.ps1", "tools/ymcc_sim/global/host-process.ps1", "tools/boot_modes_fixture/harness.mjs",
   ...["runtime-connectivity.mjs", "Run-Regression.ps1", "Program.cs", "RuntimeConnectivityProbe.csproj"].map(name => `tools/ymcc_sim/global/runtime-connectivity/${name}`),
 ];
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -51,10 +52,25 @@ export function compareRuntimeCompatibility(baseline, candidate) {
   return { status: differences.length ? "INCOMPATIBLE" : "COMPATIBLE", differences };
 }
 
+export function runtimeJobEnvironment(evidenceDir, inherited = process.env) {
+  const owned = {
+    DOTNET_CLI_HOME: path.join(evidenceDir, "dotnet-home"),
+    NUGET_PACKAGES: path.join(evidenceDir, "nuget-packages"),
+    NUGET_HTTP_CACHE_PATH: path.join(evidenceDir, "nuget-http-cache"),
+    NUGET_PLUGINS_CACHE_PATH: path.join(evidenceDir, "nuget-plugins-cache"),
+    NUGET_SCRATCH: path.join(evidenceDir, "nuget-scratch"),
+    DOTNET_CLI_TELEMETRY_OPTOUT: "1",
+    DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: "true",
+  };
+  const parent = Object.fromEntries(Object.entries(inherited).filter(([key]) => !Object.hasOwn(owned, key.toUpperCase())));
+  return { ...fixturePowerShellJobEnvironment(evidenceDir, parent), ...owned };
+}
+
 async function executeOwned(pwshPath, helper, script, argsFile, timeoutMs, evidenceDir) {
+  const env = runtimeJobEnvironment(evidenceDir);
   return new Promise(resolve => {
     const child = spawn(pwshPath, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", helper,
-      "-ScriptPath", script, "-ArgumentsPath", argsFile], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      "-ScriptPath", script, "-ArgumentsPath", argsFile], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const result = { pid: child.pid ?? null, spawnedAt: new Date().toISOString(), executable: pwshPath, cleanup: "owned ChildProcess handle; descendants in kill-on-close Windows Job", exitCode: null, timedOut: false, launchError: null, outputTruncated: false };
     let out = "", err = "", finished = false;
     const collect = (current, chunk) => { const next = current + chunk.toString("utf8"); if (Buffer.byteLength(next) > 262144) { result.outputTruncated = true; return next.slice(-131072); } return next; };
@@ -92,11 +108,14 @@ export async function runRuntimeConnectivityRegressions(input = {}) {
   const repoRoot = path.resolve(input.repoRoot ?? defaultRepo);
   if (!input.evidenceDir) throw fault("EVIDENCE_DIR_REQUIRED");
   const evidenceDir = path.resolve(input.evidenceDir);
-  if (within(repoRoot, evidenceDir)) throw fault("EVIDENCE_MUST_BE_OUTSIDE_REPOSITORY");
+  if (within(repoRoot, evidenceDir) || within(defaultRepo, evidenceDir)) throw fault("EVIDENCE_MUST_BE_OUTSIDE_REPOSITORY");
   const timeoutMs = input.timeoutMs ?? 120000;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600000) throw fault("BOUNDED_TIMEOUT_REQUIRED");
   if (!/^[A-Za-z0-9_.-]+$/.test(input.probeAssembly ?? "Newtonsoft.Json")) throw fault("PROBE_ASSEMBLY_NAME_INVALID");
+  if (!path.isAbsolute(input.evidenceDir)) throw fault("EVIDENCE_ABSOLUTE_PATH_REQUIRED");
+  displayOwnerDirectory(input.evidenceDir);
   await fs.mkdir(evidenceDir, { recursive: false });
+  displayOwnerDirectory(evidenceDir);
   const runId = randomUUID();
   const startedAt = new Date().toISOString();
   let report = { schemaVersion: 1, id: "runtime.connectivity-contract", runId, status: "BLOCKED", startedAt,

@@ -1,9 +1,30 @@
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import{createRequire}from'node:module';import{pathToFileURL}from'node:url';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import{createRequire}from'node:module';
+import {launchBootBrowser,writeBootFixtureFile,displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
 import{buildEditorPreview}from'./controller_shortcut_editor_preview.mjs';
-const root=process.cwd(),task=process.env.YMCC_DATA_AUDIT_OUT||'G:/YeManCC-Work/Build/Tasks/ControllerShortcutDataAudit-20261018',out=task+'/browser-data';await buildEditorPreview({out:out+'/actual-editor',settingsPath:fs.existsSync(task+'/baseline/yeman-settings.json')?task+'/baseline/yeman-settings.json':undefined});
-const{chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_task.cjs')('playwright'),b=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'}),checks=[],errors=[],check=(v,n)=>{assert(v,n);checks.push(n)};
+const requested=process.env.YMCC_DATA_AUDIT_OUT??process.env.YMCC_UI_BROWSER_OUT;
+await withBrowserFixtureOutput(requested,async out=>{
+const baseline=process.env.YMCC_DATA_AUDIT_BASELINE;
+let memorySettings;
+if(baseline){
+ const file=path.join(displayOwnerDirectory(baseline),'yeman-settings.json');
+ const stat=fs.lstatSync(file);
+ assert(stat.isFile()&&!stat.isSymbolicLink()&&stat.size<=16*1024*1024,'Invalid data audit baseline');
+ memorySettings=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+}else{
+ memorySettings={input:{},gamepad:{enabled:true},quickApps:{apps:Array.from({length:5},(_,i)=>({id:'audit-'+i,name:'App '+i,future:{keep:i}}))}};
+}
+const {html}=await buildEditorPreview({memorySettings});
+const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR;
+assert(runtime,'Set YMCC_UI_BROWSER_MODULE_DIR to the workspace browser tools node_modules directory');
+const {chromium}=createRequire(path.join(runtime,'_task.cjs'))('playwright');
+const run=await launchBootBrowser(()=>chromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});
+const {browser:b}=run,checks=[],errors=[],check=(v,n)=>{assert(v,n);checks.push(n)};
 let page;try{
-page=await b.newPage({viewport:{width:1280,height:720},deviceScaleFactor:1});page.setDefaultTimeout(12000);page.on('pageerror',e=>errors.push(e.message));await page.goto(pathToFileURL(out+'/actual-editor/editor.html').href);await page.locator('.rule-row').first().waitFor();
+page=await b.newPage({viewport:{width:1280,height:720},deviceScaleFactor:1});page.setDefaultTimeout(12000);page.on('pageerror',e=>errors.push(e.message));
+const url='http://ymcc-fixture.invalid/editor';
+await page.route('**/*',route=>route.request().url()===url?route.fulfill({contentType:'text/html; charset=utf-8',body:html}):route.abort());
+await page.goto(url);await page.locator('.rule-row').first().waitFor();
 await page.evaluate(async()=>{const p=window.__editorPreview;p.originalSave=p.save;p.state({});for(const key of Object.keys(p.settings.gamepad))if(typeof p.settings.gamepad[key]==='boolean')p.settings.gamepad[key]=false;
 const make=(id,actionId,inputs,params)=>({id,origin:'custom',enabled:true,actionId,inputs:inputs.map(([source,code])=>({source,code})),params,trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,extensionMetadata:{owner:id,future:[1,false,null]}});
 const a=make('audit-A','monitor.toggle',[['controller','back'],['controller','y']],{operation:'toggle',extraParam:{opaque:17}}),b=make('audit-B','fan.switchPreset',[['controller','leftThumb']],{preset:'next'}),c=make('audit-C','keyboard.letter',[['keyboard','ControlLeft'],['keyboard','KeyK']],{key:'KeyJ'}),d=make('audit-D','display.frameRateControl',[['oem','m1'],['controller','a'],['keyboard','F14']],{operation:'set',fps:'60'}),over=make('audit-over','monitor.toggle',['a','b','x','y','lb'].map(code=>['controller',code]),{operation:'show'});
@@ -45,5 +66,10 @@ check(JSON.stringify(await state())===JSON.stringify(failedBefore),'write failur
 // Page changes clear transient preview ownership and keep the saved rule identity.
 await page.locator('[data-editor-action=discard]').click();await page.getByRole('button',{name:'下一页',exact:true}).click();check((await page.locator('.rule-pagination').innerText()).includes('2 / 2'),'second page contains only overflow actions');await page.locator('.rule-row').first().hover();await neutral();await page.getByRole('button',{name:'上一页',exact:true}).click();check(await page.locator('.rule-row').count()===10,'returning to first page keeps original row count without stale hover data');
 check(errors.length===0,'no browser runtime errors in data/conflict simulations');
-fs.writeFileSync(task+'/BROWSER-DATA-ACCEPTANCE.json',JSON.stringify({checks,errors,actualSettingsWritten:false,nativeInputInjected:false,simulatedRepository:'original input CAS + actual SFC preservation and conflict merge',fixtureRawRecords:start.input.buttonMapping.rules.shortcutRules.length},null,2));console.log('PASS '+checks.length+' actual editor data/save/conflict checks');
-}catch(error){if(page){await page.screenshot({path:out+'/failure.png'});fs.writeFileSync(out+'/failure.html',await page.content())}throw error}finally{await b.close()}
+if(requested)writeBootFixtureFile(out,'BROWSER-DATA-ACCEPTANCE.json',JSON.stringify({checks,errors,actualSettingsWritten:false,nativeInputInjected:false,simulatedRepository:'original input CAS + actual SFC preservation and conflict merge',fixtureRawRecords:start.input.buttonMapping.rules.shortcutRules.length},null,2));console.log('PASS '+checks.length+' actual editor data/save/conflict checks');
+}catch(error){
+ writeBootFixtureFile(out,'FAILURE.json',JSON.stringify({error:String(error),checks,errors},null,2));
+ if(page)await page.screenshot().then(bytes=>writeBootFixtureFile(out,'failure.png',bytes)).catch(()=>{});
+ throw error;
+}finally{await run.close()}
+});

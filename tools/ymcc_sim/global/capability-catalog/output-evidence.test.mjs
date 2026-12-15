@@ -9,7 +9,19 @@ import {checkStructuredEvidence} from '../runner.mjs';
 import {simulationCorePath} from '../release-host-environment.mjs';
 const dispatch='fan.unified-capability-dispatch',roundtrip='fan.unified-capability-roundtrip';
 const samePath=(a,b)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;
-function fixture(t,id=dispatch){
+test('roundtrip evidence declares the AIR and UMA fixture sources and linked power sources',()=>{
+ const adapter=getCapabilityCatalogAdapters(REPO).find(row=>row.id===roundtrip);
+ for(const source of [
+  'tools/fixtures/fan_capability_host_roundtrip/PinnedBankedWmiChecks.cs',
+  'tools/fixtures/fan_capability_host_roundtrip/PinnedUmaFanChecks.cs',
+  'native/SharedSleepPower/RemotePowerContracts.cs',
+  'native/SharedSleepPower/RemoteNativePowerClient.cs',
+ ]){
+  assert(adapter.evidenceInputs.includes(source),source);
+  assert(fs.statSync(path.join(REPO,source)).isFile(),source);
+ }
+});
+function scratch(t){
  const workspace=simulationCorePath('Workspace'),parent=fs.realpathSync.native(workspace);
  assert(samePath(parent,workspace)&&!fs.lstatSync(workspace).isSymbolicLink());
  const root=fs.mkdtempSync(path.join(parent,'ymcc-catalog-closure-')),identity=fs.lstatSync(root,{bigint:true});
@@ -20,6 +32,10 @@ function fixture(t,id=dispatch){
   fs.rmSync(actual,{recursive:true,force:true});
  });
  const write=(rel,value)=>{const file=path.join(root,rel);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,value);return file;};
+ return {root,write};
+}
+function fixture(t,id=dispatch){
+ const {root,write}=scratch(t);
  const input=write('input/source.cs','fixture source before consumer'),artifact=write('input/reference.dll','fixture reference bytes'),inputs={sources:[input],artifacts:[artifact]};capturePaths(id,root,inputs);
  const assemblies=id===dispatch?['YeManFanHost','YeManFanBackend','HcCapabilityCatalogSelfTest','HcCapabilityHotPathSelfTest']:['FanCapabilityRoundtrip','YeManFanBackend'];for(const name of assemblies)for(const suffix of ['.dll','.pdb'])write('build/bin/'+name+'/release_win-x64/'+name+suffix,'fixture generated '+name+suffix);
  const report=id===dispatch?'result.json':'actual-roundtrip-results.json',host=path.join(root,'build/bin/YeManFanHost/release_win-x64/YeManFanHost.dll');
@@ -86,6 +102,25 @@ test('changed source input rejects before the original report is wrapped',t=>{co
 test('same-count source member substitution cannot hide input membership drift',t=>{const f=fixture(t),other=f.write('input/other.cs','different source');assert.throws(()=>sealPaths(f.id,f.root,{...f.inputs,sources:[other]}),/INPUT_MEMBERSHIP_CHANGED/);});
 test('failed original business assertions stay failed and unmodified',t=>{const f=fixture(t);f.raw.status='FAIL';f.raw.failures=['retained fixture failure'];f.write(f.report,JSON.stringify(f.raw));const original=fs.readFileSync(path.join(f.root,f.report));assert.throws(()=>sealPaths(f.id,f.root,f.inputs),/ORIGINAL_REPORT_NOT_PASSED/);assert.deepEqual(fs.readFileSync(path.join(f.root,f.report)),original);});
 test('capture is fresh and cannot overwrite prior source evidence',t=>{const f=fixture(t);assert.throws(()=>capturePaths(f.id,f.root,f.inputs),/SNAPSHOT_ALREADY_EXISTS/);});
+test('a late missing input does not leave early evidence copies',t=>{
+ const {root,write}=scratch(t),input=write('input.cs','existing input');
+ assert.throws(()=>capturePaths(dispatch,root,{sources:[input,path.join(root,'missing.cs')],artifacts:[]}),{code:'ENOENT'});
+ assert.deepEqual(fs.readdirSync(root),['input.cs']);
+});
+test('low disk space refuses capture before writing any copies',t=>{
+ const {root,write}=scratch(t),input=write('input.cs','existing input');
+ t.mock.method(fs,'statfsSync',()=>({bavail:1n,bsize:4096n}));
+ assert.throws(()=>capturePaths(dispatch,root,{sources:[input],artifacts:[]}),/CATALOG_INSUFFICIENT_CAPTURE_SPACE/);
+ assert.deepEqual(fs.readdirSync(root),['input.cs']);
+});
+test('capture does not reuse an incomplete copy directory',t=>{
+ const {root,write}=scratch(t),input=write('input.cs','existing input');
+ const old=write('external-inputs/old.dll','prior incomplete evidence');
+ assert.throws(()=>capturePaths(dispatch,root,{sources:[input],artifacts:[]}),/CATALOG_INPUT_COPY_DIRECTORY_EXISTS/);
+ assert.deepEqual(fs.readdirSync(path.dirname(old)),['old.dll']);
+ assert.equal(fs.readFileSync(old,'utf8'),'prior incomplete evidence');
+ assert(!fs.existsSync(path.join(root,'catalog-input-snapshot.json')));
+});
 test('new catalog source fence declares project imports, content and every permitted sibling DLL',()=>{const adapters=getCapabilityCatalogAdapters(REPO);for(const a of adapters){for(const name of ['FanLab/real-host/Directory.Build.props','FanLab/real-host/YeManFanHost.json','tools/ymcc_sim/global/capability-catalog/output-evidence.mjs','tools/ymcc_sim/global/capability-catalog/toolchain-inputs.json'])assert(a.evidenceInputs.includes(name),name);const hc=a.artifactInputs.find(file=>path.basename(file)==='HandheldCompanion.dll'),dir=path.dirname(hc);for(const e of fs.readdirSync(dir,{withFileTypes:true}).filter(e=>e.isFile()&&e.name.toLowerCase().endsWith('.dll')))assert(a.artifactInputs.includes(path.join(dir,e.name)),e.name);for(const name of ['Microsoft.CodeAnalysis.dll','Microsoft.CodeAnalysis.CSharp.dll'])assert(a.artifactInputs.some(file=>path.basename(file)===name),name);}});
 test('evidence CLI requires the global job and rejects repository output before writing',t=>{const f=fixture(t);assert.throws(()=>evidenceRoot(REPO),/REPOSITORY_BOUNDARY/);const helper=path.join(REPO,'tools/ymcc_sim/global/capability-catalog/output-evidence.mjs'),call=spawnSync(process.execPath,[helper,'seal','--case',dispatch,'--evidence-dir',f.root],{env:{...process.env,YMCC_SIM_GLOBAL_RUN:'0'},windowsHide:true,encoding:'utf8',timeout:10000});assert.equal(call.status,2);assert.match(call.stderr,/GLOBAL_OWNED_JOB_REQUIRED/);assert(!fs.existsSync(path.join(f.root,'consumer-original-report.json')));});
 test('retained input copy corruption rejects the green report',t=>{const f=fixture(t),point=JSON.parse(fs.readFileSync(path.join(f.root,'catalog-input-snapshot.json'),'utf8')),copy=point.inputs.find(r=>r.kind==='sources').snapshotPath;assert(copy);assert.notEqual(copy,f.inputs.sources[0]);fs.appendFileSync(copy,'corrupt saved input');assert.throws(()=>sealPaths(f.id,f.root,f.inputs),/INPUT_SNAPSHOT_COPY_CHANGED/);});

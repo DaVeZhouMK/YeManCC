@@ -496,14 +496,15 @@ if (isMain && process.argv.length > 2) {
   }
 }
 
-// BEGIN VERBATIM LEGACY EXECUTION BODY (all original flags, recipe and limits).
+// Legacy execution body (original flags, recipe and limits).
 if (isMain && !selection) {
 const root=process.cwd(),out=process.env.YMCC_STEAM_SETTINGS_OUT||path.resolve(root,'../../Build/Validation/monitor-steam-settings-20261009/batch');fs.mkdirSync(out,{recursive:true});
 const main=fs.readFileSync('native/main.cpp','utf8');
 const header=process.env.YMCC_STEAM_SETTINGS_HEADER||path.join(root,'native/steam_settings_runtime.h');
 fs.copyFileSync(header,path.join(out,'steam_settings_runtime.h'));
 fs.copyFileSync(path.join(root,'native/steam_overlay_startup.h'),path.join(out,'steam_overlay_startup.h')); // Always bind the selected bytes; never reuse a stale local header.
-const kick=main.slice(main.indexOf('static void steamOverlayFixKick(const char* reason) {'),main.indexOf('// SteamDeck desktop right-stick sensitivity.'));
+const {extract}=await import('./fixtures/legion_motion_consumer/extract_main.mjs');
+const kick=extract(main,'steamOverlayFixKick').code;
 assert(!kick.includes('steamSettingsQueue(reason)'));assert(kick.includes('g_sofEnabled.store(false'));assert(kick.includes('g_sofPending.store(false'));assert(!kick.includes('poolSubmit'));assert(!kick.includes('SetTimer'));
 const input=fs.readFileSync('tools/steam_settings_batch_selftest.cpp','utf8').replace('//__PRODUCTION_OVERLAY_KICK__',kick);
 fs.writeFileSync(path.join(out,'fixture.cpp'),input);
@@ -514,7 +515,7 @@ fs.writeFileSync(path.join(out,'compile.cmd'),bat.replaceAll('\\r\\n','\r\n').re
 const build=spawnSync('cmd.exe',['/d','/c',path.join(out,'compile.cmd')],{encoding:'utf8',cwd:out,windowsHide:true,timeout:120000});fs.writeFileSync(path.join(out,'build.log'),(build.stdout||'')+(build.stderr||''));console.log(build.stdout);console.error(build.stderr);assert.equal(build.status,0);
 const sources=['tools/steam_settings_batch_selftest.cpp','tools/steam_settings_batch_selftest.mjs','native/steam_overlay_startup.h','native/steam_monitor_settings.h','native/sleep_steam_preferences.h','native/steamdeck_mouse_vdf.h','deps/json/json.hpp'].map(file=>({file:path.join(root,file),sha256:crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')}));sources.push({file:path.resolve(header),sha256:crypto.createHash('sha256').update(fs.readFileSync(header)).digest('hex')});fs.writeFileSync(path.join(out,'SOURCE-INPUTS.json'),JSON.stringify({sources,compiledRuntimeHeader:{file:path.join(out,'steam_settings_runtime.h'),sha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(out,'steam_settings_runtime.h'))).digest('hex')},mainOverlayKick:{source:path.join(root,'native/main.cpp'),sha256:crypto.createHash('sha256').update(kick).digest('hex')},scope:'production steamMonitor consumer; Steam/root store ports controlled; preimage assertions are store-port evidence, not root filesystem acceptance'},null,2));
 const run=spawnSync(path.join(out,'fixture.exe'),process.env.YMCC_STEAM_SETTINGS_STARTUP_ONLY==='1'?['--startup-overlay-only']:process.env.YMCC_STEAM_SETTINGS_SECTION_ONLY==='1'?['--section-only']:[],{encoding:'utf8',cwd:out,windowsHide:true,timeout:120000});fs.writeFileSync(path.join(out,'results.log'),(run.stdout||'')+(run.stderr||''));console.log(run.stdout);console.error(run.stderr);assert.equal(run.status,0);
-const retry=main.slice(main.indexOf('static void steamDeckMouseRetry('),main.indexOf('static json steamDeckMouseGet()'));
+const retry=main.slice(main.indexOf('static void steamDeckMouseRetry('),main.indexOf('static json steamDeckMouseGet('));
 assert(retry.includes('steamSettingsQueue("mouse-retry")')&&!retry.includes('poolSubmit'));
 const mouse=main.slice(main.indexOf('static json steamDeckMouseSet('),main.indexOf('#include "steam_settings_runtime.h"'));
 assert(mouse.includes('steamSettingsQueue("mouse-user")')&&!mouse.includes('sdmApplyLocked();'));
@@ -531,4 +532,4 @@ assert(!sleepSetter.includes('overlayOffFix:cfg.steamOverlayOffFix'));assert(sle
 console.log('PASS active monitor/mouse use unified entry; sleep overlay frontend is removed and blocked');
 
 }
-// END VERBATIM LEGACY EXECUTION BODY.
+// End legacy execution body.

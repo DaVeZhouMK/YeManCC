@@ -1,0 +1,46 @@
+#include <windows.h>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <optional>
+#include "json.hpp"
+#include "sleep_power_revocation.h"
+
+using json=nlohmann::json;
+using namespace ymcc::sleeppower;
+static SharedPowerV1 snapshot;
+static RevocationMirrors mirrors;
+static bool retireInOwner=false,ownerValid=true;
+static int __cdecl readPower(SharedPowerV1* out,std::uint32_t){*out=snapshot;return 1;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& out){return capturePower(readPower,out);}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& power){return powerCurrent(readPower,power);}
+static auto observeSharedPowerRevocation(const SharedPowerV1& power){return mirrors.observe(readPower,power);}
+static std::function<bool()> monitorHudBootOwnerCheck(const json& args){
+    if(!args.contains("bootContext"))return {};
+    return []{if(retireInOwner)++snapshot.publicationRevision;return ownerValid;};
+}
+
+/* EXACT_MAIN_DEFINITIONS */
+
+int main(){
+    snapshot.generation=2;snapshot.flags=kKnown|kHardwareAllowed;snapshot.publicationRevision=42;
+    json args={{"bootContext",json::object()},{"powerScope",{2,0,0}},{"powerPublicationRevision",std::uint64_t{42}}};
+    auto check=monitorHudStartupCheck(args);assert(check&&check());
+    ++snapshot.publicationRevision;assert(!check());
+    assert(!monitorHudStartupCheck(args)());
+    args["powerPublicationRevision"]=snapshot.publicationRevision;
+    check=monitorHudStartupCheck(args);retireInOwner=true;assert(!check());retireInOwner=false;
+    args["powerPublicationRevision"]=snapshot.publicationRevision;
+    check=monitorHudStartupCheck(args);mirrors.revoke();assert(!check());
+    auto malformed=args;malformed.erase("powerScope");assert(!monitorHudStartupCheck(malformed)());
+    auto unowned=args;unowned.erase("bootContext");assert(!monitorHudStartupCheck(unowned)());
+    check=monitorHudStartupCheck(unowned,true);assert(check&&check());
+    ++snapshot.publicationRevision;assert(!check());
+    assert(!monitorHudStartupCheck(unowned,true)());
+    unowned["powerPublicationRevision"]=snapshot.publicationRevision;
+    unowned["origin"]="boot-mode";assert(!monitorHudStartupCheck(unowned,true)());
+    assert(!monitorHudStartupCheck(malformed,true)());
+    args.erase("powerPublicationRevision");check=monitorHudStartupCheck(args);assert(check());
+    assert(!monitorHudStartupCheck(json{{"powerScope",{2,0,0}}}));
+    std::cout<<"PASS: boot and explicit desktop HUD publication guards\n";
+}

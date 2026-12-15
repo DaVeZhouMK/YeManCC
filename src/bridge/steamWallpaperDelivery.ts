@@ -1,8 +1,8 @@
 import type {MirrorPeer} from './deckyMirrorRelay';
 type Channel='ready'|'frame'|'context-receipt';
 type Message=Record<string,unknown>;
-interface Slot {message:Message;signature:string;version:number;acknowledged:number;pending:boolean;retryAt:number|null;attempt:number;current?:()=>boolean;retired?:true;}
-interface Ports {send:(peer:MirrorPeer,message:Message)=>Promise<boolean>;schedule:typeof setTimeout;cancel:typeof clearTimeout;now:()=>number;}
+interface Slot {message:Message;signature:string;version:number;acknowledged:number;transport?:AbortController;retryAt:number|null;attempt:number;current?:()=>boolean;retired?:true;}
+interface Ports {send:(peer:MirrorPeer,message:Message,signal:AbortSignal)=>Promise<boolean>;schedule:typeof setTimeout;cancel:typeof clearTimeout;now:()=>number;}
 interface RetryTimer {at:number;handle:ReturnType<typeof setTimeout>;}
 const retryDelays=[250,1000,3000,10000,20000];
 function clearRetry(slot:Slot){slot.retryAt=null;slot.attempt=0;}
@@ -22,7 +22,14 @@ export class SteamWallpaperDelivery {
   private slots=new Map<Channel,Slot>();
   private timer:RetryTimer|null=null;
   constructor(private port:Ports){}
-  reset(peer:MirrorPeer|null){if(this.ended)return;++this.epoch;this.peer=peer?{...peer}:null;this.slots.clear();this.cancelTimer();}
+  reset(peer:MirrorPeer|null){
+    if(this.ended)return;
+    ++this.epoch;
+    this.peer=peer?{...peer}:null;
+    const retired=this.slots;this.slots=new Map();this.cancelTimer();
+    // Abort the receipt wait only. Native can already own the queued message.
+    for(const slot of retired.values())slot.transport?.abort();
+  }
   private cancelTimer(){const timer=this.timer;this.timer=null;if(timer!==null)this.port.cancel(timer.handle);}
   private coverContextReceipt(seq:unknown){
     const receipt=this.slots.get('context-receipt'), pending=receipt?.message.contextSeq;
@@ -46,7 +53,7 @@ export class SteamWallpaperDelivery {
     if(this.ended||!this.peer)return;
     signature??=JSON.stringify(message);let slot=this.slots.get(channel);
     if(!force&&slot?.signature===signature&&slot.current?.()!==false)return;
-    if(!slot){slot={message,signature,version:1,acknowledged:0,pending:false,retryAt:null,attempt:0};this.slots.set(channel,slot);}
+    if(!slot){slot={message,signature,version:1,acknowledged:0,retryAt:null,attempt:0};this.slots.set(channel,slot);}
     else{if(slot.current?.()===false||!sameVisibleFrame(slot.message,message))clearRetry(slot);slot.message=message;slot.signature=signature;++slot.version;}
     slot.current=current;
     slot.retired=undefined;
@@ -58,17 +65,17 @@ export class SteamWallpaperDelivery {
     return false;
   }
   private pump(slot:Slot){
-    if(this.ended||!this.peer||slot.pending||slot.version===slot.acknowledged)return;
+    if(this.ended||!this.peer||slot.transport||slot.version===slot.acknowledged)return;
     if(slot.current?.()===false){retireAdmission(slot);return;}
-    slot.pending=true;slot.retryAt=null;
+    const transport=slot.transport=new AbortController();slot.retryAt=null;
     const epoch=this.epoch,peer=this.peer,version=slot.version,message=slot.message,current=slot.current;
     let attempted=false,accepted=false;
     void Promise.resolve().then(()=>{
       if(this.ended||epoch!==this.epoch||slot.version!==version||slot.acknowledged===version||current?.()===false)return false;
-      attempted=true;return this.port.send(peer,message);
+      attempted=true;return this.port.send(peer,message,transport.signal);
     }).then(value=>{accepted=value===true;}).catch(()=>{}).finally(()=>{
       if(this.ended||epoch!==this.epoch)return;
-      slot.pending=false;
+      slot.transport=undefined;
       if(current?.()===false){
         if(slot.version===version){retireAdmission(slot);}
       }else if(accepted){

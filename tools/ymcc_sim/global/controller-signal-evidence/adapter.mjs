@@ -590,6 +590,7 @@ export const sourceInputs = Object.freeze([
   "native/radial_overlay.h",
   "native/radial_input_region.h",
   "native/radial_haptics.h",
+  "tools/boot_modes_fixture/harness.mjs",
   ...["adapter.mjs", "run.mjs", "environment.mjs", "receipts.mjs", "partial-init-receipts.mjs", "owner-receipts.mjs", "sensor-ensure-receipts.mjs", "owned-cleanup-composition-receipts.mjs", "exit-fence-receipts.mjs", "primary-thread-receipts.mjs", "primary-thread-registration.mjs", "primary-thread.test.mjs", "source-fragments.mjs", "consumer-runner.mjs", "consumer-schema.json", "historical-inputs.json", "registration.test.mjs", "receipts.test.mjs", "README.md", "tool-inputs.json", "owned-workspace.mjs", "tool-probe.cpp", "execution-probe.mjs"].map(x => MODULE + "/" + x),
 ]);
 export const lifecycleContract = Object.freeze({schemaVersion: 1, features: [{

@@ -1,16 +1,23 @@
-import fs from 'node:fs';
+import { launchBootBrowser, writeBootFixtureFile } from './boot_modes_fixture/harness.mjs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { withBrowserFixtureOutput } from './fixtures/browser_fixture_output.mjs';
 import { buildEditorPreview } from './controller_shortcut_editor_preview.mjs';
 
-const out = process.env.YMCC_BLINK_OUT || 'G:/YeManCC-Work/Build/Tasks/ControllerShortcutBlinkFix-20261017';
-const { chromium } = createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_task.cjs')('playwright');
-await buildEditorPreview({ out: path.join(out, 'actual-editor') });
+const requested = process.env.YMCC_BLINK_OUT ?? process.env.YMCC_UI_BROWSER_OUT;
+await withBrowserFixtureOutput(requested, checkBlink);
+
+async function checkBlink(out) {
+const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR;
+assert(runtime, 'Set YMCC_UI_BROWSER_MODULE_DIR to workspace browser tools');
+const { chromium } = createRequire(path.join(runtime, '_task.cjs'))('playwright');
+const memorySettings = { input: {}, gamepad: { enabled: true }, quickApps: { apps: [] } };
+const { html } = await buildEditorPreview({ memorySettings });
 const checks = [], errors = [];
 const check = (value, name) => { assert(value, name); checks.push(name); };
-const browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
+const run = await launchBootBrowser(() => chromium, { executablePath: process.env.YMCC_UI_BROWSER_EXE });
+const { browser } = run;
 let page;
 const selectedFill = code => `.device-vector [data-fill-for~="${code}"][data-fill-active=true]`;
 try {
@@ -31,7 +38,10 @@ try {
     };
     window.__blinkAnimations = node => window.__blinkTarget(node)?.getAnimations() || [];
   });
-  await page.goto(pathToFileURL(path.join(out, 'actual-editor/editor.html')).href);
+  const url = 'http://ymcc-fixture.invalid/editor';
+  await page.route('**/*', route => route.request().url() === url
+    ? route.fulfill({ contentType: 'text/html; charset=utf-8', body: html }) : route.abort());
+  await page.goto(url);
   await page.locator('.rule-row').first().waitFor();
   await page.evaluate(async () => {
     const preview = window.__editorPreview;
@@ -126,6 +136,11 @@ try {
     const glyphs = await page.locator('.device-vector [data-fill-for]').evaluateAll(nodes => nodes.filter(n => n.getAttribute('data-fill-active') !== 'true').every(n => !window.__blinkAnimations(n).length));
     check(glyphs, label + ' unassociated buttons remain still');
     const held = Array(18).fill(false); held[3] = true;
+    await page.evaluate(async buttons => {
+      window.__editorPreview.state({ buttons, inputReceiptPowerPublicationRevision: 0 });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, held);
+    check(await liveShape.getAttribute('data-fill-live') === 'false', label + ' stale press does not override blinking');
     await page.evaluate(buttons => window.__editorPreview.state({ buttons }), held);
     await page.waitForFunction(() => document.querySelector('[data-fill-for~="y"][data-fill-live=true]'));
     check(await liveShape.evaluate(n => !window.__blinkAnimations(n).length && getComputedStyle(n).fill === 'rgb(72, 151, 210)'), label + ' actual press overrides blinking with solid fill');
@@ -179,7 +194,7 @@ try {
     const box = await page.locator('.device-diagram').boundingBox();
     check(box.x >= 0 && box.y >= 0 && box.x + box.width <= 1280 && box.y + box.height <= height, height + 'p keeps whole controller visible');
     check(await page.locator('.editor-global-actions button').evaluateAll(ns => ns.every(n => n.offsetWidth === 112 && n.offsetHeight === 40)), height + 'p keeps original button proportions');
-    await page.screenshot({ path: path.join(out, 'blink-' + height + '.png') });
+    if (requested) writeBootFixtureFile(out, 'blink-' + height + '.png', await page.screenshot());
   }
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.waitForFunction(() => getComputedStyle(document.querySelector('.device-blink-layer')).animationName === 'none');
@@ -192,9 +207,11 @@ try {
   check(await page.locator('.handheld-key-bubbles span').evaluate(n => !window.__blinkAnimations(n).length), 'reduced motion disables mixed-key bubble motion');
   check(JSON.stringify(await page.evaluate(() => [window.__editorPreview.writes, window.__editorPreview.nativeWrites])) === JSON.stringify(initialWrites), 'selection animation performs no settings or native writes');
   check(errors.length === 0, 'no browser exceptions');
-  fs.writeFileSync(path.join(out, 'BROWSER-ACCEPTANCE.json'), JSON.stringify({ checks, errors, actualSettingsWritten: false, nativeInputInjected: false }, null, 2));
+  if (requested) writeBootFixtureFile(out, 'BROWSER-ACCEPTANCE.json', JSON.stringify({ checks, errors, actualSettingsWritten: false, nativeInputInjected: false }, null, 2));
   console.log('PASS ' + checks.length + ' controller/keyboard selection blink regression checks');
 } catch (error) {
-  if (page) { await page.screenshot({ path: path.join(out, 'failure.png') }); fs.writeFileSync(path.join(out, 'failure.html'), await page.content()); }
+  writeBootFixtureFile(out, 'FAILURE.json', JSON.stringify({ error: String(error.stack || error), checks, errors }, null, 2));
+  if (page) await page.screenshot().then(bytes => writeBootFixtureFile(out, 'failure.png', bytes)).catch(() => {});
   throw error;
-} finally { await browser.close(); }
+} finally { await run.close(); }
+}

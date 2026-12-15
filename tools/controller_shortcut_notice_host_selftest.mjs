@@ -7,8 +7,10 @@ import {createMemoryHost} from './ymcc_sim/global/monitor-notice-lifecycle/memor
 
 const root=path.resolve(import.meta.dirname,'..');
 const [option,out,...extra]=process.argv.slice(2);
-assert(option==='--out'&&out&&path.isAbsolute(out)&&!extra.length&&!fs.existsSync(out),'Use --out with an absolute, new directory');
-fs.mkdirSync(out,{recursive:true});
+const receiptOnly=option==='--receipt-only'&&out===undefined;
+assert(receiptOnly||(option==='--out'&&out&&path.isAbsolute(out)&&!extra.length&&!fs.existsSync(out)),
+ 'Use --receipt-only or --out with an absolute, new directory');
+if(!receiptOnly)fs.mkdirSync(out,{recursive:true});
 const require=createRequire(path.join(root,'package.json'));
 const {outputFiles,metafile}=await require('esbuild').build({
  stdin:{resolveDir:root,loader:'ts',contents:`
@@ -16,7 +18,7 @@ const {outputFiles,metafile}=await require('esbuild').build({
   export {SHORTCUT_FEEDBACK_EVENT} from './src/bridge/shortcutActionFeedback';
   export {setLogSink} from './src/bridge/ipc';
   export {acceptMouseModeState} from './src/bridge/mouseModeState';
-  export {getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';
+  export {getSharedPowerLifecycleDiagnostics,getSharedPowerLifecycle} from './src/bridge/powerLifecycleState';
   export {CONTROLLER_SHORTCUT_ACTIONS,NATIVE_DEFAULT_SHORTCUTS} from './src/bridge/controllerShortcutRules';`},
  absWorkingDir:root,bundle:true,write:false,platform:'browser',format:'iife',globalName:'NoticeLifecycleActual',target:'es2022',metafile:true,
 });
@@ -27,7 +29,7 @@ const actionIds=[...new Set([
  ...h.api.CONTROLLER_SHORTCUT_ACTIONS.filter(row=>row.available||row.id==='radial.summon').map(row=>row.id.startsWith('keyboard.')?'keyboard.sequence':row.id),
 ])].sort();
 assert(actionIds.includes('keyboard.sequence')&&actionIds.includes('mouse.toggle')&&actionIds.includes('window.summon'));
-const checks=[];
+const checks=[],localNoticeChecks=[];
 try {
  await h.ready();
  const mouseFrames=()=>frames().filter(e=>e.args.frame.feedback.actionId==='monitor.mouseMode');
@@ -66,7 +68,7 @@ try {
  assert.equal(mouseFrames().length,4,'late or unscoped events cannot hide the next current transition');
  await h.clock.advance(2501);
  for(const actionId of actionIds)for(const state of ['applied','pending','failed']){
-  const value=h.feedback({actionId,state,value:undefined});await h.clock.flush();
+  const value=h.feedback({actionId,state,value:undefined,...(actionId==='power.tdpAdjust'?{powerPublicationRevision:3}:{})});await h.clock.flush();
   const posts=frames(value.id);assert.equal(posts.length,1,`${actionId}/${state}`);
   assert.equal(posts[0].args.frame.feedback.actionId,actionId);
   assert.equal(posts[0].args.frame.feedback.state,state);
@@ -74,6 +76,40 @@ try {
   assert.equal(frames(value.id).length,1,`${actionId}/${state} duplicate`);
   checks.push({actionId,state,posted:1});
  }
+ const local={...h.preferences,ymcc:{...h.preferences.ymcc,dragLocked:true}};
+ h.host.update(local);await h.clock.flush();
+ const notice=h.host.inspect().state.current;
+ assert.equal(notice?.actionId,'monitor.dragLock');
+ assert.equal(frames(notice.id).length,1);
+ const ready={phase:'ready',generation:1,suspendSerial:1,observedNotificationSequence:3,publicationRevision:4,
+  hardwareWritesAllowed:true,known:true,inputReady:true,notificationPending:false};
+ h.publishPowerSnapshot(ready);await h.clock.flush();
+ h.theme();await h.clock.flush();
+ const previousFrames=frames(notice.id).length;
+ assert(previousFrames>1,'metadata-only advance preserves a current local notice redraw');
+ h.publishPowerSnapshot({...ready,publicationRevision:5,observedNotificationSequence:4});await h.clock.flush();
+ h.theme();await h.clock.flush();
+ assert.equal(frames(notice.id).length,previousFrames,'old local notice cannot redraw with a newer notification scope');
+ assert.equal(h.host.inspect().state.current,null,'retired local notice cannot occupy the new scope');
+ h.host.update({...local,ymcc:{...local.ymcc,dragLocked:false}});await h.clock.flush();
+ const replacement=h.host.inspect().state.current;
+ assert.equal(replacement?.actionId,'monitor.dragLock');
+ assert.equal(frames(replacement.id).length,1,'new local event still presents in the new scope');
+ localNoticeChecks.push('first current presentation','metadata redraw','notification retirement and no redraw','successor presentation');
+ const currentPower={...ready,publicationRevision:5,observedNotificationSequence:4};
+ h.publishPowerSnapshot({...currentPower,notificationPending:true});
+ h.setPowerReadSnapshot(currentPower);
+ await h.clock.flush();
+ assert.equal(h.api.getSharedPowerLifecycle()?.publicationAdmissionReused,true,'production coordinator must readmit the same Native stamp');
+ await h.ready();
+ for(const [actionId,fields] of [['power.tdpAdjust',{powerPublicationRevision:5}],['window.summon',{}]]){
+  const stale=h.feedback({actionId,...fields});await h.clock.flush();
+  assert.equal(frames(stale.id).length,0,'receipt on a reused stamp cannot show '+actionId);
+ }
+ h.publishPowerSnapshot({...currentPower,publicationRevision:6});await h.clock.flush();
+ const fresh=h.feedback({actionId:'power.tdpAdjust',powerPublicationRevision:6});await h.clock.flush();
+ assert.equal(frames(fresh.id).length,1,'a fresh stamp can present a current receipt');
+ localNoticeChecks.push('reject ambiguous native receipts on same-stamp readmission','fresh native receipt after readmission');
  const before=frames().length;
  h.host.update({...h.preferences,popupEnabled:false});await h.clock.flush();
  h.feedback({actionId:'window.summon'});await h.clock.flush();
@@ -81,11 +117,15 @@ try {
  assert.equal(frames().length,before,'disabled popup setting must be respected');
 }finally{
  h.stop();await h.lateReplies();await h.clock.advance(12000);
- fs.writeFileSync(path.join(out,'trace.json'),JSON.stringify(h.trace,null,2));
+ if(!receiptOnly)fs.writeFileSync(path.join(out,'trace.json'),JSON.stringify(h.trace,null,2));
 }
 const remaining=h.snapshot().remainingOwnedResources;
 assert(Object.values(remaining).every(count=>count===0),'notice host must release resources');
 const files=[...Object.keys(metafile.inputs),path.relative(root,import.meta.filename),'tools/ymcc_sim/global/monitor-notice-lifecycle/memory-boundary.mjs'];
 const sourceHashes=Object.fromEntries(files.filter(file=>fs.existsSync(path.resolve(root,file))).map(file=>[file,createHash('sha256').update(fs.readFileSync(path.resolve(root,file))).digest('hex')]));
-fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify({pass:true,actionIds,checks,remaining,sourceHashes,scope:'Production notice host, native frame arguments and editor action catalog; emulated WebView/native window boundary, no physical input'},null,2));
-console.log(`Notice host: ${checks.length} outcome cases across ${actionIds.length} shortcut actions passed`);
+const report={pass:true,actionIds,checks,localNoticeChecks,remaining,sourceHashes,scope:'Production notice host, native frame arguments and editor action catalog; emulated WebView/native window boundary, no physical input'};
+if(receiptOnly)console.log(JSON.stringify(report));
+else{
+ fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(report,null,2));
+ console.log(`Notice host: ${checks.length} outcome cases across ${actionIds.length} shortcut actions passed`);
+}

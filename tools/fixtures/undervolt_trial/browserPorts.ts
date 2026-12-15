@@ -17,7 +17,11 @@ let releasePresentationRead: (()=>void)|undefined;
 let releaseFirstBegin: (()=>void)|undefined;
 let beginnings=0;
 export const stats={probe:0,reads:0,hardware:[] as number[],saves:0,failNext:false,failTrialRead:params.has('failStartupTrialRead')};
-function emit(){for(const fn of listeners.get('cpu.undervolt.state')??[])fn({...state});}
+function emit(){
+ if(!power.hardwareWritesAllowed)return;
+ const powerScope=[power.generation,power.suspendSerial,power.observedNotificationSequence];
+ for(const fn of listeners.get('cpu.undervolt.state')??[])fn({...state,powerScope});
+}
 export async function invoke(command:string,args:any={},options?:{signal?:AbortSignal}){
  if(command==='power.lifecycle'){
   const snapshot={...power};
@@ -51,8 +55,9 @@ export async function invoke(command:string,args:any={},options?:{signal?:AbortS
  }
  if(command.endsWith('.begin')||command.endsWith('.cancel')){
   if(command.endsWith('.cancel')&&(args.token!==state.token||!state.pending))return {ok:false,error:'trial_superseded'};
-  if(command.endsWith('.begin')&&JSON.stringify(args.powerScope)!==JSON.stringify([power.generation,power.suspendSerial,power.observedNotificationSequence]))
-   throw Error('trial begin did not carry the current power scope');
+  if(command.endsWith('.begin')&&(JSON.stringify(args.powerScope)!==JSON.stringify([power.generation,power.suspendSerial,power.observedNotificationSequence])||
+     args.powerPublicationRevision!==power.publicationRevision))
+   throw Error('trial begin did not carry the current Ready publication');
   if(timer)clearInterval(timer);state.token++;state.pending=false;state.remaining=0;state.candidate=null;state.stage=command.endsWith('.cancel')?'cancelled':'applying';
   const snapshot={...state};
   if(command.endsWith('.begin')&&++beginnings===1&&params.has('holdFirstBegin'))await new Promise<void>(resolve=>{releaseFirstBegin=resolve;});

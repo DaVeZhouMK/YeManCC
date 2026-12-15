@@ -77,11 +77,19 @@ inline bool sameOwner(const inventory::Ticket& a,const inventory::Ticket& b) noe
     return a.binding.activeBinding&&b.binding.activeBinding&&a.binding.activeBinding.get()==b.binding.activeBinding.get()&&
         !a.binding.activeBinding.owner_before(b.binding.activeBinding)&&!b.binding.activeBinding.owner_before(a.binding.activeBinding);
 }
+// Compare the length-delimited fingerprint fields without constructing two keys.
+inline bool sameRecipe(const ModelRecipe& a,const ModelRecipe& b) {
+    const auto sameDigest=[](const std::string& x,const std::string& y) {
+        return x==y||probe::canonical(x)==probe::canonical(y);
+    };
+    return a.deviceClass==b.deviceClass&&a.gyroMatrixId==b.gyroMatrixId&&a.accelMatrixId==b.accelMatrixId&&
+        sameDigest(a.gyroSha256,b.gyroSha256)&&sameDigest(a.accelSha256,b.accelSha256);
+}
 inline bool sameParent(const ActiveSource& a,const ActiveSource& b) {
     return a.scope.power!=0&&a.scope.power==b.scope.power&&a.currentPower==b.currentPower&&
         a.currentPower==a.scope.power&&b.currentPower==b.scope.power&&a.lifetime!=0&&a.lifetime==b.lifetime&&
         a.currentLifetime==b.currentLifetime&&a.currentLifetime==a.lifetime&&b.currentLifetime==b.lifetime&&
-        sameOwner(a.scope,b.scope)&&a.model.valid()&&b.model.valid()&&fingerprint(a.model)==fingerprint(b.model);
+        sameOwner(a.scope,b.scope)&&a.model.valid()&&b.model.valid()&&sameRecipe(a.model,b.model);
 }
 // captureAuthority identifies the immutable private capture creation. A later
 // restoration gets a fresh choice authority while retaining this same origin.
@@ -102,11 +110,13 @@ inline bool authorityMatches(const ActiveSource& value) {
     return captureAuthorityMatches(value)&&owner&&value.scope.binding.activeBinding&&owner.get()==value.scope.binding.activeBinding.get()&&
         !owner.owner_before(value.scope.binding.activeBinding)&&!value.scope.binding.activeBinding.owner_before(owner)&&
         authority.id==value.selectionId&&authority.power==value.scope.power&&authority.lifetime==value.lifetime&&
-        authority.minimumGeneration<value.scope.binding.bindingGeneration&&authority.model==fingerprint(value.model)&&
+        authority.minimumGeneration<value.scope.binding.bindingGeneration&&
+        // captureAuthorityMatches already checked the captured model against this recipe.
+        (value.captureAuthority ? authority.model==value.captureAuthority->model : authority.model==fingerprint(value.model))&&
         same(authority.pair,value.pair)&&authority.api==value.api&&authority.profile==value.profile&&authority.key==value.calibrationKey&&
         authority.policy==value.policy&&(authority.kind!=AuthorityKind::ExplicitModel||
             (value.policy==TransformPolicy::ExplicitCurrentModel&&value.api==sourceApis(value.pair)&&
-                value.profile==fingerprint(value.model)));
+                value.profile==authority.model));
 }
 inline bool live(const ActiveSource& value) {
     return value.acceptsChanges&&value.model.valid()&&value.scope.power&&value.lifetime&&value.scope.power==value.currentPower&&

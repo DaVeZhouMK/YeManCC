@@ -15,7 +15,7 @@ const required = ['quickPageActive','quickPageEpoch','displayBusy','displayModes
   'refreshDisplayModes','applyDisplayMode','applyDisplayTopology','onActivated','onDeactivated','onUnmounted',
   'scaleBusy','scalePct','scaleOptions','readScale','refreshScale','applyScale',
   'createPageRefreshLane','displayLane','scaleLane','displayEpoch','displayPowerKey','stopDisplayPower',
-  'displayPageReady','displayPageCurrent','startDisplayPower','retireDisplayPower'];
+  'liveDisplayPowerKey','displayPageReady','displayPageCurrent','startDisplayPower','retireDisplayPower'];
 const entries = new Map();
 for (const statement of source.statements) {
   const call = ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) && statement.expression.expression;
@@ -38,6 +38,8 @@ function deferred() {
 const make = new Function('ref', 'deferred', 'isNativeRuntime', `
 let activate,deactivate,unmount,unsubGame,feedback=0,powerListener;
 function onSharedPowerLifecycle(fn){powerListener=fn;return()=>{powerListener=undefined;};}
+let livePower=null;
+function getSharedPowerLifecycle(){return livePower;}
 function sharedPowerOperationKey(power){return power.phase==='ready' ? String(power.generation):undefined;}
 const reads=[],writes=[],topologies=[],scaleReads=[],scaleWrites=[];
 const registry={read:(...args)=>enqueue(scaleReads,args)};
@@ -54,7 +56,7 @@ function nextTick(){return Promise.resolve();}function topGamepadModal(){return 
 function sendKeyFeedback(){++feedback;}function onGamepadBack(){}function resizeOptiDialogs(){}function onFsrDialogPointer(){}
 ` + js + `
 return {activate,deactivate,unmount,reads,writes,topologies,scaleReads,scaleWrites,refreshDisplayModes,applyDisplayMode,applyDisplayTopology,refreshScale,applyScale,
-  power:power=>powerListener?.(power), subscribed:()=>!!powerListener,
+  power:(power,notify=true)=>{livePower=power;if(notify)powerListener?.(power);}, subscribed:()=>!!powerListener,
   state:()=>({busy:displayBusy.value,scaleBusy:scaleBusy.value,scale:scalePct.value,current:displayCurrent.value,topology:displayTopology.value,error:errMsg.value,status:statusMsg.value,feedback})};
 `);
 const flush=async()=>{for(let i=0;i<12;++i)await Promise.resolve();};
@@ -135,6 +137,27 @@ for(const [name,run] of cases) {
   catch(error){checks.push({name,pass:false,error:error.message});process.exitCode=1;}
 }
 for (const [name,run] of [
+  ['shared retirement takes effect before the display listener runs',async f=>{
+    const initial={phase:'ready',known:true,generation:1,publicationRevision:1};
+    f.activate();f.power(initial);
+    f.reads[0].resolve(result('old'));f.scaleReads[0].resolve(96);await flush();
+    let accepted=0;
+    const scale=f.applyScale(125,()=>++accepted);
+    f.power({...initial,phase:'suspending',publicationRevision:2},false);
+    f.scaleWrites[0].resolve(true);await scale;
+    assert.equal(f.state().scale,100);
+    assert.equal(f.state().status,'');
+    assert.equal(accepted,0);
+    await f.refreshScale();
+    await f.applyDisplayTopology('extend',{currentTarget:{isConnected:true}});
+    assert.equal(f.scaleReads.length,1);
+    assert.equal(f.topologies.length,0);
+    f.power({...initial,generation:2,publicationRevision:3});
+    assert.equal(f.scaleReads.length,2);
+    f.scaleReads[1].resolve(120);f.reads[1].resolve(result('new'));await flush();
+    assert.equal(f.state().scale,125);
+    f.unmount();
+  }],
   ['same-page wake retires old reads and coalesces replacement Ready',async f=>{
     f.activate();
     await f.applyScale(125,()=>assert.fail('unadmitted feedback'));
@@ -170,6 +193,42 @@ for (const [name,run] of [
 ]) {
   try {await run(make(ref,deferred,true));checks.push({name,pass:true});}
   catch(error){checks.push({name,pass:false,error:error.message});process.exitCode=1;}
+}
+const apiSource=ts.createSourceFile('api.ts',fs.readFileSync(new URL('../src/bridge/api.ts',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true);
+const apiNodes=apiSource.statements.filter(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='captureDisplayWrite'||
+  ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(apiSource)==='display'));
+assert.equal(apiNodes.length,2);
+const apiScript=ts.transpileModule(apiNodes.map(node=>node.getText(apiSource).replace(/^export /,'')).join('\n'),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+const makeDisplayApi=new Function('ports',`
+  const getSharedPowerLifecycle=()=>ports.live;
+  const sharedPowerWriteScope=p=>p?.known?[p.generation,p.suspendSerial,p.observedNotificationSequence]:null;
+  const sharedPowerOperationKey=p=>sharedPowerWriteScope(p)?.join(':');
+  const isSharedPowerLifecycleAdmitted=p=>p?.known===true;
+  const beginSharedPowerLifecycleReadback=()=>()=>{};
+  const captureBootPreferenceWrite=options=>options;
+  const invoke=(command,args)=>ports.invoke(command,args);
+  ${apiScript}
+  return display;
+`);
+for(const kind of ['mode','scale','topology']){
+  const name=`display API ${kind} rejects a newer publication during confirmation`;
+  try{
+    const original={known:true,generation:1,suspendSerial:2,observedNotificationSequence:3,publicationRevision:7};
+    const ports={live:original,calls:[],async invoke(command,args){
+      if(command==='power.lifecycle'){
+        ports.live={...original,publicationRevision:8};
+        return ports.live;
+      }
+      ports.calls.push(args);
+      return kind==='mode'?{ok:true}:true;
+    }};
+    const api=makeDisplayApi(ports);
+    const task=kind==='mode'?api.setMode(mode('new')):kind==='scale'?api.setScale(125):api.setTopology('extend');
+    await assert.rejects(task,/电源状态已变化/);
+    assert.equal(ports.calls.length,1);
+    assert.equal(ports.calls[0].powerPublicationRevision,7);
+    checks.push({name,pass:true});
+  }catch(error){checks.push({name,pass:false,error:error.message});process.exitCode=1;}
 }
 assert.deepEqual(fs.readFileSync(file),bytes,'Page source shifted during test');
 console.log(JSON.stringify({sourceSha256:createHash('sha256').update(bytes).digest('hex'),scope:'QuickApp selected setup and lifecycle; memory ports',checks}));

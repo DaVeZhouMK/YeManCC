@@ -6,9 +6,10 @@ const cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i,a);re
 const baselineSource=fs.existsSync(out+'/before/native/main.cpp')?out+'/before/native/main.cpp':root+'/tools/fixtures/monitor_cpu_counter_before_20261016.inc';
 const baselineHeader=fs.existsSync(out+'/before/native/monitor_cpu_deltas.h')?out+'/before/native/monitor_cpu_deltas.h':root+'/tools/fixtures/monitor_cpu_counter_deltas_before_20261016.h';
 const source=fs.readFileSync('native/main.cpp','utf8'),before=fs.readFileSync(baselineSource,'utf8'),header=fs.readFileSync('native/monitor_cpu_deltas.h');
-const sampler=s=>cut(s,'static double nativeCpuUsagePct(','static bool nativeBatteryStatus('),lane=s=>cut(s,'        json coreUsage = json::array(); bool cpuUsageValid = false;','        const auto fpsLimit =');
-const beforeSampler=sampler(before),afterSampler=sampler(source),beforeLane=lane(before),afterLane=lane(source);
-assert.equal(afterLane,beforeLane,'Windows collection remains in the existing top-demand lane');
+const sampler=s=>cut(s,'static double nativeCpuUsagePct(','static bool nativeBatteryStatus(');
+const lane=(s,begin)=>cut(s,begin,'        const double cpuUsage = top ? nativeCpuUsagePct(&coreUsage, &cpuUsageValid) : 0.0;')+'        const double cpuUsage = top ? nativeCpuUsagePct(&coreUsage, &cpuUsageValid) : 0.0;';
+const beforeSampler=sampler(before),afterSampler=sampler(source),beforeLane=lane(before,'        json coreUsage = json::array(); bool cpuUsageValid = false;'),afterLane=lane(source,'        json coreUsage; bool cpuUsageValid = false;');
+assert.equal(afterLane.replace('json coreUsage;', 'json coreUsage = json::array();').replaceAll('\r\n','\n'),beforeLane.replaceAll('\r\n','\n'),'Windows collection remains in the existing top-demand lane');
 const code=String.raw`
 #define NOMINMAX
 #include <windows.h>
@@ -105,7 +106,7 @@ int main(int argc,char**argv){
   systemOK=true;aggregate={100,100,100};tick+=1000;compare("first aggregate fallback is unknown");aggregate={150,200,100};tick+=1000;p=compare("fresh aggregate fallback");check(p["total"]==50&&p["valid"]==true&&p["cores"].empty(),"fallback aggregate value and empty core list preserved");
   aggregate.kernel+=100;tick+=1000;compare("null core destination",false);aggregate.kernel+=100;tick+=1000;compare("null validity destination",true,false);
   tick+=1000;compare("missing NtQuery entrypoint",true,true,true);aggregate.kernel+=100;tick+=1000;compare("missing NtQuery steady aggregate",true,true,true);
-  const auto n0=ntCalls,s0=systemCalls,c0=clockCalls;const auto a=baseline::demand(false),b=candidate::demand(false);check(a==b&&ntCalls==n0&&systemCalls==s0&&clockCalls==c0,"FPS-only demand performs zero CPU sampling APIs");
+  const auto n0=ntCalls,s0=systemCalls,c0=clockCalls;const auto a=baseline::demand(false),b=candidate::demand(false);check(a["total"]==b["total"]&&a["valid"]==false&&b["valid"]==false&&a["cores"].empty()&&b["cores"].is_null()&&ntCalls==n0&&systemCalls==s0&&clockCalls==c0,"FPS-only demand leaves CPU core storage uninitialized and performs zero CPU sampling APIs");
   baseline::ymcc::cpusample::Deltas old;candidate::ymcc::cpusample::Deltas current,indexed,aggregateOnly;std::mt19937_64 rng(20261016);std::uint64_t stamp=0;unsigned pureCases=0;std::size_t readerCalls=0;
   for(unsigned step=0;step<2000;++step){
    const std::size_t counts[]={0,1,2,16,32,64,128,129};const auto count=counts[(step/8)%8];

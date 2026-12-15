@@ -49,14 +49,19 @@ static json ymSettingsSection(const char* section) {
     const auto entry = g_shieldIpcSettings.find(section);
     return entry != g_shieldIpcSettings.end() && entry->is_object() ? *entry : json::object();
 }
-static bool ymSettingsWriteDocumentUnlocked(const std::string& text, void*, void*, void*, bool,
-                                            long long, bool* conflict, void* = nullptr, bool = false,
+static bool ymSettingsWriteDocumentUnlocked(const std::string& text, void*, const json* baseline, void*, bool initialize,
+                                            long long expectedRevision, bool* conflict, void* = nullptr, bool = false,
                                             const std::function<bool()>& = {}, void* = nullptr, void* = nullptr,
                                             int = 0, void* = nullptr, void* = nullptr, void* = nullptr,
                                             void* = nullptr, void* = nullptr, void* = nullptr, void* = nullptr,
                                             const std::function<bool()>& current = {}) {
     ++g_shieldWrites;
     *conflict = g_shieldWriteConflict;
+    // The real scoped writer requires a preimage and a non-initializing delta.
+    if (current && (!baseline || initialize || !current())) return false;
+    if (baseline && *baseline != g_shieldIpcSettings) return false;
+    const auto input = ymSettingsSection("input");
+    if (expectedRevision != input.value("revision", 0LL)) return false;
     if(g_shieldMovePublicationBeforeCommit)++fixturePowerRevision;
     if (g_shieldWriteFails || g_shieldWriteConflict || (current && !current())) return false;
     g_shieldIpcSettings = json::parse(text);

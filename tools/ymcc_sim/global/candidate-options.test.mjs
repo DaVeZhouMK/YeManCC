@@ -1,10 +1,10 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawnSync as spawn } from 'node:child_process';
+import { bootFixtureChildEnvironment, createFixtureCaseScratch } from '../../boot_modes_fixture/harness.mjs';
 import { configureCandidateAdapters } from './candidate-options.mjs';
 import { applyJointTriageVerdict, frozenJointEvidencePlan, parseArgs, planAdapter, runFrozenJointAdapters, writeReport } from './cli.mjs';
 import { auditLifecycleAcceptance } from './capability-lifecycle/index.mjs';
@@ -13,17 +13,10 @@ import { getExtraAdapters } from './extra-adapters.mjs';
 import { runProcess, executeAdapter, validateAdapters, verdictFor, compareRuns, makeCoverageWorkItems, MAX_ARTIFACT_INPUTS } from './runner.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const coreWorkspace = path.resolve(repo, '../../../Testing/YMCC/Workspace');
-const tempParent = fs.existsSync(coreWorkspace) ? coreWorkspace : os.tmpdir();
-const parent = fs.realpathSync(tempParent);
-assert.equal(path.resolve(tempParent).toLowerCase(), parent.toLowerCase());
-const temp = fs.mkdtempSync(path.join(parent, 'ymcc-candidate-options-'));
-process.on('exit', () => {
-  const actual = fs.realpathSync(temp);
-  assert(!fs.lstatSync(temp).isSymbolicLink());
-  assert.equal(actual, temp);
-  assert.equal(path.dirname(actual), parent);
-  assert(path.basename(actual).startsWith('ymcc-candidate-options-'));
-  fs.rmSync(actual, {recursive:true,force:true});
+const scratch = createFixtureCaseScratch(coreWorkspace), { root: temp } = scratch;
+after(() => scratch.remove());
+const spawnSync = (executable, args, options = {}) => spawn(executable, args, {
+  ...options, env: bootFixtureChildEnvironment(temp, options.env),
 });
 const pin = 'a'.repeat(64);
 test('single-case regression cannot suppress inventory for full acceptance or wider selections',()=>{
@@ -103,9 +96,14 @@ test('global report counts a parent-dependent skip as not run',()=>{
  const out=fs.mkdtempSync(path.join(temp,'parent-skip-report-'));
  const results=[{id:'fixture.child',domain:'plugins',source:'tools/child.mjs',scope:'behavioral-mock',status:'NOT_RUN_PARENT',executedThisRun:false,actualPassedThisRun:false,durationMs:0}];
  const verdict=verdictFor({results,selectedCount:1});
- writeReport({runId:'parent-skip',mode:'run',profile:'desktop',results,verdict},out);
+ const report={runId:'parent-skip',mode:'run',profile:'desktop',results,verdict};
+ writeReport(report,out);
  assert.equal(verdict.status,'BLOCKED');
  assert.match(fs.readFileSync(path.join(out,'report.md'),'utf8'),/记录 1 项，0 项本轮通过，1 项未运行/);
+ const original=fs.readFileSync(path.join(out,'report.md'));
+ assert.throws(()=>writeReport({...report,runId:'replacement'},out),{code:'EEXIST'});
+ assert.deepEqual(fs.readFileSync(path.join(out,'report.md')),original);
+ assert.deepEqual(fs.readdirSync(out),['report.md']);
  const prior={...results[0],status:'PASS',executedThisRun:true,actualPassedThisRun:true,durationMs:100};
  const diff=compareRuns({results:[prior]},{results});
  assert.equal(diff.comparisonComplete,false);
@@ -122,9 +120,10 @@ test('global plan reports invalid core before loading adapters', () => {
  assert.equal(child.status,10,child.stderr);
  const [run]=fs.readdirSync(output);
  assert.deepEqual(fs.readdirSync(path.join(output,run)),['environment-blocked.json']);
- assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output,run,'environment-blocked.json'),'utf8')),{
+ const raw=fs.readFileSync(path.join(output,run,'environment-blocked.json'),'utf8');
+ assert.equal(raw,JSON.stringify({
   schemaVersion:1,status:'BLOCKED',reason:'SIMULATION_CORE_INVALID',detail:'SIMULATION_CORE_SCOPE_INVALID',
-  noTestsExecuted:true,requestedTests:[picked],fullProductAcceptance:false});
+  noTestsExecuted:true,requestedTests:[picked],fullProductAcceptance:false}));
 });
 test('Decky parent plan reports both declared payloads without changing execution admission', () => {
  const root=path.join(temp,'decky-payload-plan');
@@ -261,9 +260,10 @@ test('the actual child process receives spaces, dollar signs and shell syntax as
  const value='D:/candidate space/$() `literal` & no-shell';
  const rows=byId(configureCandidateAdapters(candidateRegistrations('lighting.signal-consumer'),{lightingPayloadRoot:value,expectedHelperSha256:pin}));
  const args=rows['lighting.signal-consumer'].args.slice(2);
- const file=path.join(temp,'capture.mjs');fs.writeFileSync(file,'console.log(JSON.stringify(process.argv.slice(2)));');
- const result=await runProcess(process.execPath,[file,...args],{cwd:repo,env:{SystemRoot:process.env.SystemRoot},timeoutMs:3000});
- assert.equal(result.exitCode,0,result.stderr);assert.deepEqual(JSON.parse(result.stdout),['--host-payload-root',value,'--expected-helper-sha256',pin]);
+ const file=path.join(temp,'capture.mjs');fs.writeFileSync(file,'console.log(JSON.stringify({args:process.argv.slice(2),temp:process.env.TEMP,cache:process.env.NODE_DISABLE_COMPILE_CACHE}));');
+ const result=await runProcess(process.execPath,[file,...args],{cwd:repo,env:bootFixtureChildEnvironment(temp,{SystemRoot:process.env.SystemRoot}),timeoutMs:3000});
+ assert.equal(result.exitCode,0,result.stderr);
+ assert.deepEqual(JSON.parse(result.stdout),{args:['--host-payload-root',value,'--expected-helper-sha256',pin],temp,cache:'1'});
 });
 
 function artifactFixture(id,body) {

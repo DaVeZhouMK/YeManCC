@@ -3,12 +3,20 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 // REQUIRED ordinary lifecycle receipts. Runs only after boot/confirmed wake or an
 // explicit user scan; no repeating inventory, no high-frequency logging dependency.
 static ymcc::staticwake::ScanDelay g_sgStaticScanDelay;
 static std::atomic<int> g_sgStaticScanPreference{-1};
 static std::atomic<ULONGLONG> g_sgStaticScanRevision{1};
+// A confirmed Ready can overtake the cancel message. Publish the reason
+// with the revision; never hold this lock across power checks or window calls.
+static std::mutex g_sgStaticScanCancelMutex;
+static ULONGLONG g_sgStaticScanPowerCancelRevision=0;
 static ULONGLONG g_sgStaticScanArmedRevision=0;
+// Only the scheduler worker publishes operation entry. The UI can return
+// the deduplication key for a revoked arm that never entered an operation.
+static std::atomic<ULONGLONG> g_sgStaticScanStartedRevision{0};
 static ymcc::sleeppower::SharedPowerV1 g_sgStaticScanArmedPower;
 static ymcc::staticwake::ScanDelay g_sgStaticScanBeforeArm;
 using SgStaticWakeRevocation=ymcc::sleeppower::RevocationMirrors::Registration;
@@ -24,12 +32,19 @@ static std::mutex g_sgStaticScanWorkMutex;
 static std::optional<SgStaticScanWork> g_sgStaticScanSuccessor;
 static constexpr WPARAM kStaticWakeStatusChanged=4;
 static constexpr WPARAM kStaticWakeRestoreCompleted=5;
+static constexpr WPARAM kStaticWakeCancelManual=0;
+static constexpr WPARAM kStaticWakeCancelCoordinator=6;
+static constexpr WPARAM kStaticWakeCancelKernelEntry=7;
+static constexpr WPARAM kStaticWakeCancelSettingOff=8;
 struct SgStaticScanArmMessage {
     LPARAM token=0;
     WPARAM cause=0;
     ULONGLONG revision=0;
     ymcc::sleeppower::SharedPowerV1 power;
     SgStaticWakeContinuation continuation;
+    WPARAM mergedFollowUp=0;
+    bool mergedStartup=false;
+    bool mergedWake=false;
 };
 static std::mutex g_sgStaticScanArmMutex;
 static SgStaticScanArmMessage g_sgStaticScanQueuedArm;
@@ -43,12 +58,20 @@ static void sgPostStaticWakeStatusChanged() noexcept {
         try {sgRecordFact("static-wake-status-notification-failed",{{"win32Error",error}});} catch(...) {}
     }
 }
-static ULONGLONG sgStaticScanInvalidate(const char*) {
-    const auto revision=g_sgStaticScanRevision.fetch_add(1,std::memory_order_acq_rel)+1;
-    if(g_hwnd)PostMessageW(g_hwnd,WM_SG_STATIC_SCAN,0,static_cast<LPARAM>(revision));
-    return revision; // Our own ticket, even if a newer invalidation races the post.
+static void sgStaticScanCancel(const char* reason) {
+    // Carry the source with this cancellation ticket even when another producer posts first.
+    WPARAM cause=kStaticWakeCancelCoordinator;
+    const std::string_view source=reason ? reason : "";
+    if(source=="kernel-power-506")cause=kStaticWakeCancelKernelEntry;
+    if(source=="setting-off")cause=kStaticWakeCancelSettingOff;
+    ULONGLONG revision;
+    {
+        std::lock_guard lock(g_sgStaticScanCancelMutex);
+        revision=g_sgStaticScanRevision.fetch_add(1,std::memory_order_acq_rel)+1;
+        g_sgStaticScanPowerCancelRevision=cause==kStaticWakeCancelSettingOff?0:revision;
+    }
+    if(g_hwnd)PostMessageW(g_hwnd,WM_SG_STATIC_SCAN,cause,static_cast<LPARAM>(revision));
 }
-static void sgStaticScanCancel(const char* reason) {(void)sgStaticScanInvalidate(reason);}
 static void sgPostStaticScanArmBound(WPARAM cause,ULONGLONG revision,const ymcc::sleeppower::SharedPowerV1& power,
                                      SgStaticWakeContinuation continuation={}) {
     const HWND window=g_hwnd;
@@ -65,11 +88,23 @@ static void sgPostStaticScanArmBound(WPARAM cause,ULONGLONG revision,const ymcc:
            g_sgStaticScanPreference.load(std::memory_order_acquire)!=1||!sharedPowerLifecycleCurrent(power)||
            continuation->cancelled()||
            g_sgStaticScanArmToken==(std::numeric_limits<LPARAM>::max)())return;
-        const auto& queued=g_sgStaticScanQueuedArm;
+        auto& queued=g_sgStaticScanQueuedArm;
         // Keep the first valid start for this revision. A new public scope can
         // replace a retired start without letting its old message take the slot.
         if(queued.token&&queued.revision==revision&&queued.continuation&&!queued.continuation->cancelled()&&
-           ymcc::sleeppower::samePowerRevocation(queued.power,power))return;
+           ymcc::sleeppower::samePowerRevocation(queued.power,power)) {
+            // A duplicate Ready must not consume the only enable/restore request.
+            // Keep the posted ticket, but retain the follow-up's original revocation.
+            const auto followUp=[](WPARAM c){return c==3||c==kStaticWakeRestoreCompleted;};
+            queued.mergedStartup|=cause==1;
+            queued.mergedWake|=cause==2;
+            if(!followUp(queued.cause)&&followUp(cause)&&!queued.mergedFollowUp) {
+                queued.mergedFollowUp=cause;
+                queued.power=power;
+                queued.continuation=std::move(continuation);
+            }
+            return;
+        }
         token=++g_sgStaticScanArmToken;
         g_sgStaticScanQueuedArm={token,cause,revision,power,std::move(continuation)};
         if(PostMessageW(window,WM_SG_STATIC_SCAN,cause,token))return;
@@ -102,16 +137,18 @@ static void sgStaticScanPreference(bool enabled,bool startup=false) {
     else if(startup)sgStaticScanSchedule(true);
     else if(previous!=1)sgPostStaticScanArm(3);
 }
-static bool sgStaticWakeCanceled(ULONGLONG revision,const ymcc::sleeppower::SharedPowerV1& power,bool restore) {
+static bool sgStaticWakeCanceled(ULONGLONG revision,const ymcc::sleeppower::SharedPowerV1& power,bool allowWhileDisabled) {
     return !sharedPowerLifecycleCurrent(power)||g_sgStaticScanRevision.load(std::memory_order_acquire)!=revision||
-        (!restore&&g_sgStaticScanPreference.load(std::memory_order_acquire)!=1);
+        (!allowWhileDisabled&&g_sgStaticScanPreference.load(std::memory_order_acquire)!=1);
 }
-static json sgRunStaticWakeOperation(bool restore,ULONGLONG revision,const ymcc::sleeppower::SharedPowerV1& power,
-                                     const SgStaticWakeRevocation* retained=nullptr) {
-    auto local=retained||sgStaticWakeCanceled(revision,power,restore)?SgStaticWakeRevocation{}:observeSharedPowerRevocation(power);
+enum class SgStaticWakeOperation { Scan, UserRestore, AutomaticRestore };
+static json sgRunStaticWakeOperation(SgStaticWakeOperation operation,ULONGLONG revision,const ymcc::sleeppower::SharedPowerV1& power,
+                                     const SgStaticWakeRevocation* retained=nullptr,SwScanJournal* prior=nullptr) {
+    const bool allowWhileDisabled=operation==SgStaticWakeOperation::UserRestore;
+    auto local=retained||sgStaticWakeCanceled(revision,power,allowWhileDisabled)?SgStaticWakeRevocation{}:observeSharedPowerRevocation(power);
     const auto& revocation=retained?*retained:local;
-    const auto canceled=[&]{return revocation.cancelled()||sgStaticWakeCanceled(revision,power,restore);};
-    return restore?swRestore(canceled):swScan(canceled);
+    const auto canceled=[&]{return revocation.cancelled()||sgStaticWakeCanceled(revision,power,allowWhileDisabled);};
+    return operation==SgStaticWakeOperation::Scan?swScan(canceled,revocation.event(),prior):swRestore(canceled);
 }
 static bool sgStaticWakeHasAutomaticRestoreDebt(const json& status) noexcept {
     if(!status.is_object())return false;
@@ -141,10 +178,10 @@ static json sgStaticWakeNow(bool restore,const json& request) {
         return {{"ok",false},{"status",std::move(status)}};
     }
     ++revision;
-    if(g_hwnd)PostMessageW(g_hwnd,WM_SG_STATIC_SCAN,0,static_cast<LPARAM>(revision));
-    if(!restore)return sgRunStaticWakeOperation(false,revision,power);
+    if(g_hwnd)PostMessageW(g_hwnd,WM_SG_STATIC_SCAN,kStaticWakeCancelManual,static_cast<LPARAM>(revision));
+    if(!restore)return sgRunStaticWakeOperation(SgStaticWakeOperation::Scan,revision,power);
     auto revocation=sgStaticWakeCanceled(revision,power,true)?SgStaticWakeRevocation{}:observeSharedPowerRevocation(power);
-    auto result=sgRunStaticWakeOperation(true,revision,power,&revocation);
+    auto result=sgRunStaticWakeOperation(SgStaticWakeOperation::UserRestore,revision,power,&revocation);
     // The follow-up inherits the restore's sticky revocation, not just its visible Ready fields.
     if(result.value("ok",false)&&!revocation.cancelled()&&g_sgStaticScanPreference.load(std::memory_order_acquire)==1) {
         try {sgPostStaticScanArmBound(kStaticWakeRestoreCompleted,revision,power,
@@ -163,16 +200,30 @@ static json sgStaticWakeManualWithFacts(bool restore,const json& request) {
     return result;
 }
 // Only the window thread owns these keys. Never restore the canceled timer.
-static void sgStaticScanReleaseUnsubmittedArm(ULONGLONG revision) {
+static void sgStaticScanReleaseUnstartedArm(ULONGLONG revision) {
     if(g_sgStaticScanArmedRevision!=revision)return;
     g_sgStaticScanDelay.startupSeen=g_sgStaticScanBeforeArm.startupSeen;
     g_sgStaticScanDelay.lastWakeGeneration=g_sgStaticScanBeforeArm.lastWakeGeneration;
     g_sgStaticScanDelay.lastWakeSuspendSerial=g_sgStaticScanBeforeArm.lastWakeSuspendSerial;
 }
+static bool sgStaticScanArmedPowerRetired() {
+    return !g_sgStaticScanArmedContinuation || g_sgStaticScanArmedContinuation->cancelled() ||
+        !sharedPowerLifecycleCurrent(g_sgStaticScanArmedPower);
+}
+static bool sgStaticScanArmCanReleaseKey() noexcept {
+    return g_sgStaticScanArmedContinuation &&
+        g_sgStaticScanStartedRevision.load(std::memory_order_acquire)<g_sgStaticScanArmedRevision;
+}
 static void sgStaticScanTimer() {
     if(g_hwnd)KillTimer(g_hwnd,SG_STATIC_SCAN_TIMER_ID);
     if(g_sgStaticScanDelay.pending && g_sgStaticScanArmedRevision!=g_sgStaticScanRevision.load(std::memory_order_acquire)) {
-        g_sgStaticScanDelay.cancel();g_sgStaticScanArmedContinuation.reset();
+        if(sgStaticScanArmedPowerRetired()) {
+            sgStaticScanReleaseUnstartedArm(g_sgStaticScanArmedRevision);
+            g_sgStaticScanArmedContinuation.reset();
+        }
+        // A ticket can retire the timer before its cause reaches the window.
+        // Keep the unstarted arm so the cancellation handler can release its key.
+        g_sgStaticScanDelay.cancel();
         try {sgRecordFact("static-wake-delay-canceled",{{"reason","superseded-before-message"},{"mandatoryEvidence",true}});} catch(...) {}
         return;
     }
@@ -180,22 +231,40 @@ static void sgStaticScanTimer() {
     const auto revision=g_sgStaticScanArmedRevision;
     const auto power=g_sgStaticScanArmedPower;
     const auto now=GetTickCount64();
-    if(sgStaticWakeCanceled(revision,power,false)||!g_sgStaticScanArmedContinuation||g_sgStaticScanArmedContinuation->cancelled()) {
-        g_sgStaticScanDelay.cancel();g_sgStaticScanArmedContinuation.reset();
-        try {sgRecordFact("static-wake-delay-canceled",{{"reason","admission-retired"},{"mandatoryEvidence",true}});} catch(...) {}
+    const bool scopeCurrent=!sgStaticWakeCanceled(revision,power,false);
+    const auto& continuation=g_sgStaticScanArmedContinuation;
+    const bool revocationObserved=continuation&&continuation->cancelled();
+    if(!scopeCurrent||!continuation||revocationObserved) {
+        const auto due=g_sgStaticScanDelay.due;
+        const bool continuationPresent=static_cast<bool>(continuation);
+        g_sgStaticScanDelay.cancel();
+        if(sgStaticScanArmedPowerRetired()||revision==g_sgStaticScanRevision.load(std::memory_order_acquire)) {
+            sgStaticScanReleaseUnstartedArm(revision);
+            g_sgStaticScanArmedContinuation.reset();
+        }
+        try {
+            sgRecordFact("static-wake-delay-canceled",{
+                {"reason","admission-retired"},{"mandatoryEvidence",true},
+                {"timerAdmission",{
+                    {"clock","windows-boot-tick-ms"},{"dueTickMs",due},{"checkedTickMs",now},
+                    {"armedGeneration",power.generation},{"armedSuspendSerial",power.suspendSerial},
+                    {"armedNotificationSequence",power.observedNotificationSequence},
+                    {"scopeCurrentAtCheck",scopeCurrent},{"continuationPresent",continuationPresent},
+                    {"revocationObserved",revocationObserved}}}});
+        } catch(...) {}
         return;
     }
     const auto decision=g_sgStaticScanDelay.poll(now,true,true);
     if(decision.remaining) {
         if(!SetTimer(g_hwnd,SG_STATIC_SCAN_TIMER_ID,static_cast<UINT>((std::min)(decision.remaining,static_cast<ULONGLONG>(USER_TIMER_MAXIMUM))),nullptr)) {
             g_sgStaticScanDelay.cancel();g_sgStaticScanArmedContinuation.reset();
-            sgStaticScanReleaseUnsubmittedArm(revision);
+            sgStaticScanReleaseUnstartedArm(revision);
             try {sgRecordFact("static-wake-delay-canceled",{{"reason","timer-unavailable"},{"mandatoryEvidence",true}});} catch(...) {}
         }
         return;
     }
     if(!decision.dispatch)return;
-    SgStaticScanWork submittedWork{revision,power,std::move(g_sgStaticScanArmedContinuation)};
+    SgStaticScanWork submittedWork{revision,power,g_sgStaticScanArmedContinuation};
     {
         std::lock_guard lock(g_sgStaticScanWorkMutex);
         if(g_sgStaticScanRunning.load(std::memory_order_acquire)) {
@@ -211,17 +280,25 @@ static void sgStaticScanTimer() {
             try {
                 const auto runCurrent=[&] {
                     auto continuation=work.continuation;
+                    bool canceled=false;
+                    const auto admissionRetired=[&] {
+                        if(!canceled)canceled=!continuation||continuation->cancelled()||
+                            sgStaticWakeCanceled(work.revision,work.power,false);
+                        return canceled;
+                    };
                     const auto retired=[&](const char* stage) {
-                        if(continuation&&!continuation->cancelled()&&!sgStaticWakeCanceled(work.revision,work.power,false))return false;
+                        if(!admissionRetired())return false;
                         try {sgRecordFact("static-wake-auto-skipped",{{"reason","worker-admission-retired"},
                             {"stage",stage},{"generation",work.power.generation},{"retry",false},{"mandatoryEvidence",true}});} catch(...) {}
                         return true;
                     };
                     // The journal read can overlap a revocation without a visible tuple change.
                     if(retired("before-status-read"))return;
-                    const auto status=swGetStatus();
+                    SwScanJournal prior;
+                    const auto status=swGetStatus({},&prior,admissionRetired);
                     if(retired("after-status-read"))return;
                     if(sgStaticWakeHasAutomaticRestoreDebt(status)) {
+                        prior={};
                         // Only the admitted scheduler worker advances this diagnostic ordinal.
                         static std::uint64_t lastAttempt=0;
                         const auto attempt=lastAttempt==(std::numeric_limits<std::uint64_t>::max)()?0:++lastAttempt;
@@ -232,10 +309,15 @@ static void sgStaticScanTimer() {
                             {"generation",work.power.generation},{"restorePrerequisiteOrdinal",attempt},
                             {"restorePending",status.value("restorePending",std::size_t{0})},
                             {"mandatoryEvidence",true},{"detailLogsRequired",false}});} catch(...) {}
-                        auto restored=sgRunStaticWakeOperation(true,work.revision,work.power,continuation.get());
+                        // The start receipt can overlap power revocation. Publish operation
+                        // entry only after the retained scope has been checked again.
+                        if(retired("after-start-receipt"))return;
+                        g_sgStaticScanStartedRevision.store(work.revision,std::memory_order_release);
+                        auto restored=sgRunStaticWakeOperation(SgStaticWakeOperation::AutomaticRestore,work.revision,work.power,continuation.get());
                         const bool restoredOk=restored.value("ok",false);
                         try {
                             restored["trigger"]="automatic-scan-prerequisite";
+                            restored["generation"]=work.power.generation;
                             restored["restorePrerequisiteOrdinal"]=attempt;
                             sgRecordFact("static-wake-restore-result",restored);
                         } catch(...) {}
@@ -255,8 +337,13 @@ static void sgStaticScanTimer() {
                         // Diagnostic failures must not decide whether a scan runs or its status is published.
                         try {sgRecordFact("static-wake-scan-start",{{"trigger","delayed-boot-or-confirmed-wake"},{"delayMs",60000},
                             {"generation",work.power.generation},{"mandatoryEvidence",true},{"detailLogsRequired",false}});} catch(...) {}
-                        const auto result=sgRunStaticWakeOperation(false,work.revision,work.power,continuation.get());
-                        try {sgRecordFact("static-wake-scan-result",result);} catch(...) {}
+                        if(retired("after-start-receipt"))return;
+                        g_sgStaticScanStartedRevision.store(work.revision,std::memory_order_release);
+                        auto result=sgRunStaticWakeOperation(SgStaticWakeOperation::Scan,work.revision,work.power,continuation.get(),&prior);
+                        try {
+                            result["generation"]=work.power.generation;
+                            sgRecordFact("static-wake-scan-result",result);
+                        } catch(...) {}
                         sgPostStaticWakeStatusChanged();
                     }
                 };
@@ -276,7 +363,8 @@ static void sgStaticScanTimer() {
     }); } catch(...) {}
     if(!submitted) {
         g_sgStaticScanRunning.store(false,std::memory_order_release);
-        sgStaticScanReleaseUnsubmittedArm(revision);
+        sgStaticScanReleaseUnstartedArm(revision);
+        g_sgStaticScanArmedContinuation.reset();
         try { sgRecordFact("static-wake-auto-skipped",{{"reason","worker-unavailable"},{"retry",false},{"mandatoryEvidence",true}}); } catch(...) {}
     }
 }
@@ -287,11 +375,20 @@ static void sgStaticScanMessage(WPARAM cause,LPARAM ticket) {
         }
         return;
     }
-    if(cause==0) {
+    const char* cancelReason=nullptr;
+    switch(cause) {
+        case kStaticWakeCancelManual: cancelReason="manual-operation"; break;
+        case kStaticWakeCancelCoordinator: cancelReason="coordinator-gate-closed"; break;
+        case kStaticWakeCancelKernelEntry: cancelReason="kernel-power-506"; break;
+        case kStaticWakeCancelSettingOff: cancelReason="setting-off"; break;
+    }
+    if(cancelReason) {
         if(static_cast<ULONGLONG>(ticket)!=g_sgStaticScanRevision.load(std::memory_order_acquire))return;
         const bool pending=g_sgStaticScanDelay.pending;
+        if(sgStaticScanArmCanReleaseKey() && (cause==kStaticWakeCancelCoordinator || cause==kStaticWakeCancelKernelEntry))
+            sgStaticScanReleaseUnstartedArm(g_sgStaticScanArmedRevision);
         g_sgStaticScanDelay.cancel();g_sgStaticScanArmedContinuation.reset();if(g_hwnd)KillTimer(g_hwnd,SG_STATIC_SCAN_TIMER_ID);
-        if(pending)try {sgRecordFact("static-wake-delay-canceled",{{"reason","sleep-setting-off-or-exit"},{"mandatoryEvidence",true}});} catch(...) {}
+        if(pending)try {sgRecordFact("static-wake-delay-canceled",{{"reason",cancelReason},{"mandatoryEvidence",true}});} catch(...) {}
         return;
     }
     SgStaticScanArmMessage queued;
@@ -306,9 +403,38 @@ static void sgStaticScanMessage(WPARAM cause,LPARAM ticket) {
     if(static_cast<ULONGLONG>(revision)!=g_sgStaticScanRevision.load(std::memory_order_acquire))return;
     const auto& power=queued.power;
     if(g_sgStaticScanPreference.load()!=1||!sharedPowerLifecycleCurrent(power))return;
-    auto next=g_sgStaticScanDelay;
-    if(!next.arm(GetTickCount64(),cause==1,cause==2?power.generation:0,power.suspendSerial)||
-       !sharedPowerLifecycleCurrent(power)||!queued.continuation||queued.continuation->cancelled())return;
+    // A fresh Ready can replace a revoked arm in the same suspend episode
+    // while operations that reached scan or restore stay deduplicated.
+    const bool hasWake=cause==2||queued.mergedWake;
+    const bool hasStartup=cause==1||queued.mergedStartup;
+    if(queued.mergedFollowUp)cause=queued.mergedFollowUp;
+    bool powerCancelPending=false;
+    if(hasWake && revision!=g_sgStaticScanArmedRevision) {
+        std::lock_guard lock(g_sgStaticScanCancelMutex);
+        powerCancelPending=g_sgStaticScanPowerCancelRevision==revision;
+    }
+    const bool replacesRetiredDelay=(powerCancelPending||sgStaticScanArmedPowerRetired())&&sgStaticScanArmCanReleaseKey();
+    // Carry forward only the unspent Ready key, not an earlier startup ticket.
+    const bool replacesPendingWake=!replacesRetiredDelay&&g_sgStaticScanDelay.pending&&
+        g_sgStaticScanDelay.lastWakeGeneration==power.generation&&
+        g_sgStaticScanDelay.lastWakeSuspendSerial==power.suspendSerial&&
+        revision==g_sgStaticScanArmedRevision&&sgStaticScanArmCanReleaseKey()&&
+        ymcc::sleeppower::samePowerRevocation(g_sgStaticScanArmedPower,power);
+    auto beforeArm=replacesRetiredDelay?g_sgStaticScanBeforeArm:g_sgStaticScanDelay;
+    auto next=beforeArm;
+    if(replacesPendingWake) {
+        beforeArm.lastWakeGeneration=g_sgStaticScanBeforeArm.lastWakeGeneration;
+        beforeArm.lastWakeSuspendSerial=g_sgStaticScanBeforeArm.lastWakeSuspendSerial;
+    }
+    // Record a fresh wake once. If already seen, the independent follow-up still owns its delay.
+    const bool seenWake=next.lastWakeGeneration==power.generation&&next.lastWakeSuspendSerial==power.suspendSerial;
+    // Keep both deduplication keys when startup and Ready share a window message.
+    const auto now=GetTickCount64();
+    const bool startup=hasStartup&&next.arm(now,true);
+    const bool wake=hasWake&&!seenWake&&next.arm(now,false,power.generation,power.suspendSerial);
+    const bool followUp=cause==3||cause==kStaticWakeRestoreCompleted;
+    if(!startup&&!wake&&!(followUp&&next.arm(now,false)))return;
+    if(!sharedPowerLifecycleCurrent(power)||!queued.continuation||queued.continuation->cancelled())return;
     auto expected=static_cast<ULONGLONG>(revision);
     if(expected==(std::numeric_limits<ULONGLONG>::max)())return;
     const auto armed=expected+1;
@@ -318,12 +444,15 @@ static void sgStaticScanMessage(WPARAM cause,LPARAM ticket) {
     const HWND window=g_hwnd;
     if(!window||!SetTimer(window,SG_STATIC_SCAN_TIMER_ID,60000,nullptr)) {
         if(window&&g_sgStaticScanDelay.pending)KillTimer(window,SG_STATIC_SCAN_TIMER_ID);
+        if(replacesRetiredDelay||replacesPendingWake) {
+            g_sgStaticScanDelay=beforeArm;
+        }
         g_sgStaticScanDelay.cancel();g_sgStaticScanArmedContinuation.reset();
         try {sgRecordFact("static-wake-delay-canceled",{{"reason","timer-unavailable"},{"mandatoryEvidence",true}});} catch(...) {}
         return;
     }
     // A failed registration must not consume the startup/wake deduplication key.
-    g_sgStaticScanBeforeArm=g_sgStaticScanDelay;
+    g_sgStaticScanBeforeArm=beforeArm;
     g_sgStaticScanDelay=std::move(next);g_sgStaticScanArmedRevision=armed;g_sgStaticScanArmedPower=power;
     g_sgStaticScanArmedContinuation=std::move(queued.continuation);
     try {sgRecordFact("static-wake-delay-armed",{{"trigger",cause==1?"startup":cause==kStaticWakeRestoreCompleted?"restore-completed":"confirmed-wake-or-enable"},

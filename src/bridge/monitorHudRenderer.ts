@@ -31,8 +31,9 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
     const appearance=preferences.value.ymcc;
     const panel=()=>h(MonitorHudTemplate,{appearance,fields:appearance.fields,data:data.value,fitSingleRow:true,onLayout:measure});
     const v=viewport.value;
-    // A component preview has no authoritative screen geometry: never pretend its panel center is the screen center.
-    if(!v||(!appearance.crosshair||appearance.crosshair==='none'))return panel();
+    // Keep the panel at the same depth so toggling the crosshair preserves
+    // the FPS gate and measurements. The inner block supplies the fit width.
+    if(!v||!appearance.crosshair||appearance.crosshair==='none')return h('div',[h('div',[panel()])]);
     const a=v.workArea??{left:0,top:0,width:v.width,height:v.height};
     const p=hudPlacement(a.width,a.height,boardSize.value.width,boardSize.value.height,appearance.position);
     if(appearance.dragX!==undefined&&appearance.dragY!==undefined){p.left=Math.min(Math.max(0,a.width-boardSize.value.width),Math.round(appearance.dragX*a.width));p.top=Math.min(Math.max(0,a.height-boardSize.value.height),Math.round(appearance.dragY*a.height));}
@@ -53,10 +54,11 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
       if(disposed)return;
       // Packets are independently admitted at the client boundary. Repeated
       // display inputs need no second reconstruction of the saved preset banks.
-      const appearance=sameHudDisplayInput(preferences.value.ymcc,next?.ymcc)?preferences.value:normalizeHudDisplayPreferences(next);
+      const previous=preferences.value;
+      const appearance=sameHudDisplayInput(previous.ymcc,next?.ymcc)?previous:normalizeHudDisplayPreferences(next);
       const sample=boundedHudData(value);
-      if(!sameHudAppearance(preferences.value.ymcc,appearance.ymcc)){
-        const before=preferences.value.ymcc,after=appearance.ymcc;
+      if(appearance!==previous&&!sameHudAppearance(previous.ymcc,appearance.ymcc)){
+        const before=previous.ymcc,after=appearance.ymcc;
         // Color, tint and absolute raster opacity cannot change panel geometry.
         // Keep explicit measurement for composition/FPS/hide switches as well
         // as viewport/ResizeObserver events; no observer is re-created here.

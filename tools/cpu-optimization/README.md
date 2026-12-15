@@ -622,6 +622,25 @@ samples, and excludes buckets missing held-thread reads from the peak ranking.
 It does not count newly created threads or descendants. Counter granularity
 and sequential reads mean these are not exact ETW scheduling windows.
 
+The report includes `qpcAnchor`, `qpcFrequency`, and four QPC bounds per
+reported bucket: `previousReadBeginQpc`, `previousReadEndQpc`,
+`currentReadBeginQpc`, and `currentReadEndQpc`. These are decimal strings.
+Use the outer interval from the previous read's beginning to the current
+read's end to check possible overlap with same-machine, same-boot native
+spans at the same frequency. Require matching process and thread births
+for thread attribution. Overlap alone does not identify the executed work;
+the four marks bracket a sequential read batch, not scheduling events.
+
+`node tools/cpu-optimization/Join-YmccThreadPeakSpans.mjs <cycle-report.json> <lifecycle.jsonl> [...]`
+compares the reported leading threads with `ipc-worker-peak-span` and
+`private-inventory-fallback` rows, matching PID, process birth, TID, thread
+birth and QPC frequency. Use `-` in place of the cycle report path to pipe
+the sampler's `-IncludeCycles` JSON directly, with no intermediate file.
+Supply only same-machine, same-boot inputs; the
+tool cannot independently verify that provenance. It writes to stdout only,
+separates outer-bound overlap from overlap between the two read batches,
+and leaves the cause unknown when no span matches or several spans overlap.
+
 In an initial 8.050 s check of the same host, 38 threads yielded 73 buckets
 and 875.000 matched CPU-ms. Both top buckets were 46.875 CPU-ms entirely in
 TID 22512. One lasted 108.067 ms with QQ sampled at both ends; the other

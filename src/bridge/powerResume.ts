@@ -137,6 +137,19 @@ export async function runPowerResumeTransaction(
       };
     }
     daemonReady = await deps.resumeDaemon(daemonRequired).catch(() => false);
+    // A settled receipt does not renew the shared owner. Keep the historical
+    // Native acknowledgement, but consume neither success nor retry after a
+    // suspend, unmount or successor retired this transaction during the await.
+    if (!isCurrent()) {
+      return {
+        committed: true,
+        daemonRequired,
+        daemonReady: false,
+        daemonAttempts: daemonAttempts + 1,
+        commitAttempts,
+        reason: 'superseded_after_commit',
+      };
+    }
     if (!daemonReady && daemonAttempts + 1 < daemonAttemptsLimit) {
       await sleep(daemonRetryDelayMs);
     }

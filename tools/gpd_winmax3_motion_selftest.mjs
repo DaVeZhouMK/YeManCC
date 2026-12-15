@@ -35,7 +35,7 @@ const families = main.match(/^enum class YmccFamily : int \{[\s\S]*?^\};/m)?.[0]
 assert(families);
 assert.match(fn('inputCaptureWindowsProcessingAdopt'), /if\(\(max3\|\|inputCaptureGenericHcMotionRecipe\(g_machineIdentity\)\)&&\s*!inputCaptureWindowsStrictPairCurrent\(view,max3,GetTickCount64\(\)\)\)return unavailable\(\);/);
 const onGamepad = fn('inputCaptureOnGamepad');
-const pitchGate = onGamepad.match(/^    const bool reverseMax3LocalPitch = [^;]+;/m)?.[0];
+const pitchGate = onGamepad.match(/^    const bool max3WindowsMotion = [^;]+;/m)?.[0];
 const projection = onGamepad.match(/^    MotionSensorFrame motionSensor;[\s\S]+?    const MotionContribution motionContribution = inputCaptureProcessMotionContribution\([^;]+;/m)?.[0];
 assert(pitchGate && projection, 'Compile the production MAX 3 direction decision and contribution call');
 
@@ -116,7 +116,8 @@ ${['trim_ascii','normalizeHcDmi','ymccResolveFamily','inputCaptureSensorProvider
     'inputCaptureWindowsStrictPairCurrent','inputHostClampShort','inputCaptureHcSteering',
     'inputCaptureHcSteeringAxisResolvesYaw','inputCaptureApplyCustomSensitivity','inputCaptureProcessMotionContribution'].map(fn).join('\n')}
 static MotionContribution project(double cgx,double cgy,double cgz,bool controllerMotionRoute=false,
-                                  bool gyroSubmitAllowed=true,bool frameSteeringYaw=false) {
+                                  bool gyroSubmitAllowed=true,bool frameSteeringYaw=false,
+                                  double maxa=0,double may=0,double maz=-1) {
     const XINPUT_GAMEPAD pad{};
     const double motionDeltaSeconds=1.0/60.0;
     const bool motionTriggered=true,motionProcessorReady=true;
@@ -190,7 +191,20 @@ int main(){
             g_realStickTest.invertVertical=false;
         }
     }
-    for(const char* mode:{"player-space","world-space","joystick-steering"}){
+    g_realStickTest.motionInput="joystick-steering";
+    const auto race=[&](double lateral,double pitch,double vertical,bool yaw=false){
+        double a,b,c;
+        check(ymccApplyNamedImuMatrix(g_hcMotionSelector.accelMatrixId,lateral,pitch,vertical,a,b,c),"MAX3 racing matrix");
+        return project(30,-35,50,false,true,yaw,a,b,c).shortX;
+    };
+    check(race(0,0,-1)==0&&race(0,-0.6,-0.8)==0&&race(0,0.6,-0.8)==0,"level and pitch do not steer despite biased fused X");
+    const auto right=race(0.25,-0.3,-0.92);
+    check(right>0&&race(-0.25,-0.3,-0.92)==-right&&race(0.25,0.3,-0.92,true)==right,"symmetric lateral steering independent of pitch sign and yaw swap");
+    g_realStickTest.invertHorizontal=true;
+    check(race(0.25,-0.3,-0.92)==-right,"manual steering inversion");
+    g_realStickTest.invertHorizontal=false;
+    check(project(30,-35,50,true).shortX>0&&!project(30,-35,50,false,false).mapped,"controller gravity and admission unchanged");
+    for(const char* mode:{"player-space","world-space"}){
         g_realStickTest.motionInput=mode;
         const auto fixed=project(30,-35,50),control=project(30,-35,50,true);
         check(fixed.mapped&&fixed.shortX==control.shortX&&fixed.shortY==control.shortY,"other motion modes remain unchanged");
@@ -216,6 +230,10 @@ int main(){
     row=select("GPD","G1618-05");check(row&&row->deviceId=="hc.device.GPDWin5"&&inputCaptureMotionSelectorBound(),"Win5 unchanged");
     const auto win5=project(30,-35,50),win5Control=project(30,-35,50,true);
     check(win5.shortY>0&&win5.shortX==win5Control.shortX&&win5.shortY==win5Control.shortY,"Win5 output signs remain unchanged");
+    g_realStickTest.motionInput="joystick-steering";
+    const auto win5Race=project(0,0,0,false,true,false,0,0.5,-0.866);
+    check(win5Race.shortX>0&&win5Race.shortX==project(0,0,0,true).shortX,"Win5 retains fused steering even with opposite lateral input");
+    g_realStickTest.motionInput="local-space";
     row=select("GPD","G1618-03");check(row&&row->deviceId=="hc.device.GPDWin3"&&inputCaptureMotionSelectorBound(),"Win3 default unchanged");
     row=select("ONE-NETBOOK","ONEXPLAYER APEX AIR");
     check(g_machineIdentity.resolved&&row&&row->primaryKind==Kind::Generic&&

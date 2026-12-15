@@ -12,7 +12,7 @@ LockUserSettings=0
 EmbeddedImage=
 PingAddr=
 [General]
-Sources=120
+Sources=122
 Tables=0
 Layers=41
 [Source0]
@@ -1045,7 +1045,7 @@ SensorInst=0
 ReadingType=8
 ReadingName=Frame Time Presented (avg)
 [Source119]
-Name=FPS
+Name=HWP
 Units=FPS
 Format=
 Formula=
@@ -1053,6 +1053,24 @@ Provider=HwInfo
 SensorInst=0
 ReadingType=8
 ReadingName=Framerate Presented (avg)
+[Source120]
+Name=HWD
+Units=FPS
+Format=
+Formula=
+Provider=HwInfo
+SensorInst=0
+ReadingType=8
+ReadingName=Framerate Displayed (avg)
+[Source121]
+Name=FPS
+Units=FPS
+Format=
+Formula=if(validate(HWP),if(validate(HWD),max(HWP,HWD),HWP),HWD)
+Provider=HwInfo
+SensorInst=0
+ReadingType=0
+ReadingName=YMCC FPS
 [Layer0]
 Name=
 Text=

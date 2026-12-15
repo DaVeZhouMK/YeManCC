@@ -4,12 +4,13 @@
 #include <cstdint>
 #include <string_view>
 namespace ymcc::capabilities::controller {
-enum class PhysicalFeedbackKind { None, XInput, MsiDInput };
+enum class PhysicalFeedbackKind { None, XInput, MsiDInput, Neptune };
 struct PhysicalFeedbackDescriptor { std::uint16_t token; PhysicalFeedbackKind kind; std::string_view capabilityId, writer, release; };
-inline constexpr std::string_view physicalFeedbackCatalogSha256 = "ec609fdb31e5b2320d1dd067ee5eadf1b2ea4b89988a61d6f48175c17bfee041";
-inline constexpr std::array<PhysicalFeedbackDescriptor,2> physicalFeedbackProviders = {{
+inline constexpr std::string_view physicalFeedbackCatalogSha256 = "b01506c8169cd2c854e48d251050d93b67bf030eb607a2ca2901797c96b56965";
+inline constexpr std::array<PhysicalFeedbackDescriptor,3> physicalFeedbackProviders = {{
     {1, PhysicalFeedbackKind::XInput, "controller.feedback.xinput.physical", "g_feedbackSetState", "physicalFeedbackStopTarget"},
     {2, PhysicalFeedbackKind::MsiDInput, "controller.feedback.msi-dinput.physical", "msiDinputFeedbackWrite", "physicalFeedbackStopTarget"},
+    {3, PhysicalFeedbackKind::Neptune, "controller.feedback.neptune.physical", "neptune_source::MotorEndpoint::send", "physicalFeedbackStopTarget"},
  }};
 struct GameMotorReceiptDescriptor {std::uint16_t token;std::string_view profileIdentity, capabilityId, protocol;};
 inline constexpr std::array<GameMotorReceiptDescriptor,3> gameMotorReceiptProfiles = {{

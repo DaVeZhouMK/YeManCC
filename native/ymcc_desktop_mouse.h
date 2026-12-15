@@ -107,9 +107,45 @@ struct Frame {
     XINPUT_GAMEPAD pad{};Source source{};
     std::uint64_t tick=0,lease=0;bool live=false;std::uint64_t sourceSerial=0,motionUs=0;
     bool repeatEligible=true;
+    bool neutralXboxHandoff=false;
     std::uint64_t motionTime() const noexcept {return motionUs?motionUs:tick*1000;}
     bool fresh(std::uint64_t now) const noexcept {return now>=tick&&now-tick<=100;}
 };
+// The existing XInput sampler owns selection. Keep one whole pad at a time
+// so a layer button or drag on one device cannot modify another's input.
+class XboxMouseSelection {
+    std::array<Source,4> sources_{};
+    unsigned neutralMask_=0,owner_=4;
+    std::uint64_t session_=0;
+public:
+    struct Choice {unsigned slot;bool neutralHandoff;};
+    void clear() noexcept {
+        if(!session_)return;
+        session_=0;neutralMask_=0;owner_=4;sources_={};
+    }
+    Choice sample(std::uint64_t session,unsigned anchor,const std::array<Source,4>& sources,
+                  const std::array<XINPUT_GAMEPAD,4>& pads,StickInterest interest) noexcept {
+        if(session_!=session){clear();session_=session;}
+        unsigned activeMask=0;
+        for(unsigned slot=0;slot<sources.size();++slot){
+            const auto bit=1u<<slot;
+            if(sources_[slot]!=sources[slot]){
+                neutralMask_&=~bit;
+                sources_[slot]=sources[slot];
+                if(owner_==slot)owner_=4;
+            }
+            if(!sources[slot].binding)continue;
+            if(digital(pads[slot])||interest.activeMask(pads[slot]))activeMask|=bit;
+            else neutralMask_|=bit;
+        }
+        if(owner_==4)owner_=anchor;
+        const auto ready=activeMask&neutralMask_;
+        if((activeMask&(1u<<owner_))||!ready)return {owner_,false};
+        owner_=static_cast<unsigned>(std::countr_zero(ready));
+        return {owner_,true};
+    }
+};
+
 struct Event { enum Kind { Down, Up, Move, Wheel, OpenKeyboard, Pulse } kind; int action=0,x=0,y=0; bool positionOnly=false; };
 
 // The serialized sampler owns identity; the consumer sees revocation even
@@ -241,6 +277,7 @@ public:
         if(!haveSource_||f.source!=source_||f.sourceSerial!=sourceSerial_||failed_){
             if(!reset(send))return false;
             source_=f.source;sourceSerial_=f.sourceSerial;haveSource_=true;failed_=false;
+            if(f.neutralXboxHandoff&&f.source.kind==Xbox)arm_=Arm::Full;
         }
         const auto raw=digital(f.pad);
         if(!raw)awaitDigitalNeutral_=false;

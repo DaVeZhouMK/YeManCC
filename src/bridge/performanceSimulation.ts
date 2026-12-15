@@ -5,7 +5,7 @@ import {frameRateSetting} from './frameRateModel';
 import {detectPerformanceTemplate} from './yeman';
 import {isNativeRuntime} from './ipc';
 import {powerLifecycle} from './api';
-import {beginSharedPowerLifecycleReadback,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
+import {beginSharedPowerLifecycleReadback,captureSharedPowerPublicationPermit,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,sharedPowerOperationKey} from './powerLifecycleState';
 
 const copy=<T>(value:T):T=>JSON.parse(JSON.stringify(value));
 const stableContext=(value:ContinuousPerformanceIdentity)=>{const {revision,generation,...rest}=value;return JSON.stringify(rest);};
@@ -40,17 +40,26 @@ export function createPerformanceSimulationSession(){
  function publish(){for(const listener of listeners)listener();}
  function document(){const value=side?documents.get(side):null;if(!value)throw Error('正式参数尚未载入');return value;}
  function snapshot(){const value=document(),result=copy(value.draft);result.identity={...result.identity,revision:value.base.identity.revision+'/ts-draft/'+value.version};return result;}
- async function read(requested?:ControlSide){
+ async function read(requested?:ControlSide,initial?:{current:()=>boolean;accept:(value:ContinuousPerformanceSnapshot)=>void}){
   if(!alive)throw Error('模拟窗口已关闭');
+  if(initial)check(initial.current);
   if(!side||requested&&!documents.has(requested)){
-   const origin=isNativeRuntime?powerKey():undefined,epoch=readEpoch;
+   const permit=isNativeRuntime?captureSharedPowerPublicationPermit():null;
+   const epoch=readEpoch,firstRead=!side;
+   const origin=permit?.operationKey;
+   const admit=()=>alive&&initial?.current()!==false&&(!isNativeRuntime||!!permit&&epoch===readEpoch&&
+     (firstRead?permit.current():origin===powerKey()));
+   check(admit);
    const source=await sourceRead(requested);
-   if(!alive||!source.side||!source.bank)throw Error('正在确认供电状态，请稍后重试');
-   check(()=>!isNativeRuntime||epoch===readEpoch&&origin===powerKey());
+   check(admit);
+   if(!source.side||!source.bank)throw Error('正在确认供电状态，请稍后重试');
    if(!documents.has(source.side))documents.set(source.side,{base:copy(source),draft:copy(source),version:0,powerKey:origin});
    side=source.side;
   }else if(requested)side=requested;
-  return snapshot();
+  const value=snapshot();
+  // Commit the first view together with the session cache under the same guard.
+  initial?.accept(value);
+  return value;
  }
  return {
   read,
@@ -67,17 +76,20 @@ export function createPerformanceSimulationSession(){
    value.version++;publish();return snapshot();
   },
   async restore(){
-   const origin=isNativeRuntime?powerKey():undefined,selected=side;
-   const admit=()=>alive&&selected===side&&(!isNativeRuntime||!!origin&&origin===powerKey());
+   const permit=isNativeRuntime?captureSharedPowerPublicationPermit():null;
+   const selected=side;
+   const admit=()=>alive&&selected===side&&(!isNativeRuntime||permit?.current()===true);
    if(isNativeRuntime)await confirmPower(admit);
    const source=await sourceRead(selected??undefined);check(admit);
    if(!source.side||!source.bank)throw Error('无法读取当前正式参数');
    if(isNativeRuntime)await confirmPower(admit);
-   side=source.side;documents.set(side,{base:copy(source),draft:copy(source),version:(documents.get(side)?.version??0)+1,powerKey:origin});publish();return snapshot();
+   side=source.side;documents.set(side,{base:copy(source),draft:copy(source),version:(documents.get(side)?.version??0)+1,powerKey:permit?.operationKey});publish();return snapshot();
   },
   async reset(){
-   const value=document(),selected=side!,version=value.version,origin=isNativeRuntime?powerKey():undefined;
-   const admit=()=>alive&&side===selected&&documents.get(selected)===value&&value.version===version&&(!isNativeRuntime||!!origin&&origin===powerKey());
+   const value=document(),selected=side!,version=value.version;
+   const permit=isNativeRuntime?captureSharedPowerPublicationPermit():null;
+   const admit=()=>alive&&side===selected&&documents.get(selected)===value&&value.version===version&&
+    (!isNativeRuntime||permit?.current()===true);
    check(admit);const template=await detectPerformanceTemplate();check(admit);
    const bank=defaultContinuousBank(selected,template);bank.tdpCeiling=Math.min(bank.tdpCeiling,value.draft.hardwareMaximum);bank.tdp=Math.max(value.draft.hardwareMinimum,Math.min(bank.tdp,bank.tdpCeiling));
    value.draft.controls[selected]=bank;value.draft.bank=copy(bank);value.draft.hyperThreadMode='default';value.draft.frameRates[selected]=frameRateSetting(selected==='dc'?60:template==='desktop'?200:120);value.version++;publish();return snapshot();
@@ -85,18 +97,20 @@ export function createPerformanceSimulationSession(){
   async save(){
    if(saving)throw Error('正在保存，请稍候');saving=true;
    try{const value=document(),selected=side!,version=value.version;
-   const origin=isNativeRuntime?sharedPowerWriteScope(getSharedPowerLifecycle()):null;
+   const permit=isNativeRuntime?captureSharedPowerPublicationPermit():null;
    const admit=()=>alive&&side===selected&&documents.get(selected)===value&&value.version===version&&
-    (!isNativeRuntime||!!origin&&!!value.powerKey&&value.powerKey===powerKey());
+    (!isNativeRuntime||!!permit&&permit.current()&&value.powerKey===permit.operationKey);
    const read=async<T>(work:()=>Promise<T>)=>{check(admit);const result=await work();check(admit);return result;};
    const confirm=()=>confirmPower(admit);
-   const edit=origin?{admit,read,confirm,powerScope:origin}:undefined;
+   const submitted=permit?{scope:permit.wire.powerScope,publication:permit.wire.powerPublicationRevision,
+    key:permit.operationKey,current:permit.current}:undefined;
+   const edit=submitted?{admit,read,confirm,powerScope:submitted.scope}:undefined;
    if(isNativeRuntime)await confirm();
    const current=await read(()=>sourceRead(selected));
    if(stableContext(current.identity)!==stableContext(value.base.identity)||ownedValue(current)!==ownedValue(value.base))throw Error('正式供电、游戏或设置已变化，请恢复当前设置后重新调节');
    const bank=value.draft.controls[selected],patch:ContinuousSidePatch={mode:bank.mode,tdp:bank.tdp,tdpCeiling:bank.tdpCeiling,frameRate:copy(value.draft.frameRates[selected])};
    if(bank.mode!=='manual'||current.powerScheme==='yeman'){patch.auto=copy(bank.auto);patch.manual=copy(bank.manual);patch.hyperThreadMode=value.draft.hyperThreadMode;}
-   const saved=await updateContinuousPerformanceControls(current.identity,patch,admit,edit);
+   const saved=await updateContinuousPerformanceControls(current.identity,patch,admit,edit,submitted);
    if(isNativeRuntime)await confirm();
    check(admit);
    documents.set(selected,{base:copy(saved),draft:copy(saved),version:value.version+1,powerKey:value.powerKey});publish();

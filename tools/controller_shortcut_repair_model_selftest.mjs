@@ -1,12 +1,30 @@
 // Data repair/intent regressions against the actual normalization/storage/merge helpers.
 import fs from 'node:fs';import path from 'node:path';import {createRequire}from'node:module';
-const root=process.cwd(),out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerShortcutDataRound2-20261101/model');fs.mkdirSync(out,{recursive:true});
+import {withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+const requested=process.argv[2]?.startsWith('--')?undefined:process.argv[2];
+const options=process.argv.slice(requested===undefined?2:3);
+const selection=options.length?'definitions':'';
+let report;
+if(selection){
+ const usage='Expected --case definitions --native-catalog-report <report>';
+ const flags=new Map();
+ if(options.length!==4)throw Error(usage);
+ for(let i=0;i<options.length;i+=2)flags.set(options[i],options[i+1]);
+ const catalog=flags.get('--native-catalog-report');
+ if(flags.get('--case')!=='definitions'||!catalog||catalog.startsWith('--'))throw Error(usage);
+ report=JSON.parse(fs.readFileSync(catalog,'utf8'));
+ if(!report.pass||report.selection!=='definitions')throw Error('Verified native definitions required');
+}
+if(requested===undefined)run();
+else withFreshFixtureOutput(requested,run);
+function run(out){
+const save=(name,value)=>{if(out)writeBootFixtureFile(out,name,JSON.stringify(value,null,2));};
+const root=process.cwd();
 const req=createRequire(path.join(root,'package.json')),m={exports:{}};new Function('module','exports','require',req('esbuild').buildSync({stdin:{contents:"export * from './src/bridge/controllerShortcutRules';export * from './src/bridge/controllerShortcutStorage';export * from './src/bridge/controllerOemPresentation';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text)(m,m.exports,req);const p=m.exports,checks=[],failures=[];
 const check=(ok,name)=>{checks.push({name,pass:!!ok});if(!ok)failures.push(name)};const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 
-const selection=process.argv.includes('--case')?process.argv[process.argv.indexOf('--case')+1]:'';if(selection&&selection!=='definitions')throw Error('Unknown repair model selection');
 if(selection==='definitions'){
- const report=JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('--native-catalog-report')+1],'utf8'));if(!report.pass||report.selection!=='definitions')throw Error('Verified native definitions required');
  const raw=report.modelCatalogs['HandheldCompanion.Devices.GPDWin5'],catalog=p.normalizeOemKeysSnapshot(raw),key=catalog.keys.find(k=>k.keyId==='gamepad'),recipe=key.keyboardContributions[0];
  check(p.controllerShortcutInputLabel({source:'keyboard',code:'F13'},catalog).includes('Gamepad'),'raw F13 gets explanatory profile label');
  check(key.keyboardContributions[0].outputMask==='17179869184','64-bit canonical identity remains exact text');
@@ -22,7 +40,7 @@ if(selection==='definitions'){
  const old=structuredClone(raw);for(const k of old.keys)delete k.keyboardContributions;check(p.controllerShortcutInputLabel({source:'keyboard',code:'F13'},p.normalizeOemKeysSnapshot(old))==='F13','old catalog remains available without guessed mapping');
  const inputs=[{source:'oem',code:'gamepad'},{source:'keyboard',code:'F13'},{source:'keyboard',code:'MetaRight'}],rule={...p.newControllerShortcutRule('preserve','window.summon'),trigger:'press',inputs};check(same(p.readControllerShortcutRules({shortcutRules:[rule]})[0].inputs,inputs),'recorded OEM/raw/right modifier identities survive reload without aliasing');
  check(p.controllerShortcutInputDefinition({source:'oem',code:'home'},catalog).includes('完整专用状态'),'Home explanation retains exact configured-state distinction');
- fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify({pass:!failures.length,checks,failures,selection,hardwareInput:false},null,2));console.log('DEFINITION MODEL '+checks.length+' CHECKS '+failures.length+' FAILURES');process.exit(failures.length?1:0);
+ save('RESULT.json',{pass:!failures.length,checks,failures,selection,hardwareInput:false});console.log('DEFINITION MODEL '+checks.length+' CHECKS '+failures.length+' FAILURES');if(failures.length)process.exitCode=1;return;
 }
 const base={...p.newControllerShortcutRule('repair','monitor.toggle'),id:'repair',trigger:'press',inputs:[{source:'controller',code:'a'}],params:{operation:'toggle',future:{keep:7}},metadata:{keep:true}};
 for(const opaque of [{id:'repair',inputs:[],params:{}},{id:'repair',actionId:null,metadata:{opaque:1}},{id:'repair',actionId:123,metadata:{opaque:2}}]){
@@ -42,4 +60,5 @@ remote[0].inputs=structuredClone(before[0].inputs);remote[0].params.operation='h
 const record={...structuredClone(base),params:null,extra:{keep:[1,2]}},container={shortcutRules:[record]};const rules=p.readControllerShortcutRules(container);const repaired=p.preserveControllerShortcutRecords(container,rules,rules,new Map([[base.id,new Set(['params'])]]));check(repaired[0].params?.operation==='toggle'&&same(repaired[0].extra,record.extra),'missing params object can be repaired without losing outer extensions');
 const changedType={...base,actionId:'keyboard.letter',params:{key:'KeyK'}};const typeSaved=p.preserveControllerShortcutRecords({shortcutRules:[base]},[base],[changedType],new Map([[base.id,new Set(['actionId','params'])]]))[0];check(same(typeSaved.params.future,base.params.future)&&typeSaved.params.operation===undefined,'changing output type preserves unknown params and removes previous known params');
 const nativeBase={...p.nativeDefaultRule('returnDesktop'),trigger:'future-trigger',params:{future:{keep:91}},metadata:{keep:17}};const nativeBefore=p.readControllerShortcutRules({shortcutRules:[nativeBase]}),factory=p.nativeDefaultRule('returnDesktop');const nativeSaved=p.preserveControllerShortcutRecords({shortcutRules:[nativeBase]},nativeBefore,[factory],new Map([[factory.id,new Set(Object.keys(factory))]]))[0];check(nativeSaved.trigger==='press'&&same(nativeSaved.params.future,{keep:91})&&nativeSaved.metadata?.keep===17,'restoring a normalized default repairs its raw trigger and retains future params');
-fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:!failures.length,checks,failures,productionSettingsWritten:false},null,2));console.log(JSON.stringify({checks:checks.length,failures},null,2));if(failures.length)process.exitCode=1;
+save('ACCEPTANCE.json',{pass:!failures.length,checks,failures,productionSettingsWritten:false});console.log(JSON.stringify({checks:checks.length,failures},null,2));if(failures.length)process.exitCode=1;
+}

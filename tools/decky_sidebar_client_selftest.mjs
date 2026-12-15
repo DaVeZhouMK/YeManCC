@@ -26,22 +26,26 @@ for(let i=0;i<selectionArgs.length;i++){
   assert(exactCase===null,'CLIENT_CASE_SELECTION_DUPLICATE');
   const value=argument==='--case'?selectionArgs[++i]:argument.slice('--case='.length);
   assert(typeof value==='string'&&value.length>0&&!value.startsWith('--'),'CLIENT_CASE_SELECTION_EMPTY');
-  assert([originalMissingBootstrapCase,tdpReceiptCase,connectingPauseCase,restoredPauseFailureCase,actionTimeoutCase,remoteCloseCase,outageBackoffCase,lateBootstrapCase,manualConnectionCase,'non-loopback bootstrap rejected','restart run ID disconnects and no mutation replay','port zero and out-of-range bootstrap are rejected',"24 mixed restart cycles fence silent connections old replies deadlines and duplicate edges","OPEN wallpaper context without response times out and recovers without replay","wallpaper timeout never replays an uncertain business write",'malformed snapshot rejects instead of crashing React','request freezes identity/generation/revision and args','slider rendered revision change rejects before sending any mutation'].includes(value),'CLIENT_CASE_SELECTION_UNKNOWN');
+  assert([originalMissingBootstrapCase,tdpReceiptCase,connectingPauseCase,restoredPauseFailureCase,actionTimeoutCase,remoteCloseCase,outageBackoffCase,lateBootstrapCase,manualConnectionCase,'late tagged connection reply cannot report retired readiness','non-loopback bootstrap rejected','restart run ID disconnects and no mutation replay','port zero and out-of-range bootstrap are rejected',"24 mixed restart cycles fence silent connections old replies deadlines and duplicate edges","OPEN wallpaper context without response times out and recovers without replay","wallpaper timeout never replays an uncertain business write",'malformed snapshot rejects instead of crashing React','request freezes identity/generation/revision and args','slider rendered revision change rejects before sending any mutation'].includes(value),'CLIENT_CASE_SELECTION_UNKNOWN');
   exactCase=value;continue;
  }
- // Original parent/release callers pass one absolute artifact directory as a
- // redundant argument. Output ownership still comes from the original env.
+ // Original parent callers also pass a redundant absolute directory.
  assert(typeof argument==='string'&&argument.length>0&&!argument.startsWith('-')&&path.isAbsolute(argument)&&legacyArtifactArgument===null,'CLIENT_ARGUMENT_UNKNOWN:'+argument);
  legacyArtifactArgument=argument;
 }
 assert(!(exactCase!==null&&commandLifetimeOnly),'CLIENT_CASE_SELECTION_CONFLICT');
 assert(restartVariant===null||exactCase==='restart run ID disconnects and no mutation replay','CLIENT_VARIANT_CASE_CONFLICT');
 assert(!stdoutOnly||legacyArtifactArgument===null,'CLIENT_STDOUT_ARTIFACT_CONFLICT');
+const artifactRoot=process.env.YMCC_DECKY_ARTIFACT_ROOT;
+stdoutOnly ||= artifactRoot===undefined;
+let rawPath=null;
+if(!stdoutOnly){
+ assert(artifactRoot.trim(),'CLIENT_ARTIFACT_ROOT_EMPTY');
+ rawPath=path.resolve(artifactRoot,'validation/MIRROR-CLIENT-SELFTEST.json');
+ if(fs.lstatSync(rawPath,{throwIfNoEntry:false}))throw new Error('Refusing to overwrite existing mirror client selftest raw: '+rawPath);
+}
 const skipped=[];
-// Admission precedes local fixture imports, output preparation and client VM.
 const {performanceModelModule}=await import('./fixtures/decky_game_memory_store.mjs');
-const rawPath=stdoutOnly?null:path.resolve((await import('./fixtures/decky_task_paths.mjs')).task,'validation/MIRROR-CLIENT-SELFTEST.json');
-if(rawPath&&fs.lstatSync(rawPath,{throwIfNoEntry:false}))throw new Error('Refusing to overwrite existing mirror client selftest raw: '+rawPath);
 const root = path.resolve(import.meta.dirname, '..');
 const require = createRequire(path.join(root,'package.json'));
 const { transformSync } = require('esbuild');
@@ -85,12 +89,15 @@ const lifetimeCases=new Set([
 ]);
 const cases=[],visibleReconnectRows=[],openingReadMeasurements=[],startupDeadlineRows=[],disconnectObservations=[];
 const tdpReceiptObservations=[];
+const lateProbeNotifications=[];
 async function writeRaw(failure=null) {
  const results=failure?[...cases,{name:failure.name,status:'failed',error:failure.error?.stack||String(failure.error)}]:cases;
  const raw={disconnectObservations,optionalContextObservations,openingDeadlineObservations,restartVariant,visibleReconnectRows,openingReadMeasurements,startupDeadlineRows,project:'YMCC Decky 侧边栏',cases:results.length,selection:exactCase!==null?'exact-case':commandLifetimeOnly?'command-lifetime':'all',...(exactCase!==null?{selectedCases:[exactCase]}:{}),skipped,results,realSockets:false,hardware:false,productionClientSource:true};
  if(failure)Object.assign(raw,{status:'failed',executed:results.length,passed:cases.length,failed:1,stoppedEarly:true,remaining:{status:'NOT_RUN',afterCase:failure.name,scope:'All subsequent check calls were not reached; their selection was not evaluated and they are excluded from passed and skipped.'}});
  if(tdpReceiptObservations.length)raw.tdpReceiptObservations=tdpReceiptObservations;
+ if(lateProbeNotifications.length)raw.lateProbeNotifications=lateProbeNotifications;
  if(stdoutOnly){await new Promise((resolve,reject)=>process.stdout.write(JSON.stringify(raw)+'\n',error=>error?reject(error):resolve()));return;}
+ fs.mkdirSync(path.dirname(rawPath),{recursive:true});
  const fd=fs.openSync(rawPath,'wx');
  try{fs.writeFileSync(fd,JSON.stringify(raw,null,2));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
 }
@@ -574,6 +581,43 @@ async function verifyOpeningProbeReadCoalescing(showDuringProbe=false){
 
 
 async function verifySnapshotObserverReentry(){
+ for(const opening of [true,false])for(const ready of [true,false]){
+  const f=fixture(),notifications=[],receipts=[];
+  let once=false,completion=null,settled='pending';
+  f.client.deps.connectionCheckCompleted=()=>notifications.push(f.client.connectionVerified('run-1'));
+  f.client.deps.nativeSnapshotObserved=receipt=>receipts.push(receipt.ready);
+  try{
+   const s=f.connect();s.readyState=1;
+   const send=(revision,probeId)=>s.emit('message',{type:'snapshot',runId:'run-1',probeId,
+    snapshot:{...f.snapshot(revision),ready,provenance:{kind:'ymcc-native',pid:222}}});
+   const off=f.client.subscribe(state=>{
+    if(once||state.snapshot?.revision!==2)return;
+    once=true;
+    send(1);send(3,'probe:retired:1');send(4);
+   });
+   completion=(opening?f.client.checkConnectionOnOpen():f.client.testConnection()).then(
+    result=>{settled='resolved';return result;},error=>{settled='rejected';return error;});
+   const probe=f.client.probe,late=f.timers.get(probe.timer).action,requests=s.sent.length;
+   s.emit('message',{type:'snapshot',runId:'run-1',probeId:probe.id,
+    snapshot:{...f.snapshot(2),provenance:{kind:'unconfirmed'}}});
+   await Promise.resolve();await Promise.resolve();
+   const row={mode:'native-during-deferred-publication',opening,ready,settled,once,timers:f.timers.size,
+    revision:f.client.snapshot().snapshot?.revision,notifications:[...notifications],receipts:[...receipts]};
+   openingReadMeasurements.push(row);
+   assert(once&&row.revision===4&&settled!=='pending','current native follow-up was lost during publication: '+JSON.stringify(row));
+   const result=await completion;
+   if(opening)assert.equal(result,true);
+   else if(ready){assert.equal(result.pid,222);assert.equal(result.revision,4);}
+   else assert.match(result.message,/尚未就绪/);
+   assert.equal(f.client.probe,null);assert.equal(f.timers.size,0);
+   assert.equal(f.client.connectionVerified('run-1'),true);
+   assert.equal(f.client.snapshot().snapshot.ready,ready);
+   late();send(5,probe.id);
+   assert.deepEqual(notifications,[true]);assert.deepEqual(receipts,[ready]);
+   assert.equal(s.sent.length,requests);assert(s.sent.every(packet=>packet.command==='snapshot'));
+   off();
+  }finally{f.client.dispose();if(completion)await completion;assert.equal(f.timers.size,0);}
+ }
  for(const boundary of ['same-socket','new-run','dispose']){
   const f=fixture();let active=false,once=false,pending=null,newProbe=null,current=null,settled='pending',notifications=0;
   f.client.deps.connectionCheckCompleted=()=>notifications++;
@@ -762,9 +806,251 @@ async function verifySnapshotIngressLoss(){
 }
 
 async function verifySnapshotDeliveryRefusal(){
+ await verifyQamProbeRenderCost();
  const {load}=await import('./fixtures/decky_game_memory_store.mjs');
  const {ReadOnlyMirrorRelay}=load(fs.readFileSync(path.join(root,'src/bridge/deckyMirrorRelay.ts'),'utf8'),{'../../decky-plugin/src/steamRunningContext':contextModule.exports});
  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ for(const mode of ['not-ready','unconfirmed','read-error','late','during','source','hidden','peer','unknown','refused-twice',
+   'two-faults','before-deadline','deadline','delivery-deadline','new-probe']){
+  const f=fixture(),runId='d'.repeat(32),peer={connection:'1',runId,connected:true};f.bootstrap.runId=runId;
+  const timers=new Map(),sent=[];
+  const refusal=Promise.withResolvers(),recovery=Promise.withResolvers();
+  let scheduled=0,reads=0,opening,outcome='pending',now=100;
+  f.client.setVisible(true);const socket=f.sockets.at(-1);socket.readyState=1;
+  const relay=new ReadOnlyMirrorRelay({now:()=>now,
+   read:async()=>{
+    const attempt=++reads;
+    if(attempt===2&&mode==='read-error')throw Error('injected read failure');
+    if(attempt===3&&mode==='during')await recovery.promise;
+    const {runId:_,revision,...view}=f.snapshot();
+    return {...view,ready:attempt!==2&&!(attempt===3&&mode==='two-faults'),
+     provenance:attempt===2&&mode==='unconfirmed'?{kind:'unconfirmed'}:{kind:'ymcc-native',pid:123}};
+   },observe:()=>()=>{},schedule:(action,delay)=>{timers.set(++scheduled,{action,delay});return scheduled;},cancel:id=>timers.delete(id),
+   reply:async(_connection,message)=>{
+    sent.push(structuredClone(message));
+    if(message.probeId&&!message.snapshot.ready){
+     if(mode==='late'||mode==='during'||mode==='new-probe'&&message.snapshot.revision===2)await refusal.promise;
+     if(mode==='unknown')throw Error('delivery outcome unavailable');
+     return false;
+    }
+    if(message.probeId&&mode==='refused-twice')return false;
+    if(mode==='delivery-deadline'&&!message.probeId&&message.snapshot.ready&&reads===3)now=15100;
+    socket.emit('message',message);return true;
+   }});
+  const raw=socket.send.bind(socket);socket.send=value=>{raw(value);void relay.request({...peer,request:JSON.parse(value)});};
+  try{
+   relay.connected(peer);socket.emit('open');await flush();
+   if(mode==='new-probe'){
+    f.client.setIntentPending({},true);
+    const old=f.client.testConnection().catch(error=>error),retired=f.client.probe.id;
+    await flush();f.client.setVisible(false);assert.match((await old).message,/隐藏/);
+    f.client.setVisible(true);
+    opening=f.client.checkConnectionOnOpen().then(()=>{outcome='finished';});
+    assert.notEqual(f.client.probe.id,retired);await flush();refusal.resolve();await flush();
+   }else opening=f.client.checkConnectionOnOpen().then(()=>{outcome='finished';});
+   const probe=f.client.probe;await flush();
+   assert.equal(reads,2);assert.equal(timers.size,1);assert.equal(sent.at(-1).probeId,probe.id);
+   const [id,retry]=timers.entries().next().value;
+   if(mode==='source')relay.invalidate('game');
+   if(mode==='hidden')await relay.request({...peer,request:{command:'snapshot',runId,subscribe:false}});
+   if(mode==='peer')relay.connected({...peer,connection:'2',connectionRevision:2});
+   if(mode==='deadline')now=15100;
+   if(mode==='before-deadline'||mode==='delivery-deadline')now=15099;
+   assert.equal(retry.delay,250);timers.delete(id);retry.action();await flush();
+   refusal.resolve();await flush();recovery.resolve();await flush();
+   if(mode==='two-faults'){
+    assert.equal(timers.size,1);assert.equal(outcome,'pending');
+    const [nextId,next]=timers.entries().next().value;
+    assert.equal(next.delay,1000);timers.delete(nextId);next.action();await flush();
+   }
+   const row={mode:'refused-recovery-'+mode,reads,scheduled,outcome,ready:f.client.snapshot().snapshot?.ready,
+    verified:f.client.connectionVerified(runId),clientTimers:f.timers.size,requests:socket.sent.length,
+    replies:sent.map(m=>({revision:m.snapshot.revision,tagged:!!m.probeId,ready:m.snapshot.ready}))};
+   openingReadMeasurements.push(row);
+   if(['source','hidden','peer','unknown','refused-twice','deadline','delivery-deadline'].includes(mode)){
+    assert.equal(row.outcome,'pending');assert.equal(row.verified,false);
+    assert.equal(sent.filter(m=>m.probeId).length,mode==='refused-twice'?2:1,mode);
+    assert.equal(timers.size,0);assert.equal(scheduled,1);assert.equal(socket.sent.length,2);
+    if(mode==='hidden'||mode==='peer')assert.equal(reads,2);
+    continue;
+   }
+   assert.equal(outcome,'finished','refused probe stranded behind healthy recovery: '+JSON.stringify(row));
+   assert(row.ready&&row.verified);assert.equal(timers.size,0);assert.equal(f.timers.size,0);
+   const expectedReads=mode==='two-faults'?4:3;
+   assert.equal(reads,expectedReads);assert.equal(scheduled,expectedReads-2);assert.equal(socket.sent.length,mode==='new-probe'?3:2);
+   assert(socket.sent.every(m=>m.command==='snapshot'));assert.equal(f.sockets.length,1);
+   const recovered=sent.filter(m=>m.snapshot.ready&&m.snapshot.revision!==1);
+   assert.equal(recovered.length,2);assert(recovered.some(m=>!m.probeId));assert(recovered.some(m=>m.probeId===probe.id));
+  }finally{refusal.resolve();recovery.resolve();f.client.dispose();relay.dispose();await opening;await flush();assert.equal(timers.size,0);assert.equal(f.timers.size,0);}
+ }
+ for(const mode of ['subscription-live','subscription-expired']){
+  let now=100,reads=0,opening;
+  const f=fixture({now:()=>now}),runId='e'.repeat(32),peer={connection:'1',runId,connected:true};
+  f.bootstrap.runId=runId;f.client.setVisible(true);
+  const observed=[];
+  const unsubscribe=f.client.subscribe(state=>observed.push(state.snapshot?.revision));
+  const socket=f.sockets.at(-1),timers=new Map(),sent=[];
+  socket.readyState=1;
+  const relay=new ReadOnlyMirrorRelay({now:()=>now,observe:()=>()=>{},
+   read:async()=>{reads++;return {...f.snapshot(),provenance:{kind:'ymcc-native',pid:123}};},
+   schedule:(fn,delay)=>{timers.set(fn,delay);return fn;},cancel:fn=>timers.delete(fn),
+   reply:async(_connection,message)=>{
+    sent.push(message);
+    if(message.probeId){
+     await flush();now=15100;
+     socket.emit('message',message);return true;
+    }
+    if(sent.length===2)return true; // Hold a real ordinary reply in transit.
+    if(sent.length===3||sent.length===4)return false;
+    socket.emit('message',message);return true;
+   }
+  });
+  const request=()=>relay.request({...peer,request:{command:'snapshot',runId}});
+  const raw=socket.send.bind(socket);
+  socket.send=value=>{raw(value);void relay.request({...peer,request:JSON.parse(value)});};
+  try{
+   relay.connected(peer);socket.emit('open');await flush();
+   await request();
+   assert.equal(sent.length,2);
+   opening=f.client.checkConnectionOnOpen();
+   const ordinary=request();
+   if(mode==='subscription-live')socket.emit('message',sent[1]);
+   await ordinary;await flush();await opening;
+   assert.equal(sent.length,4);assert.equal(reads,2);
+   assert.equal(f.client.snapshot().snapshot.revision,1);
+   assert.equal(f.client.connectionVerified(runId),false);
+   assert.equal(timers.size,1);
+   const [[retry,delay]]=timers;timers.delete(retry);assert.equal(delay,250);
+   now+=delay;retry();await flush();
+   assert.equal(sent.length,5);assert.equal(sent[4].probeId,undefined);
+   const state=f.client.snapshot(),live=mode==='subscription-live';
+   assert.equal(state.connected,live);
+   assert.equal(state.snapshot?.revision,live?2:undefined);
+   assert.equal(observed.at(-1),live?2:undefined);
+   assert.equal(observed.filter(revision=>revision===2).length,live?1:0);
+   assert.equal(f.client.connectionVerified(runId),false,'ordinary delivery cannot certify a failed opening');
+   assert.equal(timers.size,0);assert.equal(reads,2);
+   assert(socket.sent.every(packet=>packet.command==='snapshot'));
+   console.log(JSON.stringify({mode,reads,connected:state.connected,revision:state.snapshot?.revision}));
+  }finally{unsubscribe();relay.dispose();f.client.dispose();await opening;assert.equal(f.timers.size,0);}
+ }
+ for(const mode of ['within','expired','queued','ordinary-first','ordinary-delivered','paused',
+   'probe-on-time','late-probe-first','late-probe-last']){
+  const f=fixture(),runId='c'.repeat(32),peer={connection:'1',runId,connected:true};
+  const probeId='probe:shared:1',sent=[],timers=new Map();
+  let now=100,reads=0;
+  const relay=new ReadOnlyMirrorRelay({now:()=>now,observe:()=>()=>{},
+   read:async()=>{reads++;return {...f.snapshot(),provenance:{kind:'ymcc-native',pid:123}};},
+   schedule:(fn,delay)=>{timers.set(fn,delay);return fn;},cancel:fn=>timers.delete(fn),
+   reply:async(_connection,message)=>{
+    sent.push(message);
+    if(message.probeId&&(mode==='probe-on-time'||mode.startsWith('late-probe-'))){
+     if(mode==='late-probe-last')await flush();
+     now=mode==='probe-on-time'?15099:15100;
+     return true;
+    }
+    if(message.probeId&&mode==='ordinary-first')await flush();
+    return mode==='ordinary-delivered'&&!message.probeId;
+   }
+  });
+  const request=extra=>relay.request({...peer,request:{command:'snapshot',runId,...extra}});
+  try{
+   relay.connected(peer);
+   await Promise.all([request({probeId}),request({})]);await flush();
+   assert.equal(reads,1);assert.equal(sent.length,2);
+   assert.equal(sent[0].snapshot.revision,sent[1].snapshot.revision);
+   if(mode==='probe-on-time'){assert.equal(timers.size,0);continue;}
+   assert.equal(timers.size,1,mode);
+   const [[run,delay]]=timers;
+   assert.equal(delay,250);timers.delete(run);
+   now=mode==='within'||mode==='queued'?15099:15100;
+   run();
+   if(mode==='queued')now=15100;
+   if(mode==='paused')await request({subscribe:false});
+   await flush();
+   const expected=mode==='within'?[probeId]:['ordinary-delivered','paused'].includes(mode)?[]:[undefined];
+   assert.deepEqual(sent.slice(2).map(packet=>packet.probeId),expected,'shared resend: '+mode);
+   assert.equal(reads,1);assert.equal(timers.size,0);
+  }finally{relay.dispose();f.client.dispose();}
+ }
+ for(const mode of ['within','expired','queued']){
+  const f=fixture(),runId='c'.repeat(32),peer={connection:'1',runId,connected:true};
+  let now=100,reads=0;
+  const sent=[],timers=new Map();
+  const relay=new ReadOnlyMirrorRelay({now:()=>now,observe:()=>()=>{},
+   read:async()=>{reads++;return {...f.snapshot(),provenance:{kind:'ymcc-native',pid:123}};},
+   schedule:(fn,delay)=>{timers.set(fn,delay);return fn;},cancel:fn=>timers.delete(fn),
+   reply:async(_connection,message)=>{sent.push(message.probeId);return !message.probeId;}
+  });
+  try{
+   relay.connected(peer);
+   await relay.request({...peer,request:{command:'snapshot',runId,probeId:'probe:expiry:1'}});
+   await flush();
+   assert.equal(timers.size,1);
+   const [[run,delay]]=timers;
+   assert.equal(delay,250);timers.delete(run);
+   const before=reads;
+   now=mode==='expired'?15100:15099;run();
+   if(mode==='queued')now=15100;
+   await flush();
+   assert.equal(sent.filter(Boolean).length,mode==='within'?2:1,'stable probe resend: '+mode);
+   assert.equal(reads,before);assert.equal(timers.size,0);
+  }finally{relay.dispose();f.client.dispose();}
+ }
+ for(const order of ['old-last','old-first','old-after-retry','current-delivered','current-unknown','automatic']){
+  const f=fixture(),runId='b'.repeat(32),peer={connection:'1',runId,connected:true};f.bootstrap.runId=runId;
+  const held=Promise.withResolvers(),retired=Promise.withResolvers(),timers=new Map(),sent=[],owner={};
+  let reads=0,scheduled=0,oldId,currentId,old,current,outcome='pending';
+  f.client.setVisible(true);const socket=f.sockets.at(-1);socket.readyState=1;
+  const relay=new ReadOnlyMirrorRelay({
+   read:async()=>{
+    if(++reads===2)await held.promise;
+    const {runId:_,revision,...view}=f.snapshot();return {...view,provenance:{kind:'ymcc-native',pid:123}};
+   },observe:()=>()=>{},schedule:(action,delay)=>{timers.set(++scheduled,{action,delay});return scheduled;},cancel:id=>timers.delete(id),
+   reply:async(_connection,message)=>{
+    if(message.probeId){
+     sent.push(structuredClone(message));
+     if(message.probeId===oldId){if(order!=='old-first')await retired.promise;return false;}
+     if(message.probeId===currentId&&sent.filter(m=>m.probeId===currentId).length===1){
+      if(order==='current-unknown')throw Error('send outcome unavailable');
+      if(order!=='current-delivered')return false;
+     }
+    }
+    socket.emit('message',message);return true;
+   }});
+  const raw=socket.send.bind(socket);socket.send=value=>{raw(value);void relay.request({...peer,request:JSON.parse(value)});};
+  try{
+   relay.connected(peer);socket.emit('open');await flush();
+   // An existing delayed user intent retains the subscription across a fast close/open.
+   f.client.setIntentPending(owner,true);
+   old=f.client.testConnection().catch(error=>error);oldId=f.client.probe.id;await flush();
+   assert.equal(reads,2);f.client.setVisible(false);assert.match((await old).message,/隐藏/);
+   f.client.setVisible(true);
+   current=(order==='automatic'?f.client.checkConnectionOnOpen():f.client.testConnection()).then(
+    result=>{outcome='resolved';return result;},error=>{outcome='rejected';return error;});
+   currentId=f.client.probe.id;assert.notEqual(currentId,oldId);
+   held.resolve();await flush();
+   assert.equal(sent.length,2);assert.equal(sent[0].snapshot.revision,sent[1].snapshot.revision);
+   const readsBefore=reads,requestsBefore=socket.sent.length;
+   if(order!=='old-after-retry'){retired.resolve();await flush();}
+   const retryNeeded=!['current-delivered','current-unknown'].includes(order);
+   assert.equal(timers.size,Number(retryNeeded),order+': retired refusal cannot create retry debt');
+   if(retryNeeded){
+    const [id,retry]=timers.entries().next().value;
+    assert.equal(retry.delay,250);timers.delete(id);retry.action();await flush();
+    const row={order,oldId,currentId,resent:sent.at(-1).probeId,reads,outcome};
+    console.log(JSON.stringify({reopenDelivery:row}));
+    assert.equal(row.resent,currentId,order+': only the live opening owns the resend');
+    assert.deepEqual(sent.at(-1),sent.find(m=>m.probeId===currentId));
+   }
+   retired.resolve();await flush();
+   assert.equal(outcome,order==='current-unknown'?'pending':'resolved');
+   assert.equal(timers.size,0);assert.equal(scheduled,Number(retryNeeded));
+   assert.equal(f.sockets.length,1);assert.equal(socket.closed,false);
+   assert.equal(reads,readsBefore);assert.equal(socket.sent.length,requestsBefore);
+   assert(socket.sent.every(message=>message.command==='snapshot'));
+  }finally{held.resolve();retired.resolve();f.client.dispose();relay.dispose();await current;await old;await flush();assert.equal(timers.size,0);assert.equal(f.timers.size,0);}
+ }
  for(const mode of ['ordinary','probe','persistent','hidden','source','peer','ambiguous']){
   const f=fixture(),run='b'.repeat(32),peer={connection:'1',runId:run,connected:true};f.bootstrap.runId=run;
   const timers=new Map(),sent=[];let timerId=0,reads=0,generation=1,refusals=mode==='probe'?0:mode==='persistent'?2:1,probe;
@@ -815,6 +1101,71 @@ async function verifySnapshotDeliveryRefusal(){
  }
 }
 
+async function verifyQamProbeRenderCost(){
+ const rows=[];
+ for(const mode of ['opening','retry-copy','timeout','close','same-revision-change','fan-disabled','action-revoked','lamp-change','push-burst']){
+  const f=fixture(),socket=f.connect();socket.readyState=1;
+  const client=f.client,panels=[[],[]],full=[],fans=[],tdp=[],stops=[];
+  let clones=0,started=false;
+  const snapshot=client.snapshot.bind(client);
+  client.snapshot=(...args)=>{if(started)++clones;return snapshot(...args);};
+  try{
+   for(const panel of panels)stops.push(client.subscribe(state=>{if(started)panel.push(state);},{skipProbeStatus:true}));
+   stops.push(client.subscribe(state=>{if(started)full.push(state.connectionTest?.pending);}));
+   stops.push(client.subscribeFanIntent(state=>{if(started)fans.push(state);},()=>true));
+   stops.push(client.subscribePerformanceIntent(view=>{if(started)tdp.push(view);},()=>true));
+   started=true;
+   const result=mode==='opening'?client.checkConnectionOnOpen():client.testConnection().catch(error=>error);
+   const {id}=client.probe;
+   const send=(view,probeId)=>socket.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot:view});
+   const view={...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123},
+    actions:{fan:true,game:true},losslessProgram:{known:true,running:false}};
+   view.fan.choices[0].disabled=false;
+   if(mode==='timeout')f.fireDelay(15000);
+   else if(mode==='close'){client.setPassiveDemand('hud',true);client.setVisible(false);}
+   else{
+    if(mode!=='opening')send(view);
+    if(mode==='push-burst'){
+     const sent=socket.sent.length,timer=client.probe.timer;
+     for(let n=0;n<20;n++)send(view);
+     assert.equal(client.probe.id,id);assert.equal(client.probe.timer,timer);
+     assert.equal(socket.sent.length,sent);
+     assert.deepEqual([...panels.map(p=>p.length),fans.length,tdp.length],[1,1,1,1]);
+     view.actions.fan=false;send(view);
+     assert.equal(fans.at(-1).snapshot.actions.fan,false);
+     assert.equal(client.probe.id,id);
+    }
+    if(mode==='same-revision-change'){
+     view.game.identity='app:481:pid202:birthC';view.fan.canToggle=false;view.ready=false;
+    }
+    if(mode==='fan-disabled')view.fan.choices[0].disabled=true;
+    if(mode==='action-revoked')view.actions.fan=false;
+    if(mode==='lamp-change')view.losslessProgram.running=true;
+    send(view,id);
+   }
+   await result;
+   const row={mode:'qam-probe-render-'+mode,clones,panels:panels.map(p=>p.length),fan:fans.length,tdp:tdp.length,full};
+   rows.push(row);openingReadMeasurements.push(row);
+   assert.equal(full[0],true);assert.equal(full.at(-1),false);
+   assert.equal(clones,full.length+panels[0].length+panels[1].length);
+   if(mode==='same-revision-change'){
+    assert.equal(panels[0].at(-1).snapshot.game.identity,view.game.identity);
+    assert.equal(panels[0].at(-1).snapshot.ready,false);assert.equal(tdp.at(-1),null);
+    assert.equal(fans.at(-1).snapshot.game.identity,view.game.identity);
+   }
+   if(mode==='close')assert.equal(panels[0].at(-1).snapshot,null);
+   if(mode==='opening')assert.equal(client.connectionVerified('run-1'),true);
+   if(mode==='retry-copy')assert.equal(client.snapshot().connectionTest.pending,false);
+   if(mode==='fan-disabled')assert.equal(fans.at(-1).snapshot.fan.choices[0].disabled,true);
+   if(mode==='action-revoked')assert.equal(fans.at(-1).snapshot.actions.fan,false);
+   if(mode==='lamp-change')assert.equal(panels[0].at(-1).snapshot.losslessProgram.running,true);
+  }finally{for(const stop of stops)stop();client.dispose();assert.equal(f.timers.size,0);}
+ }
+ for(const [i,changes] of [1,1,0,1,2,2,2,2,2].entries()){
+  const row=rows[i];
+  assert.deepEqual([...row.panels,row.fan,row.tdp],Array(4).fill(changes),'unnecessary probe publication: '+JSON.stringify(rows));
+ }
+}
 async function verifyClientDiagnostic(){
  // A source notification can run after the read settles but before its reply
  // is sent. The active nonce must wait for the replacement owner's state.
@@ -854,18 +1205,23 @@ async function verifyClientDiagnostic(){
  }
  // A temporary view derived from a previous healthy cache is not a fresh
  // native reply. Join the actual relay and client to check the wire contract.
- {
+ for(const nativeFirst of [false,true]){
   const {load}=await import('./fixtures/decky_game_memory_store.mjs');
   const {ReadOnlyMirrorRelay}=load(fs.readFileSync(path.join(root,'src/bridge/deckyMirrorRelay.ts'),'utf8'),{'../../decky-plugin/src/steamRunningContext':contextModule.exports});
   const f=fixture(),run='a'.repeat(32),peer={connection:'1',runId:run,connected:true};f.bootstrap.runId=run;
   f.client.setVisible(true);const socket=f.sockets.at(-1);socket.readyState=1;
-  let churn=0,reads=0,outcome='pending',probeResult;
+  let churn=0,reads=0,outcome='pending',probeResult,held;
   const pending=[],delivered=[];
   const relay=new ReadOnlyMirrorRelay({read:async()=>{
    reads++;if(churn>0){churn--;relay.invalidate('power');}
    const {runId,revision,...view}=f.snapshot(reads);return {...view,provenance:{kind:'ymcc-native',pid:123}};
   },observe:()=>()=>{},schedule:f.client.deps.schedule,cancel:f.client.deps.cancel,
-   reply:async(_connection,message)=>{delivered.push(structuredClone(message));socket.emit('message',message);return true;}});
+   reply:async(_connection,message)=>{
+    delivered.push(structuredClone(message));
+    if(nativeFirst&&message.probeId&&message.snapshot.provenance?.kind==='unconfirmed')held=structuredClone(message);
+    else socket.emit('message',message);
+    return true;
+   }});
   relay.connected(peer);const originalSend=socket.send.bind(socket);
   socket.send=raw=>{originalSend(raw);pending.push(relay.request({...peer,request:JSON.parse(raw)}));};
   const flush=async()=>{await Promise.all(pending);await new Promise(resolve=>setImmediate(resolve));};
@@ -876,21 +1232,89 @@ async function verifyClientDiagnostic(){
    const probe=f.client.probe;assert(probe);const timer=probe.timer;
    await flush();
    const temporary=delivered.find(message=>message.probeId===probe.id)?.snapshot;
-   const row={mode:'cached-deferred-connection-proof',readsBeforeRecovery:reads,temporaryReady:temporary?.ready,
+   const row={mode:'cached-deferred-connection-proof',nativeFirst,readsBeforeRecovery:reads,temporaryReady:temporary?.ready,
     temporaryProvenance:temporary?.provenance?.kind??'absent',outcomeBeforeRecovery:outcome,
     sameProbe:f.client.probe===probe&&f.client.probe.timer===timer,wireRequests:socket.sent.length};
    openingReadMeasurements.push(row);
    assert(temporary);assert.equal(temporary.ready,false);assert.equal(reads,4);
    assert.notEqual(temporary.provenance?.kind,'ymcc-native','Deferred view must not borrow proof from the previous healthy cache');
    assert.equal(outcome,'pending');assert.equal(row.sameProbe,true);assert.equal(row.wireRequests,2);
+   row.beforeRecovery=delivered.map(m=>({revision:m.snapshot.revision,tagged:!!m.probeId,kind:m.snapshot.provenance?.kind}));
+   if(nativeFirst)assert(delivered.some(m=>!m.probeId&&m.snapshot.revision===temporary.revision&&
+     m.snapshot.provenance?.kind==='unconfirmed'),'ordinary deferred twin missing: '+JSON.stringify(row));
    assert.deepEqual([...f.timers.values()].map(value=>value.delay).sort((a,b)=>a-b),[250,15000]);
    f.fireDelay(250);await flush();
+   if(nativeFirst){
+    const current=f.client.snapshot().snapshot;
+    assert.equal(current.provenance.kind,'ymcc-native');assert(current.revision>temporary.revision);
+    assert(held&&held.probeId===probe.id);assert.equal(outcome,'pending','native push alone cannot finish the probe');
+    socket.emit('message',held);await flush();
+    Object.assign(row,{current:current.revision,deferred:temporary.revision,afterHeld:outcome,remainingTimers:f.timers.size});
+    assert.equal(outcome,'success','fresh native state preceded the deferred receipt: '+JSON.stringify(row));
+    assert.equal(f.client.snapshot().snapshot.revision,current.revision);
+   }
    assert.equal((await probeResult).pid,123);assert.equal(reads,5);assert.equal(f.timers.size,0);
    assert.equal(f.client.snapshot().snapshot.ready,true);assert.equal(socket.sent.length,2);
    assert.equal(f.sockets.length,1);assert.equal(socket.closed,false);
    assert(socket.sent.every(packet=>packet.command==='snapshot'));
    Object.assign(row,{readsAfterRecovery:reads,outcomeAfterRecovery:outcome,remainingTimers:f.timers.size});
   }finally{f.client.dispose();relay.dispose();if(probeResult)await probeResult;await flush();assert.equal(f.timers.size,0);}
+ }
+ {
+  const f=fixture(),completed=[];
+  f.bootstrap.wallpaperProtocol=1;
+  f.client.deps.connectionCheckCompleted=()=>completed.push(f.client.connectionVerified('run-1'));
+  let opening;
+  try{
+   const s=f.connect();s.readyState=1;f.client.setPassiveDemand('wallpaper',true);
+   assert(f.client.sendWallpaper('wallpaper.context',{contextSeq:12,appId:'480',visible:true}));
+   const wallpaper=f.client.wallpaperDeadline;
+   opening=f.client.checkConnectionOnOpen();
+   const probe=f.client.probe,readCount=s.sent.length;
+   const reply={type:'snapshot',runId:'run-1',snapshot:{...f.snapshot(2),ready:false,provenance:{kind:'unconfirmed'}}};
+   s.emit('message',reply);
+   s.emit('message',{type:'snapshot',runId:'run-1',snapshot:{...f.snapshot(3),provenance:{kind:'ymcc-native',pid:222}}});
+   assert.equal(f.client.connectionVerified('run-1'),false);
+   s.emit('message',{...reply,probeId:probe.id});
+   assert.equal(f.client.probe,null);assert.equal(await opening,true);assert.deepEqual(completed,[true]);
+   assert.equal(f.client.wallpaperDeadline,wallpaper);assert.equal(wallpaper.proven,false);
+   assert.equal(f.timers.size,1);assert(f.timers.has(wallpaper.timer));
+   s.emit('message',{type:'wallpaper-context-accepted',runId:'run-1',contextSeq:12,appId:'480'});
+   assert.equal(f.timers.size,0);assert.equal(s.sent.length,readCount);
+   openingReadMeasurements.push({mode:'reordered-opening-preserves-wallpaper-lease',completed,proven:wallpaper.proven,remainingTimers:f.timers.size});
+  }finally{f.client.dispose();if(opening)await opening;assert.equal(f.timers.size,0);}
+ }
+ for(const boundary of ['missing','cached','before-send','other-copy','copy-generation','copy-game','current-generation','current-game','deadline']){
+  let now=0,settled='pending',done;
+  const f=fixture({now:()=>now}),s=f.connect();s.readyState=1;
+  const emit=(snapshot,probeId)=>s.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot});
+  const deferred={...f.snapshot(2),ready:false,provenance:{kind:'unconfirmed'}};
+  const other={...deferred.game,identity:'app:481:pid201:birthB'};
+  try{
+   if(boundary==='cached')emit(deferred);
+   if(boundary==='before-send')f.client.deps.steam=()=>{emit(deferred);return{availability:'unavailable'};};
+   done=f.client.testConnection().then(value=>{settled='success';return value;},error=>{settled='rejected';return error;});
+   const probe=f.client.probe,requests=s.sent.length;
+   if(!['missing','cached','before-send'].includes(boundary)){
+    emit({...deferred,...(boundary==='other-copy'?{revision:3}:{}),
+      ...(boundary==='copy-generation'?{generation:2}:{}),...(boundary==='copy-game'?{game:other}:{})});
+   }
+   const native={...f.snapshot(4),provenance:{kind:'ymcc-native',pid:222},
+    ...(boundary==='current-generation'?{generation:2}:{}),...(boundary==='current-game'?{game:other}:{})};
+   emit(native);
+   if(boundary==='deadline')now=15000;
+   emit(deferred,probe.id);await Promise.resolve();
+   openingReadMeasurements.push({mode:'deferred-proof-boundary',boundary,settled,timers:f.timers.size});
+   assert.equal(f.client.snapshot().snapshot.revision,4);
+   if(boundary==='deadline'){
+    assert.equal(settled,'rejected');assert.match((await done).message,/15 秒/);
+   }else{
+    assert.equal(settled,'pending','unrelated deferred copy completed the probe: '+boundary);
+    assert.equal(f.client.probe,probe);assert(f.timers.has(probe.timer));
+    emit({...native,revision:5});assert.equal((await done).revision,5);
+   }
+   assert.equal(f.timers.size,0);assert.equal(s.sent.length,requests);
+  }finally{f.client.dispose();if(done)await done;assert.equal(f.timers.size,0);}
  }
  for(const noise of ['previous-tag','unconfirmed-push']){
   const f=fixture(),s=f.connect();s.readyState=1;
@@ -1225,6 +1649,62 @@ async function verifyOpeningDeadlineObservation(){
  try{const socket=ack.connect();socket.readyState=1;const checking=ack.client.checkConnectionOnOpen();const probeId=ack.client.probe.id;socket.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot:{...ack.snapshot(2),ready:false,provenance:{kind:'ymcc-native',pid:1234}}});time=20000;assert.equal(ack.client.connectionReady('run-1'),true,'An already correlated native reply retains original transport proof even before the promise finally runs');await checking;assert.equal(ack.client.connectionChecking('run-1'),false);}finally{ack.client.dispose();}
 }
 async function verifyCancelledProbeSetupOwnership(){
+ for(const edge of ['reopen','new-probe','retained-intent','another-panel']){
+  let now=0,reopened=false,newProbe;
+  const f=fixture({now:()=>now}),other={};f.bootstrap.hudProtocol=1;
+  const socket=f.connect();socket.readyState=1;f.client.setPassiveDemand('hud',true);
+  const send=(revision,probeId)=>socket.emit('message',{type:'snapshot',runId:f.bootstrap.runId,probeId,
+   snapshot:{...f.snapshot(revision),provenance:{kind:'ymcc-native',pid:123}}});
+  send(2);
+  if(edge==='retained-intent')f.client.setIntentPending(other,true);
+  if(edge==='another-panel')f.client.setVisible(true,other);
+  const previous=f.client.testConnection().catch(error=>error),oldId=f.client.probe.id;
+  const deadline=f.client.snapshotDeadline,oldTimer=f.timers.get(deadline.timer);
+  const off=f.client.subscribe(state=>{
+   if(reopened||state.connectionTest?.pending!==false||edge==='another-panel')return;
+   reopened=true;f.client.setVisible(true);
+   if(edge==='new-probe')newProbe=f.client.testConnection().catch(error=>error);
+  });
+  try{
+   now=14999;f.client.setVisible(false);
+   const next=f.client.snapshotDeadline;
+   const row={edge,reopened,remaining:next?.expiresAt-now,view:f.client.snapshot().snapshot?.revision??null};
+   console.log(JSON.stringify({probeCloseReopen:row}));
+   if(edge==='another-panel'||edge==='retained-intent'){
+    assert.equal(next,deadline,'continuous demand cannot renew an outstanding read');
+    assert.equal(row.view,2);send(3,edge==='another-panel'?oldId:undefined);
+    await previous;assert.equal(f.timers.size,0);continue;
+   }
+   assert.match((await previous).message,/隐藏/);
+   assert.equal(row.remaining,15000,'reentered demand cannot inherit the retired probe deadline');
+   assert.equal(row.view,null,'reopened panel cannot reuse retired control data');
+   assert.equal(f.timers.has(deadline.timer),false);
+   now=15000;oldTimer.action();send(3,oldId);
+   assert.equal(socket.closed,false);assert.equal(f.client.snapshotDeadline,next);
+   assert.equal(f.client.snapshot().snapshot,null);
+   send(4,f.client.probe?.id);
+   if(newProbe)assert.equal((await newProbe).revision,4);
+   assert.equal(f.client.snapshot().snapshot.revision,4);
+   assert.equal(f.sockets.length,1);assert.equal(f.timers.size,0);
+   assert(socket.sent.every(packet=>packet.command==='snapshot'));
+  }finally{off();f.client.dispose();await previous;await newProbe;assert.equal(f.timers.size,0);}
+ }
+ {
+  const f=fixture(),socket=f.connect();socket.readyState=1;f.client.setPassiveDemand('connection',true);
+  const send=socket.send.bind(socket);
+  socket.send=raw=>{
+   send(raw);
+   if(JSON.parse(raw).subscribe===false){
+    f.client.setVisible(true);
+    socket.emit('message',{type:'snapshot',runId:f.bootstrap.runId,snapshot:f.snapshot(3)});
+   }
+  };
+  try{
+   f.client.setVisible(false);
+   assert.equal(f.client.snapshot().snapshot?.revision,3,'old pause cannot erase the synchronous successor reply');
+   assert.equal(f.timers.size,0);assert.equal(f.sockets.length,1);
+  }finally{f.client.dispose();}
+ }
  for(const replacement of ['same-run','new-run']){
   const f=fixture();let once=false,current=null,currentOpening=null,currentRequest=null,active=false;
   try{
@@ -1777,13 +2257,15 @@ async function verifyHudPreferencesReady(){
  const {createSteamHudRelay}=load(source('steamHudRelay.ts'),{'./monitorHudProtocol':protocol,'./monitorHudModel':model,'./monitorHudWire':load(source('monitorHudWire.ts'))});
  const {ReadOnlyMirrorRelay}=load(source('deckyMirrorRelay.ts'),{'../../decky-plugin/src/steamRunningContext':contextModule.exports});
  const run='a'.repeat(32),peer={connection:'1',runId:run,connected:true};
- for(const mode of ['visible','pending','hidden']){
+ for(const mode of ['visible','pending','hidden','opening-probe']){
+  const probing=mode==='opening-probe',pending=probing||mode==='pending';
   const f=fixture(),tasks=[],extras=[];let reads=0,release;
   const held=new Promise(resolve=>release=resolve);
   f.bootstrap.runId=run;f.bootstrap.hudProtocol=1;f.client.setPassiveDemand('hud',true);
+  if(probing)f.client.setPassiveDemand('connection',true);
   const socket=f.sockets[0];socket.readyState=1;
   const mirror=new ReadOnlyMirrorRelay({read:async()=>{
-    if(++reads===1&&mode==='pending')await held;
+    if(++reads===1&&pending)await held;
     const {runId,revision,...snapshot}=f.snapshot(reads);return {...snapshot,provenance:{kind:'ymcc-native',pid:123}};
    },observe:()=>()=>{},snapshotDemand:()=>{},reply:async(_id,message)=>{socket.emit('message',message);return true;},schedule:()=>assert.fail('No recovery timer while healthy')});
   const unexpected=()=>assert.fail('HUD hello cannot acquire a sample or timer');
@@ -1792,14 +2274,14 @@ async function verifyHudPreferencesReady(){
   const send=socket.send.bind(socket);
   socket.send=raw=>{send(raw);const request=JSON.parse(raw);assert.equal(request.command,'snapshot');tasks.push(mirror.request({...peer,request}));};
   try{
-   mirror.connected(peer);if(mode!=='hidden')f.client.setVisible(true);socket.emit('open');
-   if(mode!=='pending')await Promise.all(tasks);
+   mirror.connected(peer);if(mode!=='hidden'&&!probing)f.client.setVisible(true);socket.emit('open');
+   if(!pending)await Promise.all(tasks);
    const initial=socket.sent.length;hud.connected(peer);
    assert.equal(socket.sent.length,initial+1,'An unmarked peer hello must still restore or explicitly pause demand');
    assert.equal(socket.sent.at(-1).requestSource,'hud-peer-ready');
    assert.deepEqual(extras.at(-1),{type:'hud-ready',protocol:1,runId:run});
    if(mode==='hidden')assert.equal(socket.sent.at(-1).subscribe,false);
-   if(mode!=='pending')await Promise.all(tasks);
+   if(!pending)await Promise.all(tasks);
    const requests=socket.sent.length,readsBefore=reads,timers=[...f.timers.keys()];
    hud.preferencesReady();
    assert.deepEqual(extras.at(-1),{type:'hud-ready',protocol:1,runId:run,snapshotRefresh:false},'The original HUD subscriber gets the actual preferences hello');
@@ -1807,6 +2289,18 @@ async function verifyHudPreferencesReady(){
    assert.equal(socket.sent.length,requests,'A preferences-only hello cannot resend a sidebar snapshot or pause');
    assert.equal(reads,readsBefore);assert.deepEqual([...f.timers.keys()],timers);
    release();await Promise.all(tasks);
+   if(pending){
+    assert.deepEqual(socket.sent.slice(0,2).map(m=>m.requestSource),[probing?'socket-open-probe':'socket-open','hud-peer-ready']);
+    assert.equal(typeof socket.sent[0].probeId==='string',probing);
+    assert.equal(socket.sent[0].probeId,socket.sent[1].probeId);
+    assert.equal(reads,1,'HUD hello joins the pending opening read');
+   }
+   if(probing){
+    assert.deepEqual(socket.sent.map(m=>m.requestSource),['socket-open-probe','hud-peer-ready','demand-stop']);
+    assert.equal(socket.sent.at(-1).subscribe,false);
+   }
+   openingReadMeasurements.push({mode:'hud-opening-'+(probing?'probe':mode),reads,requests:socket.sent.length,
+    sources:socket.sent.map(m=>m.requestSource)});
    assert.equal(f.client.connectionVerified(run),mode!=='hidden');assert.equal(f.timers.size,0);
   }finally{release();off();f.client.dispose();hud.dispose();mirror.dispose();await Promise.allSettled(tasks);assert.equal(f.timers.size,0);}
  }
@@ -2084,6 +2578,60 @@ await check('Steam observation cannot send a snapshot on a replaced binding',asy
   assert.equal(f.client.snapshot().snapshot.revision,2);assert.equal(f.timers.size,0);
  }finally{f.client.dispose();}
 });
+await check('a new QAM opening does not wait for a probe on a retired binding',async()=>{
+ for(const revoked of [false,true]){
+  const f=fixture();
+  try{
+   const old=f.connect();old.readyState=1;
+   const first=f.client.checkConnectionOnOpen(),oldRequest=old.sent.at(-1);
+   assert(oldRequest.probeId);assert.equal(await f.client.checkConnectionOnOpen(),false);
+   const before=old.sent.length,runId=f.bootstrap.runId;
+   f.nativeWindow.__YMCC_DECKY_MIRROR__={...f.bootstrap,token:'NEW-BINDING',...(revoked?{revoked:true}:{})};
+   const second=f.client.checkConnectionOnOpen();
+   assert.equal(old.closed,true,'A new opening must retire the old probe without waiting for its timeout');
+   assert.equal(old.sent.length,before);assert.equal(f.sockets.length,revoked?1:2);
+   assert.equal(await first,true);
+   if(revoked){assert.equal(await second,false);assert.equal(f.client.connectionVerified(runId),false);}
+   else{
+    const active=f.sockets[1];active.readyState=1;active.emit('open');
+    assert.equal(active.sent.length,1);const request=active.sent[0];
+    assert(request.probeId);assert.notEqual(request.probeId,oldRequest.probeId);
+    const response=(peer,probeId)=>peer.emit('message',{type:'snapshot',runId,probeId,
+     snapshot:{...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}}});
+    response(old,oldRequest.probeId);assert.equal(f.client.connectionVerified(runId),false);
+    response(active,request.probeId);assert.equal(await second,true);
+    assert.equal(f.client.connectionVerified(runId),true);
+    f.client.bootstrapChanged();assert.equal(f.sockets.length,2);
+   }
+   assert.equal(f.timers.size,0);
+   assert(f.sockets.flatMap(s=>s.sent).every(m=>m.command==='snapshot'));
+  }finally{f.client.dispose();}
+ }
+});
+await check('opening a hidden sidebar reconciles a silently replaced binding or OFF',()=>{
+ for(const revoked of [false,true]){
+  const f=fixture();
+  try{
+   f.client.setPassiveVisible(true);
+   const old=f.sockets[0];old.emit('open');
+   const before=old.sent.length;
+   assert.equal(f.timers.size,0,'A healthy hidden transport does not poll');
+   f.nativeWindow.__YMCC_DECKY_MIRROR__={...f.bootstrap,token:'NEW-BINDING',...(revoked?{revoked:true}:{})};
+   f.client.setVisible(true);
+   assert.equal(old.sent.length,before,'Do not send demand to the old peer');
+   assert.equal(old.closed,true,'Reopening must retire the old peer without a bootstrap event');
+   assert.equal(f.sockets.length,revoked?1:2);
+   if(!revoked){
+    const current=f.sockets[1];current.emit('open');
+    assert.deepEqual(current.sent.map(m=>[m.command,m.requestSource]),[['snapshot','socket-open']]);
+    current.emit('message',{type:'snapshot',runId:f.bootstrap.runId,snapshot:f.snapshot(2)});
+    assert.equal(f.client.snapshot().snapshot.revision,2);
+    f.client.bootstrapChanged();assert.equal(f.sockets.length,2,'Late notification must not duplicate transport');
+   }
+   assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();}
+ }
+});
 await check('an old snapshot deadline follows a published binding instead of reporting an outage',()=>{
  const f=fixture();
  try{
@@ -2310,7 +2858,36 @@ await check('a queued opening cannot follow a silently replaced or revoked retry
 });
 await check('hide cancels queued reconnect',()=>{const f=fixture();const s=f.connect();s.close();f.client.setVisible(false);assert.equal(f.timers.size,0);assert.equal(f.sockets.length,1);});
 await check('power not ready rejects changes without send',async()=>{const f=fixture();const s=f.connect();const snap=f.snapshot(2);snap.ready=false;s.emit('message',{type:'snapshot',runId:'run-1',snapshot:snap});await assert.rejects(f.client.mutate('fan.setEnabled',{enabled:true}),/当前不可操作/);assert.equal(s.sent.length,1);f.client.dispose();});
-await check('fan requests do not include game identity',async()=>{const f=fixture();const s=f.connect();const p=f.client.mutate('fan.setPreset',{preset:'soft'});const req=s.sent.at(-1);assert.equal(req.identity,undefined);s.emit('message',{type:'reply',runId:'run-1',id:req.id,ok:true});await p;f.client.dispose();});
+await check('fan requests do not include game identity',async()=>{
+ const f=fixture(),s=f.connect();
+ const p=f.client.mutate('fan.setPreset',{preset:'soft'});const req=s.sent.at(-1);
+ assert.equal(req.identity,undefined);s.emit('message',{type:'reply',runId:'run-1',id:req.id,ok:true});await p;
+ const initial=f.snapshot(2),seen=[];
+ initial.ready=false;initial.actions={fan:true,game:false};initial.fan.canToggle=true;
+ const send=()=>s.emit('message',{type:'snapshot',runId:'run-1',snapshot:initial});
+ const stopFirst=f.client.subscribeFanIntent(({snapshot})=>{
+  if(snapshot?.actions){snapshot.actions.fan=false;snapshot.fan.choices[0].disabled=true;snapshot.game.identity='other';}
+ },()=>true);
+ const stopSecond=f.client.subscribeFanIntent(state=>seen.push(state),()=>true);
+ try{
+  send();
+  const current=seen.at(-1).snapshot;
+  assert.equal(current.actions.fan,true);
+  assert.equal(current.fan.choices[0].disabled,undefined);
+  assert.equal(current.game.identity,initial.game.identity);
+  assert.deepEqual(Object.keys(current.game),['identity']);
+  assert.deepEqual(Object.keys(current).sort(),['actions','fan','game','generation','revision','runId']);
+  const direct=f.client.fanIntentState();direct.snapshot.fan.preset='changed';
+  assert.equal(f.client.snapshot().snapshot.fan.preset,'soft');
+  const write=f.client.mutate('fan.setChoice',{choice:'soft'},current),request=s.sent.at(-1);
+  assert.equal(request.command,'fan.setChoice');assert.equal(request.identity,undefined);
+  assert.equal(seen.at(-1).busy,true);
+  s.emit('message',{type:'reply',runId:'run-1',id:request.id,ok:true});await write;
+  assert.equal(seen.at(-1).busy,false);
+  stopSecond();const count=seen.length;
+  initial.revision++;send();assert.equal(seen.length,count);
+ }finally{stopFirst();stopSecond();f.client.dispose();assert.equal(f.timers.size,0);}
+});
 await check(lateBootstrapCase,async()=>{const f=fixture({boot:false});f.client.setVisible(true);assert.equal(f.sockets.length,0);assert.equal(f.timers.size,1);const late=[...f.timers.values()][0].action;f.makeBootstrapAvailable();f.client.bootstrapChanged();assert.equal(f.sockets.length,1);assert.equal(f.timers.size,1);late();assert.equal(f.sockets.length,1);const socket=f.sockets[0];socket.emit('open');socket.emit('message',{type:'snapshot',runId:f.bootstrap.runId,snapshot:f.snapshot()});assert.equal(f.timers.size,0);f.client.dispose();
  for(const entry of ['sidebar','qam'])for(const edge of ['new-run','revoked']){
   const shared=fixture(),{client,sockets,timers,nativeWindow,bootstrap}=shared;
@@ -2344,6 +2921,27 @@ await check('connection owns immutable bootstrap identity, not mutable global ob
 await check('port zero and out-of-range bootstrap are rejected',()=>{for(const port of [0,65536,99999])verifyRejectedVisibleBinding(`ws://127.0.0.1:${port}/mirror`);});
 await check('Steam runtime ID getter runs once per demand, not per render or timer',()=>{let calls=0;const f=fixture({steam:()=>{calls++;return {availability:'observed',appId:'480',runningCount:1};}});const socket=f.connect();assert.equal(calls,1);assert.equal(socket.sent[0].steam.appId,'480');assert.equal(f.timers.size,0);f.client.setVisible(true);assert.equal(calls,1);f.client.dispose();});
 await check('Steam runtime getter failure cannot prevent Fan snapshot connection',()=>{const f=fixture({steam:()=>{throw new Error('Steam API changed');}});const socket=f.connect();assert.equal(socket.sent[0].steam.availability,'unavailable');assert.equal(f.client.snapshot().connected,true);f.client.dispose();});
+await check('an outer snapshot cannot borrow a new QAM nonce from the Steam getter',async()=>{
+ let reenter=false,opening;
+ const f=fixture({steam:()=>{
+  if(!reenter)return {availability:'observed',appId:'480',runningCount:1};
+  reenter=false;opening=f.client.checkConnectionOnOpen();
+  return {availability:'observed',appId:'481',runningCount:1};
+ }});
+ try{
+  f.client.setPassiveDemand('hud',true);
+  const s=f.connect();s.readyState=1;f.client.setVisible(false);
+  const start=s.sent.length;
+  reenter=true;f.client.setVisible(true);
+  const requests=s.sent.slice(start);assert.equal(requests.length,1);
+  const [request]=requests;assert(request.probeId);assert.equal(request.steam.appId,'480');
+  assert.equal(request.requestSource,'connection-probe');
+  s.emit('message',{type:'snapshot',runId:'run-1',probeId:request.probeId,
+   snapshot:{...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}}});
+  assert.equal(await opening,true);assert.equal(f.client.connectionVerified('run-1'),true);
+  assert.equal(f.timers.size,0);assert.equal(s.sent.length,start+1);
+ }finally{f.client.dispose();if(opening)await opening;}
+});
 await check('hiding from the Steam getter cannot restart paused snapshot demand',()=>{for(const reopen of [false,true]){
  let hide=false;
  const f=fixture({steam:()=>{
@@ -2384,6 +2982,45 @@ await check(tdpReceiptCase,async()=>{
     {key:'tdp',label:'TDP',kind:'slider',enabled:true,value:20,min:5,max:30,step:1},
     {key:'bias',label:'Bias',kind:'slider',enabled:true,value:50,min:0,max:100,step:5}]};
    s.emit('message',{type:'snapshot',runId:'run-1',snapshot:snap});
+   if(mode==='write-ack'){
+    const isolated=[];
+    const subscribe=()=>f.client.subscribePerformanceIntent(view=>isolated.push(view),()=>true);
+    const first=subscribe(),second=subscribe();
+    try{
+     const direct=f.client.performanceIntentSnapshot();
+     const readA=f.client.createPerformanceQueueReader(),readB=f.client.createPerformanceQueueReader();
+     const viewA=readA(),viewB=readB();
+     assert.equal(viewA,readA(),'one queue can reuse its own input for the same publication');
+     assert.notEqual(viewA.performance,viewB.performance,'a second queue has independent controls');
+     viewA.performance.controls[0].max=0;
+     assert.equal(readB().performance.controls[0].max,30);
+     assert.equal(f.client.detachedPerformanceViews,true);
+     assert.equal(isolated.length,2);
+     for(const view of [direct,...isolated]){
+      assert.equal(view.game.identity,snap.game.identity);
+      assert.equal(view.actions.performance,true);
+      assert.equal(view.performance.controls[0].max,30);
+      view.game.identity='retired';
+      view.actions.performance=false;
+      view.performance.controls[0].max=1;
+     }
+     const live=f.client.snapshot().snapshot;
+     assert.equal(live.game.identity,snap.game.identity);
+     assert.equal(live.actions.performance,true);
+     assert.equal(live.performance.controls[0].max,30);
+     assert.equal(f.client.performanceIntentSnapshot().performance.controls[0].max,30);
+     const replacement=structuredClone(snap);
+     replacement.actions.performance=false;
+     replacement.performance.controls[0].max=27;
+     s.emit('message',{type:'snapshot',runId:'run-1',snapshot:replacement});
+     for(const read of [readA,readB]){
+      assert.equal(read().actions.performance,false,'same revision publication withdraws permission');
+      assert.equal(read().performance.controls[0].max,27);
+     }
+     s.emit('message',{type:'snapshot',runId:'run-1',snapshot:snap});
+     assert.equal(readA().performance.controls[0].max,30);
+    }finally{first();second();}
+   }
    f.client.deps.tdpActionSettled=value=>{rows.push(JSON.parse(JSON.stringify(value)));if(mode==='sink-throws')throw Error('diagnostic failure');};
    const expected=f.client.snapshot().snapshot;
    if(mode==='before-send')expected.revision--;
@@ -2410,21 +3047,42 @@ await check(tdpReceiptCase,async()=>{
   }finally{f.client.dispose();}
   assert.equal(f.timers.size,0);
  }
+ for(const [revision,ok] of [[11,true],[11,false],[10,true]]){
+  const f=fixture(),socket=f.connect(),snapshot=f.snapshot(2),settlements=[];
+  try{
+   snapshot.actions={fan:true,game:true,performance:true};
+   snapshot.performance={version:1,side:'ac',scope:'global',mode:'auto',sourceRevision:'source',enabled:true,controls:[
+    {key:'tdp',label:'TDP',kind:'slider',enabled:true,value:20,min:5,max:30,step:1}]};
+   snapshot.performancePowerRevision=10;
+   socket.emit('message',{type:'snapshot',runId:snapshot.runId,snapshot});
+   f.client.deps.tdpActionSettled=row=>settlements.push(row.outcome);
+   const pending=f.client.mutate('performance.setControls',{patch:{tdp:25}});
+   const rejected=ok?null:assert.rejects(pending,/old failure/);
+   const id=socket.sent.at(-1).id;
+   socket.emit('message',{type:'snapshot',runId:snapshot.runId,snapshot:{...snapshot,revision:3,performancePowerRevision:revision,notice:'current view'}});
+   socket.emit('message',{type:'reply',runId:snapshot.runId,id,ok,...(ok?{notice:'old success',result:{saved:true,applied:true,pending:false}}:{error:'old failure'})});
+   if(ok)await pending;else await rejected;
+   assert.equal(f.client.snapshot().notice,revision===10?'old success':'current view');
+   assert.deepEqual(settlements,[ok?'write-ack':'owner-unconfirmed']);
+   assert.equal(socket.sent.filter(row=>row.command==='performance.setControls').length,1);
+  }finally{f.client.dispose();}
+ }
  // A snapshot received on the same transport can already settle the new
  // generation's view even though the original write result is still unknown.
  for(const [mode,generation,ready,kind] of [
-   ['new-native-ready',2,true,'ymcc-native'],['same-generation',1,true,'ymcc-native'],
+   ['new-native-ready',2,true,'ymcc-native'],['same-generation',1,true,'ymcc-native'],['new-same-generation-publication',1,true,'ymcc-native'],
    ['new-unconfirmed',2,true,'unconfirmed'],['new-native-not-ready',2,false,'ymcc-native']
  ]){
   const f=fixture(),s=f.connect(),snap=f.snapshot(2),rows=[];
   try{
+   if(mode==='new-same-generation-publication')snap.performancePowerRevision=10;
    snap.actions={fan:true,game:true,performance:true};
    snap.performance={version:1,side:'ac',scope:'global',mode:'auto',sourceRevision:'source',enabled:true,controls:[
     {key:'tdp',label:'TDP',kind:'slider',enabled:true,value:20,min:5,max:30,step:1}]};
    s.emit('message',{type:'snapshot',runId:snap.runId,snapshot:snap});
    f.client.deps.tdpActionSettled=value=>rows.push(JSON.parse(JSON.stringify(value)));
    const pending=f.client.mutate('performance.setControls',{patch:{tdp:25}}),id=s.sent.at(-1).id;
-   const next={...snap,revision:3,generation,ready,provenance:kind==='ymcc-native'?{kind,pid:123}:{kind},notice:'current generation'};
+   const next={...snap,revision:3,generation,ready,...(mode==='new-same-generation-publication'?{performancePowerRevision:11}:{}),provenance:kind==='ymcc-native'?{kind,pid:123}:{kind},notice:'current generation'};
    s.emit('message',{type:'snapshot',runId:snap.runId,snapshot:next});
    assert.equal(f.client.snapshot().snapshot?.revision,3);
    const reads=()=>s.sent.filter(x=>x.command==='snapshot').length;
@@ -2437,7 +3095,7 @@ await check(tdpReceiptCase,async()=>{
    assert.equal(sentBefore,1,'timed out action is never replayed');
    assert.deepEqual(rows.map(({generation,outcome})=>({generation,outcome})),[{generation:1,outcome:'reply-timeout'}]);
    assert.equal(state.busy,false);assert.equal(s.closed,false);
-   if(mode==='new-native-ready'){
+   if(mode==='new-native-ready'||mode==='new-same-generation-publication'){
     assert.equal(state.snapshot?.revision,3,'old timeout must keep the verified newer Ready snapshot');
     assert.equal(state.notice,next.notice);assert.equal(readDelta,0);assert.equal(f.timers.size,0);
    }else{
@@ -2460,6 +3118,61 @@ await check('monitor accepts one boolean intent without requiring a game or fan 
 await check('monitor never sends without state/permission or with invented parameters',async()=>{for(const mode of ['state','permission','denied','args']){const f=fixture(),s=f.connect(),snap=f.snapshot(2);snap.monitor={enabled:true};snap.actions={monitor:true,fan:true,game:true};if(mode==='state')delete snap.monitor;if(mode==='permission')delete snap.actions;if(mode==='denied')snap.actions.monitor=false;s.emit('message',{type:'snapshot',runId:'run-1',snapshot:snap});const before=s.sent.length;await assert.rejects(f.client.mutate('monitor.setEnabled',mode==='args'?{enabled:false,output:'rtss'}:{enabled:false}));assert.equal(s.sent.length,before);assert.equal(f.timers.size,0);f.client.dispose();}});
 await check('malformed monitor state/permission terminates the session safely',()=>{for(const mode of ['state','permission']){const f=fixture(),s=f.connect(),snap=f.snapshot(2);if(mode==='state')snap.monitor={enabled:'on'};else snap.actions={fan:true,game:true,monitor:'yes'};s.emit('message',{type:'snapshot',runId:'run-1',snapshot:snap});assert.equal(s.closed,true);f.client.dispose();}});
 await check('monitor timeout requests fresh state and never replays the intent',async()=>{const f=fixture(),s=f.connect(),snap=f.snapshot(2);snap.monitor={enabled:true};snap.actions={monitor:true,fan:false,game:false};s.emit('message',{type:'snapshot',runId:'run-1',snapshot:snap});const p=f.client.mutate('monitor.setEnabled',{enabled:false});f.fireDelay(30000);await assert.rejects(p,/未确认/);assert.equal(s.sent.filter(packet=>packet.command==='monitor.setEnabled').length,1);assert.equal(s.sent.at(-1).command,'snapshot');assert.equal(f.client.snapshot().snapshot,null);f.client.dispose();});
+await check('a former game cannot replace current QAM notices or discard a fresh native card on settlement',async()=>{
+ const results=[];
+ for(const [command,args,timeout] of [
+  ['game.setField',{field:'speedFactor',value:'2'},2000],
+  ['game.setField',{field:'losslessScaling',value:'on'},18000],
+  ['frame.setField',{field:'acCeiling',value:'60'},18000],
+  ['performance.setControls',{patch:{tdp:25}},15000]
+ ])for(const outcome of ['success','failure','timeout']){
+  const f=fixture(),s=f.connect(),snap=f.snapshot(2);
+  try{
+   snap.provenance={kind:'ymcc-native',pid:123};
+   snap.actions={fan:true,game:true,frames:true,performance:true};
+   snap.performance={version:1,side:'ac',scope:'game',mode:'auto',sourceRevision:'src',enabled:true,controls:[
+    {key:'tdp',label:'TDP',kind:'slider',enabled:true,value:20,min:5,max:30,step:1}]};
+   const push=snapshot=>s.emit('message',{type:'snapshot',runId:snap.runId,snapshot});
+   push(snap);
+   const pending=f.client.mutate(command,args),id=s.sent.at(-1).id;
+   const next={...snap,revision:3,notice:'second game',game:{...snap.game,identity:'app:481:pid102:birthB'}};
+   push(next);
+   const busy=f.client.snapshot(),before=s.sent.length;
+   assert.equal(busy.busy,true);
+   const settled=outcome==='success'?pending:assert.rejects(pending,outcome==='failure'?/first game failed/:/未确认/);
+   if(outcome==='timeout')f.fireDelay(timeout);
+   s.emit('message',{type:'reply',runId:snap.runId,id,ok:outcome!=='failure',error:'first game failed',notice:'first game applied',result:{saved:true,applied:true,pending:false}});
+   await settled;
+   const state=f.client.snapshot();
+   assert.equal(state.busy,false);
+   assert.equal(s.sent.filter(packet=>packet.command===command).length,1);
+   results.push({action:args.field??'tdp',outcome,busyNotice:busy.notice,notice:state.notice,revision:state.snapshot?.revision,reads:s.sent.length-before,timers:f.timers.size});
+  }finally{f.client.dispose();}
+ }
+ assert.deepEqual(results.filter(row=>row.busyNotice!=='second game'||row.notice!=='second game'||row.revision!==3||row.reads||row.timers),[]);
+ for(const mode of ['unconfirmed','not-ready','same-revision','older-generation','same-game']){
+  const f=fixture(),s=f.connect(),snap=f.snapshot(2);
+  try{
+   snap.generation=2;
+   snap.provenance={kind:'ymcc-native',pid:123};
+   const push=snapshot=>s.emit('message',{type:'snapshot',runId:snap.runId,snapshot});
+   push(snap);
+   const pending=f.client.mutate('game.setField',{field:'speedFactor',value:'2'});
+   const next={...snap,revision:3,game:{...snap.game,identity:'other-game'}};
+   if(mode==='unconfirmed')next.provenance={kind:'unconfirmed'};
+   if(mode==='not-ready')next.ready=false;
+   if(mode==='same-revision')next.revision=snap.revision;
+   if(mode==='older-generation')next.generation=1;
+   if(mode==='same-game')next.game=snap.game;
+   push(next);
+   f.fireDelay(2000);await assert.rejects(pending,/未确认/);
+   assert.equal(f.client.snapshot().snapshot,null,mode);
+   assert.equal(s.sent.filter(packet=>packet.requestSource==='operation-timeout').length,1,mode);
+   assert.equal(s.sent.filter(packet=>packet.command==='game.setField').length,1,mode);
+   assert.equal(f.timers.size,1,mode);
+  }finally{f.client.dispose();}
+ }
+});
 await check('QAM opening during a write is coalesced until settlement and never follows a retired connection',async()=>{
  for(const outcome of ['reply','timeout','close']){
   const f=fixture(),s=f.connect();s.readyState=1;
@@ -2476,6 +3189,221 @@ await check('QAM opening during a write is coalesced until settlement and never 
   assert.equal(s.sent.filter(m=>m.command==='fan.setEnabled').length,1);
   if(probes.length)s.emit('message',{type:'snapshot',runId:'run-1',probeId:probes[0].probeId,snapshot:{...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}}});
   await Promise.resolve();f.client.dispose();assert.equal(f.timers.size,0);
+ }
+});
+await check('a closing QAM stream can settle its dispatched write without publishing stale controls',async()=>{
+ const f=fixture(),s=f.connect();s.readyState=1;
+ try{
+  const pending=f.client.mutate('fan.setEnabled',{enabled:false}).then(value=>value,error=>error);
+  const write=s.sent.find(m=>m.command==='fan.setEnabled');assert(write);
+  const view=f.client.snapshot().snapshot;
+  s.readyState=2;
+  s.emit('message',{type:'snapshot',runId:'run-1',snapshot:f.snapshot(99)});
+  assert.deepEqual(f.client.snapshot().snapshot,view);assert.equal(f.client.snapshot().busy,true);
+  s.emit('message',{type:'reply',runId:'run-1',id:write.id,ok:true,result:{applied:true}});
+  assert.equal((await pending).applied,true);assert.equal(f.client.snapshot().busy,false);
+  s.emit('close');f.fireDelay(250);
+  const next=f.sockets.at(-1);assert.notEqual(next,s);next.readyState=1;next.emit('open');
+  assert.equal(f.sockets.flatMap(socket=>socket.sent).filter(m=>m.command==='fan.setEnabled').length,1);
+ }finally{f.client.dispose();}
+});
+await check('QAM matches reordered unconfirmed copies only with the same readiness',async()=>{
+ for(const copyReady of [true,false])for(const replyReady of [true,false]){
+  const f=fixture(),s=f.connect();s.readyState=1;
+  const emit=(revision,ready,native,probeId)=>s.emit('message',{type:'snapshot',runId:'run-1',probeId,
+   snapshot:{...f.snapshot(revision),ready,provenance:native?{kind:'ymcc-native',pid:123}:{kind:'unconfirmed'}}});
+  f.client.setPassiveDemand('connection',true);
+  emit(1,false,false);f.client.setVisible(false);f.client.setVisible(true);
+  const opening=f.client.checkConnectionOnOpen();
+  try{
+   const probe=f.client.probe,requests=s.sent.length;
+   emit(2,copyReady,false);
+   assert.equal(f.client.connectionVerified('run-1'),false);
+   emit(3,true,true);
+   assert.equal(f.client.probe,probe);
+   emit(2,replyReady,false,probe.id);
+   assert.equal(f.client.probe===null,copyReady===replyReady,'unconfirmed copy and tagged reply readiness');
+   assert.equal(f.client.snapshot().snapshot.revision,3);
+   if(copyReady!==replyReady){
+    assert(f.timers.has(probe.timer));emit(4,true,true);
+   }
+   await opening;
+   assert.equal(f.client.connectionVerified('run-1'),true);
+   assert.equal(s.sent.length,requests);assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();await opening;}
+ }
+});
+await check('a cached deferred copy cannot verify a reopened panel',async()=>{
+ for(const revision of [8,9]){
+  const f=fixture(),s=f.connect();s.readyState=1;
+  const send=(n,ready,probeId)=>s.emit('message',{type:'snapshot',runId:'run-1',probeId,
+   snapshot:{...f.snapshot(n),ready,provenance:ready?{kind:'ymcc-native',pid:123}:{kind:'unconfirmed'}}});
+  f.client.setPassiveDemand('connection',true);
+  send(8,false);f.client.setVisible(false);f.client.setVisible(true);
+  const opening=f.client.checkConnectionOnOpen();
+  try{
+   const probe=f.client.probe,sent=s.sent.length;
+   send(revision,false);
+   assert.equal(f.client.snapshot().snapshot.revision,revision);
+   send(10,true);send(revision,false,probe.id);
+   assert.equal(f.client.probe===null,revision===9,'only a newly observed deferred revision can bridge reordered replies');
+   if(revision===8){
+    assert.equal(f.client.connectionVerified('run-1'),false);
+    assert(f.timers.has(probe.timer));
+    send(11,true);
+   }
+   await opening;
+   assert.equal(f.client.connectionVerified('run-1'),true);
+   assert.equal(s.sent.length,sent);assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();await opening;}
+ }
+});
+await check('reopened QAM retains deferred probe correlation without restoring obsolete controls',async()=>{
+ for(const nonce of ['current','foreign','absent']){
+  const f=fixture(),s=f.connect();s.readyState=1;
+  const send=(revision,provenance,probeId)=>s.emit('message',{type:'snapshot',runId:'run-1',probeId,
+   snapshot:{...f.snapshot(revision),ready:provenance.kind==='ymcc-native',provenance}});
+  const native={kind:'ymcc-native',pid:123};
+  f.client.setPassiveDemand('connection',true);
+  send(8,native);f.client.setVisible(false);f.client.setVisible(true);
+  const opening=f.client.checkConnectionOnOpen();
+  try{
+   const probe=f.client.probe,deadline=f.client.snapshotDeadline,sent=s.sent.length;
+   send(7,{kind:'unconfirmed'},nonce==='current'?probe.id:nonce==='foreign'?'probe:other:1':undefined);
+   assert.equal(f.client.snapshot().snapshot,null);assert.equal(f.client.snapshotDeadline,deadline);
+   assert.equal(f.client.probe,probe);
+   send(7,native);assert.equal(f.client.snapshot().snapshot,null);
+   send(9,native);
+   assert.equal(f.client.probe===null,nonce==='current',nonce);
+   if(nonce!=='current')send(9,native,probe.id);
+   await opening;
+   assert.equal(f.client.connectionVerified('run-1'),true);
+   assert.equal(f.client.snapshot().snapshot.revision,9);
+   assert.equal(s.sent.length,sent);assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();await opening;}
+ }
+});
+await check('hidden QAM releases controls without forgetting the current socket revision',()=>{
+ const f=fixture(),s=f.connect();s.readyState=1;
+ const send=(socket,revision,identity)=>{
+  const snapshot={...f.snapshot(revision),provenance:{kind:'ymcc-native',pid:123}};
+  snapshot.game.identity=identity;
+  socket.emit('message',{type:'snapshot',runId:'run-1',snapshot});
+ };
+ try{
+  f.client.setPassiveDemand('connection',true);
+  send(s,8,'new');
+  f.client.setVisible(false);assert.equal(f.client.snapshot().snapshot,null);
+  f.client.setVisible(true);
+  const deadline=f.client.snapshotDeadline;assert(deadline);
+  send(s,7,'old');
+  assert.equal(f.client.snapshot().snapshot,null,'late older controls stay retired after a reopen');
+  assert.equal(f.client.snapshotDeadline,deadline);
+  send(s,8,'new');
+  assert.equal(f.client.snapshot().snapshot.game.identity,'new');
+  assert.equal(f.client.snapshotDeadline,null);
+  s.close();f.fireDelay(250);
+  const next=f.sockets.at(-1);assert.notEqual(next,s);next.readyState=1;next.emit('open');
+  send(next,1,'restart');
+  assert.equal(f.client.snapshot().snapshot.game.identity,'restart');
+ }finally{f.client.dispose();}
+});
+await check('QAM probe respects the existing panel read deadline before dispatch',async()=>{
+ for(const edge of ['live','expired','during']){
+  let now=100,observed=0;
+  const f=fixture({now:()=>now}),socket=f.connect();socket.readyState=1;
+  f.client.setPassiveDemand('connection',true);
+  f.client.setVisible(false);f.client.setVisible(true);
+  const view=f.client.snapshotDeadline;assert(view);
+  const late=f.timers.get(view.timer),sent=socket.sent.length;
+  now=view.expiresAt-(edge==='expired'?0:1);
+  f.client.deps.steam=()=>{observed++;if(edge==='during')now++;return {availability:'unavailable'};};
+  const opening=f.client.checkConnectionOnOpen();
+  try{
+   assert.equal(socket.sent.length-sent,Number(edge==='live'),edge);
+   assert.equal(observed,Number(edge!=='expired'));
+   if(edge==='live'){
+    const {probeId}=socket.sent.at(-1);assert(probeId);
+    socket.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot:{...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}}});
+   }else assert.equal(socket.closeCode,4001);
+   await opening;late.action();
+   assert.equal(f.client.connectionVerified('run-1'),edge==='live');
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay),edge==='live'?[]:[250]);
+  }finally{f.client.dispose();await opening;}
+ }
+});
+await check('Steam observation cannot dispatch an expired QAM probe',async()=>{
+ for(const opening of [false,true])for(const stage of ['panel','steam'])for(const elapsed of [14999,15000,20000]){
+  let now=100;
+  const f=fixture({now:()=>now}),socket=f.connect();socket.readyState=1;
+  const before=socket.sent.length;
+  let observed=0;
+  const off=f.client.subscribe(state=>{if(stage==='panel'&&state.connectionTest?.pending&&now===100)now+=elapsed;});
+  f.client.deps.steam=()=>{observed++;if(stage==='steam')now+=elapsed;return {availability:'unavailable'};};
+  const result=opening?f.client.checkConnectionOnOpen():f.client.testConnection().catch(e=>e);
+  try{
+   assert.equal(socket.sent.length-before,Number(elapsed<15000),'a delayed probe must not extend its own deadline');
+   assert.equal(observed,Number(stage==='steam'||elapsed<15000),'expired setup skips Steam observation');
+   if(elapsed<15000){
+    const {probeId}=socket.sent.at(-1);assert(probeId);
+    socket.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot:{...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}}});
+   }
+   assert.equal(f.client.probe,null);
+   await result;
+   assert.equal(f.client.connectionVerified('run-1'),elapsed<15000);
+   assert.equal(f.timers.size,0);
+   assert.equal(socket.closed,false);
+   if(elapsed>=15000)assert.match(f.client.snapshot().connectionTest.notice,/15 秒/);
+  }finally{off();f.client.dispose();await result;}
+ }
+});
+await check('closing sockets cannot confirm a pending QAM opening',async()=>{
+ for(const readyState of [2,3])for(const deferred of [false,true]){
+  const f=fixture(),s=f.connect();s.readyState=1;
+  const opening=f.client.checkConnectionOnOpen(),{probeId}=s.sent.at(-1);
+  try{
+   assert(probeId);
+   if(deferred)s.emit('message',{type:'snapshot',runId:'run-1',probeId,
+    snapshot:{...f.snapshot(2),ready:false,provenance:{kind:'unconfirmed'}}});
+   s.readyState=readyState;
+   const late={type:'snapshot',runId:'run-1',probeId:deferred?undefined:probeId,
+    snapshot:{...f.snapshot(3),provenance:{kind:'ymcc-native',pid:123}}};
+   s.emit('message',late);
+   assert.equal(f.client.snapshot().connected,false,'dead transport cannot publish a connected view');
+   assert.equal(f.client.snapshot().snapshot,null);
+   assert.equal(await opening,true,'the opening was attempted');
+   assert.equal(f.client.connectionVerified('run-1'),false);
+   assert.equal(f.client.connectionChecking('run-1'),false);
+   s.emit('message',late);s.emit('close');
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay),[250]);
+   assert(s.sent.every(p=>p.command==='snapshot'));
+  }finally{f.client.dispose();await opening;}
+ }
+});
+await check('an older correlated deferred QAM reply still allows a fresh native follow-up',async()=>{
+ for(const provenance of [undefined,{kind:'unconfirmed'}]){
+  let now=100;
+  const f=fixture({now:()=>now}),s=f.connect();s.readyState=1;
+  let opening;
+  try{
+   opening=f.client.checkConnectionOnOpen();const {probeId}=s.sent.at(-1),probe=f.client.probe;
+   const native={kind:'ymcc-native',pid:123};
+   const send=(revision,proof,nonce,ready=true)=>s.emit('message',{type:'snapshot',runId:'run-1',probeId:nonce,
+    snapshot:{...f.snapshot(revision),ready,provenance:proof}});
+   const sent=s.sent.length;
+   send(5,{kind:'unconfirmed'},undefined);
+   send(4,provenance,probeId,!!provenance);
+   assert.equal(f.client.snapshot().snapshot.revision,5);
+   assert.equal(f.client.probe,probe);assert.equal(probe.awaitingNative,true);
+   assert.equal(f.client.connectionVerified('run-1'),false);
+   send(4,native,undefined);send(6,native,'probe:old:1');
+   assert.equal(f.client.probe,probe,'Old untagged rows and foreign nonces are not proof');
+   assert.equal(f.client.connectionVerified('run-1'),false);
+   now+=14999;send(6,native,undefined);
+   assert.equal(await opening,true);assert.equal(f.client.connectionVerified('run-1'),true);
+   assert.equal(f.client.snapshot().snapshot.revision,6);
+   assert.equal(s.sent.length,sent);assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();if(opening)await opening;}
  }
 });
 await check('correlated native health reply can trail a newer push without rolling back controls',async()=>{
@@ -2529,6 +3457,130 @@ await check('probe replies obey the same deadline even with a delayed timer call
 });
 await check('connection test needs its own fresh native reply and never emits a mutation',async()=>{const f=fixture(),s=f.connect();const pending=f.client.testConnection();const request=s.sent.at(-1);assert.match(request.probeId,/^probe:test-client:/);assert.equal(request.command,'snapshot');const snap=f.snapshot(2);snap.provenance={kind:'ymcc-native',pid:123};s.emit('message',{type:'snapshot',runId:'run-1',snapshot:snap});assert.equal(f.client.snapshot().connectionTest.pending,true);s.emit('message',{type:'snapshot',runId:'run-1',probeId:'probe:other-client:1',snapshot:f.snapshot(3)});assert.equal(f.client.snapshot().connectionTest.pending,true);snap.revision=4;s.emit('message',{type:'snapshot',runId:'run-1',probeId:request.probeId,snapshot:snap});assert.equal((await pending).pid,123);assert.equal(f.timers.size,0);assert.ok(s.sent.every(p=>p.command==='snapshot'));f.client.dispose();});
 await check('connection test cannot mistake unconfirmed or not-ready replies for success',async()=>{for(const mode of ['unknown','not-ready']){const f=fixture(),s=f.connect(),pending=f.client.testConnection(),probeId=s.sent.at(-1).probeId,snap=f.snapshot(2);if(mode==='not-ready'){snap.ready=false;snap.provenance={kind:'ymcc-native',pid:123};}s.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot:snap});await assert.rejects(pending,/尚未就绪/);assert.equal(f.client.snapshot().connectionTest.pending,false);f.client.dispose();}});
+await check('a game handoff inside a probe subscriber cannot confirm the retired controls',async()=>{
+ const f=fixture(),socket=f.connect();socket.readyState=1;
+ try{
+  const pending=f.client.testConnection(),probeId=socket.sent.at(-1).probeId;
+  const old={...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}};
+  const current={...old,revision:3,game:{...old.game,identity:'other-game'}};
+  let replaced=false;
+  const off=f.client.subscribe(state=>{
+   if(!replaced&&state.snapshot?.revision===2){
+    replaced=true;
+    socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:current});
+   }
+  });
+  socket.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot:old});
+  off();
+  await assert.rejects(pending,/尚未就绪/);
+  assert.equal(f.client.snapshot().snapshot.game.identity,'other-game');
+  assert.equal(f.client.connectionVerified('run-1'),true);
+  assert.equal(f.timers.size,0);
+ }finally{f.client.dispose();}
+});
+await check('late tagged connection reply cannot report retired readiness',async()=>{
+ const measurements=[];
+ for(const prior of ['timeout','initial','healthy'])for(const order of ['push-first','reply-first','new-game','not-ready']){
+  const f=fixture(),s=f.connect(),notices=[],receipts=[];s.readyState=1;
+  const runId=f.bootstrap.runId;
+  const send=(revision,probeId,patch={})=>s.emit('message',{type:'snapshot',runId,probeId,
+   snapshot:{...f.snapshot(revision),provenance:{kind:'ymcc-native',pid:123},...patch}});
+  f.client.deps.connectionCheckCompleted=()=>notices.push(f.client.connectionVerified(runId));
+  f.client.deps.nativeSnapshotObserved=facts=>receipts.push(facts.ready);
+  try{
+   if(prior==='timeout'){
+    const opening=f.client.checkConnectionOnOpen();f.fireDelay(15000);await opening;
+    assert.deepEqual(notices,[false]);
+   }else if(prior==='healthy'){send(2);assert.deepEqual(notices,[true]);}
+   notices.length=0;
+   const pending=f.client.testConnection().catch(error=>error),id=f.client.probe.id;
+   const count=s.sent.length;
+   const newer=()=>send(4,undefined,order==='new-game'?{game:null}:order==='not-ready'?{ready:false}:{});
+   if(order!=='reply-first')newer();
+   send(3,'probe:retired');
+   assert.deepEqual(notices,[],'only the matching receipt may finish the pending check');
+   assert.equal(f.client.probe.id,id);
+   send(3,id);
+   const result=await pending;
+   if(order==='reply-first')newer();
+   const view=f.client.snapshot().snapshot;
+   assert.equal(view.revision,4);
+   if(order==='new-game'||order==='not-ready')assert.match(result.message,/尚未就绪/);
+   else assert.equal(result.revision,3);
+   assert.equal(f.client.connectionVerified(runId),true);
+   const completedReceipts=[...receipts];
+   send(3,id);send(5,undefined,{game:view.game,ready:view.ready});
+   assert.equal(s.sent.length,count);assert.equal(f.timers.size,0);
+   measurements.push({prior,order,notices:[...notices],receipts:completedReceipts});
+  }finally{f.client.dispose();}
+ }
+ lateProbeNotifications.push(...measurements);
+ if(!stdoutOnly)console.log(JSON.stringify({lateProbeNotifications:measurements}));
+ for(const {prior,order,notices,receipts} of measurements){
+  assert.deepEqual(notices,prior==='healthy'?[]:[true],prior+'/'+order+': first or recovered verification must notify once');
+  if(prior!=='healthy')assert.deepEqual(receipts,[order!=='not-ready'],'diagnostics must describe only the current view');
+ }
+ for(const boundary of ['nested','replacement','expired','dispose','automatic','later-exact']){
+  let clock=0,triggered=false;
+  const f=fixture({now:()=>clock}),s=f.connect(),notices=[];
+  s.readyState=1;
+  const runId=f.bootstrap.runId;
+  const send=(revision,probeId)=>s.emit('message',{type:'snapshot',runId,probeId,
+   snapshot:{...f.snapshot(revision),provenance:{kind:'ymcc-native',pid:123}}});
+  f.client.deps.connectionCheckCompleted=()=>notices.push(f.client.connectionVerified(runId));
+  const automatic=boundary==='automatic';
+  const pending=automatic?f.client.checkConnectionOnOpen():f.client.testConnection().catch(error=>error);
+  const id=f.client.probe.id;
+  const off=f.client.subscribe(state=>{
+   if(triggered||state.snapshot?.revision!==4)return;
+   triggered=true;
+   if(boundary==='nested')send(3,id);
+   if(boundary==='dispose')f.client.dispose();
+   if(boundary==='replacement'){
+    f.bootstrap.runId='successor';f.client.bootstrapChanged();
+   }
+  });
+  try{
+   send(4);
+   if(boundary==='expired')clock=15000;
+   send(boundary==='later-exact'?5:3,id);
+   const result=await pending;
+   assert.equal(triggered,true);
+   const valid=['nested','automatic','later-exact'].includes(boundary);
+   assert.deepEqual(notices,valid?[true]:[],boundary+': only one live proof owns the completion');
+   if(valid&&!automatic)assert.equal(result.pid,123);
+   assert(s.sent.every(packet=>packet.command==='snapshot'));
+  }finally{off();f.client.dispose();assert.equal(f.timers.size,0);}
+ }
+ for(const mode of ['not-ready','unconfirmed','new-producer','new-generation','new-game','game-exit','game-launch','same-ready']){
+  const f=fixture(),socket=f.connect();
+  socket.readyState=1;
+  const pending=f.client.testConnection();
+  try{
+   const probeId=socket.sent.at(-1).probeId;
+   const old={...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}};
+   const current={...old,revision:3};
+   if(mode==='not-ready')current.ready=false;
+   if(mode==='unconfirmed')current.provenance={kind:'unconfirmed'};
+   if(mode==='new-producer')current.provenance={kind:'ymcc-native',pid:456};
+   if(mode==='new-generation')current.generation++;
+   if(mode==='new-game')current.game={...old.game,identity:'different-game'};
+   if(mode==='game-exit')current.game=null;
+   if(mode==='game-launch')old.game=null;
+   socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:current});
+   const result=mode==='same-ready'?pending:assert.rejects(pending,/尚未就绪/,mode);
+   socket.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot:old});
+   const receipt=await result;
+   if(mode==='same-ready')assert.equal(receipt.revision,old.revision);
+   assert.equal(f.client.snapshot().snapshot.revision,current.revision);
+   assert.equal(f.client.snapshot().connectionTest.pending,false);
+   assert.equal(f.client.connectionVerified('run-1'),true);
+   assert.equal(f.timers.size,0);
+   assert.equal(socket.sent.length,2);
+   assert(socket.sent.every(packet=>packet.command==='snapshot'));
+  }finally{f.client.dispose();}
+ }
+});
 await check('connection test timeout does not replay or block business controls',async()=>{const f=fixture(),s=f.connect(),pending=f.client.testConnection();f.fireDelay(15000);await assert.rejects(pending,/15 秒/);assert.equal(f.client.snapshot().busy,false);assert.equal(s.sent.length,2);assert.equal(f.client.snapshot().connected,true);f.client.dispose();});
 await check('hiding disposes the connection test and consumes late responses',async()=>{const f=fixture(),s=f.connect(),pending=f.client.testConnection();f.client.setVisible(false);await assert.rejects(pending,/隐藏/);assert.equal(f.timers.size,0);f.client.dispose();});
 await check(manualConnectionCase,async()=>{const f=fixture(),s=f.connect();s.close();const pending=f.client.testConnection(),next=f.sockets.at(-1);assert.notEqual(next,s);next.emit('open');const req=next.sent.at(-1),snap=f.snapshot(2);snap.provenance={kind:'ymcc-native',pid:321};next.emit('message',{type:'snapshot',runId:'run-1',probeId:req.probeId,snapshot:snap});assert.equal((await pending).pid,321);assert.equal(f.timers.size,0);f.client.dispose();});
@@ -2596,7 +3648,66 @@ await check('a timeout observer rebind cannot send the old run snapshot request 
 await check('a timeout observer hiding the last page cannot restart paused passive snapshot demand',async()=>{
  const f=fixture();f.bootstrap.hudProtocol=1;f.client.setPassiveVisible(true);const socket=f.connect();let once=false;f.client.subscribe(state=>{if(!once&&state.notice.startsWith('结果未确认')){once=true;f.client.setVisible(false);}});const pending=f.client.mutate('fan.setPreset',{preset:'soft'}).then(()=>null,e=>e);f.fireDelay(4000);assert.equal(typeof (await pending)?.message,'string');assert.equal(socket.sent.at(-1).command,'snapshot');assert.equal(socket.sent.at(-1).subscribe,false);assert.equal(f.client.snapshot().connected,true);f.client.dispose();assert.equal(f.timers.size,0);
 });
+await check('target replacement inside a busy subscriber stops a not-yet-sent game write',async()=>{
+ for(const mode of ['switch','stable','switch-with-opening']){
+  const change=mode!=='stable';
+  const f=fixture(),socket=f.connect();
+  socket.readyState=1;
+  const next=f.snapshot(2);
+  next.notice='fresh view';
+  if(change)next.game.identity='other-game';
+  let once=false;
+  try{
+   const off=f.client.subscribe(state=>{
+    if(!once&&state.busy){
+     once=true;
+     if(mode==='switch-with-opening')for(let i=0;i<30;i++)void f.client.checkConnectionOnOpen();
+     socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:next});
+    }
+   });
+   const pending=f.client.mutate('game.setField',{field:'speedFactor',value:'2'}).then(()=>null,error=>error);
+   off();
+   const writes=socket.sent.filter(packet=>packet.command!=='snapshot');
+   if(writes.length)socket.emit('message',{type:'reply',runId:'run-1',id:writes[0].id,ok:true,result:{applied:true}});
+   const error=await pending;
+   assert.equal(writes.length,change?0:1);
+   if(change){
+    assert.match(error.message,/未发送/);
+    assert.equal(f.client.snapshot().notice,'fresh view');
+   }else assert.equal(error,null);
+   assert.equal(f.client.snapshot().busy,false);
+   const probes=socket.sent.filter(packet=>packet.probeId);
+   assert.equal(probes.length,mode==='switch-with-opening'?1:0);
+   if(probes.length){
+    socket.emit('message',{type:'snapshot',runId:'run-1',probeId:probes[0].probeId,
+      snapshot:{...next,revision:3,provenance:{kind:'ymcc-native',pid:123}}});
+    await Promise.resolve();
+    assert.equal(f.client.connectionVerified('run-1'),true);
+   }
+   assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();}
+ }
+});
 await check('hiding during busy admission preserves one accepted write until its reply',async()=>{
+ for(const mode of ['hidden','wallpaper','replacement','revoked']){
+  const f=fixture(),old=f.connect();
+  try{
+   if(mode!=='hidden')f.client.setPassiveDemand('wallpaper',true);
+   let changed=false;
+   f.client.subscribe(state=>{
+    if(!state.busy||changed)return;
+    changed=true;f.client.setVisible(false);
+    f.nativeWindow.__YMCC_DECKY_MIRROR__=mode==='replacement'?{...f.bootstrap,runId:'run-2'}:
+     mode==='revoked'?{...f.bootstrap,revoked:true}:undefined;
+   });
+   await assert.rejects(f.client.mutate('fan.setPreset',{preset:'soft'}),/未发送/);
+   assert(changed&&old.closed,mode+' must release stale subscription');
+   assert(!f.client.snapshot().busy&&!f.client.snapshot().snapshot);
+   assert.equal(f.sockets.length,mode==='replacement'?2:1);
+   assert.equal(f.timers.size,mode==='wallpaper'||mode==='replacement'?1:0);
+   assert(f.sockets.every(s=>s.sent.every(p=>p.command==='snapshot')));
+  }finally{f.client.dispose();}
+ }
  const f=fixture(),socket=f.connect();let once=false;f.client.subscribe(state=>{if(state.busy&&!once){once=true;f.client.setVisible(false);}});const pending=f.client.mutate('fan.setPreset',{preset:'soft'});const writes=socket.sent.filter(m=>m.command!=='snapshot');assert.equal(writes.length,1);assert.equal(f.client.snapshot().busy,true);assert.equal(socket.closed,false);socket.emit('message',{type:'reply',runId:f.bootstrap.runId,id:writes[0].id,ok:true,result:{applied:true}});assert.equal((await pending).applied,true);assert.equal(socket.closed,true);assert.equal(f.timers.size,0);f.client.dispose();
  const {load}=await import('./fixtures/decky_game_memory_store.mjs');
  const {ReadOnlyMirrorRelay}=load(fs.readFileSync(path.join(root,'src/bridge/deckyMirrorRelay.ts'),'utf8'),{'../../decky-plugin/src/steamRunningContext':contextModule.exports},{AbortController});
@@ -2605,15 +3716,17 @@ await check('hiding during busy admission preserves one accepted write until its
  live.client.setPassiveDemand('connection',true);
  live.client.setVisible(true);
  const transport=live.sockets.at(-1),work=[],trace=[];
+ let activeObservers=0,relayReads=0;
  const send=transport.send.bind(transport);
  let release,entered;
  const gate=new Promise(resolve=>{release=resolve;}),entry=new Promise(resolve=>{entered=resolve;});
  const relay=new ReadOnlyMirrorRelay({
   read:async()=>{
+   ++relayReads;
    const {runId,revision,...view}=live.snapshot();
    return {...view,actions:{fan:true,game:false},provenance:{kind:'ymcc-native',pid:123}};
   },
-  observe:()=>()=>{},
+  observe:()=>{++activeObservers;return()=>{--activeObservers;};},
   reply:async(_connection,message)=>{
    if(message.type==='reply')trace.push('reply');
    transport.emit('message',message);return true;
@@ -2651,12 +3764,124 @@ await check('hiding during busy admission preserves one accepted write until its
   assert.equal(live.sockets.length,1);assert.equal(live.client.snapshot().snapshot?.ready,true);
   assert.equal(transport.sent.filter(packet=>packet.command==='fan.setPreset').length,1);
   assert.equal(live.timers.size,0);
+  const readBinding=live.client.deps.bootstrap;
+  for(let i=0;i<16;i++){
+   live.client.deps.bootstrap=()=>{
+    live.client.deps.bootstrap=readBinding;
+    live.client.setVisible(true);
+    return readBinding();
+   };
+   live.client.setVisible(false);await flush();
+   assert.equal(activeObservers,1,'reopened panel still observes actual Relay');
+   assert(live.client.snapshot().snapshot?.ready);
+   live.client.setVisible(false);await flush();
+   const beforeReads=relayReads;
+   live.client.deps.steam=()=>{
+    live.client.deps.bootstrap=()=>{
+     live.client.deps.bootstrap=readBinding;
+     live.client.setVisible(false);
+     return readBinding();
+    };
+    return {availability:'unavailable'};
+   };
+   live.client.setVisible(true);await flush();
+   live.client.deps.steam=undefined;
+   await relay.refreshSnapshotAfterAttach(peer);await flush();
+   assert.equal(activeObservers,0,'hidden panel releases actual Relay observation');
+   assert.equal(relayReads,beforeReads,'renderer attach cannot resume explicitly paused demand');
+   assert.equal(live.timers.size,0);
+   live.client.setVisible(true);await flush();
+  }
+  assert.equal(live.sockets.length,1);
+  assert.equal(transport.sent.filter(packet=>packet.command!=='snapshot').length,1);
  }finally{release();live.client.dispose();relay.dispose();await flush();}
 });
 
 // The hidden-sidebar pause is also a write to the shared transport. A send
 // exception must use the same recovery owner as HUD/wallpaper/updater messages.
 for(const consumer of ['hud','wallpaper','updater'])await check('failed hidden pause recovers '+consumer+' transport without replaying an uncertain action',async()=>{
+ for(const boundary of [1,2])for(const reopen of [false,true]){
+  const f=fixture();f.bootstrap[consumer+'Protocol']=1;
+  try{
+   const socket=f.connect();f.client.setPassiveDemand(consumer,true);f.client.setVisible(false);
+   const start=socket.sent.length,read=f.client.deps.bootstrap;
+   let calls=0,observations=0;
+   f.client.deps.steam=()=>{++observations;return {availability:'unavailable'};};
+   f.client.deps.bootstrap=()=>{
+    if(++calls===boundary){
+     f.client.deps.bootstrap=read;f.client.setVisible(false);
+     if(reopen)f.client.setVisible(true);
+    }
+    return read();
+   };
+   f.client.setVisible(true);
+   assert.equal(observations,Number(reopen),'only current demand reads Steam at binding check '+boundary);
+   assert.deepEqual(socket.sent.slice(start).map(p=>p.requestSource),reopen?['demand-stop','demand-start']:['demand-stop']);
+   assert.equal(f.timers.size,Number(reopen));
+  }finally{f.client.dispose();}
+ }
+ {
+  const f=fixture();f.bootstrap[consumer+'Protocol']=1;
+  try{
+   const socket=f.connect();f.client.setPassiveDemand(consumer,true);
+   f.client.setVisible(false);
+   const before=socket.sent.length,read=f.client.deps.bootstrap;
+   f.client.deps.steam=()=>{
+    f.client.deps.bootstrap=()=>{
+     f.client.deps.bootstrap=read;
+     f.client.setVisible(false);
+     return read();
+    };
+    return {availability:'unavailable'};
+   };
+   f.client.setVisible(true);
+   assert.deepEqual(socket.sent.slice(before).map(packet=>packet.requestSource),['demand-stop'],
+    'a retired opening must not resume snapshot demand behind the closing pause');
+   assert.equal(f.timers.size,0);assert.equal(f.client.snapshot().snapshot,null);
+   assert(!socket.closed);
+  }finally{f.client.dispose();}
+ }
+ for(const endHidden of [false,true]){
+  const f=fixture();f.bootstrap[consumer+'Protocol']=1;
+  try{
+   const socket=f.connect();f.client.setPassiveDemand(consumer,true);
+   const read=f.client.deps.bootstrap;
+   f.client.deps.bootstrap=()=>{
+    f.client.deps.bootstrap=read;
+    f.client.setVisible(true);
+    if(endHidden)f.client.setVisible(false);
+    return read();
+   };
+   f.client.setVisible(false);
+   assert.deepEqual(socket.sent.slice(1).map(packet=>packet.requestSource),
+    endHidden?['demand-start','demand-stop']:['demand-start'],'a stale pause cannot follow a fresh demand or duplicate a newer pause');
+   assert.equal(f.sockets.length,1);assert(!socket.closed);
+   if(!endHidden){
+    socket.emit('message',{type:'snapshot',runId:f.bootstrap.runId,snapshot:f.snapshot(2)});
+    assert.equal(f.client.snapshot().snapshot?.revision,2);
+   }else assert.equal(f.client.snapshot().snapshot,null);
+   assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();}
+ }
+ for(const mode of ['missing','revoked','replacement']){
+  const f=fixture();f.bootstrap[consumer+'Protocol']=1;
+  try{
+   const old=f.connect();f.client.setPassiveDemand(consumer,true);
+   f.nativeWindow.__YMCC_DECKY_MIRROR__=mode==='replacement'?{...f.bootstrap,runId:'run-2'}:
+    mode==='revoked'?{...f.bootstrap,revoked:true}:undefined;
+   f.client.setVisible(false);
+   assert(old.closed,mode+' stale subscription must close when the last page hides');
+   assert.equal(f.client.snapshot().snapshot,null);
+   assert.equal(old.sent.length,1,'no pause sent on a retired binding');
+   if(mode==='missing'){f.makeBootstrapAvailable();f.fireDelay(250);}
+   if(mode!=='revoked'){
+    assert.equal(f.sockets.length,2);
+    const fresh=f.sockets.at(-1);fresh.emit('open');
+    assert.equal(fresh.sent.length,0,'passive reconnect cannot restore hidden snapshot demand');
+   }else assert.equal(f.sockets.length,1);
+   assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();}
+ }
  const f=fixture();f.bootstrap[consumer+'Protocol']=1;f.client.setPassiveDemand(consumer,true);
  try{
   const socket=f.connect(),send=socket.send.bind(socket);
@@ -2734,6 +3959,106 @@ await check(restoredPauseFailureCase,()=>{
 // Context liveness belongs to this wallpaper request, independently of sidebar
 // snapshot/HUD messages and of whether a valid response contains a playable asset.
 function contextFixture(options){const f=fixture(options);f.bootstrap.wallpaperProtocol=1;f.bootstrap.hudProtocol=1;f.client.setPassiveDemand('wallpaper',true);const socket=f.sockets.at(-1);socket.emit('open');return {...f,socket,context:(seq=1,extra={})=>f.client.sendWallpaper('wallpaper.context',{contextSeq:seq,appId:'480',visible:true,...extra}),ack:(seq=1,type='wallpaper-ready',extra={})=>socket.emit('message',{type,runId:f.bootstrap.runId,contextSeq:seq,enabled:true,...extra})};}
+await check('invalid wallpaper ordering cannot consume a pending context or replace its owner',()=>{
+ for(const type of ['wallpaper-ready','wallpaper']){
+  const f=contextFixture(),seen=[];
+  try{
+   f.client.subscribeExtra(message=>seen.push(message.stateOwner));
+   assert.equal(f.context(),true);
+   const deadline=f.client.wallpaperDeadline;
+   assert(deadline);
+   for(const value of [0,-1,1.5,null,true,'2',Number.MAX_SAFE_INTEGER+1]){
+    f.ack(1,type,{stateOwner:'invalid',stateRevision:value});
+    if(type==='wallpaper-ready')f.ack(1,type,{stateOwner:'invalid',stateRevision:1,resumeGeneration:value});
+    assert.equal(f.client.wallpaperDeadline,deadline);
+    assert.deepEqual(seen,[]);
+   }
+   f.ack(1,type,{stateOwner:'current',stateRevision:1});
+   assert.deepEqual(seen,['current']);assert.equal(f.timers.size,0);
+   assert.equal(f.context(2),true);f.ack(2,type);
+   assert.deepEqual(seen,['current',undefined]);assert.equal(f.timers.size,0);
+  }finally{f.client.dispose();}
+ }
+});
+await check('closing wallpaper transport cannot renew foreground or confirm a context',()=>{
+ for(const readyState of [2,3])for(const type of ['wallpaper-context-accepted','wallpaper-ready','wallpaper','wallpaper-foreground-hint']){
+  const f=contextFixture(),seen=[];
+  try{
+   f.client.subscribeExtra(message=>seen.push(message.type));
+   assert.equal(f.context(),true);
+   const stale=[...f.timers.values()][0];
+   f.socket.readyState=readyState;
+   f.ack(1,type,{appId:'480',foreground:true});
+   assert.deepEqual(seen,[],type);
+   assert.equal(f.client.snapshot().connected,false,type);
+   stale.action();f.socket.emit('close');
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay),[250]);
+   f.fireDelay(250);
+   const next=f.sockets.at(-1);assert.notEqual(next,f.socket);next.emit('open');
+   f.ack(1,type,{appId:'480',foreground:true});
+   assert.deepEqual(seen,[]);assert.deepEqual(next.sent,[]);
+  }finally{f.client.dispose();}
+ }
+});
+await check('a wallpaper stop remains effective during shutdown',()=>{
+ const f=contextFixture(),seen=[];
+ try{
+  f.client.subscribeExtra(message=>seen.push(message.enabled));
+  f.socket.readyState=2;
+  f.ack(1,'wallpaper-ready',{enabled:false,foreground:false,stateRevision:2});
+  assert.deepEqual(seen,[false]);
+ }finally{f.client.dispose();}
+});
+await check('closing wallpaper messages cannot cancel a context deadline or discard a sidebar write',async()=>{
+ const f=fixture(),seen=[];
+ f.bootstrap.wallpaperProtocol=1;
+ const s=f.connect();s.readyState=1;
+ try{
+  f.client.setPassiveDemand('wallpaper',true);
+  f.client.subscribeExtra(message=>seen.push(message.enabled));
+  assert.equal(f.client.sendWallpaper('wallpaper.context',{contextSeq:7,appId:'480',visible:true}),true);
+  const deadline=f.client.wallpaperDeadline;assert(deadline);
+  const pending=f.client.mutate('fan.setEnabled',{enabled:false}).then(value=>value,error=>error);
+  const write=s.sent.find(m=>m.command==='fan.setEnabled');assert(write);
+  s.readyState=2;
+  for(const type of ['wallpaper-context-accepted','wallpaper-ready','wallpaper','wallpaper-foreground-hint'])
+   s.emit('message',{type,runId:'run-1',contextSeq:7,appId:'480',enabled:true,foreground:true});
+  assert.deepEqual(seen,[]);
+  s.emit('message',{type:'wallpaper-ready',runId:'run-1',contextSeq:7,enabled:false,foreground:false,stateRevision:2});
+  assert.deepEqual(seen,[false]);
+  assert.equal(f.client.wallpaperDeadline,deadline);assert.equal(f.client.snapshot().busy,true);
+  s.emit('message',{type:'reply',runId:'run-1',id:write.id,ok:true,result:{applied:true}});
+  assert.equal((await pending).applied,true);
+  s.emit('close');deadline.expire();
+  assert.deepEqual([...f.timers.values()].map(t=>t.delay),[250]);
+  assert.equal(s.sent.filter(m=>m.command==='fan.setEnabled').length,1);
+ }finally{f.client.dispose();}
+});
+await check('wallpaper selection cannot send against an expired context while its timer is queued',()=>{
+ for(const edge of ['live','expired','hidden']){
+  let now=0;
+  const f=contextFixture({now:()=>now});
+  try{
+   assert(f.context(1));
+   const deadline=f.client.wallpaperDeadline,sent=f.socket.sent.length;
+   now=edge==='live'?9999:10000;
+   assert.equal(f.context(2,{appId:'481',visible:edge!=='hidden'}),edge!=='expired',edge);
+   assert.equal(f.socket.sent.length-sent,Number(edge!=='expired'));
+   if(edge==='live'){
+    assert.equal(f.client.wallpaperDeadline,deadline);
+    f.ack(2,'wallpaper-context-accepted',{appId:'481'});
+   }
+   deadline.expire();
+   assert.equal(f.socket.closed,edge==='expired');
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay),edge==='expired'?[250]:[]);
+   if(edge==='expired'){
+    assert.equal(f.socket.closeCode,4002);
+    f.fireDelay(250);const next=f.sockets.at(-1);next.emit('open');
+    deadline.expire();assert.deepEqual(next.sent,[]);assert.equal(next.closed,false);
+   }
+  }finally{f.client.dispose();}
+ }
+});
 await check('wallpaper receipts respect the original deadline before delayed timer delivery',()=>{
  for(const type of ['wallpaper-context-accepted','wallpaper','wallpaper-ready'])for(const elapsed of [9999,10000]){
   let now=0;
@@ -2766,7 +4091,135 @@ await check('wallpaper receipts respect the original deadline before delayed tim
   }finally{f.client.dispose();}
  }
 });
+await check('later native changes retire stale wallpaper retry proof without disturbing a hidden panel',async()=>{
+ for(const mode of ['timer','handoff'])for(const reopen of [false,true])for(const edge of ['same','hidden','game','generation','producer','denied','unconfirmed','return']){
+  let now=0;
+  const f=contextFixture({now:()=>now}),s=f.socket,retries=[];
+  try{
+   s.readyState=1;f.client.setVisible(true);
+   const native=revision=>({...f.snapshot(revision),provenance:{kind:'ymcc-native',pid:123}});
+   const push=(snapshot,probeId)=>s.emit('message',{type:'snapshot',runId:f.bootstrap.runId,probeId,snapshot});
+   push(native(1));assert(f.context(1));
+   f.client.subscribeWallpaperRetry(seq=>{retries.push(seq);f.context(seq+1);});
+   now=5000;
+   const proof=f.client.testConnection();push(native(2),s.sent.at(-1).probeId);await proof;
+   assert.deepEqual({...f.client.wallpaperDeadline.proven},{generation:native(2).generation,pid:123,identity:native(2).game.identity});
+   const next=native(3);
+   if(edge==='game'||edge==='return')next.game.identity='another';
+   if(edge==='generation')next.generation++;
+   if(edge==='producer')next.provenance.pid++;
+   if(edge==='denied')next.ready=false;
+   if(edge==='unconfirmed')next.provenance={kind:'unconfirmed'};
+   if(reopen){
+    f.client.setVisible(false);
+    assert.equal(f.client.snapshot().snapshot,null,'hidden panel releases the business view');
+    f.client.setVisible(true);
+   }
+   if(edge==='hidden')f.client.setVisible(false);else push(next);
+   if(edge==='return')push(native(4));
+   const allowed=edge==='hidden'||edge==='same';
+   now=10000;
+   if(mode==='timer')f.fireDelay(10000);
+   else assert.equal(f.context(2,{appId:'481'}),allowed,edge);
+   assert.equal(s.closed,!allowed,mode+':'+edge+':reopen='+reopen);
+   assert.deepEqual(retries,allowed&&mode==='timer'?[1]:[]);
+   assert.equal(s.sent.filter(m=>m.command==='wallpaper.context').length,allowed?2:1);
+   if(allowed)assert.equal(f.client.wallpaperDeadline.retried,true);
+   else assert.equal(s.closeCode,4002);
+  }finally{f.client.dispose();}
+ }
+});
+await check('a newer visible card can consume the single proven wallpaper retry at expiry',async()=>{
+ for(const reply of [true,false]){
+  let now=0;
+  const f=contextFixture({now:()=>now}),s=f.socket,retries=[];
+  try{
+   s.readyState=1;f.client.setVisible(true);
+   const push=(revision,probeId)=>s.emit('message',{type:'snapshot',runId:f.bootstrap.runId,probeId,
+    snapshot:{...f.snapshot(revision),provenance:{kind:'ymcc-native',pid:123}}});
+   push(1);assert(f.context(1));
+   const retired=f.client.wallpaperDeadline;
+   f.client.subscribeWallpaperRetry(seq=>retries.push(seq));
+   now=5000;const proof=f.client.testConnection();push(2,s.sent.at(-1).probeId);await proof;
+   assert.deepEqual({...retired.proven},{generation:f.snapshot(2).generation,pid:123,identity:f.snapshot(2).game.identity});
+   now=10000;assert.equal(f.context(2,{appId:'481'}),true,'new card replaces obsolete retry');
+   retired.expire();f.ack(1,'wallpaper-context-accepted',{appId:'480'});
+   assert.equal(s.closed,false);assert.equal(f.client.wallpaperDeadline.seq,2);
+   assert.equal(f.client.wallpaperDeadline.retried,true);assert.equal(f.client.wallpaperDeadline.proven,false);
+   assert.deepEqual(retries,[]);
+   if(reply){
+    f.ack(2,'wallpaper-context-accepted',{appId:'481'});
+    assert.equal(f.timers.size,0);assert(f.client.connectionVerified('run-1'));
+   }else{
+    now=15000;const again=f.client.testConnection();push(3,s.sent.at(-1).probeId);await again;
+    now=20000;assert.equal(f.context(3,{appId:'482'}),false);
+    assert.equal(s.closeCode,4002);assert.deepEqual([...f.timers.values()].map(t=>t.delay),[250]);
+   }
+   assert.deepEqual(s.sent.filter(m=>m.command==='wallpaper.context').map(m=>m.appId),['480','481']);
+  }finally{f.client.dispose();}
+ }
+});
 await check('wallpaper timeout permits one local retry only with timely native proof',async()=>{
+ const observations=[];
+ for(const edge of ['newer-push','other-game','new-generation','new-process','not-ready','unconfirmed','expired',
+  'reentrant-replacement','immediate-accepted','immediate-ready','immediate-frame','wrong-ack','no-send']){
+  let now=0;
+  const f=contextFixture({now:()=>now}),retries=[];
+  try{
+   const s=f.socket;s.readyState=1;
+   f.client.setVisible(true);
+   const native=revision=>({...f.snapshot(revision),provenance:{kind:'ymcc-native',pid:123}});
+   const push=(snapshot,probeId)=>s.emit('message',{type:'snapshot',runId:f.bootstrap.runId,probeId,snapshot});
+   push(native(1));
+   f.context(1);
+   const deadline=[...f.timers.values()].find(timer=>timer.delay===10000);
+   const immediate={'immediate-accepted':'wallpaper-context-accepted','immediate-ready':'wallpaper-ready','immediate-frame':'wallpaper'}[edge];
+   f.client.subscribeWallpaperRetry(seq=>{
+    retries.push(seq);
+    if(edge==='no-send')return;
+    f.context(seq+1);
+    if(immediate)f.ack(seq+1,immediate,{appId:'480',entry:null});
+    if(edge==='wrong-ack')f.ack(seq+1,'wallpaper-context-accepted',{appId:'481'});
+   });
+   now=5000;
+   const proof=f.client.testConnection().then(()=>true,()=>false),probeId=s.sent.at(-1).probeId;
+   assert.equal(typeof probeId,'string');
+   const next=native(3);
+   if(edge==='other-game'||edge==='reentrant-replacement')next.game.identity='other';
+   if(edge==='new-generation')next.generation=2;
+   if(edge==='new-process')next.provenance.pid=456;
+   if(edge==='not-ready')next.ready=false;
+   if(edge==='unconfirmed')next.provenance={kind:'unconfirmed'};
+   const reordered=['newer-push','other-game','new-generation','new-process','not-ready','unconfirmed','expired'].includes(edge);
+   if(reordered)push(next);
+   const stop=f.client.subscribe(state=>{
+    if(edge==='reentrant-replacement'&&state.snapshot?.revision===2)push(next);
+   });
+   now=edge==='expired'?10000:9999;
+   push(native(2),probeId);
+   stop();
+   const same=['other-game','new-generation','new-process','not-ready','unconfirmed','reentrant-replacement'].includes(edge)===false;
+   assert.equal(await proof,same,edge);
+   assert.equal(f.client.snapshot().snapshot?.revision,reordered||edge==='reentrant-replacement'?3:2,edge);
+   assert.equal(f.client.connectionVerified(f.bootstrap.runId),true,edge);
+   assert.deepEqual(retries,[]);
+   now=10000;f.fireDelay(10000);deadline.action();
+   const allowed=same&&edge!=='expired';
+   const keep=allowed&&edge!=='no-send';
+   observations.push({edge,retries:retries.length,closed:s.closed,code:s.closeCode??null,timers:f.timers.size,
+    contexts:s.sent.filter(p=>p.command==='wallpaper.context').length});
+   assert.equal(s.sent.filter(p=>p.probeId).length,1);
+   assert(s.sent.every(p=>p.command==='wallpaper.context'||p.command==='snapshot'));
+   if(keep&&!immediate&&!s.closed){assert.equal(f.timers.size,1);f.ack(2);assert.equal(f.timers.size,0);}
+  }finally{f.client.dispose();assert.equal(f.timers.size,0);}
+ }
+ const invalid=observations.filter(({edge,retries,closed,code,timers,contexts})=>{
+  const retry=['newer-push','immediate-accepted','immediate-ready','immediate-frame','wrong-ack','no-send'].includes(edge);
+  const keep=retry&&edge!=='no-send';
+  return retries!==Number(retry)||closed===keep||code!==(keep?null:4002)||
+   timers!==(edge.startsWith('immediate-')?0:1)||contexts!==(keep?2:1);
+ });
+ assert.deepEqual(invalid,[],'shared socket proof and retry lifetime: '+JSON.stringify(invalid));
  for(const proofAt of [9999,10000]){
   let now=0;
   const f=contextFixture({now:()=>now}),retries=[];

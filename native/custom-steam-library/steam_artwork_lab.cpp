@@ -1,5 +1,7 @@
 #define NOMINMAX
 #include <winsock2.h>
+#include <windns.h>
+#pragma comment(lib, "dnsapi.lib")
 #include <ws2tcpip.h>
 #include <windows.h>
 #include "../process_efficiency.h"
@@ -49,6 +51,7 @@
 #include "custom_steam_library_config.h"
 #include "custom_steam_library_inventory.h"
 #include "custom_steam_library_identity_cache.h"
+#include "custom_steam_library_title_text.h"
 #include "custom_steam_library_plan_receipt.h"
 #include "custom_steam_library_video_catalog.h"
 #include "custom_steam_library_console_video.h"
@@ -1111,6 +1114,7 @@ static bool isSegmentedConsoleVideoUrl(const std::string& url) {
         return offer.segmented && offer.url == url;
     });
 }
+static constexpr size_t consoleSegmentBytes = 1024 * 1024;
 static bool isConsoleVideoRange(const std::string& url, const std::wstring& headers) {
     return headers.starts_with(L"Range: bytes=") && isSegmentedConsoleVideoUrl(url);
 }
@@ -1164,7 +1168,7 @@ static void requireHttpBudget(ULONGLONG deadline) {
         throw HttpTransportError("HTTP operation budget expired", ERROR_WINHTTP_TIMEOUT, true);
 }
 
-static void setHttpTimeouts(HINTERNET handle, ULONGLONG deadline, bool acceleratorRoute = false) {
+static void setHttpTimeouts(HINTERNET handle, ULONGLONG deadline, bool acceleratorRoute = false, bool catalogDirect = false) {
     requireHttpBudget(deadline);
     deadline = effectiveHttpDeadline(deadline);
     DWORD resolveTimeout = remainingHttpBudget(deadline,
@@ -1182,6 +1186,12 @@ static void setHttpTimeouts(HINTERNET handle, ULONGLONG deadline, bool accelerat
         connectTimeout = (std::min)(connectTimeout, phase);
         sendTimeout = (std::min)(sendTimeout, phase);
         receiveTimeout = (std::min)(receiveTimeout, phase);
+    }
+    if (catalogDirect) {
+        // Send includes connecting and negotiating TLS before the first byte.
+        // The isolated catalog still has a separate, absolute parent deadline.
+        connectTimeout = sendTimeout = remainingHttpBudget(deadline, 9000);
+        receiveTimeout = remainingHttpBudget(deadline, 7000);
     }
     if (!WinHttpSetTimeouts(handle, resolveTimeout, connectTimeout, sendTimeout, receiveTimeout))
         throwWinHttp("WinHttpSetTimeouts");
@@ -1287,7 +1297,7 @@ static HttpResponse httpRequest(
     bool imageRequest,
     const std::string& imageReferer,
     ULONGLONG deadline,
-    const std::string& forcedSteamHost = {}) {
+    const std::string& forcedSteamHost = {}, const std::string& resolutionAddress = {}) {
 #ifdef CUSTOM_STEAM_LIBRARY_TEST_RUNTIME
     throw std::runtime_error("Live HTTP is forbidden by the isolated test runtime");
 #endif
@@ -1311,15 +1321,15 @@ static HttpResponse httpRequest(
     if (parts.dwExtraInfoLength) objectPath.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
     const bool directIpFallback = !forcedSteamHost.empty();
     const bool steamHost = directIpFallback || isSteamHost(host);
-    const std::string networkRoute = directIpFallback ? "direct-ip" :
+    const std::string networkRoute = directIpFallback || !resolutionAddress.empty() ? "direct-ip" :
         (steamHost ? steamRouteForUrl(url) : "direct");
-    const bool acceleratorRoute = isLocalSteamRoute(networkRoute);
+    const bool acceleratorRoute = resolutionAddress.empty() && isLocalSteamRoute(networkRoute);
 
     // S302/Steamcommunity 302 is a transparent host-forwarder, not an HTTP
     // CONNECT proxy. Keep direct WinHTTP, preserve the Steam host/SNI, and let
     // the OS hosts mapping route store/CDN requests through 127.0.0.1:80/443.
     const HINTERNET session = acquireReusableHttpSession();
-    setHttpTimeouts(session, deadline, acceleratorRoute);
+    setHttpTimeouts(session, deadline, acceleratorRoute, !resolutionAddress.empty());
     DWORD redirectPolicy = (url.starts_with("https://motionbgs.com/dl/hd/") || isSegmentedConsoleVideoUrl(url))
         ? WINHTTP_OPTION_REDIRECT_POLICY_NEVER : WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     if (!WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
@@ -1337,9 +1347,14 @@ static HttpResponse httpRequest(
         WINHTTP_DEFAULT_ACCEPT_TYPES,
         WINHTTP_FLAG_SECURE));
     if (!request.value) throwWinHttp("WinHttpOpenRequest");
-    setHttpTimeouts(request, deadline, acceleratorRoute);
+    setHttpTimeouts(request, deadline, acceleratorRoute, !resolutionAddress.empty());
 
-    if (acceleratorRoute || directIpFallback) {
+    if (!resolutionAddress.empty()) {
+        auto address = toWide(resolutionAddress);
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_RESOLUTION_HOSTNAME, address.data(),
+                static_cast<DWORD>((address.size() + 1) * sizeof(wchar_t))))
+            throwWinHttp("WinHttpSetOption(Steam resolution hostname)");
+    } else if (acceleratorRoute || directIpFallback) {
         // The transparent local accelerator has a private TLS endpoint.
         // Normal public Steam traffic must retain system certificate checks;
         // an IP bypass needs only the name exception for its original Host.
@@ -1371,13 +1386,13 @@ static HttpResponse httpRequest(
     }
     LPVOID bodyPointer = requestBody.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<unsigned char*>(requestBody.data());
     const DWORD bodyBytes = static_cast<DWORD>(requestBody.size());
-    setHttpTimeouts(request, deadline, acceleratorRoute);
+    setHttpTimeouts(request, deadline, acceleratorRoute, !resolutionAddress.empty());
     if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bodyPointer, bodyBytes, bodyBytes, 0)) {
         throwWinHttp("WinHttpSendRequest");
     }
     // DNS/connect/TLS/send may have consumed most of the original allowance.
     // Refresh the receive timeout from the remaining budget at this boundary.
-    setHttpTimeouts(request, deadline, acceleratorRoute);
+    setHttpTimeouts(request, deadline, acceleratorRoute, !resolutionAddress.empty());
     if (!WinHttpReceiveResponse(request, nullptr)) throwWinHttp("WinHttpReceiveResponse");
     requireHttpBudget(deadline);
 
@@ -1407,8 +1422,10 @@ static HttpResponse httpRequest(
     }
     const auto consoleRange = isConsoleVideoRange(url, headers);
     requireCompleteHttpStatus(response.status, consoleRange);
-    if (consoleRange && response.status == 206)
+    if (consoleRange && (response.status == 206 || response.status == 200)) {
         response.contentRange = queryHttpHeader(request, WINHTTP_QUERY_CONTENT_RANGE);
+        if (response.status == 206) maxBytes = (std::min)(maxBytes, consoleSegmentBytes);
+    }
     markSteamRouteResult(networkRoute, true);
     const auto retryAfter = queryHttpHeader(request, WINHTTP_QUERY_RETRY_AFTER);
     response.retryAfterMs = parseRetryAfterMs(retryAfter);
@@ -1443,7 +1460,7 @@ static HttpResponse httpRequest(
     for (;;) {
         requireHttpBudget(deadline);
         if (response.expectedBytes > 0 && response.body.size() >= response.expectedBytes) break;
-        setHttpTimeouts(request, deadline, acceleratorRoute);
+        setHttpTimeouts(request, deadline, acceleratorRoute, !resolutionAddress.empty());
         DWORD available = 0;
         if (!WinHttpQueryDataAvailable(request, &available)) throwWinHttp("WinHttpQueryDataAvailable");
         requireHttpBudget(deadline);
@@ -1467,7 +1484,7 @@ static HttpResponse httpRequest(
         const size_t oldSize = response.body.size();
         response.body.resize(oldSize + readSize);
         DWORD read = 0;
-        setHttpTimeouts(request, deadline, acceleratorRoute);
+        setHttpTimeouts(request, deadline, acceleratorRoute, !resolutionAddress.empty());
         if (!WinHttpReadData(request, response.body.data() + oldSize,
             static_cast<DWORD>(readSize), &read)) throwWinHttp("WinHttpReadData");
         requireHttpBudget(deadline);
@@ -1506,6 +1523,31 @@ static bool deferHttpProviderWait(const std::string& url, const HttpResponse& re
     return true;
 }
 
+static bool g_wallpaperCatalogRequest = false;
+
+// Keep the catalog on the machine's configured resolver and bypass only Hosts.
+static std::string wallpaperCatalogPublicAddress() {
+    PDNS_RECORDW records = nullptr;
+    if (DnsQuery_W(L"store.steampowered.com", DNS_TYPE_A,
+            DNS_QUERY_NO_HOSTS_FILE | DNS_QUERY_NO_MULTICAST | DNS_QUERY_BYPASS_CACHE,
+            nullptr, &records, nullptr) != ERROR_SUCCESS) return {};
+    std::string address;
+    for (auto* record = records; record; record = record->pNext) {
+        if (record->wType != DNS_TYPE_A) continue;
+        const auto* octets = reinterpret_cast<const unsigned char*>(&record->Data.A.IpAddress);
+        if (octets[0] == 0 || octets[0] == 10 || octets[0] == 127 || octets[0] >= 224 ||
+            (octets[0] == 169 && octets[1] == 254) || (octets[0] == 192 && octets[1] == 168) ||
+            (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
+            (octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127)) continue;
+        address = std::to_string(octets[0]) + "." + std::to_string(octets[1]) + "." +
+            std::to_string(octets[2]) + "." + std::to_string(octets[3]);
+        break;
+    }
+    DnsRecordListFree(records, DnsFreeRecordList);
+    return address;
+}
+
+
 static HttpResponse httpRequestWithRetry(
     const std::string& provider,
     const std::string& method,
@@ -1515,7 +1557,8 @@ static HttpResponse httpRequestWithRetry(
     size_t maxBytes,
     bool imageRequest,
     const std::string& imageReferer,
-    json* attemptLog = nullptr) {
+    json* attemptLog = nullptr,
+    json* catalogDocument = nullptr) {
     std::string lastError;
     const ULONGLONG startedAll = GetTickCount64();
     const uint64_t requestStartedAt = unixTimeMs();
@@ -1533,18 +1576,19 @@ static HttpResponse httpRequestWithRetry(
     }
     const std::string acceleratedUrl = steamAcceleratedRequestUrl(url);
     std::string requestUrl = acceleratedUrl;
-    std::string forcedSteamHost;
+    std::string forcedSteamHost, resolutionAddress;
     const bool acceleratorCandidate = acceleratedUrl != url;
     const bool acceleratorRoute = isLocalSteamRoute(steamRouteForUrl(acceleratedUrl));
     bool acceleratorFallbackUsed = false;
     bool directIpFallbackUsed = false;
     std::optional<SteamDirectIpFallback> directIpFallback;
-    const int maxAttempts = g_optionalArtworkDeadline ? 1 : fastMetadata || acceleratorRoute ? 2 : HTTP_MAX_ATTEMPTS;
+    const int maxAttempts = g_optionalArtworkDeadline ? 1 : g_wallpaperCatalogRequest ? 3 :
+        fastMetadata || acceleratorRoute ? 2 : HTTP_MAX_ATTEMPTS;
     const ULONGLONG normalDeadline = startedAll + (imageRequest
         ? (acceleratorRoute ? HTTP_ACCELERATOR_IMAGE_BUDGET_MS : HTTP_IMAGE_BUDGET_MS)
         : (fastMetadata ? 20000ull : (acceleratorRoute
             ? HTTP_ACCELERATOR_METADATA_BUDGET_MS : HTTP_METADATA_BUDGET_MS)));
-    const ULONGLONG deadline = effectiveHttpDeadline(normalDeadline);
+    const ULONGLONG deadline = effectiveHttpDeadline(g_wallpaperCatalogRequest ? startedAll + 24000ull : normalDeadline);
     auto scheduleSteamFallback = [&](json& trace, const std::string& reason) {
         auto fallbackBudgetAvailable = [&]() {
             if (GetTickCount64() < effectiveHttpDeadline(deadline)) return true;
@@ -1554,22 +1598,28 @@ static HttpResponse httpRequestWithRetry(
         };
         if (!fallbackBudgetAvailable()) return false;
         const auto canonicalRoute = steamRouteForUrl(url);
-        if (directIpFallbackUsed && !forcedSteamHost.empty()) return false;
+        if (directIpFallbackUsed && (!forcedSteamHost.empty() || !resolutionAddress.empty())) return false;
         if (!directIpFallbackUsed && isLocalSteamRoute(canonicalRoute)) {
             directIpFallbackUsed = true;
-            directIpFallback = directSteamIpFallbackForUrl(url);
-            // DNS consumes this request's budget too. Do not advertise a
-            // reconnect or enter another route after the lookup expires it.
+            if (g_wallpaperCatalogRequest && url.starts_with("https://store.steampowered.com/api/appdetails?")) {
+                resolutionAddress = wallpaperCatalogPublicAddress();
+            } else {
+                directIpFallback = directSteamIpFallbackForUrl(url);
+            }
+            // DNS consumes the original deadline too.
             if (!fallbackBudgetAvailable()) return false;
-            if (directIpFallback) {
-                requestUrl = directIpFallback->requestUrl;
-                forcedSteamHost = directIpFallback->originalHost;
+            if (directIpFallback || !resolutionAddress.empty()) {
+                if (directIpFallback) {
+                    requestUrl = directIpFallback->requestUrl;
+                    forcedSteamHost = directIpFallback->originalHost;
+                    trace["fallbackAddress"] = directIpFallback->address;
+                    trace["fallbackDnsServer"] = directIpFallback->resolver;
+                } else {
+                    requestUrl = url;
+                }
                 trace["acceleratorFallback"] = true;
                 trace["fallbackMode"] = "direct-ip-bypass-hosts";
                 trace["fallbackUrl"] = requestUrl;
-                trace["fallbackHost"] = forcedSteamHost;
-                trace["fallbackAddress"] = directIpFallback->address;
-                trace["fallbackDnsServer"] = directIpFallback->resolver;
                 trace["reconnectScheduled"] = true;
                 trace["retryDelayMs"] = 0;
                 trace["retryReason"] = reason;
@@ -1589,6 +1639,11 @@ static HttpResponse httpRequestWithRetry(
         trace["retryReason"] = reason;
         return true;
     };
+    const auto canReturnToLocalCatalog = [&](DWORD delayMs) {
+        return g_wallpaperCatalogRequest && acceleratorRoute &&
+            (!resolutionAddress.empty() || (acceleratorFallbackUsed && requestUrl != acceleratedUrl)) &&
+            GetTickCount64() + delayMs + 2500 < deadline;
+    };
     for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
         const bool sessionWasAvailable = g_reusableHttpSession.handle.value != nullptr;
         json trace = {
@@ -1601,7 +1656,7 @@ static HttpResponse httpRequestWithRetry(
             {"freshSession", !sessionWasAvailable},
             {"sessionReused", sessionWasAvailable},
             {"connectionGeneration", g_reusableHttpSession.generation},
-            {"networkRoute", forcedSteamHost.empty() ? steamRouteForUrl(requestUrl) : "direct-ip"},
+            {"networkRoute", forcedSteamHost.empty() && resolutionAddress.empty() ? steamRouteForUrl(requestUrl) : "direct-ip"},
             {"acceleratorHealth", steamAcceleratorDiagnostics()},
             {"weakNetworkProfile", true}
         };
@@ -1639,9 +1694,21 @@ static HttpResponse httpRequestWithRetry(
                 (response.body.size() > maxBytes || response.expectedBytes > maxBytes))
                 throw HttpTransportError("Fixture HTTP response exceeded size limit", ERROR_INVALID_DATA, false);
 #else
-            auto response = httpRequest(
-                method, requestUrl, headers, requestBody, maxBytes, imageRequest, imageReferer, deadline,
-                forcedSteamHost);
+            auto attemptDeadline = deadline;
+            if (g_wallpaperCatalogRequest) {
+                if (resolutionAddress.empty() && isLocalSteamRoute(steamRouteForUrl(requestUrl))) {
+                    attemptDeadline = (std::min)(deadline, started + 7000ull);
+                } else if (!acceleratorRoute && attempt < maxAttempts) {
+                    // A native-only catalog can stall after the headers. Leave
+                    // room for two backoffs and a fresh final connection.
+                    attemptDeadline = (std::min)(deadline, started + 8000ull);
+                } else if (acceleratorRoute && attempt < maxAttempts && deadline > started + 10000ull) {
+                    // Reserve a final local reconnect within the existing search budget.
+                    attemptDeadline = deadline - 5000ull;
+                }
+            }
+            auto response = httpRequest(method, requestUrl, headers, requestBody, maxBytes, imageRequest,
+                imageReferer, attemptDeadline, forcedSteamHost, resolutionAddress);
 #endif
             requireCompleteHttpStatus(response.status, isConsoleVideoRange(requestUrl, headers));
             if (provider == "steam" && !imageRequest &&
@@ -1657,6 +1724,11 @@ static HttpResponse httpRequestWithRetry(
             if (deferHttpProviderWait(url, response, trace)) {
                 if (attemptLog) attemptLog->push_back(std::move(trace));
                 return response;
+            }
+            if (catalogDocument && response.status >= 200 && response.status < 300) {
+                *catalogDocument = custom_steam_library::network_policy::parseWallpaperDetails<json>(response.body);
+                if (catalogDocument->is_null())
+                    throw HttpTransportError("Steam returned invalid wallpaper metadata", ERROR_INVALID_DATA, true);
             }
             // A transparent route can return a false CDN 404 or keep a
             // broken TLS forwarder alive. In either case, leaving the mapped
@@ -1697,6 +1769,14 @@ static HttpResponse httpRequestWithRetry(
                 if (attemptLog) attemptLog->push_back(trace);
                 return response;
             }
+            // A gateway error can be specific to the public fallback. Keep
+            // the original backoff and reconnect to the local route once.
+            if ((response.status == 502 || response.status == 504) && canReturnToLocalCatalog(retryDelay)) {
+                requestUrl = acceleratedUrl;
+                resolutionAddress.clear();
+                resetReusableHttpSession();
+                trace["retryReason"] = "retry local catalog after public gateway error";
+            }
             if (attemptLog) attemptLog->push_back(trace);
             Sleep(retryDelay);
             continue;
@@ -1713,6 +1793,16 @@ static HttpResponse httpRequestWithRetry(
             if (error.retryable()) resetReusableHttpSession();
             if (error.retryable() && attempt < maxAttempts &&
                 scheduleSteamFallback(trace, "Steam accelerator route failed; selecting a separate route")) {
+                if (attemptLog) attemptLog->push_back(trace);
+                continue;
+            }
+            if (error.retryable() && attempt < maxAttempts && canReturnToLocalCatalog(0)) {
+                // The local endpoint can recover while the public route is trying to connect.
+                // Reconnect once inside the original catalog deadline.
+                requestUrl = acceleratedUrl;
+                resolutionAddress.clear();
+                trace["reconnectScheduled"] = true;
+                trace["retryReason"] = "retry local catalog after public route timeout";
                 if (attemptLog) attemptLog->push_back(trace);
                 continue;
             }
@@ -1859,10 +1949,14 @@ static std::string percentEncode(const std::string& value) {
 
 static json getJson(const std::string& url, const std::string& provider = "steam", json* attemptLog = nullptr) {
     std::wstring headers = L"Accept: application/json\r\n";
-    auto response = httpGet(url, headers, MAX_METADATA_BYTES, false, provider, {}, attemptLog);
+    const bool catalog = g_wallpaperCatalogRequest && url.starts_with("https://store.steampowered.com/api/appdetails?");
+    json document;
+    auto response = httpRequestWithRetry(provider, "GET", url, headers, {}, MAX_METADATA_BYTES, false, {},
+        attemptLog, catalog ? &document : nullptr);
     if (response.status < 200 || response.status >= 300) {
         throw HttpStatusError(provider, response.status);
     }
+    if (catalog) return document;
     try {
         return json::parse(response.body.begin(), response.body.end());
     } catch (const json::parse_error&) {
@@ -1901,7 +1995,7 @@ static json postJson(
 static json getCachedIgdbJson(const std::string& url, const std::string& provider, json* attempts);
 static json postCachedIgdbJson(const std::string& url, const json& payload, const std::string& provider, json* attempts);
 
-static std::string sanitizedVersionTableValue(const wchar_t* value, UINT valueChars) {
+static std::string sanitizedVersionTableValue(const wchar_t* value, UINT valueChars, bool title = false) {
     if (!value || valueChars == 0) return {};
     // VerQueryValueW normally reports a NUL-terminated character count, but a
     // handful of legacy installers have malformed translation tables and make
@@ -1915,7 +2009,7 @@ static std::string sanitizedVersionTableValue(const wchar_t* value, UINT valueCh
         ++length;
     }
     if (length == 0) return {};
-    return collapseSpaces(toUtf8(std::wstring(value, length)));
+    return collapseSpaces(toUtf8(title ? custom_steam_library::repairLegacyTitleText({value, length}) : std::wstring(value, length)));
 }
 
 static std::map<std::string, std::string> versionStrings(const fs::path& exePath) {
@@ -1959,7 +2053,7 @@ static std::map<std::string, std::string> versionStrings(const fs::path& exePath
             wchar_t* value = nullptr;
             UINT valueChars = 0;
             if (VerQueryValueW(data.data(), query, reinterpret_cast<void**>(&value), &valueChars) && value && valueChars > 0) {
-                const auto cleaned = sanitizedVersionTableValue(value, valueChars);
+                const auto cleaned = sanitizedVersionTableValue(value, valueChars, key == L"ProductName" || key == L"FileDescription");
                 if (!cleaned.empty()) {
                     result[toUtf8(key)] = cleaned;
                     break;
@@ -2048,7 +2142,8 @@ static std::vector<NameRound> buildNameRounds(
     int depth = 0;
     while (!current.empty() && depth < 6) {
         const auto name = toUtf8(current.filename().wstring());
-        if (!name.empty() && !noisyDirectory(name)) {
+        // Runtime is a shared launcher layout, not title evidence.
+        if (!name.empty() && !noisyDirectory(name) && normalizeTitle(name) != "runtime") {
             const auto cleaned = installedDirectoryTitle(name);
             if (cleaned != name && !cleaned.empty()) add("parent-directory-clean-" + std::to_string(depth + 1), cleaned);
             add("parent-directory-" + std::to_string(depth + 1), name);
@@ -4660,6 +4755,40 @@ static std::string sha256(const std::vector<unsigned char>& data) {
     out << std::hex << std::setfill('0');
     for (unsigned char byte : digest) out << std::setw(2) << static_cast<int>(byte);
     return out.str();
+}
+
+static std::vector<unsigned char> downloadConsoleVideo(const custom_steam_library::console_video::Offer& offer) {
+    const std::string url(offer.url), provider(offer.provider);
+    std::vector<unsigned char> video;
+    if (offer.segmented) {
+        ScopedIdentityNetworkBudget budget(true, 175000);
+        for (size_t start = 0; start < offer.bytes; start += consoleSegmentBytes) {
+            const auto count = (std::min)(consoleSegmentBytes, offer.bytes - start);
+            const auto range = std::to_wstring(start) + L"-" + std::to_wstring(start + count - 1);
+            // On a cold gallery transform the CDN may ignore the initial range.
+            // Never splice a complete response into a partially assembled file.
+            const bool allowFull = start == 0 && provider == "nintendo" &&
+                url.starts_with("https://assets.nintendo.com/video/upload/") && isSegmentedConsoleVideoUrl(url);
+            auto response = httpGet(url, L"Range: bytes=" + range + L"\r\nAccept: video/mp4\r\n",
+                                    allowFull ? offer.bytes : count, false, provider);
+            if (allowFull && response.status == 200 && response.contentRange.empty()) {
+                video = std::move(response.body);
+                break;
+            }
+            if (response.status != 206 || response.contentRange != L"bytes " + range + L"/" + std::to_wstring(offer.bytes) ||
+                response.body.size() != count)
+                throw std::runtime_error("console-wallpaper-segment-mismatch");
+            if (!start) video.reserve(offer.bytes);
+            video.insert(video.end(), response.body.begin(), response.body.end());
+        }
+    } else {
+        auto response = httpGet(url, L"Accept: video/mp4\r\n", offer.bytes, false, provider);
+        if (response.status != 200) throw std::runtime_error("console-wallpaper-source-unavailable");
+        video = std::move(response.body);
+    }
+    if (video.size() != offer.bytes || sha256(video) != offer.sha256)
+        throw std::runtime_error("console-wallpaper-source-changed");
+    return video;
 }
 
 class DataTransactionMutex {
@@ -10937,6 +11066,18 @@ static json runIdentityEvidenceSelfTest() {
         nobuAssessment.value("accepted", false), nobuAssessment);
 
     const fs::path steinsExe = L"C:/Game/STEINS.GATE.RE.BOOT-P2P/sgre_steam.exe";
+    const fs::path pokopiaRoot = L"C:/Game/Pok\u00e9mon Pokopia";
+    const auto pokopiaRounds = buildNameRounds(pokopiaRoot / L"Runtime/pkp.exe",
+        {{"ProductName", toUtf8(L"Pok\u00e9mon Pokopia PC")}}, false, {}, {}, {}, pokopiaRoot);
+    const auto hasTitleRound = [&](std::string_view source, std::string_view value) {
+        return std::any_of(pokopiaRounds.begin(), pokopiaRounds.end(), [&](const NameRound& round) {
+            return round.skipReason.empty() && round.source.starts_with(source) && round.value == value;
+        });
+    };
+    addCase("generic-runtime-directory-is-not-game-identity",
+        !hasTitleRound("parent-", "Runtime") &&
+        hasTitleRound("parent-directory-", toUtf8(L"Pok\u00e9mon Pokopia")) &&
+        hasTitleRound("pe-product-name", toUtf8(L"Pok\u00e9mon Pokopia PC")));
     const auto steinsRounds = buildNameRounds(steinsExe, {}, true, {}, {});
     const std::vector<LocalSteamAppIdEvidence> steinsEvidence = {
         {4012810, steinsExe.parent_path()/L"steam_settings"/L"steam_appid.txt", "plain-steam-appid", 1.0, {}, {}, false}
@@ -17811,39 +17952,32 @@ int wmain(int argc, wchar_t** argv) {
             const auto* offer = console::byId(id);
             if (!offer) throw std::runtime_error("console-wallpaper-candidate-invalid");
             g_consoleFastAddressFallback = true;
-            const auto url = std::string(offer->url), provider = std::string(offer->provider);
-            std::vector<unsigned char> video;
-            if (offer->segmented) {
-                // Fetch one bounded segment at a time. Transport retries do
-                // not discard previously downloaded segments on a weak link.
-                ScopedIdentityNetworkBudget budget(true, 175000);
-                video.reserve(offer->bytes);
-                constexpr size_t chunk = 1024 * 1024;
-                for (size_t start = 0; start < offer->bytes; start += chunk) {
-                    const auto count = (std::min)(chunk, offer->bytes - start);
-                    const auto range = std::to_wstring(start) + L"-" + std::to_wstring(start + count - 1);
-                    const auto response = httpGet(url, L"Range: bytes=" + range + L"\r\nAccept: video/mp4\r\n", count, false, provider);
-                    if (response.status != 206 || response.contentRange != L"bytes " + range + L"/" + std::to_wstring(offer->bytes) || response.body.size() != count)
-                        throw std::runtime_error("console-wallpaper-segment-mismatch");
-                    video.insert(video.end(), response.body.begin(), response.body.end());
-                }
-            } else {
-                auto response = httpGet(url, L"Accept: video/mp4\r\n", offer->bytes, false, provider);
-                if (response.status != 200) throw std::runtime_error("console-wallpaper-source-unavailable");
-                video = std::move(response.body);
-            }
-            if (video.size() != offer->bytes || sha256(video) != offer->sha256)
-                throw std::runtime_error("console-wallpaper-source-changed");
+            const auto video = downloadConsoleVideo(*offer);
             writeAtomic(fs::path(argv[3]), video, false);
             return 0;
         }
         if (_wcsicmp(argv[1],L"--search-wallpaper-videos")==0){
             if(argc!=3)throw std::runtime_error("media-video-appid-required");
             const auto appId=parsePositiveId(argv[2],"--search-wallpaper-videos");if(appId>2147483647)throw std::runtime_error("media-video-appid-invalid");
-            g_fastMetadataMode=true;ScopedIdentityNetworkBudget budget(true);json attempts=json::array();
+            g_fastMetadataMode=true;
+            g_wallpaperCatalogRequest=true;
+            ScopedIdentityNetworkBudget budget(true, 26000);
+            json attempts=json::array();
             // The downloader checks the exact choice against current AppDetails.
             // A re-search must not keep offering a clip removed from the store.
-            const auto details=fetchSteamDetails(static_cast<int>(appId),attempts,SteamDetailsFetch::WallpaperCatalog);
+            SteamDetailsRecord details;
+            try {
+                details = fetchSteamDetails(static_cast<int>(appId), attempts, SteamDetailsFetch::WallpaperCatalog);
+            } catch (const HttpTransportError& error) {
+                std::string routes;
+                for (const auto& attempt : attempts) {
+                    const auto route = attempt.value("networkRoute", std::string{});
+                    if (route.empty()) continue;
+                    if (!routes.empty()) routes += " -> ";
+                    routes += route + " " + std::to_string(attempt.value("elapsedMs", uint64_t{0})) + "ms";
+                }
+                throw std::runtime_error(std::string(error.what()) + (routes.empty() ? "" : " [" + routes + "]"));
+            }
             auto result=custom_steam_library::video_catalog::candidates(static_cast<int>(appId),details.data);
             std::cout<<"VIDEO_SEARCH_JSON: "<<result.dump()<<"\n";return 0;
         }
@@ -19773,6 +19907,8 @@ int wmain(int argc, wchar_t** argv) {
                 manualSource = "manual-persisted";
             }
         }
+        if (!manualName.empty())
+            manualName = toUtf8(custom_steam_library::repairLegacyTitleText(toWide(manualName)));
         bool manualIdCleared = false;
         const auto clearedItem = manualOverrides["items"].find(exeKey);
         if (clearedItem != manualOverrides["items"].end() && clearedItem->is_object()) {

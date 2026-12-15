@@ -28,7 +28,7 @@ definitions.push(block('struct OemChordRule {'),block('struct OemChordProfile {'
  block('static const std::vector<std::string>& ymccDeviceClassSecondColorSet('),
  block('static bool ymccDeviceClassSupportsLighting('),block('static bool ymccDeviceClassSupportsSecondColor('),
  block('static std::vector<std::string> ymccDeviceClassLedEffects('),
- block('static bool nativeKeyboardShortcutMaskBit('),block('static void oemChordEvalRules('));
+ block('static bool nativeKeyboardShortcutMaskBit('),block('static bool nativeKeyboardShortcutRequiredMask('),block('static void oemChordEvalRules('));
 if(source.includes('oemUnifiedInputBindingFor(')){
  definitions.push(block('static const ymcc::capabilities::oem::InputBinding<OemCatalogRef>& oemUnifiedInputBindingFor('),block('static OemCatalogRef oemBoundCatalogForFamily('));
 }
@@ -47,7 +47,21 @@ const char* ymccFamilyName(YmccFamily){return "fake-family-label";}
 void appendNativeLifecycleLog(const char*,const json& row){fixtureLog=row;}
 `+'\nstatic json fixtureOemQuery(){auto query='+query.replace('ipc_on("oem.keys.get", ','').replace(/\);\s*$/,'')+';return query(json::object());}\n';
 const declarations=runs.map(r=>`{${JSON.stringify(r.name)},${JSON.stringify(r.family)},YmccFamily::${r.family},${JSON.stringify(r.cls)}}`).join(',\n');
-const cpp=oemHeaders.preamble+'#include '+JSON.stringify(path.join(repo,'native/oem_lighting_operations.h').replaceAll('\\','/'))+'\n#include <Windows.h>\n#include <Xinput.h>\n#include <algorithm>\n#include <cstdint>\n#include <cstddef>\n#include <string>\n#include <vector>\n#include <utility>\n#include <iostream>\n#include "json.hpp"\nusing json=nlohmann::json;\n'+definitions.join('\n\n')+'\n'+queryFixture+String.raw`
+if(query.includes('ymcc::onex_x2::specialCaptureRoute')){
+ definitions.unshift('#include '+JSON.stringify(path.join(repo,'native/onex_x2_protocol.h').replaceAll('\\','/')));
+}
+if(source.includes('ymcc::win5Menu::keyId')){
+ definitions.unshift('#include '+JSON.stringify(path.join(repo,'native/win5_menu_shortcut_policy.h').replaceAll('\\','/')));
+}
+if(query.includes('nativeOemKeyboardContributions(')){
+ definitions.push(block('static uint32_t oemBackHookVkBit('),
+  block('static bool nativeInputShortcutDesktopKey(const std::string& code, WORD& key) {'),
+  block('static json nativeOemKeyboardContributions('));
+}
+const lighting=path.join(out,'oem-input-headers/native/oem_lighting_operations.h');
+fs.mkdirSync(path.dirname(lighting),{recursive:true});
+fs.copyFileSync(path.join(repo,'native/oem_lighting_operations.h'),lighting);
+const cpp=oemHeaders.preamble+'#include '+JSON.stringify(lighting.replaceAll('\\','/'))+'\n#include <Windows.h>\n#include <Xinput.h>\n#include <algorithm>\n#include <cstdint>\n#include <cstddef>\n#include <string>\n#include <vector>\n#include <utility>\n#include <iostream>\n#include "json.hpp"\nusing json=nlohmann::json;\n'+definitions.join('\n\n')+'\n'+queryFixture+String.raw`
 struct Model{const char* name;const char* familyName;YmccFamily family;const char* cls;};
 static const Model models[]={
 `+declarations+String.raw`
@@ -67,7 +81,9 @@ int main(){
   const auto cat=oemCatalogForFamily(model.family,model.cls);
   const int profileId=oemChordProfileIdFor(model.family,model.cls);const auto& profile=oemChordProfileFor(profileId);
   json keys=json::array();
-  for(int i=0;i<cat.count;++i){const auto& k=cat.keys[i];uint64_t bit=0;const bool bound=nativeKeyboardShortcutMaskBit(k.keyId,bit);if(!bound)++unbound;
+  for(int i=0;i<cat.count;++i){const auto& k=cat.keys[i];uint64_t bit=0;
+   const bool bound=nativeKeyboardShortcutRequiredMask(json::array({{{"source","oem"},{"code",k.keyId}}}),bit);
+   if(!bound)++unbound;
    json keyboard=json::array();
    for(int j=0;j<profile.count;++j){const auto& r=profile.rules[j];if(r.bit!=bit)continue;
     uint64_t result=0;int back=0,physical=0;uint32_t base=0,prefix=0;

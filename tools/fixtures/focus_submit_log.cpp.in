@@ -1,0 +1,353 @@
+// Actual lifecycle classification, file sinks, maintenance and domain mirror.
+static void inputHostDeferAppDiagnostic(const std::string&,const std::string&) noexcept;
+namespace focusSink {
+static FixtureWriterMutex g_nativeLifecycleLogMx;
+static std::ofstream g_nativeLifecycleLog,g_nativeDetailLog;
+static uint32_t g_nativeLifecycleFrameWrites=0,g_nativeDetailWrites=0;
+static ULONGLONG g_nativeDetailLastFlushTick=0;
+static std::atomic<int> g_powerLifecycle{0};
+static std::atomic<unsigned long long> g_powerGeneration{1};
+static HWND g_hwnd=nullptr;
+static std::wstring app_data_dir(){return g_fixtureRoot;}
+static std::wstring webview_data_dir(){return g_fixtureRoot;}
+static std::wstring& SG_DIR=g_fixtureRoot;
+static std::wstring g_logFile;
+static FixtureWriterMutex g_logMtx;
+static std::mutex g_fanLogMtx,g_sgFactMx,g_webviewFailureLogMx,g_tdpObservationMx;
+static ymcc::logging::DiagnosticLogMaintenance g_diagnosticLogMaintenance;
+static ymcc::logging::BufferedDomainLog g_tdpObservationStreams[2];
+static std::vector<int> g_sgFacts;
+static const char* powerLifecycleName(int){return "fixture";}
+static void rotateOneLogFile(const std::wstring& path){::rotateOneLogFile(path,kLogMaxBytes);}
+static void modelAdaptationObserveRecord(const char*,const json&){}
+static void virtualAdaptationObserveRecord(const char*,const json&){}
+static void modelAdaptationFlush(){}
+static json nativeSteamGameLinkLogDetail(const json&){std::terminate();}
+using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogState;
+// FOCUS_WRITERS
+}
+
+using focusSink::appendNativeLifecyclePrepared;
+using focusSink::mirrorLifecycleToDomains;
+using focusSink::writeLog;
+static std::function<void()> pendingDiagnostic;
+static bool refuseDiagnostic=false;
+static bool poolTrySubmitExisting(std::function<void()> job) {
+    if(refuseDiagnostic||pendingDiagnostic)return false;
+    pendingDiagnostic=std::move(job);
+    return true;
+}
+#include "input_host_diagnostic_runtime.h"
+
+namespace focusFixture {
+static void appendNativeLifecycleLog(const char* event,const json& row) {
+    focusSink::appendNativeLifecycleLog(event,row);
+    ::appendNativeLifecycleLog(event,row); // Independent pre-envelope capture for the original checks.
+}
+static std::mutex g_focusIsolationMx;
+static struct {
+    int loggedOutcome=-1;
+    bool applied=false;
+    unsigned long long epoch=7, appliedEpoch=0, appliedHostGen=0, staleAcks=0;
+    std::string appliedRunId;
+} g_focusIsolation;
+static std::atomic<unsigned long long> g_focusIsolationEpoch{7}, g_focusIsolationCleanupFrames{0},
+    g_focusIsolationNeutralFrames{0}, g_focusIsolationStaleAcks{0}, g_focusIsolationSubmitSkipped{0},
+    g_focusIsolationSubmitRejected{0}, g_focusIsolationSubmitFailures{0};
+static void focusIsolationReadAuthoritativeHost(unsigned long long* gen, std::string* run) {
+    *gen=5; *run="test";
+}
+// FOCUS_RESULT_FUNCTIONS
+}
+
+static bool clearWhileReplaying(FixtureWriterMutex& writer,bool focusOnly) {
+    if(!pendingDiagnostic)return false;
+    const auto before=inputHostCriticalDiagnosticsEvidence();
+    std::binary_semaphore blocked{0};
+    std::jthread worker;
+    bool active=false;
+    // Both maintenance handlers first check the permit under the writer lock.
+    onMaintenanceCheck=[&]{
+        worker=std::jthread([&,job=std::exchange(pendingDiagnostic,{})]{
+            FixtureWriterMutex::target=&writer;
+            FixtureWriterMutex::blocked=&blocked;
+            job();
+        });
+        if(!blocked.try_acquire_for(std::chrono::seconds(5)))return;
+        const auto state=inputHostCriticalDiagnosticsEvidence();
+        active=state.at("sinkActive")==true&&state.at("pendingRows")==0&&
+            state.at("sinkReturned")==before.at("sinkReturned")&&state.at("payloadBytes")>0;
+    };
+    const auto clear=focusOnly ? domainClear({{"domain","focus"}}) :
+        focusSink::deleteCurrent(fixturePermit(json::object()));
+    onMaintenanceCheck={};
+    if(!worker.joinable())return false;
+    worker.join();
+    focusSink::flushNativeLifecycleLogs(true);
+    const auto after=inputHostCriticalDiagnosticsEvidence();
+    return active&&clear.at("ok")==true&&before.at("pendingRows")==1&&
+        after.at("sinkReturned")==before.at("sinkReturned").get<unsigned long long>()+1&&
+        after.at("retiredSinkWritesV1")==before.at("retiredSinkWritesV1").get<unsigned long long>()+1&&
+        after.at("sinkActive")==false&&after.at("payloadBytes")==0&&after.at("pendingRows")==0;
+}
+
+static void checkFocusSubmitEvidence(const fspath::path& root) {
+    using namespace focusFixture;
+    const auto folder=root/L"focus-sinks";
+    fspath::create_directories(folder);
+    g_fixtureRoot=folder.wstring();
+    g_domainLogEnabled[1]=true;
+    const FocusSubmitIdentity id{7,5,"test"};
+    const auto note=[&](const json& frame, bool called=true) {
+        const auto result=focusIsolationClassifySubmission(frame.value("hostSubmission",std::string{}));
+        focusIsolationNoteSubmitResult(result,id,called,frame,called);
+    };
+    const json suppressed={{"hostSubmission","publication-suppressed"},{"hostActive",false},
+        {"publicationReason","focus-isolation-host-unavailable"}};
+    note(suppressed,false);
+    check("focus-skip-before-submit",baseRows.size()==1&&baseRows[0]["outcome"]=="skipped"&&
+        baseRows[0]["submitEvidenceV1"]["submitPadCalled"]==false&&
+        baseRows[0]["submitEvidenceV1"]["publicationReason"]=="focus-isolation-host-unavailable");
+    const json retired={{"hostSubmission","frame-skipped-context-retired"},{"hostActive",false},
+        {"sourceContextReason","requested-persona-not-bound"},{"extra","do-not-log"}};
+    for(int i=0;i<4096;++i)note(retired);
+    check("focus-no-duplicate-rows-4096",baseRows.size()==2&&g_focusIsolationSubmitFailures==4096&&
+        g_focusIsolationCleanupFrames==4096&&baseRows.back()["failures"]==1);
+    const auto detail=baseRows.back().at("submitEvidenceV1");
+    check("focus-retired-is-not-proof-of-write-or-neutral",baseRows.back()["outcome"]=="failed"&&
+        detail.at("hostSubmission")=="frame-skipped-context-retired"&&detail.at("submitPadCalled")==true&&
+        detail.at("sourceContextReason")=="requested-persona-not-bound"&&detail.at("hostActive")==false&&
+        detail.at("deviceWriteAttempted").is_null()&&detail.at("focusIsolationSemanticNeutral").is_null());
+    note({{"hostSubmission","not-running"}});
+    check("focus-same-category-reason-change-does-not-add-row",baseRows.size()==2);
+    note({{"hostSubmission","not-admitted-or-failed"},{"publicationReason","windows-motion-source-retired"},
+          {"deviceWriteAttempted",false},{"focusIsolationSemanticNeutral",true}});
+    check("focus-rejected-keeps-explicit-flags",baseRows.back()["outcome"]=="rejected"&&
+        baseRows.back()["submitEvidenceV1"]["deviceWriteAttempted"]==false&&
+        baseRows.back()["submitEvidenceV1"]["focusIsolationSemanticNeutral"]==true);
+    note(json::object());
+    check("focus-missing-field-not-empty-text",baseRows.back()["outcome"]=="missing"&&
+        baseRows.back()["submitEvidenceV1"].at("hostSubmission").is_null());
+    note({{"hostSubmission","do-not-log"},{"publicationReason","do-not-log"},{"sourceContextReason",7},{"hostActive",1}});
+    check("focus-no-free-text-or-implicit-boolean",baseRows.dump().find("do-not-log")==std::string::npos&&
+        baseRows.back()["submitEvidenceV1"]["hostSubmission"]=="other"&&
+        baseRows.back()["submitEvidenceV1"]["sourceContextReason"]=="invalid"&&
+        baseRows.back()["submitEvidenceV1"].at("hostActive").is_null());
+    note({{"hostSubmission","frame-accepted"}});
+    check("focus-accepted-unchanged",g_focusIsolation.applied&&g_focusIsolation.appliedHostGen==5&&baseRows.size()==5);
+    focusIsolationNoteSubmitResult(FocusSubmitOutcome::Accepted,{7,4,"old"},false,json::object(),true);
+    check("focus-stale-separate",!g_focusIsolation.applied&&baseRows.size()==6&&
+        baseRows.back()["event"]=="focus-isolation-stale-ack"&&!baseRows.back().contains("submitEvidenceV1"));
+    bool sequential=baseRows.size()==6&&!baseRows.back().contains("submitObservationV1");
+    for(size_t i=0;sequential&&i<5;++i)sequential=baseRows[i].at("submitObservationV1")==i+1;
+    check("focus-id-only-advances-on-nonaccepted-category-record",sequential);
+    fspath::create_directories(root);
+    std::ofstream(root/"focus-submit.json")<<baseRows.dump();
+    focusSink::flushNativeLifecycleLogs(true);
+    const auto focus=folder/L"focus-trace.log";
+    const auto resident=folder/L"native-lifecycle.log";
+    check("focus-mirrored-at-first-flush",readRows(resident).size()==6&&readRows(focus).size()==6);
+    rotateOneLogFile(focus.wstring(),1);
+    g_domainLogEnabled[1]=false;
+    note(suppressed,false);
+    focusSink::flushNativeLifecycleLogs(true);
+    focusSink::g_nativeLifecycleLog.close();
+    const auto rows=readRows(resident), mirror=readRows(folder/L"focus-trace.log.1");
+    FILETIME created{},exited{},kernel{},user{};
+    const bool haveBirth=GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user)!=FALSE;
+    const auto birth=(static_cast<unsigned long long>(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+    const auto pid=GetCurrentProcessId();
+    check("focus-real-fixture-writer-identity",haveBirth&&birth!=0&&rows.size()==7&&
+        rows.front().at("pid")==pid&&rows.front().at("writerProcessCreation100ns")==std::to_string(birth));
+    std::ofstream(root/"focus-writer.json")<<json{{"pid",pid},{"birth",std::to_string(birth)}}.dump();
+    check("focus-off-keeps-resident-only",rows.size()==7&&rows.back().at("submitObservationV1")==6&&
+        !fspath::exists(focus)&&!fspath::exists(folder/L"native-detail.log"));
+    bool identical=mirror.size()==6&&rows.size()==7;
+    for(size_t i=0;identical&&i<5;++i){
+        identical=rows[i].at("submitObservationV1")==i+1&&mirror[i].at("submitObservationV1")==i+1&&
+            rows[i].at("submitEvidenceV1")==mirror[i].at("submitEvidenceV1")&&
+            rows[i].at("pid")==mirror[i].at("writerPid")&&mirror[i].at("writerEnvelopeSchema")==1&&
+            rows[i].at("writerProcessCreation100ns").is_string()&&
+            rows[i].at("writerProcessCreation100ns")==mirror[i].at("writerProcessCreation100ns");
+    }
+    check("focus-rotated-same-birth-and-submit-details",identical);
+    const auto deferred=root/L"focus-deferred";
+    fspath::create_directories(deferred);
+    g_fixtureRoot=deferred.wstring();
+    inputHostCriticalDiagnosticsStartup();
+    const auto drain=[&] {
+        fixtureTime="2000-01-01T00:01:01.000";
+        focusSink::g_powerGeneration=99;
+        if(!pendingDiagnostic)throw std::runtime_error("missing diagnostic task");
+        auto job=std::exchange(pendingDiagnostic,{});
+        bool cleared=false;
+        std::thread worker([&] {
+            job();
+            cleared=!inputHostCriticalDiagnosticReplayTime()&&!inputHostCriticalDiagnosticReplayDomainPayload();
+        });
+        worker.join();
+        focusSink::flushNativeLifecycleLogs(true);
+        return cleared;
+    };
+    g_domainLogEnabled[1]=true;
+    fixtureTime="2000-01-01T00:00:01.000";
+    focusSink::g_powerGeneration=41;
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        note(retired);
+        fixtureTime="2000-01-01T00:00:02.000";
+        appendDomainLog("focus","direct-domain-test",{{"marker",2}});
+    }
+    check("focus-queued-no-producer-io",inputHostCriticalDiagnosticsEvidence().at("pendingRows")==2&&
+        !fspath::exists(deferred/L"focus-trace.log")&&!fspath::exists(deferred/L"native-lifecycle.log"));
+    check("focus-deferred-clears-tls",drain());
+    const auto delayed=readRows(deferred/L"focus-trace.log"), original=readRows(deferred/L"native-lifecycle.log");
+    check("focus-deferred-producer-clock-not-worker-clock",original.size()==1&&delayed.size()==2&&
+        original[0].at("time")=="2000-01-01T00:00:01.000"&&delayed[0].at("time")==original[0].at("time")&&
+        delayed[1].at("time")=="2000-01-01T00:00:02.000"&&delayed[1].at("marker")==2);
+    check("focus-deferred-producer-generation-and-identity",original.size()==1&&delayed.size()==2&&
+        original[0].at("powerGeneration")==41&&delayed[0].at("powerGeneration")==41&&
+        original[0].at("submitObservationV1")==7&&delayed[0].at("submitObservationV1")==7&&
+        original[0].at("submitEvidenceV1")==delayed[0].at("submitEvidenceV1")&&
+        original[0].at("pid")==pid&&delayed[0].at("writerPid")==pid&&
+        original[0].at("writerProcessCreation100ns")==std::to_string(birth)&&
+        delayed[0].at("writerProcessCreation100ns")==std::to_string(birth));
+    {ymcc::inputHost::diagnostics::Scope critical;note(suppressed,false);}
+    g_domainLogEnabled[1]=false;
+    check("focus-deferred-detail-off-before-replay",drain()&&readRows(deferred/L"focus-trace.log").size()==2&&
+        readRows(deferred/L"native-lifecycle.log").size()==2);
+    {ymcc::inputHost::diagnostics::Scope critical;note(retired);}
+    g_domainLogEnabled[1]=true;
+    check("focus-deferred-off-at-production-stays-resident-only",drain()&&
+        readRows(deferred/L"focus-trace.log").size()==2&&readRows(deferred/L"native-lifecycle.log").size()==3);
+    const auto finalRows=readRows(deferred/L"native-lifecycle.log");
+    check("focus-deferred-gate-measured-at-producer",finalRows.size()==3&&delayed.size()==2&&
+        finalRows[0].at("submitFocusGateAtLogV1")==true&&delayed[0].at("submitFocusGateAtLogV1")==true&&
+        finalRows[1].at("submitFocusGateAtLogV1")==true&&finalRows[2].at("submitFocusGateAtLogV1")==false);
+    const auto queue=inputHostCriticalDiagnosticsEvidence();
+    check("focus-deferred-queue-settled",queue.at("accepted")==4&&queue.at("sinkReturned")==4&&
+        queue.at("pendingRows")==0&&queue.at("payloadBytes")==0&&queue.at("sinkThrew")==0);
+    focusSink::g_nativeLifecycleLog.close();
+    const auto epochs=root/L"deferred-epochs";
+    fspath::create_directories(epochs);
+    g_fixtureRoot=epochs.wstring();
+    const auto setDetail=[](bool enabled){
+        return domainSet({{"domain","virtual"},{"enabled",enabled}}).at("ok").get<bool>();
+    };
+    check("epoch-initial-gate",setDetail(true));
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        note(suppressed,false);
+        appendDomainLog("focus","old-focus",json::object());
+        appendDomainLog("virtual","unrelated-virtual",json::object());
+    }
+    check("epoch-clear-focus-selected",domainClear({{"domain","focus"}}).at("ok")==true);
+    check("epoch-cleared-focus-does-not-return",drain()&&!fspath::exists(epochs/L"focus-trace.log"));
+    check("epoch-keep-other-sinks",readRows(epochs/L"virtual-gamepad.log").size()==1&&
+        readRows(epochs/L"native-lifecycle.log").size()==1);
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        note(retired);
+        appendDomainLog("focus","before-toggle",json::object());
+    }
+    check("epoch-real-off-then-on",setDetail(false)&&setDetail(true));
+    check("epoch-retired-mirrors-do-not-return",drain()&&!fspath::exists(epochs/L"focus-trace.log")&&
+        readRows(epochs/L"native-lifecycle.log").size()==2);
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        note(suppressed,false);
+        appendDomainLog("focus","fresh-focus",json::object());
+    }
+    check("epoch-noop-setting",setDetail(true));
+    const bool freshDrained=drain();
+    const auto fresh=readRows(epochs/L"focus-trace.log");
+    check("epoch-fresh-writes-remain",freshDrained&&fresh.size()==2&&fresh[0].at("submitObservationV1")==12&&
+        fresh[1].at("event")=="fresh-focus"&&readRows(epochs/L"native-lifecycle.log").size()==3);
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        appendDomainLog("gyro","gyro-status-second",{{"old",true}});
+        appendDomainLog("gyro","gyro-failure",{{"ok",false}});
+    }
+    check("epoch-sample-only-clear",domainClear({{"domain","gyro-sampling"}}).at("ok")==true&&drain()&&
+        !fspath::exists(epochs/L"gyro-motion-samples.log")&&readRows(epochs/L"gyro-motion.log").size()==1);
+    focusSink::writeLog("info","seed");
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        focusSink::writeLog("info","before-app-clear");
+        note(retired);
+    }
+    check("epoch-app-only-clear",focusSink::clearApp(json::object())==true&&drain()&&
+        fspath::file_size(epochs/L"app.log")==0&&readRows(epochs/L"native-lifecycle.log").size()==4);
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        note(suppressed,false);
+        focusSink::writeLog("info","before-all-clear");
+        appendDomainLog("virtual","before-all-clear",json::object());
+    }
+    const auto clear=focusSink::deleteCurrent(fixturePermit(json::object()));
+    check("epoch-delete-current-restored",clear.at("ok")==true&&clear.at("restored")==true&&domainLogEnabled("virtual"));
+    check("epoch-all-clear-no-old-files",drain()&&!fspath::exists(epochs/L"native-lifecycle.log")&&
+        !fspath::exists(epochs/L"app.log")&&!fspath::exists(epochs/L"focus-trace.log")&&
+        !fspath::exists(epochs/L"virtual-gamepad.log"));
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        note(retired);
+        focusSink::writeLog("info","after-all-clear");
+    }
+    check("epoch-all-clear-fresh-files",drain()&&readRows(epochs/L"native-lifecycle.log").size()==1&&
+        readRows(epochs/L"focus-trace.log").size()==1&&fspath::file_size(epochs/L"app.log")>0);
+    focusSink::g_logFile=(epochs/L"custom.log").wstring();
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        focusSink::writeLog("info","custom-kept");
+    }
+    const auto custom=focusSink::deleteCurrent(fixturePermit(json::object()));
+    check("epoch-custom-app-not-a-clear-target",custom.at("deleteAttempted")==true&&custom.at("restored")==true&&
+        drain()&&fspath::exists(epochs/L"custom.log")&&fspath::file_size(epochs/L"custom.log")>0);
+    const auto waiting=root/L"active-writers";
+    fspath::create_directories(waiting);
+    g_fixtureRoot=waiting.wstring();
+    focusSink::g_logFile=(waiting/L"app.log").wstring();
+    const auto waitingFocus=waiting/L"focus-trace.log", waitingNative=waiting/L"native-lifecycle.log";
+    appendDomainLog("focus","seed",json::object());
+    {ymcc::inputHost::diagnostics::Scope critical;appendDomainLog("focus","old-direct",json::object());}
+    check("active-direct-clear-under-domain-lock",clearWhileReplaying(g_domainLogMx,true)&&!fspath::exists(waitingFocus));
+    {ymcc::inputHost::diagnostics::Scope critical;note(suppressed,false);}
+    check("active-mirror-clear-keeps-resident",clearWhileReplaying(g_domainLogMx,true)&&
+        !fspath::exists(waitingFocus)&&readRows(waitingNative).size()==1);
+    {ymcc::inputHost::diagnostics::Scope critical;note(retired);}
+    check("active-native-clear-under-all-locks",clearWhileReplaying(focusSink::g_nativeLifecycleLogMx,false)&&
+        !fspath::exists(waitingNative)&&!fspath::exists(waitingFocus));
+    focusSink::writeLog("info","app-seed");
+    {ymcc::inputHost::diagnostics::Scope critical;focusSink::writeLog("info","old-app");}
+    check("active-app-clear-under-all-locks",clearWhileReplaying(focusSink::g_logMtx,false)&&
+        !fspath::exists(waiting/L"app.log"));
+    {
+        ymcc::inputHost::diagnostics::Scope critical;
+        note(suppressed,false);
+        appendDomainLog("focus","fresh-direct",json::object());
+        focusSink::writeLog("info","fresh-app");
+    }
+    check("active-clear-fresh-drained",drain());
+    const auto afterFocus=readRows(waitingFocus),afterNative=readRows(waitingNative);
+    std::ifstream app(waiting/L"app.log");
+    std::string appLine,extra;
+    check("active-clear-only-fresh-rows",afterFocus.size()==2&&afterNative.size()==1&&
+        afterFocus[0].at("submitObservationV1")==afterNative[0].at("submitObservationV1")&&
+        afterFocus[1].at("event")=="fresh-direct"&&std::getline(app,appLine)&&
+        appLine.find("fresh-app")!=std::string::npos&&!std::getline(app,extra));
+    inputHostCriticalDiagnosticsClose();
+    const auto finalQueue=inputHostCriticalDiagnosticsEvidence();
+    check("epoch-retired-sink-count",finalQueue.at("retiredSinkWritesV1")==13);
+    check("epoch-retired-targets",finalQueue.at("retiredSinkWritesByLaneV1")==json{
+        {"gyro",0},{"virtual",1},{"focus",6},{"gyro-sampling",1},{"virtual-sampling",0},
+        {"native-resident",2},{"native-detail",0},{"app",3}});
+    check("epoch-queue-closed-and-empty",finalQueue.at("closed")==true&&finalQueue.at("pendingRows")==0&&
+        finalQueue.at("payloadBytes")==0&&finalQueue.at("sinkThrew")==0);
+    std::ofstream(root/"focus-deferred-queue.json")<<finalQueue.dump();
+    delete inputHostCriticalDiagnostics::queue.exchange(nullptr);
+    focusSink::g_nativeLifecycleLog.close();
+    g_domainLogEnabled[1]=false;
+    fixtureTime="2000-01-01T00:00:00.000";
+    baseRows=json::array();
+}

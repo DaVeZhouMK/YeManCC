@@ -6,8 +6,9 @@
 #include <cstring>
 #include <optional>
 #include <string_view>
-#include <vector>
+#include <memory>
 #include <type_traits>
+#include <utility>
 namespace ymcc::monitorparse {
 template<class Packet> class Reuse {
     static_assert(std::is_nothrow_copy_constructible_v<Packet>&&std::is_nothrow_copy_assignable_v<Packet>,
@@ -17,7 +18,8 @@ public:
     static constexpr std::size_t byteLimit=1024*1024;
     static constexpr std::uint64_t minimumPeriodMs=1500,maximumPeriodMs=60000;
 private:
-    std::vector<unsigned char> bytes_;
+    std::unique_ptr<unsigned char[]> bytes_;
+    std::size_t capacity_=0;
     std::optional<Packet> packet_;
     Key key_{};
     std::size_t rowBytes_=0,sensorBytes_=0;
@@ -25,13 +27,15 @@ private:
     std::uint32_t source_=UINT32_MAX;
     std::array<wchar_t,260> target_{};
     std::size_t targetSize_=0;
-    bool detailed_=false,staged_=false;
+    std::uint8_t projection_=0;
+    bool staged_=false;
+    Reuse& operator=(Reuse&&)=default;
 public:
     Reuse()=default;
     Reuse(const Reuse&)=delete;
     Reuse& operator=(const Reuse&)=delete;
     void reset()noexcept{
-        packet_.reset();std::vector<unsigned char>().swap(bytes_);
+        packet_.reset();bytes_.reset();capacity_=0;
         rowBytes_=sensorBytes_=0;staged_=false;
     }
     void begin(std::uint64_t generation)noexcept{
@@ -39,6 +43,14 @@ public:
     }
     void bindSource(std::uint32_t source)noexcept{
         if(source!=source_){reset();source_=source;}
+    }
+    bool isBoundTo(std::uint32_t source)const noexcept{return source_==source;}
+    void adopt(Reuse& candidate)noexcept{
+        if(this==&candidate)return;
+        const auto generation=generation_;
+        *this=std::move(candidate);
+        generation_=generation;
+        candidate.reset();
     }
     bool bindTarget(std::wstring_view target)noexcept{
         if(target.size()>target_.size()){reset();return false;}
@@ -49,46 +61,55 @@ public:
         }
         return true;
     }
+    static bool supportsStage(std::size_t rows, std::size_t sensors) noexcept {
+        return rows > 0 && sensors > 0 && rows <= byteLimit && sensors <= byteLimit - rows;
+    }
     static bool supports(std::uint64_t period,std::size_t rows,std::size_t sensors)noexcept{
-        return period>=minimumPeriodMs&&period<=maximumPeriodMs&&rows>0&&sensors>0&&
-            rows<=byteLimit&&sensors<=byteLimit-rows;
+        return period>=minimumPeriodMs&&period<=maximumPeriodMs&&supportsStage(rows,sensors);
     }
     bool sensorsMatch(const void* sensors,std::size_t size)const noexcept{
-        return staged_&&sensors&&size==sensorBytes_&&bytes_.size()==rowBytes_+sensorBytes_&&
-            std::memcmp(bytes_.data()+rowBytes_,sensors,size)==0;
+        return staged_&&sensors&&size==sensorBytes_&&bytes_&&
+            std::memcmp(bytes_.get()+rowBytes_,sensors,size)==0;
     }
-    bool matches(const Key& key,bool detailed,const void* rows,std::size_t rowSize,
+    bool matchesKey(const Key& key,std::uint8_t projection)const noexcept{
+        return packet_&&key_==key&&projection_==projection;
+    }
+    bool rowsMatch(const void* rows,std::size_t size)const noexcept{
+        return staged_&&rows&&size==rowBytes_&&bytes_&&
+            std::memcmp(bytes_.get(),rows,size)==0;
+    }
+    // Keep the combined check for fixture replay of earlier parser versions.
+    bool matches(const Key& key,std::uint8_t projection,const void* rows,std::size_t rowSize,
                  const void* sensors,std::size_t sensorSize)const noexcept{
-        return packet_&&key_==key&&detailed_==detailed&&rows&&rowSize==rowBytes_&&
-            sensorsMatch(sensors,sensorSize)&&std::memcmp(bytes_.data(),rows,rowSize)==0;
+        return matchesKey(key,projection)&&sensorsMatch(sensors,sensorSize)&&rowsMatch(rows,rowSize);
     }
     bool restore(Packet& out)const noexcept{
         if(!packet_)return false;
         try{out=*packet_;return true;}catch(...){return false;}
     }
-    bool stage(const Key& key,bool detailed,const void* rows,std::size_t rowSize,
+    bool stage(const Key& key,std::uint8_t projection,const void* rows,std::size_t rowSize,
                const void* sensors,std::size_t sensorSize)noexcept{
-        if(!rows||!sensors||!supports(key.back(),rowSize,sensorSize)){reset();return false;}
+        if(!rows||!sensors||!supportsStage(rowSize,sensorSize)){reset();return false;}
         try{
             packet_.reset();staged_=false;const auto total=rowSize+sensorSize;
-            if(total>bytes_.capacity()){
-                std::vector<unsigned char> next(total);
-                if(next.capacity()>byteLimit){reset();return false;}
-                bytes_.swap(next);
-            }else bytes_.resize(total);
-            std::memcpy(bytes_.data(),rows,rowSize);std::memcpy(bytes_.data()+rowSize,sensors,sensorSize);
-            key_=key;detailed_=detailed;rowBytes_=rowSize;sensorBytes_=sensorSize;staged_=true;return true;
+            if(total>capacity_){
+                // Both byte ranges are copied in full before staging is exposed.
+                bytes_=std::make_unique_for_overwrite<unsigned char[]>(total);
+                capacity_=total;
+            }
+            std::memcpy(bytes_.get(),rows,rowSize);std::memcpy(bytes_.get()+rowSize,sensors,sensorSize);
+            key_=key;projection_=projection;rowBytes_=rowSize;sensorBytes_=sensorSize;staged_=true;return true;
         }catch(...){reset();return false;} // Reuse failure cannot break collection.
     }
     // Borrowed only by the sole parser until this staged parse finishes.
     // Neither commit nor packet restore changes the owned byte buffer.
     const unsigned char* stagedRows()const noexcept{
-        return staged_&&bytes_.size()==rowBytes_+sensorBytes_?bytes_.data():nullptr;
+        return staged_&&bytes_?bytes_.get():nullptr;
     }
     void commit(const Packet& packet)noexcept{
         try{if(staged_)packet_=packet;}catch(...){reset();}
     }
-    std::size_t retainedBytes()const noexcept{return bytes_.capacity();}
+    std::size_t retainedBytes()const noexcept{return capacity_;}
     bool hasPacket()const noexcept{return packet_.has_value();}
 };
 }

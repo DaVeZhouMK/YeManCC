@@ -597,6 +597,27 @@ void sharedLateWriterCase(){runCase(sharedLateWriterName,[]{
     check(!collect()&&ownerReads==2,"same root and slot cannot save a witness after the owner token changes");
     changeOwner=false;retire=true;
     check(!collect()&&ownerReads==1,"retired capture stops before the endpoint read and cannot publish");
+    const auto legacyBirth=std::stoull(oldOrigin.host.creationTime);
+    const auto freshBirth=newRoot.lastArrival;
+    const auto collectRetired=[&](auto&& readOwner, std::uint64_t birth=0){
+        return elite::captureRetired(readOwner,reader,[]{return true;},legacyBirth,birth?birth:freshBirth,boot);
+    };
+    const auto sameOwner=[&]() -> std::optional<elite::SdkOwner>{
+        return elite::SdkOwner{oldProof.ownerToken,*scope};
+    };
+    const auto retiredProof=collectRetired(sameOwner);
+    need(retiredProof.has_value(),"same retired SDK owner and old PnP arrivals produce a scoped candidate");
+    check(retiredProof->recoveredRetiredOwner&&retiredProof->sequence==0&&
+          retiredProof->fingerprint==oldProof.fingerprint,
+        "reconstructed proof does not claim a create receipt");
+    auto invalidProof=*retiredProof;invalidProof.recoveredRetiredOwner=false;
+    check(!elite::valid(invalidProof),"zero sequence is accepted only with explicit retired-owner provenance");
+    check(!collectRetired([]{return std::optional<elite::SdkOwner>{};})&&
+          !collectRetired(sameOwner,oldChild.lastArrival),"unknown owner or child arriving at the current process birth refuses history");
+    unsigned retiredCandidateReads=0;
+    check(!collectRetired([&]() -> std::optional<elite::SdkOwner>{
+        return elite::SdkOwner{++retiredCandidateReads==1?oldProof.ownerToken:newProof.ownerToken,*scope};
+    })&&retiredCandidateReads==2,"an owner that changes while reading the pair cannot be recovered");
     const auto& exactScope=oldProof.fingerprint.endpoint;
     const auto observeOld=[&](elite::RetiredOwnerCensus& scan){
         return scan.observe(oldProof.ownerToken,oldOrigin.host,exactScope.token,exactScope.index,exactScope.root,true);
@@ -816,7 +837,7 @@ void sharedLateWriterCase(){runCase(sharedLateWriterName,[]{
         std::wstring sidePath=directory+L"\\elite-create-witness.json";
         std::string boot;
         std::function<void()> onSecondCensus;
-        unsigned dispatched=0,verified=0;
+        unsigned dispatched=0,verified=0,recovered=0;
         elite::ReturnCheck eliteReturnInfo(const tr::Obligation& group) {
             return reclaim::inspect(*record(),group,tr::load(sidePath,binding,tr::RecordRole::EliteWitness),boot);
         }
@@ -831,11 +852,13 @@ void sharedLateWriterCase(){runCase(sharedLateWriterName,[]{
             return absent;
         }
         cold::ReclaimDispatch dispatchWin5EliteReclaim(const tr::Obligation& group,const elite::ReturnCheck& info,bool initiallyAbsent){
-            if(info.route!=Route::VerifyAccepted&&(initiallyAbsent||lastCensus!=Fact::Alive||
-                    !cold::containsPath(info.ids,lastCensusMatch)))return cold::ReclaimDispatch::NotAdmitted;
+            if(info.route!=Route::VerifyAccepted&&(initiallyAbsent||lastCensus!=Fact::Alive))
+                return cold::ReclaimDispatch::NotAdmitted;
             ++dispatched;
             if(info.route==Route::VerifyAccepted)++verified;
-            check(elite::targetGroup(group)&&tr::sameOrigin(group.origin,record()->obligations.front().origin),
+            if(info.route==Route::RecoverRetiredOwner)++recovered;
+            check(elite::targetGroup(group)&&std::any_of(record()->obligations.begin(),record()->obligations.end(),
+                [&](const auto& existing){return tr::sameOrigin(group.origin,existing.origin);}),
                 "only the old Elite target is passed to the worker");
             return cold::ReclaimDispatch::Pending;
         }
@@ -846,8 +869,9 @@ void sharedLateWriterCase(){runCase(sharedLateWriterName,[]{
         EliteCold env;
         env.boot=mode=="old-boot-absent"?"windows-volatile-v2|{00000000-0000-0000-0000-000000000002}":boot;
         env.persona=mode=="present-linked"?"steamdeck":mode=="accepted-linked"?"dualsense-edge":"disabled";
-        env.addTarget(oldOrigin);
         auto physical=oldOrigin;physical.transactionId="phys-elite-return";physical.physicalRoot=root;
+        if(mode=="missing-present")env.addPath(physical); // Physical group precedes the target in the field.
+        env.addTarget(oldOrigin);
         if(mode=="present-linked"||mode=="accepted-linked")env.addPath(physical);
         if(mode=="unrelated-duty"){physical.epoch++;env.addPath(physical);}
         const auto ledger=*env.record();
@@ -867,16 +891,18 @@ void sharedLateWriterCase(){runCase(sharedLateWriterName,[]{
         if(mode=="late-fence")env.onSecondCensus=[&]{setFence(Fence::MayHaveIssued);};
         const bool present=mode=="present-linked"||mode=="missing-present"||mode=="foreign-present"||
             mode=="retired"||mode=="unrelated-duty";
-        if(present){env.target=Fact::Alive;env.matchedPsId=mode=="foreign-present"?B:oldProof.fingerprint.endpoint.root;}
+        if(present){env.target=Fact::Alive;env.matchedPsId=mode=="missing-present"?"":mode=="foreign-present"?B:oldProof.fingerprint.endpoint.root;}
         if(mode=="unknown-pnp")env.target=Fact::Unknown;
         if(mode=="live-old-writer")env.host=Fact::Alive;
         if(mode=="retired")env.retireOnCensus=1;
         const auto before=read(env.file);
         const auto result=cold::run(env);
-        const bool dispatch=mode=="present-linked"||mode=="accepted-linked";
+        const bool recovery=mode=="missing-present";
+        const bool completes=mode=="present-linked"||mode=="accepted-linked"||recovery;
+        const bool dispatch=completes||mode=="foreign-present";
         const bool clean=mode=="missing-absent"||mode=="old-boot-absent";
-        check(env.dispatched==(dispatch?1u:0u)&&env.verified==(mode=="accepted-linked"?1u:0u),
-            "exact present and accepted verification alone reach the bounded worker");
+        check(env.dispatched==(dispatch?1u:0u)&&env.verified==(mode=="accepted-linked"?1u:0u)&&
+              env.recovered==(recovery?1u:0u),"the missing-witness paired startup reaches retired-owner recovery");
         check(result.clean()==clean&&env.consumeOrigins==(clean?1u:0u)&&!env.consumePaths&&!env.unhideCalls&&
             (clean?env.record()->obligations.empty():read(env.file)==before),
             "no ordinary settlement or physical write can overtake an unfinished Elite target");
@@ -885,18 +911,218 @@ void sharedLateWriterCase(){runCase(sharedLateWriterName,[]{
             "both exact old nodes reach the complete presence census");
         if(mode=="late-fence")check(result.reason==cold::Reason::TargetReclaimBootPending,
             "late fence is read at final generic settlement");
-        if(dispatch){
-            check(result.reason==cold::Reason::ContextRetired,"pending worker does not spend an original R3 observation");
+        if(dispatch)check(result.reason==cold::Reason::ContextRetired,"pending worker does not spend an original R3 observation");
+        if(mode=="foreign-present"){
+            unsigned writes=0;
+            auto side=tr::Session::openEliteWitness(env.sidePath,env.binding);
+            const auto refused=reclaim::run(side,ledger,oldOrigin,boot,[]{return true;},
+                [&](const auto&){return next;}, // Same instance strings, a different owner/incarnation.
+                [&](DEVINST,std::string_view,const auto&){++writes;return reclaimPnp::UninstallReply{};},
+                [](const auto&){return false;},[]{return false;});
+            check(refused.outcome==Outcome::PairUnproven&&!writes&&read(env.file)==before,
+                "a family census may wake the worker but cannot clear a replacement");
+        }
+        if(recovery&&dispatch&&env.recovered){
+            unsigned writes=0,absences=0;
+            auto side=tr::Session::openEliteWitness(env.sidePath,env.binding);
+            need(side.saveEliteCreateProof(ledger,oldOrigin,*retiredProof),"persist exact retired owner candidate in a private Session");
+            const auto proofFile=tr::load(env.sidePath,env.binding,tr::RecordRole::EliteWitness);
+            need(proofFile.record.has_value(),"retired-owner source round trips through the actual store");
+            check(proofFile.record->obligations.front().eliteCreateProof==retiredProof,
+                "round trip retains fingerprint and distinguishes legacy recovery from a create ACK");
+            const auto current=[&]{return env.current()&&env.revision()==ledger.revision;};
+            const auto lease=reclaimClaim::Lease<Environment::ClaimPort>::acquireEliteEndpoint(env.claimPort,*scope,current);
+            need(lease!=nullptr,"retired proof claims only the matched SDK scope");
+            const auto recoveredResult=reclaim::run(side,ledger,oldOrigin,boot,current,[&](const auto& selected){
+                return elite::readRetiredPair(selected,[&]{
+                    elite::RetiredOwnerCensus census(selected,oldOrigin.host);
+                    return lease->legacyPipeAbsent()&&observeOld(census)&&census.complete(true,ERROR_FILE_NOT_FOUND);
+                },reader,current);
+            },[&](DEVINST node,std::string_view id,const auto& final){
+                if(!final())return reclaimPnp::UninstallReply{};
+                check(node==old->root&&id==scope->root&&side.record()->eliteReclaim==Fence::MayHaveIssued,
+                    "recovered startup writes only the exact old root after the durable fence");
+                ++writes;return reclaimPnp::UninstallReply{true,true,false,ERROR_SUCCESS};
+            },[&](const auto& fingerprint){++absences;return lease->legacyPipeAbsent()&&fingerprint==oldProof.fingerprint;},
+            [&]{return absences==2&&env.session->consumeOrigin(ledger.revision,oldOrigin);});
+            check(recoveredResult.outcome==Outcome::Settled&&writes==1&&absences==2&&env.record()->obligations.size()==1,
+                "paired legacy startup settles the stale target once and leaves the exact physical duty for return");
+        }else if(completes&&!recovery){
             check(env.session->consumeOrigin(ledger.revision,oldOrigin)&&env.record()->obligations.size()==1,
                 "modeled exact worker commit retains the linked physical duty");
+        }
+        if(completes&&(!recovery||env.recovered)){
             env.target=Fact::Proven;
             const auto follow=cold::run(env);
             check(follow.clean()&&env.consumePaths==1&&env.unhideCalls==1&&env.dispatched==1&&
                 env.record()->obligations.empty(),"existing physical return follows only after exact old target commit");
         }
-        routeCases.push_back({{"mode",mode},{"dispatches",env.dispatched},{"verificationDispatches",env.verified},{"initialReason",cold::reasonName(result.reason)}});
+        routeCases.push_back({{"mode",mode},{"dispatches",env.dispatched},{"verificationDispatches",env.verified},{"recoveredOwnerDispatches",env.recovered},{"initialReason",cold::reasonName(result.reason)}});
     }
     observation["eliteColdReturnRoutes"]=std::move(routeCases);
+
+    struct StartupPhysical : EliteCold {
+        bool eligible=true,changeRecordDuringLink=false,promoteRoot=false;
+        bool requireCensus=false;
+        tr::Origin physical;
+        bool startupPhysicalFallbackCurrent() const {
+            return active && eligible && (requireCensus ? lastCensus!=Fact::Unknown : target==Fact::Alive);
+        }
+        bool linkedPhysicalPathProven(const std::string& rootId,const std::string& path){
+            if(changeRecordDuringLink){
+                changeRecordDuringLink=false;
+                auto separate=origin("fallback-new-generation","elite",false);
+                addTarget(separate);
+            }
+            return Environment::linkedPhysicalPathProven(rootId,path);
+        }
+        bool unhideStartupPhysicalPath(const std::string& path){
+            if(promoteRoot&&path==physical.physicalRoot)
+                need(session->markMayHaveIssued(revision(),physical,path),"arm only exact recorded root duty");
+            return unhide(path);
+        }
+        bool finishStartupPhysicalFallback(const tr::Origin& returned){
+            check(tr::sameOrigin(returned,physical),"refresh can select only the recorded physical origin");
+            ++refreshCalls;
+            return refreshAccepted;
+        }
+    };
+    J fallbackCases=J::array();
+    for(const std::string mode:{"elite","dualsense-edge","steamdeck","root-refresh","mixed-flow","reserved",
+            "foreign-child","target-overlap","live-owner","writer-unknown","not-startup","target-unknown",
+            "visibility-unknown","changed-ledger","unhide-failed","refresh-failed","virtual-usb"}){
+        StartupPhysical env;
+        env.persona=mode=="dualsense-edge"||mode=="steamdeck"?mode:"elite";
+        auto target=origin("fallback-target",env.persona,false);
+        env.physical=target;
+        env.physical.transactionId="fallback-physical";
+        env.physical.physicalRoot=mode=="virtual-usb"?"USB\\VID_28DE&PID_1205\\fixture":root;
+        if(mode=="mixed-flow")++target.epoch;
+        const auto rootId=env.physical.physicalRoot;
+        env.hidden={rootId,A,B};
+        env.target=mode=="target-unknown"?Fact::Unknown:Fact::Alive;
+        env.host=mode=="live-owner"?Fact::Alive:Fact::Proven;
+        env.cli=mode=="writer-unknown"?Fact::Unknown:Fact::Proven;
+        env.eligible=mode!="not-startup";
+        env.visibilityKnown=mode!="visibility-unknown";
+        env.changeRecordDuringLink=mode=="changed-ledger";
+        env.apply=mode!="unhide-failed";
+        env.ack=false; // Matching readback can settle after a lost reply.
+        env.refreshAccepted=mode!="refresh-failed";
+        env.promoteRoot=mode=="root-refresh"||mode=="refresh-failed";
+        if(mode=="foreign-child")env.unlinkedPath=A;
+        need(env.session->reservePath(env.revision(),env.physical,rootId,{true,true,true,true}),"seed exact issued root");
+        need(env.session->reservePath(env.revision(),env.physical,A,{true,true,true,mode!="reserved"}),"seed exact child");
+        env.addTarget(target);
+        const auto oldBytes=read(env.file);
+        const auto result=cold::returnStartupPhysicalFallback(env,{cold::State::Deferred,cold::Reason::TargetReclaimUnconfirmed},
+            mode=="target-overlap"?std::vector<std::string>{A}:std::vector<std::string>{});
+        check(!result.clean()&&env.consumeOrigins==0&&env.reclaimWrites==0,
+            "physical fallback never settles a virtual target, issues target removal, or admits a new Host");
+        if(mode=="elite"||mode=="dualsense-edge"||mode=="steamdeck"||mode=="root-refresh"){
+            check(result.reason==cold::Reason::PhysicalReturnedTargetStillPresent&&env.unhideCalls==2&&env.refreshCalls==1&&
+                env.consumePaths==2&&env.hidden==std::vector<std::string>{B}&&env.record()->obligations.size()==1&&
+                tr::sameOrigin(env.record()->obligations.front().origin,target),"same-run physical duties return and virtual duty stays durable");
+        }else if(mode=="unhide-failed"||mode=="refresh-failed"){
+            check(env.unhideCalls==(mode=="unhide-failed"?1U:2U)&&!env.consumePaths&&env.record()->obligations.size()==2,
+                "visibility or refresh failure retains the physical and virtual duties");
+            if(mode=="refresh-failed")check(cold::rootReturnRecorded(env.record()->obligations.front()),"failed refresh retains durable root duty");
+        }else{
+            check(!env.unhideCalls&&!env.refreshCalls&&!env.consumePaths&&env.hidden==std::vector<std::string>{rootId,A,B},
+                "unproven or retired history cannot touch the hidden set or settle duties");
+            if(mode!="changed-ledger")check(read(env.file)==oldBytes,"negative case retains original bytes");
+        }
+        env.verifySafety();
+        fallbackCases.push_back({{"mode",mode},{"result",env.observe(result)}});
+    }
+    observation["startupPhysicalFallback"]=std::move(fallbackCases);
+
+    J fencedFallbackCases=J::array();
+    for(const std::string mode:{"present","absent","unknown","retired"}){
+        StartupPhysical env;
+        env.boot=boot;
+        env.persona="steamdeck";
+        env.requireCensus=true;
+        env.target=mode=="absent"?Fact::Proven:mode=="unknown"?Fact::Unknown:Fact::Alive;
+        if(mode=="retired")env.retireOnCensus=1;
+        env.physical=oldOrigin;
+        env.physical.transactionId="fenced-physical";
+        env.physical.physicalRoot=root;
+        env.hidden={root,A,B};
+        need(env.session->reservePath(env.revision(),env.physical,root,{true,true,true,true}),"seed issued physical root beside fenced target");
+        need(env.session->reservePath(env.revision(),env.physical,A,{true,true,true,true}),"seed issued physical child beside fenced target");
+        env.addTarget(oldOrigin);
+        {
+            auto side=tr::Session::openEliteWitness(env.sidePath,env.binding);
+            const auto ledger=*env.record();
+            need(side.saveEliteCreateProof(ledger,oldOrigin,oldProof),"seed matching Elite create witness");
+            need(side.transitionEliteReclaim(ledger,oldOrigin,boot,Fence::None,Fence::MayHaveIssued),
+                "persist outstanding uninstall fence before boot fallback");
+        }
+        const auto fenceBytes=read(env.sidePath);
+        const auto ledgerBytes=read(env.file);
+        const auto first=cold::run(env);
+        check(first.reason==cold::Reason::TargetReclaimBootPending && env.targetCalls==0 &&
+            env.unhideCalls==0 && read(env.file)==ledgerBytes,"nonfinal fenced observation has no census or mutation");
+        auto result=cold::run(env,true);
+        result=cold::returnStartupPhysicalFallback(env,std::move(result),
+            env.census.empty()?std::vector<std::string>{}:env.census.front().get<std::vector<std::string>>());
+        const bool owned=mode=="present"||mode=="absent";
+        check(env.targetCalls==1 && env.census.front()==J::array({oldProof.fingerprint.endpoint.root,oldProof.fingerprint.child}),
+            "final fenced observation checks the exact historical pin once");
+        check(!result.clean() && !env.dispatched && !env.consumeOrigins && read(env.sidePath)==fenceBytes,
+            "physical recovery cannot spend or clear the existing virtual-target fence");
+        if(owned){
+            check(result.reason==cold::Reason::PhysicalReturnedTargetStillPresent && env.unhideCalls==2 &&
+                env.consumePaths==2 && env.record()->obligations.size()==1 &&
+                tr::sameOrigin(env.record()->obligations.front().origin,oldOrigin) && env.hidden==std::vector<std::string>{B},
+                "known census returns only exact physical keys while the target fence stays active");
+            check(cold::run(env).reason==cold::Reason::TargetReclaimBootPending,
+                "reopening the target route after physical return still observes its saved fence");
+        }else{
+            check(!env.unhideCalls && !env.consumePaths && read(env.file)==ledgerBytes,
+                "unknown census or retired context cannot return physical keys");
+        }
+        env.verifySafety();
+        fencedFallbackCases.push_back({{"mode",mode},{"result",env.observe(result)}});
+    }
+    observation["startupFencedPhysicalFallback"]=std::move(fencedFallbackCases);
+
+    J remainingPhysicalCases=J::array();
+    for(const std::string mode:{"present","refresh","unknown","live-writer","root-unrecorded","target-overlap"}){
+        StartupPhysical env;
+        env.physical=oldOrigin;
+        env.physical.transactionId="after-target-return-physical";
+        env.physical.physicalRoot=root;
+        env.hidden={root,A,B};
+        env.requireCensus=true;
+        env.target=mode=="unknown"?Fact::Unknown:Fact::Alive;
+        if(mode=="live-writer")env.host=Fact::Alive;
+        env.promoteRoot=mode=="refresh";
+        if(mode!="root-unrecorded")
+            need(env.session->reservePath(env.revision(),env.physical,root,{true,true,true,true}),"record exact dispatched physical root");
+        need(env.session->reservePath(env.revision(),env.physical,A,{true,true,true,true}),"record exact dispatched physical child");
+        env.addTarget(oldOrigin);
+        need(env.session->consumeOrigin(env.revision(),oldOrigin),"model the exact reclaimer's target-only commit");
+        const auto before=read(env.file);
+        auto result=cold::run(env,true);
+        result=cold::returnStartupPhysicalFallback(env,std::move(result),
+            mode=="target-overlap"?std::vector<std::string>{A}:std::vector<std::string>{});
+        const bool allowed=mode=="present"||mode=="refresh";
+        check(!result.clean() && env.dispatched==0 && env.reclaimWrites==0,
+            "remaining physical-only history cannot authorize virtual work on a different endpoint");
+        if(allowed){
+            check(env.unhideCalls==2 && env.consumePaths==2 && env.refreshCalls==1 &&
+                env.record()->obligations.empty() && env.hidden==std::vector<std::string>{B},
+                "target-only commit must not strand the exact remaining physical paths");
+        }else{
+            check(!env.unhideCalls && !env.consumePaths && read(env.file)==before,
+                "an unknown observation, live writer or incomplete physical proof preserves the record");
+        }
+        env.verifySafety();
+        remainingPhysicalCases.push_back({{"mode",mode},{"result",env.observe(result)}});
+    }
+    observation["startupRemainingPhysicalFallback"]=std::move(remainingPhysicalCases);
 });}
 #ifdef YMCC_FIXTURE_PS_CREATE_RECEIPT
 J verifyCreateReceiptToColdOff(bool win4=false){

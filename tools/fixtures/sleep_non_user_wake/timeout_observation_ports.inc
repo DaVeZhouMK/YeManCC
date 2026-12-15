@@ -5,6 +5,11 @@
 #include <set>
 #include <functional>
 #include "sleep_residency_evidence.h"
+// The replay has no battery history writer.
+namespace sleepBatteryHistory {
+static void outcome(const char*, ULONGLONG) noexcept {}
+static void completed(const nlohmann::json&, ULONGLONG) noexcept {}
+}
 #include "sleep_power_observation.h"
 static std::vector<std::string> timeoutSourceEvents;
 static std::vector<std::function<void()>> timeoutSourceWork;

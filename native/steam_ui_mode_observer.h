@@ -161,7 +161,8 @@ struct ModeReadSuperseded {
 inline const char* modePublicationTrigger(const ModeJson& previous,const ModeJson& result) {
     if(!previous.is_object())return "no-prior-publication";
     if(previous.value("mode",std::string{})!=result.value("mode",std::string{}))return "mode";
-    if(previous.value("modeEpoch",std::string{})!=result.value("modeEpoch",std::string{}))return "document";
+    // Borrow the document IDs for this comparison; neither snapshot is mutated.
+    if(previous.value("modeEpoch",std::string_view{})!=result.value("modeEpoch",std::string_view{}))return "document";
     if(previous.value("deckyUpdateResidue",ModeJson())!=result.value("deckyUpdateResidue",ModeJson()))return "update-residue";
     if(previous.value("deckyEmptyFrontend",ModeJson())!=result.value("deckyEmptyFrontend",ModeJson()))return "empty-frontend";
     if(previous.value("deckyBackendConnected",ModeJson())!=result.value("deckyBackendConnected",ModeJson()))return "backend-connection";
@@ -216,6 +217,7 @@ class ModeObserver {
     sleeppower::SharedPowerV1 queuedDeckyHealth_;
     sleeppower::SharedPowerV1 inFlightPower_, earlyReadPower_;
     bool inFlightDeckyPrivate_ = false, inFlightDeckyWake_ = false;
+    bool inFlightDeckyPreRead_ = false;
     ModeConsumer earlyReadConsumer_ = ModeConsumer::Css;
     bool earlyReadRebuild_ = false, inFlightWindowHint_ = false;
     std::uint64_t expeditedDeckyProbeGeneration_ = 0;
@@ -381,6 +383,7 @@ class ModeObserver {
     }
     void run() {
         ymcc::threadRole::describe(L"YMCC.SteamMode");
+        bool changeUndelivered = false;
         for (;;) {
             steamsession::Session session; unsigned long long generation = 0, hints = 0; DWORD timeout = INFINITE;
             sleeppower::SharedPowerV1 readPower, deckyWake, scopedPower, deckyHealth, resumePower;
@@ -418,6 +421,7 @@ class ModeObserver {
                     deckyHealth = queuedDeckyHealth_; queuedDeckyHealth_ = {};
                     inFlightDeckyPrivate_ = earlyDeckyProbe || deckyHealth.generation;
                     inFlightDeckyWake_ = deckyWake.generation != 0;
+                    inFlightDeckyPreRead_ = inFlightDeckyWake_;
                     if (deckyHealth.generation) {
                         scopedPower = deckyHealth;
                         deckyDemandRevision = deckyDemandRevocations_.load(std::memory_order_relaxed);
@@ -466,9 +470,20 @@ class ModeObserver {
                 // Stamp the peer before the read and outside the mode lock.
                 // A successful result that straddles a reconnect still belongs to the old peer.
                 if (decky_ && config_.readDeckyPeerRevision) readDeckyPeerRevision = config_.readDeckyPeerRevision();
-                if (deckyWake.generation && readDeckyPeerRevision) {
+                if (deckyWake.generation) {
                     std::lock_guard lock(mutex_);
-                    inFlightWakePeer_ = readDeckyPeerRevision;
+                    inFlightDeckyPreRead_ = false;
+                    if (lifecycleCurrent() && deckyReadCurrent() && hints == hintGeneration_) {
+                        if (!sleeppower::powerCurrent(config_.admissionPowerReader, inFlightPower_)) {
+                            // Taken by the scheduler, but no read was sent. Keep
+                            // the existing cooldown and any independent successor.
+                            if (!queuedDeckyWake_.generation) parkedDeckyWake_ = inFlightPower_;
+                            inFlight_ = false;
+                            continue;
+                        }
+                        deckyWake = scopedPower = readPower = inFlightPower_;
+                        inFlightWakePeer_ = readDeckyPeerRevision;
+                    }
                 }
                 if (scopedPower.generation) {
                     const ModeReadCurrent current = [this, lifecycleCurrent, scopedPower, deckyReadCurrent]() noexcept {
@@ -494,6 +509,7 @@ class ModeObserver {
             ModeReadSuperseded discarded;
             {
                 std::unique_lock lock(mutex_); inFlight_ = false;
+                inFlightDeckyPreRead_ = false;
                 if (stopping_) return;
                 // Lifecycle invalidation cannot spend the replacement session/demand budget.
                 if (generation != generation_ || !(session == session_) || !demand()) continue;
@@ -578,9 +594,10 @@ class ModeObserver {
                 cachedLocalReadMiss_ = !invalidated && localBusy ? ModeCacheMiss{"native-read-lock", 0, ++cacheMissSequence_} : ModeCacheMiss{};
                 if (valid) {
                     publicationTrigger = modePublicationTrigger(delivered_,result);
+                    // The prior snapshot may have been cached but never delivered.
+                    if (!publicationTrigger && changeUndelivered) publicationTrigger = "power-recheck";
                     notify = publicationTrigger != nullptr;
                     copyModeValue(delivered_,result);
-                    copyModeValue(cached_,delivered_);
                     ++publicationSequence_;
                     publicationObservationTick_ = returnedTick;
                     publicationDeckyPeerRevision_ = readDeckyPeerRevision;
@@ -612,19 +629,40 @@ class ModeObserver {
                     if (!notify) deckyResumeSettled = deckyResumeHealth_; // Changed already wakes health.
                     deckyResumeHealth_ = {};
                 }
+                if (valid) {
+                    // Only these callbacks need the read result after unlocking.
+                    if (notify || notifyCss) copyModeValue(cached_,delivered_);
+                    else cached_.swap(result);
+                }
             }
-            if (notifyCss && css_ && lifecycleCurrent()) {
+            if (notifyCss && css_ && lifecycleCurrent() &&
+                (!config_.admissionPowerReader || sleeppower::powerCurrent(config_.admissionPowerReader, readPower))) {
                 try { config_.cssBigPicturePublished(session, result, cssTiming, stableBigPicture); } catch (...) {}
             }
             emitSource(std::move(sourceNotice));
             // No callback under the shared mutex: consumers may call snapshot/setDemand.
             if (discarded.hintCause) { try { config_.deckyReadSuperseded(session, discarded); } catch (...) {} }
-            if (notify) { try {
+            // CSS and source callbacks can cross a wake boundary after publication.
+            // Carry only the notification debt, never the expired payload.
+            if (notify) changeUndelivered = config_.admissionPowerReader &&
+                !sleeppower::powerCurrent(config_.admissionPowerReader, readPower);
+            if (notify && !changeUndelivered) { try {
                 if (config_.changedWithTrigger) config_.changedWithTrigger(session,result,publicationTrigger);
                 else if (config_.changed) config_.changed(session,result);
             } catch (...) {} }
-            if (stableBigPicture && config_.stableBigPicture) { try { config_.stableBigPicture(session); } catch (...) {} }
-            if (settled && config_.settled) { try { config_.settled(session); } catch (...) {} }
+            if (stableBigPicture && config_.stableBigPicture &&
+                (!config_.admissionPowerReader || sleeppower::powerCurrent(config_.admissionPowerReader, readPower))) {
+                try { config_.stableBigPicture(session); } catch (...) {}
+            }
+            if (settled && config_.settled && lifecycleCurrent()) {
+                if (!config_.admissionPowerReader || sleeppower::powerCurrent(config_.admissionPowerReader, readPower)) {
+                    try { config_.settled(session); } catch (...) {}
+                } else {
+                    // Preserve the page's pending request, not the expired observation.
+                    std::lock_guard lock(mutex_);
+                    if (lifecycleCurrent() && session_ == session) passivePending_ = true;
+                }
+            }
             if (deckyResumeSettled.generation && decky_ && lifecycleCurrent() &&
                 sleeppower::powerCurrent(config_.admissionPowerReader, deckyResumeSettled)) {
                 try { config_.deckyResumeSettled(session, deckyResumeSettled); } catch (...) {}
@@ -909,6 +947,18 @@ public:
     }
     bool refreshQueuedDeckyResume(const steamsession::Session& session, const sleeppower::SharedPowerV1& power) {
         std::lock_guard lock(mutex_);
+        // A Ready recheck can arrive after take() while peer facts are being
+        // captured. Only the not-yet-dispatched read may adopt this receipt.
+        if (!stopping_ && decky_ && session_ == session && inFlight_ && inFlightDeckyPreRead_ &&
+            inFlightGeneration_ == generation_ && inFlightHints_ == hintGeneration_ &&
+            inFlightWakeDemand_ == deckyDemandRevocations_ && !queuedDeckyWake_.generation &&
+            inFlightPower_.generation == power.generation && inFlightPower_.suspendSerial == power.suspendSerial &&
+            inFlightPower_.observedNotificationSequence < power.observedNotificationSequence) {
+            if (!sleeppower::powerCurrent(config_.admissionPowerReader, power)) return false;
+            if (sleeppower::samePowerRevocation(deckyResumeHealth_, inFlightPower_)) deckyResumeHealth_ = power;
+            inFlightPower_ = power;
+            return true;
+        }
         const bool parked = !queuedDeckyWake_.generation;
         const auto previous = parked ? parkedDeckyWake_ : queuedDeckyWake_;
         if (stopping_ || !decky_ || !(session_ == session) || !previous.generation ||

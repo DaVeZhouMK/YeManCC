@@ -16,6 +16,7 @@ var terminalOnly = args.Length == 4 && args[3] == "--negative-terminal-only";
 if (args.Length != 3 && !terminalOnly) throw new ArgumentException("host-payload-root evidence-root report-json [--negative-terminal-only]");
 var hostRoot = Path.GetFullPath(args[0]);
 var evidenceRoot = Path.GetFullPath(args[1]);
+using var reportStream = new FileStream(Path.GetFullPath(args[2]), FileMode.CreateNew, FileAccess.Write, FileShare.None);
 Directory.CreateDirectory(evidenceRoot);
 var checks = new List<object>();
 var nativeAttempts = new List<string>();
@@ -66,7 +67,7 @@ try
     var program = host.GetType("YeManFanHost.Program", true)!;
     program.GetProperty("IsSelfTestProcess", All)!.SetValue(null, true);
     var logType = host.GetType("YeManFanHost.HostDiagnosticLog", true)!;
-    Invoke(logType, "EnterSelfTestLogIsolation", null, "finalize-contract");
+    Environment.SetEnvironmentVariable("YEMANCC_SELFTEST_LOG_ROOT", Path.Combine(evidenceRoot, "host-selftest-logs"));
     if (!terminalOnly)
     {
     var hostTests = host.GetType("YeManFanHost.FanHostSelfTest", true)!;
@@ -121,6 +122,6 @@ catch (Exception ex)
 }
 var report = new { status = failure == null ? "PASS" : "FAIL", passed = failure == null, terminalOnly, checks, identities, nativeAttempts,
     actualHostCode = true, hostPayloadRoot = hostRoot, managerStartsCalled = false, realDeviceOpenCalled = false, hardwareAcceptance = false, failure };
-File.WriteAllText(Path.GetFullPath(args[2]), JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+JsonSerializer.Serialize(reportStream, report, new JsonSerializerOptions { WriteIndented = true });
 Console.WriteLine($"FAN_FINALIZE_CONTRACT {report.status} checks={checks.Count}");
 return failure == null ? 0 : 1;

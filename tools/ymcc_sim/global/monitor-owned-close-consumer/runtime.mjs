@@ -1,11 +1,18 @@
 // Observe the unchanged original producer and its compiler; no product source rewrite.
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import Module from 'node:module';import childProcess from 'node:child_process';import net from 'node:net';import http from 'node:http';import https from 'node:https';import tls from 'node:tls';
 import {classifyBundledInput} from '../bundled-node-tool-authority.mjs';
+import {bindHudAuditDirectory} from '../../../fixtures/monitor_hud_module.mjs';
 const config=JSON.parse(fs.readFileSync(process.env.YMCC_MONITOR_CLOSE_CONFIG,'utf8'));
+bindHudAuditDirectory(path.dirname(config.traceFile));
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex'),digest=p=>hash(fs.readFileSync(p)),key=p=>path.resolve(p).toLowerCase();
 const trace={schemaVersion:1,pid:process.pid,producer:config.producer,builds:[],inputs:[],toolChildren:[],violations:[],beforeExit:false,exitCode:null};
 const inputs=new Map(),children=[],wrappers=new WeakMap();let compiler=null,stopping=false;
 function need(ok,code,detail){if(!ok){trace.violations.push({code,detail});throw Error(code);}}
+const authorityFile=path.join(path.dirname(path.dirname(config.traceFile)),'tools.before.json');
+const authorityBytes=fs.readFileSync(authorityFile);
+trace.authoritySha256=hash(authorityBytes);
+need(trace.authoritySha256===config.authoritySha256,'HUD_TOOL_AUTHORITY_CHANGED');
+config.authority=JSON.parse(authorityBytes.toString('utf8'));
 need(key(fs.realpathSync(process.execPath))===key(config.authority.nodeExecutable),'NODE_IDENTITY_CHANGED');
 for(const row of config.authority.tools)need(digest(row.path)===row.sha256,'TOOL_INPUT_CHANGED',row.path);
 function capture(file,result){

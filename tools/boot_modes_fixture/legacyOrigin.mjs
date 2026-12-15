@@ -114,6 +114,31 @@ export async function runLegacyOriginCases({test,out,runtimeBundle}){
   }
   return rows;
  });
+ await test('partial legacy performance preferences never turn a disabled schedule on',async()=>{
+  const a=await runtimeBundle(out),q=a.ports,rows=[];
+  for(const mode of a.model.BOOT_MODE_IDS)for(const configured of [false,true]){
+   q.reset();
+   Object.assign(q.settings.performanceSchedule,{configured,enabled:false});
+   const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   doc.unresolvedGlobal=['performance'];
+   doc.global.performance={controls:{ac:{tdpCeiling:27}}};
+   if(mode!=='global')doc.scenes[mode].overrides.performance={controls:{dc:{tdpCeiling:25}}};
+   q.settings.extensions.bootModes=structuredClone(doc);
+   const {document}=await a.boot.loadBootModes({editorOnly:true});
+   const {receipt}=await a.boot.applyBootMode(mode,document,{startup:true});
+   const saved=q.settings.performanceSchedule;
+   assert.equal(saved.configured,configured,mode+': changed schedule ownership');
+   assert.equal(saved.enabled,false,mode+': turned on a disabled schedule');
+   assert.equal(saved.controls.ac.tdpCeiling,27);
+   assert.equal(saved.controls.dc.tdpCeiling,mode==='global'?30:25);
+   assert.deepEqual(q.settings.extensions.bootModes.global.performance,doc.global.performance);
+   assert.equal(receipt.modules.performance.state,'waiting');
+   assert(!receipt.applied.includes('性能调度'));
+   rows.push({mode,configured,enabled:saved.enabled});
+   a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();
+  }
+  return rows;
+ });
  await test('legacy global origin preserves acknowledged ordinary leaves without importing sibling runtime fields',async()=>{
   const a=await runtimeBundle(out),doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
   delete doc.global.background;
@@ -129,6 +154,179 @@ export async function runLegacyOriginCases({test,out,runtimeBundle}){
   assert.equal(a.model.previewBootMode(reopened,'global',reference).background.ui.theme,'yellow-black');
   assert.equal(reopened.global.background.ui.theme,undefined);
   return {ordinaryLeafRetained:true,runtimeThemeNotPromoted:true,originStillUnresolved:true};
+ });
+ await test('ordinary edits reject malformed target branches without blocking unrelated settings',async()=>{
+  const a=await runtimeBundle(out),compiled=await compileSettingsConsumer(process.cwd()),rows=[];
+  const reference=await a.boot.captureBootModeSnapshot();
+  for(const [key,invalid,section,patch] of [
+   ['background',null,'ui',{backgroundOpacity:.44}],
+   ['background',{ui:['bad']},'ui',{backgroundBlur:7}],
+   ['monitor','broken','rtss',{monitorOutput:{enabled:true}}],
+   ['monitor',{preferences:42},'rtss',{monitorOutput:{enabled:true}}],
+   ['steamWallpaper',false,'ui',{steamDynamicWallpaperEnabled:true}],
+  ]){
+   const original=a.model.createBootModeDocument(reference);original.global[key]=invalid;
+   const f=createSettingsFixture(compiled,{extensions:{bootModes:original},rtss:{monitorOutput:{enabled:false}}});
+   await f.repo.loadSettings();
+   const before=f.text(),count=f.state.writes.length;
+   await assert.rejects(f.repo.saveSettingsSection(section,patch),/开机全局/);
+   assert.equal(f.state.writes.length,count);assert.equal(f.text(),before);
+   await f.repo.saveSettingsSection('ui',key==='background'?{steamWallpaperDownloadCpuThreshold:37}:{backgroundOpacity:.38});
+   assert.deepEqual(f.document().extensions.bootModes.global[key],invalid);
+   assert.equal(f.document().extensions.bootModes.revision,original.revision+1);
+   rows.push({key,invalid,unrelatedSave:true});
+  }
+  return rows;
+ });
+ await test('ordinary edits before the first legacy editor read keep missing global modules unresolved',async()=>{
+  const a=await runtimeBundle(out),compiled=await compileSettingsConsumer(process.cwd()),rows=[];
+  for(const mode of a.model.BOOT_MODE_IDS){
+   const reference=await a.boot.captureBootModeSnapshot();
+   reference.monitor.preferences={enabled:true,output:'ymcc',ymccVisibility:'game-running',ymcc:{visibility:'game-running',scale:1.2}};
+   const original=a.model.createBootModeDocument(reference);
+   original.current=original.boot=mode;
+   original.unresolvedGlobal=['display'];
+   for(const id of ['monitor','background','steamWallpaper'])delete original.global[id];
+   const f=createSettingsFixture(compiled,{extensions:{bootModes:original},
+    rtss:{monitorOutput:reference.monitor.preferences},ui:{theme:'blue-black',backgroundOpacity:.8,steamWallpaperDownloadCpuThreshold:15}});
+   await f.repo.loadSettings();
+   await f.repo.saveSettingsSection('rtss',{monitorOutput:{enabled:false}});
+   await f.repo.saveSettingsSection('ui',{backgroundOpacity:.42,steamWallpaperDownloadCpuThreshold:25});
+   await f.repo.saveSettingsSection('ui',{backgroundOpacity:.35});
+   const reopened=createSettingsFixture(compiled,f.text());
+   const disk=(await reopened.repo.loadSettings()).extensions.bootModes;
+   const doc=a.model.normalizeBootModeDocument(disk,reference);
+   assert.deepEqual(doc.unresolvedGlobal,['steamWallpaper','monitor','display','background']);
+   assert.equal(disk.unresolvedGlobal.length,4,'repeated edits must not duplicate or lose unresolved markers');
+   assert.deepEqual(disk.global.monitor,{preferences:{enabled:false}});
+   assert.deepEqual(disk.global.background,{ui:{backgroundOpacity:.35}});
+   assert.deepEqual(disk.global.steamWallpaper,{cpuThreshold:25});
+   assert.equal(disk.revision,original.revision+3);
+   assert.deepEqual(disk.scenes,original.scenes);
+   const preview=a.model.previewBootMode(doc,mode,reference);
+   assert.equal(preview.monitor.preferences.ymccVisibility,'game-running');
+   assert.equal(preview.monitor.preferences.enabled,false);
+   assert.equal(preview.background.ui.theme,reference.background.ui.theme);
+   assert.equal(preview.steamWallpaper.enabled,reference.steamWallpaper.enabled);
+   a.model.adoptBootGlobalModule(doc,'monitor',preview.monitor);
+   assert.deepEqual(doc.unresolvedGlobal,['steamWallpaper','display','background']);
+   rows.push({mode,partialWrites:3,originalMarkersPreserved:true,onlyExplicitFieldsSaved:true});
+  }
+  return rows;
+ });
+ await test('partial touch and brightness edits retain the original summon choice and display mode across four modes',async()=>{
+  const a=await runtimeBundle(out),q=a.ports,rows=[];
+  for(const mode of a.model.BOOT_MODE_IDS)for(const position of ['off','same']){
+   q.reset();
+   q.state.touch.elite={...q.screenTouchpadDefaults('elite'),summonPosition:position,summonEnabled:position!=='off'};
+   const reference=await a.boot.captureBootModeSnapshot();
+   const original=a.model.createBootModeDocument(reference);
+   original.current=original.boot=mode;
+   original.unresolvedGlobal=['touch','display'];
+   original.global.touch={profiles:{elite:{transparency:61}}};
+   original.global.display={brightness:43};
+   if(mode!=='global')original.scenes[mode].overrides.touch={profiles:{elite:{scale:135}}};
+   q.settings.extensions.bootModes=structuredClone(original);
+   const draft=(await a.boot.loadBootModes({editorOnly:true})).document;
+   await a.boot.saveBootModes(draft);
+   const {document}=await a.boot.loadBootModes({editorOnly:true});
+   const preview=a.model.previewBootMode(document,mode,reference);
+   const {receipt}=await a.boot.applyBootMode(mode,document,{startup:true});
+   const patches=q.calls.filter(r=>r.op==='touch.saveProfiles').map(r=>r.value.profiles.elite);
+   assert.deepEqual(patches,[mode==='global'?{transparency:61}:{transparency:61,scale:135}],mode+': patched unrelated touch fields');
+   assert.equal(q.state.touch.elite.summonPosition,position);
+   assert.equal(q.state.touch.elite.summonEnabled,position!=='off');
+   assert.equal(preview.touch.profiles.elite.summonPosition,position);
+   assert.deepEqual(preview.display,{...reference.display,brightness:43});
+   assert.deepEqual(q.calls.filter(r=>r.op==='brightness.set').map(r=>r.value),[43]);
+   assert(!q.calls.some(r=>r.op==='ipc.display.setMode'));
+   assert.deepEqual(q.settings.extensions.bootModes.global.touch,original.global.touch);
+   assert.deepEqual(q.settings.extensions.bootModes.global.display,original.global.display);
+   for(const key of ['display','touch'])assert.equal(receipt.modules[key].state,'waiting');
+   rows.push({mode,position,patches});
+   a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();
+  }
+  return rows;
+ });
+ await test('legacy partial monitor preferences preserve the shared visibility through preview and startup in every mode',async()=>{
+  const a=await runtimeBundle(out),q=a.ports,rows=[];
+  for(const mode of a.model.BOOT_MODE_IDS)for(const visibility of ['game-running','game-focused','always']){
+   q.reset();
+   const live=visibility==='always'?'game-running':visibility;
+   q.state.monitor={output:'ymcc',enabled:false,ymccVisibility:live,ymcc:{visibility:live}};
+   q.settings.rtss.monitorOutput=structuredClone(q.state.monitor);
+   const reference=await a.boot.captureBootModeSnapshot();
+   const doc=a.model.createBootModeDocument(reference);
+   doc.global.monitor={preferences:{enabled:true}};
+   if(visibility==='always')doc.global.monitor.preferences.ymccVisibility='always';
+   doc.unresolvedGlobal=['monitor'];
+   if(mode!=='global')doc.scenes[mode].overrides.monitor={preferences:{
+    ymccTemplate:'A',ymccVisibility:'always',ymcc:{visibility:'always',scale:1.2}
+   }};
+   const stored=structuredClone(doc.global.monitor);
+   q.settings.extensions.bootModes=structuredClone(doc);
+   const {document}=await a.boot.loadBootModes({editorOnly:true});
+   const preview=a.model.previewBootMode(document,mode,reference).monitor.preferences;
+   const {receipt}=await a.boot.applyBootMode(mode,document,{startup:true});
+   const prefs=q.settings.rtss.monitorOutput;
+   assert.equal(prefs.ymcc.visibility,visibility,mode+': wrong saved display timing');
+   assert.equal(preview.ymccVisibility,visibility,mode+': wrong editor display timing');
+   assert.equal(prefs.enabled,true);
+   assert.equal(prefs.ymccVisibility,visibility);
+   assert.deepEqual(q.calls.filter(row=>row.op==='monitor.apply').map(row=>row.value.ymcc.visibility),[visibility]);
+   assert.deepEqual(q.settings.extensions.bootModes.global.monitor,stored);
+   assert.equal(receipt.modules.monitor.state,'waiting');
+   assert(!receipt.applied.includes('监控'));
+   rows.push({mode,visibility,observed:prefs.ymcc.visibility});
+   a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();
+  }
+  return rows;
+ });
+ await test('legacy HUD switch recovers a corroborated timing change across four modes without changing saved audio',async()=>{
+  if(process.argv.includes('--monitor-editor-legacy-files')){
+   const {runLegacyMonitorEdits}=await import('./monitorOwner.mjs');
+   return runLegacyMonitorEdits(out,globalThis.__bootModeSaveNative);
+  }
+  const rows=[];
+  for(const mode of ['global','xbox','steam','xbox-steam'])for(const switched of [false,true]){
+   const a=await runtimeBundle(out),q=a.ports;
+   const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   const timing=switched?'game-running':'always';
+   const legacy=(template,revision,b)=>({enabled:true,output:'ymcc',ymccTemplate:template,ymccTemplateRevision:revision,
+    ymcc:{visibility:'always'},ymccTemplates:{A:{visibility:'always'},B:{visibility:b}}});
+   doc.boot=doc.current=mode;doc.bootEnabled=true;
+   doc.activeSnapshot.monitor.preferences=legacy(switched?'B':'A',4,'always');
+   doc.global.monitor.preferences=legacy('A',5,timing);
+   for(const id of Object.keys(doc.scenes))doc.scenes[id].overrides.audioOptimization={enabled:id!=='xbox'};
+   q.settings.rtss.monitorOutput=structuredClone(doc.global.monitor.preferences);
+   q.state.monitor=structuredClone(q.settings.rtss.monitorOutput);
+   q.settings.extensions.bootModes=structuredClone(doc);
+   try{
+    const loaded=(await a.boot.loadBootModes({editorOnly:true})).document;
+    assert.equal(a.model.resolveBootMode(loaded,mode).monitor.preferences.ymccVisibility,timing);
+    assert.deepEqual(q.settings.extensions.bootModes,doc,'preview rewrote a legacy preference');
+    loaded.global.background.ui.backgroundOpacity=41;
+    await a.boot.saveBootModes(loaded);
+    const saved=q.settings.extensions.bootModes.global.monitor.preferences;
+    if(switched){
+     assert.equal(saved.ymccVisibility,timing);
+     for(const bank of ['A','B'])assert(!Object.hasOwn(saved.ymccTemplates[bank],'visibility'));
+     assert.deepEqual(q.settings.rtss.monitorOutput,legacy('A',5,timing),'preset save changed the live appearance');
+    }
+    assert.equal(saved.ymcc.visibility,timing);
+    assert.equal(q.calls.filter(c=>c.op==='monitor.apply').length,0);
+    q.hooks.bootIdentity=()=>'fixture-windows-boot-2';
+    q.settings.input.startupObservedBoot='fixture-windows-boot-2';
+    await a.boot.restoreSelectedBootMode();
+    const reopened=(await a.boot.loadBootModes({editorOnly:true})).document;
+    assert.equal(a.model.resolveBootMode(reopened,mode).monitor.preferences.ymccVisibility,timing);
+    assert.equal(q.settings.rtss.monitorOutput.ymcc.visibility,timing);
+    assert.deepEqual(q.calls.filter(c=>c.op==='monitor.apply').map(c=>c.value.ymcc.visibility),[timing]);
+    assert.deepEqual(a.model.BOOT_MODE_IDS.map(id=>a.model.resolveBootMode(reopened,id).audioOptimization.enabled),[false,false,true,true]);
+    rows.push({mode,switched,timing});
+   }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}
+  }
+  return rows;
  });
  await test('legacy global origin never launches missing inherited software or fabricates input activation',async()=>{
   if(process.argv.includes('--unknown-startup-input'))return verifyUnknownStartupInput(out,{runtimeBundle,...(process.argv.includes('--unknown-startup-native')?{native:globalThis.__bootModeSaveNative}:{})});
@@ -196,8 +394,8 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
  assert(declaration('dirty')&&declaration('saveRequested')&&watcher&&save,'Original editor state declarations');
  const code=ts.transpileModule([declaration('dirty'),declaration('saveRequested'),watcher,save].map(node=>node.getText(ast)).join('\n')+'\nglobalThis.editorSave=save;globalThis.editorDirty=()=>dirty.value;',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
  const compiled=await compileSettingsConsumer(process.cwd()),f=createSettingsFixture(compiled,{}),equal=f.baseline.equalSettingsDocuments,rows=[];
- function editor(document){let callback;const emitted=[];
-  const context={props:{document:structuredClone(document),saveReceipt:0},draft:{value:structuredClone(document)},blocked:{value:false},notice:{value:''},cloneBootValue:m.cloneBootValue,equalSettingsDocuments:equal,sameBootModeEditableContent:m.sameBootModeEditableContent,
+ function editor(document,active=true){let callback;const emitted=[];
+  const context={props:{document:structuredClone(document),saveReceipt:0,active},draft:{value:structuredClone(document)},blocked:{value:false},notice:{value:''},cloneBootValue:m.cloneBootValue,equalSettingsDocuments:equal,sameBootModeEditableContent:m.sameBootModeEditableContent,
    captureKeyFeedbackPopupActivation:()=>null,root:{value:null},
    computed:read=>Object.defineProperty({},'value',{get:read}),watch:(_source,handler)=>{assert(!callback);callback=handler;},emit:(event,value,source)=>emitted.push({event,value,source})};
   vm.runInNewContext(code,context);
@@ -225,7 +423,14 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
   assert.equal(edited.context.notice.value,'');edited.save();assert.equal(edited.emitted.length,1);
   const saved=await submit(edited.emitted[0]);assert.equal(saved.global.background.ui.backgroundOpacity,41);
   edited.context.props.saveReceipt++;edited.change(saved);assert.equal(edited.dirty(),false,'Own acknowledged save did not settle dirty state');
-  rows.push({mode,kind:'dirty-draft-reordered-receipt',savedRevision:saved.revision,ownSaveAcknowledged:true});
+  assert.deepEqual(edited.emitted.map(item=>item.event),['save'],'Acknowledging a visible editor unexpectedly closed it');
+  const hidden=editor(document,false);
+  hidden.context.draft.value.global.background.ui.backgroundOpacity=41;
+  hidden.change(latest);
+  assert.equal(hidden.emitted.length,0,'A metadata-only change discarded the minimized draft');
+  hidden.change(saved);
+  assert.deepEqual(hidden.emitted.map(item=>item.event),['close'],'An identical external save should release a minimized draft');
+  rows.push({mode,kind:'dirty-draft-reordered-receipt',savedRevision:saved.revision,ownSaveAcknowledged:true,hiddenDraftSettled:true});
   for(const module of m.BOOT_MODE_MODULES)for(const partial of [false,true]){
    p.reset();const missing=m.createBootModeDocument(base),other=m.BOOT_MODE_MODULES.find(name=>name!==module);
    delete missing.global[module];if(partial)delete missing.global[other];
@@ -400,7 +605,12 @@ export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,
    m.setBootModeModuleScope(document,mode,module,false);const remembered=m.cloneBootValue(document.scenes[mode].rememberedOverrides[module]);
    assert.equal(document.scenes[mode].overrides[module],undefined);assert.deepEqual(remembered,own);
    document.global[module]=m.mergeBootConfig(global,{storageVersion:2});await commitAndReopen('follow-global');
-   assert.deepEqual(m.resolveBootMode(document,mode)[module],document.global[module]);assert.deepEqual(document.scenes[mode].rememberedOverrides[module],remembered);
+   const expectedFollowGlobal=m.cloneBootValue(document.global[module]);
+   // The legacy storage sample has no HUD visibility. Resolution supplies the
+   // global default while leaving the saved monitor preferences untouched.
+   if(module==='monitor')expectedFollowGlobal.preferences.ymccVisibility='always';
+   assert.deepEqual(m.resolveBootMode(document,mode)[module],expectedFollowGlobal);
+   assert.deepEqual(document.scenes[mode].rememberedOverrides[module],remembered);
    m.setBootModeModuleScope(document,mode,module,true);assert.deepEqual(document.scenes[mode].overrides[module],remembered,'Re-enabled own module lost its remembered configuration');
    const unchangedGlobal=m.cloneBootValue(document.global);await commitAndReopen('own-restored');assert.deepEqual(document.global,unchangedGlobal);
    for(const other of ['xbox','steam','xbox-steam'].filter(id=>id!==mode))assert.deepEqual(document.scenes[other],originalScenes[other]);

@@ -10,7 +10,7 @@ namespace ymcc::media::scanProjection {
 using Json=nlohmann::json;
 // The JSON lexer still visits every value. Only the inventory view is built.
 class Sax {
-    enum class View { Root, Games, Game, Keep, Skip };
+    enum class View { Root, Games, Game, Candidates, Candidate, Keep, Skip };
     struct Frame { View view; View next; };
     Json result;
     nlohmann::detail::json_sax_dom_parser<Json> dom{result};
@@ -23,9 +23,10 @@ class Sax {
     bool start(bool object, size_t size) {
         checkpoint();
         auto view=next();
-        if((view==View::Root||view==View::Game)&&!object)view=View::Keep;
-        if(view==View::Games&&object)view=View::Keep;
-        frames.push_back({view,view==View::Games?View::Game:view});
+        if ((view == View::Root || view == View::Game || view == View::Candidate) && !object) view = View::Keep;
+        if ((view == View::Games || view == View::Candidates) && object) view = View::Keep;
+        const auto child = view == View::Games ? View::Game : view == View::Candidates ? View::Candidate : view;
+        frames.push_back({view, child});
         return view==View::Skip||(object?dom.start_object(size):dom.start_array(size));
     }
     bool end(bool object) {
@@ -49,11 +50,16 @@ public:
         checkpoint();
         auto& frame=frames.back();
         if(frame.view==View::Root)frame.next=k=="games"?View::Games:View::Skip;
-        else if(frame.view==View::Game){
+        else if (frame.view == View::Candidate) {
+            // The launcher association only reads these three fields.
+            frame.next = k == "path" || k == "role" || k == "selected" ? View::Keep : View::Skip;
+        } else if (frame.view == View::Game && k == "candidates") {
+            frame.next = View::Candidates;
+        } else if(frame.view==View::Game){
             // Keep tool-classification fields, including its nested identity records.
             static constexpr std::string_view fields[]={
                 "primaryExecutable","contentType","status","gameDirectory","primaryProductName","directoryName",
-                "candidates","primaryRole","scanComplete","uniquePrimaryInvariant",
+                "primaryRole","scanComplete","uniquePrimaryInvariant",
                 "nativeSteamAppId","steamStoreAppId","storefrontAppId","appId","steamAppId","steamId","steam_appid",
                 "formalName","displayName","name","manifestName","manualName","query",
                 "nativeSteamGameDirectory","nativeSteamExecutable","executable",

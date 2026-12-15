@@ -192,5 +192,129 @@ try{
     }
 }finally{$script:PackRoot=$originalPack}
 $cases.Add('bundled-batch-reread-fallback-and-recovery')
+& {
+    $memo=@{}
+    $initial=@(Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo)
+    $readHash=${function:Get-ConfigHash}
+    $reads=[int[]]::new(1)
+    function Get-ConfigHash([string]$Path,[long]$MaximumBytes=0,$ObservedLength=$null) {
+        if($Path -like "$script:ThemeRoot*"){$reads[0]++}
+        & $readHash @PSBoundParameters
+    }
+    $warm=@(Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo)
+    Assert ($warm.Count -eq 7 -and !$reads[0] -and (Get-ThemeRevision $warm) -ceq (Get-ThemeRevision $initial)) 'Warm confirmation must use one fresh input batch'
+    Assert (!@($warm|Where-Object {$_.raw -or $_.config -or !$_.renderPlan}).Count) 'Warm projection should reuse plans without materializing unchanged config text'
+    $manifest=Join-Path $script:ThemeRoot 'Round/theme.json'
+    $manifestBytes=[IO.File]::ReadAllBytes($manifest)
+    $manifestTime=[IO.File]::GetLastWriteTimeUtc($manifest)
+    try{
+        $brokenManifest=[byte[]]$manifestBytes.Clone()
+        $brokenManifest[$brokenManifest.Length-1]=33
+        [IO.File]::WriteAllBytes($manifest,$brokenManifest)
+        [IO.File]::SetLastWriteTimeUtc($manifest,$manifestTime)
+        $invalid=Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo | Where-Object name -eq 'Round'
+        Assert ($invalid.error -and !$invalid.installed -and !$invalid.renderPlan) 'A same-stamp manifest edit cannot reuse the old plan'
+        [IO.File]::WriteAllBytes($manifest,([byte[]]($manifestBytes+32)))
+        $edited=Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo | Where-Object name -eq 'Round'
+        $first=$initial|Where-Object name -eq 'Round'
+        Assert ($edited.installed -and !$edited.error -and $edited.renderPlan -and $edited.config -and $edited.hash -ceq $first.hash -and $edited.manifestHash -cne $first.manifestHash) 'Manifest-only change must rebuild with current config bytes'
+    }finally{[IO.File]::WriteAllBytes($manifest,$manifestBytes)}
+    $config=Join-Path $script:ThemeRoot 'Round/config_USER.json'
+    $saved=[IO.File]::ReadAllBytes($config)
+    $mtime=[IO.File]::GetLastWriteTimeUtc($config)
+    try{
+        $broken=[byte[]]$saved.Clone()
+        $broken[$broken.Length-1]=33
+        [IO.File]::WriteAllBytes($config,$broken)
+        [IO.File]::SetLastWriteTimeUtc($config,$mtime)
+        $bad=Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo | Where-Object name -eq 'Round'
+        Assert ($bad.error -and !$bad.installed -and !$bad.renderPlan) 'Same-size, same-time config changes cannot borrow a plan'
+    }finally{[IO.File]::WriteAllBytes($config,$saved)}
+    $lock=[IO.File]::Open($config,'Open','Read','None')
+    try{
+        $fallback=@(Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo)
+        $locked=$fallback | Where-Object name -eq 'Round'
+        Assert ($reads[0] -gt 0 -and $locked.error -and !$locked.installed) 'Unavailable batch must return to per-file diagnostics'
+        Assert (@($fallback|Where-Object {$_.installed -and !$_.error -and $_.renderPlan}).Count -eq 6) 'Unaffected themes remain usable'
+    }finally{$lock.Dispose()}
+    $reads[0]=0
+    $restored=@(Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo)
+    Assert (!$reads[0] -and (Get-ThemeRevision $restored) -ceq (Get-ThemeRevision $initial)) 'Repaired files can rejoin the next batch'
+}
+$cases.Add('automatic-warm-input-revalidation')
+& {
+    $parses=[int[]]::new(1)
+    function ConvertFrom-Json {
+        param([Parameter(ValueFromPipeline=$true)][string]$InputObject)
+        process{
+            if($InputObject -match '"inject"\s*:'){$parses[0]++}
+            Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject
+        }
+    }
+    $memo=@{}
+    $preflight=@(Get-ThemeRows -RevisionOnly -ReadOnlyProjection -AutomaticPlanMemo $memo)
+    Assert ($parses[0] -eq 7 -and !@($preflight|Where-Object {$_.renderPlan -or $_.error}).Count) 'Cold preflight validates seven manifests without building plans'
+    $manifest=Join-Path $script:ThemeRoot 'Round/theme.json'
+    $bytes=[IO.File]::ReadAllBytes($manifest)
+    $time=[IO.File]::GetLastWriteTimeUtc($manifest)
+    try{
+        $broken=[byte[]]$bytes.Clone()
+        $broken[$broken.Length-1]=33
+        [IO.File]::WriteAllBytes($manifest,$broken)
+        [IO.File]::SetLastWriteTimeUtc($manifest,$time)
+        $plans=@(Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo)
+        Assert (@($plans|Where-Object {$_.installed -and $_.renderPlan -and !$_.error}).Count -eq 6 -and ($plans|Where-Object name -eq Round).error) 'Preflight cannot hide a same-stamp manifest replacement'
+        Assert ($parses[0] -eq 8) ('Only the replaced manifest needs parsing after preflight; total='+$parses[0])
+    }finally{[IO.File]::WriteAllBytes($manifest,$bytes)}
+    $repaired=@(Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo)
+    Assert ((Get-ThemeRevision $repaired) -ceq (Get-ThemeRevision $preflight) -and !@($repaired|Where-Object {!$_.renderPlan -or $_.error}).Count) 'A fresh confirmation can recover the repaired theme'
+}
+$cases.Add('automatic-preflight-manifest-handoff')
+& {
+    $parses=[int[]]::new(1)
+    function ConvertFrom-Json {
+        param([Parameter(ValueFromPipeline=$true)][string]$InputObject)
+        process{
+            if($InputObject -match '^\s*\{\s*"active"\s*:' -and (Get-PSCallStack)[1].Command -eq 'Get-ThemeRows'){$parses[0]++}
+            Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject
+        }
+    }
+    $config=Join-Path $script:ThemeRoot 'Round/config_USER.json'
+    $bytes=[IO.File]::ReadAllBytes($config)
+    $time=[IO.File]::GetLastWriteTimeUtc($config)
+    try{
+        $memo=@{}
+        $status=Get-AppearanceStatus -RevisionOnly -AutomaticPlanMemo $memo
+        Assert ($parses[0] -eq 7 -and $status.themes.Count -eq 7) ('Initial status config parses='+$parses[0])
+        $plans=@(Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo)
+        Assert ((Get-ThemeRevision $plans) -ceq $status.revision -and !@($plans|Where-Object {!$_.renderPlan -or $_.error}).Count) 'Private configuration handoff changed plans or revision'
+        Assert ($parses[0] -eq 7) ('Fresh unchanged plan must not parse private configs twice; total='+$parses[0])
+        Assert (!@($memo.Keys|Where-Object {$_ -like 'preflight/*'}).Count) 'A completed plan cannot retain private inputs'
+        $memo=@{}
+        $null=Get-AppearanceStatus -RevisionOnly -AutomaticPlanMemo $memo
+        $bad=[byte[]]$bytes.Clone()
+        $bad[$bad.Length-1]=33
+        [IO.File]::WriteAllBytes($config,$bad)
+        [IO.File]::SetLastWriteTimeUtc($config,$time)
+        $count=$parses[0]
+        $changed=@(Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo)
+        Assert (($changed|Where-Object name -eq Round).error -and @($changed|Where-Object renderPlan).Count -eq 6 -and $parses[0] -eq $count+1) 'Same-stamp replacement must be parsed and rejected independently'
+        [IO.File]::WriteAllBytes($config,$bytes)
+        $memo=@{};$captured=$null
+        $null=Get-AppearanceStatus -RevisionOnly -AutomaticPlanMemo $memo -CapturedRows ([ref]$captured)
+        $edit=$captured|Where-Object name -eq Round
+        $expected=$edit.configured
+        $edit.config.active=!$expected
+        $fresh=Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo | Where-Object name -eq Round
+        Assert ($fresh.configured -eq $expected -and $fresh.config.active -eq $expected) 'Captured editable rows cannot supply a private config'
+        $memo=@{}
+        [IO.File]::WriteAllText($config,([Text.Encoding]::UTF8.GetString($bytes)+(' '*4096)))
+        $null=Get-AppearanceStatus -RevisionOnly -AutomaticPlanMemo $memo
+        $count=$parses[0]
+        $fresh=Get-ThemeRows -ReadOnlyProjection -AutomaticPlanMemo $memo | Where-Object name -eq Round
+        Assert ($fresh.installed -and !$fresh.error -and $parses[0] -eq $count+1) 'Large configurations stay on the original reader'
+    }finally{[IO.File]::WriteAllBytes($config,$bytes);[IO.File]::SetLastWriteTimeUtc($config,$time)}
+}
+$cases.Add('automatic-preflight-private-config')
 [pscustomobject]@{ok=$true;engine=[string]$PSVersionTable.PSVersion;cases=$cases.ToArray();resources=$paths.Count;residentHash=(Get-FileHash -LiteralPath (Join-Path $ComponentRoot 'steam-appearance/resident.ps1')).Hash;realSteamOperations=0;realCssOperations=0}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8
 Write-Output ('PASS: '+$cases.Count+' installed resource, backup, and bundle batch checks')

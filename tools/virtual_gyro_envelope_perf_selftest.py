@@ -256,7 +256,7 @@ def reference_bind(raw):
         'lifecycle-logger': (rb'^static void appendNativeLifecycleLog\(const char\* event, const json& observed\) \{', False),
         'snapshot-broadcast': (rb'^static void ipc_broadcast_controller_snapshot\(const json& message(?:, const std::string\* validatedUtf8 = nullptr)?\) \{', False),
         'producer-callback': (rb'^static void inputCaptureOnGamepad\([^;{]*\{', False),
-        'producer-post': (rb'^static void gamepadSerialPostOwnedEvent\(std::string event, json data\) \{', False),
+        'producer-post': (rb'^static void gamepadSerialPostOwnedEvent\(std::string event, json data(?:,\s*std::function<bool\(\)> calibrationCenterCurrent = \{\})?\) \{', False),
         'serial-event-type': (rb'^struct GamepadSerialEvent \{', True),
         'sensor-snapshot-gate': (rb'^static bool inputCaptureGyroPresentSnapshot\(\) \{', False),
         'serial-dispatch': (rb'^    case WM_GAMEPAD_SERIAL_EVENT: \{', False),

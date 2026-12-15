@@ -66,15 +66,19 @@ const added=String.raw`
 `.replaceAll('__TASK__',task).replaceAll('__CAPTURES__',task+'/HISTORICAL-CAPTURES.json');
 assert(harness.includes(' json work=json::object();'));harness=harness.replace(' json work=json::object();',added+'\n json work=json::object();').replace('assert(argc==3);','assert(argc==4);').replace('{"work",work}','{"work",work},{"classificationWork",classificationWork},{"rawReplay",rawReplay},{"historicalReplay",historicalReplay},{"corpusCases",corpusCases},{"gateCases",gateCases}');
 const results={};for(const side of ['before','after']){
- const source=fs.readFileSync('native/main.cpp','utf8');let header=generated.slice(0,generated.indexOf('struct NativeMonitorHw {'));
- for(const name of ['text_fold','voltage','memory_network','gpu_selection']){
+ const parserStart=generated.indexOf('struct NativeMonitorHw {');
+ const fixtureStart=generated.indexOf('struct Row{',parserStart);
+ assert(parserStart>=0&&fixtureStart>parserStart);
+ let header=generated.slice(0,parserStart);
+ const projected=['text_fold','voltage','memory_network','scalar_units','temperature','hw_text','gpu_selection','presented_target'];
+ for(const name of projected){
   let text=fs.readFileSync(side==='before'&&name==='text_fold'?beforeFold:'native/monitor_'+name+'.h','utf8');
   if(name==='text_fold'){for(const [needle,insert]of [['    bool operator==(const char* literal) const {','++equalCalls;'],['    bool startsWith(const char* prefix) const {','++prefixCalls;'],['    size_t find(const char* needle) const {','++findCalls;'],['    static char monitorAsciiFold(char c) {','++foldedBytes;']]){assert(text.includes(needle));text=text.replace(needle,needle+insert);}}
   if(name==='gpu_selection')text=text.replace('double power=-1,clock=-1,load=-1,temperature=-1;','double power=(++deviceInitializations,-1.0),clock=-1,load=-1,temperature=-1;');
-  for(const dependency of ['text_fold','voltage','memory_network'])text=text.replaceAll('#include "monitor_'+dependency+'.h"','#include "'+out+'/'+side+'-'+dependency+'.h"');
+  for(const dependency of projected)text=text.replaceAll('#include "monitor_'+dependency+'.h"','#include "'+out+'/'+side+'-'+dependency+'.h"');
   fs.writeFileSync(out+'/'+side+'-'+name+'.h',text);header=header.replaceAll(root+'/native/monitor_'+name+'.h',out+'/'+side+'-'+name+'.h');
  }
- const prefix='#include <cstddef>\nstatic std::size_t deviceInitializations=0,foldedBytes=0,equalCalls=0,prefixCalls=0,findCalls=0;\n'+header+cut(source,'struct NativeMonitorHw {','\n};')+'\n};\n'+cut(source,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(')+'\n'+cut(source,'static std::string nativeMonitorTopPayloadText(','\nstatic void nativeMonitorLoop()');const file=out+'/'+side;fs.writeFileSync(file+'.cpp',prefix+'\n'+harness);
+ const prefix='#include <cstddef>\nstatic std::size_t deviceInitializations=0,foldedBytes=0,equalCalls=0,prefixCalls=0,findCalls=0;\n'+header+generated.slice(parserStart,fixtureStart);const file=out+'/'+side;fs.writeFileSync(file+'.cpp',prefix+'\n'+harness);
  fs.writeFileSync(file+'.cmd','@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /O2 "'+file+'.cpp" /Fo"'+file+'.obj" /Fe"'+file+'.exe"\r\nif errorlevel 1 exit /b 1\r\n"'+file+'.exe" "'+file+'.json" "'+task+'/ORIGINAL-ROWS.json" "'+task+'/CORPUS.json"\r\nexit /b %errorlevel%\r\n');
  const p=spawnSync('cmd.exe',['/d','/c',file+'.cmd'],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:4e6});fs.writeFileSync(file+'.log',(p.stdout||'')+(p.stderr||''));console.log(side,((p.stdout||'')+(p.stderr||'')).slice(-2600));assert.equal(p.status,0);results[side]=JSON.parse(fs.readFileSync(file+'.json'));
 }

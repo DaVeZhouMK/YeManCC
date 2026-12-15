@@ -2,18 +2,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createRequire} from 'node:module';
+import {importMonitorBundle,monitorMemoryTemp,monitorReportJson,resolveHwinfoInput,resolveHwinfoOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 
 // Execute the production hub with deterministic IPC and timers. No native/file
 // access, hardware collection, application settings or installed process changes.
 const root=process.cwd(),require=createRequire(path.join(root,'package.json'));
 const {build}=require('esbuild');
-const out=path.resolve(process.env.YMCC_MONITOR_HUB_SIM_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/cpu-data-audit-20261015/hub-retry-session');
-fs.mkdirSync(out,{recursive:true});
-const baseline=process.env.YMCC_MONITOR_HUB_SIM_BASELINE;
+monitorMemoryTemp();
+const out=process.env.YMCC_MONITOR_HUB_SIM_OUT;
+if(out)resolveHwinfoOutput(out);
+const baseline=process.env.YMCC_MONITOR_HUB_SIM_BASELINE?resolveHwinfoInput(process.env.YMCC_MONITOR_HUB_SIM_BASELINE):null;
 async function load(file){
  const plugins=file?[{name:'captured-hub',setup(b){b.onLoad({filter:/[\\/]src[\\/]bridge[\\/]monitorData\.ts$/},()=>({contents:fs.readFileSync(file,'utf8'),loader:'ts',resolveDir:path.join(root,'src/bridge')}));}}]:[];
  const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:"export {createMonitorDataHub} from './src/bridge/monitorData.ts'"},bundle:true,write:false,platform:'node',format:'esm',plugins});
- return (await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].text).toString('base64'))).createMonitorDataHub;
+ return (await importMonitorBundle(bundle,file?'hub-retry-baseline':'hub-retry-current')).createMonitorDataHub;
 }
 const drain=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
 const packet=(session,seq=1)=>({schema:1,available:false,session,generation:1,seq,topActive:false,fpsActive:false});
@@ -87,4 +89,8 @@ for(const reply of ['success','refusal','exception'])for(const kind of ['start',
  check('only a changed requirement replenishes the exhausted budget',()=>{assert.equal(f.count('monitor.start'),7);assert.deepEqual(f.calls.at(-1).args,{top:true,fps:true});});
 }
 const result={ok:true,checks,before,after,scope:'actual production TypeScript factory with fake IPC/timers; operation counts, not CPU percentage or native-device verification'};
-fs.writeFileSync(path.join(out,'hub-simulation-results.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result,null,2));
+const receipt=monitorReportJson(result,{trailingNewline:true});
+if(out)await withHwinfoFixtureOutput(out,'hub-retry',dir=>{
+ fs.writeFileSync(path.join(dir,'hub-simulation-results.json'),receipt,{flag:'wx'});
+});
+process.stdout.write(receipt);

@@ -96,31 +96,36 @@ console.log('PCIe startup power: 5 scenarios passed');
 
 const viewProgram = ts.transpileModule([
   extract('src/bridge/powerLifecycleState.ts', 'export function isSharedPowerLifecycleAdmitted', 'type Listener='),
-  extract('src/bridge/pcieLinkSavings.ts', 'export function getPcieLinkSavings', 'export async function ensurePcieLinkSavings'),
+  extract('src/bridge/pcieLinkSavings.ts', 'export async function getPcieLinkSavings', 'export async function ensurePcieLinkSavings'),
   extract('src/components/PcieLinkSavingsSettings.vue', 'const options', '</script>'),
+  extract('src/bridge/powerLifecycleState.ts', 'export async function confirmSharedPowerPublication('),
   'globalThis.view = { level, busy, message, select };',
 ].join('\n').replaceAll('export ', ''), {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 
 function viewFixture(initial = null) {
-  let state = initial, mount, unmount, listener, accepts = 0;
+  let state = initial, native = initial, mount, unmount, listener, accepts = 0;
   const requests = [];
   const ctx = vm.createContext({ref:value => ({value}), onMounted:fn => {mount = fn;},
     onBeforeUnmount:fn => {unmount = fn;}, getSharedPowerLifecycle:() => state,
+    beginSharedPowerLifecycleReadback:() => () => {},
     onSharedPowerLifecycle(fn, options) {
       assert.equal(options.observeNotificationSequence, true);
       assert.equal(options.observeSuspendSerial, true);
+      assert.equal(options.observePublicationRevision, true);
       listener = fn;
       if (state) fn(state);
       return () => {listener = undefined;};
     },
-    invoke:(command, args) => new Promise((resolve, reject) => {
+    invoke:(command, args) => {
+      if (command === 'power.lifecycle') return Promise.resolve(native);
       assert.equal(command, 'power.pcieSavings');
-      requests.push({args, resolve, reject});
-    })});
+      return new Promise((resolve, reject) => requests.push({args, resolve, reject}));
+    }});
   vm.runInContext(viewProgram, ctx);
   mount();
   return {requests, ...ctx.view, unmount, get accepts() {return accepts;},
-    publish(next) {state = next; listener?.(next);},
+    publish(next) {state = native = next; listener?.(next);},
+    advanceNative(next) {native = next;},
     hint(old) {listener?.(old);},
     select(value) {return ctx.view.select(value, () => ++accepts);},
     operations:() => requests.map(r => r.args.operation)};
@@ -178,4 +183,63 @@ function viewFixture(initial = null) {
   assert.equal(f.accepts, 1);
   assert.deepEqual(f.operations(), ['get','set','get','set','set']);
 }
-console.log('PCIe settings power: 2 race scenarios passed');
+{
+  const f = viewFixture(ready(1));
+  f.requests[0].resolve({...applied,level:1,ac:1,dc:1});
+  await flush();
+  const action = f.select(2);
+  f.publish(ready(1, {publicationRevision:2}));
+  f.requests[1].resolve({...applied,saved:true});
+  await action;
+  assert.equal(f.accepts, 0, 'a same-scope new publication retires the old write acknowledgement');
+  assert.equal(f.level.value, '');
+  assert.deepEqual(f.operations(), ['get','set','get']);
+  f.requests[2].resolve(applied);
+  await flush();
+  assert.equal(f.level.value, 2, 'current readback shows the actual committed value');
+  assert.equal(f.accepts, 0, 'readback never accepts the retired gesture');
+}
+{
+  const f = viewFixture(ready(1, {publicationRevision:undefined}));
+  assert.deepEqual(f.operations(), [], 'an incomplete Ready cannot start a settings read');
+  f.publish(ready(1));
+  assert.deepEqual(Array.from(f.requests[0].args.powerScope), [1,1,1]);
+  assert.equal(f.requests[0].args.powerPublicationRevision, 1);
+  f.publish(ready(1, {publicationRevision:2}));
+  f.requests[0].resolve(applied);
+  await flush();
+  assert.equal(f.level.value, '', 'an old read cannot update the current view during publication turnover');
+  assert.deepEqual(f.operations(), ['get','get']);
+  assert.deepEqual(Array.from(f.requests[1].args.powerScope), [1,1,1]);
+  assert.equal(f.requests[1].args.powerPublicationRevision, 2);
+  f.requests[1].resolve({...applied,level:1,ac:1,dc:1});
+  await flush();
+  assert.equal(f.level.value, 1);
+  assert.equal(f.busy.value, false);
+}
+for (const operation of ['get', 'set']) {
+  const f = viewFixture(ready(1));
+  if (operation === 'set') {
+    f.requests[0].resolve({...applied,level:1,ac:1,dc:1});
+    await flush();
+  }
+  const action = operation === 'set' ? f.select(2) : undefined;
+  const successor = ready(1, {publicationRevision:2});
+  f.advanceNative(successor);
+  f.requests.at(-1).resolve({...applied,saved:true});
+  await action;
+  await flush();
+  assert.equal(f.level.value, '', `late ${operation} receipt must not update the view`);
+  assert.equal(f.accepts, 0);
+  assert.equal(f.busy.value, true);
+  assert.deepEqual(f.operations(), operation === 'set' ? ['get','set'] : ['get']);
+  f.publish(successor);
+  assert.equal(f.requests.at(-1).args.operation, 'get');
+  assert.equal(f.requests.at(-1).args.powerPublicationRevision, 2);
+  f.requests.at(-1).resolve(applied);
+  await flush();
+  assert.equal(f.level.value, 2);
+  assert.equal(f.accepts, 0);
+  assert.equal(f.busy.value, false);
+}
+console.log('PCIe settings power: 6 race scenarios passed');

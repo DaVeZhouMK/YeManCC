@@ -470,6 +470,14 @@ inline Json record(const std::string& event,const Json& detail) {
         for(const auto* key:{"closeAccepted","finalNotification"})
             if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
     }
+    if(event=="wake-connection-check"){
+        for(const auto* key:{"sharedReadAccepted","sharedReadReused"}){
+            const auto value=detail.find(key);
+            if(value!=detail.end()&&value->is_boolean())result[key]=*value;
+        }
+        const auto serial=detail.find("suspendSerial");
+        if(serial!=detail.end()&&serial->is_number_unsigned())result["suspendSerial"]=*serial;
+    }
     if(event=="startup-phase"){const auto startup=startupPhaseRecord(detail);return startup.is_object()?startup:result;}
     if(event=="wallpaper-foreground-hint-queue"||event=="wallpaper-context-receipt-queue"){
         result={{"event",event}};
@@ -1014,7 +1022,13 @@ inline Json record(const std::string& event,const Json& detail) {
             if(valid&&dots==2&&digits)result[key]=value;
         }
     }
-    if(event=="plugin-build"&&detail.contains("buildId")&&validBuildId(detail["buildId"]))result["buildId"]=detail["buildId"];
+    if(event=="plugin-build"&&detail.contains("buildId")&&validBuildId(detail["buildId"])){
+        result["buildId"]=detail["buildId"];
+        if(detail.contains("bootstrapBuildId")&&validBuildId(detail["bootstrapBuildId"])){
+            result["bootstrapBuildId"]=detail["bootstrapBuildId"];
+            result["buildMatches"]=detail["bootstrapBuildId"]==detail["buildId"];
+        }
+    }
     if(event=="prepare"||event=="environment") {
         if(event=="prepare"&&detail.contains("resourcePrewarmDeferredForRestart")&&detail["resourcePrewarmDeferredForRestart"]==true)
             result["resourcePrewarmDeferredForRestart"]=true;

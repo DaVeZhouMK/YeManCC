@@ -37,7 +37,9 @@ const controlStyles = computed(() => new Map(model.value.controls.map(control =>
 })));
 const controlStates = computed(() => new Map(model.value.controls.map(control => {
   const real = diagramControlState(control, props.buttons, props.mappedButtons, props.pressedOemKeys, props.mappedOemKeys, displayOemKeys.value);
-  return [control, { ...real, live: real.live || (real.available && held.value.has(control.code)) }];
+  const live = real.live || (real.available && held.value.has(control.code));
+  const memo = [model.value, displayOemKeys.value, props.interactive, live, real.mapped, real.available];
+  return [control, { ...real, live, memo }];
 })));
 function style(control: DiagramControl): CSSProperties { return controlStyles.value.get(control)!; }
 function state(control: DiagramControl) { return controlStates.value.get(control)!; }
@@ -47,24 +49,36 @@ function label(control: DiagramControl): string {
     : control.backIndex != null ? `背部按键 ${control.backIndex}${key ? ` · ${key.label}` : ''}` : control.label;
   return !state(control).available ? `${name}，${key ? '输入采集暂不可用' : '未识别'}` : name;
 }
-function axis(control: DiagramControl, component: number): number {
-  const index = (control.stick || 0) * 2 + component;
-  const isDragging = Array.from(dragging.values()).some(item => item.control.code === control.code);
-  return diagramAxis(isDragging ? localAxes.value[index] : props.axes[index]);
-}
 function moved(control: DiagramControl): boolean {
-  return control.stick != null && Math.hypot(axis(control, 0), axis(control, 1)) > .002;
+  if (control.stick == null) return false;
+  const index = control.stick * 2;
+  const axes = presentationAxes.value;
+  return Math.hypot(axes[index], axes[index + 1]) > .002;
 }
-const paintedControls = computed(() => new Set(model.value.controls.filter(control => {
-  const value = state(control);
-  return value.mapped || value.live;
-}).map(control => control.code)));
-const liveControls = computed(()=>new Set(model.value.controls.filter(control=>state(control).live).map(control=>control.code)));
-const availableControls = computed(() => new Set(model.value.controls.filter(control => state(control).available).map(control => control.code)));
+function controlMemo(control: DiagramControl) {
+  const { memo } = state(control);
+  return control.stick == null ? memo : [...memo, moved(control)];
+}
+const artworkControls = computed(() => {
+  const active = new Set<string>(), live = new Set<string>(), available = new Set<string>();
+  for (const [control, value] of controlStates.value) {
+    if (value.mapped || value.live) active.add(control.code);
+    if (value.live) live.add(control.code);
+    if (value.available) available.add(control.code);
+  }
+  return { active, live, available };
+});
+const draggedSticks = computed(() => {
+  let mask = 0;
+  for (const { control } of dragging.values()) {
+    if (control.stick != null) mask |= 1 << control.stick;
+  }
+  return mask;
+});
 const presentationAxes = computed(() => {
-  const left = model.value.controls.find(control => control.stick === 0)!;
-  const right = model.value.controls.find(control => control.stick === 1)!;
-  return [axis(left, 0), axis(left, 1), axis(right, 0), axis(right, 1)];
+  const left = draggedSticks.value & 1 ? localAxes.value : props.axes;
+  const right = draggedSticks.value & 2 ? localAxes.value : props.axes;
+  return [diagramAxis(left[0]), diagramAxis(left[1]), diagramAxis(right[2]), diagramAxis(right[3])];
 });
 function setHeld(control: DiagramControl, pressed: boolean) {
   if (pressed && (!props.interactive || !state(control).available)) return;
@@ -126,8 +140,8 @@ onBeforeUnmount(() => {
 
 <template>
   <figure class="device-diagram" :style="{ '--device-ratio': String(model.width / model.height) }" :data-diagram-persona="persona" :aria-label="`${diagramLabels[persona]} 按键与摇杆输入镜像`">
-    <ControllerVectorArtwork :key="`${persona}-${revision}`" :model="model" :active="paintedControls" :live="liveControls" :available="availableControls" :axes="presentationAxes" />
-    <button v-for="control in model.controls" :key="`${persona}-${control.code}`" v-memo="[model, displayOemKeys, interactive, state(control).live, state(control).mapped, state(control).available, moved(control)]" class="device-key" :class="{ live: state(control).live, mapped: state(control).mapped, unavailable: !state(control).available, stick: control.stick != null, displaced: moved(control) }"
+    <ControllerVectorArtwork :key="`${persona}-${revision}`" :model="model" :active="artworkControls.active" :live="artworkControls.live" :available="artworkControls.available" :axes="presentationAxes" />
+    <button v-for="control in model.controls" :key="`${persona}-${control.code}`" v-memo="controlMemo(control)" class="device-key" :class="{ live: state(control).live, mapped: state(control).mapped, unavailable: !state(control).available, stick: control.stick != null, displaced: moved(control) }"
       type="button" data-gp-ignore :data-control="control.code" :data-back-index="control.backIndex" :data-oem-key="diagramOemKey(control, displayOemKeys)?.keyId" :data-button-index="control.buttonIndex" :data-axis-index="control.stick != null ? control.stick * 2 : undefined" :style="style(control)" :disabled="!interactive || !state(control).available" :aria-label="control.stick != null ? `${label(control)}；拖动方向，双击按下` : label(control)" :aria-pressed="state(control).live" :data-tooltip="label(control)"
       @pointerdown="pointerDown(control, $event)" @pointermove="pointerMove" @pointerup="pointerEnd" @pointercancel="pointerEnd" @lostpointercapture="pointerEnd" @dblclick="pulse(control)"
       @keydown.space.prevent="setHeld(control, true)" @keyup.space.prevent="setHeld(control, false)" @keydown.enter.prevent="setHeld(control, true)" @keyup.enter.prevent="setHeld(control, false)">

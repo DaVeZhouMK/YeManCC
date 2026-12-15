@@ -413,6 +413,54 @@ for (const [name, call, retire, missing, value, trace, directory = 'G:\\Current'
 }
 
 const view = readFileSync(new URL('../src/views/RtssView.vue', import.meta.url), 'utf8');
+const rtssReadyPorts = {
+  getSharedPowerLifecycle: () => ({known:true, key:'1:0:0:0'}),
+  sharedPowerOperationKey: power => power?.key,
+};
+{
+  const start = view.indexOf('function captureRtssPageOperation(');
+  const end = view.indexOf('// RTSS OSD', start);
+  assert(start >= 0 && end > start);
+  const code = transformSync(view.slice(start, end) + '\n({onOverlay,toggleMonitor});', {loader:'ts'}).code;
+  for (const action of ['toggleMonitor','onOverlay']) {
+    for (const outcome of ['stale-success','stale-failure','page-retired','current','held']) {
+      let current = outcome !== 'held', pageActive = true, calls = 0, accepted = 0, finish, reject, checkOwner;
+      const permit = {wire:{},current:()=>current};
+      const power = {check:()=>{if(!current)throw Error('RTSS_OVERLAY_POWER_EXPIRED');}};
+      const state = {
+        rtssPageCurrent:()=>pageActive, rtssRequestEpoch:1, overlayRevision:0,
+        busy:{value:false}, confirmingReset:{value:false}, overlay:{value:'W'}, monOn:{value:false},
+        errMsg:{value:''}, monitorHint:{value:''}, setTimeout(){},
+        captureKeyFeedbackAction:()=>()=>{++accepted;},
+        captureSharedPowerPublicationPermit:()=>current?permit:null,
+        captureRtssOverlayPower:(_signal, original)=>{assert.equal(original,permit);return power;},
+        setOverlayLayout:(layout, _zoom, owner, submittedPower)=>{assert.equal(layout,action==='toggleMonitor'?'W':'J');assert.equal(submittedPower,power);checkOwner=owner;++calls;return new Promise((resolve, fail)=>{finish=resolve;reject=fail;});},
+      };
+      const api = runInNewContext(code,state);
+      const pending = action === 'toggleMonitor' ? api.toggleMonitor(true,()=>{++accepted;}) : api.onOverlay('J',{});
+      if (outcome === 'held') {
+        finish?.({mode:'live'});
+        await pending;
+        assert.equal(calls,0,`${action} must deny dispatch during shared hold`);
+        continue;
+      }
+      assert.equal(calls,1);
+      assert.equal(await checkOwner(),true);
+      pageActive = outcome !== 'page-retired';
+      current = outcome === 'current' || outcome === 'page-retired';
+      const canCommit = outcome === 'current';
+      assert.equal(await checkOwner(),canCommit);
+      if (outcome === 'stale-failure') reject(Error('synthetic stale IPC failure'));
+      else finish({mode:'live'});
+      await pending;
+      assert.equal(state.monOn.value,canCommit,`${action} must only commit a current receipt`);
+      assert.equal(accepted,Number(canCommit));
+      assert.equal(state.errMsg.value,'');
+      assert.equal(state.busy.value,false);
+    }
+  }
+  console.log('PASS RTSS page OSD controls discard retired receipts and deny shared hold');
+}
 const refreshStart = view.indexOf('async function refresh()');
 const refreshEnd = view.indexOf('async function toggleRtssOn(', refreshStart);
 assert(refreshStart >= 0 && refreshEnd > refreshStart);
@@ -426,7 +474,7 @@ for (const test of [
 ]) {
   let layoutReads = 0;
   const state = {
-    rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision: 1, refreshRevision: 0, backendRevision: 0, zoomRevision: 0, zoomSaving: false, bootTaskRevision: 0, bootTaskWriting: false, busy: {value:false}, errMsg: {value:''}, monOn: {value:true},
+    ...rtssReadyPorts, rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision: 1, refreshRevision: 0, backendRevision: 0, zoomRevision: 0, zoomSaving: false, bootTaskRevision: 0, bootTaskWriting: false, busy: {value:false}, errMsg: {value:''}, monOn: {value:true},
     overlay: {value:'W'}, rtssOn: {value:false}, tasks: {bootRtss:false}, zoomPct: {value:100},
     rtssRunning: async () => true, readBootRtssState: async () => true, readRtssZoom: async () => 3,
     readRtssMonitorState: async () => {
@@ -452,7 +500,7 @@ for (const test of [
   const oldLayout = new Promise(resolve => { releaseOldLayout = resolve; });
   let reads = 0;
   const state = {
-    rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision: 1, refreshRevision: 0, backendRevision: 0, zoomRevision: 0, zoomSaving: false, bootTaskRevision: 0, bootTaskWriting: false, busy: {value:false}, errMsg: {value:''}, monOn: {value:true},
+    ...rtssReadyPorts, rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision: 1, refreshRevision: 0, backendRevision: 0, zoomRevision: 0, zoomSaving: false, bootTaskRevision: 0, bootTaskWriting: false, busy: {value:false}, errMsg: {value:''}, monOn: {value:true},
     overlay: {value:'W'}, rtssOn: {value:false}, tasks: {bootRtss:false}, zoomPct: {value:100},
     rtssRunning: async () => reads > 0,
     readBootRtssState: async () => reads > 1, readRtssZoom: async () => reads > 1 ? 3 : 5,
@@ -474,27 +522,49 @@ for (const test of [
   console.log('PASS RTSS page refresh: older reply cannot overwrite a newer refresh');
 }
 
-for (const boundary of ['deactivation','hidden-window','busy-on-return','hidden-again-before-idle']) {
+for (const boundary of ['deactivation','hidden-window','busy-on-return','hidden-again-before-idle','shared-ready','republished-ready']) {
   const hooksStart = view.indexOf('onMounted(() => {\n  rtssPageActive = true;');
   const hooksEnd = view.indexOf('</script>', hooksStart);
   assert(hooksStart >= 0 && hooksEnd > hooksStart);
   const code = transformSync(view.slice(refreshStart, refreshEnd) + view.slice(hooksStart, hooksEnd) + '\nrefresh;', {loader:'ts'}).code;
-  let deactivate, activate, mount, visibilityChanged, busyChanged, release, reads=0, visible=true;
+  let deactivate, activate, mount, visibilityChanged, busyChanged, release, observePower, reads=0, visible=true;
+  let power = {...rtssReadyPorts.getSharedPowerLifecycle(),publicationRevision:1};
   const pending = new Promise(resolve => { release=resolve; });
   const state = {
-    rtssPageActive:true, rtssPageDisposed:false, overlayRevision:0, refreshRevision:0, backendRevision:0,
+    ...rtssReadyPorts, rtssPageActive:true, rtssPageDisposed:false, overlayRevision:0, refreshRevision:0, backendRevision:0,
     zoomRevision:0, zoomSaving:false, bootTaskRevision:0, bootTaskWriting:false,
     busy:{value:false}, errMsg:{value:''}, monOn:{value:false}, rtssOn:{value:false}, overlay:{value:'W'}, zoomPct:{value:100}, tasks:{bootRtss:false},
     rtssRunning:async()=>{++reads;return true;}, readRtssMonitorState:async()=>({layout:'YeManOBS-JJ-1.ovl',visible:true}),
-    readBootRtssState:()=>pending, readRtssZoom:async()=>3,
+    readBootRtssState:()=>reads===1?pending:Promise.resolve(true), readRtssZoom:async()=>reads>1?3:5,
     onDeactivated(fn){deactivate=fn;}, onActivated(fn){activate=fn;}, onUnmounted(){}, cancelGameWatch(){}, cancelZoomRequest(){},
     onMounted(fn){mount=fn;}, window:{addEventListener(){}}, onRtssBack(){}, stopUiVisibility:null,
     watch(source, fn){assert.equal(source,state.busy);busyChanged=fn;},
     getUiVisibilityState:()=>({visible}), onUiVisibilityChange(fn){visibilityChanged=fn;fn({visible},'initial');return ()=>{};},
+    getSharedPowerLifecycle:()=>power, onSharedPowerLifecycle(fn){observePower=fn;return ()=>{};},
   };
   const refresh = runInNewContext(code, state);
   mount();
   const old = refresh();
+  if (boundary==='shared-ready'||boundary==='republished-ready') {
+    try {
+      if (boundary==='shared-ready') power = {known:true, scopeReadbackPending:true};
+      observePower?.(power);
+      if (boundary==='shared-ready') void refresh();
+      assert.equal(reads,1,'neither blocked power nor a duplicate Ready starts another read');
+      power = boundary==='shared-ready' ? {known:true, key:'1:0:0:1', publicationRevision:2} : {...power,publicationRevision:2};
+      observePower?.(power);
+      assert.equal(reads,2,'successor Ready must refresh even with no window visibility event');
+      observePower?.(power);
+      assert.equal(reads,2,'duplicate Ready must not reread RTSS');
+      for (let i=0;i<10;i++) await Promise.resolve();
+      assert.equal(state.overlay.value,'J');
+      assert.equal(state.zoomPct.value,60);
+    } finally { release(false); await old; }
+    assert.equal(state.overlay.value,'J');
+    assert.equal(state.zoomPct.value,60);
+    console.log('PASS RTSS page refresh: '+boundary+' replaces a held read');
+    continue;
+  }
   if (boundary==='deactivation') deactivate();
   else {visible=false;visibilityChanged({visible},'window');}
   release(true);
@@ -528,6 +598,45 @@ for (const boundary of ['deactivation','hidden-window','busy-on-return','hidden-
   console.log('PASS RTSS page refresh: '+boundary+' retires reads and return refreshes');
 }
 
+{
+  const end = view.indexOf('async function onOverlay(', refreshEnd);
+  const code = transformSync(view.slice(refreshEnd, end) + '\ntoggleRtssOn;', {loader:'ts'}).code;
+  for (const outcome of ['late-success','late-error','current','held']) {
+    let admitted = outcome !== 'held', accepted = 0, calls = 0, resolve, reject, ownerCheck, submittedPower;
+    const permit = {current:()=>admitted};
+    const power = {check:()=>{if(!admitted)throw Error('RTSS_OVERLAY_POWER_EXPIRED');}};
+    const state = {
+      busy:{value:false}, errMsg:{value:''}, rtssOn:{value:false}, backendRevision:0,
+      rtssPageCurrent:()=>true, rtssRequestEpoch:1, cancelGameWatch(){},
+      captureSharedPowerPublicationPermit:()=>admitted?permit:null,
+      captureRtssOverlayPower:(_signal, original)=>{assert.equal(original,permit);return power;},
+      toggleRtss:(enable, owner, requireNoGame, scope)=>{
+        assert.equal(enable,true);++calls;ownerCheck=owner;submittedPower=scope;
+        return new Promise((ok,fail)=>{resolve=ok;reject=fail;});
+      },
+    };
+    const toggle = runInNewContext(code,state);
+    const work = toggle(true,()=>{++accepted;});
+    if (outcome === 'held') {
+      resolve?.();await work;
+      assert.equal(calls,0,'shared hold denies RTSS backend start');
+    } else {
+      assert.equal(calls,1);
+      admitted = outcome === 'current';
+      if(outcome==='late-error')reject(Error('synthetic start failure'));else resolve();
+      await work;
+      assert.equal(state.rtssOn.value,admitted,'only current RTSS start updates backend state');
+      assert.equal(state.backendRevision,Number(admitted));
+      assert.equal(accepted,Number(admitted));
+      assert.equal(state.errMsg.value,'');
+      assert.equal(await ownerCheck(),admitted);
+      assert.equal(submittedPower,power);
+    }
+    assert.equal(state.busy.value,false);
+  }
+  console.log('PASS RTSS backend ON carries shared power through its final UI receipt');
+}
+
 for (const enable of [true,false]) {
   const backendActionsEnd = view.indexOf('async function onOverlay(', refreshEnd);
   assert(backendActionsEnd > refreshEnd);
@@ -536,10 +645,11 @@ for (const enable of [true,false]) {
   const bootRead = new Promise(resolve => { releaseBoot = resolve; });
   const request = {effectsStarted:false, power:{}};
   const state = {
-    rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision:1, refreshRevision:0, backendRevision:0, zoomRevision:0, zoomSaving:false, bootTaskRevision:0, bootTaskWriting:false,
+    ...rtssReadyPorts, rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision:1, refreshRevision:0, backendRevision:0, zoomRevision:0, zoomSaving:false, bootTaskRevision:0, bootTaskWriting:false,
     busy:{value:false}, errMsg:{value:''}, monOn:{value:false}, overlay:{value:'W'}, rtssOn:{value:!enable}, tasks:{bootRtss:false}, zoomPct:{value:100},
     rtssRunning:async () => !enable, readRtssMonitorState:async () => ({layout:'Empty.ovl',visible:false}), readBootRtssState:() => bootRead, readRtssZoom:async () => 3,
     rtssRequestEpoch:1, rtssPageCurrent:() => true, cancelGameWatch(){},
+    captureSharedPowerPublicationPermit:()=>({current:()=>true}), captureRtssOverlayPower:()=>({}),
     beginRtssRequest(action,accepted){assert.equal(action,'stopRtss');return Object.assign(request,{accepted});},
     rtssRequestCurrent:() => true, guardGameRunning:async () => false, requireRtssNoGame(){}, rtssNoGameCurrent:() => true, finishRtssRequest(){},
     async toggleRtss(value){assert.equal(value,enable);},
@@ -569,7 +679,7 @@ for (const duringSave of [false,true]) {
   const written = new Promise(resolve => { writeDone = resolve; });
   const ratios = [];
   const state = {
-    rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision: 1, refreshRevision: 0, backendRevision: 0, zoomRevision: 0, zoomSaving: false, bootTaskRevision: 0, bootTaskWriting: false, busy: {value:false}, errMsg: {value:''}, monOn: {value:true},
+    ...rtssReadyPorts, rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision: 1, refreshRevision: 0, backendRevision: 0, zoomRevision: 0, zoomSaving: false, bootTaskRevision: 0, bootTaskWriting: false, busy: {value:false}, errMsg: {value:''}, monOn: {value:true},
     overlay: {value:'W'}, rtssOn: {value:false}, tasks: {bootRtss:false}, zoomPct: {value:100}, zoomHint: {value:''},
     rtssRunning: async () => true, readBootRtssState: async () => false, readRtssZoom: () => oldZoom,
     readRtssMonitorState: async () => ({layout:'YeManOBS-JJ-1.ovl', visible:true}),
@@ -606,7 +716,7 @@ for (const duringSave of [false,true]) {
     view.slice(toggleStart, toggleEnd) + view.slice(resetStart, resetEnd) +
     '\n({refresh,onBootMirrorChanged,toggleTaskSafe,doReset});', {loader:'ts'}).code;
   const makeState = () => ({
-    rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision: 0, refreshRevision: 0, backendRevision: 0, zoomRevision: 0, zoomSaving: false, bootTaskRevision: 0, bootTaskWriting: false,
+    ...rtssReadyPorts, rtssPageActive:true, rtssPageDisposed:false, getUiVisibilityState:()=>({visible:true}), overlayRevision: 0, refreshRevision: 0, backendRevision: 0, zoomRevision: 0, zoomSaving: false, bootTaskRevision: 0, bootTaskWriting: false,
     busy: {value:false}, errMsg: {value:''}, rtssOn: {value:false}, monOn: {value:false},
     overlay: {value:'W'}, tasks: {bootRtss:false}, zoomPct: {value:100},
     rtssRunning: async () => true, readRtssMonitorState: async () => ({layout:'', visible:false}),
@@ -670,4 +780,69 @@ for (const duringSave of [false,true]) {
     assert.equal(state.rtssOn.value, false);
     console.log('PASS RTSS reset: delayed boot mirror and process reads cannot undo the confirmed reset');
   }
+}
+
+{
+  const component = readFileSync(new URL('../src/components/RtssFrameLimit.vue', import.meta.url), 'utf8');
+  const setup = component.slice(component.indexOf('\n') + 1, component.indexOf('</script>'));
+  const code = transformSync(setup.replace(/^import .*\r?\n/gm, '') + '\n({pair,busy,error,commit});', {loader:'ts'}).code;
+  const mount=[], unmount=[], readers=[], writes=[], applies=[];
+  let power={known:true,key:'1:0:0:0',publicationRevision:1}, observePower, releaseSave;
+  const initial={ac:{fps:0},dc:{fps:0}};
+  const ports={
+    ref:value=>({value}), frameRatePair:()=>initial, AbortController,
+    onMounted:fn=>mount.push(fn), onActivated(){}, onDeactivated(){}, onUnmounted:fn=>unmount.push(fn),
+    onFrameRatesChanged:()=>()=>{},
+    getSharedPowerLifecycle:()=>power, sharedPowerOperationKey:state=>state?.key,
+    onSharedPowerLifecycle(fn){observePower=fn;fn(power);return()=>{observePower=null;};},
+    captureSharedPowerPublicationPermit(){
+      const start=power;
+      return start.key?{wire:{powerScope:[1,0,0],powerPublicationRevision:start.publicationRevision},current:()=>power===start}:null;
+    },
+    confirmSharedPowerPublication:async()=>true,
+    loadGlobalFrameRates:(_read,current)=>new Promise(resolve=>readers.push({resolve,current})),
+    saveGlobalFrameRate:(...args)=>{writes.push(args);return new Promise(resolve=>releaseSave=resolve);},
+    applyIndependentFrameRates:async(...args)=>{applies.push(args);return true;},
+  };
+  const panel=runInNewContext(code,ports);
+  const publish=value=>{power=value;observePower?.(value);};
+  const flush=async()=>{for(let i=0;i<10;i++)await Promise.resolve();};
+  for(const fn of mount)fn();
+  assert.equal(readers.length,1);
+  publish({known:true,scopeReadbackPending:true});
+  readers[0].resolve({ac:{fps:90},dc:{fps:60}});
+  await flush();
+  assert.equal(panel.pair.value.ac.fps,0,'a read retired by sleep cannot update the FPS panel');
+  await panel.commit('ac',{fps:45});
+  assert.equal(writes.length,0,'a denied edit must not reach settings');
+  publish({known:true,key:'1:0:0:1',publicationRevision:2});
+  assert.equal(readers.length,2);
+  readers[1].resolve({ac:{fps:120},dc:{fps:60}});
+  await flush();
+  const oldEdit=panel.commit('ac',{fps:45});
+  await flush();
+  assert.equal(writes[0][2].powerPublicationRevision,2);
+  publish({known:true,scopeReadbackPending:true});
+  publish({known:true,key:'1:0:0:2',publicationRevision:3});
+  assert.equal(panel.busy.value,false,'a new Ready is not held by the retired edit');
+  assert.equal(readers.length,3);
+  readers[2].resolve({ac:{fps:144},dc:{fps:60}});
+  await flush();
+  releaseSave({ac:{fps:45},dc:{fps:60}});
+  await oldEdit;
+  assert.equal(applies.length,0,'a late save cannot apply against successor Ready');
+  assert.equal(panel.pair.value.ac.fps,144);
+  assert.equal(readers.length,4,'a retired save can require a current disk readback');
+  const currentEdit=panel.commit('ac',{fps:75});
+  await flush();
+  assert.equal(writes[1][2].powerPublicationRevision,3);
+  await writes[1][2].confirm();
+  readers[3].resolve({ac:{fps:45},dc:{fps:60}});
+  releaseSave({ac:{fps:75},dc:{fps:60}});
+  await currentEdit;
+  assert.equal(applies.length,1,'a current save still reaches the existing RTSS owner');
+  assert.equal(panel.pair.value.ac.fps,75);
+  assert.equal(panel.busy.value,false);
+  for(const fn of unmount)fn();
+  console.log('PASS FPS panel: shared Ready retires old reads and edits');
 }

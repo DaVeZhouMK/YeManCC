@@ -3,7 +3,7 @@
 // target process. Changing a factor must not be treated as a new injection.
 import { fs, shell, proc, powerLifecycle, type ShellCleanupReceipt, type ShellIntentAdmission } from './api';
 import { IpcRemoteError, on } from './ipc';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import { detectGame, getCurrentGame, isGameStatusCurrent, subscribeGameStatus, subscribeGameTargetReadiness, type DetectedGame } from './gamedetect';
 
 export const OPENSPEEDY_DIR = 'C:\\SOFT\\YeMan\\PowerControl\\OpenSpeedy';
@@ -260,7 +260,7 @@ type SpeedOperation = { kind: 'apply'; factor: number } | { kind: 'clear' };
 
 export type SpeedOperationSource = 'user-factor' | 'user-reset' | 'target-change' | 'unknown';
 // Optional caller admission; the original owner retains its queue and exact game lease.
-export interface SpeedOperationAdmission {generation:number;notificationSequence?:number;suspendSerial?:number;nativePeer?:ShellIntentAdmission['expectedMirrorPeer'];checkpoint:()=>Promise<void>;}
+export interface SpeedOperationAdmission {generation:number;notificationSequence?:number;suspendSerial?:number;publicationRevision?:number;nativePeer?:ShellIntentAdmission['expectedMirrorPeer'];checkpoint:()=>Promise<void>;}
 
 type SpeedRequestContext = {
   id: number;
@@ -300,9 +300,25 @@ const retiredCleanupWake = Symbol('retired-cleanup-wake-before-dispatch');
 const unknownCleanupInventory = Symbol('unknown-cleanup-inventory-before-dispatch');
 const retiredManualSpeedPower = Symbol('retired-manual-speed-power-before-dispatch');
 const speedPowerUnavailable = (): SpeedResult => ({ok:false,reason:'unconfirmed',msgs:['等待电源就绪后重试变速操作']});
-async function captureManualSpeedPower(): Promise<SpeedOperationAdmission|null> {
+export function captureSpeedActionAdmission(ownsTarget: () => boolean): (SpeedOperationAdmission & { current: () => boolean }) | null {
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return null;
+  const {powerPublicationRevision:publicationRevision, powerScope:[generation,suspendSerial,notificationSequence]} = permit.wire;
+  const current = () => permit.current() && ownsTarget();
+  return {generation,suspendSerial,notificationSequence,publicationRevision,current,checkpoint:async () => {
+    if (!current()) throw retiredManualSpeedPower;
+    const accept = beginSharedPowerLifecycleReadback();
+    const state = await powerLifecycle.get().catch(() => null);
+    accept(state);
+    if (!current() || !state || state.known !== true || !isSharedPowerLifecycleAdmitted(state) ||
+        state.generation !== generation || state.suspendSerial !== suspendSerial ||
+        state.observedNotificationSequence !== notificationSequence || state.publicationRevision !== publicationRevision) throw retiredManualSpeedPower;
+  }};
+}
+async function captureManualSpeedPower(bindPublication = true): Promise<SpeedOperationAdmission|null> {
   // Ready can return with the same Native identifiers after a local revocation.
   let admissionRevision = getSharedPowerLifecycle()?.admissionRevision;
+  let publicationRevision = bindPublication ? getSharedPowerLifecycle()?.publicationRevision : undefined;
   const read = async () => {
     if (admissionRevision !== undefined && getSharedPowerLifecycle()?.admissionRevision !== admissionRevision) return null;
     const acceptReadback = beginSharedPowerLifecycleReadback();
@@ -312,17 +328,19 @@ async function captureManualSpeedPower(): Promise<SpeedOperationAdmission|null> 
     if (!state || !current || state.known !== true || current.known !== true ||
         !isSharedPowerLifecycleAdmitted(state) || !isSharedPowerLifecycleAdmitted(current) ||
         (admissionRevision !== undefined && current.admissionRevision !== admissionRevision) ||
+        (publicationRevision !== undefined && current.publicationRevision !== publicationRevision) ||
         state.publicationRevision === undefined || current.publicationRevision !== state.publicationRevision ||
         current.suspendSerial === undefined || current.observedNotificationSequence === undefined ||
         current.generation !== state.generation || current.suspendSerial !== state.suspendSerial ||
         current.observedNotificationSequence !== state.observedNotificationSequence) return null;
     admissionRevision = current.admissionRevision;
+    if (bindPublication) publicationRevision = current.publicationRevision;
     return current;
   };
   const power = await read();
   if (!power || !isSharedPowerLifecycleAdmitted(power) || !Number.isSafeInteger(power.generation) || power.generation <= 0) return null;
   const {generation, observedNotificationSequence: notificationSequence, suspendSerial} = power;
-  return {generation, notificationSequence, suspendSerial, checkpoint: async () => {
+  return {generation, notificationSequence, suspendSerial, publicationRevision, checkpoint: async () => {
     const fresh = await read();
     if (!fresh || !isSharedPowerLifecycleAdmitted(fresh) || fresh.generation !== generation ||
         fresh.observedNotificationSequence !== notificationSequence || fresh.suspendSerial !== suspendSerial) throw retiredManualSpeedPower;
@@ -996,7 +1014,15 @@ $pipe.Close()
     {key:cleanupKey,pid,processCreated:expectedCreated,path:currentTarget.path}:undefined;
   let r:Awaited<ReturnType<typeof shell.run>>;
   try{
-    r = await shell.run('powershell', ['-NoProfile', '-Command', ps], 30000, undefined, request?.admission?{expectedPowerGeneration:request.admission.generation,...(request.admission.notificationSequence===undefined?{}:{expectedPowerNotificationSequence:request.admission.notificationSequence}),...(request.admission.suspendSerial===undefined?{}:{expectedPowerSuspendSerial:request.admission.suspendSerial}),...(request.admission.nativePeer?{expectedMirrorPeer:request.admission.nativePeer}:{}),...(cleanupOwner?{reportSettledCleanup:true,cleanupCompletion}:{})}:undefined);
+    const admission = request?.admission;
+    r = await shell.run('powershell', ['-NoProfile', '-Command', ps], 30000, undefined, admission ? {
+      expectedPowerGeneration: admission.generation,
+      expectedPowerNotificationSequence: admission.notificationSequence,
+      expectedPowerSuspendSerial: admission.suspendSerial,
+      expectedPowerPublicationRevision: admission.publicationRevision,
+      expectedMirrorPeer: admission.nativePeer,
+      ...(cleanupOwner ? {reportSettledCleanup:true,cleanupCompletion} : {}),
+    } : undefined);
   }catch(error){
     // These shell.run receipts are emitted only before the child executes.
     // Transport errors and post-dispatch checkpoints remain uncertain.
@@ -1004,6 +1030,7 @@ $pipe.Close()
       error.message==='shell.run user intent expired before dispatch' ||
       error.message==='shell.run public power admission unavailable' ||
       error.message==='shell.run public power admission retired before dispatch' ||
+      error.message==='shell.run original power publication expired' ||
       error.message==='hardware writes were blocked before process dispatch'
     )){
       if(cleanupOwner&&!earlierDispatch)possiblyDispatchedCleanup.delete(cleanupOwner);
@@ -1273,7 +1300,7 @@ async function clearGameSpeedInternal(
         checkpoint:async()=>requireCurrent(await readPower()),
       }});
     }
-    const cleanupAdmission=resetAdmission??await captureManualSpeedPower();
+    const cleanupAdmission=resetAdmission??await captureManualSpeedPower(false);
     if(!cleanupAdmission)return speedPowerUnavailable();
     return speedOp(clearTarget.pid,{kind:'clear'},clearTarget,{...request,admission:cleanupAdmission});
   });
@@ -1345,7 +1372,7 @@ export function startSpeedCleanupReadback(): () => void {
   }
   stopPower=onSharedPowerLifecycle(power=>{
     const scope=isSharedPowerLifecycleAdmitted(power)?JSON.stringify([
-      power.generation,power.suspendSerial,power.observedNotificationSequence,power.admissionRevision,
+      power.generation,power.suspendSerial,power.observedNotificationSequence,power.admissionRevision,power.publicationRevision,
     ]):undefined;
     if(scope===lastReadyScope)return;
     lastReadyScope=scope;
@@ -1356,7 +1383,7 @@ export function startSpeedCleanupReadback(): () => void {
     intakeRetryUsed=false;
     previous?.abort();
     if(revision===readyRevision&&scope!==undefined&&!active&&!lifetime.signal.aborted)readReady();
-  },{observeNotificationSequence:true,observeSuspendSerial:true,onReadyRecheck:requestReadback});
+  },{observeNotificationSequence:true,observeSuspendSerial:true,observePublicationRevision:true,onReadyRecheck:requestReadback});
   return ()=>{lifetime.abort();active?.abort();disconnect();recoveredCleanupCompletions.clear();};
 }
 async function runManualSpeedAction(admission:SpeedOperationAdmission|undefined, action:()=>Promise<SpeedResult>):Promise<SpeedResult> {

@@ -5,10 +5,10 @@
   const token = `${Date.now()}-${Math.random()}`;
   const lightGamepadLease = request.operation === 'input.gamepadLease';
   const fail = reason => { throw Object.assign(new Error(reason), { reason }); };
-  const bounded = async promise => {
+  const bounded = async (promise,remainingMs) => {
     let timer;
     try { return await Promise.race([Promise.resolve(promise), new Promise((_, reject) => {
-      timer = setTimeout(() => reject(Object.assign(new Error('live-timeout'), { reason: 'live-timeout' })), 4000);
+      timer = setTimeout(() => reject(Object.assign(new Error('live-timeout'), { reason: 'live-timeout' })), remainingMs?.()??4000);
     })]); } finally { clearTimeout(timer); }
   };
   const waitFor = async test => {
@@ -107,6 +107,7 @@
         request.expectedAccount > 0 && request.expectedAccount <= 0xffffffff &&
         window.__YMCC_DECKY_ACCOUNT_WATCH__?.read?.(request.expectedAccount) === true &&
         window.__ymccSteamUiModeWatch?.mode === 'bigpicture' &&
+        (window.__ymccSteamUiModeWatch.lastRaw === 4 || window.__ymccSteamUiModeWatch.lastRaw === 1) &&
         window.__ymccSteamUiModeWatch.id + ':' + window.__ymccSteamUiModeWatch.entries === request.expectedModeEpoch);
       const hasRegisteredFrontend = () => {
         const rows = loader?.plugins;
@@ -166,8 +167,15 @@
       if (!watch) {
         watch = { version: 1, id: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), entries: 0, mode: 'unknown', revision: 0, lastRaw: null, active: false };
         window.__ymccSteamUiModeWatch = watch;
-        watch.observe = value => { const next = classify(value); if (next === 'unknown') return;
-          if (next === 'bigpicture' && watch.mode !== next) watch.entries++;
+        watch.observe = value => { const next = classify(value);
+          // A newer numeric mode supersedes a pending read even when unrecognized.
+          // Keep the last known mode for counting actual Big Picture transitions.
+          if (next === 'unknown') {
+            if (Number.isSafeInteger(value)) { watch.mode = next; watch.lastRaw = value; watch.revision++; }
+            return;
+          }
+          if (next === 'bigpicture' && watch.lastKnownMode !== next) watch.entries++;
+          watch.lastKnownMode = next;
           watch.mode = next; watch.lastRaw = value; watch.revision++;
         };
         try {
@@ -178,7 +186,13 @@
       }
       const beforeRead = watch.revision;
       let raw = await bounded(SteamClient.UI.GetUIMode());
-      if (watch.revision === beforeRead) watch.observe(raw);
+      if (watch.revision === beforeRead) {
+        watch.observe(raw);
+        // Retained v1 callbacks ignore unknown numeric modes. Preserve their
+        // transition counter but revoke the stale raw confirmation on readback.
+        if (watch.revision === beforeRead && Number.isSafeInteger(raw) && classify(raw) === 'unknown')
+          watch.lastRaw = raw;
+      }
       else raw = watch.lastRaw; // A real event during the async read wins over its older reply.
       // Valve's current EUIMode: VGUI=0, Tenfoot=1, Gamepad=4, Desktop=7.
       const mode = raw === 4 || raw === 1 ? 'bigpicture' : raw === 7 || raw === 0 ? 'desktop' : 'unknown';
@@ -2169,7 +2183,7 @@
       const heldShortcut=strictQam&&native&&(registered>>32n)===BigInt(proof.registeredAppid)&&
         (registered&0xffffffffn)===0x02000000n;
       if ((!shortcut&&!native)||(!exact&&!short&&!base&&!heldShortcut))fail('steam-menu-gameid-invalid');
-      if(existingOnly&&(!strictQam||!shortcut||!exact||('__ymccMenuGameAlias' in window)))
+      if(existingOnly&&(!strictQam||!exact||('__ymccMenuGameAlias' in window)))
         fail('steam-menu-game-existing-receiver-unconfirmed');
       const olderHasAppid=olderBrowser!=null&&Object.hasOwn(olderBrowser,'registeredAppid');
       const olderAppid=olderHasAppid?olderBrowser.registeredAppid:proof.registeredAppid;
@@ -2293,7 +2307,15 @@
       if(!accountCurrent(true)||!heldShortcut&&!overviewCurrent(true,!strictQam)){
         stage=contextFailure||'menu-game-original-alias';fail('steam-menu-game-context-changed');
       }
-      const rows=await bounded(SteamClient.Overlay.GetOverlayBrowserInfo());
+      // An expired read must not keep the shared live slot busy for the next gesture.
+      qamDeadline?.();
+      let rows;
+      try{
+        rows=await bounded(SteamClient.Overlay.GetOverlayBrowserInfo(),qamDeadline);
+      }catch(error){
+        if(error?.reason==='live-timeout')qamDeadline?.();
+        throw error;
+      }
       qamDeadline?.();
       const readRegistration=()=>{
         if(!Array.isArray(rows)||rows.length>16)return {reason:'steam-menu-game-registration-invalid'};
@@ -2318,8 +2340,13 @@
       // The existing read may overlap an original Steam overview publication.
       // Never infer Running from an overlay row, alias, or a display status of 11.
       let mapRepublished=false, heldOverviewReadback=null;
+      const refuseGameContext=()=>{
+        if(strictQam&&stage==='menu-game-display-status'&&trace.preflight?.displayStatus===11)
+          fail('steam-menu-game-running-unpublished');
+        fail('steam-menu-game-context-changed');
+      };
       const refuseOverviewReadback=()=>{
-        stage=heldOverviewReadback.stage;fail('steam-menu-game-context-changed');
+        stage=heldOverviewReadback.stage;refuseGameContext();
       };
       if(strictQam&&!heldShortcut){
         let currentOverview=false;
@@ -2355,7 +2382,7 @@
           if(!observationOnly&&observed?.row&&(existingStatusPending||restoreMissing&&
              (contextFailure==='menu-game-display-status'||unpublishedId||unpublishedRunning||unpublishedIdentity)))
             heldOverviewReadback={...observed,stage:contextFailure,identityField:unpublishedIdentity?unpublishedIdentityField:null};
-          else{stage=contextFailure||'menu-game-ui-generation';fail('steam-menu-game-context-changed');}
+          else{stage=contextFailure||'menu-game-ui-generation';refuseGameContext();}
         }
       }
       const {row,excludedOlder,reason:registrationFailure}=heldOverviewReadback??readRegistration();
@@ -2421,7 +2448,9 @@
       let w=lookup==null?undefined:Reflect.apply(lookup,windows,[proof.hostPid]);
       let receiverPublished=false;
       if(excludedOlder&&!w)fail('steam-menu-game-window-changed');
-      if(heldOverviewReadback&&(w==null||!sameWindowLookup()))refuseOverviewReadback();
+      const lateRunningReceiver=w==null&&exact&&restoreMissing&&!existingOnly&&
+        heldOverviewReadback?.stage==='menu-game-display-status'&&trace.preflight?.displayStatus===11;
+      if(heldOverviewReadback&&(!sameWindowLookup()||(w==null&&!lateRunningReceiver)))refuseOverviewReadback();
       // Even a lookup that has not found the held host can publish its Overview.
       // New publication without a receiver only permits the existing second lookup.
       const pinLookupOverview=()=>{
@@ -2467,6 +2496,22 @@
           data(overview,'gameid')===proof.gameid64:
           publishedDisplayRunning();
         if(!published)refuseOverviewReadback();
+      }
+      if(lateRunningReceiver){
+        // A wake can publish Running during the first lookup, just before
+        // the held host gets its receiver. Never create a window on this path.
+        heldRunningList=ownRunningList();
+        if(!Array.isArray(heldRunningList)||heldRunningList.length!==1||!isApp(data(heldRunningList,0))||!publishedDisplayRunning()||
+           !ownersCurrent()||ui.GetShowingLockScreen?.()!==false||!sameWindowLookup())refuseOverviewReadback();
+        qamDeadline();
+        w=Reflect.apply(lookup,windows,[proof.hostPid]);
+        qamDeadline();
+        if(w==null||!sameWindowLookup())refuseOverviewReadback();
+        // The same lookup can publish both the receiver and its final card.
+        // Keep the original running list and verify the receiver against that card.
+        overviewRepublishedAtLookup=pinLookupOverview()||overviewRepublishedAtLookup;
+        if(!ownersCurrent()||ownRunningList()!==heldRunningList||!publishedDisplayRunning())refuseOverviewReadback();
+        receiverPublished=true;
       }
       if(w==null&&restoreMissing&&heldShortcut){
         // The exact Type2 host is already held. Observe its receiver once
@@ -2570,6 +2615,7 @@
         // receiver for a locked game edge, including at the final recheck.
         (!strictQam||w!==windows.GamepadUIMainWindowInstance) &&
         (!heldRunningList||ownRunningList()===heldRunningList) &&
+        (!lateRunningReceiver||heldRunningList.length===1&&isApp(data(heldRunningList,0))&&publishedDisplayRunning()) &&
         recoveredIdentityFieldCurrent() &&
         (!existingOnly||!('__ymccMenuGameAlias' in window)) &&
         // A receiver lookup may also stop the game after the initial owner check.
@@ -2759,6 +2805,35 @@
     const menuGameEdgeCurrent = game => {
       try{game.qamDeadline?.();return true;}catch{return false;}
     };
+    const readMenuFocusCache=(s,appOnly=false)=>{
+      const integer=(v,min=0,max=0xffffffff)=>Number.isSafeInteger(v)&&v>=min&&v<=max?v:null;
+      const ownInteger=(object,key,min=0,max=0xffffffff)=>{
+        try{const d=object&&Object.getOwnPropertyDescriptor(object,key);return d&&'value'in d?integer(d.value,min,max):null;}catch{return null;}
+      };
+      const originalCacheRead=(object,key,expected,getter=false,field=null)=>{
+        try{
+        const fieldDescriptor=object&&Object.getOwnPropertyDescriptor(object,field);
+        if(!fieldDescriptor||'value'in fieldDescriptor||typeof fieldDescriptor.get!=='function'||
+           Function.prototype.toString.call(fieldDescriptor.get)!=='function(){return this[W].getObservablePropValue_(g)}')return null;
+          let owner=object;
+          for(let depth=0;owner&&depth<2;++depth,owner=Object.getPrototypeOf(owner)){
+            const d=Object.getOwnPropertyDescriptor(owner,key);if(!d)continue;
+            const fn=getter?d.get:'value'in d?d.value:null;
+            if(typeof fn!=='function'||Function.prototype.toString.call(fn)!==expected)return null;
+            return Reflect.apply(fn,object,[]);
+          }
+        }catch{}return null;
+      };
+      let focusSlot;
+      try{focusSlot=Object.getOwnPropertyDescriptor(window,'FocusedAppWindowStore');}catch{}
+      const focusCache=focusSlot&&'value'in focusSlot?focusSlot.value:null;
+      // Observable fields can be accessors. Only these exact shipped pure
+      // reads and the exact MobX field getter may observe them; other getters stay unknown.
+      const mainMode=appOnly?null:ownInteger(s,'m_mainInstanceUIMode')??integer(originalCacheRead(s,'MainInstanceUIMode','get MainInstanceUIMode(){return this.m_mainInstanceUIMode}',true,'m_mainInstanceUIMode'));
+      const cachedAppid=ownInteger(focusCache,'m_unFocusedAppID',-0x80000000)??integer(originalCacheRead(focusCache,'GetFocusedAppID','GetFocusedAppID(){return this.m_unFocusedAppID}',false,'m_unFocusedAppID'),-0x80000000);
+      const cachedWindow=appOnly?null:ownInteger(focusCache,'m_nFocusedWindowID',0,Number.MAX_SAFE_INTEGER)??integer(originalCacheRead(focusCache,'GetFocusedWindowID','GetFocusedWindowID(){return this.m_nFocusedWindowID}',false,'m_nFocusedWindowID'),0,Number.MAX_SAFE_INTEGER);
+      return {focusCache,mainMode,cachedAppid,cachedWindow};
+    };
     const syncMenuGameComposition = (receiver, browserBefore, focusCorrection, lateMenuCurrent=null, menuStoreCurrent=null, openingCurrent=null) => {
       const game=receiver?.game,w=receiver?.window;
       if(!game||game.overlayOnly||game.registered===game.logical)return null;
@@ -2875,8 +2950,30 @@
           // An observable composition read can switch the menu in the same store.
           return menuStoreCurrent?.()!==false&&openingCurrent?.()!==false;
         };
+        const held=focusCorrection?.heldTuple;
+        if(held){
+          const latest=readMenuFocusCache(ui,true);
+          if(!latest.focusCache||latest.focusCache!==held.focusCache||latest.cachedAppid!==413080)
+            return skip('composition-popup-focus-changed');
+        }
+        if(held&&(!inputReassert||browser!==held.browser||client!==held.client||api!==held.api||set!==held.set||
+           cs!==held.cs||cached!==held.cached||cachedQueue!==held.cachedQueue||focusedWindow!==held.focusedWindow||
+           sourceId!==held.sourceId||overview!==held.overview||override!==held.override||running!==held.running||
+           apps!==held.apps||ui!==held.ui||windows!==held.windows||focus!==held.focus||queue[0]!==held.queueHead||
+           !focusCorrection.popupCurrent()))return skip('composition-popup-owner-changed');
         if(!current())return skip('composition-owner-changed-before-submit');
+        if(held&&(window.__ymccMenuGameAlias!==game.entry||game.entry.popupActivationPending||
+           game.entry.disposed||w.BrowserWindow!==browser||browser.SteamClient!==client||client.Window!==api||
+           api.SetComposition!==set||held.sourceId!==running[0]||running.length!==1||!focusCorrection.slotsCurrent()))
+          return skip('composition-popup-owner-changed');
         if(!menuGameEdgeCurrent(game))return skip('composition-origin-edge-expired');
+        // The desktop cache is a scheduling hint only. Move the *same*
+        // supplement behind an already admitted QAM popup, never add a write.
+        if(inputReassert&&focusCorrection?.preferPopup){
+          focusCorrection.heldTuple=Object.freeze({known:true,browser,client,api,set,cs,cached,cachedQueue,focusedWindow,
+            sourceId,overview,override,running,apps,ui,windows,focus,queueHead:queue[0],focusCache:focusCorrection.preferPopup});
+          return skip('per-browser-composition-awaiting-popup');
+        }
         // A native call can be uncertain. Submit once; no retry, cache commit,
         // listener, continuation or cleanup write is created here.
         mutated=true;result.nativeRequestSubmitted=true;result.status=inputReassert?'per-browser-composition-reassert-submitted':'per-browser-composition-submitted';
@@ -3336,7 +3433,7 @@
           const entry=game.entry,startedAt=performance.now();
           if(!entry||entry.disposed||window.__ymccMenuGameAlias!==entry||!Number.isFinite(startedAt))
             return skip('popup-ticket-owner-unavailable');
-          if(correction&&(!correction.current()||!current()))return skip('window-correction-owner-ended');
+          if(correction?.current&&(!correction.current()||!current()))return skip('window-correction-owner-ended');
           if(binding&&!binding.current())return skip('popup-registration-owner-changed');
           if(!sameTreeActivation())return skip('popup-ticket-tree-activation-changed');
           if(!originCurrent())return skip('popup-origin-edge-expired');
@@ -3345,7 +3442,9 @@
           const heldReceiver=Object.freeze({window:w,source:receiver.source,game:Object.freeze({...game})});
           entry.popupActivationPending=Object.freeze({id:token,receiver:heldReceiver,
              proof:Object.freeze({...request.menuGame}),tree,context,browser,popup,menuStore,startedAt,treeActivatedAt,rootAtAdmission:rootHandoff,
-             popupSubscription,correctedWindowCurrent:correction?.windowCurrent,openingCurrent:heldOpeningCurrent});
+             popupSubscription,correctedWindowCurrent:correction?.windowCurrent,openingCurrent:heldOpeningCurrent,
+             heldTuple:correction?.heldTuple});
+          if(correction?.heldTuple)correction.queued=true;
           result.status='pending-browser-task';result.ticket=token;result.activationPhase='native-pending';
         };
         const nativeBinding=captureCommittedPopupActivation(element,tree,popup,context,menuStore,callbacks,popupNativeFocusProfiles);
@@ -3573,6 +3672,20 @@
           for(let index=phaseRestores.length-1;index>=0;--index)phaseRestores[index]();
         }
         if(!current(popup))result.status='popup-tree-owner-ended-after-activation';
+        else if(pending?.heldTuple&&result.status==='original-popup-tree-activation-submitted'){
+          // Consume only after the original callback has returned and its
+          // observers have been restored. Never adopt a replacement browser.
+          const heldTuple=pending.heldTuple;
+          const popupCurrent=()=>current(popup);
+          const slotsCurrent=()=>heldOpeningCurrent?.(true)!==false&&data(w,'m_FocusNavContext')===context&&
+            data(manager,'m_ActiveContext')===context&&data(context,'m_activeWindow')===popup&&
+            data(context,'m_LastActiveFocusNavTree')===tree&&data(context,'m_LastActiveNavTree')===tree&&
+            data(tree,'m_window')===popup&&data(tree,'m_bIsEnabled')===true;
+          const receipt=syncMenuGameComposition(receiver,heldTuple,
+            {heldTuple,popupCurrent,slotsCurrent},null,()=>w.MenuStore===menuStore,heldOpeningCurrent);
+          result.compositionHandoff=receipt?.status==='per-browser-composition-reassert-submitted'?'submitted':
+            receipt?.nativeRequestSubmitted?'uncertain':'skipped';
+        }
       }catch{result.reason='popup-tree-observation-unavailable';}
     };
 
@@ -3583,7 +3696,7 @@
       const game=receiver?.game,w=receiver?.window,composition=target.composition;
       const corrected=composition?.sameGameWindowCorrection===true&&composition.status==='per-browser-composition-submitted';
       if(!game||game.registered===game.logical||!(corrected||composition?.sameTupleInputReassert===true&&
-         composition.status==='per-browser-composition-reassert-submitted'))return;
+         (composition.status==='per-browser-composition-reassert-submitted'||focusCorrection?.heldTuple)))return;
       const result={schema:2,scope:'selected-registered-tree-original-focus',status:'not-attempted',
         callbackSubmitted:false,inputCapabilityGranted:false,physicalInputProven:false};
       target.windowFocus=result;
@@ -3612,7 +3725,7 @@
           skip('active-tree-window-unconfirmed');
           if(request.menu==='quick-access'&&typeof game.qamCompositionCurrent==='function'&&
              treeWindow&&activeWindow===browser&&data(tree,'m_window')===treeWindow&&correctionCurrent())
-            reassertMenuGamePopupActivation(receiver,target,result,null,corrected?focusCorrection:null,openingCurrent);
+            reassertMenuGamePopupActivation(receiver,target,result,null,focusCorrection,openingCurrent);
           return;
         }
         const windows=[],records=[],observations=[];let incomplete=false;
@@ -3660,7 +3773,7 @@
         result.coordinatorSelection.uniqueRegisteredCoordinators=selected.length;
         if(selected.length!==1){
           skip(selected.length?'registered-tree-coordinator-ambiguous':'registered-tree-unconfirmed');
-          if(selected.length===0&&correctionCurrent())reassertMenuGamePopupActivation(receiver,target,result,null,corrected?focusCorrection:null,openingCurrent);
+          if(selected.length===0&&correctionCurrent())reassertMenuGamePopupActivation(receiver,target,result,null,focusCorrection,openingCurrent);
           return;
         }
         const selectedRecord=selected[0],{coordinator,proto,ctor,rows,find,viewLookup,descriptor,row,holder}=selectedRecord;
@@ -3980,13 +4093,34 @@
       return {ok:true,mutated:owned,menuGameState:{status:'disposed',...traceTarget},via:'live'};
     }
     if(request.operation==='menu.inspect'&&request.menuGameRead===true){
+      const end=request.menuReadEndMs,budget=request.menuReadBudgetMs??4000;
+      // Clock changes during resume must not extend this read past its initial budget.
+      let lastWall,lastMono,monoEnd;
+      const remaining=end===undefined?null:()=>{
+        const wall=Date.now(),mono=performance.now();
+        if(!Number.isSafeInteger(end)||!Number.isSafeInteger(wall)||!Number.isFinite(mono)||
+           wall>=end||wall<lastWall||mono<lastMono)fail('live-timeout');
+        if(monoEnd===undefined){
+          if(!Number.isSafeInteger(budget)||budget<=0)fail('live-timeout');
+          monoEnd=mono+Math.min(end-wall,budget,4000);
+        }
+        if(mono>=monoEnd)fail('live-timeout');
+        lastWall=wall;lastMono=mono;
+        return Math.ceil(Math.min(end-wall,monoEnd-mono));
+      };
+      remaining?.();
       const accountObject=window.settingsStore?.m_CMInterface?.steamid;
       const account=accountObject?.GetAccountID?.();
       if(!Number.isInteger(account)||account<=0||window.SteamUIStore?.GetShowingLockScreen?.())fail('steam-menu-game-read-unavailable');
-      const rows=await bounded(SteamClient.Overlay.GetOverlayBrowserInfo());
+      remaining?.();
+      const rows=await bounded(SteamClient.Overlay.GetOverlayBrowserInfo(),remaining);
+      remaining?.();
       if(!Array.isArray(rows)||rows.length>16)fail('steam-menu-game-registration-invalid');
+      // Snapshot browser fields once before sampling the current card's publication state.
+      const menuGameBrowsers=rows.map(r=>({hostPid:r?.unPID,browserId:r?.nBrowserID,appid:r?.appID,gameid64:r?.gameID,browserType:r?.eBrowserType,uiMode:r?.eUIMode}));
       const hint=request.menuGamePublicationHint;
-      let menuGamePublication;
+      if(hint!==undefined)remaining?.();
+      let menuGamePublication,publicationCurrent;
       if(hint!==undefined)try{
         const {appid,gameid64}=hint;
         if(Number.isInteger(appid)&&appid>0&&appid<=0xffffffff&&typeof gameid64==='string'&&/^[1-9][0-9]{0,19}$/.test(gameid64)&&
@@ -3994,11 +4128,26 @@
           const full=BigInt(gameid64),shortcut=(full>>32n)===BigInt(appid)&&(full&0xffffffffn)===0x02000000n;
           const exactIdentity=shortcut||(appid<=0xffffff&&full===BigInt(appid));
           const ui=window.SteamUIStore,appStore=window.appStore,apps=appStore?.m_mapApps;
-          const a=apps?.get?.(appid),b=appid===(appid|0)?a:apps?.get?.(appid|0),overview=a??b,running=ui?.m_runningAppIDs;
-          const runningKnown=Array.isArray(running)&&running.length<=32;
+          const a=apps?.get?.(appid),b=appid===(appid|0)?a:apps?.get?.(appid|0),overview=a??b,source=ui?.m_runningAppIDs;
+          const runningCount=Array.isArray(source)?source.length:null;
+          const runningKnown=runningCount!==null&&runningCount<=32;
+          // The observable may return a fresh array or mutate in place.
+          const running=runningKnown?Array.prototype.slice.call(source,0,runningCount):source;
+          publicationCurrent=()=>{
+            if(window.SteamUIStore!==ui||window.appStore!==appStore||appStore?.m_mapApps!==apps)return false;
+            // Shortcuts can be republished under either signed or unsigned
+            // keys in the same map. Revalidate references, not display getters.
+            if(shortcut&&apps!=null&&(apps.get(appid)!==a||
+               (appid!==(appid|0)&&apps.get(appid|0)!==b)))return false;
+            const live=ui?.m_runningAppIDs;
+            if(!runningKnown)return live===source;
+            if(!Array.isArray(live)||live.length!==runningCount)return false;
+            for(let i=0;i<runningCount;++i)if(live[i]!==running[i])return false;
+            return true;
+          };
           // An empty Running list with an incomplete Overview is timing only.
           // Native distinguishes an empty inventory from verified foreign hosts.
-          const emptyRunning=appStore!=null&&runningKnown&&running.length===0;
+          const emptyRunning=appStore!=null&&runningCount===0;
           const isApp=id=>Number.isInteger(id)&&id>=-0x80000000&&id<=0xffffffff&&(id>>>0)===appid;
           const unlocked=ui?.GetShowingLockScreen?.()===false;
           if(exactIdentity&&unlocked&&apps==null&&
@@ -4016,23 +4165,23 @@
              const boundAlias=()=>{
                if(!shortcut||typeof id!=='string'||!isApp(app)||!Number.isInteger(type)||(type&0x40000000)===0)return false;
                const u32=n=>Number.isInteger(n)&&n>0&&n<=0xffffffff;
-               const candidates=rows.filter(row=>{
-                 if(row?.eBrowserType!==0||row.eUIMode!==4||!u32(row.unPID)||!u32(row.nBrowserID)||!u32(row.appID))return false;
-                 if((row.appID===appid&&row.gameID===gameid64)||
-                    (row.gameID===String(appid)&&(row.appID===appid||row.appID===(appid&0xffffff))))return true;
-                 if(row.appID>0xffffff||row.gameID!==String(row.appID))return false;
+               const candidates=menuGameBrowsers.filter(row=>{
+                 if(row.browserType!==0||row.uiMode!==4||!u32(row.hostPid)||!u32(row.browserId)||!u32(row.appid))return false;
+                 if((row.appid===appid&&row.gameid64===gameid64)||
+                    (row.gameid64===String(appid)&&(row.appid===appid||row.appid===(appid&0xffffff))))return true;
+                 if(row.appid>0xffffff||row.gameid64!==String(row.appid))return false;
                  // Ignore a distinct base row only for this timing hint, and
                  // only when Steam already publishes it as its own native app.
-                 if(row.gameID===id||!runningKnown||!running.includes(row.appID))return true;
-                 const other=apps.get(row.appID),otherType=other?.app_type;
-                 return !(other?.appid===row.appID&&other.gameid===row.gameID&&
+                 if(row.gameid64===id||!runningKnown||!running.includes(row.appid))return true;
+                 const other=apps.get(row.appid),otherType=other?.app_type;
+                 return !(other?.appid===row.appid&&other.gameid===row.gameid64&&
                    Number.isInteger(otherType)&&otherType>=-0x80000000&&otherType<=0xffffffff&&
                    (otherType&0x40000000)===0&&[1,4].includes(other.local_per_client_data?.display_status));
                });
                if(candidates.length!==1)return false;
                const row=candidates[0];
-               return row.gameID===id&&rows.filter(other=>other?.unPID===row.unPID).length===1&&
-                 (row.appID===appid||!runningKnown||!running.some(other=>Number.isInteger(other)&&other>=-0x80000000&&other<=0xffffffff&&(other>>>0)===row.appID));
+               return row.gameid64===id&&menuGameBrowsers.filter(other=>other.hostPid===row.hostPid).length===1&&
+                 (row.appid===appid||!runningKnown||!running.some(other=>Number.isInteger(other)&&other>=-0x80000000&&other<=0xffffffff&&(other>>>0)===row.appid));
              };
              const aliasPending=id!=null&&id!==gameid64&&boundAlias();
              if((id==null||id===gameid64||aliasPending)&&(app==null||isApp(app))&&
@@ -4049,8 +4198,18 @@
           if(emptyRunning&&menuGamePublication&&menuGamePublication.displayStatus===null)
             menuGamePublication[rows.length===0?'runningListEmpty':'runningListEmptyWithBrowsers']=true;
         }
-      }catch{} // Optional cache evidence grants only a pause, never a key or a host.
-      return {ok:true,mutated:false,observedAccount:account,menuGameBrowsers:rows.map(r=>({hostPid:r?.unPID,browserId:r?.nBrowserID,appid:r?.appID,gameid64:r?.gameID,browserType:r?.eBrowserType,uiMode:r?.eUIMode})),
+      }catch{menuGamePublication=undefined;} // Optional cache evidence grants only a pause, never a key or a host.
+      const finalAccount=window.settingsStore?.m_CMInterface?.steamid;
+      if(finalAccount?.GetAccountID?.()!==account||window.SteamUIStore?.GetShowingLockScreen?.())
+        fail('steam-menu-game-read-unavailable');
+      // The final account and lock getters may themselves replace a store.
+      // Drop only the optional timing hint without repeating the browser read.
+      if(menuGamePublication)remaining?.();
+      if(menuGamePublication)try{
+        if(finalAccount!==accountObject||!publicationCurrent())menuGamePublication=undefined;
+      }catch{menuGamePublication=undefined;}
+      remaining?.();
+      return {ok:true,mutated:false,observedAccount:account,menuGameBrowsers,
         ...(menuGamePublication?{menuGamePublication}:{}),via:'live'};
     }
     if(request.operation==='menu.qam.dispose'){
@@ -4093,13 +4252,22 @@
         // The Windows/CDP clock bridge never grants a fresh gesture at eval
         // start. The local monotonic cap also covers jumps during this eval.
         let lastWall=Date.now(),lastMono=performance.now();
-        const monoEnd=lastMono+(deadline-lastWall);
+        const entryWall=lastWall,entryMono=lastMono,monoEnd=lastMono+(deadline-lastWall);
         qamDeadline=()=>{
           const wall=Date.now(),mono=performance.now();
           if(!Number.isSafeInteger(wall)||!Number.isFinite(monoEnd)||!Number.isFinite(mono)||
-             lastWall<issuedAt||wall<lastWall||wall>deadline||mono<lastMono||mono>monoEnd)
+             lastWall<issuedAt||wall<lastWall||wall>deadline||mono<lastMono||mono>monoEnd){
+            // Use the existing samples only. Never extend a gesture after wake.
+            const delta=value=>Number.isFinite(value)?Math.max(-60000,Math.min(60000,Math.round(value))):null;
+            const cause=!Number.isSafeInteger(wall)||!Number.isFinite(monoEnd)||!Number.isFinite(mono)?'clock-invalid':
+              lastWall<issuedAt?'before-issue':wall<lastWall?'wall-regressed':wall>deadline?'wall-expired':
+              mono<lastMono?'monotonic-regressed':'monotonic-expired';
+            menuTarget.gestureClock={cause,budgetMs:deadline-issuedAt,entryOffsetMs:delta(entryWall-issuedAt),
+              wallOffsetMs:delta(wall-issuedAt),elapsedMs:delta(mono-entryMono)};
             fail('steam-qam-game-edge-expired');
+          }
           lastWall=wall;lastMono=mono;
+          return Math.floor(Math.min(deadline-wall,monoEnd-mono))+1;
         };
         qamDeadline();
       }
@@ -4134,6 +4302,7 @@
       // for comparison. Keep the older non-strict observation alias-only. Steam
       // getters read existing navigation caches; no focus/input setter, event,
       // subscription, timer or alternate receiver is installed here.
+      let beforeFocusCache=null;
       const observeMenuInputContext = phase => {
         if(!receiver.game||!strictGame&&receiver.game.registered===receiver.game.logical)return;
         try {
@@ -4171,31 +4340,8 @@
           const pidKnown=Number.isInteger(overlayPid)&&overlayPid>=0&&overlayPid<=0xffffffff;
           const appid=appidKnown?overlayAppid>>>0:null;
           // Bounded reads of existing Steam caches only; never input authority.
-          const integer=(v,min=0,max=0xffffffff)=>Number.isSafeInteger(v)&&v>=min&&v<=max?v:null;
-          const ownInteger=(object,key,min=0,max=0xffffffff)=>{
-            try{const d=object&&Object.getOwnPropertyDescriptor(object,key);return d&&'value'in d?integer(d.value,min,max):null;}catch{return null;}
-          };
-          const originalCacheRead=(object,key,expected,getter=false,field=null)=>{
-            try{
-            const fieldDescriptor=object&&Object.getOwnPropertyDescriptor(object,field);
-            if(!fieldDescriptor||'value'in fieldDescriptor||typeof fieldDescriptor.get!=='function'||
-               Function.prototype.toString.call(fieldDescriptor.get)!=='function(){return this[W].getObservablePropValue_(g)}')return null;
-              let owner=object;
-              for(let depth=0;owner&&depth<2;++depth,owner=Object.getPrototypeOf(owner)){
-                const d=Object.getOwnPropertyDescriptor(owner,key);if(!d)continue;
-                const fn=getter?d.get:'value'in d?d.value:null;
-                if(typeof fn!=='function'||Function.prototype.toString.call(fn)!==expected)return null;
-                return Reflect.apply(fn,object,[]);
-              }
-            }catch{}return null;
-          };
-          const focusSlot=probe(()=>Object.getOwnPropertyDescriptor(window,'FocusedAppWindowStore'));
-          const focusCache=focusSlot&&'value'in focusSlot?focusSlot.value:null;
-          // Observable fields can be accessors. Only these exact shipped pure
-          // reads and the exact MobX field getter may observe them; other getters stay unknown.
-          const mainMode=ownInteger(s,'m_mainInstanceUIMode')??integer(originalCacheRead(s,'MainInstanceUIMode','get MainInstanceUIMode(){return this.m_mainInstanceUIMode}',true,'m_mainInstanceUIMode'));
-          const cachedAppid=ownInteger(focusCache,'m_unFocusedAppID',-0x80000000)??integer(originalCacheRead(focusCache,'GetFocusedAppID','GetFocusedAppID(){return this.m_unFocusedAppID}',false,'m_unFocusedAppID'),-0x80000000);
-          const cachedWindow=ownInteger(focusCache,'m_nFocusedWindowID',0,Number.MAX_SAFE_INTEGER)??integer(originalCacheRead(focusCache,'GetFocusedWindowID','GetFocusedWindowID(){return this.m_nFocusedWindowID}',false,'m_nFocusedWindowID'),0,Number.MAX_SAFE_INTEGER);
+          const {focusCache,mainMode,cachedAppid,cachedWindow}=readMenuFocusCache(s);
+          if(phase==='before')beforeFocusCache=focusCache;
           const observed={
             steamFocusCache:{scope:'existing-qualified-cache-read',diagnosticOnly:true,cacheFreshnessKnown:false,
               mainInstanceUIMode:mainMode,focusedAppid:cachedAppid,
@@ -4375,11 +4521,22 @@
           const latest=menuBacking();
           return openedBacking.value===menu&&sameMenuBacking(openedBacking,latest)&&latest.value===menu;
         }:null;
-        const focusCorrection=strictGame?{}:null;
+        const prior=menuTarget.inputContext?.before;
+        const focusCorrection=strictGame?{preferPopup:before===0&&!lateMenuCurrent&&
+          prior?.steamFocusCache?.focusedAppidUnsigned===413080&&prior.focusedOverlayAppidUnsigned===0&&
+          prior.focusedOverlayPid===0&&prior.steamFocusCache.mainInstanceUIMode===4&&beforeFocusCache}:null;
         const composition=syncMenuGameComposition(receiver,compositionBrowserBefore,focusCorrection,lateMenuCurrent,postKeyMenuStoreCurrent,openingCurrent);
         if(composition)menuTarget.composition=composition;
         if(postKeyMenuStoreCurrent?.()!==false&&(!lateMenuCurrent||composition?.nativeRequestSubmitted===true&&lateMenuCurrent()))
           reassertMenuGameWindowFocus(receiver,menuTarget,focusCorrection,openingCurrent);
+        // No popup ticket: keep the original single synchronous supplement.
+        if(focusCorrection?.heldTuple&&!focusCorrection.queued){
+          const {heldTuple}=focusCorrection;
+          const stillOpen=()=>postKeyMenuStoreCurrent()&&readPostKeyMenu()===menu;
+          menuTarget.composition=syncMenuGameComposition(receiver,heldTuple,
+            {heldTuple,popupCurrent:stillOpen,slotsCurrent:()=>openingCurrent?.(true)!==false},
+            null,postKeyMenuStoreCurrent,openingCurrent);
+        }
       };
       if(before!==null&&before!==menu&&compositionMenu===menu)finishOpening();
       const menuGameState=syncMenuGameState(receiver,postKeyMenuStoreCurrent);

@@ -68,6 +68,8 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
         thirdGamePresent=currentInventoryComplete=true;thirdGameUsage=5;gameRefreshResult=0;gameRefreshes.clear();
         gameRefreshTerminalDiagnostic=nullptr;gameRefreshTerminalDiagnosticWrites=0;
         g_msiNativeForegroundTestIo.arrivalSource={};
+        g_msiNativeForegroundTestIo.xboxFse=[] { return false; };
+        g_msiNativeForegroundTestIo.fullscreenGame=[] { return false; };
         g_msiNativeForegroundDesiredUi=false;g_msiNativeForegroundCyclePending=false;g_msiNativeForegroundResumePending=false;
         g_msiNativeForegroundWorkPowerDeferred=false;g_msiNativeForegroundTestIo.beforeCycleDispatch={};
         g_msiNativeForegroundPowerHold=false;g_msiNativeForegroundSuspendedGeneration=0;g_msiNativeForegroundLastResumeGeneration=currentPowerGeneration();
@@ -797,6 +799,150 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
         auto endpoint=ymcc::msi::NativeForegroundXusbInterface{};endpoint.activeInterface=endpoint.ancestorMatched=true;
         endpoint.instanceId=familyXusb;endpoint.ancestorRoot=familyRoot;xusbInventory.interfaces={endpoint};
     };
+    if(!preHostWriterCase){
+        const auto priorClass=g_machineIdentity.deviceClass;
+        configureFamily(false);
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        g_msiNativeForegroundTestIo.xboxFse=[] { return true; };
+        const std::wstring foreign=L"FOREIGN-HIDDEN";
+        hidden={foreign};familyXusbResult=1;gameRefreshResult=2; // field-shaped refusal of the HID leaf
+        enter();
+        check("Win5 FSE issues only exact XUSB root refresh and keeps reader in reserve while pending",
+            g_msiNativeForegroundLease.win5FseRootRefresh && xusbRefreshes==std::vector<std::string>{familyRoot} &&
+            gameRefreshes.empty() && g_msiNativeForegroundCyclePending && !g_controllerIsolationHidPermit.load() &&
+            hidHideContainsPath(hidden,familyHid) && hidHideContainsPath(hidden,familyRoot));
+        pollResult=0;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+        const auto permit=g_controllerIsolationHidPermit.load();
+        check("Win5 FSE publishes only the matching reader after the refresh succeeds",
+            permit && permit->root==U2W(familyRoot) && permit->edge==g_msiNativeForegroundLease.edge &&
+            g_msiNativeForegroundLease.cycleAccepted && !g_msiNativeForegroundCyclePending);
+        familyXusbResult=0;leave();
+        check("Win5 FSE returns its paths and refreshes the same root without an inverse HID cycle",
+            !g_msiNativeForegroundLease.active && hidden==std::vector<std::wstring>{foreign} &&
+            xusbRefreshes==std::vector<std::string>{familyRoot,familyRoot} && gameRefreshes.empty() &&
+            !g_controllerIsolationHidPermit.load());
+
+        configureFamily(false);
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        g_msiNativeForegroundTestIo.xboxFse=[] { return true; };
+        familyXusbResult=1;enter();
+        leave();
+        check("Win5 FSE close during the live helper never publishes the scoped reader or starts a competing writer",
+            g_msiNativeForegroundLease.configurationReturned && !g_controllerIsolationHidPermit.load() &&
+            g_msiNativeForegroundCyclePending && xusbRefreshes.size()==1 && gameRefreshes.empty());
+        familyXusbResult=0;pollResult=0;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+        check("Win5 FSE late completion follows the original return path",
+            !g_msiNativeForegroundLease.active && !g_controllerIsolationHidPermit.load() && hidden.empty() &&
+            xusbRefreshes.size()==2 && gameRefreshes.empty());
+
+        configureFamily(false);
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        g_msiNativeForegroundTestIo.xboxFse=[] { return true; };
+        hidden={foreign};enter();
+        const auto oldFseEdge=g_msiNativeForegroundLease.edge;
+        currentInventoryComplete=false;leave();
+        auto& retiring=g_msiNativeForegroundLease;
+        check("Win5 FSE incomplete return retains its original owner but no reader or owned hides",
+            retiring.active && retiring.restorePending && retiring.configurationReturned && !retiring.refreshFailed &&
+            retiring.desktopReturnPlanRetryDue && g_desktopRefreshProofDue==retiring.desktopReturnPlanRetryDue &&
+            !g_controllerIsolationHidPermit.load() && hidden==std::vector<std::wstring>{foreign} &&
+            xusbRefreshes.size()==1 && gameRefreshes.empty());
+        currentInventoryComplete=true;ui=true;msiNativeForegroundUiEvent();
+        // Advance the existing return wake without sleeping on real hardware time.
+        retiring.desktopReturnPlanRetryDue=GetTickCount64();
+        g_desktopRefreshProofDue=retiring.desktopReturnPlanRetryDue;
+        msiNativeForegroundHandleWork();
+        check("Win5 FSE reopening completes the old return before publishing a successor",
+            !retiring.active && !g_controllerIsolationHidPermit.load() && !g_desktopRefreshProofDue &&
+            hidden==std::vector<std::wstring>{foreign} && xusbRefreshes.size()==2 && gameRefreshes.empty());
+        msiNativeForegroundHandleWork();
+        const auto nextPermit=g_controllerIsolationHidPermit.load();
+        check("Win5 FSE successor uses its own reader permit after the inventory settles",
+            nextPermit && nextPermit->edge!=oldFseEdge && nextPermit->edge==g_msiNativeForegroundEdge &&
+            nextPermit->root==U2W(familyRoot) && xusbRefreshes.size()==3 && gameRefreshes.empty());
+        leave();
+        check("Win5 FSE successor returns controller without extra writes or an inherited permit",
+            !retiring.active && !g_controllerIsolationHidPermit.load() && hidden==std::vector<std::wstring>{foreign} &&
+            xusbRefreshes.size()==4 && writes.size()==8 && gameRefreshes.empty());
+
+        for(const bool changedRoot:{false,true}){
+            configureFamily(false);
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+            g_msiNativeForegroundTestIo.xboxFse=[] { return true; };
+            hidden={foreign};gameRefreshResult=2;enter();
+            const auto oldPermit=g_controllerIsolationHidPermit.load();
+            const auto oldXusb=xusbInventory;
+            if(changedRoot)xusbInventory.interfaces.front().instanceId=familyRoot+"-OTHER";
+            auto replacement=familySource();
+            replacement.deviceInstanceId=familyLateHid;
+            replacement.sourcePath="replacement-reader-path";
+            familyLatePresent=true;mainPresent=false;familyXusbResult=1;
+            msiNativeForegroundObserveSource(replacement,2001);
+            msiNativeForegroundHandleWork();
+            if(changedRoot){
+                check("Win5 FSE changed XUSB rejects the replacement before any new write",
+                    oldPermit && g_controllerIsolationHidPermit.load()==oldPermit && gameRefreshes.empty() &&
+                    writes.size()==2 && !hidHideContainsPath(hidden,familyLateHid) && xusbRefreshes.size()==1);
+            }else{
+                check("Win5 FSE replacement hides only its new HID and parks the reader during exact root refresh",
+                    gameRefreshes.empty() && xusbRefreshes==std::vector<std::string>{familyRoot,familyRoot} &&
+                    g_msiNativeForegroundCyclePending && !g_controllerIsolationHidPermit.load() &&
+                    hidHideContainsPath(hidden,familyLateHid) && writes.size()==3);
+                pollResult=0;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+                const auto renewed=g_controllerIsolationHidPermit.load();
+                check("Win5 FSE replacement success renews the same lease reader with the current path",
+                    oldPermit && renewed && oldPermit!=renewed && renewed->edge==oldPermit->edge &&
+                    renewed->root==oldPermit->root && renewed->preferredPath==U2W(replacement.sourcePath));
+                msiNativeForegroundObserveSource(replacement,2002);msiNativeForegroundHandleWork();
+                check("Win5 FSE duplicate arrivals cannot repeat the root refresh",
+                    gameRefreshes.empty() && xusbRefreshes.size()==2 && writes.size()==3);
+                // Win5 17:08: the one replacement refresh itself changed IG_01 to IG_03.
+                familyLateHid="HID\\VID_045E&PID_028E&IG_04\\THIRD";
+                replacement.deviceInstanceId=familyLateHid;
+                replacement.sourcePath="third-reader-path";
+                xusbInventory.interfaces.front().instanceId=familyRoot+"-OTHER";
+                msiNativeForegroundObserveSource(replacement,2003);msiNativeForegroundHandleWork();
+                check("Win5 FSE final arrival cannot cross XUSB roots",
+                    writes.size()==3 && !hidHideContainsPath(hidden,familyLateHid) && xusbRefreshes.size()==2);
+                xusbInventory=oldXusb;
+                msiNativeForegroundObserveSource(replacement,2004);msiNativeForegroundHandleWork();
+                check("Win5 FSE final arrival joins the journal without another disconnect or reader withdrawal",
+                    g_controllerIsolationHidPermit.load()==renewed && hidHideContainsPath(hidden,familyLateHid) &&
+                    hidHideContainsPath(retiring.owned,familyLateHid) && hidHideContainsPath(retiring.diagnosticSelectedPaths,familyLateHid) &&
+                    !g_msiNativeForegroundCyclePending && gameRefreshes.empty() && xusbRefreshes.size()==2 && writes.size()==4);
+                msiNativeForegroundObserveSource(replacement,2005);msiNativeForegroundHandleWork();
+                check("Win5 FSE final arrival repeated packet causes no additional write",
+                    writes.size()==4 && gameRefreshes.empty() && xusbRefreshes.size()==2);
+            }
+            xusbInventory=oldXusb;familyXusbResult=0;leave();
+            check("Win5 FSE replacement return releases only owned paths and the current reader",
+                hidden==std::vector<std::wstring>{foreign} && !g_msiNativeForegroundLease.active &&
+                !g_controllerIsolationHidPermit.load() && xusbRefreshes.size()==(changedRoot?2:3));
+        }
+
+        configureFamily(false);
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        enter();
+        check("Win5 ordinary foreground follows the existing leaf plan",
+            !g_msiNativeForegroundLease.win5FseRootRefresh && gameRefreshes==std::vector<std::string>{familyHid} &&
+            xusbRefreshes.size()==1);
+        leave();
+        configureFamily(false);
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        g_msiNativeForegroundTestIo.fullscreenGame=[] { return true; };
+        hidden={foreign};familyXusbResult=0;gameRefreshResult=2;
+        enter();
+        check("Win5 bound fullscreen game outside Xbox FSE avoids the vetoed HID leaf",
+            !g_controllerIsolationHidPermit.load() && g_msiNativeForegroundLease.win5GameRootRefresh &&
+            gameRefreshes.empty() && xusbRefreshes==std::vector<std::string>{familyRoot} &&
+            g_msiNativeForegroundLease.cycleAccepted && hidHideContainsPath(hidden,familyHid) &&
+            hidHideContainsPath(hidden,familyRoot));
+        leave();
+        check("Win5 bound fullscreen game restores via the same root only",
+            !g_msiNativeForegroundLease.active && hidden==std::vector<std::wstring>{foreign} &&
+            xusbRefreshes==std::vector<std::string>{familyRoot,familyRoot} && gameRefreshes.empty());
+        g_machineIdentity.deviceClass=priorClass;
+    }
     auto seedReturnedGameFacts=[&](unsigned terminal){
         auto& lease=g_msiNativeForegroundLease;
         lease.helperDiagnostic=nullptr;
@@ -833,7 +979,7 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
         // The central executor must put the documented invalid module manifest
         // beside its OWN regression exe. Check the real Start resource gate;
         // do not replace Start or permit it to reach observers/Host/device IO.
-        need(!inputModulePayloadCurrent(),"GPD prehost private resource gate blocks actual Start before IO");
+        need(!inputModulePayloadCurrent([] { return false; }),"GPD prehost private resource gate blocks actual Start before IO");
         g_gpdPreHostFixtureTick=1000000;
         configureFamily(false);hidden={L"HID\\FOREIGN-PREHIDDEN\\OTHER-PORT"};cloak=false;
         g_inputHostEpoch=0;g_inputHostRunId.clear();g_inputHostHostInstanceId.clear();g_inputHostBoundPersona.clear();

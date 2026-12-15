@@ -36,13 +36,17 @@ X2_SOURCE = {'sourceRoot': 'G:/YeManCC-Work/Testing/YMCC/Evidence/HC-Code-Capabi
                                                        'SendV1SolidColor': '8eaed376df206df522d948de7cc69051afc40a9e4d5aff39a74748041810db42'},
                   'Devices/IDevice.cs': {'WithReportID': '8b76bd52e824bfef90a6a4e532a0ebc0bb9020ffe627becc28c2a03d0b4477d1'}}}
 
+def pinned_source(relative):
+    return HERE.parents[2] / 'capabilities' / 'upstream' / X2_SOURCE['sourceCommit'][:8] / pathlib.Path(relative).name
+
+
 def verify_sources():
     lock = json.loads((HERE / 'source-lock.json').read_text(encoding='utf-8-sig'))
     if lock.get('exactExtensions', {}).get('onex-x2mini-hid-v1') != X2_SOURCE:
         raise RuntimeError('X2 exact source facts changed')
     texts = {}
     for relative, expected in X2_SOURCE['files'].items():
-        data = (pathlib.Path(X2_SOURCE['sourceRoot']) / relative).read_bytes()
+        data = pinned_source(relative).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise RuntimeError('fixed X2 source drift: ' + relative)
         texts[relative] = data.decode('utf-8-sig').replace('\r\n', '\n')

@@ -789,7 +789,18 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
             message = runningLinkPacket(arguments, finiteRead ? remaining() : 14000);
         } else {
             const std::string_view script=lightGamepadLease ? kLightGamepadScript : operation == "ui.mode.get" ? kUiModeScript : kScript;
-            const auto arguments=request.dump();
+            const auto arguments=[&]{
+                if(!menuReadDeadline)return request.dump();
+                // Bound the page-side read too: ending the native wait does not cancel a JS promise.
+                auto timed=request;
+                FILETIME wall{};
+                GetSystemTimePreciseAsFileTime(&wall);
+                const auto stamp=(static_cast<ULONGLONG>(wall.dwHighDateTime)<<32)|wall.dwLowDateTime;
+                const auto budget=remaining();
+                timed["menuReadEndMs"]=stamp/10000ULL-11644473600000ULL+budget;
+                timed["menuReadBudgetMs"]=budget;
+                return timed.dump();
+            }();
             std::string expression;
             expression.reserve(script.size()+arguments.size()+2);
             expression.append(script);

@@ -1,5 +1,6 @@
 import { invoke, isNativeRuntime } from './ipc';
 import { captureBootPreferenceWrite } from './bootModeGlobalPreferences';
+import type { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 export type RecoveryCheck = { id: string; severity: 'warning' | 'info' | 'unknown'; detail: string };
 export interface SleepRecoveryReport {
@@ -65,19 +66,21 @@ export interface AutomaticSleepRecoveryStatus {
   steamInputRecovery?: { status?: 'unknown' | 'context-current' | 'waiting-controller' | 'blocked' | 'stale-context'; reason?: string; contextMatched?: boolean; repairable?: boolean; gameInputVerified?: false } | null;
   steamRecovery?: { status?: 'unknown' | 'current' | 'blocked' | 'stale-ui'; reason?: string; associationVerified?: boolean; repairable?: boolean; appid?: number } | null;
 }
-export async function getAutomaticSleepRecovery(signal?: AbortSignal): Promise<AutomaticSleepRecoveryStatus> {
+export async function getAutomaticSleepRecovery(permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, signal?: AbortSignal): Promise<AutomaticSleepRecoveryStatus> {
   requireNative();
-  return invoke('sleepRecovery.autoGet', {}, { timeoutMs: 10000, signal });
+  if (!permit.current()) throw new Error('电源状态已改变，自动修复状态暂未确认');
+  return invoke('sleepRecovery.autoGet', permit.wire, { timeoutMs: 10000, signal });
 }
 let pendingAutomaticSleepRecoverySave: Promise<AutomaticSleepRecoveryStatus> | undefined;
 export function getPendingAutomaticSleepRecoverySave(): Promise<AutomaticSleepRecoveryStatus> | undefined {
   return pendingAutomaticSleepRecoverySave;
 }
-export async function setAutomaticSleepRecovery(enabled: boolean, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}): Promise<AutomaticSleepRecoveryStatus> {
+export async function setAutomaticSleepRecovery(enabled: boolean, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}, permit?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>): Promise<AutomaticSleepRecoveryStatus> {
   requireNative();
   if (pendingAutomaticSleepRecoverySave) throw new Error('自动修复设置正在保存，请等待结果。');
   const write = captureBootPreferenceWrite(options);
-  const pending = invoke<AutomaticSleepRecoveryStatus>('sleepRecovery.autoSet', { enabled, ...(write.origin ? { origin: write.origin } : {}), ...(write.bootContext ? { bootContext: write.bootContext } : {}) }, { timeoutMs: 15000 });
+  if (permit ? !permit.current() : !write.bootContext) throw new Error('电源状态已改变，请重新操作');
+  const pending = invoke<AutomaticSleepRecoveryStatus>('sleepRecovery.autoSet', { enabled, ...permit?.wire, ...(write.origin ? { origin: write.origin } : {}), ...(write.bootContext ? { bootContext: write.bootContext } : {}) }, { timeoutMs: 15000 });
   pendingAutomaticSleepRecoverySave = pending;
   try { return await pending; }
   finally { pendingAutomaticSleepRecoverySave = undefined; }

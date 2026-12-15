@@ -6,11 +6,13 @@
 using json=nlohmann::json;
 
 enum class PageChange { None, DuringFocus, DuringPublication, AtDispatch };
-enum class PageBrowser { Ready, Arrives, ArrivesBesideOther, Empty, Foreign, Duplicate, AccountChanged, Expired, Superseded, Busy, Oversize, NoEvidence, Stopped, ReadFailed, InvalidMutation, ForeignAliasStays, ForeignAliasAndFresh, MatchingShortcutHelper, ArrivesBesideMatchingHelper, ArrivesBesideMalformed };
+enum class PageBrowser { Ready, Arrives, ArrivesBesideOther, Empty, Foreign, Duplicate, AccountChanged, Expired, Superseded, Busy, Oversize, NoEvidence, Stopped, ReadFailed, InvalidMutation, ForeignAliasStays, ForeignAliasAndFresh, MatchingShortcutHelper, ArrivesBesideMatchingHelper, ArrivesBesideMalformed, PageTimeout, NativeTimeout, Unavailable };
 enum class PageInitial { Original, Other, PossibleAlias, Malformed, HeldAndOther, HeldDuplicate, SameCardHelper, OldAndHeld, HeldAndOld, OldAndOther, HelperAndMalformed, HeldAndMalformed };
 enum class PageAlias { Unknown, Foreign, WrongSteam, WrongId, SameGame };
 enum class PagePartialOverview { No, ListUnpublished, NotListed, InvalidStatus };
-enum class PageNegative { NoProof, Missing, Removed, Ambiguous, Incomplete, SelectedPid, WrongRevision };
+enum class PageNegative { NoProof, Missing, Removed, Ambiguous, Incomplete, SelectedPid, WrongRevision,
+    Relative, RelativeOtherApp, RelativeWrongRoot, RelativeStale, RelativeConflict, RelativeMissingScope,
+    RelativeDifferentChild, RelativeDuplicateLauncher, RelativeDifferentRoot };
 enum class PageShortcutRegistration { Full, ShortLogical, ShortLow24, Base };
 enum class PageHostCommand { Ready, Pending, Unreadable, Invalid, NewBirth, NewBrowser, NewCard };
 enum class PageMainChange { None, ProcessExit, SurfaceLost, SessionChanged };
@@ -238,6 +240,9 @@ static json steamLiveRequest(DWORD account,const json& request,const std::functi
         ++s.browserReads;s.browserBudget=budget;
         if(!admitted()||!owner())return json{{"ok",false},{"mutated",false}};
         if(s.browser==PageBrowser::Busy)return json{{"ok",false},{"mutated",false},{"reason","live-busy"}};
+        if(s.browser==PageBrowser::PageTimeout)return json{{"ok",false},{"mutated",false},{"reason","live-read-unavailable"},{"menuReadTimedOut",true}};
+        if(s.browser==PageBrowser::NativeTimeout)return json{{"ok",false},{"mutated",false},{"reason","live-ui-read-timeout"}};
+        if(s.browser==PageBrowser::Unavailable)return json{{"ok",false},{"mutated",false},{"reason","steam-menu-game-read-unavailable"}};
         if(s.browser==PageBrowser::ReadFailed)return json{{"ok",false},{"mutated",false},{"reason","private/transport/detail"}};
         if(s.browser==PageBrowser::InvalidMutation)return json{{"ok",false},{"mutated",true},{"reason","live-busy"}};
         if(s.browser==PageBrowser::Superseded)s.foreground=s.foreign;
@@ -354,9 +359,27 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
     if(s.negativeProof==PageNegative::SelectedPid)parsed->runningList.inventory.members.push_back({730u,game.pid});
     const auto status=s.negativeProof==PageNegative::Removed?TrackerStatus::ParserRemoved:
         s.negativeProof==PageNegative::Ambiguous?TrackerStatus::ParserAmbiguous:TrackerStatus::ParserUnknown;
-    const TrackerSnapshot observed(status,{},TrackerSourceObservation{.sourceRevision=s.negativeProof==PageNegative::WrongRevision?2u:1u,
+    TrackerKey observationKey{};
+    if(s.negativeProof>=PageNegative::Relative){
+        observationKey.observation.selectedGame={game.pid,game.created,L"D:\\Game\\bin\\bg3_dx11.exe"};
+        const auto app=s.negativeProof==PageNegative::RelativeOtherApp?pageOtherNativeApp:pageNativeApp;
+        for(auto scope:{&parsed->processLifetime,&parsed->runningList}){
+            if(scope==&parsed->runningList&&s.negativeProof==PageNegative::RelativeMissingScope)continue;
+            scope->inventory.members.push_back({app,501,std::to_string(app),app,true,
+                s.negativeProof==PageNegative::RelativeWrongRoot?"D:\\Other\\Launcher\\LariLauncher.exe":"d:\\Game\\Launcher\\LariLauncher.exe","2026-12-14 14:11:00",1});
+            scope->inventory.members.push_back({app,game.pid,std::to_string(app),app,true,"..\\bin\\bg3_dx11.exe",
+                s.negativeProof==PageNegative::RelativeStale?"2026-12-14 14:11:01":"2026-12-14 14:11:05",2,s.negativeProof==PageNegative::RelativeConflict});
+        }
+        auto& running=parsed->runningList.inventory.members;
+        if(s.negativeProof==PageNegative::RelativeDifferentChild)running.back().path="..\\bin\\bg3.exe";
+        if(s.negativeProof==PageNegative::RelativeDifferentRoot)running.front().path="D:\\Else\\Launcher\\LariLauncher.exe";
+        if(s.negativeProof==PageNegative::RelativeDuplicateLauncher){
+            auto duplicate=running.front();duplicate.pid=502;running.push_back(duplicate);
+        }
+    }
+    const TrackerSnapshot observed(status,observationKey,TrackerSourceObservation{.sourceRevision=s.negativeProof==PageNegative::WrongRevision?2u:1u,
         .metadataComplete=s.negativeProof!=PageNegative::NoProof&&s.negativeProof!=PageNegative::Incomplete},
-        {},false,0,0,false,0,{},{},{},parsed);
+        {},false,0,0,false,0,{},"2026-12-14 14:11:03","2026-12-14 14:11:08",parsed);
     const struct {const TrackerSnapshot* observation;} association{&observed};
     [[maybe_unused]] const bool freshAssociation=s.freshAssociation;
     bool publicationPaused=false;
@@ -416,6 +439,12 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
     if(s.malformedFirstReply==4)initialReply["observedAccount"]="42";
     if(s.malformedFirstReply==5)initialReply["observedAccount"]=0x10000002aULL;
     if(s.malformedFirstReply==6)initialReply["observedAccount"]=42.5;
+    if(s.malformedFirstReply==11||s.malformedFirstReply==12)
+        initialReply={{"ok",false},{"mutated",false},{"reason","live-read-unavailable"},{"menuReadTimedOut",s.malformedFirstReply==11}};
+    if(s.malformedFirstReply>=7&&s.malformedFirstReply<=10){
+        const char* reasons[]={"live-busy","live-timeout","steam-menu-game-read-unavailable","private-transport-detail"};
+        initialReply={{"ok",false},{"mutated",false},{"reason",reasons[s.malformedFirstReply-7]}};
+    }
     const auto active=account;
     const struct{DWORD trackerAppId;std::uint64_t fullGameId;} gameRecord{tracker.appid,tracker.fullGameId};
     const auto* trackedGame=&gameRecord;
@@ -651,11 +680,13 @@ static int menuNativePageFixture(int argc,char**argv){
     check("cold-page-negative-tracker-not-promoted",{.pending=true,.negative=true},Source::YmccGame,false,0,0,0,"steam-menu-game-not-tracked");
     check("cold-page-without-gesture-does-not-wait",{.gesture=false,.pending=true},Source::YmccGame,false,0,0,0,"shortcut-not-authorized");
     check("cold-foreground-keeps-original-publication-wait",{.pending=true},Source::Foreground,true,0,1,1,"",1,true);
+    check("cold-foreground-wall-budget-skips-publication-wait",{.pending=true,.publishesOnWait=false,.preciseWallOffset=29500000},Source::Foreground,true,0,1,0,"publication-still-pending",0,true);
     check("fast-foreground-mixed-clock-false-expiry",{.coarseWallOffset=-6000,.preciseWallOffset=2000},Source::Foreground,true,0,1,1,"",0,false,true);
     check("real-wall-rollback-still-refuses",{.coarseWallOffset=-6000,.preciseWallOffset=-6000},Source::Foreground,true,0,0,0,"steam-qam-game-edge-expired");
     check("real-wall-expiry-still-refuses",{.coarseWallOffset=30010000,.preciseWallOffset=30010000},Source::Foreground,true,0,0,0,"steam-qam-game-edge-expired");
     check("monotonic-expiry-still-refuses",{.now=101+ymcc::screenpads::kMenuSignalMaxMs},Source::Foreground,false,0,0,0,"steam-menu-game-context-changed");
     check("cold-empty-late-held-browser",{.pending=true,.browser=PageBrowser::Arrives},Source::Foreground,true,0,1,1,"",1,true,false,1);
+    check("cold-empty-wall-budget-preserves-dispatch-reserve",{.pending=true,.preciseWallOffset=23010000,.browser=PageBrowser::Arrives},Source::Foreground,true,0,0,0,"steam-menu-game-overlay-not-unique",0,true);
     check("cold-empty-already-running-late-browser",{.browser=PageBrowser::Arrives},Source::Foreground,true,0,1,1,"",1,true,false,1);
     // Live Type 2 VBS control: complete overview and Running can precede the browser registration.
     check("cold-type2-already-running-late-held-browser",{.native=false,.shortcut=false,.browser=PageBrowser::Arrives,.runningBeforeBrowser=true},Source::Foreground,false,0,1,1,"",1,true,false,1);
@@ -755,7 +786,19 @@ static int menuNativePageFixture(int argc,char**argv){
             {"browserReads",s.browserReads},{"otherCalls",s.otherCalls},{"result",result}});
     };
     existing("cold-missing-pid-resolves-unique-exact-shortcut-host",{.native=false,.shortcut=false,.negativeProof=PageNegative::Missing},Source::Foreground,1,1,1,"");
-    existing("cold-missing-pid-native-id-is-not-a-shortcut",{.negativeProof=PageNegative::Missing},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("cold-missing-pid-resolves-unique-exact-native-host",{.negativeProof=PageNegative::Missing},Source::Foreground,1,1,1,"");
+    existing("relative-launcher-exact-native-host",{.negativeProof=PageNegative::Relative},Source::Foreground,1,1,1,"");
+    existing("relative-launcher-refuse-other-app",{.negativeProof=PageNegative::RelativeOtherApp},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-refuse-other-root",{.negativeProof=PageNegative::RelativeWrongRoot},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-refuse-stale",{.negativeProof=PageNegative::RelativeStale},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-refuse-conflict",{.negativeProof=PageNegative::RelativeConflict},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-refuse-partial",{.negativeProof=PageNegative::RelativeMissingScope},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-changed-child",{.negativeProof=PageNegative::RelativeDifferentChild},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-changed-root",{.negativeProof=PageNegative::RelativeDifferentRoot},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-duplicate",{.negativeProof=PageNegative::RelativeDuplicateLauncher},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-refuse-page",{.negativeProof=PageNegative::Relative},Source::YmccGame,0,0,0,"steam-menu-game-not-tracked");
+    existing("relative-launcher-refuse-invalid-host",{.negativeProof=PageNegative::Relative,.hostCommand=PageHostCommand::Invalid},Source::Foreground,1,0,0,"steam-menu-game-not-tracked");
+    existing("cold-missing-pid-native-host-unproven",{.negativeProof=PageNegative::Missing,.hostCommand=PageHostCommand::Invalid},Source::Foreground,1,0,0,"steam-menu-game-not-tracked");
     existing("cold-missing-pid-no-host",{.browser=PageBrowser::Empty,.negativeProof=PageNegative::Missing},Source::Foreground,0,0,0,"steam-menu-game-not-tracked",1,1);
     existing("cold-missing-pid-other-process-on-same-card",{.matchingCardHelper=true,.negativeProof=PageNegative::Missing},Source::Foreground,1,0,0,"steam-menu-game-not-tracked");
     existing("cold-missing-pid-duplicate-host",{.native=false,.initial=PageInitial::HeldDuplicate,.negativeProof=PageNegative::Missing},Source::Foreground,2,0,0,"steam-menu-game-overlay-not-unique");
@@ -865,6 +908,9 @@ static int menuNativePageFixture(int argc,char**argv){
     check("cold-empty-reject-account-change",{.browser=PageBrowser::AccountChanged},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"account-unconfirmed");
     check("cold-empty-reject-expired-reply",{.browser=PageBrowser::Expired},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"read-window-closed");
     check("cold-empty-busy-not-retried",{.browser=PageBrowser::Busy},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"busy");
+    check("cold-recheck-page-timeout",{.browser=PageBrowser::PageTimeout},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"timeout");
+    check("cold-recheck-native-timeout",{.browser=PageBrowser::NativeTimeout},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"timeout");
+    check("cold-recheck-unavailable",{.browser=PageBrowser::Unavailable},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"unavailable");
     check("cold-empty-reject-oversize-reply",{.browser=PageBrowser::Oversize},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"invalid-reply");
     check("cold-other-native-row-late-held-browser",{.browser=PageBrowser::ArrivesBesideOther,.initial=PageInitial::Other},Source::Foreground,true,0,1,1,"",1,true,false,1);
     check("cold-other-shortcut-row-late-held-browser",{.native=false,.shortcut=false,.browser=PageBrowser::ArrivesBesideOther,.initial=PageInitial::Other},Source::Foreground,false,0,1,1,"",1,true,false,1);
@@ -935,11 +981,12 @@ static int menuNativePageFixture(int argc,char**argv){
     check("cold-page-keeps-publication-evidence-gate",{.browser=PageBrowser::NoEvidence},Source::YmccGame,true,0,0,0,"steam-menu-game-overlay-not-unique");
     check("cold-recheck-does-not-copy-raw-transport-detail",{.browser=PageBrowser::ReadFailed},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"read-failed");
     check("cold-recheck-mutated-busy-is-invalid",{.browser=PageBrowser::InvalidMutation},Source::Foreground,false,0,0,0,"steam-menu-game-browser-recheck-unavailable",1,true,false,1,"invalid-reply");
-    const auto firstRead=[&](const char* name,PageState s,Source source,ULONGLONG reserve,unsigned admissions,unsigned keys,bool hint,const char* reason){
+    const auto firstRead=[&](const char* name,PageState s,Source source,ULONGLONG reserve,unsigned admissions,unsigned keys,bool hint,const char* reason,const char* expectedStage=nullptr){
         if(source==Source::Foreground)s.foreground=s.window;
         const auto r=menuNativePageExercise(s,source);
         const auto expectedHint=hint?json{{"appid",pageNativeApp},{"gameid64",std::to_string(pageNativeApp)}}:json();
         const bool pass=s.firstReads==1&&s.firstDeadline==s.edgeTick+ymcc::screenpads::kMenuSignalMaxMs-reserve&&
+            (!expectedStage||r.value("stage",std::string{})==expectedStage)&&r.dump().find("private-transport-detail")==std::string::npos&&
             s.firstHint==expectedHint&&s.firstAdmissions==admissions&&s.keys==keys&&s.buttonCalls==keys&&s.otherCalls==0&&s.browserReads==0&&
             s.focusCalls==(keys&&source==Source::YmccGame?1u:0u)&&r.value("reason",std::string{})==reason&&
             r.value("requestDispatched",false)==(keys!=0)&&!ymcc::steamlive::listenersource::operationEnd;
@@ -948,6 +995,12 @@ static int menuNativePageFixture(int argc,char**argv){
             {"firstDeadline",s.firstDeadline},{"hint",s.firstHint},{"focusCalls",s.focusCalls},{"buttonCalls",s.buttonCalls},{"keys",s.keys},{"result",r}});
     };
     firstRead("first-read-foreground-reserve",{},Source::Foreground,350,1,1,true,"");
+    firstRead("first-read-busy",{.malformedFirstReply=7},Source::Foreground,350,1,0,true,"steam-menu-game-ui-unavailable","qam-inspect-busy");
+    firstRead("first-read-timeout",{.malformedFirstReply=8},Source::Foreground,350,1,0,true,"steam-menu-game-ui-unavailable","qam-inspect-timeout");
+    firstRead("first-read-normalized-timeout",{.malformedFirstReply=11},Source::Foreground,350,1,0,true,"steam-menu-game-ui-unavailable","qam-inspect-timeout");
+    firstRead("first-read-normalized-other",{.malformedFirstReply=12},Source::Foreground,350,1,0,true,"steam-menu-game-ui-unavailable","qam-inspect-failed");
+    firstRead("first-read-unavailable",{.malformedFirstReply=9},Source::Foreground,350,1,0,true,"steam-menu-game-ui-unavailable","qam-inspect-unavailable");
+    firstRead("first-read-unknown",{.malformedFirstReply=10},Source::Foreground,350,1,0,true,"steam-menu-game-ui-unavailable","qam-inspect-failed");
     firstRead("first-read-page-presentation-reserve",{},Source::YmccGame,500,1,1,true,"");
     firstRead("first-read-without-publication-hint",{.gesture=false},Source::YmccGame,350,1,0,false,"shortcut-not-authorized");
     firstRead("first-read-page-too-late-for-presentation",{.now=101+ymcc::screenpads::kMenuSignalMaxMs-450},Source::YmccGame,500,0,0,true,"steam-menu-game-ui-unavailable");

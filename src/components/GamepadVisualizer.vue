@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, shallowRef, onMounted, onBeforeUnmount, onActivated, onDeactivated, onBeforeUpdate, onUpdated, computed, watch } from 'vue';
 import { on as onIpc } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerWriteScope, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerWriteScope, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGamepadPresenter, EMPTY_GAMEPAD_PRESENTATION } from '@/bridge/gamepadPresentation';
 import { createPressFeedback } from '@/bridge/controllerPressFeedback';
@@ -81,6 +81,28 @@ const oemEdgePulseKeys = shallowRef<readonly string[]>([]);
 const oemEdgeFeedback = createPressFeedback(keys => { oemEdgePulseKeys.value = keys; });
 const pulseKeys = shallowRef<readonly string[]>([]);
 const pressFeedback = createPressFeedback(keys => { pulseKeys.value = keys; });
+let feedbackMask: number | undefined;
+function resetPressFeedback(): void {
+  feedbackMask = undefined;
+  pressFeedback.reset();
+}
+function updatePressFeedback(buttons: readonly boolean[], oem: readonly string[]): void {
+  // Axis-only frames do not change press edges. OEM eligibility can change independently.
+  if (buttons.length <= 32 && !oem.length) {
+    let mask = 0;
+    for (let i = 0; i < buttons.length; ++i) if (buttons[i]) mask |= 1 << i;
+    if (mask === feedbackMask) return;
+    feedbackMask = mask;
+  } else {
+    feedbackMask = undefined;
+  }
+  const pressed: string[] = [];
+  for (let i = 0; i < buttons.length; ++i) if (buttons[i]) pressed.push('button:' + i);
+  for (const key of oem) {
+    if (props.oemKeys.keys.some(k => k.keyId === key && k.captureImplemented !== false)) pressed.push('oem:' + key);
+  }
+  pressFeedback.accept(pressed);
+}
 const diagramButtons = computed(() => props.minimumPressFeedback ? Array.from({length:Math.max(live.value.length,18)},(_,i)=>Boolean(live.value[i])||pulseKeys.value.includes('button:'+i)) : live.value);
 const diagramOemKeys = computed(() => controllerOemPhysicalPressedKeys(props.minimumPressFeedback
   ? [...new Set([...oemPressedKeys.value,...oemEdgePulseKeys.value,...pulseKeys.value.filter(key=>key.startsWith('oem:')).map(key=>key.slice(4))])]
@@ -94,7 +116,7 @@ let stopVisibility: (() => void) | null = null;
 let testBTimer: number | null = null;
 let testBHeld = false;
 let testPowerReady = false;
-let pendingFrame: { scope: SharedPowerWriteScope; payload: unknown } | null = null;
+let pendingFrame: { scope: SharedPowerWriteScope; publication?: number; payload: unknown } | null = null;
 // The native stream remains authoritative. Only display work pauses when hidden.
 const baseImageRevision = ref(0);
 let baseImageRetryTimer: number | null = null;
@@ -141,7 +163,7 @@ function onBaseImageError(): void {
 
 function syncPresentationVisibility(): void {
   const visible = presentationVisible();
-  if (!visible) { pressFeedback.reset(); oemEdgeFeedback.reset(); }
+  if (!visible) { resetPressFeedback(); oemEdgeFeedback.reset(); }
   presenter.setVisible(visible);
   syncPreviewTrace();
   if (!visible) {
@@ -177,7 +199,7 @@ function onTestModeEvent(e: Event) {
 function clearInputPresentation(): void {
   testBHeld = false;
   syncTestBHold();
-  pressFeedback.reset();
+  resetPressFeedback();
   oemEdgeFeedback.reset();
   presenter.accept(null);
 }
@@ -189,11 +211,8 @@ function presentCurrentFrame(payload: unknown): void {
   if (!raw.connected && testMode.value) setTestMode(false);
   syncTestBHold();
   if (props.minimumPressFeedback && presentationVisible()) {
-    if (raw.connected) pressFeedback.accept([
-      ...(raw.buttons || []).flatMap((down, i) => down ? ['button:' + i] : []),
-      ...(raw.oemPressedKeys || []).filter(key => props.oemKeys.keys.some(k => k.keyId === key && k.captureImplemented !== false)).map(key => 'oem:' + key),
-    ]);
-    else pressFeedback.reset();
+    if (raw.connected) updatePressFeedback(raw.buttons || [], raw.oemPressedKeys || []);
+    else resetPressFeedback();
   }
   presenter.accept(payload);
 }
@@ -226,27 +245,45 @@ onMounted(() => {
   let lastReadyScope: SharedPowerWriteScope | null = null;
   stopState = onIpc('gamepad.state', (payload) => {
     observePreview('receipt', payload);
-    const wire = (payload as { inputReceiptPowerScope?: unknown } | null)?.inputReceiptPowerScope;
+    const receipt = payload as { inputReceiptPowerScope?: unknown; inputReceiptPowerPublicationRevision?: unknown } | null;
+    const wire = receipt?.inputReceiptPowerScope;
+    const wirePublication = receipt?.inputReceiptPowerPublicationRevision;
+    if (wirePublication !== undefined && (typeof wirePublication !== 'number' || !Number.isSafeInteger(wirePublication) || wirePublication < 0)) return;
+    const publication = typeof wirePublication === 'number' ? wirePublication : undefined;
     if (!Array.isArray(wire) || wire.length !== 3 || wire.some((n, i) => !Number.isSafeInteger(n) || n < (i === 0 ? 1 : 0))) return;
-    const scope: SharedPowerWriteScope = [wire[0], wire[1], wire[2]];
+    const generation = wire[0], suspendSerial = wire[1], sequence = wire[2];
     const power = getSharedPowerLifecycle();
     const live = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
-    if (live?.every((n, i) => n === scope[i])) { presentCurrentFrame(payload); return; }
+    const sameScope = live && live[0] === generation && live[1] === suspendSerial && live[2] === sequence;
+    if (sameScope && !power?.publicationAdmissionReused &&
+        (publication === undefined || publication === power?.publicationRevision)) {
+      presentCurrentFrame(payload);
+      return;
+    }
+    const livePublication = power?.publicationRevision;
+    const futurePublication = sameScope && publication !== undefined && livePublication !== undefined && publication > livePublication;
+    if (sameScope && !futurePublication) return;
+    // Only deferred frames need their own copy of the receipt scope.
+    const scope: SharedPowerWriteScope = [generation, suspendSerial, sequence];
     const floor = [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
     const atFloor = scope.every((n, i) => n === floor[i]);
     const awaitingReady = power?.phase === 'resuming' ||
       (power?.known === true && power.phase === 'ready' && power.notificationPending === true);
     if (scope.some((n, i) => n < floor[i]) ||
-        (atFloor && (!awaitingReady || lastReadyScope?.every((n, i) => n === scope[i]))) ||
+        (atFloor && !futurePublication && (!awaitingReady || lastReadyScope?.every((n, i) => n === scope[i]))) ||
         pendingFrame?.scope.some((n, i) => n > scope[i])) return;
     const alreadyRequested = pendingFrame?.scope.every((n, i) => n === scope[i]);
-    pendingFrame = { scope, payload };
+    if (alreadyRequested && pendingFrame?.publication !== undefined &&
+        (publication === undefined || publication < pendingFrame.publication)) return;
+    const requestNewPublication = atFloor && futurePublication && pendingFrame?.publication !== publication;
+    pendingFrame = { scope, publication, payload };
     if (!atFloor && !alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
+    else if (requestNewPublication) requestSharedPowerLifecycleReconcile('gamepad-frame-publication');
   });
   stopOemObserved = onIpc('oem.keys.observed', payload => {
     if (!testPowerReady || !props.minimumPressFeedback || !presentationVisible()) return;
     const power = getSharedPowerLifecycle();
-    if (!isUiPowerReady(power) || !oemObservationCurrent(payload, sharedPowerWriteScope(power))) return;
+    if (!oemObservationCurrent(payload, power)) return;
     const keys = oneXOemObservationKeys(payload, props.oemKeys);
     if (!keys.length) return;
     oemEdgeFeedback.accept(keys);
@@ -256,6 +293,7 @@ onMounted(() => {
   let readySuspendSerial: number | undefined;
   let readyNotificationSequence: number | undefined;
   let readyAdmissionRevision = 0;
+  let readyPublicationRevision: number | undefined;
   let observedSleep = false;
   stopPower = onSharedPowerLifecycle(state => {
     artworkPowerPaused = !isUiPowerReady(state);
@@ -282,31 +320,38 @@ onMounted(() => {
     const admissionRevision = state.admissionRevision ?? 0;
     const inputScopeChanged = readyGeneration !== null &&
       (readyNotificationSequence !== state.observedNotificationSequence || readyAdmissionRevision !== admissionRevision);
+    const publicationChanged = readyGeneration !== null && readyPublicationRevision !== state.publicationRevision;
     readyGeneration = state.generation;
+    readyPublicationRevision = state.publicationRevision;
     readySuspendSerial = state.suspendSerial;
     readyNotificationSequence = state.observedNotificationSequence;
     readyAdmissionRevision = admissionRevision;
     observedSleep = false;
-    if (woke || inputScopeChanged) {
+    if (woke || inputScopeChanged || publicationChanged) {
       clearInputPresentation();
     }
     if (pendingFrame && live?.every((n, i) => n === pendingFrame?.scope[i])) {
-      const { payload } = pendingFrame;
-      pendingFrame = null;
+      const { payload, publication } = pendingFrame;
       // A prior subscriber can synchronously advance the owner during delivery.
       const confirmed = getSharedPowerLifecycle();
-      // A buffered sample can draw the preview, but cannot start a held action.
-      if (isUiPowerReady(confirmed) && sharedPowerWriteScope(confirmed)?.every((n, i) => n === live[i])) presenter.accept(payload);
+      const revision = confirmed?.publicationRevision;
+      if (isUiPowerReady(confirmed) && sharedPowerWriteScope(confirmed)?.every((n, i) => n === live[i])) {
+        if (publication === undefined || revision === undefined || publication <= revision) {
+          pendingFrame = null;
+          // A buffered sample can draw the preview without starting a held action.
+          if (!confirmed?.publicationAdmissionReused && (publication === undefined || publication === revision)) presenter.accept(payload);
+        }
+      }
     }
     if (woke || (imageRefreshPending && artworkVisible())) refreshBaseImage();
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
 });
 onActivated(() => { viewActive = true; syncPresentationVisibility(); });
 onDeactivated(() => { viewActive = false; syncPresentationVisibility(); });
 onBeforeUnmount(() => {
   stopPreviewTrace();
   pendingFrame = null;
-  pressFeedback.reset();
+  resetPressFeedback();
   oemEdgeFeedback.reset();
   stopOemObserved?.();
   stopOemObserved = null;

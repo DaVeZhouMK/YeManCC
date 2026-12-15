@@ -1,9 +1,21 @@
 // Exact original quickapp owner under inert file/process boundaries, plus real LS list read-only.
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {createRequire} from 'node:module';
-import {root,task} from './fixtures/decky_task_paths.mjs';
+const root=path.resolve(import.meta.dirname,'..');
 const require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild');
 const runtimePower=process.argv.includes('--runtime-power'),configStorm=process.argv.includes('--config-storm'),steamInstallations=process.argv.includes('--steam-installations'),actionPower=process.argv.includes('--action-power');assert([runtimePower,configStorm,steamInstallations,actionPower].filter(Boolean).length<=1,'combined Lossless selections');
 if(actionPower)assert.deepEqual(process.argv.slice(2),['--action-power']);
+const artifactRoot=process.env.YMCC_DECKY_ARTIFACT_ROOT;
+const ownerMode = !runtimePower && !configStorm && !steamInstallations && !actionPower;
+assert(artifactRoot===undefined||artifactRoot.trim(),'YMCC_DECKY_ARTIFACT_ROOT must be nonempty');
+const task=artifactRoot===undefined?null:(await import('./fixtures/decky_task_paths.mjs')).task;
+const runtimeOutput=runtimePower&&task?path.join(task,'validation/LOSSLESS-RUNTIME-POWER.json'):null;
+if(runtimeOutput)assert(!fs.existsSync(runtimeOutput),'LOSSLESS_RUNTIME_POWER_RAW_ALREADY_EXISTS');
+const steamInstallationsOutput=steamInstallations&&task?path.join(task,'validation/LOSSLESS-STEAM-INSTALLATIONS.json'):null;
+if(steamInstallationsOutput)assert(!fs.existsSync(steamInstallationsOutput),'LOSSLESS_STEAM_INSTALLATIONS_RAW_ALREADY_EXISTS');
+const actionPowerOutput=actionPower&&task?path.join(task,'validation/LOSSLESS-ACTION-POWER-RESULT.json'):null;
+if(actionPowerOutput)assert(!fs.existsSync(actionPowerOutput),'LOSSLESS_ACTION_POWER_RAW_ALREADY_EXISTS');
+const configStormOutput=configStorm&&task?path.join(task,'validation/LOSSLESS-CONFIG-RESULT.json'):null;
+if(configStormOutput)assert(!fs.existsSync(configStormOutput),'LOSSLESS_CONFIG_RAW_ALREADY_EXISTS');
 assert.ok(configStorm||!process.env.YMCC_LOSSLESS_CONFIG_SOURCE,'Fixed config source requires --config-storm');
 const sourcePath=path.resolve(process.env.YMCC_LOSSLESS_CONFIG_SOURCE||path.join(root,'src/bridge/quickapp.ts'));
 const source=fs.readFileSync(sourcePath,'utf8');
@@ -20,7 +32,7 @@ function realTransport(){
  const settings=bridge('settingsBaseline',{'../../PowerControl/settings-baseline.json':JSON.parse(fs.readFileSync(path.join(root,'PowerControl/settings-baseline.json'),'utf8'))});
  const boot=bridge('bootModeGlobalPreferences',{'./inputConfigHash':bridge('inputConfigHash'),'./settingsBaseline':settings});
  const availability=load(fs.readFileSync(path.join(root,'src/bug-report/availability.ts'),'utf8'));
- const ipc=module.exports,api=bridge('api',{'./ipc':ipc,'../bug-report/client':{captureBug:()=>{throw Error('Unexpected diagnostic capture in Settings IPC fixture');}},'../bug-report/availability':availability,'./steamInstallationFacts':bridge('steamInstallationFacts'),'./bootModeGlobalPreferences':boot});
+ const ipc=module.exports,api=bridge('api',{'./ipc':ipc,'./powerLifecycleState':bridge('powerLifecycleState',{'./ipc':ipc}),'../bug-report/client':{captureBug:()=>{throw Error('Unexpected diagnostic capture in Settings IPC fixture');}},'../bug-report/availability':availability,'./steamInstallationFacts':bridge('steamInstallationFacts'),'./bootModeGlobalPreferences':boot});
  return {ipc,api,timers,posted,fire:ms=>{for(const [id,t]of [...timers])if(t.ms<=ms){timers.delete(id);t.fn();}},reply:(value,id=posted.at(-1).id)=>listener({data:{id,...value}})};
 }
 function runtimeFixture(initial={},detect=async()=>({known:true,running:false}),exactDetectWire=false){
@@ -46,7 +58,7 @@ if(steamInstallations){
  assert.deepEqual(process.argv.slice(2),['--steam-installations'],'exact Steam installation selection required');
  const {steamInstallationCases}=await import('./fixtures/lossless_steam_installations.mjs');
  const record=await steamInstallationCases({root,source,load});
- fs.writeFileSync(path.join(task,'validation/LOSSLESS-STEAM-INSTALLATIONS.json'),JSON.stringify(record,null,2)+'\n',{flag:'wx'});require('esbuild').stop();console.log(JSON.stringify(record));process.exitCode=record.pass?0:1;
+ if(steamInstallationsOutput)fs.writeFileSync(steamInstallationsOutput,JSON.stringify(record,null,2)+'\n',{flag:'wx'});require('esbuild').stop();console.log(JSON.stringify(record));process.exitCode=record.pass?0:1;
 }else if(runtimePower){
 const reports=[];let assertions=0;const verify=(value,message)=>{assertions++;assert.ok(value,message);},flush=async()=>{for(let i=0;i<60;i++)await Promise.resolve();};
 const definitions=[];const scenario=(name,fn)=>definitions.push({name,fn});
@@ -190,6 +202,37 @@ for(const reentrant of [false,true])scenario(reentrant?'same-scope-readmission-r
  release();await old;await joined;verify((await f.runtime.readLosslessRuntime()).pid===2,'late old detect overwrote the current observation');
  }finally{release();await Promise.allSettled([old,next,joined]);off();stop();offEarlier();await flush();}
  verify(f.timers.size===0&&f.events.size===0,'merged suspend retained source resources');
+});
+scenario('cached-program-delivery-rechecks-shared-power-after-await',async()=>{
+ for(const method of ['readLosslessProgram','readLosslessRuntime']){
+ const f=runtimeFixture({suspendSerial:8},async()=>({known:true,running:true}));
+ let stop=f.runtime.startLosslessRuntimeOwner();const off=f.runtime.retainLosslessObservation();
+ try{
+  await flush();
+  verify((await f.runtime[method]()).running,'initial Ready must cache a running observation');
+  const diagnostic=f.runtime[method]();
+  f.publish({publicationRevision:2},true);
+  verify((await diagnostic).running,'metadata-only publication must preserve the observation');
+  const acrossDenial=f.runtime[method]();
+  f.publish({publicationRevision:3,notificationPending:true},true);
+  const denied=await acrossDenial;
+  verify(!denied.known&&!denied.running,'cached program receipt escaped after shared power denial');
+  f.publish({publicationRevision:4,notificationPending:false},true);
+  verify((await f.runtime[method]()).running,'confirmed Ready must obtain a fresh observation');
+  const acrossReadmission=f.runtime[method]();
+  f.publish({publicationRevision:5,notificationPending:true},true);
+  f.publish({publicationRevision:6,notificationPending:false},true);
+  const stale=await acrossReadmission;
+  verify(!stale.known&&!stale.running,'same wire scope readmission revived the previous receipt');
+  verify((await f.runtime[method]()).running,'current Ready must recover before resident replacement');
+  const acrossOwner=f.runtime[method]();
+  stop();stop=f.runtime.startLosslessRuntimeOwner();
+  const retired=await acrossOwner;
+  verify(!retired.known&&!retired.running,'same-scope resident replacement revived a cached receipt');await flush();
+  verify((await f.runtime[method]()).running,'replacement resident must obtain its own observation');
+ }finally{off();stop();await flush();}
+ verify(f.timers.size===0&&f.events.size===0,method+': read retained source resources');
+ }
 });
 scenario('merged-ready-replaces-an-unconfirmed-watch-before-late-rejection',async()=>{
  const f=runtimeFixture({suspendSerial:8});const stop=f.runtime.startLosslessRuntimeOwner();let off=()=>{};
@@ -340,6 +383,38 @@ scenario('same-stamp-readmission-verifies-ambiguous-runtime-push',async()=>{
   verify(updates.length===updatesBeforeStop,'the late verification was published after stop');
   verify(reads===3&&f.events.size===0&&f.timers.size===0,'stopping retained observation work or started a retired read');
  }finally{release();releaseLate();offUpdate();off();stop();await flush();}
+});
+scenario('same-scope-publication-replaces-ambiguous-runtime-verification',async()=>{
+ let reads=0,release;
+ const held=new Promise(resolve=>{release=resolve;});
+ const f=runtimeFixture({suspendSerial:8},async()=>{
+  if(++reads===1){await held;return {known:true,running:true,pid:901,observedAt:901};}
+  return {known:true,running:true,pid:502,observedAt:502};
+ });
+ const stop=f.runtime.startLosslessRuntimeOwner(),off=f.runtime.retainLosslessObservation();
+ const updates=[];
+ const offUpdate=f.runtime.subscribeLosslessRuntime(()=>updates.push(f.runtime.readLosslessRuntime()));
+ try{
+  await flush();
+  f.publish({hardwareWritesAllowed:false},true);
+  f.publish({hardwareWritesAllowed:true},true);
+  await flush();
+  for(const [id,timer] of [...f.timers]){f.timers.delete(id);timer.fn();}
+  await flush();
+  const prior=f.power.getSharedPowerLifecycle();
+  verify(prior.publicationAdmissionReused===true,'fixture must restore the identical Native admission stamp');
+  for(const fn of [...f.events.get('lossless.runtime')??[]])fn({known:true,running:true,pid:303,observedAt:303,
+   powerGeneration:71,powerNotificationSequence:1,powerSuspendSerial:8,powerPublicationRevision:1});
+  await flush();
+  verify(reads===1&&updates.length===0,'the ambiguous observation must start one verification');
+  const posted=f.watches.length;
+  f.publish({publicationRevision:2},true);await flush();
+  verify(f.power.getSharedPowerLifecycle().admissionRevision===prior.admissionRevision,'fixture must retain the same admission');
+  verify(reads===2&&updates.length===1,'current Ready must verify before the retired reply arrives');
+  verify((await updates[0]).pid===502&&f.watches.length===posted,'verification must publish the current result without re-registering interest');
+  release();await flush();
+  verify((await f.runtime.readLosslessRuntime()).pid===502&&updates.length===1,'late verification replaced the current result');
+ }finally{release();offUpdate();off();stop();await flush();}
 });
 scenario('retire-held-watch-ack-at-public-boundary-or-stop',async()=>{
  for(const route of ['suspend-then-ready','observation-off','stop']){
@@ -561,7 +636,7 @@ scenario('same-scope-ready-during-final-watch-wait',async()=>{
 const selected=[];for(let i=2;i<process.argv.length;i++){if(process.argv[i]==='--runtime-power')continue;assert.equal(process.argv[i],'--case','unknown Lossless runtime selection');const value=process.argv[++i];assert(value&&definitions.some(x=>x.name===value)&&!selected.includes(value),'invalid or duplicate Lossless runtime case');selected.push(value);}
 for(const {name,fn}of definitions){if(selected.length&&!selected.includes(name))continue;try{await fn();reports.push({name,pass:true});}catch(error){reports.push({name,pass:false,error:String(error.message??error)});break;}}
 const result={pass:reports.every(x=>x.pass)&&reports.length===(selected.length||definitions.length),selection:'runtime-power',selectedCases:selected,assertions,cases:reports,actualSharedSource:true,nativeBindingsRequired:true,nativeBoundary:'inert watch/detect and native power fact inputs',nativeRuntimeMonitorExecuted:false,physicalActions:0};
-fs.writeFileSync(path.join(task,'validation/LOSSLESS-RUNTIME-POWER.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});require('esbuild').stop();console.log('LOSSLESS_RUNTIME_POWER_RESULT '+JSON.stringify(result));process.exitCode=result.pass?0:1;
+if(runtimeOutput)fs.writeFileSync(runtimeOutput,JSON.stringify(result,null,2)+'\n',{flag:'wx'});require('esbuild').stop();console.log('LOSSLESS_RUNTIME_POWER_RESULT '+JSON.stringify(result));process.exitCode=result.pass?0:1;
 
 }else{
 const profiles=load(fs.readFileSync(path.join(root,'src/bridge/losslessProfiles.ts'),'utf8'));
@@ -613,6 +688,28 @@ function fixture(options={}){
  const authority=runtimeFixture({suspendSerial:1});
  authority.power.onSharedPowerLifecycle(()=>{});
  authority.publish({},true);
+ const runShell=api.shell.run;
+ api.shell.run=(program,args,timeout,observation,admission)=>{
+  const command=args.includes('-EncodedCommand')?Buffer.from(args.at(-1),'base64').toString('utf16le'):'';
+  if(command.includes('YMCC_LOSSLESS_CLOSE')){
+   const {powerScope:[expectedPowerGeneration,expectedPowerSuspendSerial,expectedPowerNotificationSequence],
+    powerPublicationRevision:expectedPowerPublicationRevision}=authority.power.captureSharedPowerPublicationPermit().wire;
+   assert.deepEqual(structuredClone(admission),{expectedPowerGeneration,expectedPowerSuspendSerial,expectedPowerNotificationSequence,expectedPowerPublicationRevision});
+  }
+  return runShell(program,args,timeout,observation,admission);
+ };
+ const controlWires=[];
+ for(const name of ['ensureRunning','ensureScaling','resetFailed']){
+  const original=api.losslessRuntime[name];
+  api.losslessRuntime[name]=(request,wire)=>{
+   const permit=authority.power.captureSharedPowerPublicationPermit();
+   assert.ok(permit,'control submitted without Ready');
+   assert.deepEqual(structuredClone(wire),structuredClone(permit.wire));
+   controlWires.push({name,wire:structuredClone(wire)});
+   return original(request);
+  };
+ }
+ if(options.exists){const exists=api.fs.exists;api.fs.exists=async p=>options.exists(p,await exists(p));}
  if(options.readText){const read=api.fs.readTextFile;api.fs.readTextFile=async(p,...rest)=>options.readText(p,await read(p,...rest));}
  if(options.beforeWrite){const write=api.fs.writeTextFileAtomic;api.fs.writeTextFileAtomic=async(p,text)=>{await options.beforeWrite(p);return write(p,text);};}
  let ticket=0,writeState='unknown',deadline=0;const statuses=[],currentReads=[];
@@ -635,11 +732,12 @@ function fixture(options={}){
  };
  runtime=load(fs.readFileSync(path.join(root,'src/bridge/losslessRuntimeState.ts'),'utf8'),{'./api':api,'./ipc':{on:()=>()=>{}},'./powerLifecycleState':authority.power,'./gamePolicyTarget':{subscribePolicyGameStatus:()=>()=>{}}});
  const profileApi=options.onProfileParse?{...profiles,parseLsProfiles:text=>{options.onProfileParse(text);return profiles.parseLsProfiles(text);}}:profiles;
- const newOwner=()=>load(source+'\nexport const unsafeImportForRegression=ensureLsProfileUnlocked;',{'./api':api,'./losslessProfiles':profileApi,'./losslessRuntimeState':runtime,'./powerLifecycleState':authority.power,'./gamedetect':{},'./optiscalerClientSync':{}},{setTimeout,clearTimeout,...options.clock?.timers});
- const created={owner:newOwner(),newOwner,files,events,hooks,io,authority,statuses,currentReads,running:()=>running,observe:(t,b)=>{title=t;button=b;runtime.invalidateLosslessRuntime();},runtime};if(configStorm)configFixtures.push(created);return created;
+ const newOwner=()=>load(source+'\nexport const unsafeImportForRegression=ensureLsProfileUnlocked;',{'./api':api,'./losslessProfiles':profileApi,'./losslessRuntimeState':runtime,'./powerLifecycleState':authority.power,'./gamedetect':{},'./optiscalerClientSync':{},'./yeman':{}},{setTimeout,clearTimeout,...options.clock?.timers});
+ const created={owner:newOwner(),newOwner,files,events,hooks,io,authority,statuses,currentReads,controlWires,running:()=>running,observe:(t,b)=>{title=t;button=b;runtime.invalidateLosslessRuntime();},runtime};if(configStorm)configFixtures.push(created);return created;
 }
+const mirrorOwnerCase='mirror delegates only to shared original YMCC owner, and both original views use that same entry';
 const results=[];async function check(name,action){
- if((configStorm&&!configRunning)||(actionPower&&!name.startsWith('action power:')))return;
+ if((configStorm&&!configRunning)||(actionPower&&name!==mirrorOwnerCase&&!name.startsWith('action power:')))return;
  if(actionPower){try{await action();results.push({name,pass:true});console.log('PASS '+name);}catch(error){results.push({name,pass:false,error:String(error)});console.log('FAIL '+name+' : '+error);}return;}
  if(!configStorm){await action();results.push(name);console.log('PASS '+name);return;}
  const start=configFixtures.length;let error='';try{await action();}catch(failure){error=String(failure);}
@@ -647,6 +745,7 @@ const results=[];async function check(name,action){
  const pass=!error;configReceipts.push({name,pass,error,fixtures});if(pass)results.push(name);console.log((pass?'PASS ':'FAIL ')+name+(error?' : '+error:''));
 }
 const realRequest={exe,pid:71,processCreated:'123',gamePath:'D:/Games/a.exe',profileTitle:'A',refreshWindow:true,resetOnFailure:false,retryAttempt:0};
+const realControlPower={powerScope:[71,2,5],powerPublicationRevision:12};
 if(configStorm){
  configRunning=true;
  const game='D:/Games/c.exe',backup=file+'.ymccbak';
@@ -681,19 +780,19 @@ if(configStorm){
  await check('nonliteral managed Path is unknown identity and cannot create a second game profile',async()=>{const bad=xml.replace('<Path>','<Path kind="future">'),f=fixture({xml:bad});await assert.rejects(f.owner.ensureLsProfile('D:/Games/a.exe'));preserved(f,bad,undefined);});
  configRunning=false;
 }
-await check('actual IPC/API produces timeout metadata only after the 13-second response timer',async()=>{
- const t=realTransport(),waiting=t.api.losslessRuntime.ensureScaling(realRequest).catch(e=>e);assert.equal(t.posted[0].cmd,'lossless.ensureScaling');assert.equal([...t.timers.values()][0].ms,13000);t.fire(12999);assert.equal(t.timers.size,1);t.fire(13000);const error=await waiting;assert.equal(error.code,'IPC_TIMEOUT');assert.equal(error.command,'lossless.ensureScaling');
+await check('action power: actual IPC/API preserves the original scope and 13-second timeout',async()=>{
+ const t=realTransport(),waiting=t.api.losslessRuntime.ensureScaling(realRequest,realControlPower).catch(e=>e);assert.equal(t.posted[0].cmd,'lossless.ensureScaling');assert.deepEqual(structuredClone(t.posted[0].args),{...realRequest,...realControlPower});assert.equal([...t.timers.values()][0].ms,13000);t.fire(12999);assert.equal(t.timers.size,1);t.fire(13000);const error=await waiting;assert.equal(error.code,'IPC_TIMEOUT');assert.equal(error.command,'lossless.ensureScaling');
  const f=fixture();f.hooks.injectedErrorOnce=error;const result=await f.owner.setLosslessScalingEnabled('D:/Games/a.exe',true);assert.equal(result.confirmed,true);assert.equal(f.events.filter(e=>e==='native-timeout-reset').length,1);assert.equal(f.events.filter(e=>e==='native-ensure-scaling').length,2);
 });
 await check('actual returned native timeout text is a receipt and cannot authorize killing',async()=>{
- const t=realTransport(),waiting=t.api.losslessRuntime.ensureScaling(realRequest).catch(e=>e);t.reply({error:'provider timed out: lossless.ensureScaling'});const error=await waiting;assert.ok(error instanceof t.ipc.IpcRemoteError);assert.equal(error.code,undefined);assert.equal(t.timers.size,0);
+ const t=realTransport(),waiting=t.api.losslessRuntime.ensureScaling(realRequest,realControlPower).catch(e=>e);t.reply({error:'provider timed out: lossless.ensureScaling'});const error=await waiting;assert.ok(error instanceof t.ipc.IpcRemoteError);assert.equal(error.code,undefined);assert.equal(t.timers.size,0);
  const f=fixture();f.hooks.injectedErrorOnce=error;const result=await f.owner.setLosslessScalingEnabled('D:/Games/a.exe',true);assert.equal(result.confirmed,false);assert.equal(result.pending,false);assert.equal(f.running(),true);assert.equal(f.events.filter(e=>e==='native-timeout-reset').length,0);assert.equal(f.events.filter(e=>e==='native-ensure-scaling').length,1);
 });
 await check('an unrelated IPC timeout cannot authorize the LS scaling watchdog',async()=>{
  const f=fixture();f.hooks.injectedErrorOnce=Object.assign(new Error('IPC command timed out: lossless.getState'),{code:'IPC_TIMEOUT',command:'lossless.getState'});const result=await f.owner.setLosslessScalingEnabled('D:/Games/a.exe',true);assert.equal(result.confirmed,false);assert.equal(f.running(),true);assert.equal(f.events.filter(e=>e==='native-timeout-reset').length,0);
 });
-await check('actual reset API always supplies the explicit scaling-timeout trigger',async()=>{
- const t=realTransport(),waiting=t.api.losslessRuntime.resetFailed({exe,pid:71,processCreated:'123',retryAttempt:0});assert.equal(t.posted[0].args.trigger,'scaling-ipc-timeout');assert.equal(t.posted[0].cmd,'lossless.resetFailed');t.reply({result:{failureResetRequested:true,failureResetClosed:true}});assert.equal((await waiting).failureResetClosed,true);assert.equal(t.timers.size,0);
+await check('action power: actual reset API supplies the original scope and explicit timeout trigger',async()=>{
+ const t=realTransport(),request={exe,pid:71,processCreated:'123',retryAttempt:0},waiting=t.api.losslessRuntime.resetFailed(request,realControlPower);assert.deepEqual(structuredClone(t.posted[0].args),{...request,trigger:'scaling-ipc-timeout',...realControlPower});assert.equal(t.posted[0].cmd,'lossless.resetFailed');t.reply({result:{failureResetRequested:true,failureResetClosed:true}});assert.equal((await waiting).failureResetClosed,true);assert.equal(t.timers.size,0);
 });
 
 await check('baseline locked-file failure reproduced inside the exact unguarded original import body',async()=>{const f=fixture({running:true});await assert.rejects(f.owner.unsafeImportForRegression('D:\\Games\\c.exe'),/SHARING_VIOLATION/);assert.equal(f.files.get(file),xml);});
@@ -810,11 +909,16 @@ await check('refused OFF never sends an ON or focus request on status refresh',a
  assert.equal(f.events.filter(e=>e==='normal-close').length,1);
 });
 await check('same-name matching is case-insensitive, exact-path first, and ambiguous duplicates fail closed',()=>{const list=profiles.parseLsProfiles(xml);assert.equal(profiles.matchLsProfile(list,'d:/games/A.EXE').title,'A');assert.equal(profiles.matchLsProfile(list,'Q:/Moved/a.exe').title,'A');const duplicate=profiles.parseLsProfiles(xml.replace('</GameProfiles>',profile('A2','Q:\\Other\\a.exe')+'</GameProfiles>'));assert.equal(profiles.matchLsProfile(duplicate,'D:/Games/a.exe').title,'A');assert.throws(()=>profiles.matchLsProfile(duplicate,'Z:/Other/a.exe'),/同名 EXE/);});
-await check('mirror delegates only to shared original YMCC owner, and both original views use that same entry',async()=>{
+await check(mirrorOwnerCase,async()=>{
  const game={pid:101,processCreated:'native-created',path:'D:\\Games\\a.exe'};let current=game,calls=0,released=0;
  const key={gameMirrorIdentity:g=>g?JSON.stringify(g):''},shared={getLosslessGameState:async()=>({xml,profile:{path:game.path},enabled:false,configuredEnabled:true,controlAvailable:true,running:false}),setLosslessScalingEnabled:async(p,on,checkpoint)=>{checkpoint();assert.equal(p,game.path);assert.equal(on,true);calls++;return {confirmed:true,notice:'original-owner'};},onLosslessScalingChanged:()=>()=>{}};
- const adapter=load(fs.readFileSync(path.join(root,'src/bridge/losslessScaling.ts'),'utf8'),{'./deckyLosslessState':{waitForDeckyLosslessAction:async(run,checkpoint)=>({pending:false,result:await run(checkpoint)}),deckyLosslessText:value=>value},'./api':{powerLifecycle:{get:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true})}},'./quickapp':shared,'./gamePolicyTarget':{getPolicyGame:()=>current},'./deckyGameActions':key,'./quickActionLock':{tryAcquireQuickAction:()=>()=>released++}});
- const context={gameIdentity:JSON.stringify(game),gameAdmission:{lossless:xml},generation:1,checkpoint:()=>{}};assert.equal((await adapter.setLosslessFromMirror({field:'losslessScaling',value:'on'},context)).applied,true);assert.equal(calls,1);assert.equal(released,1);
+ const power={known:true,generation:1,phase:'ready',hardwareWritesAllowed:true,
+  suspendSerial:0,observedNotificationSequence:1,publicationRevision:1};
+ const authority=load(fs.readFileSync(path.join(root,'src/bridge/powerLifecycleState.ts'),'utf8'),{'./ipc':{}});
+ const gameActionPermit=authority.captureSharedPowerPublicationPermit(()=>power);
+ assert.ok(gameActionPermit);
+ const adapter=load(fs.readFileSync(path.join(root,'src/bridge/losslessScaling.ts'),'utf8'),{'./deckyLosslessState':{waitForDeckyLosslessAction:async(run,checkpoint)=>({pending:false,result:await run(checkpoint)}),deckyLosslessText:value=>value},'./api':{powerLifecycle:{get:async()=>({...power})}},'./quickapp':shared,'./gamePolicyTarget':{getPolicyGame:()=>current},'./deckyGameActions':key,'./quickActionLock':{tryAcquireQuickAction:()=>()=>released++}});
+ const context={gameIdentity:JSON.stringify(game),gameAdmission:{lossless:xml},generation:1,gameActionPermit,checkpoint:()=>{}};assert.equal((await adapter.setLosslessFromMirror({field:'losslessScaling',value:'on'},context)).applied,true);assert.equal(calls,1);assert.equal(released,1);
  current={...game,pid:102};await assert.rejects(adapter.setLosslessFromMirror({field:'losslessScaling',value:'on'},context),/UNCONFIRMED/);assert.equal(calls,1);
  const thin=fs.readFileSync(path.join(root,'src/bridge/losslessScaling.ts'),'utf8');for(const token of ['shell.run','shell.execute','writeTextFile','AutoScale>','UIAutomationClient','InvokePattern'])assert.ok(!thin.includes(token),token);
  for(const p of ['src/components/GameQuickActions.vue','src/views/QuickAppView.vue'])assert.ok(fs.readFileSync(path.join(root,p),'utf8').includes('setLosslessScalingEnabled'));
@@ -857,6 +961,34 @@ const flushActions=async()=>{for(let i=0;i<160;i++)await Promise.resolve();};
 const actionTarget='D:\\Games\\a.exe';
 const actionCalls=f=>f.events.filter(event=>event==='native-ensure-scaling').length;
 const observeAction=task=>{const observed={done:false,ok:false,error:''};void task.then(()=>{observed.done=true;observed.ok=true;},error=>{observed.done=true;observed.error=String(error);});return observed;};
+await check('action power: a new Lossless document request waits for shared Ready',async()=>{
+ let pathReads=0;
+ const f=fixture({localAppDataReply:value=>{++pathReads;return value;}});
+ f.authority.publish({hardwareWritesAllowed:false});
+ await assert.rejects(f.owner.getLosslessGameState(actionTarget),/电源状态已变化/);
+ assert.equal(pathReads,0);
+ f.authority.publish({hardwareWritesAllowed:true});
+ assert.equal((await f.owner.getLosslessGameState(actionTarget)).profile.title,'A');
+ assert.equal(pathReads,1);
+});
+await check('action power: a retired Lossless path reply cannot start reading Settings.xml',async()=>{
+ const held=Promise.withResolvers(),release=Promise.withResolvers();
+ let reads=0;
+ const f=fixture({localAppDataReply:async value=>{held.resolve();await release.promise;return value;},
+  readText:(_path,value)=>{++reads;return value;}});
+ const old=f.owner.getLosslessGameState(actionTarget);
+ const oldResult=observeAction(old);
+ try{
+  await held.promise;
+  f.authority.publish({hardwareWritesAllowed:false});
+  await flushActions();
+  assert.equal(oldResult.done&&!oldResult.ok,true);
+ }finally{release.resolve();await Promise.allSettled([old]);await flushActions();}
+ assert.equal(reads,0,'retired path reply sent a Settings.xml read');
+ f.authority.publish({hardwareWritesAllowed:true});
+ assert.equal((await f.owner.getLosslessGameState(actionTarget)).profile.title,'A');
+ assert.equal(reads,1);
+});
 await check('action power: a new notification bypasses a held Lossless document read',async()=>{
  let release,reads=0;
  const f=fixture({readText:(_path,value)=>++reads===1?new Promise(resolve=>release=()=>resolve(value)):value});
@@ -877,6 +1009,28 @@ await check('action power: a new notification bypasses a held Lossless document 
  assert.equal(before.done&&!before.ok,true,'late old document cannot be published');
  assert.equal((await read()).profile.title,'A');assert.equal(reads,2,'late old completion must not evict the new document');
  assert.equal(actionCalls(f),0,'readback cannot submit a control');
+});
+await check('action power: a retired launch preflight cannot read Settings.xml after the exists reply',async()=>{
+ const entered=Promise.withResolvers(),release=Promise.withResolvers();
+ let reads=0,hold=true;
+ const f=fixture({exists:async (path,exists)=>{
+   if(path===file&&hold){hold=false;entered.resolve();await release.promise;}
+   return exists;
+  },readText:(_path,value)=>{++reads;return value;}});
+ const old=f.owner.setLosslessScalingEnabled(actionTarget,true);
+ const observed=observeAction(old);
+ try{
+  await flushActions();
+  assert.equal(hold,false);
+  await entered.promise;
+  f.authority.publish({suspendSerial:2});
+  await flushActions();
+  assert.equal(observed.done&&!observed.ok,true);
+ }finally{release.resolve();await Promise.allSettled([old]);await flushActions();}
+ assert.equal(reads,0);
+ assert.equal(actionCalls(f),0);
+ await f.owner.setLosslessScalingEnabled(actionTarget,true);
+ assert.equal(actionCalls(f),1);
 });
 await check('action power: a merged wake retires an old read before a new click',async()=>{
  let release,reads=0;
@@ -929,14 +1083,67 @@ for(const submitted of [false,true])await check(`action power: same-scope readmi
   assert.equal(first.status,'rejected');assert.equal(second.status,'fulfilled');assert.equal(actionCalls(f),submitted?2:1);
  }finally{release?.();off();}
 });
-await check('action power: publication revisions within a scope still share one click',async()=>{
+await check('action power: caller permit cannot borrow a Ready publication after preflight',async()=>{
+ const f=fixture(),power=f.authority.power;
+ const permit=power.captureSharedPowerPublicationPermit();assert.ok(permit?.current());
+ f.authority.publish({publicationRevision:permit.wire.powerPublicationRevision+1},true);
+ assert.equal(permit.current(),false);
+ const checkpoint=Object.assign(()=>{},{permit});
+ await assert.rejects(f.owner.setLosslessScalingEnabled(actionTarget,true,checkpoint),/电源状态/);
+ await assert.rejects(f.owner.setLosslessScalingEnabled(actionTarget,false,checkpoint),/电源状态/);
+ await assert.rejects(f.owner.removeLosslessGameProfile(actionTarget,checkpoint),/电源状态/);
+ assert.equal(actionCalls(f),0);
+ await f.owner.setLosslessScalingEnabled(actionTarget,true);
+ assert.equal(actionCalls(f),1);
+});
+function pageHandler(file,name){
+ const ts=require('typescript'),descriptor=require('vue/compiler-sfc').parse(fs.readFileSync(path.join(root,file),'utf8')).descriptor;
+ const ast=ts.createSourceFile('page.ts',descriptor.scriptSetup.content,ts.ScriptTarget.Latest,true);
+ const handler=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text===name);
+ assert.ok(handler,name);return handler.getText(ast);
+}
+await check('action power: QuickApp ignores a late success or failure after page or publication retirement',async()=>{
+ for(const retired of ['page','publication','none'])for(const ok of [true,false]){
+  let active=true,valid=true,released=0,calls=0;const busy={value:false},statusMsg={value:''},errMsg={value:''};
+  let finish;const held=new Promise(resolve=>finish=resolve),permit={current:()=>valid};
+  const page=vm.runInNewContext(transformSync(pageHandler('src/views/QuickAppView.vue','onLaunchLs')+'\nonLaunchLs;', {loader:'ts'}).code, {
+   get quickPageActive(){return active;},quickPageEpoch:1,captureSharedPowerPublicationPermit:()=>permit,
+   tryAcquireQuickAction:()=>()=>released++,busy,statusMsg,errMsg,game:{value:{path:actionTarget}},isCurrentGameTarget:()=>true,
+   setLosslessScalingEnabled:async(_path,_enabled,check)=>{assert.equal(check.permit,permit);calls++;await held;if(!ok)throw Error('receipt failed');return {notice:'confirmed'};}
+  });
+  const pending=page();assert.equal(calls,1);assert.equal(released,0);
+  if(retired==='page')active=false;if(retired==='publication')valid=false;
+  finish();await pending;assert.equal(released,1);assert.equal(busy.value,false);
+  assert.equal(statusMsg.value,retired==='none'&&ok?'confirmed':'');
+  assert.equal(errMsg.value,retired==='none'&&!ok?'插帧失败：receipt failed':'');
+ }
+});
+await check('action power: old Y-panel target preflight cannot enter the original action owner',async()=>{
+ let valid=true,released=0,calls=0,finish,refreshes=0;
+ const held=new Promise(resolve=>finish=resolve),permit={current:()=>valid},busy={value:false};
+ const run=load(pageHandler('src/components/GameQuickActions.vue','runLosslessScaling')+'\nmodule.exports=runLosslessScaling;',{}, {
+  props:{open:true},disposed:false,targetEpoch:1,taskViewSessionEpoch:1,busy,
+  disabledForAction:{value:false},targetGame:{value:{path:actionTarget}},losslessReading:{value:false},losslessState:{value:{controlAvailable:true,profile:{}}},
+  tryAcquireQuickAction:()=>()=>released++,status:()=>{},ensureTarget:()=>held,assertActionTarget:()=>{},isActionTargetCurrent:()=>true,
+  setLosslessScalingEnabled:()=>calls++,removeLosslessGameProfile:()=>calls++,refreshLosslessState:()=>refreshes++
+ });
+ const pending=run('on',null,permit);assert.equal(busy.value,true);valid=false;
+ finish({path:actionTarget});await pending;assert.equal(calls,0);assert.equal(released,1);assert.equal(busy.value,false);assert.equal(refreshes,0);
+});
+await check('action power: publication revision retires an old click before admitting a new one',async()=>{
  let release,reads=0;
  const f=fixture({readText:(_path,value)=>++reads===1?new Promise(resolve=>release=()=>resolve(value)):value});
  const on=()=>f.owner.setLosslessScalingEnabled(actionTarget,true);
- const old=on();await flushActions();assert.equal(typeof release,'function');
+ const old=on(),before=observeAction(old);await flushActions();assert.equal(typeof release,'function');
  f.authority.publish({publicationRevision:2},true);
  assert.equal(f.authority.power.getSharedPowerLifecycle().publicationRevision,2);
- const next=on();release();await Promise.all([old,next]);assert.equal(next,old);assert.equal(actionCalls(f),1);
+ const next=on();assert.notEqual(next,old);
+ try{
+  await flushActions();assert.equal(before.done&&!before.ok,true);
+  await next;assert.equal(actionCalls(f),1);
+  assert.ok(f.controlWires.length&&f.controlWires.every(x=>x.wire.powerPublicationRevision===2));
+ }finally{release();await Promise.allSettled([old,next]);}
+ assert.equal(actionCalls(f),1);
 });
 await check('action power: submitted control retains ownership through its real reply',async()=>{
  const f=fixture();let release;f.hooks.activationGate=new Promise(resolve=>release=resolve);
@@ -948,6 +1155,20 @@ await check('action power: submitted control retains ownership through its real 
  release();const [first,second]=await Promise.allSettled([old,next]);
  assert.deepEqual(checkpoint,{distinct:true,oldSettled:false,controls:1});
  assert.equal(first.status,'rejected');assert.equal(second.status,'fulfilled');assert.equal(actionCalls(f),2);
+});
+await check('action power: an old scaling timeout cannot reset under a newer publication',async()=>{
+ const f=fixture();let expire;
+ f.hooks.activationGate=new Promise((_,reject)=>expire=reject);
+ const old=f.owner.setLosslessScalingEnabled(actionTarget,true),before=observeAction(old);
+ await flushActions();assert.equal(actionCalls(f),1);
+ f.authority.publish({publicationRevision:2},true);
+ assert.equal(before.done,false,'the submitted control must wait for its own reply');
+ expire(Object.assign(Error('scaling IPC timed out'),{code:'IPC_TIMEOUT',command:'lossless.ensureScaling'}));
+ await assert.rejects(old);
+ assert.equal(f.events.includes('native-timeout-reset'),false);
+ f.hooks.activationGate=undefined;
+ assert.equal((await f.owner.setLosslessScalingEnabled(actionTarget,true)).confirmed,true);
+ assert.deepEqual(f.controlWires.filter(x=>x.name==='ensureScaling').map(x=>x.wire.powerPublicationRevision),[1,2]);
 });
 await check('action power: a committed settings write is not released early or followed by another old write',async()=>{
  let release;
@@ -1142,7 +1363,13 @@ await check('explicit retry rebuilds current profile without changing XML, closi
  assert.equal(result.confirmed,true);assert.match(result.notice,/重建本次会话/);assert.equal(f.events.filter(e=>e==='native-reapply').length,1);
  assert.equal(f.files.get(file),xml);assert.equal(f.running(),true);assert.ok(!f.events.some(e=>e.startsWith('focus-target:')||e==='normal-close'));
 });
-const scriptDir=path.join(task,'Build/LS-Owner-Scripts');fs.mkdirSync(scriptDir,{recursive:true});for(const [index,script] of [...observedScripts].entries())fs.writeFileSync(path.join(scriptDir,'ls-owner-'+index+'.ps1'),script);
+if (ownerMode && task) {
+ const scriptDir = path.join(task, 'Build/LS-Owner-Scripts');
+ fs.mkdirSync(scriptDir, {recursive: true});
+ for (const [index, script] of [...observedScripts].entries()) {
+  fs.writeFileSync(path.join(scriptDir, `ls-owner-${index}.ps1`), script);
+ }
+}
 // The user's two real imports are only read here. No applications or games are launched.
 await check('shared explicit owner requests one native window refresh and reports its receipt',async()=>{
  const f=fixture();const result=await f.owner.setLosslessScalingEnabled('D:\\Games\\a.exe',true);
@@ -1202,9 +1429,10 @@ await check('missing window-refresh receipt cannot confirm the explicit request'
  const result=await f.owner.setLosslessScalingEnabled('D:/Games/a.exe',true);
  assert.equal(result.confirmed,false);assert.doesNotMatch(result.notice,/已应用/);
 });
-const actualPath=path.join(process.env.LOCALAPPDATA,'Lossless Scaling/Settings.xml'),hash=v=>crypto.createHash('sha256').update(v).digest('hex');
+const hash=v=>crypto.createHash('sha256').update(v).digest('hex');
+const actualPath=configStorm||actionPower?null:path.join(process.env.LOCALAPPDATA,'Lossless Scaling/Settings.xml');
 let realListReadOnly={available:false};
-if(!configStorm&&!actionPower&&fs.existsSync(actualPath)){
+if(actualPath&&fs.existsSync(actualPath)){
  const bytes=fs.readFileSync(actualPath),actual=profiles.parseLsProfiles(bytes.toString('utf8')),realGames=actual.filter(p=>p.path);
  if(process.argv.includes('--require-two-real-exes')){assert.equal(realGames.length,2);for(const key of ['cyberpunk2077.exe','warno.exe'])assert.ok(realGames.some(p=>profiles.lsExeKey(p.path)===key));}
  assert.equal(hash(fs.readFileSync(actualPath)),hash(bytes));realListReadOnly={available:true,path:actualPath,sha256:hash(bytes),profileCount:actual.length};
@@ -1215,10 +1443,19 @@ const report=configStorm?null:{pass:true,stage:'Lossless-Toggle-Xbox-20261022',c
 if(configStorm){
  const after=configInputs.map(p=>configPin(p.path));const changedInputs=after.filter((p,i)=>p.sha256!==configInputs[i].sha256);const failures=configReceipts.filter(r=>!r.pass).length;
  const selected={pass:failures===0&&changedInputs.length===0,selection:'original lossless owner --config-storm',cases:configReceipts.length,failures,receipts:configReceipts,source:configPin(sourcePath),inputsBefore:configInputs,inputsAfter:after,changedInputs,exactOriginalOwnerExecuted:true,realListReadOnly:{available:false,probeAttempted:false},actualProductYmccExecuted:false,actualLSControlActions:0,realSettingsWrites:0,realGameLaunches:0,scope:'inert memory fs/app/process/focus; current config transaction only'};
- fs.writeFileSync(path.join(task,'validation/LOSSLESS-CONFIG-RESULT.json'),JSON.stringify(selected,null,2));console.log(JSON.stringify({pass:selected.pass,cases:selected.cases,failures,changedInputs}));process.exitCode=selected.pass?0:1;
+ if(configStormOutput)fs.writeFileSync(configStormOutput,JSON.stringify(selected,null,2),{flag:'wx'});
+ require('esbuild').stop();
+ console.log(JSON.stringify(selected));
+ process.exitCode=selected.pass?0:1;
 }else if(actionPower){
  const failures=results.filter(r=>!r.pass).length;
  const selected={...report,pass:results.length>0&&!failures,stage:'Lossless action public power scope',failures,sourceHashes:{...report.sourceHashes,...Object.fromEntries(['src/bridge/powerLifecycleState.ts','src/bridge/losslessRuntimeState.ts'].map(name=>[name,hash(fs.readFileSync(path.join(root,name)))]))}};
- fs.writeFileSync(path.join(task,'validation/LOSSLESS-ACTION-POWER-RESULT.json'),JSON.stringify(selected,null,2));process.exitCode=selected.pass?0:1;
-}else{fs.writeFileSync(path.join(task,'validation/MAINLINE20-LOSSLESS-OWNER.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));}
+ if(actionPowerOutput)fs.writeFileSync(actionPowerOutput,JSON.stringify(selected,null,2),{flag:'wx'});
+ console.log(JSON.stringify(selected));
+ process.exitCode=selected.pass?0:1;
+}else{
+ if(task)fs.writeFileSync(path.join(task,'validation/MAINLINE20-LOSSLESS-OWNER.json'),JSON.stringify(report,null,2));
+ require('esbuild').stop();
+ console.log(JSON.stringify(report));
+}
 }

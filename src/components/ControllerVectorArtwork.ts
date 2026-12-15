@@ -1,11 +1,10 @@
 // Render declarative controller paths; input still comes from GamepadVisualizer's presenter.
-import { computed, defineComponent, Fragment, h, inject, provide, toRef, withMemo, type InjectionKey, type PropType, type Ref, type VNode } from 'vue';
+import { computed, defineComponent, Fragment, h, inject, provide, withMemo, type InjectionKey, type PropType, type ComputedRef, type VNode } from 'vue';
 import { diagramAxis, type DiagramModel, type DiagramVectorNode } from '@/bridge/controllerDeviceDiagram';
 
-const stickAxes: InjectionKey<Ref<readonly number[]>> = Symbol('controller-artwork-axes');
+const stickAxes: InjectionKey<readonly ComputedRef<number>[]> = Symbol('controller-artwork-axes');
 
-// Axis samples update only the two moving groups and their mapped-fill copies.
-// Inject the exact original axes so the fixed artwork never depends on them.
+// Share each normalized axis between the cap and its fill, independently of the other stick.
 const ControllerVectorStick = defineComponent({
   name: 'ControllerVectorStick',
   props: {
@@ -18,8 +17,8 @@ const ControllerVectorStick = defineComponent({
     const axes = inject(stickAxes)!;
     return () => {
       const node = props.node;
-      const x = diagramAxis(axes.value[node.stick! * 2]);
-      const y = diagramAxis(axes.value[node.stick! * 2 + 1]);
+      const x = axes[node.stick! * 2].value;
+      const y = axes[node.stick! * 2 + 1].value;
       const attrs = { ...props.vectorAttrs, transform: `translate(${x * node.travel![0]} ${-y * node.travel![1]})` };
       if (!props.fillLayer) {
         attrs['class'] = Math.hypot(x, y) > .002 ? 'stick-cap' : 'stick-neutral';
@@ -40,7 +39,7 @@ export default defineComponent({
     axes: { type: Array as PropType<readonly number[]>, required: true },
   },
   setup(props) {
-    provide(stickAxes, toRef(props, 'axes'));
+    provide(stickAxes, [0, 1, 2, 3].map(index => computed(() => diagramAxis(props.axes[index]))));
     // Reuse unchanged SVG nodes: an axis sample only rebuilds its moving caps.
     // Keep child VNodes in the memo so nested Deck stick fills still update.
     const nodeCaches = new WeakMap<DiagramVectorNode, VNode[]>();

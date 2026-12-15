@@ -1,4 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0-windows10.0.19041.0</TargetFramework><UseWPF>true</UseWPF><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors><PlatformTarget>x64</PlatformTarget></PropertyGroup>
- <ItemGroup><Reference Include="Mono.Cecil"><HintPath Condition="'$(YMCC_FAN_FIXTURE_CECIL_PATH)' != ''">$(YMCC_FAN_FIXTURE_CECIL_PATH)</HintPath><HintPath Condition="'$(YMCC_FAN_FIXTURE_CECIL_PATH)' == ''">$(UserProfile)/.nuget/packages/microsoft.net.illink.tasks/10.0.11/tools/net/Mono.Cecil.dll</HintPath></Reference></ItemGroup>
+ <PropertyGroup>
+  <RestoreConfigFile Condition="'$(RestoreConfigFile)' == ''">$(MSBuildThisFileDirectory)..\SharpDxCallbackSelfTest\NuGet.Config</RestoreConfigFile>
+ </PropertyGroup>
+ <ItemGroup>
+  <Reference Include="Mono.Cecil" Condition="'$(YMCC_FAN_FIXTURE_CECIL_PATH)' != ''">
+   <HintPath>$(YMCC_FAN_FIXTURE_CECIL_PATH)</HintPath>
+  </Reference>
+ </ItemGroup>
+ <Target Name="RequireFixtureCecil" BeforeTargets="ResolveAssemblyReferences">
+  <Error Code="YMCCCECIL001" Condition="'$(YMCC_FAN_FIXTURE_CECIL_PATH)' == '' Or !Exists('$(YMCC_FAN_FIXTURE_CECIL_PATH)')" Text="Use Run-SelfTest.ps1 to resolve the verified Mono.Cecil dependency." />
+ </Target>
 </Project>

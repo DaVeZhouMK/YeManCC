@@ -14,7 +14,7 @@ export function prepareTouchProfilesNative({out,main,slice,groups}){
    if(!dependency)throw Error('Missing quoted touch dependency '+match[1]+' in '+relative);visit(dependency);
   }
  };
- for(const file of ['native/settings_baseline.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/controller_persona.h','native/boot_mode_shortcuts.h','native/screen_touchpad_profile_store.h','native/boot_mode_preferences.h','native/sleep_power_revocation.h'])visit(path.join(repo,file));
+ for(const file of ['native/settings_baseline.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/controller_persona.h','native/boot_mode_shortcuts.h','native/screen_touchpad_profile_store.h','native/boot_mode_preferences.h','native/sleep_power_revocation.h',...(groups.some(body=>body.includes('GamepadSerialEvent::'))?['native/gyro_telemetry_record.h']:[])])visit(path.join(repo,file));
  for(const [file,bytes]of seen){const target=path.join(root,path.relative(repo,file));fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,bytes,{flag:'wx'});}
  const timeoutDeclaration='class SettingsLockTimeout : public std::runtime_error {';
  const guardBody=slice(main.includes(timeoutDeclaration)?timeoutDeclaration:'class SettingsFileGuard {','// Defined beside the effective input consumer.');

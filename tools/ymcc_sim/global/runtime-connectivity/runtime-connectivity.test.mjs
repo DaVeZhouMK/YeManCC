@@ -1,20 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { promises as fs } from "node:fs";
+import { promises as fs, lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import { fileURLToPath } from "node:url";
-import { compareRuntimeCompatibility, runRuntimeConnectivityRegressions } from "./runtime-connectivity.mjs";
+import { compareRuntimeCompatibility, runRuntimeConnectivityRegressions, runtimeJobEnvironment } from "./runtime-connectivity.mjs";
+import { createFixtureCaseScratch, displayOwnerDirectory } from "../../../boot_modes_fixture/harness.mjs";
+import { simulationCorePath } from "../release-host-environment.mjs";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-const temporaryParent = path.resolve(os.tmpdir());
+const temporaryParent = simulationCorePath("Workspace");
 async function isolated(action) {
-  const root = await fs.mkdtemp(path.join(temporaryParent, "ymcc-runtime-contract-"));
+  const { root, remove } = createFixtureCaseScratch(temporaryParent);
   try { return await action(root); }
-  finally {
-    const resolved = path.resolve(root), relative = path.relative(temporaryParent, resolved);
-    assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative) && path.basename(resolved).startsWith("ymcc-runtime-contract-"));
-    await fs.rm(resolved, { recursive: true, force: true });
-  }
+  finally { remove(); }
 }
 const identity = { assemblyName: "Example", assemblyIdentity: "Example, Version=1.0.0.0", sha256: "a".repeat(64), moduleVersionId: "00000000-0000-0000-0000-000000000001", bytes: 10 };
 function compatible() { return { schemaVersion: 1, runtimeId: "test-candidate", coreIdentity: { ...identity }, requiredInterfaces: ["required(real,input)"], shared: [{ file: "Example.dll", identity: { ...identity } }] }; }
@@ -62,3 +59,28 @@ test("source tree output and unbounded timeouts are refused before execution", a
   await assert.rejects(runRuntimeConnectivityRegressions({ repoRoot, evidenceDir: path.join(repoRoot, "must-not-create") }), error => error.code === "EVIDENCE_MUST_BE_OUTSIDE_REPOSITORY");
   await assert.rejects(runRuntimeConnectivityRegressions({ repoRoot, evidenceDir: path.join(temporaryParent, "must-not-create"), timeoutMs: 0 }), error => error.code === "BOUNDED_TIMEOUT_REQUIRED");
 });
+test("outside output and redirected ancestors are rejected before execution", async () => isolated(async root => {
+  await assert.rejects(runRuntimeConnectivityRegressions({ repoRoot, evidenceDir: `D:/never-create-${path.basename(root)}` }), /inside G:/);
+  const target = path.join(root, "target"), alias = path.join(root, "alias");
+  await fs.mkdir(target);
+  await fs.symlink(target, alias, "junction");
+  const identity = lstatSync(alias, { bigint: true });
+  try {
+    await assert.rejects(runRuntimeConnectivityRegressions({ repoRoot, evidenceDir: path.join(alias, "out") }), /ordinary directories/);
+    assert.deepEqual(await fs.readdir(target), []);
+  } finally {
+    displayOwnerDirectory(path.dirname(alias));
+    const current = lstatSync(alias, { bigint: true });
+    assert(current.isSymbolicLink() && current.dev === identity.dev && current.ino === identity.ino && current.birthtimeNs === identity.birthtimeNs);
+    assert.equal(path.relative(target, realpathSync.native(alias)), "");
+    await fs.unlink(alias);
+  }
+}));
+test("runtime child home, cache and temp stay under the owned evidence root", async () => isolated(root => {
+  const variables = ["DOTNET_CLI_HOME", "NUGET_PACKAGES", "NUGET_HTTP_CACHE_PATH", "NUGET_PLUGINS_CACHE_PATH", "NUGET_SCRATCH", "PSModuleAnalysisCachePath"];
+  const inherited = Object.fromEntries([...variables, "TEMP", "TMP", "TMPDIR", "NODE_V8_COVERAGE"].map(key => [key.toLowerCase(), "D:/unsafe"]));
+  const env = runtimeJobEnvironment(root, inherited);
+  for (const key of variables) assert.equal(path.dirname(env[key]), root);
+  for (const key of ["TEMP", "TMP", "TMPDIR", "ESBUILD_TEMP_DIR"]) assert.equal(env[key], root);
+  assert(!Object.values(env).includes("D:/unsafe"));
+}));

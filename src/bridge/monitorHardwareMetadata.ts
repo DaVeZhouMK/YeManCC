@@ -1,16 +1,28 @@
 import { invoke, isNativeRuntime } from './ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 
 export function createMonitorCpuNameSource(deps: {
   current: () => string | undefined;
   watch: (listener: () => void) => () => void;
-  read: () => Promise<unknown>;
+  read: (signal: AbortSignal) => Promise<unknown>;
 }) {
   const listeners = new Set<{ listener: (name: string) => void; sent: boolean }>();
-  let name = '', attempted: string | undefined, reading = false, subscribing = false, off: (() => void) | undefined;
+  let name = '', attempted: string | undefined, subscribing = false, off: (() => void) | undefined;
+  let reading: { key: string; controller: AbortController } | undefined;
+  function retireRead() {
+    const retired = reading;
+    reading = undefined;
+    retired?.controller.abort();
+  }
   function reconcile() {
     if (!listeners.size) return;
-    const key = deps.current();
+    let key = deps.current();
+    if (reading && reading.key !== key) {
+      retireRead();
+      // Abort listeners can advance power or release demand synchronously.
+      if (!listeners.size) return;
+      key = deps.current();
+    }
     if (!key) return;
     if (name) {
       for (const slot of [...listeners]) {
@@ -23,13 +35,19 @@ export function createMonitorCpuNameSource(deps: {
     }
     if (reading || attempted === key) return;
     attempted = key;
-    reading = true;
+    const request = { key, controller: new AbortController() };
+    reading = request;
     void (async () => {
       try {
-        const value = await deps.read();
-        if (listeners.size && deps.current() === key && typeof value === 'string') name = value.trim();
+        const value = await deps.read(request.controller.signal);
+        if (reading === request && deps.current() === key && typeof value === 'string') name = value.trim();
       } catch { /* optional display label */ }
-      finally { reading = false; reconcile(); }
+      finally {
+        if (reading === request) {
+          reading = undefined;
+          reconcile();
+        }
+      }
     })();
   }
   return (listener: (name: string) => void) => {
@@ -47,6 +65,7 @@ export function createMonitorCpuNameSource(deps: {
     return () => {
       if (!listeners.delete(slot) || listeners.size) return;
       const stop = off; off = undefined; attempted = undefined;
+      retireRead();
       stop?.();
     };
   };
@@ -54,11 +73,30 @@ export function createMonitorCpuNameSource(deps: {
 
 const subscribeNativeMonitorCpuName = createMonitorCpuNameSource({
   current() {
-    const power = getSharedPowerLifecycle();
-    return power?.known === true && !power.scopeReadbackPending ? sharedPowerOperationKey(power) : undefined;
+    const permit = captureSharedPowerPublicationPermit();
+    return permit ? `${permit.operationKey}:${permit.wire.powerPublicationRevision}` : undefined;
   },
-  watch: listener => onSharedPowerLifecycle(listener, { observeSuspendSerial: true, observeNotificationSequence: true }),
-  read: async () => (await invoke<{ cpuName?: string } | null>('sys.info', {}, { timeoutMs: 3000 }))?.cpuName,
+  watch: listener => onSharedPowerLifecycle(listener, {
+    observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true,
+  }),
+  async read(signal) {
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit) return;
+    const { powerScope, powerPublicationRevision } = permit.wire;
+    const value = await invoke<{ cpuName?: string } | null>('sys.info', {}, { timeoutMs: 3000, signal });
+    if (!value?.cpuName || signal.aborted || !permit.current()) return;
+
+    // The Native ingress gate may have closed before its WebView broadcast.
+    const accept = beginSharedPowerLifecycleReadback();
+    const fact = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, { timeoutMs: 3000, signal });
+    if (signal.aborted || !permit.current()) return;
+    accept(fact);
+    const confirmedScope = sharedPowerWriteScope(fact);
+    if (!permit.current() || fact?.known !== true || fact.scopeReadbackPending ||
+        fact.publicationRevision !== powerPublicationRevision ||
+        !confirmedScope?.every((value, index) => value === powerScope[index])) return;
+    return value.cpuName;
+  },
 });
 
 export const subscribeMonitorCpuName = (listener: (name: string) => void) =>

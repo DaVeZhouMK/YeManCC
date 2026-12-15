@@ -1,4 +1,5 @@
 import { invoke } from './ipc';
+import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 export interface GameRulesSnapshot {
   blacklist: string[];
@@ -53,12 +54,16 @@ export async function editGameRule(
   rule: string,
   present: boolean,
   baseline: GameRulesSnapshot,
+  permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>,
 ): Promise<GameRuleEditResult> {
+  const expired = () => new Error('电源状态已变化，请重新编辑游戏名单。');
+  if (!permit.current()) throw expired();
   const expected = { blacklist: baseline.blacklist.includes(rule), whitelist: baseline.whitelist.includes(rule) };
   const result = await invoke<Partial<GameRulesSnapshot> & { ok?: boolean; changed?: boolean; conflict?: boolean; error?: string }>(
     'game.rules.set',
-    { edit: { kind, rule, present, expected } },
+    { edit: { kind, rule, present, expected }, ...permit.wire },
   );
+  if (!permit.current()) throw expired();
   if (result?.ok === false && result.conflict === true) return { status: 'conflict', snapshot: normalizeSnapshot(result) };
   if (result?.ok !== true || result.conflict === true || typeof result.changed !== 'boolean') {
     throw new Error(result?.error || '名单保存未确认');

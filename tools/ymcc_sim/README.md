@@ -158,7 +158,7 @@ tools\ymcc_sim\ymcc_sim.ps1 -Domain sleep -Mode sleeptypes
 
 ## 证据
 
-每次运行写一份 JSON（默认 `%LOCALAPPDATA%\YeManCC\sim-evidence\`，可用 `-EvidenceDir` 改）：
+每次留档写一份 JSON。旧版域的共享默认目录为 `G:\YeManCC-Work\Testing\YMCC\Evidence\LegacySimulator`；可用 `-EvidenceDir` 指定工作区内的普通目录：
 
 - `ymcc-sim-doctor-*.json`、`sleep-sim-*.json`、`gamepad-sim-*.json`、`full-sim-*.json`；
 - 内含：工具自身身份（路径/字节/SHA256/版本，可解析回盘上文件）、Host 身份、逐步 HTTP 记录、

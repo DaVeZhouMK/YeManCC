@@ -5,5 +5,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources><NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
-  <ItemGroup><Reference Include="Mono.Cecil"><HintPath>$(UserProfile)/.nuget/packages/microsoft.net.illink.tasks/10.0.11/tools/net/Mono.Cecil.dll</HintPath></Reference></ItemGroup>
+  <ItemGroup><Reference Include="Mono.Cecil"><HintPath>$(CecilPath)</HintPath></Reference></ItemGroup>
+  <Target Name="RequireExplicitCecil" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(CecilPath)' == '' Or !Exists('$(CecilPath)')" Text="Specify the reviewed Mono.Cecil.dll with -p:CecilPath." />
+  </Target>
 </Project>

@@ -3,7 +3,7 @@
 from pathlib import Path
 import hashlib,json,os,re,subprocess,sys,time
 CASES=["schedule-pool-exit-diag-active","schedule-pool-exit-diag-abandoned","schedule-pool-exit-diag-refusal-retry","schedule-pool-exit-crt-all-worker-handles","schedule-pool-exit-crt-first-direct","schedule-pool-exit-crt-empty-refusal-stop","schedule-pool-exit-crt-never-started-stop","schedule-pool-exit-crt-partial-wake","schedule-pool-exit-crt-partial-stop","schedule-pool-exit-crt-repeat-wake","schedule-pool-exit-crt-off-reenable","schedule-pool-exit-crt-tls-isolation","schedule-pool-exit-trace-format","schedule-pool-exit-trace-contention","schedule-pool-exit-timeout-retains","schedule-pool-exit-partial-actual-join","schedule-pool-exit-finite-complete","schedule-pool-exit-no-trace","schedule-pool-exit-infinite","schedule-pool-exit-idle-trace","schedule-pool-exit-empty-join",'schedule-pool-cold-off-reenable','schedule-pool-normal', 'schedule-pool-reserve-failure', 'schedule-pool-first-thread-failure', 'schedule-pool-partial-thread-failure', 'schedule-pool-partial-stop', 'schedule-pool-one-worker', 'schedule-pool-sixteen-workers', 'schedule-pool-worker-exception', 'schedule-pool-stop-drops-pending','schedule-admission-off-reenable','schedule-original', 'schedule-admission-normal', 'schedule-admission-queue-allocation', 'schedule-admission-queue-allocation-log-failure', 'schedule-admission-unavailable', 'schedule-admission-worker-log-failure', 'schedule-admission-worker-scan-failure', 'schedule-admission-stale-before-worker']
-def prepare(project,out,case):
+def prepare(project,out,case,*,shared_json=False):
     if case not in CASES:raise ValueError('unknown exact schedule scenario')
     out.mkdir(parents=True,exist_ok=True)
     inputs=['native/main.cpp','native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','tools/fixtures/sleep_residency/static_wake_schedule_admission.py','tools/sleep_residency_evidence_selftest.py','tools/fixtures/sleep_residency/output_scope.py','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','deps/json/json.hpp']
@@ -74,8 +74,15 @@ def prepare(project,out,case):
         save('static_crt_prelude.h','#ifndef YMCC_STATIC_CRT_PRELUDE\n#define YMCC_STATIC_CRT_PRELUDE 1\n#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#include <windows.h>\n#include \"static_wake_pool_crt_harness.inc\"\n#endif\n')
         copy_source('tools/fixtures/sleep_residency/static_wake_pool_crt_harness.inc')
 
-    for relative in ['native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','deps/json/json.hpp',*power_headers]:
+    for relative in ['native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc',*power_headers]:
         copy_source(relative)
+    header=project/'deps/json/json.hpp'
+    if shared_json:
+        if header.resolve(strict=True)!=header or not header.is_file():
+            raise RuntimeError('STATIC_SCHEDULE_JSON_REDIRECTED')
+        read_source('deps/json/json.hpp')
+    else:
+        copy_source('deps/json/json.hpp')
     code=r"""
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -118,8 +125,14 @@ int main(int argc,char** argv){
     if actual_exit and function_text('traceLogTry',True):code='#define YMCC_STATIC_WAKE_HAS_TRACE_TRY 1\n'+code
     if actual_crt:code='#define YMCC_STATIC_WAKE_REAL_CRT 1\n'+code.replace('#include <windows.h>','#include \"static_crt_prelude.h\"')
     if actual_diag:code='#define YMCC_STATIC_WAKE_REAL_DIAGNOSTIC 1\n'+code.replace('#include "static_wake_schedule_harness.inc"','#include "input_host_diagnostic_dispatch.h"\n#include "static_wake_schedule_harness.inc"')
+    if shared_json:
+        code=code.replace('#include "json.hpp"',f'#include "{header.as_posix()}"')
     save('static_schedule.cpp',code)
-    binding={'status':'PREPARED_NOT_RUN','scenario':case,'completeOriginalPoolSubmit':pool,'poolSha256':hashlib.sha256(pool.encode()).hexdigest(),'poolStartPort':'Warmed existing pool only;counted inert poolStartLocked. No thread creation or cold pool startup proof. Actual mutex/deque/condition-variable/push run.','clockMessagesScanAndJournal':'Original existing static schedule harness ports;no real query,device or OS sleep','sourceInputs':[{'relative':p,**(consumed[p] if p in consumed else pin(project/p))} for p in inputs],'generated':[pin(out/n) for n in ['production_static_schedule_pool.inc','static_schedule.cpp','sleep_static_wake_schedule.h','sleep_static_wake_schedule_native.inc','static_wake_schedule_harness.inc','json.hpp']]}
+    binding={'status':'PREPARED_NOT_RUN','scenario':case,'completeOriginalPoolSubmit':pool,'poolSha256':hashlib.sha256(pool.encode()).hexdigest(),'poolStartPort':'Warmed existing pool only;counted inert poolStartLocked. No thread creation or cold pool startup proof. Actual mutex/deque/condition-variable/push run.','clockMessagesScanAndJournal':'Original existing static schedule harness ports;no real query,device or OS sleep','sourceInputs':[{'relative':p,**(consumed[p] if p in consumed else pin(project/p))} for p in inputs],'generated':[pin(out/n) for n in ['production_static_schedule_pool.inc','static_schedule.cpp','sleep_static_wake_schedule.h','sleep_static_wake_schedule_native.inc','static_wake_schedule_harness.inc']]}
+    if shared_json:
+        binding['sharedJsonHeader']=consumed['deps/json/json.hpp']
+    else:
+        binding['generated'].append(pin(out/'json.hpp'))
     binding['generated'] += [pin(out/Path(p).name) for p in power_headers]
     if cold:
         binding['poolStartPort']='Actual original poolStartLocked/std::vector/std::thread workers. Diagnostic startup/close and thread role are inert counted terminals;join boundary uses exact owned native_handle wait and real join.'
@@ -135,8 +148,17 @@ int main(int argc,char** argv){
         binding['generated'] += [pin(out/n) for n in ['production_static_pool_try.inc','input_host_diagnostic_dispatch.h','input_host_diagnostic_runtime.h']]
     save('static-schedule-binding.json',json.dumps(binding,ensure_ascii=False,indent=2)+'\n')
     return binding
-def run(project,out,case,prepare_only,cleanup_build_files):
-    started=time.perf_counter();binding=prepare(project,out,case)
+def verify_json_dependency(out,header):
+    dependencies=json.loads((out/'dependencies.json').read_text(encoding='utf-8-sig'))
+    included=[Path(name) for name in dependencies['Data']['Includes'] if Path(name).name.lower()=='json.hpp']
+    expected=Path(header['path'])
+    if (included!=[expected] or expected.resolve(strict=True)!=expected or
+            hashlib.sha256(expected.read_bytes()).hexdigest()!=header['sha256']):
+        raise RuntimeError('STATIC_SCHEDULE_JSON_DEPENDENCY_MISMATCH')
+
+def run(project,out,case,prepare_only,cleanup_build_files,release_linked_object):
+    shared=not prepare_only and project==Path('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC')
+    started=time.perf_counter();binding=prepare(project,out,case,shared_json=shared)
     if prepare_only:
         print(json.dumps({'status':'PREPARED_NOT_RUN','source':str(out/'static_schedule.cpp'),'scenario':case}));return 0
     vcvars=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
@@ -147,7 +169,8 @@ def run(project,out,case,prepare_only,cleanup_build_files):
     compile_run=subprocess.run([os.environ.get('COMSPEC','cmd.exe'),'/d','/c',str(batch)],cwd=out,capture_output=True,timeout=90)
     for name,b in [('compile.stdout.raw',compile_run.stdout),('compile.stderr.raw',compile_run.stderr)]:
         with (out/name).open('xb') as f:f.write(b)
-    def save_receipt(phase,run_exit):
+    linked=None
+    def save_receipt(phase,run_exit,assertion_failure=None,cleanup_error=None):
         drift=[]
         for row in binding['sourceInputs']:
             try:actual=hashlib.sha256(Path(row['path']).read_bytes()).hexdigest()
@@ -156,7 +179,11 @@ def run(project,out,case,prepare_only,cleanup_build_files):
                 drift.append({'path':row['relative'],'before':row['sha256'],'after':actual})
         passed=phase=='run' and run_exit==0 and not drift
         receipt={'status':'passed' if passed else 'failed','phase':phase,'componentScope':'static-wake-schedule','scenario':case,'compileExit':compile_run.returncode,'runExit':run_exit,'sourceIdentityStable':not drift,'sourceDrift':drift,'sourceInputs':binding['sourceInputs'],'selection':{'exactOneScheduleCase':phase=='run','otherResidencyGroupsExecuted':False},'realSleepTriggered':False,'hardwareCalls':0,'elapsedMs':(time.perf_counter()-started)*1000}
-        if phase=='run':cleanup_build_files(receipt,'static_schedule')
+        if assertion_failure is not None:
+            receipt['behaviorAssertionFailure'] = assertion_failure
+        if cleanup_error is not None:
+            receipt['buildCleanupError']=str(cleanup_error)
+        cleanup_build_files(receipt, 'static_schedule',linked)
         with (out/'receipt.json').open('x',encoding='utf-8') as f:json.dump(receipt,f,ensure_ascii=False,indent=2)
         return receipt
     def diagnostics(stage,*streams):
@@ -167,10 +194,30 @@ def run(project,out,case,prepare_only,cleanup_build_files):
         save_receipt('compile',None)
         diagnostics(f'compiler exit {compile_run.returncode}',compile_run.stdout,compile_run.stderr)
         return compile_run.returncode
+    try:
+        linked=release_linked_object('static_schedule')
+    except (OSError,RuntimeError) as error:
+        save_receipt('link-cleanup',None,cleanup_error=error)
+        raise
+    if shared:
+        try:
+            verify_json_dependency(out,binding['sharedJsonHeader'])
+        except (KeyError,ValueError,TypeError,RuntimeError,OSError):
+            save_receipt('dependency',None)
+            raise
     execution=subprocess.run([str(out/'static_schedule.exe'),case],cwd=out,capture_output=True,timeout=15)
     for name,b in [('native.stdout.raw',execution.stdout),('native.stderr.raw',execution.stderr)]:
         with (out/name).open('xb') as f:f.write(b)
-    receipt=save_receipt('run',execution.returncode)
+    assertion_failure = None
+    if execution.returncode == 1:
+        try:
+            failure = json.loads(execution.stdout)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            failure = None
+        if (isinstance(failure, dict) and failure.get('scenario') == case and
+                isinstance(failure.get('failed'), str) and failure['failed'].strip()):
+            assertion_failure = failure['failed']
+    receipt=save_receipt('run',execution.returncode,assertion_failure)
     if receipt['sourceDrift']:
         print('static-wake-schedule source changed: '+', '.join(row['path'] for row in receipt['sourceDrift']),file=sys.stderr)
     if execution.returncode:

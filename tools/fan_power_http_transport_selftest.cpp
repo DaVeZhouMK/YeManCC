@@ -187,7 +187,7 @@ int legacyMain(int argc,char** argv){
   FanHttpPowerAdmission capture;capture.resume=true;
   if(!capture.captureCurrent())throw std::runtime_error("fixture admission");
   std::uint64_t intentRevision=0;if(!fanResumeActivityRevision(intentRevision))return false;
-  const auto ticket=g_fanResumeRequestOwner.offer(1,fanResumeRequestPowerStamp(capture.power),start,manual,intentRevision,capture.writeRevision);
+  const auto ticket=g_fanResumeRequestOwner.offer(1,fanResumeRequestPowerStamp(capture),start,manual,intentRevision,capture.writeRevision);
   if(!ticket)return false;
   const auto view=g_fanResumeRequestOwner.snapshot(ticket);
   const auto key=g_fanResumeRequestOwner.requestKey(ticket);
@@ -198,10 +198,10 @@ int legacyMain(int argc,char** argv){
   (void)invoke(GetTickCount64()-14900);
  }else if(mode=="f5-queue-expired"){
   FanHttpPowerAdmission capture;capture.resume=true;if(!capture.captureCurrent())return 8;
-  const auto ticket=g_fanResumeRequestOwner.offer(1,fanResumeRequestPowerStamp(capture.power),GetTickCount64()-14999,0,static_cast<std::uint64_t>(g_fanActivity.revision),capture.writeRevision);
+  const auto ticket=g_fanResumeRequestOwner.offer(1,fanResumeRequestPowerStamp(capture),GetTickCount64()-14999,0,static_cast<std::uint64_t>(g_fanActivity.revision),capture.writeRevision);
   Sleep(30);fanHostEmergencyResume(1,ticket);++sharedNotification;++sharedPublication;
   FanHttpPowerAdmission fresh;fresh.resume=true;fresh.captureCurrent();
-  reopened=!!g_fanResumeRequestOwner.offer(1,fanResumeRequestPowerStamp(fresh.power),GetTickCount64(),0,static_cast<std::uint64_t>(g_fanActivity.revision),fresh.writeRevision);
+  reopened=!!g_fanResumeRequestOwner.offer(1,fanResumeRequestPowerStamp(fresh),GetTickCount64(),0,static_cast<std::uint64_t>(g_fanActivity.revision),fresh.writeRevision);
  }else if(mode=="f5-ready-unknown"){
   (void)invoke(GetTickCount64());fixtureCase="f5-observe-only-successor";(void)invoke(GetTickCount64());
  }else if(mode=="f5-three-slots"){
@@ -218,7 +218,7 @@ int legacyMain(int argc,char** argv){
    if(fresh.captureCurrent()){
     std::uint64_t intent=0;
     if(fanResumeActivityRevision(intent)){
-     const auto ticket=g_fanResumeRequestOwner.offer(1,fanResumeRequestPowerStamp(fresh.power),GetTickCount64(),++g_fanResumeManualOperation,intent,fresh.writeRevision);
+     const auto ticket=g_fanResumeRequestOwner.offer(1,fanResumeRequestPowerStamp(fresh),GetTickCount64(),++g_fanResumeManualOperation,intent,fresh.writeRevision);
      if(ticket)fanHostEmergencyResume(1,ticket);
     }
    }

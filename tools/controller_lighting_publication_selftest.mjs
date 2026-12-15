@@ -147,4 +147,29 @@ for (const startup of ['current','changed','unknown','deactivated']) {
   assert.equal(await pending,false);
   assert.equal(c.feedbackSaveIssue.value,'unchanged');
 }
-console.log('CONTROLLER_LIGHTING_PUBLICATION_OK cases=12 ports=memory');
+{
+  const {c}=setup();
+  c.feedbackLoaded.value=false;
+  c.feedbackLoadFailed={value:false};
+  c.DEFAULT_FEEDBACK={vibrationStrength:70};
+  c.clampInt=value=>value;
+  c.readLighting=value=>value;
+  const reads=[];
+  c.loadScopedSettings=scope=>{const reply=deferred();reads.push({scope,...reply});return reply.promise;};
+  vm.runInNewContext(transformSync(slice('async function loadFeedback(', 'async function refreshCapabilities('),{loader:'ts'}).code,c);
+  const old=c.captureSharedPowerPublicationPermit();
+  const first=c.loadFeedback(old,old.current);
+  c.power.publicationRevision++;
+  assert.throws(reads[0].scope.check,/SUPERSEDED/);
+  const fresh=c.captureSharedPowerPublicationPermit();
+  const second=c.loadFeedback(fresh,fresh.current);
+  assert.deepEqual(reads.map(read=>read.scope.powerPublicationRevision),[7,8]);
+  reads[1].resolve({gamepad:{feedback:{vibrationStrength:55,lighting:{mode:'breathing'}}}});
+  await second;
+  reads[0].resolve({gamepad:{feedback:{vibrationStrength:99,lighting:{mode:'solid'}}}});
+  await first;
+  assert.equal(c.settings.value.vibrationStrength,55);
+  assert.equal(c.settings.value.lighting.mode,'breathing');
+  assert.equal(c.feedbackLoaded.value,true);
+}
+console.log('CONTROLLER_LIGHTING_PUBLICATION_OK cases=13 ports=memory');

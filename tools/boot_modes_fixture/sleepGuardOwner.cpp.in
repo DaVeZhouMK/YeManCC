@@ -42,7 +42,11 @@ static std::string g_sgMode="custom";
 static std::atomic<bool> g_sgFactMonitorEnabled{false},g_sleepRecoveryAutoEnabled{false};
 static struct {bool isolated=false;} g_aiFanMockSession;
 enum class SgRetryKind{None,SleepTimeout,UnexpectedWake};
-static struct {SgRetryKind retryKind=SgRetryKind::UnexpectedWake;} g_sgTask;
+static struct {SgRetryKind retryKind=SgRetryKind::UnexpectedWake;bool unexpectedWakeConsumed=false;} g_sgTask;
+static std::atomic<ULONGLONG> g_sgResleepEnabledAfter{0},g_sgObservedNonUserWakeFileTime{0};
+static ULONGLONG g_sgIgnoredEarlyWakeFileTime=0,fixtureFileTime=500;
+static bool g_sgNonUserWakeObserved=false;
+static ULONGLONG sgNowFileTime(){return fixtureFileTime;}
 static bool g_sgRetryInProgress=true;
 static std::string stage,change;
 static bool changed=false;
@@ -86,17 +90,22 @@ static bool ymSettingsWriteSection(const char* name,const json& value,const std:
 }
 static void effect(const std::string& name){effects.push_back(name);boundary(name);}
 static void sgSleepTimeoutStop(const char* why){effect(std::string(why)=="guard-disabled"?"guard-timeout-stop":"timeout-stop");}
-static void sgCancelEntryFailureRetry(const char* why,SgRetryKind only=SgRetryKind::None){effect(std::string(why)=="guard-disabled"?"guard-timeout-cancel":only==SgRetryKind::SleepTimeout?"timeout-cancel":"entry-cancel");}
+static void sgCancelEntryFailureRetry(const char* why,SgRetryKind only=SgRetryKind::None,bool deferred=false){
+ if(only==SgRetryKind::UnexpectedWake){
+  if(!deferred||g_sgNonUserWakeObserved||g_sgObservedNonUserWakeFileTime.load()||g_sgTask.unexpectedWakeConsumed)
+   throw std::runtime_error("Resleep disable did not retire evidence or defer game recovery");
+  effect("wake-cancel");return;
+ }
+ effect(std::string(why)=="guard-disabled"?"guard-timeout-cancel":only==SgRetryKind::SleepTimeout?"timeout-cancel":"entry-cancel");
+}
 static void sgAbnormalStopAsync(){effect("entry-stop");}
 static ULONGLONG g_entryFailureDisplayOnFileTime=0,g_entryFailureDisplayOffFileTime=0;
 static void sgStopMonitorEntryFailureTimer(const char*){effect("entry-monitor-stop");}
-static void sgFinishResumeClassification(const char*){effect("classification-finish");}
+static void sgFinishResumeClassification(const char* why){effect(std::string(why)=="classification-settings-disabled"?"classification-settings-disabled":"classification-finish");}
 static ULONGLONG currentPowerGeneration(){return 41;}
 static bool sgResumeClassificationHeld(ULONGLONG){return false;}
 static bool sgSleepTimeoutObservationHeld(ULONGLONG){return false;}
 static void sgSleepActivityEnd(const char*,int,int){effect("activity-end");}
-static void sgClearUnexpectedWake(const char*,bool){effect("wake-clear");}
-static void sgAbortSleepIntent(const char*, ULONGLONG){effect("wake-abort");}
 static bool sgAutomaticClassicSleepPending(){return false;}
 static bool sgModernStandbyRepairSupported(){return true;}
 static bool sgWriteFileAtomic(const std::wstring& file,const std::string& content){if(file!=SG_DIR+L"\\Enable.txt"||(content!="0"&&content!="1"))throw std::runtime_error("Unexpected compatibility mirror write");++mirrorWrites;mirrorContent=content;if(mirrorDuringWrite)mirrorDuringWrite();effects.push_back("mirror");if(stage=="mirror")mirrorMutationDeferred=true;return !failMirror;}
@@ -114,6 +123,8 @@ static void ipc_on(const std::string& name,std::function<json(const json&)> call
 static void need(bool value,const std::string& message){if(!value)throw std::runtime_error(message);}
 static json patch(bool enable){return {{"mode",enable?"custom":"off"},{"pauseGameOnSleep",enable},{"retryOnEntryFailure",enable},{"retryOnSleepTimeout",enable},{"retryOnNonUserWake",enable}};}
 static void reset(const json& defaults,const json& wire,bool enable){
+ fixtureFileTime=500;g_sgResleepEnabledAfter=0;g_sgObservedNonUserWakeFileTime=400;
+ g_sgNonUserWakeObserved=g_sgTask.unexpectedWakeConsumed=true;
  document=defaults;document["input"]=wire.at("expectedBootContext").at("input");document["extensions"]=wire.at("expectedBootContext").at("extensions");
  g_guardEnabled=g_sgPauseResume=g_sgRetryEntryFailure=g_sgRetrySleepTimeout=g_sgResleepEnabled=!enable;g_sgMode=enable?"off":"custom";document["sleep"].update(patch(!enable));
  g_sgFactMonitorEnabled=false;g_sleepRecoveryAutoEnabled=false;document["sleep"]["factMonitorEnabled"]=false;document["sleep"]["wakePasswordEnabled"]=false;document["sleep"]["autoWakeRecovery"]=false;
@@ -125,7 +136,7 @@ int main(int argc,char** argv){
  try{
   need(argc==5,"defaults, wire, selection and raw required");json defaults,wire;std::ifstream(argv[1])>>defaults;std::ifstream(argv[2])>>wire;const bool before=std::string(argv[3])=="before",mutexOnly=std::string(argv[3])=="mutex",exitOnly=std::string(argv[3])=="exit",exitNegative=std::string(argv[3])=="exit-negative",mirrorOnly=std::string(argv[3])=="mirror",mirrorNegative=std::string(argv[3])=="mirror-negative";registerSleepGuard();if(exitNegative)registerSleepGuardWithoutExit();std::ofstream raw(argv[4],std::ios::app);
   const std::vector<std::string> enableStages={"dispatch","mutex","section-read","save-prepare","save-return","publication-read","timeout-stop","entry-stop","mirror"};
-  const std::vector<std::string> disableStages={"dispatch","mutex","section-read","save-prepare","save-return","publication-read","timeout-stop","timeout-cancel","entry-stop","entry-cancel","activity-end","guard-timeout-stop","guard-timeout-cancel","wake-clear","wake-abort","mirror"};
+  const std::vector<std::string> disableStages={"dispatch","mutex","section-read","save-prepare","save-return","publication-read","timeout-stop","timeout-cancel","entry-stop","entry-cancel","activity-end","guard-timeout-stop","guard-timeout-cancel","wake-cancel","classification-settings-disabled","mirror"};
   for(const auto& entry:wire["modes"])for(bool enable:{true,false})for(const auto& nextStage:enable?enableStages:disableStages)for(const std::string kind:{"revision","hash","mode","result","observed","exit","ack","unrelated","current"}){
    if(mirrorOnly&&nextStage!="mirror")continue;
    if(mirrorNegative)continue;
@@ -140,7 +151,8 @@ int main(int argc,char** argv){
     if(reached)mutate();held.unlock();worker.join();onContention=nullptr;need(reached&&contentionCount==1,"Actual native mutex contention was not observed");
    }else run();
    const std::vector<std::string> late(effects.begin()+static_cast<std::ptrdiff_t>(atChange),effects.end());json row={{"mode",entry["mode"]},{"enabled",enable},{"stage",stage},{"contentionCount",contentionCount.load()},{"workerJoined",stage=="mutex"},{"kind",kind},{"allowed",allowed},{"changed",changed},{"error",error},{"reply",result},{"lateEffects",late},{"runtime",runtime()},{"runtimeAtChange",runtimeAtChange},{"ownerReads",ownerReads.load()},{"writes",writes}};raw<<row.dump()<<'\n';raw.flush();rows.push_back(row);need(changed,"Sleep guard selected boundary not reached");
-   if(allowed){need(error.empty()&&result==true&&g_guardEnabled==enable,"Current sleep guard request failed");}
+   if(allowed){need(error.empty()&&result==true&&g_guardEnabled==enable,"Current sleep guard request failed");
+    need(g_sgResleepEnabledAfter.load()==(enable?fixtureFileTime:0),"Boot resleep cutoff must match committed activation");}
    else{need(late.empty(),"expired sleep guard reached later effect");need(error=="BOOT_SLEEP_GUARD_REQUEST_EXPIRED","Expired sleep guard reply was accepted");need(runtime()==runtimeAtChange,"Expired sleep guard published later runtime state");}
   }
   if(mirrorOnly||mirrorNegative){
@@ -150,6 +162,14 @@ int main(int argc,char** argv){
    reset(defaults,wire["modes"][0],false);document["input"]["revision"]=8;bool refused=false;try{sgSyncEnableMirror(&context);}catch(const std::exception& e){refused=std::string(e.what())=="BOOT_SLEEP_GUARD_REQUEST_EXPIRED";}need(refused&&mirrorWrites==0,"Owned mirror accepted a retired context");controls.push_back({{"name","mirror-refuses-expired-context-before-write"}});
   }
   if(!before&&!mutexOnly&&!mirrorOnly&&!mirrorNegative){
+   reset(defaults,wire["modes"][0],true);
+   failSave=true;bool refusedEnable=false;
+   try{invoke(patch(true));}catch(...){refusedEnable=true;}
+   need(refusedEnable&&!g_sgResleepEnabled&&!g_sgResleepEnabledAfter.load()&&effects.empty(),"Failed enable advanced the resleep cutoff");
+   failSave=false;fixtureFileTime=600;
+   need(invoke(patch(true))==true&&g_sgResleepEnabledAfter.load()==600,"Committed activation lost the resleep cutoff");
+   fixtureFileTime=700;
+   need(invoke({{"pauseGameOnSleep",false}})==true&&g_sgResleepEnabledAfter.load()==600,"Unrelated save moved the resleep cutoff");
    for(const std::string lane:{"partial-wire","boot-wire","stale-at-ipc","save-prepare","file-replace","save-return"}){
     reset(defaults,wire["modes"][0],false);const auto prior=runtime();const auto preimage=document;auto scoped=wire["interactive"];scoped.update(patch(false));
     if(lane=="partial-wire")scoped.erase("powerScope");

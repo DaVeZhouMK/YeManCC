@@ -3,7 +3,8 @@ const root=process.cwd(),out=path.resolve(process.argv[2]);fs.mkdirSync(out,{rec
 let source=fs.readFileSync(root+'/tools/lib/continuousPerformancePreview.mjs','utf8').replace("const root=path.resolve(import.meta.dirname,'../..')",'const root='+JSON.stringify(root));
 source=source.replace("const styles=[];",`mocks.ipc="export * from './tools/fixtures/undervolt_trial/browserPorts';";
 mocks.cpuctl="export {probeUndervolt,setUndervolt} from './tools/fixtures/undervolt_trial/browserPorts';";
-mocks.previewRouter="export const useRouter=()=>({push:()=>window.__uvShowSettings(true)});";
+mocks.previewRouter="export const useRouter=()=>({push:()=>window.__uvShowSettings(true)}),isNavigationFailure=()=>false;";
+if(mocks.ccdRuntime)mocks.ccdRuntime+="\\nexport const retryCurrentCcd=async()=>{};";
 const styles=[];`);
 source=source.replace('const built=await build(',`entry+="\\nimport UvCard from './src/components/UndervoltCard.vue';import {startUndervoltRuntime,undervoltPresentationAllowed,undervoltState} from './src/bridge/undervoltRuntime';";
 const start=entry.indexOf("const dedicated=params.get('dedicated')==='1';const app="),end=entry.indexOf("app.mount('#app');",start);

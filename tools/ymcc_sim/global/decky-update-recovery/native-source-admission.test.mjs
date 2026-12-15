@@ -359,6 +359,88 @@ test('committed delivery replaces all spellings of inherited temp variables for 
  const inherited=Object.freeze({Temp:'old-temp',TMP:'old-tmp',tmp:'old-tmp-alias',tmpDir:'old-tmpdir',Path:'retained'});
  assert.deepEqual(committedDeliveryChildEnvironment(out,inherited),{Path:'retained',TEMP:out,TMP:out,TMPDIR:out});
 });
+test('ephemeral failure budget counts old archives and loose files before dispatch',async()=>{
+ const {checkFailureBudget}=await import('./committed-delivery.mjs');
+ const current=path.join(here,'hwinfo-committed-delivery-Xyz123');
+ let count=1,bytes=112*1024*1024,link=false;
+ const io={
+  readdirSync(dir){
+   if(dir===here)return [path.basename(current),'unrelated',...Array.from({length:count},(_,i)=>'hwinfo-committed-delivery-'+String(i).padStart(6,'0'))];
+   return path.basename(dir)==='run'?['compile.log']:['failure.zip','run'];
+  },
+  lstatSync(file){
+   const leaf=path.basename(file),regular=leaf==='failure.zip'||leaf==='compile.log';
+   return {isSymbolicLink:()=>link,isDirectory:()=>!regular,isFile:()=>regular,size:leaf==='compile.log'?1:bytes-1};
+  }
+ };
+ assert.deepEqual(checkFailureBudget(current,io),{runs:1,entries:3,bytes});
+ bytes++;
+ assert.throws(()=>checkFailureBudget(current,io),/BYTE_LIMIT/);
+ link=true;
+ assert.throws(()=>checkFailureBudget(current,io),/FAILURE_LINK/);
+ link=false;bytes=2;count=15;
+ assert.equal(checkFailureBudget(current,io).runs,15);
+ count++;
+ assert.throws(()=>checkFailureBudget(current,io),/RUN_LIMIT/);
+ count=1;
+ const crowded={...io,readdirSync:dir=>dir===here?io.readdirSync(dir):Array(2049).fill('file')};
+ assert.throws(()=>checkFailureBudget(current,crowded),/ENTRY_LIMIT/);
+ const {checkScratchBudget}=await import('../../../fixtures/fixture_failure_budget.mjs');
+ const boot=path.join(here,'hwinfo-boot-Xyz123');
+ for(const full of ['boot','committed-delivery']){
+  const siblings=Array.from({length:16},(_,i)=>'hwinfo-'+full+'-'+String(i).padStart(6,'0'));
+  siblings.push(full==='boot'?'hwinfo-committed-delivery-Old123':'hwinfo-boot-Old123');
+  const mixed={...io,readdirSync:dir=>dir===here?[path.basename(boot),path.basename(current),...siblings]:[]};
+  const checkBoot=()=>checkScratchBudget(boot,'boot',mixed);
+  const checkDelivery=()=>checkFailureBudget(current,mixed);
+  if(full==='boot'){
+   assert.throws(checkBoot,/BOOT_FAILURE_RUN_LIMIT/);
+   assert.equal(checkDelivery().runs,1);
+  }else{
+   assert.throws(checkDelivery,/COMMITTED_FAILURE_RUN_LIMIT/);
+   assert.equal(checkBoot().runs,1);
+  }
+ }
+});
+test('archive write failure removes only an owned incomplete prefix',async()=>{
+ const {writeFailureArchive,archiveEnvironment}=await import('../../../fixtures/fixture_failure_budget.mjs');
+ const inherited=Object.freeze({Temp:'old',TMP:'old',tmp:'old',tmpDir:'old',psModuleAnalysisCachePath:'old',
+  powershell_telemetry_optout:'old',Path:'preserve'});
+ assert.deepEqual(archiveEnvironment(here,inherited),{
+  TEMP:here,TMP:here,TMPDIR:here,PSModuleAnalysisCachePath:'NUL',POWERSHELL_TELEMETRY_OPTOUT:'1',Path:'preserve'
+ });
+ for(const fault of ['ok','exists','short','empty','replaced','changed','flush','shared']){
+  let removed=false,closed=false;
+  const data=Buffer.from('payload');
+  const id={isFile:()=>true,nlink:1n,ino:2n,dev:3n,birthtimeNs:4n,mtimeNs:5n};
+  const io={
+   openSync:(_,mode)=>{assert.equal(mode,'wx');if(fault==='exists')throw Error('exists');return 45;},
+   fstatSync:()=>id,
+   writeFileSync:()=>{if(!['ok','flush'].includes(fault))throw Error('full');},
+   fsyncSync:()=>{if(fault==='flush')throw Error('full');},
+   closeSync:()=>{closed=true;},
+   lstatSync:()=>({...id,size:fault==='empty'?0n:fault==='flush'?7n:2n,
+    ino:fault==='replaced'?3n:2n,nlink:fault==='shared'?2n:1n}),
+   readFileSync:()=>Buffer.from(fault==='empty'?'':fault==='changed'?'xx':'pa'),
+   unlinkSync:()=>{removed=true;}
+  };
+  const write=()=>writeFailureArchive('failure.zip',data,io);
+  if(fault==='ok')write();else assert.throws(write,/exists|full/);
+  assert.equal(closed,fault!=='exists');
+  assert.equal(removed,['short','empty'].includes(fault),fault);
+ }
+});
+test('compile failure archive requires a matching completed compiler receipt',async()=>{
+ const {completedCompileFailure}=await import('./committed-delivery.mjs');
+ const record={name:'compile',pid:42,signal:null,exitCode:2,args:['/c',path.join(here,'build.cmd')]};
+ for(const message of ['COMMITTED_DELIVERY_COMPILE_FAILED','RECOVERY_POWER_COMPILE_FAILED']){
+  const error=new assert.AssertionError({message,actual:2,expected:0});
+  assert.equal(completedCompileFailure(error,record,here),true);
+  for(const changed of [{pid:0},{signal:'SIGTERM'},{error:'ETIMEDOUT'},{exitCode:null},{exitCode:1},{args:['other.cmd']},{name:'execute'}]){
+   assert.equal(completedCompileFailure(error,{...record,...changed},here),false);
+  }
+ }
+});
 test('optional evidence compression leaves a receipt reserve and does not dispatch on expiration',async()=>{
  const {finishCommittedEvidence}=await import('./committed-delivery.mjs');
  const calls=[],options={enabled:true,out:'inert',now:()=>1000,compact:(out,timeout)=>{
@@ -371,6 +453,19 @@ test('optional evidence compression leaves a receipt reserve and does not dispat
  for(const deadline of [3001,Infinity])assert.deepEqual(finishCommittedEvidence({...options,deadline}),
   {evidenceStorage:{status:'COMPRESSED'}});
  assert.deepEqual(calls,[['inert',1],['inert',20000]]);
+ const sim=path.resolve(here,'../../../../../../../Testing/YMCC/Evidence/Build/Sim');
+ const automatic=out=>finishCommittedEvidence({...options,out,enabled:false,deadline:5000});
+ for(const area of ['Cache/task','Runs','Temp-old/task','../Runs/task']){
+  assert.deepEqual(automatic(path.resolve(sim,area)),{});
+ }
+ for(const area of ['Runs','Temp']){
+  const out=path.join(sim,area,'task','committed-delivery');
+  const before=calls.length;
+  assert.deepEqual(finishCommittedEvidence({...options,out,enabled:false,ephemeral:true,deadline:5000}),{});
+  assert.equal(calls.length,before,'temporary outputs must not run compact.exe before ZIP archival');
+  assert.deepEqual(automatic(out),{evidenceStorage:{status:'COMPRESSED'}});
+  assert.deepEqual(calls.at(-1),[out,2000]);
+ }
 });
 const routeEnd=run.indexOf('const hash=file=>',routeStart);
 assert.ok(routeStart>=0&&routeEnd>routeStart);

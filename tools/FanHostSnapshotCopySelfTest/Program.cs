@@ -1,4 +1,6 @@
-// Exact scratch Host DLL, null backend: no Host process, HC, IPC or hardware.
+// Exact scratch Host DLL, null backend: no Host process, HC or hardware.
+using System.Net;
+using System.Net.Http;
 using System.IO;
 using System.Buffers;
 using System.Collections;
@@ -31,6 +33,7 @@ object? Value(Type type,int seed){
  if(type==typeof(bool))return seed%2==0;
  if(type==typeof(int))return seed;
  if(type==typeof(long))return (long)seed+100;
+ if(type==typeof(ulong))return (ulong)seed+100;
  if(type==typeof(double))return seed+0.125;
  if(type==typeof(Dictionary<string,string>))return new Dictionary<string,string>{{"a","first"},{"机型",$"state-{seed}"}};
  if(type.IsGenericType&&type.GetGenericTypeDefinition()==typeof(IReadOnlyList<>)){
@@ -45,6 +48,93 @@ var engine=Activator.CreateInstance(T("FanHostEngine"),[hostOptions,null])!;
 var state=Field(engine,"state");var engineGate=Field(engine,"gate");var source=Sample();
 foreach(var p in stateType.GetProperties(flags).Where(p=>p.SetMethod is not null&&!p.SetMethod.IsStatic))p.SetValue(state,p.GetValue(source));
 Require(engine.GetType().GetField("realBackend",flags)!.GetValue(engine) is null,"must have no HC backend");
+Check("long-running fan host disables tiered compilation in build output",()=>{
+ using var config=JsonDocument.Parse(File.ReadAllBytes(Path.ChangeExtension(hostPath,".runtimeconfig.json")));
+ var properties=config.RootElement.GetProperty("runtimeOptions").GetProperty("configProperties");
+ Equal(properties.GetProperty("System.Runtime.TieredCompilation").ValueKind,JsonValueKind.False);
+});
+Check("snapshot runner loads the fan host compilation policy",()=>{
+ Require(AppContext.TryGetSwitch("System.Runtime.TieredCompilation",out var enabled) && !enabled,
+     "run with the built fan host runtimeconfig");
+});
+Check("heartbeat delivery totals remain paired across concurrent completions",()=>{
+ (long count,double ms) Totals()=>((long,double))Call(engine,"ReadHeartbeatDelivery")!;
+ Require(Totals()==(0L,0d),"unexpected baseline");
+ System.Threading.Tasks.Parallel.For(0,128,i=>{
+  Call(engine,"RecordHeartbeatDelivery",1.25d);
+  var sample=Totals();
+  Require(sample.ms==sample.count*1.25d,"torn delivery counters");
+ });
+ Require(Totals()==(128L,160d),"missing deliveries");
+});
+[DllImport("kernel32.dll")]
+static extern uint GetCurrentThreadId();
+Check("self snapshot follows live worker and rejects retired thread",()=>{
+ var read=T("FanProcessResources").GetMethod("Read",flags)!;
+ uint tid=0;
+ using var ready=new ManualResetEventSlim();
+ using var release=new ManualResetEventSlim();
+ var worker=new Thread(()=>{tid=GetCurrentThreadId();ready.Set();release.Wait();}){IsBackground=true};
+ worker.SetApartmentState(ApartmentState.STA);
+ worker.Start();
+ try {
+  Require(ready.Wait(3000));
+  var sample=read.Invoke(null,[tid])!;
+  Require(Get(sample,"StaTicks") is long ticks && ticks>=0);
+  Require(Get(sample,"Threads") is int n && n>=2);
+ } finally {release.Set();worker.Join();}
+ Require(read.Invoke(null,[tid]) is null,"retired worker still visible");
+});
+Check("ordinary resource probes follow bounded thread attribution",()=>{
+ var dir=Directory.CreateDirectory(Path.Combine(evidence,"resources")).FullName;
+ var log=Activator.CreateInstance(T("HostDiagnosticLog"),[dir,1048576])!;
+ using var isolated=(IDisposable)Activator.CreateInstance(T("FanHostEngine"),[hostOptions,log])!;
+ File.WriteAllText(Path.Combine(dir,"fan-logging-enabled.flag"),"enabled");
+ for(int i=0;i<12;i++){
+  isolated.GetType().GetField("lastProcessCpuTime",flags)!.SetValue(isolated,null);
+  Call(isolated,"WriteRuntimeDiagnostics");
+ }
+ var rows=File.ReadLines(Path.Combine(dir,"yeman-fan-host-runtime.log")).Select(line=>JsonElement.Parse(line))
+     .Where(r=>r.GetProperty("eventName").GetString()=="host.runtime-sample").Select(r=>r.GetProperty("details")).ToArray();
+ Equal(rows.Length,12);
+ var loadedMvid=Convert.ToHexString(host.ManifestModule.ModuleVersionId.ToByteArray()).ToLowerInvariant();
+ for(int i=0;i<rows.Length;i++){
+  Equal(rows[i].GetProperty("loadedHostMvidGuidBytesHexV1").GetString(),loadedMvid);
+  Equal(rows[i].GetProperty("threadsAttributed").GetBoolean(),i<3);
+  Equal(rows[i].GetProperty("processResourceSource").GetString(),i<3?"process":"self-thread-snapshot");
+  Require(rows[i].GetProperty("threadCount").GetInt32()>0);
+ }
+});
+Check("runtime samples preserve heartbeat delivery across a closed logging gate",()=>{
+ var dir=Directory.CreateDirectory(Path.Combine(evidence,"delivery-"+Guid.NewGuid().ToString("N"))).FullName;
+ var log=Activator.CreateInstance(T("HostDiagnosticLog"),[dir,1048576])!;
+ var isolated=Activator.CreateInstance(T("FanHostEngine"),[hostOptions,log])!;
+ var flag=Path.Combine(dir,"fan-logging-enabled.flag");
+ var runtime=Path.Combine(dir,"yeman-fan-host-runtime.log");
+ File.WriteAllText(flag,"enabled");
+ Call(isolated,"WriteRuntimeDiagnostics");
+ File.WriteAllText(flag,"0");
+ Call(isolated,"RecordHeartbeatDelivery",2.25d);
+ Call(isolated,"WriteRuntimeDiagnostics");
+ Call(isolated,"RecordHeartbeatDelivery",3.5d);
+ File.WriteAllText(flag,"enabled");
+ Call(isolated,"WriteRuntimeDiagnostics");
+ Call(isolated,"RecordHeartbeatDelivery",1.5d);
+ Call(isolated,"WriteRuntimeDiagnostics");
+ var samples=File.ReadLines(runtime).Select(line=>JsonElement.Parse(line))
+     .Where(r=>r.GetProperty("eventName").GetString()=="host.runtime-sample")
+     .Select(r=>r.GetProperty("details")).ToArray();
+ Equal(samples.Length,3);
+ Equal(samples[0].GetProperty("heartbeatHttpDelivered").GetInt64(),0L);
+ foreach(var row in samples)
+     Require(row.GetProperty("processResourcesWallMs").GetDouble() >= 0, "missing process resource timing");
+ Require(samples[0].GetProperty("threadAttributionWallMs").GetDouble() >= 0, "missing initial attribution timing");
+ Equal(samples[0].GetProperty("heartbeatHttpDeliveredWallTotalMs").GetDouble(),0d);
+ Equal(samples[1].GetProperty("heartbeatHttpDelivered").GetInt64(),2L);
+ Equal(samples[1].GetProperty("heartbeatHttpDeliveredWallTotalMs").GetDouble(),5.75d);
+ Equal(samples[2].GetProperty("heartbeatHttpDelivered").GetInt64(),3L);
+ Equal(samples[2].GetProperty("heartbeatHttpDeliveredWallTotalMs").GetDouble(),7.25d);
+});
 object Expected(string? phase=null){var copy=OldCopy(state);if(phase is not null)Set(copy,"State",phase);Call(engine,"ApplyDerivedSnapshotFields",copy);return copy;}
 Check("all public writable Host fields survive complete Snapshot JSON oracle",()=>Equal(Json(Call(engine,"Snapshot")!),Json(Expected())));
 Check("read path publishes the returned whole object and preserves complete fields",()=>{var actual=Call(engine,"SnapshotForRead")!;Equal(Json(actual),Json(Expected()));Require(ReferenceEquals(actual,Field(engine,"lastPublishedSnapshot")));});
@@ -81,6 +171,89 @@ var copierField=engine.GetType().GetField("snapshotJsonCopy",flags);
 Check("engine uses its own reusable JSON scratch buffer",()=>Require(copierField is not null));
 if(copierField is not null){
  var copier=copierField.GetValue(engine)!;var buffer=(ArrayBufferWriter<byte>)Field(copier,"buffer");
+ object Active(){
+  var active=Sample();
+  foreach(var key in new[]{"LastError","RecoveryClaimEvidence","TemperatureSafetyHandoff","Win4OpenFailure","MonitorFan"})
+   Set(active,key,null);
+  Set(active,"HardwareWritesEnabled",true);
+  Set(active,"UnknownState",false);
+  Set(active,"FactoryType","HandheldCompanion.Devices.GPDWin5");
+  return active;
+ }
+ Check("only supported active states take the typed path; fallback uses the exact JSON result",()=>{
+  var input=Active();
+  Require(Call(input,"TryCopyActiveCurve") is not null,"normal active snapshot did not use typed copy");
+  foreach(var key in new[]{"RecoveryClaimEvidence","Win4OpenFailure","TemperatureSafetyHandoff","MonitorFan","LastError","UnknownState","State"}){
+   var value=Active();
+   Set(value,key,key=="State"?"Resuming":key=="UnknownState"?true:Value(stateType.GetProperty(key)!.PropertyType,1));
+   Require(Call(value,"TryCopyActiveCurve") is null,"unexpected typed path: "+key);
+   Equal(Json(Call(copier,"Copy",value)!),Json(OldCopy(value)));
+  }
+ });
+ Check("all active string fields preserve missing defaults and malformed UTF-16 semantics",()=>{
+  foreach(var p in stateType.GetProperties(flags).Where(p=>p.SetMethod is not null&&p.PropertyType==typeof(string))){
+   foreach(var text in new string?[]{null,"invalid\ud800","valid\ud83d\ude00",
+       new string('A', 127) + "\u98ce\u6247", new string('A', 128) + "\udfff"}){
+    var input=Active();p.SetValue(input,text);
+    var actual=Call(copier,"Copy",input)!;
+    Equal(p.GetValue(actual),p.GetValue(OldCopy(input)));
+   }
+  }
+ });
+ Check("active nonfinite readings retain original strict JSON refusal",()=>{
+  foreach(var key in new[]{"LastTemperatureC","CurrentDutyPercent"}){
+   var input=Active();Set(input,key,double.PositiveInfinity);
+   var rejected=false;try{Call(copier,"Copy",input);}catch(ArgumentException){rejected=true;}
+   Require(rejected,key+" did not reject nonfinite data");
+  }
+ });
+ Check("active curve uses independent nested data and preserves the full JSON contract",()=>{
+  var input=Active();var copy=Call(copier,"Copy",input)!;
+  Equal(Json(copy),Json(OldCopy(input)));
+  foreach(var p in stateType.GetProperties(flags).Where(p=>p.SetMethod is not null&&!p.SetMethod.IsStatic)){
+   if(p.PropertyType.IsValueType||p.PropertyType==typeof(string)||p.GetValue(input) is not {} value)continue;
+   Require(!ReferenceEquals(value,p.GetValue(copy)),"shared reference: "+p.Name);
+  }
+  var nodes=(IList)Get(copy,"ActiveCurve")!;
+  var original=Json(input);
+  Set(nodes[0]!,"DutyPercent",99d);
+  ((IDictionary)Get(copy,"DeviceIdentity")!)["a"]="new";
+  ((IDictionary)Get(copy,"HcManagerStatuses")!)["a"]="new";
+  Set(Get(copy,"Lease")!,"Generation",9001L);
+  Equal(Json(input),original);
+  Set(input,"ActiveCurve",nodes);
+  var next=Call(copier,"Copy",input)!;
+  Equal(Json(next),Json(OldCopy(input)));
+  Require(!ReferenceEquals(((IList)Get(next,"ActiveCurve")!)[0],nodes[0]));
+ });
+ Check("active curve reads fresh lease, node and dictionary contents even without replacing their owners",()=>{
+  var input=Active();var previous=Call(copier,"Copy",input)!;var old=Json(previous);
+  Set(((IList)Get(input,"ActiveCurve")!)[0]!,"DutyPercent",42d);
+  ((IDictionary)Get(input,"DeviceIdentity")!)["a"]="changed";
+  Set(Get(input,"Lease")!,"ExpiresAtMonoMs",555L);
+  var current=Call(copier,"Copy",input)!;
+  Equal(Json(current),Json(OldCopy(input)));Equal(Json(previous),old);
+ });
+ Check("active copy preserves JSON string normalization and constructor defaults",()=>{
+  foreach(var key in new[]{"PowerState","FanCapabilityEvidence","OemReleaseActionKind","ResumePhase","LastControlWriteEvidence"}){
+   var input=Active();Set(input,key,null);
+   Equal(Json(Call(copier,"Copy",input)!),Json(OldCopy(input)));
+  }
+  var malformed=Active();
+  Set(malformed,"ProfileTemplateFingerprint","bad\ud800");
+  ((IDictionary)Get(malformed,"DeviceIdentity")!)["device"]="\udc00";
+  var copy=Call(copier,"Copy",malformed)!;
+  Equal(Get(copy,"ProfileTemplateFingerprint"),Get(OldCopy(malformed),"ProfileTemplateFingerprint"));
+  Equal(((IDictionary)Get(copy,"DeviceIdentity")!)["device"],"\ufffd");
+ });
+ Check("active copy rejects nonfinite nested values and recovers on the next call",()=>{
+  foreach(var key in new[]{"TempC","DutyPercent"}){
+   var input=Active();var node=((IList)Get(input,"ActiveCurve")!)[0]!;
+   Set(node,key,double.NaN);var rejected=false;
+   try{Call(copier,"Copy",input);}catch(ArgumentException){rejected=true;}
+   Require(rejected);Set(node,key,11d);Equal(Json(Call(copier,"Copy",input)!),Json(OldCopy(input)));
+  }
+ });
  byte[]? Storage(){MemoryMarshal.TryGetArray(buffer.WrittenMemory,out ArraySegment<byte> segment);return segment.Array;}
  Check("stable shape reuses buffer and resets written length",()=>{Call(engine,"Snapshot");var storage=Storage();Require(storage is not null);for(var i=0;i<12;i++){Call(engine,"Snapshot");Require(ReferenceEquals(Storage(),storage));Equal(buffer.WrittenCount,0);}});
  Check("buffer growth retains old deep snapshots and later short state",()=>{
@@ -97,8 +270,168 @@ if(copierField is not null){
   var old=Get(state,"LastError");try{var capacity=buffer.Capacity;Set(state,"LastError",new string('x',capacity+32));lock(engineGate){Equal(Json(Call(engine,method)!),Json(Expected()));}Require(buffer.Capacity>capacity,"production site bypassed buffer");Equal(buffer.WrittenCount,0);}finally{Set(state,"LastError",old);}
  });
 }
+if (Environment.GetEnvironmentVariable("YMCC_TEST_FAN_DELIVERY_HTTP") == "1")
+Check("mock loopback heartbeat accounts only delivered renewals",()=>{
+ var dir=Directory.CreateDirectory(Path.Combine(evidence,"loopback-"+Guid.NewGuid().ToString("N"))).FullName;
+ var flag=Path.Combine(dir,"fan-logging-enabled.flag");
+ var key=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+ var port=System.Security.Cryptography.RandomNumberGenerator.GetInt32(49152,65536);
+ var config=new[]{"--mock-handshake","--port",port.ToString(),"--session-token",key};
+ var opts=T("HostOptions").GetMethod("Parse",flags)!.Invoke(null,[config])!;
+ var log=Activator.CreateInstance(T("HostDiagnosticLog"),[dir,1048576])!;
+ using var mock=(IDisposable)Activator.CreateInstance(T("FanHostEngine"),[opts,log])!;
+ Require(mock.GetType().GetField("realBackend",flags)!.GetValue(mock) is null);
+ using var server=(IDisposable)Activator.CreateInstance(T("LocalFanHostServer"),[mock,opts,log])!;
+ var listener=(HttpListener)Field(server,"listener");
+ var url=$"http://127.0.0.1:{port}/";
+ Equal(listener.Prefixes.Single(),url);
+ listener.Start();
+ using var client=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false}){
+     BaseAddress=new Uri(url),Timeout=TimeSpan.FromSeconds(5)};
+ client.DefaultRequestHeaders.Add("X-YeMan-Fan-Session",key);
+ JsonElement Request(string path,object? body=null,bool success=true){
+  var accept=listener.GetContextAsync();
+  var send=body is null ? client.GetAsync(path) :
+      client.PostAsync(path,new StringContent(JsonSerializer.Serialize(body),System.Text.Encoding.UTF8,"application/json"));
+  var context=accept.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+  ((Task)Call(server,"HandleAsync",context)!).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+  using var reply=send.GetAwaiter().GetResult();
+  var json=JsonElement.Parse(reply.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+  Require(reply.IsSuccessStatusCode==success && json.GetProperty("ok").GetBoolean()==success,
+      path+" unexpected status "+(int)reply.StatusCode);
+  if(!success){
+   Equal((int)reply.StatusCode,400);
+   Equal(json.GetProperty("error").GetProperty("code").GetString(),"INVALID_REQUEST");
+  }
+  return json;
+ }
+ var lease=Request("api/acquire-control",new{}).GetProperty("lease");
+ var leaseId=lease.GetProperty("leaseId").GetString();
+ (long count,double ms) Totals()=>((long,double))Call(mock,"ReadHeartbeatDelivery")!;
+ Require(Totals()==(0L,0d));
+ File.WriteAllText(flag,"enabled");
+ Call(mock,"WriteRuntimeDiagnostics");
+ Request("api/state");
+ Request("api/heartbeat",new{},false);
+ Require(Totals()==(0L,0d));
+ foreach(var origin in new[]{"renderer","native"}){
+  File.WriteAllText(flag,origin=="native"?"0":"enabled");
+  var renewed=Request("api/heartbeat",new{leaseId,heartbeatOrigin=origin}).GetProperty("lease");
+  Equal(renewed.GetProperty("leaseId").GetString(),leaseId);
+  Equal(Totals().count,origin=="native"?2L:1L);
+ }
+ File.WriteAllText(flag,"enabled");
+ Call(mock,"WriteRuntimeDiagnostics");
+ Require(Totals().ms>0);
+ var samples=File.ReadLines(Path.Combine(dir,"yeman-fan-host-runtime.log"))
+     .Select(line=>JsonElement.Parse(line)).Where(r=>r.GetProperty("eventName").GetString()=="host.runtime-sample")
+     .Select(r=>r.GetProperty("details")).ToArray();
+ Equal(samples.Length,2);
+ Equal(samples[0].GetProperty("heartbeatHttpDelivered").GetInt64(),0L);
+ Equal(samples[1].GetProperty("heartbeatHttpDelivered").GetInt64(),2L);
+ Equal(samples[1].GetProperty("heartbeatHttpDeliveredWallTotalMs").GetDouble(),Totals().ms);
+ Equal(samples[1].GetProperty("heartbeatNativeRequests").GetInt64(),1L);
+ Equal(samples[1].GetProperty("heartbeatRendererRequests").GetInt64(),1L);
+ foreach(var size in new[]{255,256,257}){
+  var payload=new{leaseId,padding=""};
+  var extra=size-JsonSerializer.SerializeToUtf8Bytes(payload).Length;
+  var padded=payload with {padding=new string('x',extra)};
+  Equal(JsonSerializer.SerializeToUtf8Bytes(padded).Length,size);
+  var renewed=Request("api/heartbeat",padded).GetProperty("lease");
+  Equal(renewed.GetProperty("leaseId").GetString(),leaseId);
+ }
+ Equal(Totals().count,5L);
+ if(Environment.GetEnvironmentVariable("YMCC_TEST_FAN_HTTP_PACED")=="1"){
+  Call(mock,"WriteRuntimeDiagnostics");
+  var start=Totals();
+  var clock=System.Diagnostics.Stopwatch.StartNew();
+  var timings=new List<object>();
+  for(int i=1;i<=12;i++){
+   var delay=5000*i-(int)clock.ElapsedMilliseconds;
+   Require(delay>0,"missed scheduled heartbeat");
+   Thread.Sleep(delay);
+   var sent=clock.Elapsed.TotalMilliseconds;
+   var prior=Totals();
+   var renewed=Request("api/heartbeat",new{leaseId,heartbeatOrigin="renderer"}).GetProperty("lease");
+   var end=Totals();
+   Equal(renewed.GetProperty("leaseId").GetString(),leaseId);
+   Equal(end.count,prior.count+1);
+   timings.Add(new{sent,elapsedMs=clock.Elapsed.TotalMilliseconds-sent,handlerMs=end.ms-prior.ms});
+   if(i==6)Call(mock,"WriteRuntimeDiagnostics");
+  }
+  Call(mock,"WriteRuntimeDiagnostics");
+  var last=File.ReadLines(Path.Combine(dir,"yeman-fan-host-runtime.log"))
+      .Select(line=>JsonElement.Parse(line)).Last(r=>r.GetProperty("eventName").GetString()=="host.runtime-sample")
+      .GetProperty("details");
+  Equal(last.GetProperty("heartbeatHttpDelivered").GetInt64()-start.count,12L);
+  Equal(last.GetProperty("heartbeatRendererRequests").GetInt64(),13L);
+  File.WriteAllText(Path.Combine(evidence,"paced.json"),JsonSerializer.Serialize(timings));
+ }
+ if(Environment.GetEnvironmentVariable("YMCC_TEST_FAN_HTTP_COST")=="1"){
+  File.WriteAllText(flag,"0");
+  var body=new{leaseId,heartbeatOrigin="renderer"};
+  void Renew(){
+   var reply=Request("api/heartbeat",body);
+   Equal(reply.GetProperty("lease").GetProperty("leaseId").GetString(),leaseId);
+  }
+  for(int i=0;i<256;i++)Renew();
+  const int n=2048;
+  using var process=System.Diagnostics.Process.GetCurrentProcess();
+  var start=Totals();
+  var cpu=process.TotalProcessorTime;
+  var clock=System.Diagnostics.Stopwatch.StartNew();
+  var allocated=GC.GetTotalAllocatedBytes(true);
+  for(int i=0;i<n;i++)Renew();
+  var bytes=GC.GetTotalAllocatedBytes(true)-allocated;
+  clock.Stop();
+  var cpuMs=(process.TotalProcessorTime-cpu).TotalMilliseconds;
+  var end=Totals();
+  Equal(end.count-start.count,(long)n);
+  File.WriteAllText(Path.Combine(evidence,"http-cost.json"),JsonSerializer.Serialize(new{
+   n,bytes,cpuMs,elapsedMs=clock.Elapsed.TotalMilliseconds,handlerMs=end.ms-start.ms
+  }));
+ }
+});
+Check("HC loop stop retains settle and pending verification guards",()=>{
+ var checks=(IReadOnlyList<string>)T("RealHcBackend").GetMethod("RunHcLoopTargetASelfTest",flags)!.Invoke(null,null)!;
+ Require(checks.Count>=3);
+});
+Check("confirmed ended HC loop stays idle until a real reopen",()=>{
+ var backend=Activator.CreateInstance(T("RealHcBackend"),[hostOptions])!;
+ var device=new LoopFixture();
+ backend.GetType().GetField("device",flags)!.SetValue(backend,device);
+ void Tick()=>Call(backend,"StopHcControllerCpuLoops","runtime-sample",1L,"Ready",null);
+ Tick(); Tick();
+ Equal(device.Stops,0);
+ Equal(device.Verifications,2);
+ device.Ended=false;
+ Tick(); Tick();
+ Equal(device.Stops,1);
+ device.Ended=true;
+ Tick(); Tick();
+ Equal(device.Stops,1);
+ device.ReadLoopState="Running";
+ Tick();
+ Equal(device.Stops,2);
+ Require(!device.BlockingWait);
+});
 // Retire only this null-backend engine; do not leave mock cleanup intent behind.
 foreach(var name in new[]{"OpenCalled","OpenEventsCalled","UnknownState","HardwareWritesEnabled","HardwareWritesObserved","HcCloseCleanupPending"})Set(state,name,false);
 Call(engine,"Dispose");
 var report=new{status=passed?"passed":"failed",checks=rows.Count,results=rows,hostDll=hostPath,actualProductionEngine=true,jsonOracle=true,realHostProcess=false,realHcAssembly=false,physicalHardwareWrites=0,cpuMeasurements=false};
 File.WriteAllText(Path.Combine(evidence,"result.json"),JsonSerializer.Serialize(report,new JsonSerializerOptions{WriteIndented=true}));Console.WriteLine($"Snapshot copy {report.status}: {rows.Count} checks");return passed?0:1;
+
+sealed class LoopFixture
+{
+ public int LifecycleApiVersion=>1;
+ public string ReadLoopState {get;set;}="Ended";
+ public int Stops,Verifications;
+ public bool Ended=true,BlockingWait;
+ public bool RequestReadLoopStop(string source){Stops++;return true;}
+ public bool TryWaitReadLoopEnded(int timeoutMs,out string detail){
+  Verifications++;
+  BlockingWait|=timeoutMs!=0;
+  detail=Ended?"ended":"pending";
+  return Ended;
+ }
+}

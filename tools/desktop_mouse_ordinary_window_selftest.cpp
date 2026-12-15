@@ -18,7 +18,7 @@ static std::atomic<ULONGLONG> g_desktopMouseSummonUntil=0;
 static std::uint64_t g_desktopMouseSummonTicket=0;
 static bool nativeDesktopMouseSupported() noexcept{return true;}
 static bool desktopMouseYmccPresentation() noexcept{return false;}
-static void desktopMouseBoundary() noexcept{}
+static void desktopMouseBoundary(bool) noexcept{}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return true;}
 static unsigned shownEdges=0,hiddenEdges=0,placementMessages=0,checks=0;
 static void keyFeedbackOrdinaryWindowChanged(bool visible,ymcc::sleeppower::SharedPowerV1,bool){(visible?shownEdges:hiddenEdges)++;}
@@ -27,6 +27,7 @@ static ymcc::mousePolicy::Runtime g_mousePolicy;
 #include "runtime-notify.inc"
 #include "summon-boundary.inc"
 #include "helper.inc"
+static DesktopMouseOrdinarySummon g_desktopMouseDeferredSummon;
 static unsigned placementDepth=0;
 static bool summonDuringNestedSize=false;
 static std::uint64_t nestedTicket=0;
@@ -48,6 +49,9 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT m,WPARAM w,LPARAM l){
     default:return DefWindowProcW(h,m,w,l);
     }
 }
+static void deferShown(HWND hwnd,std::uint64_t mouseSummonTicket,std::uint64_t mouseSuspend){
+#include "show-defer.inc"
+}
 static void confirmShown(HWND hwnd,std::uint64_t mouseSummonTicket,std::uint64_t mouseSuspend){
     constexpr bool isMinimize=false;
 #include "show-confirm.inc"
@@ -67,6 +71,30 @@ int main(){
     g_hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"YMCC private recovery test",
                           WS_OVERLAPPEDWINDOW,20,20,320,180,nullptr,nullptr,instance,nullptr);
     need(g_hwnd&&!IsWindowVisible(g_hwnd),"owned main HWND initially hidden");
+    const auto deferredSuspend=g_sharedPowerSuspendSerial.load();
+    const auto staleDeferred=desktopMouseSummonBoundary();
+    const auto deferred=desktopMouseSummonBoundary();
+    deferShown(g_hwnd,deferred,deferredSuspend);
+    deferShown(g_hwnd,staleDeferred,deferredSuspend);
+    const auto reveal=std::exchange(g_desktopMouseDeferredSummon,{});
+    need(reveal.ticket==deferred&&reveal.suspend==deferredSuspend&&!IsWindowVisible(g_hwnd),
+         "deferred show retains current ticket without presenting the window");
+    ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);
+    confirmShown(g_hwnd,reveal.ticket,reveal.suspend);
+    need(g_desktopMouseOrdinarySummon.ticket==deferred,"render-ready show records the deferred ticket");
+    ShowWindow(g_hwnd,SW_HIDE);
+    need(!g_desktopMouseSummonUntil&&!g_desktopMouseOrdinarySummon.ticket,
+         "quick hide after deferred presentation clears the original fence");
+
+    const auto deferredBeforeSleep=desktopMouseSummonBoundary();
+    deferShown(g_hwnd,deferredBeforeSleep,deferredSuspend);
+    g_sharedPowerSuspendSerial.store(deferredSuspend+1);
+    const auto lateReveal=std::exchange(g_desktopMouseDeferredSummon,{});
+    ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);
+    confirmShown(g_hwnd,lateReveal.ticket,lateReveal.suspend);
+    need(!g_desktopMouseOrdinarySummon.ticket,"render-ready callback cannot stamp an old summon with new power");
+    ShowWindow(g_hwnd,SW_HIDE);
+
     // Real close can signal the worker, but an older presentation must not
     // retire a new summon still waiting to present.
     const auto old=desktopMouseSummonBoundary();

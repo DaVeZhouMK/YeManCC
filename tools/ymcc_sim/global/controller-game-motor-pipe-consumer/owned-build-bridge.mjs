@@ -5,8 +5,9 @@ const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex'
 const inside=(root,file)=>{const r=path.relative(path.resolve(root),path.resolve(file));return r===''||(!r.startsWith('..'+path.sep)&&r!=='..'&&!path.isAbsolute(r));};
 const need=(value,code)=>{if(!value)throw Error(code);};
 const key=file=>path.resolve(file).toLowerCase();
+const taskWorkspace=path.resolve('G:/YeManCC-Work');
 const json=(file,value)=>fs.writeFileSync(file,JSON.stringify(value,null,2)+'\n',{flag:'wx'});
-function noReparse(file){for(let current=path.resolve(file);;current=path.dirname(current)){if(fs.existsSync(current))need(!fs.lstatSync(current).isSymbolicLink(),'BRIDGE_REPARSE_PATH');if(path.dirname(current)===current)break;}}
+function noReparse(file){for(let current=path.resolve(file);;current=path.dirname(current)){const entry=fs.lstatSync(current,{throwIfNoEntry:false});if(entry)need(!entry.isSymbolicLink()&&key(fs.realpathSync.native(current))===key(current),'BRIDGE_REPARSE_PATH');if(path.dirname(current)===current)break;}}
 function regular(file){noReparse(file);need(fs.statSync(file).isFile(),'BRIDGE_REGULAR_FILE_REQUIRED');return file;}
 function filesIn(root){
  const files=[];const visit=dir=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,entry.name);need(!entry.isSymbolicLink(),'BRIDGE_OUTPUT_REPARSE');if(entry.isDirectory())visit(file);else{need(entry.isFile(),'BRIDGE_OUTPUT_NOT_REGULAR');need(files.length<100000,'BRIDGE_OUTPUT_FILE_LIMIT');files.push(file);}}};visit(root);return files.sort();
@@ -16,11 +17,12 @@ function filesIn(root){
 export function prepareOwnedBuildCase({evidenceDir,caseId,repo,workspace}){
  need(['controller.game-feedback-writer-consumer','controller.game-motor-private-pipe-consumer'].includes(caseId),'BRIDGE_KNOWN_EXISTING_LEAF_REQUIRED');
  need(typeof evidenceDir==='string'&&path.isAbsolute(evidenceDir)&&!/[\0\r\n]/.test(evidenceDir),'BRIDGE_ABSOLUTE_EVIDENCE_REQUIRED');
- const out=path.resolve(evidenceDir),repository=path.resolve(repo),buildRoot=path.resolve(workspace,'Build');noReparse(buildRoot);need(fs.statSync(buildRoot).isDirectory(),'BRIDGE_BUILD_ROOT_REQUIRED');
- const onD=path.parse(out).root.toLowerCase()==='d:\\';
+ const out=path.resolve(evidenceDir),repository=path.resolve(repo),buildRoot=path.resolve(workspace,'Build');
+ need(process.platform==='win32'&&inside(taskWorkspace,buildRoot)&&inside(taskWorkspace,out),'BRIDGE_G_WORKSPACE_REQUIRED');
  const coreEvidenceRoot=path.resolve(workspace,'Testing/YMCC/Evidence');
  const inCoreEvidence=inside(coreEvidenceRoot,out)&&key(out)!==key(coreEvidenceRoot);
- need(!out.startsWith('\\\\')&&(inCoreEvidence||onD||inside(buildRoot,out))&&out!==path.parse(out).root&&!inside(repository,out)&&!inside(out,repository)&&!inside(path.resolve('C:/SOFT/YeMan'),out),'BRIDGE_EVIDENCE_MUST_BE_CORE_D_OR_OWNED_BUILD');
+ need((inCoreEvidence||(inside(buildRoot,out)&&key(out)!==key(buildRoot)))&&!inside(repository,out)&&!inside(out,repository),'BRIDGE_EVIDENCE_MUST_BE_CORE_OR_OWNED_BUILD');
+ noReparse(buildRoot);need(fs.statSync(buildRoot).isDirectory(),'BRIDGE_BUILD_ROOT_REQUIRED');
  noReparse(out);need(!fs.existsSync(out),'BRIDGE_FRESH_EVIDENCE_REQUIRED');need(fs.statSync(path.dirname(out)).isDirectory(),'BRIDGE_EVIDENCE_PARENT_REQUIRED');fs.mkdirSync(out);
  const container=fs.mkdtempSync(path.join(buildRoot,'ymcc-fb-')),executionRoot=path.join(container,'case');
  const owner={schemaVersion:1,kind:'ymcc-feedback-build-owner',nonce:randomUUID(),id:caseId,repo:repository,buildRoot:fs.realpathSync(buildRoot),container:fs.realpathSync(container),executionRoot,outerEvidenceRoot:fs.realpathSync(out),nodePid:process.pid,startedAt:new Date().toISOString()};
@@ -86,7 +88,7 @@ export async function runOwnedBuildBridge({evidenceDir,caseId,repo,workspace,pro
   if(!primary){verifyOriginalSources(context,original);for(const row of archive.rows)need(hash(row.actualPath)===row.sha256&&hash(row.archivedPath)===row.sha256,'BRIDGE_ARCHIVE_CHANGED_AFTER_COPY');}
  }catch(error){if(primary)secondary.push({...errorRecord(error),...(error.archiveErrors?{archiveErrors:error.archiveErrors}:{})});else primary=error;}
  // The raw producer result is byte-identical at this archived location. Its
- // actual G paths remain untouched, while generic D receipt audit uses copies.
+ // actual producer paths remain untouched, while generic receipt audit uses copies.
  if(originalResult){const copied=archive.rows.find(row=>key(row.actualPath)===key(originalResult.actualPath));if(copied)originalResult={...originalResult,archivedPath:copied.archivedPath,archiveSha256:copied.sha256};else if(!primary)primary=Error('BRIDGE_ORIGINAL_RESULT_NOT_ARCHIVED');}
  const ownerCopy=path.join(context.out,'build-owner.json');try{fs.copyFileSync(context.ownerFile,ownerCopy,fs.constants.COPYFILE_EXCL);need(hash(ownerCopy)===context.ownerSha256,'BRIDGE_OWNER_COPY_CHANGED');}catch(error){if(primary)secondary.push(errorRecord(error));else primary=error;}
  const status=primary?(primary.exitCode===7?'BLOCKED':'FAIL'):'PASS';

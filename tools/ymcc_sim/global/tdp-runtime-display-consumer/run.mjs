@@ -1,9 +1,21 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';import {createRequire} from 'node:module';import {fileURLToPath} from 'node:url';
 import{MODULE,REPO,CASE_ID,moduleSources}from'./adapter.mjs';
+import {bootFixtureChildEnvironment,displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 const digest=data=>crypto.createHash('sha256').update(data).digest('hex'),hash=file=>digest(fs.readFileSync(file)),read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,'')),write=(file,value)=>fs.writeFileSync(file,JSON.stringify(value,null,2)+'\n');
 const need=(value,code)=>{if(!value)throw Error(code);};const inside=(root,target)=>{const relative=path.relative(root,target);return relative===''||(relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative));};
 function sourceFile(root,relative){need(typeof relative==='string'&&!path.isAbsolute(relative)&&!relative.split(/[\\/]/).includes('..'),'TDP_DISPLAY_SOURCE_PATH');const real=fs.realpathSync(path.join(root,relative));need(inside(fs.realpathSync(root),real),'TDP_DISPLAY_SOURCE_ESCAPE');return real;}
-export function parseArgs(args){need(args.length===2&&args[0]==='--evidence-dir'&&typeof args[1]==='string'&&path.isAbsolute(args[1])&&!/[\0\r\n]/.test(args[1]),'TDP_DISPLAY_ARGUMENTS');const root=path.resolve(args[1]);need(!inside(REPO,root)&&!fs.existsSync(root),'TDP_DISPLAY_FRESH_EVIDENCE_REQUIRED');return{root};}
+function freshEvidence(value,repoRoot){
+ need(typeof value==='string'&&path.isAbsolute(value),'TDP_DISPLAY_FRESH_EVIDENCE_REQUIRED');
+ const root=displayOwnerDirectory(value);
+ need(!inside(REPO,root)&&!inside(repoRoot,root)&&!fs.lstatSync(root,{throwIfNoEntry:false}),'TDP_DISPLAY_FRESH_EVIDENCE_REQUIRED');
+ return root;
+}
+export function parseArgs(args){need(args.length===2&&args[0]==='--evidence-dir'&&typeof args[1]==='string'&&path.isAbsolute(args[1])&&!/[\0\r\n]/.test(args[1]),'TDP_DISPLAY_ARGUMENTS');return{root:freshEvidence(args[1],REPO)};}
+export function displayChildEnvironment(dir,compiler,profile,ambient=process.env){
+ const overridden=new Set(['NODE_PATH','ESBUILD_BINARY_PATH','YMCC_TDP_DISPLAY_ROOT','YMCC_TDP_DISPLAY_PROFILE']);
+ const env=bootFixtureChildEnvironment(dir,Object.fromEntries(Object.entries(ambient).filter(([key])=>!overridden.has(key.toUpperCase()))));
+ return {...env,ESBUILD_BINARY_PATH:compiler,YMCC_TDP_DISPLAY_ROOT:dir,YMCC_TDP_DISPLAY_PROFILE:profile};
+}
 export function verifyOriginalReport(raw,spec){need(raw&&Array.isArray(raw.cases)&&raw.passed===raw.cases.length&&raw.cases.length===spec.expectedNames.length&&new Set(raw.cases).size===raw.cases.length&&spec.expectedNames.every(name=>raw.cases.includes(name)),'TDP_DISPLAY_ORIGINAL_CASES_INCOMPLETE');need(raw.actualHardwareTest===false&&raw.physicalHardwareReadback===false&&raw.scope===spec.originalScope,'TDP_DISPLAY_ORIGINAL_SCOPE');return{checks:raw.passed,behavioralChecks:raw.cases.length-spec.staticCaseNames.length,staticSourceChecks:spec.staticCaseNames.length};}
 export function verifyNegative(result,spec){
  const stderr=typeof result.stderr==='string'?result.stderr.replaceAll('\\','/'):'';
@@ -13,16 +25,18 @@ export function verifyNegative(result,spec){
 }
 function walk(root){const files=[];function visit(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){if(entry.name==='node_modules'&&entry.isDirectory())continue;const file=path.join(dir,entry.name);need(!entry.isSymbolicLink(),'TDP_DISPLAY_OUTPUT_REPARSE');if(entry.isDirectory())visit(file);else if(entry.isFile())files.push(file);else throw Error('TDP_DISPLAY_OUTPUT_NOT_FILE');need(files.length<=500,'TDP_DISPLAY_OUTPUT_LIMIT');}}visit(root);return files.sort();}
 export async function runDisplay(root,{repoRoot=REPO}={}){
- need(path.isAbsolute(root)&&!inside(repoRoot,root)&&!fs.existsSync(root),'TDP_DISPLAY_FRESH_EXTERNAL_EVIDENCE');const spec=read(path.join(repoRoot,MODULE,'spec.json')),tool=read(path.join(repoRoot,MODULE,'toolchain-inputs.json'));
+ root=freshEvidence(root,repoRoot);const spec=read(path.join(repoRoot,MODULE,'spec.json')),tool=read(path.join(repoRoot,MODULE,'toolchain-inputs.json'));
  need(fs.realpathSync(process.execPath)===fs.realpathSync(tool.nodeExecutable)&&tool.files.length===5,'TDP_DISPLAY_TOOLCHAIN_PROFILE');for(const file of tool.files)need(hash(file.path)===file.sha256,'TDP_DISPLAY_TOOLCHAIN_IDENTITY');
- const snapshot=[...new Set([...moduleSources(),...spec.sources])].map(relative=>({path:relative,sha256:hash(sourceFile(repoRoot,relative))}));fs.mkdirSync(root,{recursive:true});
+ const snapshot=[...new Set([...moduleSources(),...spec.sources])].map(relative=>({path:relative,sha256:hash(sourceFile(repoRoot,relative))}));
+ const parent=displayOwnerDirectory(path.dirname(root));fs.mkdirSync(parent,{recursive:true});
+ freshEvidence(root,repoRoot);fs.mkdirSync(root);displayOwnerDirectory(root);
  for(const entry of snapshot){const target=path.join(root,'input-sources',entry.path);fs.mkdirSync(path.dirname(target),{recursive:true});fs.copyFileSync(sourceFile(repoRoot,entry.path),target);need(hash(target)===entry.sha256,'TDP_DISPLAY_SNAPSHOT_CHANGED');}
  const steps=[];let compiler;const previousBinary=process.env.ESBUILD_BINARY_PATH;
  try{process.env.ESBUILD_BINARY_PATH=tool.esbuildExecutable;compiler=createRequire(path.join(repoRoot,'package.json'))('esbuild');need(compiler.version===tool.esbuildVersion,'TDP_DISPLAY_COMPILER_VERSION');
   async function execute(label,negative){const dir=path.join(root,label),mirror=path.join(dir,'source-repo');fs.mkdirSync(mirror,{recursive:true});for(const relative of spec.sources){const to=path.join(mirror,relative);fs.mkdirSync(path.dirname(to),{recursive:true});fs.copyFileSync(path.join(root,'input-sources',relative),to);}
    const esbuild=path.join(mirror,'node_modules','esbuild');fs.mkdirSync(path.dirname(esbuild),{recursive:true});fs.symlinkSync(tool.esbuildPackageRoot,esbuild,process.platform==='win32'?'junction':'dir');need(fs.realpathSync(esbuild)===fs.realpathSync(tool.esbuildPackageRoot),'TDP_DISPLAY_COMPILER_LINK');
    if(negative){const file=path.join(mirror,spec.fault.path),before=fs.readFileSync(file,'utf8');need(before.split(spec.fault.before).length===2,'TDP_DISPLAY_FAULT_ANCHOR_CHANGED');fs.writeFileSync(file,before.replace(spec.fault.before,spec.fault.after));}
-   const env={...process.env,ESBUILD_BINARY_PATH:tool.esbuildExecutable,YMCC_TDP_DISPLAY_ROOT:dir,YMCC_TDP_DISPLAY_PROFILE:path.join(root,'input-sources',MODULE,'toolchain-inputs.json')};delete env.NODE_OPTIONS;delete env.NODE_PATH;
+   const env=displayChildEnvironment(dir,tool.esbuildExecutable,path.join(root,'input-sources',MODULE,'toolchain-inputs.json'));
    const command=[process.execPath,'--require',path.join(repoRoot,MODULE,'observe.cjs'),path.join(mirror,spec.script)],child=spawnSync(command[0],command.slice(1),{cwd:mirror,env,windowsHide:true,encoding:'utf8',timeout:20000,maxBuffer:2*1024*1024});
     const stdoutFile=path.join(dir,'stdout.log'),stderrFile=path.join(dir,'stderr.log');
     fs.writeFileSync(stdoutFile,child.stdout??'');fs.writeFileSync(stderrFile,child.stderr??'');steps.push({label,command,exitCode:child.status,signal:child.signal,error:child.error?.code??null,pid:child.pid,stdoutFile,stderrFile});need(!child.error&&!child.signal&&Number.isInteger(child.status),'TDP_DISPLAY_PRODUCER_TERMINATION');

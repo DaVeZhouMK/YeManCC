@@ -1166,6 +1166,39 @@ def check_daemon_pipe_session(module):
             setattr(module, name, value)
 
 
+def check_deck_tdp_daemon(module):
+    """Real family, daemon and writer; no SMU, driver, or PM-table access."""
+    from unittest.mock import patch
+    port = object()
+    for model in (144, 145):
+        cpu = ("AMD Custom APU", f"AMD64 Family 23 Model {model} Stepping 0")
+        with patch.object(module, "_read_cpu_info", return_value=cpu):
+            cfg = module.resolve_amd_tdp_config()
+        assert cfg is module.FAM_APU_VANGOGH
+        for watts in (4, 10, 15):
+            mw = watts * 1000
+            expected = [("mp1", 0x14, mw), ("rsmu", 0x31, mw),
+                        ("mp1", 0x15, mw), ("mp1", 0x16, mw)]
+            for failure in (None, 0, 1, 2, 3):
+                calls = []
+
+                def send(p, cmd, value, recipe, transport, tries=300, diagnostics=None):
+                    assert p is port and recipe is cfg
+                    calls.append((transport, cmd, value))
+                    return 0 if len(calls) - 1 == failure else 1
+
+                request = {"version": 1, "requestId": "deck-offline", "op": "set",
+                           "args": {"watts": watts, "verifyTdp": True}}
+                with patch.object(module, "_send_mailbox", send), \
+                        patch.object(module, "_daemon_amd_gate_call", lambda f: f()), \
+                        patch.object(module, "log", lambda *args: None):
+                    reply = module._daemon_dispatch_request("amd", {"p": port, "cfg": cfg}, request)[0]
+                assert calls == expected, (model, watts, failure, calls)
+                assert reply["ok"] is (failure is None), reply
+                assert reply["rc"] == (0 if failure is None else 6), reply
+                assert "amdObservation" not in (reply.get("result") or {}), reply
+
+
 def check_strix_halo_pm_compatibility(module):
     """Extend the existing AMD protocol group; all hardware ports remain in memory."""
     import struct
@@ -1260,6 +1293,7 @@ def main():
     module = load_module()
     check_families(module)
     check_amd_routes(module)
+    check_deck_tdp_daemon(module)
     check_intel_encoding(module)
     check_intel_rapl_representability(module)
     check_intel_single_targets(module)

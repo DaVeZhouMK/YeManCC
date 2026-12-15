@@ -78,6 +78,7 @@ export async function detectGameCorePolicy(signal?: AbortSignal): Promise<GameCo
 // a different desired policy to proceed.
 let writePending = false;
 let uncertainIntent: string | undefined;
+type GameCorePolicyPower = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>['wire'];
 const CORE_POLICY_RECEIPT_TIMEOUT_MS = 10_000;
 type ForegroundSmtListener = (target: GameCorePolicyTarget, scope: SharedPowerWriteScope) => void;
 const foregroundSmtListeners = new Set<ForegroundSmtListener>();
@@ -106,7 +107,7 @@ export async function applyGameCorePolicy(
   target: GameCorePolicyTarget,
   mode: GameCorePolicyMode,
   hyperThreadMode: GameHyperThreadMode,
-  powerScope: SharedPowerWriteScope,
+  power: GameCorePolicyPower,
   automatic = false,
 ): Promise<AppliedGameCorePolicy> {
   const foregroundSmt = !automatic && mode === 'default' && hyperThreadMode === 'off';
@@ -115,16 +116,16 @@ export async function applyGameCorePolicy(
     ...target,
     mode,
     hyperThreadMode,
-    powerScope,
+    ...power,
   }, JSON.stringify([target.pid, target.processCreated, mode, hyperThreadMode]), automatic,
   { ok: false, applied: false, mode, hyperThreadMode, cpuSetCount: 0, affinityMask: '', efficiencyClasses: [] });
   if (origin !== undefined && origin === sharedPowerOperationKey(getSharedPowerLifecycle()) && result?.ok && result.applied) {
-    for (const listener of foregroundSmtListeners) listener(target, powerScope);
+    for (const listener of foregroundSmtListeners) listener(target, power.powerScope);
   }
   return result;
 }
 
-export async function clearGameCorePolicy(powerScope: SharedPowerWriteScope, target?: GameCorePolicyTarget, automatic = false): Promise<boolean> {
-  const result = await writeCorePolicy<{ ok?: boolean }>('game.corePolicy.clear', { ...target, powerScope }, 'clear', automatic, { ok: false });
+export async function clearGameCorePolicy(power: GameCorePolicyPower, target?: GameCorePolicyTarget, automatic = false): Promise<boolean> {
+  const result = await writeCorePolicy<{ ok?: boolean }>('game.corePolicy.clear', { ...target, ...power }, 'clear', automatic, { ok: false });
   return result?.ok === true;
 }

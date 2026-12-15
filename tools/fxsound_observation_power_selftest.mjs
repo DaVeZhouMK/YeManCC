@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { load } from './fixtures/decky_game_memory_store.mjs';
 
-let ready = true, publication = 1, serial = 1, timerId = 0;
-const observers = new Set(), timers = new Map(), pending = [], writes = [];
+let nativeReady = true, ready = true, publication = 1, serial = 1, timerId = 0;
+const observers = new Set(), timers = new Map(), pending = [], writes = [], mutations = [];
 const capture = () => {
   const rev = publication, s = serial;
   return ready ? { operationKey: `1:${s}:${s}`, wire: { powerScope: [1,s,s], powerPublicationRevision: rev },
@@ -11,11 +11,13 @@ const capture = () => {
 };
 const { fxSound } = load(fs.readFileSync(new URL('../src/bridge/fxSound.ts', import.meta.url), 'utf8'), {
   './ipc': { invoke(command, args) {
+    if (command === 'fxsound.setEnabled') { writes.push(command); return new Promise(resolve => mutations.push(resolve)); }
     if (command !== 'fxsound.getState') { writes.push(command); throw Error('Read test attempted a write'); }
     return new Promise(resolve => pending.push({ args, resolve }));
   } },
   './powerLifecycleState': {
     captureSharedPowerPublicationPermit: capture,
+    confirmSharedPowerPublication: async permit => nativeReady && permit.current(),
     onSharedPowerLifecycle(callback) { observers.add(callback); callback(); return () => observers.delete(callback); },
   },
 }, { setTimeout: (fn, ms) => { timers.set(++timerId, {fn,ms}); return timerId; }, clearTimeout: id => timers.delete(id) });
@@ -67,4 +69,17 @@ signal(true,3);
 assert.equal(observers.size,0);
 assert.equal(pending.length,3);
 assert.deepEqual(writes,[]);
-console.log('PASS FxSound shared sleep observation: denied, late old receipt, serialized Ready read, single cadence, close');
+const unseen = fxSound.read();
+nativeReady = false;
+pending[3].resolve(value('unseen sleep'));
+assert.equal((await unseen).known,false,'sleep before broadcast must hide the old read');
+nativeReady = true;
+const setting = fxSound.setEnabled(true,1,undefined,capture());
+nativeReady = false;
+mutations[0]({ok:true,copied:false,reused:false,repaired:false,reason:'ACK',state:value('old setting')});
+const settled = await setting;
+assert.equal(settled.ok,true,'keep the native owner result');
+assert.equal(settled.applicationPending,true);
+assert.equal(settled.state.known,false);
+assert.equal(fxSound.observationCurrent(settled.state),false);
+console.log('PASS FxSound observation, retained cadence and terminal Native read/set fences');

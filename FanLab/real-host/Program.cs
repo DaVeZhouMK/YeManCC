@@ -117,6 +117,9 @@ internal static class Program
         }
     }
 
+    internal static readonly string LoadedHostMvid = Convert.ToHexString(
+        typeof(Program).Module.ModuleVersionId.ToByteArray()).ToLowerInvariant();
+
     internal static void WriteHostInstanceStarted(HostDiagnosticLog diagnostics, HostOptions options,
         string credentialSource, bool credentialFormatOk)
     {
@@ -134,7 +137,7 @@ internal static class Program
             instanceIdentityIsNotCredential = true,
             credentialIsNotInstanceIdentity = true,
             // Loaded module only; no assembly path, file access or payload hashing on this lane.
-            loadedHostMvidGuidBytesHexV1 = Convert.ToHexString(typeof(Program).Module.ModuleVersionId.ToByteArray()).ToLowerInvariant(),
+            loadedHostMvidGuidBytesHexV1 = LoadedHostMvid,
         });
     }
 
@@ -1350,6 +1353,18 @@ internal sealed record HostOptions(
     }
 }
 
+[JsonSourceGenerationOptions(GenerationMode = JsonSourceGenerationMode.Serialization,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(RealHcBackend.HcStaThreadIdentity))]
+[JsonSerializable(typeof(RealHcBackend.ProfileWatchdogSample))]
+[JsonSerializable(typeof(RealHcBackend.ReadyWaitSample))]
+[JsonSerializable(typeof(RealHcBackend.LoopMaintenanceSample))]
+[JsonSerializable(typeof(HWiNFOTemperatureMonitor.MonitorSample))]
+[JsonSerializable(typeof(FanHostEngine.StaCpuSample))]
+[JsonSerializable(typeof(FanHostEngine.HotThreadSample[]))]
+[JsonSerializable(typeof(FanHostEngine.AddedThreadSample[]))]
+internal partial class FanSampleJson : JsonSerializerContext { }
+
 internal static class JsonDefaults
 {
     public static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
@@ -1758,7 +1773,15 @@ internal sealed class HostDiagnosticLog
             bool? gateEnabledHint = null;
             if (!SelfTestCaptureEnabled)
             {
-                lock (gate) gateEnabledHint = IsGateEnabledUnlocked();
+                lock (gate)
+                {
+                    // Probe only: a disabled flag must never start a sampling window.
+                    if (path == "/api/heartbeat" && double.IsFinite(durationMs) &&
+                        PollingSuccessDownsampleEnabled &&
+                        IsRecentPollingSuccess("/api/heartbeat|200", state, Environment.TickCount64))
+                        return;
+                    gateEnabledHint = IsGateEnabledUnlocked();
+                }
                 if (gateEnabledHint != true) return;
             }
             WriteCore("api.request-success", new ApiRequestSuccessDetails(requestId, method, path, state, durationMs, 200), gateEnabledHint);
@@ -1767,6 +1790,12 @@ internal sealed class HostDiagnosticLog
     }
 
     internal const string HeartbeatVerificationOperation = "heartbeat-session-verify";
+
+    private static class HeartbeatSuccess
+    {
+        internal static readonly object Details = JsonSerializer.SerializeToElement(
+            new { operation = HeartbeatVerificationOperation, timedOut = false }, JsonDefaults.Options);
+    }
     private long staOperationPayloadsMaterialized;
     internal long StaOperationPayloadsMaterializedForSelfTest => Interlocked.Read(ref staOperationPayloadsMaterialized);
 
@@ -1791,14 +1820,15 @@ internal sealed class HostDiagnosticLog
             if (!beginning && operation == HeartbeatVerificationOperation)
                 while (failure is TargetInvocationException { InnerException: { } cause }) failure = cause;
             Interlocked.Increment(ref staOperationPayloadsMaterialized);
-            object details = beginning ? new { operation, phase } : new
+            var routine = !beginning && operation == HeartbeatVerificationOperation &&
+                phase is null && !timedOut && failure is null;
+            object details = routine ? HeartbeatSuccess.Details : beginning ? new { operation, phase } : new
             {
                 operation, phase, timedOut,
                 error = failure is null ? null : $"{failure.GetType().Name}: {failure.Message}",
             };
             WriteCore(beginning ? "hc-operation.begin" : "hc-operation.return", details, gateEnabledHint,
-                compactHeartbeatReturn: !beginning && operation == HeartbeatVerificationOperation &&
-                    phase is null && !timedOut && failure is null);
+                compactHeartbeatReturn: routine);
         }
         catch { /* Diagnostic failures cannot change the admitted operation. */ }
     }
@@ -1866,9 +1896,12 @@ internal sealed class HostDiagnosticLog
                     catch (Exception ex) { context = new { contextError = ex.GetType().Name }; }
                 }
                 var timestampUtc = DateTimeOffset.UtcNow;
-                detailElement ??= details is null
-                    ? (JsonElement?)null
-                    : JsonSerializer.SerializeToElement(details, JsonDefaults.Options);
+                if ((eventName == "host.runtime-sample" || compactHeartbeatReturn) && details is JsonElement sample)
+                    detailElement = sample;
+                else
+                    detailElement ??= details is null
+                        ? (JsonElement?)null
+                        : JsonSerializer.SerializeToElement(details, JsonDefaults.Options);
                 static string Evidence(JsonElement? element, string name)
                 {
                     if (element is not JsonElement value || value.ValueKind != JsonValueKind.Object ||
@@ -2015,13 +2048,15 @@ internal sealed class HostDiagnosticLog
         if (endpoint is null || !PollingSuccessEndpoints.Contains(endpoint)) return false;
         var key = endpoint + "|" + status;
         var now = Environment.TickCount64;
-        if (pollingSuccessLastWrite.TryGetValue(key, out var last) &&
-            string.Equals(last.State, state, StringComparison.Ordinal) &&
-            now - last.TickMs < PollingSuccessMinIntervalMs)
-            return true;
+        if (IsRecentPollingSuccess(key, state, now)) return true;
         pollingSuccessLastWrite[key] = (now, state);
         return false;
     }
+
+    private bool IsRecentPollingSuccess(string key, string state, long now) =>
+        pollingSuccessLastWrite.TryGetValue(key, out var last) &&
+        string.Equals(last.State, state, StringComparison.Ordinal) &&
+        now - last.TickMs < PollingSuccessMinIntervalMs;
 
     /**
      * 裁决 P-4：active runtime 日志独立轮转。在同一写锁内先判上限、超限即原子改名归档，
@@ -2216,8 +2251,7 @@ internal static class FanPerfCounters
     }
 }
 
-// Per-engine JSON scratch space only. Every result is still a complete deep copy.
-// Only storage is reused; current facts are serialized again and parsed into new objects.
+// Per-engine copy boundary. Never cache the last result or reuse its mutable data.
 internal sealed class HostStateJsonCopy
 {
     private readonly object gate = new();
@@ -2239,6 +2273,7 @@ internal sealed class HostStateJsonCopy
     {
         lock (gate)
         {
+            if (source.TryCopyActiveCurve() is { } active) return active;
             buffer.ResetWrittenCount();
             writer.Reset(buffer);
             try
@@ -2258,6 +2293,7 @@ internal sealed class HostStateJsonCopy
 }
 
 internal sealed record Win4OpenFailureReceipt(ulong Generation, bool CleanupComplete);
+internal sealed record FanTemperatureSafetyHandoff(long LeaseGeneration, long PowerOperationGeneration, string ReceiptId);
 
 internal sealed class HostState
 {
@@ -2389,6 +2425,7 @@ internal sealed class HostState
     public string ListenerState { get; set; } = "Starting";
     public string? LastError { get; set; }
     public Win4OpenFailureReceipt? Win4OpenFailure { get; set; }
+    public FanTemperatureSafetyHandoff? TemperatureSafetyHandoff { get; set; }
     public double? LastTemperatureC { get; set; }
     public double? CurrentDutyPercent { get; set; }
     public FanMonitorDisplayReceipt? MonitorFan { get; set; }
@@ -2413,6 +2450,64 @@ internal sealed class HostState
 
     /** 过渡期建议轮询间隔（Host 只给建议，不强制调用方节拍）。 */
     internal const int ResumePollRetryAfterMs = 250;
+
+    // SnapshotForRead publishes this object even after a lease-only reply.
+    // Keep transitions, errors, unknown evidence and unusual inputs on the JSON path.
+    internal HostState? TryCopyActiveCurve()
+    {
+        if (State != "Ready" || UnknownState || !HardwareWritesEnabled || LastError is not null ||
+            RecoveryClaimEvidence is not null || Win4OpenFailure is not null || TemperatureSafetyHandoff is not null ||
+            MonitorFan is not null || Lease is not { } lease || ActiveCurve is not FanNode[] { Length: 4 } curve ||
+            !double.IsFinite(LastTemperatureC ?? 0) || !double.IsFinite(CurrentDutyPercent ?? 0))
+            return null;
+
+        // A JSON round trip restores constructor defaults on omitted nulls,
+        // normalizes malformed UTF-16 and rejects non-finite numbers.
+        static bool Text(string? value)
+        {
+            if (value is null || System.Text.Ascii.IsValid(value.AsSpan())) return true;
+            foreach (var c in value)
+                if (char.IsSurrogate(c)) return false;
+            return true;
+        }
+        static bool Required(string value) => value is not null && Text(value);
+        static bool Version(HardwareVersionEvidence? v) => v is null ||
+            (Text(v.Status) && Text(v.Kind) && Text(v.Source) && Text(v.Method) && Text(v.Revision) && Text(v.Reason));
+        static bool Map(Dictionary<string, string>? map)
+        {
+            if (map is null) return true;
+            if (map.GetType() != typeof(Dictionary<string, string>) ||
+                (map.Comparer != EqualityComparer<string>.Default && map.Comparer != StringComparer.Ordinal &&
+                 map.Comparer != StringComparer.OrdinalIgnoreCase)) return false;
+            foreach (var pair in map)
+                if (!Text(pair.Key) || !Text(pair.Value)) return false;
+            return true;
+        }
+        if (!Required(PowerState) || !Required(FanCapabilityEvidence) || !Required(HcManagerFactoryLifecycle) ||
+            !Required(HcEventMode) || !Required(OemReleaseActionKind) || !Required(OemReleaseActionEvidence) ||
+            !Required(OemRestoreEvidence) || !Required(OemOwnershipStatus) || !Required(HcManagerCleanupEvidence) ||
+            !Required(HcDeviceManagerLifecycle) || !Required(HostMode) || !Required(ProtocolVersion) ||
+            !Required(ListenerState) || !Required(ResumePhase) || !Required(LastControlWriteEvidence) ||
+            !Text(PowerOperationStatus) || !Text(PowerOperationOutcome) || !Text(FactoryType) ||
+            !Text(SourceModelClass) || !Text(SourceCommit) || !Text(FanRoute) || !Text(HcOperationPhase) ||
+            !Text(ProfileSelectionSource) || !Text(ProfileTemplateFingerprint) || !Text(LastUpdateSource) ||
+            !Text(LastExternalProfileSource) || !Text(lease.LeaseId) || !Text(lease.Owner) ||
+            !Version(EcEvidence) || !Version(ControllerFirmwareEvidence) || !Map(DeviceIdentity) || !Map(HcManagerStatuses))
+            return null;
+        foreach (var node in curve)
+            if (node is null || !double.IsFinite(node.TempC) || !double.IsFinite(node.DutyPercent)) return null;
+
+        var copy = (HostState)MemberwiseClone();
+        copy.Lease = lease with { };
+        copy.DeviceIdentity = DeviceIdentity is null ? null : new(DeviceIdentity);
+        copy.HcManagerStatuses = HcManagerStatuses is null ? null : new(HcManagerStatuses);
+        copy.EcEvidence = EcEvidence is null ? null : EcEvidence with { };
+        copy.ControllerFirmwareEvidence = ControllerFirmwareEvidence is null ? null : ControllerFirmwareEvidence with { };
+        var nodes = new List<FanNode>(curve.Length);
+        foreach (var node in curve) nodes.Add(node with { });
+        copy.ActiveCurve = nodes;
+        return copy;
+    }
 }
 
 internal sealed record FanNode(double TempC, double DutyPercent);
@@ -2716,14 +2811,16 @@ internal sealed partial class RealHcBackend : IDisposable
         var value = Volatile.Read(ref monitorTarget);
         return value is not null && IsFanDispatchOwnerCurrent(value.Owner) && !AreTemperatureWritesBlocked() ? value : null;
     }
-    private void RefreshMonitorTarget()
+    private bool TryRefreshMonitorTarget()
     {
         var value = MonitorTargetForRead();
-        if (value is not null && activeFanProfile is not null && IsOpen && lastDispatchedTemperature is not null)
-            value.Refresh(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (value is null || lastDispatchedTemperature is null) return false;
+        value.Refresh(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        return true;
     }
     private float? lastDispatchedTemperature;
     private object? lastDispatchedFanProfile;
+    private long lastDispatchedSampleBoundary;
     private bool hcCoreInitialized;
     private Assembly? hcInitializationAssembly;
     private object? hcInitializationDevice;
@@ -3515,17 +3612,13 @@ internal sealed partial class RealHcBackend : IDisposable
         lastReadAtUnixMs = 0L,
         lastPollError = (string?)null,
     };
-    public object PowerProfileWatchdogDiagnostics => new
-    {
-        active = powerProfileWatchdog is not null,
-        // FAN-929：0 = 事件驱动（一次性武装），不再是常驻周期。
-        intervalMs = 0,
-        mode = "event-driven",
-        startedAtUtc = powerProfileWatchdogStartedAtUtc,
-        tickCount = Volatile.Read(ref powerProfileWatchdogTickCount),
-        lastTickDurationMs = ToMilliseconds(Volatile.Read(ref powerProfileWatchdogLastDurationTicks)),
-        maxTickDurationMs = ToMilliseconds(Volatile.Read(ref powerProfileWatchdogMaxDurationTicks)),
-    };
+    internal sealed record ProfileWatchdogSample(bool active, int intervalMs, string mode, DateTimeOffset? startedAtUtc,
+        long tickCount, double lastTickDurationMs, double maxTickDurationMs);
+    public object PowerProfileWatchdogDiagnostics => new ProfileWatchdogSample(
+        powerProfileWatchdog is not null, 0, "event-driven", powerProfileWatchdogStartedAtUtc,
+        Volatile.Read(ref powerProfileWatchdogTickCount),
+        ToMilliseconds(Volatile.Read(ref powerProfileWatchdogLastDurationTicks)),
+        ToMilliseconds(Volatile.Read(ref powerProfileWatchdogMaxDurationTicks)));
     // This is already an owned copy, so snapshot callers can reuse it directly.
     public Dictionary<string, string> ManagerStatusSnapshot()
     {
@@ -5252,19 +5345,11 @@ internal sealed partial class RealHcBackend : IDisposable
     private bool hcReadyWaitLastReady = true;
     private string hcReadyWaitLastSkipped = "none";
 
-    internal object HcReadyWaitEvidenceForSelfTest => new
-    {
-        polls = hcReadyWaitLastPolls,
-        budgetMs = hcReadyWaitLastBudgetMs,
-        elapsedMs = hcReadyWaitLastElapsedMs,
-        ready = hcReadyWaitLastReady,
-        timedOut = hcReadyWaitLastPolls >= 0 && !hcReadyWaitLastReady,
-        lastTick = hcReadyWaitLastTick,
-        hcCoreWarning = HcCoreWarning,
-        // 920 §31 C2：本次前置轮询被跳过时的**原因**（`none` = 正常轮询）。
-        // 与 polls/budgetMs/elapsedMs 一起读，避免把"没轮询"误读成"设备已就绪"。
-        skipped = hcReadyWaitLastSkipped,
-    };
+    internal sealed record ReadyWaitSample(int polls, int budgetMs, int elapsedMs, bool ready, bool timedOut,
+        long lastTick, string? hcCoreWarning, string skipped);
+    internal object HcReadyWaitEvidenceForSelfTest => new ReadyWaitSample(
+        hcReadyWaitLastPolls, hcReadyWaitLastBudgetMs, hcReadyWaitLastElapsedMs, hcReadyWaitLastReady,
+        hcReadyWaitLastPolls >= 0 && !hcReadyWaitLastReady, hcReadyWaitLastTick, HcCoreWarning, hcReadyWaitLastSkipped);
 
     /** E-1：记录一次就绪等待（**唯一实现**，生产与自测共用；只写字段，不写日志）。 */
     internal void RecordReadyWaitEvidence(int polls, int budgetMs, long elapsedMs, bool ready, string skipped = "none")
@@ -5478,7 +5563,7 @@ internal sealed partial class RealHcBackend : IDisposable
     {
         sampledTick = source.SampleReadTick;
         var now = Environment.TickCount64;
-        if (ReferenceEquals(source, cpuTemperatureMonitor) && sampledTick >= 0 &&
+        if (ReferenceEquals(source, cpuTemperatureMonitor) && source.SampleBoundaryCurrent && sampledTick >= 0 &&
             now >= sampledTick && now - sampledTick <= TemperatureStaleTimeoutMs) return true;
         source.RejectSampleDelivery();
         return false;
@@ -5495,9 +5580,15 @@ internal sealed partial class RealHcBackend : IDisposable
             // inactive samples need no owner/gate walk.
             if (activeFanProfile is not null && IsOpen)
             {
-                if (ReferenceEquals(lastDispatchedFanProfile, activeFanProfile)) RefreshMonitorTarget();
-                else if (!AreTemperatureWritesBlocked()) source.RequestSampleDelivery();
+                var sameProfile = ReferenceEquals(lastDispatchedFanProfile, activeFanProfile) &&
+                    lastDispatchedSampleBoundary == source.SampleBoundary;
+                if (sameProfile && TryRefreshMonitorTarget()) return;
+                // Leave the last delivered value intact without invoking the
+                // changed callback on every poll while the write gate is closed.
+                if (AreTemperatureWritesBlocked()) source.RejectSampleDelivery();
+                else if (!sameProfile) source.RequestSampleDelivery();
             }
+            else source.RejectSampleDelivery();
         }
     }
 
@@ -5506,15 +5597,31 @@ internal sealed partial class RealHcBackend : IDisposable
         lock (hardwareGate)
         {
             if (!TryAcceptTemperatureSample(source, out var sampledTick)) return;
-            if (SourceControlConnected && value is float sourceTemperature &&
-                (!float.IsFinite(sourceTemperature) || sourceTemperature <= 0 || sourceTemperature > 110)) return;
+            // HC maps a NaN average to zero duty, even during thermal protection.
+            if (value is float temperature && (!float.IsFinite(temperature) || temperature <= 0 ||
+                (temperature > 100 && (temperature > 110 || !SourceControlConnected))))
+            {
+                source.RejectSampleDelivery();
+                return;
+            }
             if (value is not null) MarkTemperatureHealthySampleAt(sampledTick);
             var fanProfile = activeFanProfile;
-            if (AreTemperatureWritesBlocked() || fanProfile is null || !IsOpen || value is null) return;
+            if (AreTemperatureWritesBlocked() || fanProfile is null || !IsOpen || value is null)
+            {
+                // Health is independent of delivery. Poll must still offer the
+                // next fresh reading if the temperature settles while gated.
+                source.RejectSampleDelivery();
+                return;
+            }
             // Only capture dispatch ownership once this sample can actually
             // reach the HC write/failure path. Inactive or blocked samples
             // still update health above but do not need an owner snapshot.
             var dispatchOwner = CaptureFanDispatchOwner();
+            if (!source.SampleBoundaryCurrent)
+            {
+                source.RejectSampleDelivery();
+                return;
+            }
             if (!IsHcSessionReadyForControl(out var sessionReason))
             {
                 // A missing HC device/HID marker is a control-session fault,
@@ -5531,7 +5638,8 @@ internal sealed partial class RealHcBackend : IDisposable
             // The direct reader samples every second for watchdog health, but
             // preserves HC's dispatch behavior and avoids duplicate EC writes.
             // A new HC profile must take effect even when its input temperature is unchanged.
-            if (lastDispatchedTemperature == temp && ReferenceEquals(lastDispatchedFanProfile, fanProfile)) return;
+            if (lastDispatchedTemperature == temp && ReferenceEquals(lastDispatchedFanProfile, fanProfile) &&
+                lastDispatchedSampleBoundary == source.SampleBoundary) return;
 
             // Exact body of HC PowerProfileManager's temperature-change
             // handler. HWiNFO supplies the sample; HC still owns the curve
@@ -5539,18 +5647,58 @@ internal sealed partial class RealHcBackend : IDisposable
             try
             {
                 using var publicPower = EnterControlPublicPower();
+                // Retaining the grant can block across suspend. Do not feed a
+                // retired sample into the smoothing window or thermal latch.
+                if (publicPower is not null && (!IsFanDispatchOwnerCurrent(dispatchOwner) ||
+                    AreTemperatureWritesBlocked() || !TryAcceptTemperatureSample(source, out _)))
+                {
+                    source.RejectSampleDelivery();
+                    return;
+                }
                 SetFanProfileTemperature(fanProfile, temp);
                 var duty = ReadFanProfileSpeed(fanProfile);
-                if (!IsFanDispatchOwnerCurrent(dispatchOwner) || AreTemperatureWritesBlocked()) return;
-                WriteFanProfileDuty(duty);
-                lastDispatchedTemperature = temp;
-                lastDispatchedFanProfile = fanProfile;
+                if (!IsFanDispatchOwnerCurrent(dispatchOwner) || AreTemperatureWritesBlocked())
+                {
+                    source.RejectSampleDelivery();
+                    return;
+                }
+                // Current may block across suspend or a complete sleep/wake.
+                // Recheck this sample and its original owner after it returns.
+                RequireCurrentPublicPower();
+                if (!IsFanDispatchOwnerCurrent(dispatchOwner) || AreTemperatureWritesBlocked() ||
+                    !TryAcceptTemperatureSample(source, out _))
+                {
+                    source.RejectSampleDelivery();
+                    return;
+                }
+                DispatchAuthorizedFanDuty(duty, null);
                 lastTemperatureC = temp;
                 lastDutyPercent = duty;
-                if (double.IsFinite(duty) && duty >= 0 && duty <= 100 && IsFanDispatchOwnerCurrent(dispatchOwner) && !AreTemperatureWritesBlocked())
+                // The device call may span a wake or outlive the sample. Keep
+                // the write history, but force a fresh delivery even if the
+                // next temperature matches the last successfully published one.
+                if (!TryAcceptTemperatureSample(source, out _) || !IsFanDispatchOwnerCurrent(dispatchOwner) ||
+                    AreTemperatureWritesBlocked())
+                {
+                    source.RejectSampleDelivery();
+                    if (ReferenceEquals(source, cpuTemperatureMonitor) && ReferenceEquals(fanProfile, activeFanProfile))
+                    {
+                        Volatile.Write(ref monitorTarget, null);
+                        lastDispatchedTemperature = null;
+                        lastDispatchedFanProfile = null;
+                    }
+                    return;
+                }
+                lastDispatchedTemperature = temp;
+                lastDispatchedFanProfile = fanProfile;
+                lastDispatchedSampleBoundary = source.SampleBoundary;
+                if (double.IsFinite(duty) && duty >= 0 && duty <= 100)
                     Volatile.Write(ref monitorTarget, new MonitorTarget(dispatchOwner, duty, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
             }
-            catch (FanApiException error) when (error.Code == "FAN_PUBLIC_POWER_SUPERSEDED") { }
+            catch (FanApiException error) when (error.Code == "FAN_PUBLIC_POWER_SUPERSEDED")
+            {
+                source.RejectSampleDelivery();
+            }
             catch (Exception ex)
             {
                 // Never let a timer callback escape into HC's sensor thread.
@@ -5795,6 +5943,11 @@ internal sealed partial class RealHcBackend : IDisposable
     private void WriteFanProfileDuty(double duty, long? admittedEpoch = null)
     {
         RequireCurrentPublicPower();
+        DispatchAuthorizedFanDuty(duty, admittedEpoch);
+    }
+
+    private void DispatchAuthorizedFanDuty(double duty, long? admittedEpoch)
+    {
         if (SourceControlConnected) { WritePinnedSourceDuty(duty, admittedEpoch); return; }
         var currentDevice = device ?? throw new InvalidOperationException("HC device unavailable");
         if (oneXFanLifecycle is not null)
@@ -5805,8 +5958,10 @@ internal sealed partial class RealHcBackend : IDisposable
         }
         if (GetInheritedEcFanWriter(currentDevice) is { } ecWriter)
         {
+            // Keep the callback capture off the non-EC dispatch path.
+            var owner = currentDevice;
             var epoch = oneXFanOpenAdmissionEpoch;
-            ecWriter.SetDuty(duty, () => InheritedEcFanWriteCurrent(currentDevice, epoch) && RequireCurrentPublicPower());
+            ecWriter.SetDuty(duty, () => InheritedEcFanWriteCurrent(owner, epoch) && RequireCurrentPublicPower());
             return;
         }
         var writer = ReferenceEquals(fanDutyWriterDevice, currentDevice) ? fanDutyWriter : null;
@@ -5836,8 +5991,18 @@ internal sealed partial class RealHcBackend : IDisposable
     private void SetFanProfileTemperature(object fanProfile, float temperature)
     {
         if (fanProfile is YeManFanBackend.Capabilities.PinnedSourceFanCurve sourceCurve)
-        { sourceCurve.SetTemperature(Math.Min(100d, temperature)); return; }
+        {
+            // Only the pinned device route accepts monitor samples above 100 C.
+            var extended = temperature is > 100 and <= 110 && SourceControlConnected;
+            sourceCurve.SetTemperature(extended ? 100d : temperature);
+            return;
+        }
         var writer = ReferenceEquals(fanTemperatureWriterProfile, fanProfile) ? fanTemperatureWriter : null;
+        if (writer is null && !ReferenceEquals(fanTemperatureWriterProfile, fanProfile))
+        {
+            BindInitialWin5Window(fanProfile);
+            if (ReferenceEquals(fanTemperatureWriterProfile, fanProfile)) writer = fanTemperatureWriter;
+        }
         if (writer is not null)
         {
             // The original binder widens the Single sample to HC's Double parameter.
@@ -5856,8 +6021,13 @@ internal sealed partial class RealHcBackend : IDisposable
                 && method.ReturnType == typeof(void)
                 && method.GetParameters()[0].ParameterType == typeof(double))
             {
-                try { fanTemperatureWriter = method.CreateDelegate<Action<double>>(fanProfile); }
-                catch (Exception error) when (error is ArgumentException or MemberAccessException or NotSupportedException)
+                try
+                {
+                    fanTemperatureWriter = method.CreateDelegate<Action<double>>(fanProfile);
+                    if (IsActiveWin5Profile(fanProfile))
+                        fanTemperatureWriter = BindWin5Temperature(fanProfile, fanTemperatureWriter);
+                }
+                catch (Exception error) when (error is ArgumentException or MemberAccessException or NotSupportedException or AmbiguousMatchException)
                 { /* Unusual signatures retain the original Invoke fallback. */ }
             }
         }
@@ -5865,9 +6035,33 @@ internal sealed partial class RealHcBackend : IDisposable
 
     private double ReadFanProfileSpeed(object fanProfile)
     {
+        if (win5TripFloors is null || !win5TripFloors.TryGetValue(fanProfile, out var floor))
+            return ReadFanProfileSpeedCore(fanProfile);
+
+        // Only the detached profile is evaluated under hardwareGate. Preserve
+        // the requested OEM settings for subsequent trips and profile replays.
+        var selected = floor.Read();
+        var effective = selected.Combine(floor.Policy);
+        try
+        {
+            floor.ApplyChanges(selected, effective);
+            var duty = ReadFanProfileSpeedCore(fanProfile);
+            if (floor.IsReleased(fanProfile)) win5TripFloors.Remove(fanProfile);
+            return duty;
+        }
+        finally { floor.ApplyChanges(effective, selected); }
+    }
+
+    private double ReadFanProfileSpeedCore(object fanProfile)
+    {
         if (fanProfile is YeManFanBackend.Capabilities.PinnedSourceFanCurve sourceCurve)
             return sourceCurve.GetFanSpeed();
         var reader = ReferenceEquals(fanSpeedReaderProfile, fanProfile) ? fanSpeedReader : null;
+        if (reader is null && !ReferenceEquals(fanSpeedReaderProfile, fanProfile))
+        {
+            BindInitialWin5Window(fanProfile);
+            if (ReferenceEquals(fanSpeedReaderProfile, fanProfile)) reader = fanSpeedReader;
+        }
         if (reader is not null)
         {
             try { return reader(); }
@@ -5884,12 +6078,148 @@ internal sealed partial class RealHcBackend : IDisposable
             if (instanceMethodMetadata.TryGetValue((fanProfile.GetType(), "GetFanSpeed", 0), out var method)
                 && method.ReturnType == typeof(double))
             {
-                try { fanSpeedReader = method.CreateDelegate<Func<double>>(fanProfile); }
-                catch (Exception error) when (error is ArgumentException or MemberAccessException or NotSupportedException)
+                try
+                {
+                    fanSpeedReader = method.CreateDelegate<Func<double>>(fanProfile);
+                    if (IsActiveWin5Profile(fanProfile))
+                        fanSpeedReader = BindWin5Average(fanProfile, fanSpeedReader);
+                }
+                catch (Exception error) when (error is ArgumentException or MemberAccessException or NotSupportedException or AmbiguousMatchException)
                 { /* An optional fast binding never changes the original Invoke fallback. */ }
             }
         }
         return duty;
+    }
+
+    private void BindInitialWin5Window(object profile)
+    {
+        var type = profile.GetType();
+        if (type.FullName != "HandheldCompanion.Misc.FanProfile" || !IsActiveWin5Profile(profile)) return;
+        const BindingFlags local = BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly;
+        try
+        {
+            if (type.GetMethod("SetTemperature", local, [typeof(double)]) is not { } set ||
+                set.ReturnType != typeof(void) ||
+                type.GetMethod("GetFanSpeed", local, Type.EmptyTypes) is not { } get ||
+                get.ReturnType != typeof(double)) return;
+            var setter = set.CreateDelegate<Action<double>>(profile);
+            var getter = get.CreateDelegate<Func<double>>(profile);
+            // Share the accessor, never the history or width it reads.
+            if (BindWin5Window(profile) is not { } window) return;
+            var write = CreateWin5Writer(profile, setter, window);
+            var read = CreateWin5Reader(profile, getter, window);
+            if (ReferenceEquals(read, getter)) return;
+            // Publish only the complete pair, before either method has run.
+            fanTemperatureWriterProfile = fanSpeedReaderProfile = profile;
+            fanTemperatureWriter = write;
+            fanSpeedReader = read;
+        }
+        catch (Exception error) when (error is ArgumentException or MemberAccessException or NotSupportedException or AmbiguousMatchException)
+        { /* Keep the original first-call binder for unsupported profiles. */ }
+    }
+
+    private bool IsActiveWin5Profile(object profile) =>
+        FactoryType == "HandheldCompanion.Devices.GPDWin5" && device?.GetType().Assembly == assembly &&
+        Route?.RestoreStrategy == FanRestoreStrategy.GpdWin5HcAutoRelease &&
+        ReferenceEquals(activeFanProfile, profile) && profile.GetType().Assembly == assembly;
+
+    private delegate int ReadWin5Window(object profile, out IList<double> history);
+    private (Type Profile, ReadWin5Window Read)? win5WindowWidth;
+
+    private ReadWin5Window? BindWin5Window(object profile)
+    {
+        const BindingFlags local = BindingFlags.Instance | BindingFlags.DeclaredOnly | BindingFlags.NonPublic;
+        var type = profile.GetType();
+        if (type.FullName != "HandheldCompanion.Misc.FanProfile" ||
+            type.GetField("avgTemp", local) is not { } field ||
+            field.GetValue(profile) is not IList<double> history ||
+            field.FieldType != history.GetType() || field.FieldType.Assembly != type.Assembly ||
+            !field.FieldType.IsGenericType ||
+            field.FieldType.GetGenericTypeDefinition().FullName != "HandheldCompanion.ConcurrentList`1" ||
+            type.GetField("aggressivity", local) is not { } setting || setting.FieldType != typeof(int) ||
+            setting.GetValue(profile) is not int initial || initial is < 0 or > 4 || history.Count > 4)
+            return null;
+
+        // Resolve both live fields under hardwareGate. Never retain a retired
+        // history in the writer or reader after a profile buffer replacement.
+        if (win5WindowWidth is not { } accessor || accessor.Profile != type)
+        {
+            var instance = Expression.Parameter(typeof(object));
+            var current = Expression.Parameter(typeof(IList<double>).MakeByRefType());
+            var fan = Expression.Convert(instance, type);
+            var body = Expression.Block(
+                Expression.Assign(current, Expression.Field(fan, field)),
+                Expression.Condition(Expression.TypeEqual(current, field.FieldType),
+                    Expression.Field(fan, setting), Expression.Constant(-1)));
+            accessor = (type, Expression.Lambda<ReadWin5Window>(body, instance, current).Compile());
+            win5WindowWidth = accessor;
+        }
+        return accessor.Read;
+    }
+
+    private Action<double> BindWin5Temperature(object profile, Action<double> original) =>
+        BindWin5Window(profile) is { } window ? CreateWin5Writer(profile, original, window) : original;
+
+    private static Action<double> CreateWin5Writer(object profile, Action<double> original, ReadWin5Window window)
+    {
+        return value =>
+        {
+            if (value < 0 || value > 100) return;
+            int width = window(profile, out var history);
+            if (width is < 0 or > 4)
+            {
+                original(value);
+                return;
+            }
+            // The detached profile under hardwareGate has one live buffer.
+            // HC drops at most one old entry, even after a width reduction.
+            int count = history.Count;
+            if (count > 4) { original(value); return; }
+            if (count == 1 && width <= 1) { history[0] = value; return; }
+            if (count > 0 && count >= width) history.RemoveAt(0);
+            history.Add(value);
+        };
+    }
+
+    private Func<double> BindWin5Average(object profile, Func<double> original) =>
+        BindWin5Window(profile) is { } window ? CreateWin5Reader(profile, original, window) : original;
+
+    private static Func<double> CreateWin5Reader(object profile, Func<double> original, ReadWin5Window window)
+    {
+        const BindingFlags local = BindingFlags.Instance | BindingFlags.DeclaredOnly;
+        var type = profile.GetType();
+        if (type.GetMethod("GetFanSpeed", local | BindingFlags.Public, [typeof(double)]) is not { } method ||
+            method.ReturnType != typeof(double)) return original;
+        // Only the detached profile under hardwareGate owns these samples.
+        // CopyTo reads the live window under HC's lock without an enumerator.
+        // HC still evaluates the current trip temperature and latch exactly once.
+        var evaluate = method.CreateDelegate<Func<double, double>>(profile);
+        var samples = new double[4];
+        var oversized = false;
+        return () =>
+        {
+            if (window(profile, out var history) is < 0 or > 4) return original();
+            if (oversized)
+            {
+                if (history.Count > samples.Length) return original();
+                oversized = false;
+            }
+            // Count and CopyTo take separate locks. Derive the length from
+            // this copy alone. HC rejects negative input, including -1.
+            samples[0] = samples[1] = samples[2] = samples[3] = -1d;
+            try { history.CopyTo(samples, 0); }
+            catch (ArgumentException)
+            {
+                oversized = true; // Retry only when the live history fits again.
+                return original();
+            }
+            int count = 0;
+            double sum = 0;
+            while (count < samples.Length && samples[count] != -1d)
+                sum += samples[count++];
+            // FanProfile.GetAverageTemperature uses 50°C for an empty window.
+            return evaluate(count == 0 ? 50d : sum / count);
+        };
     }
 
     private void OnHcCpuTemperatureSampled()
@@ -6305,7 +6635,17 @@ internal sealed partial class RealHcBackend : IDisposable
         selected ??= candidates.FirstOrDefault(candidate => Convert.ToBoolean(GetMember(candidate, "DeviceDefault") ?? false));
         selected ??= candidates[0];
 
-        hcProfileTemplate = CloneHcPowerProfilePreservingFanState(selected);
+        // A power-line transition changes OEM policy, not the temperature
+        // history of a running fan. Never borrow a retired session's history.
+        var liveFan = profilePowerLineOnline is bool previous && previous != online &&
+            FactoryType == "HandheldCompanion.Devices.GPDWin5" &&
+            Route?.RestoreStrategy == FanRestoreStrategy.GpdWin5HcAutoRelease &&
+            IsOpen && ReferenceEquals(device, sessionDeviceReference) && BaselineBindingStillValid(out _) &&
+            device.GetType().Assembly == assembly && selected.GetType().Assembly == assembly &&
+            activeCurveDuties is not null && activeFanProfile is { } active &&
+            hcProfileTemplate is { } committed && ReferenceEquals(GetMember(committed, "FanProfile"), active)
+                ? active : null;
+        hcProfileTemplate = CloneProfileWithFanHistory(selected, liveFan);
         profilePowerLineOnline = online;
         profileSelectionSource = baselineSmartFanMode is not null
             ? "HC.OEMPowerMode"
@@ -6729,11 +7069,84 @@ internal sealed partial class RealHcBackend : IDisposable
         return true;
     }
 
+    // Win5 needs a detached HC profile for its existing device callback. Copy
+    // only the known data contract; keep the HC cloner for other profile types.
+    private sealed class Win5ProfileCopy
+    {
+        private const BindingFlags PublicData = BindingFlags.Instance | BindingFlags.Public;
+        private readonly Type profileType;
+        private readonly PropertyInfo fan;
+        private readonly PropertyInfo[] profileProperties;
+        private readonly FieldInfo[] profileFields;
+        private readonly PropertyInfo[] fanProperties;
+        private readonly FieldInfo[] fanFields;
+
+        private Win5ProfileCopy(Type profileType, PropertyInfo fan)
+        {
+            this.profileType = profileType;
+            this.fan = fan;
+            profileProperties = profileType.GetProperties(PublicData).Where(p => p != fan).ToArray();
+            profileFields = profileType.GetFields(PublicData);
+            fanProperties = fan.PropertyType.GetProperties(PublicData);
+            fanFields = fan.PropertyType.GetFields(PublicData);
+        }
+
+        private static bool Supported(Type type) => type.IsPrimitive || type.IsEnum ||
+            type == typeof(string) || type == typeof(Guid) || type == typeof(TimeSpan) ||
+            type == typeof(Version) || type == typeof(double[]);
+
+        internal static Win5ProfileCopy? Bind(Type type)
+        {
+            if (type.FullName != "HandheldCompanion.Misc.PowerProfile" ||
+                type.GetProperty("FanProfile", PublicData) is not { } fan ||
+                fan.PropertyType.FullName != "HandheldCompanion.Misc.FanProfile" ||
+                fan.PropertyType.Assembly != type.Assembly || fan.GetMethod is not { IsPublic: true } ||
+                type.GetConstructor(Type.EmptyTypes) is null) return null;
+            var copy = new Win5ProfileCopy(type, fan);
+            if (copy.profileProperties.Length != 24 || copy.profileFields.Length != 2 ||
+                copy.fanProperties.Length != 3 || copy.fanFields.Length != 2 ||
+                copy.profileProperties.Concat(copy.fanProperties).Any(p => !Supported(p.PropertyType) ||
+                    p.GetMethod is not { IsPublic: true } || p.SetMethod is not { IsPublic: true } ||
+                    p.GetIndexParameters().Length != 0) ||
+                copy.profileFields.Concat(copy.fanFields).Any(f => f.IsInitOnly || !Supported(f.FieldType))) return null;
+            return copy;
+        }
+
+        private static object? Detach(object? value) => value switch
+        {
+            double[] values => values.Clone(),
+            Version version => version.Clone(),
+            _ => value,
+        };
+
+        internal object? TryCopy(object source)
+        {
+            if (source.GetType() != profileType || fan.GetValue(source) is not { } sourceFan ||
+                sourceFan.GetType() != fan.PropertyType) return null;
+            var target = Activator.CreateInstance(profileType)!;
+            if (fan.GetValue(target) is not { } targetFan || targetFan.GetType() != fan.PropertyType ||
+                ReferenceEquals(sourceFan, targetFan)) return null;
+            foreach (var p in profileProperties) p.SetValue(target, Detach(p.GetValue(source)));
+            foreach (var f in profileFields) f.SetValue(target, Detach(f.GetValue(source)));
+            foreach (var p in fanProperties) p.SetValue(targetFan, Detach(p.GetValue(sourceFan)));
+            foreach (var f in fanFields) f.SetValue(targetFan, Detach(f.GetValue(sourceFan)));
+            // The caller transfers the private thermal history once into the new empty buffer.
+            return target;
+        }
+    }
+
+    private Win5ProfileCopy? win5ProfileCopy;
+
     private object CloneHcPowerProfile(object source)
     {
         if (hcBoundaryForSelfTest is not null && IsExactDefaultHcRogAlly &&
             TryCloneSupportedSelfTestProfile(source, out var selfTestClone))
             return selfTestClone;
+        if (FactoryType == "HandheldCompanion.Devices.GPDWin5" &&
+            Route?.RestoreStrategy == FanRestoreStrategy.GpdWin5HcAutoRelease &&
+            device?.GetType().Assembly == assembly && source.GetType().Assembly == assembly &&
+            (win5ProfileCopy ??= Win5ProfileCopy.Bind(source.GetType()))?.TryCopy(source) is { } detached)
+            return detached;
         var factory = FindType("HandheldCompanion.Managers.ManagerFactory")
             ?? throw new MissingMemberException("HC ManagerFactory not found");
         var manager = GetStaticMember(factory, "powerProfileManager")
@@ -6742,15 +7155,119 @@ internal sealed partial class RealHcBackend : IDisposable
             ?? throw new InvalidOperationException("HC PowerProfile clone failed");
     }
 
-    private object CloneHcPowerProfilePreservingFanState(object source)
+    private object CloneHcPowerProfilePreservingFanState(object source) =>
+        CloneProfileWithFanHistory(source, null);
+
+    private object CloneProfileWithFanHistory(object source, object? liveFan)
     {
         var clone = CloneHcPowerProfile(source);
         var sourceFan = GetMember(source, "FanProfile");
         var cloneFan = GetMember(clone, "FanProfile");
         if (sourceFan is not null && cloneFan is not null)
-            CopyFanRuntimeState(sourceFan, cloneFan);
+        {
+            if (liveFan is not null && sourceFan.GetType() == liveFan.GetType() &&
+                cloneFan.GetType() == liveFan.GetType() && liveFan.GetType().Assembly == assembly &&
+                liveFan.GetType().FullName == "HandheldCompanion.Misc.FanProfile")
+                CopyWin5PowerLineHistory(sourceFan, liveFan, cloneFan);
+            else
+            {
+                CopyFanRuntimeState(sourceFan, cloneFan);
+                if (win5TripFloors?.TryGetValue(sourceFan, out var inherited) is true &&
+                    GetMember(sourceFan, "tjLatch") is true)
+                    win5TripFloors.Add(cloneFan, new Win5TripFloor(cloneFan, inherited.Policy));
+            }
+        }
         return clone;
     }
+
+    // A curve replay can clone the active profile during an inherited trip.
+    // Keep no strong reference to retired profiles or their device sessions.
+    private System.Runtime.CompilerServices.ConditionalWeakTable<object, Win5TripFloor>? win5TripFloors;
+
+    private readonly record struct Win5ReleasePolicy(TimeSpan Cooldown, double Hysteresis, int Samples)
+    {
+        internal static Win5ReleasePolicy Read(object fan) => new(
+            (TimeSpan)GetMember(fan, "TjCooldown")!, (double)GetMember(fan, "TjHysteresisC")!,
+            (int)GetMember(fan, "TjReleaseSamples")!);
+
+        internal Win5ReleasePolicy Combine(Win5ReleasePolicy other) => new(
+            Cooldown > other.Cooldown ? Cooldown : other.Cooldown,
+            Math.Max(Hysteresis, other.Hysteresis), Math.Max(Samples, other.Samples));
+
+    }
+
+    // Bind once per detached HC profile. A clone must never call setters
+    // bound to its predecessor, even when both inherit the same trip.
+    private sealed class Win5TripFloor
+    {
+        internal readonly Win5ReleasePolicy Policy;
+        private readonly FieldInfo? latch;
+        private readonly (Func<TimeSpan> Get, Action<TimeSpan> Set) cooldown;
+        private readonly (Func<double> Get, Action<double> Set) hysteresis;
+        private readonly (Func<int> Get, Action<int> Set) samples;
+
+        internal Win5TripFloor(object fan, Win5ReleasePolicy policy)
+        {
+            Policy = policy;
+            latch = Array.Find(FanRuntimeFields(fan.GetType()), static field => field.Name == "tjLatch" &&
+                field.FieldType == typeof(bool));
+            cooldown = Bind<TimeSpan>("TjCooldown");
+            hysteresis = Bind<double>("TjHysteresisC");
+            samples = Bind<int>("TjReleaseSamples");
+
+            (Func<T>, Action<T>) Bind<T>(string name)
+            {
+                var p = fan.GetType().GetProperty(name)!;
+                return (p.GetMethod!.CreateDelegate<Func<T>>(fan), p.SetMethod!.CreateDelegate<Action<T>>(fan));
+            }
+        }
+
+        internal bool IsReleased(object fan) =>
+            (latch is null ? GetMember(fan, "tjLatch") : latch.GetValue(fan)) is false;
+
+        internal Win5ReleasePolicy Read() => new(cooldown.Get(), hysteresis.Get(), samples.Get());
+
+        internal void ApplyChanges(Win5ReleasePolicy from, Win5ReleasePolicy value)
+        {
+            if (from.Cooldown != value.Cooldown) cooldown.Set(value.Cooldown);
+            if (from.Hysteresis != value.Hysteresis) hysteresis.Set(value.Hysteresis);
+            if (from.Samples != value.Samples) samples.Set(value.Samples);
+        }
+    }
+
+    private void CopyWin5PowerLineHistory(object selected, object live, object target)
+    {
+        // Keep exactly one smoothing buffer. Its window belongs to the new
+        // profile; a safe-sample streak is valid only under the same policy.
+        var sameWindow = GetMember(selected, "aggressivity") is int window &&
+            GetMember(live, "aggressivity") is int previous && window == previous;
+        var selectedHot = GetMember(selected, "tjLatch") is true;
+        CopyFanRuntimeState(sameWindow && !selectedHot ? live : selected, target);
+        if (GetMember(live, "tjLatch") is not true || GetMember(live, "tjLastHitUtc") is not DateTime hit) return;
+        var requested = Win5ReleasePolicy.Read(selected);
+        var prior = Win5ReleasePolicy.Read(live);
+        if (win5TripFloors?.TryGetValue(live, out var held) is true) prior = prior.Combine(held.Policy);
+        var effective = requested.Combine(prior);
+        // Equal settings at handoff can still be weakened before the trip ends.
+        (win5TripFloors ??= new()).Add(target, new Win5TripFloor(target, effective));
+        if (sameWindow && !selectedHot && effective == prior) return;
+
+        // Both templates can be latched. Neither may shorten the other's
+        // cooldown or reuse progress towards release under a different policy.
+        if (selectedHot && GetMember(selected, "tjLastHitUtc") is DateTime other && other > hit) hit = other;
+        SetMember(target, "tjLatch", true);
+        SetMember(target, "tjLastHitUtc", hit);
+        SetMember(target, "belowCount", 0);
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Type, FieldInfo[]> fanRuntimeFields = new();
+
+    private static FieldInfo[] FanRuntimeFields(Type type) => fanRuntimeFields.GetValue(type, static model =>
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        return new[] { "aggressivity", "tjLatch", "tjLastHitUtc", "belowCount" }
+            .Select(name => model.GetField(name, flags)).OfType<FieldInfo>().ToArray();
+    });
 
     private static void CopyFanRuntimeState(object sourceFan, object targetFan)
     {
@@ -6759,19 +7276,33 @@ internal sealed partial class RealHcBackend : IDisposable
         // private runtime state and would otherwise silently reset on every
         // curve/power-line update. Copy only those HC-owned fields, never
         // inventing a parallel fan algorithm.
-        foreach (var name in new[] { "aggressivity", "tjLatch", "tjLastHitUtc", "belowCount" })
+        var sameType = sourceFan.GetType() == targetFan.GetType();
+        foreach (var sourceField in FanRuntimeFields(sourceFan.GetType()))
         {
-            var sourceField = sourceFan.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
-            var targetField = targetFan.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
-            if (sourceField is not null && targetField is not null)
-                targetField.SetValue(targetFan, sourceField.GetValue(sourceFan));
+            var targetField = sameType ? sourceField :
+                targetFan.GetType().GetField(sourceField.Name, BindingFlags.Instance | BindingFlags.NonPublic);
+            targetField?.SetValue(targetFan, sourceField.GetValue(sourceFan));
         }
 
         var sourceAverageField = sourceFan.GetType().GetField("avgTemp", BindingFlags.Instance | BindingFlags.NonPublic);
-        var targetAverageField = targetFan.GetType().GetField("avgTemp", BindingFlags.Instance | BindingFlags.NonPublic);
+        var targetAverageField = sameType ? sourceAverageField :
+            targetFan.GetType().GetField("avgTemp", BindingFlags.Instance | BindingFlags.NonPublic);
         var sourceAverage = sourceAverageField?.GetValue(sourceFan) as System.Collections.IEnumerable;
         var targetAverage = targetAverageField?.GetValue(targetFan);
         if (sourceAverage is null || targetAverage is null) return;
+        if (sourceAverage is IList<double> history && targetAverage is IList<double> destination &&
+            history.GetType() == destination.GetType() && history.GetType().Assembly == sourceFan.GetType().Assembly &&
+            history.GetType().IsGenericType &&
+            history.GetType().GetGenericTypeDefinition().FullName == "HandheldCompanion.ConcurrentList`1")
+        {
+            // Keep HC's read-locked enumeration without boxing each sample.
+            foreach (var sample in history)
+            {
+                try { destination.Add(sample); }
+                catch (Exception error) { throw new TargetInvocationException(error); }
+            }
+            return;
+        }
         var add = targetAverage.GetType().GetMethod("Add", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         if (add is null) return;
         foreach (var sample in sourceAverage) add.Invoke(targetAverage, new[] { sample });
@@ -6888,7 +7419,7 @@ internal sealed partial class RealHcBackend : IDisposable
         hcOemReleaseCallbackCompleted = false;
         asusOemReadbackConfirmed = false;
         var route = Route ?? throw new FanApiException(409, "FAN_UNSUPPORTED", "HC fan route 不在 YeMan 设备矩阵内");
-        var duties = Enumerable.Range(0, 11).Select(temp => Interpolate(nodes, temp * 10)).ToArray();
+        var duties = ExpandCurve(nodes);
         // FAN-929（2026-09-27 用户裁决）：把"AC/DC 电源档"对齐从 1 Hz 轮询移到**写时**。
         // 原 1 Hz watchdog 在电源线变化后重新捕获 HC 模板再套用曲线；现在只在本次写入发现
         // 电源线状态与记录不同（或记录未知）时，用**当前**状态重新捕获模板，再构建 profile。
@@ -7002,20 +7533,55 @@ internal sealed partial class RealHcBackend : IDisposable
      * is still valid; it never turns a transient vendor EC/WMI/ACPI read into
      * a false ownership conflict.
      */
-    public void VerifyActiveCurveSession()
+    public void VerifyActiveCurveSession() => VerifyLeasedCurveSession(long.MaxValue);
+
+    public void VerifyLeasedCurveSession(long expiresAtMonoMs, long? admittedEpoch = null)
     {
         // FAN-931 P0：心跳驱动的 STA 校验调用次数（P2A 的判定依据之一）。
         Interlocked.Increment(ref FanPerfCounters.StaVerifyRequests);
-        OnStaPowerBounded(heartbeatVerificationWork, HostDiagnosticLog.HeartbeatVerificationOperation);
+        using var timing = new FanRemotePowerScope.VerificationTiming(true);
+        using var scope = SharedPowerContext.Capture();
+        OnStaBoundedCore(heartbeatVerificationWork, HostDiagnosticLog.HeartbeatVerificationOperation, scope, expiresAtMonoMs, admittedEpoch);
+    }
+
+    // Only the lifecycle STA enters this scope. Restore the outer deadline on reentry.
+    private long currentVerificationDeadline = long.MaxValue;
+    private long? currentVerificationEpoch;
+
+    private T RunLeasedVerification<T>(Func<T> action, FanRemotePowerScope? scope, string operationName, long deadline, long? epoch)
+    {
+        if (Environment.TickCount64 >= deadline) throw new ExpiredHeartbeatAdmission();
+        var previous = currentVerificationDeadline;
+        var previousEpoch = currentVerificationEpoch;
+        currentVerificationDeadline = deadline;
+        currentVerificationEpoch = epoch;
+        try { return scope is null ? action() : TrackPublicDeviceCall(scope, action, operationName); }
+        finally { currentVerificationDeadline = previous; currentVerificationEpoch = previousEpoch; }
     }
 
     private void VerifyActiveCurveSessionCore()
     {
-        lock (hardwareGate)
+        // A blocked sensor callback must not keep an expired verification
+        // waiting behind it. Recheck the monotonic clock after each wait.
+        var entered = false;
+        try
         {
+            while (!entered)
+            {
+                var remaining = currentVerificationDeadline - Environment.TickCount64;
+                if (remaining <= 0) throw new ExpiredHeartbeatAdmission();
+                if (currentVerificationEpoch is long queuedEpoch && HeartbeatCrossedSuspend(queuedEpoch))
+                    throw new RetiredHeartbeatAdmission();
+                Monitor.TryEnter(hardwareGate, (int)Math.Min(remaining, int.MaxValue), ref entered);
+            }
+            if (Environment.TickCount64 >= currentVerificationDeadline) throw new ExpiredHeartbeatAdmission();
+            // The hardware lock can span a complete suspend and release.
+            if (currentVerificationEpoch is long epoch && HeartbeatCrossedSuspend(epoch))
+                throw new RetiredHeartbeatAdmission();
             if (activeCurveDuties is null) return;
             EnsureHcSessionReadyForControl();
         }
+        finally { if (entered) Monitor.Exit(hardwareGate); }
     }
 
     public void RestoreOem() => OnStaBounded(RestoreOemCore);
@@ -8474,12 +9040,7 @@ internal sealed partial class RealHcBackend : IDisposable
     /** Only the resume path may lift the sleep write gate, never Close. */
     public void AllowWritesAfterResume()
     {
-        if (Volatile.Read(ref closeWriteBlocked) == 0)
-        {
-            Volatile.Write(ref suspendWriteBlocked, 0);
-            // 第十轮返修（P1-B）：允许基准 = 当前 gate 版本（两版本相等才放行）。
-            Volatile.Write(ref writeAllowEpoch, Volatile.Read(ref suspendGateEpoch));
-        }
+        TryAllowWritesAfterResume(Volatile.Read(ref suspendGateEpoch));
     }
 
     /**
@@ -8490,14 +9051,35 @@ internal sealed partial class RealHcBackend : IDisposable
      */
     public bool TryAllowWritesAfterResume(long expectedGateEpoch)
     {
+        var previous = Volatile.Read(ref writeAllowEpoch);
         if (Volatile.Read(ref closeWriteBlocked) != 0) return false;
         if (Volatile.Read(ref suspendGateEpoch) != expectedGateEpoch) return false;
+        var monitor = Volatile.Read(ref cpuTemperatureMonitor);
+        if (previous != expectedGateEpoch)
+        {
+            monitor?.RetirePendingSample(expectedGateEpoch);
+            // A delayed release cannot overwrite a newer successful wake.
+            while (true)
+            {
+                var observed = Interlocked.CompareExchange(ref writeAllowEpoch, expectedGateEpoch, previous);
+                if (observed == previous || observed == expectedGateEpoch) break;
+                // An older release may have advanced the gate since our read.
+                if (Volatile.Read(ref suspendGateEpoch) != expectedGateEpoch ||
+                    Volatile.Read(ref closeWriteBlocked) != 0) return false;
+                previous = observed;
+            }
+        }
+        if (Volatile.Read(ref suspendGateEpoch) != expectedGateEpoch ||
+            Volatile.Read(ref closeWriteBlocked) != 0) return false;
         Volatile.Write(ref suspendWriteBlocked, 0);
-        Volatile.Write(ref writeAllowEpoch, expectedGateEpoch);
+        monitor?.CompleteSampleRelease(expectedGateEpoch);
         return true;
     }
 
     internal long SuspendGateEpochForResume => Volatile.Read(ref suspendGateEpoch);
+    internal bool HeartbeatCrossedSuspend(long epoch) =>
+        !operationTimedOut && (Volatile.Read(ref writeAllowEpoch) != epoch ||
+            Volatile.Read(ref suspendGateEpoch) != epoch);
 
     private void CloseCore(bool stopDeviceManager)
     {
@@ -9395,7 +9977,8 @@ internal sealed partial class RealHcBackend : IDisposable
                 object? BoardValue(string name) => board.GetProperty(name, BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
                 var manufacturer = BoardValue("Manufacturer") as string;
                 var product = BoardValue("Product") as string;
-                var aliasedFactory = SelectLegacyFanFactoryAlias(manufacturer, product, options.HcDeviceType);
+                var aliasedFactory = SelectLegacyFanFactoryAlias(manufacturer, product, options.HcDeviceType,
+                    BoardValue("SystemModel") as string);
                 var factory = SelectLegacyFanFactory(manufacturer, product, aliasedFactory, options.HcDeviceType, Diagnostic);
                 if (string.IsNullOrWhiteSpace(factory))
                 {
@@ -9459,12 +10042,20 @@ internal sealed partial class RealHcBackend : IDisposable
         }
     }
 
-    internal static string? SelectLegacyFanFactoryAlias(string? manufacturer, string? product, string? diagnosticFactory)
+    internal static string? SelectLegacyFanFactoryAlias(string? manufacturer, string? product, string? diagnosticFactory,
+        string? systemModel = null)
     {
-        var factory = YeManFanBackend.Capabilities.FanCapabilityCatalog.MatchLegacyFanFactoryAlias(manufacturer, product)?.FactoryType;
+        var deck = YeManFanBackend.Capabilities.FanCapabilityCatalog.MatchSteamDeckFan(manufacturer, product, systemModel);
+        var factory = deck?.FactoryType ??
+            YeManFanBackend.Capabilities.FanCapabilityCatalog.MatchGpdFanAlias(manufacturer, product, systemModel)?.FactoryType ??
+            YeManFanBackend.Capabilities.FanCapabilityCatalog.MatchLegacyFanFactoryAlias(manufacturer, product)?.FactoryType;
         if (factory is not null && !string.IsNullOrWhiteSpace(diagnosticFactory) &&
             !string.Equals(factory, diagnosticFactory, StringComparison.Ordinal))
             throw new InvalidOperationException("LEGACY_FAN_ALIAS_DIAGNOSTIC_IDENTITY_MISMATCH");
+        // HC uppercases Manufacturer without trimming it, and matches Product verbatim.
+        if (deck is not null && string.Equals(manufacturer, "VALVE", StringComparison.OrdinalIgnoreCase) &&
+            product is "Jupiter" or "Galileo" && string.IsNullOrWhiteSpace(diagnosticFactory))
+            return null;
         return factory;
     }
 
@@ -10791,6 +11382,9 @@ internal sealed partial class RealHcBackend : IDisposable
             return verifiedThisTick;
         }
         ledger.LastSettleDetail = settleDetail;
+        // Ended can be stale after a reopen. Confirm it without waiting, and
+        // do not count an idle observation as an acknowledged stop request.
+        if (loopState == "Ended" && probe.TryVerifyEnded(out _)) return false;
         if (!probe.TryRequestStop(source))
         {
             (failures ??= new List<string>()).Add($"device-read-loop:lifecycle-api-rejected state={loopState}");
@@ -11151,16 +11745,11 @@ internal sealed partial class RealHcBackend : IDisposable
     private string hcLoopStopLastStopAckSource = "none";
 
     /** P-3（自测/取证）：当前记账快照（不再触发任何 HC 调用）。 */
-    internal object HcLoopStopEvidenceForSelfTest => new
-    {
-        attempts = Volatile.Read(ref hcLoopStopAttempts),
-        idleAttempts = Volatile.Read(ref hcLoopStopIdleAttempts),
-        actions = hcControllerCpuLoopStopActions,
-        sessionId = hcLoopStopSessionId,
-        sessionAttempts = hcLoopStopSessionAttempts,
-        sessionStops = hcLoopStopSessionStops,
-        lastStopTick = hcLoopStopLastStopTick,
-    };
+    internal sealed record LoopMaintenanceSample(int attempts, int idleAttempts, int actions,
+        long sessionId, long sessionAttempts, long sessionStops, long lastStopTick);
+    internal object HcLoopStopEvidenceForSelfTest => new LoopMaintenanceSample(
+        Volatile.Read(ref hcLoopStopAttempts), Volatile.Read(ref hcLoopStopIdleAttempts), hcControllerCpuLoopStopActions,
+        hcLoopStopSessionId, hcLoopStopSessionAttempts, hcLoopStopSessionStops, hcLoopStopLastStopTick);
 
     private static Dictionary<string, string> ReadIdentity(object target)
     {
@@ -11177,7 +11766,15 @@ internal sealed partial class RealHcBackend : IDisposable
     internal static double[] ExpandCurveForSelfTest(IReadOnlyList<FanNode> nodes)
     {
         ValidateCurve(nodes);
-        return Enumerable.Range(0, 11).Select(temp => Interpolate(nodes, temp * 10)).ToArray();
+        return ExpandCurve(nodes);
+    }
+
+    private static double[] ExpandCurve(IReadOnlyList<FanNode> nodes)
+    {
+        var duties = new double[11];
+        for (var i = 0; i < duties.Length; i++)
+            duties[i] = Interpolate(nodes, i * 10);
+        return duties;
     }
 
     internal static void ValidateCurveForSelfTest(IReadOnlyList<FanNode> nodes) => ValidateCurve(nodes);
@@ -11223,8 +11820,13 @@ internal sealed partial class RealHcBackend : IDisposable
 
     private sealed class StaWorkItem<T> : IStaWorkItem
     {
+        internal long LeaseDeadline { get; init; } = long.MaxValue;
+        internal long? VerificationEpoch { get; init; }
         private readonly RealHcBackend owner;
         private readonly Func<T> action;
+        // Keep the original request for accounting; only the separate retained
+        // borrow below is owned and released by this queue item.
+        private readonly FanRemotePowerScope? requestScope;
         private FanRemotePowerScope? publicPower;
 
         public StaWorkItem(RealHcBackend owner, Func<T> action, string operationName,
@@ -11235,6 +11837,11 @@ internal sealed partial class RealHcBackend : IDisposable
             OperationName = operationName;
             AdmissionStarted = admissionStarted;
             AdmissionBudget = admissionBudget;
+            // A heartbeat crosses a message pump. Block instead of spinning on
+            // the polling thread while the lifecycle STA receives the message.
+            Completed = ReferenceEquals(action, owner.heartbeatVerificationWork)
+                ? new ManualResetEventSlim(false, spinCount: 0) : new ManualResetEventSlim(false);
+            requestScope = publicPower;
             if (publicPower is not null)
                 this.publicPower = publicPower.Retain() ?? throw FanRemotePowerContext.Superseded();
         }
@@ -11246,7 +11853,7 @@ internal sealed partial class RealHcBackend : IDisposable
         // message pump must not turn an unsubmitted request into a device fault.
         public bool Started { get; set; }
         public bool AdmissionExpired => Stopwatch.GetElapsedTime(AdmissionStarted) >= AdmissionBudget;
-        public ManualResetEventSlim Completed { get; } = new(false);
+        public ManualResetEventSlim Completed { get; }
         public Exception? Failure { get; private set; }
         public T? Result { get; private set; }
 
@@ -11261,7 +11868,7 @@ internal sealed partial class RealHcBackend : IDisposable
 
         public void RejectExpiredAdmission()
         {
-            Failure = StaAdmissionBusy();
+            Failure = Environment.TickCount64 >= LeaseDeadline ? new ExpiredHeartbeatAdmission() : StaAdmissionBusy();
             ReleasePublicPower();
             Completed.Set();
         }
@@ -11270,9 +11877,14 @@ internal sealed partial class RealHcBackend : IDisposable
         {
             try
             {
-                using var context = publicPower is null ? null : owner.SharedPowerContext.Enter(publicPower);
+                var heartbeat = ReferenceEquals(action, owner.heartbeatVerificationWork);
+                using var timing = new FanRemotePowerScope.VerificationTiming(heartbeat);
+                using var context = publicPower is null ? null : heartbeat
+                    ? owner.SharedPowerContext.EnterQueuedHeartbeat(publicPower)
+                    : owner.SharedPowerContext.Enter(publicPower);
                 if (publicPower is not null && !publicPower.IsCurrent) throw FanRemotePowerContext.Superseded();
-                Result = action();
+                Result = heartbeat ? owner.RunLeasedVerification(action, requestScope, OperationName, LeaseDeadline, VerificationEpoch)
+                    : requestScope is null ? action() : owner.TrackPublicDeviceCall(requestScope, action, OperationName);
                 if (publicPower is not null && !publicPower.IsCurrent) throw FanRemotePowerContext.Superseded();
             }
             catch (Exception ex) { Failure = ex; }
@@ -11417,7 +12029,7 @@ internal sealed partial class RealHcBackend : IDisposable
             }
             // Both the waiting caller and the dispatcher enforce the original
             // deadline. The caller itself may have been descheduled past it.
-            if (workItem.AdmissionExpired)
+            if (workItem.AdmissionExpired || Environment.TickCount64 >= workItem.LeaseDeadline)
             {
                 activeStaWorkItem = null;
                 workItem.RejectExpiredAdmission();
@@ -11465,7 +12077,11 @@ internal sealed partial class RealHcBackend : IDisposable
     private T OnStaBounded<T>(Func<T> action, string operationName = "hc-operation") =>
         OnStaBoundedCore(action, operationName, null);
 
-    private T OnStaBoundedCore<T>(Func<T> action, string operationName, FanRemotePowerScope? publicPower)
+    internal sealed class ExpiredHeartbeatAdmission : Exception { }
+    internal sealed class RetiredHeartbeatAdmission : Exception { }
+
+    private T OnStaBoundedCore<T>(Func<T> action, string operationName, FanRemotePowerScope? publicPower,
+        long leaseDeadline = long.MaxValue, long? verificationEpoch = null)
     {
         Thread? lifecycleThread;
         lock (staGate) lifecycleThread = staThread;
@@ -11473,14 +12089,17 @@ internal sealed partial class RealHcBackend : IDisposable
         {
             using var context = publicPower is null ? null : SharedPowerContext.Enter(publicPower);
             if (publicPower is not null && !publicPower.IsCurrent) throw FanRemotePowerContext.Superseded();
-            var result = action();
+            var result = ReferenceEquals(action, heartbeatVerificationWork)
+                ? RunLeasedVerification(action, publicPower, operationName, leaseDeadline, verificationEpoch)
+                : publicPower is null ? action() : TrackPublicDeviceCall(publicPower, action, operationName);
             if (publicPower is not null && !publicPower.IsCurrent) throw FanRemotePowerContext.Superseded();
             return result;
         }
 
         var budget = TimeSpan.FromSeconds(15);
         var started = Stopwatch.GetTimestamp();
-        var workItem = new StaWorkItem<T>(this, action, operationName, started, budget, publicPower);
+        var workItem = new StaWorkItem<T>(this, action, operationName, started, budget, publicPower)
+            { LeaseDeadline = leaseDeadline, VerificationEpoch = verificationEpoch };
         var submitted = false;
         try
         {
@@ -11496,8 +12115,16 @@ internal sealed partial class RealHcBackend : IDisposable
             while (!operationTimedOut)
             {
                 var remaining = budget - Stopwatch.GetElapsedTime(started);
+                if (leaseDeadline != long.MaxValue)
+                {
+                    var leaseMs = leaseDeadline - Environment.TickCount64;
+                    if (leaseMs <= 0) throw new ExpiredHeartbeatAdmission();
+                    if (leaseMs < remaining.TotalMilliseconds) remaining = TimeSpan.FromMilliseconds(leaseMs);
+                }
                 if (remaining <= TimeSpan.Zero)
                     throw StaAdmissionBusy();
+                if (verificationEpoch is long epoch && HeartbeatCrossedSuspend(epoch))
+                    throw new RetiredHeartbeatAdmission();
                 if (activeStaWorkItem is null) break;
                 admissionWaited = true;
                 Monitor.Wait(staGate, remaining);
@@ -11531,15 +12158,30 @@ internal sealed partial class RealHcBackend : IDisposable
                 totalBudgetMs = 15000,
                 submitted = true,
             });
-        var completionRemaining = budget - Stopwatch.GetElapsedTime(started);
-        if (!workItem.Completed.Wait(completionRemaining > TimeSpan.Zero ? completionRemaining : TimeSpan.Zero))
+        // Only queued work can be retired on lease expiry. An executing call
+        // retains its original timeout even if it crosses the lease boundary.
+        var queuedDeadline = leaseDeadline;
+        while (true)
         {
+            var completionRemaining = budget - Stopwatch.GetElapsedTime(started);
+            if (queuedDeadline != long.MaxValue)
+            {
+                var leaseMs = queuedDeadline - Environment.TickCount64;
+                if (leaseMs < completionRemaining.TotalMilliseconds)
+                    completionRemaining = TimeSpan.FromMilliseconds(Math.Max(0, leaseMs));
+            }
+            if (workItem.Completed.Wait(completionRemaining > TimeSpan.Zero ? completionRemaining : TimeSpan.Zero)) break;
             var timedOut = false;
             var rejectedQueued = false;
             lock (staGate)
             {
                 if (!workItem.Completed.IsSet && ReferenceEquals(activeStaWorkItem, workItem))
                 {
+                    if (!workItem.AdmissionExpired && (workItem.Started || Environment.TickCount64 < queuedDeadline))
+                    {
+                        if (workItem.Started) queuedDeadline = long.MaxValue;
+                        continue;
+                    }
                     if (!workItem.Started)
                     {
                         activeStaWorkItem = null;
@@ -11568,6 +12210,7 @@ internal sealed partial class RealHcBackend : IDisposable
                 throw new FanApiException(504, "HC_OPERATION_TIMEOUT", "HC 操作超过 15 秒未返回，已进入故障锁定");
             }
             workItem.Completed.Wait();
+            break;
         }
 
         if (workItem.Failure is not null) throw workItem.Failure;
@@ -12694,6 +13337,17 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         "HWiNFO_SENS_SM",
     ];
     private readonly record struct HWiNFOSnapshot(float TemperatureC);
+    // The fixed SM header is 44 bytes. PollTime starts at byte 12; the
+    // optional v2 period is outside this layout.
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct SensorHeader
+    {
+        public uint Signature, Version, Revision;
+        public ulong PollTime;
+        public uint SensorOffset, SensorSize, SensorCount;
+        public uint ReadingOffset, ReadingSize, ReadingCount;
+    }
+
     private readonly record struct HeaderStamp(uint Signature, uint Version, uint Revision,
         ulong PollTime, uint SensorOffset, uint SensorSize, uint SensorCount,
         uint ReadingOffset, uint ReadingSize, uint ReadingCount, uint PeriodMs);
@@ -12753,6 +13407,31 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
     private Action? healthySampleReceived;
     private float? lastPublishedTemperature;
     private long sampleReadTick = -1;
+    private long deliveryBoundary;
+    private long sampleBoundary;
+    internal long SampleBoundary => Volatile.Read(ref sampleBoundary);
+    // Odd: retiring, even: released. A poll that started between these two
+    // transitions must not become eligible just because the gate is now open.
+    internal bool SampleBoundaryCurrent
+    {
+        get
+        {
+            var sample = SampleBoundary;
+            return (sample & 1) == 0 && sample == Volatile.Read(ref deliveryBoundary);
+        }
+    }
+    internal void RetirePendingSample(long epoch)
+    {
+        var retiring = (epoch << 1) - 1;
+        long seen;
+        do
+        {
+            seen = Volatile.Read(ref deliveryBoundary);
+            if (seen >= retiring) return;
+        } while (Interlocked.CompareExchange(ref deliveryBoundary, retiring, seen) != seen);
+    }
+    internal void CompleteSampleRelease(long epoch) =>
+        Interlocked.CompareExchange(ref deliveryBoundary, epoch << 1, (epoch << 1) - 1);
     private const int ForcedSampleDelivery = 2;
     private int sampleDeliveryAccepted;
     internal long SampleReadTick => Volatile.Read(ref sampleReadTick);
@@ -12766,6 +13445,7 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
     private long skippedOverlapCount;
     private long lastPollDurationTicks;
     private long maxPollDurationTicks;
+    private long totalPollDurationTicks;
     private string? lastPollError;
     private DateTimeOffset? startedAtUtc;
     private long lastReadAtUnixMs;
@@ -12775,11 +13455,15 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
     // name is also the preferred next probe; the full fallback list remains in
     // place when HWiNFO recreates or renames its mapping.
     private readonly byte[] labelBuffer = new byte[128];
+    private readonly byte[] verifiedTctlLabel = new byte[128];
+    private bool hasVerifiedTctlLabel;
     // Sensor labels/layout are stable across producer samples. Cache only the
     // classification, never values; a header layout change invalidates it.
     private string? labelCacheMappingName;
     private HeaderStamp labelCacheStamp;
+    private long labelCacheBoundary;
     private HWiNFOLabelKind[]? labelCacheKinds;
+    private HWiNFOLabelKind[]? pendingLabelKinds;
     // FAN-1033: only CPU temperature readings are consumed after label
     // classification. Cache their indices with the same layout identity.
     private int[]? labelCacheTemperatureIndices;
@@ -12818,6 +13502,8 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
                 healthyCallback = healthySampleReceived;
             }
             if (callback is null || healthyCallback is null) return;
+            // Only the poll owner changes this mark, before reading the sensor.
+            Volatile.Write(ref sampleBoundary, Volatile.Read(ref deliveryBoundary));
             var snapshot = ReadSnapshot();
             Interlocked.Increment(ref pollCount);
             if (snapshot is null) return;
@@ -12836,7 +13522,7 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
             callback(snapshot.Value.TemperatureC);
             // A queued callback can be rejected after acquiring hardwareGate.
             // Keep its value eligible for the next fresh sample, never replay this old sample.
-            if (Volatile.Read(ref sampleDeliveryAccepted) != 0)
+            if (Volatile.Read(ref sampleDeliveryAccepted) != 0 && SampleBoundaryCurrent)
                 lastPublishedTemperature = snapshot.Value.TemperatureC;
         }
         catch (Exception ex)
@@ -12851,6 +13537,8 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         {
             var durationTicks = Stopwatch.GetTimestamp() - started;
             Interlocked.Exchange(ref lastPollDurationTicks, durationTicks);
+            // Completed polls including synchronous callbacks and waits, not CPU time.
+            Interlocked.Add(ref totalPollDurationTicks, durationTicks);
             var previousMax = Volatile.Read(ref maxPollDurationTicks);
             while (durationTicks > previousMax &&
                    Interlocked.CompareExchange(ref maxPollDurationTicks, durationTicks, previousMax) != previousMax)
@@ -12859,6 +13547,11 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         }
     }
 
+    internal sealed record MonitorSample(bool active, string source, string[] sharedMemoryNames,
+        string? lastMappingName, int intervalMs, DateTimeOffset? startedAtUtc,
+        long pollCount, long healthyPollCount, long pollErrorCount, long skippedOverlapCount,
+        double lastPollDurationMs, double maxPollDurationMs, double totalPollDurationMs, long lastReadAtUnixMs,
+        long staleProducerPollCount, ulong producerPollTime, uint producerPeriodMs, string? lastPollError);
     public object DiagnosticsSnapshot()
     {
         bool active;
@@ -12868,26 +13561,14 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
             active = !disposed && timer is not null;
             started = startedAtUtc;
         }
-        return new
-        {
-            active,
-            source = "HWiNFO.shared-memory",
-            sharedMemoryNames = SharedMemoryNames,
-            lastMappingName,
-            intervalMs = PollIntervalMs,
-            startedAtUtc = started,
-            pollCount = Volatile.Read(ref pollCount),
-            healthyPollCount = Volatile.Read(ref healthyPollCount),
-            pollErrorCount = Volatile.Read(ref pollErrorCount),
-            skippedOverlapCount = Volatile.Read(ref skippedOverlapCount),
-            lastPollDurationMs = ToMilliseconds(Volatile.Read(ref lastPollDurationTicks)),
-            maxPollDurationMs = ToMilliseconds(Volatile.Read(ref maxPollDurationTicks)),
-            lastReadAtUnixMs = Volatile.Read(ref lastReadAtUnixMs),
-            staleProducerPollCount = Volatile.Read(ref staleProducerPollCount),
-            producerPollTime = Volatile.Read(ref lastProducerPollTime),
-            producerPeriodMs = Volatile.Read(ref lastProducerPeriodMs),
-            lastPollError,
-        };
+        return new MonitorSample(active, "HWiNFO.shared-memory", SharedMemoryNames, lastMappingName, PollIntervalMs, started,
+            Volatile.Read(ref pollCount), Volatile.Read(ref healthyPollCount),
+            Volatile.Read(ref pollErrorCount), Volatile.Read(ref skippedOverlapCount),
+            ToMilliseconds(Volatile.Read(ref lastPollDurationTicks)),
+            ToMilliseconds(Volatile.Read(ref maxPollDurationTicks)),
+            ToMilliseconds(Volatile.Read(ref totalPollDurationTicks)),
+            Volatile.Read(ref lastReadAtUnixMs), Volatile.Read(ref staleProducerPollCount),
+            Volatile.Read(ref lastProducerPollTime), Volatile.Read(ref lastProducerPeriodMs), lastPollError);
     }
 
     private static double ToMilliseconds(long ticks) =>
@@ -12914,7 +13595,13 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         labelCacheStamp = default;
         labelCacheKinds = null;
         labelCacheTemperatureIndices = null;
+        hasVerifiedTctlLabel = false;
     }
+
+    [DllImport("kernel32.dll", EntryPoint = "OpenFileMappingW", ExactSpelling = true,
+        CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeMemoryMappedFileHandle ProbeMapping(
+        MemoryMappedFileRights access, bool inheritHandle, string name);
 
     private MemoryMappedViewAccessor? GetCachedMappingView(string name)
     {
@@ -12924,6 +13611,16 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         MemoryMappedViewAccessor? view = null;
         try
         {
+            // During startup all four names can be absent. Don't throw per name
+            // per poll. Keep the ordinary open and diagnostics for other errors.
+            using var probe = ProbeMapping(MemoryMappedFileRights.Read, false, name);
+            const int ErrorFileNotFound = 2;
+            if (probe.IsInvalid && Marshal.GetLastPInvokeError() == ErrorFileNotFound)
+            {
+                if (sameMapping) InvalidateCachedMapping(name);
+                else InvalidateLabelCache();
+                return null;
+            }
             map = MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.Read);
             view = map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
             // Retire the current owner only once its replacement has a usable view.
@@ -13016,24 +13713,20 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
     private static bool TryReadHeader(MemoryMappedViewAccessor view, out HeaderStamp stamp)
     {
         stamp = default;
-        if (view.Capacity < 44 || view.ReadUInt32(0) != HWiNFOSignature) return false;
-        var version = view.ReadUInt32(4);
-        var revision = view.ReadUInt32(8);
-        var pollTime = view.ReadUInt64(12);
-        var sensorOffset = view.ReadUInt32(20);
-        var sensorSize = view.ReadUInt32(24);
-        var sensorCount = view.ReadUInt32(28);
-        var offset = view.ReadUInt32(32);
-        var size = view.ReadUInt32(36);
-        var count = view.ReadUInt32(40);
+        if (view.Capacity < 44) return false;
+        view.Read(0, out SensorHeader header);
+        if (header.Signature != HWiNFOSignature) return false;
+        var offset = header.ReadingOffset;
+        var size = header.ReadingSize;
+        var count = header.ReadingCount;
         if (size < MinimumReadingSize || count == 0 || count > 100000) return false;
         var end = (long)offset + ((long)size * count);
         if (offset < 44 || end > view.Capacity) return false;
         // +44 is an observed v2 extension, not a universal SM2 base-header field.
-        var period = version == 2 && sensorOffset >= 48 && view.Capacity >= 48
+        var period = header.Version == 2 && header.SensorOffset >= 48 && view.Capacity >= 48
             ? view.ReadUInt32(44) : 0U;
-        stamp = new(HWiNFOSignature, version, revision, pollTime, sensorOffset, sensorSize,
-            sensorCount, offset, size, count, period);
+        stamp = new(header.Signature, header.Version, header.Revision, header.PollTime,
+            header.SensorOffset, header.SensorSize, header.SensorCount, offset, size, count, period);
         return true;
     }
 
@@ -13052,11 +13745,17 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         var count = stamp.ReadingCount;
         double? tctlOrTdie = null;
         double? cpuPackage = null;
-        var cached = labelCacheKinds is not null && labelCacheKinds.Length == count &&
+        // A resumed producer may reorder labels without changing its layout.
+        // Use the poll's captured boundary, never a wake that raced this scan.
+        var boundary = SampleBoundary;
+        var cached = labelCacheBoundary == boundary &&
+            labelCacheKinds is not null && labelCacheKinds.Length == count &&
             labelCacheTemperatureIndices is not null &&
             string.Equals(labelCacheMappingName, mappingName, StringComparison.Ordinal) &&
             SameLabelLayout(labelCacheStamp, stamp);
-        var kinds = cached ? labelCacheKinds! : new HWiNFOLabelKind[count];
+        var kinds = cached ? labelCacheKinds! :
+            pendingLabelKinds is { } pending && pending.Length == count ? pending :
+            (pendingLabelKinds = new HWiNFOLabelKind[count]);
         int[] temperatureIndices;
         // Poll() is single-flight, so the monitor-owned buffer is not shared by
         // concurrent scans. Reusing it avoids one allocation per full layout scan.
@@ -13067,10 +13766,18 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
             {
                 var baseOffset = (long)offset + ((long)size * index);
                 view.ReadArray(baseOffset + ReadingLabelOffset, labelBytes, 0, labelBytes.Length);
+                // Only CPU labels can be selected. Ignore unrelated slots
+                // without a second pass through the full reading table.
                 var kind = ClassifyLabel(labelBytes);
                 kinds[index] = kind;
+                if (kind is not (HWiNFOLabelKind.CpuTctlOrTdie or HWiNFOLabelKind.CpuPackage)) continue;
+                var value = view.ReadDouble(baseOffset + ReadingValueOffset);
+                if (double.IsFinite(value) && value > 0 && value <= 100)
+                    AccumulateTemperature(kind, value, ref tctlOrTdie, ref cpuPackage);
             }
-            temperatureIndices = SelectTemperatureIndices(kinds);
+            // An invalid scan may repeat every poll. Build the index only
+            // once a complete, usable snapshot can be published.
+            temperatureIndices = [];
         }
         else
         {
@@ -13083,19 +13790,52 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         {
             var baseOffset = (long)offset + ((long)size * index);
             var value = view.ReadDouble(baseOffset + ReadingValueOffset);
+            if (cached)
+            {
+                // The producer can move CPU readings without changing the header.
+                // Validate only selected slots. A mismatch forces one uncached
+                // pass, whose final header check still guards publication.
+                view.ReadArray(baseOffset + ReadingLabelOffset, labelBytes, 0, labelBytes.Length);
+                // Only memoize a single Tctl/Tdie label. Always read the live
+                // bytes and value; a changed suffix can turn it into power/RPM.
+                var memoize = kinds[index] == HWiNFOLabelKind.CpuTctlOrTdie && index == temperatureIndices[0];
+                if (!memoize || !hasVerifiedTctlLabel || !labelBytes.AsSpan().SequenceEqual(verifiedTctlLabel))
+                {
+                    if (ClassifyLabel(labelBytes) != kinds[index])
+                    {
+                        InvalidateLabelCache();
+                        return ReadSnapshot(view, stamp, mappingName);
+                    }
+                    if (memoize)
+                    {
+                        labelBytes.CopyTo(verifiedTctlLabel, 0);
+                        hasVerifiedTctlLabel = true;
+                    }
+                }
+            }
             if (!double.IsFinite(value) || value <= 0 || value > 100) continue;
             AccumulateTemperature(kinds[index], value, ref tctlOrTdie, ref cpuPackage);
         }
 
         var temperature = tctlOrTdie ?? cpuPackage;
+        // A disabled sensor can keep its label while a new slot takes over.
+        // Retry once without the cache; an uncached scan cannot re-enter here.
+        if (temperature is null && cached && temperatureIndices.Length < count)
+        {
+            InvalidateLabelCache();
+            return ReadSnapshot(view, stamp, mappingName);
+        }
         // Reject an observed layout/producer change during the scan. Cache only
         // after this consistency check passes, so a partial mapping never poisons
         // later samples.
         if (temperature is null || !TryReadHeader(view, out var after) || after != stamp) return null;
         if (!cached)
         {
+            temperatureIndices = SelectTemperatureIndices(kinds);
+            pendingLabelKinds = null;
             labelCacheMappingName = mappingName;
             labelCacheStamp = stamp;
+            labelCacheBoundary = boundary;
             labelCacheKinds = kinds;
             labelCacheTemperatureIndices = temperatureIndices;
         }
@@ -13127,17 +13867,17 @@ internal sealed class HWiNFOTemperatureMonitor : IDisposable
         if (length <= start) return HWiNFOLabelKind.Ignored;
 
         var label = raw.Slice(start, length - start);
+        if (EqualsAsciiIgnoreCase(label, "CPU Package")) return HWiNFOLabelKind.CpuPackage;
+        if (!ContainsAsciiIgnoreCase(label, "CPU") ||
+            !(ContainsAsciiIgnoreCase(label, "Tctl") || ContainsAsciiIgnoreCase(label, "Tdie")))
+            return HWiNFOLabelKind.Other;
         if (ContainsAsciiIgnoreCase(label, "Power") ||
             ContainsAsciiIgnoreCase(label, "Voltage") ||
             ContainsAsciiIgnoreCase(label, "RPM") ||
             ContainsAsciiIgnoreCase(label, "Current"))
             return HWiNFOLabelKind.Ignored;
 
-        var hasCpu = ContainsAsciiIgnoreCase(label, "CPU");
-        if (hasCpu && (ContainsAsciiIgnoreCase(label, "Tctl") || ContainsAsciiIgnoreCase(label, "Tdie")))
-            return HWiNFOLabelKind.CpuTctlOrTdie;
-        if (EqualsAsciiIgnoreCase(label, "CPU Package")) return HWiNFOLabelKind.CpuPackage;
-        return HWiNFOLabelKind.Other;
+        return HWiNFOLabelKind.CpuTctlOrTdie;
     }
 
     private static bool ContainsAsciiIgnoreCase(ReadOnlySpan<byte> value, string needle)
@@ -13308,13 +14048,15 @@ internal sealed partial class FanHostEngine : IDisposable
     // 2026-09-23 CPU/日志降负（operator 指令：把风扇进程 CPU 占用大幅降低）：
     // 维护节拍：常规态30s；故障/挂起/未知态1s，持续履行恢复职责。
     // 详细故障快照只在前30s高频；稳定后30s一次，状态/代次变化或高CPU立即取证。
-    // 线程归因限于已开启的诊断输出：CPU 超阈值，或每次详细日志开启后的三次取证。
+    // Detailed logging: initial three snapshots, then one bounded peak pair.
     private const int RuntimeSampleNormalIntervalMs = 30000;
     private const int RuntimeSampleBusyIntervalMs = 1000;
     private const double CpuThreadAttributionThresholdPercent = 1.0;
     private const double CpuWarningThresholdPercent = 3.0;
     private const int DetailedThreadAttributionAttemptLimit = 3;
     private int runtimeSampleInFlight;
+    // Exclusive to the in-flight sampler. Parsed records own their JSON independently.
+    private System.Buffers.ArrayBufferWriter<byte>? runtimeSampleBuffer;
     private (string State, bool Unknown, long Generation, string ResumePhase)? runtimeFaultSampleKey;
     private long runtimeFaultSampleWindowStartedTimestamp;
     private long lastRuntimeFaultSampleTimestamp;
@@ -13333,6 +14075,8 @@ internal sealed partial class FanHostEngine : IDisposable
     private HashSet<int> lastThreadIds = new();
     private bool runtimeThreadWindowLoggingEnabled;
     private int runtimeThreadWindowRemaining;
+    private bool peakBaselineTaken;
+    private bool peakFollowupPending;
     private long lastThreadCpuSampleTimestamp;
 
     private readonly struct ThreadCpuRow
@@ -13656,9 +14400,8 @@ internal sealed partial class FanHostEngine : IDisposable
         double? cpuMsPerSec = null;
         try
         {
-            using var process = Process.GetCurrentProcess();
             var nowTimestamp = Stopwatch.GetTimestamp();
-            var nowCpu = process.TotalProcessorTime;
+            var nowCpu = Environment.CpuUsage.TotalTime;
             double? cpuPercent = null;
             double? intervalMs = null;
             lock (runtimeDiagnosticsGate)
@@ -13689,60 +14432,138 @@ internal sealed partial class FanHostEngine : IDisposable
             // Self-test capture retains its existing high-CPU evidence without disk I/O.
             // Cheap process CPU counters above and maintenance in finally still run.
             var detailedLoggingEnabled = diagnostics.IsRuntimeGateEnabled();
+            if (!detailedLoggingEnabled) runtimeSampleBuffer = null;
             var recordSample = ShouldRecordRuntimeSnapshot(nowTimestamp, faultish, detailedLoggingEnabled, cpuPercent) ||
                 (HostDiagnosticLog.SelfTestCaptureEnabled && cpuPercent is >= CpuThreadAttributionThresholdPercent);
-            var attributeThreads = ShouldAttributeRuntimeThreads(detailedLoggingEnabled, recordSample, cpuPercent, out var threadCpuCollectionReason);
+            var attributeThreads = ShouldAttributeRuntimeThreads(detailedLoggingEnabled, recordSample, cpuPercent,
+                !faultish && intervalMs >= 29000 ? cpuMsPerSec : null, out var threadCpuCollectionReason);
             Interlocked.Increment(ref FanPerfCounters.RuntimeStatusReads);
             if (recordSample) Interlocked.Increment(ref FanPerfCounters.RuntimeSamplesRecorded);
             else Interlocked.Increment(ref FanPerfCounters.RuntimeSamplesSkipped);
             object[] hotThreads = [];
+            HotThreadSample[]? peakThreadStarts = null;
             object[] threadsAdded = [];
             var threadsRemovedCount = 0;
             if (recordSample)
             {
+                using var process = Process.GetCurrentProcess();
+                // Read cumulative runtime counters before expensive diagnostics.
+                // The next interval includes work triggered by this sample.
+                var jitTimeTotalMs = System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds;
+                var jitMethodCount = System.Runtime.JitInfo.GetCompiledMethodCount();
+                var gcPauseTotalMs = GC.GetTotalPauseDuration().TotalMilliseconds;
+                // Approximate allocations, not live heap. Avoid a synchronized
+                // allocation census or an extra thread enumeration.
+                var gcAllocatedApproxBytes = GC.GetTotalAllocatedBytes(precise: false);
+                var gcGen0 = GC.CollectionCount(0);
+                var gcGen1 = GC.CollectionCount(1);
+                var gcGen2 = GC.CollectionCount(2);
+                var poolCount = ThreadPool.ThreadCount;
+                var powerChecks = FanRemotePowerScope.CurrentTotals();
+                // Sample renewals before thread enumeration can move them across the CPU boundary.
+                var delivered = ReadHeartbeatDelivery();
+                var nativeRequests = Interlocked.Read(ref heartbeatNativeRequests);
+                var rendererRequests = Interlocked.Read(ref heartbeatRendererRequests);
+                var unmarkedRequests = Interlocked.Read(ref heartbeatUnmarkedRequests);
                 var threadCpuBaseline = attributeThreads && lastThreadCpuSampleTimestamp == 0;
                 double? threadCpuIntervalMs = null;
+                double? threadCpuStartOffsetMs = null;
+                double? attributionWallMs = null;
                 if (attributeThreads)
                 {
                     var attributionTimestamp = Stopwatch.GetTimestamp();
+                    threadCpuStartOffsetMs = (attributionTimestamp - nowTimestamp) * 1000d / Stopwatch.Frequency;
                     if (!threadCpuBaseline)
                         threadCpuIntervalMs = (attributionTimestamp - lastThreadCpuSampleTimestamp) * 1000d / Stopwatch.Frequency;
-                    (hotThreads, threadsAdded, threadsRemovedCount) = CollectThreadCpuAttribution(process);
+                    (hotThreads, threadsAdded, threadsRemovedCount) = CollectThreadCpuAttribution(process,
+                        threadCpuCollectionReason == "peak-baseline" && threadCpuBaseline, out peakThreadStarts);
+                    attributionWallMs = Stopwatch.GetElapsedTime(attributionTimestamp).TotalMilliseconds;
                     lastThreadCpuSampleTimestamp = attributionTimestamp;
                 }
                 var hcStaThread = realBackend?.StaThreadIdentityForDiagnostics;
-                diagnostics.Write("host.runtime-sample", new
+                // Write the fixed scalar schema without generating per-property
+                // reflection getters. Preserve the shared nested contracts and null omission.
+                var buffer = runtimeSampleBuffer ??= new System.Buffers.ArrayBufferWriter<byte>(4096);
+                using var json = new Utf8JsonWriter(buffer);
+                void Nested(string name, object? value)
                 {
-                    processId = process.Id,
-                    processorCount = Environment.ProcessorCount,
-                    cpuPercent,
-                    cpuMsPerSec,
-                    sampleCadenceMs = nextDelayMs, // Existing maintenance/timer cadence, not snapshot output frequency.
-                    snapshotPolicy = faultish ? "fault-30s-window-then-30s-or-transition-or-high-cpu" : "normal",
-                    threadsAttributed = attributeThreads,
-                    threadCpuIdKind = "os-thread-id",
-                    hcStaThread,
-                    threadCpuIntervalBasis = "collection-start-to-start",
-                    threadCpuBaseline,
-                    threadCpuIntervalMs,
-                    threadCpuCollectionReason,
-                    intervalMs,
-                    processCpuTimeMs = nowCpu.TotalMilliseconds,
-                    workingSetBytes = process.WorkingSet64,
-                    privateMemoryBytes = process.PrivateMemorySize64,
-                    threadCount = process.Threads.Count,
-                    gcHeapBytes = GC.GetTotalMemory(false),
-                    temperatureMonitor = realBackend?.TemperatureMonitorDiagnostics,
-                    profileWatchdog = realBackend?.PowerProfileWatchdogDiagnostics,
-                    hotThreads,
-                    threadsAdded,
-                    threadsRemovedCount,
-                    // P-3（2026-09-23 立案）：loop stop/reopen 记账随采样一起可见（事件式，
-                    // 不新增写行）；真实 reopen→stop 周期见 hc.controller-cpu-loops-stopped。
-                    hcLoopStopEvidence = realBackend?.HcLoopStopEvidenceForSelfTest,
-                    // E-1（2026-09-24）：就绪等待读数随本高频采样带出（不算事件、不新增日志行）。
-                    hcReadyWaitEvidence = realBackend?.HcReadyWaitEvidenceForSelfTest,
-                });
+                    if (value is null) return;
+                    json.WritePropertyName(name);
+                    if (FanSampleJson.Default.GetTypeInfo(value.GetType()) is { } metadata)
+                        JsonSerializer.Serialize(json, value, metadata);
+                    else JsonSerializer.Serialize(json, value, JsonDefaults.Options);
+                }
+                json.WriteStartObject();
+                json.WriteNumber("processId", process.Id);
+                json.WriteString("loadedHostMvidGuidBytesHexV1", Program.LoadedHostMvid);
+                json.WriteNumber("processorCount", Environment.ProcessorCount);
+                if (cpuPercent.HasValue) json.WriteNumber("cpuPercent", cpuPercent.Value);
+                if (cpuMsPerSec.HasValue) json.WriteNumber("cpuMsPerSec", cpuMsPerSec.Value);
+                json.WriteNumber("sampleCadenceMs", nextDelayMs);
+                json.WriteString("snapshotPolicy", faultish ? "fault-30s-window-then-30s-or-transition-or-high-cpu" : "normal");
+                json.WriteBoolean("threadsAttributed", attributeThreads);
+                json.WriteString("threadCpuIdKind", "os-thread-id");
+                Nested("hcStaThread", hcStaThread);
+                json.WriteString("threadCpuIntervalBasis", "collection-start-to-start");
+                json.WriteBoolean("threadCpuBaseline", threadCpuBaseline);
+                if (threadCpuIntervalMs.HasValue) json.WriteNumber("threadCpuIntervalMs", threadCpuIntervalMs.Value);
+                if (threadCpuStartOffsetMs.HasValue) json.WriteNumber("threadCpuStartOffsetMs", threadCpuStartOffsetMs.Value);
+                if (threadCpuCollectionReason is not null) json.WriteString("threadCpuCollectionReason", threadCpuCollectionReason);
+                if (intervalMs.HasValue) json.WriteNumber("intervalMs", intervalMs.Value);
+                json.WriteNumber("processCpuTimeMs", nowCpu.TotalMilliseconds);
+                json.WriteNumber("runtimeSampleMonoMs", nowTimestamp * 1000d / Stopwatch.Frequency);
+                json.WriteNumber("jitTimeTotalMs", jitTimeTotalMs);
+                json.WriteNumber("jitMethodCount", jitMethodCount);
+                json.WriteNumber("gcPauseTotalMs", gcPauseTotalMs);
+                json.WriteNumber("gcAllocatedApproxBytes", gcAllocatedApproxBytes);
+                json.WriteNumber("gcGen0Count", gcGen0);
+                json.WriteNumber("gcGen1Count", gcGen1);
+                json.WriteNumber("gcGen2Count", gcGen2);
+                json.WriteNumber("threadPoolCount", poolCount);
+                json.WriteNumber("powerCurrentChecks", powerChecks.Checks);
+                json.WriteNumber("powerCurrentUnconfirmed", powerChecks.Unconfirmed);
+                json.WriteNumber("powerCurrentWallTotalMs", powerChecks.WallMs);
+                json.WriteNumber("heartbeatVerifyCurrentChecks", powerChecks.VerifyChecks);
+                json.WriteNumber("heartbeatVerifyCurrentUnconfirmed", powerChecks.VerifyUnconfirmed);
+                json.WriteNumber("heartbeatVerifyCurrentWallTotalMs", powerChecks.VerifyWallMs);
+                json.WriteNumber("heartbeatHttpDelivered", delivered.Count);
+                json.WriteNumber("heartbeatHttpDeliveredWallTotalMs", delivered.WallMs);
+                json.WriteNumber("heartbeatNativeRequests", nativeRequests);
+                json.WriteNumber("heartbeatRendererRequests", rendererRequests);
+                json.WriteNumber("heartbeatUnmarkedRequests", unmarkedRequests);
+                // The first reader may populate the process snapshot for both phases.
+                var resourceStart = Stopwatch.GetTimestamp();
+                var resources = attributeThreads ? null : FanProcessResources.Read(hcStaThread?.OsThreadId);
+                if (!ReferenceEquals(hcStaThread, realBackend?.StaThreadIdentityForDiagnostics)) resources = null;
+                var workingSet = resources?.WorkingSet ?? process.WorkingSet64;
+                var privateBytes = resources?.PrivateBytes ?? process.PrivateMemorySize64;
+                var threadCount = resources?.Threads ?? process.Threads.Count;
+                var resourceWallMs = Stopwatch.GetElapsedTime(resourceStart).TotalMilliseconds;
+                json.WriteString("processResourceSource", resources.HasValue ? "self-thread-snapshot" : "process");
+                if (attributionWallMs is double elapsed) json.WriteNumber("threadAttributionWallMs", elapsed);
+                json.WriteNumber("processResourcesWallMs", resourceWallMs);
+                json.WriteNumber("workingSetBytes", workingSet);
+                json.WriteNumber("privateMemoryBytes", privateBytes);
+                json.WriteNumber("threadCount", threadCount);
+                if (resources is null)
+                    Nested("hcStaCpu", ReadStaCpu(process.Threads, hcStaThread, nowTimestamp));
+                else if (resources.Value.StaTicks is long ticks &&
+                         ReferenceEquals(hcStaThread, realBackend?.StaThreadIdentityForDiagnostics))
+                    Nested("hcStaCpu", new StaCpuSample(TimeSpan.FromTicks(ticks).TotalMilliseconds,
+                        nowTimestamp * 1000d / Stopwatch.Frequency, Stopwatch.GetElapsedTime(nowTimestamp).TotalMilliseconds));
+                json.WriteNumber("gcHeapBytes", GC.GetTotalMemory(false));
+                Nested("temperatureMonitor", realBackend?.TemperatureMonitorDiagnostics);
+                Nested("profileWatchdog", realBackend?.PowerProfileWatchdogDiagnostics);
+                Nested("hotThreads", hotThreads);
+                Nested("peakThreadStarts", peakThreadStarts);
+                Nested("threadsAdded", threadsAdded);
+                json.WriteNumber("threadsRemovedCount", threadsRemovedCount);
+                // P-3: report loop maintenance and E-1 readiness on the same sample.
+                Nested("hcLoopStopEvidence", realBackend?.HcLoopStopEvidenceForSelfTest);
+                Nested("hcReadyWaitEvidence", realBackend?.HcReadyWaitEvidenceForSelfTest);
+                json.WriteEndObject();
+                json.Flush();
+                diagnostics.Write("host.runtime-sample", JsonElement.Parse(buffer.WrittenSpan));
                 // 一眼可见的 CPU 检测（operator 要求：高频日志区加入风扇进程 CPU 占用检测）：
                 // 超阈值即写一条 process 级告警，附最强线程归因（tid/startedAt/本区间 CPU），
                 // 无需再翻样本逐条比对。阈值只在进程总占用 ≥3% 时触发。
@@ -13824,11 +14645,36 @@ internal sealed partial class FanHostEngine : IDisposable
             }
             finally
             {
+                // Retire partial bytes on failure, without retaining an outlier's capacity.
+                if (runtimeSampleBuffer is { Capacity: > 8192 }) runtimeSampleBuffer = null;
+                else runtimeSampleBuffer?.Clear();
                 // The same one-shot cadence is rearmed even after maintenance failure.
                 Interlocked.Exchange(ref runtimeSampleInFlight, 0);
                 try { runtimeDiagnosticsTimer?.Change(nextDelayMs, Timeout.Infinite); } catch { }
             }
         }
+    }
+
+    // Reuse the sample's thread list after the bounded all-thread window closes.
+    // This is the dispatcher thread's CPU, not the CPU of all HC-related work.
+    internal sealed record StaCpuSample(double totalMs, double processSampleMs, double readOffsetMs);
+    private object? ReadStaCpu(ProcessThreadCollection threads, RealHcBackend.HcStaThreadIdentity? identity, long sampleTimestamp)
+    {
+        if (identity is null) return null;
+        try
+        {
+            for (var i = 0; i < threads.Count; i++)
+            {
+                var thread = threads[i];
+                if (thread.Id != identity.OsThreadId) continue;
+                var totalMs = thread.TotalProcessorTime.TotalMilliseconds;
+                var readOffsetMs = Stopwatch.GetElapsedTime(sampleTimestamp).TotalMilliseconds;
+                if (!ReferenceEquals(identity, realBackend?.StaThreadIdentityForDiagnostics)) return null;
+                return new StaCpuSample(totalMs, sampleTimestamp * 1000d / Stopwatch.Frequency, readOffsetMs);
+            }
+        }
+        catch (Exception) { /* Exited or unreadable: keep the process sample without a thread reading. */ }
+        return null;
     }
 
     // [LIFECYCLE:FAN:OBSERVE] Limit stable-fault diagnostic snapshots only. CPU counters,
@@ -13857,11 +14703,13 @@ internal sealed partial class FanHostEngine : IDisposable
         return record;
     }
 
-    private bool ShouldAttributeRuntimeThreads(bool detailedLoggingEnabled, bool recordSample, double? cpuPercent, out string? reason)
+    private bool ShouldAttributeRuntimeThreads(bool detailedLoggingEnabled, bool recordSample, double? cpuPercent,
+        double? normalCpuMsPerSec, out string? reason)
     {
         if (detailedLoggingEnabled && !runtimeThreadWindowLoggingEnabled)
         {
             runtimeThreadWindowRemaining = DetailedThreadAttributionAttemptLimit;
+            peakBaselineTaken = peakFollowupPending = false;
             lastThreadCpuMs.Clear();
             lastThreadIds.Clear();
             lastThreadCpuSampleTimestamp = 0;
@@ -13875,6 +14723,27 @@ internal sealed partial class FanHostEngine : IDisposable
         // Spend before collection: a failing probe cannot create unlimited retries.
         if (windowAttempt) runtimeThreadWindowRemaining--;
         var aboveThreshold = cpuPercent is >= CpuThreadAttributionThresholdPercent;
+        // A 16-thread host at 86.9 CPU ms/s reports only 0.54%. Capture
+        // adjacent samples once, not a permanent lower threshold.
+        if (detailedLoggingEnabled && recordSample && !windowAttempt && normalCpuMsPerSec.HasValue)
+        {
+            if (peakFollowupPending)
+            {
+                peakFollowupPending = false;
+                reason = "peak-followup";
+                return true;
+            }
+            if (!peakBaselineTaken && !aboveThreshold && normalCpuMsPerSec >= 50)
+            {
+                peakBaselineTaken = peakFollowupPending = true;
+                lastThreadCpuMs.Clear();
+                lastThreadIds.Clear();
+                lastThreadCpuSampleTimestamp = 0;
+                reason = "peak-baseline";
+                return true;
+            }
+        }
+        else if (!windowAttempt) peakFollowupPending = false;
         var attribute = recordSample && (aboveThreshold || windowAttempt);
         reason = !attribute ? null : aboveThreshold ? "cpu-threshold" : "detailed-log-window";
         return attribute;
@@ -13886,12 +14755,13 @@ internal sealed partial class FanHostEngine : IDisposable
      * 常态不再进入这里——`StartTime`/`ThreadState` 是系统调用，几千次/小时纯属开销。
      */
     private (object[] HotThreads, object[] ThreadsAdded, int ThreadsRemovedCount)
-        CollectThreadCpuAttribution(Process process)
+        CollectThreadCpuAttribution(Process process, bool peakBaseline, out HotThreadSample[]? starts)
     {
-        var currentIds = new HashSet<int>();
-        var rows = new List<ThreadCpuRow>();
-        var sampledThreads = new Dictionary<int, ProcessThread>();
-        foreach (ProcessThread thread in process.Threads)
+        var threads = process.Threads;
+        var currentIds = new HashSet<int>(threads.Count);
+        var rows = new List<ThreadCpuRow>(threads.Count);
+        var sampledThreads = new Dictionary<int, ProcessThread>(threads.Count);
+        foreach (ProcessThread thread in threads)
         {
             int tid;
             double cpuMs;
@@ -13923,7 +14793,16 @@ internal sealed partial class FanHostEngine : IDisposable
             try { stateText = thread.ThreadState.ToString(); } catch { }
             return (startedAt, stateText);
         }
-        var (hotThreads, threadsAdded) = ShapeThreadCpuAttribution(rows, ReadMetadata);
+        object[] hotThreads, threadsAdded;
+        if (peakBaseline)
+        {
+            (hotThreads, threadsAdded, starts) = ShapePeakBaseline(rows, ReadMetadata);
+        }
+        else
+        {
+            (hotThreads, threadsAdded) = ShapeThreadCpuAttribution(rows, ReadMetadata);
+            starts = null;
+        }
         var threadsRemovedCount = lastThreadIds.Count(id => !currentIds.Contains(id));
         lastThreadIds = currentIds;
         if (lastThreadCpuMs.Count > 256)
@@ -13933,6 +14812,31 @@ internal sealed partial class FanHostEngine : IDisposable
             foreach (var kv in live) lastThreadCpuMs[kv.Key] = kv.Value;
         }
         return (hotThreads, threadsAdded, threadsRemovedCount);
+    }
+
+    // Keep the runtime array types concrete for FanSampleJson, including empty selections.
+    internal sealed record HotThreadSample(int tid, double cpuDeltaMs, double cpuTotalMs, string startedAt, string state);
+    internal sealed record AddedThreadSample(int tid, string startedAt, string state);
+
+    private static (HotThreadSample[], AddedThreadSample[], HotThreadSample[]?) ShapePeakBaseline(
+        IReadOnlyList<ThreadCpuRow> rows, Func<int, (string StartedAt, string State)> readMetadata)
+    {
+        // History was cleared for this baseline. Every row is new and tied
+        // at zero, so input order is the stable ranking for all three lists.
+        var hot = new HotThreadSample[Math.Min(8, rows.Count)];
+        var added = new AddedThreadSample[Math.Min(12, rows.Count)];
+        var count = Math.Min(64, rows.Count);
+        var extra = count > hot.Length ? new HotThreadSample[count - hot.Length] : null;
+        for (int i = 0; i < count; i++)
+        {
+            var row = rows[i];
+            var meta = readMetadata(row.Tid);
+            var sample = new HotThreadSample(row.Tid, 0, row.TotalMs, meta.StartedAt, meta.State);
+            if (i < hot.Length) hot[i] = sample;
+            else extra![i - hot.Length] = sample;
+            if (i < added.Length) added[i] = new AddedThreadSample(row.Tid, meta.StartedAt, meta.State);
+        }
+        return (hot, added, extra);
     }
 
     private static (object[] HotThreads, object[] ThreadsAdded) ShapeThreadCpuAttribution(
@@ -13954,14 +14858,7 @@ internal sealed partial class FanHostEngine : IDisposable
             .Select(row =>
             {
                 var detail = Metadata(row.Tid);
-                return (object)new
-                {
-                    tid = row.Tid,
-                    cpuDeltaMs = row.DeltaMs,
-                    cpuTotalMs = row.TotalMs,
-                    startedAt = detail.StartedAt,
-                    state = detail.State,
-                };
+                return new HotThreadSample(row.Tid, row.DeltaMs, row.TotalMs, detail.StartedAt, detail.State);
             })
             .ToArray();
         var threadsAdded = rows
@@ -13970,7 +14867,7 @@ internal sealed partial class FanHostEngine : IDisposable
             .Select(row =>
             {
                 var detail = Metadata(row.Tid);
-                return (object)new { tid = row.Tid, startedAt = detail.StartedAt, state = detail.State };
+                return new AddedThreadSample(row.Tid, detail.StartedAt, detail.State);
             })
             .ToArray();
         return (hotThreads, threadsAdded);
@@ -14315,6 +15212,9 @@ internal sealed partial class FanHostEngine : IDisposable
      * return the device to HC Hardware mode, but a successful return remains a
      * normal resumable state rather than a fabricated route conflict/lock.
      */
+    private const string TemperatureSafetyHandoffStatus =
+        "HC_TEMPERATURE_STALE: 温度采样暂停，已安全交还 OEM；可重新启用风扇控制";
+
     private void OnBackendTemperatureMonitorStale(RealHcBackend.TemperatureStaleSignal signal)
     {
         lock (gate)
@@ -14336,7 +15236,10 @@ internal sealed partial class FanHostEngine : IDisposable
             {
                 state.State = "Ready";
                 state.UnknownState = false;
-                state.LastError = "HC_TEMPERATURE_STALE: 温度采样暂停，已安全交还 OEM；可重新启用风扇控制";
+                state.LastError = TemperatureSafetyHandoffStatus;
+                state.TemperatureSafetyHandoff = state.Lease is { } lease
+                    ? new(lease.Generation, state.PowerOperationGeneration, Guid.NewGuid().ToString("N")) : null;
+                PublishSnapshotLocked();
                 diagnostics.Write("temperature.monitor-stale-oem-restored", new { state = state.State });
                 return;
             }
@@ -14500,6 +15403,21 @@ internal sealed partial class FanHostEngine : IDisposable
         snapshot.FanCapabilityEvidence = evidence;
     }
 
+    internal static FanTemperatureSafetyHandoff? ReadTemperatureSafetyHandoff(HostState snapshot, long nowMonoMs)
+    {
+        if (snapshot.TemperatureSafetyHandoff is not { } receipt ||
+            snapshot.LastError != TemperatureSafetyHandoffStatus ||
+            snapshot.State != "Ready" || !IsControlAccepting(snapshot) ||
+            !snapshot.OemRestoreConfirmed || snapshot.RecoveryReadbackRequired ||
+            snapshot.HardwareWritesEnabled || snapshot.ActiveCurve is { Count: > 0 } ||
+            snapshot.Lease is not { } lease || lease.Generation != snapshot.LeaseGeneration ||
+            lease.Generation <= 0 || lease.ExpiresAtMonoMs <= nowMonoMs)
+            return null;
+
+        return receipt.LeaseGeneration == lease.Generation && receipt.PowerOperationGeneration == snapshot.PowerOperationGeneration
+            ? receipt : null;
+    }
+
     private void ApplyDerivedSnapshotFields(HostState snapshot)
     {
         ApplyCapabilitySnapshot(snapshot,
@@ -14510,6 +15428,7 @@ internal sealed partial class FanHostEngine : IDisposable
         snapshot.ResumePhaseGeneration = snapshot.PowerOperationGeneration;
         snapshot.ResumeRetryAfterMs = HostState.ResumePollRetryAfterMs;
         snapshot.ControlAccepting = IsControlAccepting(snapshot);
+        snapshot.TemperatureSafetyHandoff = ReadTemperatureSafetyHandoff(snapshot, MonoMs());
         snapshot.ResumeAwaitingPublicGrant = ResumeAwaitingPublicGrant(snapshot);
         snapshot.LastControlWriteEvidence = realBackend?.LastControlWriteEvidence ?? "none";
         snapshot.SourceModelClass = realBackend?.SourceModelClass;
@@ -14842,6 +15761,8 @@ internal sealed partial class FanHostEngine : IDisposable
                     {
                         ok = !hardwareSessionActive,
                         supported = false,
+                        initializationTimedOut = !hardwareSessionActive && !state.UnknownState &&
+                            state.State != "FaultLocked" && ex is FanApiException { Code: "HC_OPERATION_TIMEOUT" },
                         protocolVersion = 2,
                         hostMode = state.HostMode,
                         hardwareCapable = false,
@@ -15167,17 +16088,49 @@ internal sealed partial class FanHostEngine : IDisposable
         throw reject;
     }
 
+    private long heartbeatNativeRequests, heartbeatRendererRequests, heartbeatUnmarkedRequests;
+    private readonly object heartbeatDeliveryGate = new();
+    private long heartbeatHttpDelivered;
+    private double heartbeatHttpDeliveredWallMs;
+
+    // Completion counts are independent of request origins and log downsampling.
+    // Never take the hardware or lifecycle gate to account for a response.
+    internal void RecordHeartbeatDelivery(double elapsedMs)
+    {
+        lock (heartbeatDeliveryGate)
+        {
+            heartbeatHttpDelivered++;
+            heartbeatHttpDeliveredWallMs += elapsedMs;
+        }
+    }
+
+    internal (long Count, double WallMs) ReadHeartbeatDelivery()
+    {
+        lock (heartbeatDeliveryGate) return (heartbeatHttpDelivered, heartbeatHttpDeliveredWallMs);
+    }
+
+    internal FanLease HeartbeatFromHttp(string leaseId, JsonElement body)
+    {
+        // Caller-reported diagnostics only. Count attempts, not successful renewals.
+        body.TryGetProperty("heartbeatOrigin", out var origin);
+        if (origin.ValueKind == JsonValueKind.String && origin.ValueEquals("native"u8))
+            Interlocked.Increment(ref heartbeatNativeRequests);
+        else if (origin.ValueKind == JsonValueKind.String && origin.ValueEquals("renderer"u8))
+            Interlocked.Increment(ref heartbeatRendererRequests);
+        else
+            Interlocked.Increment(ref heartbeatUnmarkedRequests);
+        return Heartbeat(leaseId, body.TryGetProperty("msiFirmwareModeRevision", out var modeRevision) &&
+            modeRevision.TryGetInt64(out var revision) ? revision : 0);
+    }
+
     public FanLease Heartbeat(string leaseId, long msiFirmwareModeRevision = 0)
     {
         // ── Q1-c：取锁前快速判定（不等 gate / 不调 HC / 不续租 / 不写曲线 / 不建第二 owner）──
         // 负例开关（仅 mock）：`--mock-heartbeat-legacy-gate` 退回修复前的"直接进 gate"行为，
         // 使 AC15d 的快速判定断言失败 —— 证明该判定不空转。
-        var startedTimestamp = Stopwatch.GetTimestamp();
-        // Only the actual gate acquisition below runs this timer. A fast rejection has no gate span;
-        // snapshot checks and synchronous diagnostic I/O belong to the separate end-to-end timing.
-        var gateWait = new Stopwatch();
         if (!options.MockHeartbeatLegacyGate)
         {
+            var startedTimestamp = Stopwatch.GetTimestamp();
             var fastReject = TryFastRejectHeartbeatLockFree();
             if (fastReject is not null)
             {
@@ -15207,7 +16160,8 @@ internal sealed partial class FanHostEngine : IDisposable
                     });
                     diagnosticWriteTicks += Stopwatch.GetTimestamp() - injectionDiagnosticStarted;
                 }
-                var waitedForGateMs = gateWait.Elapsed.TotalMilliseconds;
+                // This branch never attempts the gate. Diagnostic I/O is timed separately.
+                const double waitedForGateMs = 0;
                 var published = Volatile.Read(ref lastPublishedSnapshot);
                 // 事件级诊断（低频：仅在"重建期收到控制请求"时写一条），供真机取证。
                 var rejectionDiagnosticStarted = Stopwatch.GetTimestamp();
@@ -15244,19 +16198,33 @@ internal sealed partial class FanHostEngine : IDisposable
                 throw fastReject;
             }
         }
-        gateWait.Start();
         lock (gate)
         {
-            gateWait.Stop();
             EnsureControlAvailable();
             EnsureLease(leaseId);
+            var admittedLease = state.Lease!;
+            // Power ingress closes the write gate before its worker can take
+            // the engine lock. A Ready snapshot can therefore lag a suspend.
+            var admittedEpoch = realBackend?.SuspendGateEpochForResume ?? 0;
+            if (realBackend?.HeartbeatCrossedSuspend(admittedEpoch) == true)
+                throw new FanApiException(409, "POWER_SUSPENDING", "系统正在进入睡眠，禁止新的风扇接管");
             try
             {
                 // HC has no device-independent ownership readback contract.
                 // Heartbeat therefore validates only the live Host/HC session;
                 // it never claims that an OEM tool took over from a transient
                 // EC, WMI or ACPI read result.
-                realBackend?.VerifyActiveCurveSession();
+                realBackend?.VerifyLeasedCurveSession(admittedLease.ExpiresAtMonoMs, admittedEpoch);
+            }
+            catch (RealHcBackend.RetiredHeartbeatAdmission)
+            {
+                if (Volatile.Read(ref closeWriteBlocked) != 0)
+                    throw new FanApiException(409, "HOST_CLOSING", "Fan Host 正在关闭，禁止新的风扇接管");
+                throw new FanApiException(409, "POWER_SUSPENDING", "系统正在进入睡眠，禁止新的风扇接管");
+            }
+            catch (RealHcBackend.ExpiredHeartbeatAdmission)
+            {
+                throw new FanApiException(409, "LEASE_INVALID", "Fan lease 已失效");
             }
             catch (FanApiException ex) when (ex.Code == "HC_OPERATION_BUSY" || ex.FailureOrigin == FanPowerFailureOrigin.PublicAdmission)
             {
@@ -15270,7 +16238,16 @@ internal sealed partial class FanHostEngine : IDisposable
                 RecoverAfterHardwareFailure(ex);
                 throw new FanApiException(409, "HC_SESSION_UNAVAILABLE", "HC 风扇会话失效，已停止 YeMan 控制并尝试恢复 OEM");
             }
-            var lease = state.Lease! with { ExpiresAtMonoMs = MonoMs() + 15000 };
+            // STA admission and the live device probe can outlast this lease.
+            // The existing expiry callback waits on gate; leave its timer intact.
+            var renewedAt = MonoMs();
+            if (!ReferenceEquals(state.Lease, admittedLease) || admittedLease.ExpiresAtMonoMs <= renewedAt)
+                throw new FanApiException(409, "LEASE_INVALID", "Fan lease 已失效");
+            if (Volatile.Read(ref closeWriteBlocked) != 0)
+                throw new FanApiException(409, "HOST_CLOSING", "Fan Host 正在关闭，禁止新的风扇接管");
+            if (SuspendProtectionPending || realBackend?.HeartbeatCrossedSuspend(admittedEpoch) == true)
+                throw new FanApiException(409, "POWER_SUSPENDING", "系统正在进入睡眠，禁止新的风扇接管");
+            var lease = admittedLease with { ExpiresAtMonoMs = renewedAt + 15000 };
             state.Lease = lease;
             leaseTimer?.Change(15000, Timeout.Infinite);
             if (state.HardwareWritesEnabled && state.State == "Ready")
@@ -15287,6 +16264,11 @@ internal sealed partial class FanHostEngine : IDisposable
         lock (gate)
         {
             RequireCurrentControlRequest();
+            var temperatureReplay = body.TryGetProperty("temperatureSafetyReceiptId", out var receiptId);
+            if (temperatureReplay && (receiptId.ValueKind != JsonValueKind.String || controlIntentCancelled ||
+                ReadTemperatureSafetyHandoff(state, MonoMs()) is not { } receipt || receipt.ReceiptId != receiptId.GetString()))
+                throw new FanApiException(409, "FAN_TEMPERATURE_HANDOFF_RETIRED", "温度保护回执已失效");
+            if (temperatureReplay) EnsureLeaseFromBody(body);
             RetireResumeBusinessForManualLocked("new-manual-curve-owner");
             var admittedGateEpoch = realBackend?.SuspendGateEpochForResume;
             diagnostics.Write("api.enable.begin", new { state = state.State, hasLease = state.Lease is not null });
@@ -15323,6 +16305,7 @@ internal sealed partial class FanHostEngine : IDisposable
             // prove that a fan command was issued.  Clear a previous OEM
             // acknowledgement before the HC callback so a disable -> enable
             // sequence can never skip its next hardware restore.
+            state.TemperatureSafetyHandoff = null;
             var previouslyEnabled = state.HardwareWritesEnabled;
             if (realBackend?.SourceControlMode != true) state.HardwareWritesObserved = true;
             else state.HardwareWritesObserved |= realBackend.SourceWritesObserved;
@@ -15430,6 +16413,7 @@ internal sealed partial class FanHostEngine : IDisposable
         var pending = Volatile.Read(ref resumeContinuationRequested) != 0;
         suspendedCurve = null;
         controlIntentCancelled = true;
+        state.TemperatureSafetyHandoff = null;
         controlIntentCancellationError = null;
         try
         {
@@ -17408,7 +18392,14 @@ internal sealed partial class FanHostEngine : IDisposable
                 });
                 return;
             }
-            if (state.Lease.ExpiresAtMonoMs <= MonoMs())
+            var remaining = state.Lease.ExpiresAtMonoMs - MonoMs();
+            if (remaining > 0)
+            {
+                // A one-shot callback can arrive early or queue before a
+                // heartbeat. Keep the current deadline, not a fresh lease.
+                leaseTimer?.Change(Math.Min(remaining, int.MaxValue), Timeout.Infinite);
+                return;
+            }
             {
                 // The HC SystemReady rebuild owns Open/OpenEvents/lease/Enable
                 // as one serialized transaction. An expiry callback must not
@@ -21727,8 +22718,7 @@ internal sealed partial class LocalFanHostServer : IDisposable
                     ("POST", "/api/open") => OpenFromApi(),
                     ("POST", "/api/open-events") => new { ok = true, state = CaptureResponseState(engine.OpenEvents()) },
                     ("POST", "/api/acquire-control") => new { ok = true, lease = engine.AcquireControl() },
-                    ("POST", "/api/heartbeat") => new { ok = true, lease = engine.Heartbeat(RequiredString(body, "leaseId"),
-                        body.TryGetProperty("msiFirmwareModeRevision", out var modeRevision) && modeRevision.TryGetInt64(out var revision) ? revision : 0), monitorFan = engine.MonitorFanSnapshotForRead() },
+                    ("POST", "/api/heartbeat") => new { ok = true, lease = engine.HeartbeatFromHttp(RequiredString(body, "leaseId"), body), monitorFan = engine.MonitorFanSnapshotForRead() },
                     ("POST", "/api/enable") => new { ok = true, state = CaptureResponseState(engine.Enable(body)) },
                     ("POST", "/api/preset") => new { ok = true, state = CaptureResponseState(engine.Preset(body)) },
                     ("POST", "/api/disable") => new { ok = true, state = CaptureResponseState(engine.Disable(body)) },
@@ -21747,6 +22737,7 @@ internal sealed partial class LocalFanHostServer : IDisposable
                 // FAN-204 Q1-b：① 读路径不等待 gate（用已发布快照）；② 响应耗时在**响应写完处**
                 // 取值——不再把诊断行的快照等待算进 durationMs（真机那条 10.24 s 伪影即此因）。
                 var responseMs = RequestDurationMs();
+                if (method == "POST" && path == "/api/heartbeat") engine.RecordHeartbeatDelivery(responseMs);
                 // Parent exit acknowledgement is intentionally lock-free. Do not
                 // reacquire the engine lock merely to enrich its diagnostic record
                 // or the native UI could wait behind the same wedged HC call that
@@ -21941,7 +22932,9 @@ internal sealed partial class LocalFanHostServer : IDisposable
     {
         if (request.ContentLength64 > MaxRequestBodyBytes) throw new FanApiException(413, "BODY_TOO_LARGE", "请求体过大");
         if (request.HttpMethod == "GET" || request.ContentLength64 == 0) return EmptyRequestJson;
-        using var reader = new StreamReader(new RequestBodyLimitStream(request.InputStream), Encoding.UTF8, leaveOpen: false);
+        var bufferSize = request.ContentLength64 is > 0 and <= 256 ? 256 : 1024;
+        using var reader = new StreamReader(new RequestBodyLimitStream(request.InputStream), Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: true, bufferSize: bufferSize, leaveOpen: false);
         var raw = await reader.ReadToEndAsync();
         return ParseRequestJson(raw);
     }
@@ -26805,6 +27798,25 @@ internal static class FanHostSelfTest
             throw new InvalidOperationException($"mapped HC routes are not enabled by default: {string.Join(',', routesNotWriteReady)}");
         checks.Add("all-mapped-routes-write-ready");
         var winMini = routeRegistry["HandheldCompanion.Devices.GPDWinMini"];
+        const string miniSku = "G1617-02-L";
+        var miniAlias = RealHcBackend.SelectLegacyFanFactoryAlias("GPD", miniSku, null, miniSku);
+        if (miniAlias != "HandheldCompanion.Devices.GPDWinMini_8840U" ||
+            RealHcBackend.SelectLegacyFanFactoryAlias(" gpd ", " g1617-02-l ", null, miniSku) != miniAlias ||
+            RealHcBackend.SelectLegacyFanFactoryAlias("OTHER", miniSku, null, miniSku) != null ||
+            RealHcBackend.SelectLegacyFanFactoryAlias("GPD", miniSku, null, "G1618-05") != null ||
+            RealHcBackend.SelectLegacyFanFactoryAlias("GPD", miniSku, null) != null)
+            throw new InvalidOperationException("GPD Mini 2025 alias identity mismatch");
+        foreach (var sku in new[] { "G1617-01", "G1617-02", "G1617-02-LX", "G1618-03", "G1618-04", "G1618-05",
+                     "G1619-03", "G1619-04", "G1619-05", "G1628-04-L", "G1622-01-L", "G1688-09", "G1638-01" })
+            if (RealHcBackend.SelectLegacyFanFactoryAlias("GPD", sku, null, sku) != null)
+                throw new InvalidOperationException("Unexpected GPD fan alias: " + sku);
+        foreach (var suffix in new[] { "", "_7640U", "_8840U", "_HX370" })
+        {
+            var mini = routeRegistry["HandheldCompanion.Devices.GPDWinMini" + suffix];
+            if (!mini.WriteReadyByDefault || !mini.HcCallbackReady || mini.RestoreStrategy != winMini.RestoreStrategy)
+                throw new InvalidOperationException("Inconsistent GPD Mini fan route: " + suffix);
+        }
+        checks.Add("gpd-mini-2025-fan-alias-and-family-isolation");
         if (!winMini.WriteReadyByDefault || !winMini.HcCallbackReady)
             throw new InvalidOperationException("GPD Win Mini mapped HC route must remain enabled after handshake");
         var steamDeck = routeRegistry["HandheldCompanion.Devices.SteamDeck"];

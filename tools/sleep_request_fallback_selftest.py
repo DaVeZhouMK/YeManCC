@@ -12,12 +12,14 @@ output_scope=r/'tools/fixtures/sleep_residency/output_scope.py'
 output_api=runpy.run_path(str(output_scope))
 if args.ephemeral:
     raise SystemExit(output_api['run_ephemeral'](p,workspace,args,Path(__file__).resolve(),'sleep-request-'))
-out=output_api['reserve_output'](p,workspace,args.output_dir)
+out=output_api['simulator_output'](p,workspace,args.output_dir)
+if not output_api['standalone_output'](p,workspace,out,Path(__file__)):
+    out=output_api['reserve_output'](p,workspace,out)
 fixture_name='tools/fixtures/sleep_non_user_wake/g3e_manual_wake_dispatch_race.json'
 cpp_name='tools/sleep_request_fallback_selftest.cpp'
 reader_name='tools/sleep_non_user_wake_selftest.py'
 header_name='native/sleep_request_fallback.h'
-compile_headers=['deps/json/json.hpp','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_kernel_cycle.h']
+compile_headers=['deps/json/json.hpp','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_kernel_cycle.h','native/sleep_retry_budget.h']
 source_names=['native/main.cpp','native/sleep_kernel_cycle_native.inc','native/sleep_timeout_native.inc',header_name,cpp_name,reader_name,fixture_name,
     'tools/sleep_request_fallback_selftest.py','tools/fixtures/sleep_residency/output_scope.py',
     'tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs',
@@ -90,6 +92,11 @@ compile_seconds=time.perf_counter()-compile_started
 if c.returncode:
     if c.stdout:print(c.stdout[-8192:].decode('utf-8',errors='replace'),file=sys.stderr)
     emit({'status':'failed','phase':'compile','compileExit':c.returncode,'runExit':None,'sourceInputs':source_inputs},c.returncode)
+try:
+    linked=output_api['retire_native_wake_build'](p,workspace,out,stem='selftest',linked_record=True)
+except (OSError,RuntimeError) as error:
+    emit({'status':'failed','phase':'link-cleanup','compileExit':0,'runExit':None,
+          'buildCleanupError':str(error),'sourceInputs':source_inputs},1)
 fixture=out/'archived-manual-wake-input.json'
 fixture.write_bytes(source_bytes_by_name[fixture_name])
 run_started=time.perf_counter()
@@ -116,7 +123,8 @@ ok=ok and not drift
 receipt={'status':'passed' if ok else 'failed','mutation':args.mutation,'caseFilter':args.case_filter,'compileExit':c.returncode,'runExit':t.returncode,'expectedFaultCaught':expected is not None and ok,'expectedFailure':expected,'output':t.stdout.strip(),'productionHeaderSha256':hashlib.sha256(header_bytes).hexdigest(),'functions':[{k:x[k] for k in ['symbol','sha256','startLine','endLine']} for x in entries+[confirmation_entry]],'kernelCycleVeto':{k:snapshot['veto'][k] for k in ['symbol','sha256','startLine','endLine']},'archivedFixture':{'path':fixture_name,'sha256':source_hashes[fixture_name]},'sourceInputs':source_inputs,'sourceIdentityStable':not drift,'sourceDrift':drift,'realSleepTriggered':False,'physicalSleepConfirmed':False,'osPowerApisMocked':True,'timeoutPolicyPort':'mocked; actual 240-second/shared-budget policy not executed','selectedCases':selected,'scenarios':result['scenarios'],'checks':result['checks'],'mockSuspendCalls':result['mockSuspendCalls'],'monitorCalls':result['monitorCalls'],'windowQueries':result['windowQueries'],'selectionVerified':selection_ok,'executedThisRun':True,'startedUtc':started_utc,'finishedUtc':datetime.now(timezone.utc).isoformat(),'compileSeconds':compile_seconds,'runSeconds':run_seconds,'wallSeconds':time.perf_counter()-started}
 if ok:
     try:
-        artifacts=output_api['retire_native_wake_build'](p,workspace,out,stem='selftest')
+        artifacts=output_api['retire_native_wake_build'](p,workspace,out,stem='selftest',expected_executable=linked[0])
+        artifacts.extend(row for row in linked if row['retired'])
     except (OSError,RuntimeError) as error:
         receipt.update(status='failed',phase='build-cleanup',buildCleanupError=str(error))
         emit(receipt,1)

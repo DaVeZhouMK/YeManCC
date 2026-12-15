@@ -52,15 +52,18 @@ inline bool containsPath(const std::vector<std::string>& paths,const std::string
 }
 // A target-only debt and a physical-only debt must come from the very same
 // execution. The old pin is not evidence about who owns the currently seen PS.
-inline bool pairedPsPhysical(const Obligation& ps,const Obligation& physical){
-    const auto& a=ps.origin;const auto& b=physical.origin;
-    if(!ps.acceptedPsPin||!ps.targetMayExist||!a.physicalRoot.empty()||!ps.paths.empty()||
+inline bool pairedTargetPhysical(const Obligation& target,const Obligation& physical){
+    const auto& a=target.origin;const auto& b=physical.origin;
+    if(!target.targetMayExist||!a.physicalRoot.empty()||!target.paths.empty()||
         physical.acceptedPsPin||physical.targetMayExist||physical.paths.empty()||b.physicalRoot.empty()||
-        a.persona!="dualsense-edge"||b.persona!=a.persona||a.transactionId==b.transactionId||
+        b.persona!=a.persona||a.transactionId==b.transactionId||
         !detail::sameProcess(a.parent,b.parent)||!detail::sameProcess(a.host,b.host)||
         a.hostInstanceId!=b.hostInstanceId||a.runId!=b.runId||a.targetId!=b.targetId||a.epoch!=b.epoch)return false;
     const auto root=detail::fold(b.physicalRoot);
     return std::any_of(physical.paths.begin(),physical.paths.end(),[&](const auto& p){return detail::fold(p.instanceId)==root;});
+}
+inline bool pairedPsPhysical(const Obligation& ps,const Obligation& physical){
+    return ps.acceptedPsPin && ps.origin.persona=="dualsense-edge" && pairedTargetPhysical(ps,physical);
 }
 inline bool selectedWin5PsPhysicalReturn(std::string_view persona,bool exactWin5) noexcept {
     return exactWin5 && persona=="dualsense-edge";
@@ -110,7 +113,8 @@ inline bool parseHidden(std::string_view raw,std::vector<std::string>& out) {
     }
     out=std::move(parsed);return true;
 }
-template<class Environment> inline Result run(Environment& env) noexcept {
+template<class Environment>
+inline Result run(Environment& env,bool observeFencedTargetForPhysicalReturn=false) noexcept {
     Result result;
     const auto defer=[&](Reason reason){result.reason=reason;return result;};
     try {
@@ -142,6 +146,7 @@ template<class Environment> inline Result run(Environment& env) noexcept {
         std::vector<std::string> knownIds;
         eliteWitness::ReturnCheck elite;
         const Obligation* eliteTarget=nullptr;
+        bool targetReclaimFenced=false;
         for(const auto& group:obligations){
             const auto reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
             const auto add=[&](const std::string& id){if(!containsPath(knownIds,id))knownIds.push_back(id);};
@@ -153,19 +158,27 @@ template<class Environment> inline Result run(Environment& env) noexcept {
                 auto info=env.eliteReturnInfo(group);
                 if(!env.current())return defer(Reason::ContextRetired);
                 using Route=eliteWitness::ReturnRoute;
-                if(info.route==Route::Blocked||(info.route==Route::VerifyAccepted&&!eliteReclaimGroups(obligations,group)))
+                const bool reclaimGroupsMatch=eliteReclaimGroups(obligations,group);
+                const bool fenced=info.route==Route::Blocked || (info.route==Route::VerifyAccepted && !reclaimGroupsMatch);
+                if(fenced && (!observeFencedTargetForPhysicalReturn || info.ids.empty()))
                     return defer(Reason::TargetReclaimBootPending);
                 for(const auto& id:info.ids)add(id);
-                if(eliteReclaimGroups(obligations,group)){elite=std::move(info);eliteTarget=&group;}
+                targetReclaimFenced=targetReclaimFenced || fenced;
+                if(reclaimGroupsMatch){elite=std::move(info);eliteTarget=&group;}
             }
         }
         // A historical pin is only a negative witness. The census also checks
         // every supported virtual family even if this list is empty.
         const bool initiallyAbsent=env.targetAbsent(knownIds);
+        // A saved attempt still owns all virtual-target decisions. The final
+        // startup observation supplies only the census for physical return.
+        if(targetReclaimFenced)
+            return defer(env.current()?Reason::TargetReclaimBootPending:Reason::ContextRetired);
         if constexpr(requires(const Obligation& group){env.dispatchWin5EliteReclaim(group,elite,initiallyAbsent);}){
             using Route=eliteWitness::ReturnRoute;
             const bool verify=elite.route==Route::VerifyAccepted;
-            if(eliteTarget&&(verify||(elite.route==Route::MayRemove&&!initiallyAbsent))){
+            const bool tryPresent=elite.route==Route::MayRemove||elite.route==Route::RecoverRetiredOwner;
+            if(eliteTarget&&(verify||(tryPresent&&!initiallyAbsent))){
                 const auto& group=*eliteTarget;
                 const auto reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
                 switch(env.dispatchWin5EliteReclaim(group,elite,initiallyAbsent)){
@@ -366,5 +379,93 @@ template<class Environment> inline Result run(Environment& env) noexcept {
         if(!finalRecord||!finalRecord->obligations.empty())return defer(Reason::OriginCommitFailed);
         result.state=State::Clean;result.reason=Reason::Complete;return result;
     }catch(...){return defer(Reason::Exception);}
+}
+// On the final startup or OFF observation, return the old physical
+// configuration without settling the virtual endpoint or granting Start.
+template<class Environment>
+inline Result returnStartupPhysicalFallback(Environment& env, Result result,
+        const std::vector<std::string>& knownIds) noexcept {
+    if(result.reason!=Reason::TargetAbsenceUnproven && result.reason!=Reason::TargetReclaimUnconfirmed &&
+       result.reason!=Reason::TargetReclaimBootPending)return result;
+    try {
+        const auto* record=env.record();
+        if(!record || record->machineBinding.rfind("windows-machine-guid:",0)!=0 ||
+           !env.startupPhysicalFallbackCurrent())return result;
+        const auto& groups=record->obligations;
+        const auto groupCount=groups.size();
+        if(groupCount==0 || groupCount>2)return result;
+        const auto physical=groupCount==2 && groups.front().targetMayExist?groups.back():groups.front();
+        const auto& origin=physical.origin;
+        const auto& root=origin.physicalRoot;
+        const auto rootId=detail::fold(root);
+        // Match the direct physical USB instance recorded by the hide writer.
+        // Steam Deck USB/IP also exposes USB instance IDs.
+        if(origin.cliWriterProtocol!=1 ||
+           !std::string_view(rootId).starts_with("USB\\VID_") ||
+           std::string_view(rootId).starts_with("USB\\VID_28DE&PID_1205") ||
+           rootId.find("HIDMAESTRO")!=std::string::npos || rootId.find("VIGEM")!=std::string::npos)return result;
+        if(groupCount==2){
+            const auto& target=groups.front().targetMayExist?groups.front():groups.back();
+            if(target.origin.cliWriterProtocol!=1 || !pairedTargetPhysical(target,physical))return result;
+        }else{
+            // The target reclaimer can commit first, leaving one exact root.
+            if(physical.targetMayExist || physical.acceptedPsPin ||
+               std::none_of(physical.paths.begin(),physical.paths.end(),[&](const auto& path){
+                   return detail::fold(path.instanceId)==rootId;
+               }))return result;
+        }
+        auto revision=record->revision;
+        const auto machine=record->machineBinding;
+        const auto sameRecord=[&]{
+            if(!env.startupPhysicalFallbackCurrent())return false;
+            const auto* live=env.record();
+            return live && live->revision==revision && live->machineBinding==machine;
+        };
+        const auto currentOwned=[&]{
+            return sameRecord() && env.nativeDead(origin.parent) && env.hostDead(origin.host) &&
+                env.writersQuiet() && sameRecord();
+        };
+        if(!currentOwned() || !env.linkedPhysicalPathProven(root,root) || !sameRecord())return result;
+        auto paths=physical.paths;
+        const auto isRoot=[&](const auto& path){return detail::fold(path.instanceId)==detail::fold(root);};
+        std::stable_partition(paths.begin(),paths.end(),[&](const auto& path){return !isRoot(path);});
+        std::vector<std::string> hidden;
+        if(!env.visibility(hidden))return result;
+        // Validate the entire hidden set owned by this duty before writing.
+        for(const auto& path:paths){
+            if(containsPath(knownIds,path.instanceId))return result;
+            if(containsPath(hidden,path.instanceId) &&
+               (!hasPathDispatchEvidence(path.stage) || !env.linkedPhysicalPathProven(root,path.instanceId)))return result;
+        }
+        for(const auto& path:paths){
+            if(!containsPath(hidden,path.instanceId))continue;
+            if(!hasPathDispatchEvidence(path.stage) || !sameRecord() || !env.linkedPhysicalPathProven(root,path.instanceId) ||
+               !currentOwned())return result;
+            (void)env.unhideStartupPhysicalPath(path.instanceId);
+            ++result.unhideAttempts;
+            // Unhiding a confirmed GPD root can promote the existing root duty
+            // to a durable refresh obligation. No other ledger change is expected.
+            const auto* live=env.record();
+            if(!live)return result;
+            if(live->revision!=revision){
+                if(!isRoot(path) || live->revision!=revision+1 || live->obligations.size()!=groupCount ||
+                   !std::any_of(live->obligations.begin(),live->obligations.end(),[&](const auto& entry){
+                       return detail::sameOrigin(entry.origin,origin) && rootReturnRecorded(entry);
+                   }))return result;
+                revision=live->revision;
+            }
+            if(!sameRecord() || !env.visibility(hidden) || containsPath(hidden,path.instanceId))return result;
+        }
+        if(!currentOwned() || !env.finishStartupPhysicalFallback(origin) || !sameRecord() || !env.visibility(hidden))return result;
+        for(const auto& path:paths)if(containsPath(hidden,path.instanceId))return result;
+        for(const auto& path:paths){
+            if(!currentOwned() || !env.consumeReturnedPhysicalPath(origin,path.instanceId))return result;
+            ++revision;
+            ++result.settledPaths;
+        }
+        ++result.settledOrigins;
+        result.reason=Reason::PhysicalReturnedTargetStillPresent;
+    }catch(...){result.reason=Reason::Exception;}
+    return result;
 }
 } // namespace ymcc::targetReturn::coldExecution

@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 // A5（191 §2 / 193 §2 P2）：监控空闲转换与有界删除重试的**共享决策实现** ——
 // 产品 native/main.cpp 与隔离 harness 引用同一份，避免"复刻一套算法自证"。
 //
@@ -26,15 +27,19 @@ static inline bool monitorIdleWaitPredicate(bool stop, bool top, bool fps) {
 static inline bool monitorIdleShouldExit(bool stop) { return stop; }
 
 // 执行"进入闲置清理一次 + 有界重试"：注入删除动作、残留检查与退避，便于隔离验证
-// （产品注入真实文件操作；harness 注入可失败的假操作）。返回实际执行轮数（≤ 上限）。
-template <class DeleteOnce, class ResidualCheck, class SleepMs>
-static inline int monitorIdleCleanupBounded(DeleteOnce deleteOnce, ResidualCheck residual, SleepMs sleepMs) {
+// waitRetry 返回 false 时取消剩余重试。返回实际执行轮数（≤ 上限）。
+template <class DeleteOnce, class ResidualCheck, class WaitRetry>
+static inline int monitorIdleCleanupBounded(DeleteOnce deleteOnce, ResidualCheck residual, WaitRetry waitRetry) {
     int attempts = 0;
     for (;;) {
         deleteOnce();
         ++attempts;
         if (!monitorIdleShouldRetryDelete(attempts, residual())) break;
-        sleepMs(kMonitorDeleteRetryBackoffMs);
+        if constexpr (std::is_void_v<decltype(waitRetry(kMonitorDeleteRetryBackoffMs))>) {
+            waitRetry(kMonitorDeleteRetryBackoffMs);
+        } else if (!waitRetry(kMonitorDeleteRetryBackoffMs)) {
+            break;
+        }
     }
     return attempts;
 }

@@ -12,8 +12,12 @@ for(let i=2;i<process.argv.length;i++){
  }else{assert(typeof arg==='string'&&arg.length>0&&!arg.startsWith('-')&&outputArgument===null,'UPDATER_UI_ARGUMENT_UNKNOWN');outputArgument=arg;}
 }
 assert(surfaceVariant===null||selectedCase===originalSingleEntry,'UPDATER_UI_VARIANT_CASE_CONFLICT');
-const out=path.resolve(outputArgument||'work/decky-updater-ui');fs.mkdirSync(out,{recursive:true});
-const rawPath=path.join(out,'UPDATER-UI-COMPONENTS.json');assert(!fs.existsSync(rawPath),'UPDATER_UI_RAW_ALREADY_EXISTS');
+let rawPath;
+if(outputArgument!==null){
+ assert(outputArgument.trim(),'UPDATER_UI_OUTPUT_EMPTY');
+ rawPath=path.resolve(outputArgument,'UPDATER-UI-COMPONENTS.json');
+ assert(!fs.lstatSync(rawPath,{throwIfNoEntry:false}),'UPDATER_UI_RAW_ALREADY_EXISTS');
+}
 const omitted=[],surfaceCleanupObservations=[],surfaceReadWorkObservations=[],surfaceReadLifecycleObservations=[];
 function hooks(){const state=[],deps=[],cleanup=[];let index=0,effects=[];const same=(a,b)=>a&&b&&a.length===b.length&&a.every((x,i)=>Object.is(x,b[i]));const react={createElement:(type,props,...children)=>({type,props:{...props,children:children.length===1?children[0]:children}}),Fragment:'fragment',useState:initial=>{const k=index++;if(!(k in state))state[k]=typeof initial==='function'?initial():initial;return [state[k],v=>{state[k]=typeof v==='function'?v(state[k]):v;}];},useRef:v=>{const k=index++;return state[k]??(state[k]={current:v});},useMemo:(fn,d)=>{const k=index++;if(!same(deps[k],d)){deps[k]=d;state[k]=fn();}return state[k];},useEffect:(fn,d)=>{const k=index++;if(!same(deps[k],d)){deps[k]=d;effects.push(()=>{cleanup[k]?.();cleanup[k]=fn();});}}};return {react,render(fn){index=0;effects=[];const tree=fn();effects.forEach(fn=>fn());return tree;},dispose(){cleanup.forEach(fn=>fn?.());}};}
 const backing=hooks();globalThis.SP_REACT=backing.react;const result=await build({entryPoints:[process.env.YMCC_LOADER_UPDATE_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/deckyLoaderUpdate.tsx')],bundle:true,write:false,platform:'node',format:'esm',jsxFactory:'SP_REACT.createElement',jsxFragment:'SP_REACT.Fragment'}),m=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'));
@@ -113,4 +117,13 @@ await check('single update entry delegates only to actual YMCC package component
  }
 });
 await check('real update Field explains that Decky follows YMCC',()=>{const h=harness();h.render();h.emit({type:'ymcc-updater',view:view()});const nodes=h.render();assert.equal(nodes.filter(n=>n.type==='Field').length,1);assert(nodes.some(n=>n.type==='Field'&&n.props.label==='YMCC 更新'));assert(text(nodes).includes('Decky 随 YMCC 一起更新'));assert(!text(nodes).includes('自身更新'));h.close();});
-const report={surfaceVariant,surfaceReadWorkObservations,surfaceReadLifecycleObservations,status:rows.every(x=>x.status==='passed')?'passed':'failed',cases:rows.length,results:rows,selectedCase,omitted,surfaceCleanupObservations,actualProductionTsx:true,nativeWidgetsRendered:false,syntheticScreenshots:false,currentSteamActions:0};fs.writeFileSync(rawPath,JSON.stringify(report,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify({status:report.status,cases:rows.length,failed:rows.filter(r=>r.status==='failed').map(r=>r.name)}));if(report.status!=='passed')process.exitCode=1;
+const report={surfaceVariant,surfaceReadWorkObservations,surfaceReadLifecycleObservations,status:rows.every(x=>x.status==='passed')?'passed':'failed',cases:rows.length,results:rows,selectedCase,omitted,surfaceCleanupObservations,actualProductionTsx:true,nativeWidgetsRendered:false,syntheticScreenshots:false,currentSteamActions:0};
+const reportText=JSON.stringify(report,null,2);
+if(rawPath){
+ fs.mkdirSync(path.dirname(rawPath),{recursive:true});
+ fs.writeFileSync(rawPath,reportText+'\n',{flag:'wx'});
+ console.log(JSON.stringify({status:report.status,cases:rows.length,failed:rows.filter(r=>r.status==='failed').map(r=>r.name)}));
+}else{
+ console.log(reportText);
+}
+if(report.status!=='passed')process.exitCode=1;

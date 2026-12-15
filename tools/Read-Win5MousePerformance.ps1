@@ -44,16 +44,17 @@ function Test-ProcessCpuCounterMetadata($Row,$Cost) {
     (Is-UInt $Cost.pid) -and $Cost.pid -gt 0 -and
         (Is-UInt $Cost.processCreation100ns) -and $Cost.processCreation100ns -gt 0
 }
-function Match-FirstMoveClaim($Move,$Op,[long]$ExportTick,$Contexts) {
+function Match-FirstMoveClaim($Move,$Op,[long]$ExportTick,$Contexts,[string]$RequestMode) {
     if($Move.submittedTickMs -gt $ExportTick){return [ordered]@{status='SUBMISSION_AFTER_EXPORT_STARTED'}}
     $matched=$null
     $agreeing=0
     $conflicts=0
+    $policyReason=if($RequestMode -ceq 'on'){'manual_on'}else{'desktop_foreground'}
     foreach($entry in $Contexts){
         $row=$entry.row
         $started=$row.desktopIsolationRequestStartedTick
         if(!(Is-UInt $row.pid) -or $row.pid -ne $Op.writerPid -or
-           $row.backend -cne 'ymcc' -or $row.mode -cne 'auto' -or $row.policyReason -cne 'desktop_foreground' -or
+           $row.backend -cne 'ymcc' -or $row.mode -cne $RequestMode -or $row.policyReason -cne $policyReason -or
            $row.powerLifecycle -cne 'ready' -or !(Is-UInt $row.desktopIsolationRequestInput) -or $row.desktopIsolationRequestInput -ne 2 -or
            !(Is-UInt $started) -or $started -ne $Move.requestTickMs){continue}
 
@@ -96,6 +97,13 @@ function Read-FirstMove($Route,$Op,[long]$ExportTick,$Contexts) {
         foreach($key in @('requestTickMs','refreshProvedTickMs','feedArmedTickMs','frameTickMs','submittedTickMs')){
             if(!(Is-UInt $row.$key) -or !$row.$key){throw 'First mouse submission clock is not qualified.'}
         }
+        $requestMode='auto'
+        if($row.PSObject.Properties['requestMode']){
+            if($row.requestMode -isnot [string] -or $row.requestMode -cnotin @('auto','on')){
+                throw 'First mouse submission request mode is not qualified.'
+            }
+            $requestMode=$row.requestMode
+        }
         $hasRequestPower=$null -ne $row.PSObject.Properties['requestPowerGeneration']
         if($hasRequestPower -and (!(Is-UInt $row.requestPowerGeneration) -or !$row.requestPowerGeneration)){
             throw 'First mouse submission request power is not qualified.'
@@ -110,14 +118,14 @@ function Read-FirstMove($Route,$Op,[long]$ExportTick,$Contexts) {
             requestToRefreshMs=($row.refreshProvedTickMs-$row.requestTickMs);refreshToArmMs=($row.feedArmedTickMs-$row.refreshProvedTickMs);
             armToFirstMovingFrameMs=($row.frameTickMs-$row.feedArmedTickMs);frameToSubmitMs=($row.submittedTickMs-$row.frameTickMs);
             requestToSubmitMs=($row.submittedTickMs-$row.requestTickMs);afterExportStarted=($row.submittedTickMs -gt $ExportTick);
-            archivedClaim=(Match-FirstMoveClaim $row $Op $ExportTick $Contexts)}
+            requestMode=$requestMode;archivedClaim=(Match-FirstMoveClaim $row $Op $ExportTick $Contexts $requestMode)}
         if($hasRequestPower){$sample['requestPowerGeneration']=$row.requestPowerGeneration}
         $samples.Add($sample)
     }
     $detailAtSnapshot=$null
     if($Route.detailEnabledAtSnapshot -is [bool]){$detailAtSnapshot=$Route.detailEnabledAtSnapshot}
     [ordered]@{status=if($samples.Count){'OBSERVED'}else{'NO_OBSERVED_OUTPUT'};
-        scope='Win5 Auto cold exclusive feed. First accepted distinct-point submission, not cursor visibility or gesture-to-output time.';
+        scope='Win5 cold exclusive feed. Older samples without requestMode came from Auto. First accepted distinct-point submission, not cursor visibility or gesture-to-output time.';
         evidenceLimits='Collected only while virtual input detail is enabled during arming and submission; retention stops at capacity. Absence is not proof of missing output. When present, requestPowerGeneration comes from the armed request and matching input frame; it does not identify a sleep cycle. An archived claim can corroborate a pre-export submission by its request and refresh ticks; it does not time the claim row or prove visible motion or clicks.';
         detailEnabledAtSnapshot=$detailAtSnapshot;retentionAtCapacity=($evidence.rows.Count -eq $evidence.capacity);
         capturedAtTickMs=$capture;exportStartedTickMs=$ExportTick;capacity=$evidence.capacity;samples=$samples}
@@ -212,6 +220,9 @@ function Get-RequestStage($Row) {
 
 function Read-MouseContext($Rows,[long]$Generation) {
     $stageCounts=[ordered]@{}
+    $pendingWithoutRequestCounts=[ordered]@{auto=[ordered]@{};on=[ordered]@{}}
+    $pendingStages=@('mode-off','external-priority-owner','power-not-ready','virtual-persona',
+        'retry-route-not-ready','initial-route-not-ready','admission-changed','waiting')
     $observations=@(foreach($entry in $Rows){
         $row=$entry.row
         if(!(Is-UInt $row.powerGeneration) -or $row.powerGeneration -ne $Generation){continue}
@@ -225,11 +236,24 @@ function Read-MouseContext($Rows,[long]$Generation) {
         $stage=Get-RequestStage $row
         $item['requestStage']=$stage
         $stageCounts[$stage]=1+$stageCounts[$stage]
+        if($stage -ceq 'NO_REQUEST' -and $row.backend -ceq 'ymcc' -and $row.mode -cin 'auto','on' -and
+           $row.reason -ceq 'desktop_exclusive_input_pending' -and $row.requestedOn -is [bool] -and $row.requestedOn -and
+           $row.desktopInputPending -is [bool] -and $row.desktopInputPending -and $row.on -is [bool] -and !$row.on){
+            $field=$row.PSObject.Properties['desktopMouseNoRequestStageV1']
+            $pendingStage=if(!$field){'NOT_RECORDED'}
+                elseif($field.Value -is [string] -and $field.Value -cin $pendingStages){$field.Value}
+                else{'UNQUALIFIED'}
+            $item['noRequestStage']=$pendingStage
+            $counts=$pendingWithoutRequestCounts[$row.mode]
+            $counts[$pendingStage]=1+$counts[$pendingStage]
+        }
         $item
     })
     [ordered]@{status=if($observations.Count){'OBSERVED'}else{'NO_MATCHED_CONTEXT'};powerGeneration=$Generation;
         scope='Retained lifecycle rows for the matched export writer and power generation, in sequence order. Not bounded by export start. Rows are not paired with sleep exits, requests or cursor actions.';
         requestStageCounts=$stageCounts;requestStageScope='Row counts only. A retired request is not necessarily a timeout, and a claim marker does not prove visible motion or clicks.';
+        pendingWithoutRequestCounts=$pendingWithoutRequestCounts;
+        pendingWithoutRequestScope='Counts of desktop input pending rows with an explicitly null request, by Auto or On mode.';
         observations=$observations}
 }
 
@@ -429,7 +453,115 @@ function Read-IsolationLifecycle($Rows) {
         episodes=$episodes}
 }
 
-function Read-FseRecovery($Zip,[string[]]$Names) {
+function Test-DesktopIntent($Row) {
+    $Row.backend -ceq 'ymcc' -and $Row.powerLifecycle -ceq 'ready' -and
+        $Row.requestedOn -is [bool] -and $Row.requestedOn -and $Row.on -is [bool] -and
+        $Row.mode -is [string] -and $Row.policyReason -is [string] -and
+        (($Row.mode -ceq 'auto' -and $Row.policyReason -ceq 'desktop_foreground') -or
+         ($Row.mode -ceq 'on' -and $Row.policyReason -ceq 'manual_on'))
+}
+
+function Read-FirstDesktopRun($Exit,$Markers,$MouseRows,$OutputEvidence) {
+    $stop=[long]::MaxValue
+    foreach($entry in $Markers){
+        if($entry.member -ceq $Exit.member -and $entry.line -gt $Exit.line -and $entry.stage -ceq 'exit-observed'){
+            $stop=[Math]::Min($stop,[long]$entry.line)
+        }
+    }
+    $run=$null
+    foreach($entry in $MouseRows){
+        if($entry.member -cne $Exit.member -or $entry.line -le $Exit.line -or $entry.line -ge $stop){continue}
+        $row=$entry.row
+        if(!(Is-UInt $row.powerGeneration) -or $row.powerGeneration -ne $Exit.powerGeneration){break}
+        if(!(Test-DesktopIntent $row)){
+            if($run){break}
+            continue
+        }
+        if(!$run){
+            $run=[ordered]@{mode=$row.mode;firstSequence=$row.sequence;pendingWithoutRequest=0}
+        }elseif($row.mode -cne $run.mode -or $row.sequence -ne ($run.lastSequence+1)){break}
+        $stage=Get-RequestStage $row
+        if($stage -ceq 'NO_REQUEST'){
+            if($run.requestStartedTick -or $row.on -or $row.reason -cne 'desktop_exclusive_input_pending' -or
+                $row.desktopInputPending -isnot [bool] -or !$row.desktopInputPending){break}
+            $run.pendingWithoutRequest++
+            $run.lastSequence=$row.sequence
+            continue
+        }
+        if($stage -cnotin 'WAITING_FOR_FRESH_INPUT','FRESH_INPUT_NOT_CLAIMED','CLAIM_MARKER'){break}
+        $claimed=$stage -ceq 'CLAIM_MARKER'
+        $stamp=Get-AcquisitionStamp $row $claimed
+        if(!$stamp -or $stamp -ceq 'legacy' -or $row.on -ne $claimed -or
+            ($run.requestStartedTick -and $row.desktopIsolationRequestStartedTick -ne $run.requestStartedTick)){break}
+        $run.requestStartedTick=$row.desktopIsolationRequestStartedTick
+        $run.lastSequence=$row.sequence
+        if(!$claimed){continue}
+        if(!$row.stateKnown){break}
+        $run.claimSequence=$row.sequence
+        # A repeated claim after exit does not move an earlier submission into this window.
+        $matchesHere=@($OutputEvidence.samples | Where-Object {
+            $_.archivedClaim.status -ceq 'MATCHED' -and $_.archivedClaim.member -ceq $entry.member -and
+            $_.archivedClaim.line -eq $entry.line -and $_.archivedClaim.firstClaimSequence -eq $row.sequence
+        })
+        if($matchesHere.Count -eq 1){$run.submittedTickMs=$matchesHere[0].submittedTickMs}
+        break
+    }
+    if(!$run -or !$run.lastSequence){return}
+    if($run.requestStartedTick){
+        foreach($entry in $MouseRows){
+            if($entry.member -cne $Exit.member -or $entry.line -ge $Exit.line){continue}
+            $row=$entry.row
+            if($row.mode -cne $run.mode -or !(Test-DesktopIntent $row) -or
+               !(Is-UInt $row.powerGeneration) -or $row.powerGeneration -ne $Exit.powerGeneration -or
+               $row.desktopIsolationRequestStartedTick -ne $run.requestStartedTick){continue}
+            $stage=Get-RequestStage $row
+            if($stage -cnotin 'WAITING_FOR_FRESH_INPUT','FRESH_INPUT_NOT_CLAIMED','CLAIM_MARKER'){continue}
+            $claimed=$stage -ceq 'CLAIM_MARKER'
+            if($row.on -ne $claimed -or (Get-AcquisitionStamp $row $claimed) -cne "request:$($run.requestStartedTick)"){continue}
+            if(!$run.priorRequestSequence){$run.priorRequestSequence=$row.sequence}
+            if($claimed -and $row.stateKnown){
+                $run.priorClaimSequence=$row.sequence
+                break
+            }
+        }
+    }
+    $run
+}
+
+function Read-FseExternalPriorityWindow($Exit,$Markers,$PriorityRows,$MouseRows) {
+    $prior=$PriorityRows | Where-Object { $_.member -ceq $Exit.member -and $_.line -lt $Exit.line } | Select-Object -Last 1
+    if(!$prior -or !(Is-UInt $prior.row.powerGeneration) -or $prior.row.powerGeneration -ne $Exit.powerGeneration -or
+       $prior.row.state -cne 'active' -or $prior.row.reason -cne 'external-ready-builtin-hidden-virtual-removed' -or
+       $prior.row.requestedPersona -cne 'disabled' -or $prior.row.builtinHidden -isnot [bool] -or !$prior.row.builtinHidden -or
+       $prior.row.enabled -isnot [bool] -or !$prior.row.enabled){return}
+    $stop=[long]::MaxValue
+    foreach($entry in $Markers){
+        if($entry.member -ceq $Exit.member -and $entry.line -gt $Exit.line -and $entry.stage -ceq 'exit-observed'){
+            $stop=[Math]::Min($stop,[long]$entry.line)
+        }
+    }
+    foreach($entry in $PriorityRows){
+        if($entry.member -ceq $Exit.member -and $entry.line -gt $Exit.line){$stop=[Math]::Min($stop,[long]$entry.line)}
+    }
+    $pending=@(foreach($entry in $MouseRows){
+        if($entry.member -cne $Exit.member -or $entry.line -le $Exit.line -or $entry.line -ge $stop){continue}
+        $row=$entry.row
+        if(!(Is-UInt $row.powerGeneration) -or $row.powerGeneration -ne $Exit.powerGeneration){break}
+        if((Test-DesktopIntent $row) -and $row.reason -ceq 'desktop_exclusive_input_pending' -and !$row.on -and
+           $row.desktopInputPending -is [bool] -and $row.desktopInputPending -and
+           (Get-RequestStage $row) -ceq 'NO_REQUEST'){
+            [ordered]@{line=$entry.line;time=$row.time;mode=$row.mode;
+                explicitExternalOwner=($row.desktopMouseNoRequestStageV1 -is [string] -and
+                    $row.desktopMouseNoRequestStageV1 -ceq 'external-priority-owner')}
+        }
+    })
+    [ordered]@{priorActiveLine=$prior.line;priorActiveTime=$prior.row.time;
+        pendingWithoutRequestCount=$pending.Count;
+        explicitExternalOwnerCount=@($pending | Where-Object { $_.explicitExternalOwner }).Count;
+        firstPending=if($pending.Count){$pending[0]};lastPending=if($pending.Count){$pending[-1]}}
+}
+
+function Read-FseRecovery($Zip,[string[]]$Names,$MouseRows,$OutputEvidence) {
     $foreign=0;$unqualified=0
     $markers=@(foreach($entry in (Read-Event $Zip $Names 'desktop-mouse-fse-recovery' -WithLocation)){
         $row=$entry.row
@@ -447,15 +579,30 @@ function Read-FseRecovery($Zip,[string[]]$Names) {
         }
         [pscustomobject]$marker
     })
+    $priorityRows=@(if($markers.Count){
+        Read-Event $Zip $Names 'external-controller-priority' -WithLocation | Where-Object {
+            (Is-UInt $_.row.pid) -and (Same-Writer $_.row) -and $_.row.state -cne 'lifecycle-request-suppressed'
+        }
+    })
     $episodes=@(foreach($group in ($markers | Group-Object -Property powerGeneration,focus)){
         $exits=@($group.Group | Where-Object stage -CEQ 'exit-observed').Count
         $retries=$group.Count-$exits
         $status=if($exits -gt 1 -or $retries -gt 1){'AMBIGUOUS_DUPLICATE_MARKERS'}
             elseif($exits -and $retries){'EXIT_AND_RETRY_RETAINED'}
             elseif($exits){'EXIT_MARKER_ONLY'}else{'RETRY_MARKER_ONLY'}
-        [ordered]@{status=$status;focus=$group.Group[0].focus;powerGeneration=$group.Group[0].powerGeneration;rows=@($group.Group)}
+        $episode=[ordered]@{status=$status;focus=$group.Group[0].focus;powerGeneration=$group.Group[0].powerGeneration;rows=@($group.Group)}
+        if($exits -eq 1){
+            $exit=$group.Group | Where-Object stage -CEQ 'exit-observed'
+            $run=Read-FirstDesktopRun $exit $markers $MouseRows $OutputEvidence
+            if($run){$episode['firstDesktopRun']=$run}
+            $priority=Read-FseExternalPriorityWindow $exit $markers $priorityRows $MouseRows
+            if($priority){$episode['externalPriorityWindow']=$priority}
+        }
+        $episode
     })
     [ordered]@{status=if($episodes.Count){'MARKERS_RETAINED'}else{'NO_MATCHED_MARKERS'};
+        firstDesktopRunScope='First retained contiguous desktop intent in the same member and power after the exit row. Stops at the first request change, claim, sequence gap, mode or foreground-policy interruption, or next exit. Prior sequences refer to the same request stamp before the exit row in that member. A submitted tick requires the exact first archived claim. Log order does not time the exit against submission or prove visible motion. Missing data is not failure.';
+        externalPriorityWindowScope='Same member and writer from a retained active priority observation. A later priority state, exit marker, or mouse power generation ends the window. Only explicitExternalOwnerCount counts rows with the recorded owner reason.';
         scope='Matched executing writer, same power generation and exit focus. Archive row order is not cross-thread action order. A missing marker does not prove a missed exit or recovery failure; older builds may not emit it. Retry submission does not prove input claim, visible motion, or clicks. Rows may be later than export start.';
         foreignWriterRows=$foreign;unqualifiedRows=$unqualified;episodes=$episodes}
 }
@@ -621,7 +768,7 @@ try {
     if($InputPowerGeneration){$report['admittedInputReads']=Read-AdmittedInput $log $InputPowerGeneration $exportTick}
     if($MouseContextPowerGeneration){$report['mouseContext']=Read-MouseContext $cycles $MouseContextPowerGeneration}
     if($IncludeRouteCounters){$report['routeCounters']=Read-RouteCounters $availability.desktopMouseRouteEvidence $op $exportTick}
-    if($IncludeFseRecovery){$report['fseRecovery']=Read-FseRecovery $log $lifecycleNames}
+    if($IncludeFseRecovery){$report['fseRecovery']=Read-FseRecovery $log $lifecycleNames $cycles $report.firstMouseOutput}
     if($IncludeSummonRecovery){$report['summonRecovery']=Read-SummonRecovery $log $lifecycleNames $exportTick}
     if($IncludeExactRequests){$report['exactRequests']=Read-ExactRequests $cycles $exportTick}
     $report | ConvertTo-Json -Depth 7

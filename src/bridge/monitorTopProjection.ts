@@ -6,7 +6,7 @@ export function projectTopMonitorView(view: MonitorSnapshotView | null, now: num
   if (!view?.top) return null;
   const top = view.top, signals = projectMonitorSnapshotSignals(view, now);
   if (signals.stale) return null;
-  const hwFresh = !view.hwDown && !top.hwDown && Number.isFinite(top.ts) && top.ts > 0 && now >= top.ts && now - top.ts < 6000;
+  const hwFresh = signals.topFresh;
   const batteryPowerValid = typeof signals.values.batteryPower === 'number', batteryTimeValid = typeof signals.values.batteryTime === 'number';
   return { ...top, hwDown: !hwFresh,
     ...(top.cpuUsageValid === undefined ? {} : { cpuUsageValid: typeof signals.values.cpuUsage === 'number', cpuUsageTs: typeof signals.values.cpuUsage === 'number' ? top.cpuUsageTs : 0 }),

@@ -61,15 +61,26 @@ internal sealed class NativePowerReader
         }
     }
 
-    internal (bool Present,bool Ac,int? Percent) Read()
+    internal (bool Present,bool Ac,int? Percent) Read()=>Read(false);
+    internal bool BatteryPresentForAdmission()=>Read(true).Present;
+    (bool Present,bool Ac,int? Percent) Read(bool admission)
     {
         lock(gate)
         {
-            if(stopped||callback is null)return(false,false,null);
+            if(stopped||callback is null)
+            {
+                if(admission)throw new IOException("电源状态读取器不可用");
+                return(false,false,null);
+            }
             ulong packed=callback(); // One pure cached read; never a Win32 fallback.
             // bit0 readable, bit1 sourceKnown, bit2 batteryKnown, bit3 hasBattery,
             // bit4 AC, bits8..15 battery percent (255 unknown); other bits reserved.
-            if((packed&7)!=7)return(false,false,null);
+            if((packed&7)!=7)
+            {
+                if(admission)throw new IOException((packed&1)==0?"系统电源状态暂不可读":
+                    (packed&4)==0?"内置电池状态暂时未知":"供电来源暂时未知");
+                return(false,false,null);
+            }
             bool present=(packed&8)!=0,ac=(packed&16)!=0;
             int percent=(int)((packed>>8)&255);
             return(present,ac,present&&percent<=100?percent:null);

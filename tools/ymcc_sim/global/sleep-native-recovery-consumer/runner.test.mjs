@@ -5,10 +5,31 @@ test('all module sources are explicitly listed and exist',()=>{for(const relativ
 import os from 'node:os';
 import path from 'node:path';
 import {allocateScratch,verifyScratch,archiveScratch,cleanupScratch} from './scratch.mjs';
-test('short execution root binds the exact case, copies bytes, and cleans only after archive validation',()=>{
- const evidence=fs.mkdtempSync(path.join(os.tmpdir(),'ymcc-sr-evidence-'));
+import {createFixtureCaseScratch,displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
+import {simulationCorePath} from '../release-host-environment.mjs';
+import {evidencePath} from './run.mjs';
+function withJunction(target,alias,run){
+ displayOwnerDirectory(path.dirname(alias));fs.symlinkSync(target,alias,'junction');
+ const stat=()=>fs.lstatSync(alias,{bigint:true}),id=stat(),reference=fs.readlinkSync(alias);
+ try{return run();}finally{
+  displayOwnerDirectory(path.dirname(alias));const current=stat();
+  assert(current.isSymbolicLink()&&current.dev===id.dev&&current.ino===id.ino&&current.birthtimeNs===id.birthtimeNs&&fs.readlinkSync(alias)===reference);
+  fs.unlinkSync(alias);
+ }
+}
+test('short execution root binds the exact case, copies bytes, and cleans only after archive validation',t=>{
+ const {root:evidence,remove}=createFixtureCaseScratch(simulationCorePath('Workspace'));t.after(remove);
+ const systemTemp=t.mock.method(os,'tmpdir',()=> 'C:/never-use-sleep-temp');
+ assert.throws(()=>allocateScratch('C:/never-write-sleep-evidence'),/WORKSPACE/);
+ assert.throws(()=>evidencePath('C:/never-write-sleep-evidence'),/inside G:/);
+ const ordinary=path.join(evidence,'ordinary'),redirect=path.join(evidence,'redirect');fs.mkdirSync(ordinary);
+ withJunction(ordinary,redirect,()=>{
+  assert.throws(()=>allocateScratch(redirect),/REPARSE/);
+  assert.throws(()=>evidencePath(path.join(redirect,'new')),/ordinary directories/);
+  assert.deepEqual(fs.readdirSync(ordinary),[]);
+ });
  const record=allocateScratch(evidence),root=verifyScratch(record,evidence);
- assert(root.length<=100);assert.equal(path.dirname(root),fs.realpathSync(os.tmpdir()));
+ assert(root.length<=100);assert.equal(path.dirname(root),path.resolve('G:/YeManCC-Work/Temp'));assert.equal(systemTemp.mock.callCount(),0);
  const payload=path.join(root,'SleepResumeRetry-20261003');fs.mkdirSync(payload);
  const raw=path.join(payload,'original-log.json');const bytes=Buffer.from(JSON.stringify({originalRoot:root,meaning:'paths remain literal'})+'\n');fs.writeFileSync(raw,bytes);
  assert.throws(()=>verifyScratch({...record,nonce:'0'.repeat(32)},evidence),/OWNERSHIP|MARKER/);
@@ -16,32 +37,38 @@ test('short execution root binds the exact case, copies bytes, and cleans only a
  assert.throws(()=>verifyScratch({...record,root:evidence},evidence),/OWNERSHIP/);
  const marker=path.join(root,'.ymcc-sleep-owner.json'),saved=fs.readFileSync(marker);fs.writeFileSync(marker,'{}');
  assert.throws(()=>verifyScratch(record,evidence),/MARKER/);fs.writeFileSync(marker,saved);
- const link=path.join(root,'unrequested-junction');fs.symlinkSync(evidence,link,'junction');
- assert.throws(()=>archiveScratch(record,evidence),/REPARSE/);fs.unlinkSync(link);
+ const link=path.join(root,'unrequested-junction');
+ withJunction(evidence,link,()=>assert.throws(()=>archiveScratch(record,evidence),/REPARSE/));
  // The failed archive left only its empty destination; the owner root remains intact.
  assert.equal(fs.existsSync(root),true);fs.rmdirSync(path.join(evidence,'execution'));
  const mapping=archiveScratch(record,evidence),row=mapping.files.find(x=>x.originalPath===raw);assert(row);
  assert.deepEqual(fs.readFileSync(row.archivedPath),bytes);assert.equal(JSON.parse(fs.readFileSync(row.archivedPath,'utf8')).originalRoot,root);
  assert.throws(()=>cleanupScratch(record,evidence,{...mapping,evidenceRoot:path.dirname(evidence)}),/BINDING/);
- const archivedDir=path.dirname(row.archivedPath),relocated=path.join(evidence,'relocated-archive');fs.renameSync(archivedDir,relocated);fs.symlinkSync(relocated,archivedDir,'junction');assert.throws(()=>cleanupScratch(record,evidence,mapping),/REPARSE/);assert.equal(fs.existsSync(root),true);fs.unlinkSync(archivedDir);fs.renameSync(relocated,archivedDir);
+ const archivedDir=path.dirname(row.archivedPath),relocated=path.join(evidence,'relocated-archive');fs.renameSync(archivedDir,relocated);
+ try{withJunction(relocated,archivedDir,()=>{assert.throws(()=>cleanupScratch(record,evidence,mapping),/REPARSE/);assert.equal(fs.existsSync(root),true);});}
+ finally{fs.renameSync(relocated,archivedDir);}
  fs.writeFileSync(row.archivedPath,'tampered');assert.throws(()=>cleanupScratch(record,evidence,mapping),/MISMATCH/);assert.equal(fs.existsSync(root),true);fs.writeFileSync(row.archivedPath,bytes);
  const cleanup=cleanupScratch(record,evidence,mapping);assert.equal(cleanup.cleaned,true);assert.equal(fs.existsSync(root),false);
- // Remove only this exact verified test evidence, never the archive's recorded original root.
- assert.equal(path.dirname(evidence),fs.realpathSync(os.tmpdir()));assert(path.basename(evidence).startsWith('ymcc-sr-evidence-'));assert.equal(fs.lstatSync(evidence).isSymbolicLink(),false);fs.rmSync(evidence,{recursive:true,force:false});
 });
 
 import {verifyReviewedOriginalScripts as verifyHistoricalOriginalScripts} from './run.mjs';
 import {reverseReviewedDelta,verifyS4Review,verifyCurrentReviewedScripts} from './script-review.mjs';
 import {verifySourceContinuity} from './source-continuity.mjs';
 const currentSpec=JSON.parse(fs.readFileSync(REPO+'/'+MODULE+'/spec.json','utf8'));
-let reviewedRead;
-verifySourceContinuity(REPO,'native',currentSpec,(spec,read)=>{
- reviewedRead=read;
- return verifyCurrentReviewedScripts(spec,read);
-},reverseReviewedDelta);
-const currentReview=verifyS4Review(currentSpec,'native',reviewedRead);
-const historicalRead=relative=>currentReview.historical.get(relative)??reviewedRead(relative);
-const historicalSpec=()=>({...structuredClone(currentSpec),originalScripts:structuredClone(currentReview.review.priorSpec.originalScripts)});
+let sourceReview;
+function loadSourceReview(){
+ if(sourceReview)return sourceReview;
+ let readCurrent;
+ verifySourceContinuity(REPO,'native',currentSpec,(spec,read)=>{
+  readCurrent=read;
+  return verifyCurrentReviewedScripts(spec,read);
+ },reverseReviewedDelta);
+ sourceReview={readCurrent,review:verifyS4Review(currentSpec,'native',readCurrent)};
+ return sourceReview;
+}
+const reviewedRead=relative=>loadSourceReview().readCurrent(relative);
+const historicalRead=relative=>loadSourceReview().review.historical.get(relative)??reviewedRead(relative);
+const historicalSpec=()=>({...structuredClone(currentSpec),originalScripts:structuredClone(loadSourceReview().review.review.priorSpec.originalScripts)});
 const verifyReviewedOriginalScripts=(spec,read=historicalRead)=>verifyHistoricalOriginalScripts(spec,read);
 test('private source fault targets the original confirmation policy once',()=>{const spec=historicalSpec(),source=fs.readFileSync(REPO+'/'+spec.fault.path,'utf8');assert.equal(source.split(spec.fault.before).length,2);assert.notEqual(spec.fault.before,spec.fault.after);assert.equal(spec.ioReview.originalAssertionsChanged,true);assert.equal(spec.ioReview.originalPolicyAssertionsChanged,false);});
 test('reviewed API maintenance recovers all exact historical bytes and actual owner-proof consumer',()=>{

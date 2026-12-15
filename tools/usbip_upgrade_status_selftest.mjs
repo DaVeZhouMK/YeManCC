@@ -1,5 +1,5 @@
 // Pure production consumer tests: memory IPC ports and a deterministic clock.
-// Usage: node tools/usbip_upgrade_status_selftest.mjs --out <fresh-output-directory>
+// Usage: node tools/usbip_upgrade_status_selftest.mjs --out <fresh-output-directory> [--receipt-only]
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,28 +7,37 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { build, stop } from 'esbuild';
 import { parse, compileScript, compileStyle } from 'vue/compiler-sfc';
+import { makeFreshCalibrationFixtureOutput } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
-assert.equal(args.length, 2, 'Usage: --out <fresh-output-directory>');
+assert.ok(args.length === 2 || (args.length === 3 && args[2] === '--receipt-only'),
+  'Usage: --out <fresh-output-directory> [--receipt-only]');
+const receiptOnly = args.length === 3;
 assert.equal(args[0], '--out');
+const workspace = path.resolve('G:/YeManCC-Work');
+const mainline = path.join(workspace, 'Mainline', 'YeManCC-source', 'YeManCC');
+assert.equal(path.relative(mainline, fs.realpathSync.native(repo)), '', 'Run from the sole workspace mainline');
 const out = path.resolve(args[1]);
-assert(!fs.existsSync(out), 'Use a fresh output directory; retain earlier evidence');
-assert(!out.startsWith(repo + path.sep), 'Keep evidence outside the shared source');
-fs.mkdirSync(out, { recursive: true });
+const relativeToRepo = path.relative(repo, out);
+assert(relativeToRepo && (path.isAbsolute(relativeToRepo) || relativeToRepo === '..' ||
+  relativeToRepo.startsWith('..' + path.sep)), 'Keep evidence outside the shared source');
+makeFreshCalibrationFixtureOutput(workspace, out);
 const receipt = { schemaVersion: 1, status: 'running', startedAt: new Date().toISOString(),
   scope: 'Actual USBIP TypeScript consumer with memory IPC, deterministic timers and Vue compile checks',
   realYmcc: false, deviceWrites: false, steamUsed: false, fullPageNavigationGateRun: false, checks: [], sources: [] };
-const save = () => fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify(receipt, null, 2) + '\n');
+const save = () => fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify(receipt, null, 2) + '\n', { flag: 'wx' });
 const files = ['src/bridge/usbipUpgradeStatus.ts', 'src/components/UsbipUpgradeStatus.vue',
   'src/views/ButtonMappingView.vue', 'src/views/GyroMotionView.vue', 'src/views/SettingsView.vue', 'tools/usbip_upgrade_status_selftest.mjs',
   'tools/usbip_upgrade_status_browser_selftest.mjs'];
 for (const file of files) {
   const bytes = fs.readFileSync(path.join(repo, file));
   receipt.sources.push({ file, sha256: crypto.createHash('sha256').update(bytes).digest('hex') });
-  const target = path.join(out, 'source', file);
-  fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, bytes);
+  if (!receiptOnly) {
+    const target = path.join(out, 'source', file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, bytes, { flag: 'wx' });
+  }
 }
-save();
 let api;
 const flush = async () => { for (let i = 0; i < 6; ++i) await Promise.resolve(); };
 function snapshot(phase = 'checking', sequence = 1, driverSetupSession = 'A', extra = {}) {
@@ -60,7 +69,6 @@ function memory(options = {}) {
 async function check(name, run) {
   try { await run(); receipt.checks.push({ name, status: 'PASS' }); }
   catch (error) { receipt.checks.push({ name, status: 'FAIL', error: error.stack }); throw error; }
-  finally { save(); }
 }
 try {
   const built = await build({ entryPoints: [path.join(repo, 'src/bridge/usbipUpgradeStatus.ts')],
@@ -182,6 +190,24 @@ try {
     await flush(); assert.equal(m.reads.length, 3);
     m.reads[2].resolve(snapshot('current', 2));
     await flush(); assert.equal(m.state.phase, 'current'); m.clean();
+  });
+  await check('A foreground request queued behind an inventory read survives a Ready publication update', async () => {
+    for (const trigger of ['visibility', 'focus']) {
+      const m = memory(); m.controller.start();
+      if (trigger === 'visibility') { m.show(false); m.show(true); }
+      else { m.controller.refresh(); await flush(); }
+      assert.equal(m.reads.length, 1);
+      m.controller.powerObservationChanged(false, true);
+      m.controller.powerObservationChanged(false, true);
+      await flush();
+      assert.equal(m.reads[0].signal.aborted, true);
+      assert.equal(m.reads.length, 2, `${trigger} queued demand must renew once`);
+      m.reads[0].resolve(snapshot('complete', 99));
+      await flush(); assert.equal(m.state.phase, 'unverified');
+      m.reads[1].resolve(snapshot('current', 2));
+      await flush(); assert.equal(m.state.phase, 'current');
+      m.tick(60_000); assert.equal(m.reads.length, 2); m.clean();
+    }
   });
   await check('NonReady cancels queued foreground refresh and preserves canonical setup deadline', async () => {
     const m = memory(); m.controller.start();
@@ -307,7 +333,7 @@ try {
       },
     }] });
     const ipcReads = [];
-    let mount, unmount, powerListener, subscription, eventHandler;
+    let mount, unmount, powerListener, subscription, eventHandler, focusHandler;
     let power = { known: true, generation: 3, suspendSerial: 1, observedNotificationSequence: 5, publicationRevision: 7 };
     const scope = p => [p.generation, p.suspendSerial, p.observedNotificationSequence];
     const proof = p => ({ observationOnly: true, observationPower: { powerScope: scope(p), powerPublicationRevision: p.publicationRevision } });
@@ -322,12 +348,12 @@ try {
       '@/bridge/uiLifecycle': { isUiVisible: () => true, onUiVisibilityChange: () => () => {} },
       '@/bridge/ipc': { on(event, fn) { if (event === 'gamepad.driverSetup') eventHandler = fn; return () => {}; },
         invoke(_cmd, args, { signal }) { return new Promise(resolve => ipcReads.push({ args, signal, resolve })); } },
-      '@/bridge/powerLifecycleState': { getSharedPowerLifecycle: () => power, sharedPowerOperationKey: p => scope(p).join(':'),
+      '@/bridge/powerLifecycleState': { getSharedPowerLifecycle: () => power, sharedPowerOperationKey: p => [...scope(p), p.admissionRevision ?? 0].join(':'),
         sharedPowerWriteScope: scope, onSharedPowerLifecycle(fn, options) { powerListener = fn; subscription = options; return () => {}; } },
     };
     const module = { exports: {} };
     new Function('module', 'ports', 'defineProps', 'window', built.outputFiles[0].text)(module, ports, () => ({}),
-      { addEventListener() {}, removeEventListener() {} });
+      { addEventListener(name, handler) { if (name === 'focus') focusHandler = handler; }, removeEventListener() {} });
     mount();
     try {
       const state = () => module.exports.status.value;
@@ -350,6 +376,41 @@ try {
       await flush();
       assert.equal(ipcReads.length, 2, 'a new admitted scope refreshes the visible page once');
       assert.deepEqual(ipcReads[1].args, { refreshUsbip: true, powerScope: [3, 2, 7], powerPublicationRevision: 10 });
+      const reusedNativePower = power;
+      emitPower({ known: false, admissionRevision: 1 }, false);
+      emitPower({ known: true, publicationAdmissionReused: true }, false);
+      await flush();
+      assert.equal(ipcReads.length, 3, 'restored local admission starts one current inventory read');
+      eventHandler(snapshot('current', 5, 'A', proof(reusedNativePower)));
+      assert.equal(state().phase, 'installing', 'a queued observation cannot regain authority from an identical Native stamp');
+      ipcReads[2].resolve(snapshot('current', 5, 'A', proof(reusedNativePower)));
+      await flush();
+      assert.equal(state().phase, 'installing', 'a cached wake reply does not confirm a fresh sample');
+      focusHandler();
+      await flush();
+      ipcReads[3].resolve({ ...snapshot('current', 5, 'A', proof(power)), usbipObservationFresh: true });
+      await flush();
+      assert.equal(state().phase, 'current', 'a verified reply for this request may confirm the reused stamp');
+      eventHandler(snapshot('newer-preserved', 6, 'A', proof(reusedNativePower)));
+      assert.equal(state().phase, 'current', 'confirmation does not authorize queued broadcasts sharing the stamp');
+      eventHandler(snapshot('installing', 6));
+      emitPower({ observedNotificationSequence: 8, publicationRevision: 11, publicationAdmissionReused: undefined }, false);
+      await flush();
+      ipcReads[4].resolve(snapshot('current', 7, 'A', proof(power)));
+      await flush();
+      assert.equal(state().phase, 'current', 'a later Native scope accepts its own observation');
+      unmount();
+      power = { ...power, admissionRevision: 2, publicationAdmissionReused: true };
+      const remounted = { exports: {} };
+      new Function('module', 'ports', 'defineProps', 'window', built.outputFiles[0].text)(remounted, ports, () => ({}),
+        { addEventListener() {}, removeEventListener() {} });
+      mount();
+      const remountedState = () => remounted.exports.status.value;
+      eventHandler(snapshot('current', 8, 'A', proof(power)));
+      assert.equal(remountedState().phase, 'unverified', 'new instance cannot accept a broadcast from before local readmission');
+      ipcReads[5].resolve({ ...snapshot('current', 8, 'A', proof(power)), usbipObservationFresh: true });
+      await flush();
+      assert.equal(remountedState().phase, 'current', 'fresh request works on a new instance');
     } finally { unmount(); }
   });
   await check('Real component and all three view SFCs compile; details are in active Settings device tab', () => {
@@ -369,5 +430,8 @@ try {
   });
   receipt.status = 'PASS';
 } catch (error) { receipt.status = 'FAIL'; receipt.error = error.stack; process.exitCode = 1; }
-finally { receipt.completedAt = new Date().toISOString(); save(); stop(); }
+finally {
+  receipt.completedAt = new Date().toISOString();
+  try { save(); } finally { stop(); }
+}
 console.log(`${receipt.status}: ${receipt.checks.length} checks; ${out}`);

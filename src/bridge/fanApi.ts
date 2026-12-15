@@ -33,6 +33,7 @@ export interface FanVersionEvidence {
   reason?: string;
 }
 export interface FanHandshake {
+  initializationTimedOut?: boolean;
   protocolVersion?: number;
   hostMode?: string;
   mockZeroHardwareEvidence?: boolean;
@@ -75,7 +76,13 @@ export interface FanResumeRequest {
   leaseId?: string;
   reason?: string;
 }
+export interface FanTemperatureSafetyHandoff {
+  receiptId: string;
+  leaseGeneration: number;
+  powerOperationGeneration: number;
+}
 export interface FanState {
+  temperatureSafetyHandoff?: FanTemperatureSafetyHandoff | null;
   win4OpenFailure?: { generation: number; cleanupComplete: boolean };
   fanCapabilitySupported?: boolean | null;
   fanControlCapabilityDeclared?: boolean | null;
@@ -128,11 +135,15 @@ export interface FanState {
   lease?: FanLease | null;
   [key: string]: unknown;
 }
+interface FanTemperatureReplay {
+  receiptId: string;
+  power: Required<Pick<NonNullable<Parameters<typeof http.request>[1]>, 'powerScope' | 'powerPublicationRevision'>>;
+}
 export interface FanApiAdapter {
   readonly enabled: boolean;
   handshake(timeoutMs?: number): Promise<FanHandshake>;
   getState(timeoutMs?: number, diagnosticSource?: FanStateDiagnosticSource): Promise<FanState>;
-  enable(nodes: readonly FanNode[], leaseId?: string): Promise<FanState>;
+  enable(nodes: readonly FanNode[], leaseId?: string, temperatureReplay?: FanTemperatureReplay): Promise<FanState>;
   applyPreset(name: FanPreset, leaseId?: string, nodes?: readonly FanNode[]): Promise<FanState>;
   disable(leaseId?: string, options?: { controlIntentOnly?: boolean }): Promise<FanState>;
   /** Lifecycle calls are intentionally separate from UI profile calls. */
@@ -185,7 +196,7 @@ const FAN_DIAGNOSTIC_STATE_KEYS = [
     'hcDeviceManagerStopInvoked', 'hcManagerCleanupEvidence', 'hcDeviceManagerLifecycle',
     'oemPhysicalOwnershipConfirmed', 'oemRestoreEvidence', 'oemOwnershipStatus', 'unknownState',
     'factoryType', 'deviceClass', 'fanRoute', 'fanRouteCount',
-    'fanRouteWriteReady', 'openCalled', 'openEventsCalled',
+    'fanRouteWriteReady', 'openCalled', 'openEventsCalled', 'closeCalled',
     'fanCapabilitySupported', 'fanControlCapabilityDeclared', 'fanCapabilityEvidence',
     'resumePhase', 'resumePhaseGeneration', 'controlAccepting', 'retryAfterMs',
     'powerOperationGeneration', 'powerOperationAttempt', 'powerOperationStatus', 'powerOperationOutcome', 'resumeAwaitingPublicGrant',
@@ -464,7 +475,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
     return new FanApiError(`${code}: 风扇返回收据无效，请核对实际状态后重试`, status, code, path);
   }
   private async request(path: string, method: 'GET' | 'POST', body?: unknown, timeoutMs?: number,
-    diagnosticSource?: FanStateDiagnosticSource): Promise<any> {
+    diagnosticSource?: FanStateDiagnosticSource, power?: FanTemperatureReplay['power']): Promise<any> {
     const startedAt = Date.now();
     const bodyText = body === undefined ? undefined : JSON.stringify(body);
     let responseReceived = false;
@@ -481,6 +492,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
         method,
         headers,
         body: bodyText,
+        ...power,
         timeoutMs: this.timeoutFor(path, timeoutMs),
       });
       responseReceived = true;
@@ -520,9 +532,19 @@ export class HttpFanApiAdapter implements FanApiAdapter {
       if (fanDiagnosticLoggingEnabled.value) {
         fanDiagnosticLogLazy('api.response', () => {
           const durationMs = Date.now() - startedAt;
+          const generation = getFanDiagnosticPowerGeneration();
+          const heartbeat = path === '/api/heartbeat' && method === 'POST' && response.status === 200
+            && response.bodyComplete === true && receiptValid && parsed.ok === true && parsed.error === undefined
+            && diagnosticRequestId !== undefined && /^[a-f0-9]{32}$/.test(diagnosticRequestId);
+          // A validated plain renewal has no state fields to project. Keep
+          // the full projection below for extensions and legacy responses.
+          if (heartbeat && parsed.lease && isFanResponseObject(body) && Object.keys(body).length === 1
+              && Object.keys(parsed).every(key => key === 'ok' || key === 'lease' || key === 'monitorFan')) {
+            return { observationSchemaVersion: 2, method, path, durationMs, requestId: diagnosticRequestId,
+              generation, heartbeatReceiptSchema: 2 };
+          }
           const responseState = summarizeFanState(parsed.state ?? parsed);
           const receipt = summarizeFanReceipt(parsed);
-          const generation = getFanDiagnosticPowerGeneration();
           let stateSnapshot: { kind: 'full' | 'unchanged'; baselineRequestId?: string } | undefined;
           let loggedState = responseState;
           if (telemetry) {
@@ -555,9 +577,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
           const request = summarizeRequestBody(body);
           // A complete successful renewal can carry the exact three fixed
           // projections by schema. Any additional observed fact stays inline.
-          const compactHeartbeat = path === '/api/heartbeat' && method === 'POST' && response.status === 200
-            && response.bodyComplete === true && receiptValid && parsed.ok === true && parsed.error === undefined
-            && diagnosticRequestId !== undefined && /^[a-f0-9]{32}$/.test(diagnosticRequestId)
+          const compactHeartbeat = heartbeat
             && request?.leasePresent === true && Object.keys(request).length === 1
             && responseState?.ok === true && Object.keys(responseState).length === 1
             && receipt.ok === true && Object.keys(receipt).length === 1;
@@ -637,8 +657,10 @@ export class HttpFanApiAdapter implements FanApiAdapter {
   async getState(timeoutMs?: number, diagnosticSource: FanStateDiagnosticSource = 'on-demand'): Promise<FanState> {
     return (await this.request('/api/state', 'GET', undefined, timeoutMs, diagnosticSource)).state as FanState;
   }
-  async enable(nodes: readonly FanNode[], leaseId?: string): Promise<FanState> {
-    return (await this.request('/api/enable', 'POST', { nodes, ...(leaseId ? { leaseId } : {}) })).state as FanState;
+  async enable(nodes: readonly FanNode[], leaseId?: string, temperatureReplay?: FanTemperatureReplay): Promise<FanState> {
+    return (await this.request('/api/enable', 'POST', { nodes, ...(leaseId ? { leaseId } : {}),
+      ...(temperatureReplay ? { temperatureSafetyReceiptId: temperatureReplay.receiptId } : {}),
+    }, undefined, undefined, temperatureReplay?.power)).state as FanState;
   }
   async applyPreset(name: FanPreset, leaseId?: string, nodes?: readonly FanNode[]): Promise<FanState> {
     return (await this.request('/api/preset', 'POST', { name, ...(nodes ? { nodes } : {}), ...(leaseId ? { leaseId } : {}) })).state as FanState;
@@ -660,7 +682,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
     return (parsed.lease ?? parsed.result?.lease) as FanLease;
   }
   async heartbeat(leaseId: string): Promise<FanLease> {
-    const parsed = await this.request('/api/heartbeat', 'POST', { leaseId });
+    const parsed = await this.request('/api/heartbeat', 'POST', { leaseId, heartbeatOrigin: 'renderer' });
     return (parsed.lease ?? parsed.result?.lease) as FanLease;
   }
   releaseControl(leaseId: string): Promise<FanState> {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { prepareDiskSettings, nativeInputs } from './boot_modes_fixture/diskSettings.mjs';
-import { repo, hash } from './boot_modes_fixture/harness.mjs';
+import { createBootFileScratch, fixtureOutputDirectory, fixtureScratchParent, repo, hash } from './boot_modes_fixture/harness.mjs';
 
 const [option, directory, ...rest] = process.argv.slice(2);
 const ephemeral = option === '--ephemeral' && directory === undefined;
@@ -13,7 +13,7 @@ const withinWorkspace = target => {
  const relative = path.relative(workspace, target);
  return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 };
-const requested = ephemeral ? path.join(workspace, 'Temp', 'axis-file-') : path.resolve(directory);
+const requested = ephemeral ? path.join(fixtureScratchParent(), 'axis-file-') : fixtureOutputDirectory(directory);
 const parent = fs.realpathSync(path.dirname(requested));
 const target = path.join(parent, path.basename(requested));
 assert(withinWorkspace(target) && !fs.existsSync(target), 'Require a fresh output inside the workspace');
@@ -23,7 +23,7 @@ for (const toolchain of [process.env.YMCC_BOOT_FIXTURE_MSVC, process.env.YMCC_BO
 }
 const axisRuntime = 'native/controller_axis_calibration_runtime.h';
 const defaultsFile = 'PowerControl/settings-defaults-v1.json';
-const inputs = [...nativeInputs, axisRuntime, 'native/controller_axis_calibration.h', defaultsFile,
+const inputs = [...nativeInputs, axisRuntime, 'native/controller_axis_calibration.h', 'native/sleep_power_state.h', defaultsFile,
  'tools/controller_axis_calibration_file_selftest.mjs', 'tools/boot_modes_fixture/diskSettings.mjs', 'tools/boot_modes_fixture/harness.mjs'];
 const pins = Object.fromEntries(inputs.map(file => [file, hash(path.join(repo, file))]));
 const runtime = fs.readFileSync(path.join(repo, axisRuntime), 'utf8');
@@ -73,20 +73,22 @@ static BOOL WINAPI fixtureReplace(LPCWSTR to,LPCWSTR from,LPCWSTR backup,DWORD f
 `;
  const power = slice('struct PowerWriteAdmissionRejected : std::runtime_error {', 'struct HardwareWriteLease') +
   slice('class PowerPolicyWriteScope {', 'static bool isPowerRegistryPath(');
- const touchHeaders = '#include "controller_axis_calibration.h"\n';
+ const touchHeaders = '#include "controller_axis_calibration.h"\n#include "sleep_power_state.h"\n';
  const touchHandler = String.raw`
 #undef MoveFileExW
 #undef ReplaceFileW
-namespace ymcc::sleeppower { struct SharedPowerV1 { unsigned long long generation,suspendSerial,observedNotificationSequence,publicationRevision; }; 
+namespace ymcc::sleeppower {
 struct RevocationMirrors {struct Registration { unsigned long long revocation; explicit operator bool()const{return revocation!=0;} bool cancelled()const{return revocation!=fixtureRevocation;} };};
-static bool samePowerRevocation(const SharedPowerV1& a,const SharedPowerV1& b){
- return a.generation==b.generation&&a.suspendSerial==b.suspendSerial&&a.observedNotificationSequence==b.observedNotificationSequence;
-}
 }
 static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){return ymcc::sleeppower::RevocationMirrors::Registration{fixtureRevocation};}
-static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p){p={4,7,fixtureSequence,fixturePublication};return true;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p){
+ p={};p.generation=4;p.suspendSerial=7;p.observedNotificationSequence=fixtureSequence;
+ p.publicationRevision=fixturePublication;p.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+ return ymcc::sleeppower::powerAdmitted(p);
+}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p) noexcept {
- return p.generation==4&&p.suspendSerial==7&&p.observedNotificationSequence==fixtureSequence;
+ ymcc::sleeppower::SharedPowerV1 current;
+ return captureSharedPowerLifecycle(current)&&ymcc::sleeppower::samePowerRevocation(p,current);
 }
 ` + power + '\nusing IpcFn=std::function<json(const json&)>;\n' +
  slice('using QueuedPowerRequest =','static void ipc_on(const') + String.raw`
@@ -152,7 +154,8 @@ static json fixtureApply(const json& request){
  return { guard, ioPorts, touchHeaders, touchHandler, touchDispatch, includeRoot:repo, extraInputs:inputs };
 }
 
-const out = ephemeral ? fs.mkdtempSync(target) : (fs.mkdirSync(target), target);
+const owned = ephemeral ? createBootFileScratch() : null;
+const out = owned ? owned.root : (fs.mkdirSync(target), target);
 const buildDir = path.join(out, 'native');
 for (const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR']) process.env[key] = out;
 const report = { pass:false, cases:[], sourceHashes:pins, productionApply:true, productionSettingsWriter:true,
@@ -253,7 +256,7 @@ try {
     assert.equal(fs.realpathSync(file), file);
     if (entry.isFile()) fileBytes += fs.statSync(file).size;
    }
-   fs.rmSync(out, { recursive:true });
+   owned.remove();
    report.removedScratch = { files:entries.filter(entry=>entry.isFile()).length, bytes:fileBytes };
   } catch (error) {
    report.pass = false;

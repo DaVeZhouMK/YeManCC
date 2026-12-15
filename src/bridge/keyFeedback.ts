@@ -48,7 +48,9 @@ type FeedbackOutputPolicy = ReturnType<typeof keyFeedbackOutputSettings> & { rev
 let updateRenderPolicy: ((policy: FeedbackOutputPolicy) => void) | undefined;
 let feedbackRevision = 0;
 let feedbackBaseVibration: number | undefined;
-export type KeyFeedbackScope = readonly [...SharedPowerWriteScope, overlay: string, presentation: number, windowEpoch: string];
+// Deferred cues also expire when the renderer revokes and restores the same Native scope.
+export type KeyFeedbackScope = readonly [...SharedPowerWriteScope,
+  overlay: string, presentation: number, windowEpoch: string, admissionRevision: number];
 let overlaySession = '';
 let presentation = 0;
 let windowEpoch = '';
@@ -123,11 +125,12 @@ export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notify
 function feedbackPower(): KeyFeedbackScope | null {
   const power = getSharedPowerLifecycle();
   const scope = power?.scopeReadbackPending ? null : sharedPowerWriteScope(power);
-  return scope ? [...scope, overlaySession, presentation, overlaySession ? '' : windowEpoch] : null;
+  return scope ? [...scope, overlaySession, presentation, overlaySession ? '' : windowEpoch, power?.admissionRevision ?? 0] : null;
 }
 
 export function sameKeyFeedbackScope(a: KeyFeedbackScope | null, b: KeyFeedbackScope | null): boolean {
-  return !!a && !!b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5];
+  return !!a && !!b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] &&
+    a[3] === b[3] && a[4] === b[4] && a[5] === b[5] && a[6] === b[6];
 }
 
 // Semantic gamepad tasks may run after the Native press that queued them.

@@ -814,6 +814,22 @@ class LogZipDeltaTests(unittest.TestCase):
                                              e['byteOffset'], e['byteLength'], e['rawLineSha256'])['state'],
                                  'verified-line-bytes')
 
+    def test_fan_background_boundary_keeps_submitted_modes_separate(self):
+        name = 'fan-host-fault.log'
+        def row(mode, owner='FanHost.HC.ProfileCallback', call='ApplyPowerProfile/Background'):
+            return (json.dumps(dict(eventName='oem.power-boundary', details=dict(state='entered',
+                metadata=dict(owner=owner, callSite=call, fanMode=mode)))) + '\n').encode()
+
+        software, hardware, unknown = row('Software'), row('Hardware'), row('private-value')
+        unrelated = row('Hardware', call='CloseHcDevice') + row('Software', owner='other')
+        self.archive(self.a, 12, 1, [(name, software + hardware + unknown + unrelated)])
+        group, = measure_snapshot(self.a, [name])['members'][0]['fanPowerBoundaryVolumeV1']
+        self.assertEqual(group['rows'], 5)
+        self.assertEqual(group['backgroundSubmittedFanModes'], {
+            'Software': dict(rows=1, bytes=len(software)),
+            'Hardware': dict(rows=1, bytes=len(hardware)),
+            'unreported-or-unrecognized': dict(rows=1, bytes=len(unknown))})
+
     def test_virtual_writer_requires_supported_same_row_envelope(self):
         name = 'virtual-gamepad-samples.log'
         base = dict(event='input-idle-window', pid=999, writerPid=37, writerProcessCreation100ns='92')

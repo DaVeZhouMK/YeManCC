@@ -44,6 +44,51 @@ await check('continuous source churn uses one capped read observer and can heal 
  f.changing(true);f.dirty();await flush();assert.equal(f.c.timers.size,1);const stale=[...f.c.timers.values()][0].fn,closedReads=f.reads();f.relay.dispose();assert.equal(f.c.timers.size,0);stale();await flush();assert.equal(f.reads(),closedReads,'Retired read lease cannot revive the owner');
 });
 await check('hiding sidebar cancels scheduled read recovery',async()=>{const f=relayFixture();await f.open();f.changing(true);f.dirty();await flush();await f.relay.request({...peer,request:{command:'snapshot',runId,subscribe:false}});assert.equal(f.c.timers.size,0);f.relay.dispose();});
+await check('Relay cannot borrow a same-generation publication while awaiting the snapshot',async()=>{
+ const c=clock(),{ReadOnlyMirrorRelay}=load('src/bridge/deckyMirrorRelay.ts',c),replies=[],calls=[];
+ const shared=load('src/bridge/powerLifecycleState.ts',c,{'./ipc':{}});
+ const power={generation:1,phase:'ready',known:true,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1,hardwareWritesAllowed:true};
+ const relay=new ReadOnlyMirrorRelay({read:async()=>snap(),observe:()=>()=>{},reply:async(_,message)=>{replies.push(message);return true;},
+  captureMutationPowerPermit:()=>shared.captureSharedPowerPublicationPermit(()=>power),
+  execute:async(_command,_args,context)=>{context.checkpoint();calls.push(context.gameActionPermit?.wire.powerPublicationRevision);return {saved:_args.field==='profile',applied:true,notice:'owner'};}});
+ try{
+  await relay.request({...peer,request:{command:'snapshot',runId}});
+  const {revision,generation}=replies.at(-1).snapshot;
+  const send=(sequence,rev=revision,field='losslessScaling')=>relay.request({...peer,request:{command:'game.setField',runId,id:`test:${sequence}`,clientId:'test',sequence,generation,revision:rev,identity:'test:1',args:{field,value:field==='trainer'?'open':field==='speedFactor'?'2':field==='profile'?'global':'on'}}});
+  const old=send(1);power.publicationRevision++;await old;
+  assert.equal(replies.at(-1).ok,false);assert.deepEqual(calls,[]);
+  await relay.request({...peer,request:{command:'snapshot',runId}});
+  await send(2,replies.at(-1).snapshot.revision);assert.deepEqual(calls,[2]);
+  await relay.request({...peer,request:{command:'snapshot',runId}});
+  const retiredTrainer=send(3,replies.at(-1).snapshot.revision,'trainer');power.publicationRevision++;await retiredTrainer;
+  assert.equal(replies.at(-1).ok,false);assert.deepEqual(calls,[2]);
+  await relay.request({...peer,request:{command:'snapshot',runId}});
+  await send(4,replies.at(-1).snapshot.revision,'trainer');assert.deepEqual(calls,[2,3]);
+  await relay.request({...peer,request:{command:'snapshot',runId}});
+  const retiredSpeed=send(5,replies.at(-1).snapshot.revision,'speedFactor');power.publicationRevision++;await retiredSpeed;
+  assert.equal(replies.at(-1).ok,false);assert.deepEqual(calls,[2,3]);
+  await relay.request({...peer,request:{command:'snapshot',runId}});
+  await send(6,replies.at(-1).snapshot.revision,'speedFactor');assert.deepEqual(calls,[2,3,4]);
+  await relay.request({...peer,request:{command:'snapshot',runId}});
+  const profileRevision=replies.at(-1).snapshot.revision;
+  const profileReplies=()=>replies.filter(message=>message.type==='reply'&&message.id==='test:7');
+  assert.equal(profileReplies().length,0);
+  await send(7,profileRevision,'profile');
+  assert.equal(profileReplies().length,1);
+  const [original]=profileReplies();
+  assert.equal(original.result.applied,true);
+  assert.equal(original.result.saved,true);
+  power.publicationRevision++;
+  await send(7,profileRevision,'profile');
+  assert.equal(profileReplies().length,2);
+  const [delivered,replayed]=profileReplies();
+  assert.equal(delivered.result.applied,true);
+  assert.equal(replayed.result.applied,false);
+  assert.equal(replayed.result.pending,true);
+  assert.equal(replayed.result.saved,true);
+  assert.deepEqual(calls,[2,3,4,4]);
+ }finally{relay.dispose();}
+});
 function clientFixture(){const c=clock(),{MirrorClient}=load('decky-plugin/src/mirrorClient.ts'),sockets=[];class Socket{listeners=new Map();sent=[];constructor(){sockets.push(this)}addEventListener(e,fn){this.listeners.set(e,fn)}send(x){this.sent.push(JSON.parse(x))}close(){}emit(e,value){this.listeners.get(e)?.({data:JSON.stringify(value)})}}const client=new MirrorClient({bootstrap:()=>({endpoint:'ws://127.0.0.1:1234/mirror',token:'TEST-ONLY',runId}),socket:()=>new Socket(),schedule:c.setTimeout,cancel:c.clearTimeout,clientId:'test'});client.setVisible(true);const socket=sockets[0];socket.emit('open',{});const snapshot={...snap(),runId,revision:1};snapshot.game.fields.losslessScaling={value:'off',supported:true,choices:[{data:'off',label:'off'},{data:'on',label:'on'}]};socket.emit('message',{type:'snapshot',runId,snapshot});return {c,client,socket,snapshot};}
 await check('soft 15-second reply keeps bounded owner alive for one recovery',async()=>{const f=observation(),d=deferred();let later=0,releases=0;const work=f.api.waitForDeckyLosslessAction(async cp=>{try{cp();await d.promise;cp();later++;return true;}finally{releases++;}},()=>{},()=>{},15000);await flush();f.c.fire(15000);const reply=await work;assert.equal(reply.pending,true);assert.equal(reply.expired,undefined);assert.equal(releases,0);d.resolve();await flush();assert.equal(later,1);assert.equal(releases,1);});
 await check('soft reply never extends hard recovery deadline',async()=>{const f=observation(),d=deferred();let later=0,releases=0;const work=f.api.waitForDeckyLosslessAction(async cp=>{try{cp();await d.promise;cp();later++;return true;}finally{releases++;}},()=>{},()=>{},15000);await flush();f.c.fire(15000);await work;f.c.fire(40000);d.resolve();await flush();assert.equal(later,0);assert.equal(releases,1);});
@@ -60,12 +105,47 @@ await check('missing action reply preserves unrelated data and disables unknown 
 function adapterFixture(){
  const c=clock(),api=load('src/bridge/deckyLosslessState.ts',c),game={pid:1,processCreated:'birth',path:'fixture.exe'};
  const document={xml:'fixture-xml',profile:{enabled:true},configuredEnabled:true,controlAvailable:true,running:false,enabled:false};
- const state={game,power:{generation:1,phase:'ready',hardwareWritesAllowed:true},document,owner:async()=>({confirmed:false,runtimeConfirmed:null,notice:'小黄鸭实际状态待确认'}),locked:false,releases:0,calls:0,ownerArgs:null,fenced:false,powerHook:null,readHook:null};
- const adapter=load('src/bridge/losslessScaling.ts',c,{'./deckyLosslessState':api,'./api':{powerLifecycle:{get:async()=>{await state.powerHook?.();return state.power;}}},'./quickapp':{getLosslessGameState:async()=>{await state.readHook?.();return await state.document;},setLosslessScalingEnabled:async(...args)=>{state.calls++;state.ownerArgs=args;return state.owner(...args)},onLosslessScalingChanged:()=>()=>{}},'./gamePolicyTarget':{getPolicyGame:()=>state.game},'./deckyGameActions':{gameMirrorIdentity:g=>g?JSON.stringify([g.pid,g.processCreated,g.path]):''},'./quickActionLock':{tryAcquireQuickAction:()=>{if(state.locked)return null;state.locked=true;return()=>{state.locked=false;state.releases++}}}});
+ const state={game,power:{generation:1,phase:'ready',known:true,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1,hardwareWritesAllowed:true},document,owner:async()=>({confirmed:false,runtimeConfirmed:null,notice:'小黄鸭实际状态待确认'}),locked:false,releases:0,calls:0,ownerArgs:null,fenced:false,powerHook:null,readHook:null};
+ const shared=load('src/bridge/powerLifecycleState.ts',c,{'./ipc':{}});
+ const adapter=load('src/bridge/losslessScaling.ts',c,{'./powerLifecycleState':{captureSharedPowerPublicationPermit:()=>shared.captureSharedPowerPublicationPermit(()=>state.power)},'./deckyLosslessState':api,'./api':{powerLifecycle:{get:async()=>{return (await state.powerHook?.())??state.power;}}},'./quickapp':{getLosslessGameState:async()=>{await state.readHook?.();return await state.document;},setLosslessScalingEnabled:async(...args)=>{state.calls++;state.ownerArgs=args;return state.owner(...args)},onLosslessScalingChanged:()=>()=>{}},'./gamePolicyTarget':{getPolicyGame:()=>state.game},'./deckyGameActions':{gameMirrorIdentity:g=>g?JSON.stringify([g.pid,g.processCreated,g.path]):''},'./quickActionLock':{tryAcquireQuickAction:()=>{if(state.locked)return null;state.locked=true;return()=>{state.locked=false;state.releases++}}}});
  const context={gameIdentity:JSON.stringify([game.pid,game.processCreated,game.path]),generation:1,gameAdmission:{lossless:'fixture-xml'},checkpoint:()=>{if(state.fenced)throw Error('FENCE_REVOKED');}};
- return {c,state,adapter,context,run:(value='on')=>adapter.setLosslessFromMirror({field:'losslessScaling',value},context)};
+ return {c,state,adapter,context,run:(value='on')=>adapter.setLosslessFromMirror({field:'losslessScaling',value},{...context,gameActionPermit:shared.captureSharedPowerPublicationPermit(()=>state.power)})};
 }
 await check('actual Decky adapter never fabricates confirmation from owner no-feedback',async()=>{const f=adapterFixture();const r=await f.run();assert.equal(r.pending,true);assert.equal(r.applied,false);assert.match(r.notice,/LosslessScaling/);assert.equal(f.state.calls,1);assert.equal(f.state.releases,1);});
+await check('same-generation publication retires a held Decky preflight',async()=>{
+ const f=adapterFixture(),held=deferred();let reads=0;
+ f.state.readHook=()=>{reads++;return held.promise;};
+ const rejected=assert.rejects(f.run(),/LOSSLESS_POWER_NOT_READY/);await flush();assert.equal(reads,1);
+ f.state.power={...f.state.power,publicationRevision:2};held.resolve();await rejected;
+ assert.equal(f.state.calls,0);assert.equal(f.state.releases,1);
+ await f.run();assert.equal(f.state.calls,1);assert.equal(f.state.ownerArgs[2].permit.wire.powerPublicationRevision,2);
+});
+await check('a retired Decky action cannot send a soft pending receipt but retains its owner lock',async()=>{
+ const f=adapterFixture(),held=deferred();f.state.owner=()=>held.promise;
+ const rejected=assert.rejects(f.run(),/LOSSLESS_POWER_NOT_READY/);await flush();assert.equal(f.state.calls,1);
+ f.state.power={...f.state.power,publicationRevision:2};f.c.fire(15000);await rejected;
+ assert.equal(f.state.locked,true);assert.equal(f.state.releases,0);
+ held.resolve({confirmed:true,notice:'old'});await flush();assert.equal(f.state.releases,1);assert.equal(f.state.calls,1);
+});
+await check('unbroadcast Native sleep retires both Lossless completion and soft pending',async()=>{
+ for(const timing of ['completion','soft-pending']){
+  const f=adapterFixture(),held=deferred();
+  f.state.owner=()=>held.promise;
+  const result=f.run();
+  try {
+   await flush();assert.equal(f.state.calls,1);
+   f.state.powerHook=()=>({...f.state.power,phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,
+    suspendSerial:1,observedNotificationSequence:2,publicationRevision:2});
+   const rejected=assert.rejects(result,/LOSSLESS_POWER_NOT_READY/);
+   if(timing==='completion')held.resolve({confirmed:true,notice:'old scaling result'});
+   else f.c.fire(15000);
+   await rejected;
+   assert.equal(f.state.calls,1);
+   assert.equal(f.state.locked,timing==='soft-pending');
+  }finally{held.resolve({confirmed:true,notice:'old scaling result'});await flush();}
+  assert.equal(f.state.releases,1);
+ }
+});
 await check('actual adapter keeps owner lock through timeout and discards late follow-up',async()=>{const f=adapterFixture(),d=deferred();f.state.owner=async(_,__,cp)=>{await d.promise;cp();return {confirmed:true,notice:'fake'}};const r=f.run();await flush();assert.equal(f.state.calls,1);f.c.fire(40000);assert.equal((await r).pending,true);assert.equal(f.state.locked,true);await assert.rejects(f.run(),/LOSSLESS_BUSY/);assert.equal(f.state.calls,1);d.resolve();await flush();assert.equal(f.state.locked,false);assert.equal(f.state.releases,1);});
 await check('slow preflight expires without dispatching original LS action',async()=>{const f=adapterFixture(),d=deferred();f.state.document=d.promise;const r=f.run();await flush();f.c.fire(40000);assert.equal((await r).pending,true);assert.equal(f.state.calls,0);d.resolve({xml:'fixture-xml',profile:{},enabled:false});await flush();assert.equal(f.state.calls,0);assert.equal(f.state.locked,false);});
 await check('original source and power identity gates still reject before owner action',async()=>{const f=adapterFixture();f.state.document.xml='changed';await assert.rejects(f.run(),/GAME_MIRROR_SOURCE_CHANGED/);assert.equal(f.state.calls,0);f.state.document.xml='fixture-xml';f.state.power.generation=2;await assert.rejects(f.run(),/LOSSLESS_POWER_NOT_READY/);assert.equal(f.state.calls,0);assert.equal(f.state.locked,false);});

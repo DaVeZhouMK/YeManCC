@@ -243,7 +243,8 @@ struct Port {
         }
         stage="hid-report-layout";
         descriptor.maxData=HidP_MaxDataListLength(HidP_Input,preparsed);
-        if(!ymcc::controllerhid::qualified(descriptor.descriptor()) ||
+        descriptor.reportLayout=ymcc::controllerhid::PreparedLayout::prepare(descriptor.descriptor());
+        if(descriptor.reportLayout.profile()==ymcc::controllerhid::Profile::Unknown ||
             descriptor.maxData<caps.NumberInputDataIndices || descriptor.maxData>64)return false;
         session.buf.assign(caps.InputReportByteLength,0);session.bound=true;
         ++session.actionGeneration;lastError=ERROR_SUCCESS;stage="bound";
@@ -263,7 +264,7 @@ struct Port {
             completion.bytes)!=HIDP_STATUS_SUCCESS || count>data.size())return ymcc::isolationhid::ReadResult::Failed;
         std::array<ymcc::controllerhid::DataPoint,64> points{};
         for(ULONG index=0;index<count;++index)points[index]={data[index].DataIndex,data[index].RawValue,data[index].On!=FALSE};
-        return ymcc::controllerhid::decoded(ymcc::controllerhid::decode(descriptor.descriptor(),
+        return ymcc::controllerhid::decoded(ymcc::controllerhid::decode(descriptor.reportLayout,
             {completion.bytes,session.buf[0],{points.data(),count}},frame))?
             ymcc::isolationhid::ReadResult::Frame:ymcc::isolationhid::ReadResult::Failed;
     }

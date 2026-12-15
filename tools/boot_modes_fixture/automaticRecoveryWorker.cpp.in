@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -14,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -22,12 +24,24 @@
 #include "boot_mode_preferences.h"
 #include "sleep_steam_settle.h"
 #include "sleep_recovery_diagnostics.h"
+#include "sleep_wake_admission.h"
+#include "sleep_power_dispatch.h"
+#include "worker_thread_name.h"
+#include "sleep_steam_command_attempt.h"
+namespace fspath=std::filesystem;
 using json=nlohmann::json;
+struct PowerWriteAdmissionRejected : std::runtime_error { using std::runtime_error::runtime_error; };
+static bool publicationCurrent = true;
+struct PowerPolicyWriteScope {
+    explicit PowerPolicyWriteScope(const json&) {}
+    bool publicationCurrent() const { return ::publicationCurrent; }
+};
 enum class PowerLifecycle {Ready,Resuming,Suspending,Suspended};
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_exitRequested{false},g_sleepRecoveryAutoEnabled{true},g_sleepRecoveryAutoPending{true};
 static std::atomic<unsigned long long> g_powerGeneration{7},g_sleepRecoveryAutoConfigEpoch{5};
 static int g_poolSize=3;
+static std::atomic<bool> g_poolCancel{false};
 static json document;
 static std::mutex settingsMx;
 static const std::wstring YM_SETTINGS_FILE=L"owned-memory/automatic-worker-settings",SG_DIR=L"owned-memory/automatic-worker-report";
@@ -35,7 +49,7 @@ struct SettingsFileGuard {std::lock_guard<std::mutex> lock{settingsMx};};
 static std::atomic<unsigned> helperDispatches{0},inspectCalls{0},inspectLeases{0},reportWrites{0},notifications{0},facts{0},preferenceWrites{0},detaches{0};
 static std::mutex gateMx;
 static std::condition_variable gateCv;
-static unsigned gateEntered=0;
+static unsigned gateEntered=0, blockersReturned=0;
 static bool gateReleased=false,callbackReturned=false;
 static std::string gateKind;
 static bool sourceMutation=false;
@@ -61,16 +75,52 @@ static bool sgEnsureMarkerDir(const std::wstring& path){need(path==SG_DIR,"unexp
 static bool sgWriteFileAtomic(const std::wstring& path,const std::string&){need(path==SG_DIR+L"\\wake-recovery-last.json","unexpected report write");++reportWrites;return true;}
 static void inputHostCriticalDiagnosticsStartup(){}
 static void inputHostCriticalDiagnosticsClose(){}
-static void traceLog(const char*,...){++detaches;}
+static void traceLogTry(const char*,...) noexcept {++detaches;}
+static bool sgWriteFileAtomicFlags(const std::wstring& file,const std::string& text,bool,
+    const std::function<void()>& prepare,const std::function<bool()>& current){
+    if(current&&!current())return false;
+    if(prepare)prepare();
+    return (!current||current())&&sgWriteFileAtomic(file,text);
+}
+static std::optional<bool> sgModernStandbyRepairCapability(){return true;}
+// This boot-only worker has no kernel event source.
+static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept{return 0;}
+static void steamOriginalRecoveryBusinessCommit(bool,const std::function<void()>& commit){commit();}
+static void steamOriginalRecoveryWake(ULONGLONG){}
+static void steamOriginalRecoveryPowerReady(ULONGLONG){}
+static void steamOriginalRecoverySuspend(ULONGLONG){}
+static ymcc::sleeppower::Dispatch g_sleepPowerDispatch;
+struct FixtureWorkerCompletion {
+    ~FixtureWorkerCompletion(){
+        std::lock_guard<std::mutex> lock(gateMx);
+        callbackReturned=true;
+        gateCv.notify_all();
+    }
+};
 // ORIGINAL_POWER_AND_POOL
+static bool sleepRecoveryAutoAllows(ULONGLONG gen,ULONGLONG epoch){return sleepSteamRecoveryAllows(gen,epoch);}
 static std::string ymSettingsReadRaw(const std::wstring& path){need(path==YM_SETTINGS_FILE,"unexpected settings read");return document.dump();}
 static json ymSettingsReadUnlocked(){return document;}
 // ORIGINAL_OWNER
 static bool ymSettingsPatchSection(const char* name,const json& patch){document[name].update(patch);++preferenceWrites;return true;}
-static bool ymSettingsWriteSection(const char* name,const json&,const std::function<bool(json&,json&)>& prepare){
- SettingsFileGuard held;auto next=document;auto section=next.value(name,json::object());if(!prepare(section,next))return false;next[name]=section;document=std::move(next);++preferenceWrites;return true;
+static bool ymSettingsWriteSection(const char* name,const json&,const std::function<bool(json&,json&)>& prepare, const std::function<bool()>& current = {}){
+ SettingsFileGuard held;auto next=document;auto section=next.value(name,json::object());if(!prepare(section,next)||(current&&!current()))return false;next[name]=section;document=std::move(next);++preferenceWrites;return true;
 }
 namespace SleepSteamRecovery {
+struct Captured {
+    ULONGLONG generation=7,configEpoch=5,boundaryGeneration=7,powerBoundaryFileTime=899999999998ULL;
+    struct Game {DWORD pid=1234;ULONGLONG created=5678;} game;
+    struct Request {ULONGLONG serial=1;};
+    std::shared_ptr<Request> request=std::make_shared<Request>();
+};
+static Captured capturedFor(ULONGLONG){return {};}
+static Captured wakeBoundaryFor(ULONGLONG){return {};}
+static bool originalTargetCurrent(const Captured&){return true;}
+static void closeSuspendEpisode(){}
+static void cancelPreparedSuspend(){}
+static void prepareSuspend(ULONGLONG,ULONGLONG,PowerLifecycle){}
+static void captureSuspend(ULONGLONG,const std::shared_ptr<void>&,ULONGLONG,bool=false){}
+
 static json report(unsigned long long gen){return {{"generation",gen},{"game",{{"pid",1234},{"created","5678"},{"identityMatches",true},{"recoveryBindingMatches",true},{"powerGenerationMatches",true}}},
  {"suspendCapture",{{"available",true}}},{"steamSessionState",{{"status","ready"},{"ready",true}}},{"gamePause",{{"available",true},{"paused",false}}},
  {"steamRecovery",{{"repairable",true}}},{"steamInputRecovery",{{"repairable",false}}},{"foreground",{{"role","original-game"}}},{"steamClient",{{"same",true}}}};}
@@ -78,29 +128,20 @@ static json inspect(unsigned long long gen,const char* = nullptr){
  struct Lease {Lease(){++inspectLeases;}~Lease(){--inspectLeases;}} lease;
  const auto number=++inspectCalls;if(number==1)gate("inspect");return report(gen);
 }
-static json reconcile(const json&,unsigned long long,unsigned long long,const std::function<bool()>& current){
- if(!current())return {{"accepted",false},{"reason","cancelled"}};
+static json reconcile(const json&,unsigned long long,unsigned long long,const std::function<bool()>& current,
+    ymcc::sleepsteam::CommandAttempt* command){
+ if(!current()||!command||!command->admit||!command->admit())return {{"accepted",false},{"reason","cancelled"}};
  ++helperDispatches;return {{"accepted",true},{"mutated",true}};
 }
-static json resumeInputContext(const json&,unsigned long long,unsigned long long,const std::function<bool()>& current){
- if(!current())return {{"accepted",false},{"reason","cancelled"}};
+static json resumeInputContext(const json&,unsigned long long,unsigned long long,const std::function<bool()>& current,
+    ymcc::sleepsteam::CommandAttempt* command){
+ if(!current()||!command||!command->admit||!command->admit())return {{"accepted",false},{"reason","cancelled"}};
  ++helperDispatches;return {{"accepted",true},{"mutated",true}};
 }
 static bool sameClientEvidence(const json& a,const json& b){return a==b;}
 static json capturedPauseState(unsigned long long){return {{"available",true},{"waitForSleepRelease",false}};}
 }
-namespace SleepRecoveryAuto {
-using namespace ymcc::sleeprecovery;
-static std::mutex mx,reportMx;
-static std::timed_mutex setMx;
-// ORIGINAL_STATE
-static State state;
-// ORIGINAL_KERNEL_WAKE
-static KernelWake kernelWake;
-// ORIGINAL_KERNEL_SLEEP
-static KernelSleepEntry kernelSleepEntry;
-// ORIGINAL_RUNTIME
-}
+#include "worker-recovery.h"
 static void steamGameLinkNotify(){}
 static std::map<std::string,std::function<json(const json&)>> handlers;
 static void ipc_on(const std::string& name,std::function<json(const json&)> fn){handlers[name]=std::move(fn);}
@@ -111,9 +152,9 @@ static void barrier(){
 static void arm(const json& defaults,const json& mode){
  document=defaults;document["input"]=mode.at("expectedBootContext").at("input");document["extensions"]=mode.at("expectedBootContext").at("extensions");document["sleep"]["autoWakeRecovery"]=true;
  g_exitRequested=false;g_powerLifecycle=PowerLifecycle::Ready;g_powerGeneration=7;g_sleepRecoveryAutoConfigEpoch=5;g_sleepRecoveryAutoEnabled=true;g_sleepRecoveryAutoPending=true;
- {std::lock_guard<std::mutex> lock(SleepRecoveryAuto::mx);SleepRecoveryAuto::state={};auto& s=SleepRecoveryAuto::state;s.generation=7;s.configEpoch=5;s.phase="waiting";s.wakeAdmission={{"status","admitted"},{"source","kernel-power-107-target-5"},{"kernelWakeConfirmed",true},{"proofFresh",true},{"eventFileTime","899999999999"},{"boundaryFileTime","899999999998"}};s.armed=s.stageSince=GetTickCount64();SleepRecoveryAuto::kernelWake={};SleepRecoveryAuto::kernelSleepEntry={};}
+ {std::lock_guard<std::mutex> lock(SleepRecoveryAuto::mx);SleepRecoveryAuto::state={};auto& s=SleepRecoveryAuto::state;s.generation=7;s.configEpoch=5;s.phase="waiting";s.wakeAdmission={{"status","admitted"},{"source","kernel-power-107-target-5"},{"kernelWakeConfirmed",true},{"proofFresh",true},{"eventFileTime","899999999999"},{"boundaryFileTime","899999999998"}};s.armed=s.stageSince=GetTickCount64();}
  helperDispatches=inspectCalls=inspectLeases=reportWrites=notifications=facts=preferenceWrites=0;
- {std::lock_guard<std::mutex> lock(gateMx);gateEntered=0;gateReleased=callbackReturned=false;gateKind.clear();}
+ {std::lock_guard<std::mutex> lock(gateMx);gateEntered=blockersReturned=0;gateReleased=callbackReturned=false;gateKind.clear();}
 }
 static json setRequest(const json& mode,bool enabled){auto a=mode.at("request");a["enabled"]=enabled;return handlers.at("sleepRecovery.autoSet")(a);}
 static void cancel(const std::string& kind,const json& mode){
@@ -135,9 +176,21 @@ int main(int argc,char** argv){
   for(const auto& mode:wire.at("modes"))for(const auto& pause:{"queued","inspect"})for(const auto& kind:{"off","power-generation","suspend","exit"}){
    if(sourceMutation&&(mode.at("mode")!="global"||std::string(pause)!="inspect"||std::string(kind)!="power-generation"))continue;
    arm(defaults,mode);{std::lock_guard<std::mutex> lock(gateMx);gateKind=pause;}
-   if(std::string(pause)=="queued"){for(int i=0;i<g_poolSize;++i)need(poolSubmit([]{gate("queued");}),"owned blocker rejected");waitGate(3);}
+   if(std::string(pause)=="queued"){
+    for(int i=0;i<g_poolSize;++i)need(poolSubmit([]{
+        gate("queued");
+        std::lock_guard<std::mutex> lock(gateMx);
+        ++blockersReturned;
+        gateCv.notify_all();
+    }),"owned blocker rejected");
+    waitGate(3);
+   }
    SleepRecoveryAuto::tick();if(std::string(pause)=="inspect")waitGate();
    cancel(kind,mode);releaseGate();waitCallback();barrier();
+   if(std::string(pause)=="queued"){
+    std::unique_lock<std::mutex> lock(gateMx);
+    need(gateCv.wait_for(lock,std::chrono::seconds(2),[]{return blockersReturned==3;}),"owned blockers did not finish");
+   }
    json row={{"mode",mode.at("mode")},{"pause",pause},{"cancel",kind},{"helperDispatches",helperDispatches.load()},{"inspectCalls",inspectCalls.load()},{"inspectLeases",inspectLeases.load()},
     {"reportWrites",reportWrites.load()},{"followingSharedWorkCompleted",true},{"callbackReturned",true},{"poolSize",g_poolSize},{"sourceMutation",sourceMutation}};
    raw<<row.dump()<<'\n';raw.flush();rows.push_back(row);

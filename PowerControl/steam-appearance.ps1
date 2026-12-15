@@ -114,17 +114,13 @@ function Get-ThemeRows {
         }
     }
     $inputs=$null
-    $firstPlan=$ReadOnlyProjection -and !$ValidateRenderOnly -and $null -ne $AutomaticPlanMemo
+    $planProjection=$ReadOnlyProjection -and !$ValidateRenderOnly -and $null -ne $AutomaticPlanMemo
     if($targetValidator -and !$DigestOnly -and $null -eq $UnchangedConfigHashes -and
-        ($firstPlan -or ($BatchStatusInputs -and $ValidateRenderOnly)) -and $script:ThemeRoot -match '^[A-Za-z]:[\\/]'){
-        # Batch only fresh raw reads. Schema validation and file diagnostics stay here.
-        $initial=$true
-        if($firstPlan){foreach($name in $script:ThemeNames){if($AutomaticPlanMemo.ContainsKey($name)){$initial=$false;break}}}
-        if($initial){
-            $interop='Ymcc.CssResidentProcess' -as [type]
-            if($interop){try{$inputs=$interop::ReadThemeInputSnapshots($script:ThemeRoot,[string[]]$script:ThemeNames)}catch{}}
-            if($inputs.Length -ne 2*$script:ThemeNames.Count){$inputs=$null}
-        }
+        ($planProjection -or ($BatchStatusInputs -and $ValidateRenderOnly)) -and $script:ThemeRoot -match '^[A-Za-z]:[\\/]'){
+        # Each confirmation reads fresh bytes. Their digests also validate warm plans.
+        $interop='Ymcc.CssResidentProcess' -as [type]
+        if($interop){try{$inputs=$interop::ReadThemeInputSnapshots($script:ThemeRoot,[string[]]$script:ThemeNames)}catch{}}
+        if($inputs.Length -ne 2*$script:ThemeNames.Count){$inputs=$null}
     }
     $inputIndex=-2
     foreach($name in $script:ThemeNames) {
@@ -155,7 +151,7 @@ function Get-ThemeRows {
                 # A capture comparing before/after values needs the config object
                 # for any changed byte digest, even if a plan memo has seen it.
                 if($null -ne $UnchangedConfigHashes -and $previous.config -cne $UnchangedConfigHashes[$name]){$previous=$null}
-                if($ReadOnlyProjection -and $previous -and $previous.configured -is [bool] -and [object]::ReferenceEquals($previous.index,$contentIndex)){
+                if(!$inputs -and $ReadOnlyProjection -and $previous -and $previous.configured -is [bool] -and [object]::ReferenceEquals($previous.index,$contentIndex)){
                     # A projection has no consumer for raw text. Only fresh,
                     # bounded digests of both files can reuse the validated plan.
                     $unchanged=$false
@@ -172,13 +168,24 @@ function Get-ThemeRows {
                     }
                 }
                 $snapshot=if($inputs){$inputs[$inputIndex]}else{Read-AppearanceThemeConfig $config}
-                $row.raw=$snapshot.raw
+                # Consume the automatic preflight once. Each input still needs
+                # its own current byte digest before reusing a parse.
+                $preflight=$null
+                if($planProjection){
+                    $preflightKey='preflight/'+$name
+                    $preflight=$AutomaticPlanMemo[$preflightKey]
+                    if($preflight){$AutomaticPlanMemo.Remove($preflightKey)}
+                }
                 # Status never exposes row.config. Borrow immutable metadata only
                 # from bytes already validated in this helper, never from mtime.
                 $reuseConfig=$ReadOnlyProjection -and $previous -and $previous.configured -is [bool] -and $previous.config -ceq $snapshot.hash -and [object]::ReferenceEquals($previous.index,$contentIndex)
                 if($reuseConfig){$row.configured=$previous.configured}
                 else{
-                    $row.config=$row.raw|ConvertFrom-Json
+                    $row.raw=$snapshot.raw
+                    if(!$RevisionOnly -and $null -eq $UnchangedConfigHashes -and $preflight -and
+                        $preflight.configHash -ceq $snapshot.hash -and $preflight.config){
+                        $row.config=$preflight.config
+                    }else{$row.config=$row.raw|ConvertFrom-Json}
                     if($row.config.active -isnot [bool]){throw 'Invalid active field'}
                     $row.configured=$row.config.active
                 }
@@ -193,8 +200,16 @@ function Get-ThemeRows {
                     [pscustomobject]$row
                     continue
                 }
-                $j=$manifestSnapshot.raw|ConvertFrom-Json
+                if($preflight -and $preflight.hash -ceq $manifestSnapshot.hash){
+                    $j=$preflight.manifest
+                }else{
+                    $manifestText=$manifestSnapshot.raw
+                    $j=$manifestText|ConvertFrom-Json
+                }
                 if($j.name -ne $name){throw 'Theme manifest/name mismatch'}
+                if($planProjection -and $RevisionOnly -and !$preflight -and $manifestText.Length -le 32768){
+                    $AutomaticPlanMemo[$preflightKey]=@{hash=$manifestSnapshot.hash;manifest=$j}
+                }
                 $row.manifestHash=$manifestSnapshot.hash
                 $row.parameterCount=if($j.patches){@($j.patches.PSObject.Properties).Count}else{0};$row.installed=$true
                 # Final revision confirmation needs fresh config and path/index
@@ -205,7 +220,7 @@ function Get-ThemeRows {
                     if($previous -and $previous.config -ceq $row.hash -and $previous.manifest -ceq $row.manifestHash -and [object]::ReferenceEquals($previous.index,$contentIndex)){
                         $row.renderPlan=$previous.plan
                     }else{
-                        if($reuseConfig){$row.config=$row.raw|ConvertFrom-Json}
+                        if($reuseConfig){$row.raw=$snapshot.raw;$row.config=$row.raw|ConvertFrom-Json}
                         $row.renderPlan=Get-AppearanceThemeRenderPlan $name $j $row.config $contentIndex
                         if($null -ne $AutomaticPlanMemo){$AutomaticPlanMemo[$name]=@{config=$row.hash;manifest=$row.manifestHash;index=$contentIndex;plan=$row.renderPlan;configured=$row.configured;parameterCount=$row.parameterCount}}
                     }
@@ -428,6 +443,8 @@ function Get-AppearanceStatus([string]$ExpectedCorrectionRoot='',[ref]$CapturedR
         }
     }
     $hasInstalled=$false;$mismatched=$false
+    # Captured rows belong to an editor or comparison and may be mutated.
+    $privatePreflight=$skipPlans -and $null -eq $CapturedRows -and $null -ne $AutomaticPlanMemo -and !$OmitRenderPlans
     foreach($row in $rows){
         if($null -ne $byName){
             $theme=$null
@@ -438,6 +455,13 @@ function Get-AppearanceStatus([string]$ExpectedCorrectionRoot='',[ref]$CapturedR
         }
         if($row.installed){
             $hasInstalled=$true
+            if($privatePreflight -and $row.config -and $row.raw.Length -le 4096){
+                $handoff=$AutomaticPlanMemo['preflight/'+$row.name]
+                if($handoff -and $handoff.hash -ceq $row.manifestHash){
+                    $handoff.configHash=$row.hash
+                    $handoff.config=$row.config
+                }
+            }
             if($null -eq $row.backendEnabled -or $row.configured -ne $row.backendEnabled){$mismatched=$true}
         }
     }

@@ -91,7 +91,10 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
     prefix+=function('sgSleepTimeoutSuccessAfter',timeout,'native/sleep_timeout_native.inc')+'\n'
     prefix+=function('sgSleepTimeoutObservationRecoveryVeto',timeout,'native/sleep_timeout_native.inc')+'\n'
     prefix+=function('sgKernelPowerWakePredatesLatestEntry',timeout,'native/sleep_timeout_native.inc')+'\n'
+    if 'static const char* sgS4WakeEntryConflict(' in source:
+        prefix+=function('sgS4WakeEntryConflict')+'\n'
     prefix+=function('sgLatestKernelControlSuspendEntryFileTime',kernel,'native/sleep_kernel_cycle_native.inc')+'\n'
+    prefix+=function('sgLatestKernelCancellationReadyVetoEntryFileTime',kernel,'native/sleep_kernel_cycle_native.inc')+'\n'
     for name in ['sgResumeClassificationOwned','sgResumeClassificationObserved','sgResumeClassificationHeld','sgResumeEntryObservationPresent','sgResumeEntryObservationHeld','sgCancelRetryAdmission','sgRevokeResumeEntryObservation','sharedSleepWakeClassified','sgCompleteSharedWakeClassification']:
         prefix+=function(name,classifier,'native/sleep_resume_classification_native.inc')+'\n'
     for name in ['sgSleepTimeoutObservationCurrent','sgSleepTimeoutObservationHeld','sgSleepTimeoutClassificationComplete']:

@@ -69,7 +69,18 @@ test('JSONL exact bytes and malformed lines keep fixed diagnostics without input
 test('invalid UTF8 is rejected without lossy replacement',()=>{const input=Buffer.from([255,254]);const r=normalize(input);assert.equal(r.scope.status,'REJECTED');assert(r.diagnostics.some(d=>d.code==='INPUT_UTF8_INVALID'));});
 test('getter and cyclic inputs are not read as JSON data',()=>{let calls=0;const getter={};Object.defineProperty(getter,'event',{enumerable:true,get(){calls++;throw Error('PRIVATE_GETTER');}});const a=normalizeFanApiRecords([getter],{sourceIdentity:{sha256:'0'.repeat(64)}});assert.equal(calls,0);assert.equal(a.scope.status,'REJECTED');const cyclic={};cyclic.details=cyclic;const b=normalizeFanApiRecords([cyclic],{sourceIdentity:{sha256:'0'.repeat(64)}});assert.equal(b.scope.status,'REJECTED');assert(!JSON.stringify([a,b]).includes('PRIVATE_GETTER'));});
 test('prototype-like data keys are ignored and cannot pollute returned objects',async()=>{const rows=await fresh();rows[0].details.response=JSON.parse(JSON.stringify(rows[0].details.response).slice(0,-1)+',"__proto__":{"private":"PRIVATE_PROTO"},"constructor":{"token":"PRIVATE_CONSTRUCTOR"}}');const r=normalize(rows);assert.equal(r.scope.status,'NORMALIZED');assert(!JSON.stringify(r).includes('PRIVATE_'));assert.equal(Object.prototype.private,undefined);});
-test('diagnostic budget is finite and never green after truncation',()=>{const rows=Array.from({length:100},(_,i)=>({atMs:i,event:'private-not-connected',details:{}}));const r=normalize(rows);assert.equal(r.diagnostics.length,64);assert.equal(r.scope.status,'REJECTED');assert(r.diagnostics.some(d=>d.code==='DIAGNOSTIC_BUDGET_EXCEEDED'));});
+test('diagnostic budget is finite and never green after truncation',()=>{
+ const rows=Array.from({length:63},(_,i)=>({atMs:i,event:'private-not-connected',details:{}}));
+ const transport={atMs:63,event:'api.transport-failure',details:{observationSchemaVersion:2,generation:0,durationMs:1,path:'/api/state',method:'GET',responseReceived:false,error:'HTTP request failed (WinHTTP 12029, phase=send)'}};
+ const boundary=normalize([...rows,transport]);
+ assert.equal(boundary.scope.status,'INCOMPLETE');assert.equal(boundary.diagnostics.length,63);assert.equal(boundary.events.length,1);
+ const overflow=[...rows,transport,{atMs:64,event:'private-not-connected',details:{}},transport];
+ const r=normalize(overflow);
+ assert.equal(r.scope.status,'REJECTED');assert.deepEqual(r.events,[]);
+ assert.deepEqual(r.diagnostics,[...boundary.diagnostics,{code:'DIAGNOSTIC_BUDGET_EXCEEDED',recordIndex:null,severity:'reject'}]);
+ assert.equal(r.scope.inputLines,overflow.length);assert.equal(r.scope.inputBytes,Buffer.byteLength(JSON.stringify(overflow)));
+ assert.deepEqual(r.scope.sourceIdentity,identity(overflow));
+});
 test('duplicate JSON keys are not silently collapsed by the JSONL reader',async()=>{const rows=await fresh();const first=JSON.stringify(rows[0]).replace('"status":200','"status":200,"status":200');const input=first+'\n';const r=normalize(input);assert.equal(r.scope.status,'REJECTED');assert(r.diagnostics.some(d=>d.code==='INPUT_JSON_DUPLICATE_KEY'));});
 test('escaped aliases of one JSON key are duplicate keys too',async()=>{const rows=await fresh();const first=JSON.stringify(rows[0]).replace('"status":200','"status":200,"\\u0073tatus":200');const r=normalize(first+'\n');assert.equal(r.scope.status,'REJECTED');assert(r.diagnostics.some(d=>d.code==='INPUT_JSON_DUPLICATE_KEY'));});
 test('braces and escaped quotes inside ignored text do not become object keys',async()=>{const rows=await fresh();rows[0].details.reason='ignored { "x": 1, "x": 2 }';const input=rows.map(r=>JSON.stringify(r)).join('\n')+'\n';assert.equal(normalize(input).scope.status,'NORMALIZED');});

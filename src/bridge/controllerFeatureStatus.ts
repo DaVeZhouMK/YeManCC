@@ -1,14 +1,22 @@
 import { normalizeOemKeysSnapshot, type OemKeysSnapshot, type OemSpecialKey } from './controllerShortcutRules';
-import type { SharedPowerWriteScope } from './powerLifecycleState';
+import { isUiPowerReady, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 
 /** Scoped receipts carry the range their producers captured before UI delivery. */
-export function oemObservationCurrent(raw: unknown, scope: SharedPowerWriteScope | null): boolean {
-  const receipt = raw as { familyId?: unknown; route?: unknown; inputReceiptPowerScope?: unknown } | null;
+export function oemObservationCurrent(raw: unknown, power: SharedPowerLifecycleSnapshot | null): boolean {
+  if (!power || !isUiPowerReady(power) || power.publicationAdmissionReused) return false;
+  const receipt = raw as { familyId?: unknown; route?: unknown; inputReceiptPowerScope?: unknown;
+    inputReceiptPowerPublicationRevision?: unknown } | null;
   if (receipt?.familyId !== 'msi-claw' && receipt?.route !== 'keyboard-chord' &&
       receipt?.route !== 'gpd-hid' && receipt?.route !== 'onex-hid' &&
       receipt?.route !== 'onex-x2-rear' && receipt?.route !== 'onex-x2-home-click') return true;
+  const scope = sharedPowerWriteScope(power);
   const wire = receipt.inputReceiptPowerScope;
-  return Array.isArray(wire) && wire.length === 3 && scope !== null && scope.every((n, i) => n === wire[i]);
+  const revision = receipt.inputReceiptPowerPublicationRevision;
+  // Older Native builds supply only the scope. A stamped receipt must match
+  // the publication it originally observed, including after a local denial.
+  return Array.isArray(wire) && wire.length === 3 && scope !== null && scope.every((n, i) => n === wire[i]) &&
+    (revision === undefined || (typeof revision === 'number' && Number.isSafeInteger(revision) &&
+      revision >= 0 && revision === power.publicationRevision));
 }
 
 export interface OemInputUsage extends OemKeysSnapshot {

@@ -35,4 +35,17 @@ check('touch and pen stay on the bounded native HWND',carrier.includes('pointer.
 check('input mode and actual geometry are available on demand',carrier.includes('native-panel-no-capture-v1')&&carrier.includes('dragInputRect'));
 check('touch target selection rejects points outside actual and visible panel bounds',panel.includes('RegisterTouchHitTestingWindow(root_,TOUCH_HIT_TESTING_CLIENT)')&&carrier.includes('m==WM_TOUCHHITTESTING')&&carrier.includes('!PtInRect(&s->panel,input->point)'));
 check('native placement and layered upload cannot leave a wider input rectangle',carrier.includes('EqualRect(&applied,&s->panel)')&&carrier.includes('EqualRect(&finalRect,&s->panel)')&&carrier.includes('drag-input-placement-failed'));
+const inputEvent=carrier.slice(carrier.indexOf(' static void inputEvent('),carrier.indexOf(' void failInteraction('));
+const holdTimer=carrier.slice(carrier.indexOf('     if(msg==WM_TIMER&&w==holdTimer)'),carrier.indexOf('       return 0;}',carrier.indexOf('     if(msg==WM_TIMER&&w==holdTimer)')));
+check('retired frame input withdraws before processing pointer coordinates',
+  /if\(!s->armed\|\|!owner->framePowerPermits\(\*s\)\)\{\s*owner->holdFrameForPower\(s.get\(\)\);\s*return;\s*\}\s*POINT p/.test(inputEvent));
+check('the queued hold timer checks the same frame before arming',
+  /if\(!s->armed\|\|!owner->framePowerPermits\(\*s\)\)\{\s*const auto held=owner->current;\s*owner->holdFrameForPower\(held.get\(\)\);\s*return 0;\s*\}/.test(holdTimer));
+check('the final summon rechecks frame power after hold cleanup',
+  inputEvent.includes('owner->owns(s)&&s->armed&&owner->framePowerPermits(*s)&&')&&inputEvent.includes('owner->config.radialSummon(s->panel.left'));
+check('drag, double tap and radial hold compare the original power publication',
+  carrier.includes('return huddrag::sameGesturePowerPublication(started,released);')&&
+  inputEvent.includes('samePlacementPower(s->placementTapPower,interactionPower)')&&
+  inputEvent.includes('samePlacementPower(s->placementPower,interactionPower)')&&
+  holdTimer.includes('samePlacementPower(s->radialContactPower,owner->config.captureInteractionPower())'));
 const report={ok:true,passed:cases.length,cases,actualGame:false,scope:'Actual production carrier wiring + shared native policy; cross-process Win32 test is separate.'};if(process.env.YMCC_INPUT_SOURCE_REPORT)fs.writeFileSync(process.env.YMCC_INPUT_SOURCE_REPORT,JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));

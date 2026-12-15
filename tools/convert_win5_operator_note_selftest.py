@@ -32,6 +32,47 @@ class TemplateTests(unittest.TestCase):
     def parsed(self, text):
         return read_template(text, zip_sha256='a'*64)
 
+    def test_identity_only_keeps_archive_result_when_optional_note_is_rejected(self):
+        from check_win5_isolation_field import check_field_identity
+
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-note-preflight-') as scratch:
+            root = Path(scratch)
+            archive, text = root / 'export.zip', root / 'note.txt'
+            with ZipFile(archive, 'w') as output:
+                output.writestr('fixture.txt', 'original')
+            sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            identities = ('running-marker-mismatch', 'matching-same-writer-executing-marker')
+            for running in identities:
+                def identity(_delivery, _archive):
+                    return dict(state='field-build-unqualified', fieldIdentity=dict(
+                        zipSha256=sha, runningNativeBuildV1=dict(state=running)))
+
+                for note in (root / 'missing.txt', text):
+                    text.write_text('原始回传 ZIP SHA-256：' + '0'*64 + '\n' + FULL, encoding='utf-8')
+                    with self.subTest(running=running, note=note.name), patch(
+                            'check_win5_isolation_field._identity_report', side_effect=identity):
+                        baseline = check_field_identity(root, archive)
+                        report = check_field_identity(root, archive, operator_note=note)
+                        self.assertEqual(report.pop('operatorNoteWithoutWindowV1'), dict(
+                            state='note-unreadable-or-unqualified', retainedOverlayJoinV1='not-evaluated'))
+                        self.assertEqual(report, baseline)
+
+    def test_retired_delivery_identity_labels_do_not_replace_archive_identity(self):
+        legacy = (f'测试包 ZIP SHA-256（应为 `{"b"*64}`）：{"c"*64}\n'
+                  f'导出 `runningNativeBuild.compiledMarker`（应为 `YMCC-NATIVE-BUILD:v1:{"d"*64}`）：claimed\n'
+                  'marker writer PID / birth 与 exportOperation PID / birth 一致：是\n'
+                  '原始回传 ZIP SHA-256：')
+        for claimed in ('', '未记录', 'A'*64):
+            with self.subTest(claimed=claimed):
+                self.assertEqual(self.parsed(legacy + claimed + '\n' + FULL), self.parsed(FULL))
+        for claimed in ('b'*64, 'not-a-hash'):
+            with self.subTest(claimed=claimed), self.assertRaisesRegex(ValueError, 'SHA-256'):
+                self.parsed(legacy + claimed + '\n' + FULL)
+        with self.assertRaisesRegex(ValueError, '重复'):
+            self.parsed(legacy + '\n原始回传 ZIP SHA-256：\n' + FULL)
+        with self.assertRaises(ValueError):
+            self.parsed('任意身份声明：approved\n' + FULL)
+
     def test_current_personas_stay_distinct_across_models_and_display_modes(self):
         for model in ('Win5', 'ROG Ally X', 'Xbox ROG Ally X', '\u58f9\u53f7\u672c X2'):
             for mode in ('\u666e\u901a\u524d\u53f0', 'Xbox \u5168\u5c4f'):
@@ -152,6 +193,32 @@ class TemplateTests(unittest.TestCase):
         n = self.parsed(FULL)
         with self.assertRaisesRegex(ValueError,'contain all'):
             validate_operator_cycle(n, *action_window('2026-12-08T12:20:24+08:00','2026-12-08T12:20:42+08:00'))
+
+    def test_tied_return_and_export_keep_observation_without_inventing_window(self):
+        from check_win5_isolation_field import check_field_identity
+
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='win5-tied-note-') as scratch:
+            root = Path(scratch)
+            archive, text = root / 'export.zip', root / 'note.txt'
+            with ZipFile(archive, 'w') as output:
+                output.writestr('fixture.txt', 'original')
+            text.write_text(FULL.replace('12:20:33.002', '12:20:42'), encoding='utf-8')
+            note = load_paired_template(archive, text)
+            for end in ('12:20:42', '12:20:43'):
+                with self.subTest(end=end), self.assertRaisesRegex(ValueError, 'exclude the reported export'):
+                    validate_operator_cycle(note, *action_window('2026-12-08T12:20:20+08:00',
+                                                                 f'2026-12-08T{end}+08:00'))
+            identity = dict(fieldIdentity=dict(zipSha256=note['fieldZipSha256'], runningNativeBuildV1=dict(
+                state='matching-same-writer-executing-marker')))
+            with patch('check_win5_isolation_field._identity_report', return_value=identity):
+                report = check_field_identity(root, archive, operator_note=text)
+            retained = report['operatorNoteWithoutWindowV1']
+            self.assertEqual(retained['state'], 'retained-without-window')
+            self.assertIn(['returnPress', 'exportRequested'], retained['reportedClockTiesV1'])
+            self.assertEqual(retained['reportedResponses']['returnGame'], 'no-response')
+            self.assertEqual(retained['retainedOverlayJoinV1'], 'not-evaluated')
+            self.assertNotIn('operatorWindow', report)
+            self.assertEqual(report['nextEvidenceDecisionV1']['highFrequency'], 'keep-off')
 
     def test_direct_note_matches_json_and_withholds_payload_on_archive_drift(self):
         bounds = ('2026-12-08T12:20:20+08:00', '2026-12-08T12:20:42+08:00')

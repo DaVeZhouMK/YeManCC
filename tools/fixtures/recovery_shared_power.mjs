@@ -50,7 +50,7 @@ export function prepareRecoveryBoundaryWiring(main){
 export function prepareRecoveryFinalGate(service){const matches=[...service.matchAll(/^    ops\.powerDeferred = \[&\]\(\) \{[^\r\n]*\};/gm)];assert.equal(matches.length,1,'Unique original service final power callback');return matches[0][0];}
 export function prepareRecoveryTerminateTarget(service){const matches=[...service.matchAll(/^    ops\.terminateTarget = \[&\]\(\) \{[^\r\n]*\};/gm)];assert.equal(matches.length,1,'Unique original service termination callback');return matches[0][0];}
 export function recoveryRuntimeScope(behavior){return {realOsSleep:false,installedApplicationTerminated:false,productAppSpawnMocked:true,nativeDeviceAndSteamTerminalsInert:true,ownedChildrenStarted:behavior?.actualGuardChildrenStarted??0,ownedChildrenReturned:behavior?.actualGuardChildrenReturned??0,realOwnedTerminationApiCalls:behavior?.guardKernelCalls??0,legacyNativeMockFlagSupersededForOwnedChildCases:(behavior?.actualGuardChildrenStarted??0)>0};}
-export function runRecoverySharedPower({repo,out,selectedCase=null}){
+export function runRecoverySharedPower({repo,out,selectedCase=null,storageInputs=[]}){
  const inherited=process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS;
  const deadline=inherited===undefined?Infinity:Number(inherited);
  assert(inherited===undefined||(/^[1-9]\d*$/.test(inherited)&&Number.isSafeInteger(deadline)),'RECOVERY_POWER_INVALID_DEADLINE');
@@ -71,7 +71,7 @@ export function runRecoverySharedPower({repo,out,selectedCase=null}){
  const pair=selectedCase==='missed-resume-pair'?['missed-resume-uses-current-native-commit','old-commit-cannot-release-current-suspend']:null;
  assert(pair?pair.every(id=>all.includes(id)):selectedCase===null||all.includes(name),'UNKNOWN_RECOVERY_SHARED_POWER_CASE');
  const selected=pair??(selectedCase===null?all:suffix?all.slice(all.indexOf(name)):[name]);
- const bytes=new Map(files.map(p=>{stageTimeout(1);return [p,p===caseFile?caseBytes:fs.readFileSync(path.join(repo,p))];}));
+ const bytes=new Map([...files,...storageInputs].map(p=>{stageTimeout(1);return [p,p===caseFile?caseBytes:fs.readFileSync(path.join(repo,p))];}));
  stageTimeout(1);
  assertWorkspaceOutput(out);
  fs.mkdirSync(out,{recursive:true});const save=(n,v)=>fs.writeFileSync(path.join(out,n),typeof v==='string'||Buffer.isBuffer(v)?v:JSON.stringify(v,null,2)+'\n',{flag:'wx'}),prepared=prepareRecoveryPublisher(bytes.get('native/main.cpp').toString('utf8'),bytes.get('native/sleep_resume_classification_native.inc').toString('utf8'));save('recovery-main-publisher.generated.h',prepared.code);save('recovery-power-enum.generated.h',prepared.enumeration);const lifecycle=prepareRecoveryPublisherLifecycle(bytes.get('native/main.cpp').toString('utf8'));save('recovery-publisher-lifecycle.generated.h',lifecycle.code);const boundaryWiring=prepareRecoveryBoundaryWiring(bytes.get('native/main.cpp').toString('utf8'));save('recovery-boundary-wiring.generated.h',boundaryWiring.code);const finalGate=prepareRecoveryFinalGate(bytes.get('native/recovery_service.cpp').toString('utf8'));save('recovery-final-gate.generated.h',finalGate);const terminateTarget=prepareRecoveryTerminateTarget(bytes.get('native/recovery_service.cpp').toString('utf8'));save('recovery-terminate-target.generated.h',terminateTarget);

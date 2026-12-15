@@ -193,6 +193,9 @@ function parseTopPayload(raw: string): TopMonData | null {
       && legacyPower !== null && legacyPower < -.05 && legacyTime !== null;
     return {
       ts: Number(r.ts) || 0,
+      ...(r.hwLifetimeMs === undefined ? {} : {
+        hwLifetimeMs: Number.isSafeInteger(r.hwLifetimeMs) && r.hwLifetimeMs >= 5000 && r.hwLifetimeMs <= 6000 ? r.hwLifetimeMs : 0,
+      }),
       ...(hasFpsLimit ? { fpsLimit: fpsLimitValid ? r.fpsLimit as number : null, fpsLimitValid,
         fpsLimitTs: fpsLimitValid ? r.fpsLimitTs as number : 0, fpsLimitSource: fpsLimitValid ? 'rtss-global' as const : 'unavailable' as const } : {}),
       ...(hasFan ? { fanEnabled: r.fanEnabled === true, fanSpeedPercent: fanSpeedValid ? r.fanSpeedPercent as number : null,
@@ -376,9 +379,12 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
   // array copies without sharing mutable scalar state.
   const readonlyArray = <T>(value: readonly T[] | undefined): T[] | undefined =>
     value === undefined ? undefined : Object.freeze(value as T[]) as unknown as T[];
-  const decodeTop = createMonitorPayloadDecoder<TopMonData>({parse: parseTopPayload, cacheInvalid: true, copy: value => ({ ...value,
-    ...(value.coreUsage === undefined ? {} : {coreUsage: readonlyArray(value.coreUsage)}),
-    ...(value.coreLabels === undefined ? {} : {coreLabels: markCoreUsageLabels(readonlyArray(value.coreLabels) as string[])}) })});
+  const decodeTop = createMonitorPayloadDecoder<TopMonData>({parse: parseTopPayload, cacheInvalid: true,
+    prepareTemplate: value => {
+      readonlyArray(value.coreUsage);
+      if (value.coreLabels !== undefined) value.coreLabels = markCoreUsageLabels(value.coreLabels);
+      return value;
+    }, copy: value => ({ ...value })});
   // Keep exceptional legacy packets out of the shared template, and retain
   // their original JSON only for this parsed object's lifetime. Normal packets
   // add no entry and keep the existing immutable-array fast path.
@@ -388,7 +394,11 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     if (value && value !== ignoredFps && looseFpsMetadata.some(key => value[key] !== null && typeof value[key] === 'object')) nestedLegacyFps.set(value, raw);
     return value;
   }, cacheInvalid: true,
-    copy: value => value === ignoredFps ? value : ({ ...value, ...(value.frameTimes === undefined ? {} : {frameTimes: readonlyArray(value.frameTimes)}) }),
+    prepareTemplate: value => {
+      if (value !== ignoredFps) readonlyArray(value.frameTimes);
+      return value;
+    },
+    copy: value => value === ignoredFps ? value : ({ ...value }),
     cacheable: value => value === ignoredFps || !nestedLegacyFps.has(value) });
 
   // 需求登记：同 owner 每次登记独立 token（旧 disposer 只释放自己的登记）。
@@ -599,6 +609,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
           pending.fps = pending.fps || needStopFps;
           // 199：命令版本——发出一刻即记账，早于该命令发出的读回不得清掉它。
           const stopSessionEpoch = controlSessionEpoch;
+          const stopPowerKey = currentMutationKey();
           const stopIssueEpoch = ++intentEpoch;
           if (needStopTop) flagIntent.top = stopIssueEpoch;
           if (needStopFps) flagIntent.fps = stopIssueEpoch;
@@ -607,7 +618,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
               top: needStopTop,
               fps: needStopFps,
             })) as Record<string, unknown> | null;
-            if (stopSessionEpoch !== controlSessionEpoch) continue;
+            if (stopSessionEpoch !== controlSessionEpoch || stopPowerKey !== currentMutationKey()) continue;
             if (res && res.ok === true) {
               if (needStopTop) {
                 confirmed.top = false;
@@ -623,7 +634,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
               stopRetryNextAt = deps.now() + backoffMs(stopBudget, STOP_RETRY_BUDGET);
             }
           } catch {
-            if (stopSessionEpoch !== controlSessionEpoch) continue;
+            if (stopSessionEpoch !== controlSessionEpoch || stopPowerKey !== currentMutationKey()) continue;
             // 超时/异常 = 结果未知：可能已执行 ⇒ 保持 pending，按预算重试或由读回校准收敛。
             stopRetryNextAt = deps.now() + backoffMs(stopBudget, STOP_RETRY_BUDGET);
           }
@@ -647,6 +658,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
           pending.fps = pending.fps || needStartFps;
           // 199：命令版本——发出一刻即记账（见 flagIntent 注释）。
           const startSessionEpoch = controlSessionEpoch;
+          const startPowerKey = currentMutationKey();
           const startIssueEpoch = ++intentEpoch;
           if (needStartTop) flagIntent.top = startIssueEpoch;
           if (needStartFps) flagIntent.fps = startIssueEpoch;
@@ -657,7 +669,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
               ...permit,
               ...(explicitFileSystem ? { fileSystem: startFileSystem } : {}),
             })) as Record<string, unknown> | null;
-            if (startSessionEpoch !== controlSessionEpoch) continue;
+            if (startSessionEpoch !== controlSessionEpoch || startPowerKey !== currentMutationKey()) continue;
             if (res && res.ok === true) {
               if (needStartTop) {
                 confirmed.top = true;
@@ -674,7 +686,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
               startRetryNextAt = deps.now() + backoffMs(startBudget, START_RETRY_BUDGET);
             }
           } catch {
-            if (startSessionEpoch !== controlSessionEpoch) continue;
+            if (startSessionEpoch !== controlSessionEpoch || startPowerKey !== currentMutationKey()) continue;
             startRetryNextAt = deps.now() + backoffMs(startBudget, START_RETRY_BUDGET);
           }
           scheduleRetry();
@@ -887,7 +899,9 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
 
   async function readViaSnapshot(doneEpoch: number, signal: AbortSignal, current: () => boolean): Promise<MonitorSnapshotView | null> {
     const sessionAtRead = expectedSession;
-    const res = await deps.invoke('monitor.snapshot', {}, { timeoutMs: 2000, signal });
+    const powerScope = currentMutationPermit()?.powerScope;
+    if (deps.mutationPower && !powerScope) return null;
+    const res = await deps.invoke('monitor.snapshot', powerScope ? { powerScope } : {}, { timeoutMs: 2000, signal });
     if (!current()) return null;
     if (!res || typeof res !== 'object' || Array.isArray(res)) return null;
     const raw = res as Record<string, unknown>;
@@ -1026,12 +1040,18 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
   }
   const powerReadKey = () => deps.mutationPower ? currentMutationKey() : '';
   function readScope(): string | undefined {
-    const key = powerReadKey();
-    return !inflight || inflightScope === key ? key : undefined;
+    return powerReadKey();
   }
   async function read(): Promise<MonitorSnapshotView | null> {
     const key = readScope();
     if (key === undefined) return null;
+    if (inflight && inflightScope !== key) {
+      // The power getter can advance before a subscriber sees Ready.
+      retireReads();
+      if (readScope() !== key || (inflight && inflightScope !== key)) return null;
+    }
+    // A retired transport may ignore abort. Bound overlap across repeated wakes.
+    if (!inflight && deps.mutationPower && pendingReadCount >= 2) return null;
     const revision = readRevision;
     const valid = () => revision === readRevision && powerReadKey() === key;
     if (inflight) {
@@ -1308,7 +1328,12 @@ export const readMonitorSnapshot = async (powerSignal?: AbortSignal): Promise<Mo
   if (scope === undefined) return null;
   const current = () => !powerSignal?.aborted && productionHub.readScope() === scope;
   const controlReadback = controlFeed.beginReadback();
-  const retire = () => { ++publicationVersion; productionHub.retireReads(); };
+  const retire = () => {
+    // A delayed abort from the previous power scope must leave current reads alone.
+    if (productionHub.readScope() !== scope) return;
+    ++publicationVersion;
+    productionHub.retireReads();
+  };
   const version=publicationVersion;
   powerSignal?.addEventListener('abort', retire, { once: true });
   let snapshot: MonitorSnapshotView | null;

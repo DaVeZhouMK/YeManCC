@@ -105,7 +105,8 @@ process.on('uncaughtException',error=>{
   save('FAILURE.json',receipt);publishLatest(receipt);
   console.error(receipt.error);process.exitCode=1;
 });
-const headerNames=['native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h',
+const headerNames=['native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/controller_hid_source_lane.h',
+  'native/input_host_recovery_health.h','native/controller_axis_calibration.h',
   'native/windows_motion_submission.h','native/legion_motion_source.h','native/virtual_output_status.h',
   'native/controller_persona.h','native/canonical_frame_fingerprint_memo.h','native/msi_virtual_report_diagnostic.h','native/input_host_shared_power.h','native/input_host_compact_frame_reply.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','deps/json/json.hpp'];
 const names=['tools/fixtures/unified_controller_input/before.json','tools/fixtures/unified_controller_input/fixture.inc',
@@ -116,6 +117,9 @@ const main=bytes.get('native/main.cpp').toString('utf8').replace(/\r\n/g,'\n');
 const bindings=[];
 const uiPath='native/virtual_controller_ui_output_runtime.h';bytes.set(uiPath,fs.readFileSync(sourcePath(uiPath)));
 const uiSource=bytes.get(uiPath).toString('utf8').replace(/\r\n/g,'\n');
+const axisPath='native/controller_axis_calibration_runtime.h';
+bytes.set(axisPath,fs.readFileSync(sourcePath(axisPath)));
+const axis=bytes.get(axisPath).toString('utf8').replace(/\r\n/g,'\n');
 const uiSymbols=new Set(['FocusFrameContent','focusIsolationNeutralContent','focusIsolationAssembleFrame','focusIsolationBuildTypedSubmitText']);
 const fn=n=>extract(uiSymbols.has(n)?uiSource:main,'function',n,uiSymbols.has(n)?uiPath:'native/main.cpp',bindings);
 const struct=n=>extract(uiSymbols.has(n)?uiSource:main,'struct',n,uiSymbols.has(n)?uiPath:'native/main.cpp',bindings);
@@ -167,8 +171,19 @@ const parts={
     fn('c6aAppendUInt'),fn('c6aAppendInt'),fn('c6aAppendJsonValue'),fn('focusIsolationBuildTypedSubmitText')].join('\n'),
   HASH:[fn('inputHostCryptoProvider'),fn('inputHostSha256'),fn('inputHostCanonicalFrameHash')].join('\n'),
   NORMALIZE_AXIS:fn('inputHostNormalizeAxis'),
-  SNAPSHOT_GUIDE:block(readState,'actual physical snapshot and Guide capture','        g_inputCaptureGamepadSnapshot = {live, pad, g_xinputPrimarySlot, admittedMask, inputSource};','        g_inputCaptureGamepadSnapshot.readAttemptSequence='),
+  SNAPSHOT_GUIDE:block(readState,'actual physical snapshot and Guide capture','        g_inputCaptureGamepadSnapshot = {live, pad, g_xinputPrimarySlot, admittedMask, std::string(inputSource)};','        g_inputCaptureGamepadSnapshot.readAttemptSequence='),
   GUIDE_ASSEMBLY:block(submit,'actual Guide composition before final frame','    XINPUT_GAMEPAD outputPad = pad;','    // G19/HC parity:'),
+  TRIGGER_FALLBACK:block(submit,'actual combined trigger projection before fresh neutral','    XINPUT_GAMEPAD calibrationPad = rawPad;','    // HC does not publish a non-neutral target'),
+  OPENING_CHECK:[main.match(/^static constexpr int kInputHostFreshNeutralFramesRequired = \d+;$/m)[0],
+    main.match(/^static constexpr int kInputStickCenterDeadzone = \d+;$/m)[0],
+    fn('inputCanonicalizeStickAxis'),fn('inputCanonicalizeGamepad'),fn('inputHostFreshNeutralReady')].join('\n'),
+  AXIS_RUNTIME:[block(axis,'calibration source facts','using Math =','static bool same('),
+    block(axis,'calibration device key and power binding','template<class Sample>\nstatic Binding binding(','static json bindingJson('),
+    block(axis,'read original axes','static Raw raw(','static double axis('),
+    block(axis,'immutable calibration input','struct Profile {','static std::mutex refreshMx;'),
+    block(axis,'bound calibration and trigger correction','struct Effective {','static void noteAccepted(')].join('\n'),
+  AXIS_EFFECTIVE:block(submit,'actual applied calibration and frame identity','    const auto axisCalibration = axisCalibrationRuntime::effective(','    const FocusStickBlend blend ='),
+  TRIGGER_SELECTION:block(submit,'actual raw and normalized trigger selection','    const auto axisOutputLt=','    // 7.52 P1-T1'),
   UI_SOURCE_FIELD:block(evaluate,'actual neutral-admission source diagnostic','            {"source",','            {"buttonNeutral",'),
   FRAME:struct('FocusFrameContent')+'\n'+fn('focusIsolationNeutralContent')+'\n'+fn('focusIsolationAssembleFrame'),
   FRAME_CONTENT:block(submit,'actual standard frame content assignments','    FocusFrameContent frameContent;','    // 背键屏蔽同样经生产函数'),
@@ -213,7 +228,7 @@ assert(!/@@\w+@@/.test(fixture));fs.writeFileSync(path.join(run,'fixture.cpp'),f
 save('source-binding.json',{repo,sourceHashes:Object.fromEntries([...bytes].map(([n,b])=>[n,sha(b)])),extracted:bindings,
   transport:'Inert sink after real pre-envelope/pre-write guards and real dispatch expression; whole inputHostSubmitPad/request and actual pipe IO are not compiled.',
   frame:'Actual binder, frame content assignments, complete focus neutral/assembly/typed serializer and actual legacy envelope merge.',
-  boundaryInputs:'Opening-neutral readiness, OS/request-ID input, motion-proof source and frame blend/calibration outputs are fixture inputs; not an entire OnGamepad replay.',noHardware:true});
+  boundaryInputs:'OS, source device observations, profile publication, motion and blend outputs are fixture inputs. Opening readiness is real in trigger opening cases only. Actual correction math and submit guards, not a complete OnGamepad replay.',noHardware:true});
 if(prepareOnly){
  save('PREPARED.json',{status:'PREPARED_NOT_COMPILED_NOT_EXECUTED',originalCanonicalId:'controller.unified-standard-input',
   mainFile,headerRoot,run,compiledParts:Object.entries(parts).map(([symbol,code])=>({symbol,sha256:sha(code)})),

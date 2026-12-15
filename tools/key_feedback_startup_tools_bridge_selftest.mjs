@@ -30,7 +30,9 @@ const fixedTaskSource = [...fixedBindings, 'systemLogonTaskKind'].map(name => {
   return node?.getText(source).replace(/^export /, '') ?? '';
 }).join('\n');
 const taskLiteral = name => productionBinding(name)?.declarationList.declarations.find(d => d.name.getText(source) === name)?.initializer?.text;
-const js = ts.transpileModule(`${fixedTaskSource}\n${functions}`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+const startupPower = readFileSync(new URL('../src/bridge/startupTaskPower.ts', import.meta.url), 'utf8')
+  .replace(/^import .*$/m, '').replace(/^export /m, '');
+const js = ts.transpileModule(`${fixedTaskSource}\n${functions}\n${startupPower}`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const ready={known:true,generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:8,admissionRevision:1};
 const admission={expectedPowerGeneration:4,expectedPowerSuspendSerial:7,expectedPowerNotificationSequence:11};
 const scopedAdmission = revision => ({ ...admission, expectedPowerPublicationRevision: revision });
@@ -66,6 +68,7 @@ const ports={shell,TASK_FOLDER:folder,PC_DIR:'fixture',TASKS:tasks,BOOT_CONTROL_
   retireLegacyGamingTask:(_, power)=>ownerAbsent('legacy-xbox', power),
   queueRtssBootTaskWrite:async run=>run(), removeOwnedRtssBootTasks:power=>ownerAbsent('rtss', power),
   toggleBootRtss:async()=>{ throw new Error('unexpected RTSS toggle'); },
+  readControlCenterSlots:async power=>{power.check();return [definitions.has(controlCenterPath),false];},
   readBootMirrorState:async power=>{power?.check();return definitions.has(controlCenterPath);},
   getSettingsGeneration:()=>settingsGeneration,assertSettingsGeneration:g=>{if(g!==settingsGeneration)throw Error('settings generation retired');},bootMirrorExists:async()=>definitions.has(controlCenterPath),
   readSettingsSection:async()=>{onPreferenceRead?.();return {bootControlCenter:savedBootControlCenter};},
@@ -163,10 +166,24 @@ if (process.argv.includes('--control-center-only')) {
   const beforeRetiredHeal=created.length;
   await assert.rejects(bridge.healBootMirror(new AbortController().signal), /settings generation retired/);
   assert.equal(created.length,beforeRetiredHeal,'healing cannot create from a retired configuration read');
+  let preferenceReads=0;
+  onPreferenceRead=()=>{if(++preferenceReads===1)state=native={...ready,publicationRevision:9};};
+  await bridge.healBootMirror(new AbortController().signal);
+  assert.equal(preferenceReads,2,'startup heal must read under the successor Ready');
+  assert.deepEqual(created.slice(beforeRetiredHeal),[controlCenter]);
+  definitions.delete(controlCenterPath);
   onPreferenceRead=undefined;
+  const beforeSubmittedHeal=created.length;
+  onCreate=()=>{state=native={...ready,publicationRevision:10};};
+  await assert.rejects(bridge.healBootMirror(new AbortController().signal), /任务操作已停止/);
+  assert.deepEqual(created.slice(beforeSubmittedHeal),[controlCenter],'startup heal cannot replay a submitted registration');
+  definitions.delete(controlCenterPath);
+  onCreate=undefined;
+  state=native=ready;
+  const beforeRetiredToggle=created.length;
   onTaskLookup=()=>{++settingsGeneration;};
   await assert.rejects(bridge.setBootMirrorPreference(true), /settings generation retired/);
-  assert.equal(created.length,beforeRetiredHeal,'single enable cannot create after its lookup retires the generation');
+  assert.equal(created.length,beforeRetiredToggle,'single enable cannot create after its lookup retires the generation');
   onTaskLookup=undefined;
   assert.equal(await bridge.setBootMirrorPreference(true),true);
   onPowerRead=()=>{++settingsGeneration;};
@@ -257,6 +274,19 @@ const waiting=bridge.withFirstTaskPower(cold.signal,async power=>{power.check();
 assert(subscriber);state=ready;subscriber();await waiting;assert.equal(starts,1);assert.equal(releases,1);
 state={known:false};const abort=new AbortController();const waitingAbort=bridge.withFirstTaskPower(abort.signal,async()=>{++starts;});
 abort.abort();await waitingAbort;assert.equal(starts,1);assert.equal(releases,2);
+state={...ready,publicationRevision:undefined};
+let admittedRevision;
+const startupWait=bridge.withFirstTaskPower(new AbortController().signal,async power=>{
+  admittedRevision=power.publicationRevision;
+},true);
+await Promise.resolve();assert.equal(admittedRevision,undefined);assert(subscriber);
+state=ready;subscriber();await startupWait;
+assert.equal(admittedRevision,ready.publicationRevision);assert.equal(releases,3);
+state=ready;let handedOff=false;
+const retiredAtDelivery=bridge.withFirstTaskPower(new AbortController().signal,async power=>{
+  handedOff=true;assert.throws(()=>power.check(),/任务操作已停止/);
+},true);
+state={...ready,admissionRevision:2};await retiredAtDelivery;assert(handedOff);assert.equal(releases,4);
 
 const createSource = source.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'createTask');
 assert.ok(createSource);

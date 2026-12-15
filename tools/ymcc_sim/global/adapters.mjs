@@ -1,6 +1,7 @@
 import runtimeFs from 'node:fs';
 import runtimePath from 'node:path';
 import {createRequire as createCpuVoltageRequire} from 'node:module';
+import {workspaceMsvcRoot} from '../../fixtures/monitor_workspace_msvc.mjs';
 
 // Resolve the actual selected Vue/compiler runtime once for the original CPU
 // consumer. Other case preparation and identity-only inventory do not load it.
@@ -8,6 +9,11 @@ function cpuVoltageRuntimeInputs(repo, identityOnly, selectedIds) {
   if (identityOnly || selectedIds?.length && !selectedIds.includes('performance.dormant-cpu-capability')) return [];
   const require = createCpuVoltageRequire(runtimePath.join(repo, 'package.json'));
   const inputs = new Set();
+  const tools = workspaceMsvcRoot();
+  for (const tool of ['cl.exe','link.exe']) inputs.add(runtimePath.join(tools,'vc/bin/Hostx64/x64',tool));
+  const esbuild = createCpuVoltageRequire(require.resolve('esbuild'));
+  for (const module of ['typescript','typescript/package.json','esbuild','esbuild/package.json']) inputs.add(require.resolve(module));
+  for (const member of ['esbuild.exe','package.json']) inputs.add(esbuild.resolve('@esbuild/win32-x64/'+member));
   const modulesRoot = runtimeFs.realpathSync(runtimePath.join(repo, 'node_modules')) + runtimePath.sep;
   const visit = file => {
     if (inputs.has(file) || !file.startsWith(modulesRoot)) return;
@@ -18,7 +24,7 @@ function cpuVoltageRuntimeInputs(repo, identityOnly, selectedIds) {
     }
     for (const child of require.cache[file]?.children ?? []) visit(child.filename);
   };
-  for (const name of ['vue', '@vue/compiler-sfc']) { require(name); visit(require.resolve(name)); }
+  for (const name of ['vue', 'vue/compiler-sfc']) { require(name); visit(require.resolve(name)); }
   return [...inputs].sort();
 }
 
@@ -1240,7 +1246,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
     make('settings.boot-mode-startup-boundary', 'settings', 'Windows boot identity preserves current input across YMCC restart, retires dead owners and delays next-scene input; actual native JSON consumer and process-replay negative', 'node',
 
 
-      'tools/boot_mode_startup_selftest.mjs', ['native/main.cpp','native/boot_mode_identity.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/gpu_dedicated_memory_runtime.h','tools/input_startup_policy_native_selftest.cpp','tools/boot_modes_fixture/harness.mjs'],
+      'tools/boot_mode_startup_selftest.mjs', ['native/main.cpp','native/boot_mode_identity.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/gpu_dedicated_memory_runtime.h','tools/input_startup_policy_native_selftest.cpp','tools/boot_modes_fixture/harness.mjs','tools/fixtures/hwinfo_fixture_output.mjs'],
 
 
       {args:['{outDir}'],resultFiles:['boot-mode-startup-native.json'],timeoutMs:60000}),
@@ -1417,6 +1423,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
 
 
         "tools/boot_modes_fixture/harness.mjs",
+        "tools/fixtures/hwinfo_fixture_output.mjs",
 
 
         "tools/boot_modes_fixture/runtimePorts.ts"
@@ -1720,6 +1727,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
 
 
         "tools/boot_modes_fixture/harness.mjs",
+        "tools/fixtures/hwinfo_fixture_output.mjs",
 
 
         "src/bridge/gamingHomePolicy.ts",
@@ -2112,6 +2120,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
 
 
         "tools/boot_modes_fixture/harness.mjs",
+        "tools/fixtures/hwinfo_fixture_output.mjs",
 
 
         "src/bridge/gamingHomePolicy.ts",
@@ -2257,7 +2266,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
     make('controller.virtual-output-observed-ui', 'controller', 'Actual output status and native-request ordering plus physical gyro/back-key display without virtual output', 'node',
 
 
-      'tools/virtual_output_status_selftest.mjs', ['package.json','tools/virtual_output_status_selftest.ts','src/bridge/virtualOutputStatus.ts','src/bridge/virtualTargetPolicy.ts','src/bridge/virtualTargetPolicyState.ts','src/bridge/virtualStartProtectionView.ts','src/bridge/controllerPersona.ts','src/bridge/controllerShortcutRules.ts','src/bridge/inputContracts.ts','src/radial/testingState.ts','src/radial/availability.ts','src/components/ControllerChannelStatus.vue','src/bridge/controllerFeatureStatus.ts','src/views/ButtonMappingView.vue'],
+      'tools/virtual_output_status_selftest.mjs', ['package.json','tools/boot_modes_fixture/harness.mjs','tools/virtual_output_status_selftest.ts','src/bridge/virtualOutputStatus.ts','src/bridge/virtualTargetPolicy.ts','src/bridge/virtualTargetPolicyState.ts','src/bridge/virtualStartProtectionView.ts','src/bridge/controllerPersona.ts','src/bridge/controllerShortcutRules.ts','src/bridge/inputContracts.ts','src/radial/testingState.ts','src/radial/availability.ts','src/components/ControllerChannelStatus.vue','src/bridge/controllerFeatureStatus.ts','src/views/ButtonMappingView.vue'],
 
 
       {args:['{outDir}'],resultFiles:['virtual-output-status-report.json'],timeoutMs:60000}),
@@ -2422,10 +2431,10 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
       "tools/gyro_game_haptics_selftest.ts", ["package.json", "src/bridge/ipc.ts", "src/bridge/powerLifecycleState.ts", "src/gyroSimulation/haptics.ts", "tsconfig.json"], {
 
 
-        completionContract: {schemaVersion:1,rules:[{line:'Game haptics selftest: 10/10 passed'}]},
+        completionContract: {schemaVersion:1,rules:[{line:'Game haptics selftest: 11/11 passed'}]},
 
 
-        boundary: 'Ten GameHaptics cases using injected native, browser actuator and power ports. Does not prove GyroSimulationWindow SFC exit or downstream physical neutrality; no device, App/Host/Steam or OS sleep.',
+        boundary: 'Eleven GameHaptics cases using injected native, browser actuator and power ports. Does not prove GyroSimulationWindow SFC exit or downstream physical neutrality; no device, App/Host/Steam or OS sleep.',
 
 
       }),
@@ -2453,8 +2462,8 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
        boundary:'Actual native capability descriptor and generated shared model alias join with inert identity ports; positive all-alias replay and selected range/model negative mutations. Module bytes/container/public ABI and actual package/deploy sidecar copies in owned fixture roots only, no VM/module load/driver/OS hardware acceptance. Existing scheduler and inactive core/UV retained; cache unproven and explicit run only.'}),
 
     make('performance.dormant-cpu-capability', 'performance', 'Inactive CCD/UV bridge guards and compiled native pure functions with fake services', 'node',
-      'tools/retired_power_pages_selftest.mjs', ['package.json', 'src/bridge/cpuctl.ts', 'src/components/UndervoltCard.vue', 'src/bridge/legacyCpuFeaturePolicy.ts', 'src/bridge/cpuCapabilityPolicy.generated.ts', 'src/bridge/autostart.ts', 'src/bridge/residentNavigation.ts', 'src/App.vue', 'native/main.cpp'],
-      {args:['--evidence-dir','{outDir}','--scope','bridge'],resultFiles:['retired-power-pages-test.json'],artifactInputs:[process.execPath,'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat','C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe',...['typescript/lib/typescript.js','typescript/package.json','esbuild/lib/main.js','esbuild/package.json','@esbuild/win32-x64/esbuild.exe','@esbuild/win32-x64/package.json'].map(file=>_repoRoot+'/node_modules/'+file),...cpuVoltageRuntimeInputs(_repoRoot,identityOnly,selectedIds)],
+      'tools/retired_power_pages_selftest.mjs', ['package.json', 'tools/fixtures/hwinfo_fixture_output.mjs','tools/boot_modes_fixture/harness.mjs','tools/fixtures/monitor_workspace_msvc.mjs', 'src/bridge/cpuctl.ts', 'src/components/UndervoltCard.vue', 'src/bridge/undervoltRuntime.ts', 'src/bridge/legacyCpuFeaturePolicy.ts', 'src/bridge/cpuCapabilityPolicy.generated.ts', 'src/bridge/autostart.ts', 'src/bridge/residentNavigation.ts', 'src/App.vue', 'native/main.cpp'],
+      {args:['--evidence-dir','{outDir}','--scope','bridge'],resultFiles:['retired-power-pages-test.json'],artifactInputs:[process.execPath,...cpuVoltageRuntimeInputs(_repoRoot,identityOnly,selectedIds)],
        completionContract:{schemaVersion:1,rules:[{line:'Legacy CPU inactive selftest: PASS'}]},
        boundary:'Original inactive/test-only-active bridge, compiled actual UndervoltCard setup/template, startup guards and extracted CCD pure/lifecycle functions. Selected Vue/compiler runtime inputs are bound; Slider import is inert. Router runtime, real DOM/viewport/gamepad and OS/header/compiler transitive closure remain unproven in bridge scope. No product affinity/device/config write; original 30000ms limit and minimum unchanged.'}),
 
@@ -2485,7 +2494,9 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
     make('performance.ownership-chain', 'performance', 'Global/dedicated auto/manual ownership, wake selection and resident recovery', 'node',
 
 
-      'tools/performance_manual_idle_selftest.mjs', performanceOwnershipInputs, {args:['{outDir}'],resultFiles:['performance-ownership.json']}),
+      'tools/performance_manual_idle_selftest.mjs', [...performanceOwnershipInputs,
+        'tools/ymcc_sim/global/runner.mjs', 'tools/boot_modes_fixture/harness.mjs', 'tools/ymcc_sim/global/release-host-environment.mjs',
+      ], {args:['{outDir}'],resultFiles:['performance-ownership.json']}),
 
 
     make('performance.entry-parity', 'performance', 'Actual Vue/Decky controls converge on one owner and identical CPU/TDP calls', 'node',

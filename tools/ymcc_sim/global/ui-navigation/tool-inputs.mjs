@@ -56,12 +56,50 @@ export function resolveUiToolPackage({name,repoRoot=UI_REPO_ROOT,manifestPath=pr
  const row=admittedTool(selected,canonicalTools(selected),entry);
  need(row,'UI_TOOL_PACKAGE_ENTRY_UNDECLARED:'+name);return entry;
 }
-export function verifyDeclaredFile(row){need(fs.existsSync(row.path)&&fs.lstatSync(row.path).isFile()&&!fs.lstatSync(row.path).isSymbolicLink()&&hash(row.path)===row.sha256,'UI_TOOL_FILE_CHANGED:'+row.path);return true;}
+function fileState(row){
+ const stat=fs.lstatSync(row.path,{throwIfNoEntry:false});
+ if(!stat)return 'missing';
+ if(!stat.isFile()||stat.isSymbolicLink())return 'invalid';
+ return hash(row.path)===row.sha256?'matched':'changed';
+}
+export function verifyDeclaredFile(row){need(fileState(row)==='matched','UI_TOOL_FILE_CHANGED:'+row.path);return true;}
 function walk(dir){need(fs.lstatSync(dir).isDirectory()&&!fs.lstatSync(dir).isSymbolicLink(),'UI_TOOL_DIRECTORY_INVALID:'+dir);const files=[];for(const e of fs.readdirSync(dir,{withFileTypes:true})){const p=path.join(dir,e.name);need(!e.isSymbolicLink(),'UI_TOOL_REPARSE_MEMBER:'+p);if(e.isDirectory())files.push(...walk(p));else{need(e.isFile(),'UI_TOOL_NONFILE_MEMBER:'+p);files.push(p);}}return files;}
+function checkDirectory(dir,files){
+ const observed=walk(dir.path).map(key).sort();
+ const expected=files.filter(x=>inside(dir.path,x.path)).map(x=>key(x.path)).sort();
+ need(observed.length===expected.length&&observed.every((p,i)=>p===expected[i]),'UI_TOOL_DIRECTORY_MEMBERSHIP_CHANGED:'+dir.path);
+ return {path:dir.path,files:observed.length};
+}
 export function verifyUiToolDeclaration(declaration){
  const {files,directories,byPath}=declaration;for(const row of files)verifyDeclaredFile(row);
- const membership=[];for(const dir of directories){const observed=walk(dir.path).map(key).sort(),expected=files.filter(x=>inside(dir.path,x.path)).map(x=>key(x.path)).sort();need(observed.length===expected.length&&observed.every((p,i)=>p===expected[i]),'UI_TOOL_DIRECTORY_MEMBERSHIP_CHANGED:'+dir.path);membership.push({path:dir.path,files:observed.length});}
+ const membership=directories.map(dir=>checkDirectory(dir,files));
  need(byPath.size===files.length,'UI_TOOL_DECLARATION_INCOMPLETE');return {verifiedFiles:files.length,membership,manifestSha256:declaration.manifestSha256};
+}
+// Inspect all declared inputs only on explicit request. This is not a run receipt.
+export function diagnoseUiTools(declaration){
+ const {files,directories,manifestSha256}=declaration;
+ const totals={matched:0,missing:0,changed:0,invalid:0,unreadable:0};
+ const groups=new Map(),directoryIssues=[];
+ let failedDirectories=0;
+ for(const row of files){
+  const role=row.roles?.[0]??'other';
+  if(!groups.has(role))groups.set(role,{role,matched:0,missing:0,changed:0,invalid:0,unreadable:0,examples:[]});
+  const group=groups.get(role);
+  let state;
+  try{state=fileState(row);}catch{state='unreadable';}
+  totals[state]++;group[state]++;
+  if(state!=='matched'&&!group.examples.some(e=>e.state===state))group.examples.push({state,path:row.path});
+ }
+ for(const dir of directories){
+  try{checkDirectory(dir,files);}
+  catch(error){
+   failedDirectories++;
+   if(directoryIssues.length<5)directoryIssues.push({path:dir.path,reason:error.code??error.message.split(':')[0]});
+  }
+ }
+ return {diagnosticOnly:true,manifestSha256,files:files.length,totals,groups:[...groups.values()],
+  directories:directories.length,failedDirectories,directoryIssues,
+  drift:totals.matched!==files.length||failedDirectories!==0};
 }
 function sourceHashes(declaration){const rows={};for(const relative of declaration.manifest.sourceMembers){const p=path.join(declaration.repoRoot,relative);need(fs.existsSync(p)&&fs.statSync(p).isFile(),'UI_TOOL_FORMAL_SOURCE_MISSING:'+relative);rows[relative]=hash(p);}return rows;}
 function writeNew(p,value){fs.writeFileSync(p,JSON.stringify(value,null,2)+'\n',{flag:'wx'});}
@@ -94,11 +132,22 @@ export function verifyUiNodeAndCjs(declaration,requireCache){
 }
 export function checkUiBrowserTerminal(declaration,browserProcess,terminal){need(browserProcess.pid>0&&key(browserProcess.spawnfile)===key(declaration.executables.edge)&&terminal.exitCode===0&&terminal.signal===null,'UI_TOOL_BROWSER_TERMINAL_OR_EXECUTABLE_MISMATCH');verifyDeclaredFile(declaration.byPath.get(key(declaration.executables.edge)));return {pid:browserProcess.pid,path:browserProcess.spawnfile,exitCode:terminal.exitCode,signal:terminal.signal,ownedHeadlessBrowser:true};}
 function parseArgs(argv){const o={};for(let i=0;i<argv.length;i+=2){need(argv[i]?.startsWith('--')&&typeof argv[i+1]==='string','UI_TOOL_CLI_ARGUMENTS');const k=argv[i].slice(2);need(!Object.hasOwn(o,k),'UI_TOOL_DUPLICATE_ARGUMENT');o[k]=argv[i+1];}return o;}
-if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+const invokedDirectly=process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url);
+if(invokedDirectly&&process.argv[2]==='--diagnose'){
+ need(process.argv.length===3,'UI_TOOL_CLI_ARGUMENTS');
+ const report=diagnoseUiTools(loadUiToolDeclaration());
+ console.log(JSON.stringify(report,null,2));
+ if(report.drift)process.exitCode=2;
+}else if(invokedDirectly){
  let output=null;try{
   const args=parseArgs(process.argv.slice(2));need(['pre','post'].includes(args.phase)&&path.isAbsolute(args['evidence-dir']??'')&&path.isAbsolute(args['repo-root']??''),'UI_TOOL_CLI_SCOPE');
-  output=path.join(args['evidence-dir'],'tool-'+(args.phase==='pre'?'preflight':'postflight')+'.json');
-  const d=loadUiToolDeclaration({repoRoot:args['repo-root'],manifestPath:args.manifest??DEFAULT_MANIFEST});need(!inside(d.repoRoot,args['evidence-dir']),'UI_TOOL_EVIDENCE_OUTSIDE_REPO_REQUIRED');
+  const evidence=path.resolve(args['evidence-dir']),workspace=path.resolve('G:/YeManCC-Work');
+  need(process.platform==='win32'&&key(evidence)!==key(workspace)&&inside(workspace,evidence),'UI_TOOL_WORKSPACE_REQUIRED');
+  need(!inside(UI_REPO_ROOT,evidence)&&!inside(args['repo-root'],evidence),'UI_TOOL_EVIDENCE_OUTSIDE_REPO_REQUIRED');
+  need(fs.lstatSync(evidence).isDirectory()&&key(fs.realpathSync.native(evidence))===key(evidence),'UI_TOOL_EVIDENCE_REDIRECTED');
+  // A rejected destination must not receive even a failure receipt.
+  output=path.join(evidence,'tool-'+(args.phase==='pre'?'preflight':'postflight')+'.json');
+  const d=loadUiToolDeclaration({repoRoot:args['repo-root'],manifestPath:args.manifest??DEFAULT_MANIFEST});
   need(key(process.execPath)===key(d.executables.node)&&key(args['powershell-path']??'')===key(d.executables.powershell),'UI_TOOL_ACTUAL_EXECUTABLE_MISMATCH');
   const result=verifyUiToolDeclaration(d);const report={schemaVersion:1,status:'PASS',phase:args.phase,...result,node:{path:process.execPath,pid:process.pid},powershell:args['powershell-path'],sourceHashes:sourceHashes(d),nativeOrBrowserBehaviorAcceptance:false};writeNew(output,report);console.log(JSON.stringify({status:'PASS',phase:args.phase,verifiedFiles:result.verifiedFiles}));
  }catch(error){if(output&&!fs.existsSync(output))writeNew(output,{schemaVersion:1,status:'FAIL',error:error.message});console.error(error.stack);process.exitCode=2;}

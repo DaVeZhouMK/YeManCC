@@ -75,6 +75,44 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+function Resolve-SleepOutputDirectory([string]$Value) {
+  $root = 'G:\YeManCC-Work'
+  $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Value)
+  if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'SLEEP_OUTPUT_OUTSIDE_WORKSPACE' }
+  if ($env:YMCC_SIM_MANAGED_RUN -and $full -ine $env:YMCC_SIM_MANAGED_RUN -and
+      !$full.StartsWith($env:YMCC_SIM_MANAGED_RUN + '\',[StringComparison]::OrdinalIgnoreCase)) { throw 'FIXTURE_STORAGE_OUTPUT_ESCAPE' }
+  $cursor = $root
+  foreach ($part in (@('') + ($full.Substring($root.Length + 1) -split '[\\/]'))) {
+    if ($part -match '[<>:"|?*\x00-\x1f]|[. ]$|^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$) *(?:\.|$)') { throw 'SLEEP_OUTPUT_INVALID_PATH' }
+    if ($part) { $cursor = Join-Path $cursor $part }
+    try { $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { continue }
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'SLEEP_OUTPUT_REDIRECTED' }
+  }
+  return $full
+}
+
+function New-SleepTemporaryToken {
+  $parent = Resolve-SleepOutputDirectory $(if($env:YMCC_SIM_MANAGED_RUN){$env:TEMP}else{'G:\YeManCC-Work\Temp'})
+  $file = Join-Path $parent ('ymcc-sleep-' + [guid]::NewGuid().ToString('N') + '.session')
+  $token = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+  $bytes = [Text.Encoding]::ASCII.GetBytes($token)
+  $stream = [IO.File]::Open($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try { try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() } }
+  catch { [IO.File]::Delete($file); throw }
+  return @{Path = $file; Token = $token}
+}
+
+function Remove-SleepTemporaryToken($Owner) {
+  if (-not $Owner) { return }
+  $parent = Resolve-SleepOutputDirectory $(if($env:YMCC_SIM_MANAGED_RUN){$env:TEMP}else{'G:\YeManCC-Work\Temp'})
+  if ([IO.Path]::GetDirectoryName($Owner.Path) -ne $parent -or [IO.Path]::GetFileName($Owner.Path) -cnotmatch '^ymcc-sleep-[0-9a-f]{32}\.session$') { throw 'SLEEP_TOKEN_PATH_CHANGED' }
+  $item = Get-Item -LiteralPath $Owner.Path -Force -ErrorAction SilentlyContinue
+  if (-not $item) { return }
+  if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -ne 64 -or [IO.File]::ReadAllText($Owner.Path) -cne $Owner.Token) { throw 'SLEEP_TOKEN_CHANGED' }
+  [IO.File]::Delete($Owner.Path)
+}
+
 if($Mode -ne 'sleeptypes' -and ($PSBoundParameters.ContainsKey('TypingScope') -or $PSBoundParameters.ContainsKey('S3EvidencePath') -or $PSBoundParameters.ContainsKey('S3EvidenceSha256'))){throw 'TYPING_INPUTS_REQUIRE_SLEEPTYPES_MODE'}
 # Explicit software composition stays before the legacy simulator/Host setup.
 if($Mode -ne 'command-pending' -and ($PSBoundParameters.ContainsKey('CommandPendingCase') -or $PSBoundParameters.ContainsKey('CommandPendingReuse') -or $PSBoundParameters.ContainsKey('PrepareOnly'))){throw 'COMMAND_PENDING_INPUTS_REQUIRE_COMMAND_PENDING_MODE'}
@@ -91,7 +129,7 @@ if($Mode -eq 'command-pending'){
   $commandPython=[string]$commandToolchain.pythonExecutable
   if(-not [IO.Path]::IsPathRooted($commandPython) -or -not (Test-Path -LiteralPath $commandPython -PathType Leaf)){throw 'COMMAND_PENDING_CONFIGURED_PYTHON_MISSING'}
   $commandEntry=Join-Path $commandRepoRoot 'tools\steam_original_recovery_dual_route_selftest.py'
-  $commandOut=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir)
+  $commandOut=Resolve-SleepOutputDirectory $EvidenceDir
   $commandArgs=@($commandEntry,'--repo',$commandRepoRoot,'--out',$commandOut,'--scope','startup-pair','--command-pending-only','--command-pending-case',$CommandPendingCase)
   if($PrepareOnly){$commandArgs+='--prepare-only'}
   if(-not [string]::IsNullOrWhiteSpace($CommandPendingReuse)){$commandArgs+=@('--command-pending-reuse',$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CommandPendingReuse))}
@@ -107,7 +145,9 @@ $D = Get-SimDefaults
 if (-not $HostExe) { $HostExe = $D.hostExe }
 if (-not $SessionTokenPath) { $SessionTokenPath = $D.sessionTokenPath }
 if (-not $InstallExe) { $InstallExe = $D.appExe }
-if (-not $EvidenceDir) { $EvidenceDir = $D.evidenceDir }
+if (-not $EvidenceDir) { $EvidenceDir = 'G:\YeManCC-Work\Testing\YMCC\Evidence\SleepSimulator' }
+$EvidenceDir = Resolve-SleepOutputDirectory $EvidenceDir
+if ($SandboxDir) { $SandboxDir = Resolve-SleepOutputDirectory $SandboxDir }
 if (-not (Test-Path -LiteralPath $EvidenceDir)) { New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null }
 
 $script:Run = New-SimRun -Domain 'sleep' -Mode $Mode -ModeKind $(if ($Mode -eq 'live') { 'live-app-injection' } elseif ($Mode -eq 'selfcheck' -or $Mode -eq 'sleeptypes') { 'none' } else { 'offline-injection' }) -ToolPath $PSCommandPath -Seed 204
@@ -128,7 +168,7 @@ $script:Base = "http://127.0.0.1:$Port"
 $script:Token = $null
 $script:HostProc = $null
 $script:StartedByUs = $false
-$script:TempTokenFile = $null
+$script:TempTokenOwner = $null
 $script:HostIdentity = $null
 $script:MockFlag = $null
 $script:HostMode = $null
@@ -279,9 +319,9 @@ function Start-SandboxHost {
   if ($script:HostIdentity.mockFlagPresent) {
     Write-Host 'NOTE: lane 内仍留有 mock-handshake.flag —— 自 2026-09-23 起该文件不再开启 mock（只有 --mock-handshake 开关才有效）。' -ForegroundColor DarkGray
   }
-  $script:TempTokenFile = Join-Path ([System.IO.Path]::GetTempPath()) ("YeManFanHost-sleepsim-{0}.session" -f $PID)
-  $script:Token = New-SimFanSessionToken $script:TempTokenFile
-  $launchArgs = @('--port', "$Port", '--protocol-version', '2', '--session-token-file', $script:TempTokenFile, '--mock-handshake')
+  $script:TempTokenOwner = New-SleepTemporaryToken
+  $script:Token = $script:TempTokenOwner.Token
+  $launchArgs = @('--port', "$Port", '--protocol-version', '2', '--session-token-file', ('"' + $script:TempTokenOwner.Path + '"'), '--mock-handshake')
   $proc = Start-Process -FilePath $HostExe -ArgumentList $launchArgs -PassThru -WindowStyle Hidden
   $script:HostProc = $proc
   $script:StartedByUs = $true
@@ -309,9 +349,12 @@ function Start-SandboxHost {
 function Ensure-PersistentSandboxHost {
   # 开关模式（quick/switch）用：稳定令牌 + 默认沙箱端口，宿主跨命令常驻，便于反复翻转开关。
   if (-not $SandboxDir) { $SandboxDir = Join-Path $EvidenceDir 'sandbox' }
+  $SandboxDir = Resolve-SleepOutputDirectory $SandboxDir
   if (-not (Test-Path -LiteralPath $SandboxDir)) { New-Item -ItemType Directory -Force -Path $SandboxDir | Out-Null }
   $tokenFile = Join-Path $SandboxDir 'YeManFanHost.session'
-  if (Test-Path -LiteralPath $tokenFile) {
+  $existingToken = Get-Item -LiteralPath $tokenFile -Force -ErrorAction SilentlyContinue
+  if ($existingToken) {
+    if ($existingToken.PSIsContainer -or ($existingToken.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'SLEEP_SANDBOX_TOKEN_REDIRECTED' }
     $script:Token = (Get-Content -LiteralPath $tokenFile -Raw -Encoding UTF8).Trim()
   } else {
     $script:Token = New-SimFanSessionToken $tokenFile
@@ -329,7 +372,7 @@ function Ensure-PersistentSandboxHost {
     Write-Host ("复用已运行的沙箱宿主：{0}（模拟开关跨命令保持状态）" -f $script:Base)
     return
   }
-  $persistArgs = @('--port', "$Port", '--protocol-version', '2', '--session-token-file', $tokenFile, '--mock-handshake')
+  $persistArgs = @('--port', "$Port", '--protocol-version', '2', '--session-token-file', ('"' + $tokenFile + '"'), '--mock-handshake')
   $proc = Start-Process -FilePath $HostExe -ArgumentList $persistArgs -PassThru -WindowStyle Hidden
   $script:HostProc = $proc
   $script:StartedByUs = $true
@@ -1114,6 +1157,7 @@ catch {
   Add-SimEvent -Run $script:Run -Kind 'exception' -Detail $_.Exception.Message
 }
 finally {
+  try {
   if ($Mode -eq 'live' -and $script:ScriptStartedApp -and -not $KeepAppOpen -and -not $SimulateRun) {
     $still = @(Get-SimProcessesByRole 'App')
     $mine = @()
@@ -1149,7 +1193,7 @@ finally {
   $script:Run.changeCallCount = $script:ChangeCallCount
   $code = Complete-SimRun -Run $script:Run -EvidenceDir $EvidenceDir -Prefix 'sleep-sim'
   $evidenceWritten = $true
-  if ($script:TempTokenFile -and (Test-Path -LiteralPath $script:TempTokenFile)) { Remove-Item -LiteralPath $script:TempTokenFile -Force -ErrorAction SilentlyContinue }
   exit $code
+  } finally { Remove-SleepTemporaryToken $script:TempTokenOwner }
 }
 exit 3

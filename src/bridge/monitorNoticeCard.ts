@@ -1,4 +1,4 @@
-import { confirmedNoticeRange } from './monitorShortcutNotice';
+import { confirmedNoticeRange, type NoticeRange } from './monitorShortcutNotice';
 import type { ShortcutActionFeedback } from './shortcutActionFeedback';
 import '../styles/monitorShortcutNotice.css';
 
@@ -9,6 +9,31 @@ const icons = {
   saved: 'M5 3h12l3 3v15H4V3zM8 3v6h8V3M8 21v-7h8v7',
   pending: 'M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',
 };
+
+function updateNoticeTrack(track: HTMLElement, label: string, range: NoticeRange) {
+  track.setAttribute('aria-valuemin', String(range.min));
+  track.setAttribute('aria-valuemax', String(range.max));
+  track.setAttribute('aria-valuenow', String(range.value));
+  track.setAttribute('aria-valuetext', label);
+  const bar = track.firstElementChild as HTMLElement;
+  bar.style.transform = 'scaleX(' + (range.value - range.min) / (range.max - range.min) + ')';
+}
+
+export function updateMonitorNoticeSlider(card: HTMLElement, feedback: ShortcutActionFeedback): boolean {
+  if (card.dataset.sliderAction !== feedback.actionId) return false;
+  const range = confirmedNoticeRange(feedback);
+  const title = card.querySelector('.shortcut-notice-title');
+  const result = card.querySelector('.shortcut-notice-result');
+  const track = card.querySelector<HTMLElement>('.shortcut-notice-track');
+  if (!range || !track || !result || title?.textContent !== feedback.title) return false;
+  const label = feedback.value!.text;
+  if (result.textContent !== label) {
+    result.textContent = label;
+    card.setAttribute('aria-label', feedback.title + '，' + label);
+  }
+  updateNoticeTrack(track, label, range);
+  return true;
+}
 
 export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacity: number): HTMLElement {
   if(feedback.actionId==='monitor.mouseMode'){
@@ -22,15 +47,20 @@ export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacit
   }
   const range = confirmedNoticeRange(feedback);
   const compact = feedback.actionId === 'monitor.template' && feedback.state === 'applied';
-  const label = feedback.actionId === 'display.frameRateControl' && feedback.value?.number === 0 ? '不限' : feedback.value?.text ?? '';
+  const label = feedback.value?.text ?? '';
   const status = feedback.actionId === 'app.updateReady' ? '下载完成' : labels[feedback.state];
-  const result = feedback.state === 'applied' ? label || status : status;
+  const result = feedback.state === 'applied'
+    ? feedback.actionId === 'display.frameRateControl' ? '已下发' : label || status
+    : status;
   const detail = range || compact ? '' : feedback.message;
 
   const card = document.createElement('div');
   card.className = 'shortcut-notice';
   if (compact) card.classList.add('shortcut-notice--compact');
-  if (range) card.classList.add('shortcut-notice--adjust');
+  if (range) {
+    card.classList.add('shortcut-notice--adjust');
+    card.dataset.sliderAction = feedback.actionId;
+  }
   if (feedback.state !== 'applied') card.classList.add('shortcut-notice--attention');
   card.style.setProperty('--notice-opacity', String(opacity));
   card.setAttribute('role', 'status');
@@ -62,13 +92,8 @@ export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacit
     track.className = 'shortcut-notice-track';
     track.setAttribute('role', 'progressbar');
     track.setAttribute('aria-label', feedback.title);
-    track.setAttribute('aria-valuemin', String(range.min));
-    track.setAttribute('aria-valuemax', String(range.max));
-    track.setAttribute('aria-valuenow', String(range.value));
-    track.setAttribute('aria-valuetext', label);
-    const bar = document.createElement('i');
-    bar.style.width = `${(range.value - range.min) / (range.max - range.min) * 100}%`;
-    track.append(bar);
+    track.append(document.createElement('i'));
+    updateNoticeTrack(track, label, range);
     card.append(track);
   } else if (detail) {
     const message = document.createElement('p');

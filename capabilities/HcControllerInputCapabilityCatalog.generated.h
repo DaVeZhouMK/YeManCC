@@ -3,11 +3,12 @@
 #include <array>
 #include <string_view>
 namespace ymcc::capabilities::controller {
-enum class InputKind { None, XInput, MsiDInput };
+enum class InputKind { None, XInput, MsiDInput, Neptune };
 struct InputDescriptor { std::string_view capabilityId, origin; InputKind kind; std::array<std::string_view,2> sourceAliases; bool requiresConnectedMask, standardFrameConsumer; };
-inline constexpr std::string_view inputCatalogSha256 = "f7a85ab5634f71ae8d4e079d6f4cd1f42944265274ee4149bcd984f500a734a2";
-inline constexpr std::array<InputDescriptor, 2> inputProviders = {{
+inline constexpr std::string_view inputCatalogSha256 = "a1fde1a457ff217db28ef26336b6c1084ed20f29b03c66aa3d4e4f6d322d96e3";
+inline constexpr std::array<InputDescriptor, 3> inputProviders = {{
     {"controller.input.xinput.standard", "existing-native-canonical-XInput-consumer", InputKind::XInput, {"xinput", "xinput-any-connected"}, true, true},
     {"controller.input.msi-dinput.standard", "existing-reviewed-native-MSI-DInput-consumer", InputKind::MsiDInput, {"msi-dinput", ""}, false, true},
+    {"controller.input.neptune.standard", "valve-neptune-physical-hid", InputKind::Neptune, {"neptune-hid", ""}, false, true},
  }};
 } // namespace ymcc::capabilities::controller

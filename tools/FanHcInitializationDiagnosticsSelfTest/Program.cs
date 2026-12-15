@@ -84,7 +84,10 @@ var stages = new[] { "validation", "assembly.load", "assembly.configure", "mothe
     "device.get-current", "device.construct", "device.initialize", "device.identity" };
 var source = File.ReadAllText(sourcePath);
 var methodStart = source.IndexOf("    private void LoadAssemblyAndFactory()", StringComparison.Ordinal);
-var methodEnd = source.IndexOf("    /**", methodStart, StringComparison.Ordinal);
+// Stop at the class-level method close, not the next documentation comment:
+// adjacent factory helpers have independent diagnostic stages.
+var methodEnd = source.IndexOf("\n    }", methodStart, StringComparison.Ordinal);
+if (methodEnd <= methodStart) throw new InvalidOperationException("Missing LoadAssemblyAndFactory boundary");
 var loadMethod = source[methodStart..methodEnd];
 var actualStages = Regex.Matches(loadMethod, "RunHcInitializationStage\\(\"([^\"]+)\"")
     .Select(match => match.Groups[1].Value).ToArray();
@@ -160,6 +163,8 @@ internal static class SoftwareOnlySecrets
 }
 internal static class SoftwareFactoryFixture
 {
+    // Keep the synthetic caller frame observable even under full optimization.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     static SoftwareFactoryFixture() => ThrowExpectedRange();
     public static void Trigger() { }
     [MethodImpl(MethodImplOptions.NoInlining)]

@@ -16,8 +16,8 @@ import { subscribeMonitorGameLogo } from '@/bridge/monitorGameLogo';
 import MonitorCrosshair from './MonitorCrosshair.vue';
 import { prepareHudUnderlayFile } from '@/bridge/monitorHudUnderlayImport';
 import { pickNativeHudUnderlayFile } from '@/bridge/monitorHudUnderlayPicker';
-import { isNativeRuntime } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { invoke, isNativeRuntime, on } from '@/bridge/ipc';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { nearestSpatialTarget } from '@/gamepad/spatial';
@@ -25,6 +25,7 @@ import { GAMEPAD_MAPPING_APPEARANCES, GAMEPAD_MAPPING_SCALE, HUD_DEFAULT_TEMPLAT
 import { readMonitorOutputPreferences, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
 import { monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
 import { captureRtssOverlayPower, setRtssZoom } from '@/bridge/yeman';
+import { readPersistedMonitorOutput } from '@/bridge/settingsRepository';
 import { subscribeMonitorSnapshot, subscribeMonitorTdpState, type MonitorSnapshotView, type TdpRuntimeSnapshot } from '@/bridge/monitorData';
 import type { AppliedMonitorOutput } from '@/bridge/monitorOutputCoordinator';
 import { createMonitorLiveEdits, type MonitorEditConfirmation } from '@/bridge/monitorLiveEdits';
@@ -36,6 +37,217 @@ const prefs = reactive(normalizeMonitorOutput());
 const loading = ref(true), editBusy = ref(false), outputChoiceBusy = ref(false), status = ref('读取监控配置…'), failed = ref(false);
 const templateSwitching=ref(false);
 const busy = computed(() => editBusy.value || outputChoiceBusy.value || templateSwitching.value);
+const pollingOptions = [
+  {value:'slow',label:'慢 · 3000 ms',ms:3000}, {value:'medium',label:'中 · 1000 ms',ms:1000}, {value:'fast',label:'快 · 500 ms',ms:500},
+] as const;
+type PollPreset = typeof pollingOptions[number]['value'];
+type HwSettings = { preset: PollPreset|'custom'; sensorSaving: boolean|null; sensorSavingAvailable: boolean; sensorCheckNeeded?: boolean; globalMs:number; runtimePeriodMs:number; monitorInputsConfirmed?: boolean };
+const hwSettings = ref<HwSettings>();
+const hwReadError = '未能读取 HWiNFO 设置。';
+const hwPending = ref(false), hwProbing = ref(false), hwFeedback = ref('');
+const hwSavingAvailable = computed(() => hwSettings.value?.sensorSavingAvailable===true);
+function confirmedHwSaving(state?:HwSettings): boolean|null {
+  if (state?.sensorSavingAvailable!==true || state.sensorCheckNeeded) return null;
+  if (!Number.isInteger(state.runtimePeriodMs) || state.runtimePeriodMs <= 0 || state.runtimePeriodMs !== state.globalMs) return null;
+  return typeof state.sensorSaving === 'boolean' ? state.sensorSaving : null;
+}
+const hwSaving = computed(() => confirmedHwSaving(hwSettings.value));
+const hwPeriodOverride = computed(() => {
+  const state = hwSettings.value;
+  if (!state) return '未读取';
+  if (!Number.isSafeInteger(state.runtimePeriodMs) || state.runtimePeriodMs <= 0) return '未确认';
+  if (state.runtimePeriodMs !== state.globalMs) return `运行中 · ${state.runtimePeriodMs} ms`;
+  return state.preset === 'custom' ? '当前配置' : '';
+});
+const hwOptions = computed(() => hwPeriodOverride.value
+  ? [{value:'custom',label:hwPeriodOverride.value,disabled:true}, ...pollingOptions] : [...pollingOptions]);
+// INI input drift is separate from the live sensor saving switch.
+const hwMonitorInputDrift = computed(() => {
+  const state = hwSettings.value;
+  return !!state && state.runtimePeriodMs > 0 && 'monitorInputsConfirmed' in state && state.monitorInputsConfirmed !== true;
+});
+const retryHwPreset = computed(() => !!hwFeedback.value || hwMonitorInputDrift.value || (!!hwSettings.value && hwSettings.value.runtimePeriodMs !== hwSettings.value.globalMs));
+let hwEpoch = 0;
+let hwPassiveReadEpoch: number | undefined;
+let offHwInfoHealth: (() => void) | undefined;
+let offHwInfoPower: (() => void) | undefined;
+let hwRecoveryReadPending = false;
+
+function hwPowerScope(power = getSharedPowerLifecycle()) {
+  return power?.scopeReadbackPending ? undefined : sharedPowerOperationKey(power);
+}
+
+const outputPanel = ref<HTMLElement|null>(null);
+let hwFocus: { button: HTMLElement; scope: string } | undefined;
+watch(hwPending, async pending => {
+  if (pending) {
+    const button = document.activeElement;
+    const scope = hwPowerScope();
+    hwFocus = scope && button instanceof HTMLElement && outputPanel.value?.contains(button) &&
+      button.matches('.monitor-hw-actions button, .monitor-hw-settings button') ? { button, scope } : undefined;
+    return;
+  }
+  const prior = hwFocus;
+  hwFocus = undefined;
+  if (!prior) return;
+  await nextTick();
+  if (!active || hwPending.value || prior.scope !== hwPowerScope() || document.activeElement !== document.body) return;
+  const target = outputPanel.value?.contains(prior.button) && !prior.button.matches(':disabled') ? prior.button :
+    outputPanel.value?.querySelector<HTMLElement>('.monitor-hw-saving button, .monitor-hw-actions button:last-child');
+  if (target && isControlAvailable(target) && gamepadTargetInCurrentLayer(target)) focusGamepadElement(target);
+});
+
+function clearHwSettingsConfirmation() {
+  if (hwSettings.value) {
+    hwSettings.value = { ...hwSettings.value, runtimePeriodMs: 0, sensorSaving: null, sensorCheckNeeded: true, monitorInputsConfirmed: false };
+  }
+}
+
+function invalidateHwSettings() {
+  ++hwEpoch;
+  clearHwSettingsConfirmation();
+}
+
+function readHwSettingsAfterRecovery() {
+  if (hwRecoveryReadPending && !hwPending.value) void readHwSettings();
+}
+
+function observeHwInfoHealth() {
+  if (!props.overviewOnly || props.previewOnly || !isNativeRuntime || offHwInfoHealth) return;
+  let scope = hwPowerScope();
+  offHwInfoPower = onSharedPowerLifecycle(power => {
+    const next = hwPowerScope(power);
+    if (!active || next === scope) return;
+    scope = next;
+    invalidateHwSettings();
+    hwFeedback.value = '';
+    hwRecoveryReadPending = next !== undefined;
+    readHwSettingsAfterRecovery();
+  }, {observeNotificationSequence: true, observeSuspendSerial: true});
+  offHwInfoHealth = on<{healthy?: unknown; powerScope?: unknown; powerPublicationRevision?: unknown}>('monitor.hwinfo.healthChanged', notice => {
+    if (!active || typeof notice?.healthy !== 'boolean') return;
+    const power = getSharedPowerLifecycle();
+    const permit = captureSharedPowerPublicationPermit(() => power);
+    if (!permit) return;
+    const submittedScope = notice.powerScope;
+    const revision = notice.powerPublicationRevision;
+    const {powerScope, powerPublicationRevision} = permit.wire;
+    if (!Array.isArray(submittedScope) || submittedScope.length !== powerScope.length ||
+        !powerScope.every((part, index) => part === submittedScope[index]) ||
+        typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 || revision > powerPublicationRevision) return;
+    if (power?.publicationAdmissionReused || revision < powerPublicationRevision) {
+      // The notification may refer to an earlier admission. Verify the current producer.
+      hwRecoveryReadPending = true;
+      readHwSettingsAfterRecovery();
+      return;
+    }
+    // A reply started before the health edge may describe a retired producer.
+    invalidateHwSettings();
+    hwRecoveryReadPending = notice.healthy;
+    readHwSettingsAfterRecovery();
+  });
+}
+
+function retireHwInfoHealth() {
+  hwFocus = undefined;
+  offHwInfoHealth?.();
+  offHwInfoHealth = undefined;
+  offHwInfoPower?.();
+  offHwInfoPower = undefined;
+  hwRecoveryReadPending = false;
+  invalidateHwSettings();
+}
+
+async function readHwSettings(probe = false, afterChange = false) {
+  if (!active || !props.overviewOnly || props.previewOnly || !isNativeRuntime || (hwPending.value && !afterChange)) return;
+  const passive = !probe && !afterChange;
+  // Advisory notices share one trailing read. A definite health or power edge
+  // advances the epoch so a retired request cannot block the current producer.
+  if (passive && hwPassiveReadEpoch === hwEpoch) return;
+  const permit = captureSharedPowerPublicationPermit();
+  const scope = hwPowerScope();
+  if (!permit || !scope || (probe && busy.value)) return;
+  const epoch = ++hwEpoch;
+  if (passive) hwPassiveReadEpoch = epoch;
+  const ownsRead = () => active && epoch === hwEpoch;
+  if (probe) { hwPending.value = true; hwProbing.value = true; hwFeedback.value = ''; }
+  try {
+    // Hold an explicit action through one superseding status read. Never replay a probe or a write.
+    for (let attempt = 0; attempt < (passive ? 1 : 2); ++attempt) {
+      hwRecoveryReadPending = false;
+      const mode = probe && attempt === 0 ? 'probe-settings' : 'status';
+      const state = await invoke<HwSettings>('monitor.hwinfo.manage', {mode, ...permit.wire}, {timeoutMs:8000})
+        .then(value => ({ value, error: undefined }), error => ({ value: undefined, error }));
+      if (!ownsRead()) return;
+      const confirmed = !hwRecoveryReadPending && permit.current() && await confirmSharedPowerPublication(permit).catch(() => false);
+      if (!ownsRead()) return;
+      if (hwRecoveryReadPending && permit.current()) continue;
+      if (!confirmed || !permit.current()) {
+        clearHwSettingsConfirmation();
+        return;
+      }
+      if (!state.value) throw state.error;
+      const settings = state.value;
+      const preset = pollingOptions.find(option => option.value === settings.preset);
+      hwSettings.value = preset && preset.ms !== settings.globalMs ? { ...settings, preset:'custom' } : settings;
+      if (hwFeedback.value === hwReadError) hwFeedback.value = '';
+      return hwSettings.value;
+    }
+  } catch {
+    if (ownsRead() && !hwRecoveryReadPending && permit.current()) { hwSettings.value = undefined; if (!hwFeedback.value) hwFeedback.value = hwReadError; }
+  } finally {
+    if (hwPassiveReadEpoch === epoch) hwPassiveReadEpoch = undefined;
+    if (ownsRead() && !permit.current() && hwPowerScope()) hwRecoveryReadPending = true;
+    if (probe) {
+      hwPending.value = false;
+      hwProbing.value = false;
+    }
+    readHwSettingsAfterRecovery();
+  }
+}
+async function changeHwSettings(change: {pollPreset:PollPreset}|{sensorSaving:boolean}, accepted:()=>void) {
+  if (!active || busy.value || hwPending.value || !hwSettings.value || !isNativeRuntime || props.previewOnly) return;
+  const owner = captureSharedPowerPublicationPermit();
+  if (!owner?.current()) return;
+  const pageEpoch = feedbackEpoch;
+  ++hwEpoch;
+  hwPending.value = true; hwFeedback.value = '';
+  let confirmed = false;
+  let failure: string | undefined;
+  try {
+    // An elevated apply can spend 62 s in the child, followed by the parent's publication check.
+    const result = await invoke<{ok:boolean; configurationConfirmed:boolean; confirmedSensorSaving?:boolean|null; detail:string}>('monitor.hwinfo.manage', {mode:'pollPreset' in change?'apply-preset':'apply-saving', ...change, ...owner.wire}, {timeoutMs:110000});
+    if (!result.ok || !result.configurationConfirmed) throw Error(result.detail);
+    // Older native builds omit this field; an explicit null is not confirmation.
+    if ('sensorSaving' in change && 'confirmedSensorSaving' in result && result.confirmedSensorSaving !== change.sensorSaving)
+      throw Error('节能状态未确认。');
+    confirmed = true;
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (active && !owner.current() && hwPowerScope()) hwRecoveryReadPending = true;
+    const state = active && pageEpoch === feedbackEpoch && owner.current() ? await readHwSettings(false,true) : undefined;
+    hwPending.value = false;
+    readHwSettingsAfterRecovery();
+    if (pageEpoch !== feedbackEpoch) return;
+    if (failure !== undefined && (state || hwFeedback.value === hwReadError) && owner.current() && active) {
+      hwFeedback.value = `HWiNFO 设置未确认：${failure}`;
+    }
+    if (confirmed && owner.current() && active) {
+      const matches = state?.monitorInputsConfirmed===true && ('sensorSaving' in change ? confirmedHwSaving(state) === change.sensorSaving
+        : state.preset === change.pollPreset && state.runtimePeriodMs>0 && state.runtimePeriodMs===state.globalMs);
+      if (matches) accepted();
+      else if (!hwFeedback.value) hwFeedback.value = 'HWiNFO 设置未确认：重新读取的状态与请求不一致。';
+    }
+  }
+}
+function chooseHwPreset(value: string|number, accepted:()=>void) {
+  const preset = pollingOptions.find(option => option.value === value)?.value;
+  if (preset && (retryHwPreset.value || preset !== hwSettings.value?.preset)) void changeHwSettings({pollPreset:preset}, accepted);
+}
+function chooseHwSaving(value: boolean, accepted:()=>void) {
+  if (hwSavingAvailable.value && value !== hwSaving.value) void changeHwSettings({sensorSaving:value}, accepted);
+}
 const applied = ref<AppliedMonitorOutput>('unknown'), ymccAvailable = ref(false);
 const editorElement=ref<HTMLElement|null>(null),editorHeight=ref(0);
 let editorResize:ResizeObserver|null=null,editorFitFrame:number|null=null;
@@ -72,14 +284,30 @@ function choosePreviewSize(value:boolean,event:MouseEvent){
 }
 const liveTdpState = shallowRef<TdpRuntimeSnapshot | null>(null);
 const liveSnapshot = shallowRef<MonitorSnapshotView | null>(null);
-const previewReadings = shallowRef<HudData>(hudFromUniformSnapshot(null));
+const emptyPreviewReadings = hudFromUniformSnapshot(null, Date.now(), null, false);
+const previewReadings = shallowRef<HudData>(emptyPreviewReadings);
 const previewGameLogo = ref('');
 const previewData = computed(() => ({ ...(props.previewOnly ? sample : previewReadings.value), gameLogo: previewGameLogo.value }));
 let offGameLogo: (() => void) | null = null;
+let logoBinding = 0;
+function previewPowerKey(state = getSharedPowerLifecycle()) {
+  if (!isNativeRuntime) return 'browser';
+  return state?.known === true && isUiPowerReady(state) ? sharedPowerOperationKey(state) : undefined;
+}
 function syncGameLogo() {
-  const wanted = active && !props.previewOnly && (prefs.enabled || props.overviewOnly) && prefs.output === 'ymcc' && prefs.ymcc.underlay === 'game-logo';
-  if (wanted && !offGameLogo) offGameLogo = subscribeMonitorGameLogo(image => { previewGameLogo.value = image; });
-  if (!wanted && offGameLogo) { offGameLogo(); offGameLogo = null; previewGameLogo.value = ''; }
+  if (previewAge && prefs.ymcc.underlay === 'game-logo') {
+    const owner = previewAge, key = previewPowerKey();
+    if (key && !offGameLogo) {
+      const binding = ++logoBinding;
+      offGameLogo = subscribeMonitorGameLogo(image => {
+        if (logoBinding === binding && previewAge === owner && previewPowerKey() === key && prefs.ymcc.underlay === 'game-logo') previewGameLogo.value = image;
+      });
+    }
+  } else if (offGameLogo) stopGameLogo();
+}
+function stopGameLogo() {
+  ++logoBinding;
+  offGameLogo?.(); offGameLogo = null; previewGameLogo.value = '';
 }
 watch(() => [prefs.enabled, prefs.output, prefs.ymcc.underlay] as const, (next, previous) => {
   if ((next[0] !== previous[0] || next[1] !== previous[1]) && active) startSnapshotView();
@@ -89,26 +317,48 @@ let offTdpState: (() => void) | null = null, offSnapshot: (() => void) | null = 
 let offCpuName: (() => void) | null = null;
 let previewAge: ReturnType<typeof createHudAgeLease> | null = null;
 let projectSnapshot: (() => void) | null = null;
+let offPreviewPower: (() => void) | undefined;
 watch(() => prefs.ymcc.fields.clock, () => { projectSnapshot?.(); });
 function stopSnapshotView() {
   projectSnapshot = null;
   offCpuName?.(); offCpuName = null;
   previewAge?.dispose(); previewAge = null;
-  offGameLogo?.(); offGameLogo = null; previewGameLogo.value = '';
+  stopGameLogo();
   offTdpState?.(); offTdpState = null; liveTdpState.value = null;
   offSnapshot?.(); offSnapshot = null; liveSnapshot.value = null;
+  previewReadings.value = emptyPreviewReadings;
 }
 function startSnapshotView() {
-  stopSnapshotView(); syncGameLogo(); if (!active || props.previewOnly || (!prefs.enabled && !props.overviewOnly) || prefs.output !== 'ymcc') return;
+  stopSnapshotView();
+  const key = previewPowerKey();
+  if (!key || !active || props.previewOnly || (!prefs.enabled && !props.overviewOnly) || prefs.output !== 'ymcc') return;
   // Use the same per-family measurement leases as the output renderer. A 5s
   // FPS/Low/curve observation must not inherit a renewed packet's ts + 6s.
-  const age = previewAge = createHudAgeLease({now: () => Date.now(), emit: value => { previewReadings.value = value; },
+  const age = previewAge = createHudAgeLease({now: () => Date.now(), emit: value => {
+    if (previewAge === age && previewPowerKey() === key) previewReadings.value = value;
+  },
     setTimer: (fn, ms) => window.setTimeout(fn, ms), clearTimer: id => window.clearTimeout(id as number)});
-  const project = projectSnapshot = () => age.accept(hudFromUniformSnapshot(liveSnapshot.value, Date.now(), liveTdpState.value, prefs.ymcc.fields.clock === true,cpuName.value));
-  offTdpState = subscribeMonitorTdpState(value => { liveTdpState.value = value; project(); });
-  offSnapshot = subscribeMonitorSnapshot(snapshot => { liveSnapshot.value = snapshot; project(); });
-  try { if (!cpuName.value) offCpuName = subscribeMonitorCpuName(name => { cpuName.value = name; projectSnapshot?.(); }); }
+  const current = () => previewAge === age && previewPowerKey() === key;
+  const project = projectSnapshot = () => { if (current()) age.accept(hudFromUniformSnapshot(liveSnapshot.value, Date.now(), liveTdpState.value, prefs.ymcc.fields.clock === true,cpuName.value)); };
+  offTdpState = subscribeMonitorTdpState(value => { if (current()) { liveTdpState.value = value; project(); } });
+  offSnapshot = subscribeMonitorSnapshot(snapshot => { if (current()) { liveSnapshot.value = snapshot; project(); } });
+  try { if (!cpuName.value) offCpuName = subscribeMonitorCpuName(name => { if (current()) { cpuName.value = name; project(); } }); }
   catch { /* optional display label */ }
+  syncGameLogo();
+}
+function observeSnapshotView() {
+  let key = previewPowerKey();
+  if (isNativeRuntime && !props.previewOnly) offPreviewPower = onSharedPowerLifecycle(state => {
+    const next = previewPowerKey(state);
+    if (key === next) return;
+    key = next;
+    startSnapshotView();
+  }, {observeNotificationSequence: true, observeSuspendSerial: true});
+  startSnapshotView();
+}
+function retireSnapshotView() {
+  offPreviewPower?.(); offPreviewPower = undefined;
+  stopSnapshotView();
 }
 const selectedOutput = computed(() => monitorOutputChoice(prefs));
 const workbenchPanels = computed(() => prefs.output === 'ymcc' ? isHorizontalHudLayout(prefs.ymcc.layout) ? ['preview', 'appearance'] : ['appearance', 'preview'] : ['rtss']);
@@ -144,19 +394,68 @@ function selectScaledMetric(value: string | number, accepted: () => void) {
 
 let active = true, readEpoch = 0;
 let feedbackEpoch = 0;
+let refreshPending = false;
+let stopRefreshPower: (() => void) | undefined;
+const refreshUsesPower = () => isNativeRuntime && !props.previewOnly;
+
+function observeRefreshPower() {
+  if (hwPending.value) hwRecoveryReadPending = true;
+  else void readHwSettings();
+  if (refreshUsesPower()) {
+    let operation: string | undefined;
+    stopRefreshPower = onSharedPowerLifecycle(() => {
+      const next = captureSharedPowerPublicationPermit()?.operationKey;
+      if (next === operation) return;
+      operation = next;
+      ++readEpoch;
+      applied.value = 'unknown';
+      refreshPending = next !== undefined;
+      void refresh();
+    }, { observeNotificationSequence: true, observeSuspendSerial: true });
+  } else {
+    refreshPending = true;
+    void refresh();
+  }
+}
+
+function retireRefresh() {
+  ++readEpoch;
+  refreshPending = false;
+  stopRefreshPower?.();
+  stopRefreshPower = undefined;
+}
+
 async function refresh() {
-  if (!active || busy.value) return;
+  if (!active || !refreshPending || busy.value) return;
+  const permit = refreshUsesPower() ? captureSharedPowerPublicationPermit() : null;
+  if (refreshUsesPower() && !permit) return;
+  refreshPending = false;
   const epoch = ++readEpoch;
+  const sameRead = () => active && epoch === readEpoch;
+  const current = () => sameRead() && (permit?.current() ?? true);
+  let saved: MonitorOutputPreferences | undefined;
+  let runtime: Awaited<ReturnType<typeof readMonitorOutputRuntime>> | undefined;
+  let failure: string | undefined;
   try {
     await liveEdits.flush();
-    const saved = await readMonitorOutputPreferences();
-    if (!active || epoch !== readEpoch) return;
-    // Saved selection is user intent, not a live-output receipt. Keep it even
-    // if RTSS/native status fails; probing must never replace it with defaults
-    // or adopt a different running template after an unconfirmed switch.
-    Object.assign(prefs, selectableMonitorOutput(saved));
-    const runtime = await readMonitorOutputRuntime(saved);
-    if (!active || epoch !== readEpoch) return;
+    if (!current()) return;
+    try {
+      saved = permit ? selectableMonitorOutput(await readPersistedMonitorOutput({
+        ...permit.wire,
+        check: () => { if (!current()) throw Error('监控配置读取已取消'); },
+      })) : await readMonitorOutputPreferences();
+      if (!current()) return;
+      runtime = await readMonitorOutputRuntime(saved, permit);
+    } catch (error) {
+      failure = String(error);
+    }
+    if (!current()) return;
+    // The Native suspend notification can arrive after either query reply.
+    if (permit && !await confirmSharedPowerPublication(permit)) throw Error('电源状态未确认');
+    if (!current()) return;
+    // Keep the confirmed user selection even if the live-output query failed.
+    if (saved) adoptSaved(selectableMonitorOutput(saved));
+    if (!runtime) throw Error(failure ?? '监控运行状态未确认');
     applied.value = runtime.applied; ymccAvailable.value = runtime.ymccAvailable;
     const mismatch = prefs.enabled && prefs.output === 'rtss' &&
       (runtime.applied !== 'rtss' || runtime.rtssTemplate !== prefs.rtssTemplate || runtime.rtssScale !== prefs.rtssScale);
@@ -165,9 +464,22 @@ async function refresh() {
       (runtime.applied === 'unknown' ? 'RTSS 当前输出未确认；已保留设置，请重新应用监控。' :
        'RTSS 运行状态与已保存的模板或大小不一致；已保留设置，请重新应用监控。') :
       '自定义监控按所选条件显示；数据由 YMCC 统一数据层提供。';
-  } catch (error) { if (active && epoch === readEpoch) { applied.value = 'unknown'; status.value = '读取失败：' + String(error); failed.value = true; } }
-  finally { if (active && epoch === readEpoch) { loading.value = false; if(props.overviewOnly)emit('ready'); } }
+  } catch (error) {
+    if (current()) { applied.value = 'unknown'; status.value = '读取失败：' + String(error); failed.value = true; }
+  } finally {
+    if (sameRead()) {
+      if (current()) {
+        loading.value = false;
+        if (props.overviewOnly) emit('ready');
+      } else {
+        // A publication revision can change within the same operation scope.
+        refreshPending = true;
+        void refresh();
+      }
+    }
+  }
 }
+watch(busy, value => { if (!value) void refresh(); });
 function adoptSaved(saved: MonitorOutputPreferences) {
   if (!active) return;
   if ((prefs.ymccTemplateRevision ?? 0) > (saved.ymccTemplateRevision ?? 0)) return;
@@ -180,13 +492,11 @@ function adoptSaved(saved: MonitorOutputPreferences) {
 function captureEditorOwner() {
   if (!isNativeRuntime) return { key: 'browser', current: () => true };
   try {
-    const key = sharedPowerOperationKey(getSharedPowerLifecycle());
-    const rtssPower = captureRtssOverlayPower();
-    const powerPublicationRevision = rtssPower.publicationRevision;
-    if (!key || typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision)) return null;
-    const current = () => { try { rtssPower.check(); return true; } catch { return false; } };
-    return { key: `${key}:${powerPublicationRevision}`, current, rtssPower,
-      receipt: { powerScope: rtssPower.powerScope, powerPublicationRevision, check: rtssPower.check } };
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit) return null;
+    const rtssPower = captureRtssOverlayPower(undefined, permit);
+    return { key: `${permit.operationKey}:${permit.wire.powerPublicationRevision}`, current: permit.current, permit, rtssPower,
+      receipt: { ...permit.wire, check: rtssPower.check } };
   } catch { return null; }
 }
 type EditorOwner = NonNullable<ReturnType<typeof captureEditorOwner>>;
@@ -194,7 +504,7 @@ function monitorSliderScope() {
   return active ? presetPower() : undefined;
 }
 async function applyMonitorOutput(snapshot: MonitorOutputPreferences, owner?: EditorOwner) {
-  const result = owner && isNativeRuntime ? await monitorOutputCoordinator.applyExplicit(snapshot, owner.current)
+  const result = owner?.permit ? await monitorOutputCoordinator.applyScoped(snapshot, owner.permit, owner.current)
     : await monitorOutputCoordinator.apply(snapshot);
   if (owner?.current() === false) return;
   if (active && (result.ok || result.phase !== 'preflight')) applied.value = result.applied;
@@ -620,30 +930,49 @@ function activateEditor(event: MouseEvent, action: 'edit' | 'close') {
   if (action === 'edit') emit('edit', captureKeyFeedbackPopupActivation(event));
   else emit('close', captureKeyFeedbackPopupActivation(event));
 }
-onMounted(() => { window.addEventListener('gp:page-command',editorNavigation); observeEditorViewport(); if (!props.previewOnly) offHudAvailability = onMonitorHudAvailability(value => { ymccAvailable.value = value; }); startSnapshotView(); void refresh(); });
-onActivated(() => { if (!active) { active = true; observeEditorViewport(); startSnapshotView(); void refresh(); } else void nextTick(scheduleEditorFit); });
-onDeactivated(() => { void liveEdits.flush(); active = false; ++readEpoch; ++feedbackEpoch; stopEditorViewport(); stopSnapshotView(); });
-onUnmounted(() => { window.removeEventListener('gp:page-command',editorNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; ++readEpoch; stopSnapshotView(); void liveEdits.dispose(); });
+onMounted(() => { window.addEventListener('gp:page-command',editorNavigation); observeEditorViewport(); if (!props.previewOnly) offHudAvailability = onMonitorHudAvailability(value => { ymccAvailable.value = value; }); observeSnapshotView(); observeHwInfoHealth(); observeRefreshPower(); });
+onActivated(() => { if (!active) { active = true; observeEditorViewport(); observeSnapshotView(); observeHwInfoHealth(); observeRefreshPower(); } else void nextTick(scheduleEditorFit); });
+onDeactivated(() => { void liveEdits.flush(); active = false; retireHwInfoHealth(); retireRefresh(); ++feedbackEpoch; stopEditorViewport(); retireSnapshotView(); });
+onUnmounted(() => { window.removeEventListener('gp:page-command',editorNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; retireHwInfoHealth(); retireRefresh(); retireSnapshotView(); void liveEdits.dispose(); });
 async function flushEdits(){ retireFieldsPresentation(); await outputChoiceWork; await hudChoiceWork; await templateWork; await liveEdits.flush(); if(failed.value)throw Error(status.value); }
 defineExpose({ flushEdits });
 </script>
 <template>
 <div v-if="overviewOnly" ref="editorElement" class="monitor-overview" :style="editorHeight?{height:editorHeight+'px'}:undefined" data-gp-scope="monitor-output" data-gp-spatial="nearest">
- <section class="monitor-overview-output" aria-label="监控输出">
+ <section ref="outputPanel" class="monitor-overview-output" aria-label="监控输出">
   <h3 class="monitor-overview-heading"><InlineIcon name="monitor"/>监控输出</h3>
   <SegButton class="monitor-overview-output-modes" :model-value="monitorOutputChoice(prefs)" :options="MONITOR_OUTPUTS" color="accent" full :disabled="loading||busy" :gp-row="0" :commit="choose" />
   <div class="monitor-overview-controls"><Toggle :model-value="prefs.enabled" label="显示监控" :disabled="loading||busy" :gp-row="1" :gp-col="0" :commit="enabled"/><Toggle :model-value="prefs.popupEnabled" label="弹出提示" :disabled="loading||busy" :gp-row="1" :gp-col="1" :commit="popupEnabled"/><Toggle :model-value="prefs.gamepadStatusEnabled" label="手柄映射" :disabled="loading||busy" :gp-row="1" :gp-col="2" :commit="gamepadStatusEnabled"/></div>
+  <div class="monitor-overview-choices monitor-hw-settings" :aria-busy="hwPending">
+   <label title="HWiNFO 全局轮询周期"><span>监控刷新率</span><Dropdown :model-value="hwPeriodOverride || !hwSettings ? 'custom' : hwSettings.preset" :options="hwOptions" aria-label="监控刷新率" color="accent" :disabled="loading||busy||hwPending||!hwSettings" :retry-current="retryHwPreset" :gp-row="2" :gp-col="0" :commit="chooseHwPreset"/></label>
+   <div class="monitor-hw-saving" :title="hwSavingAvailable?'关闭节能会重新启用全部受管的 HWiNFO 传感器组':'当前 HWiNFO 的节能配置不可用'">
+    <Toggle v-if="hwSaving!==null" :model-value="hwSaving" label="监控节能" :disabled="loading||busy||hwPending||!hwSavingAvailable" :gp-row="2" :gp-col="1" :commit="chooseHwSaving"/>
+    <template v-else>
+     <span>监控节能</span>
+     <span class="monitor-hw-saving-status">{{!hwSettings?(loading?'读取中':'未读取'):hwSavingAvailable?'未确认':'不可用'}}</span>
+    </template>
+   </div>
+  </div>
+  <p v-if="hwPending" class="monitor-note" role="status">{{hwProbing?'正在检测 HWiNFO…':'正在应用并确认 HWiNFO 设置…'}}</p>
+  <p v-else-if="hwFeedback" class="monitor-overview-error" role="alert">{{hwFeedback}}</p>
+  <p v-else-if="hwMonitorInputDrift" class="monitor-note" role="status">HWiNFO 监控输入未确认。可重新应用刷新率。</p>
+  <p v-else-if="hwSavingAvailable && hwSaving===null" class="monitor-note" role="status">HWiNFO 节能状态未确认。</p>
+  <div v-if="isNativeRuntime && !previewOnly && hwSaving===null" class="monitor-hw-actions">
+   <button v-if="hwSavingAvailable" type="button" class="action-btn" :disabled="loading||busy||hwPending" data-gp-row="2" data-gp-col="2" @click="chooseHwSaving(true,()=>{})">开启监控节能</button>
+   <button v-if="hwSavingAvailable" type="button" class="action-btn" :disabled="loading||busy||hwPending" data-gp-row="2" data-gp-col="3" @click="chooseHwSaving(false,()=>{})">启用全部受管组</button>
+   <button type="button" class="action-btn" :disabled="loading||busy||hwPending" data-gp-row="2" :data-gp-col="hwSavingAvailable?4:2" @click="readHwSettings(true)">检测 HWiNFO</button>
+  </div>
   <div v-if="prefs.gamepadStatusEnabled" class="monitor-gamepad-scale">
     <Slider :edit-scope="monitorSliderScope" :model-value="prefs.gamepadStatusScale" :min="GAMEPAD_MAPPING_SCALE.min" :max="GAMEPAD_MAPPING_SCALE.max"
       :step="GAMEPAD_MAPPING_SCALE.step" :accelerate="false" label="手柄映射大小" unit="%" :disabled="loading || busy"
-      :gp-row="2" :gp-col="2" @update:model-value="v => gamepadScaleCommit(v, false)" @commit="gamepadScaleCommit" />
+      :gp-row="3" :gp-col="2" @update:model-value="v => gamepadScaleCommit(v, false)" @commit="gamepadScaleCommit" />
     <label class="monitor-gamepad-appearance"><span>外观</span><Dropdown :model-value="prefs.gamepadStatusAppearance"
       :options="GAMEPAD_MAPPING_APPEARANCES" aria-label="手柄映射外观" width="100%" color="accent" :disabled="loading || busy"
-      :gp-row="2" :gp-col="3" :commit="chooseGamepadAppearance" /></label>
+      :gp-row="3" :gp-col="3" :commit="chooseGamepadAppearance" /></label>
   </div>
   <div v-if="prefs.output==='ymcc'" class="monitor-top-choices monitor-overview-choices">
-   <label class="monitor-overview-visibility"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility??'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading||busy" :gp-row="2" :gp-col="0" :commit="chooseVisibility"/></label>
-   <label class="monitor-overview-crosshair"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="1" :commit="chooseCrosshair" /></label>
+   <label class="monitor-overview-visibility"><span>监控出现</span><Dropdown :model-value="prefs.ymccVisibility??'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading||busy" :gp-row="3" :gp-col="0" retry-current :commit="chooseVisibility"/></label>
+   <label class="monitor-overview-crosshair"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="3" :gp-col="1" :commit="chooseCrosshair" /></label>
   </div>
   <section v-if="prefs.output==='rtss'" class="monitor-overview-rtss"><h3>RTSS 模板与大小</h3><SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading||busy" :commit="chooseRtssTemplate"/><Slider :edit-scope="monitorSliderScope" :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading||busy" @update:model-value="v=>rtssCommit(v,false)" @commit="rtssCommit"/></section>
   <button v-if="prefs.output!=='ymcc'&&prefs.gamepadStatusEnabled" type="button" class="action-btn monitor-drag-lock" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-gp-row="4" data-gp-col="0" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button>
@@ -703,7 +1032,7 @@ defineExpose({ flushEdits });
           :gp-row="1" :gp-col="3" :commit="chooseGamepadAppearance" /></label>
       </div>
       <div v-if="prefs.output === 'ymcc'" class="monitor-top-choices">
-       <label class="monitor-visibility-choice"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility ?? 'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="0" :commit="chooseVisibility" /></label>
+       <label class="monitor-visibility-choice"><span>监控出现</span><Dropdown :model-value="prefs.ymccVisibility ?? 'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="0" retry-current :commit="chooseVisibility" /></label>
        <label class="monitor-crosshair-choice"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="1" :commit="chooseCrosshair" /></label>
       </div>
       <button v-if="prefs.output!=='ymcc'&&prefs.gamepadStatusEnabled" type="button" class="action-btn monitor-drag-lock" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button>
@@ -1098,8 +1427,20 @@ defineExpose({ flushEdits });
 .monitor-overview-output{flex:0 0 auto}
 .monitor-overview .monitor-overview-heading{display:flex;align-items:center;gap:7px;margin:0 0 10px;padding-bottom:10px;border-bottom:1px solid var(--console-line);font-size:16px}
 .monitor-overview-heading .inline-icon{color:var(--accent)}
-.monitor-overview-controls{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:8px 0}
+.monitor-overview-controls{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:8px 0;container-type:inline-size}
 .monitor-overview-controls :deep(.toggle-row){border:0!important;padding:6px 0!important}
+@container (max-width: 380px){
+ .monitor-overview-controls :deep(.toggle-row){flex-direction:column;gap:6px}
+ .monitor-overview-controls :deep(.toggle-text){flex:none;text-align:center}
+}
+.monitor-hw-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:end;margin:8px 0 12px}
+.monitor-hw-settings:has(.monitor-hw-saving-status){grid-template-columns:minmax(min(154px,56%),1fr) minmax(0,1fr)}
+.monitor-hw-settings label{display:grid;gap:6px;min-width:0}
+.monitor-hw-settings label :deep(.dd){width:100%;min-width:0}
+.monitor-hw-saving{display:flex;align-items:center;min-width:0;min-height:44px}
+.monitor-hw-saving :deep(.toggle-row){width:100%;border:0;padding:0}
+.monitor-hw-saving-status{margin-left:auto;font-size:14px;color:var(--text-dim)}
+.monitor-hw-actions{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
 .monitor-gamepad-scale{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,clamp(124px,32%,190px));align-items:center;gap:12px;min-width:0;margin:8px 0 12px}
 .monitor-gamepad-appearance{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;align-self:end;gap:8px;min-width:0;font-size:14px}
 .monitor-overview-visibility{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:12px;min-width:0;margin-top:4px;font-size:14px}

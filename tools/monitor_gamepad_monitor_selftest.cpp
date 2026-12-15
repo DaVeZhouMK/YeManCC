@@ -6,8 +6,14 @@
 #define YMCC_MONITOR_NOTICE_NATIVE_TEST
 static HWND overtakeMonitorShow=nullptr;
 static bool monitorShowOvertaken=false;
+static HWND revokeDuringMonitorShow=nullptr;
+static void (*revokeMonitorPower)() noexcept=nullptr;
 static BOOL monitorSetWindowPos(HWND window,HWND after,int x,int y,int w,int h,UINT flags){
     const auto moved=testSetWindowPos(window,after,x,y,w,h,flags);
+    if(moved&&window==revokeDuringMonitorShow&&after==HWND_TOPMOST&&(flags&SWP_SHOWWINDOW)){
+        revokeDuringMonitorShow=nullptr;
+        revokeMonitorPower();
+    }
     if(moved&&window==overtakeMonitorShow&&after==HWND_TOPMOST&&(flags&SWP_SHOWWINDOW)){
         overtakeMonitorShow=nullptr;
         if(simulatedForeground&&SetWindowPos(simulatedForeground,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW))
@@ -24,8 +30,19 @@ static BOOL monitorSetWindowPos(HWND window,HWND after,int x,int y,int w,int h,U
 namespace {
 unsigned committed=0;
 bool monitorPower=true;
+bool revokeOnFramePlaced=false;
+int readMonitorPower(ymcc::sleeppower::SharedPowerV1* power,std::uint32_t bytes){
+    if(bytes!=sizeof(*power)||!monitorPower)return 0;
+    *power={};
+    power->generation=admitted[0];
+    power->suspendSerial=admitted[1];
+    power->observedNotificationSequence=admitted[2];
+    power->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    return 1;
+}
 void monitorFrame(HWND monitor) noexcept {
     ++committed;
+    if(std::exchange(revokeOnFramePlaced,false))monitorPower=false;
     if(active&&active->enabled())active->checkDesktopStack(monitor);
 }
 }
@@ -48,9 +65,28 @@ public:
     HRESULT STDMETHODCALLTYPE TryGetWebMessageAsString(LPWSTR* out) override{*out=nullptr;return E_NOTIMPL;}
 };
 struct CarrierTestAccess {
+    inline static std::vector<Json> repairs;
+    inline static unsigned viewportRequests=0;
+    inline static bool revokeOnPost=false;
+    inline static HRESULT postResult=S_OK;
+    inline static unsigned framePosts=0;
+    static void traceViewport(Carrier& carrier){
+        viewportRequests=0;
+        carrier.testRendererMessage=[](const Json& message){
+            if(message.value("event","")=="desktopHud.viewport")++viewportRequests;
+        };
+    }
+    static void traceStack(Carrier& carrier){
+        carrier.config.stackRepair=[](const Json& record){repairs.push_back(record);};
+    }
     static HWND prepare(Carrier& carrier,HWND anchor){
         Config config;config.anchor=anchor;config.powerAllowed=[]{return monitorPower;};config.visibleFramePlaced=&monitorFrame;
         carrier.initialize(nullptr,config);
+        carrier.testFramePost=[](LPCWSTR message)->HRESULT{
+            ++framePosts;
+            if(std::exchange(revokeOnPost,false))monitorPower=false;
+            return message&&*message?postResult:E_INVALIDARG;
+        };
         const auto state=std::make_shared<Carrier::State>();
         state->owner=&carrier;state->id=1;state->nonce="gamepad-monitor-private-receipt";
         state->url="https://app.localhost/hud-output.html?hudId=1&nonce="+state->nonce;
@@ -79,6 +115,12 @@ struct CarrierTestAccess {
                 {"nonce",wrongNonce?"retired-renderer":state->nonce},{"seq",seq},{"width",width},{"height",48},{"position",1}}}});
         if(!args)throw std::bad_alloc{};
         carrier.receive(state,args.Get());
+    }
+    static void useScopedPower(Carrier& carrier){carrier.config.readFramePower=readMonitorPower;}
+    static Json scopedFrame(Carrier& carrier,unsigned long long seq){
+        const auto state=carrier.current;
+        return carrier.scopedFrame(state->id,state->nonce,{{"hudId",state->id},{"nonce",state->nonce},
+            {"seq",seq},{"expiresAt",wallNow()+6000},{"show",true},{"data",{{"source","ymcc-uniform"}}}},admitted);
     }
     static void expire(Carrier& carrier){carrier.current->expires=wallNow()-1;}
 };
@@ -183,6 +225,15 @@ int wmain(){
             app.overlay.checkDesktopStack();pump();
             check(stackRaiseOvertaken&&visual()==standalone&&ymcc::hudstack::foregroundOccludes(standalone,game.window)&&
                 !app.overlay.needsDesktopRecovery(),"standalone overtaken raise must not spend the monitor-backed recovery");
+            const auto beforeWithdrawnRaise=receiptCount;
+            overtakeStackRaise=standalone;stackRaiseOvertaken=false;hideMonitorDuringStackRaise=display;
+            Access::layout(monitor,seq+3);pump();
+            check(stackRaiseOvertaken&&!hideMonitorDuringStackRaise&&!IsWindowVisible(display)&&visual()==standalone&&
+                !app.overlay.needsDesktopRecovery()&&receiptCount==beforeWithdrawnRaise,
+                "monitor withdrawn during an overtaken raise must preserve the existing mapping without charging recovery");
+            Access::layout(monitor,seq+3);pump();
+            check(IsWindowVisible(display)&&visual()==standalone&&!ymcc::hudstack::foregroundOccludes(standalone,game.window),
+                "a new visible monitor placement must raise the preserved mapping");
             const auto verifyFailedRaise=[&]{
                 const auto mapped=visual();
                 check(mapped&&input(),"raise failure test needs both visible mapping surfaces");
@@ -311,6 +362,152 @@ int wmain(){
             check(IsWindowVisible(display)&&visual()==mapped&&!ymcc::hudstack::foregroundOccludes(mapped,game.window),
                 "new monitor placement restores the existing mapping stack after withdrawal");
             simulatedForeground=nullptr;
+            const auto beforeRevokedShow=committed;
+            Access::frame(monitor,seq+9,false);
+            revokeMonitorPower=[]() noexcept {monitorPower=false;};
+            revokeDuringMonitorShow=display;
+            Access::frame(monitor,seq+10);
+            Access::layout(monitor,seq+10);pump();
+            check(!revokeDuringMonitorShow&&!monitorPower,"power is revoked during real monitor placement");
+            check(!IsWindowVisible(display)&&committed==beforeRevokedShow,
+                "revoked monitor placement must hide and withhold the visible-frame receipt");
+            monitorPower=true;
+            Access::frame(monitor,seq+11);Access::layout(monitor,seq+11);pump();
+            check(IsWindowVisible(display)&&committed>beforeRevokedShow,"fresh monitor data may present after Ready");
+            Access::useScopedPower(monitor);
+            check(Access::scopedFrame(monitor,seq+12)==true,"a current scoped frame is admitted");
+            Access::layout(monitor,seq+12);pump();
+            check(IsWindowVisible(display),"a current scoped frame and layout show the monitor");
+            revokeOnFramePlaced=true;
+            const auto revokedFrame=Access::scopedFrame(monitor,seq+13);
+            check(!revokeOnFramePlaced&&!monitorPower&&!IsWindowVisible(display),
+                "scoped power was revoked during the visible-frame callback and hid the monitor");
+            check(revokedFrame=="power-changed","revoked scoped submission must not return success");
+            ++admitted[1];monitorPower=true;
+            check(Access::scopedFrame(monitor,seq+14)==true,"fresh scope can submit a new frame");
+            Access::layout(monitor,seq+14);pump();
+            check(IsWindowVisible(display),"fresh scoped frame and layout can recover the monitor");
+            {
+                LateGame ordinary;
+                const auto bounds=rectangle(display);
+                const auto focused=GetFocus(),activeWindow=GetActiveWindow();
+                const auto topmost=[](HWND h){return (GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0;};
+                const auto covered=[&]{
+                    for(auto h=GetWindow(display,GW_HWNDPREV);h;h=GetWindow(h,GW_HWNDPREV))
+                        if(h==ordinary.window)return true;
+                    return false;
+                };
+                check(topmost(display)&&SetWindowPos(display,HWND_NOTOPMOST,0,0,0,0,
+                    SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE),"demote only the private monitor after Ready");
+                check(SetWindowPos(ordinary.window,HWND_TOP,bounds.left,bounds.bottom+1,16,16,
+                    SWP_SHOWWINDOW|SWP_NOACTIVATE)&&covered()&&
+                    !ymcc::hudstack::foregroundOccludes(display,ordinary.window),
+                    "a non-overlapping peer above the demoted monitor is not occlusion");
+                check(SetWindowPos(ordinary.window,HWND_BOTTOM,bounds.left,bounds.top,bounds.right-bounds.left,
+                    bounds.bottom-bounds.top,SWP_NOACTIVATE)&&!covered()&&
+                    !ymcc::hudstack::foregroundOccludes(display,ordinary.window),
+                    "an overlapping peer below the demoted monitor is not occlusion");
+                check(SetWindowPos(ordinary.window,HWND_TOP,bounds.left,bounds.top,bounds.right-bounds.left,
+                    bounds.bottom-bounds.top,SWP_SHOWWINDOW|SWP_NOACTIVATE),"overlap a normal foreground peer");
+                simulatedForeground=ordinary.window;
+                check(IsWindowVisible(display)&&!topmost(display)&&!topmost(ordinary.window)&&covered(),
+                    "visible monitor really is behind the normal foreground peer");
+                Access::traceStack(monitor);
+                check(Access::scopedFrame(monitor,seq+15)==true,"ordinary scoped frame after loss of topmost");
+                pump();
+                check(topmost(display)&&!covered(),"ordinary frame must restore a covered demoted monitor");
+                const auto& reports=Access::repairs;
+                check(reports.size()==1&&reports.back().at("result")=="no-longer-detected"&&
+                    reports.back().at("wasTopmost")==false&&reports.back().at("seq")==seq+15,
+                    "repair records a confirmed overlap after loss of topmost");
+                check(Access::scopedFrame(monitor,seq+16)==true&&reports.size()==1,"healthy frames leave diagnostics quiet");
+                ordinary.promote(bounds);
+                for(unsigned i=17;i<=18;++i){
+                    rejectStackRaise=display;
+                    check(Access::scopedFrame(monitor,seq+i)==true&&!rejectStackRaise&&covered(),
+                        "rejected raise remains covered and permits a subsequent retry");
+                    check(reports.size()==2&&reports.back().at("result")=="raise-failed"&&
+                        reports.back().at("win32Error")==ERROR_ACCESS_DENIED&&reports.back().at("wasTopmost")==true,
+                        "repeat rejection is recorded once with the system error");
+                }
+                overtakeStackRaise=display;stackRaiseOvertaken=false;
+                check(Access::scopedFrame(monitor,seq+19)==true&&stackRaiseOvertaken&&covered()&&
+                    reports.size()==3&&reports.back().at("result")=="still-covered",
+                    "successful call immediately overtaken is not a confirmed repair");
+                check(Access::scopedFrame(monitor,seq+20)==true&&!covered()&&reports.size()==4&&
+                    reports.back().at("result")=="no-longer-detected",
+                    "a later ordinary frame repairs and records the transition");
+                monitorPower=false;monitor.sharedPowerChanged();
+                check(!IsWindowVisible(display)&&reports.size()==4,"power withdrawal is not a stack repair");
+                ++admitted[1];monitorPower=true;
+                check(Access::scopedFrame(monitor,seq+21)==true,"readmit monitor in a new power scope");
+                Access::layout(monitor,seq+21);pump();ordinary.promote(bounds);
+                check(Access::scopedFrame(monitor,seq+22)==true&&!covered()&&reports.size()==5&&
+                    reports.back().at("result")=="no-longer-detected","new wake can record the same outcome again");
+                const auto after=rectangle(display);
+                check(EqualRect(&bounds,&after)&&GetFocus()==focused&&GetActiveWindow()==activeWindow,
+                    "restore without moving the monitor or taking focus");
+                Access::traceViewport(monitor);
+                monitorPower=false;monitor.sharedPowerChanged();++admitted[1];
+                monitorPower=true;monitor.sharedPowerChanged();
+                check(Access::scopedFrame(monitor,seq+23)==true,"admit first frame after wake");
+                pump();
+                check(!IsWindowVisible(display)&&Access::viewportRequests==1,
+                    "wake requests a fresh layout before exposing the old surface");
+                monitor.sharedPowerChanged();pump();
+                check(Access::viewportRequests==1,"same-sequence refresh cannot spin layout requests");
+                check(Access::scopedFrame(monitor,seq+24)==true,"admit next frame without geometry changes");
+                pump();
+                check(!IsWindowVisible(display)&&Access::viewportRequests==2,
+                    "a lost wake viewport must be requested again on the next frame");
+                Access::layout(monitor,seq+23);pump();
+                check(!IsWindowVisible(display),"late layout from dropped wake frame cannot show the window");
+                Access::layout(monitor,seq+24);pump();
+                check(IsWindowVisible(display)&&Access::viewportRequests==2,
+                    "current layout restores visibility without manual toggle");
+                check(Access::scopedFrame(monitor,seq+25)==true&&Access::viewportRequests==2,
+                    "confirmed layout stops wake retransmission");
+                ++admitted[1];monitor.sharedPowerChanged();
+                check(Access::scopedFrame(monitor,seq+26)==true&&Access::viewportRequests==3,
+                    "another power scope gets its own layout request");
+                check(Access::scopedFrame(monitor,seq+27)==true&&Access::viewportRequests==4,
+                    "another scope gets one new retry");
+                for(unsigned i=28;i<32;++i)
+                    check(Access::scopedFrame(monitor,seq+i)==true&&Access::viewportRequests==4&&
+                        !IsWindowVisible(display),"missing all receipts cannot cause a request per frame");
+                monitorPower=false;monitor.sharedPowerChanged();
+                Access::layout(monitor,seq+31);pump();
+                check(!IsWindowVisible(display)&&Access::viewportRequests==4,
+                    "revocation blocks late layout and prevents retransmission");
+                ++admitted[1];monitorPower=true;monitor.sharedPowerChanged();
+                check(Access::scopedFrame(monitor,seq+32)==true&&Access::viewportRequests==5,
+                    "fresh wake restores the layout request after revocation");
+                Access::layout(monitor,seq+32);pump();
+                check(IsWindowVisible(display)&&Access::scopedFrame(monitor,seq+33)==true&&Access::viewportRequests==5,
+                    "a prompt receipt does not need a second viewport");
+                Access::postResult=E_FAIL;
+                Access::revokeOnPost=true;
+                check(Access::scopedFrame(monitor,seq+34)=="power-changed"&&!IsWindowVisible(display)&&
+                    monitor.status().at("rendererFailures")==0,"a revoked delivery cannot spend a renderer failure");
+                Access::postResult=S_OK;
+                ++admitted[1];monitorPower=true;monitor.sharedPowerChanged();
+                check(Access::scopedFrame(monitor,seq+35)==true,"readmit after interrupted delivery");
+                Access::layout(monitor,seq+35);pump();
+                check(IsWindowVisible(display),"current renderer is visible before post rejection");
+                const auto beforeFailure=committed,beforePost=Access::framePosts;
+                Access::postResult=E_FAIL;
+                const auto refused=Access::scopedFrame(monitor,seq+36);
+                check(refused==false&&Access::framePosts==beforePost+1,
+                    "a failed renderer post must not acknowledge the new data frame");
+                check(!IsWindowVisible(display)&&committed==beforeFailure&&monitor.status().at("rendererFailures")==1,
+                    "a failed post hides the old surface and spends exactly one failure");
+                Access::layout(monitor,seq+36);
+                check(!IsWindowVisible(display)&&Access::scopedFrame(monitor,seq+37)==false&&
+                    Access::framePosts==beforePost+1,"late layout or data cannot restore the failed renderer");
+                pump();
+                check(!IsWindow(display)&&monitor.status().at("id")==0&&monitor.status().at("rendererFailures")==1,
+                    "failed delivery retires only the failed window through its deferred close");
+            }
             monitor.shutdown();
         }
         check(desktop.retire(),"retire private desktop");

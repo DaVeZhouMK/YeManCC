@@ -55,11 +55,14 @@ inline constexpr ULONGLONG workerBeginBudgetMs=3000;
 // Both ticks come from the unique Native owner. Include its startup tick so
 // a worker already waiting when Native starts cannot claim in the new instance.
 inline bool workerSubmissionCurrent(const wire::Request& request, DWORD workerPid,
-        ULONGLONG ownerStarted, ULONGLONG powerBoundary, ymcc::rtsslogon::Clock now) noexcept {
+        ULONGLONG ownerStarted, ULONGLONG powerBoundary, ymcc::rtsslogon::Clock now,
+        const ymcc::networklogon::DemandOriginal* demand=nullptr) noexcept {
     if (!ownerStarted || request.submitted.tickMs > now.tickMs ||
         now.tickMs - request.submitted.tickMs >= workerBeginBudgetMs) return false;
-    return ymcc::rtsslogon::current({request.submitted, workerPid}, now,
-        (std::max)(ownerStarted, powerBoundary));
+    const auto cutoff=(std::max)(ownerStarted,powerBoundary);
+    // A worker may start after Ready while redeeming a ticket issued before it.
+    if (demand && (demand->started.tickMs<=cutoff || demand->started.tickMs>request.submitted.tickMs)) return false;
+    return ymcc::rtsslogon::current({request.submitted, workerPid}, now, cutoff);
 }
 // Reserve a held worker process once, including attempts denied by power.
 // Slots are returned only after kernel-observed termination of their occupant.
@@ -202,8 +205,7 @@ bool serveWorkerInvocation(HANDLE pipe,HANDLE stop,Action action,WorkerInvocatio
     std::shared_ptr<const networklogon::DemandOriginal> demand;
     if(networklogon::keyed(key)){
         try {demand=takeDemand(action,key);}catch(...){return false;}
-        if(!demand||request.submitted.tickMs<demand->started.tickMs||
-           !demand->current(reader,ymcc::rtsslogon::sample()))return false;
+        if(!demand||!demand->current(reader,ymcc::rtsslogon::sample()))return false;
         original=demand->power; // Never substitute a fresh ingress snapshot.
     }
     static_assert(noexcept(readPowerBoundary()));
@@ -219,7 +221,7 @@ bool serveWorkerInvocation(HANDLE pipe,HANDLE stop,Action action,WorkerInvocatio
         // a keyed worker instead redeems its originating Native demand.
         if(isNetworkAction(action)&&!demand&&!checkLoginBirth(worker.birth100ns))return false;
         return (!demand||demand->current(reader,now))&&workerSubmissionCurrent(submission,workerPid,ownerStarted,
-            (std::max)(readPowerBoundary(),mirrors.lastRevocationTick()),now);
+            (std::max)(readPowerBoundary(),mirrors.lastRevocationTick()),now,demand.get());
     };
     if(!submissionCurrent())return false;
     auto grant=WorkerGrant::offerAuthenticated(action,peer.value,reader,mirrors,original,request.submitted.tickMs);

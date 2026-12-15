@@ -22,7 +22,7 @@ const accessibleText=computed(()=>`${props.feedback.title}，${result.value}${de
    <strong class="shortcut-notice-title">{{ feedback.title }}</strong>
    <b class="shortcut-notice-result">{{ result }}</b>
   </div>
-  <div v-if="range" class="shortcut-notice-track" role="progressbar" :aria-label="feedback.title" :aria-valuemin="range.min" :aria-valuemax="range.max" :aria-valuenow="range.value" :aria-valuetext="label"><i :style="{width:percent+'%'}"/></div>
+  <div v-if="range" class="shortcut-notice-track" role="progressbar" :aria-label="feedback.title" :aria-valuemin="range.min" :aria-valuemax="range.max" :aria-valuenow="range.value" :aria-valuetext="label"><i :style="{transform:'scaleX('+percent/100+')'}"/></div>
   <p v-else-if="detail" class="shortcut-notice-message">{{ detail }}</p>
  </div>
 </template>

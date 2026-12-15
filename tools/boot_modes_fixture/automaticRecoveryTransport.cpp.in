@@ -102,6 +102,7 @@ struct WatchdogWitness {
 namespace ymcc::steamlive {
 using Json=nlohmann::json;
 inline constexpr const char *kScript="ownedFixture",*kLightGamepadScript="ownedFixture",*kUiModeScript="ownedFixture";
+inline constexpr char kUiModePacketPrefix[]="ownedUnusedUiModePrefix";
 struct SteamProcessLease {
  bool bound=false;
  bool bind(const steamsession::Session& expected){return bound=expected.pid==501&&expected.created==502&&expected.root==L"owned-steam"&&expected.account==42;}
@@ -116,7 +117,7 @@ static json steamLiveRequest(DWORD account,json request,const std::function<bool
  ymcc::steamsession::Session expected;expected.account=account;expected.pid=proof.at("pid").get<DWORD>();expected.created=std::stoull(proof.at("created").get<std::string>());const auto root=proof.at("root").get<std::string>();expected.root.assign(root.begin(),root.end());
  request["account"]=account;
  const auto run=sourceMutation?ymcc::steamlive::runLeaky:ymcc::steamlive::run;
- return run(expected.root,request,admit,0,current,&expected,disposition,ymcc::steamlive::ModeTransportWait::Immediate,nullptr);
+ return run(expected.root,request,admit,0,current,&expected,disposition,ymcc::steamlive::ModeTransportWait::Immediate,nullptr,{});
 }
 static std::string W2U(const std::wstring& text){return std::string(text.begin(),text.end());}
 static bool focusQueryProcessIdentity(DWORD pid,std::wstring* path,ULONGLONG* created){if(path)*path=L"owned-game.exe";if(created)*created=5678;return pid==1234;}

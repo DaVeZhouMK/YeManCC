@@ -27,7 +27,8 @@ EVENT_IDS = {'42', '107', '187', '506', '507'}
 EVENT_TIME = re.compile(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.([0-9]{1,7}))?Z', re.ASCII)
 WINDOWS_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
 MAX_MEMBER = 8 * 1024 * 1024
-MAX_EVENTS = 64
+LEGACY_MAX_EVENTS = 64
+MAX_EVENTS = 128
 MAX_XML = 32 * 1024
 MAX_ALL_XML = 256 * 1024
 HISTORY_EXHAUSTED = {'events-collected', 'no-matching-records'}
@@ -38,6 +39,12 @@ WIN_U64_SENTINEL = (1 << 64) - 1
 # Match the shared native diagnostic's duration rule for a closed session.
 LONG_SCREEN_OFF_MIN_US = 240_000_000
 SCREEN_OFF_MAX_REMAINDER_US = 5_000_000
+# Keep the optional counter names aligned with confirmedIdleDisplayWithoutSleep.
+DISPLAY_DRIPS_COUNTERS = (
+    'DripsResidencyInUs', 'HwDripsResidencyInUs', 'DripsTransitions', 'FirstDripsEntryInUs',
+    'ResiliencyDripsTimeInUs', 'ResiliencyHwDripsTimeInUs', 'ScreenOffSwDripsResidencyInUs',
+    'ScreenOffHwDripsResidencyInUs', 'SleepSwDripsResidencyInUs', 'SleepHwDripsResidencyInUs',
+)
 
 
 def unsigned(raw):
@@ -126,32 +133,66 @@ def captured_classic_pairs(timed):
     return pairs
 
 
+def modern_segment_identity(start, end):
+    # Legacy ScenarioInstanceId can already name the next segment.
+    keys = ('bootId', 'scenarioInstanceIdV2')
+    identity = tuple(unsigned(start[key]) for key in keys)
+    return identity if all(identity) and identity == tuple(unsigned(end[key]) for key in keys) else None
+
+
 def captured_modern_pairs(timed):
-    pairs = []
+    pairs, unclassified = [], []
     for (start, start_at), (end, end_at) in zip(timed, timed[1:]):
         if ((start['eventId'], end['eventId']) != (506, 507) or start_at >= end_at or
                 end['sessionInProgressOnExit'] is not False or end['reason'] in (None, 20)):
             continue
-        # The exit's legacy ScenarioInstanceId can already name the next segment.
-        # Do not substitute it for the V2 identity, or join over a visible transition.
-        keys = ('bootId', 'scenarioInstanceIdV2')
-        identity = tuple(unsigned(start[key]) for key in keys)
-        if not all(identity) or identity != tuple(unsigned(end[key]) for key in keys):
+        identity = modern_segment_identity(start, end)
+        if identity is None:
             continue
         stage = end['windowsSleepStage']
         total_us, sleep_us = end['sessionDurationUs'], end['sleepDurationUs']
-        if stage == 'unknown' or not total_us or sleep_us is None or sleep_us > total_us:
-            continue
-        first_drips = end['reportedFirstDripsEntryUs']
+        screen_off_us = end['screenOffDurationUs']
         entry_ref, exit_ref = ({key: row[key] for key in ('recordId', 'timeUtc', 'xmlSha256', 'reason')}
                                for row in (start, end))
-        pairs.append({'reportedMode': 'S0', 'windowsSleepStage': stage,
-                      'bootId': str(identity[0]), 'scenarioInstanceIdV2': str(identity[1]),
-                      'entry': entry_ref, 'exit': exit_ref, 'windowsEventInterval100ns': str(end_at - start_at),
+        pair = {'reportedMode': 'S0', 'bootId': str(identity[0]), 'scenarioInstanceIdV2': str(identity[1]),
+                'entry': entry_ref, 'exit': exit_ref, 'windowsEventInterval100ns': str(end_at - start_at)}
+        if stage == 'unknown' or not total_us or sleep_us is None or sleep_us > total_us:
+            unclassified.append({**pair, 'windowsSleepStage': 'unknown'})
+            continue
+        first_drips = end['reportedFirstDripsEntryUs']
+        if stage != 'entered' or not first_drips or first_drips > total_us:
+            first_drips = None
+        # Each Windows counter is reported independently. Phase counters can
+        # disagree with one another and with the captured wall-time interval.
+        if screen_off_us is not None and screen_off_us > total_us:
+            screen_off_us = None
+        # Compare the reported offset with the captured wall-time interval before projecting it.
+        pairs.append({**pair, 'windowsSleepStage': stage,
                       'reportedSessionDurationUs': str(total_us), 'reportedSleepDurationUs': str(sleep_us),
-                      'reportedFirstDripsEntryUs': str(first_drips)
-                      if stage == 'entered' and first_drips and first_drips <= total_us else None})
-    return pairs
+                      'reportedScreenOffDurationUs': str(screen_off_us) if screen_off_us is not None else None,
+                      'reportedFirstDripsEntryUs': str(first_drips) if first_drips is not None else None,
+                      'firstDripsOffsetFitsEventWindow': first_drips * 10 < end_at - start_at
+                      if first_drips is not None else None})
+    return pairs, unclassified
+
+
+def captured_continuing_ac_segments(timed):
+    segments = []
+    for (start, start_at), (end, end_at) in zip(timed, timed[1:]):
+        if ((start['eventId'], end['eventId']) != (506, 507) or start_at >= end_at or
+                start['reason'] not in (5, 12) or 'longContinuingAcScreenOff' not in end):
+            continue
+        identity = modern_segment_identity(start, end)
+        durations = end['longContinuingAcScreenOff']
+        if identity is None or abs((end_at - start_at) // 10 - durations['sessionDurationUs']) > SCREEN_OFF_MAX_REMAINDER_US:
+            continue
+        entry_ref, exit_ref = ({key: row[key] for key in ('recordId', 'timeUtc', 'xmlSha256', 'reason')}
+                               for row in (start, end))
+        segments.append({'bootId': str(identity[0]), 'scenarioInstanceIdV2': str(identity[1]),
+                         'entry': entry_ref, 'exit': exit_ref, 'sessionContinues': True,
+                         'windowsPowerStateAc': True, 'windowsSleepEntered': False,
+                         'reportedSleepDurationUs': 0, **durations})
+    return segments
 
 
 def decode_event(xml):
@@ -210,18 +251,28 @@ def decode_event(xml):
         total_us = unsigned(unique.get('DurationInUs'))
         event.update(sessionDurationUs=total_us, reportedFirstDripsEntryUs=unsigned(unique.get('FirstDripsEntryInUs')))
         screen_off_us = unsigned(unique.get('ScreenOffDurationInUs'))
+        event['screenOffDurationUs'] = screen_off_us
+        reported_drips = {name: unsigned(unique.get(name)) for name in DISPLAY_DRIPS_COUNTERS if name in counts}
+        compatible_no_sleep = all(value == 0 for value in reported_drips.values())
         if (stage == 'not-entered' and total_us is not None and screen_off_us is not None and
                 1 <= screen_off_us <= total_us and total_us - screen_off_us <= SCREEN_OFF_MAX_REMAINDER_US):
             # This is only the counter portion of Native display-only admission.
             # Do not infer zero, a paired 506, a wake veto, or physical sleep mode.
-            counters = [unsigned(unique.get(name)) for name in ('DripsResidencyInUs', 'HwDripsResidencyInUs')]
+            # The first two counters must be explicit for the audit's zero label.
+            # Any optional counter that is present must also parse as zero.
+            counters = [reported_drips.get(name) for index, name in enumerate(DISPLAY_DRIPS_COUNTERS)
+                        if index < 2 or name in reported_drips]
             state = ('nonzero-drips' if any(value for value in counters if value is not None) else
                      'missing-or-invalid-drips' if None in counters else 'explicit-zero-drips')
             event['displayOnlyAccounting'] = {'state': state, 'scope': 'closed-507-counters-only'}
-        if (stage == 'not-entered' and total_us is not None and screen_off_us is not None and
-                screen_off_us >= LONG_SCREEN_OFF_MIN_US and 0 <= total_us - screen_off_us <= SCREEN_OFF_MAX_REMAINDER_US):
-            event['longScreenOffWithoutSleep'] = {'sessionDurationUs': total_us,
-                                                  'screenOffDurationUs': screen_off_us}
+        if (total_us is not None and screen_off_us is not None and screen_off_us >= LONG_SCREEN_OFF_MIN_US and
+                0 <= total_us - screen_off_us <= SCREEN_OFF_MAX_REMAINDER_US):
+            durations = {'sessionDurationUs': total_us, 'screenOffDurationUs': screen_off_us}
+            if stage == 'not-entered' and compatible_no_sleep:
+                event['longScreenOffWithoutSleep'] = durations
+            elif (event['reason'] == 28 and open_on_exit is True and entered is False and sleep_us == 0 and
+                  boolean(unique.get('PowerStateAc')) is True):
+                event['longContinuingAcScreenOff'] = durations
     return event
 
 
@@ -256,8 +307,11 @@ def read_archive(path: Path | BinaryIO):
                              'offline-consumer-system-event-read-suppressed'):
         return {**result, 'status': 'capture-unusable'}
     rows = history.get('events')
-    if (history.get('schemaVersion') != 1 or history.get('channel') != 'System' or
-            history.get('provider') != PROVIDER or not isinstance(rows, list) or len(rows) > MAX_EVENTS or
+    # Older v1 producers and fixtures may omit the ceiling; preserve their 64-row contract.
+    declared_max = history.get('maxEvents', LEGACY_MAX_EVENTS)
+    if (type(declared_max) is not int or declared_max not in (LEGACY_MAX_EVENTS, MAX_EVENTS) or
+            history.get('schemaVersion') != 1 or history.get('channel') != 'System' or
+            history.get('provider') != PROVIDER or not isinstance(rows, list) or len(rows) > declared_max or
             any(not isinstance(row, dict) or not isinstance(row.get('xml'), str) for row in rows)):
         return {**result, 'status': 'invalid-history'}
     status, exhausted = history['status'], history.get('queryExhausted')
@@ -267,7 +321,7 @@ def read_archive(path: Path | BinaryIO):
             exhausted is not (status in HISTORY_EXHAUSTED) or
             (status in ('query-failed', 'no-matching-records') and rows) or
             (status == 'events-collected' and not rows) or
-            (status == 'event-limit-reached' and len(rows) != MAX_EVENTS)):
+            (status == 'event-limit-reached' and len(rows) != declared_max)):
         return {**result, 'status': 'invalid-history', 'error': 'capture-state-contradiction'}
     result['queryExhausted'] = exhausted
     try:
@@ -290,7 +344,9 @@ def read_archive(path: Path | BinaryIO):
     result['classicSleepPairs'] = captured_classic_pairs(timed or ())
     result['modernPairScope'] = ('adjacent-captured-506/507-with-boot-and-v2-identity;'
                                  'windows-reported-intervals-only;not-button-to-entry-or-physical-residency')
-    result['modernStandbyPairs'] = captured_modern_pairs(timed or ())
+    result['modernStandbyPairs'], result['unclassifiedModernStandbyPairs'] = captured_modern_pairs(timed or ())
+    result['continuingAcScreenOffScope'] = 'adjacent-captured-506/507-with-boot-and-v2-identity;not-session-end-wake-or-action-authority'
+    result['continuingAcScreenOffSegments'] = captured_continuing_ac_segments(timed or ())
     result['invalidEvents'] = sum(row['status'] != 'decoded' for row in result['events'])
     status = 'no-raw-events' if not rows else 'event-decode-errors' if result['invalidEvents'] else 'decoded'
     return {**result, 'status': status}

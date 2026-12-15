@@ -5,10 +5,27 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {simulationCorePath} from '../release-host-environment.mjs';
+import {selectedNativeTools,simulationCorePath} from '../release-host-environment.mjs';
 import {lifecycleCompletionRunSelection} from './run.mjs';
+import {getControllerLifecycleCompletionAdapters,lifecycleCompletionTools} from './adapter.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url));
+test('registration retains missing fixed tools as blocked without weakening tool admission',t=>{
+ const tool=path.resolve(selectedNativeTools().files[0].path);
+ const stat=fs.statSync;
+ let code='ENOENT';
+ t.mock.method(fs,'statSync',(file,...args)=>{
+  if(file===tool)throw Object.assign(new Error('controlled tool stat'),{code});
+  return stat(file,...args);
+ });
+ const [row]=getControllerLifecycleCompletionAdapters();
+ assert.equal(row.id,'controller.lifecycle-completion');
+ assert.equal(row.blockedReason,'LIFECYCLE_TOOL_MISSING:'+tool);
+ assert.equal(row.artifactInputs,undefined);
+ assert.throws(()=>lifecycleCompletionTools(),{message:row.blockedReason});
+ code='EACCES';
+ assert.throws(()=>getControllerLifecycleCompletionAdapters(),{code});
+});
 // Complete original modules run with inert dependency ports. These controls prove
 // error-path capture, not the replaced producer/source/tool or device behavior.
 for(const name of ['host-run.mjs','run.mjs'])for(const fault of ['stdout','stderr','nonzero','failure-receipt','failure-receipt-after-return','diagnostic-sink',...(name==='host-run.mjs'?['root-nonempty','root-empty','root-file','root-new-parent']:[])]){

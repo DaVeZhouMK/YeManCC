@@ -28,7 +28,6 @@ let lastVisible: boolean | null = null;
 let activeVisibilityEvent: Event | null = null;
 let initialized = false;
 let lastDocumentVisible = true;
-let documentPowerReadNeeded = false;
 function documentVisible(): boolean {
   return typeof document === 'undefined' || document.visibilityState === 'visible';
 }
@@ -58,18 +57,13 @@ function initialize(): void {
   if (initialized || typeof window === 'undefined') return;
   initialized = true;
   lastDocumentVisible = documentVisible();
-  documentPowerReadNeeded = !lastDocumentVisible;
   document.addEventListener('visibilitychange', () => {
     const visible = documentVisible();
     const changed = visible !== lastDocumentVisible;
     lastDocumentVisible = visible;
-    if (changed && !visible) documentPowerReadNeeded = true;
     emitIfChanged('document');
-    // Cached Ready may predate a sleep whose notices never reached this document.
-    if (changed && visible && lastDocumentVisible && (!powerReady || documentPowerReadNeeded)) {
-      documentPowerReadNeeded = false;
-      requestNativePowerSnapshot();
-    }
+    // A Ready received while hidden cannot cover a later missed transition.
+    if (changed && visible && lastDocumentVisible) requestNativePowerSnapshot();
   });
   for (const name of ['ipc:window.hidden', 'ipc:window.minimized']) {
     window.addEventListener(name, () => { nativeWindowVisible = false; emitIfChanged('window'); });
@@ -119,7 +113,6 @@ export function startUiPowerReconciliation(
   }
   stopPowerRead?.();
   let stopped = false;
-  let subscribing = true;
   let release: (() => void) | undefined;
   function reconcile(): void {
     if (!stopped) requestSharedPowerLifecycleReconcile('ui-lifecycle');
@@ -139,15 +132,12 @@ export function startUiPowerReconciliation(
       powerGeneration = state.generation;
       // Presentation follows system Ready; device input readiness is not a UI gate.
       powerReady = isUiPowerReady(state);
-      // The synchronous subscription replay can predate the hidden interval.
-      if (!subscribing && powerReady && !documentVisible()) documentPowerReadNeeded = false;
       emitIfChanged('power');
     });
   } catch (error) {
     stop();
     throw error;
   }
-  subscribing = false;
   if (stopped) release();
   else reconcile();
   return { reconcile, stop };

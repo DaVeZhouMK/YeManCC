@@ -45,20 +45,33 @@ inline Unit explicitUnit(std::string_view unit) {
     return Unit::Unknown;
 }
 
+inline bool missingOrLossy(std::string_view unit) {
+    return unit.empty() || unit == "?" || unit == "??" || unit == "?F" || unit == "?f" ||
+           unit == "?C" || unit == "?c" || static_cast<unsigned char>(unit.front()) >= 0x80;
+}
+
 inline Unit sourceUnit(std::uint32_t type, std::string_view unit) {
     if (type != temperature && type != untyped) return Unit::Unknown;
     if (const auto explicitValue = explicitUnit(unit); explicitValue != Unit::Unknown) return explicitValue;
-    if (type != temperature) return Unit::Unknown;
-    const MonitorFoldedText folded(unit);
-    if (std::isfinite(monitorunits::watts(folded, 1.)) || folded=="mw" || folded=="kw") return Unit::Unknown;
-    // Old layouts may omit temperature units, but an explicit power unit is never Celsius.
-    return Unit::Celsius;
+    if (type == temperature && (unit == "?F" || unit == "?f")) return Unit::Fahrenheit;
+    // Preserve old localized layouts without treating V, %, W etc. as Celsius.
+    return type == temperature && missingOrLossy(unit) ? Unit::Celsius : Unit::Unknown;
 }
 
 // The v2 UTF-8 unit field must not accept any legacy code-page aliases.
 inline bool knownUtf8Unit(std::string_view unit) {
     return unit=="C"||unit=="c"||unit=="F"||unit=="f"||unit=="\xc2\xb0" "C"||unit=="\xc2\xb0" "c"||
            unit=="\xc2\xb0" "F"||unit=="\xc2\xb0" "f"||unit=="\xe2\x84\x83"||unit=="\xe2\x84\x89";
+}
+
+// An unreadable extension can fall back to legacy bytes. A legible
+// non-temperature unit in either field must not be silently overwritten.
+inline std::string_view v2Unit(std::string_view legacy, std::string_view utf8) {
+    if (knownUtf8Unit(utf8))
+        return missingOrLossy(legacy) || explicitUnit(legacy) != Unit::Unknown ? utf8 : legacy;
+    if ((utf8 == "?F" || utf8 == "?f") && (legacy.empty() || legacy == "?" || legacy == "??"))
+        return utf8;
+    return missingOrLossy(utf8) ? legacy : utf8;
 }
 
 inline double celsius(Unit unit, double value) {

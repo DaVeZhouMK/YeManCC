@@ -6,31 +6,58 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { compileFunction } from 'node:vm';
+import { bootFixtureChildEnvironment, displayOwnerDirectory, fixtureOutputDirectory, fixtureScratchParent, launchBootBrowser, reserveBootFixtureReport, writeBootFixtureFile } from './boot_modes_fixture/harness.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(repo, 'package.json'));
-const esbuild = require('esbuild');
-const args = process.argv.slice(2), options = { browser: true };
+const args = process.argv.slice(2), options = Object.create(null);
 let positional;
 for (let i = 0; i < args.length; i++) {
   if (args[i].startsWith('--')) {
     const key = args[i].slice(2);
-    options[key] = ['browser'].includes(key) ? true : args[++i];
-  } else positional ??= args[i];
+    if (Object.hasOwn(options, key)) throw Error('Duplicate option: --' + key);
+    if (['browser', 'node-only', 'historical-replay'].includes(key)) options[key] = true;
+    else if (['out', 'output', 'status-source', 'logs', 'playwright-root'].includes(key) && args[i + 1] && !args[i + 1].startsWith('--')) options[key] = args[++i];
+    else throw Error('Unknown option or missing value: --' + key);
+  } else {
+    if (positional) throw Error('Only one output directory may be provided');
+    positional = args[i];
+  }
 }
-const out = path.resolve(options.out || options.output || positional || process.env.YMCC_UI_BROWSER_OUT || fs.mkdtempSync(path.join(os.tmpdir(), 'ymcc-status-')));
-fs.mkdirSync(out, { recursive: true });
+const nodeOnly = options['node-only'];
+if (options['historical-replay'] && !options.logs) throw Error('--historical-replay requires --logs');
+const destinations = [options.out, options.output, positional].filter(Boolean);
+if (destinations.length > 1 || (nodeOnly && (destinations.length || options.browser || options['playwright-root']))) throw Error('Use --node-only without browser/output arguments');
+const destination = destinations[0] || process.env.YMCC_UI_BROWSER_OUT;
+if (!nodeOnly && !destination) throw Error('Provide a fresh directory under Sim/Runs or Sim/Temp, or use --node-only');
+const out = nodeOnly ? null : fixtureOutputDirectory(destination);
+const childEnv = bootFixtureChildEnvironment(fixtureScratchParent());
+// esbuild launches its service using the current environment, not spawnSync's env.
+for (const name of Object.keys(process.env)) if (!Object.hasOwn(childEnv, name)) delete process.env[name];
+Object.assign(process.env, childEnv);
+const esbuild = require('esbuild');
 const sourceFile = options['status-source'] ? path.resolve(options['status-source']) : path.join(repo, 'src/bridge/virtualOutputStatus.ts');
 const rows = [], replay = { status: 'SKIPPED', reason: 'Pass --logs for field-log replay.', rows: [] };
-const ui = { status: 'PENDING' };
+const ui = nodeOnly ? { status: 'NOT_RUN', reason: 'Browser not run in --node-only mode.' } : { status: 'PENDING' };
 const report = { schemaVersion: 1, testName: 'controller.virtual-output-status', status: 'RUNNING', rows, replay, ui, deviceIo: false, productAppExecuted: false };
+const reportName = 'virtual-output-status-report.json';
+const viewports = [720, 800];
+const screenshotName = height => 'status-' + height + '.png';
+if (out) {
+  fs.mkdirSync(out, { recursive: true });
+  reserveBootFixtureReport(out, reportName, report.testName, report, [reportName, 'status-consumer.cjs', 'legacy-status.cjs', 'legacy-status.log', 'status-ui-bundle.js', 'virtual-output-status-log-replay.json', 'virtual-output-status-ui.json', ...viewports.map(screenshotName)]);
+}
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const inputs = ['src/bridge/controllerFeatureStatus.ts', 'src/bridge/virtualOutputStatus.ts', 'src/components/ControllerChannelStatus.vue', 'src/views/ButtonMappingView.vue', 'tools/virtual_output_status_selftest.ts', 'tools/virtual_output_status_selftest.mjs'];
+const inputs = ['src/bridge/controllerFeatureStatus.ts', 'src/bridge/virtualOutputStatus.ts', 'src/components/ControllerChannelStatus.vue', 'src/views/ButtonMappingView.vue', 'tools/virtual_output_status_selftest.ts', 'tools/virtual_output_status_selftest.mjs', 'tools/boot_modes_fixture/harness.mjs'];
 report.inputs = inputs.map(file => ({ file, sha256: hash(path.join(repo, file)) }));
 function test(name, fn) { try { fn(); rows.push({ name, status: 'PASS' }); } catch (error) { rows.push({ name, status: 'FAIL', error: String(error) }); } }
-const statusBundle = path.join(out, 'status-consumer.cjs');
 // Use the same esbuild service for the Node fixtures and the browser bundle.
-await esbuild.build({ stdin: { contents: fs.readFileSync(sourceFile, 'utf8'), resolveDir: path.join(repo, 'src/bridge'), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: statusBundle, logLevel: 'silent' });
-const { virtualOutputPresentation: present, acceptVirtualOutputRuntime: accept } = require(statusBundle);
+const nodeBuild = { bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent' };
+const statusBundle = await esbuild.build({ ...nodeBuild, stdin: { contents: fs.readFileSync(sourceFile, 'utf8'), resolveDir: path.join(repo, 'src/bridge'), loader: 'ts' } });
+const statusModule = { exports: {} };
+compileFunction(statusBundle.outputFiles[0].text, ['require', 'module', 'exports'], { filename: sourceFile })(require, statusModule, statusModule.exports);
+const { virtualOutputPresentation: present, acceptVirtualOutputRuntime: accept } = statusModule.exports;
+if (out) writeBootFixtureFile(out, 'status-consumer.cjs', statusBundle.outputFiles[0].contents);
 const active = { state: 'active', requestedPersona: 'steamdeck', boundPersona: 'steamdeck', hostEpoch: 2, hostAlive: true, prepared: true, neutralized: true, frameAccepted: true, sourceLive: true, sourceCurrent: true, suppressionState: 'verified' };
 const protection = { requestId: 4, persona: 'steamdeck', locked: true, phase: 'verifying', elapsedMs: 1500, remainingMs: 28500, maxMs: 30000, settleMs: 10000, verificationPending: true, candidateOutcome: 'success' };
 const view = (patch, p = protection) => present({ ...active, ...patch, startProtection: p }, true, 'steamdeck');
@@ -56,54 +83,94 @@ test('same-persona-old-success-cannot-replace-new-request', () => { const next =
 test('new-request-with-missing-identity-cannot-use-old-success', () => assert.equal(accept(active, { ...active }, 5), null));
 test('native-off-return-failure-persists', () => assert.equal(present({ state: 'suspected-failed', physicalReturnFailed: true }, false, 'disabled').tone, 'warning'));
 test('native-off-return-work-is-pending', () => assert.equal(present({ physicalReturnPending: true, physicalReturnFailed: true }, false, 'disabled').tone, 'pending'));
-const legacyBundle = path.join(out, 'legacy-status.cjs');
-await esbuild.build({ entryPoints: [path.join(repo, 'tools/virtual_output_status_selftest.ts')], bundle: true, platform: 'node', format: 'cjs', outfile: legacyBundle, logLevel: 'silent' });
-const legacy = spawnSync(process.execPath, [legacyBundle], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-fs.writeFileSync(path.join(out, 'legacy-status.log'), (legacy.stdout || '') + (legacy.stderr || ''));
-test('existing-TS-presentation-regression', () => assert.equal(legacy.status, 0, legacy.stderr));
+const legacyBundle = await esbuild.build({ ...nodeBuild, entryPoints: [path.join(repo, 'tools/virtual_output_status_selftest.ts')] });
+const legacy = spawnSync(process.execPath, ['-'], { input: legacyBundle.outputFiles[0].text, encoding: 'utf8', env: childEnv, windowsHide: true, timeout: 15000 });
+report.legacy = { stdout: legacy.stdout || '', stderr: legacy.stderr || '' };
+if (out) {
+  writeBootFixtureFile(out, 'legacy-status.cjs', legacyBundle.outputFiles[0].contents);
+  writeBootFixtureFile(out, 'legacy-status.log', report.legacy.stdout + report.legacy.stderr);
+}
+test('existing-TS-presentation-regression', () => {
+  assert.ifError(legacy.error);
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.match(report.legacy.stdout, /^VIRTUAL_OUTPUT_PRESENTATION_PASS\b/m);
+});
 
 if (options.logs) {
+  replay.profile = options['historical-replay'] ? 'historical' : 'field';
+  delete replay.reason;
   try {
-    const logRoot = path.resolve(options.logs), records = [], manifests = [];
+    const logRoot = displayOwnerDirectory(options.logs), records = [];
+    replay.inputs = [];
     for (const name of ['virtual-gamepad.log.1', 'virtual-gamepad.log']) {
-      const file = path.join(logRoot, name); manifests.push({ file, sha256: hash(file) });
-      for (const [i, line] of fs.readFileSync(file, 'utf8').split('\n').entries()) if (line.trim()) records.push({ file: name, line: i + 1, value: JSON.parse(line) });
+      const file = path.join(logRoot, name), entry = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!entry) continue;
+      assert(entry.isFile() && !entry.isSymbolicLink(), 'Replay input must be an ordinary log: ' + name);
+      assert(entry.size <= 16 * 1024 * 1024, 'Replay log exceeds the 16 MiB input limit: ' + name);
+      const bytes = fs.readFileSync(file);
+      replay.inputs.push({ file, sha256: createHash('sha256').update(bytes).digest('hex') });
+      for (const [i, line] of bytes.toString('utf8').split('\n').entries()) {
+        if (!line.trim()) continue;
+        let value;
+        try { value = JSON.parse(line); }
+        catch (error) { throw new Error(`${name}:${i + 1}: invalid JSON`, { cause: error }); }
+        assert(value && typeof value === 'object' && !Array.isArray(value), `${name}:${i + 1}: expected a log object`);
+        records.push({ file: name, line: i + 1, value });
+      }
     }
+    assert(replay.inputs.length, 'Replay requires virtual-gamepad.log or virtual-gamepad.log.1');
+    if (options['historical-replay']) assert.equal(replay.inputs.length, 2, 'Historical replay requires both original log segments');
     const select = (event, predicate = () => true) => records.filter(r => r.value.event === event && predicate(r.value));
-    const open = select('input-host-open-result', r => r.epoch === 2)[0], started = select('input-host-started', r => r.epoch === 2)[0];
-    assert(open && started, 'Replay requires the exported host epoch 2 receipts.');
-    const receiptBase = { requestedPersona: started.value.persona, boundPersona: started.value.boundPersona, hostEpoch: open.value.epoch, hostAlive: open.value.hello, prepared: open.value.prepared, neutralized: open.value.neutralized };
-    // Only attach producer fields; no native verdict or admission policy is reimplemented here.
-    // These log records are not full gamepad.state snapshots. Missing state/sourceCurrent/Steam
-    // remain unknown; replay proves presentation of partial receipts and native protection phases.
-    for (const row of select('virtual-ui-output', r => r.hostEpoch === 2)) {
+    const sourceOf = ({ file, line, value }) => ({ file, line, time: value.time, pid: value.pid, writerProcessCreation100ns: value.writerProcessCreation100ns });
+    const assertPersona = ({ file, line, value }) => assert(typeof value.persona === 'string' && value.persona.trim(), `${file}:${line}: missing persona`);
+    replay.unprojected = [];
+    // A host epoch can repeat across writers. Neither event is a full gamepad.state snapshot;
+    // project each separately rather than filling gaps from earlier receipts.
+    for (const row of select('virtual-ui-output')) {
       const r = row.value;
-      const receipt = { ...receiptBase, frameAccepted: r.frameAccepted, sourceLive: r.sourceLive };
+      if (r.persona === '' && r.phase === 'passthrough-requested' && r.frameAccepted === false) {
+        replay.unprojected.push({ source: sourceOf(row), native: r, reason: 'Passthrough request without a reported persona or accepted frame.' });
+        continue;
+      }
+      assertPersona(row);
+      const receipt = { hostEpoch: r.hostEpoch, frameAccepted: r.frameAccepted, sourceLive: r.sourceLive };
       const result = present(receipt, true, r.persona);
       assert.notEqual(result.tone, 'on', 'A partial log receipt must not invent native runtime success.');
-      replay.rows.push({ source: { file: row.file, line: row.line, time: r.time }, native: r, suppliedReceipt: receipt, result });
+      replay.rows.push({ source: sourceOf(row), native: r, suppliedReceipt: receipt, result });
     }
     for (const row of select('virtual-start-protection-state')) {
       const r = row.value;
-      const receipt = { ...(r.persona === 'steamdeck' ? receiptBase : { requestedPersona: r.persona }), startProtection: r };
+      assertPersona(row);
+      const receipt = { requestedPersona: r.persona, startProtection: r };
       const result = present(receipt, r.persona !== 'disabled', r.persona);
-      assert.notEqual(result.tone, 'warning', 'Candidate failure cannot be mistaken for a terminal failure.');
+      if (r.locked === true && r.candidateOutcome === 'failure') assert.notEqual(result.tone, 'warning', 'Candidate failure cannot be mistaken for a terminal failure.');
       assert.notEqual(result.tone, 'on', 'Protection final success alone is not a current output receipt.');
-      replay.rows.push({ source: { file: row.file, line: row.line, time: r.time }, native: r, suppliedReceipt: receipt, result });
+      replay.rows.push({ source: sourceOf(row), native: r, suppliedReceipt: receipt, result });
     }
     replay.finals = select('input-host-switch-verification', r => r.stage === 'final');
     replay.inspectionChanges = select('input-host-switch-verification', r => r.stage === 'inspection');
-    assert(replay.finals.some(row => row.value.requestId === 4 && row.value.outcome === 'success' && row.value.knownFaultChecks === 0));
-    assert(replay.finals.some(row => row.value.persona === 'disabled' && row.value.candidateOutcome === 'failure' && row.value.outcome === 'success'));
-    replay.suppression = select('hidhide.visibility-snapshot').map(row => ({ source: { file: row.file, line: row.line }, time: row.value.time, suppressionDegraded: row.value.suppressionDegraded, configurationVerified: row.value.configurationVerified, filterAttached: row.value.filterAttached, externalVisibility: row.value.externalVisibility }));
-    replay.inputs = manifests;
-    replay.observationLimit = 'Export does not include full gamepad.state.virtualOutput snapshots or the screenshot time. Exact UI warning reason cannot be established; source intermittency is observed, suppression-degraded as the screenshot cause is unproven. Final local success does not prove Steam/game consumption.';
-    replay.status = 'PASS';
+    replay.suppression = select('hidhide.visibility-snapshot').map(row => ({ source: sourceOf(row), time: row.value.time, suppressionDegraded: row.value.suppressionDegraded, configurationVerified: row.value.configurationVerified, filterAttached: row.value.filterAttached, externalVisibility: row.value.externalVisibility }));
+    replay.observationLimit = 'Only partial log receipts were replayed. This does not establish the UI at screenshot time, a complete gamepad.state, current output, or Steam/game consumption.';
+    if (options['historical-replay']) {
+      const first = (rows, predicate = () => true) => rows.find(row => predicate(row.value));
+      const coverage = {
+        epoch2Open: first(select('input-host-open-result', r => r.epoch === 2)),
+        epoch2Started: first(select('input-host-started', r => r.epoch === 2)),
+        request4Success: first(replay.finals, r => r.requestId === 4 && r.outcome === 'success' && r.knownFaultChecks === 0),
+        disabledCandidateFailureFinalSuccess: first(replay.finals, r => r.persona === 'disabled' && r.candidateOutcome === 'failure' && r.outcome === 'success'),
+      };
+      // Coverage records presence in the input, not that the receipts share one lifetime.
+      replay.historicalCoverage = Object.fromEntries(Object.entries(coverage).map(([name, row]) => [name, row ? sourceOf(row) : null]));
+      const missing = Object.keys(coverage).filter(name => !coverage[name]);
+      assert.equal(missing.length, 0, 'Missing historical coverage: ' + missing.join(', '));
+    }
+    replay.status = replay.rows.length ? 'PASS' : 'INSUFFICIENT_EVIDENCE';
+    if (!replay.rows.length) replay.reason = 'No virtual-ui-output or virtual-start-protection-state records to replay.';
   } catch (error) { replay.status = 'FAIL'; replay.error = String(error); }
 }
 
-if (options.browser) {
-  let browser;
+if (out) {
+  let session;
   try {
     const { parse, compileScript, compileStyle } = require('vue/compiler-sfc');
     let playwright;
@@ -162,11 +229,12 @@ if (options.browser) {
     const oldSetup = sfcPlugin.setup;
     sfcPlugin.setup = build => { build.onResolve({ filter: /^@\/components\/ControllerChannelStatus.vue$/ }, () => ({ path: channelFile })); oldSetup(build); };
     const built = await esbuild.build({ stdin: { contents: entry, loader: 'js', resolveDir: repo }, bundle: true, platform: 'browser', format: 'iife', write: false, plugins: [sfcPlugin], define: { __VUE_OPTIONS_API__: 'true', __VUE_PROD_DEVTOOLS__: 'false', __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false' }, logLevel: 'silent' });
-    fs.writeFileSync(path.join(out, 'status-ui-bundle.js'), built.outputFiles[0].contents);
+    writeBootFixtureFile(out, 'status-ui-bundle.js', built.outputFiles[0].contents);
     const css = compileStyle({ source: parse(fs.readFileSync(channelFile, 'utf8')).descriptor.styles[0].content, id: 'status-test', scoped: false }).code;
-    browser = await playwright.chromium.launch({ channel: 'msedge', headless: true });
+    session = await launchBootBrowser(() => playwright.chromium);
+    const { browser } = session;
     ui.rows = []; ui.errors = [];
-    for (const height of [720, 800]) {
+    for (const height of viewports) {
       const page = await browser.newPage({ viewport: { width: 1280, height } });
       page.on('pageerror', e => ui.errors.push(String(e)));
       await page.setContent('<html><meta charset="utf-8"><style>body{background:#111b28;color:#ddd;font-family:Arial;--text-dim:#aeb9c8;--accent:#63d7ad}#page,#channel{width:620px;margin:40px}</style><style>' + css + '</style><div id="page"></div><div id="channel"></div></html>');
@@ -204,15 +272,20 @@ if (options.browser) {
       assert(await page.locator('#page .controller-channel-detail').isVisible());
       await page.locator('#page [data-feature=back]').press('Enter');
       assert.equal(await page.locator('#page .controller-channel-detail').count(),0);
-      await page.screenshot({ path: path.join(out, 'status-' + height + '.png') });
+      writeBootFixtureFile(out, screenshotName(height), await page.screenshot());
       ui.rows.push({viewport:{width:1280,height},initial,unknown,checks,bounds});await page.close();
     }
     assert.deepEqual(ui.errors,[]);ui.status='PASS';
     ui.scope='Actual ControllerChannelStatus SFC and actual ButtonMapping setup, lifecycle/event callbacks and original status tag; unrelated page children/API calls stubbed. No full-page navigation or hardware acceptance claim.';
-  } catch (error) { ui.status='FAIL';ui.error=String(error); } finally { await browser?.close(); }
+  } catch (error) { ui.status='FAIL';ui.error=String(error); } finally {
+    try { await session?.close(); }
+    catch (error) { ui.status = 'FAIL'; ui.cleanupError = String(error); }
+  }
 }
-report.status = rows.some(row => row.status === 'FAIL') || replay.status === 'FAIL' || ui.status === 'FAIL' ? 'FAIL' : 'PASS';
+report.status = rows.some(row => row.status === 'FAIL') || replay.status === 'FAIL' || replay.status === 'INSUFFICIENT_EVIDENCE' || ui.status === 'FAIL' ? 'FAIL' : 'PASS';
 report.summary = { tests: rows.length, passed: rows.filter(r => r.status === 'PASS').length, failed: rows.filter(r => r.status === 'FAIL').length, replay: replay.status, browser: ui.status };
-for (const [name,value] of [['virtual-output-status-report.json',report],['virtual-output-status-log-replay.json',replay],['virtual-output-status-ui.json',ui]]) fs.writeFileSync(path.join(out,name),JSON.stringify(value,null,2)+'\n');
-console.log(JSON.stringify({status:report.status,...report.summary,report:path.join(out,'virtual-output-status-report.json')}));
+if (out) {
+  for (const [name, value] of [['virtual-output-status-log-replay.json', replay], ['virtual-output-status-ui.json', ui], [reportName, report]]) writeBootFixtureFile(out, name, JSON.stringify(value, null, 2) + '\n');
+  console.log(JSON.stringify({ status: report.status, ...report.summary, report: path.join(out, reportName) }));
+} else console.log(JSON.stringify(report));
 process.exitCode = report.status === 'PASS' ? 0 : 1;

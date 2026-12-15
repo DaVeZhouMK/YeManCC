@@ -19,6 +19,9 @@ struct AppearanceCase {
  std::string name;Json frame;bool accepted=true;int exception=0;
  bool rich=false,reentry=false;unsigned oldRevision=0;
 };
+bool matchesLayout(ymcc::hudserialization::DesktopLayoutKey<Json> key,bool crosshair,const char* layout){
+ return !key.update(crosshair,Json{{"layout",layout},{"scale",1.25},{"gap",12},{"fields",{{"cpuLoad",true},{"gpuLoad",false}}}});
+}
 
 // Extend this consumer in place: one main, one original wire-image run.
 Json ownedAppearanceChecks(const WNDCLASSW& cls,Json& checks){
@@ -49,6 +52,7 @@ Json ownedAppearanceChecks(const WNDCLASSW& cls,Json& checks){
  }
  p=base;p["preferences"]["ymcc"]["dragLocked"]="bad";add("invalid-drag-type",p,false,302);
  p=base;p["preferences"]["ymccTemplate"]=7;cases.push_back({"stale-template-skips-name-read",p,true,0,false,false,10});
+ add("current-template-rejects-invalid-name",p,false,302);
  cases.push_back({"haptic-reentry-keeps-owned-snapshot",base,true,0,true,true});
  cases.push_back({"expired-frame",base,false});cases.push_back({"excessive-expiry",base,false});
  for(auto c:cases){
@@ -72,14 +76,14 @@ Json ownedAppearanceChecks(const WNDCLASSW& cls,Json& checks){
   check(c.name+": input ownership",c.reentry?reentered:c.frame.dump()==input);
   if(c.rich&&accepted){
    check(c.name+": copied appearance crosshair",s->crosshair);
-   check(c.name+": copied layout retained",s->layoutKey==Json({{"crosshair",true},{"layout","capsule"},{"scale",1.25},{"gap",12},{"fields",{{"cpuLoad",true},{"gpuLoad",false}}}}).dump());
+   check(c.name+": copied layout retained",matchesLayout(s->layoutKey,true,"capsule"));
    check(c.name+": drag snapshot",s->drag.position.locked&&s->drag.position.revision==9&&s->drag.position.placed&&s->drag.position.x==.25&&s->drag.position.y==.75);
    check(c.name+": template snapshot",s->activeTemplate=="B"&&s->templateRevision==4);
    check(c.name+": visibility policy snapshot",s->visibility==ymcc::hudvisibility::Mode::GameFocused&&s->policyGamePid==123);
   }
   if(c.name=="stale-template-skips-name-read")check(c.name+": original template retained",s->activeTemplate=="A"&&s->templateRevision==10);
   Json state={{"name",c.name},{"accepted",accepted},{"exceptionId",errorId},{"exception",error},{"seq",s->seq},{"armed",s->armed},{"crosshair",s->crosshair},
-   {"template",s->activeTemplate},{"templateRevision",s->templateRevision},{"layoutKey",s->layoutKey},{"visibility",static_cast<int>(s->visibility)},
+   {"template",s->activeTemplate},{"templateRevision",s->templateRevision},{"matchesCapsule",matchesLayout(s->layoutKey,true,"capsule")},{"visibility",static_cast<int>(s->visibility)},
    {"policyGamePid",s->policyGamePid},{"drag",{{"locked",s->drag.position.locked},{"revision",s->drag.position.revision},{"placed",s->drag.position.placed},{"x",s->drag.position.x},{"y",s->drag.position.y}}},{"reentered",reentered}};
   if(c.reentry&&accepted){
    // Reuse this Carrier with the mutated caller payload: no reference may survive a frame.
@@ -88,11 +92,11 @@ Json ownedAppearanceChecks(const WNDCLASSW& cls,Json& checks){
    bool nextAccepted=false;int nextError=0;
    try{nextAccepted=carrier.frame(1,nonce,c.frame);}catch(const Json::exception&e){nextError=e.id;}catch(const std::exception&){nextError=-1;}
    check(c.name+": next frame admitted",nextAccepted&&nextError==0&&s->seq==2);
-   check(c.name+": next appearance replaces prior snapshot",!s->crosshair&&s->layoutKey==Json({{"crosshair",false},{"layout","bar"},{"scale",1.25},{"gap",12},{"fields",{{"cpuLoad",true},{"gpuLoad",false}}}}).dump());
+   check(c.name+": next appearance replaces prior snapshot",!s->crosshair&&matchesLayout(s->layoutKey,false,"bar"));
    check(c.name+": next preferences replace prior snapshot",s->activeTemplate=="A"&&s->templateRevision==5&&s->visibility==ymcc::hudvisibility::Mode::Always&&s->policyGamePid==0);
    check(c.name+": next drag replaces prior snapshot",!s->drag.position.locked&&s->drag.position.revision==10&&s->drag.position.placed&&s->drag.position.x==.75&&s->drag.position.y==.25);
    check(c.name+": next frame stays hidden",!IsWindowVisible(held));
-   state["nextFrame"]={{"accepted",nextAccepted},{"exceptionId",nextError},{"seq",s->seq},{"layoutKey",s->layoutKey}};
+   state["nextFrame"]={{"accepted",nextAccepted},{"exceptionId",nextError},{"seq",s->seq},{"matchesBar",matchesLayout(s->layoutKey,false,"bar")}};
   }
   const bool closed=carrier.close(1,nonce);check(c.name+": actual carrier close",closed&&!carrier.current&&!IsWindow(held));
   if(IsWindow(held)){++rescue;DestroyWindow(held);}if(!IsWindow(held))++destroyed;

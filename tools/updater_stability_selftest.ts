@@ -23,7 +23,7 @@ win.chrome={webview:{addEventListener(_name:string,cb:any){receive=cb;},postMess
  switch(req.cmd){
  case 'power.lifecycle':reply({...power});break;
  case 'app.updateState':if(mode==='late-initialize'&&!initializationRequest){initializationRequest=req;break;}reply({...state});break;
- case 'app.checkUpdate':if(mode==='late-check'||holdProbe){manifestRequest=req;break;}reply(info);break;
+ case 'app.checkUpdate':if(mode==='late-check'||mode==='manual-check-publication'||holdProbe){manifestRequest=req;break;}reply(info);break;
  case 'app.downloadUpdate':pending=req;if(mode!=='missing-start')state={...req.args,phase:'downloading',stage:'download',downloadActive:true,activeDownloadOperation:req.args.operationId,downloadedBytes:1,attempt:1};break;
  case 'app.retireUpdateDownload':retired=true;if(retireNoProof){reply({retired:false});break;}reply({retired:true,active:retireLive,activeOperation:retireLive?req.args.operationId:'',background:retireLive});break;
  case 'app.cancelUpdateDownload':reply(true);break;
@@ -44,7 +44,21 @@ try{
   check('late startup state cannot resurrect a cache cleared during initialization',()=>{assert.equal(m.updateInfo.value,null);assert.equal(m.updateSnapshot.phase,'idle');});
  }else {
  await m.ensureUpdateManager();
- if(mode==='late-check'){
+ if(mode==='manual-check-publication'){
+  const replacePublication=()=>{power={...power,publicationRevision:power.publicationRevision+1};win.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:power}));};
+  const old=m.checkForUpdate(APP_VERSION);await flush();assert.ok(manifestRequest);
+  replacePublication();
+  receive({data:{id:manifestRequest.id,result:info}});
+  assert.equal(await old,false);
+  check('late manifest cannot replace update target after same-scope publication change',()=>{assert.equal(m.updateInfo.value,null);assert.equal(m.updateSnapshot.phase,'idle');});
+  manifestRequest=undefined;
+  const queued=m.checkForUpdate(APP_VERSION);replacePublication();await flush();
+  assert.equal(manifestRequest,undefined);assert.equal(await queued,false);
+  check('manual check cannot dispatch under a replacement publication',()=>assert.equal(calls.filter(c=>c.cmd==='app.checkUpdate').length,1));
+  const fresh=m.checkForUpdate(APP_VERSION);await flush();assert.ok(manifestRequest);
+  receive({data:{id:manifestRequest.id,result:info}});assert.equal(await fresh,true);
+  check('fresh manual check may publish the current manifest',()=>assert.equal(m.updateInfo.value?.version,info.version));
+ }else if(mode==='late-check'){
   const checking=m.checkForUpdate(APP_VERSION);await flush();assert.ok(manifestRequest);
   assert.equal(await m.clearUpdateCache(),true);
   receive({data:{id:manifestRequest.id,result:info}});await checking;
@@ -57,14 +71,20 @@ try{
   receive({data:{id:pending.id,result:'fixture-package'}});assert.equal(await downloading,true);
   m.updateSnapshot.phase='installing';assert.equal(await m.clearUpdateCache(),false);
   check('install cannot be interrupted by cache maintenance',()=>assert.equal(calls.some(c=>c.cmd==='app.clearUpdateCache'),false));
- }else if(mode==='cleanup-power-reply'){
+ }else if(mode==='cleanup-power-reply'||mode==='cleanup-publication-reply'){
   holdClear=true;const clear=m.clearUpdateCache();await flush();assert.ok(clearRequest);
   assert.deepEqual(clearRequest.args.powerScope,[1,0,1]);assert.equal(clearRequest.args.powerPublicationRevision,1);
-  nextReady();await flush();m.updateSnapshot.phase='available';
+  const sameScope = mode === 'cleanup-publication-reply';
+  if (sameScope) {
+   power = {...power, publicationRevision: power.publicationRevision + 1};
+   win.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged', {detail:power}));
+  } else nextReady();
+  await flush();
+  m.updateSnapshot.phase = 'available';
   win.dispatchEvent(new CustomEvent('ipc:update.progress',{detail:{operationId:clearRequest.args.operationId,phase:'idle'}}));
-  receive({data:{id:clearRequest.id,result:{ok:false,busy:false,powerInterrupted:true,bytesFreed:13}}});
+  receive({data:{id:clearRequest.id,result:{ok:sameScope,busy:false,powerInterrupted:!sameScope,bytesFreed:13}}});
   assert.equal(await clear,false);
-  check('partial old deletion receipt preserves bytes without overwriting successor state',()=>{assert.equal(m.updateCacheState.bytesFreed,13);assert.equal(m.updateSnapshot.phase,'available');assert.equal(m.updateCacheState.busy,false);});
+  check('old deletion receipt preserves bytes without overwriting successor state',()=>{assert.equal(m.updateCacheState.bytesFreed,13);assert.equal(m.updateSnapshot.phase,'available');assert.equal(m.updateCacheState.busy,false);});
  }else if(mode==='cleanup-error'||mode==='cleanup-busy'||mode==='cleanup-idle'){
   clearError=mode==='cleanup-error';clearBusy=mode==='cleanup-busy';
   const ok=await m.clearUpdateCache();

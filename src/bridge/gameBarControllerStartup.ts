@@ -1,6 +1,8 @@
 import { registry } from './api';
 import { loadSettings, updateSettings, getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState } from './settingsRepository';
-import { bindScheduledTaskPower, captureTaskBatchPower, withFirstTaskPower, type TaskPower } from './yeman';
+import { bindScheduledTaskPower, captureTaskBatchPower, type TaskPower } from './yeman';
+
+import { withStartupTaskPower } from './startupTaskPower';
 
 // Only the current user's controller launch shortcut. Game Bar/Win+G remain available.
 export const GAME_BAR_CONTROLLER_PATH = 'Software\\Microsoft\\GameBar';
@@ -37,7 +39,7 @@ function publication(power: ReadPower): number {
     if (power.publicationRevision === undefined) throw new Error('电源状态未确认，未提交 Game Bar 手柄入口设置。');
     return power.publicationRevision;
 }
-async function apply(enabled: boolean, power: TaskPower, current: () => void): Promise<void> {
+async function apply(enabled: boolean, power: TaskPower, current: () => void, beforeWrite?: () => void): Promise<void> {
     current();
     const desired = enabled ? 1 : 0;
     const before = await rawState(power);
@@ -45,6 +47,7 @@ async function apply(enabled: boolean, power: TaskPower, current: () => void): P
     await power.confirm();
     current();
     if (before === desired) return;
+    beforeWrite?.();
     const written = await registry.writeGameBarController(enabled, power.powerScope, publication(power));
     current();
     if (written !== true) throw new Error('Windows 未确认 Game Bar 手柄入口设置写入。');
@@ -53,7 +56,7 @@ async function apply(enabled: boolean, power: TaskPower, current: () => void): P
     current();
     if (after !== desired) throw new Error('Game Bar 手柄入口设置回读不一致，请检查 Windows 设置。');
 }
-/** Wait for initial admission outside the write queue; never retry admitted work after sleep. */
+/** Wait outside the write queue before each pre-write startup attempt. */
 export function ensureGameBarControllerStartup(signal?: AbortSignal): Promise<void> {
     const generation = getSettingsGeneration();
     if (startupGeneration === generation && startupFlight) return startupFlight;
@@ -65,8 +68,7 @@ export function ensureGameBarControllerStartup(signal?: AbortSignal): Promise<vo
     const abort = () => lifetime.abort();
     if (signal?.aborted) abort();
     signal?.addEventListener('abort', abort, { once: true });
-    startupFlight = withFirstTaskPower(lifetime.signal, admitted => serialized(async () => {
-        const power = bindScheduledTaskPower(admitted);
+    startupFlight = withStartupTaskPower(lifetime.signal, (power, beforeWrite) => serialized(async () => {
         const current = () => {
             assertSettingsGeneration(generation);
             if (revision !== manualRevision) throw new Error('Game Bar 启动设置已由用户操作接管。');
@@ -79,7 +81,7 @@ export function ensureGameBarControllerStartup(signal?: AbortSignal): Promise<vo
         if (!getSettingsRecoveryState().persisted) throw new Error('配置尚未确认，暂不修改 Game Bar 手柄入口。');
         const choice = settings.startupDesired.gameBarControllerOnBoot;
         if (choice !== undefined && typeof choice !== 'boolean') throw new Error('Game Bar 开机偏好无效。');
-        await apply(choice === true, power, current); // Missing preference defaults OFF, including existing installs.
+        await apply(choice === true, power, current, beforeWrite); // Missing preference defaults OFF, including existing installs.
         current();
         notify(choice === true);
     })).finally(() => {
@@ -105,9 +107,14 @@ export async function setGameBarControllerEnabled(enabled: boolean): Promise<voi
         await updateSettings(settings => {
             settings.startupDesired.gameBarControllerOnBoot = enabled;
         }, {}, { ...power, powerPublicationRevision, check: current });
-        current();
-        await apply(enabled, power, current);
-        current();
+        try {
+            current();
+            await apply(enabled, power, current);
+            current();
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw new Error(`开机偏好已保存，Windows 当前状态未确认：${reason}`);
+        }
         notify(enabled);
     });
 }

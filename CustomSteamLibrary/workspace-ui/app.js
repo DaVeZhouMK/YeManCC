@@ -1154,7 +1154,30 @@ function resolvedIdentity(executable) {
   const found=Object.entries(items).find(([stored,value])=>normalizedUiPath(stored)===key||normalizedUiPath(value?.executable)===key);return found?.[1]||{};
 }
 function executableLikeName(value) { return /\.(exe|dll|bin|bat|cmd)$/i.test(String(value || '').trim()) || /^(setup|unins|launcher|start|game)\d*$/i.test(String(value || '').trim()); }
-function gameDisplayName(game) { const overrideName = game.override?.name; if (overrideName) return overrideName; const formal = game.resolvedIdentity?.formalName || game.steam?.formalName; if (formal && !executableLikeName(formal)) return formal; const local=game.primaryProductName||game.primaryFileDescription||game.steam?.suggestedName; const filename=normalizedUiPath(game.primaryExecutable).split(String.fromCharCode(92)).pop();const stem=filename.endsWith('.exe')?filename.slice(0,-4):filename; if(local&&(stem.endsWith('_xlate')||stem.endsWith('_translator'))&&game.directoryName&&String(local).toLocaleLowerCase()===stem&&String(local).toLocaleLowerCase()!==String(game.directoryName).toLocaleLowerCase())return game.directoryName; return local || game.directoryName || formal || '未命名项目'; }
+function repairLegacyTitleText(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u00C2\u00C3][\u00A0-\u00BF]/g, pair => {
+    const code = ((pair.charCodeAt(0) & 31) << 6) | (pair.charCodeAt(1) & 63);
+    return code === 0xC2 || code === 0xC3 ? pair : code === 0xA0 ? ' ' : String.fromCharCode(code);
+  }).replace(/(?:[ \t\r\n\u00A0]|&#[xX]20;|&#32;|&#160;|&nbsp;)+$/, '');
+}
+function projectedGameNames(game) {
+  const formal = game?.resolvedIdentity?.formalName || game?.steam?.formalName;
+  const directory = game?.directoryName;
+  return isNativeSteamGame(game) ? {formal, directory} :
+    {formal: repairLegacyTitleText(formal), directory: repairLegacyTitleText(directory)};
+}
+function gameDisplayName(game) {
+  const overrideName = repairLegacyTitleText(game.override?.name);
+  if (overrideName) return overrideName;
+  const {formal, directory} = projectedGameNames(game);
+  if (formal && !executableLikeName(formal)) return formal;
+  const local = repairLegacyTitleText(game.primaryProductName || game.primaryFileDescription || game.steam?.suggestedName);
+  const filename = normalizedUiPath(game.primaryExecutable).split(String.fromCharCode(92)).pop();
+  const stem = filename.endsWith('.exe') ? filename.slice(0, -4) : filename;
+  if (local && directory && (stem.endsWith('_xlate') || stem.endsWith('_translator')) && local.toLocaleLowerCase() === stem && local.toLocaleLowerCase() !== String(directory).toLocaleLowerCase()) return directory;
+  return local || directory || formal || '未命名项目';
+}
 const MANUAL_BUCKETS = new Set(['auto', 'not-in-steam', 'in-steam', 'native-steam', 'unclassified', 'non-game']);
 function validManualBucket(value) { return MANUAL_BUCKETS.has(String(value || '')) ? String(value) : 'auto'; }
 function editorBucketRows(buckets,directory,executables){
@@ -1484,6 +1507,11 @@ function renderMediaDownloads(state = snapshot.mediaDownloads, options = {}) {
   if(options.defer===true){requestMediaDownloadPaint();return;}
   cancelMediaDownloadPaint();paintMediaDownloads();
 }
+function accelerationWaitCount(state){
+  const count=state.waitingForAcceleration;
+  return Number.isSafeInteger(count)&&count>0&&Number.isSafeInteger(state.unavailable)&&
+    count<=state.unavailable&&state.unavailable<=state.completed?count:0;
+}
 function paintMediaDownloads(){
   if(mediaPageClosed||!libraryRenderAllowed())return;
   mediaDownloadPaintPending=false;
@@ -1494,24 +1522,28 @@ function paintMediaDownloads(){
   const known = state && typeof state === 'object';
   if(wrap.classList.contains('hidden')===Boolean(known))wrap.classList.toggle('hidden', !known);
   if (!known) return;
-  const pauses = {'game-running':'游戏运行中，后台下载已暂停','battery-saver':'节电模式下暂停后台下载','low-battery':'低电量，后台下载已暂停','capacity-unavailable':'正在检查下载条件','media-storage-unavailable':'存储暂不可用，等待恢复后继续下载','media-disk-space-low':'磁盘余量不足，后台下载已暂停','media-cache-budget-full':'壁纸缓存已满，后台下载已暂停'};
+  const pauses = {'game-running':'游戏运行中，后台下载已暂停','battery-saver':'节电模式下暂停后台下载','low-battery':'低电量，后台下载已暂停','capacity-unavailable':'正在检查下载条件'};
   const resources={'startup-protection':'启动保护：前 30 秒不自动下载','on-battery':'电池模式，自动下载已停止','power-unknown':'正在确认供电，暂不自动下载','cpu-unknown':'正在检测 CPU 负载','cpu-busy':`CPU 占用超过 ${state.cpuThreshold || 15}%，自动下载已暂停`,'cpu-recovering':'CPU 负载下降，稳定后继续下载'};
   const manual=Number(state.manualUntil||0)>Date.now();const nowButton=document.getElementById('media-download-now');if(nowButton){const text=manual?'停止本轮补齐':'立即补齐壁纸',title='本轮忽略 CPU 和游戏暂停；电池、启动与磁盘保护保留';if(nowButton.textContent!==text)nowButton.textContent=text;if(nowButton.title!==title)nowButton.title=title;}
   const active = ['starting','identifying','resolving','downloading','publishing'].includes(state.phase);
   const resourcePause=manual&&['cpu-busy','cpu-unknown','cpu-recovering'].includes(state.resourcePauseReason||'')?'':state.resourcePauseReason;
   const count = manual&&state.manualTotal>0?`${state.manualCompleted||0} / ${state.manualTotal}`:`${state.completed || 0} / ${state.total || 0}`;
   const reason=state.pendingReason||state.reason||'';
-  const failureReason=/automatic-.*budget-exhausted/.test(reason)?'该游戏已用尽自动尝试预算，已跳过；可手动重试':/media-size-invalid/.test(reason)?'视频超过单文件限制，已尝试较低清晰度':/store-unavailable/.test(reason)?'商店资料暂不可用，本轮已跳过':/not-game-or-no-video|no-dynamic-video/.test(reason)?'该条目暂无动态素材，本轮已跳过':/cache-owned-or-deferred/.test(reason)?'素材正由其他任务处理，等待归还后继续':/identity-helper-unavailable/.test(reason)?'识别组件暂不可用，组件恢复后重新识别':/identity-target-unavailable/.test(reason)?'游戏路径暂不可用，文件恢复后重新识别':/identity-worker-unavailable/.test(reason)?'识别组件或游戏路径不可用，恢复后重新识别':/video-selection-expired/.test(reason)?'所选视频已失效，请重新搜索；原壁纸已保留':/staging-budget-full/.test(reason)?'下载暂存空间已满，等待腾出空间后继续':/storage-unavailable|data-root-unwritable|media-write|media-publish/.test(reason)?'存储暂不可用，等待恢复后继续下载':/video-incomplete|video-structure|slot-container/.test(reason)?'素材格式异常，保留原壁纸并等待重试':/upgrade-required/.test(reason)?'游戏库下载组件待更新':/worker-stalled/.test(reason)?'下载无进展，已退出并等待重试':/task-timeout|task-time-budget/.test(reason)?'单项下载超时，已退出并等待重试':/session-timeout/.test(reason)?'本批下载已达时限，保存队列后继续':/network|http|truncated|download-failed/.test(reason)?'网络下载中断，等待自动重试':/worker-exited/.test(reason)?'下载进程异常退出，等待自动恢复':/launch|job-|resume-failed/.test(reason)?'下载进程启动失败，等待自动恢复':'';
+  const failureReason=wallpaperCapacityDetail(reason)||(/automatic-.*budget-exhausted/.test(reason)?'该游戏已用尽自动尝试预算，已跳过；可手动重试':/media-size-invalid/.test(reason)?'视频超过单文件限制，已尝试较低清晰度':/store-unavailable/.test(reason)?'商店资料暂不可用，本轮已跳过':/not-game-or-no-video|no-dynamic-video/.test(reason)?'该条目暂无动态素材，本轮已跳过':/cache-owned-or-deferred/.test(reason)?'素材正由其他任务处理，等待归还后继续':/identity-helper-unavailable/.test(reason)?'识别组件暂不可用，组件恢复后重新识别':/identity-target-unavailable/.test(reason)?'游戏路径暂不可用，文件恢复后重新识别':/identity-worker-unavailable/.test(reason)?'识别组件或游戏路径不可用，恢复后重新识别':/video-selection-expired/.test(reason)?'所选视频已失效，请重新搜索；原壁纸已保留':/staging-budget-full/.test(reason)?'下载暂存空间已满，等待腾出空间后继续':/storage-unavailable|data-root-unwritable|media-write|media-publish/.test(reason)?'存储暂不可用，等待恢复后继续下载':/video-incomplete|video-structure|slot-container/.test(reason)?'素材格式异常，保留原壁纸并等待重试':/upgrade-required/.test(reason)?'游戏库下载组件待更新':/worker-stalled/.test(reason)?'下载无进展，已退出并等待重试':/task-timeout|task-time-budget/.test(reason)?'单项下载超时，已退出并等待重试':/session-timeout/.test(reason)?'本批下载已达时限，保存队列后继续':/network|http|truncated|download-failed/.test(reason)?'网络下载中断，等待自动重试':/worker-exited/.test(reason)?'下载进程异常退出，等待自动恢复':/launch|job-|resume-failed/.test(reason)?'下载进程启动失败，等待自动恢复':'');
   const waiting=Number(state.nextDueAt||0)>Date.now()&&!state.workerPid&&!state.activeCount;
   const preparing=Number(state.inventoryAwaitUntil||0)>Date.now()&&state.inventoryReadyId!==state.inventoryRequestId;
   const waitingLabel=`${manual?'手动补齐':'后台下载'}等待重试 · ${failureReason||'本轮剩余任务暂不可用'} · 约 ${Math.max(1,Math.ceil((Number(state.nextDueAt)-Date.now())/1000))} 秒后复查 · ${count}`;
-  const completedLabel=`本轮已处理 · ${count}${state.unavailable ? ` · ${state.unavailable} 个已跳过，不影响其他游戏` : ''}`;
   const drained=!manual&&!active&&!state.workerPid&&!state.activeCount&&!state.catalogPending&&!preparing&&!waiting&&
     !state.failed&&state.remaining===0&&state.total>0&&state.completed===state.total;
+  const recovering=drained?accelerationWaitCount(state):0;
+  const skipped=(state.unavailable||0)-recovering;
+  const completedLabel=recovering?`${recovering} 个等待加速恢复${skipped?` · ${skipped} 个已跳过`:''}`:
+    `本轮已处理 · ${count}${skipped ? ` · ${skipped} 个已跳过，不影响其他游戏` : ''}`;
   // A resource gate can mark even a drained native queue as paused.
-  const completedQueue=drained&&(['pending','completed'].includes(state.phase)||(state.phase==='paused'&&state.nextDueAt===-1));
+  const completedQueue=recovering?!resourcePause&&!state.pauseReason:
+    drained&&(['pending','completed'].includes(state.phase)||(state.phase==='paused'&&state.nextDueAt===-1));
   const idleLabel=preparing||state.catalogPending ? '正在准备本轮队列' : drained ? completedLabel : state.total ? `壁纸等待下载 · ${count}` : '等待补齐动态壁纸';
-  const label = mediaDownloadReadUnavailable(state) ? '壁纸下载状态暂不可读，等待恢复' : state.enabled === false&&!manual ? '壁纸后台下载已关闭'+(failureReason?' · '+failureReason:'') : completedQueue ? completedLabel : resourcePause ? resources[resourcePause] || '后台下载等待恢复' : state.pauseReason&&!(manual&&state.pauseReason==='game-running') ? (pauses[state.pauseReason] || '壁纸后台下载已暂停，条件恢复后继续')+(/video-selection-expired/.test(state.reason||'')?' · '+failureReason:'') : waiting ? waitingLabel : manual ? `手动补齐中 · ${state.current?.name||(preparing?'正在准备本轮队列':failureReason||'等待下载进程接入')}${preparing&&!active?'':` · ${count}`}` : active ? `${state.activeCount > 1 ? `正在下载 ${state.activeCount} 个` : state.current?.name || '正在准备壁纸'}${state.resumedBytes ? ' · 断点续传' : ''} · ${count}${state.totalBytes ? ` · ${Math.min(100,Math.floor((state.bytes || 0)*100/state.totalBytes))}%` : ''}` : ['deferred','paused'].includes(state.phase) ? `${failureReason || '壁纸后台下载等待恢复'} · ${count}` : idleLabel;
+  const label = mediaDownloadReadUnavailable(state) ? '壁纸下载状态暂不可读，等待恢复' : state.enabled === false&&!manual ? '壁纸后台下载已关闭'+(failureReason?' · '+failureReason:'') : completedQueue ? completedLabel : resourcePause ? resources[resourcePause] || wallpaperCapacityDetail(resourcePause) || '后台下载等待恢复' : state.pauseReason&&!(manual&&(state.pauseReason==='game-running'||state.manualSelectedCacheOverride===true&&automaticWallpaperCachePause(state.pauseReason))) ? (wallpaperCapacityDetail(state.pauseReason) || pauses[state.pauseReason] || '壁纸后台下载已暂停，条件恢复后继续')+(/video-selection-expired/.test(state.reason||'')?' · '+failureReason:'') : waiting ? waitingLabel : manual ? `手动补齐中 · ${state.current?.name||(preparing?'正在准备本轮队列':failureReason||'等待下载进程接入')}${preparing&&!active?'':` · ${count}`}` : active ? `${state.activeCount > 1 ? `正在下载 ${state.activeCount} 个` : state.current?.name || '正在准备壁纸'}${state.resumedBytes ? ' · 断点续传' : ''} · ${count}${state.totalBytes ? ` · ${Math.min(100,Math.floor((state.bytes || 0)*100/state.totalBytes))}%` : ''}` : ['deferred','paused'].includes(state.phase) ? `${failureReason || '壁纸后台下载等待恢复'} · ${count}` : idleLabel;
   const labelNode=document.getElementById('media-download-label');
   const displayLabel=label+(state.checkpointReadable===true&&state.recoveryRequired===true?' · 部分历史记录待确认':'');
   if(labelNode.textContent!==displayLabel)labelNode.textContent=displayLabel;
@@ -1521,7 +1553,7 @@ function paintMediaDownloads(){
   const maximum=progressState.totalBytes||progressState.total||1;
   if(bar.max!==Number(maximum))bar.max=maximum;
   if (manual&&preparing&&!active&&!resourcePause&&(!state.pauseReason||state.pauseReason==='game-running') || active&&!state.totalBytes) {if(bar.hasAttribute('value'))bar.removeAttribute('value');}
-  else {const value=progressState.totalBytes?progressState.bytes||0:progressState.completed||0;if(!bar.hasAttribute('value')||bar.value!==Number(value))bar.value=value;}
+  else {const value=progressState.totalBytes?progressState.bytes||0:(progressState.completed||0)-accelerationWaitCount(progressState);if(!bar.hasAttribute('value')||bar.value!==Number(value))bar.value=value;}
 }
 
 function syncOpenEditorMedia(){
@@ -2973,17 +3005,26 @@ function renderIdentityNameCandidates(game) {
   if (!select) return;
   select.disabled = nativeEditorMissingPrimary(game);
   const candidates = Array.isArray(game?.candidates) ? game.candidates.filter(item => item && item.path && item.role !== 'mod-manager') : [];
-  const identityCandidates = candidateDataFor(game);
-  const linkedAppId = name => {
-    const match = identityCandidates.find(item => item && String(item.name || '').toLocaleLowerCase() === String(name || '').toLocaleLowerCase());
-    return match?.steamAppId || match?.appId || match?.storefrontAppId || match?.canonicalAppId || '';
-  };
-  const primary = game.primaryProductName || game.steam?.formalName || game.steam?.suggestedName || '';
+  const native = isNativeSteamGame(game);
+  const displayTitle = value => native ? value : repairLegacyTitleText(value);
+  const idsByTitle = new Map();
+  for (const item of candidateDataFor(game)) {
+    if (!item?.name) continue;
+    const label = displayTitle(item.name);
+    if (!label) continue;
+    const title = String(label).toLocaleLowerCase();
+    // Repaired labels can expose a conflict, but never establish identity.
+    const id = label === item.name ? String(item.steamAppId || item.appId || item.storefrontAppId || item.canonicalAppId || '') : '';
+    if (!idsByTitle.has(title)) idsByTitle.set(title, id);
+    else if (idsByTitle.get(title) !== id) idsByTitle.set(title, '');
+  }
+  const linkedAppId = name => idsByTitle.get(String(name).toLocaleLowerCase()) || '';
+  const primary = repairLegacyTitleText(game.primaryProductName) || displayTitle(game.steam?.formalName) || repairLegacyTitleText(game.steam?.suggestedName);
   const rows = [];
   if (primary) rows.push({ name: primary, rank: 0, source: '产品名', steamAppId: linkedAppId(primary) });
   const product = candidates.filter(item => item.productName || item.fileDescription).sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
   for (const item of product) {
-    const name = item.productName || item.fileDescription;
+    const name = repairLegacyTitleText(item.productName || item.fileDescription);
     if (name && !rows.some(row => row.name.toLocaleLowerCase() === name.toLocaleLowerCase())) rows.push({ name, rank: 1, source: item.productName ? 'EXE 产品名' : 'EXE 描述', path: item.relativePath || item.path, steamAppId: linkedAppId(name) });
   }
   for (const item of candidates) {
@@ -2998,7 +3039,7 @@ function renderIdentityNameCandidates(game) {
   refreshWorkspaceDropdown(select);
 }
 function cloneEditGame(game) { return JSON.parse(JSON.stringify(game || {})); }
-function editorIdentityName(game) { const formal=game?.resolvedIdentity?.formalName||game?.steam?.formalName; return String(game?.override?.name || (formal&&!executableLikeName(formal)?formal:'') || game?.steam?.suggestedName || game?.primaryProductName || game?.directoryName || ''); }
+function editorIdentityName(game) { const {formal,directory}=projectedGameNames(game); return String(repairLegacyTitleText(game?.override?.name) || (formal&&!executableLikeName(formal)?formal:'') || repairLegacyTitleText(game?.steam?.suggestedName) || repairLegacyTitleText(game?.primaryProductName) || directory || ''); }
 function editorPrimaryBaselines(game) {
   const current=normalizedUiPath(game.primaryExecutable);
   const paths=new Map([[current,game.primaryExecutable]]);
@@ -5083,7 +5124,7 @@ function presentSteamAdd(result, directories, dataRoot, gameName = '', singleTas
 async function runBusy(command, title, detail, args = {}, success = '', onSnapshot, gameRemovalFeedback, steamCommitFeedback, submit = bindWorkspaceActionInvoke()) {
   const context = captureSteamActionContext(), owner = { kind: 'command', context };
   if (steamCommitFeedback && librarySteamCardCommitFeedback === steamCommitFeedback) steamCommitFeedback.busyOwner = owner;
-  const artworkReturn = command === 'refreshSteamArtwork' && editorOpen() && activeWorkspaceModal() === $('#edit-modal')
+  const artworkReturn = command === 'refreshSteamArtwork' && activeWorkspaceModal() === $('#edit-modal')
     ? { context, epoch: editPresentationEpoch, page: librarySidebarState()?.page, tab: activeTab } : null;
   const combinedSteamRemoval = command==='removeGame'&&args.removeSteamShortcut===true;
   const scanRootOperation=command==='addRoot'?'add':command==='removeRoot'?'remove':null;
@@ -6869,11 +6910,6 @@ function renderSharedWallpaperPreview(){
   const videoUrl=mode==='dynamic'?sharedWallpaperPreviewUrl(entry,'dynamic'):'';
   const title=videoUrl&&actualHeight>0?'当前动态壁纸：'+actualHeight+'p':'';if(target.title!==title)target.title=title;
   for(const button of document.querySelectorAll('[data-shared-wallpaper-mode]')){const pressed=String(button.dataset.sharedWallpaperMode===mode);if(button.getAttribute('aria-pressed')!==pressed)button.setAttribute('aria-pressed',pressed);}
-  const playbackButton=$('#shared-wallpaper-playback-open');
-  if(playbackButton){
-    if(mode!=='dynamic')closeSharedWallpaperPlayback(false);
-    playbackButton.classList.toggle('hidden',mode!=='dynamic');
-  }
   const requested=pendingSharedWallpaperPlayback()||entry.playback||WALLPAPER_DEFAULT_PLAYBACK;
   const start=Number(requested.start)||0,length=Number(requested.end)>start?Number(requested.end)-start:0;
   const startMode=requested.startMode==='from-start'?'from-start':'random';
@@ -7042,6 +7078,19 @@ function setSharedWallpaperDownloadRequest(owner,request){
   while(sharedWallpaperDownloadRequests.size>64)sharedWallpaperDownloadRequests.delete(sharedWallpaperDownloadRequests.keys().next().value);
   renderSharedWallpaperDownloadStatus();
 }
+function automaticWallpaperCachePause(reason){return reason==='media-cache-budget-full'||reason==='media-cache-budget-unknown';}
+function wallpaperCapacityDetail(reason){
+  switch(reason){
+    case 'media-cache-budget-full':return '自动壁纸缓存已满';
+    case 'media-cache-budget-unknown':return '暂时无法检查壁纸缓存用量';
+    case 'media-disk-space-low':return '磁盘余量不足';
+    case 'media-storage-unavailable':return '壁纸存储暂不可用';
+  }
+  return '';
+}
+function sharedWallpaperDownloadFailureDetail(reason){
+  return reason==='media-steam-facts-unavailable'?'Steam 游戏资料暂不可用':wallpaperCapacityDetail(reason);
+}
 function sharedWallpaperDownloadFeedback(entry={},state={},request){
   if(entry.deleted||entry.deletedSlots?.dynamic)return null;
   if(request?.mediaKey&&request.mediaKey!==entry.key)request=null;
@@ -7078,17 +7127,24 @@ function sharedWallpaperDownloadFeedback(entry={},state={},request){
   // The batch cancellation or a policy pause cannot replace a terminal per-game receipt.
   if(!active&&(stopped||error==='media-video-selection-expired')){
     const reason=item?.stopReason||error;
-    const detail=error==='media-video-selection-expired'?'官方视频候选已更新，请重新选择':reason==='automatic-time-budget-exhausted'||error==='media-task-time-budget'?'本轮下载时间预算已用完，可重新选择视频重试':reason==='automatic-attempt-budget-exhausted'?'本轮下载重试次数已用完，可重新选择视频重试':/network|http-429|http-5|truncated|empty/.test(error)?'网络连接持续失败':String(error||reason||'所选视频暂不可用');
+    const detail=error==='media-video-selection-expired'?'官方视频候选已更新，请重新选择':reason==='automatic-time-budget-exhausted'||error==='media-task-time-budget'?'本轮下载时间预算已用完，可重新选择视频重试':reason==='automatic-attempt-budget-exhausted'?'本轮下载重试次数已用完，可重新选择视频重试':sharedWallpaperDownloadFailureDetail(error||reason)||(/network|http-429|http-5|truncated|empty/.test(error)?'网络连接持续失败':String(error||reason||'所选视频暂不可用'));
     return {status:'error',text:'下载未完成：'+detail+'；当前壁纸保留',canSearch:true};
   }
   if(state.manualState==='cancelled'&&item&&!active)return {status:'waiting',text:'本轮下载已停止，所选视频已保留',canSearch:true};
-  const pauses={'on-battery':'电池模式，等待接通电源后继续','wallpaper-on-battery':'已启用离电关闭，等待接通电源后继续','wallpaper-power-unknown':'正在确认供电状态','power-unknown':'正在确认供电状态','startup-protection':'启动保护结束后继续','media-disk-space-low':'磁盘余量不足，腾出空间后继续','media-cache-budget-full':'壁纸缓存已满，清理后继续','media-storage-unavailable':'存储暂不可用，恢复后继续','low-battery':'低电量，等待充电后继续','battery-saver':'节电模式下暂停','cpu-busy':'后台负载较高，等待空闲后继续','cpu-unknown':'正在检测后台负载','cpu-recovering':'等待后台负载稳定后继续','game-running':'游戏运行中，等待后台下载恢复'};
+  const pauses={'on-battery':'电池模式，等待接通电源后继续','wallpaper-on-battery':'已启用离电关闭，等待接通电源后继续','wallpaper-power-unknown':'正在确认供电状态','power-unknown':'正在确认供电状态','startup-protection':'启动保护结束后继续','low-battery':'低电量，等待充电后继续','battery-saver':'节电模式下暂停','cpu-busy':'后台负载较高，等待空闲后继续','cpu-unknown':'正在检测后台负载','cpu-recovering':'等待后台负载稳定后继续','game-running':'游戏运行中，等待后台下载恢复'};
   const now=Date.now(),manual=Boolean(key)&&Number(state.manualUntil||0)>now&&Number(state.manualUntil)<=now+900000&&(!Array.isArray(state.manualTargets)||state.manualTargets.includes(key));
   // A retained media error is not a retry receipt after the queue has drained.
   const queueSettled=!mediaDownloadReadUnavailable(state)&&!active&&!manual&&!state.workerPid&&!state.activeCount&&!state.catalogPending&&state.remaining===0&&state.nextDueAt===-1;
   const softPauses=['game-running','cpu-busy','cpu-unknown','cpu-recovering'];
-  const pause=[state.resourcePauseReason,state.pauseReason].find(reason=>reason&&!(manual&&softPauses.includes(reason)));
-  if((!error||!queueSettled)&&pauses[pause])return {status:'waiting',text:pauses[pause]+'；当前壁纸保留'};
+  // An exact hand-picked receipt can explain this retry more precisely than
+  // the batch's automatic cache pause. Never suppress a power or disk pause.
+  const hasOwnSteamFactsFailure=ownSelection&&pending&&minimumRevision>0&&revision===minimumRevision&&
+    item?.lastError==='media-steam-facts-unavailable';
+  const policyPause=manual&&ownSelection&&state.manualSelectedCacheOverride===true&&automaticWallpaperCachePause(state.pauseReason)?'':state.pauseReason;
+  const pause=[state.resourcePauseReason,policyPause].find(reason=>reason&&!(manual&&softPauses.includes(reason))&&
+    !(hasOwnSteamFactsFailure&&reason==='media-cache-budget-full'));
+  const pauseDetail=wallpaperCapacityDetail(pause)||pauses[pause];
+  if((!error||!queueSettled)&&pauseDetail)return {status:'waiting',text:pauseDetail+'；当前壁纸保留'};
   if(active){
     if(active.phase==='retrying')return {status:'retrying',text:'网络波动，正在按弱网策略重试…',indeterminate:true};
     if(active.phase==='publishing')return {status:'pending',text:'下载完成，正在应用动态壁纸…',indeterminate:true};
@@ -7100,9 +7156,10 @@ function sharedWallpaperDownloadFeedback(entry={},state={},request){
   if(error){
     if(error==='media-video-selection-expired')return {status:'error',text:'官方视频候选已更新，请重新选择；当前壁纸保留',canSearch:true};
     const network=/network|http-429|http-5|truncated|empty/.test(error),retryAt=Number(item?.retryAt??entry.retryAt??0);
-    if(!queueSettled&&(retryAt>now||manual))return {status:'retrying',text:(network?'网络暂不稳定':'下载暂未完成')+'，已保留所选视频，等待重试；当前壁纸保留',canSearch:true};
+    const failureDetail=sharedWallpaperDownloadFailureDetail(error);
+    if(!queueSettled&&(retryAt>now||manual))return {status:'retrying',text:(failureDetail||(network?'网络暂不稳定':'下载暂未完成'))+'，已保留所选视频，等待重试；当前壁纸保留',canSearch:true};
     if(!queueSettled&&item?.state==='pending')return {status:'pending',text:'已加入下载队列，等待处理；当前壁纸保留',indeterminate:true};
-    const detail=network?'网络下载未完成':/task-timeout|task-time-budget/.test(error)?'下载超时，可重新选择视频重试':pauses[error]||String(error);
+    const detail=failureDetail||(network?'网络下载未完成':/task-timeout|task-time-budget/.test(error)?'下载超时，可重新选择视频重试':pauses[error]||String(error));
     return {status:'error',text:'下载未完成：'+detail+'；当前壁纸保留',canSearch:true};
   }
   if(request?.phase==='queued'||item)return {status:'pending',text:'已加入下载队列，等待处理；当前壁纸保留',indeterminate:true};
@@ -7336,7 +7393,7 @@ function closeSharedWallpaperPlayback(restoreFocus=true){
   const aside=document.createElement('aside');aside.className='shared-wallpaper-settings';aside.setAttribute('aria-label','壁纸设置');
   const choice=document.createElement('div');choice.className='shared-wallpaper-modes';choice.setAttribute('aria-label','壁纸类型');
   for(const mode of ['static','dynamic']){const button=document.createElement('button');button.type='button';button.className='button';button.dataset.sharedWallpaperMode=mode;button.textContent=mode==='static'?'静态壁纸':'动态壁纸';button.addEventListener('click',event=>selectSharedWallpaperMode(button,workspaceTouchFeedback(event,button)));choice.appendChild(button);}
-  const playbackButton=document.createElement('button');playbackButton.type='button';playbackButton.className='button hidden';playbackButton.id='shared-wallpaper-playback-open';playbackButton.textContent='播放设置';playbackButton.setAttribute('aria-haspopup','dialog');playbackButton.setAttribute('aria-controls','shared-wallpaper-playback-modal');playbackButton.setAttribute('aria-expanded','false');choice.appendChild(playbackButton);
+  const playbackButton=document.createElement('button');playbackButton.type='button';playbackButton.className='button';playbackButton.id='shared-wallpaper-playback-open';playbackButton.textContent='播放设置';playbackButton.setAttribute('aria-haspopup','dialog');playbackButton.setAttribute('aria-controls','shared-wallpaper-playback-modal');playbackButton.setAttribute('aria-expanded','false');choice.appendChild(playbackButton);
   aside.appendChild(choice);pane.appendChild(aside);
   const modal=$('#shared-wallpaper-playback-modal'),tools=$('#shared-wallpaper-playback');
   document.addEventListener('focusin',()=>{
@@ -7348,7 +7405,7 @@ function closeSharedWallpaperPlayback(restoreFocus=true){
   skips.value='8';lengths.value='30';
   for(const select of [startMode,skips,lengths]){select.addEventListener('change',queueSharedWallpaperPlayback);const dropdown=upgradeWorkspaceSelect(select);if(select===lengths)dropdown.trigger.setAttribute('aria-describedby','shared-wallpaper-duration-hint');}
   playbackButton.addEventListener('click',()=>{
-    if(!selectedActionGame||sharedWallpaperMode()!=='dynamic'||activeWorkspaceModal()?.id!=='edit-modal')return;
+    if(!selectedActionGame||activeWorkspaceModal()?.id!=='edit-modal')return;
     libraryPlaybackFeedback=null;
     showSharedWallpaperPlaybackFeedback('');
     closeWorkspaceDropdown(false);

@@ -15,11 +15,13 @@ inline constexpr unsigned kRequestSlotLimit=3;
 struct PowerStamp {
     std::uint64_t generation=0,suspendSerial=0,notification=0,publication=0;
     std::uint32_t phase=0,flags=0;
+    std::uint64_t registrationRevision=0;
     bool cohort(const PowerStamp& b) const noexcept {
         return generation==b.generation&&suspendSerial==b.suspendSerial;
     }
     bool same(const PowerStamp& b) const noexcept {
-        return cohort(b)&&notification==b.notification&&phase==b.phase&&flags==b.flags;
+        return cohort(b)&&notification==b.notification&&phase==b.phase&&flags==b.flags&&
+            registrationRevision==b.registrationRevision;
     }
 };
 struct RequestTicket {
@@ -65,7 +67,8 @@ class RequestOwner {
     static bool older(std::uint64_t fan,const PowerStamp& power,std::uint64_t intentRevision,const RequestSnapshot& b) noexcept {
         return intentRevision<b.intentRevision||fan<b.ticket.generation||power.generation<b.power.generation||
             (power.generation==b.power.generation&&power.suspendSerial<b.power.suspendSerial)||
-            power.notification<b.power.notification||power.publication<b.power.publication;
+            power.notification<b.power.notification||power.publication<b.power.publication||
+            power.registrationRevision<b.power.registrationRevision;
     }
     static bool sameBusiness(std::uint64_t fan,const PowerStamp& power,std::uint64_t intentRevision,const RequestSnapshot& b) noexcept {
         // suspendSerial revokes old scope authority, including canceled queries;
@@ -147,6 +150,7 @@ public:
             if(owner_){
                 const auto& newest=pendingPower_?pendingPower_->power:same->power;
                 if(power.notification<newest.notification||power.publication<newest.publication||
+                   power.registrationRevision<newest.registrationRevision||
                    (pendingPower_&&writeRevision<pendingPower_->writeRevision))return {};
                 if(pendingPower_||!same->power.same(power)){pendingPower_=Admission{power,writeRevision};pending_=generation;}
                 else same->power.publication=power.publication;

@@ -20,6 +20,8 @@ let pending:any=null,native:any={phase:'idle',downloadActive:false},gate=false;
 const retiredToggleOnly=process.argv.includes('--retired-toggle');
 let settleToggle: (()=>void)|undefined;
 const initializationResumeOnly=process.argv.includes('--power-initialization-resume');
+const coldInitializationOnly=process.argv.includes('--power-initialization-cold');
+if(coldInitializationOnly)holdPowerRead=true;
 const powerSequenceOnly=process.argv.includes('--power-sequence');
 const powerActivityReadmissionOnly=process.argv.includes('--power-activity-readmission');
 const powerCacheResumeOnly=process.argv.includes('--power-cache-resume');
@@ -31,6 +33,7 @@ let power={...initialPower};
 let holdState=false,stateReads=0;const heldState:((value:any)=>void)[]=[];
 const heldCache:{result(value:unknown):void;error(text:string):void}[]=[];
 let holdManifest=false;const heldManifest:((value:unknown)=>void)[]=[];
+let holdTargetSave=false;const heldTargetSaves:((value:boolean)=>void)[]=[];
 const policy={enabled:true,bootId:'fixture-boot',lastNotifiedBoot:'',failureCount:0,nextCheckAt:0};
 const win=new EventTarget() as any;
 // The imported TDP observer uses the window scheduler. Keep its unrelated
@@ -41,7 +44,7 @@ win.clearTimeout=(id:number)=>windowTimers.delete(id);
 win.chrome={webview:{addEventListener(_name:string,fn:typeof receive){receive=fn;},postMessage(req:any){if(typeof req.id!=='number')return;calls.push(req);queueMicrotask(()=>{
  const result=(value:any)=>receive({data:{id:req.id,result:value}}),error=(text:string)=>receive({data:{id:req.id,error:text}});
  if(req.cmd==='power.lifecycle'){
-  const snapshot=retiredToggleOnly||initializationResumeOnly||powerSequenceOnly||powerActivityReadmissionOnly||powerCacheResumeOnly||powerAdoptedResumeOnly||powerManifestResumeOnly||powerInitialManifestResumeOnly?power:initialPower;
+  const snapshot=retiredToggleOnly||initializationResumeOnly||coldInitializationOnly||powerSequenceOnly||powerActivityReadmissionOnly||powerCacheResumeOnly||powerAdoptedResumeOnly||powerManifestResumeOnly||powerInitialManifestResumeOnly?power:initialPower;
   if(holdPowerRead)heldPowerReads.push(()=>result(snapshot));else result(snapshot);
  }
  else if(req.cmd==='app.updatePredownloadActivity'){
@@ -69,7 +72,9 @@ win.chrome={webview:{addEventListener(_name:string,fn:typeof receive){receive=fn
  }
  else if(req.cmd==='app.updateState'){++stateReads;if(initializationResumeOnly&&stateReads===1&&!holdState)error('fixture state read failed');else if(holdState||powerAdoptedResumeOnly&&stateReads===2)heldState.push(result);else result({...native});}
  else if(req.cmd==='app.checkUpdate'){assert.ok(gate&&game.known&&!game.game,'game must admit manifest IO');if(holdManifest)heldManifest.push(result);else result(manifest);}
- else if(req.cmd==='app.updatePredownloadTarget'&&powerManifestResumeOnly)result(true);
+ else if(req.cmd==='app.updatePredownloadTarget'&&powerManifestResumeOnly){
+  if(holdTargetSave)heldTargetSaves.push(result);else result(true);
+ }
  else if(req.cmd==='app.downloadUpdate'){
   assert.ok(gate&&game.known&&!game.game,'game must admit package IO');
   if(req.args.cacheOnly){if(powerCacheResumeOnly||powerAdoptedResumeOnly)heldCache.push({result,error});else error('Verified cached update package is unavailable');return;}
@@ -131,6 +136,40 @@ try{
     assert.equal(requests('app.updatePredownloadSet').length,1);
    });
   }finally{service.stop();await flush();}
+ }else if(coldInitializationOnly){
+  const {ensureUpdateManager}=await import('../src/bridge/updateManager');
+  const timeout=process.argv.includes('--timeout');
+  holdPowerRead=true;
+  const first=ensureUpdateManager();
+  const concurrent=ensureUpdateManager();
+  await flush();
+  check('cold initialization waits for the first authoritative power snapshot',()=>{
+   assert(heldPowerReads.length>0);
+   assert.equal(stateReads,0);
+  });
+  if(timeout){
+   await advance(5000);
+   const outcome=await Promise.all([first,concurrent]);
+   check('missing first snapshot retires the shared wait without a state read',()=>{
+    assert.deepEqual(outcome,[false,false]);
+    assert.equal(stateReads,0);
+   });
+  }
+  power={...initialPower,generation:3,suspendSerial:4,observedNotificationSequence:6,publicationRevision:8};
+  holdPowerRead=false;
+  receive({data:{event:'power.lifecycleChanged',data:power}});
+  await flush();
+  const initialized=timeout?await ensureUpdateManager():await first&&await concurrent;
+  check('first Ready authorizes exactly one state read with its original power stamp',()=>{
+   assert.equal(initialized,true);
+   assert.equal(stateReads,1);
+   const {args}=calls.find(call=>call.cmd==='app.updateState')!;
+   assert.deepEqual(args.powerScope,[3,4,6]);
+   assert.equal(args.powerPublicationRevision,8);
+  });
+  for(const release of heldPowerReads.splice(0))release();
+  await flush();
+  check('late initial shared readback does not replay state initialization',()=>assert.equal(stateReads,1));
  }else if(initializationResumeOnly){
   const {updateSnapshot}=await import('../src/bridge/updateManager');
   const interrupt=process.argv.includes('--interrupt');
@@ -145,7 +184,12 @@ try{
   };
   try{
    await flush();
-   check('one initial state read fails or remains in flight',()=>assert.equal(stateReads,1));
+   check('one initial state read fails or remains in flight with the original power permit',()=>{
+    assert.equal(stateReads,1);
+    const original=calls.find(call=>call.cmd==='app.updateState')?.args;
+    assert.deepEqual(original?.powerScope,[power.generation,power.suspendSerial,power.observedNotificationSequence]);
+    assert.equal(original?.powerPublicationRevision,power.publicationRevision);
+   });
    publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,observedNotificationSequence:2});
    await flush();await advance(1000);
    check('no state retry while suspended',()=>assert.equal(stateReads,1));
@@ -154,6 +198,9 @@ try{
    await flush();await advance(1000);
    check('current Ready adopts the Native installer without waiting on the old reply',()=>{
     assert.equal(stateReads,2);
+    const current=calls.filter(call=>call.cmd==='app.updateState').at(-1)?.args;
+    assert.deepEqual(current?.powerScope,[power.generation,power.suspendSerial,power.observedNotificationSequence]);
+    assert.equal(current?.powerPublicationRevision,power.publicationRevision);
     assert.equal(updateSnapshot.installerActive,true);
     assert.equal(updateSnapshot.operationId,'native-install');
    });
@@ -172,6 +219,7 @@ try{
   game.known=true;holdManifest=true;
   const priorFailure=process.argv.includes('--prior-failure');
   const missedReady=process.argv.includes('--missed-ready');
+  const sameScope=process.argv.includes('--same-scope-publication');
   const {updateSnapshot}=await import('../src/bridge/updateManager');
   const service=startUpdatePredownload();
   const publish=(patch:Partial<typeof power>)=>{
@@ -181,17 +229,27 @@ try{
   try{
    await flush();await advance(1000);
    check('first background check has one held manifest request',()=>assert.equal(heldManifest.length,1));
-   publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,observedNotificationSequence:2});
-   const oldSuspend=power;
-   await flush();await advance(1000);
-   check('suspended service does not start another manifest check',()=>assert.equal(heldManifest.length,1));
+   let oldSuspend=power;
+   if(!sameScope){
+    publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,observedNotificationSequence:2});
+    oldSuspend=power;
+    await flush();await advance(1000);
+    check('suspended service does not start another manifest check',()=>assert.equal(heldManifest.length,1));
+   }
    if(priorFailure)Object.assign(updateSnapshot,{phase:'failed',stage:'download',error:'previous check failed'});
    const ready={phase:'ready',hardwareWritesAllowed:true,generation:2,observedNotificationSequence:3};
    const callsBeforeReady=calls.length;
    if(missedReady)power={...power,...ready,publicationRevision:power.publicationRevision+1};
-   else publish(ready);
+   else publish(sameScope?{}:ready);
    await flush();await advance(missedReady?5000:1000);
    check('current Ready checks a manifest before the old renderer reply arrives',()=>assert.equal(heldManifest.length,2));
+   if(sameScope)check('the replacement check uses the new publication without repeating idle admission',()=>{
+    const recovery=calls.slice(callsBeforeReady);
+    const check=recovery.find(c=>c.cmd==='app.checkUpdate');
+    assert.deepEqual(check?.args.powerScope,[power.generation,power.suspendSerial,power.observedNotificationSequence]);
+    assert.equal(check?.args.powerPublicationRevision,power.publicationRevision);
+    assert(!recovery.some(c=>c.cmd==='app.updatePredownloadActivity'));
+   });
    if(missedReady)check('shared readback readmits idle work in the new power scope',()=>{
     const recovery=calls.slice(callsBeforeReady);
     const read=recovery.findIndex(c=>c.cmd==='power.lifecycle');
@@ -240,17 +298,89 @@ try{
    assert.equal(pending?.args.version,v(1));
    holdManifest=true;await advance(60000);
    assert.equal(heldManifest.length,1,'old successor check must be in flight');
-   power={...power,publicationRevision:2,observedNotificationSequence:2};
+   const heldSave=process.argv.includes('--hold-target-save');
+   if(heldSave){
+    holdTargetSave=true;
+    heldManifest.shift()!({version:v(3),sha256:sha});await flush();
+    assert.equal(heldTargetSaves.length,1);
+   }
+   const sameScope=process.argv.includes('--same-scope-publication');
+   const sequence=sameScope?1:2;
+   power={...power,publicationRevision:2,observedNotificationSequence:sequence};
    receive({data:{event:'power.lifecycleChanged',data:power}});await flush();await advance(1);
-   check('new public observation replaces the held read before its old reply',()=>assert.equal(heldManifest.length,2));
-   heldManifest.shift()!({version:v(3),sha256:sha});await flush();
+   if(heldSave){
+    check('submitted target save keeps its owner until the receipt settles',()=>{
+     assert.equal(heldManifest.length,0);
+     assert.equal(heldTargetSaves.length,1);
+    });
+    holdTargetSave=false;heldTargetSaves.shift()!(true);await flush();await advance(1);
+    check('new publication restarts the check after the old save settles',()=>assert.equal(heldManifest.length,1));
+   }else{
+    check('new public observation replaces the held read before its old reply',()=>assert.equal(heldManifest.length,2));
+    heldManifest.shift()!({version:v(3),sha256:sha});await flush();
+   }
    check('late manifest cannot save a target or cancel the transfer',()=>{
-    assert.equal(calls.filter(c=>c.cmd==='app.updatePredownloadTarget'||c.cmd==='app.cancelUpdateDownload').length,0);
+    assert.equal(calls.filter(c=>c.cmd==='app.updatePredownloadTarget'||c.cmd==='app.cancelUpdateDownload').length,heldSave?1:0);
    });
    holdManifest=false;heldManifest.shift()!({version:v(2),sha256:sha});await flush();
    check('current manifest saves only the successor in scope',()=>{
-    assert.deepEqual(calls.filter(c=>c.cmd==='app.updatePredownloadTarget').map(c=>[c.args.version,c.args.powerScope[2],c.args.powerPublicationRevision]),[[v(2),2,power.publicationRevision]]);
+    const saves=calls.filter(c=>c.cmd==='app.updatePredownloadTarget').map(c=>[c.args.version,c.args.powerScope[2],c.args.powerPublicationRevision]);
+    assert.deepEqual(saves,heldSave?[[v(3),1,1],[v(2),sequence,power.publicationRevision]]:[[v(2),sequence,power.publicationRevision]]);
    });
+  }finally{service.stop();await flush();}
+ }else if(powerActivityReadmissionOnly&&process.argv.includes('--scheduler-policy-publication-turnover')){
+  policy.enabled=false;
+  holdNextActivityPolicy=true;
+  const service=startUpdatePredownload();
+  try{
+   await flush();await advance(1000);
+   assert.equal(heldActivityPolicy.length,1);
+   const reads=()=>calls.filter(c=>c.cmd==='app.updatePredownloadRead').map(c=>c.args.powerPublicationRevision);
+   assert.deepEqual(reads(),[1]);
+   const consecutivePublications=process.argv.includes('--consecutive-publications');
+   if(consecutivePublications)holdNextActivityPolicy=true;
+   power={...power,publicationRevision:2};
+   receive({data:{event:'power.lifecycleChanged',data:power}});await flush();await advance(1000);
+   check('scheduler reissues policy under the new Ready while game evidence is unknown',()=>assert.deepEqual(reads(),[1,2]));
+   assert.equal(stateReads,consecutivePublications?0:1);
+   const expectedRevisions=[1,2];
+   if(consecutivePublications){
+    assert.equal(heldActivityPolicy.length,2);
+    power={...power,publicationRevision:3};
+    receive({data:{event:'power.lifecycleChanged',data:power}});await flush();await advance(1000);
+    expectedRevisions.push(3);
+    check('a third Ready issues one successor while both earlier policy replies are held',()=>{
+     assert.deepEqual(reads(),expectedRevisions);
+     assert.equal(stateReads,1);
+    });
+    heldActivityPolicy.pop()!(true);await flush();
+   }
+   heldActivityPolicy.shift()!(process.argv.includes('--late-error'));await flush();await advance(30000);
+   check('late policy reply does not reinitialize or grant download admission',()=>{
+    assert.deepEqual(reads(),expectedRevisions);
+    assert.equal(stateReads,1);
+    assert.ok(!calls.some(c=>c.cmd==='app.checkUpdate'||c.cmd==='app.updatePredownloadActivity'&&c.args.idle));
+   });
+  }finally{service.stop();await flush();}
+ }else if(powerActivityReadmissionOnly&&process.argv.includes('--policy-publication-turnover')){
+  game.known=true;manifest={version:APP_VERSION,sha256:sha};
+  power={...power,phase:'suspended',hardwareWritesAllowed:false};
+  const service=startUpdatePredownload();
+  try{
+   await flush();calls.length=0;holdNextActivityPolicy=true;
+   power={...power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:2};
+   receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
+   assert.equal(heldActivityPolicy.length,1);
+   power={...power,publicationRevision:3};
+   receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
+   const reads=()=>calls.filter(c=>c.cmd==='app.updatePredownloadRead');
+   check('a newer publication replaces a held idle policy read before it returns',()=>{
+    assert.ok(reads().some(c=>c.args.powerPublicationRevision===3));
+    assert.equal(calls.filter(c=>c.cmd==='app.updatePredownloadActivity'&&c.args.idle).length,1);
+   });
+   const readCount=reads().length;
+   heldActivityPolicy.shift()!(false);await flush();
+   check('the retired policy reply does not start another read',()=>assert.equal(reads().length,readCount));
   }finally{service.stop();await flush();}
  }else if(powerActivityReadmissionOnly&&process.argv.includes('--policy-read-failure')){
   game.known=true;manifest={version:APP_VERSION,sha256:sha};
@@ -594,9 +724,22 @@ try{
     receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
     await advance(0);
     check('same-scope readmission replaces a blocked read before its reply',()=>assert.equal(heldState.length,2));
-   }else{publish(2);await flush();}
+   }else{
+    const samePublicationScope=process.argv.includes('--same-scope-publication');
+    publish(samePublicationScope?power.observedNotificationSequence:2);await flush();
+    if(samePublicationScope){
+     await advance(0);
+     check('the new publication replaces the held installer read before its reply',()=>{
+      assert.equal(heldState.length,2);
+      const statusReads=calls.filter(c=>c.cmd==='app.updateState');
+      assert.equal(statusReads.at(-1)?.args.powerPublicationRevision,power.publicationRevision);
+      assert.equal(statusReads.at(-2)?.args.powerPublicationRevision,power.publicationRevision-1);
+      assert(!calls.some(c=>['app.downloadUpdate','app.installUpdate','app.cancelUpdateDownload'].includes(c.cmd)));
+     });
+    }
+   }
    heldState.shift()!(complete);await flush();
-   check('a new public notification sequence rejects the old installer completion',()=>assert.equal(updateSnapshot.installerActive,true));
+   check('a newer Ready rejects the old installer completion',()=>assert.equal(updateSnapshot.installerActive,true));
    await advance(0);
    check('the retired observation makes exactly one immediate successor probe',()=>assert.equal(heldState.length,1));
    heldState.shift()!(complete);await flush();

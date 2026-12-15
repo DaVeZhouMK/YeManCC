@@ -12,11 +12,17 @@ $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 $testsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $simRoot = Split-Path -Parent $testsDir
+. (Join-Path $simRoot 'lib\sim_core.ps1')
 $mainline = 'G:\YeManCC-Work\Mainline'
 $srcRoot = Join-Path $mainline 'YeManCC-source'
 $projRoot = Join-Path $srcRoot 'YeManCC'
 $installRoot = 'C:\SOFT\YeMan'
 if (-not $OutPath) { $OutPath = 'G:\YeManCC-Work\Docs\Tasks\Fan\FAN-920\RUN-MANIFEST.json' }
+$OutPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutPath)
+$outDir = Resolve-SimEvidenceDirectory (Split-Path -Parent $OutPath)
+if (-not (Test-Path -LiteralPath $outDir -PathType Container)) { throw "RUN_MANIFEST_OUTPUT_PARENT_MISSING: $outDir" }
+if (Get-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue) { throw "RUN_MANIFEST_OUTPUT_ALREADY_EXISTS: $OutPath; select a fresh -OutPath" }
+$OutPath = Resolve-SimEvidenceDirectory $OutPath
 
 function Get-FileId([string]$Path, [string]$Label) {
   $exists = Test-Path -LiteralPath $Path -PathType Leaf
@@ -152,7 +158,7 @@ $manifest['crossLineReferences'] = [ordered]@{
   cpu = 'CPU 归属见 204-FAN 范围修订 §2.2：不属 Fan；本清单不载 CPU 结论'
 }
 
-[IO.File]::WriteAllText($OutPath, ($manifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $OutPath ($manifest | ConvertTo-Json -Depth 8)
 Write-Host ("RUN-MANIFEST 已写出：{0}" -f $OutPath) -ForegroundColor Green
 $bytes = [IO.File]::ReadAllBytes($OutPath)
 Write-Host ("bytes={0} sha256={1}" -f $bytes.Length, (([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes))) -replace '-', ''))

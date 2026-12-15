@@ -4,7 +4,7 @@ param(
  [Parameter(Mandatory)][string]$ProgramZip,
  [Parameter(Mandatory)][string]$ReleaseManifest,
  [string]$SystemRootSource = 'D:\Win11\TEST\野蛮整合优化系统',
- [string]$WebViewBootstrapper = 'G:\YeManCC-Work\Build\Installer\FirstInstall-Light-20261112\acquire\MicrosoftEdgeWebview2Setup.exe',
+ [string]$WebViewBootstrapper = 'G:\YeManCC-Work\Environment\InstallerInputs\MicrosoftEdgeWebview2Setup.exe',
  [string]$HwExecutable = 'C:\Program Files\HWiNFO64\HWiNFO64.EXE',
  [string]$BuildRoot,
  [ValidateRange(1,65534)][int]$InstallerRevision = 1,

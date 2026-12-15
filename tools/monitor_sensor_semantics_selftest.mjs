@@ -1,8 +1,6 @@
 // Regression fixtures exercise extracted production parsing/publication, not a substitute parser.
-import fs from 'node:fs';import path from 'node:path';import cp from 'node:child_process';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_SENSOR_AUDIT_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/data-audit-20261013/native');fs.mkdirSync(out,{recursive:true});
-cp.execFileSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs'],{cwd:root,env:{...process.env,YMCC_MONITOR_MEMORY_OUT:out},windowsHide:true});
-const generated=fs.readFileSync(path.join(out,'memory-publication.cpp'),'utf8');
+import assert from 'node:assert/strict';
+import {runPublicationParser} from './fixtures/monitor_native_publication.mjs';
 const tests=String.raw`
 int main(int argc,char** argv){assert(argc==2);json cases=json::array();
  auto check=[&](const char* name,bool ok){cases.push_back({{"name",name},{"ok",ok}});};
@@ -35,7 +33,15 @@ int main(int argc,char** argv){assert(argc==2);json cases=json::array();
  std::ofstream(argv[1])<<json{{"ok",ok},{"cases",cases}}.dump(2);std::cout<<cases.dump(2)<<"\n";return ok?0:1;
 }
 `;
-fs.writeFileSync(path.join(out,'sensor-semantics.cpp'),generated.slice(0,generated.indexOf('int main('))+tests);
-const file=path.join(out,'build-sensor-semantics.cmd');fs.writeFileSync(file,`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "${out}/sensor-semantics.cpp" /Fo"${out}/sensor-semantics.obj" /Fe"${out}/sensor-semantics.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/sensor-semantics.exe" "${out}/SENSOR-SEMANTICS.json"\r\nexit /b %errorlevel%\r\n`.replaceAll('\\r\\n','\r\n'));
-const result=cp.spawnSync('cmd.exe',['/d','/c',file],{cwd:root,windowsHide:true,encoding:'utf8'});console.log(result.stdout);if(result.stderr)console.error(result.stderr);process.exitCode=result.status??1;
+runPublicationParser({
+  variable:'YMCC_SENSOR_AUDIT_OUT',name:'sensor-semantics',
+  receipt:'SENSOR-SEMANTICS.json',logFile:'SENSOR-BUILD.log',
+  buildSource:({prefix})=>prefix+tests,
+  verify(result){
+    assert.equal(result.ok,true);
+    assert.equal(result.cases.length,12);
+    assert(result.cases.every(row=>row.ok===true));
+    return {ok:true,checks:result.cases.length};
+  },
+});
 

@@ -29,6 +29,19 @@
 inline std::string_view monitorTextFieldView(const void* data, size_t bytes) {
     if (!data || !bytes) return {};
     const auto* begin = static_cast<const char*>(data);
+#if defined(_M_X64)
+    if (bytes == 16 || bytes == 128) {
+        // These fixed SM2 fields consist only of complete 16-byte blocks.
+        const auto zero = _mm_setzero_si128();
+        for (size_t i = 0; i < bytes; i += 16) {
+            const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(begin + i));
+            const auto mask = static_cast<unsigned long>(_mm_movemask_epi8(_mm_cmpeq_epi8(block, zero)));
+            unsigned long first;
+            if (_BitScanForward(&first, mask)) return {begin, i + first};
+        }
+        return {begin, bytes};
+    }
+#endif
     const auto* end = static_cast<const char*>(std::memchr(begin, 0, bytes));
     return {begin, end ? static_cast<size_t>(end - begin) : bytes};
 }
@@ -96,23 +109,31 @@ public:
         // Only starts whose complete needle is inside the borrowed view.
         // The original tail comparison still decides every candidate match.
         const size_t last = raw.size() - n;
-        if (last >= 15) {
+        if (raw.size() >= 16 && last >= 4) {
             const __m128i lowerFirst = _mm_set1_epi8(first);
             const __m128i upperFirst = _mm_set1_epi8(upper);
-            for (; start <= last && last - start >= 15; start += 16) {
-                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw.data() + start));
+            const size_t finalLoad = raw.size() - 16;
+            for (; start <= last; start += 16) {
+                // For the tail, overlap already tested bytes instead of
+                // reaching beyond the borrowed view. Mask both boundaries.
+                const size_t offsetBase = start <= finalLoad ? start : finalLoad;
+                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw.data() + offsetBase));
                 unsigned long mask = static_cast<unsigned long>(_mm_movemask_epi8(_mm_or_si128(
                     _mm_cmpeq_epi8(bytes, lowerFirst), _mm_cmpeq_epi8(bytes, upperFirst))));
+                const size_t validLast = last - offsetBase;
+                if (validLast < 15) mask &= (1ul << (validLast + 1)) - 1;
+                mask &= 0xfffful << (start - offsetBase);
                 while (mask) {
                     unsigned long offset = 0;
                     _BitScanForward(&offset, mask);
-                    const size_t candidate = start + offset;
+                    const size_t candidate = offsetBase + offset;
                     size_t k = 1;
                     while (k < n && monitorAsciiFold(raw[candidate + k]) == needle[k]) ++k;
                     if (k == n) return candidate;
                     mask &= mask - 1;
                 }
             }
+            return kNotFound;
         }
 #endif
         for (; start + n <= raw.size(); ++start) {

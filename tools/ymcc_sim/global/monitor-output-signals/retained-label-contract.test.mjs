@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {bindTemplateReport} from './retained.mjs';
 import {OLD_LABEL_ASSERT,NEW_LABEL_ASSERT} from './preset-contract.mjs';
 import {classifyTemplateLabelContract,verifyTemplateLabelOutcome} from './retained-label-contract.mjs';
 const title='Default simple preset uses capsule/Tasha and the screenshot selection';
@@ -18,3 +20,35 @@ for(const [name,change]of[
  ['behavior preservation missing',p=>{p.after.allBehaviorAssertionsPreserved=false;}],
 ])test('metadata gate rejects '+name,()=>{const p=pair();change(p);assert.throws(()=>verifyTemplateLabelOutcome(p.before,p.after),/TEMPLATE_LABEL_/);});
 test('a second historical failure cannot hide behind the label correction',()=>{const p=pair(true);p.before.receipt.fullCases[1].status='FAIL';assert.throws(()=>verifyTemplateLabelOutcome(p.before,p.after),/TEMPLATE_LABEL_/);});
+
+test('retained templates publish a single complete receipt, including failure details', async () => {
+ const writer = "write('TEMPLATE-MODEL-SELFTEST.json', JSON.stringify(report));";
+ const source = [
+  "const cases = []; const check = (label, fn) => { fn(); cases.push(label); };",
+  "check('first', () => {});",
+  "check('second', () => { if (fail) throw Error('wrong field'); });",
+  "const report = { passed: cases.length, cases };",
+  writer,
+ ].join('\n');
+ for (const fail of [false,true]) {
+  const writes = [], process = {};
+  let verifications = 0;
+  await vm.runInNewContext('(async()=>{' + bindTemplateReport(source) + '})()', {
+   m:{}, out:'memory', fail, process,
+   __verifyPresetContract:async () => { verifications++; },
+   write:(name,bytes) => writes.push({name,report:JSON.parse(bytes)}),
+  }, {timeout:1000});
+  assert.equal(verifications,1);
+  assert.equal(writes.length,1);
+  const [{name,report}] = writes;
+  assert.equal(name,'TEMPLATE-MODEL-SELFTEST.json');
+  assert.equal(process.exitCode,Number(fail));
+  assert.equal(report.status,fail?'FAIL':'PASS');
+  assert.equal(report.passed,fail?1:2);
+  assert.equal(report.failed,Number(fail));
+  assert.deepEqual(report.fullCases.map(row=>row.label),['first','second']);
+  assert.equal(report.fullCases[1].error,fail?'wrong field':undefined);
+ }
+ for (const invalid of [source.replace(writer,''),source+writer])
+  assert.throws(()=>bindTemplateReport(invalid),/TEMPLATE_REPORT_WRITER_CHANGED/);
+});

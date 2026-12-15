@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 const root=path.resolve(import.meta.dirname,'..');const require=createRequire(path.join(root,'package.json'));const {transformSync}=require('esbuild');
-function load(relative){const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,relative),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,queueMicrotask,require:name=>{if(name==='../../decky-plugin/src/steamRunningContext')return load('decky-plugin/src/steamRunningContext.ts');throw new Error('Unexpected dependency');}});return module.exports;}
+function load(relative){const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,relative),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,queueMicrotask,AbortController,require:name=>{if(name==='../../decky-plugin/src/steamRunningContext')return load('decky-plugin/src/steamRunningContext.ts');throw new Error('Unexpected dependency');}});return module.exports;}
 const {ReadOnlyMirrorRelay}=load('src/bridge/deckyMirrorRelay.ts');const {createFanMirrorActions}=load('src/bridge/deckyFanActions.ts');
 const cases=[];async function check(name,fn){await fn();cases.push({name,status:'passed'});}const flush=async()=>{for(let i=0;i<30;i++)await Promise.resolve();};
 function deferred(){let resolve,reject;const promise=new Promise((y,n)=>{resolve=y;reject=n;});return {promise,resolve,reject};}
@@ -32,7 +32,9 @@ await check('peer detach during accepted action never publishes to new peer',asy
  const {createMirrorHostFixture}=await import('./fixtures/decky_mirror_host_fixture.mjs');
  const {load:loadActual}=await import('./fixtures/decky_game_memory_store.mjs');
  const actualFlush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();await new Promise(r=>setImmediate(r));await new Promise(r=>setImmediate(r));};
+ for(const keepPower of [false,true]){
  const gate=deferred(),entered=deferred();const host=await createMirrorHostFixture();
+ const releasePower=keepPower?host.observeSharedPower(()=>{}):()=>{};
  try{
   host.ready();host.emit('deckySidebar.mirrorPeer',peer);host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await actualFlush();
   const initial=host.replies.filter(row=>row.message.type==='snapshot').at(-1)?.message.snapshot;assert(initial?.ready);assert.equal(initial.audioOptimization.enabled,false);
@@ -42,15 +44,24 @@ await check('peer detach during accepted action never publishes to new peer',asy
   host.emit('deckySidebar.mirrorRequest',{...current,request:{command:'snapshot',runId}});await actualFlush();
   const before=host.replies.filter(row=>row.connection==='2'&&row.message.type==='snapshot').at(-1)?.message.snapshot;assert(before?.ready);assert.equal(before.audioOptimization.enabled,false);
   gate.resolve();await actualFlush();
-  const latest=host.replies.filter(row=>row.connection==='2'&&row.message.type==='snapshot').at(-1)?.message.snapshot;
+  const currentView=()=>host.replies.filter(row=>row.connection==='2'&&row.message.type==='snapshot').at(-1)?.message.snapshot;
+  if(!keepPower){
+   assert.equal(currentView().audioOptimization.known,false,'retired power receipt cannot confirm a setting');
+   assert.equal(currentView().actions.audioOptimization,false);
+   host.advanceFx();await actualFlush();
+  }
+  const latest=currentView();
+  assert.equal(latest.audioOptimization.known,true);
   console.log(JSON.stringify({lateOwnerSettlement:{beforeEnabled:before.audioOptimization.enabled,afterEnabled:latest?.audioOptimization?.enabled,audioWrites:host.counts.fxSoundWrites,newPeerSnapshots:host.replies.filter(row=>row.connection==='2'&&row.message.type==='snapshot').length,oldReplies:host.replies.filter(row=>row.message.type==='reply').length}}));
   assert.equal(host.state.fxSound.enabled,true);assert.equal(latest.audioOptimization.enabled,true,'A current requested display must refresh after retired action settlement');
   assert.equal(host.counts.fxSoundWrites,1);assert.equal(host.replies.filter(row=>row.message.type==='reply').length,0,'Old action reply must never be delivered to replacement peer');
- }finally{gate.resolve();await actualFlush();host.stop();await actualFlush();assert.equal(host.fxTimerCount(),0);assert.equal(host.controllerTimerCount(),0);assert.equal(host.sharedPowerTimerCount(),0);assert(Object.values(host.observerStats()).every(v=>v===0));}
+ }finally{gate.resolve();await actualFlush();host.stop();releasePower();await actualFlush();assert.equal(host.fxTimerCount(),0);assert.equal(host.controllerTimerCount(),0);assert.equal(host.sharedPowerTimerCount(),0);assert(Object.values(host.observerStats()).every(v=>v===0));}
+ }
 
  const settlements=[];
- for(const boundary of ['new-run','hidden','disposed','power-pending']){
+ for(const boundary of ['new-run','reopened','hidden','disposed','power-pending']){
   const gate=deferred(),entered=deferred(),host=await createMirrorHostFixture();
+  const releasePower=host.observeSharedPower(()=>{});
   try{
    host.ready();host.emit('deckySidebar.mirrorPeer',peer);host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await actualFlush();
    const initial=host.replies.filter(row=>row.message.type==='snapshot').at(-1).message.snapshot;
@@ -59,16 +70,24 @@ await check('peer detach during accepted action never publishes to new peer',asy
    const current={...peer,connection:'2',runId:boundary==='new-run'?'b'.repeat(32):runId};host.emit('deckySidebar.mirrorPeer',{...peer,connected:false});host.emit('deckySidebar.mirrorPeer',current);
    host.emit('deckySidebar.mirrorRequest',{...current,request:{command:'snapshot',runId:current.runId}});await actualFlush();
    if(boundary==='hidden')host.emit('deckySidebar.mirrorRequest',{...current,request:{command:'snapshot',runId:current.runId,subscribe:false}});
+   if(boundary==='reopened'){
+    host.emit('deckySidebar.mirrorRequest',{...current,request:{command:'snapshot',runId,subscribe:false}});
+    await actualFlush();
+    assert.equal(host.observerStats().schedule,0);
+    host.emit('deckySidebar.mirrorRequest',{...current,request:{command:'snapshot',runId}});
+    await actualFlush();
+    assert.equal(host.observerStats().schedule,1);
+   }
    if(boundary==='disposed')host.stop();
    if(boundary==='power-pending'){host.state.power={...host.state.power,generation:2,phase:'suspending',hardwareWritesAllowed:false,inputReady:false,resumeReady:false};host.powerChanged(true);await actualFlush();}
    await actualFlush();const beforeReplies=host.replies.length,reads=host.counts.inputReads;gate.resolve();await actualFlush();
    assert.equal(host.counts.fxSoundWrites,1);assert.equal(host.replies.filter(row=>row.message.type==='reply').length,0);
    const snapshots=host.replies.slice(beforeReplies).filter(row=>row.message.type==='snapshot');
    if(boundary==='hidden'||boundary==='disposed'){assert.equal(host.replies.length,beforeReplies);assert.equal(host.counts.inputReads,reads);}
-   else if(boundary==='new-run'){assert(snapshots.length>0);assert(snapshots.every(row=>row.connection===current.connection&&row.message.runId===current.runId));assert.equal(snapshots.at(-1).message.snapshot.audioOptimization.enabled,true);}
+   else if(boundary==='new-run'||boundary==='reopened'){assert(snapshots.length>0);assert(snapshots.every(row=>row.connection===current.connection&&row.message.runId===current.runId));assert.equal(snapshots.at(-1).message.snapshot.audioOptimization.enabled,true);}
    else {assert(snapshots.every(row=>!row.message.snapshot.ready&&!row.message.snapshot.actions?.audioOptimization));assert.equal(host.counts.inputReads,reads,'NonReady completion cannot read business owners');}
    settlements.push({boundary,originalAudioWrites:1,oldReplies:0,postSettlementSnapshots:snapshots.length,postSettlementInputReads:host.counts.inputReads-reads});
-  }finally{gate.resolve();await actualFlush();host.stop();await actualFlush();assert.equal(host.fxTimerCount(),0);assert.equal(host.controllerTimerCount(),0);assert.equal(host.sharedPowerTimerCount(),0);assert(Object.values(host.observerStats()).every(v=>v===0));}
+  }finally{gate.resolve();await actualFlush();host.stop();releasePower();await actualFlush();assert.equal(host.fxTimerCount(),0);assert.equal(host.controllerTimerCount(),0);assert.equal(host.sharedPowerTimerCount(),0);assert(Object.values(host.observerStats()).every(v=>v===0));}
  }
  console.log(JSON.stringify({lateSettlementBoundaries:settlements}));
 });
@@ -122,9 +141,17 @@ function sliderRelay(overrides={}){
  const data={generation:1,ready:true,powerSource:'ac',game:{label:'A',identity:'a.exe:101:A',fields:{}},fan:{supported:true,enabled:false,preset:'balanced',canToggle:true,choices:[]},
   performance:{version:1,side:'ac',scope:'game',sourceRevision:'1',mode:'auto',enabled:true,controls:[{key:'tdp',label:'TDP',kind:'slider',value:20,min:5,max:30,step:1,enabled:true}]},
   actions:{performance:true,fan:true,game:false},controlAdmission:{performance:'original-settings-identity'}};
- const f=relayFixture({read:async()=>structuredClone(data),...overrides});
- return {...f,data,edit:(revision=1)=>f.relay.request(request(1,{command:'performance.setControls',revision,identity:data.game.identity,args:{patch:{tdp:25}}}))};
+ const timers=new Set();
+ const f=relayFixture({read:async()=>structuredClone(data),
+  captureMutationPowerPermit:()=>({wire:{powerScope:[1,0,0],powerPublicationRevision:1},current:()=>data.generation===1}),
+  schedule:fn=>{timers.add(fn);return fn;},cancel:fn=>timers.delete(fn),...overrides});
+ return {...f,data,timers,edit:(revision=1)=>f.relay.request(request(1,{command:'performance.setControls',revision,identity:data.game.identity,args:{patch:{tdp:25}}}))};
 }
+await check('current slider receipt admits exactly one operation',async()=>{
+ const f=sliderRelay();
+ try{await f.open();await f.edit();assert.equal(f.effects.length,1);assert.equal(f.replies.at(-1).ok??f.replies.find(r=>r.type==='reply')?.ok,true);}
+ finally{f.relay.dispose();assert.equal(f.timers.size,0);}
+});
 for(const [name,change]of [
  ['unknown receipt',f=>{}],['private source',f=>f.data.controlAdmission.performance='new-settings'],
  ['public source revision',f=>f.data.performance.sourceRevision='2'],['control value',f=>f.data.performance.controls[0].value=22],
@@ -143,7 +170,7 @@ await check('slider receipt window evicts old revisions and disconnect releases 
 });
 await check('failed snapshot delivery creates no slider equivalent-receipt authority',async()=>{
  const replies=[];const f=sliderRelay({reply:async(_,message)=>{replies.push(message);return message.type!=='snapshot';}});
- await f.open();f.invalidate();await flush();await f.edit(1);assert.equal(f.effects.length,0);assert.equal(replies.filter(r=>r.type==='reply').at(-1).ok,false);f.relay.dispose();
+ await f.open();assert.equal(f.timers.size,1);f.invalidate();await flush();await f.edit(1);assert.equal(f.effects.length,0);assert.equal(replies.filter(r=>r.type==='reply').at(-1).ok,false);f.relay.dispose();assert.equal(f.timers.size,0);
 });
 
 

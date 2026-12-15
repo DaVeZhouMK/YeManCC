@@ -49,7 +49,16 @@ export function createSettingsFixture(compiled, initial, initialBackup, options 
             else {
               const raw = state.files.get(key(args.path));
               result = { stamp: raw === undefined ? 'missing' : raw, unchanged: raw !== undefined && args.stamp === raw, content: raw ?? '' };
+              if (options.afterReadSample) await options.afterReadSample(args);
             }
+          } else if (cmd === 'settings.controllerLighting.write' && options.controllerLightingWrite) {
+            if (key(args.path) !== key(file)) throw Error('lighting write escaped fixture');
+            result = await options.controllerLightingWrite(args);
+          } else if (cmd === 'settings.keyFeedback.write' && options.keyFeedbackWrite) {
+            result = await options.keyFeedbackWrite(args);
+          } else if (cmd === 'settings.monitorEditor.write' && options.monitorEditorReply) {
+            if (key(args.path) !== key(file)) throw Error('monitor write escaped fixture');
+            result = await options.monitorEditorReply(args);
           } else if (cmd === 'settings.write') {
             if (key(args.path) !== key(file)) throw Error('settings write escaped fixture');
             if (state.beforeWrite) await state.beforeWrite(args);
@@ -118,8 +127,10 @@ export function createSettingsFixture(compiled, initial, initialBackup, options 
             if (raw !== undefined) state.files.set(key(file + '.bak'), raw);
             state.files.set(key(file), args.content); state.writes.push(args);
             result = { ok: true, content: args.content };
-          } else if (cmd === 'fs.exists') result = state.files.has(key(args.path));
-          else if (cmd === 'fs.readTextFile') {
+          } else if (cmd === 'fs.exists') {
+            result = state.files.has(key(args.path));
+            if (options.afterExists) await options.afterExists(args);
+          } else if (cmd === 'fs.readTextFile') {
             if (state.readFailure) throw Error('fixture sharing/read error');
             if (!state.files.has(key(args.path))) throw Error('missing fixture');
             result = state.files.get(key(args.path));

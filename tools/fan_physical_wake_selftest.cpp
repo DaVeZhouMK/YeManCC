@@ -38,6 +38,7 @@ void check(const char* name,bool ok){++checks;if(!ok)++failures;std::cout<<(ok?"
 #undef CALLBACK
 #endif
 namespace ymcc::sleeprequest {enum class Mode {None};}
+namespace ymcc::idle { constexpr int sessionDisplay = 1; }
 namespace native_fixture {
 using Admission=decltype(::std::declval<Observation&>().admitClose(0));
 using json=::nlohmann::json;
@@ -140,7 +141,10 @@ struct S4SleepBoundary {
 };
 static struct {
  S4SleepBoundary boundary;
- S4SleepBoundary latestSleepBoundary() const {return boundary;}
+ S4SleepBoundary latestSleepBoundary(std::uint64_t* acceptedActualSuspendAt=nullptr) const {
+  if(acceptedActualSuspendAt)*acceptedActualSuspendAt=boundary.type==PBT_APMSUSPEND ? boundary.fileTime100ns : 0;
+  return boundary;
+ }
  ULONGLONG observedSleepBoundarySequence() const {return boundary.sequence;}
  ULONGLONG observedSequence() const {return sharedNotificationSequence;}
  bool pendingSuspend() const {return sharedPowerPending;}
@@ -313,6 +317,7 @@ static void traceLogTry(const char* format,...) noexcept {(void)failThisTrace(fo
 // Close waiting gate. The original concurrent header test uses real std::thread.
 namespace controlled_std {
 using ::std::atomic;
+using ::std::pair;
 using ::std::strcmp;
 using ::std::move;
 using ::std::string;
@@ -346,6 +351,18 @@ struct FanHttpPowerAdmission {
 };
 #include "fan_physical_wake_native_queue.inc"
 #include "fan_physical_wake_native_shared_snapshot.inc"
+struct FixtureDisplaySetting { int PowerSetting; DWORD DataLength; DWORD Data[1]; };
+static bool IsEqualGUID(int first,int second){ return first==second; }
+enum class YmccFamily { Other, Gpd };
+static struct { YmccFamily family=YmccFamily::Other; std::string deviceClass; } g_machineIdentity;
+static std::atomic<DWORD> g_idleSessionDisplayState{1};
+static int displayWakeProbes=0;
+static void desktopMouseNoteDisplayRelit(DWORD,DWORD) {}
+static void sgObserveSleepSessionDisplay(DWORD,DWORD) {}
+static void inputCaptureSessionDisplayPowerChanged(DWORD state) { if (state<=2) g_idleSessionDisplayState=state; }
+static void sgAbnormalDisplay(DWORD) {}
+static void sgObserveEntryFailureDisplay(DWORD,const char*) {}
+static void sgProbeMissingKernelWake(int,bool) { ++displayWakeProbes; }
 #include "fan_physical_wake_native_publish.inc"
 static long fanKernelPowerFact(LPARAM l){
 #include "fan_physical_wake_native_fact.inc"
@@ -438,6 +455,20 @@ static void testDisplayOnlyKeepsFanControl(){
   g_sgLatestSleepEntryFileTime=at;
   fixtureKernelControlEvidence.record(506,{at,currentPowerGeneration(),reason});
  };
+ for(const bool deliverIdle:{true,false}){
+  reset();active=true;g_fanLeaseId="idle-to-standby";g_fanLeaseKeepaliveArmed=true;
+  useKernelControlEvidence=true;recordEntry(100,12);
+  if(deliverIdle)dispatchFact(506,100);
+  check("idle segment keeps the live lease until a qualified suspend",
+        fanHostPowerMayWrite()&&g_fanLeaseKeepaliveArmed&&disarms==0);
+  recordEntry(120,20);dispatchFact(506,120);drain();
+  check("sleep without intervening relight closes once",!fanHostPowerMayWrite()&&disarms==1&&closes.size()==1);
+  dispatchFact(506,100);dispatchFact(507,110);drain();
+  check("late idle notifications cannot release the subsequent sleep",
+        !fanHostPowerMayWrite()&&disarms==1&&closes.size()==1&&resumes.empty());
+  dispatchFact(507,130);fanSharedReadyProjection();drain();
+  check("the current exit can resume once after idle-to-sleep",fanHostPowerMayWrite()&&resumes.size()==1);
+ }
  for(const bool deliverEntry:{true,false}){
   reset();active=true;g_fanLeaseId="display-off-live-lease";g_fanLeaseKeepaliveArmed=true;
   const auto generation=currentFanPowerGeneration();
@@ -1315,7 +1346,40 @@ static void testCoordinatorReadbackS4FanDelivery(){
         (hibernate?s4CommonWake:publicWakeDispatches)==1&&workerStarts==0&&resumes.empty()&&events.empty()&&commitCalls==0);
  }
 }
+static void testWin5SessionDisplay() {
+ reset();active=true;
+ g_machineIdentity={YmccFamily::Gpd,"HandheldCompanion.Devices.GPDWin5"};
+ g_idleSessionDisplayState=1;displayWakeProbes=0;
+ const auto display=[](DWORD state){
+  const FixtureDisplaySetting event{ymcc::idle::sessionDisplay,sizeof(DWORD),{state}};
+  dispatchSessionDisplay(&event);
+ };
+ const auto shared=currentPowerGeneration(), fan=currentFanPowerGeneration();
+ display(0);display(0);display(2);
+ check("ordinary display off and dim preserve the Fan generation and grants",
+       currentFanPowerGeneration()==fan && currentPowerGeneration()==shared && workerStarts==0 &&
+       disarms==0 && fanHostPowerMayWrite() && fanHostPowerMayResume());
+ display(1);display(1);drain();
+ check("a relight remains a coordinator readback hint without Fan sleep delivery",
+       displayWakeProbes==1 && sharedWakeOffers==0 && closes.empty() && resumes.empty() &&
+       events==::std::vector<::std::string>{"fan.temperature-recheck"} && eventDetails.size()==1 &&
+       eventDetails[0]["powerScope"]==json::array({shared,3,4}) &&
+       eventDetails[0]["powerPublicationRevision"]==9);
+ display(0);
+ dispatchFact(506,100);
+ const auto suspended=currentFanPowerGeneration();
+ drain();display(1);
+ check("relight after qualified suspend cannot restore control before wake evidence",
+       suspended>fan && closes==::std::vector<unsigned long long>{suspended} && displayWakeProbes==2 &&
+       !fanHostPowerMayWrite() && resumes.empty() &&
+       ::std::count(events.begin(),events.end(),"fan.temperature-recheck")==1);
+ dispatchFact(507,110);
+ fanHostPublishPhysicalWake(suspended,true);
+ check("matching qualified wake still delivers Fan recovery",
+       resumes==::std::vector<unsigned long long>{suspended});
+}
 static void testSharedPower(){
+ testWin5SessionDisplay();
  testPairedExitCatchesUpPublicEntry();
  testCoordinatorS0FanDelivery();
  testCoordinatorReadbackS4FanDelivery();

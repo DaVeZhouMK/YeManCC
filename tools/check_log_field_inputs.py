@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -598,12 +599,33 @@ def running_native_observation(archive, operation, expected_marker):
     return dict(result, state=state, reportedCompiledMarker=marker)
 
 
+def unreadable_archive_byte_evidence(stream):
+    """Inspect an unopenable archive inside an existing verified stream."""
+    size = os.fstat(stream.fileno()).st_size
+    if size > 1024 * 1024:
+        return None
+    stream.seek(0)
+    raw = stream.read(size + 1)
+    if len(raw) != size or raw.count(0) != size:
+        return None
+    return dict(state='empty-file' if not raw else 'nonempty-all-zero-file', bytes=size,
+                nextCheck='return-readable-original-export', highFrequency='keep-off',
+                provesExportFailureCause=False)
+
+
 def log_identity(path, expected, *, expected_running_marker=None, inspect_disk_mismatch=False):
     result = dict(state='unreadable')
     try:
         with verified_zip_stream(path) as (stream, sha):
             result['zipSha256'] = sha
-            with zipfile.ZipFile(stream) as archive:
+            try:
+                opened = zipfile.ZipFile(stream)
+            except zipfile.BadZipFile:
+                evidence = unreadable_archive_byte_evidence(stream)
+                if evidence is not None:
+                    result['archiveByteEvidenceV1'] = evidence
+                return result
+            with opened as archive:
                 members = [m for m in archive.infolist() if m.filename == EXPORT_MANIFEST_NAME]
                 if len(members) != 1:
                     return dict(result, state='manifest-missing' if not members else 'manifest-ambiguous')
@@ -826,9 +848,12 @@ def virtual_gate_window_evidence(export, window, label, admitted):
     clock = export.get('exportLocalClockV1', {})
     after_stamp = [row for row in rows if row['timeLocal'][:19] > clock['timeLocal']
                    ] if clock.get('state') == 'reported' else []
+    writer = export.get('writerPid')
+    writer_matched = (timeline.get('state') == 'reported' and type(writer) is int and
+                      writer > 0 and timeline.get('processId') == writer)
     if not admitted:
         state = 'diagnostic-only-not-admitted'
-    elif timeline.get('state') != 'reported' or timeline.get('processId') != export['writerPid']:
+    elif not writer_matched:
         state = 'timeline-unqualified'
     elif not ordered:
         state = 'local-time-order-unqualified'
@@ -847,6 +872,7 @@ def virtual_gate_window_evidence(export, window, label, admitted):
     return dict(state=state, zipSha256=export.get('zipSha256'), manifestSha256=export.get('manifestSha256'),
                 startLocal=lower, endLocalExclusive=upper, expectedGate=label,
                 lastObservationBeforeWindow=baseline, observationsInWindow=inside,
+                orderedWriterHistoryQualified=admitted and writer_matched and ordered,
                 observationsAfterExportStampSecond=after_stamp,
                 scope='Retained Native manifest observations only. A consistent timeline is not proof of continuous '
                       'gate state, coverage through the end of the window, wall-clock accuracy or per-row attribution. '
@@ -1259,7 +1285,11 @@ def virtual_periodic_observations(**arms):
         buffer_warnings = []
         rotation_limit_witnesses = []
         rotation_observations = []
+        rotation_calls = []
         for slot in buffers['slots']:
+            if 'rotationCallsV1' in slot:
+                rotation_calls.append(dict(member=slot['file'], sourceRowIndex=slot['sourceRowIndex'],
+                                           **slot['rotationCallsV1']))
             if 'rotationObservationsV1' in slot:
                 rotation_observations.append(dict(member=slot['file'], sourceRowIndex=slot['sourceRowIndex'],
                                                   **slot['rotationObservationsV1']))
@@ -1301,6 +1331,7 @@ def virtual_periodic_observations(**arms):
                                                exportPidMatch=buffers['exportPidMatch'], warnings=buffer_warnings,
                                                rotationLimitWitnessesV1=rotation_limit_witnesses,
                                                rotationObservationsV1=rotation_observations,
+                                               **({'rotationCallsV1': rotation_calls} if rotation_calls else {}),
                                                scope='At export; failure endpoints are bounded and rotation counters are '
                                                      'slot-lifetime observations. A reopened size is not proof of rename, '
                                                      'window attribution, lost rows or file delivery.'),

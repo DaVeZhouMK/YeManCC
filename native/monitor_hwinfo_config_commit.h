@@ -5,7 +5,13 @@
 
 namespace ymcc::hwinfo {
 struct ConfigConflict:Error {
-    ConfigConflict():Error(8,"HWiNFO configuration changed concurrently; update was not applied"){}
+    ConfigConflict():Error(8,"HWiNFO configuration changed concurrently. Check settings before retrying."){}
+};
+struct ConfigReplacementDenied:Error {
+    ConfigReplacementDenied():Error(5,"HWiNFO configuration atomic replacement failed",true,ERROR_ACCESS_DENIED){}
+};
+struct ConfigVerificationLocked:Error {
+    explicit ConfigVerificationLocked(const Error& error):Error(error){}
 };
 inline bool temporaryConfigLock(const Error& error) noexcept {
     return !error.elevation &&
@@ -17,21 +23,28 @@ template<class Stopped,class Read,class Write,class Wait>
 void commitConfiguration(const std::optional<std::string>& previous,const std::string& plan,
                          Stopped stopped,Read read,Write write,Wait wait){
     constexpr unsigned attempts=5,delayMs=200;
+    bool verifyingCommittedWrite=false;
     for(unsigned attempt=0;attempt<attempts;++attempt){
         stopped();
         try{
             const auto current=read();
-            if(current!=previous){
-                // A prior atomic commit may have completed while its verify
-                // read was briefly locked. Accept only the exact planned bytes.
-                if(attempt>0&&current&&*current==plan)return;
+            if(verifyingCommittedWrite){
+                if(current&&*current==plan)return;
                 throw ConfigConflict();
             }
+            if(current!=previous)throw ConfigConflict();
             // Keep the first physical commit even for byte-identical input.
             // This preserves the existing upstream configuration restore path.
             write(plan);return;
+        }catch(const ConfigVerificationLocked&){
+            if(attempt+1==attempts)throw;
+            verifyingCommittedWrite=true;
         }catch(const Error& error){
-            if(!temporaryConfigLock(error)||attempt+1==attempts)throw;
+            if(!temporaryConfigLock(error))throw;
+            if(attempt+1==attempts){
+                if(verifyingCommittedWrite)throw ConfigVerificationLocked(error);
+                throw;
+            }
         }
         if(!wait(delayMs))throw Error(15,"HWiNFO configuration retry interrupted");
     }

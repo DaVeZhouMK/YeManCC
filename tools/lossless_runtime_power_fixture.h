@@ -29,6 +29,7 @@
 #undef GetWindowTextW
 #undef GetClassNameW
 #endif
+#include "sleep_power_observation.h"
 #include "sleep_power_revocation.h"
 #include "sleep_wake_admission.h"
 #include "json.hpp"
@@ -169,7 +170,7 @@ inline std::atomic<bool> g_sharedPowerProjectionPending{false},g_sensorSuspendCa
 inline std::atomic<bool> g_ayaLightingProjectionRecheck{false};
 inline std::atomic<bool> g_powerResumeCommitRedelivery{false},g_powerInputRecoverRedelivery{false},g_sleepPowerRedeliveryArmed{false};
 inline std::atomic<std::uint64_t> g_sharedPowerPublicationRevision{1};
-inline std::atomic<std::uint64_t> g_gameWakeRecoveryRevision{0};
+inline ymcc::sleeppower::GameWakeCompletion g_gameWakeRecoveryCompletion;
 // The monitor tests drive publication directly; there is no UI retry transport.
 inline struct {
     bool signalProjectionWake(){return false;}
@@ -199,23 +200,32 @@ inline bool fanHostPhysicalWakeCurrent(){return false;}
 inline FanReadyDelivery fanHostPublishPhysicalWake(std::uint64_t,bool){return FanReadyDelivery::Idle;}
 // The runtime monitor does not own a Fan Host or a cold startup offer.
 inline std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
+inline ULONGLONG sgLatestKernelControlSuspendEntryFileTime(){return g_sgLatestSleepEntryFileTime.load();}
+inline void sgJoinLateRetryWake(const ymcc::sleeppower::SharedPowerV1&){}
 inline bool fanStartupWakeCurrent(const ymcc::sleeppower::SharedPowerV1&,std::uint64_t,ULONGLONG){return false;}
 inline bool fanManualActivityRevision(std::uint64_t&){return false;}
 inline bool fanActivityIntentPresent(){return false;}
 inline struct {
     bool startupClaimCurrent(std::uint64_t,ULONGLONG,ULONGLONG,std::uint64_t,std::uint64_t) const{return false;}
     bool needsClose(std::uint64_t) const{return false;}
-    bool publishStartup(std::uint64_t,ULONGLONG,ULONGLONG,std::uint64_t,std::uint64_t) const{return false;}
+    bool beginStartup(std::uint64_t,ULONGLONG,ULONGLONG,std::uint64_t,std::uint64_t) const{return false;}
+    bool publishStartup(std::uint64_t,ULONGLONG,ULONGLONG,std::uint64_t,std::uint64_t,bool) const{return false;}
     bool needsPhysicalDelivery(std::uint64_t,ULONGLONG) const{return false;}
 } g_fanPhysicalWake;
 inline void fanHostQueueSuspend(const char*,std::uint64_t){throw std::logic_error("unselected Fan suspend");}
-inline void fanHostScheduleFanResume(std::uint64_t,bool){throw std::logic_error("unselected Fan resume");}
+struct UnselectedFanSchedule { bool registered,awaitingPower; };
+inline UnselectedFanSchedule fanHostScheduleFanResume(std::uint64_t,bool){throw std::logic_error("unselected Fan resume");}
 inline void publishSharedFanWake(std::uint64_t){throw std::logic_error("unselected Fan publication");}
 inline bool steamAppearancePublicReady(unsigned long long,const ymcc::sleeppower::SharedPowerV1*){return true;}
 inline bool inputCaptureResumeSensorsForPower(){return true;}
 inline void sgNotifyParkedWakeGameRecovery(){}
 inline bool msiNativeForegroundSharedPowerReady(const ymcc::sleeppower::SharedPowerV1&){return true;}
 inline bool msiNativeForegroundSharedPowerBoundary(const ymcc::sleeppower::SharedPowerV1&){return true;}
+inline bool g_radialTouchObserverPower=false;
+inline bool radialTouchObserversCurrent(){return false;}
+inline bool radialRetireTouchObservers(){throw std::logic_error("unselected touch observer retirement");}
+inline json radialTouchSourceStatus(){return json::object();}
+inline void appendNativeLifecycleLog(const char*,const json&){}
 inline bool radialOverlaySharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
 inline bool focusIsolationSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
 inline bool cpuUvTrialPowerChanged(){return false;}

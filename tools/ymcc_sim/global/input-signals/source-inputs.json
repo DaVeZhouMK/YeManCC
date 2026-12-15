@@ -101,6 +101,7 @@
     "native/shortcut_action_protocol.h",
     "native/msi_frontkey_observation_runtime.h",
     "deps/json/json.hpp",
+    "tools/boot_modes_fixture/harness.mjs",
     "tools/fixtures/hc_reviewed_calibration/toolchain.mjs",
     "tools/fixtures/performance_entry_evidence.mjs",
     "tools/ymcc_sim/global/fan-api-log-consumer/evidence-dir.mjs",

@@ -67,6 +67,29 @@ const accepted = (generation, suspendSerial = 0, notificationSequence = 0) =>
   assert.equal(timers.size, 0, 'two attempts still exhaust the original cycle budget');
 }
 
+{
+  const { scheduler, schedule, requests, timers, fire } = fixture();
+  schedule(10, 3, 7);
+  scheduler.cancel(9, 3, 7);
+  scheduler.cancel(10, 2, 7);
+  scheduler.cancel(10, 3, 6);
+  assert.equal(timers.size, 1, 'older scoped denials must leave the current Ready timer armed');
+  fire();
+  assert.deepEqual(requests.map(r => r.notificationSequence), [7]);
+}
+
+{
+  const { scheduler, schedule, requests, timers, fire } = fixture();
+  schedule(10, 3, 7);
+  scheduler.cancel(10, 3, 8);
+  assert.equal(timers.size, 0);
+  schedule(10, 3, 7);
+  assert.equal(timers.size, 0, 'Ready older than the latest denial must not rearm the wake check');
+  schedule(10, 3, 8);
+  fire();
+  assert.deepEqual(requests.map(r => r.notificationSequence), [8]);
+}
+
 for (const retire of ['new-suspend', 'unmount']) {
   const { scheduler, schedule, requests, timers, fire, confirmations } = fixture();
   schedule(10, 3, 7); fire();
@@ -85,6 +108,30 @@ for (const retire of ['new-suspend', 'unmount']) {
   assert.equal(timers.size, 0);
 }
 
+for (const confirmationArrived of [false, true]) {
+  for (const nextReply of [accepted(10, 3, 7), defer(10, 3, 7)]) {
+    const { scheduler, schedule, requests, timers, fire, confirmations } = fixture();
+    schedule(10, 3, 7); fire();
+    requests[0].resolve(defer(10, 3, 7)); await Promise.resolve();
+    if (confirmationArrived) confirmations[0].accept(10, 3, 7);
+    scheduler.cancel(10, 3, 7);
+    assert(confirmations[0].stopped, 'same-scope denial retires the prior Ready confirmation');
+    confirmations[0].accept(10, 3, 7);
+    schedule(10, 3, 7);
+    assert.equal(timers.size, 0, 'the prior confirmation cannot authorize work after denial');
+    assert.equal(confirmations.length, 2);
+    confirmations[1].accept(10, 3, 7); fire();
+    requests[1].resolve(nextReply); await Promise.resolve();
+    assert.equal(requests.length, 2);
+    assert.equal(timers.size, 0);
+    if (!nextReply.ok) {
+      scheduler.cancel(10, 3, 7);
+      schedule(10, 3, 8);
+      assert.equal(confirmations.length, 2, 'same-scope revocation cannot renew the confirmation budget');
+      assert.equal(timers.size, 0, 'same-scope revocation cannot refund a wake attempt');
+    }
+  }
+}
 for (const readyFirst of [false, true]) {
   const { scheduler, schedule, requests, timers, fire, confirmations } = fixture();
   schedule(10); fire();
@@ -106,6 +153,7 @@ for (const readyFirst of [false, true]) {
 }
 for (const reply of [accepted(10), defer(9), { ...defer(10), submitted: true },
   { ...defer(10), reason: 'launch-request-failed' },
+  { ...defer(10), reason: 'power-changed-after-launch', submitted: true },
   { ...defer(10), reason: 'startup-migration-required' },
   { ...defer(9), reason: 'startup-state-unavailable' },
   { ...defer(10), reason: 'process-state-unavailable', submitted: true }, undefined]) {
@@ -127,17 +175,26 @@ for (const reply of [accepted(10), defer(9), { ...defer(10), submitted: true },
   assert.equal(readbacks.length + confirmations.length, 0);
 }
 for (const reason of ['startup-state-unavailable', 'process-state-unavailable']) {
-  const { scheduler, schedule, requests, timers, fire } = fixture();
-  schedule(10, 2); fire(); scheduler.cancel();
-  const unavailable = { ...defer(10, 2), reason };
-  requests[0].resolve(unavailable); await Promise.resolve();
-  assert.equal(timers.size, 0, 'unavailable state cannot reopen a closed power gate');
-  schedule(10, 2); schedule(10, 2);
-  assert.equal(timers.size, 1, reason + ' before launch must not consume the continuation');
-  fire();
-  requests[1].resolve(unavailable); await Promise.resolve();
-  schedule(10, 2);
-  assert.equal(timers.size, 0, 'same generation still has a two-attempt budget');
+  for (const crossedDenial of [false, true]) {
+    const { scheduler, schedule, requests, timers, fire, confirmations } = fixture();
+    schedule(10, 2); fire();
+    if (crossedDenial) scheduler.cancel(10, 2, 0);
+    const unavailable = { ...defer(10, 2), reason };
+    requests[0].resolve(unavailable); await Promise.resolve();
+    if (crossedDenial) {
+      assert.equal(timers.size, 0, 'unavailable state cannot reopen a closed power gate');
+      schedule(10, 2); schedule(10, 2);
+      assert.equal(timers.size, 0, 'a retired prerequisite reply must await a fresh Ready read');
+      assert.equal(confirmations.length, 1);
+      confirmations[0].accept(10, 2, 0);
+      assert(confirmations[0].stopped);
+    } else assert.equal(confirmations.length, 0);
+    assert.equal(timers.size, 1, reason + ' before launch retains one continuation');
+    fire();
+    requests[1].resolve(unavailable); await Promise.resolve();
+    schedule(10, 2);
+    assert.equal(timers.size, 0, 'same generation still has a two-attempt budget');
+  }
 }
 {
   const { scheduler, schedule, requests, timers, fire } = fixture();
@@ -226,7 +283,7 @@ for (const change of ['before-reply', 'after-reply', 'after-denial', 'next-suspe
   schedule(10, requests[1].suspendSerial, 9);
   assert.equal(timers.size, 0, 'a later sequence must not refund an accepted launch');
 }
-for (const scenario of ['same-scope-confirmation', 'advanced-publication-confirmation', 'new-scope-confirmation', 'reentrant-readmission', 'late-submitted', 'late-deferred', 'queued-stale-publication']) {
+for (const scenario of ['same-scope-confirmation', 'advanced-publication-confirmation', 'new-scope-confirmation', 'reentrant-readmission', 'late-submitted', 'late-deferred', 'late-prerequisite', 'queued-stale-publication']) {
   const newerScopeWhileConfirming = scenario === 'new-scope-confirmation';
   const reentrantReadmission = scenario === 'reentrant-readmission';
   const sourceBytes = fs.readFileSync(new URL('../src/bridge/powerLifecycleState.ts', import.meta.url), 'utf8');
@@ -299,11 +356,17 @@ for (const scenario of ['same-scope-confirmation', 'advanced-publication-confirm
       publish({ ...ready, publicationRevision: 3, notificationPending: true, hardwareWritesAllowed: false });
       assert.deepEqual(delivered.map(state => [state.notificationPending, state.admissionRevision]), [[false, 0], [false, 1]]);
       assert.equal(timers.size, 1, 'same-scope Ready after a hidden denial must schedule the original check');
+      const expiredTimer = timers.values().next().value;
+      restored = { ...ready, publicationRevision: 6 };
+      publish({ ...ready, publicationRevision: 5, notificationPending: true, hardwareWritesAllowed: false });
+      assert.equal(timers.size, 1, 'only the successor Ready may own a wake timer');
+      expiredTimer();
+      assert.equal(requests.length, 0, 'a timer due under the retired local admission cannot submit');
       fire();
       assert.deepEqual(requests.map(r => [r.generation, r.suspendSerial, r.notificationSequence]), [[10, 3, 7]]);
       requests[0].resolve(accepted(10, 3, 7)); await settle();
-      restored = { ...ready, publicationRevision: 6 };
-      publish({ ...ready, publicationRevision: 5, notificationPending: true, hardwareWritesAllowed: false });
+      restored = { ...ready, publicationRevision: 8 };
+      publish({ ...ready, publicationRevision: 7, notificationPending: true, hardwareWritesAllowed: false });
       publish(restored);
       assert.equal(timers.size, 0, 'readmission must not replay an accepted request in the same scope');
       continue;
@@ -322,16 +385,17 @@ for (const scenario of ['same-scope-confirmation', 'advanced-publication-confirm
       continue;
     }
     fire();
-    if (scenario === 'late-submitted' || scenario === 'late-deferred') {
+    if (['late-submitted', 'late-deferred', 'late-prerequisite'].includes(scenario)) {
       publish({ ...ready, publicationRevision: 2, notificationPending: true, hardwareWritesAllowed: false });
       assert.equal(isSharedPowerLifecycleAdmitted(power.getSharedPowerLifecycle()), false);
-      requests[0].resolve(scenario === 'late-submitted' ? accepted(10, 3, 7) : defer(10, 3, 7));
+      const reply = scenario === 'late-submitted' ? accepted(10, 3, 7) : defer(10, 3, 7);
+      requests[0].resolve(scenario === 'late-prerequisite' ? { ...reply, reason: 'process-state-unavailable' } : reply);
       await settle();
       assert.equal(timers.size, 0, 'the old reply cannot reopen the revoked gate');
       const reopened = { ...ready, publicationRevision: 3 };
       publish(reopened); await settle();
       assert.equal(timers.size, 0, 'same-cycle readmission alone cannot repeat the request');
-      if (scenario === 'late-deferred') {
+      if (scenario !== 'late-submitted') {
         assert.equal(power.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 1);
         assert.equal(reads.length, 2);
         reads[1].resolve(reopened); await settle();

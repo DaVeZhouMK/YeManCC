@@ -29,7 +29,7 @@ export interface GameMirrorDeps {
 }
 // Server-side, ephemeral admission data. Never serialized into the plugin
 // snapshot, sent by the client, written to a settings file or used as a key.
-export interface GameMirrorAdmission {entry:string;schedule:string;lossless?:string;gyro?:string;speed?:string;profile?:string;profileSource?:string;}
+export interface GameMirrorAdmission {entry:string;schedule:string;lossless?:string;gyro?:string;speed?:string;profile?:string;profileSource?:string;excludeOnRemove?:boolean;}
 export function makeGameMirrorAdmission(entry:GameCustomProfile|undefined,schedule:PerformanceScheduleConfig,lossless?:string,gyro?:string):GameMirrorAdmission {
   return {entry:JSON.stringify(entry??null),schedule:JSON.stringify(schedule),...(lossless !== undefined ? {lossless} : {}),...(gyro !== undefined ? {gyro} : {})};
 }

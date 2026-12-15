@@ -63,7 +63,8 @@
   },
   "supportedPhysicalSources": [
     "controller.feedback.xinput.physical",
-    "controller.feedback.msi-dinput.physical"
+    "controller.feedback.msi-dinput.physical",
+    "controller.feedback.neptune.physical"
   ],
   "sourceRule": "Same admitted frame original physical SourceToken; virtual XUSB index never selects or grants physical target authority.",
   "softwareAcceptanceEvidenceRecordedSeparately": true,

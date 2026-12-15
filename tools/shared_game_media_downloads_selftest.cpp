@@ -121,7 +121,9 @@ static BOOL WINAPI batteryPowerStatus(LPSYSTEM_POWER_STATUS status){
 #undef WaitForSingleObject
 #undef WaitForMultipleObjects
 #include <iostream>
+#include <winioctl.h>
 #include "shared_game_media_sleep_fixture.h"
+#include "../native/shared_game_media_video_request.h"
 // The fixture drives the same shared producer receipt as native events. Consumers
 // must not gain a fallback direct power query to make a test pass.
 static void batteryFixtureSource(int ac){
@@ -258,7 +260,7 @@ static int queueStorm(const fs::path& base,const std::string& only={},int costPu
 
   run("launcher-wallpaper-admission-current",[&](const fs::path& root){
     MediaPreferenceFixtureState restore;batteryFixtureSource(1);Json rows=Json::array();
-    const auto probe=[&](const char* name,const std::string& change,bool stable){
+    const auto probe=[&](const char* name,const std::string& change,bool stable,size_t copies=1){
       try{
         LauncherWallpaperIdentityFixture f(root/wide(name));f.identify(f.primary);
         if(change=="exact"||change=="denied")f.identify(f.launcher);
@@ -276,7 +278,7 @@ static int queueStorm(const fs::path& base,const std::string& only={},int costPu
             const auto cache=custom_steam_library::identity_cache::cachePath(f.root,utf8(f.launcher.wstring()));held=CreateFileW(custom_steam_library::ioPath(cache).c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);check(held!=INVALID_HANDLE_VALUE,"owned late cache denial setup");
           }else if(change=="unrelated"){auto scan=f.scan;scan["unrelatedNote"]="new harmless library observation";atomicWrite(f.root/L"state"/L"library-scan.json",scan);}
         };
-        queue.enqueue(Json::array({input}));admissionInterleave={};
+        queue.enqueue(Json(copies,input));admissionInterleave={};
         check(crossed==1,"original second mutex wait interleave reached exactly once");const auto state=queue.document();
         check(state["jobs"]["steam-570"]==untouched,"existing native work preserved");
         if(stable)check(state["jobs"].size()==2&&state["jobs"].contains("steam-1643320"),"stable confirmed identity remains admissible");
@@ -292,11 +294,14 @@ static int queueStorm(const fs::path& base,const std::string& only={},int costPu
     probe("exact-cache-denied","denied",false);
     probe("unrelated-library-edit","unrelated",true);
     probe("stable-shortcut","stable",true);
+    // Hit the batch path cache, then require a fresh identity after the queue wait.
+    probe("batch-stable","stable",true,8);
+    probe("batch-revoked","revoke",false,8);
     try{
       LauncherWallpaperIdentityFixture f(root/L"promotion-control");Queue queue(f.root);queue.enqueue(Json::array({f.shortcut()}));queue.configure(true,"");const auto token=queue.start();const auto claimed=queue.claim(token);f.identify(f.primary);
       check(!token.empty()&&claimed.value("identityPending",false)&&queue.promoteIdentity(token,claimed),"ordinary original promotion still reaches the guarded admission");check(queue.document()["jobs"].contains("steam-1643320"),"confirmed promotion canonical successor preserved");queue.end(token,"deferred");rows.push_back({{"name","promotion-control"},{"passed",true}});
     }catch(const std::exception& error){rows.push_back({{"name","promotion-control"},{"passed",false},{"error",error.what()}});}
-    atomicWrite(root/L"observations.json",rows);check(rows.size()==9&&std::all_of(rows.begin(),rows.end(),[](const Json& row){return row.value("passed",false);}),"LATE_IDENTITY_ADMISSION_CURRENT_BOUNDARY_FAILED");
+    atomicWrite(root/L"observations.json",rows);check(rows.size()==11&&std::all_of(rows.begin(),rows.end(),[](const Json& row){return row.value("passed",false);}),"LATE_IDENTITY_ADMISSION_CURRENT_BOUNDARY_FAILED");
   });
 
   run("launcher-wallpaper-identity-consumers",[&](const fs::path& root){
@@ -1144,6 +1149,383 @@ static void workerTransferTimeoutObservation(const fs::path& root){
   for(const auto& sample:cases)check(sample.value("pass",false),"a completed claim must not lend its deadline to the next game");
 }
 
+static int selectedVideoTransferProbe(const fs::path& base){
+  check(!fs::exists(base),"selected video transfer fixture needs a fresh root");
+  mediaSleepFixture::bind();batteryFixtureSource(1);
+  const std::string key="steam-3259780",prefix="/store_trailers/3259780/";
+  const auto box=[](const std::string& type,const std::string& body){
+    std::string size;const auto n=static_cast<uint32_t>(body.size()+8);
+    for(int shift:{24,16,8,0})size.push_back(static_cast<char>(n>>shift));
+    return size+type+body;
+  };
+  const auto init=box("ftyp",std::string("isom")+std::string(12,'\0'))+box("moov",std::string(16,'\0'));
+  const auto segment=box("mdat",std::string(40,'n')),movie=init+segment;
+  Json scenarios=Json::array();
+  for(const bool hls:{false,true})for(const bool cancel:{false,true})for(const bool automatic:{false,true})for(const bool append:{false,true})for(const bool missingPoster:{false,true}){
+    if(automatic&&!cancel)continue;
+    if(append&&!(hls&&cancel&&automatic))continue;
+    if(missingPoster&&(!hls||cancel||automatic||append))continue;
+    const auto path=prefix+(hls?"master.m3u8":"fixture.mp4");
+    const auto url="https://video.akamai.steamstatic.com"+path;
+    const Json offered=hls?Json{{"hls_h264",url}}:Json{{"mp4",{{"720",url}}}};
+    const auto details=Json{{"3259780",{{"success",true},{"data",{{"steam_appid",3259780},{"type","game"},
+      {"background_raw","https://cdn.akamai.steamstatic.com/steam/apps/3259780/missing.jpg"},
+      {"movies",Json::array({offered})}}}}}}.dump();
+    std::map<std::wstring,std::string,std::less<>> bodies;
+    if(hls){
+      bodies[wide(path)]="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=1280x720\nmedia.m3u8\n";
+      bodies[wide(prefix+"media.m3u8")]="#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nsegment.m4s\n#EXT-X-ENDLIST\n";
+      bodies[wide(prefix+"init.mp4")]=init;bodies[wide(prefix+"segment.m4s")]=segment;
+    }else bodies[wide(path)]=movie;
+    const auto root=base/(hls?L"hls":L"mp4")/(missingPoster?L"publish-no-poster":append?L"append-cancel":automatic?L"auto-on-cancel":cancel?L"cancel":L"publish");Queue q(root);Store store(root);
+    const auto item=target(3259780);q.configure(automatic,"");
+    const auto poster=root/L"old.jpg",oldMovie=root/L"old.mp4";
+    stormFile(poster,std::string("\xff\xd8\xff\xe0",4));stormFile(oldMovie,movie.substr(0,movie.size()-1)+"o");
+    auto old=store.registerEntry(item);if(!missingPoster)old=store.publish(old,poster,true);old=store.publish(old,oldMovie,true);store.finish(old);
+    const auto full=store.assetPath({{"id",std::string(32,'a')},{"extension","mp4"}});
+    {
+      ymcc::steaminfo::transfer::Handle file(CreateFileW(full.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+      check(file.value&&file.value!=INVALID_HANDLE_VALUE,"owned quota marker file starts");
+      DWORD ignored=0;LARGE_INTEGER size{};size.QuadPart=capacity::automaticCacheBytes;
+      check(DeviceIoControl(file.value,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&ignored,nullptr)&&
+        SetFilePointerEx(file.value,size,nullptr,FILE_BEGIN)&&SetEndOfFile(file.value),"sparse asset fills the automatic cache budget");
+    }
+    check(std::string(capacity::reason(capacity::inspect(root),1,true))=="media-cache-budget-full","normal automatic video is blocked by fixture quota");
+    atomicWrite(root/L"cache"/L"jobs"/L"media-video-search"/L"steam-3259780.json",{{"entryKey",key},{"appId",3259780},
+      {"bindingRevision",old["bindingRevision"]},{"searchToken","fixture-choice"},{"nativePowerPublication","fixture-ready"},
+      {"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url",url}}})}});
+    const auto selected=selectVideoForDownload(root,{{"key",key},{"appId",3259780},{"bindingRevision",old["bindingRevision"]},
+      {"searchToken","fixture-choice"},{"candidateId","0"}},{},[]{return true;},"fixture-ready");
+    if(!cancel){
+      for(const auto* hardPause:{"media-disk-space-low","media-storage-unavailable","media-power-transition"}){
+        q.configure(automatic,hardPause);
+        check(q.start().empty()&&!q.snapshot().value("manualSelectedCacheOverride",false),"exact selection stays blocked by hard capacity or power conditions");
+      }
+      q.configure(automatic,hls?"media-cache-budget-unknown":"media-cache-budget-full");
+      check(q.snapshot().value("manualSelectedCacheOverride",false)&&!policyBlocked(q.snapshot()),"exact selection bypasses only the automatic cache pause in supervisor status");
+    }
+    const auto token=q.start();check(!token.empty()&&q.canLaunchSelectedVideoWithoutSteamSource(token),"current request claims the source-free path");
+    unsigned crossings=0;
+    bool staleCancelRejected=false,currentCancelAccepted=false;
+    mediaTransferFixture::begin(details,[&]{
+      if(++crossings!=1||!cancel)return;
+      if(!append){q.cancelManual();return;}
+      const auto first=stringField(q.document(),"manualRequestId");
+      const std::string otherKey="steam-3259781";
+      const auto other=store.registerEntry(target(3259781));
+      atomicWrite(root/L"cache"/L"jobs"/L"media-video-search"/L"steam-3259781.json",{{"entryKey",otherKey},{"appId",3259781},
+        {"bindingRevision",other["bindingRevision"]},{"searchToken","fixture-second"},{"nativePowerPublication","fixture-ready"},
+        {"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url","https://video.akamai.steamstatic.com/store_trailers/3259781/fixture.mp4"}}})}});
+      selectVideoForDownload(root,{{"key",otherKey},{"appId",3259781},{"bindingRevision",other["bindingRevision"]},
+        {"searchToken","fixture-second"},{"candidateId","0"}},{},[]{return true;},"fixture-ready");
+      const auto current=stringField(q.document(),"manualRequestId");
+      staleCancelRejected=!first.empty()&&first!=current&&q.cancelManual(first).empty()&&manualRun(q.document());
+      currentCancelAccepted=!current.empty()&&q.cancelManual(current)==current;
+    },std::move(bodies));
+    const bool injectRetry=hls&&missingPoster;
+    unsigned selectedSends=0;
+    std::string retryPhase,retrySummary;
+    if(injectRetry)mediaTransferFixture::sendAllowed=[&](std::wstring_view requested){
+      if(!requested.ends_with(L"/master.m3u8"))return true;
+      if(++selectedSends==1)return false;
+      const auto status=q.snapshot();
+      retryPhase=stringField(status.at("active").at(key),"phase");
+      retrySummary=stringField(status,"phase");
+      return true;
+    };
+    struct Scope{~Scope(){mediaTransferFixture::end();}} scope;
+    const int code=Worker(root,token,GetCurrentProcess(),{},{},{},mediaSleepFixture::permit()).run();
+    const auto settled=q.document(),after=store.resolve(item),job=settled["jobs"][key];
+    const auto asset=after["assets"]["dynamic"];
+    scenarios.push_back({{"hls",hls},{"cancelled",cancel},{"automatic",automatic},{"appended",append},{"missingPoster",missingPoster},
+      {"staleCancelRejected",staleCancelRejected},{"currentCancelAccepted",currentCancelAccepted},
+      {"workerExit",code},{"requests",mediaTransferFixture::requests.load()},
+      {"unsupported",mediaTransferFixture::unsupported.load()},{"liveHandles",mediaTransferFixture::liveHandles()},
+      {"crossings",crossings},{"retryPhase",retryPhase},{"retrySummary",retrySummary},{"selectedSends",selectedSends},{"job",job},{"phase",settled["phase"]},{"reason",settled["reason"]},
+      {"oldAsset",old["assets"]["dynamic"]["id"]},{"finalAsset",asset["id"]},{"finalRevision",after["bindingRevision"]}});
+    atomicWrite(base/L"observations.json",scenarios);
+    check(code==0&&crossings==(hls&&!cancel?2u:1u)&&mediaTransferFixture::requests.load()==(hls?(cancel?4u:5u):2u)+unsigned(injectRetry)&&mediaTransferFixture::unsupported.load()==0&&
+      mediaTransferFixture::liveHandles()==0,"Worker completed exact metadata and movie transport without external network");
+    if(injectRetry)check(selectedSends==2&&retryPhase=="requesting"&&retrySummary==retryPhase&&job.value("attempts",-1)==0,
+      "selected HLS retries the same request with a truthful phase and no queue retry charge");
+    check(Queue::terminalReceipt(settled,token)&&settled.value("workerPid",DWORD{1})==0&&settled["active"].empty()&&
+      settled.value("enabled",!automatic)==automatic,"Worker returns its claim without changing the automatic-download setting");
+    check(missingPoster?!after.value("staticReady",false)&&!after.at("assets").contains("static"):
+      after.at("assets").at("static")==old.at("assets").at("static"),"manual video neither fetches a missing poster nor changes an existing one");
+    if(append){
+      const auto& second=settled["jobs"]["steam-3259781"];
+      check(staleCancelRejected&&currentCancelAccepted&&stringField(second,"state")=="pending"&&
+        second.value("attempts",-1)==0&&!store.resolve(target(3259781)).value("dynamicReady",false),
+        "only the updated batch can cancel; the second video remains queued without a charge or publication");
+    }
+    if(cancel)check(asset==old["assets"]["dynamic"]&&after["bindingRevision"]==selected["bindingRevision"]&&
+      stringField(settled,"manualState")=="cancelled"&&stringField(settled,"reason")=="media-download-cancelled"&&
+      job.value("attempts",-1)==0&&job.value("automaticElapsedMs",int64_t{-1})==0,
+      "cancelled transfer cannot publish a newer video or consume retry budget");
+    else check(asset!=old["assets"]["dynamic"]&&after.value("dynamicReady",false)&&
+      stormBytes(store.assetPath(asset))==movie&&!pendingMediaRefresh(after,"dynamic")&&
+      stringField(job,"state")=="done"&&job["requestBindingRevision"]==after["bindingRevision"],
+      "current selected movie bytes publish at quota and queue acknowledges the exact revision");
+    if(missingPoster){
+      // Retain a sparse cache at the old 4 GiB limit while ordinary inventory
+      // re-admits the missing poster beside the completed hand-picked video.
+      mediaTransferFixture::end();
+      constexpr uint64_t legacyCapacity=4ull*1024*1024*1024;
+      {
+        ymcc::steaminfo::transfer::Handle file(CreateFileW(full.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+        LARGE_INTEGER size{};size.QuadPart=legacyCapacity;
+        check(file.value!=INVALID_HANDLE_VALUE&&SetFilePointerEx(file.value,size,nullptr,FILE_BEGIN)&&SetEndOfFile(file.value),
+          "keep the managed cache at the old logical limit without allocating disk space");
+      }
+      q.configure(true,"media-cache-budget-full");q.enqueue(Json::array({item}));
+      check(stringField(q.document().at("jobs").at(key),"state")=="pending","automatic inventory re-admits the missing poster");
+      check(q.start().empty(),"the inherited cache pause still fences automatic launch before recheck");
+      const auto retained=q.document().at("jobs").at(key);
+      const auto space=capacity::inspect(root);
+      check(space.cacheKnown&&space.owned>legacyCapacity,"fresh capacity read includes the old cache and active video");
+      q.configure(true,capacity::reason(space,1,true,capacity::admissionBytes));
+      check(q.document().at("jobs").at(key)==retained,"capacity recheck does not change pending work or retry accounting");
+      const auto next=q.start();
+      check(!next.empty()&&next!=token&&!q.canLaunchSelectedVideoWithoutSteamSource(next),"the follow-up is not the retired manual request");
+      const std::string posterBytes("\xff\xd8\xff\xe0",4);
+      mediaTransferFixture::begin(details,{},{{L"/steam/apps/3259780/missing.jpg",posterBytes}});
+      const int followUp=Worker(root,next,GetCurrentProcess(),{},{},{},mediaSleepFixture::permit()).run();
+      const auto pair=store.resolve(item),state=q.document();
+      const auto& pairAssets=pair.at("assets");
+      check(followUp==0&&mediaTransferFixture::requests.load()==2&&mediaTransferFixture::unsupported.load()==0&&
+        mediaTransferFixture::liveHandles()==0,"automatic follow-up reads only app details and the static poster");
+      check(pair.value("staticReady",false)&&stormBytes(store.assetPath(pairAssets.at("static")))==posterBytes&&
+        pairAssets.at("dynamic")==asset&&stormBytes(store.assetPath(asset))==movie,"automatic poster completion preserves the hand-selected video and its bytes");
+      check(fs::file_size(full)==legacyCapacity,"automatic download retains the existing cache file");
+      check(Queue::terminalReceipt(state,next)&&stringField(state.at("jobs").at(key),"state")=="done","automatic poster completion settles its own session");
+      scenarios.back()["automaticPosterFollowUp"]={{"requests",mediaTransferFixture::requests.load()},
+        {"phase",state.at("phase")},{"assetAfter",pairAssets.at("dynamic").at("id")},{"retainedCacheBytes",fs::file_size(full)},{"ok",true}};
+
+      mediaTransferFixture::end();
+      const auto nextGame=target(3259781);
+      const std::string nextPath="/store_trailers/3259781/fixture.mp4";
+      const std::string nextPoster="/steam/apps/3259781/fixture.jpg";
+      const auto nextDetails=Json{{"3259781",{{"success",true},{"data",{{"steam_appid",3259781},{"type","game"},
+        {"background_raw","https://cdn.akamai.steamstatic.com"+nextPoster},
+        {"movies",Json::array({{{"mp4",{{"720","https://video.akamai.steamstatic.com"+nextPath}}}}})}}}}}}.dump();
+      q.enqueue(Json::array({nextGame}));
+      const auto nextGameToken=q.start();
+      check(!nextGameToken.empty()&&!manualRun(q.document()),"new title starts ordinary automatic work above the old limit");
+      mediaTransferFixture::begin(nextDetails,{},{{wide(nextPoster),posterBytes},{wide(nextPath),movie}});
+      const int nextGameExit=Worker(root,nextGameToken,GetCurrentProcess(),{},{},{},mediaSleepFixture::permit()).run();
+      const auto nextResult=store.resolve(nextGame),nextState=q.document();
+      check(nextGameExit==0&&mediaTransferFixture::requests.load()==3&&mediaTransferFixture::unsupported.load()==0&&
+        mediaTransferFixture::liveHandles()==0,"automatic dynamic download uses only fixture metadata, poster and video");
+      check(nextResult.value("staticReady",false)&&nextResult.value("dynamicReady",false)&&
+        stormBytes(store.assetPath(nextResult.at("assets").at("dynamic")))==movie&&
+        Queue::terminalReceipt(nextState,nextGameToken)&&stringField(nextState.at("jobs").at("steam-3259781"),"state")=="done",
+        "ordinary dynamic wallpaper publishes and completes above the old capacity limit");
+      check(store.resolve(item).at("assets")==pairAssets&&stormBytes(store.assetPath(asset))==movie&&fs::file_size(full)==legacyCapacity,
+        "downloading another game's wallpaper preserves the current wallpaper and existing cache");
+      scenarios.back()["automaticDynamicAboveLegacyQuota"]={{"requests",mediaTransferFixture::requests.load()},
+        {"phase",nextState.at("phase")},{"retainedCacheBytes",fs::file_size(full)},{"ok",true}};
+
+      mediaTransferFixture::end();
+      const auto resumedGame=target(3259782);
+      const std::string resumedKey="steam-3259782",resumedVideo="/store_trailers/3259782/fixture.mp4",resumedPoster="/steam/apps/3259782/fixture.jpg";
+      const auto resumedDetails=Json{{"3259782",{{"success",true},{"data",{{"steam_appid",3259782},{"type","game"},
+        {"background_raw","https://cdn.akamai.steamstatic.com"+resumedPoster},
+        {"movies",Json::array({{{"mp4",{{"720","https://video.akamai.steamstatic.com"+resumedVideo}}}}})}}}}}}.dump();
+      {
+        ymcc::steaminfo::transfer::Handle file(CreateFileW(full.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+        LARGE_INTEGER size{};size.QuadPart=capacity::automaticCacheBytes;
+        check(file.value!=INVALID_HANDLE_VALUE&&SetFilePointerEx(file.value,size,nullptr,FILE_BEGIN)&&SetEndOfFile(file.value),
+          "grow the sparse orphan to the current quota");
+      }
+      for(const auto& path:{full,store.assetPath(asset)})fs::last_write_time(path,fs::file_time_type::clock::now()-std::chrono::hours(48));
+      const auto observe=[&]{return capacity::reason(capacity::inspect(root),1,true,capacity::admissionBytes);};
+      const auto pause=observe();check(std::string_view(pause)=="media-cache-budget-full","current full cache must pause automatic admission");
+      q.configure(true,pause);q.enqueue(Json::array({resumedGame}));
+      const auto pending=q.document().at("jobs").at(resumedKey);
+      check(q.start().empty()&&stringField(pending,"state")=="pending","full cache retains the exact pending automatic job");
+      const auto part=root/L"cache"/L"jobs"/L"game-media"/wide(std::string(32,'e')+".part");
+      fs::create_directories(part.parent_path());stormFile(part,"unused fragment");
+      fs::last_write_time(part,fs::file_time_type::clock::now()-std::chrono::hours(48));
+      {
+        ymcc::steaminfo::transfer::Handle heldCache(CreateFileW(full.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+        ymcc::steaminfo::transfer::Handle heldPart(CreateFileW(part.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+        check(heldCache.value!=INVALID_HANDLE_VALUE&&heldPart.value!=INVALID_HANDLE_VALUE,"real sharing locks hold both abandoned files");
+        const auto blocked=store.collectOrphans([]{return true;});
+        check(!blocked.value("complete",true)&&fs::exists(full)&&fs::exists(part),"locked cache and fragment must not report completed cleanup");
+        q.configure(true,observe());
+        check(q.start().empty()&&q.document().at("jobs").at(resumedKey)==pending,"failed cleanup preserves the original paused job without charging retries");
+      }
+      const auto cleanup=store.collectOrphans([]{return true;});
+      check(cleanup.value("complete",false)&&cleanup.value("removed",0)==1&&cleanup.value("temporaryRemoved",0)==1&&
+        !fs::exists(full)&&!fs::exists(part)&&stormBytes(store.assetPath(asset))==movie,"cleanup after unlocking reclaims both orphans and retains the aged selected video");
+      const auto cleared=observe();check(!*cleared,"reclaimed cache passes the original quota and disk reserve checks");
+      q.configure(true,cleared);
+      check(q.document().at("jobs").at(resumedKey)==pending,"fresh capacity preserves the job and retry debt");
+      const auto resumedToken=q.start();check(!resumedToken.empty()&&!manualRun(q.document()),"the original automatic job runs without new enrollment or manual selection");
+      mediaTransferFixture::begin(resumedDetails,{},{{wide(resumedPoster),posterBytes},{wide(resumedVideo),movie}});
+      const auto resumedExit=Worker(root,resumedToken,GetCurrentProcess(),{},{},{},mediaSleepFixture::permit()).run();
+      const auto published=store.resolve(resumedGame),terminal=q.document();
+      check(resumedExit==0&&mediaTransferFixture::requests.load()==3&&mediaTransferFixture::unsupported.load()==0&&mediaTransferFixture::liveHandles()==0,
+        "resumed automatic task consumes metadata, poster and video through the worker");
+      check(published.value("staticReady",false)&&published.value("dynamicReady",false)&&
+        stormBytes(store.assetPath(published.at("assets").at("static")))==posterBytes&&
+        stormBytes(store.assetPath(published.at("assets").at("dynamic")))==movie&&Queue::terminalReceipt(terminal,resumedToken)&&
+        stringField(terminal.at("jobs").at(resumedKey),"state")=="done","resumed task publishes the exact assets and settles the original job");
+      check(store.resolve(item).at("assets")==pairAssets&&stormBytes(store.assetPath(asset))==movie,
+        "automatic publication after cleanup leaves the previously selected wallpaper unchanged");
+      scenarios.back()["automaticDynamicAfterOrphanCleanup"]={{"initialPause",pause},{"removed",cleanup.at("removed")},
+        {"lockedSweepStayedPaused",true},{"temporaryRemoved",cleanup.at("temporaryRemoved")},
+        {"requests",mediaTransferFixture::requests.load()},{"phase",terminal.at("phase")},{"oldVideoPreserved",true},{"ok",true}};
+
+      for(const int mode:{0,1,2}){
+      const bool tightHls=mode==1, unknownLength=mode==2;
+      mediaTransferFixture::end();
+      const auto tightApp=3259783+mode;
+      const auto tightGame=target(tightApp);
+      const auto tightAppText=std::to_string(tightApp),tightKey="steam-"+tightAppText,
+        tightPrefix="/store_trailers/"+tightAppText+"/",tightVideo=tightPrefix+(tightHls?"fixture.m3u8":"fixture.mp4");
+      const auto tightUrl="https://video.akamai.steamstatic.com"+tightVideo;
+      const auto offer=tightHls?Json{{"hls_h264",tightUrl}}:Json{{"mp4",{{"720",tightUrl}}}};
+      const auto tightDetails=Json{{tightAppText,{{"success",true},{"data",{{"steam_appid",tightApp},{"type","game"},
+        {"movies",Json::array({offer})}}}}}}.dump();
+      const std::map<std::wstring,std::string,std::less<>> bodies=tightHls?
+        std::map<std::wstring,std::string,std::less<>>{{wide(tightVideo),"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nsegment.m4s\n#EXT-X-ENDLIST\n"},
+          {wide(tightPrefix+"init.mp4"),init},{wide(tightPrefix+"segment.m4s"),segment}}:
+        std::map<std::wstring,std::string,std::less<>>{{wide(tightVideo),movie}};
+      const auto used=capacity::inspect(root);
+      const auto headroom=tightHls?init.size()+8:uint64_t{8};
+      check(used.cacheKnown&&movie.size()>headroom&&used.owned+headroom<capacity::automaticCacheBytes,"fixture can leave less room than the whole video needs");
+      {
+        ymcc::steaminfo::transfer::Handle file(CreateFileW(full.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+        DWORD ignored=0;LARGE_INTEGER size{};size.QuadPart=capacity::automaticCacheBytes-used.owned-headroom;
+        check(file.value!=INVALID_HANDLE_VALUE&&DeviceIoControl(file.value,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&ignored,nullptr)&&
+          SetFilePointerEx(file.value,size,nullptr,FILE_BEGIN)&&SetEndOfFile(file.value),"sparse orphan leaves exact cache headroom");
+      }
+      fs::last_write_time(full,fs::file_time_type::clock::now()-std::chrono::hours(48));
+      const auto room=capacity::inspect(root);
+      check(!*capacity::reason(room,1,true,capacity::admissionBytes)&&std::string_view(capacity::reason(room,movie.size(),true))=="media-cache-budget-full","generic admission passes but the complete video cannot fit the cache");
+      q.enqueue(Json::array({tightGame}));
+      const auto tightPending=q.document().at("jobs").at(tightKey);
+      const auto tightToken=q.start();check(!tightToken.empty(),"original automatic request starts before the content length is known");
+      std::atomic<unsigned> bodyStarts{0};
+      mediaTransferFixture::begin(tightDetails,[&]{++bodyStarts;},bodies);
+      mediaTransferFixture::omitSelectedContentLength=unknownLength;
+      const auto tightExit=Worker(root,tightToken,GetCurrentProcess(),{},{},{},mediaSleepFixture::permit()).run();
+      const auto tightState=q.document(),tightJob=tightState.at("jobs").at(tightKey);
+      const auto blockedBodyStarts=bodyStarts.load();
+      check(tightExit==0&&mediaTransferFixture::requests.load()==(tightHls?4u:2u)&&mediaTransferFixture::liveHandles()==0&&blockedBodyStarts==((tightHls||unknownLength)?1u:0u)&&
+        (!unknownLength||mediaTransferFixture::assetReads.load()==1),
+        "known-size quota stops before the oversized body; unknown-size quota stops on the first oversized chunk");
+      check(Queue::terminalReceipt(tightState,tightToken)&&stringField(tightJob,"state")=="pending"&&
+        stringField(tightJob,"lastError")=="media-cache-budget-full"&&tightJob.value("attempts",-1)==0&&
+        tightJob.value("automaticElapsedMs",int64_t{0})==tightPending.value("automaticElapsedMs",int64_t{0})&&
+        tightJob.at("admissionRevision")==tightPending.at("admissionRevision")&&tightJob.at("addedAt")==tightPending.at("addedAt")&&
+        !store.resolve(tightGame).value("dynamicReady",false)&&store.resolve(item).at("assets")==pairAssets,
+        "quota preflight retains the existing request, retries and unrelated wallpaper");
+      check(store.collectOrphans([]{return true;}).value("removed",0)==1&&!fs::exists(full),"the exact orphan is reclaimable");
+      check(q.start().empty(),"capacity backoff prevents an immediate replay");
+      const auto retryAt=(std::max)({tightState.value("cooldownUntil",int64_t{0}),tightJob.value("retryAt",int64_t{0}),
+        store.resolve(tightGame).value("retryAt",int64_t{0})});
+      const auto remaining=retryAt-now();
+      check(remaining>0&&remaining<=retryMs,"capacity retry remains within the original backoff budget");
+      Sleep(static_cast<DWORD>(remaining+50));
+      check(q.document().at("jobs").at(tightKey).at("admissionRevision")==tightPending.at("admissionRevision"),"capacity recheck does not re-enroll the job");
+      const auto tightRetry=q.start();check(!tightRetry.empty(),"capacity recovery can restart the original job");
+      mediaTransferFixture::end();
+      bodyStarts=0;
+      mediaTransferFixture::begin(tightDetails,[&]{++bodyStarts;},bodies);
+      mediaTransferFixture::validateCompleteRanges=true;
+      mediaTransferFixture::omitSelectedContentLength=unknownLength;
+      const auto tightRetryExit=Worker(root,tightRetry,GetCurrentProcess(),{},{},{},mediaSleepFixture::permit()).run();
+      const auto tightPublished=store.resolve(tightGame),tightTerminal=q.document();
+      check(tightRetryExit==0&&bodyStarts==1&&mediaTransferFixture::completeRanges.load()==(tightHls?1u:0u)&&mediaTransferFixture::liveHandles()==0&&
+        Queue::terminalReceipt(tightTerminal,tightRetry)&&stringField(tightTerminal.at("jobs").at(tightKey),"state")=="done"&&
+        stormBytes(store.assetPath(tightPublished.at("assets").at("dynamic")))==movie&&stormBytes(store.assetPath(asset))==movie,
+        "after capacity recovery the original job can read and publish the expected video");
+      scenarios.back()[tightHls?"automaticHlsCumulativeCapacity":unknownLength?"automaticUnknownLengthCapacity":"automaticKnownLengthCapacity"]={{"blockedBodyStarts",blockedBodyStarts},{"retryBodyStarts",bodyStarts.load()},
+        {"reusedSegments",mediaTransferFixture::completeRanges.load()},{"admissionPreserved",true},{"oldVideoPreserved",true},{"ok",true}};
+      }
+    }
+    fs::remove(full);
+  }
+  Json timeoutRetries=Json::object();
+  for(const auto scenario:{0,1,2}){
+    const bool hls=scenario!=0, validatorChanged=scenario==2;
+    const auto timeoutRoot=base/(validatorChanged?L"selected-hls-validator-changed":hls?L"selected-hls-timeout-then-complete":L"selected-timeout-then-complete");
+    Queue queue(timeoutRoot);Store store(timeoutRoot);
+    const auto item=target(3259780);
+    const auto oldMovie=timeoutRoot/L"old.mp4";
+    const auto oldBytes=movie.substr(0,movie.size()-1)+"o";
+    stormFile(oldMovie,oldBytes);
+    auto old=store.registerEntry(item);old=store.publish(old,oldMovie,true);store.finish(old);
+    const auto path=prefix+(hls?"timeout.m3u8":"timeout.mp4"),url="https://video.akamai.steamstatic.com"+path;
+    const auto offer=hls?Json{{"hls_h264",url}}:Json{{"mp4",{{"720",url}}}};
+    std::map<std::wstring,std::string,std::less<>> bodies;
+    if(hls){
+      bodies[wide(path)]="#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nsegment.m4s\n#EXT-X-ENDLIST\n";
+      bodies[wide(prefix+"init.mp4")]=init;bodies[wide(prefix+"segment.m4s")]=segment;
+    }else bodies[wide(path)]=movie;
+    const auto details=Json{{"3259780",{{"success",true},{"data",{{"steam_appid",3259780},{"type","game"},
+      {"movies",Json::array({offer})}}}}}}.dump();
+    queue.configure(false,"");queue.enqueue(Json::array({target(3259781)}));
+    atomicWrite(timeoutRoot/L"cache"/L"jobs"/L"media-video-search"/L"steam-3259780.json",{{"entryKey",key},{"appId",3259780},
+      {"bindingRevision",old["bindingRevision"]},{"searchToken","fixture-timeout"},{"nativePowerPublication","fixture-ready"},
+      {"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url",url}}})}});
+    const auto selected=selectVideoForDownload(timeoutRoot,{{"key",key},{"appId",3259780},{"bindingRevision",old["bindingRevision"]},
+      {"searchToken","fixture-timeout"},{"candidateId","0"}},{},[]{return true;},"fixture-ready");
+    const auto first=queue.start();const auto initial=queue.document();
+    check(!first.empty()&&queue.canLaunchSelectedVideoWithoutSteamSource(first),"timeout fixture starts the accepted manual selection only");
+    struct TimeoutScope{~TimeoutScope(){mediaTransferFixture::end();}} timeoutScope;
+    unsigned stalledChunks=0;Limits shortAttempt;shortAttempt.attempt=1500;
+    mediaTransferFixture::begin(details,[&]{if(++stalledChunks==(hls?2u:1u))Sleep(1700);},bodies);
+    const int firstExit=Worker(timeoutRoot,first,GetCurrentProcess(),{},{},shortAttempt,mediaSleepFixture::permit()).run();
+    const auto interrupted=queue.document(),fallback=store.resolve(item);
+    const auto& interruptedJob=interrupted.at("jobs").at(key);
+    check(firstExit==0&&stalledChunks==(hls?2u:1u)&&mediaTransferFixture::liveHandles()==0&&Queue::terminalReceipt(interrupted,first)&&interrupted.at("phase")=="deferred","real worker settles its interrupted transfer");
+    check(interruptedJob.at("lastError")=="media-task-time-budget"&&interruptedJob.at("attempts")==1&&
+      interruptedJob.at("lastTimeoutObservation").at("workerStage")=="transfer","real worker records one transfer timeout");
+    check(interrupted.at("manualRequestId")==initial.at("manualRequestId")&&interrupted.at("manualUntil")==initial.at("manualUntil")&&
+      interrupted.at("manualTargetRevisions")==initial.at("manualTargetRevisions")&&manualRun(interrupted)&&queue.start().empty(),
+      "timeout preserves the exact selection and original deadline, but observes backoff");
+    const auto oldAsset=old.at("assets").at("dynamic");
+    check(fallback.at("assets").at("dynamic")==oldAsset&&fallback.at("bindingRevision")==selected.at("bindingRevision")&&
+      stormBytes(store.assetPath(oldAsset))==oldBytes,"timed-out transfer leaves the old video visible");
+    mediaTransferFixture::end();
+    check(waitUntil([&]{return Queue(timeoutRoot).delay()==0;},DWORD(retryMs+6000)),"persisted queue wakes when original retry becomes due");
+    const auto second=queue.start();
+    check(!second.empty()&&second!=first&&queue.canLaunchSelectedVideoWithoutSteamSource(second),"new worker session accepted for the same scoped selection");
+    auto acceptedMovie=movie;
+    if(validatorChanged){
+      const auto changedInit=init.substr(0,init.size()-1)+"r";
+      bodies[wide(prefix+"init.mp4")]=changedInit;
+      acceptedMovie=changedInit+segment;
+    }
+    mediaTransferFixture::begin(details,{},bodies);
+    mediaTransferFixture::validateCompleteRanges=hls;
+    if(validatorChanged)mediaTransferFixture::responseETag=L"\"updated-transfer\"";
+    const int secondExit=Worker(timeoutRoot,second,GetCurrentProcess(),{},{},{},mediaSleepFixture::permit()).run();
+    const auto finished=queue.document(),published=store.resolve(item);
+    const auto newAsset=published.at("assets").at("dynamic");
+    check(secondExit==0&&Queue::terminalReceipt(finished,second)&&finished.at("phase")=="completed"&&finished.at("jobs").at(key).at("state")=="done"&&
+      finished.at("jobs").at("steam-3259781")==initial.at("jobs").at("steam-3259781")&&mediaTransferFixture::liveHandles()==0,
+      "retry completes the scoped job without touching unrelated automatic work");
+    check(newAsset!=oldAsset&&published.at("selectedVideo")==selected.at("selectedVideo")&&stormBytes(store.assetPath(newAsset))==acceptedMovie,
+      "successful retry publishes only the original selected video");
+    const auto reused=queue.snapshot().value("resumedBytes",uint64_t{});
+    if(hls)check(mediaTransferFixture::completeRanges.load()==1&&reused==(validatorChanged?0:init.size()),
+      validatorChanged?"HLS retry rejects the complete range with a changed ETag and downloads fresh bytes":
+      "HLS retry revalidates and reuses the completed init segment with matching If-Range");
+    timeoutRetries[validatorChanged?"hlsValidatorChanged":hls?"hls":"mp4"]={{"timeout",interruptedJob.at("lastTimeoutObservation")},
+      {"attemptsAfterTimeout",interruptedJob.at("attempts")},{"retryAt",interruptedJob.at("retryAt")},
+      {"reusedBytes",reused},{"finished",finished.at("phase")}};
+    mediaTransferFixture::end();
+  }
+  Json result={{"ok",true},{"checks",checks},{"scenarios",scenarios},{"selectedTimeoutRetry",timeoutRetries.at("mp4")},
+    {"selectedHlsTimeoutRetry",timeoutRetries.at("hls")},{"selectedHlsChangedValidator",timeoutRetries.at("hlsValidatorChanged")},
+    {"scope","actual Worker and Store with controlled WinHTTP leaves and synthetic container bytes"}};
+  atomicWrite(base/L"result.json",result);std::cout<<result.dump()<<std::endl;return 0;
+}
+
 static void activeTransferPowerBoundary(const fs::path& root){
   MediaPreferenceFixtureState restore;
   batteryFixtureSource(1);powerPolicy::configure(true);
@@ -1986,6 +2368,7 @@ int wmain(int argc, wchar_t **argv) {
       std::cout<<Json({{"case",selected},{"checks",checks}}).dump()<<std::endl;
       return 0;
     }
+    if(argc==3&&std::wstring_view(argv[1])==L"--selected-video-transfer")return selectedVideoTransferProbe(fs::absolute(argv[2]));
     if(argc>1&&std::wstring_view(argv[1])==L"--battery-parent-unknown-child")
       return attachedParentUnknownChild(argc,argv);
     if(argc>1&&std::wstring_view(argv[1])==L"--battery-pause"){

@@ -23,7 +23,8 @@ export async function wakeChainTests(root,out,{fanDirected=false}={}){
     performanceUpdate:(identity,patch)=>ownerWrites.push({generation:identity.generation,tdp:patch.tdp}),
     performanceReceipt:patch=>[23,27].includes(patch.tdp)?{ok:true,proof:'write-ack',requested:patch.tdp,accepted:patch.tdp}:undefined,
   }});
-  f.state.power={...f.state.power,generation:176,phase:'ready',hardwareWritesAllowed:true};
+  f.state.power={...f.state.power,generation:176,phase:'ready',hardwareWritesAllowed:true,
+   ...(fanDirected?{known:true,suspendSerial:0,observedNotificationSequence:0,publicationRevision:0}:{})};
   let publicationRevision=0;
   const publishPower=()=>{
     f.state.power={...f.state.power,known:true,publicationRevision:++publicationRevision,notificationPending:false};
@@ -76,9 +77,21 @@ export async function wakeChainTests(root,out,{fanDirected=false}={}){
      check(fan.lifecycle.state==='suspended'&&fan.lifecycle.hasControlIntent&&fan.lifecycle.coordinatorSnapshot.wakeReadyGeneration!==177,'Fan retains its curve intent without recovering');
      check(adapterCalls.length===0&&fan.writes()===0&&fan.errors.length===0,'cut callback leaves no Fan adapter calls, writes, or App Fan errors');
     }else check(fan.lifecycle.coordinatorSnapshot.wakeReadyGeneration===177,'Fan restores on the same generation as Decky');
-    client.dispose();await pending;
+    const socket=sockets[0],oldRequest=socket.sent.find(row=>row.command==='performance.setControls');
+    check(oldRequest?.generation===176&&client.snapshot().busy,'pre-wake request is still pending on the original socket');
+    socket.forward(oldRequest);await flush();
+    check(!client.snapshot().busy,'late old-generation request receives a terminal refusal');
+    check(await pending instanceof Error&&ownerWrites.length===0&&f.counts.saves===0,'late old-generation request never reaches the owner');
+    actionPort='forward';
+    const fresh=client.mutate('performance.setControls',{patch:{tdp:23}}).then(result=>({result}),error=>({error}));
+    await flush();
+    check(!client.snapshot().busy,'new request completes on the recovered socket');
+    const {result,error}=await fresh;
+    check(!error&&result?.saved===true&&result.applied===true,`new request receives its own save and application receipt: ${error?.message??JSON.stringify(result)}`);
+    check(ownerWrites.length===1&&ownerWrites[0].generation===177&&ownerWrites[0].tdp===23&&sockets.length===1,'only the deliberate post-wake request reaches the owner');
+    client.dispose();
     check(timers.size===0,'disposing the directed client clears its pending deadline');
-    return {generation:177,deckyReady:true,fanCurveRestores:fan.writes(),adapterCalls,...(cutFanWake?{fanState:fan.lifecycle.state,cutGenerations:fan.cutGenerations}:{})};
+    return {generation:177,deckyReady:true,staleRequestRejected:true,postWakeOwnerWrites:ownerWrites,fanCurveRestores:fan.writes(),adapterCalls,...(cutFanWake?{fanState:fan.lifecycle.state,cutGenerations:fan.cutGenerations}:{})};
    }
    const old=sockets[0];bootstrap={...bootstrap,endpoint:'ws://127.0.0.1:18224/mirror',token:'d'.repeat(64),runId:'e'.repeat(32)};client.bootstrapChanged();sockets[1].open();await flush();
    check(old.closed&&await pending instanceof Error,'new native bootstrap fences and rejects the old uncertain request');

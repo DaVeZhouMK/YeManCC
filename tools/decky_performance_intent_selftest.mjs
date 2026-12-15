@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';import vm from 'node:vm';import path from 'node:path';import {createRequire} from 'node:module';
-import {root,validation} from './fixtures/decky_task_paths.mjs';
+const root = path.resolve(import.meta.dirname, '..');
+const artifactRoot=process.env.YMCC_DECKY_ARTIFACT_ROOT;
+let receiptPath;
+if(artifactRoot!==undefined){
+ assert(artifactRoot.trim(),'Performance queue artifact root must not be blank');
+ receiptPath=path.resolve(artifactRoot,'validation','PERFORMANCE-INTENT-QUEUE.json');
+ assert(!fs.lstatSync(receiptPath,{throwIfNoEntry:false}),'Performance queue receipt already exists');
+}
 const {transformSync}=createRequire(path.join(root,'package.json'))('esbuild'),module={exports:{}};
 vm.runInNewContext(transformSync(fs.readFileSync(process.env.YMCC_PERFORMANCE_QUEUE_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/performanceIntentQueue.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone});
 const {PerformanceIntentQueue}=module.exports;const cases=[];const flush=()=>new Promise(r=>setImmediate(r));
@@ -45,4 +52,11 @@ await check('a dispatched old-page readback expiry cannot clear a replacement co
  const f=fixture({confirm:true}),old=f.defer();f.queue.choose('watts',25,f.view());f.advance(2000);old.resolve();await flush();const stale=[...f.timers.values()][0].action;f.queue.cancel();const fresh=f.defer();f.queue.choose('watts',24,f.view());f.advance(2000);fresh.resolve();await flush();stale();assert.equal(f.queue.snapshot()?.patch.watts,24);assert.equal(f.queue.snapshot()?.phase,'confirming');assert.equal(f.timers.size,1);f.change({values:{watts:24,bias:50}});f.queue.observe();assert.equal(f.queue.snapshot(),null);assert.equal(f.timers.size,0);assert.equal(f.sent.length,2);
 });
 
-fs.writeFileSync(path.join(validation,'PERFORMANCE-INTENT-QUEUE.json'),JSON.stringify({status:'passed',cases:cases.length,results:cases,realHardwareWrites:0,virtualTimers:true},null,2)+'\n');console.log(JSON.stringify({status:'passed',cases:cases.length}));
+const report={status:'passed',cases:cases.length,results:cases,realHardwareWrites:0,virtualTimers:true};
+if(receiptPath){
+ fs.mkdirSync(path.dirname(receiptPath),{recursive:true});
+ fs.writeFileSync(receiptPath,JSON.stringify(report,null,2)+'\n',{flag:'wx'});
+ console.log(JSON.stringify({status:report.status,cases:report.cases}));
+}else{
+ console.log(JSON.stringify(report));
+}

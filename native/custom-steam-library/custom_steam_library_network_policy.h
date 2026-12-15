@@ -11,6 +11,13 @@ inline bool retryableHttp(unsigned code){return code==408||code==425||code==429|
 inline std::string steamAppDetailsUrl(const std::string& appId,std::string_view region){
     return "https://store.steampowered.com/api/appdetails?appids="+appId+"&l=english&cc="+std::string(region);
 }
+// Check only the document envelope here. A real Steam absence or an AppID
+// mismatch still goes through the caller's region and identity checks.
+template<class Json,class Body> Json parseWallpaperDetails(const Body& body){
+    auto document=Json::parse(body.begin(),body.end(),nullptr,false);
+    if(!document.is_object()||document.empty())return Json{};
+    return document;
+}
 // Other storefronts are eligible only after an explicit absence for this AppID.
 // Each caller still checks the identity and content type of the returned record.
 template<class Request> auto wallpaperAppDetails(const std::string& appId,Request request){

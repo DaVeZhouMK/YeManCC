@@ -3,14 +3,15 @@
 // PS/Xbox still use their original virtual Guide pulse in the caller.
 static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceEpoch,uint64_t wmiGeneration,
     uint64_t wmiSequence,bool keyboardWmiFallback,OemProducerTokens producerTokens) {
-    ymcc::sleeppower::SharedPowerV1 power;
-    const bool captured=captureSharedPowerLifecycle(power);
-    if(!captured||!g_inputReady.load(std::memory_order_acquire)||!sgVirtualWriterAllowedNow()) {
-        nativeFrontendButtonReceipt(button,false,"input-power-gate",json(),captured?&power:nullptr);return false;
-    }
-    const auto generation=currentPowerGeneration();
-    const auto actionEpoch=sourceEpoch==kOemShortcutUnboundEpoch?g_oemShortcutEdgeEpoch.load(std::memory_order_acquire):sourceEpoch;
+    auto power=g_gamepadSerialReady;
+    const bool captured=power.generation?sharedPowerLifecycleCurrent(power):captureSharedPowerLifecycle(power);
     const auto revision=GamepadSerialEvent::captureRevision();
+    if(!captured||!GamepadSerialEvent::currentRevision(revision)||
+        !g_inputReady.load(std::memory_order_acquire)||!sgVirtualWriterAllowedNow()) {
+        nativeFrontendButtonReceipt(button,false,"input-power-gate",json(),captured?&power:nullptr,revision);return false;
+    }
+    const auto generation=power.generation;
+    const auto actionEpoch=sourceEpoch==kOemShortcutUnboundEpoch?g_oemShortcutEdgeEpoch.load(std::memory_order_acquire):sourceEpoch;
     const auto coldDeadline=nativeSteamMenuColdDeadline(GetTickCount64());
     const bool quick=button==ymcc::FrontendButton::SteamQuickAccess;
     const auto origin=quick?nativeSteamQamOrigin():NativeSteamQamOrigin{};
@@ -26,7 +27,7 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
     };
     const bool queued=nativeYmccShortcutSubmit([button,power,allowed,qamTicket,coldDeadline,actionEpoch,generation,revision,quick,origin,statusDemand] {
         if(!allowed()) {
-            nativeFrontendButtonReceipt(button,false,"input-power-gate",json(),&power);return;
+            nativeFrontendButtonReceipt(button,false,"input-power-gate",json(),&power,revision);return;
         }
         // A new menu key supersedes an older touch recovery. Abandon only the
         // captured ticket; a later touch must keep its own recovery window.
@@ -39,8 +40,8 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
         const bool ok=result.value("ok",false);
         if(ok&&(statusDemand&3u)==1&&allowed())gamepadStatusSteamShortcut(quick,power,statusDemand);
         nativeFrontendButtonReceipt(button,ok,ok?"steam-native-button-sent":
-            result.value("mutated",false)?"steam-menu-result-uncertain":"steam-menu-unavailable",result,&power);
+            result.value("mutated",false)?"steam-menu-result-uncertain":"steam-menu-unavailable",result,&power,revision);
     },SerialJobKind::ExternalInjection,sourceEpoch,wmiGeneration,wmiSequence,keyboardWmiFallback,producerTokens);
-    if(!queued)nativeFrontendButtonReceipt(button,false,"action-queue-unavailable",json(),&power);
+    if(!queued)nativeFrontendButtonReceipt(button,false,"action-queue-unavailable",json(),&power,revision);
     return queued;
 }

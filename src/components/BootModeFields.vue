@@ -2,7 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import { feedbackOnChange } from '@/bridge/keyFeedback';
 import Dropdown from './Dropdown.vue';
-import { CONTROL_POWER_SCHEMES, normalizeContinuousControls } from '@/bridge/performanceControls';
+import { CONTROL_POWER_SCHEMES, patchContinuousBank } from '@/bridge/performanceControls';
+import { bootPerformanceBanks, bootPowerSchemeIntent } from '@/bridge/bootModePerformance';
+import { frameRateSetting } from '@/bridge/frameRateModel';
 import Slider from './Slider.vue';
 import Toggle from './Toggle.vue';
 import ScreenTouchpadsSettings from './ScreenTouchpadsSettings.vue';
@@ -18,6 +20,7 @@ const props = defineProps<{
     scene: boolean;
     module: BootModeModule;
     value: BootConfig;
+    performanceIntent?: BootConfig;
     disabled: boolean;
     persona: string;
     support: BootDeviceCapabilities;
@@ -31,7 +34,7 @@ const emit = defineEmits<{
     (event: 'shared-apps', activation: MouseEvent): void;
 }>();
 const data = computed<any>(() => {
-    if (props.module === 'performance') return { ...props.value, controls: normalizeContinuousControls(props.value.controls) };
+    if (props.module === 'performance') return { ...props.value, ...bootPerformanceBanks(props.value) };
     if (props.module !== 'gyro') return props.value;
     const motion = { ...(props.value.motion as Record<string, unknown> || {}) };
     const preset = isGyroPresetKey(motion.activePreset) ? motion.activePreset : motion.preset;
@@ -80,7 +83,52 @@ function set(path: string, value: unknown) {
         return;
     if (props.module === 'performance' && performanceManual.value && powerScheme.value !== 'yeman' && /^controls\.(ac|dc)\.(manual|auto|hyperThreadMode)(\.|$)/.test(path)) return;
     if (props.module === 'performance' && path.startsWith('powerSchemes.') && !CONTROL_POWER_SCHEMES.some(option => option.value === value)) return;
-    const next = JSON.parse(JSON.stringify(data.value));
+    // Validate against the effective bank, but edit the stored layer. The
+    // preview also contains inherited controls, frames and schedule metadata.
+    const next = JSON.parse(JSON.stringify(props.module === 'performance' ? props.performanceIntent ?? props.value : data.value));
+    if (props.module === 'performance') {
+        const [section, bank, key, subkey] = path.split('.');
+        if (bank !== side.value) return;
+        if (section === 'frames' && key === 'fps') {
+            const previous = frameRateSetting(next.frames?.[bank], data.value.frames?.[bank]);
+            const rate = frameRateSetting({ ...previous, fps: value });
+            next.frames = { ...next.frames, [bank]: { ...next.frames?.[bank], ...rate } };
+            emit('change', next);
+            return;
+        }
+        if (section === 'controls') {
+            const patch = { [key]: subkey ? { [subkey]: value } : value };
+            const previous = data.value.controls[bank];
+            const edited: Record<string, any> = patchContinuousBank(previous, patch, bank, powerScheme.value);
+            next.controls ??= structuredClone(next.schedule?.controls ?? (props.scene ? {} : data.value.controls));
+            const target = next.controls[bank] ??= {};
+            if (subkey) (target[key] ??= {})[subkey] = edited[key][subkey];
+            else target[key] = edited[key];
+            if (key === 'tdpCeiling') {
+                target.tdp = edited.tdpCeiling;
+                const split = Math.max(3, Math.min(edited.auto.coreSplit, edited.tdpCeiling - 1));
+                if (split !== previous.auto.coreSplit) (target.auto ??= {}).coreSplit = split;
+            }
+            if (previous.tdpValid === false && edited.tdpValid !== false) delete target.tdpValid;
+            if (previous.cpuValid === false && edited.cpuValid !== false) {
+                delete target.cpuValid;
+                target.mode = edited.mode;
+                if (edited.mode === 'auto') (target.auto ??= {}).bias = edited.auto.bias;
+                else if (edited.manual.unlimited) (target.manual ??= {}).unlimited = true;
+                else (target.manual ??= {}).frequencyMHz = edited.manual.frequencyMHz;
+            }
+            emit('change', next);
+            return;
+        }
+        if (section === 'powerSchemes') next.powerSchemes ??= { ...(bootPowerSchemeIntent(next) ?? (props.scene ? {} : data.value.powerSchemes)) };
+    }
+    if (props.module === 'monitor' && path === 'preferences.ymccTemplate') {
+        // The switch saves the current appearance under the original template ID.
+        if (value !== 'A' && value !== 'B') return;
+        next.preferences = switchMonitorHudTemplate(next.preferences, value);
+        emit('change', next);
+        return;
+    }
     let target = next;
     const parts = path.split('.');
     for (const key of parts.slice(0, -1))
@@ -113,13 +161,6 @@ function set(path: string, value: unknown) {
         if (path === 'mouse' && value === 'steamdeck') next.persona = 'steamdeck';
         if (path === 'persona' && value === 'steamdeck' && next.mouse && next.mouse !== 'off') next.mouse = 'steamdeck';
         if (path === 'persona' && value !== 'steamdeck' && next.mouse === 'steamdeck') next.mouse = 'off';
-    }
-    if (props.module === 'monitor' && path === 'preferences.ymccTemplate')
-        next.preferences = switchMonitorHudTemplate(next.preferences, value as 'A' | 'B');
-    if (props.module === 'performance' && path.endsWith('.tdpCeiling')) {
-        const bank = next.controls[side.value];
-        bank.tdp = value as number;
-        bank.auto.coreSplit = Math.max(3, Math.min(bank.auto.coreSplit, Number(value) - 1));
     }
     emit('change', next);
 }

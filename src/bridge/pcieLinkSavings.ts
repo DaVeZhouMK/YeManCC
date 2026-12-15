@@ -1,5 +1,5 @@
 import { invoke } from './ipc';
-import { getSharedPowerLifecycle, sharedPowerWriteScope, sharedPowerOperationKey, type SharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit, sharedPowerWriteScope, type SharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 
 export type PcieLinkSavingsLevel = 0 | 1 | 2;
 interface Receipt {
@@ -15,8 +15,13 @@ interface Receipt {
   saved?: boolean;
 }
 
-export function getPcieLinkSavings(): Promise<Receipt> {
-  return invoke('power.pcieSavings', { operation: 'get' }, { timeoutMs: 8000 });
+export async function getPcieLinkSavings(
+  permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>,
+): Promise<Receipt> {
+  if (!permit.current()) throw new Error('电源状态未就绪，请稍后重试');
+  const result = await invoke<Receipt>('power.pcieSavings', { operation: 'get', ...permit.wire }, { timeoutMs: 8000 });
+  if (!permit.current()) throw new Error('电源状态已变化，未确认节能设置');
+  return result;
 }
 
 export interface PcieWriteAdmission { powerScope: SharedPowerWriteScope; powerPublicationRevision: number }
@@ -26,14 +31,11 @@ export function pcieWriteAdmission(state: SharedPowerLifecycleSnapshot | null): 
     ? { powerScope, powerPublicationRevision } : null;
 }
 
-export async function setPcieLinkSavings(level: PcieLinkSavingsLevel): Promise<Receipt> {
-  const origin = getSharedPowerLifecycle(), admission = pcieWriteAdmission(origin);
-  if (!admission) throw new Error('电源状态未就绪，请稍后重试');
-  const key = sharedPowerOperationKey(origin);
-  const result = await invoke<Receipt>('power.pcieSavings', { operation: 'set', level, ...admission }, { timeoutMs: 8000 });
-  const current = getSharedPowerLifecycle();
-  if (!pcieWriteAdmission(current) || sharedPowerOperationKey(current) !== key)
-    throw new Error('电源状态已变化，未确认节能设置');
+export async function setPcieLinkSavings(level: PcieLinkSavingsLevel,
+  permit = captureSharedPowerPublicationPermit()): Promise<Receipt> {
+  if (!permit?.current()) throw new Error('电源状态未就绪，请稍后重试');
+  const result = await invoke<Receipt>('power.pcieSavings', { operation: 'set', level, ...permit.wire }, { timeoutMs: 8000 });
+  if (!permit.current()) throw new Error('电源状态已变化，未确认节能设置');
   return result;
 }
 

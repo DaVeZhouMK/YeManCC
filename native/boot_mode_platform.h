@@ -1,6 +1,7 @@
 #pragma once
 // Mode switching is an explicit user action. Startup restores configuration only.
 #include <windows.h>
+#include <atomic>
 #include <optional>
 #include "json.hpp"
 namespace ymcc::bootmode {
@@ -11,29 +12,54 @@ inline PlatformState platformObservation(bool supportedExport,bool activeExport,
     state.reason=!state.known?"api-unavailable":!state.supported?"not-supported":!state.activeKnown?"active-query-unavailable":state.active?"active":"supported-desktop";
     return state;
 }
-inline PlatformState readPlatform() {
+namespace detail {
+struct PlatformExports {
     using Flag = BOOL(WINAPI*)();
-    const auto module=LoadLibraryExW(L"api-ms-win-gaming-experience-l1-1-0.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if(!module) {PlatformState state;state.error=GetLastError();return state;}
-    const auto supported=reinterpret_cast<Flag>(GetProcAddress(module,"IsGamingFullScreenExperienceSupported"));
-    const auto active=reinterpret_cast<Flag>(GetProcAddress(module,"IsGamingFullScreenExperienceActive"));
-    // Active is an independent OS observation; a support hint must not mask it.
-    const bool activeValue=active && active()!=FALSE;
-    auto state=platformObservation(supported!=nullptr,active!=nullptr,supported && supported()!=FALSE,activeValue);
-    FreeLibrary(module);
-    return state;
+    Flag supported, active;
+};
+inline const PlatformExports* platformExports(DWORD& error) noexcept {
+    // Publish only successful loads. Concurrent first readers release any extra references.
+    static struct Module {
+        std::atomic<HMODULE> handle{nullptr};
+        ~Module(){if(auto h=handle.load())FreeLibrary(h);}
+    } owner;
+    auto module=owner.handle.load(std::memory_order_acquire);
+    if(!module){
+        const auto loaded=LoadLibraryExW(L"api-ms-win-gaming-experience-l1-1-0.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if(!loaded){error=GetLastError();return nullptr;}
+        if(owner.handle.compare_exchange_strong(module,loaded))module=loaded;
+        else FreeLibrary(loaded);
+    }
+    static const PlatformExports api{
+        reinterpret_cast<PlatformExports::Flag>(GetProcAddress(module,"IsGamingFullScreenExperienceSupported")),
+        reinterpret_cast<PlatformExports::Flag>(GetProcAddress(module,"IsGamingFullScreenExperienceActive"))};
+    return &api;
 }
-// The mouse observer only needs fresh active status, not the support hint.
-// Resolve the optional OS entry once, on its first qualified foreground read.
+}
+inline PlatformState readPlatform() {
+    PlatformState state;
+    const auto* api=detail::platformExports(state.error);
+    if(!api)return state;
+    // Active is independent of the support hint. Neither result is cached.
+    const bool activeValue=api->active && api->active()!=FALSE;
+    return platformObservation(api->supported!=nullptr,api->active!=nullptr,api->supported && api->supported()!=FALSE,activeValue);
+}
+// The input worker already bounds retries to its existing refresh interval.
+inline std::optional<bool> readInputActive() noexcept {
+    DWORD error=0;
+    const auto* api=detail::platformExports(error);
+    if(!api || !api->active)return std::nullopt;
+    return api->active()!=FALSE;
+}
 inline std::optional<bool> readActive() noexcept {
-    static const struct ActiveExport {
-        using Flag=BOOL(WINAPI*)();
-        HMODULE module=LoadLibraryExW(L"api-ms-win-gaming-experience-l1-1-0.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-        Flag call=module?reinterpret_cast<Flag>(GetProcAddress(module,"IsGamingFullScreenExperienceActive")):nullptr;
-        ~ActiveExport(){if(module)FreeLibrary(module);}
-    } api;
-    if(!api.call)return std::nullopt;
-    return api.call()!=FALSE;
+    // Keep the lightweight observer's original one-time resolution, including absence.
+    static const auto call=[]{
+        DWORD error=0;
+        const auto* api=detail::platformExports(error);
+        return api?api->active:nullptr;
+    }();
+    if(!call)return std::nullopt;
+    return call()!=FALSE;
 }
 inline nlohmann::json platformJson(const PlatformState& state) {
     return {{"known",state.known},{"supported",state.supported},{"active",state.active},{"activeKnown",state.activeKnown},{"reason",state.reason},{"win32Error",state.error}};

@@ -13,7 +13,7 @@ function Handler([string]$Name,[string]$Before){
     (Extract ('(?ms)^    ipc_on\("gameMedia\.'+$Name+'", (.*?)^    }\);') 1)+'}'
 }
 $scope=(Extract '(?ms)^struct PowerWriteAdmissionRejected .*?^};\r?\n')+(Extract '(?ms)^class PowerPolicyWriteScope .*?^};\r?\n')+(Extract '(?ms)^static PowerPolicyWriteScope requireMediaReadPermit\(.*?(?=^// The opt-in)')
-$ingress=Extract '(?ms)^        const bool optionalMediaRead=.*?^        }\r?\n(?=        if\(cmd=="gameMedia\.background")'
+$ingress=Extract '(?ms)^        const bool scopedMediaHttp=.*?^        }\r?\n(?=        if\(cmd=="gameMedia\.background")'
 $background=Extract '(?ms)^struct BackgroundPowerSuperseded .*?(?=^static void backgroundStaticReserve)'
 $finish=Extract '(?ms)^static json finishSharedGameMediaMutation\(.*?(?=^static json describeSharedWallpaperPlayback)'
 $template=Read-MediaPowerProjectionInput (Join-Path $PSScriptRoot 'fixtures/media_edit_power.cpp.in')

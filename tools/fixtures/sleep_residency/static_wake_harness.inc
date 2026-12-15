@@ -84,13 +84,56 @@ inline unsigned armedParserTests() {
     unsigned checks=0;
     const auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(std::string("STATIC_WAKE_CHECK_FAILED: ")+name);};
     using namespace ymcc::staticwake::native;
+    for(unsigned stop:{0U,1U,2U,3U,4U,5U}) {
+        InventoryPropertyProbe probe;
+        probe.cancelAfter=stop;
+        Node device;
+        SP_DEVINFO_DATA data{};
+        data.DevInst=42;
+        std::string error;
+        const bool ok=probe.inventoryDevice(nullptr,data,device,error);
+        expect(probe.admissions==1&&probe.reads==(stop?stop:5)&&ok==(stop==0),
+               "device identity and properties share one admission and honor cancellation after each read");
+        if(!stop)expect(device.dn==42&&device.id==L"fixture-instance"&&
+                        device.service==L"service"&&device.hardware==L"hardware"&&
+                        device.labels==std::set<std::wstring>{L"friendly",L"description"},
+                        "the grouped property reads preserve device identity and protection inputs");
+    }
+    {
+        InventoryPropertyProbe probe;
+        probe.instanceUnavailable=true;
+        Node device;
+        SP_DEVINFO_DATA data{};
+        data.DevInst=42;
+        std::string error;
+        expect(!probe.inventoryDevice(nullptr,data,device,error)&&probe.admissions==1&&probe.reads==1&&
+               error=="pnp-instance-id-unavailable"&&device.id.empty(),
+               "failed instance query cannot read properties or admit the device");
+    }
+    using Stop=InventoryPropertyProbe::RevokeAt;
+    for(const auto stop:{Stop::None,Stop::CloseDevices,Stop::EnumerateButton,Stop::CloseButtons}) {
+        InventoryPropertyProbe probe;
+        probe.revokeAt=stop;
+        Inventory observed;
+        std::string error;
+        const bool ok=probe.inventory(observed,error);
+        const bool complete=stop==Stop::None, opened=stop!=Stop::CloseDevices;
+        expect(ok==complete&&observed.protectionReady==complete&&
+               error==(complete?"":"operation-canceled"),"a retired power scope cannot publish usable device inventory");
+        expect(probe.deviceCloses==1&&probe.buttonOpens==unsigned(opened)&&probe.buttonCloses==unsigned(opened),
+               "each admitted inventory handle is closed and a retired next phase never opens");
+        expect(probe.buttonDetailCalls==((complete||stop==Stop::CloseButtons)?2u:0u)&&probe.rootCalls==unsigned(complete),
+               "revocation between Windows calls stops the next device observation");
+        if(complete)expect(observed.protectedNodes==std::set<DEVINST>{1,42},
+                          "uncanceled inventory still protects the button and its ancestor");
+    }
     Inventory inv;Node node;node.dn=1;node.id=L"USB\\physical";node.labels={L"known device"};inv.nodes={node};
     {
         std::string error;
         expect(confirmDeviceTarget(inv,"KNOWN DEVICE","usb\\PHYSICAL",error)==&inv.nodes[0]&&error.empty(),"unique case-insensitive original identity is admitted");
         auto duplicate=inv;duplicate.nodes.push_back(node);duplicate.nodes.back().id=L"other";
         for(const auto& test:std::vector<std::pair<const Inventory*,std::pair<const char*,const char*>>>{
-            {&inv,{"former name","device-label-not-found"}},
+            {&inv,{"former name","device-instance-present-original-label-missing"}},
             {&duplicate,{"known device","device-label-not-unique"}}}) {
             error.clear();
             expect(!confirmDeviceTarget(*test.first,test.second.first,"USB\\physical",error)&&error==test.second.second,"missing or duplicate label rejects even when original instance is present");
@@ -99,6 +142,45 @@ inline unsigned armedParserTests() {
             error.clear();
             expect(!confirmDeviceTarget(inv,"known device",id,error)&&error=="device-instance-id-mismatch","unique label does not admit wrong or unconfirmed ID");
         }
+    }
+    {
+        ymcc::staticwake::ObservationCache<DeviceObservation> cache;
+        auto current=inv;
+        unsigned armedQueries=0;
+        std::string error;
+        const auto inventory=[&](Inventory& snapshot,std::string&){snapshot=current;return true;};
+        const auto armed=[&](const Inventory&,std::set<std::string>& names,std::string&) {
+            ++armedQueries;names.insert("known device");return true;
+        };
+        const auto read=[&](const std::string& name) {
+            return refreshDeviceTarget(cache,100,name,"usb\\physical",inventory,armed,error);
+        };
+        expect(!read("former name")&&error=="device-instance-present-original-label-missing"&&armedQueries==0,
+            "strict read rejects a missing name before launching the armed query");
+        current.nodes.front().id=L"replacement";
+        expect(!read("known device")&&error=="device-instance-id-mismatch"&&armedQueries==0,
+            "strict read rejects a same-name replacement before launching the armed query");
+        current=inv;
+        unsigned planningLoads=0;
+        const auto load=[&](DeviceObservation& snapshot,std::string& why) {
+            ++planningLoads;return inventory(snapshot.inventory,why)&&armed(snapshot.inventory,snapshot.armedNames,why);
+        };
+        expect(cache.observe(100,load,error)&&planningLoads==1&&armedQueries==1,
+            "target-specific failure does not poison the shared planning snapshot");
+        current.nodes.insert(current.nodes.begin(),Node{});
+        const auto* confirmed=read("KNOWN DEVICE");
+        expect(confirmed==&cache.value().inventory.nodes.back()&&armedQueries==2&&
+            cache.value().armedNames.count("known device")==1,
+            "fresh armed query retains the exact confirmed node in the committed inventory");
+        bool isArmed=false;
+        expect(confirmed&&readDeviceArmedState(cache.value(),*confirmed,isArmed,error)&&isArmed,
+            "strict read resolves the armed aliases against the confirmed node");
+        const auto failedArmed=[](const Inventory&,std::set<std::string>&,std::string& why) {
+            why="armed-query-failed";
+            return false;
+        };
+        expect(!refreshDeviceTarget(cache,100,"known device","usb\\physical",inventory,failedArmed,error)&&
+            error=="armed-query-failed","a failed armed query never returns a confirmed node");
     }
     for(const std::string marker:{std::string("NONE"),std::string("\xE6\x97\xA0")}) {
         std::set<std::string> names={"stale"};std::string error;
@@ -118,6 +200,55 @@ inline unsigned armedParserTests() {
         std::set<std::string> names={"unchanged"};std::string error;
         expect(!parseArmed(text,inv,names,error),"unknown, mixed, duplicate marker, NUL or empty output fails closed");
         expect(names==std::set<std::string>{"unchanged"},"failed parse cannot publish partially trusted armed names");
+    }
+    {
+        const auto rejection=[&](const std::string& text,const char* reason){
+            std::set<std::string> names={"unchanged"};std::string error;
+            expect(!parseArmed(text,inv,names,error)&&error==reason&&names==std::set<std::string>{"unchanged"},
+                "armed list rejection is specific without disclosing labels or publishing partial data");
+        };
+        rejection(std::string("NONE\0",5),"wake-armed-embedded-nul");
+        rejection("known\tdevice","wake-armed-invalid-label-format");
+        rejection(std::string("\xff",1),"wake-armed-invalid-utf8");
+        rejection("known device\nprivate device","wake-armed-label-not-in-inventory");
+    }
+    {
+        Inventory aliases=inv;
+        aliases.nodes.front().labels.insert(L"unique alias");
+        aliases.nodes.push_back(node);
+        std::set<std::string> names;
+        std::string error;
+        std::vector<std::string> ordered;
+        std::vector<const Node*> resolved;
+        expect(parseArmed("KNOWN DEVICE\nUnique Alias\nknown device",aliases,names,error,&ordered,&resolved)&&
+            ordered==std::vector<std::string>{"KNOWN DEVICE","Unique Alias","known device"}&&
+            resolved==std::vector<const Node*>{nullptr,&aliases.nodes.front(),nullptr},
+            "collection retains line order and marks ambiguous labels without choosing a device");
+        expect(!parseArmed("Unique Alias\nunknown",aliases,names,error,&ordered,&resolved)&&
+            ordered.size()==3&&resolved.size()==3&&names.size()==2,
+            "failed collection parse keeps all prior outputs");
+        expect(parseArmed("NONE",aliases,names,error,&ordered,&resolved)&&
+            ordered.empty()&&resolved.empty()&&names.empty(),"empty marker clears all collection outputs");
+    }
+    {
+        DeviceObservation snapshot{inv,{}};
+        snapshot.inventory.nodes[0].labels.insert(L"alternate label");
+        std::string error;
+        bool armed=false;
+        const auto read=[&](const std::string& text){
+            return parseArmed(text,snapshot.inventory,snapshot.armedNames,error)&&
+                readDeviceArmedState(snapshot,"known device","usb\\physical",armed,error);
+        };
+        expect(read("Alternate Label")&&armed,"unique alternate armed name belongs to the exact original device");
+        expect(read("NONE")&&!armed,"verified empty armed list leaves the exact device disabled");
+        Node other=node;other.dn=2;other.id=L"usb\\other";other.labels={L"alternate label",L"other device"};
+        snapshot.inventory.nodes.push_back(other);
+        expect(!read("Alternate Label")&&!armed&&error=="wake-armed-target-alias-ambiguous",
+            "shared armed alias cannot authorize a write or confirm readback for the original target");
+        expect(read("Alternate Label\nKnown Device")&&armed,"unique original label proves armed despite a shared alias");
+        expect(read("Other Device")&&!armed,"a different device's unique armed label leaves the original disabled");
+        snapshot.inventory.nodes[0].labels.erase(L"known device");
+        expect(!read("Alternate Label")&&error=="device-instance-present-original-label-missing","an armed alias cannot replace the journal's original name");
     }
     const auto device=item("device\nphysical","devices",false);
     for(const std::string marker:{std::string("NONE"),std::string("\xE6\x97\xA0")}) {
@@ -163,7 +294,168 @@ inline unsigned run() {
     const auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(std::string("STATIC_WAKE_CHECK_FAILED: ")+name);};
     const auto software=item("PROCESS\nexample.exe","software",Json::array({"AWAYMODE","DISPLAY","SYSTEM"}));
     const auto device=item("device\nusb-id","devices",false);
+    for(unsigned variant:{0U,1U,2U,3U,4U,5U,6U,7U,8U,9U,10U}) {
+        Memory m;
+        auto original=device;
+        original["target"]={{"name","USB Hub"},{"instanceId","USB-ID"}};
+        m.add(original,true);m.failWriteCount=variant==10?0:1;
+        expect(Policy(m.ports()).scan()["ok"]==(variant==10)&&m.writes==1&&m.disk["entries"][0]["owned"]==true,
+               "device casing: first write must retain the original baseline");
+        if(variant==10)m.current.at("device\nusb-id")=true; // External change after verified application.
+        auto& target=m.candidates[0]["target"];
+        if(variant!=1)target["name"]="usb HUB";
+        if(variant!=0)target["instanceId"]="usb-id";
+        if(variant==3)target["name"]="USB Dock";
+        if(variant==4)target["instanceId"]="USB-OTHER";
+        if(variant==5)target["extra"]="unverified";
+        auto ports=m.ports();const auto write=ports.write;const auto fresh=ports.read;
+        bool exact=true;
+        unsigned observed=0,reads=0;
+        ports.observe=[&](const Json&,Json& value,std::string&){++observed;value=true;return true;};
+        ports.read=[&](const Json& row,Json& value,std::string& error){
+            using namespace ymcc::staticwake::native;
+            ++reads;exact=exact&&row["target"]==original["target"];
+            Inventory live;Node hub;hub.id=variant==9?L"replacement":L"usb-id";hub.labels={L"usb hub"};
+            if(variant!=7)live.nodes.push_back(hub);
+            if(variant==8){hub.id=L"second";live.nodes.push_back(hub);}
+            const auto& t=row["target"];
+            if(!confirmDeviceTarget(live,t["name"].get<std::string>(),t["instanceId"].get<std::string>(),error))return false;
+            return fresh(row,value,error);
+        };
+        ports.write=[&](const Json& row,const Json& v,std::string& error){
+            exact=exact&&row["target"]==original["target"];
+            return write(row,v,error);
+        };
+        if(variant==6)m.failReadAt=m.reads+1;
+        const auto retry=Policy(ports).scan();
+        const auto& saved=m.disk["entries"][0];
+        expect(saved["target"]==original["target"]&&saved["baseline"]==true&&saved["owned"]==(variant!=10)&&exact,
+               "device casing: never replace the journal identity or write through a new name");
+        if(variant<3||variant>=6)expect(!observed&&reads==(variant<3?3U:1U),
+                     "device casing: original live identity must be checked instead of using the planning cache");
+        if(variant<3){
+            expect(retry["ok"]==true&&m.writes==2&&m.current.at("device\nusb-id")==false,
+                   "device casing: case-only rediscovery lost an unissued wake block");
+            expect(Policy(ports).restore()["ok"]==true&&m.writes==3&&exact&&m.current.at("device\nusb-id")==true,
+                   "device casing: OFF did not restore the original target");
+        }else if(variant==10){
+            expect(saved["stage"]=="external-change"&&m.writes==1&&m.current.at("device\nusb-id")==true,
+                   "device casing: external edit must not be overridden after a verified block");
+        }else expect(retry["ok"]==false&&m.writes==1&&retry["status"]["restorePending"]==1,
+                     "device casing: changed or unreadable target must stay pending");
+    }
     const auto ac=item("timer\nscheme\nAC","timers",0u),dc=item("timer\nscheme\nDC","timers",0u);
+    {
+        bool preserved=true;
+        for(const auto& target:{software,ac})for(bool restoring:{false,true})for(bool commandFails:{false,true}) {
+            const auto key=target.at("key").get<std::string>();
+            const Json baseline=target==software?Json::array():Json(1u);
+            const Json other=target==software?Json::array({"SYSTEM"}):Json(2u);
+            Memory m;m.add(target,baseline);
+            if(restoring)expect(Policy(m.ports()).scan()["ok"]==true,"readback: missing original ownership");
+            m.failWriteCount=commandFails?1:0;
+            auto ports=m.ports();const auto write=ports.write;
+            ports.write=[&](const Json& row,const Json& requested,std::string& e){
+                const auto ok=write(row,requested,e);
+                m.current[key]=other; // Third valid state before the strict readback.
+                return ok;
+            };
+            const auto result=restoring?Policy(ports).restore():Policy(ports).scan();
+            expect(!result.at("ok").get<bool>()&&m.current.at(key)==other,
+                   "readback: unexpected live change cannot count as successful application");
+            const auto writes=m.writes;
+            const auto saved=m.disk["entries"][0];
+            m.current[key]=restoring?target["expected"]:baseline;
+            const auto chosen=m.current.at(key);
+            if(restoring)Policy(m.ports()).restore();else Policy(m.ports()).scan();
+            const bool safe=m.writes==writes&&m.current.at(key)==chosen&&saved["owned"]==false&&
+                saved["stage"]=="external-change"&&result["status"]["restorePending"]==0;
+            std::cerr<<"OTHER_STATE "<<Json{{"kind",target["kind"]},{"restore",restoring},{"failed",commandFails},
+                {"extraWrites",m.writes-writes},{"safe",safe}}.dump()<<'\n';
+            preserved=preserved&&safe;
+        }
+        expect(preserved,"third state at readback did not end authority to rewrite the setting");
+        // A stale or incomplete observation cannot release the durable recovery record.
+        for(const auto& target:{software,ac})for(bool restoring:{false,true})for(unsigned fault:{0u,1u,2u,3u}){
+            const auto key=target.at("key").get<std::string>();
+            const Json baseline=target==software?Json::array():Json(1u);
+            const Json other=target==software?Json::array({"SYSTEM"}):Json(2u);
+            Memory m;m.add(target,baseline);
+            if(restoring)expect(Policy(m.ports()).scan()["ok"]==true,"interrupted readback: prior application");
+            auto ports=m.ports();const auto read=ports.read;
+            const auto previous=m.writes;
+            bool canceled=false,readback=false;
+            ports.canceled=[&]{return canceled;};
+            ports.read=[&](const Json& row,Json& value,std::string& error){
+                if(m.writes==previous)return read(row,value,error);
+                readback=true;
+                value=other;
+                if(fault==0){canceled=true;return true;}
+                if(fault==1){error="unavailable";return false;}
+                if(fault==2)value=target==software?Json::array({"INVALID"}):Json(2.5);
+                if(fault==3)m.failSaveAt=m.saves+1;
+                return true;
+            };
+            const auto outcome=restoring?Policy(ports).restore():Policy(ports).scan();
+            expect(readback&&outcome["ok"]==false&&m.writes==previous+1&&
+                   m.disk["entries"][0]["owned"]==true&&m.disk["entries"][0]["baseline"]==baseline,
+                   "interrupted readback: retain ownership until valid evidence is persisted");
+            m.failSaveAt=0;
+            expect(Policy(m.ports()).restore()["ok"]==true&&m.current.at(key)==baseline&&
+                   m.writes==previous+(restoring?1u:2u),
+                   "interrupted readback: resume with a fresh comparison and no repeated restore");
+        }
+    }
+    {
+        bool preserved=true;
+        for(const auto& target:{device,software,ac}) {
+            const auto key=target.at("key").get<std::string>();
+            const Json baseline=target==device?Json(true):target==software?Json::array():Json(1u);
+            Memory m;m.add(target,baseline);m.failWriteCount=1;m.effectOnWriteFailure=true;
+            const auto first=Policy(m.ports()).scan();
+            expect(first["ok"]==false&&first["status"]["restorePending"]==1&&
+                   m.current.at(key)==target["expected"]&&m.writes==1&&m.reads==3,
+                   "failed command: retain failure and observed effect");
+            const auto& pending=m.disk["entries"][0];
+            expect(pending.at("everApplied")==true&&pending.at("stage")=="retry-pending"&&
+                   pending.at("error")=="write: injected-write-failure"&&pending.at("baseline")==baseline,
+                   "verified effect must preserve the command error and original recovery state");
+            Memory off;off.disk=m.disk;off.current=m.current;
+            expect(Policy(off.ports()).restore()["ok"]==true&&off.current.at(key)==baseline&&off.writes==1,
+                   "verified effect: OFF must restore once while the setting is still ours");
+            if(target==device){
+                m.candidates=Json::array();m.failReadAt=m.reads+1;
+                expect(Policy(m.ports()).scan()["ok"]==false&&m.writes==1&&
+                       m.disk["entries"][0].at("everApplied")==true,
+                       "verified effect: offline device lost its last successful verification");
+                m.candidates.push_back(device);
+            }
+            m.current[key]=baseline; // The user changed it back before the next scan.
+            const auto again=Policy(m.ports()).scan();
+            const auto& saved=m.disk["entries"][0];
+            const bool safe=m.current.at(key)==baseline&&m.writes==1&&saved["owned"]==false&&
+                saved["stage"]=="external-change"&&again["status"]["restorePending"]==0;
+            std::cerr<<"VERIFIED_EFFECT "<<Json{{"kind",target["kind"]},{"writes",m.writes},{"safe",safe}}.dump()<<'\n';
+            preserved=preserved&&safe;
+            expect(Policy(m.ports()).restore()["ok"]==true&&m.writes==1&&m.current.at(key)==baseline,
+                   "OFF must not rewrite a setting the user already changed back");
+        }
+        expect(preserved,"failed command with verified effect allowed reapplying over a user change");
+        for(unsigned fault:{0u,1u,2u}){
+            Memory m;m.add(ac,1u);m.failWriteCount=1;
+            auto ports=m.ports();const auto read=ports.read;
+            ports.read=[&](const Json& row,Json& value,std::string& error){
+                const bool ok=read(row,value,error);
+                if(m.reads==3&&fault==1){value=0u;error="unverified";return false;}
+                if(m.reads==3&&fault==2)value=0.0; // Numerically equal, not a timer index.
+                return ok;
+            };
+            expect(Policy(ports).scan()["ok"]==false&&!m.disk["entries"][0].value("everApplied",false),
+                   "failed command: mismatch, failed read and malformed output are not proof of success");
+            expect(Policy(m.ports()).scan()["ok"]==true&&m.writes==2&&m.current.at(ac["key"])==0u,
+                   "failed command: a genuine unapplied change remains retryable");
+        }
+    }
     {
         const auto caller=[](const std::string& key,const std::string& type,const std::string& name) {
             auto value=item(key,"software",Json::array({"AWAYMODE","DISPLAY","SYSTEM"}));
@@ -243,6 +535,30 @@ inline unsigned run() {
     }
 
     // Required boundaries for the same absent-pending consumer, no new build.
+    for(bool owned:{true,false}){
+        Memory m;
+        if(owned){
+            m.add(software,Json::array());
+            Policy setup(m.ports());
+            expect(setup.scan()["ok"]==true,"setup owns a software change");
+        }
+        const auto reads=m.reads,writes=m.writes;
+        auto ports=m.ports();const auto persist=ports.persist;
+        bool revoked=false;
+        ports.canceled=[&]{return revoked;};
+        ports.persist=[&](const Json& doc,std::string& error){
+            const bool saved=persist(doc,error);
+            revoked=saved;return saved;
+        };
+        Policy off(ports);const auto result=off.restore();
+        expect(revoked&&m.disk["enabled"]==false&&m.reads==reads&&m.writes==writes,
+            "OFF commit survives cancellation without further device access");
+        expect(result["ok"]==false&&result["restoreFailureStages"]["stop"]=="canceled-or-deadline",
+            "revocation during OFF commit is reported even without owned rows");
+        Policy resumed(m.ports());
+        expect(resumed.restore()["ok"]==true&&m.writes==writes+(owned?1u:0u),
+            "fresh restore only settles previously owned changes");
+    }
     for(const std::string stage:{"restore-prepared","external-change"}) {
         Memory m;absentPending(m);m.disk["entries"][0]["stage"]=stage;const auto saved=m.disk["entries"][0];Policy p(m.ports());p.scan();
         expect(m.reads==0&&m.writes==0&&m.disk["entries"][0]==saved,"absent recheck cannot hijack restore preparation or external change");
@@ -336,6 +652,79 @@ inline unsigned run() {
         p.restore();expect(m.writes==1,"OFF skips abandoned ownership");
     }
     {
+        Memory m;const auto original=Json::array({"DISPLAY"});m.add(software,original);
+        auto ports=m.ports();const auto save=ports.persist;
+        std::vector<std::string> stages;
+        ports.persist=[&](const Json& doc,std::string& error){
+            if(!doc["entries"].empty()){
+                const auto& r=doc["entries"][0];
+                expect(r["baseline"]==original&&r["owned"]==true,"first software save includes the recoverable original value");
+                stages.push_back(r["stage"].get<std::string>());
+            }
+            return save(doc,error);
+        };
+        Policy p(ports);const auto result=p.scan();
+        expect(result["ok"]==true&&m.writes==1&&m.reads==3,"software still observes, compares before writing and verifies afterwards");
+        expect(stages==std::vector<std::string>{"prepared","applied","applied"},"first software baseline and prepared intent share one save");
+        Policy restart(m.ports());
+        expect(restart.restore()["ok"]==true&&m.current[software["key"]]==original&&m.writes==2,"software OFF after restart restores the original nonempty baseline");
+    }
+    {
+        Memory m;m.add(software,software["expected"]);Policy p(m.ports());
+        expect(p.scan()["ok"]==true&&m.saves==5&&!m.writes&&m.disk["entries"][0]["stage"]=="preexisting"&&
+            m.disk["entries"][0]["owned"]==false,"matching software is recorded once without acquiring ownership");
+        expect(p.restore()["ok"]==true&&!m.writes,"OFF does not undo a preexisting software override");
+    }
+    for(const bool resumeScan:{false,true}){
+        Memory m;const auto original=Json::array({"DISPLAY"});m.add(software,original);
+        auto ports=m.ports();bool revoked=false;
+        ports.canceled=[&]{return revoked;};
+        const auto save=ports.persist;
+        ports.persist=[&](const Json& doc,std::string& error){
+            const bool saved=save(doc,error);
+            if(saved&&!doc["entries"].empty())revoked=true;
+            return saved;
+        };
+        Policy p(ports);
+        expect(p.scan()["ok"]==false&&revoked&&m.reads==1&&!m.writes&&m.disk["scanInProgress"]==true&&
+            m.disk["entries"][0]["stage"]=="prepared","revocation after first software save stops before prewrite");
+        Policy restart(m.ports());
+        expect(restart.status()["restorePending"]==1,"interrupted software preparation remains visible after restart");
+        if(resumeScan)expect(restart.scan()["ok"]==true&&m.writes==1&&m.disk["entries"][0]["baseline"]==original,
+            "a new software scan finishes the retained item once with its original baseline");
+        Policy off(m.ports());
+        expect(off.restore()["ok"]==true&&m.current[software["key"]]==original&&m.writes==(resumeScan?2u:0u),
+            "OFF after revocation does not write an unchanged baseline");
+    }
+    for(const bool afterWrite:{false,true}){
+        Memory m;const auto original=Json::array({"DISPLAY"});m.add(software,original);
+        m.failSaveAt=afterWrite?5:4;
+        Policy p(m.ports());
+        expect(p.scan()["ok"]==false&&m.writes==(afterWrite?1u:0u)&&m.disk["scanInProgress"]==true,
+            "failed software save never advances beyond its durable boundary");
+        if(afterWrite)expect(m.disk["entries"][0]["baseline"]==original&&m.disk["entries"][0]["owned"]==true&&
+            m.disk["entries"][0]["stage"]=="prepared","failed confirmation retains software intent and baseline");
+        else expect(m.disk["entries"].empty()&&m.reads==1,"failed initial software commit leaves no ownership or writes");
+        Policy restart(m.ports());
+        expect(restart.restore()["ok"]==true&&m.current[software["key"]]==original&&m.writes==(afterWrite?2u:0u),
+            "restart only restores software changes covered by the committed intent");
+    }
+    {
+        Memory m;m.add(software,Json::array());m.raceReadAt=2;m.raceValue=Json::array({"DISPLAY"});
+        Policy p(m.ports());
+        expect(p.scan()["ok"]==false&&!m.writes&&m.disk["entries"][0]["stage"]=="external-change"&&
+            m.disk["entries"][0]["owned"]==false,"prewrite race after combined software commit relinquishes ownership");
+        const auto prior=m.disk["entries"][0];
+        const auto reads=m.reads;
+        Policy rescan(m.snapshotPorts(true));
+        const auto repeated=rescan.scan();
+        expect(!m.softwareLoads&&m.reads==reads&&!m.writes,"relinquished software needs no new snapshot");
+        expect(repeated["ok"]==false&&m.disk["entries"][0]==prior,"rescan preserves the external change and its diagnostic");
+        p.restore();
+        expect(m.reads==reads&&!m.softwareLoads,"OFF never queries relinquished software");
+        expect(!m.writes&&m.current[software["key"]]==m.raceValue,"OFF preserves software changes made before the first write");
+    }
+    {
         Memory m;m.add(device,true);m.failSaveAt=5;Policy p(m.ports());const auto r=p.scan();
         expect(r["ok"]==false&&m.writes==0,"failed durable intent blocks mutation");
         expect(m.disk["entries"][0]["baseline"]==true,"baseline survived intent commit failure");
@@ -393,7 +782,7 @@ inline unsigned run() {
             case 5: m.failSaveAt=m.saves+1;expected["stop"]="journal-update-stopped";break;
             case 6: expected["stop"]="canceled-or-deadline";break;
             case 7: m.loadFails=true;expected["stop"]="journal-unavailable";break;
-            case 8: m.readStep=90000;m.failReadAt=m.reads+2;expected["prewriteRead"]=1;expected["stop"]="canceled-or-deadline";break;
+            case 8: m.readStep=90000;m.failReadAt=m.reads+2;expected["stop"]="canceled-or-deadline";break;
             case 9: case 10: expected["stop"]="canceled-or-deadline";break;
             }
             auto ports=m.ports();
@@ -409,6 +798,101 @@ inline unsigned run() {
             Policy retry(m.ports());const auto recovered=retry.restore(180000,false);
             expect(recovered["ok"]==true&&recovered.at("restoreFailureStages")==zero,"successful retry does not carry previous failure counters");
         }
+    }
+    {
+        // Win5 2026-12-11: the restore prerequisite cannot find the original label.
+        namespace nw=ymcc::staticwake::native;
+        Memory m;auto original=device;
+        original["target"]={{"name","original label"},{"instanceId","USB\\original"}};
+        m.add(original,true);Policy scan(m.ports());
+        expect(scan.scan()["ok"]==true&&m.writes==1,"field restore starts with one owned device change");
+        nw::Inventory inventory;
+        auto ports=m.ports();const auto read=ports.read;
+        ports.read=[&](const Json& row,Json& value,std::string& error){
+            const auto& target=row.at("target");
+            if(!nw::confirmDeviceTarget(inventory,target.at("name").get<std::string>(),target.at("instanceId").get<std::string>(),error))return false;
+            return read(row,value,error);
+        };
+        Policy restore(ports);
+        for(const bool replacement:{false,true}) {
+            if(replacement){nw::Node other;other.id=L"USB\\replacement";other.labels.insert(L"original label");inventory.nodes={other};}
+            const auto result=restore.restore(180000,false);
+            const std::string reason=replacement?"device-instance-id-mismatch":"device-label-not-found";
+            expect(result["ok"]==false&&result["status"]["restorePending"]==1&&
+                result["status"]["lastError"]=="restore-read: "+reason&&result["restoreFailureStages"]["observeRead"]==1&&
+                m.writes==1&&m.disk["entries"][0]["owned"]==true,"missing or replacement device keeps restore debt without a write");
+            const auto saves=m.saves;
+            const auto persisted=m.disk;
+            Policy retry(ports);
+            const auto repeated=retry.restore(180000,false);
+            expect(repeated["ok"]==false&&repeated["restoreFailureStages"]["observeRead"]==1&&
+                repeated["status"]["restorePending"]==1&&m.saves==saves&&m.disk==persisted&&m.writes==1,
+                "unchanged missing device is checked again without rewriting the durable OFF journal");
+        }
+        inventory.nodes.front().id=L"USB\\original";
+        m.failSaveAt=m.saves+1;
+        Policy noCommit(ports);
+        const auto stopped=noCommit.restore(180000,false);
+        expect(stopped["ok"]==false&&stopped["restoreFailureStages"]["stop"]=="journal-update-stopped"&&
+            m.writes==1&&m.disk["entries"][0]["stage"]=="retry-pending",
+            "returning device cannot be written when restore preparation fails");
+        m.failSaveAt=0;
+        expect(restore.restore(180000,false)["ok"]==true&&m.writes==2&&m.current[device["key"]]==true,
+            "a later authorized restore writes the original baseline once after exact identity returns");
+        expect(restore.restore(180000,false)["ok"]==true&&m.writes==2,"settled device restore is idempotent");
+    }
+    {
+        Memory m;
+        const auto other=item("device\nreturning","devices",false);
+        m.add(device,true);m.add(other,true);
+        Policy scan(m.ports());
+        expect(scan.scan()["ok"]==true&&m.writes==2,"two independently owned devices start enabled");
+        auto ports=m.ports();const auto read=ports.read;
+        bool present=false;
+        ports.read=[&](const Json& row,Json& value,std::string& error){
+            if(!present||row["key"]==device["key"]){error="device-label-not-found";return false;}
+            return read(row,value,error);
+        };
+        Policy absent(ports);
+        expect(absent.restore(180000,false)["status"]["restorePending"]==2&&m.writes==2,
+            "two absent devices remain pending");
+        present=true;
+        Policy retry(ports);
+        const auto result=retry.restore(180000,false);
+        expect(result["ok"]==false&&result["status"]["restorePending"]==1&&
+            result["restoreFailureStages"]["observeRead"]==1&&m.writes==3&&
+            m.current.at(device["key"])==false&&m.current.at(other["key"])==true,
+            "one absent device preserves its own debt while its returning peer restores once");
+    }
+    for(const unsigned invalidRead:{1u,2u,3u}) {
+        Memory m;m.add(device,true);Policy apply(m.ports());
+        expect(apply.scan()["ok"]==true&&m.writes==1,"invalid restore sample starts with owned device");
+        auto ports=m.ports();const auto originalRead=ports.read;unsigned ordinal=0;
+        ports.read=[&](const Json& item,Json& value,std::string& error){
+            if(!originalRead(item,value,error))return false;
+            if(++ordinal==invalidRead)value=nullptr;
+            return true;
+        };
+        Policy off(ports);const auto failed=off.restore();
+        const auto* stage=invalidRead==1?"observeRead":invalidRead==2?"prewriteRead":"readback";
+        expect(failed["ok"]==false&&failed["status"]["restorePending"]==1&&m.disk["entries"][0]["owned"]==true,
+            "invalid restore sample must retain ownership");
+        expect(failed["restoreFailureStages"][stage]==1&&m.writes==(invalidRead==3?2u:1u),
+            "invalid restore sample is reported at its own read stage and grants no new write");
+        Policy retry(m.ports());expect(retry.restore()["ok"]==true&&m.writes==2&&m.current[device["key"]]==true,
+            "a later valid restore settles the recorded baseline without duplicate writes");
+    }
+    for(const bool readbackKnown:{true,false}) {
+        Memory m;m.add(device,true);Policy p(m.ports());
+        expect(p.scan()["ok"]==true&&m.writes==1,"restore acknowledgement fixture owns one device change");
+        m.failWriteCount=1;m.effectOnWriteFailure=true;
+        if(!readbackKnown)m.failReadAt=m.reads+3;
+        const auto restored=p.restore();
+        expect(m.writes==2&&m.current[device["key"]]==true&&restored["restoreFailureStages"]["write"]==1,
+            "restore failure counter survives a command that changed the device");
+        expect(restored["ok"]==readbackKnown&&restored["status"]["restorePending"]==(readbackKnown?0:1)&&
+            m.disk["entries"][0]["owned"]==!readbackKnown,
+            "failed restore command settles only when exact readback confirms baseline");
     }
     {
         Memory m;m.add(ac,2u);m.failWriteCount=1;m.effectOnWriteFailure=true;Policy p(m.ports());
@@ -431,8 +915,35 @@ inline unsigned run() {
         expect(m.writes==0&&m.disk["entries"][0]["owned"]==false,"prewrite race preserves external state and relinquishes claim");
     }
     {
+        Memory m;m.add(device,true);
+        auto ports=m.ports();const auto read=ports.read;
+        ports.read=[&](const Json& item,Json& value,std::string& error){
+            if(!read(item,value,error))return false;
+            if(m.reads==2)value=nullptr;
+            return true;
+        };
+        Policy p(ports);const auto scan=p.scan();
+        expect(scan["ok"]==false&&m.writes==0&&m.disk["entries"][0]["owned"]==true&&
+            scan["status"]["lastError"]=="prewrite-read: invalid-state",
+            "invalid prewrite state preserves durable ownership without writing");
+        Policy retry(m.ports());
+        expect(retry.restore()["ok"]==true&&m.writes==0&&m.current[device["key"]]==true,
+            "fresh OFF settles the uncertain prewrite state using the original baseline");
+    }
+    {
         Memory m;m.add(ac,2u);Policy p(m.ports());p.scan();m.raceReadAt=m.reads+2;m.raceValue=1u;
         p.restore();expect(m.writes==1&&m.current[ac["key"]]==1,"restore rechecks ownership after journal preparation");
+    }
+    for(const bool isDevice:{true,false}) {
+        const auto& target=isDevice?device:ac;
+        const Json baseline=isDevice?Json(true):Json(2u);
+        Memory m;m.add(target,baseline);Policy p(m.ports());
+        expect(p.scan()["ok"]==true&&m.writes==1,"prewrite baseline fixture owns one change");
+        m.raceReadAt=m.reads+2;m.raceValue=baseline;
+        const auto restored=p.restore();
+        expect(restored["ok"]==true&&restored["status"]["restorePending"]==0&&m.writes==1&&
+            restored["status"]["externalChanges"].empty()&&m.disk["entries"][0]["stage"]=="restored"&&
+            m.disk["entries"][0]["owned"]==false,"baseline observed at final restore read settles without an external conflict or write");
     }
     {
         Memory m;m.add(device,true);m.readStep=180000;Policy p(m.ports());const auto r=p.scan();
@@ -460,6 +971,18 @@ inline unsigned run() {
         expect(p.scan()["ok"]==false&&m.saves==0&&m.reads==0&&m.writes==0,"already canceled scan performs no port writes or reads");
     }
     {
+        Memory m;auto ports=m.ports();bool revoked=false,entered=false;
+        ports.canceled=[&]{return revoked;};
+        ports.persistScanProgress=[&](const Json& next,std::string& error){
+            const bool saved=ports.persist(next,error);
+            revoked=saved;return saved;
+        };
+        ports.collect=[&](Json&,Json&,Json&,std::string&){entered=true;return true;};
+        Policy p(ports);const auto result=p.scan();
+        expect(revoked&&result["ok"]==false&&m.disk["scanInProgress"]==true,"revoked scan keeps its durable interruption marker");
+        expect(!entered&&!m.reads&&!m.writes,"revocation during scan marker commit prevents collection");
+    }
+    {
         Memory m;m.add(device,true);bool canceled=false;auto ports=m.ports();ports.canceled=[&](){return canceled;};const auto persist=ports.persist;
         ports.persist=[&](const Json& j,std::string& e){const bool ok=persist(j,e);if(ok&&!j["entries"].empty()&&j["entries"][0]["stage"]=="prepared")canceled=true;return ok;};
         Policy p(ports);expect(p.scan()["ok"]==false&&m.writes==0&&m.reads==1,"cancellation after durable intent blocks prewrite read and write");
@@ -475,6 +998,33 @@ inline unsigned run() {
         expect(r["ok"]==false&&m.writes==1&&m.reads==2,"cancellation after mutation stops readback and further work");
         expect(m.disk["entries"][0]["stage"]=="prepared"&&r["status"]["restorePending"]==1,"cancellation retains uncertain side effect as recovery intent");
         Policy restarted(m.ports());expect(restarted.restore()["ok"]==true&&m.current[device["key"]]==true,"next authorized OFF restores canceled side effect");
+    }
+    {
+        Memory m;
+        m.add(device,true);
+        Policy initial(m.ports());
+        expect(initial.scan()["ok"]==true,"revoked restore fixture starts with an owned change");
+        bool canceled=false;
+        auto ports=m.ports();
+        const auto read=ports.read;
+        const auto readback=m.reads+3;
+        ports.canceled=[&] {return canceled;};
+        ports.read=[&](const Json& item,Json& value,std::string& error) {
+            const bool ok=read(item,value,error);
+            if(m.reads!=readback)return ok;
+            canceled=true;
+            error="operation-canceled";
+            return false;
+        };
+        Policy restore(ports);
+        const auto result=restore.restore();
+        expect(result["ok"]==false&&result["restoreFailureStages"]["stop"]=="canceled-or-deadline"&&
+            result["restoreFailureStages"]["readback"]==0&&result["status"]["lastError"]=="restore-canceled-or-deadline",
+            "revoked readback ends restore without charging a target readback failure");
+        expect(m.writes==2&&m.reads==readback&&m.disk["entries"][0]["stage"]=="restore-prepared"&&
+            result["status"]["restorePending"]==1,"revoked readback leaves uncertain restore debt intact");
+        Policy restarted(m.ports());
+        expect(restarted.restore()["ok"]==true&&m.writes==2,"fresh read settles already restored debt without a repeated write");
     }
     {
         Memory m;m.add(ac,static_cast<std::uint64_t>(~std::uint64_t{0}));Policy p(m.ports());
@@ -622,6 +1172,25 @@ inline unsigned run() {
     }
     // Same production circuit/cache consumed by explicit global-failure ports.
     // Slow loads advance the clock inside the loader, including >= original TTL.
+    {
+        Memory m;
+        m.add(item("shared","devices",false),false);
+        m.candidates.push_back(item("shared","software",software["expected"]));
+        auto malformed=item("second","software",software["expected"]);
+        malformed.erase("target");
+        m.candidates.push_back(malformed);
+        m.add(item("second","software",software["expected"]),Json::array());
+        m.candidates.push_back(item("second","software",software["expected"]));
+        m.failReadAt=2;
+        Policy p(m.snapshotPorts(true));const auto r=p.scan();
+        const auto& errors=m.disk["scanErrors"];
+        expect(!r.at("ok").get<bool>()&&m.reads==2&&m.writes==0&&errors.size()==4,
+               "invalid rows do not consume a key and duplicate rows never reach a read");
+        expect(errors[0]["error"]=="invalid-or-duplicate-candidate"&&errors[1]["error"]=="invalid-or-duplicate-candidate"&&
+               errors[3]["error"]=="invalid-or-duplicate-candidate","duplicate errors stay in candidate order across circuit stop");
+        expect(errors[2]["firstAffectedKey"]=="second"&&errors[2]["planned"]==2&&errors[2]["visited"]==1&&errors[2]["unvisited"]==1,
+               "distinct software coverage counts a key also held by a device");
+    }
     for(const unsigned delay:std::vector<unsigned>{0,999,1000,2500}) {
         Memory m;for(unsigned i=0;i<68;++i)m.add(item("slow"+std::to_string(i),"software",software["expected"]),Json::array());
         m.readStep=delay;m.failReadAt=1;Policy p(m.snapshotPorts(true));const auto r=p.scan();
@@ -714,7 +1283,7 @@ inline unsigned run() {
         auto ports=m.snapshotPorts(true);const auto observe=ports.observe;ports.canceled=[&](){return canceled;};
         ports.observe=[&](const Json& a,Json& b,std::string& e){const bool ok=observe(a,b,e);canceled=true;return ok;};
         Policy p(ports);const auto r=p.scan();
-        expect(r["ok"]==false&&m.writes==0&&m.softwareLoads==1&&m.disk["scanInProgress"]==true,"cancel after slow global failure stops further access and keeps incomplete marker");
+        expect(r["ok"]==false&&m.writes==0&&m.softwareLoads==1&&m.disk["scanInProgress"]==true&&r["status"]["lastError"]=="scan-canceled-or-deadline","cancel after slow global failure stops further access and keeps incomplete marker");
     }
     {
         Memory m;m.add(software,Json::array());m.failReadAt=1;m.readStep=180000;Policy p(m.snapshotPorts(true));const auto r=p.scan();
@@ -725,6 +1294,58 @@ inline unsigned run() {
 inline unsigned circuitEvidenceTests() {
     unsigned checks=0;
     const auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(std::string("STATIC_WAKE_CHECK_FAILED: ")+name);};
+    {
+        using ymcc::staticwake::native::parseOverrides;
+        std::unordered_set<std::string> callers;
+        std::string output="\r\n [PROCESS]\r\n",error;
+        for(unsigned i=0;i<1263;++i){
+            const auto name="game "+std::to_string(i)+".exe";
+            callers.insert("PROCESS\n"+name);
+            output+="  "+name+" SYSTEM DISPLAY AWAYMODE\t\r\n";
+        }
+        output+="[SERVICE]\n[DRIVER]";
+        std::map<std::string,Json> result;
+        unsigned checksMade=0;
+        const auto allowed=[&](std::string&){++checksMade;return true;};
+        expect(parseOverrides(output,result,error,&callers,allowed)&&result.size()==callers.size()&&
+            result.at("PROCESS\ngame 1262.exe")==Json::array({"AWAYMODE","DISPLAY","SYSTEM"}),
+            "full override snapshot keeps all names and normalized flags");
+        const auto completeChecks=checksMade;
+        expect(completeChecks==41,"1267 raw lines use bounded checks and a final commit check");
+        for(unsigned stopAt:{1u,2u,completeChecks}){
+            checksMade=0;result.clear();
+            const auto current=[&](std::string& why){
+                if(++checksMade<stopAt)return true;
+                why="operation-canceled";return false;
+            };
+            expect(!parseOverrides(output,result,error,&callers,current)&&error=="operation-canceled"&&
+                checksMade==stopAt&&result.empty(),"canceled parser cannot commit partial software targets");
+        }
+        checksMade=0;
+        expect(!parseOverrides(output+"\n[DRIVER]",result,error,&callers,allowed)&&
+               error=="override-sections-unsupported-or-duplicate"&&result.empty(),
+               "late invalid override section cannot publish a prefix");
+        expect(!parseOverrides("[PROCESS]\nunknown SYSTEM\n[SERVICE]\n[DRIVER]",result,error,&callers,allowed)&&
+               error=="override-name-evidence-ambiguous-or-mismatched"&&result.empty(),
+               "CLI callers still require independent name evidence");
+        callers={"PROCESS\nmixed case.exe","SERVICE\nagent system","DRIVER\n驱动abc"};
+        const std::string mixed="[PROCESS]\nMiXeD Case.EXE  SYSTEM\tDISPLAY AWAYMODE\n"
+                                "[SERVICE]\nAgent SYSTEM DISPLAY\n[DRIVER]\n驱动ABC SYSTEM";
+        expect(parseOverrides(mixed,result,error,&callers,allowed)&&result.size()==3&&
+            result.at("PROCESS\nmixed case.exe")==Json::array({"AWAYMODE","DISPLAY","SYSTEM"})&&
+            result.at("SERVICE\nagent system")==Json::array({"DISPLAY"})&&
+            result.at("DRIVER\n驱动abc")==Json::array({"SYSTEM"}),
+            "mixed-case aliases and Unicode preserve flag-like suffixes in confirmed names");
+        const auto previous=result;
+        callers.insert("SERVICE\nagent");
+        expect(!parseOverrides(mixed,result,error,&callers,allowed)&&
+            error=="override-name-evidence-ambiguous-or-mismatched"&&result==previous,
+            "two legal prefix lengths must reject the whole snapshot without replacing prior results");
+        callers={"PROCESS\nmixed.exe"};
+        expect(!parseOverrides("[PROCESS]\nMixed.exe SYSTEM\nMIXED.EXE DISPLAY\n[SERVICE]\n[DRIVER]",
+            result,error,&callers,allowed)&&error=="override-name-evidence-ambiguous-or-mismatched"&&result==previous,
+            "case-equivalent duplicates cannot overwrite the first caller");
+    }
     // Same compiled consumer: evidence counts loader invocations, including
     // caller validation, never powercfg child processes or verified coverage.
     {
@@ -769,6 +1390,17 @@ inline unsigned circuitEvidenceTests() {
         freshExpected["loadAttempts"]=2;freshExpected["stoppedOnGlobalFailure"]=true;freshExpected["firstFailure"]="operation-two-global-failure";
         expect(circuit.evidence()==freshExpected&&stopped["firstFailure"]=="operation-one-global-failure"&&initial==empty,
             "new operation evidence is isolated while earlier evidence snapshots retain original identity");
+        for(const auto* reason:{"operation-canceled","operation-deadline-180s"}){
+            circuit.reset();
+            const auto stop=[&](std::string& why){why=reason;return false;};
+            expect(!circuit.query(stop,error)&&error==reason,"retired snapshot must stop immediately");
+            const auto retired=circuit.evidence();
+            expect(retired.at("loadAttempts")==1&&retired.at("stoppedOnGlobalFailure")==false&&
+                   !retired.contains("firstFailure")&&retired.at("operationStop")==reason,
+                   "retirement was recorded as a global software snapshot failure");
+            expect(!circuit.query(success,error)&&error==reason&&loads==5&&circuit.evidence()==retired,
+                   "retired operation launched a second snapshot");
+        }
     }
     return checks;
 }
@@ -778,23 +1410,52 @@ namespace native_run_evidence_fixture {
 static Memory* operationMemory=nullptr;
 static bool allowMachine=true;
 static DWORD machineWait=0;
+static bool simulateMachineContention=false;
 static std::timed_mutex inProcess;
 static ULONGLONG runTick(){return operationMemory->tick;}
 struct MachineLock {
     bool acquired=false;
-    explicit MachineLock(DWORD wait):acquired(allowMachine){machineWait=wait;}
+    DWORD wait(DWORD waitMs){
+        machineWait=waitMs;
+        if(simulateMachineContention){operationMemory->tick+=waitMs;return WAIT_TIMEOUT;}
+        acquired=allowMachine;
+        return acquired?WAIT_OBJECT_0:WAIT_FAILED;
+    }
 };
+struct SwScanJournal {};
 struct Native {
+    SwScanJournal* scanJournal=nullptr;
     ymcc::staticwake::CollectionReadPace collectionReadPace;
     Memory& memory;
     ymcc::staticwake::SoftwareSnapshotCircuit& softwareCircuit;
     std::uint64_t deadline;
     std::function<bool()> canceled;
+    HANDLE revocationEvent=nullptr;
     Native():memory(*operationMemory),softwareCircuit(memory.softwareCircuit),deadline(memory.tick+180000){}
     ymcc::staticwake::Ports ports(){auto p=memory.snapshotPorts(true);p.canceled=canceled;return p;}
+    bool time(std::string& error) const {
+        if(canceled&&canceled()){error="operation-canceled";return false;}
+        if(memory.tick<deadline)return true;
+        error="operation-deadline-180s";
+        return false;
+    }
     Json operationWorkTiming() const {return {{"fixture",true}};}
 };
 #define GetTickCount64 runTick
+struct SnapshotTimingProbe {
+    bool failCommand=false;
+    bool overrideCallerNames(std::unordered_set<std::string>&,std::string&){operationMemory->tick+=2;return true;}
+    bool command(std::initializer_list<const wchar_t*>,std::string&,std::string&){operationMemory->tick+=7;return !failCommand;}
+    bool time(std::string&) const {return true;}
+    template<class Check> bool parseOverrides(const std::string&,std::map<std::string,Json>&,std::string&,
+                                             std::unordered_set<std::string>*,Check){
+        operationMemory->tick+=3;return true;
+    }
+#include "static_wake_timing_binding.inc"
+};
+// The operation timing fixture has no filesystem wake-list backup.
+static bool exportWakeList(const Json&){return true;}
+static std::size_t preferWakeList(Json&){return 0;}
 #include "static_wake_run_binding.inc"
 #undef GetTickCount64
 inline unsigned tests() {
@@ -802,6 +1463,28 @@ inline unsigned tests() {
     const auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(std::string("STATIC_WAKE_CHECK_FAILED: ")+name);};
     const auto software=item("native-evidence-a","software",Json::array({"AWAYMODE","DISPLAY","SYSTEM"}));
     const auto second=item("native-evidence-b","software",software["expected"]);
+    {
+        Memory m;operationMemory=&m;SnapshotTimingProbe probe;
+        std::map<std::string,Json> values;std::string error;
+        expect(probe.overrides(values,error,true),"planning snapshot succeeds");
+        probe.failCommand=true;
+        expect(!probe.overrides(values,error,false),"strict snapshot command fails");
+        const auto snapshot=probe.operationWorkTiming().at("softwareSnapshot");
+        expect(snapshot.at("calls")==2&&snapshot.at("elapsedMs")==21,"failed command still counts once");
+        expect(snapshot.at("byPurpose").at("planning")==Json{{"calls",1},{"elapsedMs",12}}&&
+               snapshot.at("byPurpose").at("strict")==Json{{"calls",1},{"elapsedMs",9}},"snapshot purpose partition");
+        expect(snapshot.at("phases").at("command").at("elapsedMs")==14&&
+               snapshot.at("phases").at("parse").at("calls")==1,"failed command does not parse");
+    }
+    {
+        Memory m;operationMemory=&m;allowMachine=false;simulateMachineContention=true;
+        const auto revokeAt=m.tick+50;
+        const auto result=run(true,[&](){return m.tick>=revokeAt;});
+        simulateMachineContention=false;allowMachine=true;
+        expect(result["ok"]==false&&result["status"]["lastError"]=="operation-canceled"&&
+            m.tick==revokeAt&&m.softwareLoads==0&&m.writes==0&&m.saves==0,
+            "restore stops waiting for the machine lock when its power scope is revoked");
+    }
     {
         Memory m;m.add(software,software["expected"]);m.add(second,second["expected"]);m.readStep=4;
         operationMemory=&m;allowMachine=true;const auto result=run(false,[](){return false;});const auto evidence=result["operationEvidence"];
@@ -857,7 +1540,7 @@ inline unsigned tests() {
         const auto restored=run(true,[](){return false;});const auto evidence=restored["operationEvidence"];
         expect(restored["ok"]==true&&evidence["action"]=="restore"&&evidence["softwareSnapshot"]["loadAttempts"]==m.softwareLoads-priorLoads&&
             m.softwareLoads-priorLoads==3&&evidence["softwareSnapshot"]["stoppedOnGlobalFailure"]==false&&
-            !evidence["softwareSnapshot"].contains("firstFailure")&&machineWait==5000&&priorReceipt==applied["operationEvidence"],
+            !evidence["softwareSnapshot"].contains("firstFailure")&&machineWait==50&&priorReceipt==applied["operationEvidence"],
             "exact native restore resets per-operation load evidence and cannot leak previous operation error");
         expect(m.writes==priorWrites+1&&m.current[software["key"]].empty()&&m.current[second["key"]]==Json::array({"SYSTEM"})&&
             m.disk["enabled"]==false&&restored["status"]["restorePending"]==0,

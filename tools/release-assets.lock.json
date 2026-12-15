@@ -104,14 +104,14 @@
       "releasePath": "pawnio/YeManTdpCtl.exe",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/YeManTdpCtl.exe",
       "fallbackPath": "PowerControl/pawnio/YeManTdpCtl.exe",
-      "sha256": "8AE746D8576A6A96218E1D1B1384E5FFAC3E7FBCA314D1E4538B92CD391CC784"
+      "sha256": "f249dea763bf5107bc3b93f2c9086fe97e940cd8244b68a1afbe45aeaa5fe170"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/base_library.zip",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/base_library.zip",
       "fallbackPath": "PowerControl/pawnio/_internal/base_library.zip",
-      "sha256": "1DF23C5685B73C878244E5FB80197686DAE6799D99BE916746C7E9605CD720A7"
+      "sha256": "4090943bc11b16e796a4a4b65e33a6f28005d1fce4f786fb2e3bd6ed3cf74cee"
     },
     {
       "component": "PawnIO",
@@ -237,21 +237,21 @@
       "releasePath": "RTSS-Overlays/YeManOBS-JJ-1.ovl",
       "assetPath": "Original/RTSS-Overlays/YeManOBS-JJ-1.ovl",
       "fallbackPath": "PowerControl/RTSS-Overlays/YeManOBS-JJ-1.ovl",
-      "sha256": "33C32A66C4641B061CDA22B8FE1794D2BD590AFB13807AC4379D3517251CDC2F"
+      "sha256": "9BB2069DD0A65E008DC79BF2CA922838B062A1E10F82E398C7AF4FE9295254A1"
     },
     {
       "component": "RTSS-Overlays",
       "releasePath": "RTSS-Overlays/YeManOBS-L-1.ovl",
       "assetPath": "Original/RTSS-Overlays/YeManOBS-L-1.ovl",
       "fallbackPath": "PowerControl/RTSS-Overlays/YeManOBS-L-1.ovl",
-      "sha256": "C2B2A3F7A829A4F2E11C37B2979E5A6B0E4BDE23C5A2A8D6F1D285021A625648"
+      "sha256": "F8CB83C29FFC68195F05C95FA66DEB5C8E6FA35A6CB491378B7E42CC337F3251"
     },
     {
       "component": "RTSS-Overlays",
       "releasePath": "RTSS-Overlays/YeManOBS-W-1.ovl",
       "assetPath": "Original/RTSS-Overlays/YeManOBS-W-1.ovl",
       "fallbackPath": "PowerControl/RTSS-Overlays/YeManOBS-W-1.ovl",
-      "sha256": "9DE2286285DA758D4186228F6DED8F066E21122B905A146D9EC1FCDD99C83904"
+      "sha256": "A8FBD81E49B13514D3FFD95653DDCE6A7B5D9DC0E90DA5B4EF48E9539B5A21FD"
     }
   ]
 }

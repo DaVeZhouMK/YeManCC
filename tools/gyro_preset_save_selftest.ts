@@ -42,11 +42,48 @@ await test('a rebase uses the exact originating permit and cannot write after it
   let live=true;const seen:unknown[]=[];
   const permit={wire:{powerScope:[3,2,10] as [number,number,number],powerPublicationRevision:10},current:()=>live};
   const run=saveGyroEditorPatch(editor(),{},()=>true,{
+   confirmPower:async()=>true,
    read:async()=>{live=!retire;return editor(2);},
    save:async(_e,_p,_current,submitted)=>{seen.push(submitted);return seen.length===1?conflict(2):ok(3);}
   },permit);
   if(retire)await assert.rejects(run,/编辑对象已变化/);else assert.equal((await run).result.ok,true);
   assert.equal(seen.length,retire?1:2);assert.ok(seen.every(item=>item===permit));
+ }
+});
+await test('a stale power receipt cannot confirm a save or start a conflict retry',async()=>{
+ const permit={wire:{powerScope:[3,2,10] as [number,number,number],powerPublicationRevision:10},current:()=>true};
+ for(const receipt of [ok(2),conflict(2)]){
+  let reads=0,writes=0,confirmations=0;
+  await assert.rejects(saveGyroEditorPatch(editor(),{},()=>true,{
+   read:async()=>{reads++;return editor(2);},
+   save:async()=>{writes++;return receipt;},
+   confirmPower:async submitted=>{confirmations++;assert.deepEqual(submitted.wire,permit.wire);return false;},
+  },permit),/电源状态/);
+  assert.deepEqual([reads,writes,confirmations],[0,1,1]);
+ }
+});
+await test('power must still be confirmed after the conflict read and the retry receipt',async()=>{
+ const permit={wire:{powerScope:[3,2,10] as [number,number,number],powerPublicationRevision:10},current:()=>true};
+ for(const refusal of [2,3]){
+  let confirmations=0;
+  const calls:string[]=[];
+  await assert.rejects(saveGyroEditorPatch(editor(),{},()=>true,{
+   read:async()=>{calls.push('read');return editor(2);},
+   save:async(current,_patch,_current,submitted)=>{
+    assert.equal(submitted,permit);
+    const revision=current.input.revision;
+    calls.push(`save:${revision}`);
+    return revision===1?conflict(2):ok(3);
+   },
+   confirmPower:async submitted=>{
+    assert.equal(submitted.wire,permit.wire);
+    calls.push(`confirm:${++confirmations}`);
+    return confirmations!==refusal;
+   },
+  },permit),/电源状态/);
+  const expected=['save:1','confirm:1','read','confirm:2'];
+  if(refusal===3)expected.push('save:2','confirm:3');
+  assert.deepEqual(calls,expected);
  }
 });
 console.log(`Gyro preset save selftest: ${checks}/${checks} passed`);

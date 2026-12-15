@@ -90,11 +90,14 @@ public:
         }
         return remainingEnergy(lastReading_.capacityValid ? lastReading_.capacityMwh : -1, full, percent);
     }
-    Power sample(std::uint64_t tick, bool acKnown, bool ac) {
+private:
+    template<bool telemetry>
+    Power sampleImpl(std::uint64_t tick, bool acKnown, bool ac) {
         lastReading_ = {};
+        if constexpr (!telemetry) energy_.reset();
         sourceAc_ = -1; charging_ = discharging_ = false;
         if (devices_.empty() && !discover(tick)) return {};
-        std::array<BatteryReading, 16> readings{};
+        std::array<BatteryReading, telemetry ? 16 : 0> readings{};
         bool online = false, charging = false, discharging = false;
         bool positiveRate = false, negativeRate = false;
         for (std::size_t i = 0; i < devices_.size(); ++i) {
@@ -103,16 +106,18 @@ public:
             if (!query(devices_[i].handle, IOCTL_BATTERY_QUERY_STATUS, &request, sizeof(request), &status, sizeof(status))) {
                 closeHandles(); lastProbe_ = tick; probed_ = true; return {};
             }
-            readings[i] = {devices_[i].absolute,
+            const auto watts = status.Rate == BATTERY_UNKNOWN_RATE ? std::numeric_limits<double>::quiet_NaN()
+                : static_cast<double>(status.Rate) / 1000.0;
+            const bool packCharging = (status.PowerState & BATTERY_CHARGING) != 0;
+            const bool packDischarging = (status.PowerState & BATTERY_DISCHARGING) != 0;
+            if constexpr (telemetry) readings[i] = {devices_[i].absolute,
                 status.Capacity == BATTERY_UNKNOWN_CAPACITY ? -1 : static_cast<double>(status.Capacity),
-                status.Rate == BATTERY_UNKNOWN_RATE ? std::numeric_limits<double>::quiet_NaN() : static_cast<double>(status.Rate) / 1000.0,
-                (status.PowerState & BATTERY_CHARGING) != 0, (status.PowerState & BATTERY_DISCHARGING) != 0};
-            const auto& r = readings[i];
+                watts, packCharging, packDischarging};
             online = online || (status.PowerState & BATTERY_POWER_ON_LINE) != 0;
-            charging = charging || r.charging;
-            discharging = discharging || r.discharging;
+            charging = charging || packCharging;
+            discharging = discharging || packDischarging;
             // Relative Rate units and rejected/missing rates cannot prove source direction.
-            const auto rate = r.absoluteCapacity ? measured(r.watts, "windows-rate") : Power{};
+            const auto rate = devices_[i].absolute ? measured(watts, "windows-rate") : Power{};
             positiveRate = positiveRate || (rate.valid && rate.watts > 0);
             negativeRate = negativeRate || (rate.valid && rate.watts < 0);
         }
@@ -122,13 +127,18 @@ public:
         // stay unknown. Estimates, zero and absent rates never establish DC.
         if (online) sourceAc_ = 1;
         else if (!charging && !positiveRate && (discharging || negativeRate)) sourceAc_ = 0;
-        if (sourceAc_ != -1) { acKnown = true; ac = sourceAc_ == 1; }
-        const auto reading = combine(readings.data(), devices_.size(), acKnown, ac);
-        if (!reading.valid) { energy_.reset(); return {}; }
-        lastReading_ = reading;
-        if (reading.power.valid) { energy_.reset(); return reading.power; }
-        return energy_.update({tick, identity_, reading.capacityMwh, reading.capacityValid,
-                               acKnown, ac, reading.charging, reading.discharging});
+        if constexpr (telemetry) {
+            if (sourceAc_ != -1) { acKnown = true; ac = sourceAc_ == 1; }
+            const auto reading = combine(readings.data(), devices_.size(), acKnown, ac);
+            if (!reading.valid) { energy_.reset(); return {}; }
+            lastReading_ = reading;
+            if (reading.power.valid) { energy_.reset(); return reading.power; }
+            return energy_.update({tick, identity_, reading.capacityMwh, reading.capacityValid,
+                                   acKnown, ac, reading.charging, reading.discharging});
+        } else return {};
     }
+public:
+    Power sample(std::uint64_t tick, bool acKnown, bool ac) { return sampleImpl<true>(tick, acKnown, ac); }
+    int sampleSource(std::uint64_t tick) { (void)sampleImpl<false>(tick, false, false); return sourceAc_; }
 };
 } // namespace ymcc::monitorbattery

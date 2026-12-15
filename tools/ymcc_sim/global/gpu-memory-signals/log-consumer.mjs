@@ -4,8 +4,10 @@
  * No archived value selects code, a path, a command or a setting operation. */
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {createRequire} from 'node:module';import {fileURLToPath} from 'node:url';import {spawnSync} from 'node:child_process';
 import {freshFanEvidenceDir} from '../fan-api-log-consumer/evidence-dir.mjs';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
+import {gunzipSync} from 'node:zlib';
 const here=path.dirname(fileURLToPath(import.meta.url)),defaultRepo=path.resolve(here,'../../../..'),sha=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
-const tempRoot=path.resolve('G:/YeManCC-Work/Temp');
+const maxEvents=20000;
 function freshGpuWorkDir(raw,repoRoot){
  const dir=freshFanEvidenceDir(raw),relative=path.relative(repoRoot,dir);
  if(!relative||(!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative)))throw Error('WORK_MUST_BE_OUTSIDE_REPOSITORY');
@@ -14,6 +16,7 @@ function freshGpuWorkDir(raw,repoRoot){
 const providers=new Set(['intel-gmm','rog-apu','rog-vram']),verification=new Set(['none','pending_restart','verified','default_read','unconfirmed','driver_changed','not_effective']),optionId=v=>typeof v==='string'&&/^(?:auto|mib:[1-9][0-9]{0,6})$/.test(v),uint=v=>Number.isSafeInteger(v)&&v>=0&&v<=0xffffffff;
 function sanitize(event,index){
  if(!event||event.domain!=='performance'||event.event!=='machine-capability'||event.capability!=='gpu.dedicatedMemory')throw Error('UNSUPPORTED_GPU_SIGNAL');
+ if(typeof event.id==='string'&&event.id.length>80)throw Error('INVALID_GPU_SIGNAL_ID');
  const result={id:typeof event.id==='string'&&/^(?:member-\d{4}:\d+|fixture-\d+)$/.test(event.id)?event.id:`fixture-${index}`,domain:'performance',event:'machine-capability',capability:'gpu.dedicatedMemory'};
  for(const key of ['ok','available','capacityRead'])if(Object.hasOwn(event,key)){if(typeof event[key]!=='boolean')throw Error('INVALID_GPU_SIGNAL_FIELD');result[key]=event[key];}
  for(const[key,allowed]of [['provider',providers],['verification',verification],['status',new Set(['available','unconfirmed'])]])if(Object.hasOwn(event,key)){if(typeof event[key]!=='string'||!allowed.has(event[key]))throw Error('INVALID_GPU_SIGNAL_FIELD');result[key]=event[key];}
@@ -24,11 +27,12 @@ function sanitize(event,index){
 }
 export async function replayGpuMemorySignals({repoRoot=defaultRepo,events=[],sourceArchive=null,workDir}={}){
  const result={schemaVersion:1,kind:'gpu-memory-log-signal-consumption',status:'BLOCKED',sourceArchive:sourceArchive&&/^[a-f0-9]{64}$/i.test(sourceArchive.sha256??'')?{sha256:sourceArchive.sha256,stable:sourceArchive.stable===true}:null,evidence:[],sourceHashes:[],sourceChanges:[],diagnostics:[],remainingGaps:['Capability logs do not contain original response binding/fence. Presentation uses explicit inert fields; no hardware binding, save operation, native dispatch or physical effect is accepted.'],claims:{hardwareValidated:false,operatingSystemSleepPerformed:false,installedApplicationMutated:false,fullProductAcceptance:false,exactEventTimelineReplayed:false},summary:{}};
- let dir,ownedCreated=false;try{
-  if(!Array.isArray(events)||!events.length||events.length>20000)throw Error('BOUNDED_GPU_EVENTS_REQUIRED');const filtered=events.map(sanitize);
+ let dir,scratch,ownedCreated=false;try{
+  if(!Array.isArray(events)||!events.length||events.length>maxEvents)throw Error('BOUNDED_GPU_EVENTS_REQUIRED');const filtered=events.map(sanitize);
   const root=fs.realpathSync(repoRoot);
   if(workDir!==undefined){dir=freshGpuWorkDir(workDir,root);fs.mkdirSync(dir);ownedCreated=true;}
-  const temp=dir??tempRoot;
+  if(!dir)scratch=createFixtureCaseScratch();
+  const temp=dir??scratch.root;
   if(!fs.lstatSync(temp).isDirectory()||path.relative(temp,fs.realpathSync.native(temp)))throw Error('PLAIN_GPU_TEMP_REQUIRED');
   const req=createRequire(path.join(root,'package.json')),esbuild=req('esbuild'),actual=new Map();
   const entry=path.join(root,'tools/ymcc_sim/global/gpu-memory-signals/log-fixture.ts'),bundle=dir&&path.join(dir,'consumer.mjs');
@@ -40,13 +44,26 @@ export async function replayGpuMemorySignals({repoRoot=defaultRepo,events=[],sou
   if(dir){fs.writeFileSync(bundle,code,{flag:'wx'});fs.writeFileSync(inputFile,input,{flag:'wx'});fs.writeFileSync(path.join(dir,'metafile.json'),JSON.stringify(compiled.metafile,null,2),{flag:'wx'});}
   result.sourceHashes=[...actual].map(([path,sha256])=>({path,sha256}));result.sourceHashes.push({path:'tools/ymcc_sim/global/gpu-memory-signals/log-consumer.mjs',sha256:sha(path.join(root,'tools/ymcc_sim/global/gpu-memory-signals/log-consumer.mjs'))});
   const args=dir?[bundle,inputFile,outputFile]:['--input-type=module','-'];
-  const run=spawnSync(process.execPath,args,{cwd:temp,input:dir?undefined:`globalThis.__ymccGpuFixtureInput=${JSON.stringify(input)};\n${code}`,windowsHide:true,encoding:'utf8',timeout:15000,maxBuffer:1024*1024,env:{...Object.fromEntries(['SystemRoot','WINDIR','PATH','PATHEXT','USERPROFILE'].filter(k=>process.env[k]).map(k=>[k,process.env[k]])),TEMP:temp,TMP:temp,TMPDIR:temp,NODE_DISABLE_COMPILE_CACHE:'1'}});
+  // The response echoes the reviewed input once, plus bounded per-read metadata.
+  const maxOutputLength=Buffer.byteLength(input)+2048*filtered.length+8192;
+  const maxBuffer=dir?1024*1024:Math.min(maxOutputLength+65536,32*1024*1024);
+  const run=spawnSync(process.execPath,args,{cwd:temp,input:dir?undefined:`globalThis.__ymccGpuFixtureInput=${JSON.stringify(input)};\n${code}`,windowsHide:true,timeout:15000,maxBuffer,env:{...Object.fromEntries(['SystemRoot','WINDIR','PATH','PATHEXT','USERPROFILE'].filter(k=>process.env[k]).map(k=>[k,process.env[k]])),TEMP:temp,TMP:temp,TMPDIR:temp,NODE_DISABLE_COMPILE_CACHE:'1'}});
   if(dir){fs.writeFileSync(path.join(dir,'consumer.stdout.log'),run.stdout??'',{flag:'wx'});fs.writeFileSync(path.join(dir,'consumer.stderr.log'),run.stderr??'',{flag:'wx'});}
   result.process={exitCode:run.status,timedOut:run.error?.code==='ETIMEDOUT',error:run.error?.code??null};
-  if(run.status!==0||run.error)throw Error('GPU_LOG_CONSUMER_FAILED');const worker=JSON.parse(dir?fs.readFileSync(outputFile,'utf8'):run.stdout);if(worker.status!=='PASS'||worker.rows.length!==filtered.length)throw Error('GPU_LOG_RECEIPT_INVALID');
+  if(run.status!==0||run.error)throw Error('GPU_LOG_CONSUMER_FAILED');
+  let worker;
+  try{
+   if(dir&&fs.statSync(outputFile).size>maxOutputLength)throw Error('GPU_LOG_RECEIPT_TOO_LARGE');
+   const bytes=dir?fs.readFileSync(outputFile):gunzipSync(run.stdout,{maxOutputLength});
+   worker=JSON.parse(bytes.toString('utf8'));
+   if(worker.status!=='PASS'||worker.rows.length!==filtered.length||worker.requests.length!==filtered.length||
+      worker.rows.some((row,i)=>row.eventId!==filtered[i].id||row.status!=='PASS'||row.feedback.bindingVerified!==false)||
+      worker.requests.some(r=>r.cmd!=='gpu.dedicatedMemory.get'))throw Error('GPU_LOG_RECEIPT_MISMATCH');
+  }catch{throw Error('GPU_LOG_RECEIPT_INVALID');}
   result.evidence=worker.rows.map(row=>({eventId:row.eventId,input:row.input,consumer:row.consumer,state:row.state,feedback:row.feedback}));result.executedProductModules=worker.executedProductModules;result.ioAttempts=worker.attempts;result.sourceChanges=result.sourceHashes.filter(row=>sha(path.join(root,row.path))!==row.sha256);if(result.sourceChanges.length)throw Error('SOURCE_CHANGED_DURING_RUN');
   result.status='INCOMPLETE';result.diagnostics.push({code:'ARCHIVE_BINDING_NOT_PRESENT',stage:'binding',status:'INCOMPLETE'});result.summary={events:filtered.length,actualMemoryReads:worker.requests.length,parsedPresentation:worker.rows.filter(r=>r.state.parsed).length,rejectedPresentation:worker.rows.filter(r=>!r.state.parsed).length,physicalReceipts:0};
- }catch(error){result.status=error.message==='GPU_LOG_CONSUMER_FAILED'||error.message==='SOURCE_CHANGED_DURING_RUN'?'FAIL':'BLOCKED';result.diagnostics.push({code:/^[A-Z_]{1,80}$/.test(error.message)?error.message:'GPU_LOG_SOURCE_OR_EXECUTION_UNAVAILABLE',stage:'execution',status:result.status});}
+ }catch(error){result.status=['GPU_LOG_CONSUMER_FAILED','GPU_LOG_RECEIPT_INVALID','SOURCE_CHANGED_DURING_RUN'].includes(error.message)?'FAIL':'BLOCKED';result.diagnostics.push({code:/^[A-Z_]{1,80}$/.test(error.message)?error.message:'GPU_LOG_SOURCE_OR_EXECUTION_UNAVAILABLE',stage:'execution',status:result.status});}
+ finally{scratch?.remove();}
  if(ownedCreated&&dir&&fs.existsSync(dir))fs.writeFileSync(path.join(dir,'result.json'),JSON.stringify(result,null,2),{flag:'wx'});return result;
 }
 export async function runGpuLogRegressions({repoRoot=defaultRepo,workDir}={}){

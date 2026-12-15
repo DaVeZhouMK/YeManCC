@@ -17,6 +17,7 @@ using json = nlohmann::json;
 struct EventData {
     std::map<std::string, std::string> values;
     std::set<std::string> duplicates;
+    bool truncated = false;
 };
 inline bool space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
 inline std::string_view trim(std::string_view v) {
@@ -36,10 +37,10 @@ inline EventData readEventData(const std::string& xml) {
     std::size_t pos = begin + 1;
     while ((pos = xml.find("<Data", pos)) != std::string::npos && pos < end) {
         const auto tagEnd = xml.find('>', pos + 5);
-        if (tagEnd == std::string::npos || tagEnd >= end) break;
+        if (tagEnd == std::string::npos || tagEnd >= end) { result.truncated = true; break; }
         const bool empty = xml[tagEnd - 1] == '/';
         const auto valueEnd = empty ? tagEnd : xml.find("</Data>", tagEnd + 1);
-        if (valueEnd == std::string::npos || valueEnd >= end) break;
+        if (valueEnd == std::string::npos || valueEnd >= end) { result.truncated = true; break; }
         const auto namePos = xml.find("Name", pos + 5);
         if (space(xml[pos + 5]) && namePos != std::string::npos && namePos < tagEnd && space(xml[namePos - 1])) {
             std::size_t cursor = namePos + 4;
@@ -77,10 +78,15 @@ enum class ClassicResume107 { Unknown, S3, S4 };
 inline ClassicResume107 reportedClassicResume107(const std::string& xml) noexcept {
     try {
         const auto data = readEventData(xml);
-        if (data.duplicates.count("TargetState") || data.duplicates.count("EffectiveState")) return ClassicResume107::Unknown;
+        // A partial record cannot establish that the legacy field was absent.
+        if (data.truncated) return ClassicResume107::Unknown;
+        if (data.duplicates.count("TargetState") || data.duplicates.count("EffectiveState") ||
+            data.duplicates.count("WakeFromState")) return ClassicResume107::Unknown;
         const auto target = data.values.find("TargetState");
         if (target == data.values.end()) return ClassicResume107::Unknown;
         const auto wanted = unsignedValue(target->second);
+        const auto wake = data.values.find("WakeFromState");
+        if (wake != data.values.end() && unsignedValue(wake->second) != wanted) return ClassicResume107::Unknown;
         const auto effective = data.values.find("EffectiveState");
         const auto actual = effective == data.values.end() ? std::nullopt : unsignedValue(effective->second);
         if (wanted == 5 && (effective == data.values.end() || actual == 5)) return ClassicResume107::S4;
@@ -193,6 +199,26 @@ inline std::optional<bool> sessionInProgressOnExit(const json& evidence) noexcep
     if (continuing == values->end() || !continuing->is_boolean()) return std::nullopt;
     return continuing->get<bool>();
 }
+inline bool noPositiveDrips(const json& evidence) {
+    const auto& raw=evidence.at("raw");
+    const auto& values=evidence.at("values");
+    for (const auto* name : {"HwDripsResidencyInUs", "DripsResidencyInUs", "DripsTransitions",
+                            "FirstDripsEntryInUs", "ResiliencyDripsTimeInUs", "ResiliencyHwDripsTimeInUs",
+                            "ScreenOffSwDripsResidencyInUs", "ScreenOffHwDripsResidencyInUs",
+                            "SleepSwDripsResidencyInUs", "SleepHwDripsResidencyInUs"}) {
+        if (!raw.contains(name)) continue;
+        const auto value=values.find(name);
+        if (value==values.end() || !value->is_number_unsigned() || value->get<std::uint64_t>()!=0)
+            return false;
+    }
+    return true;
+}
+inline bool reportedPowerSource(const json& evidence,bool ac) noexcept {
+    const auto values=evidence.find("values");
+    if(values==evidence.end()||!values->is_object())return false;
+    const auto source=values->find("PowerStateAc");
+    return source!=values->end()&&source->is_boolean()&&source->get<bool>()==ac;
+}
 struct ScreenOffWithoutSleep { std::uint64_t totalUs=0,screenOffUs=0; };
 inline ScreenOffWithoutSleep longScreenOffWithoutSleep(const json& evidence,std::uint64_t minimumUs,
                                                      bool continuingAcSegment=false) {
@@ -211,19 +237,30 @@ inline ScreenOffWithoutSleep longScreenOffWithoutSleep(const json& evidence,std:
     const auto sleep=number("SleepDurationInUs"),total=number("DurationInUs"),off=number("ScreenOffDurationInUs");
     if(entered==values.end()||*entered!=false||sleep!=0||!total||!off||
        *off<minimumUs||*off>*total||*total-*off>5000000)return {};
+    if (!continuingAcSegment && !noPositiveDrips(evidence)) return {};
     return {*total,*off};
 }
-// The short/long display-only admission is stricter than diagnostics. No
-// inferred zero or contradictory DRIPS accounting may classify a resume away.
+// A display-only exit uses the same closed-session accounting, without a long-session threshold.
 inline ScreenOffWithoutSleep confirmedIdleDisplayWithoutSleep(const json& evidence) {
-    const auto off=longScreenOffWithoutSleep(evidence,1);
-    if(!off.totalUs)return {};
-    const auto& values=evidence.at("values");
-    for(const auto* name:{"HwDripsResidencyInUs","DripsResidencyInUs"}){
-        const auto value=values.find(name);
-        if(value==values.end()||!value->is_number_unsigned()||value->get<std::uint64_t>()!=0)return {};
-    }
-    return off;
+    return longScreenOffWithoutSleep(evidence, 1);
+}
+// A power-source split can leave the DC screen-off counter slightly above
+// Duration. Keep the raw values and require independent full-active accounting
+// on both segments. Neither half is a display-only decision by itself.
+inline std::uint64_t splitDisplayDuration(const json& evidence,bool ac) noexcept {
+    try {
+        if(sessionInProgressOnExit(evidence)!=ac)return 0;
+        const auto& v=evidence.at("values");
+        if(v.at("PowerStateAc")!=ac||v.at("SleepEntered")!=false||v.at("SleepDurationInUs")!=0||
+           v.at("DripsTransitions")!=0||v.at("DripsResidencyInUs")!=0||v.at("HwDripsResidencyInUs")!=0||
+           !noPositiveDrips(evidence))return 0;
+        const auto total=v.at("DurationInUs").get<std::uint64_t>();
+        const auto off=v.at("ScreenOffDurationInUs").get<std::uint64_t>();
+        if(!total||v.at("ActiveResidencyInUs")!=total||v.at("NonResiliencyTimeInUs")!=total)return 0;
+        if(ac)return off&&off<=total&&total-off<=5000000?total:0;
+        constexpr std::uint64_t maxExcessUs=16000;
+        return off>total&&off-total<=maxExcessUs?total:0;
+    } catch(...) {return 0;}
 }
 inline bool isContinuingTransition(const json& evidence, int reason) noexcept {
     // Keep the explicit human veto and Windows hibernate handoff intact.

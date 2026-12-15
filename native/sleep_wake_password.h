@@ -166,7 +166,7 @@ Snapshot read(Api& api, const std::function<bool()>& current = {}, DWORD maximum
 // Reactivation is a separate receipt, not a reason to undo confirmed saved values.
 template<class Api>
 ApplyResult applyIndex(Api& api, DWORD desired, DWORD maximum, bool reapplyUnchanged,
-                       const std::function<bool()>& current = {}) {
+                       const std::function<bool()>& current = {}, bool recheckActiveBeforeReapply = false) {
     ApplyResult result;
     if (desired > maximum) { result.error = ERROR_INVALID_DATA; return result; }
     const Snapshot before = read(api,current,maximum);
@@ -206,10 +206,18 @@ ApplyResult applyIndex(Api& api, DWORD desired, DWORD maximum, bool reapplyUncha
     if (result.changed || reapplyUnchanged) result.reactivationError = api.activeIsYeman(active);
     requireCurrent(current);
     if (result.reactivationError == ERROR_SUCCESS && active) {
-        requireCurrent(current);
-        result.reactivationError = api.reactivateYeman();
-        requireCurrent(current);
-        result.reactivated = result.reactivationError == ERROR_SUCCESS;
+        bool stillActive = true;
+        if (recheckActiveBeforeReapply) {
+            requireCurrent(current);
+            result.reactivationError = api.activeIsYeman(stillActive);
+            requireCurrent(current);
+        }
+        if (result.reactivationError == ERROR_SUCCESS && stillActive) {
+            requireCurrent(current);
+            result.reactivationError = api.reactivateYeman();
+            requireCurrent(current);
+            result.reactivated = result.reactivationError == ERROR_SUCCESS;
+        }
     }
     const auto state = result.changed || reapplyUnchanged ? read(api,current,maximum) : before;
     if (!state.known || state.ac != desired || state.dc != desired)
@@ -221,6 +229,6 @@ ApplyResult applyIndex(Api& api, DWORD desired, DWORD maximum, bool reapplyUncha
 }
 template<class Api>
 ApplyResult apply(Api& api, bool enabled, const std::function<bool()>& current = {}) {
-    return applyIndex(api, enabled ? 1 : 0, 1, true, current);
+    return applyIndex(api, enabled ? 1 : 0, 1, true, current, true);
 }
 } // namespace ymcc::sleep_wake_password

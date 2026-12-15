@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import {motionContractScratch} from './test-fixtures.mjs';
 import {fileURLToPath} from 'node:url';
 import {runProcess} from '../runner.mjs';
 import {REPO_ROOT,motionConsumerInputs} from './inputs.mjs';
@@ -50,7 +50,7 @@ test('real checker children still reject exit, timeout, signal, launch error, tr
  for(const edit of [r=>{r.exitCode=1;},r=>{r.timedOut=true;},r=>{r.signal='SIGTERM';},r=>{r.launchError='ENOENT';},r=>{r.outputTruncated=true;},r=>{r.pid=null;}]){const r={...call};edit(r);assert.throws(()=>assertOwnerProcess(r),/OWNER_CHECKER_PROCESS_FAILED/);}
  const bad=await runProcess(process.execPath,['-e','process.exit(3)'],{cwd:REPO_ROOT,timeoutMs:1000,outputLimit:1024});assert.throws(()=>assertOwnerProcess(bad));
 });
-test('missing owner report cannot pass filesystem evidence validation',t=>{const root=fs.mkdtempSync(path.join(os.tmpdir(),'owner-missing-report-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));assert.throws(()=>verifyOwnerEvidence({repo:REPO_ROOT,out:root,generated:root,source:'x',sourceInputs:[],externalInputs:[],toolInputs:[],checkerPid:1}),/ENOENT/);});
+test('missing owner report cannot pass filesystem evidence validation',t=>{const root=motionContractScratch(t);assert.throws(()=>verifyOwnerEvidence({repo:REPO_ROOT,out:root,generated:root,source:'x',sourceInputs:[],externalInputs:[],toolInputs:[],checkerPid:1}),/ENOENT/);});
 test('whole public leaf declares real owner files and mandatory original/matrix/owner result reports with unchanged budgets',()=>{
  const d=getMotionConsumerAdapters()[0],inputs=motionConsumerInputs();assert.equal(d.id,'gyro.machine-motion-consumers');assert.equal(d.timeoutMs,900000);assert.equal(ADAPTER_TIMEOUT_MS,900000);assert.equal(PRODUCER_TIMEOUT_MS,840000);assert.equal(OWNER_BUDGET_MS,240000);assert.equal(OWNER_CHILD_TIMEOUT_MS,60000);assert.equal(MATRIX_BUDGET_MS,240000);assert.equal(EXPECTED_MUTATIONS.length,39);assert.equal(MATRIX_FAULTS.length,4);
  assert.deepEqual(d.resultFiles,['m/result.json','m/q/result.json','m/q/p/e/result.json',...Array.from({length:4},(_,i)=>'m/q/f'+i+'/e/result.json'),'m/o/result.json','m/o/p/e/result.json',...Array.from({length:5},(_,i)=>'m/o/f'+i+'/e/result.json')]);
@@ -59,13 +59,14 @@ test('whole public leaf declares real owner files and mandatory original/matrix/
  const source=fs.readFileSync(path.join(REPO_ROOT,'tools/ymcc_sim/global/motion-consumer-signals/run.mjs'),'utf8');assert(source.indexOf('await runOwnerSupplement')>source.indexOf("if(matrix.status!=='PASS')"));assert(source.indexOf('validateOwnerStage(owner)')>source.indexOf('await runOwnerSupplement'));assert(source.indexOf('validateOwnerStage(owner)')<source.indexOf("result.status='PASS'"));
 });
 test('owner formal stage cannot treat generated-only as original suite success',async t=>{
- const base=fs.mkdtempSync('D:/owner-formal-negative-');t.after(()=>fs.rmSync(base,{recursive:true,force:true}));const generated=path.join(base,'r');fs.mkdirSync(generated);const source=path.join(base,'main.cpp'),bytes=Buffer.from('// schema only');fs.writeFileSync(source,bytes);fs.writeFileSync(path.join(generated,'source-bindings.json'),JSON.stringify({status:'generated-only',mode:'candidate',consumerOnlyControl:false}));
+ const base=motionContractScratch(t);const generated=path.join(base,'r');fs.mkdirSync(generated);const source=path.join(base,'main.cpp'),bytes=Buffer.from('// schema only');fs.writeFileSync(source,bytes);fs.writeFileSync(path.join(generated,'source-bindings.json'),JSON.stringify({status:'generated-only',mode:'candidate',consumerOnlyControl:false}));
+ const outside=path.join('D:/never-create-'+path.basename(base));
+ await assert.rejects(runOwnerSupplement({repo:REPO_ROOT,out:path.join(outside,'o'),generated:path.join(outside,'r'),adapterStartedAt:Date.now()}),/inside G:/);
  const result=await runOwnerSupplement({repo:REPO_ROOT,out:path.join(base,'o'),generated,source,sourceBytes:bytes,sourceInputs:[],externalInputs:[],tools:{files:[]},generatedClosure:[],env:{},adapterStartedAt:Date.now()});assert.equal(result.status,'FAIL');assert.equal(result.failure.code,'OWNER_FULL_ORIGINAL_PRODUCER_REQUIRED');assert.equal(result.positive,null);assert.deepEqual(result.faults,[]);
 });
 
 for(const priorFailure of [undefined,{code:'OWNER_CHECKER_PROCESS_FAILED',detail:'Earlier checker timed out.'}])test('owner artifact read failure '+(priorFailure?'retains the first process failure':'cannot pass an otherwise successful stage'),t=>{
- const base=fs.mkdtempSync('D:/owner-closure-negative-'),file=path.join(base,'locked.pdb');
- t.after(()=>{assert(path.resolve(base).startsWith(path.resolve('D:/owner-closure-negative-')));assert(!fs.lstatSync(base).isSymbolicLink());fs.rmSync(base,{recursive:true,force:true});});
+ const base=motionContractScratch(t),file=path.join(base,'locked.pdb');
  fs.writeFileSync(file,'owned compiler artifact');const read=fs.readFileSync;
  t.mock.method(fs,'readFileSync',function(input,...args){if(input===file){const error=Error('injected sharing violation');error.code='EBUSY';throw error;}return read.call(this,input,...args);});
  const result={status:priorFailure?'FAIL':'PASS',...(priorFailure?{failure:priorFailure}:{})};
@@ -74,8 +75,7 @@ for(const priorFailure of [undefined,{code:'OWNER_CHECKER_PROCESS_FAILED',detail
 });
 
 for(const mode of ['source-read','source-copy','source-drift','report-write','report-identity'])test('owner finalization preserves earlier failure when '+mode,t=>{
- const base=fs.mkdtempSync('D:/owner-finish-negative-'),out=path.join(base,'o'),source=path.join(base,'main.cpp'),beforeFile=path.join(out,'main.before.cpp'),bytes=Buffer.from('// owned source');
- t.after(()=>{assert(path.resolve(base).startsWith(path.resolve('D:/owner-finish-negative-')));assert(!fs.lstatSync(base).isSymbolicLink());fs.rmSync(base,{recursive:true,force:true});});
+ const base=motionContractScratch(t),out=path.join(base,'o'),source=path.join(base,'main.cpp'),beforeFile=path.join(out,'main.before.cpp'),bytes=Buffer.from('// owned source');
  fs.mkdirSync(out);fs.writeFileSync(source,bytes);fs.writeFileSync(beforeFile,bytes);
  const failure={code:'OWNER_CHECKER_PROCESS_FAILED',detail:'Original timeout remains the first failure.'},result={status:'FAIL',failure};
  const read=fs.readFileSync,copy=fs.copyFileSync,write=fs.writeFileSync;
@@ -89,8 +89,7 @@ for(const mode of ['source-read','source-copy','source-drift','report-write','re
 });
 
 for(const copyDenied of [false,true])test('owner finalization with no prior failure '+(copyDenied?'rejects incomplete source evidence':'keeps complete evidence'),t=>{
- const base=fs.mkdtempSync('D:/owner-finish-complete-'),out=path.join(base,'o'),source=path.join(base,'main.cpp'),beforeFile=path.join(out,'main.before.cpp'),bytes=Buffer.from('// owned complete source');
- t.after(()=>{assert(path.resolve(base).startsWith(path.resolve('D:/owner-finish-complete-')));assert(!fs.lstatSync(base).isSymbolicLink());fs.rmSync(base,{recursive:true,force:true});});
+ const base=motionContractScratch(t),out=path.join(base,'o'),source=path.join(base,'main.cpp'),beforeFile=path.join(out,'main.before.cpp'),bytes=Buffer.from('// owned complete source');
  fs.mkdirSync(out);fs.writeFileSync(source,bytes);fs.writeFileSync(beforeFile,bytes);
  if(copyDenied)t.mock.method(fs,'copyFileSync',()=>{const error=Error('injected denied source copy');error.code='EACCES';throw error;});
  const result={status:'PASS'},closure=finalizeOwnerEvidence({out,source,sourceBytes:bytes,beforeFile,result,start:Date.now()});

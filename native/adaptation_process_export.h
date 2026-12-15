@@ -34,7 +34,7 @@ struct ProcessExportFile {
 };
 
 template<size_t Capacity,class Capture,class Encode>
-ProcessExportFile exportRetainedSnapshot(const std::filesystem::path& root,ProcessExportKind kind,Capture&& capture,Encode&& encode) {
+ProcessExportFile exportRetainedSnapshot(const std::filesystem::path& root,ProcessExportKind kind,Capture&& capture,Encode&& encode,const Json* operation=nullptr) {
     static_assert(Capacity<=512); // Omission ordinals and footer also stay bounded.
     ProcessExportFile result;
     result.receipt["maxKnownFacts"]=Capacity;
@@ -67,14 +67,16 @@ ProcessExportFile exportRetainedSnapshot(const std::filesystem::path& root,Proce
         std::ofstream stream(path,std::ios::binary|std::ios::trunc);
         if(!stream){result.receipt["reason"]="snapshot-open-failed";return result;}
         const auto snapshot=capture();
-        const auto begin=Json{{"schema","ymcc.adaptation-process-export/1"},{"record","process_begin"},
+        auto header=Json{{"schema","ymcc.adaptation-process-export/1"},{"record","process_begin"},
             {"writerPid",writer.pid},{"writerProcessCreation100ns",writer.creation100ns?Json(std::to_string(writer.creation100ns)):Json(nullptr)},
             {"snapshotTickMs",now},{"snapshotAvailable",snapshot.available},{"knownFactsAtSnapshot",snapshot.available?Json(snapshot.known):Json(nullptr)},
             {"capacity",Capacity},{"busyDropsAtSnapshot",snapshot.available?Json(snapshot.busyDrops):Json(nullptr)},
             {"capacityDropsAtSnapshot",snapshot.available?Json(snapshot.capacityDrops):Json(nullptr)},
             {"clockScope","snapshotTickMs=export-request;capturedTickMs=original-first-sample;Windows-boot-monotonic"},
             {"historyScope","current-native-process-only;original-permanent-journal-unchanged"},
-            {"durabilityInferred",false},{"completeHistory",false}}.dump();
+            {"durabilityInferred",false},{"completeHistory",false}};
+        if(operation)header["exportOperation"]=*operation;
+        const auto begin=header.dump();
         unsigned long long bytes=begin.size()+1;
         stream<<begin<<'\n';
         size_t written=0;
@@ -128,13 +130,18 @@ ProcessExportFile exportRetainedSnapshot(const std::filesystem::path& root,Proce
         result.receipt["writtenFacts"]=written;result.receipt["omittedFacts"]=snapshot.known-written;
         result.receipt["retainedSnapshotRowsComplete"]=rowsComplete;
         result.receipt["sourceFirstWitnessCoverageComplete"]=false;
+        if(snapshot.available){
+            const auto outcomes=footer.find("journalDrainOutcomes");
+            result.receipt["copiedJournalBudgetOmitted"]=outcomes!=footer.end()&&outcomes->contains("budget-omitted")
+                ?outcomes->at("budget-omitted").size():0;
+        }
         if(!snapshot.available)result.receipt["reason"]="facts-lock-busy;payload-unavailable";
     }catch(...){result.receipt["saved"]=false;result.receipt["reason"]="snapshot-export-exception";result.file.clear();}
     return result;
 }
 
 template<size_t Capacity>
-ProcessExportFile exportRetainedFacts(const std::filesystem::path& root,BasicFacts<Capacity>& facts,ProcessExportKind kind=ProcessExportKind::virtualFacts) {
+ProcessExportFile exportRetainedFacts(const std::filesystem::path& root,BasicFacts<Capacity>& facts,ProcessExportKind kind=ProcessExportKind::virtualFacts,const Json* operation=nullptr) {
     return exportRetainedSnapshot<Capacity>(root,kind,[&]{return facts.snapshotForExport();},[](const auto& view,size_t ordinal){
         const auto& value=*view.value;
         return Json{{"record","first_witness"},{"slotOrdinal",ordinal},
@@ -143,9 +150,9 @@ ProcessExportFile exportRetainedFacts(const std::filesystem::path& root,BasicFac
                     {"capturedTickMs",value.capturedAt},{"category",value.category},
                     {"uniqueKey",{{"schema",1},{"model",value.model},{"category",value.category},{"identity",value.identity}}},
                     {"firstSample",value.sample}};
-    });
+    },operation);
 }
-inline ProcessExportFile exportRetainedSignals(const std::filesystem::path& root,Signals& signals) {
+inline ProcessExportFile exportRetainedSignals(const std::filesystem::path& root,Signals& signals,const Json* operation=nullptr) {
     return exportRetainedSnapshot<signalCapacity>(root,ProcessExportKind::modelSignals,[&]{return signals.snapshotForExport();},[](const auto& view,size_t ordinal){
         const auto& value=*view.value;const auto& type=value.type;
         if(value.rawBytes>value.raw.size())throw std::runtime_error("invalid retained raw length");
@@ -160,6 +167,6 @@ inline ProcessExportFile exportRetainedSignals(const std::filesystem::path& root
                 {"shape",type.shape},{"reportId",type.reportId},{"canonicalMask",type.canonicalMask}}},
             {"firstSample",{{"pressedFlag",value.pressed},{"mappedFlag",value.mapped},{"rawBytes",value.rawBytes},{"firstRawReportHex",std::move(hex)}}},
             {"interpretation","raw retained POD fields;profile may be protocol offset;flags are not physical direction or consumer-action proof"}};
-    });
+    },operation);
 }
 }

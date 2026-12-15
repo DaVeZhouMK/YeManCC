@@ -25,13 +25,14 @@ $targets = [string]::Join([Environment]::NewLine, @(
     '</Project>'
 ))
 [System.IO.File]::WriteAllText($targetsPath, $targets)
-& dotnet build (Join-Path $repoRoot 'FanLab\real-host\YeManFanHost.csproj') --configuration Release --artifacts-path $artifactsPath "-p:CustomAfterMicrosoftCommonTargets=$targetsPath" --nologo 2>&1 |
+& dotnet build (Join-Path $repoRoot 'FanLab\real-host\YeManFanHost.csproj') --configuration Release --artifacts-path $artifactsPath "-p:CustomAfterMicrosoftCommonTargets=$targetsPath" -p:EmitCompilerGeneratedFiles=true --nologo 2>&1 |
     Tee-Object -FilePath (Join-Path $evidencePath 'host-build.log')
 if ($LASTEXITCODE -ne 0) { throw 'Isolated Host compilation failed.' }
 & dotnet build (Join-Path $PSScriptRoot 'FanHcInitializationDiagnosticsSelfTest.csproj') --configuration Release --artifacts-path $artifactsPath --nologo 2>&1 |
     Tee-Object -FilePath (Join-Path $evidencePath 'self-test-build.log')
 if ($LASTEXITCODE -ne 0) { throw 'Offline self-test compilation failed.' }
-& dotnet (Join-Path $artifactsPath 'bin\FanHcInitializationDiagnosticsSelfTest\release\FanHcInitializationDiagnosticsSelfTest.dll') `
+& dotnet exec --runtimeconfig (Join-Path $artifactsPath 'bin\YeManFanHost\release_win-x64\YeManFanHost.runtimeconfig.json') `
+    (Join-Path $artifactsPath 'bin\FanHcInitializationDiagnosticsSelfTest\release\FanHcInitializationDiagnosticsSelfTest.dll') `
     (Join-Path $artifactsPath 'bin\YeManFanHost\release_win-x64\YeManFanHost.dll') `
     (Join-Path $repoRoot 'FanLab\real-host\Program.cs') (Join-Path $evidencePath 'self-test') 2>&1 |
     Tee-Object -FilePath (Join-Path $evidencePath 'self-test.log')

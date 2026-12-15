@@ -652,6 +652,17 @@ try{
   await editSensitivity(150,true);
   await sensitivityPage.waitForFunction(()=>window.sensitivityWrites.length===2);
   assert.equal(await sensitivity.inputValue(),'150');
+  await sensitivity.evaluate(el=>{
+    el.value='160';el.dispatchEvent(new Event('input',{bubbles:true}));
+    window.sensitivity.percent=155;
+    window.publishPower({publicationRevision:6});
+  });
+  await sensitivityPage.waitForFunction(()=>window.sensitivityReads===5&&document.querySelector('input[type=range]')?.value==='155');
+  await sensitivityPage.waitForTimeout(240);
+  assert.deepEqual(await sensitivityPage.evaluate(()=>window.sensitivityWrites),[120,150]);
+  await editSensitivity(165,true);
+  await sensitivityPage.waitForFunction(()=>window.sensitivityWrites.length===3);
+  assert.deepEqual(await sensitivityPage.evaluate(()=>window.sensitivityWrites),[120,150,165]);
   await sensitivityPage.close();
   for(const outcome of ['failure','success','new-suspend','unmount']){
     const page=await browser.newPage();
@@ -874,7 +885,7 @@ try{
   }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
   const otherCases=sensitivityOnly?{}:{backendSleepCase:'coalesced-ready-retires-old-success-and-allows-fresh-switch',mouseRulesCases:['suspend-retires-save','coalesced-ready-rejects-old-file-choice','fresh-save','old-policy-receipt-is-silent-and-fresh-policy-works','mode-read-refusal-rechecks-on-reopen'],modeReadyCases:['held-ready-mode-failure-retries-once','held-ready-rules-failure-retries-once','held-ready-success-does-not-retry','held-ready-new-suspend-retires-retry'],profileReadyCases:['held-ready-failure-retries-once','held-ready-success-does-not-retry','held-ready-new-suspend-retires-retry']};
-  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({sensitivityOnly,cases,availabilityCases,rangeCases,conflictCases,customCases,...otherCases,sensitivityCases:['in-flight-save-and-queued-edit-retired','coalesced-ready-clears-debounce','unscoped-update-requires-readback','fresh-manual-save','held-ready-failure-retries-once','held-ready-success-does-not-retry','held-ready-new-suspend-retires-retry','held-ready-unmount-retires-retry'],screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
+  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({sensitivityOnly,cases,availabilityCases,rangeCases,conflictCases,customCases,...otherCases,sensitivityCases:['in-flight-save-and-queued-edit-retired','coalesced-ready-clears-debounce','unscoped-update-requires-readback','fresh-manual-save','same-tuple-new-publication-retires-debounce-and-admits-fresh-write','held-ready-failure-retries-once','held-ready-success-does-not-retry','held-ready-new-suspend-retires-retry','held-ready-unmount-retires-retry'],screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
   for(const {height,retirement,confirmedSpeed,confirmedDeadzone,visual,savedSpeed,savedDeadzone} of rangeCases){
     if(retirement==='power')continue;
     if(retirement!=='unconfirmed-save')assert.equal(visual,confirmedDeadzone,`${height} ${retirement}: late input must not change a retired draft`);

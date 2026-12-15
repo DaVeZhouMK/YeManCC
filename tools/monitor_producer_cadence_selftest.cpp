@@ -27,6 +27,30 @@ int main(int argc,char**argv){assert(argc==2);using namespace ymcc::monitorframe
  const auto zeroLow=zero.packet(n+4800);
  check("a genuine zero LOW remains admitted beside a positive FPS proof",zeroLow["fps"]==120&&zeroLow["fps1"]==0);
  zero.bind(77,100);check("PID reuse cannot inherit any cached proof",zero.packet(n+4800).is_null());
+ Output outage;
+ outage.bind(77,99,n-10000);
+ outage.hardware(n/1000,120,88,20,30,"game",n+800,8.3,3000);
+ outage.hardware(n/1000+3,121,87,20,30,"game",n+3800,8.1,3000);
+ check("before outage both frame observations are visible",outage.packet(n+3800)["frameTimes"]==json::array({8.3,8.1}));
+ // Producer health falling does not replace the selected process identity.
+#ifndef YMCC_BEFORE_OUTAGE_FIX
+ outage.hardwareUnavailable();
+#else
+ outage.hardwareMetrics(0,20,30,"game",n+3900,3000);
+#endif
+ check("read failure immediately withdraws an unexpired FPS packet",outage.packet(n+3900).is_null());
+ outage.hardware(n/1000+3,121,87,20,30,"game",n+4000,8.1,3000);
+ check("a repeated poll cannot revive the retired frame",outage.packet(n+4000).is_null());
+ outage.hardware(n/1000+5,129,90,20,30,"game",n+4100,7.7,3000);
+ outage.hardware(n/1000+3,121,87,20,30,"game",n+4200,8.1,3000);
+ check("a future poll cannot remove the outage fence or revive the retired frame",outage.packet(n+4200).is_null());
+ outage.hardwareMetrics(n/1000+4,21,31,"game",n+4300,3000);
+ outage.hardware(n/1000+3,121,87,20,30,"game",n+4400,8.1,3000);
+ check("a newer metrics-only poll cannot revive the retired FPS observation",outage.packet(n+4400).is_null());
+ outage.hardware(n/1000+6,123,-1,21,31,"game",n+6800,8.0,3000);
+ const auto afterOutage=outage.packet(n+6800);
+ check("new genuine data restores FPS without the old LOW or curve",
+  afterOutage["fps"]==123&&afterOutage["fps1"]==-1&&afterOutage["frameTimes"]==json::array({8.0})&&afterOutage["fpsObservedAt"]==n+6000);
  struct Bound {uint64_t input,wire,fpsLifetime,metricLifetime;};
  constexpr Bound bounds[]={{0,0,5000,5000},{1000,1000,5000,5000},{2000,2000,5000,5000},
   {2001,2001,5001,5001},{2999,2999,5999,5999},{3000,3000,6000,6000},{60000,60000,6000,63000},

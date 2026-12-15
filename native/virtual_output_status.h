@@ -1,8 +1,19 @@
 #pragma once
 #include <string>
 #include <cstdint>
+#include <atomic>
 
 namespace ymcc {
+namespace neptune_source {
+// Raw Input publishes the reader incarnation. Host submission and recovery
+// share the same deadline without acquiring the device cache lock.
+inline std::atomic<std::uint64_t> publishedRevision{0};
+inline constexpr std::uint64_t maxAgeMs = 50;
+inline bool currentReport(std::uint64_t owner, std::uint64_t tick, std::uint64_t now) noexcept {
+    return owner && tick && now >= tick && now - tick <= maxAgeMs &&
+        owner == publishedRevision.load(std::memory_order_acquire);
+}
+}
 // Three-state readback of the actual transaction targets, not every diagnostic container.
 inline int virtualOutputSuppressionVerdict(bool readback, bool targetsRequested,
         bool targetsPresent, bool cloakOn, bool appsRequired, bool appsPresent,

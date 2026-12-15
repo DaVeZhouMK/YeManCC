@@ -1,7 +1,7 @@
 /** Retained explicit ON -> real startup/recovery/queue; inert HC/native/process boundaries. */
 import assert from 'node:assert/strict';
 import {FanHostLifecycle} from '../src/bridge/fanHost';
-import {FanApiError,type FanState,type FanNode} from '../src/bridge/fanApi';
+import {FanApiError,HttpFanApiAdapter,type FanState,type FanNode} from '../src/bridge/fanApi';
 import {NoIoHost} from './fixtures/fan_no_io_host';
 const curve=(duty:number)=>[0,40,70,100].map(tempC=>({tempC,dutyPercent:duty}));
 class Clock {now=0;seq=0;timers=new Map<number,{due:number,period:number,fn:()=>void}>();add(fn:()=>void,ms:number,period=0){const id=++this.seq;this.timers.set(id,{due:this.now+ms,period,fn});return{id};}clear(h:any){this.timers.delete(h?.id);}async flush(){for(let i=0;i<160;i++)await Promise.resolve();}async advance(ms:number){const target=this.now+ms;for(let i=0;i<1000;i++){const next=[...this.timers.entries()].filter(([,t])=>t.due<=target).sort((a,b)=>a[1].due-b[1].due)[0];if(!next)break;this.now=Math.max(this.now,next[1].due);if(next[1].period)next[1].due+=next[1].period;else this.timers.delete(next[0]);next[1].fn();await this.flush();}this.now=Math.max(this.now,target);await this.flush();}}
@@ -37,8 +37,172 @@ async function fixture(family:typeof families[number]=families[1],withoutIntent=
   async cleanup(){for(const g of allHolds)g.resolve();await clock.flush();denyExit=false;host.pending=false;await life.close().catch(()=>{});Object.assign(globalThis,saved);Object.defineProperty(globalThis,'performance',perf);}};
 }
 const results:any[]=[];
-async function check(name:string,work:(f:Awaited<ReturnType<typeof fixture>>)=>Promise<unknown>,family:typeof families[number]=families[1],withoutIntent=false){if(process.env.YMCC_FAN_CLEANUP_CASE&&!name.includes(process.env.YMCC_FAN_CLEANUP_CASE))return;const f=await fixture(family,withoutIntent);try{results.push({name,family:family[0],ok:true,evidence:await work(f),calls:f.host.calls.slice(),trace:f.trace.slice()});}catch(e){results.push({name,family:family[0],ok:false,error:String(e),calls:f.host.calls.slice(),trace:f.trace.slice(),state:f.life.state,coordinator:f.life.coordinatorSnapshot,recovery:(f.life as any).recoveryState});}finally{await f.cleanup();}}
+async function check(name:string,work:(f:Awaited<ReturnType<typeof fixture>>)=>Promise<unknown>,family:typeof families[number]=families[1],withoutIntent=false){
+ if(process.env.YMCC_FAN_CLEANUP_CASE&&!name.includes(process.env.YMCC_FAN_CLEANUP_CASE))return;
+ // Virtual timers do not keep Node alive. An unresolved case must fail the run.
+ const incomplete=()=>{console.error(JSON.stringify({incomplete:name,completed:results.length,failed:results.filter(r=>!r.ok)}));process.exitCode=1;};
+ process.once('beforeExit',incomplete);
+ const f=await fixture(family,withoutIntent);
+ try{results.push({name,family:family[0],ok:true,evidence:await work(f),calls:f.host.calls.slice(),trace:f.trace.slice()});}
+ catch(e){results.push({name,family:family[0],ok:false,error:String(e),calls:f.host.calls.slice(),trace:f.trace.slice(),state:f.life.state,coordinator:f.life.coordinatorSnapshot,recovery:(f.life as any).recoveryState});}
+ finally{await f.cleanup();process.off('beforeExit',incomplete);}
+}
 async function main(){
+ for(const action of ['enable','preset'] as const)
+ for(const mode of ['fault','session-unavailable','timeout','server','late-session','late-process','late-lease'] as const)
+ await check('mutation heartbeat '+action+' '+mode,async f=>{
+   f.host.settle('open');
+   const owner=f.life as any;
+   const original=f.life.currentLease;
+   assert(original&&owner.heartbeatTimer);
+   f.host.lease={...original};f.host.stateName='Ready';
+   const status=mode==='timeout'?0:mode==='server'?503:409;
+   const code=mode==='session-unavailable'?'HC_SESSION_UNAVAILABLE':mode==='timeout'?'FAN_HTTP_RESULT_UNKNOWN':'FAULT_LOCKED';
+   const fail=async()=>{
+     f.host.calls.push(action);
+     if(mode==='late-session')owner.sessionGeneration++;
+     if(mode==='late-process')owner.process={...owner.process};
+     if(mode==='late-lease')owner.lease={...original,leaseId:'replacement'};
+     if(status===409){f.host.lease=null;f.host.settle('fault');}
+     throw new FanApiError('fixture mutation fault',status,code);
+   };
+   if(action==='enable')f.host.enable=fail;else f.host.applyPreset=fail;
+   await assert.rejects(action==='enable'?f.life.apply(curve(64)):f.life.applyPreset('balanced',curve(64)));
+   if(mode==='fault'||mode==='session-unavailable'){
+     assert.equal(f.life.currentLease,null);assert.equal(owner.heartbeatTimer,null);
+   }else{
+     assert.equal(f.life.currentLease?.leaseId,mode==='late-lease'?'replacement':original.leaseId);
+     assert(owner.heartbeatTimer,'uncertain or stale receipt retired maintenance');
+   }
+   return {timer:!!owner.heartbeatTimer,status};
+ });
+ for (const mode of ['legacy','expired','waiting-ready','waiting-expired','new-attempt','new-idle','same-attempt',
+   'after-budget','after-budget-same','after-budget-off','after-budget-progress','after-budget-direct','after-budget-pending',
+   'off','late-off','late-sleep','late-process','late-revision','late-preference','lost-grant','auth-admission','auth-wait','auth-observe'] as const)
+ await check('Win5 superseded rearm '+mode,async f=>{
+   const generation=9367;
+   f.host.pending=false;f.host.retired=false;f.host.closed=false;f.host.opened=true;f.host.events=false;
+   f.host.lease=null;f.host.nodes=null;f.host.stateName='AwaitingControl';f.host.powerState='On';
+   f.host.generation=generation;f.host.attempt=7;
+   f.native({generation,phase:'ready',hardwareWritesAllowed:true,resumeReady:true,inputReady:true,hibernateAvailable:true});
+   f.life.setPowerGeneration(generation);f.life.observePowerBoundary('resuming',generation);f.life.observePowerBoundary('resume-ready',generation);
+   // Select the production Native-owner branch; all calls still go to NoIoHost.
+   const owner=f.life as any;
+   owner.adapter=new Proxy(f.host,{getPrototypeOf:()=>HttpFanApiAdapter.prototype});
+   let joins=0,waiting=true,grantPending=mode.startsWith('waiting-')||mode==='auth-wait',preference=true;
+   owner.requestManualWake=async(g:number,observedOnly:boolean)=>{
+     assert.equal(g,generation);assert.equal(observedOnly,true);joins++;
+     return {ok:true,generation,admitted:true,resumeScheduled:false,resumeDisposition:'reused'};
+   };
+   const snapshot=f.host.snapshot.bind(f.host);
+   f.host.snapshot=()=>waiting?{...snapshot(),powerOperationStatus:'superseded',powerOperationOutcome:'public-power-superseded',
+     controlAccepting:false,recoveryReadbackRequired:false,...(mode==='legacy'?{}:{resumeAwaitingPublicGrant:grantPending})}:snapshot();
+   f.host.calls.length=0;
+   const count=(op:string)=>f.host.calls.filter(c=>c===op).length;
+   const getState=f.host.getState.bind(f.host);
+   const authAt=mode==='auth-admission'?2:mode==='auth-wait'?3:mode==='auth-observe'?3:0;
+   if(authAt)f.host.getState=async()=>{
+     if(count('state')+1===authAt){
+       f.host.calls.push('state');
+       throw new FanApiError('unauthorized',mode==='auth-wait'?403:401,'AUTH_REJECTED','/api/state');
+     }
+     return getState();
+   };
+   assert(await f.life.requestRecoveryAfterObservedHostState('win5-field-superseded'));
+   if(mode==='late-preference')owner.recoveryIntent.startup={isCurrent:()=>preference,publishedWakeGeneration:generation};
+   await f.clock.advance(500);
+   assert(count('state')>0,'fixture did not observe the Host');
+   assert.equal(count('acquire')+count('enable')+count('open')+count('events')+count('resume')+count('close'),0);
+   if(authAt){
+     await f.clock.advance(60000);
+     assert.equal(count('state'),authAt,'authentication refusal retried');
+     assert(!f.life.recoveryActive&&f.life.recoveryNeedsAttention);
+     assert(f.host.calls.every(c=>c==='state'));
+   }else if(mode.startsWith('late-')){
+     const hold=held<FanState>();
+     f.host.holdState=hold;
+     await f.clock.advance(500);
+     assert(hold.wasEntered,'expected an in-flight read');
+     waiting=false;f.host.events=true;f.host.attempt=8;
+     const late=f.host.snapshot();
+     if(mode==='late-off')await f.life.disable();
+     if(mode==='late-sleep'){
+       f.native({generation:generation+1,phase:'suspended',hardwareWritesAllowed:false,resumeReady:false});
+       f.life.setPowerGeneration(generation+1);f.life.observePowerBoundary('suspended',generation+1);
+     }
+     if(mode==='late-process')owner.process={...owner.process};
+     if(mode==='late-revision')f.life.stagePendingControlCurve(curve(61));
+     if(mode==='late-preference')preference=false;
+     hold.resolve(late);await f.clock.flush();
+     if(mode==='late-revision'){
+       assert.equal(count('enable'),0,'old response wrote a superseded curve');
+       await f.clock.advance(15000);
+       assert.equal(count('enable'),1);assert.deepEqual(f.host.nodes,curve(61));
+     }else{
+       await f.clock.advance(35000);
+       assert.equal(count('acquire')+count('enable')+count('open')+count('events'),0,'stale read was used as a grant');
+     }
+   }else if(mode==='off'){
+     await f.life.disable();await f.clock.advance(60000);
+     assert.equal(count('enable'),0);assert(!f.life.hasControlIntent);assert(!f.life.recoveryActive);
+   }else if(mode==='waiting-ready'||mode==='new-attempt'||mode==='new-idle'){
+     waiting=false;f.host.events=true;f.host.stateName=mode==='new-idle'?'AwaitingControl':'Ready';f.host.attempt=8;
+     await f.clock.advance(15000);
+     assert.equal(count('enable'),1,'new valid attempt must restore the retained request once');
+     assert.equal(f.life.state,'ready');assert(!f.life.recoveryActive);
+     if(mode==='waiting-ready')assert.equal(joins,0);
+   }else{
+     if(mode==='waiting-expired'){assert.equal(joins,0);grantPending=false;}
+     if(mode==='same-attempt'||mode==='lost-grant'){
+       waiting=false;f.host.events=true;
+       if(mode==='lost-grant'){
+         f.host.attempt=8;
+         f.native({generation,phase:'ready',hardwareWritesAllowed:true,resumeReady:false,inputReady:true,hibernateAvailable:true});
+       }
+     }
+     await f.clock.advance(35000);
+     const reads=count('state');
+     await f.clock.advance(90000);
+     f.trace.push(JSON.stringify({reads,after:count('state'),joins,active:f.life.recoveryActive}));
+     assert.equal(count('state'),reads,'same ended attempt kept polling');
+     assert(reads<=15,'read-only reconciliation budget restarted');
+     assert(!f.life.recoveryActive&&f.life.recoveryNeedsAttention&&f.life.hasControlIntent);
+     assert.equal(f.host.calls.filter(c=>c!=='state').length,0,'terminal state caused device activity');
+     assert(await f.life.requestRecoveryAfterObservedHostState('same-telemetry'));
+     await f.clock.advance(30000);assert.equal(count('state'),reads);
+      if(mode.startsWith('after-budget')){
+        if(mode==='after-budget-off')await f.life.disable();
+        const direct=mode==='after-budget-direct',progress=mode==='after-budget-progress'||mode==='after-budget-pending';
+        waiting=false;f.host.events=true;f.host.stateName='Ready';f.host.attempt=mode==='after-budget-same'||direct?7:8;
+        if(progress)f.host.snapshot=()=>({...snapshot(),state:'Resuming',resumePhase:'Resuming',
+          powerOperationStatus:mode==='after-budget-pending'?'pending':'executing',controlAccepting:false});
+        const result=f.life.resumeAfterNativeReady(generation,!direct).catch(error=>String(error));
+        if(progress){
+          await f.clock.advance(500);
+          assert.equal(count('acquire')+count('enable'),0);
+          f.host.snapshot=snapshot;
+        }
+        await f.clock.advance(15000);
+        if(mode==='after-budget'||progress){
+          assert.equal(await result,true,'committed wake lost admission');
+          assert.equal(count('acquire'),1);
+          assert.equal(count('enable'),1,'new successful Host attempt after observation budget was not adopted');
+          assert.equal(f.life.state,'ready');
+          assert(!f.life.recoveryNeedsAttention);
+        }else{
+          const outcome=await result;
+          assert.equal(count('acquire')+count('enable'),0,'old attempt or OFF acquired control');
+          if(mode==='after-budget-off'){
+            assert.equal(typeof outcome,'boolean');
+            assert(!f.life.hasControlIntent);
+          }
+          else assert.match(String(outcome),/FAN_CONTROL_INTENT_SUPERSEDED:ended-rearm-attempt/);
+        }
+      }
+   }
+   assert(joins<=1);assert.equal(f.counts().starts,1);
+   return {joins,reads:count('state'),writes:count('enable'),virtualMs:f.clock.now};
+ },families[2]);
  for(const family of families)for(const code of ['HC_SESSION_ROUTE_LOST','OEM_RESTORE_FAILED'])for(const exit of ['confirmed','unconfirmed']as const)await check(`FAN1291 retired resource error ${code} exact exit ${exit}`,async f=>{
   f.host.settle('open');const enable=f.host.enable.bind(f.host);let failed=false;
   f.host.enable=async(nodes:readonly FanNode[]=[])=>{
@@ -565,6 +729,7 @@ async function main(){
    f.host.close=async()=>{f.host.calls.push('close');throw new FanApiError('HC_CLOSE_PENDING: declared auth refusal',status,'AUTH_REJECTED');};
    try{await assert.rejects(f.life.start({manualRecovery:true}));assert(!f.life.recoveryActive);assert.equal(f.counts().starts,1);assert.equal(f.host.calls.filter(x=>x==='close').length,1);return f.counts();}finally{f.host.close=close;}
  });
+ assert(results.length>0,'no matching cleanup scenario');
  console.log(JSON.stringify({ok:results.every(r=>r.ok),checks:results.length,hardwareCalls:0,results,scope:'real startup + original recovery owner/queue/HC admission; inert Host/native/exact-exit launcher, no real hardware/OS sleep/CPU benchmark'}));if(results.some(r=>!r.ok))process.exitCode=1;
 }
 void main().catch(e=>{console.error(e);process.exitCode=1;});

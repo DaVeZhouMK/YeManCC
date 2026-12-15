@@ -111,12 +111,14 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
  }));
  const renewedHint=variant==='renewed-hint';
  const lateTrustedFocus=variant==='late-trusted-focus';
+ const parkedMenuOpen=variant==='parked-menu-open';
  const hintRevision=variant==='hidden-notice'?undefined:renewedHint?19:18;
  const traceBudget=variant==='trace-budget';
  const contextReissued=variant==='context-reissued';
  const withdrawnTimeout=variant==='context-timeout-withdrawn';
  const supersededTimeout=variant==='context-timeout-superseded';
- const isolatedTimeout=variant==='isolated-context-timeout'||withdrawnTimeout||supersededTimeout;
+ const reorderedProbe=variant==='context-timeout-reordered-probe';
+ const isolatedTimeout=variant==='isolated-context-timeout'||reorderedProbe||withdrawnTimeout||supersededTimeout;
  const olderProbe=variant==='context-timeout-older-probe';
  const startProbe=()=>page.evaluate(()=>{
   const {client,socket}=startup;
@@ -126,14 +128,16 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
   if(request?.command!=='snapshot'||!request.probeId)throw Error('Missing current native probe');
   startup.wallpaperTestProbe={socket,pending,request};
  });
- const answerProbe=()=>page.evaluate(async()=>{
+ const answerProbe=()=>page.evaluate(async reordered=>{
   const {socket,pending,request}=startup.wallpaperTestProbe,runId='startup-proof';
   try{
-   socket.emit('message',{data:JSON.stringify({type:'snapshot',runId,probeId:request.probeId,
-    snapshot:{runId,generation:1,revision:1,ready:true,provenance:{kind:'ymcc-native',pid:4242},game:null,fan:{supported:false,enabled:false,preset:'auto',choices:[]}}})});
-   return {result:await pending,afterContext:socket.sent.indexOf(request)>socket.sent.findLastIndex(m=>m.command==='wallpaper.context')};
+   const snapshot={runId,generation:1,revision:1,ready:true,provenance:{kind:'ymcc-native',pid:4242},game:null,fan:{supported:false,enabled:false,preset:'auto',choices:[]}};
+   if(reordered)socket.emit('message',{data:JSON.stringify({type:'snapshot',runId,snapshot:{...snapshot,revision:2}})});
+   socket.emit('message',{data:JSON.stringify({type:'snapshot',runId,probeId:request.probeId,snapshot})});
+   return {result:await pending,afterContext:socket.sent.indexOf(request)>socket.sent.findLastIndex(m=>m.command==='wallpaper.context'),
+    ...(reordered?{displayRevision:startup.client.snapshot().snapshot?.revision}:{})};
   }finally{startup.client.setVisible(false);delete startup.wallpaperTestProbe;}
- });
+ },reorderedProbe);
  const videoStages=sample=>sample.receipts.filter(row=>row.stage.startsWith('foreground-recovery-video-'));
  const fallbackReceipt=variant==='fallback-receipt'||!!rangeMedia;
  const networkFailures=[];
@@ -150,9 +154,240 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
  const emitHint=(revision=hintRevision)=>page.evaluate(hintRevision=>startup.socket.emit('message',{
   data:JSON.stringify({type:'wallpaper-foreground-hint',runId:'startup-proof',hintRevision})
  }),revision);
+ if(variant==='power-ready-first-frame')await page.evaluate(()=>{
+  // Queue real layout observations so one callback can span both directions.
+  const Original=window.IntersectionObserver;
+  window.IntersectionObserver=class extends Original{
+   constructor(callback,options){
+    super((entries,observer)=>{
+     const gate=window.viewportGate;
+     if(!gate||!entries.every(entry=>entry.target===gate.target))return callback(entries,observer);
+     gate.entries.push(...entries);
+     gate.flush=()=>callback(gate.entries.splice(0),observer);
+    },options);
+   }
+  };
+  window.restoreViewportObserver=()=>{window.IntersectionObserver=Original;delete window.viewportGate;delete window.restoreViewportObserver;};
+ });
  await page.evaluate(()=>startup.mount('3171764784'));
  await page.waitForFunction(()=>startup.socket.sent.some(m=>m.visible&&m.appId==='3171764784')&&
   document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:4000});
+ const holdPlay=variant==='power-ready-held-play';
+ if(variant==='power-ready-first-frame'||holdPlay){
+  if(holdPlay)await page.evaluate(()=>{
+   const original=HTMLMediaElement.prototype.play;
+   window.playGate={calls:0};
+   HTMLMediaElement.prototype.play=function(...args){
+    if(!this.closest('[data-ymcc-wallpaper-surface]'))return original.apply(this,args);
+    ++window.playGate.calls;
+    return new Promise(resolve=>{
+     window.playGate.release=()=>{
+      HTMLMediaElement.prototype.play=original;
+      resolve(original.apply(this,args));
+     };
+    });
+   };
+  });
+  const context=await page.evaluate(()=>{
+   const socket=startup.socket;
+   socket.holdReplies=true;
+   socket.nativeForeground=false;
+   socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:true,
+    foreground:false,stateRevision:2,requestContext:true})});
+   return socket.sent.filter(m=>m.command==='wallpaper.context').at(-1);
+  });
+  check(context?.visible&&context.appId==='3171764784','power Ready requests the current visible card');
+  await page.evaluate(({contextSeq,appId})=>startup.socket.emit('message',{data:JSON.stringify({
+   type:'wallpaper',runId:'startup-proof',enabled:true,foreground:true,stateRevision:2,contextSeq,appId,
+   entry:{assetId:'wake-fixture',revision:'1',bindingRevision:1,kind:'video',
+    url:'http://127.0.0.1:13140/asset/wake-fixture.mp4?token='+'a'.repeat(64)}
+  })}),context);
+  let held;
+  if(holdPlay){
+   await page.waitForFunction(()=>window.playGate.calls>0,null,{timeout:6000});
+   // Allow the real CSS transition to finish while the first play is still held.
+   await page.waitForFunction(()=>getComputedStyle(document.querySelector('.native-detail .native-images')).opacity==='1',null,{timeout:2000});
+   held=await page.evaluate(()=>{
+    const video=document.querySelector('[data-ymcc-wallpaper-surface] video');
+    const target=video.closest('[data-ymcc-wallpaper-target]');
+    return {calls:window.playGate.calls,prepared:video.dataset.ymccPrepared,visibility:getComputedStyle(video).visibility,
+      nativeOpacity:getComputedStyle(target.querySelector('.native-images')).opacity,
+      ready:target.hasAttribute('data-ymcc-wallpaper-ready'),reports:startup.logs.filter(l=>l.includes('video-ready')||l.includes('video-recovery-ready')||l.includes('video-compositor-submit')).length};
+   });
+   check(held.calls===1&&held.prepared==='true'&&held.visibility==='hidden'&&!held.ready&&held.nativeOpacity==='1'&&!held.reports,
+    'held playback leaves native background visible without false presentation receipts: '+JSON.stringify(held));
+   await page.evaluate(()=>window.playGate.release());
+  }
+  await page.waitForFunction(()=>startup.logs.some(l=>l.includes('video-compositor-submit')),null,{timeout:6000});
+  if(holdPlay){
+   await page.waitForFunction(()=>getComputedStyle(document.querySelector('.native-detail .native-images')).opacity==='0',null,{timeout:2000});
+   check(await page.evaluate(()=>{
+    const node=document.querySelector('[data-ymcc-wallpaper-surface] video');
+    return !node.paused&&getComputedStyle(node).visibility==='visible'&&!!node.closest('[data-ymcc-wallpaper-ready="true"]');
+   }),'native background yields only after real video playback starts');
+  }
+  const receipts=await page.evaluate(()=>startup.logs.filter(l=>l.includes('video-recovery-')||l.includes('video-preparing')).map(l=>JSON.parse(l.slice(l.indexOf('{')))));
+  const revealed=receipts.filter(r=>r.stage==='video-recovery-ready');
+  const firstFrame=receipts.filter(r=>r.stage==='video-recovery-first-frame');
+  const preparing=receipts.filter(r=>r.stage==='video-preparing'&&r.seq===context.contextSeq);
+  check(preparing.length===1&&preparing[0].appId===context.appId,'power Ready records one preparation for the current request');
+  check(revealed.length===1&&revealed[0].seq===context.contextSeq,'power Ready records a correlated reveal');
+  check(firstFrame.length===1&&firstFrame[0].seq===context.contextSeq&&firstFrame[0].presentedFrames>=1&&
+   firstFrame[0].appId===context.appId&&firstFrame[0].submissionAfterMs>=revealed[0].revealAfterMs,
+   'power Ready records one correlated compositor submission');
+  check(receipts.indexOf(preparing[0])<receipts.indexOf(revealed[0])&&receipts.indexOf(revealed[0])<receipts.indexOf(firstFrame[0]),
+   'current request records preparation, reveal, then compositor submission');
+  let viewportBatches;
+  if(variant==='power-ready-first-frame'){
+   await page.evaluate(()=>{
+    const video=document.querySelector('[data-ymcc-wallpaper-surface] video');
+    window.viewportGate={video,target:video.closest('[data-ymcc-wallpaper-target]'),entries:[]};
+   });
+   const batch=async states=>{
+    for(const [index,visible] of states.entries()){
+     await page.evaluate(show=>{window.viewportGate.target.style.transform=show?'':'translateY(200vh)';},visible);
+     await page.waitForFunction(n=>window.viewportGate.entries.length>n,index,{timeout:2500});
+    }
+    return page.evaluate(async()=>{
+     const {target,video,entries,flush}=window.viewportGate;
+     const observed=entries.map(e=>e.isIntersecting&&e.intersectionRect.height>0&&e.intersectionRect.width>0);
+     flush();
+     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+     const node=target.querySelector('video');
+     return {observed,same:node===video,playing:!!node&&!node.paused,video:!!node,oldReleased:video.paused&&!video.hasAttribute('src'),
+      preparations:startup.logs.filter(l=>l.includes('video-preparing')).length,ready:target.hasAttribute('data-ymcc-wallpaper-ready')};
+    });
+   };
+   try{
+    const returned=await batch([false,true]),hidden=await batch([false]),parked=await batch([true,false]);
+    viewportBatches={returned,hidden,parked};
+    const detail=JSON.stringify(viewportBatches);
+    check(JSON.stringify([returned.observed,hidden.observed,parked.observed])==='[[false,true],[false],[true,false]]','real viewport edge order: '+detail);
+    check(returned.same&&returned.playing&&returned.ready&&!returned.oldReleased,'ending visible keeps the playing decoder: '+detail);
+    check(!hidden.video&&!hidden.ready&&hidden.oldReleased,'leaving the viewport releases playback: '+detail);
+    check(!parked.video&&!parked.ready&&parked.preparations===returned.preparations,'ending hidden never restarts a decoder: '+detail);
+    await batch([true]);
+    await page.waitForFunction(()=>window.viewportGate.target.querySelector('video')?.paused===false&&
+      window.viewportGate.target.hasAttribute('data-ymcc-wallpaper-ready'),null,{timeout:4000});
+    viewportBatches.resumed=await page.evaluate(()=>({
+     count:window.viewportGate.target.querySelectorAll('video').length,
+     fresh:window.viewportGate.target.querySelector('video')!==window.viewportGate.video,
+     preparations:startup.logs.filter(l=>l.includes('video-preparing')).length
+    }));
+    check(viewportBatches.resumed.fresh&&viewportBatches.resumed.count===1&&viewportBatches.resumed.preparations===parked.preparations+1,
+     'returning to the viewport starts exactly one current decoder: '+JSON.stringify(viewportBatches));
+    const loseOutput=videoOnly=>page.evaluate(async videoOnly=>{
+     const {target}=window.viewportGate;
+     const output=target.querySelector('[data-ymcc-wallpaper-surface]'),node=output.querySelector('video');
+     const contexts=()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').length;
+     const before=contexts();
+     (videoOnly?node:output).remove();
+     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+     const frames=node.isConnected&&!node.paused?await new Promise(resolve=>{
+      const timer=setTimeout(()=>{node.cancelVideoFrameCallback(id);resolve(0);},750);
+      const id=node.requestVideoFrameCallback((_,metadata)=>{clearTimeout(timer);resolve(metadata.presentedFrames);});
+     }):0;
+     return {same:output.querySelector('video')===node&&output.parentNode===target,connected:node.isConnected,playing:!node.paused,
+      ready:target.hasAttribute('data-ymcc-wallpaper-ready'),count:target.querySelectorAll('video').length,frames,
+      preparations:startup.logs.filter(l=>l.includes('video-preparing')).length,extraContexts:contexts()-before};
+    },videoOnly);
+    viewportBatches.surfaceLoss=await loseOutput(false);
+    const surfaceLoss=viewportBatches.surfaceLoss;
+    check(surfaceLoss.same&&surfaceLoss.connected&&surfaceLoss.playing&&surfaceLoss.frames>0&&surfaceLoss.ready&&surfaceLoss.count===1&&
+     surfaceLoss.preparations===viewportBatches.resumed.preparations&&!surfaceLoss.extraContexts,
+     'a removed wallpaper output must recover on the same background without another context or decoder: '+JSON.stringify(surfaceLoss));
+    const repeatLoss=videoOnly=>page.evaluate(async videoOnly=>{
+     const {target}=window.viewportGate;
+     const output=target.querySelector('[data-ymcc-wallpaper-surface]'),node=output.querySelector('video');
+     (videoOnly?node:output).remove();
+     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+     return {released:node.paused&&!node.hasAttribute('src'),connected:output.isConnected,
+      ready:target.hasAttribute('data-ymcc-wallpaper-ready'),native:getComputedStyle(target.querySelector('.native-images')).opacity,
+      preparations:startup.logs.filter(l=>l.includes('video-preparing')).length};
+    },videoOnly);
+    viewportBatches.repeatedLoss=await repeatLoss(false);
+    const repeated=viewportBatches.repeatedLoss;
+    check(repeated.released&&!repeated.connected&&!repeated.ready&&repeated.native==='1'&&
+     repeated.preparations===surfaceLoss.preparations,'repeated output removal releases playback and exposes native art: '+JSON.stringify(repeated));
+    const offerBurst=()=>page.evaluate(async()=>{
+     const {target}=window.viewportGate;
+     const count=()=>startup.logs.filter(l=>l.includes('video-preparing')).length;
+     const before=count();
+     for(let i=0;i<8;++i){
+      startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',
+       enabled:true,foreground:true,stateRevision:2})});
+      await new Promise(resolve=>requestAnimationFrame(resolve));
+     }
+     return {preparations:count()-before,videos:target.querySelectorAll('video').length,
+      ready:target.hasAttribute('data-ymcc-wallpaper-ready')};
+    });
+    viewportBatches.afterBurst=await offerBurst();
+    await batch([false]);
+    await batch([true]);
+    await page.waitForFunction(()=>window.viewportGate.target.querySelector('video')?.paused===false&&
+      window.viewportGate.target.hasAttribute('data-ymcc-wallpaper-ready'),null,{timeout:4000});
+    viewportBatches.unrelated=await page.evaluate(async()=>{
+     const {target}=window.viewportGate;
+     const output=target.querySelector('[data-ymcc-wallpaper-surface]'),node=output.querySelector('video');
+     const contexts=()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').length;
+     const before=contexts();
+     const foreign=document.createElement('video');
+     for(let i=0;i<40;++i){output.appendChild(foreign);foreign.remove();await Promise.resolve();}
+     return {same:output.querySelector('video')===node,playing:!node.paused,other:foreign.isConnected,
+      extraContexts:contexts()-before,ready:target.hasAttribute('data-ymcc-wallpaper-ready')};
+    });
+    const unrelated=viewportBatches.unrelated;
+    check(unrelated.same&&unrelated.playing&&!unrelated.other&&!unrelated.extraContexts&&unrelated.ready,
+     'unrelated child removals cannot reclaim another video or interrupt the current decoder');
+    viewportBatches.nodeLoss=await loseOutput(true);
+    const {afterBurst,nodeLoss}=viewportBatches;
+    check(nodeLoss.same&&nodeLoss.connected&&nodeLoss.playing&&nodeLoss.frames>0&&nodeLoss.ready&&
+     nodeLoss.count===1&&!nodeLoss.extraContexts,'video-only loss must recover exact node: '+JSON.stringify({nodeLoss,afterBurst}));
+    check(!afterBurst.preparations&&!afterBurst.videos&&!afterBurst.ready,
+     'unchanged Ready cannot immediately undo the removal guard: '+JSON.stringify(afterBurst));
+    check(await page.evaluate(before=>window.viewportGate.target.querySelectorAll('video').length===1&&
+     startup.logs.filter(l=>l.includes('video-preparing')).length===before+1,repeated.preparations),
+     'a fresh viewport restores exactly one player after an output removal burst');
+    viewportBatches.secondNodeLoss=await repeatLoss(true);
+    const second=viewportBatches.secondNodeLoss;
+    check(second.released&&!second.ready&&second.native==='1',
+     'repeated video removal releases the exact decoder and restores the native image: '+JSON.stringify(second));
+    const afterNodeBurst=viewportBatches.afterNodeBurst=await offerBurst();
+    check(!afterNodeBurst.preparations&&!afterNodeBurst.videos&&!afterNodeBurst.ready,
+     'video-only removal guard also survives duplicate Ready messages');
+    viewportBatches.newBackground=await page.evaluate(async()=>{
+     const {target}=window.viewportGate;
+     const next=document.createElement('div'),art=document.createElement('div');
+     next.className='native-detail';art.className='native-images';next.appendChild(art);
+     target.classList.remove('native-detail');target.parentElement.appendChild(next);
+     window.viewportGate.next=next;
+     const until=performance.now()+2500;
+     while(performance.now()<until&&!(next.querySelector('video')?.paused===false&&next.hasAttribute('data-ymcc-wallpaper-ready')))
+      await new Promise(resolve=>requestAnimationFrame(resolve));
+     return {count:next.querySelectorAll('video').length,old:target.querySelectorAll('video').length,
+      ready:next.hasAttribute('data-ymcc-wallpaper-ready'),playing:next.querySelector('video')?.paused===false};
+    });
+    const replacement=viewportBatches.newBackground;
+    check(replacement.count===1&&!replacement.old&&replacement.ready&&replacement.playing,
+     'the previous removal burst cannot suppress a replacement Steam background: '+JSON.stringify(replacement));
+    viewportBatches.offAtLoss=await page.evaluate(async()=>{
+     const {next}=window.viewportGate;
+     const node=next.querySelector('video');
+     const count=()=>startup.logs.filter(l=>l.includes('video-preparing')).length;
+     const before=count();
+     node.remove();
+     startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',
+       enabled:false,foreground:false,stateRevision:3})});
+     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+     return {released:node.paused&&!node.hasAttribute('src'),ready:next.hasAttribute('data-ymcc-wallpaper-ready'),
+      count:next.querySelectorAll('video').length,preparations:count()-before};
+    });
+    const off=viewportBatches.offAtLoss;
+    check(off.released&&!off.ready&&!off.count&&!off.preparations,'synchronous OFF fences late removal delivery');
+   }finally{await page.evaluate(()=>window.restoreViewportObserver());}
+  }
+  return {receipts,...(held?{held}:{}),...(viewportBatches?{viewportBatches}:{})};
+ }
  await page.evaluate(lateTrustedFocus=>{
   const socket=startup.socket;socket.wallpaperEnabled=false;socket.nativeForeground=false;socket.stateRevision=2;
   socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:false,stateRevision:2})});
@@ -210,6 +445,25 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
   check(triggered.contexts.length===hidden.contexts.length+1&&triggered.timers===1&&triggered.contexts.at(-1)?.contextSeq===deadlineSeq&&triggered.video===0&&
    triggered.receipts.some(row=>row.stage==='foreground-recovery-recheck'&&row.hintRevision===hintRevision&&row.veto===null),
    'renewed native hint requests current foreground without a DOM event, retaining only the response deadline: '+JSON.stringify({triggered,deadlineSeq}));
+ }else if(parkedMenuOpen){
+  await page.evaluate(()=>window.dispatchEvent(new Event('ymcc-decky-connection-check')));
+  const stillHidden=await sample();
+  check(stillHidden.contexts.length===hidden.contexts.length&&stillHidden.receipts.length===hidden.receipts.length&&
+   stillHidden.timers===0&&stillHidden.video===0,'menu opening while hidden leaves the parked hint untouched');
+  await page.evaluate(()=>{
+   window.fixtureFocused=true;
+   Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});
+  });
+  const restored=await sample();
+  check(restored.contexts.length===hidden.contexts.length&&restored.timers===0&&restored.video===0,
+   'silently restored document waits for the menu event');
+  await page.evaluate(()=>{
+   for(let i=0;i<20;i++)window.dispatchEvent(new Event('ymcc-decky-connection-check'));
+  });
+  const triggered=await sample();
+  check(triggered.contexts.length===hidden.contexts.length+1&&triggered.timers===1&&triggered.video===0&&
+   triggered.receipts.filter(row=>row.stage==='foreground-recovery-recheck'&&row.hintRevision===hintRevision&&row.veto===null).length===1,
+   'one parked hint requests fresh native proof and leaves only the existing response deadline');
  }else if(lateFreeze||persistedHide){
   await page.evaluate(persisted=>{if(persisted)window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));else document.dispatchEvent(new Event('freeze'));},persistedHide);
   await setVisibility('visible');
@@ -246,7 +500,7 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
   await setVisibility('visible');await emitHint();
  }
  const waiting=await sample();
- if(variant!=='hidden-notice'&&!traceBudget&&!renewedHint){
+ if(variant!=='hidden-notice'&&!traceBudget&&!renewedHint&&!parkedMenuOpen){
   check(waiting.contexts.length===blurred.contexts.length&&waiting.video===0&&
    waiting.receipts.at(-1)?.veto==='document-unfocused'&&waiting.receipts.at(-1)?.hintRevision===18,
    'native hint waits for CEF focus and reports the same revision: '+JSON.stringify(waiting.receipts));
@@ -372,6 +626,8 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
  if(isolatedTimeout){
   await startProbe();
   const probe=await answerProbe();
+  if(reorderedProbe)check(probe.displayRevision===2&&probe.result.revision===1,
+   'late correlated probe proves the same native target without rolling back a newer snapshot');
   const pending=await sample();
   check(probe.result.pid===4242&&probe.afterContext&&pending.contexts.length===asked.contexts.length&&pending.timers===1&&!pending.video,
    'current-socket native proof neither admits playback nor retries ahead of the original deadline');
@@ -570,14 +826,14 @@ export async function wakeForegroundCase(page,check,variant,rangeMedia,contextRe
  }
  const wakeStages=compositionReissued||isolatedTimeout?['foreground-recovery-context','foreground-recovery-first-frame']:['foreground-recovery-context','foreground-recovery-frame-empty','foreground-recovery-first-frame'];
  const correlated=wakeStages.map(stage=>restored.receipts.find(row=>row.stage===stage&&row.seq===playbackRequest.contextSeq));
- if(contextReissued){
+ if(contextReissued||parkedMenuOpen){
   const stages=videoStages(restored);
-  fs.writeFileSync(contextReceiptPath,JSON.stringify({hintRevision,initialSeq:request.contextSeq,finalSeq:playbackRequest.contextSeq,concurrentProof,correlated,videoStages:stages,receipts:restored.receipts},null,2),{flag:'wx'});
+  if(contextReissued)fs.writeFileSync(contextReceiptPath,JSON.stringify({hintRevision,initialSeq:request.contextSeq,finalSeq:playbackRequest.contextSeq,concurrentProof,correlated,videoStages:stages,receipts:restored.receipts},null,2),{flag:'wx'});
   check(stages.map(row=>row.stage).join(',')==='foreground-recovery-video-accepted,foreground-recovery-video-preparing,foreground-recovery-video-revealed'&&
    stages.every(row=>row.seq===playbackRequest.contextSeq&&row.hintRevision===hintRevision)&&
    stages[0].sinceHintMs<=stages[1].sinceHintMs&&stages[1].sinceHintMs<=stages[2].sinceHintMs&&stages[2].sinceHintMs<=correlated.at(-1)?.sinceHintMs&&
    restored.receipts.indexOf(stages[2])<restored.receipts.indexOf(correlated.at(-1)),
-   'duplicate replies record one acceptance, one source preparation and one reveal for the current hint before compositor submission');
+   'the current hint records one acceptance, one source preparation and one reveal before compositor submission');
  }
  check(correlated.every(row=>row&&row.hintRevision===hintRevision&&
   (hintRevision!==undefined||!Object.hasOwn(row,'hintRevision')))&&correlated[0].sent===true,

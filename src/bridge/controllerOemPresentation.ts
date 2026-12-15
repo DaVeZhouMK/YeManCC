@@ -5,17 +5,19 @@ const STEAM_DECK_REAR_NAMES = ['L4', 'R4', 'L5', 'R5'] as const;
 
 export function controllerOemDisplayCatalog(persona: string | undefined, catalog: OemKeysSnapshot): OemKeysSnapshot {
   if (persona !== 'steamdeck' || !catalog.supported) return catalog;
+  const next2 = catalog.deviceClass === 'HandheldCompanion.Devices.AYANEONEXT2';
+  const legionFour = catalog.keys.some(key => key.keyId === 'legionm3' && key.backIndex != null);
   return {
     ...catalog,
     keys: catalog.keys.map(key => {
       // Some models reuse m1 for a front auxiliary key. Only rear keys participate.
       if (key.backIndex == null || !Number.isInteger(key.backIndex) || key.backIndex < 1 || key.backIndex > 4) return key;
-      // The model catalog owns front-view left/right; M1/M2 numbers do not.
-      // Lift a numbered rear key into the lower Deck row on the SAME side.
-      // MSI G3E: M1 is right -> R5, M2 is left -> L5. Already lifted slots stay stable.
-      const numberedRear = (key.keyId === 'm1' || key.keyId === 'm2') &&
-        catalog.deviceClass !== 'HandheldCompanion.Devices.AYANEONEXT2';
-      const backIndex = numberedRear && key.backIndex <= 2 ? key.backIndex + 2 : key.backIndex;
+      // Deck reports put the primary pair on L5/R5. Use stable IDs for the
+      // second pair so formatting an already displayed catalog is idempotent.
+      const secondary = (next2 && (key.keyId === 'l4' || key.keyId === 'r4')) ||
+        (legionFour && (key.keyId === 'legiony2' || key.keyId === 'legiony3'));
+      const side = (key.backIndex - 1) % 2;
+      const backIndex = (secondary ? 1 : 3) + side;
       return { ...key, backIndex, label: STEAM_DECK_REAR_NAMES[backIndex - 1] };
     }),
   };

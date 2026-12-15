@@ -10,8 +10,32 @@ inline constexpr unsigned kernelCycleReadLimit=8;
 // On Win5, an idle reason-12 506 can open a screen-off segment without
 // entering sleep. Actual Native Suspend/S4 receipts have their own path.
 inline constexpr bool isKernelDisplayIdleEntry(int reason) noexcept { return reason==12; }
-inline constexpr bool kernelEntryMayRevokeControl(int reason) noexcept {
-    return reason>=0 && !isKernelDisplayIdleEntry(reason);
+enum class KernelEntryAdmission { NotOriginalEntry, DisplayOnly, CancellationVetoOnly, ControlSuspend };
+inline constexpr KernelEntryAdmission kernelEntryAdmission(int reason,bool nativeSuspendBoundary=false) noexcept {
+    // Reason 28 is also emitted for an AC/DC continuation that never entered
+    // sleep. Only an already observed Native suspend boundary may promote it
+    // to a control-suspend veto; the numeric reason alone is not authority.
+    return (isKernelDisplayIdleEntry(reason)||(reason==28&&!nativeSuspendBoundary))?KernelEntryAdmission::DisplayOnly:
+        reason<0?KernelEntryAdmission::CancellationVetoOnly:KernelEntryAdmission::ControlSuspend;
+}
+// Explicit no-sleep accounting can arrive before its 506. A Native Suspend
+// receipt inside the accounted interval can independently support a wake fact.
+inline constexpr bool s0WakeAccountingAllowsPublication(std::uint64_t exitAt,
+        std::uint64_t finalNoSleepUs,std::uint64_t actualSuspendAt) noexcept {
+    if(!finalNoSleepUs)return true;
+    return actualSuspendAt&&actualSuspendAt<exitAt&&
+        (exitAt-actualSuspendAt-1)/10<finalNoSleepUs;
+}
+inline constexpr bool vetoesCancellationReady(KernelEntryAdmission admission) noexcept {
+    return admission==KernelEntryAdmission::CancellationVetoOnly || admission==KernelEntryAdmission::ControlSuspend;
+}
+inline constexpr const char* kernelEntryAdmissionLabel(KernelEntryAdmission admission) noexcept {
+    switch(admission){
+    case KernelEntryAdmission::DisplayOnly:return "display-only";
+    case KernelEntryAdmission::CancellationVetoOnly:return "cancellation-veto-only";
+    case KernelEntryAdmission::ControlSuspend:return "control-suspend";
+    default:return "not-original-entry";
+    }
 }
 // Diagnostic attribution only. A power-source transition can start a new segment.
 inline constexpr bool longScreenOffEntryReason(int reason,bool continuingAcSegment) noexcept {
@@ -36,10 +60,15 @@ inline constexpr bool briefSleepScreenOffTimes(std::uint64_t entry,std::uint64_t
 struct KernelCycleIdentity {
     std::optional<std::uint64_t> boot{},scenarioV2{};
     std::optional<std::uint64_t> exitScenario{};
+    bool operator==(const KernelCycleIdentity&) const = default;
 };
 inline bool sameKnownKernelId(std::optional<std::uint64_t> a,std::optional<std::uint64_t> b) noexcept {
     return !a||!b||a==b;
 }
+struct AcSplitAccounting {
+    std::uint64_t displayUs=0,sessionUs=0,sleepUs=0;
+    bool operator==(const AcSplitAccounting&) const = default;
+};
 struct KernelCycleSample {
     std::uint64_t at=0,generation=0;
     int reason=-1;
@@ -48,7 +77,16 @@ struct KernelCycleSample {
     bool sessionEnded=false;
     std::uint64_t sleepUs=0;
     KernelCycleIdentity identity{};
+    bool conflictingOriginal=false;
+    KernelEntryAdmission entryAdmission=KernelEntryAdmission::NotOriginalEntry;
+    std::uint64_t pairedDisplayEntryAt=0;
+    AcSplitAccounting acSplit{};
+    bool splitCounterSkew=false;
 };
+inline bool compatibleKernelIdentity(const KernelCycleIdentity& a,const KernelCycleIdentity& b) noexcept {
+    return sameKnownKernelId(a.boot,b.boot)&&sameKnownKernelId(a.scenarioV2,b.scenarioV2)&&
+        sameKnownKernelId(a.exitScenario,b.exitScenario);
+}
 inline bool enteredKernelCycle(const KernelCycleSample& entry,const KernelCycleSample& exit,
                                std::uint64_t earlyWindowMs) noexcept {
     if(!entry.at||exit.at<=entry.at||!exit.sessionUs)return false;
@@ -60,6 +98,21 @@ inline bool enteredKernelCycle(const KernelCycleSample& entry,const KernelCycleS
 inline bool completedKernelCycle(const KernelCycleSample& entry,const KernelCycleSample& exit,
                                  std::uint64_t earlyWindowMs) noexcept {
     return !exit.continuing && enteredKernelCycle(entry,exit,earlyWindowMs);
+}
+// A short reason-7/8 exit is not sufficient wake proof. Explicit, final
+// Windows Sleep accounting can still rule out retrying a failed entry.
+inline bool shortFinalSleepAccounting(const KernelCycleSample& entry,const KernelCycleSample& exit,
+                                      std::uint64_t earlyWindowMs) noexcept {
+    if(!entry.at||entry.conflictingOriginal||exit.conflictingOriginal||exit.at<=entry.at||
+       (exit.reason!=7&&exit.reason!=8)||exit.continuing||!exit.sessionEnded||
+       !exit.sleepUs||exit.sleepUs>exit.sessionUs||!compatibleKernelIdentity(entry.identity,exit.identity))return false;
+    const auto elapsedUs=(exit.at-entry.at)/10;
+    const auto difference=elapsedUs>exit.sessionUs?elapsedUs-exit.sessionUs:exit.sessionUs-elapsedUs;
+    return elapsedUs<=earlyWindowMs*1000&&difference<=16000;
+}
+inline bool shortFinalSleepVeto(const KernelCycleSample& entry,const KernelCycleSample& exit,
+                                std::uint64_t earlyWindowMs) noexcept {
+    return entry.reason==1&&shortFinalSleepAccounting(entry,exit,earlyWindowMs);
 }
 
 enum class KernelCycleResult {
@@ -82,6 +135,7 @@ inline constexpr const char* kernelCycleResultLabel(KernelCycleResult result) no
 struct OriginalKernelCycle {
     std::uint64_t entry=0;
     KernelCycleResult result=KernelCycleResult::Unknown;
+    KernelCycleIdentity identity{};
     bool veto() const noexcept {return result!=KernelCycleResult::Unknown;}
 };
 
@@ -91,10 +145,13 @@ struct KernelWakeRecord {
     int id=0,reason=-1,target=-1;
     bool completed=false;
     KernelCycleIdentity identity{};
+    bool exactButtonPair=false;
 };
 class KernelWakeReadback {
     std::uint64_t entry_,boundary_;
     bool matched_=false,cycleAmbiguous_=false,latestAmbiguous_=false;
+    bool buttonEntry_=false;
+    unsigned exitsSinceEntry_=0;
     KernelCycleIdentity entryIdentity_{};
     KernelWakeRecord latest_{};
 public:
@@ -103,9 +160,11 @@ public:
         if(!event.at){cycleAmbiguous_=true;return false;}
         if(event.id==506){
             if(event.at>entry_||(event.at==entry_&&matched_))cycleAmbiguous_=true;
-            if(event.at==entry_){matched_=true;entryIdentity_=event.identity;}
+            if(event.at==entry_){matched_=true;entryIdentity_=event.identity;buttonEntry_=event.reason==1;}
             return false;
         }
+        // A second exit, even before PBT, rules out a direct button pair.
+        if(event.at>=entry_)++exitsSinceEntry_;
         if(event.at<=entry_||event.at<=boundary_)return false;
         if(event.at>latest_.at){latest_=event;latestAmbiguous_=false;return true;}
         if(event.at==latest_.at)latestAmbiguous_=true;
@@ -117,25 +176,52 @@ public:
         if(latest_.id==107&&(latest_.target==-1||latest_.target==4||latest_.target==5))return latest_;
         if(latest_.id==507&&latest_.completed&&
            sameKnownKernelId(entryIdentity_.boot,latest_.identity.boot)&&
-           sameKnownKernelId(entryIdentity_.scenarioV2,latest_.identity.scenarioV2))return latest_;
+           sameKnownKernelId(entryIdentity_.scenarioV2,latest_.identity.scenarioV2)){
+            auto result=latest_;
+            result.exactButtonPair=buttonEntry_&&latest_.reason==1&&exitsSinceEntry_==1&&
+                entryIdentity_.boot&&entryIdentity_.scenarioV2&&latest_.identity.boot&&latest_.identity.scenarioV2;
+            return result;
+        }
         return {};
     }
 };
 
-// Reverse record order stops at the first 506. Incomplete exits carry no
-// completion, but cannot erase another exit from the same read.
+// Evaluate the newest 506 after scanning the bounded batch. Incomplete exits
+// carry no completion, but cannot erase another exit from the same read.
 class ReverseKernelCycle {
     std::array<KernelCycleSample,kernelCycleReadLimit> exits_{};
     unsigned count_=0;
+    KernelCycleSample latestEntry_{};
+    std::uint64_t latestClassicWake_=0;
+    KernelCycleResult classicResult_=KernelCycleResult::ClassicResumeUnclassified;
 public:
+    void entry(KernelCycleSample sample) noexcept {
+        if(sample.at>latestEntry_.at){latestEntry_=sample;return;}
+        if(sample.at!=latestEntry_.at||latestEntry_.reason!=1||latestEntry_.conflictingOriginal)return;
+        // Partial duplicates cannot hide a known disagreement at the newest 506.
+        auto& id=latestEntry_.identity;
+        if(sample.reason!=1||!compatibleKernelIdentity(id,sample.identity))latestEntry_.conflictingOriginal=true;
+        else {
+            if(!id.boot)id.boot=sample.identity.boot;
+            if(!id.scenarioV2)id.scenarioV2=sample.identity.scenarioV2;
+        }
+    }
+    void classic(std::uint64_t at,KernelCycleResult mode) noexcept {
+        if(at<latestClassicWake_)return;
+        classicResult_=at==latestClassicWake_&&mode!=classicResult_?KernelCycleResult::ClassicResumeUnclassified:mode;
+        latestClassicWake_=at;
+    }
     void exit(KernelCycleSample sample) noexcept {
         if(count_<exits_.size())exits_[count_++]=sample;
     }
-    OriginalKernelCycle original(KernelCycleSample entry,std::uint64_t observed,
-                                 std::uint64_t closed,std::uint64_t earlyWindowMs) const noexcept {
-        if(entry.reason!=1||!entry.at||entry.at>observed||entry.at<=closed||
+    OriginalKernelCycle original(std::uint64_t observed,std::uint64_t closed,std::uint64_t earlyWindowMs,
+                                 std::uint64_t live=0) const noexcept {
+        // A live physical 506 can fill a gap, not replace a tie or cross a newer entry.
+        if(live&&latestEntry_.at>live)return {};
+        const auto entry=live>latestEntry_.at?KernelCycleSample{live,0,1}:latestEntry_;
+        if(entry.reason!=1||entry.conflictingOriginal||!entry.at||entry.at>observed||entry.at<=closed||
            observed-entry.at>earlyWindowMs*10000)return {};
-        OriginalKernelCycle out{entry.at};
+        OriginalKernelCycle out{entry.at,KernelCycleResult::Unknown,entry.identity};
         for(unsigned i=0;i<count_;++i){
             const auto& exit=exits_[i];
             if(exit.at<entry.at)continue;
@@ -146,11 +232,15 @@ public:
                     out.result=KernelCycleResult::UnclassifiedExit;
             }
             else if((out.result==KernelCycleResult::Unknown||out.result==KernelCycleResult::EnteredInProgress)&&
-                    completedKernelCycle(entry,exit,earlyWindowMs))
+                    (completedKernelCycle(entry,exit,earlyWindowMs)||shortFinalSleepVeto(entry,exit,earlyWindowMs)))
                 out.result=KernelCycleResult::Completed;
             else if(out.result==KernelCycleResult::Unknown&&exit.continuing&&enteredKernelCycle(entry,exit,earlyWindowMs))
                 out.result=KernelCycleResult::EnteredInProgress;
         }
+        // A classic boundary vetoes retry without proving S0 success.
+        if(latestClassicWake_>=entry.at&&
+           (out.result==KernelCycleResult::Unknown||out.result==KernelCycleResult::UnclassifiedExit))
+            out.result=classicResult_;
         return out;
     }
 };
@@ -171,8 +261,9 @@ private:
     mutable std::mutex mutex_;
     Samples entries_{},exits_{},completedExits_{},continuingExits_{};
     KernelCycleSample controlSuspendEntry_{};
+    std::uint64_t originalButtonWakeAt_=0,originalButtonWakeGeneration_=0;
     std::atomic<std::uint64_t> controlSuspendEntryAt_{0};
-    std::uint64_t cancellationReadyVetoEntryAt_=0;
+    std::atomic<std::uint64_t> cancellationReadyVetoEntryAt_{0};
     KernelCycleSample latestExit_{},latestUnclassifiedExit_{},latestUnclassifiedClassicResume_{};
     ScreenOffExit pendingScreenOffExit_{};
     Samples idleDisplayExits_{},pendingIdleDisplayExits_{}; // Negative evidence only, not a wake lineage.
@@ -180,10 +271,28 @@ private:
     static bool newer(KernelCycleSample a,KernelCycleSample b) noexcept {
         return a.at>b.at||(a.at==b.at&&a.generation>b.generation);
     }
-    static void insert(Samples& samples,KernelCycleSample value,bool distinguishExitReason=false) noexcept {
-        for(const auto& sample:samples){
+    static void insert(Samples& samples,KernelCycleSample value,bool distinguishExitReason=false,
+                       bool trackOriginalConflict=false,bool enrichExitIdentity=false) noexcept {
+        for(auto& sample:samples){
             if(sample.at==value.at&&sample.generation==value.generation&&
-               (!distinguishExitReason||sample.reason==value.reason))return;
+               (!distinguishExitReason||sample.reason==value.reason)){
+                if(trackOriginalConflict) {
+                    const bool identityConflict=enrichExitIdentity?
+                        !compatibleKernelIdentity(sample.identity,value.identity):sample.identity!=value.identity;
+                    if(sample.reason!=value.reason||identityConflict||sample.continuing!=value.continuing||
+                       sample.sessionEnded!=value.sessionEnded||sample.acSplit!=value.acSplit)
+                        sample.conflictingOriginal=true;
+                    if(enrichExitIdentity&&!sample.conflictingOriginal) {
+                        if(!sample.identity.boot)sample.identity.boot=value.identity.boot;
+                        if(!sample.identity.scenarioV2)sample.identity.scenarioV2=value.identity.scenarioV2;
+                        if(!sample.identity.exitScenario)sample.identity.exitScenario=value.identity.exitScenario;
+                    }
+                }
+                if(!sample.conflictingOriginal&&value.entryAdmission==KernelEntryAdmission::ControlSuspend)
+                    sample.entryAdmission=value.entryAdmission;
+                if(value.pairedDisplayEntryAt)sample=value;
+                return;
+            }
         }
         for(unsigned i=0;i<samples.size();++i){
             const auto& current=samples[i];
@@ -197,6 +306,27 @@ private:
 public:
     struct Latest { KernelCycleSample entry,exit; };
     Latest latest() const noexcept {std::lock_guard lock(mutex_);return {entries_.front(),latestExit_};}
+    // A later live copy can contradict a button selected by the bounded read
+    // without advancing the timestamp. No journal match is positive evidence.
+    bool conflictsWithButton(std::uint64_t at,const KernelCycleIdentity& identity) const noexcept {
+        std::lock_guard lock(mutex_);
+        for(const auto& entry:entries_){
+            if(entry.at<at)break;
+            if(entry.at==at&&(entry.reason!=1||entry.conflictingOriginal||
+               !compatibleKernelIdentity(entry.identity,identity)))return true;
+        }
+        return false;
+    }
+    Latest latestForWakeRecovery() const noexcept {
+        std::lock_guard lock(mutex_);
+        if (!latestExit_.at) return {entries_.front(), {}};
+        // The history records conflicts between deliveries of the same 507.
+        for (const auto& exit : exits_) {
+            if (exit.at == latestExit_.at && exit.generation == latestExit_.generation)
+                return {entries_.front(), exit};
+        }
+        return {entries_.front(), {}};
+    }
     void recordUnclassifiedClassicResume(KernelCycleSample sample) noexcept {
         if(!sample.at||!sample.generation)return;
         std::lock_guard lock(mutex_);
@@ -223,36 +353,52 @@ public:
         return controlSuspendEntryAt_.load(std::memory_order_acquire);
     }
     std::uint64_t latestCancellationReadyVetoEntryAt() const noexcept {
+        return cancellationReadyVetoEntryAt_.load(std::memory_order_acquire);
+    }
+    bool recordOriginalButtonWake(std::uint64_t at,std::uint64_t generation) noexcept {
+        if(!at||!generation)return false;
         std::lock_guard lock(mutex_);
-        return cancellationReadyVetoEntryAt_;
+        if(generation<originalButtonWakeGeneration_ ||
+           (generation==originalButtonWakeGeneration_ && at<originalButtonWakeAt_))return false;
+        originalButtonWakeGeneration_=generation;
+        originalButtonWakeAt_=at;
+        return true;
+    }
+    bool originalButtonWakeCurrent(std::uint64_t at,std::uint64_t generation) const noexcept {
+        std::lock_guard lock(mutex_);
+        return at&&generation&&at==originalButtonWakeAt_&&generation==originalButtonWakeGeneration_;
     }
     void reset() noexcept {
         std::lock_guard lock(mutex_);entries_={};exits_={};completedExits_={};continuingExits_={};latestExit_={};latestUnclassifiedExit_={};latestUnclassifiedClassicResume_={};
         lastLongScreenOffReported_=lastBriefSleepScreenOffReported_=unknownBoundaryGeneration_=0;
         pendingScreenOffExit_={};idleDisplayExits_={};pendingIdleDisplayExits_={};
         controlSuspendEntry_={};
+        originalButtonWakeAt_=originalButtonWakeGeneration_=0;
         controlSuspendEntryAt_.store(0,std::memory_order_release);
-        cancellationReadyVetoEntryAt_=0;
+        cancellationReadyVetoEntryAt_.store(0,std::memory_order_release);
     }
-    void record(int id,KernelCycleSample sample) noexcept {
-        if((id!=506&&id!=507&&id!=107)||!sample.generation)return;
+    KernelEntryAdmission record(int id,KernelCycleSample sample,bool nativeSuspendBoundary=false) noexcept {
+        if((id!=506&&id!=507&&id!=107)||!sample.generation)return KernelEntryAdmission::NotOriginalEntry;
         std::lock_guard lock(mutex_);
-        if(!sample.at){if(sample.generation>unknownBoundaryGeneration_)unknownBoundaryGeneration_=sample.generation;return;}
+        if(!sample.at){if(sample.generation>unknownBoundaryGeneration_)unknownBoundaryGeneration_=sample.generation;return KernelEntryAdmission::NotOriginalEntry;}
         if(id==506){
-            insert(entries_,sample);
-            // Unlike Fan admission, unknown reasons also veto Ready renewal.
-            if(!isKernelDisplayIdleEntry(sample.reason)&&sample.at>cancellationReadyVetoEntryAt_)
-                cancellationReadyVetoEntryAt_=sample.at;
-            if(kernelEntryMayRevokeControl(sample.reason)&&newer(sample,controlSuspendEntry_)){
+            const auto admission=kernelEntryAdmission(sample.reason,nativeSuspendBoundary);
+            sample.entryAdmission=admission;
+            insert(entries_,sample,false,true);
+            if(vetoesCancellationReady(admission)&&sample.at>cancellationReadyVetoEntryAt_.load(std::memory_order_relaxed))
+                cancellationReadyVetoEntryAt_.store(sample.at,std::memory_order_release);
+            if(admission==KernelEntryAdmission::ControlSuspend&&newer(sample,controlSuspendEntry_)){
                 controlSuspendEntry_=sample;
                 controlSuspendEntryAt_.store(sample.at,std::memory_order_release);
             }
+            return admission;
         }
         else if(id==507) {
-            insert(exits_,sample);
+            insert(exits_,sample,false,true,true);
             auto& latest=sample.reason>=0?latestExit_:latestUnclassifiedExit_;
             if(newer(sample,latest))latest=sample;
         }
+        return KernelEntryAdmission::NotOriginalEntry;
     }
     KernelCycleSample continuedUserEntry(std::uint64_t generation,std::uint64_t nativeSuspend,std::uint64_t latestEntry,
                                           std::uint64_t finalExit,int reason,std::uint64_t earlyWindowMs) const noexcept {
@@ -273,11 +419,15 @@ public:
            !origin.at||origin.at>=continuing.at||(origin.reason!=1&&origin.reason!=3)||origin.generation!=prior||
            exits_[2].at>=origin.at)return {};
         auto boot=origin.identity.boot;
-        for(const auto* sample:{&continuing,&tail,&last}){
-            if(!sameKnownKernelId(boot,sample->identity.boot))return {};
+        for(const auto* sample:{&origin,&continuing,&tail,&last}){
+            if(sample->conflictingOriginal||!sameKnownKernelId(boot,sample->identity.boot))return {};
             if(!boot)boot=sample->identity.boot;
         }
+        // A continuing 507 can name its successor. Either tail record may
+        // omit V2, but a known mismatch cannot inherit the old button age.
         if(!sameKnownKernelId(origin.identity.scenarioV2,continuing.identity.scenarioV2)||
+           !sameKnownKernelId(continuing.identity.exitScenario,tail.identity.scenarioV2)||
+           !sameKnownKernelId(continuing.identity.exitScenario,last.identity.scenarioV2)||
            !sameKnownKernelId(tail.identity.scenarioV2,last.identity.scenarioV2))return {};
         for(const auto& parsed:continuingExits_)
             if(parsed.at==continuing.at&&parsed.generation==prior&&parsed.reason==55&&
@@ -285,6 +435,108 @@ public:
         return {};
     }
 private:
+    KernelCycleSample precedingEntryLocked(std::uint64_t exitAt) const noexcept {
+        for(const auto& entry:entries_)if(entry.at<=exitAt)return entry;
+        return {};
+    }
+    // A battery tail can contain no Sleep even though the same button cycle
+    // already slept on AC. Only the adjacent, identified 28 split can join it.
+    std::uint64_t splitButtonOriginLocked(const KernelCycleSample& tail,const KernelCycleSample& exit) const noexcept {
+        if(exit.reason!=1||!exit.sessionEnded||exit.continuing||!exit.sessionUs||
+           tail.reason!=28||tail.conflictingOriginal||tail.generation!=exit.generation||
+           !tail.identity.boot||tail.identity.boot!=exit.identity.boot||
+           !tail.identity.scenarioV2||tail.identity.scenarioV2!=exit.identity.scenarioV2||
+           !briefSleepScreenOffTimes(tail.at,exit.at,exit.sessionUs))return 0;
+        const auto first=precedingEntryLocked(tail.at-1);
+        if(!first.at||first.reason!=1||first.conflictingOriginal||!first.generation||
+           first.generation>tail.generation||tail.generation-first.generation>1||
+           first.identity.boot!=tail.identity.boot||!first.identity.scenarioV2||
+           unknownBoundaryGeneration_>=first.generation||latestUnclassifiedExit_.at>=first.at||
+           latestUnclassifiedClassicResume_.at>=first.at)return 0;
+        const KernelCycleSample* split=nullptr;
+        for(const auto& prior:exits_){
+            if(prior.at<=first.at||prior.at>=exit.at)continue;
+            if(split||prior.reason!=28||!prior.continuing||prior.sessionEnded||prior.conflictingOriginal||
+               prior.generation!=tail.generation||prior.at>tail.at||tail.at-prior.at>100*10000||
+               prior.identity.boot!=first.identity.boot||prior.identity.scenarioV2!=first.identity.scenarioV2||
+               prior.identity.exitScenario!=tail.identity.scenarioV2)return 0;
+            split=&prior;
+        }
+        if(!split||!split->acSplit.sleepUs||split->acSplit.sleepUs>split->acSplit.sessionUs||
+           !briefSleepScreenOffTimes(first.at,split->at,split->acSplit.sessionUs))return 0;
+        return first.at;
+    }
+    bool displayExitUncontradictedLocked(const KernelCycleSample& entry,const KernelCycleSample& exit,
+                                        bool requireExactIds) const noexcept {
+        if(splitButtonOriginLocked(entry,exit))return false;
+        for(const auto& observed:exits_){
+            if(observed.at<=entry.at||observed.at>exit.at)continue;
+            if(observed.conflictingOriginal||observed.at!=exit.at||observed.reason!=exit.reason||
+               observed.generation!=exit.generation||observed.continuing)return false;
+            if(requireExactIds&&(observed.identity.boot!=exit.identity.boot||
+               observed.identity.scenarioV2!=exit.identity.scenarioV2))return false;
+            if(!sameKnownKernelId(observed.identity.boot,exit.identity.boot)||
+               !sameKnownKernelId(observed.identity.scenarioV2,exit.identity.scenarioV2))return false;
+        }
+        for(const auto& observed:completedExits_)
+            if(observed.sleepUs&&observed.at>entry.at&&observed.at<=exit.at)return false;
+        for(const auto& observed:continuingExits_)
+            if(observed.sleepUs&&observed.at>entry.at&&observed.at<=exit.at)return false;
+        return latestUnclassifiedExit_.at<entry.at;
+    }
+    // A small DC accounting overrun is usable only after an adjacent, fully
+    // active AC display interval. A real Sleep before the split must survive.
+    bool splitDisplayCurrentLocked(const KernelCycleSample& tail,const KernelCycleSample& exit,
+                                   std::uint64_t nativeBoundary=0,std::uint64_t systemWake=0) const noexcept {
+        if(tail.reason!=28||tail.entryAdmission!=KernelEntryAdmission::DisplayOnly||
+           tail.generation!=exit.generation||!tail.at||tail.at>=exit.at||
+           !tail.identity.boot||tail.identity.boot!=exit.identity.boot||
+           !tail.identity.scenarioV2||tail.identity.scenarioV2!=exit.identity.scenarioV2)return false;
+        const auto first=precedingEntryLocked(tail.at-1);
+        if(!first.at||first.reason!=12||first.conflictingOriginal||first.generation!=tail.generation||
+           first.identity.boot!=tail.identity.boot||!first.identity.scenarioV2||
+           nativeBoundary>=first.at||systemWake>=first.at||latestUnclassifiedExit_.at>=first.at)return false;
+        const KernelCycleSample* split=nullptr;
+        for(const auto& prior:exits_){
+            if(prior.at<=first.at||prior.at>=exit.at)continue;
+            if(split||prior.reason!=28||!prior.continuing||prior.conflictingOriginal||!prior.acSplit.displayUs||
+               prior.generation!=tail.generation||prior.at>tail.at||tail.at-prior.at>100*10000||
+               prior.identity.boot!=first.identity.boot||prior.identity.scenarioV2!=first.identity.scenarioV2||
+               prior.identity.exitScenario!=tail.identity.scenarioV2||
+               !briefSleepScreenOffTimes(first.at,prior.at,prior.acSplit.displayUs))return false;
+            split=&prior;
+        }
+        if(!split)return false;
+        for(const auto* records:{&completedExits_,&continuingExits_})
+            for(const auto& parsed:*records)
+                if(parsed.sleepUs&&parsed.at>first.at&&parsed.at<=exit.at)return false;
+        return true;
+    }
+    bool retainedDisplayProofCurrentLocked(const KernelCycleSample& exit) const noexcept {
+        const auto entry=precedingEntryLocked(exit.at);
+        const bool delayedHistorical=entries_.front().at>exit.at && exit.generation>=entry.generation &&
+            exit.identity.boot && exit.identity.scenarioV2 && entry.identity.boot==exit.identity.boot &&
+            entry.identity.scenarioV2==exit.identity.scenarioV2;
+        return exit.pairedDisplayEntryAt && entry.at==exit.pairedDisplayEntryAt &&
+            (entry.generation==exit.generation || delayedHistorical) && !entry.conflictingOriginal &&
+            entry.entryAdmission==KernelEntryAdmission::DisplayOnly &&
+            (entry.reason!=28 || unknownBoundaryGeneration_<entry.generation) &&
+            (!exit.splitCounterSkew||splitDisplayCurrentLocked(entry,exit)) &&
+            displayExitUncontradictedLocked(entry,exit,false);
+    }
+    bool retainedDisplayProofMatchesBoundaryLocked(const KernelCycleSample& exit, bool nativeBoundaryKnown,
+                                                   std::uint64_t nativeBoundary, std::uint64_t systemWake) const noexcept {
+        if(!retainedDisplayProofCurrentLocked(exit))return false;
+        const auto entry=precedingEntryLocked(exit.at);
+        if(exit.splitCounterSkew)
+            return nativeBoundaryKnown&&splitDisplayCurrentLocked(entry,exit,nativeBoundary,systemWake);
+        if(entry.reason==28)
+            return nativeBoundaryKnown && nativeBoundary<entry.at && systemWake<entry.at;
+        // A later cycle can already have supplied another Native boundary.
+        // Only a boundary within the original display interval contradicts it.
+        return !(nativeBoundary>=entry.at && nativeBoundary<=exit.at) &&
+            !(systemWake>=entry.at && systemWake<=exit.at);
+    }
     bool recognizeIdleDisplayExitLocked(KernelCycleSample exit,bool nativeBoundaryKnown,
                                         std::uint64_t nativeBoundary,std::uint64_t systemWake) noexcept {
         if(!exit.at||!exit.generation||exit.reason<0||exit.reason==20||exit.continuing||!exit.sessionEnded||
@@ -292,46 +544,120 @@ private:
         for(const auto& observed:idleDisplayExits_)
             if(observed.at==exit.at&&observed.generation==exit.generation&&observed.reason==exit.reason&&observed.sessionUs==exit.sessionUs&&
                sameKnownKernelId(observed.identity.boot,exit.identity.boot)&&
-               sameKnownKernelId(observed.identity.scenarioV2,exit.identity.scenarioV2))return true;
-        const auto& entry=entries_.front();
-        if(!nativeBoundaryKnown||!isKernelDisplayIdleEntry(entry.reason)||!entry.at||entry.at>=exit.at||
-           entry.generation!=exit.generation||unknownBoundaryGeneration_>=entry.generation||
+               sameKnownKernelId(observed.identity.scenarioV2,exit.identity.scenarioV2)&&
+               retainedDisplayProofMatchesBoundaryLocked(observed,nativeBoundaryKnown,nativeBoundary,systemWake))return true;
+        const auto entry=precedingEntryLocked(exit.at);
+        const bool historical=entries_.front().at>exit.at;
+        if(historical){
+            // The next episode can be recorded first. Do not search past the
+            // immediately preceding 506 or use missing IDs for this fallback.
+            if(exit.generation<entry.generation||entry.conflictingOriginal||
+               !exit.identity.boot||!exit.identity.scenarioV2||
+               entry.identity.boot!=exit.identity.boot||entry.identity.scenarioV2!=exit.identity.scenarioV2)return false;
+            if(!displayExitUncontradictedLocked(entry,exit,true))return false;
+        }
+        const bool acDisplay=entry.reason==28&&entry.entryAdmission==KernelEntryAdmission::DisplayOnly;
+        if(!nativeBoundaryKnown||(!isKernelDisplayIdleEntry(entry.reason)&&!acDisplay)||
+           !entry.at||entry.at>=exit.at||entry.conflictingOriginal||
+           (!historical&&entry.generation!=exit.generation)||unknownBoundaryGeneration_>=entry.generation||
            nativeBoundary>=entry.at||systemWake>=entry.at||latestUnclassifiedExit_.at>=entry.at||
-           (exits_[0].at>entry.at&&(exits_[0].at!=exit.at||exits_[0].reason!=exit.reason||exits_[0].generation!=exit.generation))||
+           (!historical&&exits_[0].at>entry.at&&(exits_[0].at!=exit.at||exits_[0].reason!=exit.reason||exits_[0].generation!=exit.generation))||
            !sameKnownKernelId(entry.identity.boot,exit.identity.boot)||
            !sameKnownKernelId(entry.identity.scenarioV2,exit.identity.scenarioV2))return false;
         const auto elapsedUs=(exit.at-entry.at)/10;
         constexpr std::uint64_t maxSkewUs=2000000;
         if((elapsedUs>exit.sessionUs?elapsedUs-exit.sessionUs:exit.sessionUs-elapsedUs)>maxSkewUs)return false;
+        // Check contradictory originals and positive residency before storing
+        // a proof, including a replay after an earlier proof was invalidated.
+        if(!historical&&!displayExitUncontradictedLocked(entry,exit,false))return false;
+        exit.pairedDisplayEntryAt=entry.at;
         insert(idleDisplayExits_,exit,true);
         return true;
     }
 public:
+    // A short 20 -> 25 tail on DC may report slightly more screen-off
+    // time than elapsed time. Retain only the negative accounting, not a
+    // new wake or an S4 receipt. Native Suspend still has its normal veto.
+    bool retainNoSleepReturnTail(KernelCycleSample exit) noexcept {
+        if(exit.reason!=25||!exit.generation||!exit.sessionEnded||exit.continuing||
+           !exit.sessionUs||exit.sessionUs>1000000||exit.sleepUs)return false;
+        std::lock_guard lock(mutex_);
+        const auto& entry=entries_.front();
+        if(entry.reason!=20||entry.generation!=exit.generation||entry.conflictingOriginal||
+           !entry.at||entry.at>=exit.at||unknownBoundaryGeneration_>=exit.generation||
+           !compatibleKernelIdentity(entry.identity,exit.identity)||
+           !displayExitUncontradictedLocked(entry,exit,false))return false;
+        const auto elapsed=(exit.at-entry.at)/10;
+        if((elapsed>exit.sessionUs?elapsed-exit.sessionUs:exit.sessionUs-elapsed)>16000)return false;
+        insert(pendingIdleDisplayExits_,exit,true);
+        return true;
+    }
+    // A manual recovery receipt requires the already accepted Native Suspend.
+    // No-Sleep accounting still vetoes automatic work on this tail.
+    bool splitButtonWakeCurrent(KernelCycleSample exit,std::uint64_t actualSuspendAt,
+                                std::uint64_t userEntry,std::uint64_t systemWake) const noexcept {
+        if(!actualSuspendAt||!userEntry||systemWake>=userEntry||actualSuspendAt<userEntry)return false;
+        std::lock_guard lock(mutex_);
+        const auto& tail=entries_[0];
+        const auto& last=exits_[0];
+        if(last.at!=exit.at||last.generation!=exit.generation||last.reason!=1||last.conflictingOriginal||
+           !last.sessionEnded||last.continuing||last.identity!=exit.identity||
+           actualSuspendAt>=exits_[1].at||splitButtonOriginLocked(tail,exit)!=userEntry)return false;
+        for(const auto& parsed:completedExits_)if(parsed.at==exit.at&&parsed.sleepUs)return false;
+        return true;
+    }
     // Call only with parsed, explicit final no-sleep accounting. Keep the
     // exact negative candidate even if its 506 has not reached us yet.
     bool recognizeIdleDisplayExit(KernelCycleSample exit,bool nativeBoundaryKnown,
-                                  std::uint64_t nativeBoundary,std::uint64_t systemWake) noexcept {
+                                  std::uint64_t nativeBoundary,std::uint64_t systemWake,bool splitCounterSkew=false) noexcept {
         std::lock_guard lock(mutex_);
+        if(splitCounterSkew){
+            if(!nativeBoundaryKnown||!splitDisplayCurrentLocked(entries_.front(),exit,nativeBoundary,systemWake))return false;
+            exit.splitCounterSkew=true;
+            // Never keep an unpaired counter overrun as a pending veto.
+            return recognizeIdleDisplayExitLocked(exit,true,nativeBoundary,systemWake);
+        }
         if(recognizeIdleDisplayExitLocked(exit,nativeBoundaryKnown,nativeBoundary,systemWake))return true;
-        if(nativeBoundaryKnown&&exit.at&&exit.generation&&exit.reason>=0&&exit.reason!=20&&
+        if(exit.at&&exit.generation&&exit.reason>=0&&exit.reason!=20&&
            !exit.continuing&&exit.sessionEnded&&exit.sessionUs&&!exit.sleepUs)insert(pendingIdleDisplayExits_,exit,true);
         return false;
+    }
+    std::uint64_t finalNoSleepDuration(std::uint64_t at,std::uint64_t generation,
+                                      std::optional<int> reason=std::nullopt) const noexcept {
+        if(!at||!generation||(reason&&(*reason<0||*reason==20)))return 0;
+        std::lock_guard lock(mutex_);
+        std::uint64_t duration=0;
+        for(const auto* samples:{&pendingIdleDisplayExits_,&idleDisplayExits_})
+            for(const auto& exit:*samples)
+                if(exit.at==at&&exit.generation==generation&&(!reason||exit.reason==*reason)&&
+                   exit.sessionUs&&(!duration||exit.sessionUs<duration))duration=exit.sessionUs;
+        return duration;
     }
     bool recheckIdleDisplayExit(std::uint64_t at,std::uint64_t generation,int reason,bool nativeBoundaryKnown,
                                 std::uint64_t nativeBoundary,std::uint64_t systemWake) noexcept {
         if(!at||!generation||reason<0||reason==20)return false;
         std::lock_guard lock(mutex_);
         for(const auto& denied:idleDisplayExits_)
-            if(denied.at==at&&denied.generation==generation&&denied.reason==reason)return true;
+            if(denied.at==at&&denied.generation==generation&&denied.reason==reason&&
+               retainedDisplayProofMatchesBoundaryLocked(denied,nativeBoundaryKnown,nativeBoundary,systemWake))return true;
         for(const auto& candidate:pendingIdleDisplayExits_)
             if(candidate.at==at&&candidate.generation==generation&&candidate.reason==reason)
                 return recognizeIdleDisplayExitLocked(candidate,nativeBoundaryKnown,nativeBoundary,systemWake);
         return false;
     }
-    bool knownIdleDisplayExit(std::uint64_t at) const noexcept {
-        if(!at)return false;
+    bool knownIdleDisplayExit(std::uint64_t at,std::uint64_t generation,
+                              std::uint64_t acceptedButtonEntry=0) const noexcept {
+        if(!at||!generation)return false;
         std::lock_guard lock(mutex_);
-        for(const auto& exit:idleDisplayExits_)if(exit.at==at)return true;
+        const auto& successor=entries_.front();
+        for(const auto& exit:idleDisplayExits_){
+            const bool adjacentButtonIntent=generation>1&&exit.generation==generation-1&&
+                acceptedButtonEntry>at&&successor.at==acceptedButtonEntry&&successor.generation==exit.generation&&
+                successor.reason==1&&!successor.conflictingOriginal&&
+                successor.entryAdmission==KernelEntryAdmission::ControlSuspend;
+            if(exit.at==at&&(exit.generation==generation||adjacentButtonIntent)&&
+               retainedDisplayProofCurrentLocked(exit))return true;
+        }
         return false;
     }
     void observeSleepExit(KernelCycleSample exit) noexcept {
@@ -475,17 +801,56 @@ public:
         return entry;
     }
     bool latestCompletedAfter(std::uint64_t requestAt, std::uint64_t exitAt, int reason,
-                              std::uint64_t generation, std::uint64_t earlyWindowMs) const noexcept {
+                              std::uint64_t generation, std::uint64_t earlyWindowMs,
+                              std::uint64_t retryEntryWindowMs=0) const noexcept {
         if(!requestAt||!exitAt||!generation)return false;
         std::lock_guard lock(mutex_);
         const auto& entry=entries_.front();
         if(entry.generation!=generation||entry.at<requestAt||entry.at>=exitAt||entry.reason<0||
            latestExit_.at!=exitAt||latestExit_.generation!=generation||latestExit_.reason!=reason)return false;
         for(const auto& parsed:completedExits_){
-            if(parsed.at==exitAt&&parsed.generation==generation&&parsed.reason==reason)
-                return completedKernelCycle(entry,parsed,earlyWindowMs);
+            if(parsed.at!=exitAt||parsed.generation!=generation||parsed.reason!=reason)continue;
+            if(completedKernelCycle(entry,parsed,earlyWindowMs))return true;
+            // Only the pending timeout consumer can use a short internal
+            // entry to stop its own retry. It supplies no human wake proof.
+            const auto& original=exits_.front(); // Retains conflicting duplicates, unlike the high-water copy.
+            return retryEntryWindowMs&&entry.reason==3&&entry.at-requestAt<=retryEntryWindowMs*10000&&
+                original.at==exitAt&&original.generation==generation&&original.reason==reason&&
+                !original.conflictingOriginal&&!original.continuing&&original.sessionEnded&&
+                compatibleKernelIdentity(original.identity,entry.identity)&&
+                compatibleKernelIdentity(original.identity,parsed.identity)&&
+                shortFinalSleepAccounting(entry,parsed,earlyWindowMs);
         }
         return false;
+    }
+    // The 506 for the next button can reach the window before the previous
+    // 507. Only an adjacent, completed internal cycle can retire its marker.
+    std::uint64_t completedTimeoutBeforeButton(std::uint64_t requestAt,std::uint64_t buttonAt,
+            std::uint64_t generation,std::uint64_t earlyWindowMs,std::uint64_t retryEntryWindowMs) const noexcept {
+        if(!requestAt||!buttonAt||!generation||!retryEntryWindowMs)return 0;
+        std::lock_guard lock(mutex_);
+        const auto& button=entries_[0];
+        const auto& entry=entries_[1];
+        const auto& exit=exits_[0];
+        if(button.at!=buttonAt||button.reason!=1||button.generation!=generation||button.conflictingOriginal||
+           entry.reason!=3||entry.generation!=generation||entry.conflictingOriginal||entry.at<requestAt||
+           entry.at-requestAt>retryEntryWindowMs*10000||entry.at>=exit.at||exit.at>=buttonAt||
+           exit.generation!=generation||exit.reason<0||exit.reason==1||exit.reason==20||
+           !exit.sessionEnded||exit.continuing||exit.conflictingOriginal||
+           exits_[1].at>=entry.at||unknownBoundaryGeneration_>=generation||
+           latestUnclassifiedClassicResume_.at>=entry.at||latestUnclassifiedExit_.at>=entry.at||
+           !compatibleKernelIdentity(entry.identity,exit.identity)||
+           !sameKnownKernelId(button.identity.boot,entry.identity.boot)||
+           !sameKnownKernelId(button.identity.boot,exit.identity.boot))return 0;
+        for(const auto& parsed:completedExits_){
+            if(parsed.at!=exit.at||parsed.generation!=generation||parsed.reason!=exit.reason)continue;
+            if(!parsed.sleepUs||parsed.sleepUs>parsed.sessionUs||!parsed.sessionEnded||parsed.conflictingOriginal||
+               !compatibleKernelIdentity(parsed.identity,exit.identity)||
+               !compatibleKernelIdentity(parsed.identity,entry.identity))return 0;
+            return completedKernelCycle(entry,parsed,earlyWindowMs)||
+                shortFinalSleepAccounting(entry,parsed,earlyWindowMs)?exit.at:0;
+        }
+        return 0;
     }
     struct DisplayCycle { KernelCycleSample entry,exit; bool continuedOriginal=false; };
     DisplayCycle displayCycle(std::uint64_t original,std::uint64_t offGeneration,std::uint64_t generation,
@@ -531,7 +896,7 @@ public:
                 // Even an entry from another generation is a barrier. Never
                 // search past it for a numerically convenient duration match.
                 if(entry.at==original&&entry.reason>=0&&entry.generation<=exit.generation&&generation-entry.generation<=1&&
-                   enteredKernelCycle(entry,exit,earlyWindowMs))return true;
+                   (enteredKernelCycle(entry,exit,earlyWindowMs)||shortFinalSleepVeto(entry,exit,earlyWindowMs)))return true;
                 break;
             }
         }

@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { runtimeBundle, outputDirectory, repo, require, fingerprints } from './boot_modes_fixture/harness.mjs';
+import { runtimeBundle, bootFixtureOutputFile, repo, require, fingerprints } from './boot_modes_fixture/harness.mjs';
+import { withBootFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
 
-const out = outputDirectory(process.argv.slice(2));
+await withBootFixtureOutput(process.argv.slice(2), async out => {
+const resultFile=bootFixtureOutputFile(out,'report.json');
+assert(!fs.existsSync(resultFile),'Gyro boot fixture requires fresh evidence');
 const vue = require('vue');
-const { parse, compileScript, compileTemplate } = require('@vue/compiler-sfc');
+const { parse, compileScript, compileTemplate } = require('vue/compiler-sfc');
 const { transformSync } = require('esbuild');
 const read = file => fs.readFileSync(path.join(repo, file), 'utf8');
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -49,7 +52,11 @@ function fieldsFixture(motion) {
     vue: { ...vue, onBeforeUnmount() {} },
     '@/bridge/gyroPresetModel': gyro,
     '@/bridge/bootModeModel': { cloneBootValue },
-    '@/bridge/performanceControls': { CONTROL_POWER_SCHEMES: [], normalizeContinuousControls() { throw Error('Unexpected performance operation'); } },
+    '@/bridge/keyFeedback': { feedbackOnChange() { throw Error('Unexpected key feedback'); } },
+    '@/bridge/performanceControls': { CONTROL_POWER_SCHEMES: [], patchContinuousBank() { throw Error('Unexpected performance operation'); } },
+    '@/bridge/bootModePerformance': { bootPerformanceBanks() { throw Error('Unexpected performance bank read'); } },
+    '@/bridge/frameRateModel': { frameRateSetting() { throw Error('Unexpected frame rate read'); } },
+    '@/bridge/desktopMouseProfile': { mousePresetNames: [] },
     '@/bridge/screenTouchpads': { screenTouchpadDefaults: () => ({}), screenTouchpadProfile: value => value },
     '@/bridge/steamAppearance': { STEAM_APPEARANCE_THEMES: [] },
     '@/bridge/monitorHudModel': { switchMonitorHudTemplate() { throw Error('Unexpected monitor operation'); } },
@@ -107,8 +114,11 @@ await check('Returning from Steam restores FPS, racing and custom parameter bank
     }
   } finally { page.dispose(); }
 });
-let runtimeNumber = 0;
-async function runtime() { const directory = path.join(out, 'runtime-' + (++runtimeNumber)); fs.mkdirSync(directory, { recursive: true }); const result = await runtimeBundle(directory); result.ports.reset(); return result; }
+async function runtime() {
+  const result = await runtimeBundle(out,{inMemory:true,reuseCompiled:true});
+  result.ports.reset();
+  return result;
+}
 const legacySteam = () => ({ enabled: true, outputMode: 'virtual-stick', preset: 'steam', activePreset: 'invalid', motionMode: 'toggle', motionTrigger: 'LT', aimingSightsTrigger: 'RB', gyroMultiplier: 2.4, presets: structuredClone(banks) });
 await check('Unified draft save derives Steam startup intent from a valid fallback and preserves other banks', async () => {
   const { boot, ports } = await runtime();
@@ -186,8 +196,9 @@ await check('Capture preserves the IMU lifecycle and does not restore inactive n
   assert.equal(ports.settings.input.gyroMotion.motionMode, 'toggle');
 });
 report.pass = report.failed.length === 0;
-report.sourceHashes = fingerprints(['src/components/BootModeFields.vue', 'src/bridge/bootModes.ts', 'src/bridge/gyroPresetModel.ts', 'tools/gyro_steam_boot_modes_selftest.mjs', 'tools/boot_modes_fixture/harness.mjs', 'tools/boot_modes_fixture/runtimePorts.ts']);
-fs.writeFileSync(path.join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+report.sourceHashes = fingerprints(['src/components/BootModeFields.vue', 'src/bridge/bootModes.ts', 'src/bridge/gyroPresetModel.ts', 'tools/gyro_steam_boot_modes_selftest.mjs', 'tools/boot_modes_fixture/harness.mjs', 'tools/boot_modes_fixture/runtimePorts.ts','tools/fixtures/hwinfo_fixture_output.mjs']);
+fs.writeFileSync(resultFile, JSON.stringify(report, null, 2) + '\n',{flag:'wx'});
 console.log(JSON.stringify({ suite: report.suite, passed: report.passed.length, failed: report.failed.length, evidence: path.join(out, 'report.json') }));
 if (!report.pass) process.exitCode = 1;
+});
 

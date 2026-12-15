@@ -1,5 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+// Match workspace_host: WinHTTP peer observations require Winsock types first.
+#include <winsock2.h>
 #include <windows.h>
 #include <string>
 #include <atomic>
@@ -152,6 +154,8 @@ static Json row(const fs::path& exe,int n){return {{"appId",0},{"executable",utf
 // Controlled consumer input only: no factory, discovery, registry read or producer.
 // Each capture is immutable; cancel is one-way and borrowed handles live with it.
 static std::function<void()> afterShortcutFixtureVdfRead; // Installed before and used only by the fixture owner thread.
+static std::atomic<bool> revokeExportBeforeLaunch{false};
+static std::atomic<unsigned> revokedExports{0};
 class ShortcutFixtureSource final : public ymcc::steaminfo::SourceLeaseV2 {
  const ymcc::steaminfo::SourceSnapshot facts_;
  std::array<void*,3> events_{};
@@ -160,6 +164,7 @@ class ShortcutFixtureSource final : public ymcc::steaminfo::SourceLeaseV2 {
  const bool revokeOnSnapshot_;
  const bool observeAfterRead_;
  unsigned currentReads_=0;
+ mutable bool exporting_=false;
  static ymcc::steaminfo::SourceSnapshot capture(){
   ymcc::steaminfo::SourceSnapshot s;
   s.sourceRevision=s.modeRevision=s.powerGeneration=1;
@@ -196,9 +201,12 @@ public:
    auto onRead=std::move(afterShortcutFixtureVdfRead);afterShortcutFixtureVdfRead={};
    try{onRead();}catch(...){cancel();}
   }
+  // The export has passed its last prepare check. Revoke on the owner's
+  // pre-launch check, not on a separate shortcut inventory observation.
+  if(exporting_&&currentReads_==3&&revokeExportBeforeLaunch.load()){++revokedExports;cancel();}
   return !cancelled_.load(std::memory_order_acquire);
  }
- const std::array<void*,3>& cancellationEvents() const noexcept override {return events_;}
+ const std::array<void*,3>& cancellationEvents() const noexcept override {exporting_=true;return events_;}
  void* providerProcess() const noexcept override {return provider_;}
 };
 static std::shared_ptr<ShortcutFixtureSource> shortcutFixtureSource(bool revokeOnSnapshot=false){return std::make_shared<ShortcutFixtureSource>(revokeOnSnapshot);}
@@ -318,6 +326,21 @@ static void sourceJobOffIdleReapProbe(const fs::path& root){
  check(finite,"Pending cleanup must use original slow owner wait before destructor");
 }
 
+static void appendSecondChoice(Queue& q,Store& store){
+ const auto data=q.root(),second=data.parent_path()/L"second.exe";
+ std::ofstream(second)<<"owned inert game";
+ const auto path=utf8(second.wstring());const auto observation=data/L"second-observation.json";
+ atomicWrite(observation,{{"exe",path},{"match",verified(107)}});
+ check(store.rememberIdentity(path,observation,now()).value("verified",false),"second exact EXE identity");
+ auto other=row(second,7);other["appId"]=107;other["verified"]=true;q.enqueue(Json::array({other}));
+ const auto e=store.registerEntry(other);
+ atomicWrite(data/L"cache"/L"jobs"/L"media-video-search"/L"steam-107.json",
+   {{"entryKey","steam-107"},{"appId",107},{"bindingRevision",e["bindingRevision"]},{"searchToken","second-catalog"},
+    {"nativePowerPublication","fixture-ready"},{"createdAt",now()},
+    {"candidates",Json::array({{{"id","0"},{"url","https://video.steamstatic.com/store_trailers/107/chosen/master.m3u8"}}})}});
+ selectedForFixture(data,{{"key","steam-107"},{"appId",107},{"executable",path},{"bindingRevision",e["bindingRevision"]},{"searchToken","second-catalog"},{"candidateId","0"}});
+ check(q.document()["manualTargets"].size()==2,"second selection must append to the same manual window");
+}
 static int bindingRepairProbe(const fs::path& base){
  if(fs::exists(base))throw std::runtime_error("fresh binding probe root required");fs::create_directories(base);Json rows=Json::array();
  wchar_t filter[256]{};const auto filterSize=GetEnvironmentVariableW(L"YMCC_SHORTCUT_BINDING_CASE",filter,256);if(filterSize>=256)throw std::runtime_error("invalid binding case selector");const auto selected=filterSize?utf8(filter):std::string{};
@@ -437,6 +460,54 @@ static int bindingRepairProbe(const fs::path& base){
   check(stringField(store.resolve({{"key",exactKey},{"executable",primary},{"currentGameWallpaper",true}}),"key")==exactKey,"Explicit media key stays exact");
   atomicWrite(cacheFile,{{"schemaVersion",999}});noFallback("Future primary identity cannot authorize a display fallback");
  });
+ if(selected=="native-steam-current-video")run("native-steam-current-video",[&](const fs::path& root){
+  const auto apps=root/L"steamapps",dir=apps/L"common"/L"Example",manifest=apps/L"appmanifest_106.acf";
+  fs::create_directories(dir);std::ofstream(dir/L"game.exe")<<"fixture";
+  const auto exe=utf8((dir/L"game.exe").wstring()),folder=utf8(dir.wstring());
+  Store store(root/L"data");store.registerEntry({{"appId",106},{"verified",true}});
+  const auto index=store.root()/L"config"/L"game-media.json",scan=store.root()/L"state"/L"library-scan.json";
+  const Json video={{"id","current-video"},{"extension","mp4"},{"kind","video"}};
+  fs::create_directories(store.assetPath(video).parent_path());std::ofstream(store.assetPath(video))<<"video";
+  auto doc=read(index);doc["entries"]["steam-106"]["assets"]["dynamic"]=video;atomicWrite(index,doc);
+  const auto before=bytes(index);
+  const Json game={{"gameDirectory",folder},{"primaryExecutable",exe},{"primaryRole","main-game"},{"contentType","steam-native"},
+   {"status","ready"},{"scanComplete",true},{"uniquePrimaryInvariant",true},{"steamNative",true},{"steamOwnership","native-steam"},
+   {"steamNativeRecord",{{"appId",106},{"gameDirectory",folder},{"executablePath",exe},{"manifestPath",utf8(manifest.wstring())}}},
+   {"candidates",Json::array({{{"path",exe},{"role","main-game"},{"selected",true}}})}};
+  const auto lookup=[&](){return store.resolve({{"executable",exe},{"currentGameWallpaper",true}}).value("currentGameWallpaperFallback",false);};
+  atomicWrite(scan,{{"games",Json::array({game})}});
+  check(!lookup(),"missing manifest");
+  std::ofstream(manifest)<<R"("AppState" { "appid" "107" "installdir" "Example" })";
+  check(!lookup(),"different AppID");
+  std::ofstream(manifest)<<R"("AppState" { "appid" "106" "installdir" "Other" })";
+  check(!lookup(),"different directory");
+  std::ofstream(manifest)<<R"("AppState" { "appid" "106" "installdir" "Example" })";
+  check(lookup(),"native main without launcher");
+  auto missing=game;
+  missing["steamNativeRecord"]["appId"]=107;
+  missing["steamNativeRecord"]["manifestPath"]=utf8((apps/L"appmanifest_107.acf").wstring());
+  const auto missChecks=[&](int count){
+   Json candidates=Json::array();
+   for(int i=0;i<count;++i)candidates.push_back({{"path",utf8((root/L"other.exe").wstring())}});
+   const Json other={{"primaryExecutable",utf8((root/L"other.exe").wstring())},{"candidates",candidates}};
+   atomicWrite(scan,{{"games",Json::array({missing,other})}});
+   unsigned calls=0;
+   const auto result=store.resolve({{"executable",exe},{"currentGameWallpaper",true}},[&]{++calls;});
+   check(!result.value("ready",false),"missing native media cannot borrow another AppID");
+   return calls;
+  };
+  const auto empty=missChecks(0),crowded=missChecks(256);
+  std::cerr<<"native miss checks: empty="<<empty<<" crowded="<<crowded<<"\n";
+  check(crowded<empty+256,("missing native media walked unrelated candidates: "+std::to_string(empty)+" vs "+std::to_string(crowded)).c_str());
+  atomicWrite(scan,{{"games",Json::array({game})}});
+  check(!store.resolve({{"executable",exe}}).value("ready",false),"ordinary EXE lookup must stay unbound");
+  atomicWrite(scan,{{"games",Json::array({game,game})}});
+  check(!lookup(),"duplicate primary");
+  atomicWrite(scan,{{"games",Json::array({game})}});
+  atomicWrite(store.root()/L"config"/L"library-config.json",{{"manualBuckets",{{exe,{{"bucket","non-game"}}}}}});
+  check(!lookup(),"manual exclusion");
+  check(before==bytes(index),"display fallback must not persist");
+ });
  if(selected=="launcher-video-missing-from-primary-exe-lookup")run("launcher-video-missing-from-primary-exe-lookup",[&](const fs::path& root){
   const auto install=root/L"install",launcher=install/L"Launcher.exe",primary=install/L"Game-Win64-Shipping.exe";
   fs::create_directories(install);std::ofstream(launcher)<<"owned launcher";std::ofstream(primary)<<"owned main executable";
@@ -529,6 +600,7 @@ static int bindingRepairProbe(const fs::path& base){
   const auto sample=root/L"retained.mp4";fs::create_directories(root);{std::ofstream out(sample,std::ios::binary);const char media[]={0,0,0,24,'f','t','y','p','i','s','o','m',0,0,0,0};out.write(media,sizeof media);}
   auto retainedEntry=store.registerEntry(old);store.publish(retainedEntry,sample,true);auto lease=store.begin(old);check(lease.value("acquired",false),"old alias has live preparation lease");
   auto doc=read(root/L"config"/L"game-media.json");doc["entries"]["steam-281610"]["privateRetainedMetadata"]={{"keep",true}};atomicWrite(root/L"config"/L"game-media.json",doc);const auto retained=doc["entries"]["steam-281610"];
+  check(store.resolve({{"executable",exe}}).value("key",std::string{})=="steam-281610","EXE-only lookup still follows the existing durable alias before repair");
   cache(store,exe,883710);auto current=old;current["appId"]=883710;current["name"]="Current correct game";
   const auto index=root/L"config"/L"game-media.json";const auto unmodified=bytes(index);
   const auto explicitMissing=[](const Json& e,const char* key){return stringField(e,"key")==key&&stringField(e,"status")=="missing"&&!e.value("ready",true)&&!e.contains("asset");};
@@ -536,7 +608,9 @@ static int bindingRepairProbe(const fs::path& base){
   const auto reason="new AppID cannot borrow old EXE-bound wallpaper (returned "+stringField(lookup,"key")+")";
   check(explicitMissing(lookup,"steam-883710"),reason.c_str());
   check(explicitMissing(store.resolve({{"key","steam-883710"},{"executable",exe}}),"steam-883710"),"explicit missing key does not fall through to EXE lookup");
-  check(store.resolve({{"executable",exe}}).value("key",std::string{})=="steam-281610","EXE-only lookup still follows the existing durable alias before repair");
+  const auto fenced=store.resolve({{"executable",exe}});
+  check(stringField(fenced,"key")=="exe-"+digestKey(normalized(exe))&&!fenced.value("ready",false)&&!fenced.contains("asset"),
+        "verified new EXE identity must fence the old game's wallpaper before the alias is rewritten");
   const auto batch=store.resolveMany(Json::array({current,old}));
   check(batch.size()==2&&explicitMissing(batch[0],"steam-883710")&&batch[1].value("ready",false)&&stringField(batch[1],"key")=="steam-281610","batch stays exact and still returns the explicitly requested historical AppID");
   check(bytes(index)==unmodified,"pre-repair reads leave the media index byte-identical");
@@ -566,7 +640,9 @@ static int bindingRepairProbe(const fs::path& base){
   Queue q(root);q.enqueue(Json::array({{{"appId",883710},{"verified",true},{"lastPlayed",200}},{{"appId",777},{"verified",true},{"lastPlayed",100}}}));auto saved=q.document();saved["jobs"]["steam-883710"]["executable"]=exe;atomicWrite(root/L"config"/L"game-media-downloads.json",saved);
   auto e=store.edit({{"appId",777},{"bindingRevision",1},{"slot","static"},{"action","delete"}});store.edit({{"key",e["key"]},{"bindingRevision",e["bindingRevision"]},{"slot","dynamic"},{"action","delete"}});
   const auto stable=bytes(root/L"config"/L"game-media.json");
-  for(int n=1;n<=3;++n){const auto token=q.start();check(!token.empty(),"next original bounded retry starts");check(Worker(root,token,GetCurrentProcess()).run()==0,"one rejected binding does not abort the whole worker");const auto after=q.document();check(after["jobs"]["steam-883710"].value("attempts",0)==n,"preparation refusal is charged to that game");check(after["jobs"]["steam-777"].value("state",std::string{})=="done","independent queued game completes in the same worker");if(n<3){check(q.delay()>0,"failed binding waits at original retry deadline");q.update(token,[](Json& j){j["jobs"]["steam-883710"]["retryAt"]=0;});}}
+  selectedVideoNetworkAttempts=0;selectedVideoNoNetwork=true;struct ResetNetwork{~ResetNetwork(){selectedVideoNoNetwork=false;}} reset;
+  for(int n=1;n<=3;++n){const auto token=q.start();check(!token.empty(),"next original bounded retry starts");check(Worker(root,token,GetCurrentProcess(),{},{},{},mediaSleepFixture::permit()).run()==0,"one rejected binding does not abort the whole worker");const auto after=q.document();check(after["jobs"]["steam-883710"].value("attempts",0)==n,"preparation refusal is charged to that game");check(after["jobs"]["steam-777"].value("state",std::string{})=="done","independent queued game completes in the same worker");if(n<3){check(q.delay()>0,"failed binding waits at original retry deadline");q.update(token,[](Json& j){j["jobs"]["steam-883710"]["retryAt"]=0;});}}
+  check(selectedVideoNetworkAttempts.load()==0,"binding conflict stays local");
   check(q.start().empty()&&q.delay()<0,"three original attempts stop the restart loop");const auto afterMedia=read(root/L"config"/L"game-media.json"),beforeMedia=Json::parse(stable);check(afterMedia["entries"]["steam-281610"]==beforeMedia["entries"]["steam-281610"]&&afterMedia["aliases"]==beforeMedia["aliases"]&&!afterMedia["entries"].contains("steam-883710"),"untrusted conflict cannot alter retained media or aliases");
  });
  run("accepted-rebind-completes-and-does-not-resurrect-old-publication",[&](const fs::path& root){
@@ -636,7 +712,7 @@ static int bindingRepairProbe(const fs::path& base){
   queue.configure(true,"");queue.enqueue(Json::array({target}));const auto key=std::string("steam-106");const auto durable=queue.root()/L"config"/L"game-media-downloads.json";
   check(queue.document()["jobs"].contains(key)&&!queue.document()["jobs"][key].value("identityPending",false),"Verified fixture was not admitted as a canonical media job");
   IdentityPorts membershipPorts;membershipPorts.source=shortcutFixtureSource();
-  for(int n=1;n<=3;++n){const auto token=queue.start();check(!token.empty(),"Original verified shortcut attempt did not start");check(Worker(queue.root(),token,GetCurrentProcess(),{},membershipPorts).run()==0,"Actual Worker failed to settle stale verified membership");const auto job=queue.document()["jobs"][key];check(job.value("attempts",0)==n&&job.value("lastError",std::string{})=="media-shortcut-no-longer-current","Verified stale shortcut did not spend its original bounded attempts");if(n<3)queue.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});}
+  for(int n=1;n<=3;++n){const auto token=queue.start();check(!token.empty(),"Original verified shortcut attempt did not start");check(Worker(queue.root(),token,GetCurrentProcess(),{},membershipPorts,{},mediaSleepFixture::permit()).run()==0,"Actual Worker failed to settle stale verified membership");const auto job=queue.document()["jobs"][key];check(job.value("attempts",0)==n&&job.value("lastError",std::string{})=="media-shortcut-no-longer-current","Verified stale shortcut did not spend its original bounded attempts");if(n<3)queue.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});}
   check(itemStopped(queue.document()["jobs"][key]),"Actual Worker did not retain exhausted verified shortcut");
   const auto original=bytes(durable);check(queue.recoverIdentityPrerequisites(helper,shortcutFixtureCurrent())==0&&bytes(durable)==original,"Foreign account revived verified shortcut");
   shortcutFixtureAccount=17;check(queue.recoverIdentityPrerequisites(helper,shortcutFixtureCurrent())==1,"Verified restored shortcut remains stopped");
@@ -669,7 +745,7 @@ static int bindingRepairProbe(const fs::path& base){
   const auto revived=pending.document();check(revived["jobs"][fileKey].value("attempts",-1)==0&&!itemStopped(revived["jobs"][fileKey])&&revived["jobs"][fileKey]["unknownDebt"]=="preserve-placeholder","Cached recovery changed retained metadata or skipped original bounded reset");check(pending.recoverIdentityPrerequisites(helper,shortcutFixtureCurrent())==0&&pending.document()==revived,"Repeated cache observation refunded pending identity");
   auto tomb=pendingStore.registerEntry({{"appId",106},{"verified",true}});tomb["action"]="delete";tomb["slot"]="static";tomb=pendingStore.edit(tomb);tomb["action"]="delete";tomb["slot"]="dynamic";pendingStore.edit(tomb);
   IdentityPorts cachePorts;cachePorts.appRoot=helper.parent_path();cachePorts.source=shortcutFixtureSource();selectedVideoNoNetwork=true;selectedVideoNetworkAttempts=0;struct ResetNetwork{~ResetNetwork(){selectedVideoNoNetwork=false;}}resetNetwork;
-  const auto cachedToken=pending.start();check(!cachedToken.empty()&&Worker(pending.root(),cachedToken,GetCurrentProcess(),{},cachePorts).run()==0,"Cached identity did not complete through the original Worker");
+  const auto cachedToken=pending.start();check(!cachedToken.empty()&&Worker(pending.root(),cachedToken,GetCurrentProcess(),{},cachePorts,{},mediaSleepFixture::permit()).run()==0,"Cached identity did not complete through the original Worker");
   check(!pending.document()["jobs"].contains(fileKey)&&pending.document()["active"].empty()&&pending.document().value("workerPid",DWORD{0})==0,"Cached identity placeholder was not retired or retained active ownership");check(!fs::exists(helper)&&selectedVideoNetworkAttempts.load()==0&&pendingStore.identity(file).value("appId",0)==106,"Cached recovery launched/created helper, reached network or changed identity");
 
  });
@@ -718,7 +794,7 @@ static int bindingRepairProbe(const fs::path& base){
   atomicWrite(base/L"selection.json",{{"suffix",suffixLength?"verified-after-different-account":"all"},{"executed",executed}});
  });
  run("explicit-video-choice-keeps-its-request-owner",[&](const fs::path& base){
-  for(const auto* mode:{"explicit","automatic","bulk","cancelled","expired","deleted","changed-store","changed-revision","missing-token","wrong-appid"}){
+  for(const auto* mode:{"explicit","explicit-revoked-source","automatic","automatic-revoked-source","bulk","cancelled","expired","deleted","changed-store","changed-revision","missing-token","wrong-appid"}){
    const auto root=base/wide(mode),exe=root/L"game.exe";fs::create_directories(root);std::ofstream(exe)<<"owned inert game";const auto file=utf8(exe.wstring());
    Queue q(root/L"data");Store store(q.root());cache(store,file,106);auto target=row(exe,6);target["appId"]=106;target["verified"]=true;
    q.configure(true,"");q.enqueue(Json::array({target}));auto entry=store.registerEntry(target);
@@ -729,7 +805,8 @@ static int bindingRepairProbe(const fs::path& base){
    entry=selectedForFixture(q.root(),request);const auto retained=q.document()["jobs"][key]["localShortcut"];
    check(stringField(q.document()["jobs"][key],"catalogSource")=="steam-shortcut","Fixture did not retain pre-existing shortcut provenance");
    const std::string variant=mode;
-   if(variant=="automatic")q.cancelManual();
+   const bool revokedSource=variant=="explicit-revoked-source"||variant=="automatic-revoked-source";
+   if(variant=="automatic"||variant=="automatic-revoked-source")q.cancelManual();
    if(variant=="bulk"){q.cancelManual();q.requestSupplement(true);q.inventoryReady(q.snapshot().value("inventoryRequestId",std::string{}));}
    if(variant=="cancelled"){q.cancelManual();q.configure(false,"");}
    if(variant=="deleted"){entry["action"]="delete";entry["slot"]="dynamic";store.edit(entry);}
@@ -744,22 +821,75 @@ static int bindingRepairProbe(const fs::path& base){
    selectedVideoNetworkAttempts=0;selectedVideoNoNetwork=true;struct Reset{~Reset(){selectedVideoNoNetwork=false;}} reset;
    const auto token=q.start();if(variant=="cancelled"){check(token.empty()&&selectedVideoNetworkAttempts.load()==0,"Cancelled OFF selection started a transfer");continue;}
    check(!token.empty(),"Owned selected-video Worker did not start");IdentityPorts ports;unsigned membershipReads=0;ports.current=[&](const Json&){++membershipReads;return false;};
-   check(Worker(q.root(),token,GetCurrentProcess(),{},ports).run()==0,"Controlled original Worker did not settle its request");const auto job=q.document()["jobs"][key];
+   const bool sourceFree=variant=="explicit"||variant=="explicit-revoked-source";
+   check(q.canLaunchSelectedVideoWithoutSteamSource(token)==sourceFree,"Only the current explicit selection may launch without Steam facts");
+   check(!q.canLaunchSelectedVideoWithoutSteamSource(token+"-retired"),"Foreign queue session borrowed the selected video");
+   if(revokedSource){auto source=shortcutFixtureSource();source->cancel();check(!source->current(),"Steam source revocation was not installed");ports.source=std::move(source);}
+   check(Worker(q.root(),token,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"Controlled original Worker did not settle its request");const auto job=q.document()["jobs"][key];
    atomicWrite(root/L"observed.json",{{"variant",variant},{"networkSessionAttempts",selectedVideoNetworkAttempts.load()},{"membershipReads",membershipReads},{"lastError",job.value("lastError",std::string{})},{"job",job},{"scope","original selection/Queue/Worker; owned WinHttpOpen refusal, no HTTP session or external destination"}});
-   if(variant=="explicit"){
+   if(variant=="explicit"||variant=="explicit-revoked-source"){
     check(selectedVideoNetworkAttempts.load()>0,"Accepted video choice was blocked by retained shortcut owner");
     check(selectedVideoNetworkAttempts.load()==custom_steam_library::network_policy::maxAttempts&&job.value("lastError",std::string{})=="media-network-open-failed","Selected request did not retain original weak-network attempts/diagnostic");
     check(membershipReads==0&&job["selectedVideo"]==entry["selectedVideo"],"Explicit current choice borrowed a shortcut account or lost the chosen video");
-   }else check(selectedVideoNetworkAttempts.load()==0&&membershipReads>0&&job.value("lastError",std::string{})=="media-shortcut-no-longer-current","Automatic or revoked choice bypassed original shortcut membership gate");
+   }else if(revokedSource)check(selectedVideoNetworkAttempts.load()==0&&membershipReads==0&&job.value("lastError",std::string{})=="media-steam-facts-unavailable"&&job.value("attempts",-1)==0,"Automatic work used a revoked Steam source or spent retry debt");
+   else check(selectedVideoNetworkAttempts.load()==0&&membershipReads>0&&job.value("lastError",std::string{})=="media-shortcut-no-longer-current","Automatic or revoked choice bypassed original shortcut membership gate");
    check(job["localShortcut"]==retained&&stringField(job,"catalogSource")=="steam-shortcut","Explicit request permanently rewrote automatic shortcut provenance");
   }
  });
  run("selected-video-retry-keeps-original-budget",[&](const fs::path& base){
   const std::string key="steam-106";
   const auto setup=[&](const fs::path& root){fs::create_directories(root);const auto exe=root/L"game.exe";std::ofstream(exe)<<"owned inert game";const auto file=utf8(exe.wstring());Queue q(root/L"data");Store store(q.root());cache(store,file,106);auto target=row(exe,6);target["appId"]=106;target["verified"]=true;q.configure(false,"");q.enqueue(Json::array({target}));auto e=store.registerEntry(target);atomicWrite(q.root()/L"cache"/L"jobs"/L"media-video-search"/L"steam-106.json",{{"entryKey",key},{"appId",106},{"bindingRevision",e["bindingRevision"]},{"searchToken","retry-catalog"},{"nativePowerPublication","fixture-ready"},{"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url","https://video.steamstatic.com/store_trailers/106/chosen/master.m3u8"}}})}});Json request={{"key",key},{"appId",106},{"executable",file},{"bindingRevision",e["bindingRevision"]},{"searchToken","retry-catalog"},{"candidateId","0"}};selectedForFixture(q.root(),request);return request;};
+  {
+   const auto root=base/L"append";setup(root);Queue pair(root/L"data");Store media(pair.root());
+   const auto token=pair.start();const auto before=pair.document();
+   pair.update(token,[](Json& j){j["workerPid"]=GetCurrentProcessId();j["workerBirth"]=processBirthToken(GetCurrentProcessId());j["parallelSlots"]=1;});
+   const auto first=pair.claim(token);appendSecondChoice(pair,media);
+   const auto added=pair.document();const auto id=stringField(added,"manualRequestId");
+   check(!id.empty()&&id!=stringField(before,"manualRequestId")&&before["manualUntil"]==added["manualUntil"],"append must rotate cancellation ID without extending the window");
+   check(pair.cancelManual(stringField(before,"manualRequestId")).empty()&&pair.document()==added,"old cancellation retired a newer selection");
+   int requested=1;
+   check(pair.progress(token,key,"downloading",128,1024,&requested)&&requested==2,"active append did not request the second slot");
+   const auto second=pair.claim(token);
+   check(stringField(second,"key")=="steam-107"&&pair.currentManualVideoSelection(token,first)&&pair.currentManualVideoSelection(token,second),"both specific video claims remain current after append");
+   check(pair.cancelManual(id)==id,"current cancellation missed its batch");
+   bool firstCancelled=false,secondCancelled=false;
+   check(!pair.currentManualVideoSelection(token,first,&firstCancelled)&&!pair.currentManualVideoSelection(token,second,&secondCancelled)&&firstCancelled&&secondCancelled,"cancelled append kept a manual claim");
+   pair.end(token,"paused");
+  }
+  {
+   const auto root=base/L"paired";setup(root);Queue pair(root/L"data");Store media(pair.root());appendSecondChoice(pair,media);
+   const auto token=pair.start();const auto accepted=pair.document();
+   check(!token.empty()&&pair.canLaunchSelectedVideoWithoutSteamSource(token),"both current choices need no shortcut source");
+   const auto queueFile=pair.root()/L"config"/L"game-media-downloads.json";
+   const auto other=stringField(accepted,"launchTarget")==key?"steam-107":"steam-106";
+   for(const auto* field:{"selectedVideo","verified","requestBindingRevision"}){
+    auto mixed=accepted;mixed["jobs"][other].erase(field);atomicWrite(queueFile,mixed);
+    check(!pair.canLaunchSelectedVideoWithoutSteamSource(token),"a mixed batch borrowed the launch target's selection");
+   }
+   atomicWrite(queueFile,accepted);
+   pair.update(token,[](Json& j){j["workerPid"]=GetCurrentProcessId();j["workerBirth"]=processBirthToken(GetCurrentProcessId());});
+   const auto first=pair.claim(token);const auto done=stringField(first,"key");
+   const auto lease=media.begin(first,stringField(accepted,"manualRequestId"));
+   check(lease.value("acquired",false),"first choice lease");
+   const auto movie=root/L"published.mp4";{std::ofstream out(movie,std::ios::binary);out.write("\0\0\0\x18" "ftypisom",12);}
+   const auto published=media.publish(lease,movie,false);
+   check(pair.advancePublishedBinding(token,done,lease,published),"paired publication lost its binding");
+   media.finish(published);pair.result(token,done,true);
+   const auto retry=pair.claim(token);check(stringField(retry,"key")==other,"other selection did not receive the remaining claim");
+   pair.result(token,other,false,"media-network-read-failed");pair.end(token,"deferred");
+   const auto deferred=pair.document();
+   check(manualRun(deferred)&&deferred["manualUntil"]==accepted["manualUntil"]&&deferred["manualRequestId"]==accepted["manualRequestId"]&&
+         deferred["jobs"][done]["state"]=="done"&&deferred["jobs"][other]["attempts"]==1&&pair.start().empty(),"paired retry lost its original backoff or request");
+   pair.update(token,[&](Json& j){j["jobs"][other]["retryAt"]=now()-1;});
+   const auto next=pair.start();const auto resumed=pair.document();
+   check(!next.empty()&&next!=token&&stringField(resumed,"launchTarget")==other&&pair.canLaunchSelectedVideoWithoutSteamSource(next),"completed sibling blocked the remaining video retry");
+   auto edit=media.resolve({{"key",done}});edit["action"]="rename";edit["name"]="new binding";media.edit(edit);
+   check(!pair.canLaunchSelectedVideoWithoutSteamSource(next),"edited completed sibling still authorized a batch");
+   atomicWrite(root/L"retry.json",resumed);
+  }
   const auto root=base/L"retry";const auto request=setup(root);Queue q(root/L"data");Store store(q.root());const auto original=q.document();const auto deadline=original["manualUntil"],requestId=original["manualRequestId"];int64_t previousSpent=0;
   selectedVideoNetworkAttempts=0;selectedVideoNoNetwork=true;struct Reset{~Reset(){selectedVideoNoNetwork=false;}} reset;
-  for(int n=1;n<=3;++n){const auto token=q.start();check(!token.empty(),"Original selected-video retry did not start");IdentityPorts ports;ports.current=[](const Json&){return false;};check(Worker(q.root(),token,GetCurrentProcess(),{},ports).run()==0,"Controlled selected-video Worker did not settle");const auto state=q.document();const auto& job=state["jobs"][key];
+  for(int n=1;n<=3;++n){const auto token=q.start();check(!token.empty(),"Original selected-video retry did not start");IdentityPorts ports;ports.current=[](const Json&){return false;};check(Worker(q.root(),token,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"Controlled selected-video Worker did not settle");const auto state=q.document();const auto& job=state["jobs"][key];
    check(job.value("attempts",0)==n&&job.value("lastError",std::string{})=="media-network-open-failed","Retry lost original attempts or returned to shortcut account gate");const auto spent=job.value("automaticElapsedMs",int64_t{0});check(spent>previousSpent&&spent<=automaticGameMs,"Retry refunded or expanded original cumulative time");previousSpent=spent;
    if(n<3){check(manualRun(state)&&state["manualUntil"]==deadline&&state["manualRequestId"]==requestId,"Retryable selected video lost its original manual window");check(q.delay()>0&&q.start().empty(),"Selected-video retry skipped original backoff");const auto stable=q.document();selectedForFixture(q.root(),request);check(q.document()==stable,"Lost response retry refunded attempts or extended deadline");auto media=read(q.root()/L"config"/L"game-media.json");media["entries"][key]["retryAt"]=0;atomicWrite(q.root()/L"config"/L"game-media.json",media);q.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});}
    else check(itemStopped(job)&&!manualRun(state)&&q.start().empty(),"Three original attempts did not stop the manual request");
@@ -979,7 +1109,7 @@ static void identityPowerInterruption(const fs::path& base,const fs::path& bin){
     Sleep(1100);
    }return true;
   };
-  const auto code=Worker(queue.root(),token,GetCurrentProcess(),context,ports).run();const auto paused=queue.document();const auto item=paused["jobs"][key];
+  const auto code=Worker(queue.root(),token,GetCurrentProcess(),context,ports,{},mediaSleepFixture::permit()).run();const auto paused=queue.document();const auto item=paused["jobs"][key];
   atomicWrite(root/L"interrupted-queue.json",paused);atomicWrite(root/L"interruption.json",{{"observed",observed},{"membershipCalls",membershipCalls},{"receipt",interruption},{"code",code},{"identity",store.identity(utf8(exe.wstring()))}});
   check(observed&&interruption.value("interruptedAc",9)==interruptedAc&&interruption.value("restoredAc",0)==1&&interruption["restoredTicket"]!=interruption["oldTicket"],"real identity callback observes DC or unknown followed by AC under the original retained worker ticket");
   check(item.value("attempts",-1)==2&&!itemStopped(item)&&item.value("automaticElapsedMs",int64_t{-1})==1234,"power interruption must not consume the final identity attempt or its time budget");
@@ -991,7 +1121,7 @@ static void identityPowerInterruption(const fs::path& base,const fs::path& bin){
   for(const auto& entry:fs::directory_iterator(jobs))check(!entry.is_directory(),"interrupted identity helper output is reclaimed");
   const auto next=queue.start();check(!next.empty()&&next!=token,"fresh AC admission creates a new bounded identity session");
   ports.current=[](const Json&){return true;};
-  check(Worker(queue.root(),next,GetCurrentProcess(),{},ports).run()==0,"fresh current owner resumes the original pending identity");
+  check(Worker(queue.root(),next,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"fresh current owner resumes the original pending identity");
   check(!queue.document()["jobs"].contains(key)&&store.identity(utf8(exe.wstring())).value("appId",0)==106,"only the fresh owner promotes the exact official identity");
   check(helperStamp==identityFileStamp(bin/L"SteamArtworkLab.exe")&&exeStamp==identityFileStamp(exe),"power recovery does not replace helper or target files");
   unsigned helpers=0;std::string line;std::ifstream witness(jobs/L"helpers.jsonl");while(std::getline(witness,line)){check(Json::parse(line).is_object(),"actual identity helper invocation is retained");++helpers;}
@@ -1004,8 +1134,15 @@ static void identityPowerInterruption(const fs::path& base,const fs::path& bin){
  const auto root=base/L"genuine-refusal",exe=root/L"network-unrecognized.exe";fs::create_directories(root);std::ofstream(exe)<<"inert genuine refusal";
  Queue queue(root/L"data");queue.enqueue(Json::array({row(exe,2)}));auto d=queue.document();const auto key=d["jobs"].begin().key();d["jobs"][key]["attempts"]=2;d["jobs"][key]["automaticElapsedMs"]=1234;d["statusRevision"]=d.value("statusRevision",uint64_t{0})+1;atomicWrite(queue.root()/L"config"/L"game-media-downloads.json",d);
  IdentityPorts ports;ports.appRoot=bin;ports.current=[](const Json&){return true;};ports.timeoutMs=3000;const auto token=queue.start();check(!token.empty(),"ordinary refusal still uses the original queue");
- check(Worker(queue.root(),token,GetCurrentProcess(),{},ports).run()==0,"ordinary identity refusal settles normally");const auto refused=queue.document();atomicWrite(root/L"refused-queue.json",refused);
+ check(Worker(queue.root(),token,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"ordinary identity refusal settles normally");const auto refused=queue.document();atomicWrite(root/L"refused-queue.json",refused);
  check(refused["jobs"][key].value("attempts",0)==3&&itemStopped(refused["jobs"][key])&&stringField(refused["jobs"][key],"lastError")=="media-identity-unconfirmed","genuine identity refusal retains its original bounded stop policy");
+}
+static fs::path longIdentityFixtureManifest(const fs::path& output){
+ // Cover MAX_PATH even in a short checkout. Keep the original 80-character
+ // component and add a parent only when that component alone falls short.
+ const auto leaf=std::wstring(80,L'g');
+ const auto parent=output.native().size()+1+leaf.size()>260?output:output/std::wstring(160,L'd');
+ return parent/leaf/L"manifest.json";
 }
 static void identityLongOutputRead(const fs::path& base,const fs::path& bin){
  Json observed=Json::array();
@@ -1019,14 +1156,14 @@ static void identityLongOutputRead(const fs::path& base,const fs::path& bin){
   ports.current=[&](const Json&){
    if(++calls==2){const auto jobs=queue.root()/L"cache"/L"jobs"/L"game-media-identity";
     for(const auto& row:fs::directory_iterator(custom_steam_library::ioPath(jobs,true))){
-     if(!row.is_directory())continue;const auto output=jobs/row.path().filename();const auto manifest=output/std::wstring(80,L'g')/L"manifest.json";
+     if(!row.is_directory())continue;const auto output=jobs/row.path().filename();const auto manifest=longIdentityFixtureManifest(output);
      const auto snapshot=custom_steam_library::identity_cache::readSnapshot(manifest);
      witness={{"outputCharacters",output.wstring().size()},{"manifestCharacters",manifest.wstring().size()},{"directoryCharacters",manifest.parent_path().wstring().size()},
       {"exists",snapshot.exists},{"parsed",snapshot.parsed},{"value",snapshot.value}};
     }
    }return true;
   };
-  const auto token=queue.start();check(!token.empty(),"long manifest fixture uses the original current queue session");const auto code=Worker(queue.root(),token,GetCurrentProcess(),{},ports).run();const auto final=queue.document();const auto identity=store.identity(utf8(exe.wstring()));
+  const auto token=queue.start();check(!token.empty(),"long manifest fixture uses the original current queue session");const auto code=Worker(queue.root(),token,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run();const auto final=queue.document();const auto identity=store.identity(utf8(exe.wstring()));
   const auto cache=custom_steam_library::identity_cache::cachePath(queue.root(),utf8(exe.wstring()));const auto cached=custom_steam_library::identity_cache::readSnapshot(cache);
   observed.push_back({{"mode",mode},{"code",code},{"witness",witness},{"queue",final},{"identity",identity},{"cache",cached.value}});atomicWrite(base/L"long-output-observations.json",observed);
   check(witness.value("exists",false)&&witness.value("outputCharacters",size_t{999})<248&&witness.value("directoryCharacters",size_t{0})>260,"real exited helper produced a long descendant beneath a short output root");
@@ -1060,7 +1197,7 @@ static void identityOutputDirectoryIo(const fs::path& base,const fs::path& bin){
     witness={{"lockAcquired",held.handle!=INVALID_HANDLE_VALUE},{"directoryReadError",ec.value()},{"errorCategory",ec.category().name()},{"manifestParsed",manifest.parsed},{"manifestAppId",manifest.value.value("match",Json::object()).value("appId",0)}};
    }return true;
   };
-  const auto token=queue.start();check(!token.empty(),"directory IO fixture starts the exact pending identity session");const auto began=now();const auto code=Worker(queue.root(),token,GetCurrentProcess(),{},ports).run();const auto deferred=queue.document();const auto item=deferred["jobs"][key];
+  const auto token=queue.start();check(!token.empty(),"directory IO fixture starts the exact pending identity session");const auto began=now();const auto code=Worker(queue.root(),token,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run();const auto deferred=queue.document();const auto item=deferred["jobs"][key];
   observations.push_back({{"mode",mode},{"code",code},{"witness",witness},{"queue",deferred}});atomicWrite(base/L"directory-io-observations.json",observations);
   if(held.handle!=INVALID_HANDLE_VALUE){CloseHandle(held.handle);held.handle=INVALID_HANDLE_VALUE;}
   // External sharing ownership can block product cleanup. After releasing our
@@ -1074,7 +1211,7 @@ static void identityOutputDirectoryIo(const fs::path& base,const fs::path& bin){
   check(stringField(deferred["jobs"]["steam-777"],"state")=="done","directory IO deferral does not block unrelated healthy media");
   queue.update(token,[&](Json& d){d["jobs"][key]["retryAt"]=0;}); // accelerate only the original20s fixture backoff
   const auto retry=queue.start();check(!retry.empty(),"released directory can retry with the original remaining budget");ports.current=[](const Json&){return true;};
-  check(Worker(queue.root(),retry,GetCurrentProcess(),{},ports).run()==0,"same identity component recovers after directory IO release");
+  check(Worker(queue.root(),retry,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"same identity component recovers after directory IO release");
   check(!queue.document()["jobs"].contains(key)&&store.identity(utf8(exe.wstring())).value("appId",0)==109,"only recovered current exact identity retires the pending file");
   check(helperStamp==identityFileStamp(bin/L"SteamArtworkLab.exe")&&exeStamp==identityFileStamp(exe),"directory IO recovery does not replace helper or target files");
   unsigned helpers=0;std::string line;std::ifstream callsFile(jobs/L"helpers.jsonl");while(std::getline(callsFile,line)){check(Json::parse(line).is_object(),"directory recovery helper invocation is a complete actual witness");++helpers;}
@@ -1091,6 +1228,88 @@ static int identityNetworkProbe(const fs::path& root,const fs::path& self,const 
  Json rows=Json::array();const auto run=[&](const char* name,auto body){if(!selectedCase.empty()&&selectedCase!=name)return;const auto start=checks;try{body();rows.push_back({{"name",name},{"ok",true},{"checks",checks-start}});}catch(const std::exception& e){rows.push_back({{"name",name},{"ok",false},{"error",e.what()},{"checks",checks-start}});}};
  run("console-fallback",[&]{
   mediaSleepFixture::bind();
+  for(const std::string mode:{"manual-video","manual-poster","manual-video-refresh","manual-video-race"}){
+   const auto folder=root/wide(mode),game=folder/L"13 Sentinels Aegis Rim",exe=game/L"13_sentinels_aegis_rim.exe";
+   fs::create_directories(game);std::ofstream(exe)<<"inert";
+   Queue q(folder/L"data");Store store(q.root());
+   auto target=row(exe,1);target["gameDirectory"]=utf8(game.wstring());
+   q.enqueue(Json::array({target}));
+   const auto key=q.document().at("jobs").begin().key();
+   const auto session=q.start();
+   check(q.update(session,[&](Json& state){
+     state.at("jobs").at(key).update(Json{{"state","unavailable"},{"attempts",3},{"autoStopped",true},
+       {"lastError","media-identity-unconfirmed"},{"retryAt",0},{"stopReason","automatic-attempt-budget-exhausted"},
+       {"identityPrerequisiteStamp","earlier-helper"}});
+   }),"cannot set fixture failure");
+   q.end(session,"completed");
+   const auto job=q.document().at("jobs").at(key);
+   check(q.delay()==-1,"fixture must start with an exhausted queue");
+   const bool poster=mode=="manual-poster",race=mode=="manual-video-race";
+   const Json request={{"executable",target.at("executable")}};
+   const auto install=[&]{
+    const auto file=game/(poster?L"chosen.jpg":L"chosen.mp4");
+    if(poster)std::ofstream(file,std::ios::binary).write("\xff\xd8\xff\xe0",4);
+    else std::ofstream(file,std::ios::binary).write("\0\0\0\x18" "ftypisom",12);
+    auto entry=store.registerEntry(request);
+    entry=store.publish(entry,file,true);store.finish(entry);
+    if(mode=="manual-video-refresh"){
+     entry=store.resolve(request);entry["slot"]="dynamic";entry["action"]="redownload";store.edit(entry);
+    }
+   };
+   if(!race)install();
+   int calls=0;
+   const auto count=q.recoverIdentityPrerequisites(bin/L"SteamArtworkLab.exe",[&](const Json&){
+     if(++calls==2&&race)install();
+     return true;
+   });
+   const bool protectedVideo=mode=="manual-video"||race;
+   check(count==(protectedVideo?0:1),"helper upgrade must respect current manual video without blocking a missing video or refresh");
+   if(protectedVideo){
+    const auto media=store.resolve(request);
+    check(media.value("dynamicReady",false)&&media.at("manualSlots").at("dynamic")==true,"current manual video lost");
+    check(q.delay()==-1&&q.document().at("jobs").at(key)==job,"automatic recovery modified protected shortcut retry state");
+    q.requestSupplement(true,key);
+    check(q.delay()==0&&q.document().at("jobs").at(key).at("attempts")==0,"explicit retry blocked by automatic recovery protection");
+   }
+  }
+  for(const bool pokopia:{true,false}){
+   const auto folder=root/(pokopia?L"pokopia-legacy":L"origami-legacy");
+   const auto game=folder/(pokopia?L"Pok\u00e9mon Pokopia":L"Paper Mario The Origami King");
+   const auto exe=pokopia?game/L"runtime"/L"pkp.exe":game/L"origamirecomp.exe";
+   fs::create_directories(exe.parent_path());std::ofstream(exe)<<"owned inert target";
+   std::ofstream(exe.parent_path()/L"console-fixture")<<"legacy";
+   const auto expected=pokopia?"pokemon-pokopia-nintendo-gallery-1":"paper-mario-origami-king-nintendo-gallery-1";
+   Queue q(folder/L"data");Store store(q.root());
+   auto target=row(exe,1);target["gameDirectory"]=utf8(game.wstring());
+   target["name"]=pokopia?utf8(L"Pok\u00c3\u00a9mon Pokopia PC"):utf8(game.filename().wstring());
+   const Json saved={{"gameDirectory",target["gameDirectory"]},{"primaryExecutable",target["executable"]},
+       {"contentType","game"},{"primaryRole","main-game"},{"scanComplete",true},{"uniquePrimaryInvariant",true}};
+   atomicWrite(q.root()/L"state"/L"library-scan.json",{{"games",Json::array({saved})}});
+   const auto inventory=store.inventory(Json::array({target}));
+   q.enqueue(inventory);
+   auto doc=q.document();
+   check(doc["jobs"].size()==1,"Nintendo game missing from shortcut inventory");
+   const auto key=doc["jobs"].begin().key();
+   auto& old=doc["jobs"][key];
+   old["attempts"]=3;old["state"]="unavailable";old["autoStopped"]=true;
+   old["lastError"]="media-identity-unconfirmed";old["identityPrerequisiteStamp"]="old-installed-helper";
+   atomicWrite(q.root()/L"config"/L"game-media-downloads.json",doc);
+   const auto helper=bin/L"SteamArtworkLab.exe";
+   check(q.recoverIdentityPrerequisites(helper,[](const Json&){return false;})==0,"missing shortcut revived a Nintendo job");
+   check(q.recoverIdentityPrerequisites(helper,ports.current)==1,"helper upgrade did not recover the Nintendo shortcut");
+   check(q.recoverIdentityPrerequisites(helper,ports.current)==0,"helper upgrade reset the same shortcut twice");
+   const auto token=q.start();
+   check(!token.empty()&&Worker(q.root(),token,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"Nintendo fallback worker failed");
+   const auto result=store.resolve({{"executable",target.at("executable")}});
+   const auto job=q.document().at("jobs").at(key);
+   const auto detail=job.value("lastIdentityObservation",Json::object());
+   check(stringField(detail,"consoleOfferId")==expected&&stringField(detail,"consoleFallbackStage")=="installed","wrong Nintendo fallback");
+   check(result.value("dynamicReady",false)&&result.value("appId",-1)==0&&stringField(result,"source")=="console"&&
+         result.at("assets").at("dynamic").at("bytes")==custom_steam_library::console_video::byId(expected)->bytes,"wrong asset or Steam identity");
+   q.enqueue(inventory);
+   check(q.document().at("jobs").at(key).at("state")=="done"&&q.delay()==-1,"Nintendo fallback repeated after success");
+   fs::remove(bin/L"console-download-witness");
+  }
   for(const std::string mode:{"fresh","legacy","cache","duplicate","changed","ready","local-fresh","local-cache","local-changed","local-duplicate","local-native","local-shortcut","local-manual","local-ready","local-generic","local-recovered","local-directory-conflict","shortcut-directory-conflict","local-busy","local-download-exit","local-download-missing","local-download-short","shortcut-download-exit"}){
    const bool local=mode.starts_with("local-");
    const bool transferFailure=mode.starts_with("local-download-")||mode=="shortcut-download-exit";
@@ -1227,6 +1446,7 @@ static int identityNetworkProbe(const fs::path& root,const fs::path& self,const 
   }
  });
  run("network-defers-without-spending-final-attempt-and-recovers",[&]{
+  mediaSleepFixture::bind();
   identityOutputDirectoryIo(root/L"output-directory-io",bin);
   identityLongOutputRead(root/L"long-output-read",bin);
   identityPowerInterruption(root/L"identity-power-interruption",bin);
@@ -1253,7 +1473,7 @@ static int identityNetworkProbe(const fs::path& root,const fs::path& self,const 
     }return true;
    };
    const auto token=q.start();const auto started=now();check(!token.empty(),"receipt IO starts the original worker");
-   check(Worker(q.root(),token,GetCurrentProcess(),{},deniedPorts).run()==0,"unreadable failed receipt settles through original worker");
+   check(Worker(q.root(),token,GetCurrentProcess(),{},deniedPorts,{},mediaSleepFixture::permit()).run()==0,"unreadable failed receipt settles through original worker");
    const auto state=q.document();atomicWrite(root/L"failed-receipt-queue.json",state);const auto job=state["jobs"][key];
    check(held.handle!=INVALID_HANDLE_VALUE,"actual helper failure receipt sharing denial was established");
    CloseHandle(held.handle);held.handle=INVALID_HANDLE_VALUE;
@@ -1271,7 +1491,7 @@ static int identityNetworkProbe(const fs::path& root,const fs::path& self,const 
   }
   for(int n=0;n<4;++n){
    const auto token=q.start();check(!token.empty(),"network retry starts original worker");const auto started=now();
-   check(Worker(q.root(),token,GetCurrentProcess(),{},ports).run()==0,"network lookup does not kill unrelated work");
+   check(Worker(q.root(),token,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"network lookup does not kill unrelated work");
    const auto state=q.document();atomicWrite(root/(L"network-queue-"+std::to_wstring(n)+L".json"),state);const auto& job=state["jobs"][key];
    check(job.value("attempts",-1)==2&&!itemStopped(job),"transient network must not consume the final identity attempt");
    check(job.value("automaticElapsedMs",int64_t{-1})==1234,"transient network retains previous charged time");
@@ -1287,7 +1507,7 @@ static int identityNetworkProbe(const fs::path& root,const fs::path& self,const 
   }
   std::ofstream(exe.wstring()+L".online")<<"owned network recovery signal";
   const auto token=q.start();check(!token.empty(),"same files can retry after network recovery");
-  check(Worker(q.root(),token,GetCurrentProcess(),{},ports).run()==0,"same worker resumes after valid official observation");
+  check(Worker(q.root(),token,GetCurrentProcess(),{},ports,{},mediaSleepFixture::permit()).run()==0,"same worker resumes after valid official observation");
   check(!q.document()["jobs"].contains(key)&&store.identity(utf8(exe.wstring())).value("appId",0)==106,"fresh verified identity promotes and retires the pending file");
   check(toolStamp==identityFileStamp(bin/L"SteamArtworkLab.exe")&&exeStamp==identityFileStamp(exe),"recovery requires no helper or game file replacement");
   const auto jobs=q.root()/L"cache"/L"jobs"/L"game-media-identity";for(const auto& entry:fs::directory_iterator(jobs))check(!entry.is_directory(),"owned temporary helper output is reclaimed");
@@ -1383,11 +1603,96 @@ static int identityNetworkOwnerProbe(const fs::path& root,const fs::path& self){
  check(q.document().value("workerPid",DWORD{1})==0&&q.document()["active"].empty(),"supervisor returns the real child and leaves no active download");
  Json result={{"ok",true},{"checks",checks},{"selection","identity-network-owner"},{"recoveryElapsedMs",recoveredAt-deferredAt},{"scope","original Supervisor20s timer, headless entry, Worker and real helper; owned registry/VDF and AC/foreground ports, no live applications"}};atomicWrite(root/L"result.json",result);std::cout<<result.dump()<<std::endl;return 0;
 }
+static int selectedVideoOwnerProbe(const fs::path& root,const fs::path& self){
+ check(!fs::exists(root),"selected video owner fixture requires a fresh root");
+ const auto bin=self.parent_path()/L"CustomSteamLibrary";fs::create_directories(bin);
+ fs::copy_file(self,bin/L"CustomSteamLibrary.exe");
+ atomicWrite(bin/L"package-manifest.json",{{"backgroundSharedSleepProtocol",1},{"backgroundSteamSourceProtocol",1},{"backgroundMediaProtocol",1},{"backgroundIdentityProtocol",1},{"backgroundVideoQualityPolicy",videoQualityPolicy},{"backgroundManualProtocol",1},{"backgroundVideoSelectionProtocol",1}});
+ mediaSleepFixture::bind();
+ ymcc::powerSource::channel::Publisher power;check(power.start(),"fixture parent power channel starts");
+ ymcc::powerSource::Snapshot ac;ac.readable=ac.known=true;ac.ac=1;ac.status.ACLineStatus=1;ac.status.SystemStatusFlag=0;ac.sampleSequence=ac.revision=1;ac.observedAt=GetTickCount64();check(power.publish(ac),"fixture parent publishes AC");
+ Json scenarios=Json::array();
+ for(const int choices:{1,0,2}){
+  const bool manual=choices!=0;
+  const auto base=root/(choices==2?L"pair":manual?L"selected":L"automatic"),data=base/L"data",exe=base/L"game.exe";fs::create_directories(data);
+  std::ofstream(exe)<<"owned inert game";std::ofstream(data/L"fixture-selected-video-owner")<<"no-network";
+  shortcutFixtureSteamRoot=(base/L"steam").wstring();shortcutFixtureAccount=17;shortcutRegistryFixture=true;
+  shortcuts(base/L"steam"/L"userdata"/L"17"/L"config"/L"shortcuts.vdf",Json::array({{{"appid",0x90000006u},{"appname","different owned target"},{"exe",utf8((base/L"other.exe").wstring())}}}));
+  check(SetEnvironmentVariableW(L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT",data.c_str())!=FALSE,"isolated data root passed to child");
+  Queue q(data);Store store(data);const std::string key="steam-106";const auto file=utf8(exe.wstring());
+  const auto observation=data/L"observation.json";atomicWrite(observation,{{"exe",file},{"match",verified(106)}});
+  check(store.rememberIdentity(file,observation,now()).value("verified",false),"fixture stores an exact verified EXE identity");
+  auto target=row(exe,6);target["appId"]=106;target["verified"]=true;q.configure(!manual,"");q.enqueue(Json::array({target}));auto entry=store.registerEntry(target);
+  if(manual){
+   atomicWrite(data/L"cache"/L"jobs"/L"media-video-search"/L"steam-106.json",{{"entryKey",key},{"appId",106},{"bindingRevision",entry["bindingRevision"]},{"searchToken","owner-catalog"},{"nativePowerPublication","fixture-ready"},{"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url","https://video.steamstatic.com/store_trailers/106/chosen/master.m3u8"}}})}});
+   selectedForFixture(data,{{"key",key},{"appId",106},{"executable",file},{"bindingRevision",entry["bindingRevision"]},{"searchToken","owner-catalog"},{"candidateId","0"}});
+  }
+  if(choices==2)appendSecondChoice(q,store);
+  revokedExports=0;revokeExportBeforeLaunch=choices==2;
+  Limits limits;limits.startup=0;
+  ResourcePorts resources;resources.ac=[](){return 1;};resources.foreground=[](){return true;};
+  {Supervisor owner(data,bin/L"CustomSteamLibrary.exe",limits,resources);owner.wake(true);
+   const auto until=GetTickCount64()+6000;while(GetTickCount64()<until&&!fs::exists(data/L"child-result.json")&&!revokedExports.load())Sleep(20);
+   atomicWrite(data/L"launch.json",{{"choices",choices},{"revokedExports",revokedExports.load()},{"childReceipt",fs::exists(data/L"child-result.json")},{"queue",q.document()}});
+   check(!revokedExports.load(),"unrelated Steam revocation interrupted selected video launch");
+   const auto result=read(data/L"child-result.json");const auto job=q.document()["jobs"][key];
+   check(result.value("argc",0)==(manual?7:13)&&result.value("exit",-1)==0,"actual worker launch or inherited source format did not match selection ownership");
+   check(manual?(result.value("networkOpens",0)>0&&stringField(job,"lastError")=="media-network-open-failed"):
+         (result.value("networkOpens",1)==0&&stringField(job,"lastError")=="media-shortcut-no-longer-current"),"actual child did not settle through its expected identity path");
+   if(choices==2)check(stringField(q.document()["jobs"]["steam-107"],"lastError")=="media-network-open-failed","second exact choice never reached the network");
+   scenarios.push_back({{"manual",manual},{"choices",choices},{"child",result},{"lastError",job["lastError"]}});
+  }
+  check(SourceJob::reap()==0&&q.document().value("workerPid",DWORD{1})==0,"fixture left an owned media child");
+ }
+ Json result={{"ok",true},{"checks",checks},{"scenarios",scenarios}};atomicWrite(root/L"result.json",result);std::cout<<result.dump()<<std::endl;return 0;
+}
+static int shortcutTitleProbe(const fs::path& root){
+ if(fs::exists(root))throw std::runtime_error("fresh fixture root required");
+ const auto vdf=root/L"shortcuts.vdf",data=root/L"data";
+ const auto exe=root/L"Pok\u00e9mon Pokopia"/L"runtime"/L"pkp.exe";
+ fs::create_directories(exe.parent_path());
+ std::ofstream(exe)<<"fixture";
+ const auto path=utf8(exe.wstring()),dirty=utf8(L"Pok\u00c3\u00a9mon Pokopia PC&#x20;"),clean=utf8(L"Pok\u00e9mon Pokopia PC");
+ constexpr uint32_t app=2149811888u;
+ shortcuts(vdf,Json::array({{{"appid",app},{"appname",dirty},{"exe",path}}}));
+ const auto raw=readShortcutItems(vdf);
+ const auto id=std::to_string(app),longId=std::to_string((uint64_t(app)<<32)|0x02000000ull);
+ const auto current=shortcutIdentity(vdf,id);
+ check(current==shortcutIdentity(vdf,longId)&&current.at("shortcutAppId")==id&&current.at("executable")==path,"shortcut IDs and executable preserved");
+ check(current.at("name")==clean,"shortcut title still corrupt");
+ auto rows=shortcutInventoryForAccount(vdf,17,[]{return 17u;});
+ Store store(data);Queue q(data);
+ const auto inventory=store.inventory(rows);
+ check(inventory.size()==1&&inventory[0].at("name")==clean&&inventory[0].at("appId")==0,"shortcut-only inventory display and identity");
+ atomicWrite(data/L"state"/L"library-scan.json",{{"games",Json::array({{{"primaryExecutable",path},{"primaryProductName",dirty}}})}});
+ const auto merged=store.inventory(rows);
+ check(merged.size()==1&&merged[0].at("name")==clean&&!merged[0].at("verified").get<bool>(),"overlapping legacy scan remains unverified");
+ q.configure(true,"");q.enqueue(merged);
+ auto old=q.document();auto& legacy=old["jobs"].begin().value();
+ legacy["name"]=dirty;legacy["attempts"]=2;legacy["automaticElapsedMs"]=12000;
+ atomicWrite(data/L"config"/L"game-media-downloads.json",old);
+ Queue refreshed(data);refreshed.enqueue(merged);
+ auto expected=old["jobs"];expected.begin().value()["name"]=clean;
+ check(refreshed.document()["jobs"]==expected,"title migration changed identity or retry debt");
+ auto once=refreshed.document();refreshed.enqueue(merged);
+ check(refreshed.document()==once,"cosmetic repair writes repeatedly");
+ auto renamed=merged;renamed[0]["name"]="Gran Turismo 7";
+ refreshed.enqueue(renamed);
+ check(refreshed.document()==once,"unrelated label changed the existing shortcut");
+ auto malformed=raw.at("0");malformed["appname"]=std::string(1,char(0xff));
+ const auto unlabelled=describeShortcut(malformed);
+ check(unlabelled.at("name")==""&&unlabelled.at("executable")==path&&unlabelled.at("shortcutAppId")==id,
+       "malformed optional title dropped the file identity");
+ check(raw==readShortcutItems(vdf)&&raw.at("0").at("appname")==dirty,"source VDF modified");
+ std::cout<<"PASS: "<<checks<<" shortcut title and identity checks\n";return 0;
+}
 int wmain(int argc,wchar_t** argv){try{
+ if(argc==3&&std::wstring_view(argv[2])==L"--shortcut-title")return shortcutTitleProbe(fs::absolute(argv[1]));
  if(argc==4&&std::wstring_view(argv[1])==L"--download-console-wallpaper"){
   const auto bin=fs::absolute(argv[0]).parent_path(),root=bin.parent_path(),output=fs::path(argv[3]);
   const auto* offer=custom_steam_library::console_video::byId(utf8(argv[2]));
-  if(!offer||offer->id!="unicorn-overlord-playstation-preview"||!output.lexically_normal().wstring().starts_with(root.wstring()+L"\\"))return 12;
+  if(!offer||(offer->id!="unicorn-overlord-playstation-preview"&&offer->id!="pokemon-pokopia-nintendo-gallery-1"&&
+       offer->id!="paper-mario-origami-king-nintendo-gallery-1")||!output.lexically_normal().wstring().starts_with(root.wstring()+L"\\"))return 12;
   std::ofstream(bin/L"console-download-witness")<<"owned child";
   const auto scenario=output.parent_path().parent_path().parent_path().parent_path().parent_path().filename();
   if(scenario==L"local-download-exit"||scenario==L"shortcut-download-exit")return 13;
@@ -1400,6 +1705,14 @@ int wmain(int argc,wchar_t** argv){try{
   std::ofstream stream(output,std::ios::binary);stream.write("\0\0\0\x08" "ftyp" "\0\0\0\x08" "moov" "\0\0\0\0" "mdat",24);
   stream.seekp(offer->bytes-1);stream.put('\0');stream.close();return stream.good()?0:13;
  }
+ if((argc==7||argc==13)&&std::wstring_view(argv[1])==L"--media-background"){
+  const auto data=custom_steam_library::configuredDataRoot();
+  if(!data.empty()&&fs::is_regular_file(data/L"fixture-selected-video-owner")){
+   selectedVideoNoNetwork=true;
+   const int code=backgroundEntrypoint(fs::absolute(argv[0]).parent_path()).value_or(10);
+   atomicWrite(data/L"child-result.json",{{"argc",argc},{"exit",code},{"networkOpens",selectedVideoNetworkAttempts.load()}});return code;
+  }
+ }
  if((argc==5||argc==11)&&std::wstring_view(argv[1])==L"--media-background"){
   const auto data=custom_steam_library::configuredDataRoot();if(data.empty()||!fs::is_regular_file(data/L"fixture-network-owner"))return 10;
   shortcutRegistryFixture.store(true);shortcutFixtureSteamRoot=(data.parent_path()/L"steam").wstring();shortcutFixtureAccount=17;
@@ -1410,7 +1723,7 @@ int wmain(int argc,wchar_t** argv){try{
   wchar_t retryOwner[64]{};GetEnvironmentVariableW(L"YEMAN_MEDIA_IDENTITY_RETRY_OWNER",retryOwner,64);
   fs::create_directories(output);std::ofstream(output.parent_path()/L"helpers.jsonl",std::ios::app)<<Json({{"pid",GetCurrentProcessId()},{"mode",utf8(argv[2])},{"exe",utf8(exe.wstring())},{"retryOwner",utf8(retryOwner)},{"configuredRoot",utf8(custom_steam_library::configuredDataRoot().wstring())}}).dump()<<"\n";
   if(stem=="hang")Sleep(30000);
-  if(stem=="Unicorn Overlord"&&fs::exists(exe.parent_path()/L"console-fixture")){
+  if((stem=="Unicorn Overlord"||stem=="pkp"||stem=="origamirecomp")&&fs::exists(exe.parent_path()/L"console-fixture")){
    std::ifstream config(exe.parent_path()/L"console-fixture");std::string mode;config>>mode;
    const bool refresh=argc==5&&std::wstring_view(argv[4])==L"--refresh-steam-search-inventory";
    if(refresh!=(mode!="ready"))return 12;
@@ -1436,7 +1749,7 @@ int wmain(int argc,wchar_t** argv){try{
    }return 1;
   }
   const auto deepFile=exe.wstring()+L".deep-output";const bool deep=fs::exists(deepFile);std::string deepMode;if(deep){std::ifstream mode(deepFile);mode>>deepMode;}
-  const auto manifest=deep?output/std::wstring(80,L'g')/L"manifest.json":output/L"artwork"/L"fixture"/L"manifest.json";
+  const auto manifest=deep?longIdentityFixtureManifest(output):output/L"artwork"/L"fixture"/L"manifest.json";
   // This owned producer is observed only after its process exits. Keep its
   // temporary-path limit separate from the production queue under test.
   fs::create_directories(custom_steam_library::ioPath(manifest.parent_path()));
@@ -1455,22 +1768,23 @@ int wmain(int argc,wchar_t** argv){try{
   throw std::runtime_error("invalid identity network case selector");
  }
  if(argc==3&&std::wstring_view(argv[2])==L"--identity-network")return identityNetworkProbe(fs::absolute(argv[1]),fs::absolute(argv[0]));
- if(argc==3&&std::wstring_view(argv[2])==L"--identity-network-owner"){
+ if(argc==3&&(std::wstring_view(argv[2])==L"--identity-network-owner"||std::wstring_view(argv[2])==L"--selected-video-owner")){
   const auto root=fs::absolute(argv[1]),self=fs::absolute(argv[0]);
   if(self.filename()!=L"YeManCC.exe"){
    // Re-enter only this original fixture in its isolated installed layout.
    const auto directory=fs::path(root.wstring()+L".source-host");fs::create_directories(directory);
    const auto parent=directory/L"YeManCC.exe";fs::copy_file(self,parent);
-   auto command=identityQuote(parent.wstring())+L" "+identityQuote(root.wstring())+L" --identity-network-owner";
+   auto command=identityQuote(parent.wstring())+L" "+identityQuote(root.wstring())+L" "+argv[2];
    std::vector<wchar_t> line(command.begin(),command.end());line.push_back(0);STARTUPINFOW startup{sizeof startup};PROCESS_INFORMATION child{};
    if(!ymcc::processEfficiency::createProcess(parent.c_str(),line.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,directory.c_str(),&startup,&child))throw std::runtime_error("owned-network-fixture-parent-launch-failed");
    ymcc::steaminfo::transfer::Handle process(child.hProcess),thread(child.hThread);
    if(WaitForSingleObject(child.hProcess,35000)!=WAIT_OBJECT_0){TerminateProcess(child.hProcess,16);WaitForSingleObject(child.hProcess,2000);throw std::runtime_error("owned-network-fixture-parent-timeout");}
    DWORD code=1;if(!GetExitCodeProcess(child.hProcess,&code))throw std::runtime_error("owned-network-fixture-parent-result-missing");return static_cast<int>(code);
-  }return identityNetworkOwnerProbe(root,self);
+  }return std::wstring_view(argv[2])==L"--selected-video-owner"?selectedVideoOwnerProbe(root,self):identityNetworkOwnerProbe(root,self);
  }
  if(argc==3&&std::wstring_view(argv[2])==L"--recovery-wake")return recoveryWakeProbe(fs::absolute(argv[1]));
  if(argc==3&&std::wstring_view(argv[2])==L"--binding-repair"){
+  mediaSleepFixture::bind();
   ymcc::powerSource::setExternalReader(+[]() noexcept {ymcc::powerSource::Snapshot s;s.readable=s.known=true;s.ac=1;s.status.ACLineStatus=1;s.status.SystemStatusFlag=0;return s;});
   struct Reset{~Reset(){ymcc::powerSource::setExternalReader(nullptr);}} reset;return bindingRepairProbe(fs::absolute(argv[1]));
  }

@@ -2,7 +2,7 @@
 No real ETW session, registry write, app, power or device action is performed.
 """
 from pathlib import Path
-import argparse,datetime,hashlib,json,os,re,runpy,shutil,subprocess,sys,time
+import argparse,datetime,hashlib,json,os,re,runpy,shutil,stat,subprocess,sys,time
 sys.stdout.reconfigure(encoding='utf-8')
 
 def static_wake_parser_binding(native_text,main_text):
@@ -13,13 +13,81 @@ def static_wake_parser_binding(native_text,main_text):
     conversions_start=main_text.index('static std::string W2U(const wchar_t*')
     conversions_end=main_text.index('\n}\n',main_text.index('static std::wstring U2W(',conversions_start))+3
     conversions=main_text[conversions_start:conversions_end]
-    helpers=section(native_text,'inline std::string trim(','// Microsoft C/C++ argv quoting.')
-    splitter=section(native_text,'inline std::vector<std::string> lines(','inline bool decode(')
+    helpers=section(native_text,'inline std::wstring lower(','// Microsoft C/C++ argv quoting.')
+    splitter=section(native_text,'inline std::string_view takeOutputLine(','inline bool decode(')
+    overrides=section(native_text,'inline bool parseOverrides(','struct Node {')
     parser=section(native_text,'struct Node {','inline std::wstring property(')
+    inventory_group=section(native_text,'    bool inventoryDevice(', '    std::uint64_t deadline=GetTickCount64()+180000;')
+    inventory_body=section(native_text,'    bool inventory(Inventory& out,', '    bool excludedPath(')
+    inventory_ports = r"""
+#include <setupapi.h>
+"""
+    inventory_test = r"""
+struct InventoryPropertyProbe {
+    unsigned admissions=0, reads=0, cancelAfter=0;
+    bool allowed=true, instanceUnavailable=false;
+    enum class RevokeAt { None, CloseDevices, EnumerateButton, CloseButtons };
+    RevokeAt revokeAt=RevokeAt::None;
+    unsigned deviceCloses=0, buttonOpens=0, buttonCloses=0, buttonDetailCalls=0, rootCalls=0;
+    DWORD errorCode=ERROR_SUCCESS;
+    const GUID systemButton{};
+    bool time(std::string& e) const {if(!allowed)e="operation-canceled";return allowed;}
+    bool paceCollectionRead(std::string& e) {++admissions;return time(e);}
+    DWORD GetLastError() const {return errorCode;}
+    std::string winError(const char* phase) const {return phase;}
+    HDEVINFO SetupDiGetClassDevsW(const GUID* button,PCWSTR,HWND,DWORD) {
+        if(button)++buttonOpens;
+        return reinterpret_cast<HDEVINFO>(static_cast<ULONG_PTR>(button?2:1));
+    }
+    BOOL SetupDiEnumDeviceInfo(HDEVINFO,DWORD,PSP_DEVINFO_DATA) {
+        errorCode=ERROR_NO_MORE_ITEMS;return FALSE;
+    }
+    BOOL SetupDiEnumDeviceInterfaces(HDEVINFO,PSP_DEVINFO_DATA,const GUID*,DWORD index,PSP_DEVICE_INTERFACE_DATA) {
+        if(index){errorCode=ERROR_NO_MORE_ITEMS;return FALSE;}
+        if(revokeAt==RevokeAt::EnumerateButton)allowed=false;
+        return TRUE;
+    }
+    BOOL SetupDiGetDeviceInterfaceDetailW(HDEVINFO,PSP_DEVICE_INTERFACE_DATA,
+            PSP_DEVICE_INTERFACE_DETAIL_DATA_W detail,DWORD,PDWORD size,PSP_DEVINFO_DATA device) {
+        ++buttonDetailCalls;
+        if(!detail){*size=128;return FALSE;}
+        device->DevInst=42;return TRUE;
+    }
+    BOOL SetupDiDestroyDeviceInfoList(HDEVINFO handle) {
+        const bool button=handle==reinterpret_cast<HDEVINFO>(2);
+        if(button)++buttonCloses;else ++deviceCloses;
+        if(revokeAt==(button?RevokeAt::CloseButtons:RevokeAt::CloseDevices))allowed=false;
+        return TRUE;
+    }
+    CONFIGRET CM_Locate_DevNodeW(PDEVINST root,DEVINSTID_W,ULONG) {++rootCalls;*root=1;return CR_SUCCESS;}
+    CONFIGRET CM_Get_Parent(PDEVINST parent,DEVINST,ULONG) {*parent=1;return CR_SUCCESS;}
+    CONFIGRET CM_Get_Device_IDW(DEVINST dev, wchar_t* id, ULONG capacity, ULONG flags) {
+        ++reads;
+        if(reads==cancelAfter)allowed=false;
+        if(dev!=42 || capacity!=MAX_DEVICE_ID_LEN || flags!=0)
+            throw std::runtime_error("unexpected instance query");
+        if(instanceUnavailable)return CR_FAILURE;
+        constexpr wchar_t instance[]=L"fixture-instance";
+        std::copy_n(instance,sizeof(instance)/sizeof(instance[0]),id);
+        return CR_SUCCESS;
+    }
+    std::wstring property(HDEVINFO,SP_DEVINFO_DATA&,DWORD key) {
+        ++reads;
+        if(reads==cancelAfter)allowed=false;
+        switch(key){
+        case SPDRP_SERVICE:return L"service";
+        case SPDRP_HARDWAREID:return L"hardware";
+        case SPDRP_FRIENDLYNAME:return L"Friendly";
+        case SPDRP_DEVICEDESC:return L"Description";
+        }
+        throw std::runtime_error("unexpected inventory property");
+    }
+"""+inventory_group+inventory_body+"};\n"
     return ('// Generated from exact production source definitions; no device/command APIs.\n'
             '#pragma once\n#define YMCC_STATIC_WAKE_NATIVE_PARSER_BOUND 1\n'
-            '#include <windows.h>\n#include <cfgmgr32.h>\n#include <algorithm>\n#include <set>\n#include <sstream>\n#include <string>\n#include <vector>\n'
-            'namespace ymcc { namespace staticwake { namespace native {\n'+conversions+helpers+splitter+parser+'\n}}}\n')
+            '#include <windows.h>\n#include <cfgmgr32.h>\n#include <algorithm>\n#include <set>\n#include <sstream>\n#include <string>\n#include <vector>\n'+inventory_ports+
+            '#include <map>\n#include <unordered_set>\n'
+            'namespace ymcc { namespace staticwake { namespace native {\n'+conversions+helpers+splitter+overrides+parser+inventory_test+'\n}}}\n')
 
 def capture_507_binding(source):
     """Exact original parse, completion observation and emission; unrelated callback work is omitted."""
@@ -59,7 +127,7 @@ started=time.perf_counter()
 p=argparse.ArgumentParser()
 output=p.add_mutually_exclusive_group(required=True)
 output.add_argument('--output-dir',help='retain evidence in a new workspace directory')
-output.add_argument('--ephemeral',action='store_true',help='run under workspace Temp and remove all scratch on exit')
+output.add_argument('--ephemeral',action='store_true',help='run under the fixture scratch root and remove scratch on exit')
 p.add_argument('--keep-build-files',action='store_true',help='retain EXE and OBJ after success or a source-drift-only rejection')
 p.add_argument('--component-scope',choices=['all','abnormal','timeout','late-wake','export','static-wake-schedule'],default='all')
 p.add_argument('--export-phase',choices=['query-output','query-finalization'],default=None)
@@ -82,26 +150,80 @@ if args.ephemeral:
 if any(c in str(project) for c in '"%\r\n'):
     p.error('unsupported command path')
 def reserve_output():
+    target=output_api['simulator_output'](p,workspace,args.output_dir)
+    if output_api['standalone_output'](p,workspace,target,Path(__file__)):
+        return target
     return output_api['reserve_output'](p,workspace,args.output_dir,parents=True)
-def cleanup_build_files(receipt,stem):
+def release_linked_object(stem):
+    if not args.keep_build_files:
+        return output_api['retire_native_wake_build'](p,workspace,out,stem=stem,linked_record=True)
+
+def cleanup_build_files(receipt,stem,linked=None):
+    if linked:
+        receipt['removedBuildFiles']=[{key:row[key] for key in ('name','bytes','sha256')}
+                                      for row in linked if row['retired']]
     source_drift_only=(receipt['status']=='failed' and receipt.get('mutation')=='none' and
         receipt.get('compileExit')==0 and receipt.get('runExit')==0 and
         receipt.get('sourceIdentityStable') is False and bool(receipt.get('sourceDrift')))
-    if args.keep_build_files or (receipt['status']!='passed' and not source_drift_only):return
-    receipt['buildCleanupReason']='source-drift-only' if source_drift_only else 'passed'
-    for suffix in ('.exe','.obj'):
-        file=out/(stem+suffix)
+    compile_exit = receipt.get('compileExit', receipt.get('exit'))
+    compile_failed = receipt.get('phase') == 'compile' and isinstance(compile_exit, int) and 0 < compile_exit < 256
+    # Ordinary assertion failures already have a raw run log. Keep that evidence
+    # and the fingerprints, not another runnable image and object by default.
+    text_assertion_failed = (receipt.get('mutation') == 'none' and
+                             any(line.startswith('CHECK_FAILED: ') for line in receipt.get('output', '').splitlines()))
+    if (receipt.get('componentScope') == 'all' and receipt.get('mutation') == 'none' and
+            receipt.get('output', '').rpartition('\n')[2].startswith('STATIC_WAKE_CHECK_FAILED: ')):
+        text_assertion_failed = True
+    schedule_assertion_failed = (receipt.get('componentScope') == 'static-wake-schedule' and
+                                 bool(receipt.get('behaviorAssertionFailure')))
+    behavior_failed = (receipt['status'] == 'failed' and receipt.get('compileExit') == 0 and
+                       receipt.get('runExit') == 1 and (text_assertion_failed or schedule_assertion_failed))
+    if args.keep_build_files or not (receipt['status'] == 'passed' or source_drift_only or compile_failed or behavior_failed):
+        return
+    receipt['buildCleanupReason'] = ('compile-failed' if compile_failed else 'behavior-assertion-failed' if behavior_failed
+                                     else 'source-drift-only' if source_drift_only else 'passed')
+    if linked:
         try:
-            with file.open('rb') as data:sha=hashlib.file_digest(data,'sha256').hexdigest()
-            entry={'name':file.name,'bytes':file.stat().st_size,'sha256':sha}
+            retired=output_api['retire_native_wake_build'](p,workspace,out,stem=stem,expected_executable=linked[0])
+            receipt['removedBuildFiles'].insert(0,{key:retired[0][key] for key in ('name','bytes','sha256')})
+        except (OSError,RuntimeError) as error:
+            receipt['buildCleanupErrors']=[{'name':stem+'.exe','error':str(error)}]
+            receipt['status']='failed'
+        return
+    def is_owned_leaf(file, info):
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT and
+                file.resolve(strict=True) == file)
+
+    for suffix in ('.exe', '.obj'):
+        file = out / (stem + suffix)
+        try:
+            try:
+                original = file.lstat()
+            except FileNotFoundError:
+                if compile_failed:
+                    continue
+                raise
+            if not is_owned_leaf(file, original):
+                raise OSError('unexpected fixture build output')
+            with file.open('rb') as stream:
+                if not os.path.samestat(original, os.fstat(stream.fileno())):
+                    raise OSError('fixture build output replaced before hashing')
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            current = file.lstat()
+            if (not is_owned_leaf(file, current) or not os.path.samestat(original, current) or
+                    current.st_size != original.st_size or current.st_mtime_ns != original.st_mtime_ns):
+                raise OSError('fixture build output changed before cleanup')
             file.unlink()
-            receipt.setdefault('removedBuildFiles',[]).append(entry)
+            entry = {'name': file.name, 'bytes': original.st_size, 'sha256': digest}
+            receipt.setdefault('removedBuildFiles', []).append(entry)
         except OSError as error:
-            receipt.setdefault('buildCleanupErrors',[]).append({'name':file.name,'error':str(error)})
+            receipt.setdefault('buildCleanupErrors', []).append({'name': file.name, 'error': str(error)})
 if args.component_scope=='static-wake-schedule':
     if args.mutation!='none':p.error('static schedule exact scope refuses unrelated mutations')
     out=reserve_output()
-    raise SystemExit(runpy.run_path(str(project/'tools/fixtures/sleep_residency/static_wake_schedule_admission.py'))['run'](project,out,args.schedule_case or 'schedule-original',args.prepare_only,cleanup_build_files))
+    raise SystemExit(runpy.run_path(str(project/'tools/fixtures/sleep_residency/static_wake_schedule_admission.py'))['run'](
+        project,out,args.schedule_case or 'schedule-original',args.prepare_only,cleanup_build_files,release_linked_object))
 if args.prepare_only or args.schedule_case is not None:p.error('schedule flags require exact static-wake-schedule scope')
 if args.component_scope=='export' and args.mutation!='none':p.error('export exact scope supports only the independent none group')
 if args.component_scope=='timeout' and args.mutation!='none':p.error('timeout exact scope supports only the independent none group')
@@ -113,7 +235,7 @@ out=reserve_output()
 cpp=project/'tools/sleep_residency_evidence_selftest.cpp'
 # Export-only helper and actual adapter are compiled in both scopes, same execution.
 export_inputs=[project/'native/sleep_export_diagnostics.h',project/'native/sleep_export_diagnostics_native.inc',project/'tools/fixtures/sleep_residency/sleep_export_harness.inc']
-export_inputs += [project/name for name in ['native/log_ai_index.h', 'native/screen_touchpad_log_scope.h', 'native/log_export_evidence.h', 'native/buffered_domain_log.h', 'native/log_jsonl_boundary.h', 'tools/input_pipe_test_allocation_fault.h']]
+export_inputs += [project/name for name in ['native/log_ai_index.h', 'native/screen_touchpad_log_scope.h', 'native/log_export_evidence.h', 'native/buffered_domain_log.h', 'native/log_jsonl_boundary.h', 'native/diagnostic_log_epoch.h', 'tools/input_pipe_test_allocation_fault.h']]
 export_inputs += [project/'native'/name for name in (
     'oem_key_catalog_log.h','hidhide_snapshot_target_log.h','log_snapshot_state.h','log_frequency_policy.h',
     'gamepad_backend_cost_json.h','gamepad_backend_cost.h','ui_gamepad_cycle_log.h','input_idle_scope.h',
@@ -123,7 +245,7 @@ export_inputs += [project/'native'/name for name in (
 # Identity is bound in every mutation; only none copies/compiles this independent group.
 activity_inputs=[project/'native/sleep_activity_evidence.h',project/'native/sleep_activity_evidence_native.inc',project/'native/sleep_notification_evidence.h',project/'tools/fixtures/sleep_residency/sleep_activity_native_harness.inc']
 timeout_inputs=[project/'native/sleep_timeout_policy.h',project/'native/sleep_timeout_native.inc',project/'native/sleep_kernel_cycle.h',project/'native/sleep_kernel_cycle_native.inc',project/'tools/fixtures/sleep_residency/sleep_timeout_native_harness.inc',project/'native/sleep_power_state.h',project/'native/sleep_power_observation.h',project/'native/sleep_power_dispatch.h']
-late_inputs=[project/'tools/fixtures/sleep_residency'/name for name in ['latewake_cases.inc','win5_delayed_506_display_507.json','win5_continuing_507.json','win5_delayed_continuing_20261209.json','win5_delayed_s0_20261209.json','win5_long_display_20261209.json']]+[project/'tools/fixtures/sleep_non_user_wake/amd_rog_late_spontaneous_ac.json',project/'native/sleep_abnormal_resleep.h',project/'native/sleep_cancel_ready.h']
+late_inputs=[project/'tools/fixtures/sleep_residency'/name for name in ['latewake_cases.inc','win5_delayed_506_display_507.json','win5_continuing_507.json','win5_delayed_continuing_20261209.json','win5_delayed_s0_20261209.json','win5_long_display_20261209.json','win5_audio_display_20261211.json']]+[project/'tools/fixtures/sleep_non_user_wake/amd_rog_late_spontaneous_ac.json',project/'native/sleep_abnormal_resleep.h',project/'native/sleep_cancel_ready.h']
 resume_classification_source=project/'native/sleep_resume_classification_native.inc'
 copy_paths=[project/'native'/name for name in ['sleep_abnormal_resleep.h','sleep_abnormal_resleep_native.inc','sleep_abnormal_etw_native.inc','sleep_request_fallback.h','sleep_retry_budget.h']]
 copy_paths += [project/'tools/fixtures/sleep_residency'/name for name in ['abnormal_native_harness.inc','cases.json']]
@@ -137,9 +259,20 @@ if args.mutation=='none' or late_enabled:
     copy_paths += timeout_inputs
     if not exact_scope:copy_paths += activity_inputs
 if late_enabled:copy_paths+=late_inputs
-copy_paths += [cpp,project/'deps/json/json.hpp',*export_inputs]
+copy_paths += [cpp,project/'deps/json/json.hpp']
+export_layout=args.mutation=='none' and args.component_scope not in ['timeout','late-wake']
+if export_layout:
+    copy_paths += export_inputs
+else:
+    # Shared and directed runs still need the declarations, not the export harness.
+    copy_paths += [f for f in export_inputs if f.name in
+                   ('sleep_export_diagnostics.h','log_snapshot_state.h','log_frequency_policy.h')]
+    for name in ('sleep_kernel_cycle.h','sleep_timeout_policy.h'):
+        dependency=project/'native'/name
+        if dependency not in copy_paths:
+            copy_paths.append(dependency)
 header=project/'native/sleep_residency_evidence.h'
-source_paths=[header,project/'native/main.cpp',Path(__file__).resolve(),output_scope,project/'tools/fixtures/hc_reviewed_calibration/toolchain.mjs',*copy_paths,*activity_inputs,*timeout_inputs,*late_inputs]
+source_paths=[header,project/'native/main.cpp',Path(__file__).resolve(),output_scope,project/'tools/fixtures/hc_reviewed_calibration/toolchain.mjs',*copy_paths,*export_inputs,*activity_inputs,*timeout_inputs,*late_inputs]
 if late_enabled:source_paths.append(resume_classification_source)
 source_hashes={f:hashlib.sha256(f.read_bytes()).hexdigest() for f in source_paths}
 late_payload=project/'tools/fixtures/sleep_non_user_wake/amd_rog_late_spontaneous_ac.json'
@@ -178,20 +311,14 @@ if late_enabled:
         checked.append({'id':case['id'],'origin':case['origin'],'sourceId':case['sourceId'],'entryLine':case['entryLine'],'exitLine':case['exitLine'],'residencyLine':case['residencyLine'],'rawReason':exit['reason'],'rawDurationUs':values['DurationInUs'],'elapsedFromOriginalEventTimesMs':elapsed,'acAtDispatch':case['acAtDispatch'],'wholeSleepAc':'UNKNOWN'})
     assert len(checked)==3
     late_provenance={'payloadPath':str(late_payload.relative_to(project)).replace('\\','/'),'payloadSha256':source_hashes[late_payload],'factRecordsChecked':59,'archiveExtraction':'payload fact records previously hash-verified by owner; no repeated unzip or archive replay','cases':checked}
-export_layout=args.mutation=='none' and args.component_scope not in ['timeout','late-wake']
 def fixture_path(f):
+    if export_layout and f == project/'deps/json/json.hpp':
+        return out/'deps/json/json.hpp'
     return out/'native'/f.name if export_layout and f.name=='monitor_detail_log.h' else out/f.name
 for f in copy_paths:
     target=fixture_path(f)
     target.parent.mkdir(parents=True,exist_ok=True)
     target.write_bytes(f.read_bytes())
-layout_inputs=[]
-if export_layout:
-    # The original monitor header uses ../deps/json/json.hpp. Keep its bytes
-    # intact and resolve that include entirely inside this run's directory.
-    layout_inputs=[out/'deps/json/json.hpp']
-    layout_inputs[0].parent.mkdir(parents=True)
-    layout_inputs[0].write_bytes((out/'json.hpp').read_bytes())
 if args.component_scope!='all':
     text=(out/cpp.name).read_text('utf-8-sig').replace('#include "static_wake_harness.inc"','// Static-wake companion explicitly NOT_RUN in this partial execution.')
     text=text.replace('const auto staticWakeChecks=staticWakePolicyTests();','const unsigned staticWakeChecks=0;').replace('check(staticWakeChecks>0,"static wake harness executes nonzero checks");','')
@@ -247,6 +374,21 @@ def timeout_slices(filename,names,kind,artifacts=None):
                     callback=source[cb:source.index('\n}\n',cb)+3]
                     delivery=cb+(callback.index('sgPostKernelWake(g_hwnd,callbackGeneration,originalTimeValid?eventFileTime:0,WM_SG_S0_INTENT') if 'sgPostKernelWake(' in callback else callback.index('PostMessageW('))
                     assert end<source.index('sgRecordFact("kernel-power",',cb)<delivery,'manual callback highwater must precede log and UI'
+        elif kind in ['late-publication','late-publication-guard']:
+            cb=source.index('static DWORD WINAPI sgKernelPowerEventCallback(')
+            guard=source.index('    const auto s0PublicationCurrent=',cb)
+            pub=source.index('    const bool publishWakeFact=',guard)
+            assert 'finalNoSleepUs=off.totalUs;' in source[cb:guard]
+            assert '(s0Exit&&reason>=0&&reason!=20&&s0PublicationCurrent())' in source[pub:]
+            if kind=='late-publication-guard':
+                begin=guard
+                end=source.index('    // Publish the manual veto',begin)
+            else:
+                begin=pub
+                end=source.index('    if (publishWakeFact && (!entering',begin)
+            consumers=source[pub:source.index('    // All506forms',pub)]
+            assert 'if (publishWakeFact &&' in consumers and 'nativeWakeFacts.kernel(' in consumers
+            assert 'if (publishWakeFact) observe("steam-wake"' in consumers
         elif kind=='late-declaration':
             matches=list(re.finditer(r'^static [^\n]*\b'+re.escape(name)+r'\b[^;]*;',source,re.M))
             assert len(matches)==1,'late declaration missing or nonunique: '+name
@@ -266,7 +408,14 @@ def timeout_slices(filename,names,kind,artifacts=None):
                 assert callback.count(start)==callback.count(finish)==1,'S4 classification binding changed'
                 local_begin=callback.index(start);local_end=callback.index(finish,local_begin)+len(finish)
             else:
-                anchor='    if((hibernateWake || (leaving&&reason==20))&&originalTimeValid)\n        sgSleepTimeoutRecordSystemSuccess(eventFileTime);'
+                anchor=(
+                    '    if((hibernateWake || (leaving&&reason==20))&&originalTimeValid) {\n'
+                    '        const auto commitObservedAt=sgNowFileTime();\n'
+                    '        if(hibernateWake&&(!liveClassicExitCurrent()||!sgKernelPowerIngressCurrent(replay)))return ERROR_SUCCESS;\n'
+                    '        if(!handoffStillCurrent("before-commit"))return ERROR_SUCCESS;\n'
+                    '        sgSleepTimeoutRecordSystemSuccess(eventFileTime,commitObservedAt);\n'
+                    '    }'
+                )
                 assert callback.count(anchor)==1,'S4 original-time success callback hook missing or nonunique'
                 assert 'const bool originalTimeValid = eventFileTime != 0 && eventFileTime <= observedAt;' in callback
                 assert re.search(r'else if \(hibernateWake && originalTimeValid && liveClassicExitCurrent\(\)\)\s+sgPostKernelWake\(g_hwnd,callbackGeneration,eventFileTime,WM_SG_S4_WAKE',callback)
@@ -295,7 +444,7 @@ def timeout_slices(filename,names,kind,artifacts=None):
     artifacts.append({'path':filename,'sha256':hashlib.sha256(payload).hexdigest(),'prefix':prefix,'separator':'\n\n','suffix':'\n','slices':records})
     if args.mutation=='none' or late_enabled:(out/filename).write_bytes(payload)
 timeout_slices('production_timeout_types.inc',['SgSleepMode','SgRetryKind','SgInternalSleepRequestState','SgSystemSleepRequestResult','SgSleepRetryFailureScope','g_sgRetrySleepTimeout','SG_ENTRY_RETRY_DELAYS_MS','SG_PAUSE_READY_WAIT_MAX_MS','SG_PAUSE_READY_POLL_MS','SG_MAX_ENTRY_RETRIES','SG_NON_USER_WAKE_CLASSIFY_MS','SG_S0_ENTRY_FAILURE_WINDOW_MS'],'declaration')
-timeout_slices('production_timeout_bindings.inc',['sgPublishSleepEventTime','sgAutomaticClassicSleepPending','sgUserWakeCancelsSleepIntent','sgPowerButtonSleepMode','sgRetryKindName','sgMarkInternalSleepRequest','sgRequestSystemSleep','sgArmSleepRetryTimer','sgScheduleNextSleepRetry','sgDispatchSameModeRetry','sgStartSleepRetry','sgObserveUnattributedSleepRetryFailure'],'function')
+timeout_slices('production_timeout_bindings.inc',['sgPublishSleepEventTime','sgAutomaticClassicSleepPending','sgUserWakeCancelsSleepIntent','sgPowerButtonSleepMode','sgRetryKindName','sgMarkInternalSleepRequest','sgRequestSystemSleep','sgRetryWakeRetired','sgArmSleepRetryTimer','sgScheduleNextSleepRetry','sgStopSleepRetry','sgCancelEntryFailureRetry','sgDispatchSameModeRetry','sgStartSleepRetry','sgObserveUnattributedSleepRetryFailure'],'function')
 timeout_slices('production_timeout_s4_hook.inc',['hibernateWake','original107-success-before-log'],'s4-callback')
 timeout_binding={'entryObservationScope':'No entry observation episode in this companion; Present/Held/Join false, RememberExit inert, Interrupt hard refusal; actual observation/handoff predicates are selected only by joined non-user consumer','sourcePath':'native/main.cpp','sourceSha256':source_hashes[project/'native/main.cpp'],'normalization':'utf8-sig-universal-newlines','artifacts':timeout_artifacts}
 late_artifacts=[]
@@ -316,9 +465,11 @@ if late_enabled:
                    'end':len(resume_source[:end].encode()),'sha256':hashlib.sha256(payload[:-1]).hexdigest()}]})
 timeout_slices('production_late_wake_s4_state.inc',['SgFailedS4Delivery-and-original-ingress'],'late-s4-state',late_artifacts)
 timeout_slices('production_late_wake_s4_veto.inc',['sgKernelEventSupersededByS4'],'function',late_artifacts)
-timeout_slices('production_late_wake_bindings.inc',['sgInternalSleepRequestMatches506','sgSleepTriggerOrigin','sgRefreshSleepTriggerOrigin','sgNonUserWakeGuardEnabled','sgConfirmedUnexpectedRetryEntry', 'sgExternalDeviceWakeIntentAgeAt','sgExternalDeviceWakeIntentAge','sgClearUnexpectedWake','sgArmNonUserWakeGuard','sgEvaluateExternalDeviceWake','sgObserveNonUserWake','sgNoteExternalDeviceNodeChange','sgNoteExternalDeviceAcDcChange','sgNoteExternalDeviceKernel507Reason5','sgNoteExternalDeviceKernel507Reason7','sgEntryFailureWindowEligible','sgS0EntryFailureEligible','sgRenewCancellationReady'],'function',late_artifacts)
+timeout_slices('production_late_wake_bindings.inc',['sgRetireCompletedTimeoutRetry','sgInternalSleepRequestMatches506','sgSleepTriggerOrigin','sgRefreshSleepTriggerOrigin','sgNonUserWakeGuardEnabled','sgConfirmedUnexpectedRetryEntry', 'sgExternalDeviceWakeIntentAgeAt','sgExternalDeviceWakeIntentAge','sgClearUnexpectedWake','sgArmNonUserWakeGuard','sgEvaluateExternalDeviceWake','sgObserveNonUserWake','sgNoteExternalDeviceNodeChange','sgNoteExternalDeviceAcDcChange','sgNoteExternalDeviceKernel507Reason5','sgNoteExternalDeviceKernel507Reason7','sgEntryFailureWindowEligible','sgS0EntryFailureEligible','sgRenewCancellationReady'],'function',late_artifacts)
 timeout_slices('production_late_wake_message.inc',['WM_SG_S0_WAKE-complete-body'],'late-message',late_artifacts)
 timeout_slices('production_late_wake_manual_callback.inc',['manual507-time-qualification','manual507-callback-before-log-UI'],'late-manual',late_artifacts)
+timeout_slices('production_late_wake_publication_guard.inc',['s0-wake-publication-guard'],'late-publication-guard',late_artifacts)
+timeout_slices('production_late_wake_publication.inc',['s0-public-wake-publication'],'late-publication',late_artifacts)
 late_binding={'sourcePath':'native/main.cpp','sourceSha256':source_hashes[project/'native/main.cpp'],'normalization':'utf8-sig-universal-newlines','artifacts':late_artifacts}
 if late_enabled:
     decision_names=['sgNonUserWakeGuardEnabled','sgConfirmedUnexpectedRetryEntry', 'sgExternalDeviceWakeIntentAgeAt','sgExternalDeviceWakeIntentAge','sgObserveNonUserWake','sgEvaluateExternalDeviceWake','sgRequestSystemSleep']
@@ -410,9 +561,16 @@ elif args.mutation=='wake-armed-locale-regressed':
     expected_failure='actual armed parser accepts supported single empty marker without inventory collision'
 if args.component_scope=='all':
     native_text=(out/'sleep_static_wake_native.inc').read_text('utf-8-sig')
-    assert native_text.count('if(!parseArmed(text,inv,armedNames,deviceError))problem("devices",deviceError);')==1,'collection must bind the same actual armed parser'
+    timing_parts=[]
+    for start,stop in [('    struct WorkTiming {','    void invalidateObservations()'),
+                       ('    bool overrides(', '    bool inventory(')]:
+        assert native_text.count(start)==1 and native_text.count(stop)==1, 'static timing binding changed'
+        begin=native_text.index(start)
+        timing_parts.append(native_text[begin:native_text.index(stop,begin)])
+    (out/'static_wake_timing_binding.inc').write_text(''.join(timing_parts),encoding='utf-8')
+    assert native_text.count('if(!parseArmed(text,inv,armedNames,deviceError,&armedLines,&armedNodes))problem("devices",deviceError);')==1,'collection must bind the same actual armed parser'
     (out/'static_wake_parser_binding.inc').write_text(static_wake_parser_binding(native_text,source),encoding='utf-8')
-    run_start='inline Json run(bool restore,std::function<bool()> canceled) {'
+    run_start='inline Json run(bool restore,std::function<bool()> canceled,HANDLE revocationEvent=nullptr,SwScanJournal* prior=nullptr) {'
     run_end='\n}}} // namespace'
     assert native_text.count(run_start)==1,'static run receipt extraction start changed'
     begin=native_text.index(run_start);end=native_text.index(run_end,begin)
@@ -453,10 +611,12 @@ if args.export_phase=="query-finalization":export_define+=" /DYMCC_SLEEP_EXPORT_
 if late_enabled:export_define+=" /DYMCC_SLEEP_LATE_WAKE_ENABLE=1"
 if args.component_scope=="late-wake":export_define=" /DYMCC_SLEEP_LATE_WAKE_ENABLE=1 /DYMCC_SLEEP_LATE_WAKE_ONLY=1"
 if args.mutation=="late-wake-monitor-sender":export_define+=" /DYMCC_SLEEP_LATE_WAKE_MONITOR_MUTATION=1 /wd4505" # Exact one-case negative leaves other original static helpers unused; keep /WX and semantic checks.
-include_layout=' /I"native"' if export_layout else ''
+# Resolve both json.hpp and the monitor header's ../deps/json/json.hpp to one file.
+include_dirs=['native','deps/json'] if export_layout else []
+include_layout=''.join(f' /I"{directory}"' for directory in include_dirs)
 if compiler is not None:
     compile_command=[str(compiler),'/nologo',*export_define.split(),'/std:c++20','/utf-8','/EHsc','/W4','/WX','/MT','/bigobj',
-        '/sourceDependencies','dependencies.json','/I.',*(['/Inative'] if export_layout else []),cpp.name,
+        '/sourceDependencies','dependencies.json','/I.',*('/I'+directory for directory in include_dirs),cpp.name,
         '/Foselftest.obj','/Feselftest.exe','/link','/VERBOSE:LIB']
     (out/'compile-command.json').write_text(json.dumps(compile_command,ensure_ascii=False,indent=2),encoding='utf-8')
 else:
@@ -466,8 +626,20 @@ prepared=time.perf_counter()
 compile_run=subprocess.run(compile_command,cwd=out,env=compile_env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace')
 (out/'compile.log').write_text(compile_run.stdout,encoding='utf-8');compiled=time.perf_counter()
 if compile_run.returncode:
-    (out/'receipt.json').write_text(json.dumps({'status':'failed','phase':'compile','exit':compile_run.returncode,'sourceInputs':[{'path':str(f.relative_to(project)),'sha256':v} for f,v in source_hashes.items()]},indent=2),encoding='utf-8')
+    receipt = {'status': 'failed', 'phase': 'compile', 'exit': compile_run.returncode,
+               'sourceInputs': [{'path': str(f.relative_to(project)), 'sha256': v} for f, v in source_hashes.items()]}
+    cleanup_build_files(receipt, 'selftest')
+    (out/'receipt.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
     print(compile_run.stdout);raise SystemExit(compile_run.returncode)
+linked=None
+if not args.keep_build_files:
+    try:
+        linked=release_linked_object('selftest')
+    except (OSError,RuntimeError) as error:
+        failure={'status':'failed','phase':'link-cleanup','compileExit':0,'runExit':None,
+                 'componentScope':args.component_scope,'mutation':args.mutation,'buildCleanupError':str(error)}
+        (out/'receipt.json').write_text(json.dumps(failure,indent=2)+'\n',encoding='utf-8')
+        raise
 run=subprocess.run([str(exe),'amd_rog_late_spontaneous_ac.json' if args.component_scope=='late-wake' else 'cases.json','result.json'],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace')
 (out/'run.log').write_text(run.stdout,encoding='utf-8');finished=time.perf_counter()
 ok=(run.returncode==0) if expected_failure is None else (run.returncode!=0 and expected_failure in run.stdout)
@@ -504,7 +676,7 @@ if run.returncode==0 and (args.mutation=='none' or late_enabled):
         receipt['sleepActivityEvidence']['checks']=native_result['sleepActivityNativeChecks']
         assert receipt['sleepActivityEvidence']['checks']>0,'ACTIVITY_COMPANION_NOT_EXECUTED'
 receipt['sourceInputs']=[{'path':str(f.relative_to(project)).replace('\\','/'),'sha256':value} for f,value in source_hashes.items()]
-receipt['compiledInputs']=[{'path':f.relative_to(out).as_posix(),'sha256':hashlib.sha256(f.read_bytes()).hexdigest()} for f in [out/'production_capture_hook.inc',out/'sleep_residency_evidence.h',*([out/'production_activity_fact_hook.inc'] if args.mutation=='none' else []),*([out/row['path'] for row in timeout_artifacts] if args.mutation=='none' or late_enabled else []),*([out/row['path'] for row in late_artifacts] if late_enabled else []),*[fixture_path(f) for f in copy_paths],*layout_inputs,*([out/'static_wake_parser_binding.inc'] if args.component_scope=='all' else [])]]
+receipt['compiledInputs']=[{'path':f.relative_to(out).as_posix(),'sha256':hashlib.sha256(f.read_bytes()).hexdigest()} for f in [out/'production_capture_hook.inc',out/'sleep_residency_evidence.h',*([out/'production_activity_fact_hook.inc'] if args.mutation=='none' else []),*([out/row['path'] for row in timeout_artifacts] if args.mutation=='none' or late_enabled else []),*([out/row['path'] for row in late_artifacts] if late_enabled else []),*[fixture_path(f) for f in copy_paths],*([out/'static_wake_parser_binding.inc'] if args.component_scope=='all' else [])]]
 dependencies=json.loads((out/'dependencies.json').read_text('utf-8-sig'))['Data']['Includes']
 receipt['discoveredDependencies']=[{'path':str(f),'sha256':hashlib.sha256(f.read_bytes()).hexdigest()} for f in map(Path,dependencies)]
 tools=[Path(sys.base_prefix)/'python.exe']
@@ -518,7 +690,7 @@ receipt['timingsMs']={'prepare':round((prepared-started)*1000,2),'compile':round
 receipt['selection']={'componentScope':args.component_scope,'mutation':args.mutation,'timeoutExecutedOnce':args.mutation=='none' and args.component_scope not in ['late-wake','export'],'lateWakeExecutedOnce':late_enabled,'otherResidencyGroupsExecuted':not exact_scope}
 receipt['sourceDrift']=[{'path':str(f.relative_to(project)).replace('\\','/'),'before':value,'after':hashlib.sha256(f.read_bytes()).hexdigest()} for f,value in source_hashes.items() if hashlib.sha256(f.read_bytes()).hexdigest()!=value]
 receipt['scope']='Late-wake scope executes only new actual nonuser helpers/S0 branch/manual callback/shared sender with synthetic and owner-verified archived payload facts; no physical root-cause or logging writer acceptance. Actual timeout policy/native include and exact shared sender/retry/action slices execute in none only; original506Reason1 required, no PBT/idle substitute, elapsed policy not high-power proof; exact timeout scope excludes other residency groups. Actual completed507 accounting and conservative production entries; staged engine/ETW regressions historical-only; static costs/scheduling per declared scope; all Windows boundaries mocked; activity observer compiles/executes in none only, other mutations require same-run reference; export-only Windows transition adapter uses inert commands and owned local files; no physical CPU/sleep acceptance'
-cleanup_build_files(receipt,'selftest')
+cleanup_build_files(receipt,'selftest',linked)
 (out/'receipt.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 print(json.dumps({k:v for k,v in receipt.items() if k not in ['sourceInputs','compiledInputs','discoveredDependencies','toolInputs']},ensure_ascii=False,indent=2))
-raise SystemExit(0 if ok else 1)
+raise SystemExit(0 if ok and receipt['status']=='passed' else 1)

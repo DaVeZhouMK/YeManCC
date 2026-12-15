@@ -108,8 +108,10 @@ internal sealed class Controller
     string warning="";
     string verification="unknown";
     int? expectedRaw;
-    public Controller(Identity identity,Store store,Func<Route,IChargeProvider> factory,Func<(bool Present,bool Ac,int? Percent)>? power=null,Func<bool>? ready=null,Func<bool>? requestCurrent=null)
+    readonly Func<bool>? batteryPresentForAdmission;
+    public Controller(Identity identity,Store store,Func<Route,IChargeProvider> factory,Func<(bool Present,bool Ac,int? Percent)>? power=null,Func<bool>? ready=null,Func<bool>? requestCurrent=null,Func<bool>? batteryPresentForAdmission=null)
     {
+        this.batteryPresentForAdmission=batteryPresentForAdmission;
         this.identity=identity;this.store=store;capability=Policy.ResolveCapability(identity);route=capability?.Consumer;open=()=>factory(route??throw new IOException("未知机型"));this.power=power??WindowsFacts.Power;
         this.ready=ready??(static ()=>true);this.requestCurrent=requestCurrent??(static ()=>true);
         ReloadStore();
@@ -281,7 +283,7 @@ internal sealed class Controller
     {
         RequireRequestCurrent();
         if(route is null)throw new IOException(Policy.Unavailable(identity));
-        if(!power().Present)throw new IOException("未检测到内置电池");
+        if(!(batteryPresentForAdmission?.Invoke()??power().Present))throw new IOException("未检测到内置电池");
         if(!Policy.FirmwareAllowed(route,identity))
         {
             // Reuse the identity facts already collected for this consumer. A
@@ -344,6 +346,7 @@ internal sealed class Controller
         lock(gate)
         {
             Reading? before=null;
+            bool preferenceCommitDenied=false;
             transportReadFailed=false;
             try
             {
@@ -368,7 +371,27 @@ internal sealed class Controller
                 }
                 var desired=new Preference(1,identity.Key,route.RouteId,target,true);
                 if(p.CanReadLimit&&before.Limit==target)
-                {RequireAvailable();requireOperationAdmission?.Invoke();store.Save(SettingsFile,desired);preference=desired;verification="readback";warning="";revision++;return State(true,true,before);}
+                {
+                    void RequirePreferenceCommit()
+                    {
+                        try
+                        {
+                            RequireAvailable();
+                            requireOperationAdmission?.Invoke();
+                        }
+                        catch
+                        {
+                            preferenceCommitDenied=true;
+                            throw;
+                        }
+                    }
+                    store.Save(SettingsFile,desired,RequirePreferenceCommit);
+                    preference=desired;
+                    verification="readback";
+                    warning="";
+                    revision++;
+                    return State(true,true,before);
+                }
                 requireOperationAdmission?.Invoke();SaveRecovery(new(1,identity.Key,route.RouteId,before.Raw,null,false));
                 RequireAvailable(); // Stop/power changes during pre-read must precede any new firmware write.
                 p.Write(target,before,requireOperationAdmission);
@@ -383,7 +406,7 @@ internal sealed class Controller
             {
                 TraceLog.Error("controller-apply-error",e,new {target,preflightCompleted=before is not null});
                 // A rejected input or failed preflight must not disable an already-running software policy.
-                if(before is null)return State(false,false,null,e.Message);
+                if(before is null||preferenceCommitDenied)return State(false,false,null,e.Message);
                 warning=e.Message;revision++;
                 if(recovery is not null){active=false;conflict=true;verification=invalidStore?"unknown":"unconfirmed";}
                 // Do not re-enter GPD Super I/O in the failed request. Exit or
@@ -480,10 +503,20 @@ internal sealed class Controller
             // to normal charging keeps its existing restoration authority.
             if(decision==1){RequirePolicyAvailable();requireOperationAdmission?.Invoke();}
             int wantedRaw=decision==1?PauseRaw:ResumeRaw;
-            var nextRecovery=recovery! with {OwnedRaw=wantedRaw};SaveRecovery(nextRecovery);
-            if(decision==1)p.WritePolicy(decision,current,requireOperationAdmission);else p.Write(decision,current);
+            var nextRecovery=recovery! with {OwnedRaw=wantedRaw};
+            if(decision==1)
+            {
+                SaveRecovery(nextRecovery); // Record a new pause before submitting it.
+                p.WritePolicy(decision,current,requireOperationAdmission);
+            }
+            else
+            {
+                p.Write(decision,current);
+            }
             var after=p.Read();
             if(after.Raw!=wantedRaw)throw new IOException("未能确认旁路充电状态");
+            // Retain ownership of the paused byte until normal charging is confirmed.
+            if(decision!=1)SaveRecovery(nextRecovery);
             expectedRaw=after.Raw;revision++;
         }
         catch(Exception e)

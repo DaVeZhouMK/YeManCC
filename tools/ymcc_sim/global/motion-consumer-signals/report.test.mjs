@@ -43,11 +43,16 @@ test('new descriptor has its own bounded compiled budget, fixed arguments, and a
  const names=EXPECTED_MUTATIONS.filter(name=>name.startsWith('generic-'));assert.equal(names.length,3);assert(names.every(needsCapabilityGrid));
  });
 
- test('the selected motion case closes all relative repository module imports and the owned-job helper',()=>{
+ test('the selected motion case closes all relative repository module imports and the owned-job helper',async()=>{
+ const {default:ts}=await import('typescript');
  const inputs=motionConsumerInputs(),declared=new Set(inputs.sources.map(file=>path.resolve(REPO_ROOT,file).toLowerCase())),missing=[];
  for(const source of inputs.sources.filter(file=>file.endsWith('.mjs'))){const absolute=path.resolve(REPO_ROOT,source),text=fs.readFileSync(absolute,'utf8');
-  for(const match of text.matchAll(/\bfrom\s*['"](\.[^'"]+)['"]/g)){
-   const imported=path.resolve(path.dirname(absolute),match[1]);assert(fs.existsSync(imported),'missing repository module '+imported);
+  const parsed=ts.createSourceFile(absolute,text,ts.ScriptTarget.Latest,false,ts.ScriptKind.JS);
+  assert.equal(parsed.parseDiagnostics.length,0,source);
+  for(const statement of parsed.statements){
+   const specifier=(ts.isImportDeclaration(statement)||ts.isExportDeclaration(statement))&&statement.moduleSpecifier;
+   if(!specifier||!ts.isStringLiteral(specifier)||!specifier.text.startsWith('.'))continue;
+   const imported=path.resolve(path.dirname(absolute),specifier.text);assert(fs.existsSync(imported),'missing repository module '+imported);
    if(!declared.has(imported.toLowerCase()))missing.push({importer:source,dependency:path.relative(REPO_ROOT,imported)});
   }
  }

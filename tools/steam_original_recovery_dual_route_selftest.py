@@ -197,10 +197,6 @@ def adapt_native_read_purpose_fixture(cpp, interface, purpose, old_counterexampl
     # This directed scope does not execute commitPowerResume or claim post-gate
     # redelivery. The actual Native/sleep owner qualifies that separately.
     native_ports = r'''
-struct FixtureNativeDispatchObservation {
-    std::uint64_t observedSequence()const{return 0;}
-    bool pendingSuspend()const{return false;}
-} g_sleepPowerDispatch;
 std::atomic<unsigned long long> g_sharedPowerSuspendSerial{0};
 struct FixtureRecoveryBoundary {void revoke(){}} g_recoveryPowerBoundary;
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& value)noexcept{
@@ -286,6 +282,7 @@ def prepare_public_wake_parent(repo,out,prepare_only,route_terminal_case=None):
                     ('StartupCommandWait','StartupCommandWait','struct'),
                     ('CommandRetirement','CommandRetirement','struct'),
                     ('RunningLossNotice','RunningLossNotice','struct'),
+                    ('steamOriginalRecoveryRunningLost','steamOriginalRecoveryRunningLost','function'),
                     ('notifyStartupCommand','StartupCommandSignal::notify','function'),
                     ('retireStartupCommandLocked','retireStartupCommandLocked','function'),
                     ('StartupCommandRunReturn','StartupCommandRunReturn','struct'),

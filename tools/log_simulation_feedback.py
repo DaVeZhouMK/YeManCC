@@ -11,7 +11,7 @@ import argparse,collections,datetime,hashlib,json,os,re,stat,sys,zipfile
 sys.dont_write_bytecode = True
 if __name__ == '__main__':  # The bundled isolated Python does not add the script directory.
  sys.path.insert(0,str(Path(__file__).absolute().parent))
-from fixtures.sleep_residency.output_scope import checked_output, project_workspace
+from fixtures.sleep_residency.output_scope import checked_output, project_workspace, publish_new_text
 from log_lane_audit import canonical_log_name,event_name
 MAX_ARCHIVE=128*1024*1024;MAX_MEMBERS=2048;MAX_MEMBER=8*1024*1024;MAX_TOTAL=32*1024*1024;MAX_LINE=64*1024;MAX_ROWS=50000;MAX_EVIDENCE=32
 MAX_OWNER_TOKENS_PER_DOMAIN=256
@@ -30,6 +30,7 @@ BOOLS={'ok','supported','receiptValid','bodyCompleteObserved','bodyComplete','re
 NUMBERS={'status','generation','powerGeneration','resumePhaseGeneration','epoch','elapsedMs','durationMs','probes','attempts','retryAfterMs','observedTick','sampleSequence','readCompletionAgeMs','observationSchemaVersion','windowMs','procCpuMsPerSec','cpuPercent'}
 ENUMS={'path':{'/api/handshake','/api/open','/api/open-events','/api/enable','/api/curve','/api/preset','/api/disable','/api/restore','/api/close','/api/acquire-control','/api/release-control','/api/shutdown','/api/cancel-control-intent','/api/suspend','/api/resume'},'provider':{'hc','HC','backend'},'hostMode':{'real-hc-unavailable','real-hc-authorized','real-hc-read-only','safe-no-hardware','mock-handshake','real-hc-fault-locked'},'snapshotReason':{'state-change','periodic'},'physicalObservation':{'not-observed','unverified','unknown'},'inputSource':{'xinput','msi-dinput','hc','unknown'},'state':{'Ready','Resuming','Suspending','Suspended','Closed','Closing','FaultLocked','Unknown','Disabled'},'hcDeviceManagerLifecycle':{'Started','Stopped','Stopping','Unknown'},'hcManagerCleanupEvidence':{'post-close-no-active-manager-observed'},'errorCode':{'HC_CLOSE_PENDING','FAN_DEVICE_GATE_DENIED','FAN_HTTP_RESULT_UNKNOWN','FAN_API_RESPONSE_INVALID','HC_OPERATION_TIMEOUT','HC_RESUME_SUPERSEDED'}}
 SAFE_MEMBERS={'YeManCC-export-manifest.txt',*MEMBERS}
+SESSION_ACL_REFUSAL='InvalidOperationException: Fan Host 会话令牌 ACL 不允许私有能力使用'
 def unique(pairs):
  result={}
  for k,v in pairs:
@@ -72,6 +73,19 @@ def same_archive_file(a,b):
  return os.path.samestat(a,b) and (a.st_size,a.st_mtime_ns)==(b.st_size,b.st_mtime_ns)
 
 
+def bounded_zero_archive_digest(stream,size):
+ if not 22<=size<=MAX_MEMBER:return None
+ stream.seek(0)
+ remaining=size;digest=hashlib.sha256()
+ while remaining:
+  count=min(65536,remaining)
+  chunk=stream.read(count)
+  if len(chunk)!=count or chunk.count(0)!=count:return None
+  digest.update(chunk)
+  remaining-=count
+ return (digest.hexdigest(),size) if not stream.read(1) else None
+
+
 def audit_archive(path:Path,expected:dict|None=None):
  before=path.stat()
  if not stat.S_ISREG(before.st_mode):raise ValueError('ARCHIVE_NOT_REGULAR_FILE')
@@ -82,14 +96,21 @@ def audit_archive(path:Path,expected:dict|None=None):
   if not same_archive_file(before,opened):raise ValueError('ARCHIVE_CHANGED_DURING_INSPECTION')
   sha,size=bounded_archive_digest(stream)
   if size!=opened.st_size:raise ValueError('ARCHIVE_CHANGED_DURING_INSPECTION')
-  report=inspect_archive(stream,path,sha,expected)
-  observed=bounded_archive_digest(stream)
+  zero_error=None
+  try:report=inspect_archive(stream,path,sha,expected)
+  except zipfile.BadZipFile as error:
+   observed=bounded_zero_archive_digest(stream,size)
+   if observed is None:raise
+   zero_error=error
+  else:observed=bounded_archive_digest(stream)
   finished=os.fstat(stream.fileno())
   try:current=path.stat()
   except OSError as error:raise ValueError('ARCHIVE_CHANGED_DURING_INSPECTION') from error
   if (observed!=(sha,size) or not same_archive_file(opened,finished) or
       not same_archive_file(before,current) or opened.st_ctime_ns!=finished.st_ctime_ns or
       before.st_ctime_ns!=current.st_ctime_ns):raise ValueError('ARCHIVE_CHANGED_DURING_INSPECTION')
+  if zero_error is not None:
+   raise ValueError('ARCHIVE_ALL_ZERO: re-export and resend the original log ZIP') from zero_error
  # One handle avoids path substitution between hashing and ZIP inspection;
  # the two observations still do not constitute a filesystem snapshot.
  report['archiveStable']=True
@@ -101,6 +122,7 @@ def inspect_archive(archive_stream,path,sha,expected):
  result={'schemaVersion':1,'scope':'ordinary-log-field-presence-only;not-device-acceptance','readOnly':True,'commandsExecuted':0,'logArchivePath':str(path.resolve()),'logArchiveSha256':sha,'timeZoneOffset':None,'modelEvidence':[],'versionTuple':{v:'unknown' for v in HASH_KEYS.values()},'versionTupleScope':'export-manifest-disk;not-loaded-module-proof;not-atomic-with-logs','expectedVersionTuple':dict(expected or {}),'diagnostics':[],'nodes':[]}
  captures={k:[] for k in NODES};counts=collections.Counter();eventsSeen=collections.defaultdict(set);timeRanges=collections.defaultdict(dict);manifest={};budgets={'admitted':0,'read':0,'rows':0};seen=set()
  control_owner_observed=False
+ unavailable_handshakes=explicit_unsupported_handshakes=session_acl_refusals=0
  pair_tokens={'fan':set(),'lighting':set()};pair_matched=False;pair_truncated=False
  def issue(code,member=None,line=None):
   if len(result['diagnostics'])<64:result['diagnostics'].append({'code':code,**({'member':member} if member else {}),**({'line':line} if line else {})})
@@ -165,6 +187,14 @@ def inspect_archive(archive_stream,path,sha,expected):
       nodes=[k for k,v in NODES.items() if event in v['events']]
       if not nodes:continue
       details=r.get('details');details=details if isinstance(details,dict) else {}
+      if (base=='yeman-fan-host-runtime.log' and event=='startup.handshake' and
+          type(r.get('schemaVersion')) is int and r['schemaVersion']==2 and
+          details.get('hostMode')=='real-hc-unavailable' and
+          all(details.get(key) is False for key in ('hardwareCapable','hardwareWritesEnabled','hardwareWritesObserved'))):
+       unavailable_handshakes+=1
+       if details.get('ok') is True and details.get('supported') is False:
+        explicit_unsupported_handshakes+=1
+        if details.get('reason') in (SESSION_ACL_REFUSAL,'System.'+SESSION_ACL_REFUSAL):session_acl_refusals+=1
       if event in {'api.response','api.request-failure','api.transport-failure'}:
        route=details.get('path')
        if route is not None and not isinstance(route,str):issue('UNQUALIFIED_API_ROUTE',name,line_no);continue
@@ -278,6 +308,10 @@ def inspect_archive(archive_stream,path,sha,expected):
    'redactedEvidenceLocations':[{'member':e['member'],'line':e['line']} for e in captures[node]],'observedSequence':captures[node],
    'sequenceScope':'inspected-member-file-order-only;not-cross-file-causal-order;bounded-first16-and-last16',
    'timeRangeWithTimezone':{'offset':result['timeZoneOffset'],'offsetAppliesTo':'unqualified-local-times-only;explicit-offsets-retained','perMember':timeRanges[node],'crossMemberAtomic':False},'expectedSoftwareState':spec['expectedSoftwareState'],
+   **({'fanStartupEvidenceV1':{'reportedUnavailableRows':unavailable_handshakes,
+        'explicitUnsupportedRows':explicit_unsupported_handshakes,'reportedSessionAclRefusalRows':session_acl_refusals,
+        'scope':'qualified startup handshake rows only; not control attempts, physical fan effects or root cause'}}
+      if node=='LOG-SIM-02' and unavailable_handshakes else {}),
    **({'ownerFieldPairV1':{'state':'matching-field-value-observed' if pair_matched else
          'not-observed-within-token-budget' if pair_truncated else 'no-matching-field-observed',
         'truncated':pair_truncated,'tokenLimitPerDomain':MAX_OWNER_TOKENS_PER_DOMAIN,
@@ -293,8 +327,8 @@ def inspect_archive(archive_stream,path,sha,expected):
 
 def main(argv=None):
  p=argparse.ArgumentParser();p.add_argument('--zip',required=True,type=Path)
- destination=p.add_mutually_exclusive_group(required=True)
- destination.add_argument('--stdout-only',action='store_true',help='Print one full JSON report without writing files')
+ destination=p.add_mutually_exclusive_group()
+ destination.add_argument('--stdout-only',action='store_true',help='Print one full JSON report without writing files (default)')
  destination.add_argument('--output',help='Create a new report in an existing workspace directory')
  def sha_arg(value):
   if not re.fullmatch('[a-fA-F0-9]{64}',value):raise argparse.ArgumentTypeError('Expected exactly64 hexadecimal SHA256 characters')
@@ -308,14 +342,12 @@ def main(argv=None):
   if not output.parent.is_dir():p.error('output parent must already exist inside the workspace')
  try:result=audit_archive(a.zip,expected)
  except (OSError,ValueError,zipfile.BadZipFile) as error:p.error(str(error))
- if a.stdout_only:
+ if a.output is None:
   print(json.dumps(result));return
- # Recheck the boundary after reading the archive. Exclusive creation also
- # rejects a file arriving between the final check and open().
- checked_output(p,workspace,a.output,new_file=True)
+ validate_output=lambda:checked_output(p,workspace,a.output,new_file=True)
+ validate_output()
  try:
-  with output.open('x',encoding='utf-8') as stream:
-   stream.write(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
+  publish_new_text(output,json.dumps(result,ensure_ascii=False,separators=(',',':'))+'\n',validate_output)
  except OSError as error:p.exit(1,f'Cannot create feedback report: {error}\n')
  print(json.dumps({'status':result['status'],'nodes':len(result['nodes']),'classifications':{n['nodeId']:n['classification'] for n in result['nodes']},'archiveStable':result['archiveStable']}))
 if __name__=='__main__':main()

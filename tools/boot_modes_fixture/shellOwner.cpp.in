@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include <windows.h>
+#include <objbase.h>
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -63,6 +64,7 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_hardwareWriteGate{true};
 static std::atomic<unsigned> g_hardwareWriteInFlight{0};
 static std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
+static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept {return 0;}
 static std::atomic<uint64_t> g_sharedPowerPublicationRevision{0},g_sharedPowerSuspendSerial{0};
 static struct{bool isolated=false;}g_aiFanMockSession;
 static ymcc::sleeppower::CancellationReady g_sgCancellationReady;
@@ -94,8 +96,26 @@ static std::string stage,change;
 static unsigned created=0,resumed=0;
 static bool changed=false,jobZeroBeforeClose=true,imageMatched=true;
 static bool powerSelection=false,powerDeniedObserved=false,powerRestoredObserved=false;
+static bool planChanged=false;
+static LSTATUS planPolicyStatus=ERROR_FILE_NOT_FOUND;
+static constexpr char planScheme[]="01234567-89ab-cdef-0123-456789abcdef";
+static DWORD fixtureGetActiveScheme(HKEY,GUID** out){
+ *out=static_cast<GUID*>(LocalAlloc(LPTR,sizeof(GUID)));
+ if(!*out)return ERROR_OUTOFMEMORY;
+ const auto text=planChanged?L"{11234567-89ab-cdef-0123-456789abcdef}":L"{01234567-89ab-cdef-0123-456789abcdef}";
+ return SUCCEEDED(CLSIDFromString(text,*out))?ERROR_SUCCESS:ERROR_INVALID_DATA;
+}
+static LSTATUS fixturePlanPolicy(HKEY root,LPCWSTR path,LPCWSTR name,DWORD flags,LPDWORD,PVOID value,LPDWORD size){
+ if(root!=HKEY_LOCAL_MACHINE||std::wstring_view(path)!=L"SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings\\94ac6d29-73ce-41a6-809f-6363ba21b47e"||
+    std::wstring_view(name)!=L"ACSettingIndex"||flags!=RRF_RT_REG_DWORD)return ERROR_INVALID_PARAMETER;
+ if(planPolicyStatus==ERROR_SUCCESS){*static_cast<DWORD*>(value)=0;*size=sizeof(DWORD);}
+ return planPolicyStatus;
+}
 static void powerMutate(){
  if(changed)return;changed=true;
+ if(change=="plan-scheme"){planChanged=true;return;}
+ if(change=="plan-policy"){planPolicyStatus=ERROR_SUCCESS;return;}
+ if(change=="plan-policy-unreadable"){planPolicyStatus=ERROR_ACCESS_DENIED;return;}
  if(change=="plan-off"||change=="plan-invalid"||change=="plan-unknown"){
   SettingsFileGuard guard;
   if(change=="plan-unknown")fixtureDocument=nullptr;
@@ -157,6 +177,9 @@ static BOOL WINAPI ownedExitCode(HANDLE process,LPDWORD exit){const auto result=
 // ORIGINAL_OWNER
 static std::map<std::string,std::function<json(const json&)>> handlers;
 using IpcFn=std::function<json(const json&)>;
+using ShellPowerRegistration=ymcc::sleeppower::RevocationMirrors::Registration;
+using ScopedShellRun = json (*)(const json&,bool,const std::function<bool()>&,const ShellPowerRegistration*);
+static ScopedShellRun g_scopedShellRun=nullptr;
 // ORIGINAL_SHELL_INGRESS
 static json invokeShell(const json& args){
  if(!args.contains("expectedPowerGeneration"))return handlers.at("shell.run")(args);
@@ -170,7 +193,11 @@ static void registerShell(){
 #define ResumeThread ownedResume
 #define WaitForSingleObject ownedWait
 #define GetExitCodeProcess ownedExitCode
+#define PowerGetActiveScheme fixtureGetActiveScheme
+#define RegGetValueW fixturePlanPolicy
 // ORIGINAL_SHELL_HANDLER
+#undef RegGetValueW
+#undef PowerGetActiveScheme
 #undef GetExitCodeProcess
 #undef WaitForSingleObject
 #undef ResumeThread
@@ -184,7 +211,7 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
  std::ofstream raw(rawFile,std::ios::app|std::ios::binary);json rows=json::array();std::string error;powerSelection=true;
  try{
   json defaults;std::ifstream(defaultsFile)>>defaults;fixtureDocument=defaults;registerShell();
-  const std::vector<std::string> names={"current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","strict-current","strict-stale-dispatch","strict-revoke-create","queue-revoked","pipe-revoked"};
+  const std::vector<std::string> names={"current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","plan-scheme-create","plan-policy-create","plan-policy-unreadable-create","strict-current","strict-stale-dispatch","strict-revoke-create","queue-revoked","pipe-revoked"};
   need(selected=="all"||selected=="invalid"||std::find(names.begin(),names.end(),selected)!=names.end(),"unknown public power selector");
   if(selected=="invalid"){
    json checks=json::array();const std::vector<json> bad={nullptr,true,"1",-1,0.5,9007199254740992ull};
@@ -215,6 +242,10 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
    if(name=="plan-disabled-create"||name=="manual-plan-disabled-create")change="plan-off";
    if(name=="plan-invalid-setting-create")change="plan-invalid";
    if(name=="plan-unknown-create")change="plan-unknown";
+   if(name=="plan-scheme-create")change="plan-scheme";
+   if(name=="plan-policy-create")change="plan-policy";
+   if(name=="plan-policy-unreadable-create")change="plan-policy-unreadable";
+   planChanged=false;planPolicyStatus=ERROR_FILE_NOT_FOUND;
    created=0;resumed=0;settingsReads=0;changed=false;powerDeniedObserved=false;powerRestoredObserved=false;jobZeroBeforeClose=true;imageMatched=true;heldProcess=nullptr;trackedJob=nullptr;handlesCreated=0;handlesClosed=0;powerOpens=0;powerCloses=0;
    json request={{"program",plain?"owned-worker.exe":"powercfg"},{"args",plain?json::array():read?json({"/list"}):json({"/setacvalueindex","01234567-89ab-cdef-0123-456789abcdef","238c9fa8-0aad-41ed-83f4-97be242c8f20","94ac6d29-73ce-41a6-809f-6363ba21b47e","0"})},{"timeoutMs",1000}};
    if(!unscoped){request["expectedPowerGeneration"]=4;request["expectedPowerNotificationSequence"]=sequence;}
@@ -225,7 +256,7 @@ static int runPower(const std::string& selected,const char* defaultsFile,const c
     request["expectedPowerSuspendSerial"]=g_sharedPowerSuspendSerial.load();
     request["expectedPowerPublicationRevision"]=name=="strict-stale-dispatch"?revision-1:revision;
    }
-   if(planOperation){request["requireSleepPowerPlanEnabled"]=true;request["expectedPowerSuspendSerial"]=g_sharedPowerSuspendSerial.load();}
+   if(planOperation){request["requireSleepPowerPlanEnabled"]=true;request["expectedSleepPowerPlanActiveScheme"]=planScheme;request["expectedPowerSuspendSerial"]=g_sharedPowerSuspendSerial.load();}
    if(name=="stale-dispatch")powerMutate();if(name=="deny-start")g_hardwareWriteGate.store(false);
    json reply;std::string failure;const auto begin=GetTickCount64();
    try{

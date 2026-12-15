@@ -12,6 +12,11 @@ inline constexpr const char* label = "GPD Menu";
 struct Source {
     std::uint64_t power = 0, topology = 0, identity = 0, intent = 0, episode = 0;
     unsigned slot = 4;
+    std::uint64_t suspendSerial = 0, notificationSequence = 0;
+
+    bool matchesPower(std::uint64_t generation, std::uint64_t suspend, std::uint64_t notification) const noexcept {
+        return power == generation && suspendSerial == suspend && notificationSequence == notification;
+    }
     bool operator==(const Source&) const = default;
     bool valid() const noexcept { return power && topology && identity && episode && slot < 4; }
 };

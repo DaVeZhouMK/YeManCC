@@ -23,12 +23,19 @@ export function need(ok,message){if(!ok)throw Error('RADIAL_PRIVATE_'+message);}
 export function readJson(file){return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\ufeff/,''));}
 export function save(file,value){fs.writeFileSync(file,JSON.stringify(value,null,2)+'\n');}
 export function unique(rows){const found=new Map();for(const row of rows){const prev=found.get(key(row.path));need(!prev||prev.sha256===row.sha256,'IDENTITY_CONFLICT');found.set(key(row.path),{path:path.resolve(row.path),sha256:row.sha256,status:'OK'});}return [...found.values()].sort((a,b)=>a.path.localeCompare(b.path));}
+export class MissingRadialNativeTool extends Error {
+ constructor(file,cause){super('RADIAL_PRIVATE_NATIVE_TOOL_MISSING:'+file,{cause});}
+}
+function readRequiredNativeTool(file,read){
+ try{return read();}
+ catch(error){if(error.code==='ENOENT')throw new MissingRadialNativeTool(file,error);throw error;}
+}
 export function nativeTools(repo){
  const manifestFile=path.join(repo,'tools/fixtures/radial_private/native-tools.json'),manifest=readJson(manifestFile);
  need(manifest.schemaVersion===1&&manifest.maxArtifactInputs===LIMIT&&manifest.kind==='radial-explicit-native-toolchain','TOOL_MANIFEST_SCHEMA');
- const files=manifest.files.map(row=>{const file=row.repoRelative?path.resolve(repo,row.repoRelative):row.path;need(path.isAbsolute(file)&&/^[a-f0-9]{64}$/.test(row.sha256),'TOOL_ROW');need(!row.repoRelative||inside(repo,file),'TOOL_REPO_ESCAPE');need(fs.realpathSync(file).toLowerCase()===key(file),'TOOL_REPARSE');need(sha(file)===row.sha256,'TOOL_CHANGED:'+file);return {...row,path:file,status:'OK'};});
+ const files=manifest.files.map(row=>{const file=row.repoRelative?path.resolve(repo,row.repoRelative):row.path;need(path.isAbsolute(file)&&/^[a-f0-9]{64}$/.test(row.sha256),'TOOL_ROW');need(!row.repoRelative||inside(repo,file),'TOOL_REPO_ESCAPE');need(readRequiredNativeTool(file,()=>fs.realpathSync(file)).toLowerCase()===key(file),'TOOL_REPARSE');need(readRequiredNativeTool(file,()=>sha(file))===row.sha256,'TOOL_CHANGED:'+file);return {...row,path:file,status:'OK'};});
  const pins=new Map(files.map(row=>[key(row.path),row]));
- for(const directory of manifest.directories){need(directory.membership==='complete-recursive-files-no-reparse','TOOL_DIRECTORY_POLICY');const entries=fs.readdirSync(directory.path,{recursive:true,withFileTypes:true});need(entries.every(e=>!e.isSymbolicLink()),'TOOL_DIRECTORY_REPARSE');const members=entries.filter(e=>e.isFile()).map(e=>path.join(e.parentPath||e.path,e.name));const declared=files.filter(row=>inside(directory.path,row.path));need(members.length===declared.length&&members.every(file=>pins.has(key(file))),'TOOL_DIRECTORY_MEMBERSHIP');}need(pins.size===files.length&&files.length<=LIMIT,'TOOL_LIMIT_OR_DUPLICATE');
+ for(const directory of manifest.directories){need(directory.membership==='complete-recursive-files-no-reparse','TOOL_DIRECTORY_POLICY');const entries=readRequiredNativeTool(directory.path,()=>fs.readdirSync(directory.path,{recursive:true,withFileTypes:true}));need(entries.every(e=>!e.isSymbolicLink()),'TOOL_DIRECTORY_REPARSE');const members=entries.filter(e=>e.isFile()).map(e=>path.join(e.parentPath||e.path,e.name));const declared=files.filter(row=>inside(directory.path,row.path));need(members.length===declared.length&&members.every(file=>pins.has(key(file))),'TOOL_DIRECTORY_MEMBERSHIP');}need(pins.size===files.length&&files.length<=LIMIT,'TOOL_LIMIT_OR_DUPLICATE');
  for(const name of ['compiler','linker','powershell','cmd','staticLoader','webviewHeader','webviewOptionsHeader']){const p=manifest.selected[name];const file=name==='staticLoader'||name.startsWith('webview')?path.resolve(repo,p):p;need(pins.has(key(file)),'SELECTED_TOOL_UNDECLARED:'+name);}
  return {manifestFile,manifest,files,pins};
 }

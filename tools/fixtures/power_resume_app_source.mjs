@@ -79,6 +79,7 @@ const ensureStartupPcie=(_state:any)=>{};
 // The independent AC/DC performance task uses its own directed fixture.
 const observePowerChangePerformanceRestore=(_state:any)=>{};
 const continueGamepadTdp=(_state:any)=>{};
+const continueMouseModeEvent=(_state:any)=>{};
 let dynamicBackgroundGeneration=0,lastDynamicGameIdentity=null,dynamicBackgroundNoGameTimer=null;
 ${app.match(/^let dynamicBackgroundFollowup: [^\r\n]+;/m)?.[0]??''}
 const isUiVisible=()=>ports.backgroundVisible?.()??true;
@@ -108,7 +109,7 @@ const shell={run:(...args:any[])=>ports.shell(...args)};
 const PW={WIN_BAL:'381b4222-f694-41f0-9685-ff5bb260df2e'};
 ${optimizer}`:'const sleepPlanOptimizationQueue={invalidate(){}}; let sleepPlanOptimizationRequest=null,sleepPlanOptimizationConfirmation=null; const retireSleepPowerPlanRead=()=>{}; const continueSleepPowerPlanOptimization=()=>{}; const scheduleSleepPowerPlanOptimization=()=>{ports.sleepPlan?.();};'}
 const requestFanCommittedResume=(_g:any)=>{ports.fanCommitted?.(_g);};
-const detectPowerModeStable=()=>ports.mode?.()??Promise.resolve('ac');
+const detectPowerModeReliable=()=>ports.mode?.()??Promise.resolve('ac');
 const getFloatInfo=()=>({enabled:false});
 const getPerformanceScheduleOwnership=(signal?:AbortSignal)=>ports.ownership?.(signal)??Promise.resolve('none');
 const powerLifecycle={get(){return Promise.resolve(getSharedPowerLifecycle());},async completeResume(g:any,_meta:any,suspendSerial:any){

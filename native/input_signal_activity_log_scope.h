@@ -18,6 +18,10 @@ inline constexpr unsigned ActivityRowSchema = 1;
 inline constexpr unsigned KeyStateSchema = 1;
 inline constexpr char KeyStateLedgerMarker[] = "upstreamLedgerCopiesV1";
 inline constexpr char ActivityProofMarker[] = "activityProofLimitsV1";
+inline constexpr char HeldCountsMarker[] = "heldOnlyZeroCountsV1";
+inline constexpr const char* heldZeroCounts[] = {
+    "downs","ups","repeatDowns","orphanUps","deltaSum","positiveDelta","negativeDelta"
+};
 struct ProofFlag {const char* field; bool value;};
 inline constexpr ProofFlag activityProofFlags[] = {
     {"completeInputCoverage",false}, {"emptyIsAbsenceProof",false}, {"osHeldStateProven",false},
@@ -46,6 +50,39 @@ inline nlohmann::json activityProofDefaults() {
     auto out=nlohmann::json::object();
     for(const auto& flag:activityProofFlags)out[flag.field]=flag.value;
     return out;
+}
+
+// Only after both steady markers were emitted. Keep events=0 and the full
+// held history in every item: no dependence on an earlier row or rotation.
+inline void compactHeldOnlyCounts(nlohmann::json& row) {
+    const auto zero=[](const nlohmann::json& object,const char* key) {
+        const auto it=object.find(key);
+        return it!=object.end()&&it->is_number_integer()&&*it==0;
+    };
+    for(const auto key:{"recordedEvents","diagnosticFailures","unknownSelfSourceBatches","rawMouseCallbacksNotDecoded"})
+        if(!zero(row,key))return;
+    const auto items=row.find("eventRows"), batches=row.find("selfSendBatches"), mods=row.find("keyboardModifiers");
+    const auto readOk=[](const nlohmann::json& state) {
+        const auto ok=state.find("callingThreadQueueReadOk"), error=state.find("callingThreadQueueError");
+        return ok!=state.end()&&*ok==true&&error!=state.end()&&error->is_null();
+    };
+    if(items==row.end()||!items->is_array()||items->empty()||items->size()>64||row.at("totalRows")!=items->size()||
+       batches==row.end()||!batches->is_array()||!batches->empty()||mods==row.end()||!readOk(*mods)||
+       !mods->contains("schemaVersion")||!mods->at("schemaVersion").is_number_integer()||mods->at("schemaVersion")!=1||
+       !readOk(row.at("keyStateEvidence"))||row.contains(HeldCountsMarker))return;
+    for(const auto& item:*items){
+        if(!zero(item,"events"))return;
+        const auto channel=item.find("channel"), observed=item.find("observedHeld"), assumed=item.find("selfHeldAssumption");
+        if(channel==item.end()||observed==item.end()||assumed==item.end())return;
+        const bool self=*channel=="YMCC-SendInput-request"||*channel=="YMCC-SendInput-count-prefix-assumption";
+        const bool callback=*channel=="existing-low-level-keyboard"||*channel=="existing-raw-keyboard"||
+            *channel=="existing-low-level-mouse";
+        if(!(self&&observed->is_null()&&*assumed==true)&&!(callback&&*observed==true&&assumed->is_null()))return;
+        for(const auto key:heldZeroCounts)if(!zero(item,key))return;
+    }
+    try {row.emplace(HeldCountsMarker,1);}
+    catch(const std::bad_alloc&){return;}
+    for(auto& item:*items)for(const auto key:heldZeroCounts)item.erase(key);
 }
 
 inline void compactSteadyKeyStateLedger(nlohmann::json& row) {
@@ -77,6 +114,7 @@ inline void compactSteadyKeyStateLedger(nlohmann::json& row) {
     try {row.emplace(ActivityProofMarker,1);}
     catch(const std::bad_alloc&){return;}
     for(const auto& flag:activityProofFlags)row.erase(flag.field);
+    compactHeldOnlyCounts(row);
 }
 
 inline nlohmann::json activityFields() {

@@ -146,7 +146,7 @@ function scaleFixture(standalone = false, dpr = 1) {
   requestAnimationFrame(fn) { const id = ++frameId; frames.set(id, fn); return id; },
   cancelAnimationFrame(id) { frames.delete(id); },
   onMounted: fn => mounted.push(fn), onUnmounted: fn => unmounted.push(fn),
- });
+ }, { '@/bridge/gameMenuLayout': evaluate(read('src/bridge/gameMenuLayout.ts'), { window:target }, { vue:{ref:value=>({value})} }) });
  mounted.forEach(fn => fn());
  return { ...exports, isStandaloneEditor, root, frames,
   resizeNative(w, h) { target.dispatchEvent(new CustomEvent('ipc:window.resized', { detail: { w, h } })); },
@@ -201,7 +201,7 @@ await check('stable viewport stops its frame checks early and never rewrites equ
  f.resizeNative(640,720);assert(f.settle()<=10);assert.equal(f.root.style.writes,writes);f.resizeDom(800,760);assert(f.uiScale.value>1.2);assert.equal(f.root.style.writes,writes+1);f.dispose();
 });
 await check('native summon/maximize paths resample and cancel bounded taskbar checks', () => {
- const show = block(native, 'static void showWindowAnimated(HWND hwnd, int showCmd, bool activate,\n    const std::function<bool()>* presentationCurrent, bool* committed, std::uint64_t mouseSummonTicket) {');
+ const show = block(native, 'static void showWindowAnimated(HWND hwnd, int showCmd, bool activate,\n    const std::function<bool()>* presentationCurrent, bool* committed, std::uint64_t mouseSummonTicket,\n    std::optional<std::uint64_t> mouseSummonSuspend) {');
  const showing = show.indexOf('ShowWindow(hwnd, showCmd);');
  assert(showing >= 0 && show.indexOf('focusReflowMainWindow();') >= 0 && show.indexOf('focusReflowMainWindow();') < showing, 'missing pre-show sample');
  assert(show.indexOf('focusReflowMainWindow();', showing) > showing, 'missing post-show sample');
@@ -276,6 +276,11 @@ DWORD appbarState=0;RECT monitor{0,0,1920,1080};
 int g_baseW=580,g_baseH=780,moves=0,lastFlags=0;HMONITOR currentMonitor=reinterpret_cast<HMONITOR>(1),targetMonitor=currentMonitor;
 RECT work{0,0,1920,1080},windowRect{0,0,580,780};json settings=json::object();
 json ymSettingsSection(const char*){if(!settingsOk)throw std::runtime_error("settings unavailable");return settings;}
+json ymSettingsField(const char* section,const char* key){
+ if(std::string(section)!="ui"||std::string(key)!="windowPlacement")throw std::runtime_error("unexpected setting");
+ if(!settingsOk||!settings.is_object()||!settings.contains(key))return json();
+ return settings.at(key);
+}
 BOOL IsWindow(HWND h){return h!=nullptr;}BOOL IsZoomed(HWND){return zoomed;}BOOL IsIconic(HWND){return iconic;}
 HWND FindWindowW(const wchar_t*,const wchar_t*){return trayExists?reinterpret_cast<HWND>(2):nullptr;}
 constexpr DWORD ERROR_SUCCESS=0;

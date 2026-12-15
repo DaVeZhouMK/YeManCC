@@ -44,11 +44,11 @@ struct Record {
     std::shared_ptr<const json> immutableHostFrame;
     const json& hostFrameValue() const noexcept { return immutableHostFrame ? *immutableHostFrame : hostFrame; }
 private:
-    bool immutableHostFields_ = false, immutableOutputLeft_ = false;
+    bool immutableHostFields_ = false, ownedHostFields_ = false, hostOutputLeft_ = false;
     struct HostDefaults { json axes = {{"x", 0.0}, {"y", 0.0}}; json object = json::object(); };
     static const HostDefaults& hostDefaults() { static const HostDefaults defaults; return defaults; }
-    const json& immutableHostValue(const char* name, const json& fallback) const {
-        const json& host = *immutableHostFrame;
+    const json& hostFieldValue(const char* name, const json& fallback) const {
+        const json& host = hostFrameValue();
         if (!host.is_object()) (void)host.value(name, fallback); // preserve value() type errors
         const auto found = host.find(name);
         return found != host.end() ? *found : fallback;
@@ -60,18 +60,26 @@ public:
     void retainImmutableHostFields(bool outputLeft) {
         if (!immutableHostFrame) return;
         (void)hostDefaults();
-        immutableOutputLeft_ = outputLeft;
+        hostOutputLeft_ = outputLeft;
         immutableHostFields_ = true;
     }
     bool hasImmutableHostFields() const noexcept { return immutableHostFields_ && static_cast<bool>(immutableHostFrame); }
-    const json& outputValue() const { return hasImmutableHostFields() ? immutableHostValue(immutableOutputLeft_ ? "leftStick" : "rightStick", hostDefaults().axes) : output; }
-    const json& leftStickValue() const { return hasImmutableHostFields() ? immutableHostValue("leftStick", hostDefaults().axes) : leftStick; }
-    const json& rightStickValue() const { return hasImmutableHostFields() ? immutableHostValue("rightStick", hostDefaults().axes) : rightStick; }
-    const json& motionContributionValue() const { return hasImmutableHostFields() ? immutableHostValue("motionContribution", hostDefaults().axes) : motionContribution; }
-    const json& layoutContributionValue() const { return hasImmutableHostFields() ? immutableHostValue("layoutContribution", hostDefaults().axes) : layoutContribution; }
-    const json& motionManagerValue() const { return hasImmutableHostFields() ? immutableHostValue("motionManager", hostDefaults().object) : motionManager; }
-    const json& layoutManagerValue() const { return hasImmutableHostFields() ? immutableHostValue("layoutManager", hostDefaults().object) : layoutManager; }
-    const json& latencyValue() const { return hasImmutableHostFields() ? immutableHostValue("latency", hostDefaults().object) : latency; }
+    bool hasHostFieldViews() const noexcept { return ownedHostFields_ || hasImmutableHostFields(); }
+    // The queued record owns the active frame. Keep no pointers into a movable record.
+    void retainOwnedHostFields(const json& frame, bool outputLeft) {
+        (void)hostDefaults();
+        if (!frame.is_object()) (void)frame.value(outputLeft ? "leftStick" : "rightStick", hostDefaults().axes);
+        hostOutputLeft_ = outputLeft;
+        ownedHostFields_ = true;
+    }
+    const json& outputValue() const { return hasHostFieldViews() ? hostFieldValue(hostOutputLeft_ ? "leftStick" : "rightStick", hostDefaults().axes) : output; }
+    const json& leftStickValue() const { return hasHostFieldViews() ? hostFieldValue("leftStick", hostDefaults().axes) : leftStick; }
+    const json& rightStickValue() const { return hasHostFieldViews() ? hostFieldValue("rightStick", hostDefaults().axes) : rightStick; }
+    const json& motionContributionValue() const { return hasHostFieldViews() ? hostFieldValue("motionContribution", hostDefaults().axes) : motionContribution; }
+    const json& layoutContributionValue() const { return hasHostFieldViews() ? hostFieldValue("layoutContribution", hostDefaults().axes) : layoutContribution; }
+    const json& motionManagerValue() const { return hasHostFieldViews() ? hostFieldValue("motionManager", hostDefaults().object) : motionManager; }
+    const json& layoutManagerValue() const { return hasHostFieldViews() ? hostFieldValue("layoutManager", hostDefaults().object) : layoutManager; }
+    const json& latencyValue() const { return hasHostFieldViews() ? hostFieldValue("latency", hostDefaults().object) : latency; }
 
 
     // For diagnostics and the original value/type comparator only. Production
@@ -107,6 +115,7 @@ public:
             void write_characters(const char* value, std::size_t length) override { text.append(value, length); }
         };
         std::string text;
+        text.reserve(1536);
         auto adapter = std::make_shared<Adapter>(text);
         nlohmann::detail::serializer<json> serializer(
             nlohmann::detail::output_adapter_t<char>(adapter), ' ', handler);

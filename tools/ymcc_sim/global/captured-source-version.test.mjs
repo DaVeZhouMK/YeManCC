@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {bootFixtureChildEnvironment, createFixtureCaseScratch, displayOwnerDirectory} from '../../boot_modes_fixture/harness.mjs';
 import {
   createCapturedSourceSnapshot,
   compareSourceSnapshot,
@@ -31,9 +31,11 @@ const filenameKey = file => {
 const hasCode = (...codes) => error => codes.includes(error.code);
 
 test('capture CLI keeps phase diagnostics separate from the final JSON', t => {
-  const {repo, out} = fixture(t);
+  const {base, repo, out} = fixture(t);
   const entry = fileURLToPath(new URL('./capture-source-version.mjs', import.meta.url));
-  const run = spawnSync(process.execPath, [entry, '--repo', repo, '--out', out], {encoding:'utf8', timeout:10000, windowsHide:true});
+  const run = spawnSync(process.execPath, [entry, '--repo', repo, '--out', out], {
+    encoding:'utf8', timeout:10000, windowsHide:true, env:bootFixtureChildEnvironment(base),
+  });
   assert.equal(run.status, 0, run.stderr || run.error?.message);
   assert.equal(JSON.parse(run.stdout).status, 'PASS');
   const prefix = 'YMCC_CAPTURE_PROGRESS ';
@@ -46,23 +48,35 @@ test('capture CLI keeps phase diagnostics separate from the final JSON', t => {
 });
 
 function fixture(t) {
-  const temporaryRoot = fs.realpathSync(os.tmpdir());
-  const base = fs.mkdtempSync(path.join(temporaryRoot, 'ymcc-captured-version-test-'));
+  const scratch = createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace'), {root:base} = scratch;
+  const created = fs.lstatSync(base, {bigint:true}), links = [];
   const parent = path.join(base, 'synthetic-workspace', 'Mainline', 'YeManCC-source');
   const repo = path.join(parent, 'SyntheticYMCC');
   const out = path.join(parent, 'CapturedVersion');
   const expectedFiles = new Map();
   const expectedDirectories = new Set();
-  fs.mkdirSync(repo, {recursive: true});
   t.after(() => {
-    // Validate the absolute owned temporary directory before recursive removal.
-    const resolved = path.resolve(base);
-    assert.equal(path.dirname(resolved), temporaryRoot);
-    assert(path.basename(resolved).startsWith('ymcc-captured-version-test-'));
-    assert(!fs.lstatSync(resolved).isSymbolicLink());
-    assert.equal(filenameKey(fs.realpathSync(resolved)), filenameKey(resolved));
-    fs.rmSync(resolved, {recursive: true, force: true});
+    const current = fs.lstatSync(displayOwnerDirectory(base), {bigint:true});
+    for (const field of ['dev','ino','birthtimeNs']) assert.equal(current[field], created[field]);
+    // Remove only the fixture-created links before the shared scratch check.
+    for (const {file, type, identity} of links) {
+      displayOwnerDirectory(path.dirname(file));
+      const entry = fs.lstatSync(file, {bigint:true});
+      assert(entry.isSymbolicLink());
+      for (const field of ['dev','ino','birthtimeNs']) assert.equal(entry[field], identity[field]);
+      if (type === 'junction') fs.rmdirSync(file);
+      else fs.unlinkSync(file);
+    }
+    scratch.remove();
   });
+  fs.mkdirSync(repo, {recursive: true});
+  function symlink(target, file, type) {
+    const relative = path.relative(base, file);
+    assert(relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep));
+    displayOwnerDirectory(path.dirname(file));
+    fs.symlinkSync(target, file, type);
+    links.push({file, type, identity:fs.lstatSync(file, {bigint:true})});
+  }
   function mkdir(relative) {
     const segments = relative.split('/');
     for (let i = 1; i <= segments.length; i++) {
@@ -85,7 +99,7 @@ function fixture(t) {
   mkdir('empty');
   const manifestFile = member(out, SNAPSHOT_MANIFEST);
   return {
-    base, parent, repo, out, manifestFile, expectedFiles, expectedDirectories, mkdir, write,
+    base, parent, repo, out, manifestFile, expectedFiles, expectedDirectories, mkdir, write, symlink,
     capture(options = {}) {
       return createCapturedSourceSnapshot({repoRoot: repo, outDir: out, ...options});
     },
@@ -428,13 +442,13 @@ test('source and output root junction aliases are rejected before traversal', t 
   const f = fixture(t);
   const alias = path.join(f.parent, 'SyntheticAlias');
   const target = path.join(f.parent, 'SyntheticOutsideOutput');
-  fs.symlinkSync(f.repo, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  f.symlink(f.repo, alias, process.platform === 'win32' ? 'junction' : 'dir');
   assert.throws(() => createCapturedSourceSnapshot({repoRoot: alias, outDir: f.out}), hasCode('SNAPSHOT_REPARSE_PATH', 'SNAPSHOT_REPARSE_RESOLUTION'));
   assert.equal(fs.existsSync(f.out), false);
   fs.mkdirSync(target);
   const marker = path.join(target, 'owner.txt');
   fs.writeFileSync(marker, 'SYNTHETIC outside root owner');
-  fs.symlinkSync(target, f.out, process.platform === 'win32' ? 'junction' : 'dir');
+  f.symlink(target, f.out, process.platform === 'win32' ? 'junction' : 'dir');
   forbidContent([marker], () => {
     assert.throws(() => f.capture(), hasCode('SNAPSHOT_REPARSE_PATH', 'SNAPSHOT_REPARSE_RESOLUTION'));
   });
@@ -448,7 +462,7 @@ test('a source file symlink cannot expose even explicitly synthetic external byt
   fs.writeFileSync(external, '// SYNTHETIC external bytes must never be opened\n');
   const link = member(f.repo, 'native/linked.cpp');
   try {
-    fs.symlinkSync(external, link, 'file');
+    f.symlink(external, link, 'file');
   } catch (error) {
     // Windows file symlinks need a privilege that directory junctions do not.
     // Do not substitute a mock lstat or a junction and call that file coverage.
@@ -474,7 +488,7 @@ test('an included directory junction is rejected without descending into its ext
   const external = path.join(f.base, 'synthetic-external-directory');
   fs.mkdirSync(external);
   fs.writeFileSync(path.join(external, 'source.cpp'), '// SYNTHETIC external');
-  fs.symlinkSync(external, member(f.repo, 'linked-directory'), process.platform === 'win32' ? 'junction' : 'dir');
+  f.symlink(external, member(f.repo, 'linked-directory'), process.platform === 'win32' ? 'junction' : 'dir');
   forbidContent([external], () => {
     const result = f.capture();
     assert.equal(result.status, 'FAIL');

@@ -8,9 +8,9 @@ import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const root=process.cwd(),req=createRequire(path.join(root,'package.json'));
-const out=process.env.YMCC_UI_BROWSER_OUT||'G:/YeManCC-Work/_scratch/controller-oem-preview-mainline-20261013';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
 const selectedCases=process.env.YMCC_OEM_PREVIEW_CASES||'all';assert(['all','aya-short-edge'].includes(selectedCases),'Unknown OEM preview case selection');const ayaOnly=selectedCases==='aya-short-edge';if(ayaOnly)assert(process.env.YMCC_OEM_RECORDING_RESULT,'AYA selected preview needs actual native catalog result');
-fs.mkdirSync(out,{recursive:true});
 const native=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
 const tables={msi:'kMsiClawKeys',msig3e:'kMsiClawG3EKeys',rog:'kRogKeys',rogXbox:'kRogXbox2025Keys',aya:'kAyaneoCecKeys',legion:'kLegionGoKeys',legions:'kLegionSKeys',gpd:'kGpdLegacyKeys',gpdWin5:'kGpdWin5Keys',deck:'kSteamDeckKeys'};
 const examples={};
@@ -264,3 +264,4 @@ try{
  fs.writeFileSync(path.join(out,'oem-preview-results.json'),JSON.stringify({pass:true,selectedCases,ayaSourceHashes,nativeCases:8,ayaModels:ayaExamples.length,nativeCatalogReceipt,toolchainPreambleSha256:createHash('sha256').update(fs.readFileSync(path.join(root,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'))).digest('hex'),cases,errors,deviceOperations:0,productionStatusSha256:createHash('sha256').update(native.slice(helperStart,helperEnd)).digest('hex')},null,2));
  console.log('OEM_PREVIEW_PASS native=8 browser='+cases.length+' deviceOperations=0');
 }finally{await browser?.close();await new Promise(r=>server.close(r));}
+});

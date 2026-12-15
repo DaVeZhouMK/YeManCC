@@ -72,5 +72,12 @@ beginRead(42,{1});probeBeforeOwner=[] {mockAccount=43;};state=steamDeckMouseGet(
 expect(!state.at("available").get<bool>()&&state.at("reason")=="steam-session-changed"&&probeDiscoveryReads==0&&reconcileGetCalls==0&&probeOwnerSupplied,"account-replaced-before-probe-zero-discovery");
 beginRead(42,{1});probeBeforeOwner=[] {mockAccount=43;changedEpoch=true;mockAccount=42;};state=steamDeckMouseGet();
 expect(!state.at("available").get<bool>()&&state.at("reason")=="steam-session-changed"&&probeDiscoveryReads==0&&reconcileGetCalls==0&&probeOwnerSupplied,"account-a-b-a-before-probe-zero-discovery");
-std::cout<<"DIRECTED_SCOPE read-observation assertions=29 legacy-receipt-storm=NOT_RUN\n";
+const auto readPower = [] { return powerReady; };
+beginRead(42,{1});powerReady=false;state=steamDeckMouseGet(readPower);
+expect(state.value("reason",std::string{})=="steam-mouse-power-expired"&&sharedSnapshotReads==0&&probeDiscoveryReads==0,"retired-before-read-skips-steam");
+beginRead(42,{1});readSourceHook=[] {powerReady=false;};state=steamDeckMouseGet(readPower);
+expect(state.value("reason",std::string{})=="steam-mouse-power-expired"&&probeDiscoveryReads==0,"retired-during-file-read-skips-live-discovery");
+beginRead(42,{1});probeBeforeOwner=[] {powerReady=false;};state=steamDeckMouseGet(readPower);
+expect(state.value("reason",std::string{})=="steam-mouse-power-expired"&&probeDiscoveryReads==0&&reconcileGetCalls==0,"retired-before-live-discovery-skips-live-query");
+std::cout<<"DIRECTED_SCOPE read-observation assertions=32 legacy-receipt-storm=NOT_RUN\n";
 #endif // original public-read scope or one necessary probe control

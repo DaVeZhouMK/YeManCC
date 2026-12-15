@@ -1,9 +1,9 @@
 import fs from 'node:fs';import path from 'node:path';import {createRequire} from 'node:module';
 const out=process.argv[2];if(!out)throw Error('fresh evidence directory required');
 const selectedOrderingCase=process.argv[3]||'';
-if(selectedOrderingCase&&!['snapshot-order','status-lifecycle','manual-status'].includes(selectedOrderingCase))throw Error('unknown media ordering case');
+if(selectedOrderingCase&&!['snapshot-order','status-lifecycle','manual-status','fixed-wallpaper-controls'].includes(selectedOrderingCase))throw Error('unknown media ordering case');
 fs.mkdirSync(out,{recursive:true});
-const root=path.resolve(import.meta.dirname,'..'),require=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/package.json');
+const root=path.resolve(import.meta.dirname,'..'),require=createRequire(process.env.YMCC_TEST_DEPENDENCIES?path.join(process.env.YMCC_TEST_DEPENDENCIES,'package.json'):'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/package.json');
 const {chromium}=require('playwright'),browser=await chromium.launch({channel:'msedge',headless:true}),page=await browser.newPage({viewport:{width:1280,height:800}});const errors=[];page.on('pageerror',e=>errors.push(e.message));let checks=0;const assertions=[];const check=(ok,label)=>{checks++;assertions.push({label,ok:Boolean(ok)});if(!ok)throw Error(label);};
 
 const orderingCaseRuns=[];
@@ -91,6 +91,22 @@ async function runManualStatusCase(){
  const pendingStartupLabel=await page.locator('#media-download-label').textContent();
  check(pendingStartupLabel.includes('启动保护')&&!pendingStartupLabel.includes('本轮已处理'),'startup protection still displays when a job is scheduled to retry');
  await page.evaluate(()=>{
+  window.__networkWait={...__settledBase,phase:'completed',pauseReason:'',unavailable:3,waitingForAcceleration:2};
+  window.__networkCommandBase=__downloadCommands.length;
+  renderMediaDownloads({...__networkWait,statusRevision:909},{currentSnapshot:true});
+ });
+ const waitingLabel=await page.locator('#media-download-label').textContent();
+ check(waitingLabel.includes('2 个等待加速恢复')&&waitingLabel.includes('1 个已跳过')&&!waitingLabel.includes('本轮已处理'),
+       'network waiters are not reported as final skips: '+waitingLabel);
+ check(await page.locator('#media-download-bar').evaluate(bar=>bar.value===69&&bar.max===71),'waiting games do not fill the progress bar');
+ await page.clock.runFor(60001);
+ check(await page.evaluate(()=>!__downloadCommands.slice(__networkCommandBase).some(x=>x.command.startsWith('mediaDownload'))),'waiting for a route must not start UI polling');
+ await page.evaluate(()=>renderMediaDownloads({...__networkWait,statusRevision:910,resourcePauseReason:'on-battery'},{currentSnapshot:true}));
+ check((await page.locator('#media-download-label').textContent()).includes('电池'),'battery pause takes precedence over network recovery');
+ await page.evaluate(()=>renderMediaDownloads({...__networkWait,statusRevision:911,waitingForAcceleration:0,unavailable:1},{currentSnapshot:true}));
+ check((await page.locator('#media-download-label').textContent()).includes('本轮已处理')&&
+       await page.locator('#media-download-bar').evaluate(bar=>bar.value===71),'completion restored after recovery');
+ await page.evaluate(()=>{
   window.__manualFocused=true;document.hasFocus=()=>__manualFocused;document.querySelector('#library-view').classList.remove('hidden');
   window.__manualRevision=1000;window.__manualBase={enabled:true,phase:'pending',manualState:'requested',manualUntil:Date.now()+60000,inventoryRequestId:'manual-current',inventoryReadyId:'old',inventoryAwaitUntil:Date.now()+10000,total:49,completed:49,remaining:0,workerPid:0,activeCount:0,statusRevision:++__manualRevision};
   renderMediaDownloads({...__manualBase,manualUntil:0,statusRevision:++__manualRevision},{currentSnapshot:true});
@@ -172,7 +188,32 @@ try{
  });
  await page.route('http://app.localhost/**',route=>{const name=path.basename(new URL(route.request().url()).pathname)||'index.html';if(!['index.html','app.js','styles.css'].includes(name))return route.fulfill({status:404,body:''});return route.fulfill({contentType:name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html',body:fs.readFileSync(root+'/CustomSteamLibrary/workspace-ui/'+name)});});
  await page.goto('http://app.localhost/index.html');await page.waitForFunction(()=>typeof renderMediaDownloads==='function');
- if(selectedOrderingCase==='manual-status'){await runManualStatusCase();}else if(selectedOrderingCase){await runMediaOrderingCase(selectedOrderingCase);}else{
+ if(selectedOrderingCase==='fixed-wallpaper-controls'){
+  const staticButton=page.getByRole('button',{name:'静态壁纸',exact:true});
+  const dynamicButton=page.getByRole('button',{name:'动态壁纸',exact:true});
+  const playbackButton=page.getByRole('button',{name:'播放设置',exact:true});
+  await page.evaluate(()=>{
+   selectedActionGame={gameDirectory:'C:/fixture/resonance',steam:{appId:3259780},gameMedia:{key:'steam-3259780',wallpaperMode:'dynamic'}};
+   document.getElementById('edit-modal').classList.remove('hidden');
+   window.__fixedControls=[...document.querySelectorAll('.shared-wallpaper-modes > button')];
+  });
+  const buttons=[staticButton,dynamicButton,playbackButton];
+  const original=await Promise.all(buttons.map(button=>button.boundingBox()));
+  check(original.every(Boolean),'all three controls are visible without a downloaded wallpaper');
+  for(const phase of ['requesting','downloading','retrying','completed']){
+   await page.evaluate(phase=>{
+    const key=selectedActionGame.gameMedia.key;
+    snapshot.mediaDownloads={active:{[key]:{key,phase,bytes:100,totalBytes:200}},phase};
+    renderSharedWallpaperPreview();
+    renderSharedWallpaperDownloadStatus();
+   },phase);
+   const nodesRetained=await page.evaluate(()=>[...document.querySelectorAll('.shared-wallpaper-modes > button')].every((node,i)=>node===window.__fixedControls[i]));
+   const positions=await Promise.all(buttons.map(button=>button.boundingBox()));
+   check(nodesRetained&&JSON.stringify(positions)===JSON.stringify(original),`controls keep their nodes and positions during ${phase}`);
+  }
+  await playbackButton.click();
+  check(await page.locator('#shared-wallpaper-playback-modal').isVisible(),'fixed playback button opens settings after download updates');
+ }else if(selectedOrderingCase==='manual-status'){await runManualStatusCase();}else if(selectedOrderingCase){await runMediaOrderingCase(selectedOrderingCase);}else{
  await page.evaluate(()=>renderMediaDownloads(window.__state));
  check((await page.locator('#media-download-label').textContent()).includes('等待重试'),'45/48 deferred queue is shown as retry wait');
  check(!(await page.locator('#media-download-label').textContent()).includes('正在准备本轮队列'),'deferred state never advertises endless preparation');

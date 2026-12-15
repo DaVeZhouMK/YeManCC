@@ -6,7 +6,7 @@ import {calibrationToolchainPreamble} from '../fixtures/hc_reviewed_calibration/
 
 export async function runShellOwnerNative(out,args=[]){
  const root=process.cwd(),gamePower=args.includes('--game-detect-public-power'),power=args.includes('--shell-public-power')||gamePower,powerIndex=args.indexOf('--shell-power-case'),powerCase=powerIndex<0?'all':args[powerIndex+1];
- const powerNames=gamePower?["zero-sequence","current","deny-start","stale-generation","stale-sequence","scan-auto","scan-preferred","rules-failure","same-fact","publication-only","legacy-current","malformed","repeat-unavailable","stale-suspend-serial","queued-revoked-auto","queued-revoked-manual"]:["current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","strict-current","strict-stale-dispatch","strict-revoke-create"];
+ const powerNames=gamePower?["zero-sequence","current","deny-start","stale-generation","stale-sequence","scan-auto","scan-preferred","rules-failure","same-fact","publication-only","legacy-current","malformed","repeat-unavailable","stale-suspend-serial","queued-revoked-auto","queued-revoked-manual"]:["current","stale-dispatch","create","resume","exit","unguarded-create","read-only-create","ordinary-create","publication-create","same-fact-create","deny-start","plan-disabled-create","plan-current","manual-plan-disabled-create","plan-legacy-current","plan-invalid-setting-create","plan-unknown-create","plan-stale-create","plan-scheme-create","plan-policy-create","plan-policy-unreadable-create","strict-current","strict-stale-dispatch","strict-revoke-create"];
  if(gamePower)powerNames.push('summon-current','summon-old-generation','summon-reused-at-scan','summon-revoked-at-scan');
  else powerNames.push('queue-revoked','pipe-revoked');
  assert(!power||powerCase==='all'||powerCase==='invalid'||powerNames.includes(powerCase),'SHELL_PUBLIC_POWER_UNKNOWN_CASE');
@@ -26,12 +26,11 @@ export async function runShellOwnerNative(out,args=[]){
   assert(start>0&&last>start&&end>last,'Current shell handler and registrations required');
   registration=main.slice(start,end);
  }
- const binderStart=main.indexOf('static IpcFn bindSharedReadyIpc('),binderEnd=main.indexOf('static void ipc_on(',binderStart);
- assert(gamePower||(binderStart>0&&binderEnd>binderStart),'Current shell ingress binder required');
+ const shellIngress=gamePower?'':['bindSharedReadyIpc','runQueuedScopedShell'].map(name=>extract(main,name).code).join('\n');
  const lowerHeader=fs.readFileSync(root+'/native/steam_launch_path.h','utf8'),lowerRows=lowerHeader.split(/\r?\n/).filter(line=>line.startsWith('inline std::wstring lower('));assert.equal(lowerRows.length,1);const lowerSource='namespace ymcc::steamlaunch {\n'+lowerRows[0]+'\n}';
  const gameSource=gamePower?(await import('./gameDetectionPower.mjs')).gameDetectionPowerSource(root,publicCode):null;
  const source=gameSource?gameSource.source:fs.readFileSync(root+'/tools/boot_modes_fixture/shellOwner.cpp.in','utf8')
-  .replace('// ORIGINAL_STEAM_PATH_LOWER',lowerSource).replace('// ORIGINAL_SHARED_POWER_FUNCTIONS',publicCode).replace('// ORIGINAL_HARDWARE_WRITE_LEASE',leaseCode).replace('// ORIGINAL_OWNER',fragments.map(row=>row.code).join('\n')).replace('// ORIGINAL_SHELL_INGRESS',()=>main.slice(binderStart,binderEnd)).replace('// ORIGINAL_SHELL_HANDLER',()=>registration);
+  .replace('// ORIGINAL_STEAM_PATH_LOWER',lowerSource).replace('// ORIGINAL_SHARED_POWER_FUNCTIONS',publicCode).replace('// ORIGINAL_HARDWARE_WRITE_LEASE',leaseCode).replace('// ORIGINAL_OWNER',fragments.map(row=>row.code).join('\n')).replace('// ORIGINAL_SHELL_INGRESS',()=>shellIngress).replace('// ORIGINAL_SHELL_HANDLER',()=>registration);
  const cpp=path.join(dir,'probe.cpp'),exe=path.join(dir,'probe.exe');fs.writeFileSync(cpp,source,{flag:'wx'});
  const inputs=['native/main.cpp','native/settings_baseline.h','native/steam_native_launch.h','native/steam_launch_path.h','native/sleep_power_dispatch.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','native/sleep_cancel_ready.h','native/shell_cleanup_completion.h','deps/json/json.hpp','PowerControl/settings-defaults-v1.json','tools/boot_modes_fixture/brightnessOwner.mjs','tools/boot_modes_fixture/shellOwner.cpp.in','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs',...(gamePower?['native/monitor_identity.h','native/game_rule_literal.h','tools/fixtures/steam_original_recovery_valve_guard/concurrency-cases.cpp.in','tools/boot_modes_fixture/gameDetectionPower.mjs','tools/boot_modes_fixture/gameDetectionPower.cpp.in']:[])].map(file=>pin(path.join(root,file)));
  for(const file of ['native/opti_shell_route.h','native/shell_job_finish.h','native/process_handle_inheritance.h']) inputs.push(pin(path.join(root,file)));
@@ -93,6 +92,9 @@ export async function runBrightnessOwner(out,args=[]){
  import {assertBootPreferenceOwner} from ACTUAL_OWNER;
  export const state={settings:null,side:'ac',brightness:50,effects:[],requests:[],stage:'current',change:()=>{},ownerReads:0};
  export const PW={YEMAN:'1cb8b882-a900-4b9f-9bac-99d151e64441'};
+ export const captureSharedPowerPublicationPermit=()=>state.allowPower===false?null:({wire:{powerScope:[4,2,9],powerPublicationRevision:12},current:()=>state.allowPower!==false});
+ export const confirmSharedPowerPublication=async permit=>permit.current()&&!state.nativeRevoked;
+ export const on=()=>()=>{};
  export async function loadSettings(){state.ownerReads++;return structuredClone(state.settings);}
  export async function detectPowerModeReliable(){if(state.stage==='power-read')state.change();return state.side;}
  export async function getActiveScheme(){if(state.stage==='scheme-read')state.change();return PW.YEMAN;}
@@ -103,7 +105,9 @@ export async function runBrightnessOwner(out,args=[]){
   const verb=args.args[0],activation=verb==='/setactive';
   if(state.stage===(activation?'activation':'power-write'))state.change();
   if(args.bootContext)assertBootPreferenceOwner(state.settings,{origin:'boot-mode',bootContext:args.bootContext});
+  if(args.expectedPowerPublicationRevision!==undefined&&state.nativeRevoked)throw Error('Native power permit expired');
   state.effects.push(activation?'activation':'write');if(!activation)state.brightness=Number(args.args.at(-1));
+  if(state.revokeAfter===(activation?'activation':'write'))state.nativeRevoked=true;
   return {exitCode:0,stdout:'',stderr:''};
  }
  `.replace('ACTUAL_OWNER',JSON.stringify(root+'/src/bridge/bootModeGlobalPreferences.ts'));
@@ -111,6 +115,7 @@ export async function runBrightnessOwner(out,args=[]){
  const built=await require('esbuild').build({stdin:{contents:"export * as platform from './src/bridge/bootModePlatform.ts';export {shell} from './src/bridge/api.ts';export {state} from 'brightness-memory';",resolveDir:root,sourcefile:'boot-brightness-owner.ts',loader:'ts'},
   absWorkingDir:root,bundle:true,platform:'node',format:'esm',write:false,metafile:true,plugins:[{name:'owned-brightness',setup(build){
    build.onResolve({filter:/^(brightness-memory|\.\/ipc|\.\/settingsRepository)$/},()=>({path:'memory',namespace:'owned-brightness'}));
+   build.onResolve({filter:/^\.\/powerLifecycleState$/},args=>args.importer.endsWith('bootModePlatform.ts')?{path:'memory',namespace:'owned-brightness'}:undefined);
    build.onResolve({filter:/^\.\/yeman$/},()=>({path:'power',namespace:'owned-brightness'}));
    build.onLoad({filter:/.*/,namespace:'owned-brightness'},args=>({contents:args.path==='power'?power:memory,loader:'ts',resolveDir:root}));
   }}]});
@@ -142,8 +147,29 @@ export async function runBrightnessOwner(out,args=[]){
  }
  m.stage='current';m.change=()=>{};m.effects=[];m.requests=[];m.ownerReads=0;
  assert.equal((await api.platform.applyBootBrightness(75)).applied,true);assert.equal(m.ownerReads,0);assert(m.requests.every(request=>!('bootContext'in request)));
+ const powerRows=[];
+ for(const stage of ['no-ready','power-write','registry-read','after-write','after-activation','current']){
+  m.stage=stage;m.brightness=50;m.effects=[];m.requests=[];m.nativeRevoked=false;
+  m.allowPower=stage!=='no-ready';m.revokeAfter=stage.startsWith('after-')?stage.slice(6):null;
+  m.change=()=>{m.nativeRevoked=true;};
+  let receipt,error;
+  try{receipt=await api.platform.applyBootBrightness(75);}catch(e){error=String(e);}
+  const expectedEffects={ 'no-ready':[], 'power-write':[], 'registry-read':['write'], 'after-write':['write'], 'after-activation':['write','activation'], current:['write','activation'] };
+  const row={stage,receipt,error,effects:m.effects,requests:m.requests};
+  fs.appendFileSync(raw,JSON.stringify(row)+'\n');
+  assert.deepEqual(row.effects,expectedEffects[stage],stage);
+  if(stage==='current')assert.equal(receipt?.applied,true);
+  else assert(error,stage+' accepted a retired operation');
+  for(const request of row.requests){
+   assert.equal(request.expectedPowerGeneration,4);
+   assert.equal(request.expectedPowerSuspendSerial,2);
+   assert.equal(request.expectedPowerNotificationSequence,9);
+   assert.equal(request.expectedPowerPublicationRevision,12);
+  }
+  powerRows.push(row);
+ }
  for(const pin of pins)assert.equal(hash(pin.path),pin.sha256,'Brightness source changed during execution '+pin.path);
- const result={status:'PASS',actualRows:rows.length,selected,rows,ordinaryOwnerReads:0,sourcePins:pins,
+ const result={status:'PASS',actualRows:rows.length,selected,rows,powerRows,ordinaryOwnerReads:0,sourcePins:pins,
   actualPowerWriterFragments:functions.map((code,index)=>({name:['setAcValueIndex','setDcValueIndex'][index],sha256:createHash('sha256').update(code).digest('hex')})),
   scope:'Actual brightness module, exact AC/DC functions, owner assertion and API; memory native terminal',realPowercfgOrHardwareOperations:0};
  fs.writeFileSync(path.join(out,'brightness-owner-result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});return result;

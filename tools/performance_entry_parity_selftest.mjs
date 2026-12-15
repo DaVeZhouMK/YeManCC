@@ -10,7 +10,7 @@ const output=index>=0?process.argv[index+1]:undefined;
 assert(index<0||output&&!output.startsWith('--'),'--out-dir requires a directory within the workspace');
 if(process.argv.includes('--power-schemes-only')) {
  const {verifyPowerSchemes}=await import('./fixtures/performance_power_schemes/verify.mjs');
- const report=await verifyPowerSchemes({output});
+ const report=await verifyPowerSchemes({output,wakeOnly:process.argv.includes('--wake-only')});
  console.log(JSON.stringify(report,null,2));
  process.exit(report.pass?0:1);
 }
@@ -33,21 +33,26 @@ function vueEditor(f,scope) {
  async function run(invoke){
   const snapshot={value:await f.schedule.getContinuousPerformanceSnapshot(scope)},note={value:''};
   const module=evaluate('let pending=null,draftRevision=0,writingScheme,readEpoch=0,refreshPending=false;const alive=true,epoch=0,contextInvalidated=false,editingInput=null;\n'+methods+'\nexport {commit,tdpCeiling,saveFrame};',{}, {
-   props:{readonlyPreview:false},snapshot,powerScheme:{get value(){return snapshot.value?.powerScheme??'yeman'}},cpuManaged:{get value(){return snapshot.value.bank.mode!=='manual'||snapshot.value.powerScheme==='yeman'}},draft:{value:clone(snapshot.value.bank)},saving:{value:false},removalBusy:{value:false},note,
+   props:{readonlyPreview:false},usesNativePerformancePower:()=>false,snapshot,powerScheme:{get value(){return snapshot.value?.powerScheme??'yeman'}},cpuManaged:{get value(){return snapshot.value.bank.mode!=='manual'||snapshot.value.powerScheme==='yeman'}},draft:{value:clone(snapshot.value.bank)},saving:{value:false},removalBusy:{value:false},note,
    savingChoice:{value:false},frames:{value:clone(snapshot.value.frameRates)},frame:{value:clone(snapshot.value.frameRates[snapshot.value.side])},
    frameRateSetting:frames.frameRateSetting,patchContinuousBank:models.patchContinuousBank,continuousPerformanceSaveNotice:models.continuousPerformanceSaveNotice,updateContinuousPerformanceControls:f.schedule.updateContinuousPerformanceControls,
    ceilingOptions:{value:[{value:30}]},emit(){},load:async()=>{},
   });
-  await invoke(module);lastNotice=note.value;assert(note.value.startsWith(snapshot.value.frameRateSaved === false ? '帧率设置未变' : '设置已保存'),'actual notice must distinguish a settings change from resubmission');return snapshot.value;
+  await invoke(module);lastNotice=note.value;assert(note.value.startsWith(snapshot.value.frameRateSaved === false && !snapshot.value.tdpWriteReceipt ? '帧率设置未变' : '设置已保存'),'actual notice must distinguish a settings change from resubmission');return snapshot.value;
  }
  return {get notice(){return lastNotice;},commit:patch=>run(module=>module.commit(patch)),
   saveFrame:value=>run(module=>module.saveFrame(value)),chooseTdpCeiling:(value,accepted)=>run(module=>module.tdpCeiling(value,accepted))};
 }
 function deckyEditor(f,beforeUpdate,sharedLock) {
  let live=true,phase='ready';const lock=sharedLock??lockModule();
- const gateway=actions.createPerformanceMirrorActions({allowed:()=>live,read:()=>f.schedule.getContinuousPerformanceSnapshot(),update:(...args)=>{beforeUpdate?.();return f.schedule.updateContinuousPerformanceControls(...args)},
-  power:async()=>({phase,hardwareWritesAllowed:phase==='ready',generation:1}),acquire:lock.tryAcquireQuickAction});
- const context=s=>({generation:1,controlAdmission:{performance:actions.performanceMirrorSource(s)},checkpoint:()=>{if(!live)throw Error('stale-session')}});
+ const current=()=>live&&phase==='ready';
+ const power={known:true,generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:0};
+ const performancePowerPermit={operationKey:f.sharedPowerOperationKey({...power,phase:'ready',hardwareWritesAllowed:true}),wire:{powerScope:[1,0,0],powerPublicationRevision:0},current:()=>phase==='ready'};
+ const gateway=actions.createPerformanceMirrorActions({allowed:()=>live,read:()=>f.schedule.getContinuousPerformanceSnapshot(),update:(identity,patch,admit,permit)=>{
+  beforeUpdate?.();
+  return f.schedule.updateContinuousPerformanceControls(identity,patch,admit,undefined,{scope:permit.wire.powerScope,publication:permit.wire.powerPublicationRevision,key:permit.operationKey,current:permit.current});
+ },power:async()=>({...power,phase,hardwareWritesAllowed:current()}),acquire:lock.tryAcquireQuickAction});
+ const context=s=>({generation:1,performancePowerPermit,controlAdmission:{performance:actions.performanceMirrorSource(s)},checkpoint:()=>{if(!live)throw Error('stale-session')}});
  async function send(patch,snapshot){const s=snapshot??await f.schedule.getContinuousPerformanceSnapshot();return gateway.execute({patch},context(s))}
  return {send,disconnect:()=>{live=false},resuming:()=>{phase='resuming'},async activate(key,value){
   const s=await f.schedule.getContinuousPerformanceSnapshot(),view=actions.performanceMirrorView(s,'parity');let dispatched;
@@ -119,6 +124,27 @@ await check('Production slider queues dispatch after saving, with the edited ban
   assert.equal(retry.frameRateApplied,dedicated);assert.equal(retry.frameRateSaved,false);
   assert.deepEqual(calls,['queued','receipt'],'same-value retry dispatches without a settings publication');
  }
+});
+await check('Production merged TDP and frame edits show both independent receipts',async()=>{
+ const f=createPerformanceMemoryFixture({mode:'auto'}),editor=vueEditor(f,'global');
+ let reject=true;
+ f.frameRateService.applyIndependentFrameRates=async(current,_wake,edit)=>{
+  assert.equal(current(),true);assert.equal(edit.fps,85);
+  if(reject)throw Error('fixture RTSS offline');
+  return true;
+ };
+ const frameRate=frames.frameRateSetting({...f.settings.rtss.frameRates.ac,fps:85});
+ const first=await editor.commit({tdp:30,frameRate});
+ assert.equal(first.tdpWriteReceipt.accepted,30);assert.equal(first.frameRates.ac.fps,85);
+ assert.equal(first.frameRateSaved,true);assert.equal(first.frameRateApplied,false);
+ assert.match(editor.notice,/本次 TDP 写入回执 30 W/);
+ assert.match(editor.notice,/RTSS 下发失败.*fixture RTSS offline/);
+ reject=false;
+ const next=await editor.commit({tdp:29,frameRate});
+ assert.equal(next.tdpWriteReceipt.accepted,29);assert.equal(next.frameRateSaved,false);assert.equal(next.frameRateApplied,true);
+ assert.match(editor.notice,/本次 TDP 写入回执 29 W/);
+ assert.match(editor.notice,/帧率设置未变.*已向 RTSS 下发帧率/);
+ assert.doesNotMatch(editor.notice,/fixture RTSS offline/);
 });
 await check('Production slider cannot borrow a new RTSS publication after saving',async()=>{
  let dispatches=0;
@@ -340,20 +366,146 @@ for(const mode of ['auto','manual'])await check('Decky全局→专属→全局�
  assert.equal((await select('dedicated')).saved,true);let s=await f.schedule.getContinuousPerformanceSnapshot();assert.equal(s.identity.scope,'dedicated');assert.deepEqual(clone(s.controls),clone(global.controls));assert.equal(s.bank.mode,mode);
  assert.equal((await select('global')).saved,true);s=await f.schedule.getContinuousPerformanceSnapshot();assert.equal(s.identity.scope,'global');assert.equal(s.bank.mode,mode);assert.deepEqual(clone(s.controls),clone(global.controls));
 });
+for(const value of ['global','dedicated']) await check('Decky专属晚到 '+value+' 已保存但调度回执跨睡眠',async()=>{
+ const f=createPerformanceMemoryFixture({mode:'auto',gameActive:true,dedicated:value==='global'});
+ const dispatched=deferred(),terminal=deferred();
+ const profile=profileEditor(f,{beforeRestore:async()=>{dispatched.resolve();await terminal.promise;}});
+ const work=profile.select(value);
+ await dispatched.promise;profile.resuming();terminal.resolve();
+ const result=await work;
+ assert.equal(result.saved,true);assert.equal(result.applied,false);assert.equal(result.pending,true);
+ assert.equal((await f.schedule.getContinuousPerformanceSnapshot()).identity.scope,value);
+});
+const extract=(source,names)=>{
+ const ast=ts.createSourceFile('scope.ts',source,ts.ScriptTarget.Latest,true);
+ return names.map(name=>{
+  const declaration=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name);
+  assert.ok(declaration,name);
+  return declaration.getText(ast).replace(/^export /,'');
+ }).join('\n');
+};
+function buttonProfileFixture(){
+ const setup=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(read('src/views/ButtonMappingView.vue'))[1];
+ const methods=extract(setup,['requestProfileRemoval','confirmProfileRemoval','cancelProfileRemoval']);
+ const powerMethods=extract(read('src/bridge/powerLifecycleState.ts'),['isSharedPowerLifecycleAdmitted','formatPowerOperationKey','sharedPowerWriteScope','sharedPowerOperationKey','captureSharedPowerPublicationPermit','confirmSharedPowerPublication']);
+ const target={exe:'game.exe',pid:22,processCreated:'birth-22',generation:4};
+ const config={entries:{[target.exe]:{enabled:true}},rtss:{}};
+ let power={known:true,phase:'ready',hardwareWritesAllowed:true,generation:3,suspendSerial:2,observedNotificationSequence:8,publicationRevision:12};
+ let nativePower=power;
+ const loaded=Promise.withResolvers(), removed=Promise.withResolvers(), restoreCalls=[], removeCalls=[], focusCalls=[], lifecycleReads=[], refreshCalls=[];
+ const refs={inputEditor:{value:{profile:true,ownerEpoch:1,target}},profileRemoval:{value:null},profileRemovalNote:{value:''},profileRemovalError:{value:''}};
+ const ui=evaluate(powerMethods+'\n'+methods+`\n
+  let controllerActive=true,profileRemovalEpoch=0;
+  export {requestProfileRemoval,confirmProfileRemoval};
+  export function reactivate(){++profileRemovalEpoch;profileRemoval.value=null;}
+ `,{}, {...refs,isNativeRuntime:true,targetBusy:{value:false},externalPriorityBusy:{value:false},frontendIsolationBusy:{value:false},
+  profileRemovalBusy:{value:false},editingGame:{value:'Game'},getSharedPowerLifecycle:()=>power,
+  beginSharedPowerLifecycleReadback:()=>fact=>{power=fact;},invoke:async name=>{assert.equal(name,'power.lifecycle');lifecycleReads.push(nativePower.publicationRevision);return nativePower;},
+  loadGameCustomConfig:()=>loaded.promise,removeGameCustomProfile:(...args)=>{removeCalls.push(args);return removed.promise;},
+  tryAcquireQuickAction:()=>()=>{},restorePerformanceScheduleIfConfigured:async(...args)=>{restoreCalls.push(args);},
+  loadTarget:async()=>{refreshCalls.push(true);},restoreControllerFocus:(...args)=>focusCalls.push(args)});
+ return {...ui,...refs,loaded,removed,config,restoreCalls,removeCalls,focusCalls,lifecycleReads,refreshCalls,sleep:()=>{
+  nativePower={...power,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,observedNotificationSequence:9,publicationRevision:13};
+ }};
+}
+await check('按钮映射退出专属：晚到配置不能打开旧确认',async()=>{
+ const f=buttonProfileFixture(), preparing=f.requestProfileRemoval();
+ f.sleep();f.loaded.resolve(f.config);await preparing;
+ assert.equal(f.profileRemoval.value,null);
+ assert.equal(f.removeCalls.length,0);
+ assert.deepEqual(f.lifecycleReads,[13]);
+});
+await check('按钮映射退出专属：删除已提交后跨睡眠不触发恢复',async()=>{
+ const f=buttonProfileFixture();f.loaded.resolve(f.config);await f.requestProfileRemoval();
+ assert.ok(f.profileRemoval.value);
+ const removing=f.confirmProfileRemoval();assert.equal(f.removeCalls.length,1);
+ f.sleep();f.removed.resolve();await removing;
+ assert.equal(f.profileRemoval.value,null);
+ assert.equal(f.restoreCalls.length,0);
+ assert.equal(f.focusCalls.length,0);
+ assert.equal(f.refreshCalls.length,0);
+ assert.deepEqual(f.lifecycleReads,[12,13]);
+ assert.match(f.profileRemovalNote.value,/专属已删除/);
+});
+await check('按钮映射退出专属：离页重开后旧删除回执不能改动新页面',async()=>{
+ const f=buttonProfileFixture();f.loaded.resolve(f.config);await f.requestProfileRemoval();
+ const removing=f.confirmProfileRemoval();assert.equal(f.removeCalls.length,1);
+ f.reactivate();f.removed.resolve();await removing;
+ assert.equal(f.restoreCalls.length,1,'committed deletion still restores on admitted power');
+ assert.equal(f.focusCalls.length,0);
+ assert.equal(f.refreshCalls.length,0);
+ assert.equal(f.profileRemovalNote.value,'');
+});
+await check('按钮映射退出专属：同一电源期提交一次并恢复',async()=>{
+ const f=buttonProfileFixture();f.loaded.resolve(f.config);await f.requestProfileRemoval();
+ const request=f.profileRemoval.value;
+ f.removed.resolve();await f.confirmProfileRemoval();
+ assert.deepEqual(f.removeCalls,[[request.target,request.revision,request.power]]);
+ assert.equal(f.removeCalls[0][2],request.power);
+ assert.deepEqual(f.lifecycleReads,[12,12]);
+ assert.equal(f.refreshCalls.length,1);
+ assert.equal(f.removeCalls.length,1);
+ assert.equal(f.restoreCalls.length,1);
+ assert.equal(f.restoreCalls[0][1].ownsPowerRequest(),true);
+ assert.equal(f.profileRemoval.value,null);
+ assert.equal(f.focusCalls.length,1);
+});
+function topProfileRemovalFixture() {
+ const script=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(read('src/components/GameCustomProfilePanel.vue'))[1];
+ const methods=extract(script,['confirmRemoval']);
+ const powerMethods=extract(read('src/bridge/powerLifecycleState.ts'),['isSharedPowerLifecycleAdmitted','formatPowerOperationKey','sharedPowerWriteScope','sharedPowerOperationKey','captureSharedPowerPublicationPermit','confirmSharedPowerPublication']);
+ let power={known:true,phase:'ready',hardwareWritesAllowed:true,generation:3,suspendSerial:2,observedNotificationSequence:8,publicationRevision:12};
+ let nativePower=power;
+ const config={value:null}, removal={value:null}, calls=[], lifecycleReads=[], heldConfig=Promise.withResolvers(), heldRestore=Promise.withResolvers(), restoreStarted=Promise.withResolvers();
+ const ui=evaluate(powerMethods+'\n'+methods+'\nexport {captureSharedPowerPublicationPermit,confirmRemoval};',{}, {
+  config,removal,busy:{value:false},removalError:{value:''},presentationRevision:1,activePresentation:revision=>revision===1,isNativeRuntime:true,
+  getSharedPowerLifecycle:()=>power,beginSharedPowerLifecycleReadback:()=>fact=>{power=fact;},invoke:async name=>{assert.equal(name,'power.lifecycle');lifecycleReads.push([calls.at(-1),nativePower.publicationRevision]);return nativePower;},
+  tryAcquireQuickAction:()=>()=>{},removeGameCustomProfile:async()=>{calls.push('delete');},
+  loadGameCustomConfig:()=>heldConfig.promise,restorePerformanceScheduleIfConfigured:async()=>{calls.push('restore');restoreStarted.resolve();return heldRestore.promise;},
+  announce:(message,error)=>calls.push(error?'partial':message?'success':'empty'),emit:name=>calls.push(name),focusEntry:()=>calls.push('focus'),
+ });
+ removal.value={target:{generation:4},gameName:'Game',revision:'confirmed',power:ui.captureSharedPowerPublicationPermit()};
+ return {config,removal,calls,lifecycleReads,heldConfig,heldRestore,restoreStarted,
+  confirm:()=>ui.confirmRemoval(()=>{calls.push('sound');return true;}),sleep(){
+   nativePower={...power,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,observedNotificationSequence:9,publicationRevision:13};
+  }};
+}
+await check('顶部删除专属：睡眠晚到时旧配置回执不能发布或触发调度',async()=>{
+ const f=topProfileRemovalFixture();
+ f.heldRestore.resolve('global');
+ const work=f.confirm();f.sleep();f.heldConfig.resolve({entries:{},rtss:{}});await work;
+ assert.deepEqual(f.calls,['delete','partial']);
+ assert.deepEqual(f.lifecycleReads,[['delete',13]]);
+ assert.equal(f.removal.value,null);assert.equal(f.config.value,null);
+});
+await check('顶部删除专属：调度回执跨睡眠时不宣布恢复成功',async()=>{
+ const f=topProfileRemovalFixture();
+ const work=f.confirm();f.heldConfig.resolve({entries:{},rtss:{}});await f.restoreStarted.promise;
+ f.sleep();f.heldRestore.resolve('global');await work;
+ assert.deepEqual(f.calls,['delete','sound','restore','partial']);
+ assert.deepEqual(f.lifecycleReads,[['delete',12],['restore',13]]);
+});
+await check('顶部删除专属：同一电源期保留确认提示、刷新、调度和焦点',async()=>{
+ const f=topProfileRemovalFixture(), fresh={entries:{},rtss:{}};
+ f.heldConfig.resolve(fresh);f.heldRestore.resolve('global');await f.confirm();
+ assert.deepEqual(f.calls,['delete','sound','restore','success','changed','focus']);
+ assert.deepEqual(f.lifecycleReads,[['delete',12],['restore',12]]);
+ assert.equal(f.removal.value,null);assert.equal(f.config.value,fresh);
+});
 await check('主线入口约定：顶部管理专属，性能页跟随生效配置并与 Decky 共用写入函数',()=>{
  assert.match(read('src/views/PerformanceScheduleView.vue'),/ContinuousPerformancePanel scope="effective"/);
  const panel=read('src/components/ContinuousPerformancePanel.vue');
  assert.match(panel,/getContinuousPerformanceSnapshot\(props\.scope, side,/);
- assert.match(panel,/updateContinuousPerformanceControls\(identity, submitted,/);
+ assert.match(panel,/updateContinuousPerformanceControls\(identity, submitted\.patch, admit, undefined, owner/);
  assert.match(read('src/components/GameQuickActions.vue'),/<GameCustomProfilePanel\s+:game="policyGame"\s+:open="open"/);
  const profile=read('src/components/GameCustomProfilePanel.vue');
  assert.match(profile,/@click\.stop="entry \? requestRemoval\(\$event\) : addProfile\(\$event\)"/);
  assert.match(profile,/@confirm="confirmRemoval"/);
  assert.match(profile,/@click\.stop="toggleAutoMemory"/);
- assert.match(profile,/await createGameCustomProfile\(target, name\)/);
- assert.match(profile,/await removeGameCustomProfile\(request\.target, request\.revision\)/);
- assert.match(profile,/await setGameCustomAutoMemory\(enabled, generation\)/);
- assert.match(read('src/bridge/deckyMirrorHost.ts'),/createPerformanceMirrorActions\(\{[^\n]*read:\(\)=>getContinuousPerformanceSnapshot\(\),update:updateContinuousPerformanceControls/);
+ assert.match(profile,/await createGameCustomProfile\(target, name,\s*\{\s*power:\s*permit,\s*admit:\s*current\s*\}\)/);
+ assert.match(profile,/await removeGameCustomProfile\(request\.target, request\.revision, request\.power\)/);
+ assert.match(profile,/await setGameCustomAutoMemory\(enabled, generation, permit\)/);
+ assert.match(read('src/bridge/deckyMirrorHost.ts'),/createPerformanceMirrorActions\(\{[^\n]*read:\(\)=>getContinuousPerformanceSnapshot\('effective',undefined,undefined,'read-only'\),\s*update:\(identity,patch,admit,permit\)=>updateContinuousPerformanceControls/);
  assert.match(read('decky-plugin/src/index.tsx'),/mutate\('performance\.setControls',\{patch:intent\.patch\}/);
  assert.doesNotMatch(read('src/bridge/deckyPerformanceActions.ts'),/from ['"].*(?:yeman|autofloat)['"]/);
 });

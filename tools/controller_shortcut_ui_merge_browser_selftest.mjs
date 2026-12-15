@@ -9,9 +9,9 @@ const featureStatusOnly=process.argv.includes('--feature-status-only');
 const root=process.cwd(),req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
 const {chromium}=createRequire(path.join(runtime,'_controller-ui-selftest.cjs'))('playwright');
-const out=process.env.YMCC_UI_BROWSER_OUT || 'G:/YeManCC-Work/Mainline/Build/Validation/controller-shortcut-ui-merge-20261005';
-fs.mkdirSync(out,{recursive:true});
 const styles=[];
 const mocks={
   '@/bridge/steamDeckMouse':`export const STEAM_DECK_MOUSE_DEFAULT=100;const get=()=>window.__fixture.mouseState??={ok:true,available:true,percent:100,pending:false,steamRunning:true};export async function steamDeckMouseGet(){return structuredClone(get())};export async function steamDeckMouseSet(percent){const f=window.__fixture;f.mouseWrites=(f.mouseWrites||0)+1;(f.mouseTargets??=[]).push(percent);if(f.mouseDelay)await new Promise(r=>setTimeout(r,f.mouseDelay));f.mouseState=f.mouseLive?{...get(),percent,pending:false,liveAvailable:true,appliedLive:true}:{...get(),pending:true,desiredPercent:percent};return structuredClone(f.mouseState)};export function steamDeckMouseMessage(){return '布局不可用'}`,
@@ -156,3 +156,4 @@ try{
   const report={suite:'Controller shortcut UI browser',passed:cases.length,cases,screenshots,pageErrors:errors,scope:featureStatusOnly?'actual full controller page and three production status controls; existing memory IPC/storage boundaries; current-source UI-only input state; legacy mouse suite not selected; no hardware':'real Vue DOM and CSS, mocked native/storage and editor body; no hardware'};
   fs.writeFileSync(path.join(out,'browser-results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
 }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
+});

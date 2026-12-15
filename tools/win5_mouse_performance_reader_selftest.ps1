@@ -211,6 +211,34 @@ Check ($reverse.status -ceq 'EXIT_AND_RETRY_RETAINED' -and $reverse.rows[0].stag
 Check ($reverse.rows[1].probe -ceq 'deferred' -and ($fse.episodes | Where-Object focus -eq 11).rows[0].probe -ceq 'window-change') 'preserve supported optional exit observation sources'
 Check (!$across.rows[0].PSObject.Properties['probe'] -and !($fse.episodes | Where-Object focus -eq 14).rows[0].PSObject.Properties['probe']) 'do not infer an observation source for old archives or malformed optional data'
 Check (($fse.episodes | Where-Object focus -eq 13).status -ceq 'AMBIGUOUS_DUPLICATE_MARKERS') 'duplicates remain ambiguous rather than inventing a unique pair'
+$active=@{event='external-controller-priority';pid=800;writerProcessCreation100ns=$birth;powerGeneration=7;
+    state='active';reason='external-ready-builtin-hidden-virtual-removed';requestedPersona='disabled';builtinHidden=$true;enabled=$true}
+$returning=$active.Clone()
+$returning.state='returning'
+$suppressed=$active.Clone()
+$suppressed.state='lifecycle-request-suppressed'
+$foreignReturn=$returning.Clone()
+$foreignReturn.writerProcessCreation100ns='123'
+$pending=@(foreach($n in 21..26){
+    $row=Mouse-Context $n $n 0
+    $row.desktopIsolationRequestInput=$null
+    $row.reason='desktop_exclusive_input_pending'
+    $row
+})
+$pending[0].desktopMouseNoRequestStageV1='external-priority-owner'
+$pending[2].powerGeneration=8
+$pending[4].desktopMouseNoRequestStageV1=@('external-priority-owner')
+$priorityZip=New-Log 'fse-external-priority.zip' $build -OlderFse @($active) -CurrentFse @(
+    (Fse-Marker 'exit-observed' 31),$active,(Fse-Marker 'exit-observed' 32),$pending[0],$foreignReturn,$suppressed,$pending[1],
+    $pending[2],$pending[3],(Fse-Marker 'exit-observed' 33),$pending[4],$returning,$pending[5],(Fse-Marker 'exit-observed' 34))
+$priorityEpisodes=(& $reader -LogZip $priorityZip -PackageZip $package -IncludeFseRecovery | ConvertFrom-Json).fseRecovery.episodes
+Check (!($priorityEpisodes | Where-Object focus -eq 31).externalPriorityWindow) 'active state in rotated member does not authorize a new member window'
+$activeWindow=($priorityEpisodes | Where-Object focus -eq 32).externalPriorityWindow
+Check ($activeWindow.pendingWithoutRequestCount -eq 2 -and $activeWindow.explicitExternalOwnerCount -eq 1 -and
+    $activeWindow.firstPending.line -lt $activeWindow.lastPending.line) 'count matched pending rows before power change and separate the explicit cause'
+$returnWindow=($priorityEpisodes | Where-Object focus -eq 33).externalPriorityWindow
+Check ($returnWindow.pendingWithoutRequestCount -eq 1 -and $returnWindow.explicitExternalOwnerCount -eq 0) 'returning state ends the window and a malformed cause stays unverified'
+Check (!($priorityEpisodes | Where-Object focus -eq 34).externalPriorityWindow) 'latest retained returning state supersedes the earlier active observation'
 Check ($r.acquisition.completed -eq 1 -and $r.acquisition.unpairedPending -eq 3 -and $r.acquisition.meanMs -eq 1000) 'rotated pair, foreign writer, power change, gap, open pending'
 Check ($r.acquisition.episodes[0].powerGeneration -eq 7) 'expose the matched acquisition power generation'
 Check (!$r.PSObject.Properties['mouseContext']) 'mouse context projection is opt-in'
@@ -396,6 +424,48 @@ $claim=$linked.firstMouseOutput.samples[0].archivedClaim
 Check ($claim.status -ceq 'MATCHED' -and $claim.powerGeneration -eq 9 -and $claim.firstClaimSequence -eq 10 -and
     $claim.agreeingRows -eq 2 -and $claim.member -ceq 'native-lifecycle.log' -and $claim.line -eq 7) 'join exact request and refresh, allow repeated agreeing rows, exclude foreign writer'
 Check ($linked.acquisition.completed -eq 1 -and $linked.firstMouseOutput.evidenceLimits -like '*not time the claim row*') 'an exact request join does not infer acquisition or claim row time'
+$manualMove=$inTime.Clone();$manualMove.requestMode='on'
+$manualContext=Claim-Context 12
+$manualContext.mode='on';$manualContext.policyReason='manual_on'
+$manualWait=Mouse-Context 11 11 0 9
+$manualWait.desktopIsolationRequestInput=$null;$manualWait.reason='desktop_exclusive_input_pending'
+$manualWait.desktopMouseNoRequestStageV1='external-priority-owner'
+$manualWait.mode='on';$manualWait.policyReason='manual_on'
+$active9=$active.Clone();$active9.powerGeneration=9
+$manualExit=New-Log 'manual-exit.zip' $build -Route (New-Route @($manualMove)) -CurrentFse @(
+    $active9,(Fse-Marker 'exit-observed' 44 9),$manualWait,$manualContext)
+$manualEpisode=(& $reader -LogZip $manualExit -PackageZip $package -IncludeFseRecovery | ConvertFrom-Json).fseRecovery.episodes[0]
+Check ($manualEpisode.externalPriorityWindow.explicitExternalOwnerCount -eq 1) 'manual_on pending after FSE exit is also an external owner observation'
+Check ($manualEpisode.firstDesktopRun.mode -ceq 'on' -and $manualEpisode.firstDesktopRun.pendingWithoutRequest -eq 1 -and
+    $manualEpisode.firstDesktopRun.claimSequence -eq 12 -and $manualEpisode.firstDesktopRun.submittedTickMs -eq 4990) 'match manual submission to first exact retained claim'
+$wait9=Mouse-Context 10 10 0 9
+$wait9.desktopIsolationRequestStartedTick=3300;$wait9.desktopIsolationRequestPower=9
+$wait9.desktopIsolationRefreshTick=0;$wait9.reason='desktop_exclusive_input_pending'
+foreach($boundary in 'exact','gap','game','power','replacement','later-exit','after-export','earlier-claim','earlier-request'){
+    $firstWait=$wait9.Clone();$later=Claim-Context 11
+    $between=@();$before=@();$sampleMove=$inTime
+    switch($boundary){
+        'gap' {$later.sequence=12}
+        'game' {$mid=Mouse-Context 11 11 0 9;$mid.policyReason='game_foreground';$between=@($mid);$later.sequence=12}
+        'power' {$between=@((Mouse-Context 11 11 0 10));$later.sequence=12}
+        'replacement' {$firstWait.desktopIsolationRequestStartedTick=3200}
+        'later-exit' {$between=@((Fse-Marker 'exit-observed' 46 9))}
+        'after-export' {$sampleMove=$move}
+        'earlier-claim' {$before=@((Claim-Context 9))}
+        'earlier-request' {$oldWait=$firstWait.Clone();$oldWait.sequence=9;$before=@($oldWait)}
+    }
+    $orderedRows=$before+@((Fse-Marker 'exit-observed' 45 9),$firstWait)+$between+@($later)
+    $file=New-Log "exit-$boundary.zip" $build -Route (New-Route @($sampleMove)) -CurrentFse $orderedRows
+    $episode=(& $reader -LogZip $file -PackageZip $package -IncludeFseRecovery | ConvertFrom-Json).fseRecovery.episodes | Where-Object focus -eq 45
+    $run=$episode.firstDesktopRun
+    Check ($run.firstSequence -eq 10 -and ($null -ne $run.claimSequence) -eq ($boundary -in 'exact','after-export','earlier-claim','earlier-request') -and
+        ($null -ne $run.submittedTickMs) -eq ($boundary -in 'exact','earlier-request')) "do not attach a later or unrelated submission to the first desktop run: $boundary"
+    Check (($run.priorRequestSequence -eq 9) -eq ($boundary -in 'earlier-claim','earlier-request') -and
+        ($run.priorClaimSequence -eq 9) -eq ($boundary -eq 'earlier-claim')) "distinguish prior request and prior claim: $boundary"
+}
+$manual=& $reader -LogZip (New-Log 'manual-first-move.zip' $build -Route (New-Route @($manualMove)) -MoreContexts @($match,$manualContext)) -PackageZip $package | ConvertFrom-Json
+Check ($manual.firstMouseOutput.samples[0].requestMode -ceq 'on' -and $manual.firstMouseOutput.samples[0].archivedClaim.firstClaimSequence -eq 12 -and
+    $manual.firstMouseOutput.samples[0].archivedClaim.agreeingRows -eq 1 -and $linked.firstMouseOutput.samples[0].requestMode -ceq 'auto') 'manual evidence joins only manual claim and legacy evidence reads as Auto'
 $directMove=$inTime.Clone();$directMove.requestPowerGeneration=9
 $direct=& $reader -LogZip (New-Log 'direct-power.zip' $build -Route (New-Route @($directMove))) -PackageZip $package | ConvertFrom-Json
 Check ($direct.firstMouseOutput.samples[0].requestPowerGeneration -eq 9 -and
@@ -541,4 +611,24 @@ Check ($otherPower.Count -eq 1 -and $otherPower[0].claimMarkerRetained -and $oth
 $later=@($requests | Where-Object requestStartedTick -EQ 5200)
 Check ($later.Count -eq 1 -and $later[0].requestStartedAfterExport -and $later[0].claimMarkerRetained) 'future request lower bound does not attach to preceding trial'
 Check ($diag.exactRequests.unqualifiedRows -ge 2 -and 7100 -notin $requests.requestStartedTick) 'mismatched power, false claim and foreign writer excluded'
+$pendingRows=@(9..16 | ForEach-Object {
+    $row=Mouse-Context $_ $_ 0 9
+    $row.desktopIsolationRequestInput=$null
+    $row.reason='desktop_exclusive_input_pending'
+    $row.desktopMouseNoRequestStageV1='external-priority-owner'
+    $row
+})
+$pendingRows[1].mode='on';$pendingRows[1].desktopMouseNoRequestStageV1='initial-route-not-ready'
+$pendingRows[2].Remove('desktopMouseNoRequestStageV1')
+$pendingRows[3].desktopMouseNoRequestStageV1=@('external-priority-owner')
+$pendingRows[4].desktopIsolationRequestInput=0
+$pendingRows[5].writerProcessCreation100ns='123'
+$pendingRows[6].powerGeneration=10
+$pendingRows[7].desktopInputPending='true'
+$pendingLog=New-Log 'no-request-reasons.zip' $build -MoreContexts $pendingRows
+$pendingReport=(& $reader -LogZip $pendingLog -PackageZip $package -MouseContextPowerGeneration 9 | ConvertFrom-Json).mouseContext
+$counts=$pendingReport.pendingWithoutRequestCounts
+Check ($counts.auto.'external-priority-owner' -eq 1 -and $counts.on.'initial-route-not-ready' -eq 1) 'preserve pending causes and separate Auto from On'
+Check ($counts.auto.NOT_RECORDED -eq 1 -and $counts.auto.UNQUALIFIED -eq 1) 'keep legacy and malformed pending causes distinct'
+Check (($pendingReport.observations | Where-Object noRequestStage).Count -eq 4) 'exclude actual requests, other writers, other power generations and false-like pending flags'
 [ordered]@{status='PASS';checks=$checks;hardwareAccess=$false;productionStarted=$false} | ConvertTo-Json

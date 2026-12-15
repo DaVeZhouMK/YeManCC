@@ -1,5 +1,6 @@
 import { invoke } from './ipc';
-import { display, registry, shell } from './api';
+import { display, registry, shell, type ShellIntentAdmission } from './api';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication } from './powerLifecycleState';
 import { PW, detectPowerModeReliable, getActiveScheme, setAcValueIndex, setDcValueIndex } from './yeman';
 import {loadSettings} from './settingsRepository';
 import {captureBootPreferenceWrite,assertBootPreferenceOwner,type BootPreferenceWrite} from './bootModeGlobalPreferences';
@@ -20,10 +21,13 @@ export const bootPlatform = {
     }>('bootMode.platform.set', { active, expectedActive: state.active, userInitiated: true }, { timeoutMs: 3000 }),
 };
 /** Read the existing native command/service owner; no repair or launch on read. */
-export async function readBootSteamStartup() {
+export async function readBootSteamStartup(power: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'> | undefined) {
+    const expired = () => Error('电源状态已变化，Steam 开机状态未确认');
+    if (!power?.current()) throw expired();
     const value = await invoke<{ known: boolean; enabled: boolean; conflict: boolean;
         file?: { known: boolean; exists: boolean | null; bytes: number | null; canonical: boolean; encoding: string };
         service?: { known: boolean; installed: boolean; automatic: boolean; running: boolean } }>('steam.startup.get', {}, { timeoutMs: 3000 });
+    if (!await confirmSharedPowerPublication(power).catch(() => false)) throw expired();
     if (value?.known !== true || typeof value.enabled !== 'boolean' || typeof value.conflict !== 'boolean')
         throw Error('Steam 开机命令读取未确认');
     const service = value.service;
@@ -58,14 +62,28 @@ export async function applyBootBrightness(percent: number,options:BootPreference
     if (!Number.isFinite(percent) || percent < 0 || percent > 100)
         throw Error('亮度范围无效');
     const submitted=captureBootPreferenceWrite(options);
-    const current=async()=>{if(submitted.bootContext)assertBootPreferenceOwner(await loadSettings(),submitted);};
+    const permit = captureSharedPowerPublicationPermit();
+    const expired = () => Error('电源状态已变化，未确认开机亮度操作');
+    if (!permit) throw expired();
+    const [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence] = permit.wire.powerScope;
+    const admission: ShellIntentAdmission = { expectedPowerGeneration, expectedPowerSuspendSerial,
+        expectedPowerNotificationSequence, expectedPowerPublicationRevision: permit.wire.powerPublicationRevision };
+    const current = async () => {
+        if (submitted.bootContext) assertBootPreferenceOwner(await loadSettings(), submitted);
+        if (!permit.current()) throw expired();
+    };
+    const confirm = async () => {
+        await current();
+        if (!await confirmSharedPowerPublication(permit).catch(() => false)) throw expired();
+        await current();
+    };
     const power = await detectPowerModeReliable();
     if (!power)
         throw Error('当前供电状态未确认');
     await current();
     // Same fixed power plan as YMCC's physical brightness shortcut; no arbitrary plan target.
-    const result = await (power === 'ac' ? setAcValueIndex : setDcValueIndex)(VIDEO, BRIGHTNESS, String(Math.round(percent)),undefined,submitted);
-    await current();
+    const result = await (power === 'ac' ? setAcValueIndex : setDcValueIndex)(VIDEO, BRIGHTNESS, String(Math.round(percent)), undefined, submitted, admission);
+    await confirm();
     if (result.exitCode !== 0)
         throw Error('亮度写入失败');
     const readback = await registry.read('HKLM', brightnessPath, power === 'ac' ? 'ACSettingIndex' : 'DCSettingIndex');
@@ -73,11 +91,11 @@ export async function applyBootBrightness(percent: number,options:BootPreference
     if (brightnessValue(readback) !== Math.round(percent))
         throw Error('亮度回读不一致');
     const scheme=await getActiveScheme();
-    await current();
+    await confirm();
     if (scheme.toLowerCase() !== PW.YEMAN)
         return { saved: true, applied: false, reason: '亮度已保存到野蛮系统电源，等待该电源计划启用' };
-    const active = await shell.run('powercfg', ['/setactive', PW.YEMAN], 5000,undefined,undefined,submitted.bootContext);
-    await current();
+    const active = await shell.run('powercfg', ['/setactive', PW.YEMAN], 5000, undefined, admission, submitted.bootContext);
+    await confirm();
     if (active.exitCode !== 0)
         return { saved: true, applied: false, reason: '亮度已保存，电源计划重新应用未确认' };
     return { saved: true, applied: true };

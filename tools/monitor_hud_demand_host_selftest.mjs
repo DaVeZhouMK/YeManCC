@@ -26,13 +26,19 @@ const mocks={
  'src/bridge/monitorNoticeHost.ts':`export function startMonitorNoticeHost(){return {ready(){},update(){},stop(){}}}`,
  'src/bridge/ipc.ts':`export const isNativeRuntime=true;
   export class IpcRemoteError extends Error {}
-  export const invoke=(command,args)=>globalThis.__hudDemandHost.invoke(command,args);
+  export class IpcPostError extends Error {}
+  export const invoke=(command,args,options)=>globalThis.__hudDemandHost.invoke(command,args,options);
   export function on(name,fn){const f=globalThis.__hudDemandHost;const listeners=f.events.get(name)||new Set();f.events.set(name,listeners);listeners.add(fn);return()=>listeners.delete(fn)}`,
  'src/bridge/api.ts':`export const fs={readTextFile(){throw Error('No compatibility file reads')}};export const windowApi={};`,
  'src/bridge/settingsRepository.ts':`export async function updateSettings(edit){edit(globalThis.__hudDemandHost.settings)}export async function readSettingsSection(name){return structuredClone(globalThis.__hudDemandHost.settings[name]||{})}
   export async function loadSettings(){return structuredClone(globalThis.__hudDemandHost.settings)}
-  export async function readPersistedMonitorOutput(check){
+  export const loadScopedSettings=loadSettings;
+  export class SettingsPowerSuperseded extends Error{}
+  export function updateSettingsWithReceipt(){throw Error('Unexpected generic receipt write')}
+  export async function readPersistedMonitorOutput({check,powerScope,powerPublicationRevision}){
    const f=globalThis.__hudDemandHost;check();f.placementReads=(f.placementReads??0)+1;
+   f.placementReadPermits??=[];
+   f.placementReadPermits.push({powerScope:[...powerScope],powerPublicationRevision});
    const output=structuredClone(f.settings.rtss.monitorOutput);
    await f.beforePlacementReadReceipt?.();check();return output;
   }
@@ -72,17 +78,17 @@ const timers=new Map();let timerId=0;
 globalThis.__hudDemandHost=f;
 globalThis.document=Object.assign(new EventTarget(),{visibilityState:'visible',createElement(){return {content:{}}}});
 globalThis.window=Object.assign(new EventTarget(),{setTimeout(fn,ms){const id=++timerId;timers.set(id,{fn,ms});return id},clearTimeout(id){timers.delete(id)}});
-f.invoke=async(command,args={})=>{
+f.invoke=async(command,args={},options)=>{
  f.calls.push({command,args});
  if(command==='power.lifecycle')return f.power;
- if(command==='sys.info')return {cpuName:'Fixture CPU'};
+ if(command==='sys.info')return f.readCpuName ? f.readCpuName(options?.signal) : {cpuName:'Fixture CPU'};
  if(command==='diagnostics.frontendTrace')return true;
  if(command==='monitor.gamepadStatus.set'){
   assert.equal(typeof args.enabled,'boolean');
   if(args.enabled){
    assert.deepEqual(args.powerScope,[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence]);
    assert.equal(args.powerPublicationRevision,f.power.publicationRevision);
-   if(f.deferNextGamepadStatus){const defer=f.deferNextGamepadStatus;delete f.deferNextGamepadStatus;return defer();}
+   if(f.deferNextGamepadStatus){const defer=f.deferNextGamepadStatus;delete f.deferNextGamepadStatus;return defer(options);}
   }
   return true;
  }
@@ -98,7 +104,8 @@ f.invoke=async(command,args={})=>{
  throw Error('Unexpected IO '+command);
 };
 const b=await build({absWorkingDir:root,stdin:{resolveDir:root,loader:'ts',contents:`export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';
- export {createMonitorCpuNameSource} from './src/bridge/monitorHardwareMetadata.ts';
+ export {IpcPostError} from './src/bridge/ipc.ts';
+ export {createMonitorCpuNameSource,subscribeMonitorCpuName} from './src/bridge/monitorHardwareMetadata.ts';
  export {normalizeMonitorOutput,monitorEditorContext,HUD_METRICS} from './src/bridge/monitorHudModel.ts';
  export {monitorOutputCoordinator,saveMonitorOutputPreferences,saveMonitorEditorChanges,onMonitorOutputPreferencesChanged} from './src/bridge/monitorOutput.ts';
  export {acquireMonitorDemand,monitorDemandConfirmed} from './src/bridge/monitorData.ts';`},bundle:true,platform:'node',format:'esm',write:false,
@@ -115,13 +122,13 @@ try{
   const reads=[],editor=[],hud=[];
   const subscribe=m.createMonitorCpuNameSource({current:()=>key,
    watch(fn){watched++;notify=fn;fn();return()=>{unwatch++;notify=undefined;};},
-   read:()=>new Promise((resolve,reject)=>reads.push({resolve,reject}))});
+   read:signal=>new Promise((resolve,reject)=>reads.push({resolve,reject,signal}))});
   const first=subscribe(name=>editor.push(name)), second=subscribe(name=>hud.push(name));
   check('CPU metadata demand shares one power subscription and does not read without Ready',()=>{
    assert.equal(watched,1);assert.equal(reads.length,0);
   });
   key='ready-1';notify();key='ready-2';notify();
-  check('CPU metadata keeps one request in flight as shared power advances',()=>assert.equal(reads.length,1));
+  check('CPU metadata starts the successor read without waiting for the retired request',()=>{assert.equal(reads.length,2);assert.equal(reads[0].signal.aborted,true)});
   reads[0].resolve('Retired CPU');await flush();
   check('retired CPU metadata never reaches either view or the cache',()=>{
    assert.deepEqual(editor,[]);assert.deepEqual(hud,[]);assert.equal(reads.length,2);
@@ -138,6 +145,91 @@ try{
    assert.deepEqual(cached,['Current CPU']);assert.equal(reads.length,3);assert.equal(unwatch,2);
   });
  }
+ for(const reentrantNotification of [false,true]){
+  let key='ready-1',notify;
+  const reads=[],labels=[];
+  const subscribe=m.createMonitorCpuNameSource({current:()=>key,
+   watch(fn){notify=fn;return()=>{};},
+   read:signal=>new Promise(resolve=>reads.push({resolve,signal,key}))});
+  const stop=subscribe(name=>labels.push(name));
+  reads[0].signal.addEventListener('abort',()=>{
+   key='ready-3';
+   if(reentrantNotification)notify();
+  },{once:true});
+  key='ready-2';notify();
+  check(reentrantNotification?'CPU metadata deduplicates a Ready broadcast during abort':'CPU metadata starts the actual Ready scope after abort synchronously advances power',()=>{
+   assert.deepEqual(reads.map(r=>r.key),['ready-1','ready-3']);
+  });
+  reads[0].resolve('Retired CPU');await flush();
+  if(reentrantNotification)check('retired metadata cannot release a reentrantly started read',()=>{
+   notify();
+   assert.deepEqual(labels,[]);
+   assert.deepEqual(reads.map(r=>r.key),['ready-1','ready-3']);
+   assert.equal(reads[1].signal.aborted,false);
+  });
+  reads[1].resolve('Current scope CPU');await flush();
+  check(reentrantNotification?'reentrantly started metadata is delivered once':'the advanced Ready can deliver its receipt without another power broadcast',()=>{
+   assert.deepEqual(labels,['Current scope CPU']);
+  });
+  stop();
+ }
+ {
+  let key='ready-1',notify;
+  const reads=[],labels=[];
+  const subscribe=m.createMonitorCpuNameSource({current:()=>key,
+   watch(fn){notify=fn;return()=>{};},
+   read:signal=>new Promise(resolve=>reads.push({resolve,signal}))});
+  const stop=subscribe(name=>labels.push(name));
+  reads[0].signal.addEventListener('abort',stop,{once:true});
+  key='ready-2';notify();
+  check('releasing the last CPU metadata subscriber during abort starts no successor read',()=>{
+   assert.equal(reads.length,1);
+  });
+  reads[0].resolve('Retired CPU');await flush();
+  assert.deepEqual(labels,[]);
+ }
+ if (process.argv.includes('--cpu-metadata-only')) {
+  const old = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const signals = [];
+  const labels = [];
+  f.readCpuName = signal => {
+    signals.push(signal);
+    if (signals.length === 1) return old.promise;
+    if (signals.length === 2) return pending.promise;
+    return {cpuName:'Successor CPU'};
+  };
+  const stop = m.subscribeMonitorCpuName(name => labels.push(name));
+  try {
+   await flush();
+   assert.equal(signals.length,1);
+   f.power={...f.power,publicationRevision:2};
+   f.emit('power.lifecycleChanged',f.power);
+   await flush();
+   check('same-scope Ready starts its CPU metadata read before the old reply',()=>{
+    assert.equal(signals.length,2);
+    assert.equal(signals[0].aborted,true);
+   });
+   const beforeLateReply=f.calls.length;
+   old.resolve({cpuName:'Stale CPU'});
+   await flush();
+   check('retired CPU metadata reply causes neither delivery nor a readback',()=>{
+    assert.deepEqual(labels,[]);
+    assert.equal(f.calls.length,beforeLateReply);
+   });
+   f.power={...f.power,notificationPending:true,observedNotificationSequence:2,hardwareWritesAllowed:false};
+   pending.resolve({cpuName:'Pending CPU'});
+   await flush();
+   check('Native pending seen only on readback prevents stale CPU metadata delivery',()=>assert.deepEqual(labels,[]));
+   f.power={...f.power,notificationPending:false,hardwareWritesAllowed:true,generation:2,suspendSerial:2,publicationRevision:3};
+   f.emit('power.lifecycleChanged',f.power);
+   await flush();
+   check('successor Ready reads and delivers a fresh CPU name',()=>{
+    assert.deepEqual(labels,['Successor CPU']);assert.equal(signals.length,3);
+   });
+  } finally {stop();old.resolve(null);pending.resolve(null);delete f.readCpuName;}
+  console.log(JSON.stringify({checks:cases.length,cases},null,2));
+ } else {
  host=m.startMonitorHudHost();await host.ready();await flush();
  const originalWindow={...f.native},originalClock=host.inspect().clock.nonce;if(process.env.YMCC_HUD_DEMAND_DEBUG)console.log(JSON.stringify({inspect:host.inspect(),calls:f.calls.map(c=>({command:c.command,...(c.command==='monitor.hudPulse.set'?c.args:{})}))},null,2));
  const count=cmd=>f.calls.filter(c=>c.command===cmd).length;
@@ -154,17 +246,18 @@ try{
  check('software-only preferences release both sensor channels while retaining the visible HUD clock',()=>{assert.deepEqual(f.actual,{top:false,fps:false});assert.equal(host.inspect().clock.enabled,true);assert.equal(host.inspect().clock.nonce,originalClock);assert(f.native)});
  offAuto=m.acquireMonitorDemand('autofloat-fixture',{fps:true});await flush();
  await save('fpsLimit');
- check('another owner keeps FPS alive while the product HUD requests only the frame cap',()=>assert.deepEqual(f.actual,{top:true,fps:true}));
+ check('another owner keeps FPS alive while the product HUD requests only the frame cap',()=>{assert.deepEqual(f.actual,{top:true,fps:true});assert.equal(count('monitor.snapshot'),2);});
  await save('clock','tdpLimit');
  check('product HUD preferences cannot stop an independent FPS consumer',()=>assert.deepEqual(f.actual,{top:false,fps:true}));
  offAuto();offAuto=null;await flush();
  check('independent FPS disposer stops its own channel after product HUD no longer needs it',()=>assert.deepEqual(f.actual,{top:false,fps:false}));
  await save('cpuTemp');
+ assert.equal(count('monitor.snapshot'),3,'re-enabling hardware after software-only mode reads one initial snapshot');
  const before={window:{...f.native},clock:host.inspect().clock.nonce,starts:count('monitor.start'),stops:count('monitor.stop'),reads:count('monitor.snapshot'),clockStarts:controlCalls()};
  for(let i=0;i<100;i++)await m.saveMonitorOutputPreferences(prefs);await flush();
  check('100 persisted unchanged selections cannot restart native collection or the HUD clock',()=>{assert.equal(count('monitor.start'),before.starts);assert.equal(count('monitor.stop'),before.stops);assert.equal(count('monitor.snapshot'),before.reads);assert.equal(controlCalls(),before.clockStarts);assert.deepEqual(f.native,before.window);assert.equal(host.inspect().clock.nonce,before.clock)});
  const off=m.normalizeMonitorOutput({...prefs,enabled:false});const result=await m.monitorOutputCoordinator.apply(off);await flush();
- check('master-off closes the actual owned carrier and its sensors without a replacement read',()=>{assert(result.ok);assert.equal(f.native,null);assert.deepEqual(f.actual,{top:false,fps:false});assert.equal(host.inspect().sampleUsers,0);assert.equal(count('monitor.snapshot'),1)});
+ check('master-off closes the actual owned carrier and its sensors without a replacement read',()=>{assert(result.ok);assert.equal(f.native,null);assert.deepEqual(f.actual,{top:false,fps:false});assert.equal(host.inspect().sampleUsers,0);assert.equal(count('monitor.snapshot'),before.reads)});
  host.stop();host=null;await flush();
  check('host teardown removes all event listeners, source/clock leases and guarded IO timers',()=>{assert.equal(f.extension,null);assert([...f.events.values()].every(s=>s.size===0));assert.equal(timers.size,0)});
  // The optional passive status has its own native route; carrier recovery
@@ -240,8 +333,8 @@ try{
   assert.equal(count('monitor.gamepadStatus.set'),appearanceBefore+1);
   assert.equal(count('monitor.snapshot'),snapshotsBeforeAppearance);assert.equal(host.inspect().sampleUsers,0);
  });
- const drag=(x,y,revision,priorRevision,powerScope=[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence],powerPublicationRevision=f.power.publicationRevision)=>
-  f.emit('monitor.gamepadStatus.placement',{x,y,revision,priorRevision,powerScope,powerPublicationRevision});
+ const drag=(x,y,revision,priorRevision,powerScope=[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence],powerPublicationRevision=f.power.publicationRevision,placementOwner=f.calls.findLast(c=>c.command==='monitor.gamepadStatus.set'&&c.args.scale!==undefined)?.args.placementOwner)=>
+  f.emit('monitor.gamepadStatus.placement',{x,y,revision,priorRevision,powerScope,powerPublicationRevision,placementOwner:placementOwner??undefined});
  const lastStatus=()=>f.calls.filter(c=>c.command==='monitor.gamepadStatus.set').at(-1).args;
  drag(.22,.32,17,0);await flush();
  const confirmed={x:.22,y:.32,revision:17};
@@ -330,19 +423,22 @@ try{
   let releaseRead;
   f.beforePlacementReadReceipt=()=>new Promise(resolve=>{releaseRead=resolve;});
   drag(.34,.44,24,23);await flush();
-  publish(9);await flush();
-  check('new Ready does not start a parallel read or adopt the held result',()=>{
-   assert.equal(f.placementReads,readsBefore+1);assert.equal(lastStatus().position.revision,23);
-  });
+  const releaseOldRead=releaseRead;
+  assert.equal(typeof releaseOldRead,'function');
   f.beforePlacementReadReceipt=()=>{throw Error('read unavailable');};
-  releaseRead();await flush();
-  check('failed readback does not send coordinates or retry without a new event',()=>{
+  publish(9);await flush();
+  check('new Ready starts its own read while the older read is held',()=>{
+   assert.equal(f.placementReads,readsBefore+2);assert.equal(lastStatus().position.revision,23);
+  });
+  releaseOldRead();await flush();
+  check('failed successor readback stays unconfirmed when the retired read returns',()=>{
    assert.equal(f.placementReads,readsBefore+2);assert.equal(lastStatus().position.revision,23);
   });
   delete f.beforePlacementReadReceipt;
   publish(10);await flush();
   check('later Ready in the same scope recovers the committed position after a lost receipt',()=>{
    assert.equal(f.placementReads,readsBefore+3);assert.equal(f.placementWrites.length,writesBefore+1);
+   assert.deepEqual(f.placementReadPermits.slice(-3),[8,9,10].map(powerPublicationRevision=>({powerScope:[4,4,4],powerPublicationRevision})));
    assert.deepEqual(lastStatus().position,{x:.34,y:.44,revision:24});assert.equal(lastStatus().powerPublicationRevision,10);
    assert.deepEqual(lateNotices,[]);
   });
@@ -368,11 +464,38 @@ try{
    assert.equal(count('monitor.gamepadStatus.set'),requestsWithNewer);assert.equal(lastStatus().scale,150);
   });
   lateNotices.length=0;
+  const readsBeforeLost=f.placementReads;
+  const statusBeforeLost=count('monitor.gamepadStatus.set');
+  f.afterPlacementPersist=()=>{throw Error('lost receipt in the original publication');};
+  drag(.38,.48,27,26);await flush();
+  check('lost receipt in current publication reads back the committed position without rollback',()=>{
+   const persisted={x:.38,y:.48,revision:27};
+   assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,persisted);
+   assert.equal(f.placementReads,readsBeforeLost+1);
+   assert.equal(count('monitor.gamepadStatus.set'),statusBeforeLost+1);
+   assert.deepEqual(lastStatus().position,persisted);assert.equal(lastStatus().rejectedRevision,undefined);
+   assert.deepEqual(lateNotices,[]);
+  });
+  delete f.afterPlacementPersist;
+  f.alterPlacementReceipt=true;
+  f.beforePlacementReadReceipt=()=>new Promise(resolve=>{releaseRead=resolve;});
+  const beforeRetiredRollback=count('monitor.gamepadStatus.set');
+  drag(.39,.49,28,27);await flush();
+  assert.equal(typeof releaseRead,'function');
+  const releaseOriginalRollbackRead=releaseRead;
+  publish(13);await flush();
+  assert.notEqual(releaseRead,releaseOriginalRollbackRead);
+  delete f.beforePlacementReadReceipt;
+  releaseRead();releaseOriginalRollbackRead();await flush();
+  check('a confirmed absent drag cannot roll back on a successor publication',()=>{
+   assert.equal(count('monitor.gamepadStatus.set'),beforeRetiredRollback);
+   assert.deepEqual(lastStatus().position,{x:.38,y:.48,revision:27});
+  });
   const readsBeforeStop=f.placementReads;
   f.afterPlacementPersist=()=>host.stop();
-  drag(.32,.42,27,26);await flush();
+  drag(.32,.42,29,27);await flush();
   check('owner retirement after persistence keeps the position but suppresses the late preference notice',()=>{
-   assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,{x:.32,y:.42,revision:27});
+   assert.deepEqual(f.settings.rtss.monitorOutput.gamepadStatusPosition,{x:.32,y:.42,revision:29});
    assert.equal(f.placementReads,readsBeforeStop);
    assert.deepEqual(lateNotices,[]);
   });
@@ -392,11 +515,32 @@ try{
   assert.equal(lastStatus().enabled,true);assert.equal(lastStatus().scale,130);
   assert.equal(f.native,null);assert.equal(host.inspect().sampleUsers,0);assert.equal(count('monitor.snapshot'),samplesBeforeRtss);
  });
+ const beforeReusedWrites=f.placementWrites.length;
+ const reusedOwner=lastStatus().placementOwner;
+ assert(Number.isSafeInteger(reusedOwner)&&reusedOwner>0);
+ drag(.40,.50,30,0,undefined,undefined,null);
+ drag(.41,.51,30,0,undefined,undefined,reusedOwner-1);await flush();
+ check('readmission of the same Native publication cannot save a queued drag',()=>{
+  assert.equal(f.placementWrites.length,beforeReusedWrites);
+  assert.equal(f.settings.rtss.monitorOutput.gamepadStatusPosition,undefined);
+ });
+ drag(.42,.52,30,0);await flush();
+ check('a drag tagged by the current configuration can save on the reused publication',()=>{
+  assert.equal(f.placementWrites.length,beforeReusedWrites+1);
+  assert.deepEqual(lastStatus().position,{x:.42,y:.52,revision:30});
+ });
  const nextStatus=()=>{
-  let resolve,reject;
-  const held=new Promise((ok,fail)=>{resolve=ok;reject=fail;});
-  f.deferNextGamepadStatus=()=>held;
-  return {resolve,reject};
+  const held={};
+  f.deferNextGamepadStatus=options=>new Promise((resolve,reject)=>{
+   if(!options){Object.assign(held,{resolve,reject});return;}
+   const {signal,timeoutMs}=options;
+   const settle=(fn,value)=>{window.clearTimeout(held.timer);signal.removeEventListener('abort',abort);fn(value);};
+   const abort=()=>settle(reject,new Error('request retired'));
+   Object.assign(held,{signal,resolve:value=>settle(resolve,value),reject:error=>settle(reject,error)});
+   held.timer=window.setTimeout(()=>held.reject(new Error('receipt timed out')),timeoutMs);
+   signal.addEventListener('abort',abort,{once:true});
+  });
+  return held;
  };
  const advancePublication=async()=>{
   f.power={...f.power,publicationRevision:f.power.publicationRevision+1};
@@ -432,6 +576,7 @@ try{
  assert.equal(count('monitor.gamepadStatus.set'),beforeLaterPublication+1,'same publication must not be retried');
  await advancePublication();
  check('publication received after refusal can reconcile without another user action',()=>{
+  if(count('monitor.gamepadStatus.set')!==beforeLaterPublication+2)console.log(JSON.stringify({power:f.power,last:lastStatus(),recent:f.calls.slice(-12)}));
   assert.equal(count('monitor.gamepadStatus.set'),beforeLaterPublication+2);
   assert.equal(lastStatus().powerPublicationRevision,f.power.publicationRevision);
  });
@@ -440,19 +585,96 @@ try{
  await advancePublication();lostStatus.reject(new Error('receipt lost'));await flush();
  await advancePublication();
  check('missing transport receipt does not replay a configure whose result is unknown',()=>assert.equal(count('monitor.gamepadStatus.set'),beforeTransport+1));
+ const beforeUnsent=count('monitor.gamepadStatus.set');
+ const unsent=nextStatus();await editSwitch('gamepadStatusScale',130);await flush();
+ await advancePublication();unsent.reject(new m.IpcPostError('not posted'));await flush();
+ check('confirmed local post failure may use the newer Ready publication',()=>{
+  assert.equal(count('monitor.gamepadStatus.set'),beforeUnsent+2);
+  assert.equal(lastStatus().powerPublicationRevision,f.power.publicationRevision);
+ });
+ const beforeTimeout=count('monitor.gamepadStatus.set');
+ const timeout=nextStatus();await editSwitch('gamepadStatusScale',140);await flush();
+ assert.equal(timers.get(timeout.timer)?.ms,5000,'configure must bound a missing reply');
+ timers.get(timeout.timer).fn();await flush();await advancePublication();
+ check('timed-out configure releases its timer but does not replay unknown application',()=>{
+  assert(!timers.has(timeout.timer));assert.equal(count('monitor.gamepadStatus.set'),beforeTimeout+1);
+ });
+ const heldOnSleep=nextStatus();await editSwitch('gamepadStatusScale',150);await flush();
+ const beforeSleep=count('monitor.gamepadStatus.set');
+ f.power={...f.power,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:f.power.suspendSerial+1};
+ await advancePublication();
+ check('shared sleep retires the held configure wait without sending another configure',()=>{
+  assert(heldOnSleep.signal?.aborted);assert(!timers.has(heldOnSleep.timer));assert.equal(count('monitor.gamepadStatus.set'),beforeSleep);
+ });
+ f.power={...f.power,phase:'ready',hardwareWritesAllowed:true};await advancePublication();
+ heldOnSleep.resolve(false);await flush();
+ check('current Ready configures once after sleep and ignores the retired reply',()=>{
+  assert.equal(count('monitor.gamepadStatus.set'),beforeSleep+1);
+  assert.equal(lastStatus().scale,150);
+ });
  const retiredStatus=nextStatus();await editSwitch('gamepadStatusScale',160);await flush();
  await editSwitch('gamepadStatusEnabled',false);await editSwitch('gamepadStatusEnabled',true);await flush();
  const afterReplacement=count('monitor.gamepadStatus.set');
  await advancePublication();retiredStatus.resolve(false);await flush();
  check('late refusal from a retired same-key configure cannot replay the replacement',()=>{
+  assert(retiredStatus.signal?.aborted);assert(!timers.has(retiredStatus.timer));
   assert.equal(count('monitor.gamepadStatus.set'),afterReplacement);
   assert.equal(lastStatus().enabled,true);assert.equal(lastStatus().scale,160);
   assert.equal(count('monitor.snapshot'),samplesBeforeRtss);
  });
  host.stop();host=null;await flush();
- const resultFile={ok:true,checks:cases.length,cases,nativeFlags:{...f.actual},hardwareReads:false,realWindows:false,sourceSha256:Object.fromEntries(['src/bridge/monitorHudHost.ts','src/bridge/monitorHudModel.ts','src/bridge/monitorHudSampleSource.ts','src/bridge/monitorHudClock.ts','src/bridge/monitorData.ts','src/bridge/monitorOutput.ts'].map(p=>[p,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,p))).digest('hex')])),scope:'Actual product host/coordinator/router/desktop owner/sample/clock/unified hub; inert IPC edges, synthetic native descriptors, existing native control protocol. No deployment or HWiNFO acceptance.'};
+ f.settings.rtss.monitorOutput=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:'A',ymcc:{fields:flags('cpuTemp'),underlay:'none'}});
+ host=m.startMonitorHudHost();await host.ready();await flush();
+ const frame=()=>f.calls.filter(c=>c.command==='desktopHud.frame'&&c.args.hudId===f.native?.id).at(-1).args.frame;
+ const gesture=(name,extra)=>{
+  const saved=m.normalizeMonitorOutput(f.settings.rtss.monitorOutput);
+  f.emit('desktopHud.'+name,{...f.native,seq:frame().seq,sourceTemplate:saved.ymccTemplate,
+   sourceRevision:saved.ymccTemplateRevision??0,sourcePosition:saved.ymcc.position,
+   powerScope:[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence],
+   powerPublicationRevision:f.power.publicationRevision,...extra});
+ };
+ const bump=()=>{f.power={...f.power,publicationRevision:f.power.publicationRevision+1};f.emit('power.lifecycleChanged',f.power);};
+ const writes=f.placementWrites.length;
+ f.beforePlacementPersist=bump;
+ gesture('placement',{sourcePlacement:{dragLocked:false,dragRevision:0},placement:{dragLocked:false,dragRevision:101,dragX:.2,dragY:.3}});
+ await flush();
+ check('desktop drag rejects a retired publication at the frontend save boundary',()=>{
+  assert.equal(f.placementWrites.length,writes+1);
+  assert.equal(f.settings.rtss.monitorOutput.ymcc.dragRevision,0);
+ });
+ let release;
+ f.afterPlacementPersist=()=>new Promise(resolve=>{release=resolve;});
+ gesture('template',{template:'B',revision:101});await flush();
+ assert.equal(f.settings.rtss.monitorOutput.ymccTemplate,'B');assert(release);
+ bump();await flush();
+ const observed=[],reads=f.placementReads;const offGesture=m.onMonitorOutputPreferencesChanged(value=>observed.push(value));
+ f.afterPlacementPersist=undefined;release();await flush();offGesture();
+ check('committed desktop template does not publish its retired receipt or replay a write',()=>{
+  assert.equal(observed.length,0);assert.equal(f.settings.rtss.monitorOutput.ymccTemplate,'B');
+  assert.equal(f.placementWrites.length,writes+2);
+ });
+ await new Promise(resolve=>setTimeout(resolve,1050));
+ f.emit('monitor.hudPulse',{nonce:host.inspect().clock.nonce});await flush();
+ check('current desktop frame reads the saved template without an old success or rejection cue',()=>{
+  assert.equal(f.placementReads,reads+1);assert.equal(frame().preferences.ymccTemplate,'B');
+  assert.equal(frame().templateReceipt,undefined);assert.equal(frame().templateRejected,undefined);
+ });
+ const previousFrame=frame().seq;
+ gesture('template',{template:'A',revision:102});await flush();
+ assert.equal(f.settings.rtss.monitorOutput.ymccTemplate,'A');assert.equal(frame().seq,previousFrame);
+ bump();
+ await new Promise(resolve=>setTimeout(resolve,1050));
+ f.emit('monitor.hudPulse',{nonce:host.inspect().clock.nonce});await flush();
+ check('a template cue queued before publication retirement is dropped at frame send',()=>{
+  assert(frame().seq>previousFrame);assert.equal(frame().preferences.ymccTemplate,'A');
+  assert.equal(frame().templateReceipt,undefined);assert.equal(frame().templateRejected,undefined);
+  assert.equal(f.placementWrites.length,writes+3);
+ });
+ host.stop();host=null;await flush();
+ const resultFile={ok:true,checks:cases.length,cases,nativeFlags:{...f.actual},hardwareReads:false,realWindows:false,sourceSha256:Object.fromEntries(['src/bridge/monitorHudHost.ts','src/bridge/desktopHudOwner.ts','src/bridge/monitorHudModel.ts','src/bridge/monitorHudSampleSource.ts','src/bridge/monitorHudClock.ts','src/bridge/monitorData.ts','src/bridge/monitorOutput.ts'].map(p=>[p,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,p))).digest('hex')])),scope:'Actual product host/coordinator/router/desktop owner/sample/clock/unified hub; inert IPC edges, synthetic native descriptors, existing native control protocol. No deployment or HWiNFO acceptance.'};
  if(out){verifyOut();fs.mkdirSync(out);verifyOut();fs.writeFileSync(path.join(out,'HOST-DEMAND-RESULT.json'),JSON.stringify(resultFile,null,2)+'\n',{flag:'wx'});}
  console.log(JSON.stringify(resultFile,null,2));
+ }
 }catch(error){
  // Node can print the entire in-memory bundle as the location of an error.
  const stack=String(error?.stack??error).split(/\r?\n/).filter(line=>!line.includes('data:text/javascript')).slice(0,12);

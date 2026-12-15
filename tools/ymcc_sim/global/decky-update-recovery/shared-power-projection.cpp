@@ -66,6 +66,18 @@ static DWORD WINAPI wait(DWORD n,const HANDLE* hs,BOOL all,DWORD ms) noexcept{
 #undef GetTickCount64
 namespace ymcc::steamcommand {class AvailabilityEvent;}
 using json=nlohmann::json;
+static bool sgKernelEventSupersededByS4(ULONGLONG,ULONGLONG,bool);
+// No Steam retry pair or battery-history sink in this projection fixture.
+static void sgJoinLateRetryWake(const ymcc::sleeppower::SharedPowerV1&){}
+enum class NativeGameDiscoveryState { Complete };
+struct ProjectionGameObservation {
+ NativeGameDiscoveryState discoveryState{};
+ ULONGLONG qualificationObservedAt=0;
+ struct { DWORD pid=0; std::wstring path,title,name; } game;
+};
+static struct {const ProjectionGameObservation* load(std::memory_order)const{return nullptr;}} g_gameValveObservation;
+[[maybe_unused]] static std::string W2U(const std::wstring&){return {};}
+namespace sleepBatteryHistory {static void observe(int,ULONGLONG=0,std::nullptr_t=nullptr,json=nullptr){}}
 static ymcc::steamcss::Runtime g_steamCssGuard;
 static struct {ymcc::steamsession::Session value; auto sessionSnapshot(){return value;}} g_steamSettingsObserver;
 static std::atomic<unsigned> cssReadyDiagnostics{0};
@@ -81,6 +93,7 @@ static bool deckyFirstRequestThrows=false;
  unsigned connectionChecks=0;
  bool exitFenced()const{return fenced;}
  View snapshot()const{if(deckyFirstAdmission){auto admit=std::exchange(deckyFirstAdmission,{});(void)admit();}return state;}
+ bool isEnabled()const{return snapshot().enabled;}
  bool requestPreparationRefresh(unsigned long long,const ymcc::sleeppower::SharedPowerV1* =nullptr){++deckyFirstOffers;if(deckyFirstRequestThrows)throw std::runtime_error("accepted Decky preparation fault");return true;}
  bool requestBindingRefresh(unsigned long long,const ymcc::sleeppower::SharedPowerV1* =nullptr){++deckyFirstBindings;return true;}
  bool requestLaunchAdmissionRefresh(bool=false,std::nullptr_t=nullptr,const ymcc::sleeppower::SharedPowerV1* =nullptr){++deckyFirstAdmissions;return true;}
@@ -193,18 +206,21 @@ static unsigned count(const char* name){return static_cast<unsigned>(std::count_
 static struct {void sharedPowerChanged(const ymcc::sleeppower::SharedPowerV1& power){stage("ui-presentation",power.generation);}}g_gameOverlay;
 static ymcc::sleeppower::CancellationReady g_sgCancellationReady;
 static std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
-static ymcc::sleeppower::KernelCycleObservations fixtureKernelCycles;
+static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;
 static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG at,ULONGLONG* laterEntry){
  const auto latest=(std::max)(g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire),
-     static_cast<ULONGLONG>(fixtureKernelCycles.latest().entry.at));
+     static_cast<ULONGLONG>(g_sgKernelCycles.latest().entry.at));
  if(!at||at>=latest)return false;
  if(laterEntry)*laterEntry=latest;
  return true;
 }
 // These projection cases supply only qualified entries. The Fan physical
 // wake fixture separately runs mixed display/sleep records through the owner.
+static ULONGLONG fixtureQualifiedKernelJournalEntry() noexcept;
+static bool fixtureUseKernelControlJournal=false;
 static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {
- return g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire);
+ return fixtureUseKernelControlJournal ? fixtureQualifiedKernelJournalEntry() :
+    g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire);
 }
 static bool sgKernelControlSuspendEntryCurrent(ULONGLONG generation,ULONGLONG at) noexcept {
  return generation && at && at==sgLatestKernelControlSuspendEntryFileTime();
@@ -213,6 +229,7 @@ static unsigned long long currentPowerGeneration();
 @@READY_RECEIPT@@
 // Inject actual Dispatch ingress between the unmodified reader's scalar samples.
 #define observedSequence sampledSequence
+static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept;
 @@READER@@
 #undef observedSequence
 @@PHASE_NAME@@
@@ -264,7 +281,20 @@ static std::uint64_t fixtureFanIntent=1;
 static void fixtureReplaceFanIntent(){++fixtureFanIntent;}
 static std::atomic<std::uint64_t> g_fanWritePowerRevision{1},g_fanResumeManualOperation{0};
 static auto fixtureFanObservation=std::make_unique<ymcc::fan_wake::Observation>();
-static auto fixtureFanRequests=std::make_unique<ymcc::fan_resume::RequestOwner>();
+struct FixtureFanRequests final : ymcc::fan_resume::RequestOwner {
+ bool traceOffers=false;
+ json offers=json::array();
+ ymcc::fan_resume::RequestTicket offer(std::uint64_t generation,const ymcc::fan_resume::PowerStamp& power,
+   std::uint64_t now,std::uint64_t manual=0,std::uint64_t intent=0,std::uint64_t write=0,bool session=false){
+  const auto ticket=RequestOwner::offer(generation,power,now,manual,intent,write,session);
+  if(traceOffers&&offers.size()<8)offers.push_back({
+   {"fan",generation},{"generation",power.generation},{"serial",power.suspendSerial},{"notification",power.notification},
+   {"publication",power.publication},{"flags",power.flags},{"phase",power.phase},{"tick",now},{"manual",manual},
+   {"intent",intent},{"write",write},{"session",session},{"returnedRequest",ticket.request},{"pendingAfter",pending()}});
+  return ticket;
+ }
+};
+static auto fixtureFanRequests=std::make_unique<FixtureFanRequests>();
 #define g_fanPhysicalWake (*fixtureFanObservation)
 #define g_fanResumeRequestOwner (*fixtureFanRequests)
 static std::vector<ymcc::fan_resume::RequestTicket> fixtureFanStarts;
@@ -275,12 +305,23 @@ static json fixtureColdFanOffReplay;
 [[maybe_unused]] static std::atomic<unsigned long long> g_webviewGeneration{1};
 [[maybe_unused]] static ULONGLONG g_webviewNavigationId=1;
 [[maybe_unused]] static ULONGLONG g_gyroTelemetryDocument=1;
+static bool revokeStartupBeforeOffer=false;
 static bool fanActivityIntentPresent(){
+ if(revokeStartupBeforeOffer&&g_fanResumeManualOperation.load()){
+  revokeStartupBeforeOffer=false;g_sharedPowerRevocations.revoke();
+ }
  if(fixtureFanIngress){if(fixtureFanIngressSkip)--fixtureFanIngressSkip;else{fixtureFanIngress=false;readerIngress=6;}}
  return fixtureFanActive;
 }
-static bool fanResumeActivityRevision(std::uint64_t& value){value=fixtureFanIntent;return fixtureFanActive;}
-static bool fanManualActivityRevision(std::uint64_t& value){value=fixtureFanIntent;return true;}
+static bool revokeBeforeFanOffer=false;
+static bool fanResumeActivityRevision(std::uint64_t& value){
+ if(std::exchange(revokeBeforeFanOffer,false))g_sharedPowerRevocations.revoke();
+ value=fixtureFanIntent;return fixtureFanActive;
+}
+static bool fanManualActivityRevision(std::uint64_t& value){
+ if(std::exchange(revokeBeforeFanOffer,false))g_sharedPowerRevocations.revoke();
+ value=fixtureFanIntent;return true;
+}
 static void fanHostStartResumeTicket(ymcc::fan_resume::RequestTicket);
 // Fan's own fixture exercises the Close worker. This projection fixture has no Host Close port.
 [[maybe_unused]] static void fanHostContinueUnstartedClose(unsigned long long) {}
@@ -295,15 +336,18 @@ static void ipc_emit(const char*,const json&);
 static bool sharedSleepWakeClassified(unsigned long long generation) noexcept;
 @@FAN_RESUME@@
 static std::vector<std::unique_ptr<FanHttpPowerAdmission>> fixtureFanScopes;
+static bool cancelDuringStartup=false,startupWithdrawn=false;
 static void fanHostStartResumeTicket(ymcc::fan_resume::RequestTicket ticket){
  auto power=std::make_unique<FanHttpPowerAdmission>();power->resume=true;
  if(!power->captureCurrent())throw std::runtime_error("Fan starter lacks original Native admission");
  fixtureFanStarts.push_back(ticket);fixtureFanScopes.push_back(std::move(power));
+ if(std::exchange(cancelDuringStartup,false))
+  g_fanPhysicalWake.cancelStartup({},(std::numeric_limits<std::uint64_t>::max)(),startupWithdrawn);
  stage("fan-original-owner",currentPowerGeneration());
 }
 static void fixtureFanReset(){
  fixtureFanRequests->close();fixtureFanScopes.clear();fixtureFanStarts.clear();
- fixtureFanRequests=std::make_unique<ymcc::fan_resume::RequestOwner>();
+ fixtureFanRequests=std::make_unique<FixtureFanRequests>();
  fixtureFanObservation=std::make_unique<ymcc::fan_wake::Observation>();
  g_sgLatestSleepEntryFileTime=0;
  fixtureFanActive=true;fixtureFanIngress=false;fixtureFanIngressSkip=0;fixtureFanReadySignals=0;fixtureFanStartupCloseStarts=0;fixtureFanIntent=1;g_fanWritePowerRevision=1;g_fanResumeManualOperation=0;
@@ -422,11 +466,20 @@ static json radialTouchSourceStatus(){return json::object();}
 struct RadialProjectionPort {
  bool open=false;
  std::string ownerNonce;
+ json frame;
+ bool advanceBeforeUpdate=false, ready=true;
  bool active()const{return open;}
  json create(const std::string& nonce,const json&,const std::string&,int,int){
   open=true;ownerNonce=nonce;stage("radial-create",g_powerGeneration.load());return {{"id",1},{"nonce",nonce}};
  }
  bool dismiss(int id,const std::string& nonce,bool){if(!open)return true;if(id!=1||nonce!=ownerNonce)return false;shutdown();return true;}
+ bool update(int id,const std::string& nonce,const json& value,const std::function<bool()>& admit={},bool* waitingRenderer=nullptr){
+  if(!open||id!=1||nonce!=ownerNonce)return false;
+  if(std::exchange(advanceBeforeUpdate,false))++g_sharedPowerPublicationRevision;
+  if(admit&&!admit())return false;
+  if(admit&&!ready){if(waitingRenderer)*waitingRenderer=true;return false;}
+  frame=value;return true;
+ }
  void shutdown(){open=false;stage("radial-close",g_powerGeneration.load());}
 };
 static RadialProjectionPort g_radialOverlay;
@@ -443,7 +496,23 @@ static bool gamepadSerialTryPostEvent(const std::string& event,const json& args)
  if(!radialMailboxAccept||event!="radial.summon-request")return false;
  radialMailboxData=args;return true;
 }
+static int desktopHides=0,desktopSends=0,desktopReleases=0;
+static bool retireDesktopOnHide=false,retireDesktopOnPartial=false;
+static BOOL fixtureDesktopIsWindow(HWND window){return window==g_hwnd;}
+static void hideWindowAnimated(HWND){++desktopHides;if(retireDesktopOnHide)++g_sharedPowerPublicationRevision;}
+static UINT fixtureDesktopSend(UINT count,INPUT*,int){
+ if(count==2){++desktopReleases;return count;}
+ ++desktopSends;
+ if(retireDesktopOnPartial){++g_sharedPowerPublicationRevision;return 2;}
+ return count;
+}
+namespace ymcc::keyboardEvents { enum class SourceId { ReturnToDesktop }; }
+static void keyboardModifierObserveSelfSend(ymcc::keyboardEvents::SourceId,const INPUT*,UINT,UINT){}
+#define IsWindow fixtureDesktopIsWindow
+#define SendInput fixtureDesktopSend
 @@RADIAL_PUBLIC_POWER@@
+#undef SendInput
+#undef IsWindow
 static void stampRadialRequest(json& args){
  ymcc::sleeppower::SharedPowerV1 power;
  if(!captureSharedPowerLifecycle(power))throw std::runtime_error("fixture missing Ready wheel publication");
@@ -667,6 +736,7 @@ static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
 static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long){} // Device return executes in the feedback owner.
 @@DELIVERY@@
 static void redeliverPowerResumeReady(HWND){} // This scenario has no worker Ready receipt; see the original committed-delivery selector.
+[[maybe_unused]] static void sgProbeMissingKernelWake(unsigned long long,bool,unsigned long long,bool) noexcept {} // Kernel readback runs in the sleep-game fixture.
 @@OWNER_EVENT_REPLAY@@
 #define SetEvent readyFixtureSetEvent
 static constexpr UINT_PTR SG_RESUME_CLASSIFY_TIMER_ID=0x7A71;
@@ -676,11 +746,14 @@ static std::atomic<ULONGLONG> g_sgOriginalPowerButtonWakeFileTime{0};
 static ULONGLONG fixtureKernelNow=0;
 [[maybe_unused]] static ULONGLONG sgNowFileTime(){return fixtureKernelNow;}
 static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept {
- return fixtureKernelCycles.latestCancellationReadyVetoEntryAt();
+ return g_sgKernelCycles.latestCancellationReadyVetoEntryAt();
 }
 @@CANCELLATION_READY_READBACK@@
+static ULONGLONG fixtureQualifiedKernelJournalEntry() noexcept {
+ return g_sgKernelCycles.latestControlSuspendEntryAt();
+}
 static void fixtureRecordKernelEntry(ULONGLONG at,int reason){
- fixtureKernelCycles.record(506,{at,currentPowerGeneration(),reason});
+ g_sgKernelCycles.record(506,{at,currentPowerGeneration(),reason});
 }
 static void fixturePublishRevokingEntry(ULONGLONG at){
  fixtureRecordKernelEntry(at,1);
@@ -704,7 +777,7 @@ static void sgClearUnexpectedWake(const char*,bool,ULONGLONG=0){}
 static void sleepRecoveryAutoInteractiveResume(unsigned long long,ULONG,ULONGLONG){++classificationInteractive;}
 static void sgRecordFact(const char*,const json&){++classificationFacts;stage("classification-record",g_powerGeneration.load());}
 struct SgWorkItem;
-static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem*,bool){++classificationHandlerCalls;stage("classification-handler",g_powerGeneration.load());sgCompleteSharedWakeClassification(g_powerGeneration.load());}
+static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem*,bool,ULONGLONG){++classificationHandlerCalls;stage("classification-handler",g_powerGeneration.load());sgCompleteSharedWakeClassification(g_powerGeneration.load());}
 
 static void sgRevokeResumeEntryObservation(){}
 static void sgSleepTimeoutClassificationComplete(unsigned long long){}
@@ -766,6 +839,8 @@ struct ReadyConsumerScope {
 @@CSS_RESUME@@
 @@DECKY_FIRST_READY@@
 @@DECKY_REPEATED_COMMIT@@
+// The Steam startup settings consumer has its own fixture; this projection has no settings queue.
+[[maybe_unused]] static void steamOverlayStartupIdentityPublished(){}
 @@READY_COMMIT@@
 static bool commitPowerResume(unsigned long long generation,const char* source){
     if(g_powerLifecycle.load()!=PowerLifecycle::Resuming)return commitPowerResume(generation,source,0);
@@ -903,14 +978,14 @@ static void reset(){
  // Independent scenarios can rewind their synthetic kernel clock.
  std::destroy_at(&g_sgCancellationReady);
  std::construct_at(&g_sgCancellationReady);
- fixtureKernelCycles.reset();
+ g_sgKernelCycles.reset();
  g_powerGeneration.fetch_add(10);g_resumeReadyGeneration=g_powerGeneration.load();g_sharedPowerPublicationRevision.fetch_add(10);g_sharedPowerSuspendSerial.fetch_add(10);
  g_sharedPowerProjectionPending=false;g_sleepPowerRedeliveryArmed=false;g_sensorSuspendCallbackActive=false;g_aiFanMockSession.isolated=false;
  g_msiNativeForegroundPowerHold=true;g_msiNativeForegroundResumePending=true;g_msiNativeForegroundPowerTransitionObserved=true;g_msiNativeForegroundLastResumeGeneration=0;
  g_focusIsolationPrepared=false;g_focusIsolationGameOpen=false;g_focusLightProofNotBefore=0;
  g_focusIsolationPowerPeriod={};g_focusSessionPowerPeriod={};g_focusSession={};g_focusSessionSequence=0;focusTimerArmed=false;
  g_focusLightIsolationTicket.store({});g_focusLightFallbackObservation.store({});
- g_radialOverlayPower={};g_radialOverlayPermit.reset();g_radialReadyDocument=1;g_radialOverlay.open=false;g_radialReturning=false;
+ g_radialOverlayPower={};g_radialOverlayPermit.reset();g_radialReadyDocument=1;g_radialOverlay={};g_radialReturning=false;
  calls.clear();inputReadyReceipts.clear();emitted.clear();diagnostics.clear();faultStage.clear();edge.clear();injected=failPost=throwDiagnostic=publishIngressCompletion=refuseAya=false;arms=posts=msiAttempts=readerIngress=ayaAttempts=0;
 }
 static void start(){publishSharedPowerLifecycle("fixture");deliverProjection();}
@@ -1703,7 +1778,9 @@ int main(int argc,char** argv){
   sgPublishSleepEventTime(g_sgLatestSleepEntryFileTime,base+7);
   require(sgRenewCancellationReady(base+5)&&hardwareWriteAllowed(),"display-only 506 does not veto an older Ready renewal");
   fixtureRecordKernelEntry(base+10,1);
-  require(!sgRenewCancellationReady(base+5)&&hardwareWriteAllowed(),"revoking journal entry vetoes renewal before the live callback updates Ready");
+  require(!sgRenewCancellationReady(base+5)&&!hardwareWriteAllowed(),"revoking journal entry vetoes renewal and writes before the live callback updates Ready");
+  require(!productionSharedPowerLifecycleSnapshot().value("hardwareWritesAllowed",true),
+      "public snapshot must also deny writes before the live callback publishes revocation");
   // Mirror both original 506 watermarks for an entry that revokes control.
   fixturePublishRevokingEntry(base+10);
   const auto denied=productionSharedPowerLifecycleSnapshot();
@@ -2243,11 +2320,13 @@ int main(int argc,char** argv){
   g_wakeGameRecoveryStatusWindow=g_hwnd;
   g_children.emplace_back(1,&fixtureIpcChild);
   start();currentReady();
-  const auto powerRevision=g_sharedPowerPublicationRevision.load(),oldTerminal=g_gameWakeRecoveryRevision.load();
+  const auto powerRevision=g_sharedPowerPublicationRevision.load(),oldTerminal=g_gameWakeRecoveryCompletion.revision();
+  const auto wakeGeneration=g_powerGeneration.load(),wakeSerial=g_sharedPowerSuspendSerial.load();
+  const auto wakeBoundary=g_sleepPowerDispatch.observedSleepBoundarySequence();
   const auto sensors=count("sensors"),battery=count("battery"),msi=count("msi"),cursor=count("cursor");
   const auto mainPosts=sharedFactMainPosts,childPosts=sharedFactChildPosts;
   sharedFactRefusals=1;
-  postWakeGameRecoveryStatus();
+  postWakeGameRecoveryStatus(wakeGeneration,wakeBoundary,wakeSerial,90);
   require(productionSharedPowerLifecycleSnapshot().at("gameWakeRecoveryRevision")==oldTerminal+1&&projectionQueue,
       "the settled game observation is immediately readable and queues the common projection");
   deliverProjection();
@@ -2258,11 +2337,65 @@ int main(int argc,char** argv){
       "only the main WebView retries the retained completion fact");
   require(g_sharedPowerPublicationRevision==powerRevision&&count("sensors")==sensors&&count("battery")==battery&&count("msi")==msi&&count("cursor")==cursor,
       "game completion does not advance the power revision or replay dispatched consumers");
-  postWakeGameRecoveryStatus();
+  start();currentReady();
+  require(emitted.back().at("gameWakeRecoveryRevision")==oldTerminal+1,
+      "same wake retains its game completion across a power publication");
+  postWakeGameRecoveryStatus(wakeGeneration,wakeBoundary,wakeSerial,90);
   g_powerLifecycle=PowerLifecycle::Suspending;g_hardwareWriteGate=false;++g_sharedPowerSuspendSerial;
   publishSharedPowerLifecycle("new-suspend");deliverProjection();
-  require(!emitted.back().value("hardwareWritesAllowed",true)&&emitted.back().at("gameWakeRecoveryRevision")==oldTerminal+2,
-      "terminal metadata carries no admission across a newer suspend");
+  require(!emitted.back().value("hardwareWritesAllowed",true)&&emitted.back().at("gameWakeRecoveryRevision")==0&&
+      g_gameWakeRecoveryCompletion.revision()==oldTerminal+2,
+      "a newer suspend hides the completion while delivery bookkeeping stays monotonic");
+  g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;
+  start();currentReady();
+  require(emitted.back().at("gameWakeRecoveryRevision")==0,
+      "new Ready with the same generation and a new suspend serial cannot inherit an undelivered game completion");
+  postWakeGameRecoveryStatus(wakeGeneration,wakeBoundary,wakeSerial,90);
+  deliverProjection();currentReady();
+  require(emitted.back().at("gameWakeRecoveryRevision")==0,
+      "an old batch that completes after new Ready cannot publish to it");
+  postWakeGameRecoveryStatus(wakeGeneration,wakeBoundary,g_sharedPowerSuspendSerial.load(),90);
+  deliverProjection();currentReady();
+  require(emitted.back().at("gameWakeRecoveryRevision")==oldTerminal+4,
+      "a completion owned by the new wake remains deliverable");
+  fixtureUseKernelControlJournal=true;
+  fixtureRecordKernelEntry(100,12);
+  require(productionSharedPowerLifecycleSnapshot().at("gameWakeRecoveryRevision")==oldTerminal+4,
+      "display-only 506 preserves current completion");
+  const auto capturedGameFact=productionSharedPowerLifecycleSnapshot();
+  fixtureRecordKernelEntry(110,1);
+  require(sgLatestKernelControlSuspendEntryFileTime()==110,
+      "the control journal sees the real 506 ahead of the public observation");
+  const auto withdrawal=productionSharedPowerLifecycleSnapshot();
+  require(withdrawal.at("gameWakeRecoveryRevision")==0&&withdrawal.at("gameWakeRecoveryRevokedThrough")==oldTerminal+4,
+      "qualified 506 retires the old completion with an ordering witness before public notification advances");
+  bool superseded=false;
+  std::vector<int> refused;
+  const auto postsBeforeStaleFact=sharedFactMainPosts+sharedFactChildPosts;
+  ipc_emit_shared_power_fact(capturedGameFact,false,superseded,refused,std::nullopt);
+  require(superseded&&sharedFactMainPosts+sharedFactChildPosts==postsBeforeStaleFact,
+      "wire rejects the captured game fact when qualified 506 arrives before delivery");
+  postWakeGameRecoveryStatus(wakeGeneration,wakeBoundary,g_sharedPowerSuspendSerial.load(),110);
+  ipc_emit_shared_power_fact(withdrawal,false,superseded,refused,std::nullopt);
+  require(superseded&&sharedFactMainPosts+sharedFactChildPosts==postsBeforeStaleFact,
+      "wire rejects a queued withdrawal once a newer completion supersedes it");
+  deliverProjection();currentReady();
+  require(emitted.back().at("gameWakeRecoveryRevision")==oldTerminal+5&&
+      !emitted.back().contains("gameWakeRecoveryRevokedThrough"),"the current completion replaces the withdrawal");
+  sharedFactRefusals=3;
+  postWakeGameRecoveryStatus(wakeGeneration,wakeBoundary,g_sharedPowerSuspendSerial.load(),110);
+  deliverProjection();drain();
+  require(sharedFactRefusals==0 && !g_sleepPowerRedeliveryArmed,
+      "the previous game completion used the original bounded retry budget");
+  const auto publicationBeforeWithdrawal=g_sharedPowerPublicationRevision.load();
+  const auto sensorsBeforeWithdrawal=count("sensors");
+  fixtureRecordKernelEntry(120,1);
+  queueSharedPowerPublication(g_hwnd);deliverProjection();drain();
+  require(emitted.back().value("gameWakeRecoveryRevokedThrough",0ull)==oldTerminal+6,
+      "a same-publication withdrawal reaches a receiver after the previous fact exhausted retries");
+  require(g_sharedPowerPublicationRevision==publicationBeforeWithdrawal&&count("sensors")==sensorsBeforeWithdrawal,
+      "withdrawal delivery neither advances the publication nor repeats accepted consumers");
+  fixtureUseKernelControlJournal=false;
   g_wakeGameRecoveryStatusWindow=nullptr;
  });
  run("main-webview-refusal-replays-only-current-read-only-fact",[]{
@@ -3122,6 +3255,50 @@ int main(int argc,char** argv){
   require(radialCloseForPower(request)&&!g_radialOverlay.active(),"fresh settings close dismisses its wheel");
   openFixtureWheel();g_hardwareWriteGate=false;
   require(radialCloseForPower({{"wheelId",1},{"nonce","wheel"}})&&!g_radialOverlay.active(),"identity-only cleanup still dismisses while not admitted");
+ });
+ run("desktop-return-original-publication",[]{
+  json request=json::object();stampRadialRequest(request);
+  auto stale=request;
+  ++g_sharedPowerPublicationRevision;
+  require(!bindDesktopReturnPower(stale)&&!stale.contains("_nativeDesktopReturnPower"),"old click is denied before receiving Native authority");
+  stampRadialRequest(request);
+  json forged={{"_nativeDesktopReturnPower",request}};
+  require(!bindDesktopReturnPower(forged)&&!forged.contains("_nativeDesktopReturnPower"),"caller may not supply private authority");
+  require(bindDesktopReturnPower(request),"fresh click binds its original publication");
+  ++g_sharedPowerPublicationRevision;
+  require(!returnToDesktopForPower(request)&&desktopHides==0&&desktopSends==0,"queued click cannot rebind and has no side effects");
+  stampRadialRequest(request);require(bindDesktopReturnPower(request),"fresh request before hide");
+  retireDesktopOnHide=true;
+  require(!returnToDesktopForPower(request)&&desktopHides==1&&desktopSends==0,"publication changed by hide prevents input injection");
+  retireDesktopOnHide=false;
+  stampRadialRequest(request);require(bindDesktopReturnPower(request),"fresh request before partial input");
+  retireDesktopOnPartial=true;
+  require(!returnToDesktopForPower(request)&&desktopSends==1&&desktopReleases==1,"partial insertion must release owned keys after retirement");
+  retireDesktopOnPartial=false;
+  stampRadialRequest(request);require(bindDesktopReturnPower(request)&&returnToDesktopForPower(request)&&desktopHides==3&&desktopSends==2&&desktopReleases==1,"stable Ready preserves the original hide and input behavior");
+ });
+ run("radial-frame-publication-at-cache-write",[]{
+  openFixtureWheel();
+  json request={{"wheelId",1},{"nonce","wheel"},{"frame",{{"marker",1}}}};
+  stampRadialRequest(request);
+  require(radialFrameForPower(request)==true&&g_radialOverlay.frame.at("marker")==1,"current publication reaches the original wheel cache");
+  request["frame"]["marker"]=2;
+  g_radialOverlay.ready=false;
+  require(radialFrameForPower(request)=="renderer-not-ready"&&g_radialOverlay.frame.at("marker")==1,"renderer-not-ready defers without caching exact data");
+  g_radialOverlay.ready=true;
+  auto partial=request;partial.erase("powerScope");
+  require(radialFrameForPower(partial)==false&&g_radialOverlay.frame.at("marker")==1,"publication alone cannot write the cache");
+  partial=request;partial.erase("powerPublicationRevision");
+  require(radialFrameForPower(partial)==false&&g_radialOverlay.frame.at("marker")==1,"scope alone cannot write the cache");
+  auto other=request;other["nonce"]="other";
+  require(radialFrameForPower(other)==false&&g_radialOverlay.frame.at("marker")==1,"current publication does not own another wheel");
+  g_radialOverlay.advanceBeforeUpdate=true;
+  require(radialFrameForPower(request)==false&&g_radialOverlay.frame.at("marker")==1,"publication advanced after admission cannot mutate the retained frame");
+  require(radialFrameForPower(request)==false&&g_radialOverlay.frame.at("marker")==1,"queued old publication remains expired");
+  stampRadialRequest(request);
+  require(radialFrameForPower(request)==true&&g_radialOverlay.frame.at("marker")==2,"successor publication can update the same wheel");
+  request.erase("powerScope");request.erase("powerPublicationRevision");request["frame"]["marker"]=3;
+  require(radialFrameForPower(request)==true&&g_radialOverlay.frame.at("marker")==3,"ordinary identity-bound frames still use their existing overlay gate");
  });
  run("radial-settings-receipt-and-original-delivery",[]{
   radialMailboxAccept=true;radialMailboxAttempts=0;radialMailboxData=nullptr;
@@ -4042,6 +4219,27 @@ int main(int argc,char** argv){
    if(fixtureFanStarts.size()==2){const auto next=g_fanResumeRequestOwner.snapshot(fixtureFanStarts.back()).value();
     require(next.ticket.request==old.request&&next.deadlineTick==before.deadlineTick&&fixtureFanScopes.back()->current(),"continuation uses current admission and keeps the original request and deadline");}
   };
+  scenario("first-registration-revoked-before-offer",[&]{
+   revokeBeforeFanOffer=true;
+   start();
+   require(!revokeBeforeFanOffer&&fixtureFanStarts.empty()&&fixtureFanReadySignals==0&&g_sleepPowerRedeliveryArmed,
+       "revoked registration must defer without reporting Fan Ready");
+   if(g_sleepPowerRedeliveryArmed)productionTimer();
+   require(fixtureFanStarts.size()==1&&fixtureFanReadySignals==1,"fresh registration completes deferred Fan Ready once");
+  });
+  scenario("manual-registration-revoked-before-offer",[&]{
+   revokeBeforeFanOffer=true;
+   const auto result=fanHostScheduleFanResume(currentFanPowerGeneration(),true,0);
+   require(!revokeBeforeFanOffer&&!result.registered&&!result.manualOperation&&result.awaitingPower&&fixtureFanStarts.empty(),
+       "manual request without a live registration returns no operation receipt");
+  });
+  scenario("previous-registration-revoked-before-offer",[&]{
+   early();
+   revokeBeforeFanOffer=true;
+   const auto result=fanHostScheduleFanResume(currentFanPowerGeneration(),false,0);
+   require(!revokeBeforeFanOffer&&!result.registered&&result.awaitingPower&&fixtureFanStarts.size()==1,
+       "revoked registration cannot borrow a previous registration receipt");
+  });
   scenario("unstable-first-reader-preserves-public-ready",[&]{recoverInterruptedProjection(false,false);});
   scenario("interleaved-ingress-preserves-unattempted-ready-suffix",[&]{recoverInterruptedProjection(true,false);});
   scenario("fan-registration-refusal-does-not-block-public-ready",[&]{
@@ -4149,6 +4347,80 @@ int main(int argc,char** argv){
    const auto next=g_fanResumeRequestOwner.snapshot(fixtureFanStarts.back()).value();
    require(next.ticket.request==old.request&&next.startedTick==before.startedTick&&next.deadlineTick==before.deadlineTick,"already_ready does not refund original budget");
   });
+  for(bool coalesced:{false,true})scenario(coalesced?"same-wake-coalesced-withdrawal":"same-wake-ready-after-withdrawal",[&]{
+   fixtureFanRequests->traceOffers=true;
+   start();
+   require(fixtureFanStarts.size()==1,"initial Ready must register Fan once");
+   const auto firstNotice=fixtureFanReadySignals;
+   if(fixtureFanStarts.size()!=1)return;
+   const auto old=fixtureFanStarts.front();
+   const auto before=g_fanResumeRequestOwner.snapshot(old).value();
+   g_powerLifecycle=PowerLifecycle::Suspending;g_hardwareWriteGate=false;
+   g_sharedPowerRevocations.revoke();g_recoveryPowerBoundary.revoke();
+   publishSharedPowerLifecycle("fixture-retry-pending");if(!coalesced)deliverProjection();
+   require(!fixtureFanScopes.front()->current()&&!g_fanResumeRequestOwner.pending(),"no Fan grant during unconfirmed retry");
+   ++readyFixtureNow;
+   g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;
+   publishSharedPowerLifecycle("fixture-confirmed-cancel");deliverProjection();
+   require(!fixtureFanScopes.front()->current(),"old registration revived at identical Ready");
+   require(firstNotice==1&&fixtureFanReadySignals==firstNotice+1,"replacement Ready did not reach Fan listener");
+   publishSharedPowerLifecycle("fixture-repeat-same-grant");deliverProjection();
+   require(fixtureFanReadySignals==firstNotice+1,"duplicate Ready replayed Fan notification");
+   require(g_fanResumeRequestOwner.pending()==currentFanPowerGeneration(),coalesced?
+    "coalesced withdrawal lost its replacement public grant":"same wake lost its replacement public grant");
+   if(g_fanResumeRequestOwner.pending()!=currentFanPowerGeneration()){
+    FanHttpPowerAdmission probe;probe.resume=true;
+    const auto captured=probe.captureCurrent();
+    const auto stamp=[](const ymcc::fan_resume::PowerStamp& p){
+     return json{{"generation",p.generation},{"suspendSerial",p.suspendSerial},{"notification",p.notification},
+                 {"publication",p.publication},{"phase",p.phase},{"flags",p.flags}};
+    };
+    json detail={{"original",stamp(before.power)},{"currentCaptured",captured},{"pending",g_fanResumeRequestOwner.pending()}};
+    if(captured){
+     const auto observed=fanResumeRequestPowerStamp(probe);
+     detail["observedAfterReplay"]=stamp(observed);
+     detail["sameStamp"]=before.power.same(observed);
+    }
+    detail["offers"]=fixtureFanRequests->offers;
+    detail["coalesced"]=coalesced;
+    detail["deadline"]=before.deadlineTick;
+    std::cerr<<"FAN_GRANT_DIAGNOSTIC "<<detail.dump()<<'\n';
+   }
+   auto stale=before.power;
+   stale.publication=g_sharedPowerPublicationRevision.load();
+   const auto replayStale=[&]{
+    return g_fanResumeRequestOwner.offer(old.generation,stale,readyFixtureNow,before.manualOperation,
+        before.intentRevision,before.writeRevision,before.sessionOnly);
+   };
+   require(!replayStale()&&g_fanResumeRequestOwner.pending()==old.generation,
+       "delayed registration displaced pending replacement");
+   fixtureFanReturnOld();
+   require(fixtureFanStarts.size()==2,coalesced?
+    "coalesced replacement Ready must continue after old IO returns":"replacement Ready must continue after old IO returns");
+   if(fixtureFanStarts.size()!=2)return;
+   const auto next=g_fanResumeRequestOwner.snapshot(fixtureFanStarts.back()).value();
+   require(next.ticket.request==old.request&&next.deadlineTick==before.deadlineTick,"replacement must preserve original request deadline");
+   require(next.power.registrationRevision==g_sharedPowerRevocations.revocationRevision()&&
+       next.power.registrationRevision>before.power.registrationRevision,"stale registration replaced pending grant");
+   require(!replayStale()&&!g_fanResumeRequestOwner.pending(),"old revision queued over active replacement");
+   publishSharedPowerLifecycle("fixture-repeat-ready");deliverProjection();
+   require(!g_fanResumeRequestOwner.pending()&&fixtureFanStarts.size()==2,"repeated Ready replayed replacement grant");
+   const auto returned=g_fanResumeRequestOwner.finishRequest(next.ticket,readyFixtureNow,false);
+   require(!returned,"replacement without a successor must return idle");
+   require(!replayStale(),"stale registration reopened idle request");
+  });
+  scenario("same-wake-uninterrupted-ready-replay",[&]{
+   start();
+   require(fixtureFanStarts.size()==1,"uninterrupted Ready must register Fan once");
+   if(fixtureFanStarts.size()!=1)return;
+   ++readyFixtureNow;
+   publishSharedPowerLifecycle("fixture-uninterrupted-ready");deliverProjection();
+   publishSharedPowerLifecycle("fixture-repeat-same-grant");deliverProjection();
+   require(fixtureFanScopes.front()->current(),"uninterrupted publication invalidated original admission");
+   require(fixtureFanReadySignals==1&&!g_fanResumeRequestOwner.pending(),"unchanged grant queued duplicate work or signal");
+   fixtureFanReturnOld();
+   require(fixtureFanStarts.size()==1&&!g_fanResumeRequestOwner.pending(),"unchanged grant restarted Fan after IO return");
+  });
   scenario("pending-notification-cannot-admit-fan-work",[&]{
    early();const auto receipt=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,++serial);
    g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;publishSharedPowerLifecycle("fan-pending");deliverProjection();
@@ -4237,6 +4509,7 @@ int main(int argc,char** argv){
   scenario("paired-physical-wake-zero-admission-does-not-claim-delivery",[&]{recoverInterruptedFanAdmission(true);});
   for(const auto* mode:{"scoped-fan-deferred-without-global-ready","scoped-fan-deferred-then-off",
       "scoped-fan-deferred-then-new-entry","scoped-fan-persistent-deferral-parks",
+      "scoped-fan-parked-then-off","scoped-fan-parked-then-new-entry",
       "scoped-fan-retry-by-event","scoped-fan-retry-by-window","scoped-fan-all-transports-refuse"})scenario(mode,[&]{
    const std::string_view control=mode;
    const bool eventRetry=control=="scoped-fan-retry-by-event",windowRetry=control=="scoped-fan-retry-by-window";
@@ -4261,7 +4534,8 @@ int main(int argc,char** argv){
        "the boundary correction encounters a second zero-action refusal");
    if(control=="scoped-fan-deferred-then-off")fixtureFanActive=false;
    if(control=="scoped-fan-deferred-then-new-entry")g_sgLatestSleepEntryFileTime=300;
-   if(control=="scoped-fan-persistent-deferral-parks"){fixtureFanIngress=true;fixtureFanIngressSkip=2;}
+   const bool park=control=="scoped-fan-persistent-deferral-parks"||control.starts_with("scoped-fan-parked-");
+   if(park){fixtureFanIngress=true;fixtureFanIngressSkip=2;}
    if(eventRetry){
     const auto wake=g_sleepPowerDispatch.receiptWakeHandle();
     const bool signaled=wake&&WaitForSingleObject(wake,0)==WAIT_OBJECT_0&&g_sleepPowerDispatch.takeProjectionWake();
@@ -4280,6 +4554,20 @@ int main(int argc,char** argv){
        "retry continues only the current active physical Fan wake");
    require(g_sharedPowerPublicationRevision==publication&&!g_hardwareWriteGate&&count("sensors")==0&&
        !projectionQueue&&!g_sleepPowerRedeliveryArmed,"scoped retry does not publish global Ready or leave an active retry");
+   if(park){
+    if(control=="scoped-fan-parked-then-off")fixtureFanActive=false;
+    if(control=="scoped-fan-parked-then-new-entry")g_sgLatestSleepEntryFileTime=300;
+    const auto countExpected=control=="scoped-fan-persistent-deferral-parks"?1u:0u;
+    const auto receipt=g_sleepPowerDispatch.window(PBT_APMRESUMESUSPEND,++serial);
+    g_sleepPowerDispatch.complete(receipt,++serial);
+    for(unsigned i=0;i<2;++i){
+     g_sharedPowerProjectionPending=true;deliverProjection();
+     require(fixtureFanStarts.size()==countExpected&&fixtureFanReadySignals==countExpected,
+         "parked Fan work must resume only once on a current, still enabled wake");
+     require(g_sharedPowerPublicationRevision==publication&&!g_hardwareWriteGate&&count("sensors")==0&&
+         !projectionQueue&&!g_sleepPowerRedeliveryArmed,"late Fan delivery changed global authority or restarted polling");
+    }
+   }
    if(allRefused){
     failProjectionTimer=failProjectionPost=false;
     start();
@@ -4319,7 +4607,7 @@ int main(int argc,char** argv){
        count("sensors")==0&&msiAttempts==0,"Fan-only fallback leaves shared admission and other Ready consumers parked");
   });
 #ifdef YMCC_FIXTURE_FAN_STARTUP_WAKE
-  scenario("startup-fan-wake-close-before-session-only-offer",[&]{
+  const auto startupAfterClose=[&](bool revoke,bool off=false){
    fixtureFanActive=false;g_powerLifecycle=PowerLifecycle::Suspended;g_hardwareWriteGate=false;
    const auto shared=currentPowerGeneration(),entry=100ULL;
    g_sgLatestSleepEntryFileTime=entry;
@@ -4335,13 +4623,30 @@ int main(int argc,char** argv){
    deliverProjection();
    require(fixtureFanStartupCloseStarts==1&&fixtureFanStarts.empty()&&g_fanPhysicalWake.needsClose(physical),"startup waits for the single current Close before offering Host work");
    g_fanPhysicalWake.completeClose(physical);
+   revokeStartupBeforeOffer=revoke;
+   cancelDuringStartup=off;startupWithdrawn=false;
    publishSharedPowerLifecycle("fixture-startup-close-returned");deliverProjection();
+   if(off){
+    require(startupWithdrawn&&!cancelDuringStartup&&fixtureFanStarts.size()==1&&
+        !productionSharedPowerLifecycleSnapshot().value("fanWakeGeneration",0ULL),
+        "OFF during registration withdraws the session without publishing Ready");
+    return;
+   }
+   if(revoke){
+    require(!revokeStartupBeforeOffer&&fixtureFanStarts.empty()&&!productionSharedPowerLifecycleSnapshot().value("fanWakeGeneration",0ULL),
+        "startup cannot publish Ready for a revoked session-only request");
+    if(projectionQueue)deliverProjection();
+    if(g_sleepPowerRedeliveryArmed)productionTimer();
+   }
    const auto ready=productionSharedPowerLifecycleSnapshot();
    require(fixtureFanStarts.size()==1&&fixtureFanStarts.front().generation==physical&&ready.value("fanWakeGeneration",0ULL)==physical,"completed Close admits the current startup Fan session once");
    require(!fixtureFanStarts.empty()&&g_fanResumeRequestOwner.snapshot(fixtureFanStarts.front()).value().sessionOnly,"startup does not restore a previously confirmed curve");
    require(!fanClaimStartupWake(claim).value("ok",true)&&fixtureFanStartupCloseStarts==1,"the consumed offer cannot admit another Close");
    require(currentPowerGeneration()==shared&&g_powerLifecycle.load()==PowerLifecycle::Suspended&&!g_hardwareWriteGate.load()&&count("sensors")==0&&msiAttempts==0,"Fan startup leaves public Ready and other consumers parked");
-  });
+  };
+  scenario("startup-fan-wake-close-before-session-only-offer",[&]{startupAfterClose(false);});
+  scenario("startup-fan-wake-revoked-before-session-only-offer",[&]{startupAfterClose(true);});
+  scenario("startup-fan-wake-off-during-offer",[&]{startupAfterClose(false,true);});
 #endif
   const auto rebindPhysicalWake=[&](bool samePublication){
    const auto physical=privateSleep();

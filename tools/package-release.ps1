@@ -438,6 +438,8 @@ function Test-IsExcludedPowerControlPath([string]$Relative, [bool]$IsDirectory) 
   }
   if ($r -match '(^|\\)(\.git|build|dist|__pycache__|KX\.bak_removed|product-old-files-[^\\]+)(\\|$)') { return $true }
   if ($r -match '^(TPD|intel|ryzenadj|tools|pawnio|OpenSpeedy|RTSS-Overlays)(\\|$)') { return $true }
+  # Per-machine process leases and crash-recovery journals never travel with program files.
+  if ($r -match '^Sleep\\(?:manual-suspended|suspended)(?:\\|$)') { return $true }
   if (Test-YmccMutableSettingsPath -RelativePath $r -Contract $settingsBaselineContract) { return $true }
   if ($IsDirectory) { return $false }
   if ($r -match '\.bak(?:_|$)' -or $r -match '\.(obj|pdb|ilk|log|pid|hb|tmp)$') { return $true }
@@ -1186,6 +1188,45 @@ Assert-HcSlimStagedPolicy (Join-Path $completeStaging 'PowerControl')
 $null = Assert-ExportBuildIdentity -ProjectRoot $ProjectRoot -WorkspaceRoot $WorkspaceRoot
 # Bind the completed input payload, after all host/shared runtime assembly.
 $inputModuleManifest = Write-YmccInputCompatibilityPayload $completeStaging $version
+# Check the actual staged runtime configs, including fast exports that reuse payloads.
+function Assert-YmccHostTieringDisabled {
+  param([string]$PowerRoot, [bool]$IncludeFan)
+  if ($PSVersionTable.PSEdition -ne 'Core') {
+    # Windows PowerShell lacks System.Text.Json. Run the same check in PowerShell 7.
+    $pwsh = (Get-Command pwsh.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $validator = $MyInvocation.MyCommand.ScriptBlock.ToString()
+    $rootLiteral = "'" + $PowerRoot.Replace("'", "''") + "'"
+    $includeFanLiteral = if ($IncludeFan) { '$true' } else { '$false' }
+    $command = "& {$validator} $rootLiteral $includeFanLiteral"
+    $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    & $pwsh -NoProfile -NonInteractive -EncodedCommand $encodedCommand
+    if ($LASTEXITCODE -ne 0) { throw 'Staged YMCC host runtime configuration validation failed.' }
+    return
+  }
+  $configs = @(
+    'feature-assets\virtual-gamepad\YeManInputHost.runtimeconfig.json'
+  )
+  if ($IncludeFan) { $configs += 'fan-host-v2\YeManFanHost.runtimeconfig.json' }
+  foreach ($relative in $configs) {
+    try {
+      $raw = Get-Content -LiteralPath (Join-Path $PowerRoot $relative) -Raw -ErrorAction Stop
+      $document = [System.Text.Json.JsonDocument]::Parse([string]$raw)
+      try {
+        $node = $document.RootElement
+        foreach ($key in 'runtimeOptions','configProperties','System.Runtime.TieredCompilation') {
+          # PowerShell member access ignores case and can unwrap arrays.
+          $fields = @($node.EnumerateObject() | Where-Object { $_.Name -ieq $key })
+          if ($fields.Count -ne 1 -or $fields[0].Name -cne $key) { throw "Expected one exact key: $key" }
+          $node = $fields[0].Value
+        }
+        if ($node.ValueKind -ne [System.Text.Json.JsonValueKind]::False) { throw 'Expected System.Runtime.TieredCompilation=false (boolean)' }
+      } finally { $document.Dispose() }
+    } catch {
+      throw "Invalid YMCC host runtime configuration: $relative : $_"
+    }
+  }
+}
+Assert-YmccHostTieringDisabled (Join-Path $completeStaging 'PowerControl') $includeFanHostInFullTestPackage
 if ($TestExport -and -not $FastRelease) {
   # This marker is hashed into the complete package identity before ZIP assembly.
   $testExportDeclaration = [ordered]@{schemaVersion=1;kind='mainline-local-test-export';formalReleaseAccepted=$false;fixtureValidation='NOT_RUN';skippedReleaseGates=@('Lighting consumer fixtures','Decky Build lifecycle regressions','Decky Package install and rollback regressions');retainedChecks=@('compiled payload identity','HC approved compact baseline','stage and ZIP payload identity','settings baseline');gitPublished=$false}
@@ -1361,6 +1402,7 @@ $releaseVersion = [ordered]@{
   version = $version
   notes = [string]$versionInfo.notes
   sha256 = $packageHash
+  packageBytes = (Get-Item -LiteralPath $packagePath).Length
   publishedAt = (Get-Date -Format 'yyyy-MM-dd')
   buildId = $exportBuildIdentity.buildId
   nativeSha256 = $exportArchiveReceipt.nativeSha256

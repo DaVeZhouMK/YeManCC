@@ -66,6 +66,14 @@ namespace YeMan.Setup {
    // A deferred first-launch migration can still consume this older layout.
    const string legacyPrefix=@"YeManCC\";
    if(path.StartsWith(legacyPrefix,StringComparison.OrdinalIgnoreCase))path=path.Substring(legacyPrefix.Length);
+   // Pause recovery state belongs to this installation, including rollback and maintenance.
+   const string sleep= @"PowerControl\Sleep\";
+   if(path.StartsWith(sleep,StringComparison.OrdinalIgnoreCase)){
+    string local=path.Substring(sleep.Length);
+    if(local.Equals("quickapp_suspended.json",StringComparison.OrdinalIgnoreCase)||
+       local.Equals("manual-suspended",StringComparison.OrdinalIgnoreCase)||local.StartsWith(@"manual-suspended\",StringComparison.OrdinalIgnoreCase)||
+       local.Equals("suspended",StringComparison.OrdinalIgnoreCase)||local.StartsWith(@"suspended\",StringComparison.OrdinalIgnoreCase))return true;
+   }
    return OwnedSettings.IsMatch(path)||(protectContainers&&(path.Equals("PowerControl",StringComparison.OrdinalIgnoreCase)||path.Equals(@"PowerControl\Sleep",StringComparison.OrdinalIgnoreCase)||path.Equals(@"PowerControl\ui-background",StringComparison.OrdinalIgnoreCase)));
   }
   internal static bool IsUserSettingsTarget(string root,string target) {

@@ -4,6 +4,7 @@
 #endif
 #include "screen_touchpads.h"
 #include <iostream>
+#include <thread>
 using namespace ymcc::screenpads;
 static HWND fixtureForeground=nullptr;
 static HWND fixtureGetForeground(){return fixtureForeground;}
@@ -35,7 +36,11 @@ int wmain(int argc,wchar_t** argv){
  const auto before=inputName();const HDESK original=GetThreadDesktop(GetCurrentThreadId());
  const std::wstring name=L"YMCC_TouchpadStack_"+std::to_wstring(GetCurrentProcessId());
  HDESK desk=CreateDesktopW(name.c_str(),nullptr,nullptr,0,DESKTOP_CREATEWINDOW|DESKTOP_READOBJECTS|DESKTOP_WRITEOBJECTS,nullptr);
- if(!desk||!SetThreadDesktop(desk)){std::ofstream(path)<<Json{{"ok",false},{"stage","private-desktop"},{"error",GetLastError()}}.dump(2);if(desk)CloseDesktop(desk);return 4;}
+ if(!desk){std::ofstream(path)<<Json{{"ok",false},{"stage","private-desktop"},{"error",GetLastError()}}.dump(2);return 4;}
+ // Keep the original thread on its own desktop. Window teardown and any
+ // thread-owned helper windows must finish before the private desktop closes.
+ std::thread worker([&]{
+ if(!SetThreadDesktop(desk)){check("attached-private-desktop",false);return;}
  HWND host=nullptr;unsigned long long uploadsAtStart=0,outlineAtStart=0,cursorAtStart=0,raisesAtStart=0;
  try{
   instance=GetModuleHandleW(nullptr);dryRun=true;
@@ -53,6 +58,10 @@ int wmain(int argc,wchar_t** argv){
   syncContactVisuals(0,false);
   cursorTracking=true;cursorDeckOnlyTracking=true;
   CURSORINFO ci{sizeof(ci),CURSOR_SUPPRESSED,LoadCursorW(nullptr,IDC_ARROW),{300,250}};cursorSyncInfo(ci,1000,false);drain();
+  check("deck-only-tracking-has-no-mouse-cursor",!cursorWindow&&!cursorVisible);
+  core.config.left=Mode::Mouse;
+  cursorDeckOnlyTracking=false;cursorTracking=true;
+  cursorSyncInfo(ci,1000,false);drain();
   check("initial-feedback-stack-ordered",above(contactVisuals[0].window,outlines[0])&&above(cursorWindow,contactVisuals[0].window));
   check("initial-visual-layers-inert",ymcc::screeninput::displayInert(outlines[0])&&ymcc::screeninput::displayInert(contactVisuals[0].window)&&ymcc::screeninput::displayInert(cursorWindow));
   snapshots.push_back({{"stage","initial"},{"order",order()}});
@@ -114,7 +123,9 @@ int wmain(int argc,wchar_t** argv){
  if(fixtureForeground)DestroyWindow(fixtureForeground);fixtureForeground=nullptr;
  if(outlines[0])DestroyWindow(outlines[0]);outlines[0]=nullptr;outlineUploads={};for(auto& image:outlineBitmaps)image.reset();for(auto& pair:outlineFrames)for(auto& frame:pair)frame.reset();
  if(windows[0])DestroyWindow(windows[0]);windows[0]=nullptr;if(host)DestroyWindow(host);owner=nullptr;initialized=false;drain();
- check("restored-original-thread-desktop",SetThreadDesktop(original)!=FALSE);check("closed-private-desktop",CloseDesktop(desk)!=FALSE);
+ });
+ worker.join();
+ check("original-thread-desktop-unchanged",original&&GetThreadDesktop(GetCurrentThreadId())==original);check("closed-private-desktop",CloseDesktop(desk)!=FALSE);
  check("input-desktop-never-switched",!before.empty()&&before==inputName());
  Json result={{"ok",ok},{"cases",cases},{"snapshots",snapshots},{"scope","Native private-desktop z-order; substituted foreground adapter; no Steam or scanout proof"},
  {"hiddenDesktop",true},{"inputDesktopUnchanged",before==inputName()},{"systemInputInjected",false},{"systemCursorManipulated",false},{"visibleDesktopSwitched",false},{"productDeployed",false},{"fieldFlickerVerified",false}};

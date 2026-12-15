@@ -53,12 +53,10 @@ inline std::optional<MenuGestureWire> menuGestureWire(std::uint64_t edgeFileTime
 // The existing action worker can yield once before its only dispatch. Leave
 // time for the original transport and recheck the same scope after the pause.
 template<class Current,class Pause>
-inline bool awaitMenuPublication(bool pending,std::uint64_t now,std::uint64_t edge,
-    std::uint64_t gestureLimit,Current&& current,Pause&& pause) {
+inline bool awaitMenuPublication(std::uint64_t remainingMs,Current&& current,Pause&& pause) {
     if(!current())return false;
     constexpr std::uint32_t delayMs=100,dispatchReserveMs=350;
-    if(!pending||now<edge||gestureLimit<delayMs+dispatchReserveMs||
-       now-edge>gestureLimit-delayMs-dispatchReserveMs)return true;
+    if(remainingMs<delayMs+dispatchReserveMs)return true;
     pause(delayMs);
     return current();
 }

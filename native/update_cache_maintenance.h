@@ -6,6 +6,15 @@
 #include <vector>
 #include <cstdint>
 namespace ymcc::update_download {
+// A reader may share reads but deny rename. Check before retiring its paired
+// bytes. This is only a routing hint; the actual atomic write still has to pass.
+inline bool metadataReplaceBusy(const std::wstring& path) noexcept {
+    const auto file=CreateFileW(path.c_str(),DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(file!=INVALID_HANDLE_VALUE){CloseHandle(file);return false;}
+    const auto error=GetLastError();
+    return error==ERROR_SHARING_VIOLATION || error==ERROR_LOCK_VIOLATION;
+}
 struct CacheClearResult { uint64_t bytes=0; std::vector<std::string> errors; bool interrupted=false; };
 // Fixed leaf names only. Never recurse or consume page-supplied paths; install
 // staging/rollback/journal and user policy are outside this operation.
@@ -31,7 +40,8 @@ inline CacheClearResult clearPackageCache(const std::filesystem::path& root,cons
         (directoryInfo.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
         result.errors.push_back("Refusing changed or linked update cache directory"); return result;
     }
-    for(const auto* name:{L"package.zip",L"package.zip.part",L"package.zip.part.json"}) {
+    for(const auto* name:{L"package.zip",L"package.zip.part",L"package.zip.part.json",
+                          L"package.zip.recovery.part",L"package.zip.recovery.part.json"}) {
         if(expired()){result.interrupted=true;break;}
         const auto path=root/name; const auto attr=GetFileAttributesW(path.c_str());
         if(attr==INVALID_FILE_ATTRIBUTES) {

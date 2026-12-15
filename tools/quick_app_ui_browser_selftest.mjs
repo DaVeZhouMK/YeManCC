@@ -13,9 +13,9 @@ const { build } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const flags=process.argv.slice(2);assert(flags.length<=1&&flags.every(v=>v==='--build-only'||v==='--scale-only'),'unknown QuickApp browser selection');
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
 const { chromium } = flags.includes('--build-only') ? {chromium:null} : createRequire(path.join(runtime, '_quick-app-ui-selftest.cjs'))('playwright');
-const out = process.env.YMCC_UI_BROWSER_OUT || path.resolve(root, '../../Build/Validation/quick-app-ui-20261006');
-fs.mkdirSync(out, { recursive: true });
 const sourceHashes={};
 const pinSource=(file,bytes)=>{const key=path.relative(root,file).replaceAll('\\','/'),value=createHash('sha256').update(bytes).digest('hex');if(sourceHashes[key])assert.equal(sourceHashes[key],value,'source changed during QuickApp build: '+key);sourceHashes[key]=value;};
 pinSource(fileURLToPath(import.meta.url),fs.readFileSync(fileURLToPath(import.meta.url)));
@@ -38,7 +38,7 @@ const mocks = {
       optiscalerAnalyze=async()=>({}),optiConsoleInstalled=async()=>false,openOptiConsole=async()=>{};
   `,
   '@/bridge/gamedetect': `import {ref} from 'vue';export const detectedGameName=ref('');export async function detectGame(){return null};export async function refreshGameStatus(){return null};export const isCurrentGameTarget=()=>false;export function subscribeGameStatus(cb){cb(null);return ()=>{}}`,
-  '@/bridge/speedhack': `export const SPEED_PRESETS=[1,1.5,2,3,5,10];export const applyGameSpeed=async()=>{},clearGameSpeed=async()=>{},isMinecraftTarget=()=>false`,
+  '@/bridge/speedhack': `export const SPEED_PRESETS=[1,1.5,2,3,5,10];export const captureSpeedActionAdmission=()=>null,applyGameSpeed=async()=>{},clearGameSpeed=async()=>{},isMinecraftTarget=()=>false`,
   '@/bridge/gameproc': `export const closeGame=async()=>{},waitForProcessExit=async()=>{}`,
   '@/bridge/quickActionLock': `export function tryAcquireQuickAction(){return {release(){}}}`,
   '@/bridge/api': `
@@ -127,7 +127,7 @@ const js = bundle.outputFiles[0].text;
 const tokenBytes=fs.readFileSync(path.join(root,'src/styles/tokens.css'));pinSource(path.join(root,'src/styles/tokens.css'),tokenBytes);
 const css = tokenBytes.toString('utf8') + '\n' + styles.join('\n');
 const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Quick app UI isolated validation</title><style>${css}\nbody{margin:0;background:var(--bg-solid);padding:16px;font-family:system-ui,sans-serif;}#app{max-width:760px;margin:0 auto}.card{padding:16px;margin-bottom:16px;border:1px solid var(--border);border-radius:var(--radius-card);background:var(--bg-panel)}</style><main id="app"></main><script src="/fixture.js"></script></html>`;
-if(flags.includes('--build-only')){const report={status:'QUICKAPP_REAL_COMPONENT_BUNDLE_BUILT',sourceHashes,actualBridgeSlice:true,bundleInputs:bundle.metafile.inputs,browserExecuted:false,realSteamActions:0,defaultBrowserGroupExecuted:false};fs.writeFileSync(path.join(out,'build-only.json'),JSON.stringify(report,null,2),{flag:'wx'});console.log(JSON.stringify(report));process.exit(0);}
+if(flags.includes('--build-only')){const report={status:'QUICKAPP_REAL_COMPONENT_BUNDLE_BUILT',sourceHashes,actualBridgeSlice:true,bundleInputs:bundle.metafile.inputs,browserExecuted:false,realSteamActions:0,defaultBrowserGroupExecuted:false};fs.writeFileSync(path.join(out,'build-only.json'),JSON.stringify(report,null,2),{flag:'wx'});console.log(JSON.stringify(report));return;}
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', request.url === '/fixture.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');
   response.end(request.url === '/fixture.js' ? js : html);
@@ -825,6 +825,7 @@ try {
   if (browser) await browser.close();
   await new Promise(resolve => server.close(resolve));
 }
+});
 
 
 

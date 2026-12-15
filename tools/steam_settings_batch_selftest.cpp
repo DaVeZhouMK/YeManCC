@@ -579,6 +579,7 @@ static json g_sofReceipt={{"via","none"}};
 static std::string W2U(const std::wstring& value){return std::string(value.begin(),value.end());}
 static unsigned registryReads=0,privateConfigReads=0,sharedConfigReads=0,presenceReads=0;
 static std::function<void()> beforeSectionPrepareHook;
+static std::function<void()> beforeSectionCommitHook;
 static std::function<void()> writeGateHook,presenceHook,sharedConfigHook;
 static unsigned writeGateRepeats=1;
 static bool sofRegDWORD(HKEY,const wchar_t*,const wchar_t* name,DWORD* value){++registryReads;*value=std::wstring(name)==L"ActiveUser"?static_cast<DWORD>(std::stoul(account.empty()?"0":account)):activePid;return true;}
@@ -645,10 +646,11 @@ static bool sgWriteFileAtomic(const std::wstring& file,const std::string& text){
 static json ymSettingsRead(){return prefs;}
 static json ymSettingsSection(const char* name){const auto it=prefs.find(name);return it!=prefs.end()&&it->is_object()?*it:json::object();}
 static json ymSettingsField(const char* name,const char* field){return ymSettingsSection(name).value(field,json());}
-static bool ymSettingsWriteSection(const char* name,const json& value,const std::function<bool(json&,json&)>& prepare={},const std::function<bool()>& current={}){json prepared=value;if((prepare||current)&&beforeSectionPrepareHook){auto hook=std::move(beforeSectionPrepareHook);beforeSectionPrepareHook={};hook();}if((prepare&&!prepare(prepared,prefs))||(current&&!current()))return false;++storeWrites;if(!storeOk)return false;storePreimages.push_back(prefs);prefs[name]=prepared;if(storeHook)storeHook(name,prepared);return true;}
+static bool ymSettingsWriteSection(const char* name,const json& value,const std::function<bool(json&,json&)>& prepare={},const std::function<bool()>& current={}){json prepared=value;if((prepare||current)&&beforeSectionPrepareHook){auto hook=std::move(beforeSectionPrepareHook);beforeSectionPrepareHook={};hook();}if(prepare&&!prepare(prepared,prefs))return false;if(beforeSectionCommitHook){auto hook=std::move(beforeSectionCommitHook);beforeSectionCommitHook={};hook();}if(current&&!current())return false;++storeWrites;if(!storeOk)return false;storePreimages.push_back(prefs);prefs[name]=prepared;if(storeHook)storeHook(name,prepared);return true;}
 static bool ymSettingsPatchSection(const char* name,const json& value){auto merged=ymSettingsSection(name);merged.update(value);return ymSettingsWriteSection(name,merged);}
 static void ipc_emit(const char* name,const json& value){if(std::string(name)=="steam.settings.updated")monitorEvents.push_back(value);}
-static void appendNativeLifecycleLog(const char*,const json&){}
+static unsigned startupResultLogs=0;
+static void appendNativeLifecycleLog(const char* source,const json&){if(std::string_view(source)=="steam-overlay-startup")++startupResultLogs;}
 static bool poolSubmit(std::function<void()> job){if(!poolOk)return false;jobs.push_back(std::move(job));return true;}
 static json steamOverlayFixStateLocked(){return ymcc::sleepprefs::retiredOverlayReply();}
 static json steamOverlayFixGet(){return steamOverlayFixStateLocked();}
@@ -680,7 +682,7 @@ static json steamLiveRequest(DWORD user,json request,const std::function<bool()>
 static bool steamLiveCanDefer(const json& result){return !result.value("mutated",false)&&(result.value("reason",std::string())=="live-debug-unavailable"||result.value("reason",std::string())=="steam-session-starting");}
 static void sdmApplyLocked(){if(g_sdmEventPending.exchange(false)){++mouseWrites;order.push_back("mouse-layout");}}
 static json sdmStateLocked(bool=false){return {{"ok",true},{"pending",g_sdmEventPending.load()}};}
-static json steamDeckMouseGet(){return sdmStateLocked();}
+static json steamDeckMouseGet(const std::function<bool()>& = {}){return sdmStateLocked();}
 static void steamSettingsQueue(const char*,bool=false);
 // Default settings tests never request module preparation; fail if the leaf is reached.
 static const char* nativeSteamPrepareSessionModuleProfile() noexcept { std::terminate(); }
@@ -700,6 +702,7 @@ static bool steamMonitorWriteFile(const std::wstring& file,const std::string& te
 static void check(bool condition,const char* text){if(!condition)throw std::runtime_error(text);++passed;std::cout<<"PASS "<<text<<'\n';}
 static void flush(){while(!jobs.empty()){auto next=std::move(jobs);jobs.clear();for(auto& job:next)job();}}
 static void reset(){
+    beforeSectionPrepareHook={};beforeSectionCommitHook={};startupResultLogs=0;
     ++monitorPowerEpoch;monitorPowerReady=true;g_steamMonitorPendingCurrent={};g_steamMonitorPendingDocument=nullptr;
     prefs=json::object();jobs.clear();order.clear();liveHook={};liveGetHook={};copyHook={};writeHook={};storeHook={};readFault=false;getPatch=json::object();storePreimages.clear();monitorEvents.clear();overrideGet=overrideSet=throwGet=throwSet=false;replyOverride=nullptr;activePid=777;running=false;writeOk=copyOk=poolOk=storeOk=true;
     account="42";path=LR"(R:\memory-only\42\config\localconfig.vdf)";liveMode=liveSetMode="ok";
@@ -719,6 +722,28 @@ static void reset(){
 }
 static int startupOverlayCases(){
     const auto enable=[] {prefs["startupDesired"]={{"steamOverlayOnBoot",true},{"fanControl",true},{"unrelated","KEEP"}};disk=ymcc::steamsettings::patch(disk,json::object(),0);};
+    const auto retire=[] {++monitorPowerEpoch;monitorPowerReady=false;};
+    const auto ready=[] {monitorPowerReady=true;steamOverlayStartupIdentityPublished();};
+    reset();enable();retire();steamOverlayStartupInitialize();
+    check(g_steamOverlayStartupPending&&jobs.empty()&&storeWrites==0&&writes==0,"startup without Ready waits without queueing, claiming or writing");
+    ready();ready();flush();ready();flush();
+    check(!g_steamOverlayStartupPending&&writes==1&&storeWrites==2,"Ready publications coalesce and claim the unspent startup opportunity once");
+    reset();enable();beforeSectionPrepareHook=retire;steamOverlayStartupInitialize();flush();
+    check(g_steamOverlayStartupPending&&storeWrites==0&&writes==0,"retirement before claim preparation leaves the opportunity unspent");
+    ready();flush();check(writes==1&&storeWrites==2,"next Ready consumes the opportunity skipped before preparation");
+    reset();enable();beforeSectionCommitHook=[&] {retire();ready();};steamOverlayStartupInitialize();
+    check(jobs.size()==1,"initial Ready queues the existing Steam worker");
+    {auto old=std::move(jobs.front());jobs.clear();old();}
+    check(g_steamOverlayStartupPending&&storeWrites==0&&writes==0&&jobs.size()==1,"Ready before old worker release queues a followup without persisting its stale prepared claim");
+    flush();check(!g_steamOverlayStartupPending&&storeWrites==2&&writes==1,"followup consumes the once-per-boot opportunity in the new Ready generation");
+    reset();enable();storeHook=[&](auto, const auto&) {retire();};steamOverlayStartupInitialize();flush();ready();flush();
+    check(!g_steamOverlayStartupPending&&storeWrites==1&&writes==0&&backups==0&&startupResultLogs==0,"retirement after durable claim prevents file work and replay");
+    reset();enable();copyHook=retire;steamOverlayStartupInitialize();flush();ready();flush();steamOverlayStartupBeforeSteam();
+    check(backups==1&&writes==0&&storeWrites==1&&startupResultLogs==0,"retirement during backup blocks commit, receipt and prelaunch replay");
+    reset();enable();running=true;liveHook=[&] {retire();ready();};steamOverlayStartupInitialize();flush();
+    check(liveSetCalls==1&&liveGetCalls==0&&writes==0&&storeWrites==1&&startupResultLogs==0,"Live SET crossing retirement cannot dispatch GET, publish a receipt or replay on Ready");
+    reset();enable();storeHook=[&](auto, const auto&) {beforeSectionCommitHook=retire;};steamOverlayStartupInitialize();flush();ready();flush();
+    check(writes==1&&storeWrites==1&&!g_steamOverlayStartupPending&&startupResultLogs==0,"retirement at final receipt commit cannot log success or replay a completed write");
     reset();disk=ymcc::steamsettings::patch(disk,json::object(),0);steamOverlayStartupAttempt(false);check(writes==1&&liveCalls==0&&prefs["startupDesired"]["steamOverlayStartupResult"]["ok"]==true,"absent startup configuration defaults ON and enables Steam once");
     reset();prefs["startupDesired"]={{"fanControl",true}};disk=ymcc::steamsettings::patch(disk,json::object(),0);steamOverlayStartupAttempt(false);check(writes==1&&prefs["startupDesired"]["fanControl"]==true,"missing overlay field in existing startup settings defaults ON without changing fan preference");
     reset();prefs["startupDesired"]="broken";steamOverlayStartupAttempt(false);check(writes==0&&storeWrites==0,"malformed startup section is not treated as missing configuration");

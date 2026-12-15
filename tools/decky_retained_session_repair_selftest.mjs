@@ -77,7 +77,7 @@ export async function retainedSessionRepairTests(root,out,options={}){
  fs.writeFileSync(path.join(out,'actual-main-stable-mode-callback.json'),JSON.stringify({path:'native/main.cpp',sha256:sha(Buffer.from(productionStableModeCallback)),source:productionStableModeCallback},null,2)+'\n');
  const extractManualReceiptCallback=()=>{
   const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8').replace(/\r\n/g,'\n');
-  const start='[](const auto& session,const json& mode,unsigned long long power,unsigned long long manualEpoch){';
+  const start='[manualPower](const auto& session,const json& mode,unsigned long long power,unsigned long long manualEpoch){';
   const a=main.indexOf(start),b=main.indexOf('\n        },',a);
   assert(a>=0&&b>a&&main.indexOf(start,a+1)<0,'Actual manual provenance callback moved');return main.slice(a,b+'\n        }'.length);
  };
@@ -250,7 +250,9 @@ static bool ymSettingsPreserveMainBeforeWrite(const std::string& raw){fixtureSet
 static bool sgWriteFileAtomic(const std::wstring& path,const std::string& raw){++fixtureWrites;if(fixtureWrites==fixtureFailWrite)return false;fixtureSettings[path]=raw;return true;}
 ${compiledLifecycleWriter}
 static ymcc::deckyupdate::ManualBaseline g_deckyManualBaseline;
-static const auto actualMainManualReceiptCallback=${productionManualReceiptCallback};
+static const auto actualMainManualReceiptCallback=[](const std::function<bool()>& manualPower){
+ return ${productionManualReceiptCallback};
+}({});
 // Test-only image path under this executable's owned evidence directory. The
 // backend control is created suspended and never executes any instruction.
 static std::wstring fixtureBackendRoot(){wchar_t image[32768]{};const auto length=GetModuleFileNameW(nullptr,image,32768);if(!length||length>=32768)throw std::runtime_error("fixture backend path");return (fspath::path(std::wstring(image,length)).parent_path()/L"native-backend-proof").wstring();}
@@ -428,6 +430,15 @@ static Json fixtureLifecycleDispatch(const ymcc::steamsession::Session& steam,bo
  if(beforeReply)beforeReply();currentAfterReply=current();if(responseOverride.is_object())return responseOverride;return {{"ok",true},{"mutated",false},{"ledger",ledger}};
 }
 ${compiledLifecycleService}
+// This fixture owns snapshot replies only. Never grant HUD or wallpaper writes.
+static std::function<bool()> monitorHudStartupCheck(const json& args,bool hud){
+ if(hud||args.contains("bootContext")||args.contains("powerScope"))return []{return false;};
+ return {};
+}
+struct PowerPolicyWriteScope {
+ explicit PowerPolicyWriteScope(const json&){}
+ bool current()const{return false;}
+};
 static const auto actualNativeMirrorReply=${compiledNativeMirrorReply};
 static void actualManagedObserverGuard(){
 ${productionManagedObserverGuard}
@@ -2024,9 +2035,12 @@ ${exitLeaf}
    ymcc::steamui::ModeObserver observer;
    HANDLE initial=CreateEventW(nullptr,TRUE,FALSE,nullptr),entered=CreateEventW(nullptr,TRUE,FALSE,nullptr),release=CreateEventW(nullptr,TRUE,FALSE,nullptr),settled=CreateEventW(nullptr,FALSE,FALSE,nullptr);
    need(initial&&entered&&release&&settled,"shared mode test events unavailable");
+   std::atomic<unsigned> socketPhase{0};
    struct Stop{ymcc::steamui::ModeObserver& owner;HANDLE first,entered,release,settled;~Stop(){SetEvent(release);owner.shutdown();f::g_steamModeObserver.actual=nullptr;CloseHandle(first);CloseHandle(entered);CloseHandle(release);CloseHandle(settled);}}stop{observer,initial,entered,release,settled};
    std::atomic<unsigned> reads{0},stable{0};ymcc::steamui::ModeObserverConfig config;config.debounceMs=1;config.minimumGapMs=1;config.failureGapMs=30;
-   config.read=[&](const auto&){const auto n=++reads;if(n==2){SetEvent(entered);WaitForSingleObject(release,1500);}auto proof=full;if(early==2&&n==1){proof["deckyAccountWatchAvailable"]=false;proof.erase("observedAccount");}return proof;};
+   config.read=[&](const auto&){const auto n=++reads;if(n==2){SetEvent(entered);WaitForSingleObject(release,1500);}auto proof=full;if(early==2&&n==1){proof["deckyAccountWatchAvailable"]=false;proof.erase("observedAccount");}
+    if(const auto phase=socketPhase.load()){proof["deckyBackendConnected"]=false;proof["deckyBackendState"]=phase==1?"socket-connecting":"socket-closed";}
+    return proof;};
    config.changed=[&](const auto&,const Json&){SetEvent(initial);};
    config.stableBigPicture=[&](const auto& observed){f::actualStableModeCallback(observed);++stable;SetEvent(settled);};
    f::g_steamModeObserver.actual=&observer;
@@ -2045,6 +2059,53 @@ ${exitLeaf}
    f::deckySidebarServiceManagedLifecycle();need(f::dispatches==1,"fresh shared proof did not finish original native confirmation without another ready snapshot");
    for(unsigned n=0;n<16;++n){need(observer.requestRefresh(selected)&&WaitForSingleObject(settled,1500)==WAIT_OBJECT_0,"stable shared read did not finish");}
    need(f::g_deckySidebarRuntime.connectionWakes==((early==0||early==3)?2u:1u)&&f::dispatches==1,"healthy unchanged mode events created extra native confirmation demand");
+   if(early==0){
+    const auto before=f::g_deckySidebarRuntime.connectionWakes.load();
+    std::atomic<unsigned> serviceCalls{0},closedReads{0},preflights{0};
+    HANDLE parked=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    need(parked!=nullptr,"socket owner event unavailable");
+    ymcc::deckysidebar::Runtime owner;
+    struct StopSocketOwner{
+     ymcc::deckysidebar::Runtime& runtime;HANDLE parked,release;
+     ~StopSocketOwner(){SetEvent(release);runtime.setEnabled(false);f::g_deckySidebarRuntime.ownerWake={};CloseHandle(parked);}
+    } stopSocket{owner,parked,release};
+    ymcc::deckysidebar::Config cfg;cfg.executable=L"NEVER-LAUNCH.exe";cfg.home=L"NEVER-WRITE";
+    cfg.preflight=[&]{++preflights;return std::string("test-no-launch");};
+    cfg.launchAdmission=[]{return ymcc::deckysidebar::LaunchAdmission{false,"decky-context-already-loaded",false};};
+    cfg.connectionRecovery=[&]{
+     ++serviceCalls;
+     const auto current=observer.snapshot(selected);
+     if(current.value("deckyBackendState",std::string{})=="socket-closed"&&!current.value("deckyBackendConnected",true)){
+      if(++closedReads==2){SetEvent(entered);WaitForSingleObject(release,5000);}
+     }
+    };
+    cfg.connectionRecoveryTimeout=[&]{if(closedReads!=2)SetEvent(parked);return INFINITE;};
+    owner.initialize(std::move(cfg));owner.observeSteam(1);
+    need(owner.setEnabled(true)&&WaitForSingleObject(parked,1500)==WAIT_OBJECT_0&&serviceCalls==1,"socket owner did not park");
+    f::g_deckySidebarRuntime.ownerWake=[&]{return owner.requestConnectionCheck();};
+    for(unsigned i=0;i<16;++i)need(observer.requestRefresh(selected)&&WaitForSingleObject(settled,1500)==WAIT_OBJECT_0,"healthy socket control did not settle");
+    need(serviceCalls==1&&closedReads==0,"stable modes woke parked owner");
+    ResetEvent(initial);socketPhase=1;
+    need(observer.requestRefresh(selected)&&WaitForSingleObject(initial,1500)==WAIT_OBJECT_0,"connecting state not published");
+    const auto priorStable=stable.load();
+    socketPhase=2;
+    need(observer.requestRefresh(selected)&&WaitForSingleObject(settled,1500)==WAIT_OBJECT_0&&stable==priorStable+1,"closed socket not observed through stable mode");
+    need(f::g_deckySidebarRuntime.connectionWakes==before+1&&f::dispatches==1,"closed socket did not request exactly one health check");
+    need(WaitForSingleObject(parked,1500)==WAIT_OBJECT_0&&serviceCalls==2&&closedReads==1&&preflights==0,"Runtime did not consume the closed socket once");
+    // The initial shared read has retired. Reuse its gates to hold a health check
+    // while a burst of stable socket publications reaches the Runtime.
+    ResetEvent(entered);ResetEvent(release);
+    need(observer.requestRefresh(selected)&&WaitForSingleObject(settled,1500)==WAIT_OBJECT_0&&
+         WaitForSingleObject(entered,1500)==WAIT_OBJECT_0,"second socket check not held");
+    for(unsigned i=0;i<16;++i)need(observer.requestRefresh(selected)&&WaitForSingleObject(settled,1500)==WAIT_OBJECT_0,"socket burst not published");
+    need(f::g_deckySidebarRuntime.connectionWakes==before+18&&serviceCalls==3,"socket burst did not reach held owner");
+    SetEvent(release);
+    need(WaitForSingleObject(parked,1500)==WAIT_OBJECT_0&&closedReads==3&&serviceCalls==4&&preflights==0&&f::dispatches==1,"socket burst did not coalesce to one follow-up");
+    owner.setEnabled(false);
+    need(!owner.requestConnectionCheck(),"disabled Runtime accepted socket check");
+    need(serviceCalls==4,"extra socket checks at shutdown");
+    workerResults.push_back({{"kind","stable-socket-owner"},{"stableControls",16},{"burst",16},{"serviceCalls",serviceCalls.load()},{"closedReads",closedReads.load()},{"preflights",preflights.load()}});
+   }
   }
   // Initial proof is observational RAM state only. Repeated ready receipts
   // cannot spend IO, wake the owner or move it to another known identity.

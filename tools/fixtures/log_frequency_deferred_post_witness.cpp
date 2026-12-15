@@ -28,6 +28,12 @@ void operator delete[](void* p,std::size_t) noexcept {std::free(p);}
 static std::uint64_t fixtureTick=100;
 static ULONGLONG witnessFixtureTick() noexcept{return fixtureTick;}
 static DWORD witnessFixturePid() noexcept{return 77;}
+namespace ymcc::sleepfactlog {
+struct FixtureIdentity {DWORD pid;};
+static FixtureIdentity writerIdentity() noexcept{return {witnessFixturePid()};}
+static json writerCreation100nsJson(){return "700";}
+}
+// ACTUAL_DOMAIN_WRITER_IDENTITY
 static void witnessFixtureTime(LPSYSTEMTIME time) noexcept{*time={2026,11,1,16,12,34,56,789};}
 static std::string nativeLifecycleTimestamp(){return "fixed-producer-time";}
 static const std::string* inputHostCriticalDiagnosticReplayTime() noexcept;
@@ -93,6 +99,7 @@ static void freshOwner() {
 #ifndef YMCC_WITNESS_OLD
     // Private fixture phase reset only, after all owned callbacks are disposed.
     // Production has no reset/restart operation for this witness storage.
+    for(auto& reason:rejectedByKind)for(auto& count:reason)count.store(0);
     for(auto& slot:postWitnesses){slot.state.store(0);slot.kind=0;slot.prefixBytes=0;slot.nameBytes=0;slot.truncated=false;slot.sanitized=false;}
 #endif
     unavailable.store(0);preparationFailed.store(0);sinks=json::array();submitCalls=0;submitMode=SubmitMode::Hold;fixtureTick=100;
@@ -205,7 +212,8 @@ int wmain(int argc,wchar_t** argv) {
         for(const auto& row:e["postRejectionWitnesses"]["rows"])empty=empty && row["state"]=="empty" && row.size()==2;
 #endif
         check(e["offered"]==4 && e["accepted"]==4 && e["sinkReturned"]==4 && submitCalls==1 && sinks.size()==4
-            && sinks[0]["time"]=="original-time" && sinks[2]["detail"]["writerPid"]==77 && empty
+            && sinks[0]["time"]=="original-time" && sinks[2]["detail"]["writerPid"]==77
+            && sinks[2]["detail"]["writerProcessCreation100ns"]=="700" && sinks[2]["detail"]["writerEnvelopeSchema"]==1 && empty
             && inputHostCriticalDiagnosticReplayTime()==nullptr && inputHostCriticalDiagnosticReplayDomainPayload()==nullptr,"normal-four-sinks-and-no-witness");
 
         freshOwner();submitMode=SubmitMode::Refuse;
@@ -262,6 +270,34 @@ int wmain(int argc,wchar_t** argv) {
         check(e["offered"]==40000 && e["rejectedClosed"]==40000 && e["accepted"]==0 && submitCalls==0,"concurrent-refusals-original-counts");
 #ifndef YMCC_WITNESS_OLD
         witnessChecks=witnessChecks && coherent && witnessRow(e,"closed")["state"]=="published";
+        check(e.at("postRejectionsByKindV1")==json::array({json{{"reason","closed"},{"recordKind","native-resident"},{"count",40000}}}),
+              "concurrent-rejections-counted-beyond-first-witness");
+        freshOwner();submitMode=SubmitMode::Refuse;
+        inputHostDeferNativeDiagnostic("input-host-switch-audit",{{"time","2026-12-13T16:05:27.431"}},false,false);
+        fixtureTick=200;
+        for(unsigned i=0;i<50;++i){
+            fixtureTick=200+i;
+            inputHostDeferNativeDiagnostic("input-host-switch-settle",{{"time","not-a-local-clock-value"}},false,false);
+        }
+        inputHostDeferNativeDiagnostic("resident",json::object(),true,false);
+        inputHostDeferNativeDiagnostic("mirror",json::object(),false,true);
+        inputHostDeferDomainDiagnostic("focus","domain",json::object());
+        e=phase("mixed-kind-cooldown");
+        const auto& clocks=e.at("postRejectionWitnesses").at("sampleClocksV1");
+        check(clocks.size()==2&&clocks.at("submission-not-accepted").at("offerTickMs")==100&&
+            clocks.at("submission-not-accepted").at("producerLocalTime")=="2026-12-13T16:05:27.431"&&
+            clocks.at("cooldown").at("offerTickMs")==200&&clocks.at("cooldown").at("producerLocalTime").is_null(),
+            "offer-tick-and-producer-time-immutable-only-for-published-claims");
+        const auto& breakdown=e.at("postRejectionsByKindV1");
+        check(e.at("rejectedCooldown")==53&&e.at("submitFailed")==1&&e.at("pendingDiscarded")==1&&
+            witness(e,"cooldown","input-host-switch-settle","native-detail")&&
+            breakdown==json::array({
+                json{{"reason","cooldown"},{"recordKind","native-resident"},{"count",1}},
+                json{{"reason","cooldown"},{"recordKind","native-detail"},{"count",50}},
+                json{{"reason","cooldown"},{"recordKind","mirror"},{"count",1}},
+                json{{"reason","cooldown"},{"recordKind","domain"},{"count",1}},
+                json{{"reason","submission-not-accepted"},{"recordKind","native-detail"},{"count",1}}}),
+            "first-detail-witness-is-not-all-53-rejections");
 #endif
 
         using Default=ymcc::inputHost::diagnostics::Dispatcher<int>;

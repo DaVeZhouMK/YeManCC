@@ -28,33 +28,21 @@ async function suite(compiled){const cases=[],failures=[];let checks=0;
   const before=f.disk;const r=await f.mirror('disabled',{beforeCas:async invalidate=>{invalidate();}});
   ck(!r.ok,'retired mirror source refuses');ck(f.writeAttempts.length===0&&f.disk===before,'cancellation observed before native settings.write');ck(f.clearShortcut===0&&f.leases===0,'cancelled source neither clears shortcut nor retains owner');
  }));
- await check('overlay-protected-retry-retains-base-and-emits-no-success',()=>fixture(async f=>{
-  const before=f.disk;f.state.config.entries['a.exe']={enabled:true,padPersona:'steamdeck',gyroOverride:'off'};f.protectedReply=true;f.startOverlay();await f.setGame(game);await f.tick();
-  ck(f.disk===before&&f.commits.length===0,'native rejection retains base and overlay');ck(f.events.every(e=>e.type!=='gp:pad-persona'),'rejected overlay must not publish persona success');ck(f.overlay.getGameInputOverrideState().locked,'dedicated game retains its editing lock while retry is pending');ck(f.writeAttempts.length>0&&f.writeAttempts.length<=6,'existing bounded three-attempt loop only');
-  f.protectedReply=false;await f.tick();const committed=f.document();ck(f.commits.length===1,'one later accepted overlay save');ck(committed.input.outputTarget.persona==='elite'&&committed.input.gameOverride.outputTarget.persona==='steamdeck','overlay does not overwrite base persona');ck(f.events.filter(e=>e.type==='gp:pad-persona').length===1,'one accepted persona event');
-  await f.tick();ck(f.commits.length===1,'stable periodic retry does not re-save accepted overlay');
+ await check('legacy-profile-cannot-override-global-input',()=>fixture(async f=>{
+  const input=f.initial.input,profile={enabled:true,padPersona:'steamdeck',gyroOverride:'off'};
+  ck(f.overlay.buildGameInputOverlay(input,profile,'a.exe','memory-native-session')===null,'legacy profile cannot produce an input overlay');
+  ck(f.overlay.effectiveInputPersona(input)==='elite','global persona remains authoritative');
+  ck(!f.overlay.getGameInputOverrideState().locked,'legacy profile cannot lock global edits');
  }));
- await check('overlay-native-revision-conflict-reloads-current-commit',()=>fixture(async f=>{
-  f.state.config.entries['a.exe']={enabled:true,padPersona:'steamdeck',gyroOverride:'off'};f.changeRevisionBeforeWrite=true;f.startOverlay();await f.setGame(game);await f.tick();const d=f.document();
-  ck(f.revisionConflicts===1&&f.commits.length===1,'one real repository conflict then one accepted retry');ck(d.input.revision===12&&d.input.futureNativeValue==='retained','native revision and unknown fields never roll back');ck(d.input.outputTarget.persona==='elite'&&d.input.gameOverride.outputTarget.persona==='steamdeck','current document base survives overlay retry');ck(f.events.filter(e=>e.type==='gp:pad-persona').length===1,'only actual accepted overlay publishes');
- }));
- await check('overlay-stop-during-queued-read-cancels-before-native-write',()=>fixture(async f=>{
-  let enteredResolve,release;const entered=new Promise(r=>{enteredResolve=r});const held=new Promise(r=>{release=r});let once=true;
-  f.beforeReadText=async()=>{if(once){once=false;enteredResolve();await held;}};f.state.config.entries['a.exe']={enabled:true,padPersona:'steamdeck',gyroOverride:'off'};f.startOverlay();f.state.game=game;
-  const task=f.tick();await entered;f.overlay.stopGameInputOverrideWatch();release();await task;
-  ck(f.commits.length===0&&f.writeAttempts.length===0,'stopped generation cancels at repository commit boundary');ck(f.events.every(e=>e.type!=='gp:pad-persona'),'stopped overlay cannot publish delayed success');ck(f.state.scheduled.size===0,'stop removes the existing retry owner');
- }));
- await check('mirror-and-overlay-serialized-native-rejection-then-one-recovery',()=>fixture(async f=>{
-  let enteredResolve,release;const entered=new Promise(r=>{enteredResolve=r}),held=new Promise(r=>{release=r});let once=true;
-  f.protectedReply=true;f.beforeWrite=async()=>{if(once){once=false;enteredResolve();await held;}};
-  f.state.config.entries['a.exe']={enabled:true,padPersona:'steamdeck',gyroOverride:'off'};f.startOverlay();const before=f.disk;
-  const mirror=f.mirror('dualsense-edge');await entered;await f.setGame(game);release();const r=await mirror;await f.flush();
-  ck(!r.ok&&f.commits.length===0&&f.disk===before,'queued mirror and overlay cannot commit through protected native replies');ck(f.clearShortcut===0&&f.events.every(e=>e.type!=='gp:pad-persona'),'neither rejected caller publishes success effects');
-  f.protectedReply=false;await f.tick();ck(f.commits.length===1,'after release only current game overlay retries successfully');const d=f.document();ck(d.input.outputTarget.persona==='elite'&&d.input.gameOverride.outputTarget.persona==='steamdeck','retired mirror persona never becomes base or overlay');ck(f.leases===0,'no old mirror mutation owner remains');
- }));
- await check('legacy-restore-retained-after-protection-and-cleared-after-commit',()=>fixture(async f=>{
-  f.state.config.inputRestore={persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:false,motionEnabled:false,gyroMotion:structuredClone(f.initial.input.gyroMotion)};f.protectedReply=true;const before=f.disk;f.startOverlay();await f.tick();
-  ck(f.disk===before&&f.state.config.inputRestore&&f.state.restoreClears===0,'rejected legacy restore preserves recovery snapshot');f.protectedReply=false;await f.tick();ck(f.commits.length===1&&f.state.restoreClears===1&&!f.state.config.inputRestore,'accepted legacy restore is cleared once after commit');ck(f.document().input.outputTarget.persona==='steamdeck','committed restore is reflected in actual document');await f.tick();ck(f.commits.length===1&&f.state.restoreClears===1,'successful restore is not replayed');
+ await check('legacy-game-events-and-restore-do-not-write-settings',()=>fixture(async f=>{
+  f.state.config.entries['a.exe']={enabled:true,padPersona:'steamdeck',gyroOverride:'off'};
+  f.state.config.inputRestore={outputTarget:{...f.initial.input.outputTarget,persona:'steamdeck'},gyroMotion:structuredClone(f.initial.input.gyroMotion)};
+  const original=f.disk,restore=structuredClone(f.state.config.inputRestore);
+  f.startOverlay();await f.setGame(game);await f.tick();await f.setGame(null);await f.tick();
+  ck(f.disk===original&&f.writeAttempts.length===0,'legacy game entry and exit cannot write input');
+  ck(f.state.restoreClears===0&&JSON.stringify(restore)===JSON.stringify(f.state.config.inputRestore),'retired legacy restore is not consumed');
+  ck(f.state.gameListeners.size===0&&f.state.powerListeners.size===0&&f.state.scheduled.size===0,'no retired owners are registered');
+  ck(f.events.every(e=>e.type!=='gp:pad-persona'),'legacy source cannot publish persona changes');
  }));
  await check('write-failure-remains-unsaved-without-shortcut-clear',()=>fixture(async f=>{
   f.writeFailure=true;const before=f.disk;const r=await f.mirror('disabled');ck(!r.ok&&f.disk===before&&f.commits.length===0,'actual repository propagates failed write');ck(f.clearShortcut===0&&f.leases===0,'write failure cannot clear shortcut or leak mutation lease');
@@ -62,10 +50,10 @@ async function suite(compiled){const cases=[],failures=[];let checks=0;
  return{status:failures.length?'FAIL':'PASS',passed:failures.length===0,cases,checks,failures};
 }
 const runs=[];try{
- for(const mutation of [null,'protected-nack-as-commit','overlay-publishes-rejected-save','mirror-ignores-rejected-save']){
+ for(const mutation of [null,'protected-nack-as-commit','legacy-profile-reclaims-input','mirror-ignores-rejected-save']){
   const name=mutation??'positive',dir=path.join(out,name);fs.mkdirSync(dir);const compiled=await compileEntryBundle(mutation);fs.writeFileSync(path.join(dir,'actual-entry.cjs'),compiled.code);fs.writeFileSync(path.join(dir,'COMPILED-SOURCES.json'),JSON.stringify(compiled,null,2));
   const result=await suite(compiled);fs.writeFileSync(path.join(dir,'RESULT.json'),JSON.stringify(result,null,2));const changed=compiled.sources.filter(r=>fileHash(r.path)!==r.sha256);assert.equal(changed.length,0,'Source changed during run');
-  const expected=mutation!==null;assert.equal(result.passed,!expected,'Compiled production control was not caught: '+name);if(expected){const required=mutation==='protected-nack-as-commit'?'actual-repository-native-protection-reply-is-not-commit':mutation==='overlay-publishes-rejected-save'?'overlay-protected-retry-retains-base-and-emits-no-success':'mirror-rejected-disabled-does-not-publish-save-or-clear';assert(result.failures.some(x=>x.name===required),'Control missed designated assertion');}
+  const expected=mutation!==null;assert.equal(result.passed,!expected,'Unexpected consumer result: '+name);if(expected){const required=mutation==='protected-nack-as-commit'?'actual-repository-native-protection-reply-is-not-commit':mutation==='legacy-profile-reclaims-input'?'legacy-profile-cannot-override-global-input':'mirror-rejected-disabled-does-not-publish-save-or-clear';assert(result.failures.some(x=>x.name===required),'Control missed designated assertion');}
   runs.push({name,expectedRejection:expected,status:expected?'EXPECTED_PRODUCTION_MUTATION_CAUGHT':result.status,cases:result.cases.length,checks:result.checks,assertionFailures:result.failures.length,sources:compiled.sources,mutations:compiled.modified,bundleSha256:compiled.sha256});console.log(JSON.stringify({name,status:runs.at(-1).status,cases:result.cases.length,checks:result.checks,failures:result.failures.length}));
  }
  assert(harnessInputs.every(r=>fileHash(r.path)===r.sha256),'Harness input drift');

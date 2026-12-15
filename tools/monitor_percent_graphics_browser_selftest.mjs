@@ -1,12 +1,10 @@
 // Production model + shared SFC, explicit fixtures only. No installed app/sensor/game I/O.
-import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import { createServer } from 'node:http';
-import { monitorHudVuePlugin } from './monitor_hud_vue_build.mjs';
-const root=process.cwd(), out=path.resolve(process.env.YMCC_MONITOR_PERCENT_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/percent-graphics-battery-20261012'), dir=path.join(out,'percent-browser');
-fs.mkdirSync(dir,{recursive:true});
+import {createRequire} from 'node:module';
+import {monitorHudVuePlugin} from './monitor_hud_vue_build.mjs';
+import {replayLayout} from './fixtures/monitor_layout_replay.mjs';
+const root=process.cwd();
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const entry=`
 import {nextTick} from 'vue';
@@ -31,8 +29,12 @@ window.__noChange=async()=>{const mo=new MutationObserver(()=>{});mo.observe(doc
 window.__modelCheck=()=>{
  const cases=[],eq=(a,b,n)=>{if(JSON.stringify(a)!==JSON.stringify(b))throw Error(n+':'+JSON.stringify({a,b}));},ok=(v,n)=>{if(!v)throw Error(n);};
  const fixture=m.makeHudFixture();
- eq(m.HUD_METRICS.length,41,'41 metrics');ok(!m.HUD_METRICS.some(metric=>metric.id==='cpuPeak'),'removed numeric highest-core load');
- eq(m.HUD_PERCENT_GRAPHS.length,7,'7 percentage pairs');
+ eq(m.HUD_METRICS.length,40,'current metric catalog');
+ ok(!m.HUD_METRICS.some(metric=>metric.id==='cpuPeak'||metric.id==='cpuPeakBar'),'removed highest-core load and bar');
+ eq(m.HUD_PERCENT_GRAPHS.map(g=>g.id+':'+g.value).sort(),[
+   'cpuUsageBar:cpuUsage','fanSpeedBar:fanSpeed','gpuBar:gpuUsage','vramUsageBar:vramUsage',
+   'ramUsageBar:ramUsage','batteryBar:batteryPercent',
+ ].sort(),'complete current percentage graph bindings');
  eq(m.HUD_METRICS.filter(x=>x.unit==='%'&&!m.HUD_PERCENT_GRAPHS.some(g=>g.id===x.id)&&x.id!=='cpuCores').map(x=>x.id).sort(),m.HUD_PERCENT_GRAPHS.map(g=>g.value).filter(id=>id!=='cpuPeak').sort(),'all scalar percentages covered');
  for(const g of m.HUD_PERCENT_GRAPHS){
    const fields=Object.fromEntries(m.HUD_METRICS.map(metric=>[metric.id,metric.id===g.id]));
@@ -49,7 +51,7 @@ window.__modelCheck=()=>{
    eq(m.hudPercentValue({...fixture,stale:true},g.value),null,'stale '+g.id);
    if(g.value!=='cpuPeak')ok(m.hudMetricControlLabel(m.HUD_METRICS.find(x=>x.id===g.value)).includes('百分比'),'separate numeric control label');
  }
- cases.push('7 independent pairs cover every scalar percentage; source-only dependency comparison; strict 0..100/unknown admission');
+ cases.push('6 independent pairs cover every scalar percentage; source-only dependency comparison; strict 0..100/unknown admission');
  eq(m.makeHudFixture().values.fanSpeed,76,'explicit sample 76 only');
  const native=m.hudFromUniformSnapshot({hwDown:true,top:null,fps:null},Date.now());
  eq(native.values.fanSpeed,null,'no fan receipt stays unknown');
@@ -66,9 +68,9 @@ window.__modelCheck=()=>{
  }
  eq(m.hudTemperatureWarning({...fixture,values:{cpuPower:100}},'cpuPower'),false,'not power warning');
  cases.push('CPU/GPU independent red warning strictly >90C, not 90; unknown/stale/no-temperature stays silent');
- const now=1700000000000, map={cpuUsageBar:'hardware',cpuPeakBar:'hardware',fanSpeedBar:'fan',gpuBar:'fps',vramUsageBar:'hardware',ramUsageBar:'hardware',batteryBar:'batteryStatus'};
+ const now=1700000000000, map={cpuUsageBar:'hardware',fanSpeedBar:'fan',gpuBar:'gpu',vramUsageBar:'hardware',ramUsageBar:'hardware',batteryBar:'batteryStatus'};
  for(const g of m.HUD_PERCENT_GRAPHS){
-   const until={hardware:now+6000,fps:now+6000,fan:now+6000,batteryStatus:now+6000};until[map[g.id]]=now+100;
+   const until={hardware:now+6000,fps:now+6000,gpu:now+6000,fan:now+6000,batteryStatus:now+6000};until[map[g.id]]=now+100;
    const d={...fixture,source:'ymcc-uniform',freshUntil:until};
    const fresh=ageHudData(m.boundedHudData(d),now+99),expired=ageHudData(m.boundedHudData(d),now+100);
    ok(m.hudMetricAvailable(fresh,g.id),'independent lease live '+g.id);
@@ -82,15 +84,11 @@ window.__dispose=()=>hud.dispose(); window.__set(['fps','cpuUsage','cpuUsageBar'
 `;
 const bundle=await build({stdin:{contents:entry,resolveDir:root,loader:'ts'},bundle:true,platform:'browser',format:'iife',write:false,plugins:[monitorHudVuePlugin(root)]});
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>百分比图形与告警验证 · 示例数据</title><style>html,body{margin:0;background:#17212d;color:#fff;font-family:Segoe UI,Microsoft YaHei UI,sans-serif}header{padding:8px 12px;font-size:12px}#surface{width:100%;box-sizing:border-box}</style><header>生产共享组件 · 测试数据，不是本机读数或游戏验收</header><div id="surface"></div><script>${bundle.outputFiles[0].text.replaceAll('</script','<\\/script')}</script></html>`;
-fs.writeFileSync(path.join(dir,'index.html'),html);
-const server=createServer((req,res)=>{res.setHeader('Content-Type','text/html;charset=utf-8');res.end(html);});await new Promise(r=>server.listen(0,'127.0.0.1',r));
-const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_percent.cjs')('playwright');
-let browser;const cases=[],errors=[],checks=[];let page;
-const wait=()=>new Promise(r=>setTimeout(r,80));
-try{
- browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
- page=await browser.newPage({viewport:{width:1920,height:1080}});page.on('pageerror',e=>errors.push(String(e)));
- await page.goto('http://127.0.0.1:'+server.address().port+'/');await page.waitForFunction(()=>window.__modelCheck);
+await replayLayout({variable:'YMCC_MONITOR_PERCENT_OUT',name:'percent-graphics',receipt:'RESULT.json',html,folder:'percent-browser'},async ({browser,url,capture})=>{
+ const cases=[],errors=[],checks=[];
+ const wait=()=>new Promise(r=>setTimeout(r,80));
+ const page=await browser.newPage({viewport:{width:1920,height:1080}});page.on('pageerror',e=>errors.push(String(e)));
+ await page.goto(url);await page.waitForFunction(()=>window.__modelCheck);
  cases.push(...await page.evaluate(()=>window.__modelCheck()));
  const set=async(ids,patch={},opts={})=>{await page.evaluate(([ids,patch,opts])=>window.__set(ids,patch,opts),[ids,patch,opts]);await wait();};
  const graph=id=>page.locator('[data-hud-metric="'+id+'"]');
@@ -114,8 +112,15 @@ try{
    await set([pair.id],{[pair.value]:null},{hide:true});assert.equal(await graph(pair.id).count(),0);
  }
  await set(['batteryPercent'],{batteryPercent:76});const plainHeight=await graph('batteryPercent').locator('.hud-number').evaluate(el=>el.getBoundingClientRect().height);
- await set(['batteryPercent','batteryBar'],{batteryPercent:76});const batteryState=await state('batteryBar');assert(Math.abs(batteryState.h-plainHeight)<2,'battery graphic height matches plain percentage line');assert.equal(await graph('batteryBar').locator('.hud-battery-value').innerText(),'76%');cases.push('battery percent is embedded in the block and keeps plain-text height');
- cases.push('all 7 fills use admitted source values; real 0 differs from unknown, missing/stale has no fabricated fill; auto-hide respects source');
+ await set(['batteryPercent','batteryBar'],{batteryPercent:76});const batteryState=await state('batteryBar');assert(Math.abs(batteryState.h-plainHeight)<2,'battery graphic height matches plain percentage line');
+ const level=await graph('batteryBar').locator('.hud-battery-value').evaluate(node=>{
+   const digits=node.querySelector('.hud-battery-digits').getBoundingClientRect();
+   const unit=node.querySelector('small').getBoundingClientRect();
+   return {text:node.textContent,sameLine:Math.min(digits.bottom,unit.bottom)>Math.max(digits.top,unit.top),ordered:digits.right<=unit.left};
+ });
+ assert.deepEqual(level,{text:'76%',sameLine:true,ordered:true});
+ cases.push('battery percent is embedded in the block and keeps plain-text height');
+ cases.push('all 6 fills use admitted source values; real 0 differs from unknown, missing/stale has no fabricated fill; auto-hide respects source');
  await set(['fanSpeed','fanSpeedBar'],{}, {native:true});assert.equal((await state('fanSpeedBar')).fill,null);assert.match(await graph('fanSpeed').innerText(),/—/);
  cases.push('uniform fan without enabled target proof is unknown, never preview 76%');
  for(const value of [0,25,76,100]){await set(['batteryPercent','batteryBar'],{batteryPercent:value});const s=await state('batteryBar');assert(Math.abs(s.filled-s.inner*value/100)<1);}
@@ -130,10 +135,19 @@ try{
  cases.push('frametime is curve-only, no title/count/placeholder; missing samples split paths; stale produces no fake curve');
  for(const id of ['cpuTemp','gpuTemp']){
    for(const value of [89.9,90,90.01,95,null]){
-     await set([id],{[id]:value});const warning=graph(id).locator('.hud-temp-warning');assert.equal(await warning.count(),1,'reserved warning slot prevents geometry jitter');assert.equal(await warning.getAttribute('aria-hidden'),value!==null&&value>90?'false':'true');assert.equal(await warning.evaluate(el=>getComputedStyle(el).visibility),value!==null&&value>90?'visible':'hidden');
-     if(value>90){assert.equal(await warning.innerText(),'!');assert.equal(await warning.evaluate(el=>getComputedStyle(el).color),'rgb(255, 91, 99)');}
+     await set([id],{[id]:value});
+     const warning=graph(id).locator('.hud-temp-warning,.hud-duet-live > .hud-duet-warning');
+     assert.equal(await warning.count(),1,'reserved warning slot prevents geometry jitter');
+     const active=value!==null&&value>90;
+     assert.equal(await warning.getAttribute('aria-hidden'),active?'false':'true');
+     assert.equal(await warning.evaluate(el=>getComputedStyle(el).visibility),active?'visible':'hidden');
+     if(active){
+       assert.equal(await warning.innerText(),'!');
+       assert.equal(await warning.evaluate(el=>getComputedStyle(el).color),id==='cpuTemp'?'rgb(255, 101, 117)':'rgb(255, 91, 99)');
+     }
    }
-   await set([id],{[id]:99},{stale:true});assert.equal(await page.locator('.hud-temp-warning:not(.hud-temp-warning--inactive)').count(),0);
+   await set([id],{[id]:99},{stale:true});
+   assert.equal(await graph(id).locator('.hud-temp-warning:visible[aria-hidden=false],.hud-duet-live > .hud-duet-warning:visible[aria-hidden=false]').count(),0);
  }
  await set(['cpuTemp','gpuTemp'],{cpuTemp:95,gpuTemp:90});assert.equal(await page.locator('.hud-temp-warning:not(.hud-temp-warning--inactive)').count(),1);
  await set(['fps'],{cpuTemp:99,gpuTemp:99});assert.equal(await page.locator('.hud-temp-warning').count(),0);
@@ -147,13 +161,12 @@ try{
      assert(geometry.w<=width+.5,JSON.stringify({width,layout,geometry}));assert(geometry.h<=(width===1280?720:1080),JSON.stringify({width,layout,geometry}));assert(geometry.parts.every(r=>r.w>4&&r.h>2&&r.x>=0&&r.y>=0&&r.right<=geometry.w+.5&&r.bottom<=geometry.h+.5));checks.push({width,layout,geometry});
    }
  }
- cases.push('14 percentage controls + 2 warnings + curve/core tiles fit at 200% in 1280x720 and 1920x1080');
+ cases.push('12 percentage controls + 2 warnings + curve/core tiles fit at 200% in 1280x720 and 1920x1080');
  await page.setViewportSize({width:1920,height:1080});await set(pairs.flatMap(g=>[g.value,g.id]).concat(['fps','cpuTemp','gpuTemp','cpuCores','frametimeGraph']),{cpuTemp:95,gpuTemp:96},{layout:'corner'});
- await page.locator('[data-monitor-hud]').screenshot({path:path.join(dir,'percent-battery-warnings.png')});
+ await capture(page.locator('[data-monitor-hud]'),'percent-battery-warnings.png');
  await set(['cpuUsageBar'],{cpuUsage:76});await page.evaluate(()=>window.__value('cpuUsage',25));await wait();assert.equal((await state('cpuUsageBar')).fill,'25%');
  await page.evaluate(()=>window.__value('clock','00:00'));await wait();assert.deepEqual(await page.evaluate(()=>window.__noChange()),{sizes:0,mutations:0});
  cases.push('graph-only updates with numeric switch off; 200 identical packets cause no DOM mutation or native resize');
  assert.deepEqual(errors,[]);await page.evaluate(()=>window.__dispose());
- fs.writeFileSync(path.join(dir,'RESULT.json'),JSON.stringify({ok:true,cases,checks,errors,scope:'Production model and shared SFC with explicit synthetic inputs only. No deployment, live fan/hardware, Steam/game testing or CPU measurements.'},null,2));
- console.log(JSON.stringify({ok:true,cases:cases.length,checks:checks.length,errors}));
-}catch(e){await page?.screenshot({path:path.join(dir,'failure.png'),fullPage:true});throw e;}finally{await browser?.close();await new Promise(r=>server.close(r));}
+ return {ok:true,cases,checks,errors,scope:'Production model and shared SFC with explicit synthetic inputs only. No deployment, live fan/hardware, Steam/game testing or CPU measurements.'};
+});

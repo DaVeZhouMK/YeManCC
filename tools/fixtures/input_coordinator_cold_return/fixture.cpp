@@ -17,12 +17,18 @@
 #include <string>
 #include <vector>
 #include "cold-repair-config.h"
+static void startupPhysicalFallbackCases();
+static std::string coldRepairBootIdentity;
 static void coldRepairObserveGeneric(const char*);
 static void coldRepairObservePsReopenTrace(const std::string&);
 static bool coldRepairPsReopenApply(const std::string&,bool);
 static unsigned long coldRepairHelperExit();
 static std::function<bool(std::vector<std::string>&)> coldRepairVisibility;
 static std::function<void()> coldRepairCliHook;
+static std::string coldElitePrepareDetail;
+static bool coldSetupRunning=false;
+static unsigned long coldCliPathError=0;
+static unsigned coldCliPathChecks=0;
 
 #if COLD_REPAIR_EXPECT_EXCLUSIVE != 1
 #error "Canonical cold fixture requires current imported exclusive cold-owner expectation"
@@ -96,8 +102,222 @@ static void inspect(){std::lock_guard<InputHostMutex> lock(g_inputHostMx);inputH
 static void pump(){fullPipeDrainQueuedLifecycle();}
 static void resume(){advance(1000);maintenance();pump();}
 static void retainFacts(){cases.back()["ports"]=ports;cases.back()["nativeEvents"]=fixtureEvents;cases.back()["state"]=state();cases.back()["oldDutyRetained"]=hasOld();}
-static void sample(){auto v=fullPipeReadNow(1);{std::lock_guard<std::mutex> lock(g_inputCaptureGamepadSnapshotMx);const auto old=inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot,true);v.readContinuityGeneration=ymcc::input::recoveryHealth::nextContinuity(old,inputHostRecoveryHealthSource(&v,true),GetTickCount64());g_inputCaptureGamepadSnapshot=v;}fullPipeSubmitSource(v,true,false);}
+static InputCaptureGamepadSnapshot publishRead(){
+ auto read=fullPipeReadNow(1);
+ const auto binding=inputCaptureBindStandardInput(&read);
+ // The production publisher stamps the provider before Frame reads the snapshot.
+ read.readBindingOrdinal=inputCaptureReadBindingOrdinal(binding);
+ {
+  std::lock_guard<std::mutex> lock(g_inputCaptureGamepadSnapshotMx);
+  const auto previous=inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot,true);
+  const auto current=inputHostRecoveryHealthSource(&read,true,&binding);
+  read.readContinuityGeneration=ymcc::input::recoveryHealth::nextContinuity(previous,current,GetTickCount64());
+  g_inputCaptureGamepadSnapshot=read;
+ }
+ return read;
+}
+static void sample(){
+ auto read=publishRead();
+ fullPipeSubmitSource(read,true,false);
+}
+// Replay a retained Host after the cold-start coordinator has settled the
+// previous session. Only the bound persona and physical input leaves are modeled.
+static void keptWakeSourceCases(){
+ namespace wake=ymcc::inputHost::wakeExecutionRuntime;
+ for(const std::string persona:{"elite","dualsense-edge","steamdeck"}){
+  for(const bool win5:{true,false})for(const std::string mode:{"late-success","failure-limit","expired","foreign-run","multiple","unlocked"}){
+   if(mode!="late-success" && mode!="failure-limit" && (win5 || persona!="elite"))continue;
+   reset("startup-wake/"+persona+(win5?"/win5/":"/rog/")+mode);
+   if(!inputHostStart())throw std::runtime_error("wake replay needs a live offline Host");
+   const auto run=g_inputHostRunId;
+   const auto epoch=g_inputHostEpoch;
+   const auto host=g_inputHostProcess;
+   if(win5){
+    g_machineIdentity.family=YmccFamily::Gpd;
+    g_machineIdentity.manufacturer="GPD";
+    g_machineIdentity.product="G1618-05";
+    g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+   }
+   g_realStickTest.virtualTargetPersona=persona;
+   g_inputHostBoundPersona=persona;
+   g_hidHideVisibilityJournal.active=true;
+   g_hidHideVisibilityJournal.transactionId=run;
+   g_hidHideVisibilityJournal.physicalSources={g_hidHideVisibilityJournal.physical};
+   g_xinputPhysicalSourceLocked=true;
+   g_xinputPreTargetSlots=1;
+   g_xinputPhysicalSourceMask=0;
+   g_xinputConnectedMask=persona=="elite"?2:0;
+   g_inputCaptureGamepadSnapshot={};
+   const auto generation=currentPowerGeneration();
+   g_wakeKeptTargetGeneration=0;
+   g_wakeHotReplaceRetryAfterTick=0;
+   wake::episode={};
+   fixtureWakeHideResult=false;
+   const auto priorHides=fixtureWakeHideCalls;
+   auto dispatch=[](bool publish=false){
+    const auto due=g_wakeHotReplaceRetryAfterTick.load(),now=GetTickCount64();
+    if(due>now)advance(due-now+1);
+    if(publish)(void)publishRead();
+    inputHostConsumeWakeRescan();
+    fullPipeConfirmInactiveDesktopMouse();
+    FullPipeWakeIoScope io;
+    fullPipeDrainQueuedLifecycle();
+   };
+   inputHostRequestWakeRescan(generation);
+   const auto original=wake::episode;
+   check(original.serial && !inputHostWakePhysicalHandshakeReady(),"no physical slot on the original wake");
+   if(mode=="foreign-run" || mode=="multiple" || mode=="unlocked"){
+    if(mode=="foreign-run")g_hidHideVisibilityJournal.transactionId="other-run";
+    if(mode=="multiple")g_hidHideVisibilityJournal.physicalSources.push_back(g_hidHideVisibilityJournal.physical);
+    if(mode=="unlocked")g_xinputPhysicalSourceLocked=false;
+    dispatch();
+    check(!wake::episode.physicalReturnWaits && wake::episode.keptHideFailures==1 &&
+        fixtureWakeHideCalls==priorHides+1,"unmatched ownership or source count retains the ordinary refresh path");
+    g_hidHideVisibilityJournal.transactionId=run;
+    g_hidHideVisibilityJournal.physicalSources.resize(1);
+    g_xinputPhysicalSourceLocked=true;
+    fixtureWakeHideResult=true;
+    retainFacts();
+    g_inputHostBoundPersona=g_realStickTest.virtualTargetPersona="steamdeck";
+    continue;
+   }
+   for(int attempt=0;attempt<3;++attempt)dispatch();
+   cases.back()["hideCallsBeforeSource"]=fixtureWakeHideCalls-priorHides;
+   cases.back()["waitsBeforeSource"]=wake::episode.physicalReturnWaits;
+   check(wake::episode.physicalReturnWaits==3 && !wake::episode.keptHideFailures &&
+       !wake::episode.completed && fixtureWakeHideCalls==priorHides && g_wakeRescanRequested,
+       "a missing physical source cannot spend any of the three kept-hide attempts");
+   if(mode!="expired"){
+    g_xinputConnectedMask|=1;
+    g_xinputPhysicalSourceMask=1;
+    check(inputHostWakePhysicalHandshakeReady(),"physical slot returns on the same Host");
+   }
+   const auto onReturn=fixtureWakeHideCalls;
+   if(mode=="expired"){
+    advance(original.maxAgeMs+1);
+    dispatch();
+    check(wake::episode.completed && !g_wakeRescanRequested && !wake::episode.keptHideFailures &&
+        fixtureWakeHideCalls==priorHides && g_wakeKeptTargetGeneration.load()!=generation,
+        "missing source at the original deadline retires without a refresh or success");
+   }else if(mode=="late-success"){
+    fixtureWakeHideResult=true;
+    dispatch(true);
+    check(wake::episode.completed && !g_wakeRescanRequested && !wake::episode.keptHideFailures &&
+        fixtureWakeHideCalls==onReturn+1 && g_wakeKeptTargetGeneration.load()==generation,
+        "current physical read and a successful hide complete the same wake once");
+   }else{
+    for(int attempt=0;attempt<3;++attempt)dispatch();
+    check(wake::episode.keptHideFailures==3 && wake::episode.completed && !g_wakeRescanRequested &&
+        fixtureWakeHideCalls==onReturn+3 && g_wakeKeptTargetGeneration.load()!=generation,
+        "three genuine failed refreshes after source return still retire the original wake");
+   }
+   check(original.serial==wake::episode.serial && original.armedAt==wake::episode.armedAt &&
+       original.playerDeadline==wake::episode.playerDeadline && g_inputHostProcess==host &&
+       g_inputHostRunId==run && g_inputHostEpoch==epoch && !wake::episode.recreateAttempts &&
+       !wake::episode.startAttempts,"source wait preserves the original Host, deadlines and budgets");
+   fixtureWakeHideResult=true;
+   retainFacts();
+   g_inputHostBoundPersona=g_realStickTest.virtualTargetPersona="steamdeck";
+  }
+ }
+}
 static void run(){
+ keptWakeSourceCases();
+ const auto baselineStartupState=g_startupInputState.load();
+ for(const auto* persona:{"elite","dualsense-edge","steamdeck"}){
+  reset(std::string("startup-no-source-record-admits-")+persona);
+  g_startupInputState=ymcc::StartupInputState::Waiting;
+  g_realStickTest.virtualTargetPersona=persona;
+  fixtureXinputSourceLive=false;
+  g_xinputAdmittedMask=g_xinputPhysicalSourceMask=g_xinputConnectedMask=0;
+  inputHostTargetReturnQueueColdStartup();
+  check(inputHostTargetReturnMayQueueColdStart(),"same-machine startup record permits the original owner to run before source discovery");
+  check(!absenceCalls&&!hiddenCalls&&!unhideCalls&&creates()==0&&hasOld(),"BUS eligibility performs no PnP, visibility, unhide or Host work");
+  g_inputHostVirtualIntentWriters=1;
+  check(!inputHostTargetReturnMayQueueColdStart(),"concurrent configuration writer vetoes bootstrap");
+  g_inputHostVirtualIntentWriters=0;
+  g_startupInputState=ymcc::StartupInputState::Failed;
+  check(!inputHostTargetReturnMayQueueColdStart(),"finished startup cannot create another cold period");
+  retainFacts();
+ }
+ reset("startup-no-source-legacy-record-refuses",false,0);
+ g_startupInputState=ymcc::StartupInputState::Waiting;
+ g_realStickTest.virtualTargetPersona="elite";
+ inputHostTargetReturnQueueColdStartup();
+ check(!inputHostTargetReturnMayQueueColdStart()&&!absenceCalls&&!unhideCalls&&hasOld(),
+       "records without writer provenance cannot bypass source discovery");
+ retainFacts();
+ g_startupInputState=baselineStartupState;
+ for(const std::string mode:{"elite","dualsense-edge","steamdeck","elite-missing-id","still-present","same",
+                             "cancel","expired","power","blocked","verifying","writer","replaced"}){
+  reset("cold-fault-switch/"+mode);
+  const std::string from=mode=="steamdeck"?"dualsense-edge":"steamdeck";
+  const std::string to=mode=="same"?from:mode=="elite-missing-id"?"elite":
+      mode=="elite"||mode=="steamdeck"?mode:"dualsense-edge";
+  g_startupInputState=ymcc::StartupInputState::Failed;
+  g_realStickTest.virtualTargetPersona=from;
+  g_inputHostAttemptPersona.clear();
+  census=duty::pnpAbsence::State::Present;
+  check(!inputHostStart()&&continuation::state.pending,"old target present defers original cold Start");
+  resume();resume();
+  const auto old=g_virtualStartProtection.view(startProtectionClock);
+  advance(old.verificationRemainingMs);inspect();inspect();
+  check(g_inputHostFaultHoldsStart&&!g_inputHostProcess&&hasOld()&&creates()==0&&
+      finals(old.requestId)==1&&continuation::state.coldPasses==3,"cold failure finishes once without a Host");
+  check(!inputHostAttemptPersonaChanged(),"same failed persona cannot keep enqueueing policy work");
+  const auto calls=absenceCalls;
+  if(mode!="still-present")census=duty::pnpAbsence::State::Absent;
+  const auto next=g_virtualStartProtection.admit(to,startProtectionClock);
+  g_realStickTest.virtualTargetPersona=to;
+  check(next.accepted&&next.requestId!=old.requestId,"new player period follows old final");
+  const bool changed=mode!="same";
+  check(inputHostAttemptPersonaChanged()==changed,"only a different persona is an explicit rearm");
+  if(mode=="blocked")g_inputHostStartBlocked=true;
+  check(inputHostTargetReturnMayQueueColdStart()==(changed&&mode!="blocked")&&absenceCalls==calls,
+      "missing-source bootstrap respects explicit rearm and does no device work");
+  check(inputHostQueueLifecycleWork("initial-target-admission"),"real queue binds the new player period");
+  if(mode=="cancel")g_virtualStartProtection.cancel(startProtectionClock);
+  if(mode=="power")++g_powerGeneration;
+  if(mode=="writer")++g_inputHostVirtualIntentWriters;
+  if(mode=="replaced")g_realStickTest.virtualTargetPersona=from;
+  if(mode=="verifying")check(g_virtualStartProtection.beginVerification(next.requestId,"failure",startProtectionClock),
+      "queued request began inspection before delayed work arrived");
+  advance(mode=="expired"?30000:125);
+  if(to=="elite"){
+   // The two Elite requests differ only in the fake Host receipt. An old
+   // fixture Stop must not leave a pending boundary scan on the second run.
+   g_xinputPrimarySlot=0;g_xinputSemanticSlot=0;g_xinputPhysicalSourceLocked=true;
+   g_xinputPhysicalSourceMask=g_xinputAdmittedMask=g_xinputConnectedMask=g_xinputPreTargetSlots=1;
+   g_xinputSlotUnknownMask=g_xinputVirtualEndpointMask=0;g_xinputSourceReconfirmMask=0;g_xinputSlotReprobeMask=0;
+   g_xinputSlotIdentityResolvedEpoch[0]=g_xinputSlotIdentityEpoch.load();
+   g_xinputPreTargetBoundaryScanned=true;g_xinputBoundaryScanEpoch=g_xinputTopologyEpoch.load();
+  }
+  if(mode=="elite")coldElitePrepareDetail=";pnp-hid-ids="+W2U(fixtureEliteHid)+"[started];pnp-primary-root-ids="+W2U(fixtureEliteRoot)+"[started]";
+  pump();
+  if(mode=="writer")--g_inputHostVirtualIntentWriters;
+  coldElitePrepareDetail.clear();
+  cases.back()["startTrace"]=g_startEntrySeam.trace;
+  if(mode=="elite-missing-id"){
+   check(!hasOld()&&unhideCalls==1&&creates()==1&&!g_inputHostProcess&&g_inputHostFaultHoldsStart&&
+       g_virtualStartProtection.view(startProtectionClock).candidateOutcome=="failure",
+       "missing Elite PREPARE identity still refuses publication after valid cold return");
+  }else if(mode=="still-present"){
+   check(continuation::state.pending&&continuation::state.requestId==next.requestId&&
+       continuation::state.coldPasses==1&&absenceCalls==calls+1,"new request owns one first observation");
+   resume();resume();
+   check(continuation::state.coldPasses==3&&absenceCalls==calls+3&&g_inputHostFaultHoldsStart&&
+       !inputHostAttemptPersonaChanged()&&hasOld()&&!unhideCalls&&!creates(),"persistent obstruction stays bounded and re-latches hold");
+  }else if(mode=="elite"||mode=="dualsense-edge"||mode=="steamdeck"){
+   const auto view=g_virtualStartProtection.view(startProtectionClock);
+   check(!g_inputHostFaultHoldsStart&&!hasOld()&&unhideCalls==1&&creates()==1&&g_inputHostPrepared&&
+       g_inputHostNeutralized,"worker rechecks history and starts exactly once after confirmed return");
+   check(view.requestId==next.requestId&&view.remainingMs==29875&&!view.fallbackAttempts&&
+       finals(old.requestId)==1,"dispatch preserves deadline, fallback budget and old final");
+  }else check(g_inputHostFaultHoldsStart&&hasOld()&&absenceCalls==calls&&!unhideCalls&&!creates(),
+      "same or retired intent never clears hold or touches a device");
+  retainFacts();
+ }
+ g_startupInputState=baselineStartupState;
  reset("ON-owned-hidden-return-before-new-Start");check(inputHostStart(),"real cold ON settles exact history before actual remaining Start");check(unhideCalls==1&&!hasOld()&&creates()==1,"one configuration-only unhide and one new Start after committed settlement");check(g_inputHostPrepared&&g_inputHostNeutralized,"real Start publishes prepared neutralized target through existing offline process/pipe ends");retainFacts();
  reset("ON-deferred-resume-original-budget-and-sole-final");hostState=duty::process::State::Unknown;const auto at=startProtectionClock;check(!inputHostStart()&&hasOld()&&creates()==0,"unknown old Host blocks target construction without consuming historical responsibility");const auto ticket=g_virtualStartProtection.view(startProtectionClock).requestId;check(continuation::state.cold&&continuation::state.pending,"actual continuation owns the deferred cold player intent");hostState=duty::process::State::Dead;resume();check(!hasOld()&&creates()==1&&g_inputHostPrepared,"actual same-ticket queued cold continuation resumes one normal Start");check(g_virtualStartProtection.view(startProtectionClock).remainingMs==30000-(startProtectionClock-at)&&g_virtualStartProtection.view(startProtectionClock).fallbackAttempts==0,"cold return retains original thirty-second budget with zero fallback");for(int n=0;n<kInputHostFreshNeutralFramesRequired+2;++n)sample();const auto ready=g_virtualStartProtection.view(startProtectionClock);check(ready.phase=="verifying"&&ready.candidateOutcome=="success","actual accepted current source supplies candidate after cold Start");advance(ready.verificationRemainingMs);sample();inspect();inspect();check(g_virtualStartProtection.view(startProtectionClock).phase=="success"&&finals(ticket)==1,"actual inspection publishes exactly one final for original cold ON request");retainFacts();
  reset("OFF-startup-pre-ready-queue",true);g_inputReady=false;inputHostTargetReturnQueueColdStartup();check(g_inputHostLifecycleWorkRequested&&hasOld()&&unhideCalls==0,"pre-ready bootstrap only loads history and queues actual startup-owned-return");pump();const auto offTicket=g_virtualStartProtection.view(startProtectionClock).requestId;check(continuation::state.pending&&continuation::state.cold&&creates()==0&&hasOld()&&unhideCalls==0,"actual OFF worker pauses cold execution until current environment permits it");g_inputReady=true;resume();check(!hasOld()&&creates()==0&&!continuation::state.pending,"actual OFF continuation settles exact history without creating a new target");auto offView=g_virtualStartProtection.view(startProtectionClock);check(offView.phase=="verifying"&&offView.candidateOutcome=="success","OFF cleanup only creates a candidate for common inspection");advance(offView.verificationRemainingMs);inspect();inspect();check(g_virtualStartProtection.view(startProtectionClock).phase=="success"&&finals(offTicket)==1,"OFF completes through one real common final");retainFacts();
@@ -141,7 +361,7 @@ static bool preflightOriginalColdRuntime(const wchar_t* root){
   return false;
  }
 }
-int originalColdFixtureEntry(int argc,wchar_t**argv){if(argc!=3||!preflightOriginalColdRuntime(argv[1]))return 2;try{cold131::run();const bool pass=failures.empty()&&forbiddenIo==0;json result={{"status",pass?"PASS":"FAIL"},{"caseCount",cases.size()},{"checks",checks},{"cases",cases},{"assertionTrace",assertionTrace},{"failures",failures},{"forbiddenIo",forbiddenIo},{"actualFullTranslationUnit",true},{"actualColdEnvironmentSessionAlgorithmContinuation",true},{"osDriverLeaves","explicit private file binding; registered PID/birth and complete census/hidden/ancestry/configuration models"},{"normalProductHostCliDevicesSteamRun",false},{"oldAllSuiteRun",false}};std::ofstream(fspath::path(argv[2]))<<result.dump(2)<<"\n";std::cout<<json{{"status",result["status"]},{"caseCount",cases.size()},{"checks",checks},{"failures",failures}}.dump()<<"\n";return pass?0:1;}catch(const std::exception& error){json result={{"status","INCOMPLETE"},{"exception",error.what()},{"checks",checks},{"failures",failures},{"events",fixtureEvents},{"ports",cold131::ports},{"state",state()}};if(argc==3)std::ofstream(fspath::path(argv[2]))<<result.dump(2)<<"\n";std::cerr<<error.what()<<"\n";return 3;}}
+int originalColdFixtureEntry(int argc,wchar_t**argv){if(argc!=3||!preflightOriginalColdRuntime(argv[1]))return 2;try{cold131::run();startupPhysicalFallbackCases();const bool pass=failures.empty()&&forbiddenIo==0;json result={{"status",pass?"PASS":"FAIL"},{"caseCount",cases.size()},{"checks",checks},{"cases",cases},{"assertionTrace",assertionTrace},{"failures",failures},{"forbiddenIo",forbiddenIo},{"actualFullTranslationUnit",true},{"actualColdEnvironmentSessionAlgorithmContinuation",true},{"osDriverLeaves","explicit private file binding; registered PID/birth and complete census/hidden/ancestry/configuration models"},{"normalProductHostCliDevicesSteamRun",false},{"oldAllSuiteRun",false}};std::ofstream(fspath::path(argv[2]))<<result.dump(2)<<"\n";std::cout<<json{{"status",result["status"]},{"caseCount",cases.size()},{"checks",checks},{"failures",failures}}.dump()<<"\n";return pass?0:1;}catch(const std::exception& error){json result={{"status","INCOMPLETE"},{"exception",error.what()},{"checks",checks},{"failures",failures},{"events",fixtureEvents},{"ports",cold131::ports},{"state",state()}};if(argc==3)std::ofstream(fspath::path(argv[2]))<<result.dump(2)<<"\n";std::cerr<<error.what()<<"\n";return 3;}}
 
 static void coldRepairWriteResult(const wchar_t*,const json&);
 namespace coldRepair {
@@ -580,6 +800,617 @@ static void supplemental(){
  selectedPsFallback();
  coldRepairCliHook={};coldRepairVisibility={};
 }
+}
+
+static void coldSettingsRoundTripCases() {
+ using namespace cold131;
+ for(const std::string mode:{"proven","legacy","successor"}){
+  reset("cold-bus-source-missing/"+mode,false,mode=="legacy"?0:1);
+  g_startupInputState=ymcc::StartupInputState::Waiting;
+  g_realStickTest.virtualTargetPersona="elite";g_hidHideLastStartAttemptTick=0;
+  fixtureXinputSourceLive=false;g_xinputPhysicalSourceLocked=false;
+  g_xinputConnectedMask=g_xinputPhysicalSourceMask=g_xinputAdmittedMask=g_xinputPreTargetSlots=0;
+  inputHostTargetReturnQueueColdStartup();pump();
+  const auto request=g_virtualStartProtection.admit("elite",startProtectionClock);
+  census=duty::pnpAbsence::State::Present;
+  const auto depth=[](){std::lock_guard lock(g_inputHostLifecycleWorkMx);return g_inputHostLifecycleWorkQueue.size();};
+  check(request.accepted&&request.requestId&&depth()==0&&!g_xinputPhysicalSourceLocked,
+      "admitted Elite request has no physical source and no initial work");
+  for(int i=0;i<8;++i)fixtureColdBusAdmission();
+  const auto initial=depth();
+  check(initial==(mode=="legacy"?0u:1u)&&!absenceCalls&&!hiddenCalls&&!creates()&&!unhideCalls,
+      "missing-source BUS bootstrap needs current local evidence and does no cold IO");
+  pump();
+  if(mode!="legacy"){
+   check(continuation::state.pending&&continuation::state.requestId==request.requestId&&
+       continuation::state.coldPasses==1&&absenceCalls==1&&!creates(),
+       "only serialized worker consumes first cold observation");
+   if(mode=="successor"){
+    check(g_virtualStartProtection.cancel(startProtectionClock),"retire old missing-source player");
+    check(!g_virtualStartProtection.admit("elite",startProtectionClock).accepted,
+        "cancellation retains the original player cooldown");
+    advance(ymcc::VirtualStartProtection::settleMs);
+    const auto later=g_virtualStartProtection.admit("elite",startProtectionClock);
+    maintenance();
+    check(!continuation::state.pending&&later.requestId!=request.requestId&&later.accepted,
+        "old continuation is retired by maintenance without a new BUS request");
+    fixtureColdBusAdmission();
+    check(depth()==1,"new admission is not lost after retiring the old continuation");
+    pump();
+    check(continuation::state.requestId==later.requestId&&continuation::state.coldPasses==1&&absenceCalls==2,
+        "only the independent successor owns its first observation");
+   }
+   resume();resume();
+   check(!continuation::state.pending&&continuation::state.coldPasses==3&&g_inputHostFaultHoldsStart,
+       "verified missing-source case still refuses the present old target");
+  }
+  check(hasOld()&&!creates()&&!unhideCalls,"missing-source tests never replace an unretired target");
+  cases.back()["initialDepth"]=initial;
+  retainFacts();
+ }
+ for(const std::string mode:{"sampled-off","quiet-off","quiet-off-changing-persona","quiet-off-still-present"}){
+  reset("cold-settings-reopen/"+mode,true);
+  g_startupInputState=ymcc::StartupInputState::Failed;
+  g_inputShortcutRuntime.clear();g_externalPriorityVirtualSuspended=false;
+  reg_fs();
+  const auto base=targetDocument("disabled",0);
+  const auto first=targetDocument("steamdeck",1),off=targetDocument("disabled",2);
+  const auto next=targetDocument(mode=="quiet-off-changing-persona"?"dualsense-edge":"steamdeck",3);
+  coldRepair::need(sgWriteFileAtomic(YM_SETTINGS_FILE,base.dump()),"private roundtrip settings initialized");
+  const auto configure=[](const json& before,const json& after){
+   const auto reply=writeTarget(before,after);
+   cases.back()["writes"].push_back({{"ok",reply.value("ok",false)},{"reason",reply.value("reason","")},
+       {"target",after["input"]["outputTarget"]["persona"]}});
+   if(!reply.value("ok",false))return std::uint64_t{};
+   inputCaptureRefreshRealStickSettings(true);
+   inputHostDesktopMouseStopped(g_desktopMouseTakeover.view());
+   return g_virtualStartProtection.view(startProtectionClock).requestId;
+  };
+  const auto tick=[]{
+   const bool prior=g_inputCaptureReady;g_inputCaptureReady=true;
+   inputCaptureOnGamepad(false,{},0,0,"none");g_inputCaptureReady=prior;
+  };
+  const auto finish=[]{
+   advance(g_virtualStartProtection.view(startProtectionClock).verificationRemainingMs);
+   inspect();inspect();
+   return g_virtualStartProtection.view(startProtectionClock).phase;
+  };
+  census=duty::pnpAbsence::State::Present;
+  const auto dispatch=[&](std::uint64_t ticket){
+   const auto view=g_virtualStartProtection.view(startProtectionClock);
+   const auto calls=absenceCalls;
+   for(int n=0;n<8;++n)fixtureColdBusAdmission();
+   std::lock_guard queueLock(g_inputHostLifecycleWorkMx);
+   namespace queued=ymcc::inputHost::queuedPlayerStart;
+   queued::Work work;
+   const auto count=g_inputHostLifecycleWorkQueue.size();
+   const bool bound=count==1&&queued::decode(std::string(fixtureLifecycleWorkReason(g_inputHostLifecycleWorkQueue.front())),work)&&work.bound;
+   cases.back()["dispatch"].push_back({{"ticket",ticket},{"queueSize",count},{"request",work.request},
+       {"reason",work.reason},{"power",work.power},{"persona",work.persona},{"deadline",work.deadline},
+       {"expectedDeadline",startProtectionClock+view.remainingMs},{"busCalls",8},{"censusDelta",absenceCalls-calls}});
+   check(bound&&work.request==ticket&&work.persona==view.persona&&work.power==currentPowerGeneration()&&
+         work.deadline==startProtectionClock+view.remainingMs&&work.reason=="initial-target-admission"&&
+         absenceCalls==calls,"eight BUS admission passes queue exactly one unchanged player period without a cold census");
+  };
+  g_hidHideLastStartAttemptTick=0;
+  const auto one=configure(base,first);
+  check(one&&inputHostConfiguredPersona()=="steamdeck","real OFF to SD admitted");
+  tick();
+  dispatch(one);
+  pump();resume();
+  advance(1100);
+  const auto priorPasses=continuation::state.coldPasses;
+  const auto beforeDue=absenceCalls;
+  const auto dueDeadline=continuation::state.deadline;
+  check(continuation::state.pending&&continuation::state.requestId==one&&priorPasses==2&&
+      GetTickCount64()-g_hidHideLastStartAttemptTick>=2000,"original return still owns the next observation after the admission throttle");
+  for(int n=0;n<8;++n)fixtureColdBusAdmission();
+  {
+   std::lock_guard queueLock(g_inputHostLifecycleWorkMx);
+   cases.back()["pendingDispatch"]={{"ticket",one},{"passes",priorPasses},{"depth",g_inputHostLifecycleWorkQueue.size()},
+       {"deadline",dueDeadline},{"censusDelta",absenceCalls-beforeDue},{"busCalls",8}};
+   check(g_inputHostLifecycleWorkQueue.empty()&&!g_inputHostLifecycleWorkRequested&&absenceCalls==beforeDue,
+       "BUS does not queue another initial Start while the cold continuation owns this player");
+  }
+  maintenance();pump();
+  check(continuation::state.deadline==dueDeadline&&continuation::state.coldPasses==3&&absenceCalls==beforeDue+1,
+      "only the due third observation runs on the original deadline");
+  const auto firstPhase=finish();
+  check(firstPhase=="failure"&&finals(one)==1&&g_inputHostFaultHoldsStart&&hasOld()&&!creates(),
+      "exhaustion before Host leaves exactly one failed player result and a retained duty");
+  const auto oldCensus=absenceCalls;
+  inputCaptureRefreshRealStickSettings(true);tick();tick();
+  check(g_inputHostFaultHoldsStart&&absenceCalls==oldCensus&&hasOld()&&!creates(),
+      "settings reload and ordinary frames cannot automatically rearm the failed request");
+  if(mode!="quiet-off-still-present")census=duty::pnpAbsence::State::Absent;
+  const auto two=configure(first,off);
+  check(two>one&&inputHostConfiguredPersona()=="disabled","explicit OFF accepted as a new request");
+  pump();
+  if(continuation::state.pending){resume();resume();}
+  const auto offPhase=finish();
+  const bool blocked=mode=="quiet-off-still-present";
+  check(finals(two)==1&&offPhase==(blocked?"failure":"success")&&hasOld()==blocked&&!creates(),
+      "OFF resolves only proven history and finalizes without creating a Host");
+  if(mode=="sampled-off")tick();
+  const auto three=configure(off,next);
+  const auto before=absenceCalls;
+  check(three>two&&g_realStickTest.virtualTargetEnabled,"reopen is an admitted new player request");
+  check(!g_inputHostFaultHoldsStart&&g_inputHostRecoveryIntentReset,
+      "reopen releases the previous hold at the effective setting before any input frame");
+  tick();
+  cases.back()["reopen"]={{"first",one},{"off",two},{"next",three},{"offPhase",offPhase},
+      {"hold",g_inputHostFaultHoldsStart.load()},{"blocked",g_inputHostStartBlocked},
+      {"priorCensus",before},{"oldDuty",hasOld()}};
+  check(!g_inputHostFaultHoldsStart&&!g_inputHostStartBlocked&&absenceCalls==before,
+      "explicit re-enable rearms without relying on sampling OFF and never does device IO on the frame");
+  dispatch(three);
+  pump();
+  if(blocked){
+   resume();resume();
+   check(!creates()&&hasOld()&&absenceCalls==before+3&&g_inputHostFaultHoldsStart&&finish()=="failure"&&finals(three)==1,
+       "new attempt cannot bypass a still-present old target");
+  }else{
+   check(creates()==1&&g_inputHostPrepared&&g_inputHostNeutralized&&!hasOld()&&unhideCalls==1,
+       "a proven OFF followed by ON builds exactly one neutralized Host");
+   if(creates()==1){
+    for(int i=0;i<kInputHostFreshNeutralFramesRequired+2;++i)sample();
+    advance(g_virtualStartProtection.view(startProtectionClock).verificationRemainingMs);sample();inspect();inspect();
+    check(finals(three)==1&&g_virtualStartProtection.view(startProtectionClock).phase=="success",
+        "real reopened request completes once after neutral source frames");
+   }
+  }
+  cases.back()["reopen"]["creates"]=creates();
+  cases.back()["reopen"]["currentCensus"]=absenceCalls;
+  retainFacts();
+ }
+}
+
+static void coldSetupReadinessCases() {
+ using namespace cold131;
+ reset("setup-cli-target-only",true,1,false);
+ coldSetupRunning=true;coldCliPathError=ERROR_PATH_NOT_FOUND;coldCliPathChecks=0;
+ inputHostTargetReturnQueueColdStartup();pump();
+ check(!coldCliPathChecks&&!hiddenCalls&&!unhideCalls&&!hasOld()&&!creates(),
+     "target-only ledger can settle without waiting for the visibility tool");
+ retainFacts();
+ for(const std::string mode:{"off","on","early","expired","power","setup-failed","access-denied","read-error","inactive"}){
+  const bool off=mode!="on";
+  reset("setup-cli/"+mode,off);
+  coldSetupRunning=mode!="inactive";
+  coldCliPathError=mode=="access-denied"?ERROR_ACCESS_DENIED:mode=="read-error"?ERROR_SUCCESS:
+      mode=="early"?ERROR_FILE_NOT_FOUND:ERROR_PATH_NOT_FOUND;
+  coldCliPathChecks=0;hiddenReadable=false;
+  const auto began=startProtectionClock;
+  if(off){inputHostTargetReturnQueueColdStartup();pump();}
+  else check(!inputHostStart(),"missing tool does not start a target");
+  const auto ticket=g_virtualStartProtection.view(startProtectionClock).requestId;
+  const auto deadline=continuation::state.deadline;
+  const bool wait=mode!="access-denied"&&mode!="read-error"&&mode!="inactive";
+  for(int i=0;i<(wait?9:2);++i)resume();
+  cases.back()["initial"]={{"pending",continuation::state.pending},{"passes",continuation::state.coldPasses},
+      {"hiddenCalls",hiddenCalls},{"census",absenceCalls},{"attributeChecks",coldCliPathChecks}};
+  if(wait){
+   check(continuation::state.pending&&continuation::state.coldPasses==0&&ticket&&
+       !hiddenCalls&&!absenceCalls&&!unhideCalls&&!creates()&&hasOld()&&!g_inputHostFaultHoldsStart,
+       "missing CLI during setup waits without charging any read, census or fallback");
+   check(continuation::state.deadline==deadline&&deadline==began+30000&&
+       g_virtualStartProtection.view(startProtectionClock).requestId==ticket,
+       "waiting keeps the original admission and deadline");
+   coldSetupRunning=mode=="early"||mode=="expired";
+   if(mode=="power")++g_powerGeneration;
+   if(mode=="expired")advance(20000);
+   if(mode!="setup-failed"&&mode!="expired"){coldCliPathError=0;hiddenReadable=true;}
+   resume();
+   if(mode=="expired"||mode=="power"){
+    check(!continuation::state.pending&&!hiddenCalls&&!creates()&&!unhideCalls&&hasOld(),
+        "deadline or power change retires waiting work before a driver operation");
+   }else if(mode=="setup-failed"){
+    resume();resume();
+    check(continuation::state.coldPasses==3&&hiddenCalls==3&&!unhideCalls&&hasOld()&&g_inputHostFaultHoldsStart,
+        "failed setup returns to the existing bounded failure policy");
+   }else{
+    const auto view=g_virtualStartProtection.view(startProtectionClock);
+    check(!hasOld()&&unhideCalls==1&&creates()==(off?0u:1u)&&!continuation::state.pending&&
+        view.requestId==ticket&&view.remainingMs==20000&&!view.fallbackAttempts,
+        "available CLI resumes exactly one owned return within the original period");
+    if(off){
+     advance(view.verificationRemainingMs);inspect();inspect();
+     check(g_virtualStartProtection.view(startProtectionClock).phase=="success"&&finals(ticket)==1,
+         "OFF success is confirmed once by the normal verifier");
+    }
+   }
+  }else{
+   check(!continuation::state.pending&&continuation::state.coldPasses==3&&hiddenCalls==3&&
+       !unhideCalls&&!creates()&&hasOld()&&g_inputHostFaultHoldsStart,
+       "unrelated tool failures still exhaust three observations without a write");
+  }
+  cases.back()["end"]={{"passes",continuation::state.coldPasses},{"hiddenCalls",hiddenCalls},
+      {"unhides",unhideCalls},{"creates",creates()},{"attributeChecks",coldCliPathChecks}};
+  retainFacts();
+  coldSetupRunning=false;coldCliPathError=0;hiddenReadable=true;
+ }
+}
+
+static void postHideNoSlotCases() {
+ using namespace cold131;
+ for(const std::string scenario:{"elite","steamdeck","dualsense-edge","empty","virtualOnly","unknown","rootWait","freshWait"}){
+  const bool diagnose=!ymcc::controllerPersona::currentOutput(scenario);
+  const std::string persona=diagnose?"elite":scenario;
+  coldRepair::begin((diagnose?"post-hide-receipt/":"post-hide-wait/")+scenario,false);
+  coldRepair::controlledExit=0;
+  g_realStickTest.virtualTargetEnabled=true;
+  g_realStickTest.virtualTargetPersona=persona;
+  g_inputHostEpoch=51;g_inputHostRunId="post-hide-original-request";
+  const auto ticket=g_virtualStartProtection.admit(persona,startProtectionClock).requestId;
+  g_inputHostStartProtectionBoundTicket=ticket;
+  fixtureFullPipe=true;
+  const bool applied=fixtureGpdPostHideApply(g_inputHostRunId,false);
+  fixtureFullPipe=false;
+  check(applied,"controlled GPD journal and original post-hide helper installed");
+  auto& io=g_msiNativeForegroundTestIo;
+  io.postHideReadmit={};
+  std::lock_guard<InputHostMutex> hostLock(g_inputHostMx);
+  const auto step=[&]{return msiPostHideCycleStep(ticket);};
+  const auto readmit=[&]{return ymStartReadmitGpdPostHideSource(ticket);};
+  const auto first=step();
+  const auto second=step();
+  auto& lease=g_msiNativeForegroundLease;
+  check(first==1&&second==1&&lease.postHideTerminalTick&&!lease.postHideReadmitted&&
+      lease.postHideTicket==ticket,"original GPD cycle waits for post-helper physical admission");
+  const auto deadline=lease.postHideDeadline;
+  unsigned locations=0,roots=0,inventories=0,selected=0;
+  bool sameLocation=true,started=true;
+  g_msiForegroundTestIo.locations=[&](const std::string& r){
+   ++locations;return r==fixtureGpdPostHideRoot()&&sameLocation?
+       std::vector<std::wstring>{fixtureGpdPostHideLocation()}:std::vector<std::wstring>{};
+  };
+  io.postHideRootStarted=[&](const std::string& r){++roots;return started&&r==fixtureGpdPostHideRoot();};
+  io.candidates=[&](){++inventories;return std::vector<HidHidePhysicalIdentity>{fixtureGpdPostHideSource()};};
+  io.postHideAdmitSelectedSource=[&](){
+   ++selected;
+   if(g_xinputPhysicalSourceLocked||g_xinputPhysicalSourceMask||g_xinputConnectedMask!=2)return false;
+   g_xinputPhysicalSourceLocked=true;g_xinputPhysicalSourceMask=g_xinputAdmittedMask=2;return true;
+  };
+  g_xinputPhysicalSourceLocked=true;g_xinputPhysicalSourceMask=0;
+  g_xinputConnectedMask=g_xinputSlotUnknownMask=g_xinputVirtualEndpointMask=0;
+  g_xinputPreTargetBoundaryScanned=true;g_xinputBoundaryScanEpoch=g_xinputTopologyEpoch.load();
+  g_xinputSlotFullScanOnce=false;
+  if(diagnose){
+   const auto eventsBefore=fixtureEvents.size();
+   const auto live=io.postHideSource;
+   g_xinputConnectedMask=scenario=="empty"?0:2;
+   g_xinputVirtualEndpointMask=scenario=="virtualOnly"?2:0;
+   g_xinputSlotUnknownMask=scenario=="unknown"?2:0;
+   started=scenario!="rootWait";
+   const bool fresh=scenario=="freshWait";
+   if(fresh)io.postHideSource=[&]{auto v=live();v.sequence=lease.postHideBaselineSequence;return v;};
+   bool waiting=true;
+   for(int i=0;i<16;++i)waiting=readmit()==(fresh?0:1)&&step()==1&&waiting;
+   check(waiting&&fixtureEvents.size()==eventsBefore+unsigned(fresh)&&lease.postHideDeadline==deadline,
+       "wait records no extra events and does not extend the deadline");
+   const auto before=std::array{locations,roots,inventories,selected};
+   check(msiPostHideCancelForStop("post-hide-start-aborted")&&!lease.active,
+       "the original owner retires before reading the receipt");
+   json receipt=nullptr;unsigned noted=0;
+   for(const auto& event:fixtureEvents){
+    const auto& detail=event["detail"];
+    if(detail.contains("postHideWaitV1")){
+     ++noted;
+     if(detail.value("phase","")=="post-hide-writer-retired"&&detail.value("postHideTicket",0ULL)==ticket)
+         receipt=detail.at("postHideWaitV1");
+    }
+   }
+   check(noted==1&&receipt.is_object()&&receipt.value(scenario,0)==16&&
+       receipt.value("readmitAttempted",false)==fresh,"one matching retirement distinguishes the simulated wait reason");
+   check(before==std::array{locations,roots,inventories,selected}&&selected==unsigned(fresh)&&
+       inventories==unsigned(fresh)&&!unhideCalls&&!creates(),"summary does not cause additional device work");
+   cases.back()["observedCalls"]=before;
+   retainFacts();
+   io={};g_msiForegroundTestIo.locations={};fixtureGpdPostHideApplied=false;
+   g_hidHideVisibilityJournal={};
+   continue;
+  }
+  bool waiting=true;
+  for(unsigned i=0;i<64;++i){
+   g_xinputConnectedMask=i<32?0:2;
+   g_xinputVirtualEndpointMask=i>=32&&i<48?2:0;
+   g_xinputSlotUnknownMask=i>=48?2:0;
+   waiting=readmit()==1&&step()==1&&waiting;
+  }
+  cases.back()["noSlot"]={{"iterations",64},{"locations",locations},{"roots",roots},
+      {"inventories",inventories},{"selected",selected}};
+  check(waiting&&!lease.postHideReadmitAttempted&&!selected&&!inventories&&lease.postHideDeadline==deadline,
+      "no physical candidate keeps original deadline and admission untouched");
+  check(!locations&&!roots,"absent, virtual-only and unknown slots cannot trigger repeated root probes");
+  g_xinputSlotUnknownMask=0;
+  g_xinputConnectedMask=0;
+  g_xinputBoundaryScanEpoch=g_xinputTopologyEpoch.load()+1;
+  check(readmit()==1&&g_xinputSlotFullScanOnce&&g_xinputSlotFullScanEpochStart==g_xinputTopologyEpoch.load()&&
+      !selected,"an obsolete empty boundary still requests the current complete scan");
+  g_xinputBoundaryScanEpoch=g_xinputTopologyEpoch.load();g_xinputSlotFullScanOnce=false;
+  g_xinputConnectedMask=3;
+  check(readmit()==2&&!selected,"ambiguous physical slots are not admitted");
+  g_xinputConnectedMask=2;
+  sameLocation=false;
+  check(readmit()==1&&!selected,"wrong physical location cannot bind the returning slot");
+  sameLocation=true;started=false;
+  check(readmit()==1&&!selected,"stopped root cannot bind the returning slot");
+  started=true;
+  ++g_powerGeneration;
+  check(readmit()==2&&!selected,"another power generation cannot use this cycle");
+  --g_powerGeneration;
+  const auto normal=io.candidates;
+  const auto oldMask=g_xinputPhysicalSourceMask;
+  const auto oldIdentity=g_xinputSlotIdentityEpoch.load();
+  json observations=json::array();
+  for(const std::string kind:{"stable-empty","stable-foreign","topology","identity","slot","changed-valid"}){
+   const bool stable=kind.starts_with("stable-");
+   const auto inventoryBefore=inventories;
+   io.candidates=[&]{
+    auto items=normal();
+    if(kind=="topology"||kind=="changed-valid")++g_xinputTopologyEpoch;
+    if(kind=="identity")++g_xinputSlotIdentityEpoch;
+    if(kind=="slot")g_xinputConnectedMask=1;
+    if(kind=="stable-foreign"||kind=="identity")items.front().baseContainerDeviceInstanceId+="OTHER";
+    else if(kind!="changed-valid")items.clear();
+    return items;
+   };
+   const int result=readmit();
+   observations.push_back({{"kind",kind},{"result",result},{"inventoryCalls",inventories-inventoryBefore},
+       {"selected",selected},{"readmitAttempted",lease.postHideReadmitAttempted},{"deadline",lease.postHideDeadline}});
+   check(result==(stable?2:1)&&!selected&&inventories==inventoryBefore+1&&
+       !lease.postHideReadmitAttempted&&g_xinputPhysicalSourceMask==oldMask&&lease.postHideDeadline==deadline,
+       "stale inventory is discarded before any admission or terminal rejection; stable mismatch still rejects");
+   g_xinputConnectedMask=2;
+   if(g_xinputBoundaryScanEpoch!=g_xinputTopologyEpoch.load()){
+    check(readmit()==1&&g_xinputSlotFullScanOnce&&g_xinputSlotFullScanEpochStart==g_xinputTopologyEpoch.load()&&
+        inventories==inventoryBefore+1,"stale topology requests one current boundary scan before inventory");
+    g_xinputBoundaryScanEpoch=g_xinputTopologyEpoch.load();g_xinputSlotFullScanOnce=false;
+   }
+  }
+  io.candidates=normal;
+  cases.back()["inventoryRace"]=observations;
+  check(g_xinputSlotIdentityEpoch.load()!=oldIdentity,"identity change reached the live source checker");
+  const auto beforeReturn=inventories;
+  const auto rebound=readmit();
+  check(rebound==0&&selected==1&&inventories==beforeReturn+1&&lease.postHideReadmitted&&g_xinputPhysicalSourceMask==2&&
+      lease.postHideDeadline==deadline,"one exact root rebinds to the new slot with no renewed deadline");
+  const auto live=io.postHideSource;
+  io.postHideSource=[&]{auto sample=live();sample.sequence=lease.postHideBaselineSequence;return sample;};
+  check(step()==1&&lease.postHideCycle,"old source cannot finish the post-hide cycle");
+  io.postHideSource=live;
+  check(step()==0&&!lease.active&&selected==1&&!creates()&&!unhideCalls,"fresh current source completes without a new Host or unhide");
+  check(std::none_of(fixtureEvents.begin(),fixtureEvents.end(),[](const auto& e){
+      return e["detail"].contains("postHideWaitV1");}),"normal source return adds no failure summary");
+  cases.back()["afterReturn"]={{"locations",locations},{"roots",roots},{"inventories",inventories-beforeReturn},{"selected",selected}};
+  retainFacts();
+  io={};g_msiForegroundTestIo.locations={};fixtureGpdPostHideApplied=false;
+  g_hidHideVisibilityJournal={};
+ }
+ reset("post-hide-no-arrival-notification");
+ const auto scan=[](ULONGLONG probeNow){
+  const int probeSrc=kGpReadBus;const bool probeCostOn=false;
+  const auto diagnosticReadPower=currentPowerGeneration();const auto diagnosticReadTopology=g_xinputTopologyEpoch.load();
+  #include "xinput_discovery.inc"
+  return discoveryPass;
+ };
+ const auto initialTick=GetTickCount64();
+ g_xinputDiscoveryDirty=false;g_xinputSlotFullScanOnce=true;
+ g_xinputSlotFullScanEpochStart=g_xinputTopologyEpoch.load();
+ g_xinputKnownSlotMask=0;fixtureXinputSourceLive=false;
+ check(scan(initialTick)&&!g_xinputConnectedMask,"no slot at post-hide boundary");
+ fixtureXinputSourceLive=true;
+ const auto before=inertXinputReads;
+ check(!scan(initialTick+kXInputSlotDiscoveryIntervalMs-1)&&!g_xinputConnectedMask&&inertXinputReads==before,
+    "no arrival event and no extra slot polls before shared discovery is due");
+ check(scan(initialTick+kXInputSlotDiscoveryIntervalMs)&&g_xinputConnectedMask==1&&inertXinputReads>=before+4,
+    "existing discovery finds returning physical source without an arrival event");
+ cases.back()["fallbackDiscovery"]={{"intervalMs",kXInputSlotDiscoveryIntervalMs},{"connected",g_xinputConnectedMask},
+     {"reads",inertXinputReads-before}};
+ retainFacts();
+}
+
+static void startupPhysicalFallbackCases() {
+ namespace duty=ymcc::targetReturn;
+ using Census=duty::pnpAbsence::State;
+ using Startup=ymcc::StartupInputState;
+ using namespace cold131;
+ const auto previousStartup=g_startupInputState.load();
+ const auto previousPath=path,previousRoot=root;
+ const auto seedPaired=[](const std::string& name,const char* persona,bool gpd,bool fencedElite=false) {
+  coldRepair::begin(name,false);
+  if(!gpd) {
+   g_machineIdentity.family=YmccFamily::AsusRogAllyX;
+   g_machineIdentity.manufacturer="ASUSTEK COMPUTER INC.";
+   g_machineIdentity.product="ROG Ally X";
+  }
+  g_startupInputState=Startup::Waiting;
+  g_realStickTest.virtualTargetEnabled=true;
+  g_realStickTest.virtualTargetPersona=persona;
+  census=Census::Present;
+  auto ledger=duty::Session::open(fixtureTargetReturnRecordPath(),coldBinding());
+  coldRepair::need(ledger.ready(),"open private history before the startup owner");
+  const auto old=ledger.record()->obligations.front().origin;
+  auto physical=old;
+  physical.transactionId="cold131-fallback-physical";
+  auto target=old;
+  target.physicalRoot.clear();
+  if(fencedElite)physical.persona=target.persona="elite";
+  coldRepair::need(ledger.consumePath(ledger.record()->revision,old,root) &&
+      ledger.consumeOrigin(ledger.record()->revision,old) &&
+      ledger.reservePath(ledger.record()->revision,physical,root,{true,true,true,true}) &&
+      ledger.reserveTarget(ledger.record()->revision,target,{true,true}),
+      "seed distinct old physical hide and target obligations from the same run");
+  if(fencedElite){
+   using Fence=duty::EliteReclaimState;
+   const auto sidePath=(fspath::path(fixtureTargetReturnRecordPath()).parent_path()/L"elite-create-witness.json").wstring();
+   auto side=duty::Session::openEliteWitness(sidePath,coldBinding());
+   const duty::eliteWitness::CreateProof proof{
+       {{std::string(duty::eliteWitness::rootPrefix)+"HM_0000","HM_0000",0},
+        std::string(duty::eliteWitness::childPrefix)+"FIXTURE",{1,2,3},{4,5,6}},
+       "80970624BCF84DE5BD72E8E2B26E7DDE",coldRepairBootIdentity,1};
+   coldRepair::need(side.saveEliteCreateProof(*ledger.record(),target,proof) &&
+       side.transitionEliteReclaim(*ledger.record(),target,coldRepairBootIdentity,Fence::None,Fence::MayHaveIssued),
+       "private same-boot witness saves an unconfirmed Elite uninstall attempt");
+  }
+ };
+ const auto targetOnly=[] {
+  const auto ledger=duty::load(fixtureTargetReturnRecordPath(),coldBinding());
+  return ledger.record && ledger.record->obligations.size()==1 &&
+      ledger.record->obligations.front().targetMayExist && ledger.record->obligations.front().paths.empty();
+ };
+ const auto presentUntilFinal=[] {
+  check(!inputHostStart() && continuation::state.pending && continuation::state.coldPasses==1 && unhideCalls==0,
+      "first startup observation retains both duties and schedules the admitted request");
+  resume();
+  check(continuation::state.coldPasses==2 && creates()==0 && unhideCalls==0,
+      "second startup observation leaves visibility alone");
+ };
+ for(const auto* persona:{"elite","dualsense-edge","steamdeck"}) {
+  seedPaired(std::string("startup-physical-fallback/")+persona,persona,false);
+  presentUntilFinal();
+  resume();
+  check(!hiddenPresent && unhideCalls==1 && targetOnly(),
+      "final observation clears only the same-run physical path and saves the unresolved target duty");
+  check(creates()==0 && !continuation::state.pending && continuation::state.coldPasses==3 &&
+      !inputHostTargetReturnHistorySettledLocked(),"returning the physical path does not authorize target creation");
+  retainFacts();
+ }
+ for(const std::string outcome:{"success","failure","power-change"}) {
+  seedPaired("startup-physical-fallback/gpd-"+outcome,"elite",true);
+  presentUntilFinal();
+  resume();
+  check(!hiddenPresent && unhideCalls==1 && coldRepair::launches==1 && coldRepair::durable() &&
+      g_msiNativeForegroundCyclePending && continuation::state.pending && continuation::state.coldPasses==2,
+      "final pass spends one GPD root refresh and retains the durable duty while the helper runs");
+  const auto observations=absenceCalls;
+  resume();
+  check(continuation::state.pending && continuation::state.coldPasses==2 && absenceCalls==observations &&
+      creates()==0 && coldRepair::launches==1 && coldRepair::durable(),
+      "pending owned helper neither spends another pass nor repeats device census or unhide");
+  if(outcome=="power-change")++g_powerGeneration;
+  coldRepair::controlledExit=5;
+  coldRepair::terminal=outcome=="failure"?2:0;
+  resume();
+  if(outcome=="power-change") (void)msiColdReturnMaintainOwner("fixture-retired-power");
+  if(outcome=="success") {
+   check(targetOnly() && !g_coldReturnCycleOwned && continuation::state.coldPasses==3,
+       "owned terminal success settles durable physical duty with the old target still present");
+  } else {
+   check(coldRepair::durable() && !targetOnly(),
+       "helper failure and power retirement preserve the durable return duty");
+  }
+  check(!continuation::state.pending && creates()==0 && unhideCalls==1 && coldRepair::launches==1,
+      "terminal result cannot create a new target or grant another refresh");
+  retainFacts();
+ }
+ seedPaired("startup-physical-fallback/gpd-reopen-with-durable-root","elite",true);
+ {
+  auto ledger=duty::Session::open(fixtureTargetReturnRecordPath(),coldBinding());
+  coldRepair::need(ledger.ready(),"fresh process fixture opens durable return record before recovery");
+  const auto physical=ledger.record()->obligations.front().origin;
+  coldRepair::need(ledger.markMayHaveIssued(ledger.record()->revision,physical,root),
+      "persist observed GPD root hide before modeling interruption after unhide");
+ }
+ hiddenPresent=false;
+ census=Census::Absent;
+ check(!inputHostStart() && continuation::state.pending && creates()==0 && coldRepair::durable() &&
+     g_msiNativeForegroundCyclePending && coldRepair::launches==1 && unhideCalls==0,
+     "after restart, virtual absence cannot consume the existing GPD refresh duty before helper terminal");
+ coldRepair::terminal=0;
+ resume();
+ check(!coldRepair::durable() && inputHostTargetReturnHistorySettledLocked() && coldRepair::launches==1 &&
+     !g_coldReturnCycleOwned && unhideCalls==0,"same helper success settles the durable visible root and absent target");
+ retainFacts();
+ coldRepairBootIdentity="windows-volatile-v2|{00000000-0000-0000-0000-000000000001}";
+ for(const std::string outcome:{"present","absent","unknown"}) {
+  seedPaired("startup-physical-fallback/fenced-elite-"+outcome,"steamdeck",false,true);
+  census=outcome=="present"?Census::Present:outcome=="absent"?Census::Absent:Census::Unknown;
+  presentUntilFinal();
+  check(absenceCalls==0,"normal observation of a fenced target avoids a PnP scan");
+  resume();
+  const bool observed=outcome!="unknown";
+  check(absenceCalls==1 && unhideCalls==(observed?1u:0u) && targetOnly()==observed,
+      "real final startup pass returns the physical key only after a known census");
+  const auto sidePath=(fspath::path(fixtureTargetReturnRecordPath()).parent_path()/L"elite-create-witness.json").wstring();
+  const auto side=duty::load(sidePath,coldBinding(),duty::RecordRole::EliteWitness);
+  check(side.record && side.record->eliteReclaim==duty::EliteReclaimState::MayHaveIssued &&
+      !continuation::state.pending && creates()==0 && !runtime::win5EliteReclaimWork,
+      "returning the physical key preserves the Elite fence and never submits another uninstall or Host");
+  retainFacts();
+ }
+ for(const std::string mode:{"present","pending-fence","unknown","live-writer","cancel","refresh-failed","startup-off"}){
+  const bool startup=mode=="startup-off";
+  const bool blocked=mode=="unknown" || mode=="live-writer" || mode=="cancel";
+  coldRepairBootIdentity="windows-volatile-v2|{00000000-0000-0000-0000-000000000001}";
+  seedPaired("off-physical-fallback/elite-"+mode,"elite",true,true);
+  // A different boot gives the legitimate historical proof an observe-only
+  // route. Both cases exclude every real SDK worker from this offline test.
+  if(mode!="pending-fence")coldRepairBootIdentity="windows-volatile-v2|{00000000-0000-0000-0000-000000000002}";
+  g_startupInputState=Startup::Failed;
+  g_realStickTest.virtualTargetEnabled=false;
+  g_realStickTest.virtualTargetPersona="disabled";
+  if(mode=="unknown")census=Census::Unknown;
+  if(mode=="live-writer")hostState=duty::process::State::Alive;
+  {
+   std::lock_guard<InputHostMutex> lock(g_inputHostMx);
+   coldRepair::need(runtime::open(),"open paired old Elite duties before OFF");
+  }
+  coldRepair::need(inputHostPerformColdStartupReturn(startup) && continuation::state.pending,
+      "OFF enters the actual cold continuation without a new Host");
+  const auto request=continuation::state.requestId;
+  const auto deadline=continuation::state.deadline;
+  resume();
+  check(continuation::state.coldPasses==2 && !unhideCalls && !coldRepair::launches,
+      "nonfinal OFF observations leave the paired physical duty intact");
+  if(mode=="cancel")g_virtualStartProtection.cancel(startProtectionClock);
+  resume();
+  if(blocked){
+   check(hiddenPresent && !unhideCalls && !coldRepair::launches && !targetOnly(),
+       "OFF requires a known census, retired owner and a live request before physical fallback");
+  }else{
+   check(unhideCalls==1 && !hiddenPresent && coldRepair::launches==1 && coldRepair::durable() &&
+       g_msiNativeForegroundCyclePending && continuation::state.pending && continuation::state.coldPasses==2,
+       "final OFF restores the recorded root while a stale Elite target remains");
+   coldRepair::controlledExit=5;
+   coldRepair::terminal=mode=="refresh-failed"?2:0;
+   resume();
+   check(coldRepair::launches==1 && unhideCalls==1 &&
+        (mode=="refresh-failed"?coldRepair::durable():targetOnly()),
+       "OFF settles only the physical duty on success and preserves it on refresh failure");
+  }
+  check(request==continuation::state.requestId && deadline==continuation::state.deadline &&
+       !continuation::state.pending && hasOld() && !creates() && !runtime::win5EliteReclaimWork &&
+       inputHostConfiguredPersona()=="disabled" && !inputHostTargetReturnHistorySettledLocked(),
+       "OFF keeps unresolved target, original budget and user selection without starting a Host");
+  retainFacts();
+ }
+ coldRepairBootIdentity.clear();
+ for(const auto* persona:{"elite","dualsense-edge","steamdeck"}) {
+  seedPaired(std::string("startup-physical-fallback/after-target-commit-")+persona,persona,false);
+  {
+   auto ledger=duty::Session::open(fixtureTargetReturnRecordPath(),coldBinding());
+   coldRepair::need(ledger.ready() && ledger.record()->obligations.size()==2,
+       "open the physical and target duties before modeling reclaimer completion");
+   const auto target=ledger.record()->obligations.back().origin;
+   coldRepair::need(ledger.consumeOrigin(ledger.record()->revision,target),
+       "the previous reclaimer has removed only the target duty");
+  }
+  presentUntilFinal();
+  resume();
+  const auto ledger=duty::load(fixtureTargetReturnRecordPath(),coldBinding());
+  check(!hiddenPresent && unhideCalls==1 && ledger.record && ledger.record->obligations.empty(),
+      "another present virtual endpoint cannot keep the recorded physical key hidden");
+  check(creates()==0 && !continuation::state.pending && continuation::state.coldPasses==3,
+      "physical-only recovery leaves the final virtual start decision deferred");
+  retainFacts();
+ }
+ coldSettingsRoundTripCases();
+ coldSetupReadinessCases();
+ postHideNoSlotCases();
+ g_startupInputState=previousStartup;
+ path=previousPath;
+ root=previousRoot;
 }
 
 static void coldRepairObserveGeneric(const char* tag){if(std::string_view(tag)=="work")++coldRepair::work;else ++coldRepair::maint;{std::lock_guard lock(coldRepair::observedMx);}coldRepair::observed.notify_all();}

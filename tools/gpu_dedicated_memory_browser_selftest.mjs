@@ -12,8 +12,9 @@ const { build } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const { chromium } = createRequire(path.join(runtime,'_gpu-memory-tests.cjs'))('playwright');
-const out = path.resolve(process.env.YMCC_GPU_MEMORY_TEST_OUT || path.join(root,'../../../Build/Validation/GpuDedicatedMemory-20261013/browser'));
-fs.mkdirSync(out,{recursive:true});
+const requestedOut = process.env.YMCC_GPU_MEMORY_TEST_OUT;
+assert(requestedOut === undefined || requestedOut.trim(), 'YMCC_GPU_MEMORY_TEST_OUT must be nonempty');
+const out = requestedOut === undefined ? null : path.resolve(requestedOut);
 const windowsResultPath=process.env.YMCC_GPU_MEMORY_WINDOWS_RESULT;
 const windowsResult=windowsResultPath?JSON.parse(fs.readFileSync(windowsResultPath,'utf8')):null;
 if(windowsResult)assert(windowsResult.ok&&windowsResult.productionReader&&windowsResult.productionApply);
@@ -47,10 +48,11 @@ import {createApp,h,ref,KeepAlive} from 'vue';
 import Component from './src/components/GpuDedicatedMemorySettings.vue';
 import SettingsParent from 'gpu-settings-parent';
 import * as model from './src/bridge/gpuDedicatedMemory';
-import {onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';
+import {getSharedPowerLifecycle,onSharedPowerLifecycle,requestSharedPowerLifecycleReconcile} from './src/bridge/powerLifecycleState';
 window.__model=model;
 window.__fixture={calls:[],state:null,offset:0,defer:false,fail:false,pending:[],pendingSaves:[],timers:new Map()};
 onSharedPowerLifecycle(()=>{});
+window.__power={current:getSharedPowerLifecycle,reconcile:requestSharedPowerLifecycleReconcile};
 const time=Date.now.bind(Date);Date.now=()=>time()+window.__fixture.offset;
 let timerId=0;window.setInterval=(fn)=>{const id=++timerId;window.__fixture.timers.set(id,fn);return id};
 window.clearInterval=id=>window.__fixture.timers.delete(id);
@@ -58,9 +60,16 @@ window.__tick=()=>{for(const fn of [...window.__fixture.timers.values()])fn()};
 const app=createApp({setup(){const shown=ref(true),settings=ref(false),settingsGeneration=ref(0);window.__show=v=>shown.value=v;window.__settings=()=>{settings.value=true;++settingsGeneration.value};return()=>settings.value?h(SettingsParent,{key:settingsGeneration.value}):h(KeepAlive,null,{default:()=>shown.value?h(Component):null})}});app.mount('#app');window.__unmount=()=>app.unmount();
 `;
 const ipcMock = `export const on=()=>()=>{};export const emitNativeEvent=(cmd,args)=>{window.__fixture.feedback??=[];window.__fixture.feedback.push({cmd,args});};export async function invoke(cmd,args){const f=window.__fixture;
-if(cmd==='power.lifecycle')return {known:true,phase:'ready',generation:3,suspendSerial:1,observedNotificationSequence:5,publicationRevision:7,hardwareWritesAllowed:true,inputReady:true,notificationPending:false};
+if(cmd==='power.lifecycle')return f.power ?? {known:true,phase:'ready',generation:3,suspendSerial:1,observedNotificationSequence:5,publicationRevision:7,hardwareWritesAllowed:true,inputReady:true,notificationPending:false};
 f.calls.push({cmd,args});
-if(cmd==='gpu.dedicatedMemory.get'){if(JSON.stringify(args)!==JSON.stringify({powerScope:[3,1,5],powerPublicationRevision:7}))throw Error('missing original read publication');if(f.fail)throw Error('fixture read failure');if(f.defer)return new Promise(resolve=>f.pending.push(resolve));return structuredClone(f.state)}
+if(cmd==='gpu.dedicatedMemory.get'){
+ const powerScope=f.power?[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence]:[3,1,5];
+ const powerPublicationRevision=f.power?.publicationRevision??7;
+ if(JSON.stringify(args)!==JSON.stringify({powerScope,powerPublicationRevision}))throw Error('missing original read publication');
+ if(f.fail)throw Error('fixture read failure');
+ if(f.defer)return new Promise(resolve=>f.pending.push(resolve));
+ return structuredClone(f.state);
+}
 if(cmd==='gpu.dedicatedMemory.set'){if(f.failSave)throw Error('fixture write failure');if(f.deferSave)return new Promise(resolve=>f.pendingSaves.push(resolve));const reply=f.nativeSave?structuredClone(f.nativeSave):{...f.state,selected:args.option,fence:f.state.fence+'-saved',verification:'pending_restart',pendingOption:args.option};f.state=f.nativeReadAfterSave?structuredClone(f.nativeReadAfterSave):reply;return structuredClone(reply)}
 throw Error('unexpected command '+cmd)}`;
 const output = await build({stdin:{contents:fixture,resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'iife',define:{'process.env.NODE_ENV':'"production"'},plugins:[{
@@ -90,6 +99,7 @@ const state={schema:1,ok:true,available:true,settingRoute:'known-model',reason:'
  {id:'auto',raw:0,capacityMiB:null,removeOverride:false},{id:'mib:2048',raw:4,capacityMiB:2048,removeOverride:false},{id:'mib:4096',raw:8,capacityMiB:4096,removeOverride:false},{id:'mib:8192',raw:16,capacityMiB:8192,removeOverride:false}]};
 let browser;const cases=[];const errors=[];
 try{
+ if (out) fs.mkdirSync(out, { recursive: true });
  browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});const page=await browser.newPage({viewport:{width:900,height:650}});
  page.on('pageerror',e=>errors.push(e.message));await page.goto(`http://127.0.0.1:${server.address().port}`);
  const panel=page.locator('section[aria-label="专用显存设置"]');
@@ -110,7 +120,7 @@ try{
  assert.equal(await page.getByTestId('dedicated-current').textContent(),'2 GiB');
  assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd.endsWith('.set')).map(c=>c.args)),[{fence:'fixture-fence',option:'mib:8192',confirmed:true,powerScope:[3,1,5],powerPublicationRevision:7}]);
  assert.equal(await page.getByRole('button',{name:'保存',exact:true}).isEnabled(),false);cases.push('one explicit save uses the live fence and prompts restart while preserving actual capacity');
- await panel.screenshot({path:path.join(out,'known-model-pending.png')});
+ if (out) await panel.screenshot({path:path.join(out,'known-model-pending.png')});
  await refresh({...state,selected:'mib:8192',dedicatedBytes:8192*1048576,verification:'verified',pendingOption:'mib:8192'});
  assert.equal(await page.getByTestId('dedicated-current').textContent(),'8 GiB');assert.equal(await page.getByRole('status').textContent(),'已生效');cases.push('verified actual capacity alone is displayed as effective');
  await refresh({...state,selected:'mib:8192',verification:'not_effective',pendingOption:'mib:8192'});
@@ -182,7 +192,7 @@ try{
   }
  }
  await refresh(state);await page.getByRole('button',{name:'读取',exact:true}).click();assert.equal(await page.getByRole('alert').count(),0);cases.push('explicit reading clears the previous short save error');
- await page.setViewportSize({width:520,height:320});await panel.screenshot({path:path.join(out,'known-model-menu.png')});
+ await page.setViewportSize({width:520,height:320});if (out) await panel.screenshot({path:path.join(out,'known-model-menu.png')});
  assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));cases.push('the minimal menu fits a handheld viewport without horizontal overflow');
  for(const height of [720,800]) {
   await page.setViewportSize({width:1280,height});
@@ -195,7 +205,7 @@ try{
   assert.equal(initial.filter(c=>c.cmd==='gpu.dedicatedMemory.get').length,1,'device entry must request a real read once');
   assert.equal(initial.filter(c=>c.cmd==='gpu.dedicatedMemory.set').length,0,'opening the entry must not change VRAM');
   assert.equal(await page.getByTestId('dedicated-current').textContent(),'2 GiB');
-  await panel.screenshot({path:path.join(out,'settings-device-'+height+'.png')});
+  if (out) await panel.screenshot({path:path.join(out,'settings-device-'+height+'.png')});
   await page.locator('[data-settings-section="appearance"]').click();await panel.waitFor({state:'detached'});
   assert.equal(await page.evaluate(()=>window.__fixture.timers.size),0,'leaving device tab stops its refresher');
   const reads=await page.evaluate(()=>window.__fixture.calls.length);await page.evaluate(()=>{window.__tick();window.dispatchEvent(new Event('focus'));});
@@ -205,9 +215,60 @@ try{
   await page.locator('[data-settings-section="appearance"]').click();await panel.waitFor({state:'detached'});
   cases.push('actual Settings device-tab insertion reads once without writes, is reachable and releases resources at 1280x'+height);
  }
+ await page.locator('[data-settings-section="device"]').click();await panel.waitFor();
+ await select('8 GiB');await resetCalls();
+ const feedbackCount=await page.evaluate(()=>window.__fixture.feedback?.length??0);
+ const ready={known:true,phase:'ready',generation:4,suspendSerial:2,observedNotificationSequence:7,publicationRevision:9,hardwareWritesAllowed:true,inputReady:true,notificationPending:false};
+ await page.evaluate(v=>{
+  const f=window.__fixture;
+  f.power={...v,generation:3,suspendSerial:1,observedNotificationSequence:6,publicationRevision:8,notificationPending:true,hardwareWritesAllowed:false};
+  f.failSave=true;
+ },ready);
+ assert.equal(await page.evaluate(()=>window.__power.current()?.publicationRevision),7,'renderer must still hold the old Ready');
+ await save();
+ await page.waitForFunction(()=>window.__power.current()?.notificationPending===true,undefined,{timeout:3000});
+ await panel.waitFor({state:'detached'});
+ assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.map(c=>c.cmd)),['gpu.dedicatedMemory.set']);
+ assert.equal(await page.evaluate(()=>window.__fixture.feedback?.length??0),feedbackCount);
+ await page.evaluate(({ready,state})=>{
+  const f=window.__fixture;
+  f.power=ready;f.failSave=false;
+  f.state={...state,dedicatedBytes:4096*1048576,selected:'mib:4096'};
+  window.__power.reconcile('fixture new Ready');
+ },{ready,state});
+ await panel.waitFor();
+ assert.equal(await page.getByTestId('dedicated-current').textContent(),'4 GiB');
+ assert.equal(await page.getByRole('alert').count(),0);
+ assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.map(c=>c.cmd)),['gpu.dedicatedMemory.set','gpu.dedicatedMemory.get']);
+ cases.push('Native ingress before the broadcast retires the rejected save and the next Ready reads back without replay');
+ await resetCalls();
+ await page.evaluate(v=>{
+  const f=window.__fixture;
+  f.power={...v,observedNotificationSequence:8,publicationRevision:10,notificationPending:true,hardwareWritesAllowed:false};
+  f.fail=true;
+ },ready);
+ assert.equal(await page.evaluate(()=>window.__power.current()?.publicationRevision),9);
+ await page.getByRole('button',{name:'读取',exact:true}).click();
+ await page.waitForFunction(()=>window.__power.current()?.notificationPending===true,undefined,{timeout:3000});
+ await panel.waitFor({state:'detached'});
+ assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.map(c=>c.cmd)),['gpu.dedicatedMemory.get']);
+ assert.equal(await page.evaluate(()=>window.__fixture.feedback?.length??0),feedbackCount);
+ await page.evaluate(v=>{
+  const f=window.__fixture;
+  f.power={...v,generation:5,suspendSerial:3,observedNotificationSequence:9,publicationRevision:11};
+  f.fail=false;
+  window.__power.reconcile('fixture Ready after rejected read');
+ },ready);
+ await panel.waitFor();
+ assert.equal(await page.getByTestId('dedicated-current').textContent(),'4 GiB');
+ cases.push('a read rejected before the broadcast confirms pending power and the successor reads back normally');
  await page.evaluate(()=>window.__unmount());assert.equal(await page.evaluate(()=>window.__fixture.timers.size),0);
  assert.deepEqual(errors,[]);
  const result={ok:true,cases,sourceHashes,settingsEntryValidated:true,hardwareAccess:false,registryAccess:false,nativeIpc:false,windowsResponses:windowsResult?Object.keys(windowsResult.responses).length:0};
- fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2));
+ if (out) {
+  fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify(result, null, 2));
+ } else {
+  console.log(JSON.stringify(result));
+ }
  console.log(`GPU_DEDICATED_MEMORY_BROWSER_SELFTEST_OK cases=${cases.length} hardware=none registry=none`);
 }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve))}

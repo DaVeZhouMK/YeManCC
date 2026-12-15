@@ -1,9 +1,6 @@
 // Omit unused unused C-state and disk groups and renumber the actual SM2 catalog, then
 // run the real parser/cache/publisher. No hardware API or sensor reader runs.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_HWINFO_CSTATE_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-cstate-projection-20261016').replaceAll('\\','/');fs.mkdirSync(out+'/parser',{recursive:true});
-const gen=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs'],{env:{...process.env,YMCC_MONITOR_MEMORY_OUT:out+'/parser'},encoding:'utf8',windowsHide:true});assert.equal(gen.status,0,gen.stderr);
-const generated=fs.readFileSync(out+'/parser/memory-publication.cpp','utf8'),at=generated.indexOf('struct Row{');assert(at>0);const prefix=generated.slice(0,at);
+import {runPublicationEquivalence} from './fixtures/monitor_native_publication.mjs';
 const test=String.raw`
 #include <map>
 #include <algorithm>
@@ -59,13 +56,4 @@ int main(int argc,char**argv){assert(argc==2);json checks=json::array(),packets=
  std::ofstream(argv[1])<<json({{"ok",true},{"checks",checks.size()},{"cases",checks},{"packets",packets},{"hardwareRead",false}}).dump(2);std::cout<<"CSTATE_DATA_EQUIVALENCE "<<checks.size()<<" checks\n";
 }
 `;
-const file=out+'/parser/cstate-equivalence.cpp';fs.writeFileSync(file,prefix+test);
-const batch=out+'/parser/compile.cmd';fs.writeFileSync(batch,`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\ncl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 "${file}" /Fo"${out}/parser/cstate-equivalence.obj" /Fe"${out}/parser/cstate-equivalence.exe"\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\n"${out}/parser/cstate-equivalence.exe" "${out}/CSTATE-DATA-EQUIVALENCE-RESULT.json"\r\nexit /b %ERRORLEVEL%\r\n`);
-const run=spawnSync('cmd.exe',['/d','/s','/c','""'+batch+'""'],{windowsVerbatimArguments:true,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:3e6});fs.writeFileSync(out+'/CSTATE-DATA-EQUIVALENCE.log',(run.stdout||'')+(run.stderr||''));console.log(((run.stdout||'')+(run.stderr||'')).slice(-3500));assert.equal(run.status,0);
-const result=JSON.parse(fs.readFileSync(out+'/CSTATE-DATA-EQUIVALENCE-RESULT.json','utf8'));result.sourceSha256={};for(const f of ['native/main.cpp','native/monitor_filesystem_rates.h','native/monitor_gpu_selection.h'])result.sourceSha256[f]=crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');const current=fs.readFileSync('native/main.cpp','utf8');result.sourceRegions={};
-const digest=s=>crypto.createHash('sha256').update(s).digest('hex');
-for(const [name,start,end,originalEnd]of [['structure','struct NativeMonitorHw {','\n};','\n};'],['parser','static bool monitorParseHWiNFOView(','static std::string nativeMonitorTopPayloadText(','static bool monitorReadHWiNFO('],['publisher','static std::string nativeMonitorTopPayloadText(',null,'\nstatic void nativeMonitorLoop()']]){
- const i=prefix.indexOf(start),j=end?prefix.indexOf(end,i):prefix.length,ci=current.indexOf(start),cj=current.indexOf(originalEnd,ci);assert(i>=0&&j>i&&ci>=0&&cj>ci,name);
- const tested=prefix.slice(i,j).trim(),now=current.slice(ci,cj).trim();assert.equal(tested,now,name+' changed during fixture generation/compile');result.sourceRegions[name]=digest(tested);
-}
-fs.writeFileSync(out+'/CSTATE-DATA-EQUIVALENCE-RESULT.json',JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({ok:true,checks:result.checks,groups:Object.keys(result.packets).length},null,2));
+runPublicationEquivalence('YMCC_HWINFO_CSTATE_OUT','CSTATE',test);

@@ -19,14 +19,27 @@ const mockPaths=new Set(['src/bridge/gamePolicyTarget.ts','src/bridge/performanc
 const mockModules={
  'src/bridge/gamePolicyTarget.ts':`const s=globalThis.__entryState;export const getPolicyGame=()=>s.game;export const isPolicyGameInitialized=()=>true;export const gamePolicyKey=g=>g?String(g.path).replaceAll('\\\\','/').split('/').at(-1).toLowerCase():'';export function subscribePolicyGameStatus(cb){s.gameListeners.add(cb);return()=>s.gameListeners.delete(cb)}`,
  'src/bridge/gamedetect.ts':`const s=globalThis.__entryState;export const isGameStatusCurrent=()=>s.gameReady;export const isCurrentGameTarget=g=>s.gameReady&&g===s.game;export function subscribeGameTargetReadiness(cb){s.readinessListeners.add(cb);cb(s.gameReady);return()=>s.readinessListeners.delete(cb);}`,
- 'src/bridge/powerLifecycleState.ts':`const s=globalThis.__entryState;export const getSharedPowerLifecycle=()=>s.power;export const isSharedPowerLifecycleAdmitted=p=>p?.known!==false&&p?.phase==='ready'&&p?.hardwareWritesAllowed===true&&p?.notificationPending!==true;export function onSharedPowerLifecycle(cb){s.powerListeners.add(cb);cb(s.power);return()=>s.powerListeners.delete(cb);}`,
+ 'src/bridge/powerLifecycleState.ts':`const s=globalThis.__entryState;
+ export const getSharedPowerLifecycle=()=>s.power;
+ export const isSharedPowerLifecycleAdmitted=p=>!!p&&p.known!==false&&p.phase==='ready'&&p.hardwareWritesAllowed===true&&p.notificationPending!==true;
+ export function onSharedPowerLifecycle(cb){s.powerListeners.add(cb);cb(s.power);return()=>s.powerListeners.delete(cb);}
+ const nonnegative=n=>Number.isSafeInteger(n)&&n>=0;
+ export function sharedPowerWriteScope(p){return isSharedPowerLifecycleAdmitted(p)&&Number.isSafeInteger(p.generation)&&p.generation>0&&nonnegative(p.suspendSerial)&&nonnegative(p.observedNotificationSequence)?[p.generation,p.suspendSerial,p.observedNotificationSequence]:null;}
+ export function sharedPowerOperationKey(p){const scope=sharedPowerWriteScope(p);return scope?[...scope,p.admissionRevision??0].join(':'):undefined;}
+ export function captureSharedPowerPublicationPermit(read=getSharedPowerLifecycle){
+  const p=read(),powerScope=sharedPowerWriteScope(p),powerPublicationRevision=p?.publicationRevision;
+  if(!powerScope||p.known!==true||p.scopeReadbackPending||!nonnegative(powerPublicationRevision))return null;
+  const operationKey=sharedPowerOperationKey(p);
+  return {operationKey,wire:{powerScope,powerPublicationRevision},current:()=>{const live=read();return live?.known===true&&!live.scopeReadbackPending&&live.publicationRevision===powerPublicationRevision&&sharedPowerOperationKey(live)===operationKey;}};
+ }
+ export function beginSharedPowerLifecycleReadback(){throw Error('Unexpected power readback in entry fixture');}`,
  'src/bridge/performanceSchedule.ts':`const s=globalThis.__entryState;export const loadGameCustomConfig=async()=>structuredClone(s.config);export function onGameCustomConfigChanged(cb){s.configListeners.add(cb);return()=>s.configListeners.delete(cb)}export async function clearGameInputRestoreSnapshot(expected){if(JSON.stringify(expected)!==JSON.stringify(s.config.inputRestore))throw Error('restore identity changed');s.restoreClears++;delete s.config.inputRestore}`,
  'src/scheduler/index.ts':`const s=globalThis.__entryState;export function registerScheduledTask(name,ms,run,opts){if(s.scheduled.has(name))throw Error('duplicate scheduled owner');s.scheduled.set(name,{ms,run,opts});return()=>s.scheduled.delete(name)}`,
 };
 const mutationRules={
  'protected-nack-as-commit':{file:'src/bridge/settingsRepository.ts',from:'throw new VirtualStartProtectionActive(normalize(JSON.parse(result.content)), result.startProtection);',to:'return next;'},
- 'overlay-publishes-rejected-save':{file:'src/bridge/gameInputOverride.ts',from:'if (!result.ok) continue;',to:'if (false) continue;'},
- 'mirror-ignores-rejected-save':{file:'src/bridge/deckyGlobalActions.ts',from:"if(!result.ok)throw Error('GAME_MIRROR_SOURCE_CHANGED');",to:'if(false)throw Error(\'GAME_MIRROR_SOURCE_CHANGED\');',count:2},
+ 'legacy-profile-reclaims-input':{file:'src/bridge/gameInputOverride.ts',from:'  return null;',to:'  return { outputTarget: { persona: _profile?.padPersona } };'},
+ 'mirror-ignores-rejected-save':{file:'src/bridge/deckyGlobalActions.ts',from:"if(!result.ok)throw Error('GAME_MIRROR_SOURCE_CHANGED');",to:'if(false)throw Error(\'GAME_MIRROR_SOURCE_CHANGED\');'},
 };
 export async function compileEntryBundle(mutation=null){
  const records=new Map(),modified=[];const rule=mutation&&mutationRules[mutation];if(mutation&&!rule)throw Error('Unknown entry mutation');
@@ -61,14 +74,14 @@ export async function compileEntryBundle(mutation=null){
  return{code:result.outputFiles[0].text,sha256:sha(result.outputFiles[0].contents),sources:[...records.values()],modified,declaredSeams:[...mockPaths],metafile:result.metafile};
 }
 export async function createEntryFixture(compiled){
- const state={game:null,gameReady:true,readinessListeners:new Set(),powerListeners:new Set(),power:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,observedNotificationSequence:1,notificationPending:false},gameListeners:new Set(),configListeners:new Set(),scheduled:new Map(),config:{version:1,entries:{}},restoreClears:0};
- const fx={state,protectedReply:false,writeFailure:false,beforeWrite:null,beforeReadText:null,requests:[],writeAttempts:[],commits:[],events:[],forbidden:[],clearShortcut:0,closeJoyxoff:0,leases:0,disk:null,revisionConflicts:0,changeRevisionBeforeWrite:false};
+ const state={game:null,gameReady:true,readinessListeners:new Set(),powerListeners:new Set(),power:{known:true,phase:'ready',generation:1,suspendSerial:0,publicationRevision:1,hardwareWritesAllowed:true,observedNotificationSequence:1,notificationPending:false},gameListeners:new Set(),configListeners:new Set(),scheduled:new Map(),config:{version:1,entries:{}},restoreClears:0};
+ const fx={state,protectedReply:false,writeFailure:false,beforeWrite:null,requests:[],writeAttempts:[],commits:[],events:[],forbidden:[],clearShortcut:0,closeJoyxoff:0,leases:0,disk:null,revisionConflicts:0,changeRevisionBeforeWrite:false};
  const key=p=>String(p).replaceAll('/','\\').toLowerCase();const dir='Q:\\YMCC-ENTRY-MEMORY',file=dir+'\\yeman-settings.json';let receiver;
  const webview={addEventListener(type,fn){assert.equal(type,'message');receiver=fn;},postMessage(message){fx.requests.push(message);queueMicrotask(async()=>{
   try{const {cmd,args,id}=message;let value;
    if(cmd==='settings.location')value={directory:dir,file,backup:file+'.bak'};
    else if(cmd==='settings.read'){assert.equal(key(args.path),key(file));value={stamp:fx.disk,unchanged:args.stamp===fx.disk,content:fx.disk};}
-   else if(cmd==='fs.readTextFile'){assert.equal(key(args.path),key(file));if(fx.beforeReadText)await fx.beforeReadText();value=fx.disk;}
+   else if(cmd==='fs.readTextFile'){assert.equal(key(args.path),key(file));value=fx.disk;}
    else if(cmd==='fs.exists'){assert.equal(key(args.path),key(file));value=true;}
    else if(cmd==='settings.write'){
     assert.equal(key(args.path),key(file));fx.writeAttempts.push(structuredClone(args));if(fx.beforeWrite)await fx.beforeWrite(args);

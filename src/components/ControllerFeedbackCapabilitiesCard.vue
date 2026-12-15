@@ -9,8 +9,8 @@ import Toggle from '@/components/Toggle.vue';
 import { gamepadFeedback, type LedFeedbackCapabilities } from '@/bridge/api';
 import { invoke } from '@/bridge/ipc';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
-import { getSettingsRecoveryState, loadSettings, saveControllerLightingTuning, saveSettingsSection } from '@/bridge/settingsRepository';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { loadScopedSettings, saveControllerLightingTuning, saveSettingsSection } from '@/bridge/settingsRepository';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
 
@@ -80,26 +80,14 @@ function vibrationFailure(reason?: string): string {
   if (reason === 'manual-pulse-active' || reason === 'queue-full' || reason === 'throttled') return '震动通路正忙，请稍后手动重试。';
   return '震动请求未被确认，请导出本次日志。';
 }
-function feedbackWritePowerKey(): string | undefined {
-  const power = getSharedPowerLifecycle();
-  return power?.scopeReadbackPending ? undefined : sharedPowerOperationKey(power);
-}
 async function triggerVibration(event: MouseEvent): Promise<void> {
   if (!feedbackActive || !vibrationAvailable.value || vibrationTestBusy.value) return;
-  const original = getSharedPowerLifecycle();
-  const power = feedbackWritePowerKey(), powerScope = sharedPowerWriteScope(original);
-  const powerPublicationRevision = original?.publicationRevision;
-  const powerCurrent = () => {
-    const live = getSharedPowerLifecycle();
-    if (original?.known === true && power && powerScope && powerPublicationRevision !== undefined &&
-        Number.isSafeInteger(powerPublicationRevision) && powerPublicationRevision >= 0 &&
-        live?.known === true && live.publicationRevision === powerPublicationRevision && feedbackWritePowerKey() === power) return true;
+  const permit = captureSharedPowerPublicationPermit();
+  const reportPowerChange = () => {
     vibrationTestFailed.value = true;
     vibrationTestMessage.value = vibrationFailure('power-transition');
-    return false;
   };
-  if (!powerCurrent() || !powerScope || powerPublicationRevision === undefined) return;
-  const permit = { powerScope, powerPublicationRevision };
+  if (!permit) { reportPowerChange(); return; }
   const confirmSound = captureKeyFeedbackAction(event);
   const epoch = feedbackEpoch;
   const controller = new AbortController();
@@ -114,16 +102,29 @@ async function triggerVibration(event: MouseEvent): Promise<void> {
   retireVibrationTest = finish;
   const strength = settings.value.vibrationStrength;
   const current = () => currentFeedbackSession(epoch) && retireVibrationTest === finish;
+  const confirmPower = async () => {
+    if (!current()) return false;
+    const confirmed = await confirmSharedPowerPublication({
+      wire: permit.wire,
+      current: () => current() && permit.current(),
+    }, controller.signal);
+    if (!current()) return false;
+    if (!confirmed || !permit.current()) { reportPowerChange(); return false; }
+    return true;
+  };
   vibrationTestBusy.value = true;
   vibrationTestFailed.value = false;
   vibrationTestMessage.value = '正在等待实体震动请求回执…';
   try {
     stopPower = onSharedPowerLifecycle(() => {
-      if (current() && !powerCurrent()) finish();
-    }, { observeNotificationSequence: true, observeSuspendSerial: true });
+      if (current() && !permit.current()) {
+        reportPowerChange();
+        finish();
+      }
+    }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
     if (!current()) { stopPower(); return; }
-    const first = await gamepadFeedback.vibrate(strength, permit, controller.signal);
-    if (!current() || !powerCurrent()) return;
+    const first = await gamepadFeedback.vibrate(strength, permit.wire, controller.signal);
+    if (!await confirmPower() || !current()) return;
     if (first?.ok !== true) {
       vibrationTestFailed.value = true;
       vibrationTestMessage.value = vibrationFailure(first?.reason);
@@ -138,21 +139,22 @@ async function triggerVibration(event: MouseEvent): Promise<void> {
       const timer = window.setTimeout(done, 125);
       controller.signal.addEventListener('abort', done, { once: true });
     });
-    if (!current() || !powerCurrent()) return;
+    if (!await confirmPower() || !current()) return;
     if (!vibrationAvailable.value) {
       vibrationTestFailed.value = true;
       vibrationTestMessage.value = '实体手柄状态已变化，本次测试未完成。';
       return;
     }
-    const second = await gamepadFeedback.vibrate(strength, permit, controller.signal);
-    if (!current() || !powerCurrent()) return;
+    const second = await gamepadFeedback.vibrate(strength, permit.wire, controller.signal);
+    if (!await confirmPower() || !current()) return;
     vibrationTestFailed.value = second?.ok !== true;
     vibrationTestMessage.value = second?.ok !== true
       ? '后段请求未完成：' + vibrationFailure(second?.reason)
       : strength === 0 ? '强度为 0，仅提交零强度请求，无法据此判断震感。' : '请求已受理，实际震感仍需手动确认。';
     if (second?.ok === true) confirmSound?.();
   } catch {
-    if (!current() || !powerCurrent()) return;
+    if (!current()) return;
+    if (!permit.current()) { reportPowerChange(); return; }
     vibrationTestFailed.value = true;
     vibrationTestMessage.value = '未取得震动回执，实际结果未确认；本次不会自动重试。';
   } finally {
@@ -258,15 +260,14 @@ function readLighting(lighting?: Partial<LightingSettings>): LightingSettings {
   };
 }
 
-async function loadFeedback(current: () => boolean): Promise<void> {
+async function loadFeedback(permit: CapabilityPermit, current: () => boolean): Promise<void> {
   feedbackLoadFailed.value = false;
   try {
-    const all = await loadSettings();
+    const check = () => {
+      if (!current()) throw Error('CONTROLLER_FEEDBACK_POWER_SUPERSEDED');
+    };
+    const all = await loadScopedSettings({ ...permit.wire, check });
     if (!current()) return;
-    if (ayaFeedback.value && !getSettingsRecoveryState().persisted) {
-      feedbackLoadFailed.value = true;
-      return;
-    }
     const raw = all.gamepad?.feedback as Partial<FeedbackSettings> | undefined;
     settings.value = {
       vibrationStrength: clampInt(raw?.vibrationStrength, DEFAULT_FEEDBACK.vibrationStrength, 0, 100),
@@ -301,7 +302,7 @@ async function refreshCapabilities(epoch: number, initialApply: LightingPermit |
     return;
   }
   const initialize = !feedbackLoaded.value;
-  if (initialize) await loadFeedback(current);
+  if (initialize) await loadFeedback(permit, current);
   if (!current()) return;
   capsLoading.value = false;
   capsAdmitted.value = true;
@@ -313,19 +314,23 @@ async function refreshCapabilities(epoch: number, initialApply: LightingPermit |
     void applyLed(initialApply);
 }
 
-async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibrationStrength?: number }, permit?: LightingPermit): Promise<boolean> {
+async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibrationStrength?: number }, permit?: LightingPermit): Promise<boolean | undefined> {
   if (!feedbackActive || ayaLightingLoading.value) return false;
   const epoch = feedbackEpoch, request = ++feedbackSaveRequest;
+  const current = () => currentFeedbackSession(epoch);
   feedbackSavePending = true;
   try {
-    await saveSettingsSection('gamepad', { feedback: patch }, undefined, undefined, permit?.check, permit?.wire);
-    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest && (!permit || permit.current())) feedbackSaveIssue.value = '';
-    return true;
-  } catch {
-    // Ordinary lighting still applies best-effort. A request receipt cannot
-    // confirm the separately failed settings write or silence its warning.
-    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest && (!permit || permit.current())) feedbackSaveIssue.value = 'failed';
-    return false;
+    let saved = false;
+    try {
+      await saveSettingsSection('gamepad', { feedback: patch }, undefined, undefined, permit?.check, permit?.wire);
+      saved = true;
+    } catch {
+      // Ordinary lighting can still apply a failed save when the original permit is current.
+    }
+    // An unconfirmed publication cannot authorize any follow-up, including best-effort apply.
+    if (permit && !await confirmLightingPublication(permit, current)) return undefined;
+    if (current() && request === feedbackSaveRequest) feedbackSaveIssue.value = saved ? '' : 'failed';
+    return saved;
   } finally {
     if (request === feedbackSaveRequest) feedbackSavePending = false;
   }
@@ -333,19 +338,19 @@ async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibra
 
 let applyTimer: number | undefined;
 function captureLightingPermit() {
-  const power = getSharedPowerLifecycle();
-  const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
-  const powerPublicationRevision = power?.publicationRevision;
-  if (power?.known !== true || power.scopeReadbackPending || !powerScope || !key ||
-      powerPublicationRevision === undefined || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
-  const current = () => {
-    const live = getSharedPowerLifecycle();
-    return live?.known === true && !live.scopeReadbackPending && sharedPowerOperationKey(live) === key && live.publicationRevision === powerPublicationRevision;
-  };
-  return { wire: { powerScope, powerPublicationRevision }, current,
-    check: () => { if (!current()) throw Error('灯光操作的电源许可已失效'); } };
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return null;
+  return { ...permit, check: () => { if (!permit.current()) throw Error('灯光操作的电源许可已失效'); } };
 }
 type LightingPermit = NonNullable<ReturnType<typeof captureLightingPermit>>;
+async function confirmLightingPublication(permit: LightingPermit, ownerCurrent: () => boolean): Promise<boolean> {
+  const current = () => ownerCurrent() && permit.current();
+  try {
+    return await confirmSharedPowerPublication({ wire: permit.wire, current }) && current();
+  } catch {
+    return false;
+  }
+}
 function scheduleLedApply(permit: LightingPermit): void {
   if (!feedbackActive || !ledAvailable.value || ownershipBusy.value || oemLightingSelected.value) return;
   if (applyTimer !== undefined) window.clearTimeout(applyTimer);
@@ -371,31 +376,34 @@ async function copyDiagnostics(): Promise<void> {
   }
 }
 let ledApplyRequest = 0;
-async function applyLed(permit: LightingPermit): Promise<void> {
-  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value || !permit.current()) return;
+async function applyLed(permit: LightingPermit): Promise<boolean> {
+  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value || !permit.current()) return false;
   const epoch = feedbackEpoch;
   const request = ++ledApplyRequest;
+  const current = () => request === ledApplyRequest && currentFeedbackSession(epoch) && permit.current();
   const light = settings.value.lighting;
-  if (oemLightingSelected.value && caps.value.oemRestoreAvailable !== true) {
+  const oem = oemLightingSelected.value;
+  if (oem && caps.value.oemRestoreAvailable !== true) {
     status.value = '本机暂无经确认的原厂灯光归还通路，已保留原厂选择；未应用缓存灯效。';
-    return;
+    return true;
   }
+  // HC 语义分层（对比 DevicePage / DynamicLightingManager）：
+  //  - enabled（启用控制 / UseDynamicLightingToggle）：YMCC 是否接管灯光（关=整灯熄灭）
+  //  - off（灯光亮度关闭开关 / LEDBrightness=0）：接管中把亮度归零，效果仍保持
+  const args: Parameters<typeof gamepadFeedback.setLed>[0] = oem ? { ownership: 'oem' } : {
+    enabled: light.enabled && !light.off,
+    mode: light.mode,
+    presetId: light.mode === 'preset' ? light.presetId : undefined,
+    color: light.color,
+    color2: light.color2,
+    speed: light.speed,
+    brightness: light.enabled ? (light.off ? 0 : light.brightness) : 0,
+  };
+  if (!await confirmLightingPublication(permit, current) || !current() || !ledAvailable.value) return false;
   try {
-    // HC 语义分层（对比 DevicePage / DynamicLightingManager）：
-    //  - enabled（启用控制 / UseDynamicLightingToggle）：YMCC 是否接管灯光（关=整灯熄灭）
-    //  - off（灯光亮度关闭开关 / LEDBrightness=0）：接管中把亮度归零，效果仍保持
-    const result = await gamepadFeedback.setLed(oemLightingSelected.value ? { ownership: 'oem' } : {
-      enabled: light.enabled && !light.off,
-      mode: light.mode,
-      presetId: light.mode === 'preset' ? light.presetId : undefined,
-      color: light.color,
-      color2: light.color2,
-      speed: light.speed,
-      brightness: light.enabled ? (light.off ? 0 : light.brightness) : 0,
-    }, permit.wire);
-    if (request !== ledApplyRequest) return;
-    if (!currentFeedbackSession(epoch) || !permit.current()) return;
-    status.value = oemLightingSelected.value
+    const result = await gamepadFeedback.setLed(args, permit.wire);
+    if (!await confirmLightingPublication(permit, current) || !current()) return false;
+    status.value = oem
       ? result.ok && result.ownershipRequestCompleted === true
         ? '归还请求已完成，原厂灯光和充电显示仍需手动确认。'
         : `原厂灯光归还未完成：${result.reason ?? '回执未确认'}`
@@ -405,10 +413,10 @@ async function applyLed(permit: LightingPermit): Promise<void> {
         ? '掌机灯光已应用并取得实体确认。'
         : '灯光请求已完成，实体效果仍需手动确认。';
   } catch (error) {
-    if (request !== ledApplyRequest) return;
-    if (!currentFeedbackSession(epoch) || !permit.current()) return;
+    if (!await confirmLightingPublication(permit, current) || !current()) return false;
     status.value = `灯光应用失败：${(error as Error).message}`;
   }
+  return true;
 }
 
 async function onOwnership(value: string | number, accepted: () => void): Promise<void> {
@@ -436,11 +444,15 @@ async function commitLighting<K extends keyof LightingSettings>(field: K, value:
     const patch: Partial<LightingSettings> = { [field]: value };
     // Native wake consumes the saved preset ID directly, not the UI fallback.
     if (field === 'mode' && value === 'preset') patch.presetId = light.presetId;
-    saved = await saveFeedback({ lighting: patch }, permit);
+    const receipt = await saveFeedback({ lighting: patch }, permit);
+    if (receipt === undefined) return;
+    saved = receipt;
     if (!currentFeedbackSession(epoch) || !permit.current()) return;
     if (saved || bestEffort) settings.value.lighting[field] = value;
     if (direct) {
-      if (saved) await applyLed(permit);
+      if (saved) {
+        if (!await applyLed(permit)) return;
+      }
       else status.value = field === 'ownership' ? '灯光来源保存失败，未发送本次切换请求，请手动重试。' : '灯光开关未保存，未发送本次灯光请求。';
     }
   } finally { ownershipBusy.value = false; }
@@ -526,7 +538,7 @@ async function commitLightingDraft(field: LightingRange, value: number): Promise
   let apply = false;
   try {
     const receipt = await saveControllerLightingTuning(field, value, draft.baseline, current, draft.permit.wire);
-    if (!receipt || !current()) return;
+    if (!receipt || !await confirmLightingPublication(draft.permit, current) || !current()) return;
     settings.value.lighting = readLighting(receipt.lighting);
     clampLedModeToCaps();
     clampPresetToCaps();

@@ -949,6 +949,15 @@ int main(int argc, char** argv) {
         });
         run("healthy-identical-refresh-preserves-source", [&](Case& c) {
             withHarness(c, [&](Harness& h) {
+                auto closed = std::make_shared<std::atomic<bool>>(false);
+                h.beforeInitialize = [&h, closed](steamui::ModeObserverConfig& config) {
+                    config.stableBigPicture = [&h, closed, stable = config.stableBigPicture](const Session& session) {
+                        const auto state = h.observer.snapshot(session);
+                        *closed = state.value("deckyBackendState", std::string{}) == "socket-closed" &&
+                            !state.value("deckyBackendConnected", true);
+                        stable(session);
+                    };
+                };
                 if (!warm(c, h)) return;
                 auto old = h.observer.observedSource(h.session);
                 const auto* address = &old.snapshot(); const auto event = old.cancellationEvent();
@@ -964,6 +973,20 @@ int main(int argc, char** argv) {
                 auto healthOnly = sample(h.session); healthOnly["deckyBackendConnected"] = true;
                 h.queue(healthOnly, false); c.check("decky-health-only-refresh-admitted", h.observer.requestRefresh(h.session, false));
                 c.check("decky-health-retains-original-cached-changed-path", h.wait([&] { return h.legacyCount() == 2; }) && h.observer.snapshot(h.session) == healthOnly);
+                auto socket = healthOnly;
+                socket["deckyBackendConnected"] = false;
+                socket["deckyBackendState"] = "socket-connecting";
+                h.queue(socket, false);
+                c.check("connecting-published", h.observer.requestRefresh(h.session, false) &&
+                    h.wait([&] { return h.legacyCount() == 3; }) && h.observer.snapshot(h.session) == socket);
+                socket["deckyBackendState"] = "socket-closed";
+                h.queue(socket, false);
+                c.check("stable-callback-sees-new-socket-without-mode-change", h.observer.requestRefresh(h.session, false) &&
+                    h.wait([&] { return h.stable == 2; }) && closed->load() &&
+                    h.legacyCount() == 3 && h.observer.snapshot(h.session) == socket);
+                h.queue(healthOnly, false);
+                c.check("reconnect-replaces-closed-snapshot", h.observer.requestRefresh(h.session, false) &&
+                    h.wait([&] { return h.legacyCount() == 4; }) && h.observer.snapshot(h.session) == healthOnly);
                 auto retained = h.observer.observedSource(h.session);
                 c.check("decky-health-fields-do-not-rotate-mode-source", retained && retained.current() && &retained.snapshot() == address &&
                     retained.cancellationEvent() == event && retained.snapshot().modeRevision == revision && retained.snapshot().modeFacts == sample(h.session) &&

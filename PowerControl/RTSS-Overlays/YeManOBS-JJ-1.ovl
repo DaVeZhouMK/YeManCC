@@ -16,16 +16,7 @@ Sources=46
 Tables=0
 Layers=1
 [Source0]
-Name=FPS
-Units=FPS
-Format=
-Formula=X
-Provider=HwInfo
-SensorInst=0
-ReadingType=8
-ReadingName=Framerate (Presented)
-[Source1]
-Name=Framerate Presented (avg)
+Name=HWP
 Units=FPS
 Format=
 Formula=
@@ -33,15 +24,24 @@ Provider=HwInfo
 SensorInst=0
 ReadingType=8
 ReadingName=Framerate Presented (avg)
-[Source2]
-Name=Framerate Presented (1%)
+[Source1]
+Name=HWD
 Units=FPS
 Format=
 Formula=
 Provider=HwInfo
 SensorInst=0
 ReadingType=8
-ReadingName=Framerate Presented (1%)
+ReadingName=Framerate Displayed (avg)
+[Source2]
+Name=FPS
+Units=FPS
+Format=
+Formula=if(validate(HWP),if(validate(HWD),max(HWP,HWD),HWP),HWD)
+Provider=HwInfo
+SensorInst=0
+ReadingType=0
+ReadingName=YMCC FPS
 [Source3]
 Name=TDP Power
 Units=W
@@ -405,7 +405,7 @@ ReadingType=8
 ReadingName=Total Errors
 [Layer0]
 Name=Framerate
-Text=FPS-%Framerate Presented (avg)%
+Text=FPS-%FPS%
 PositionSticky=1
 ExtentX=-16
 ExtentY=-2

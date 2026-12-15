@@ -7,6 +7,9 @@ import type { DetectedGame } from './gamedetect';
 import type { PowerLifecycleState } from './api';
 import type { GameCustomConfig, PerformanceScheduleConfig } from './performanceSchedule';
 import type { RelayMutationContext } from './deckyMirrorRelay';
+import type { captureSharedPowerPublicationPermit } from './powerLifecycleState';
+type FramePowerPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+type FrameSettingsPower = FramePowerPermit['wire'] & {check:()=>void;confirm:()=>Promise<void>};
 export interface FrameMirrorRead { pair:FrameRatePair; global:FrameRatePair; config:GameCustomConfig; schedule:PerformanceScheduleConfig|null; game:DetectedGame|null; dedicated:boolean; source:string; }
 export function editMirrorFrameSetting(current:FrameRateSetting,kind:'fps'|'ceiling',value:string):FrameRateSetting {
   const numeric=Number(value);
@@ -24,16 +27,28 @@ export function createFrameMirrorActions(deps:{
   allowed:()=>boolean;game:()=>DetectedGame|null;side:()=> 'ac'|'dc'|null;power:(context:RelayMutationContext)=>Promise<PowerLifecycleState>;
   acquire:(owner:string)=>(()=>void)|null;read:()=>Promise<FrameMirrorRead>;key:(game:DetectedGame)=>string;
   label:(game:DetectedGame)=>string;gyro:()=>Promise<GameMirrorGyroDefaults>;
-  save:(config:GameCustomConfig,verify:()=>void,verifySource:(current:GameCustomConfig)=>void)=>Promise<void>;saveGlobal:(side:'ac'|'dc',value:FrameRateSetting,verify:()=>void,expected:FrameRateSetting)=>Promise<unknown>;
+  capturePower?:()=>FramePowerPermit|null;
+  save:(config:GameCustomConfig,verify:()=>void,verifySource:(current:GameCustomConfig)=>void,power?:FramePowerPermit)=>Promise<void>;saveGlobal:(side:'ac'|'dc',value:FrameRateSetting,verify:()=>void,expected:FrameRateSetting,power?:FrameSettingsPower)=>Promise<unknown>;
   apply:(current:()=>boolean,reloadAfterWake:false,edit:ExplicitFrameRateEdit)=>Promise<boolean>;
 }) { return { async execute(args:Record<string,unknown>,context:RelayMutationContext) {
   if(Object.keys(args).length!==2 || typeof args.field!=='string' || !/^(ac|dc)(Fps|Ceiling)$/.test(args.field) || typeof args.value!=='string')throw Error('FRAME_MIRROR_INVALID_REQUEST');
   const side=args.field.startsWith('ac')?'ac':'dc',kind=args.field.endsWith('Fps')?'fps':'ceiling';
   const identity=context.gameIdentity??'',source=context.controlAdmission?.frames;
-  const checkpoint=()=>{context.checkpoint();if(!deps.allowed()||deps.side()!==side||gameMirrorIdentity(deps.game())!==identity)throw Error('FRAME_MIRROR_TARGET_CHANGED');};
+  const permit=context.framePowerPermit??deps.capturePower?.();
+  const checkpoint=()=>{context.checkpoint();if(!deps.allowed()||deps.side()!==side||gameMirrorIdentity(deps.game())!==identity)throw Error('FRAME_MIRROR_TARGET_CHANGED');
+    if((permit||deps.capturePower)&&!permit?.current())throw Error('FRAME_MIRROR_POWER_NOT_READY');};
   checkpoint();if(typeof source!=='string')throw Error('FRAME_MIRROR_SOURCE_REQUIRED');
   const release=deps.acquire('decky-independent-frame-rate');if(!release)throw Error('FRAME_MIRROR_BUSY');
-  const requirePower=async()=>{checkpoint();const power=await deps.power(context);checkpoint();if(power.generation!==context.generation||power.phase!=='ready'||!power.hardwareWritesAllowed)throw Error('FRAME_MIRROR_POWER_NOT_READY');};
+  const requirePower=async()=>{
+    checkpoint();const power=await deps.power(context);checkpoint();
+    if(power.generation!==context.generation||power.phase!=='ready'||!power.hardwareWritesAllowed)throw Error('FRAME_MIRROR_POWER_NOT_READY');
+    if(permit){
+      const [generation,serial,sequence]=permit.wire.powerScope;
+      if(power.known!==true||power.generation!==generation||power.suspendSerial!==serial||
+        power.observedNotificationSequence!==sequence||power.publicationRevision!==permit.wire.powerPublicationRevision)
+        throw Error('FRAME_MIRROR_POWER_NOT_READY');
+    }
+  };
   try {
     await requirePower();const read=await deps.read();checkpoint();
     if(read.source!==source)throw Error('FRAME_MIRROR_SOURCE_CHANGED');
@@ -61,14 +76,23 @@ export function createFrameMirrorActions(deps:{
         const expectedConfig=JSON.stringify(final.config);
         await deps.save(nextConfig,checkpoint,current=>{
           if(JSON.stringify(current)!==expectedConfig)throw Error('FRAME_MIRROR_SOURCE_CHANGED');
-        });
-      } else await deps.saveGlobal(side,next,checkpoint,previous);
+        },permit??undefined);
+      } else await deps.saveGlobal(side,next,checkpoint,previous,permit?{...permit.wire,check:checkpoint,confirm:requirePower}:undefined);
     }
     const current=()=>{try{checkpoint();return true;}catch{return false;}};
     let applied=false;
     // Decky submits an explicit edit (or a same-value retry) to YMCC. A disk
     // match never acknowledges a live dispatch, and a retired peer cannot send it.
-    try{await requirePower();if(current())applied=await deps.apply(current,false,{side,dedicated,fps:next.fps});}catch{/* application unconfirmed */}
+    try {
+      await requirePower();
+      if(current()) {
+        const confirmed=await deps.apply(current,false,{side,dedicated,fps:next.fps});
+        if(confirmed){
+          await requirePower();
+          applied=current();
+        }
+      }
+    } catch { /* application unconfirmed */ }
     const prefix=saveRequired?'已保存独立帧率；':'独立帧率设置未变；';
     return {saved:saveRequired,applied,pending:!applied,notice:prefix+(applied?'已向 RTSS 下发':'RTSS 下发尚未确认，可重新提交')};
   } finally {release();}

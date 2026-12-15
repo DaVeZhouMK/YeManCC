@@ -31,14 +31,25 @@ try{
  need(JSON.stringify(motion)===JSON.stringify(expectedMotion),'MOTION_REGISTRATION_MISMATCH');
  for(const table of expectedMotion.tables)for(const file of [table.file,...(table.sourceDependencies??[]).map(ref=>ref.file)]){const p=path.join(repo,file);inputs.set(p,sha(p));}
 }catch(error){errors.push('MOTION_REGISTRATION_MISMATCH:'+String(error.message));}
-const controllerInput=catalog.domains?.controller;need(controllerInput?.registeredInputProviders===2&&controllerInput.rows?.length===2&&controllerInput.sourceAliases===3&&controllerInput.frozenControllerSources?.length===29&&controllerInput.allControllerConsumersConnected===false,'CONTROLLER_INPUT_REGISTRATION_MISMATCH');
+const controllerInput=catalog.domains?.controller;
+const controllerPolicyPath=path.join(repo,'capabilities/hc-controller-input-policy.json');
+const controllerPolicy=read(controllerPolicyPath);inputs.set(controllerPolicyPath,sha(controllerPolicyPath));
+const providers=controllerPolicy.providers;
+need(Array.isArray(providers)&&providers.length>0&&controllerInput?.registeredInputProviders===providers.length&&
+ controllerInput.rows?.length===providers.length&&controllerInput.sourceAliases===providers.flatMap(p=>p.sourceAliases).length&&
+ providers.every((provider,i)=>{
+  const row=controllerInput.rows[i];
+  return row?.id===provider.id&&row.kind===provider.kind&&row.requiresConnectedMask===provider.requiresConnectedMask&&
+   JSON.stringify(row.sourceAliases)===JSON.stringify(provider.sourceAliases);
+ })&&controllerInput.frozenControllerSources?.length===29&&controllerInput.allControllerConsumersConnected===false,
+ 'CONTROLLER_INPUT_REGISTRATION_MISMATCH');
 const performancePath=opt['performance-metadata']??path.join(repo,'capabilities/hc-performance-metadata.json');
 const performanceMetadata=read(performancePath);inputs.set(performancePath,sha(performancePath));
 errors.push(...checkPerformanceMetadata({metadata:performanceMetadata,catalog}));
 const performanceCheckPath=path.join(repo,'tools/lib/hc_performance_metadata.mjs');inputs.set(performanceCheckPath,sha(performanceCheckPath));
 const performanceFactsPath=path.join(repo,'capabilities/upstream/f2e58468/performance-source-facts.json');inputs.set(performanceFactsPath,sha(performanceFactsPath));
 const controllerFeedback=catalog.domains?.controllerFeedback;
-need(controllerFeedback?.registeredProviders===2&&controllerFeedback.rows?.length===2&&controllerFeedback.gameOutputCallbackBound===false&&controllerFeedback.allControllerFeedbackConnected===false&&controllerFeedback.physicalAcceptance===false,'CONTROLLER_FEEDBACK_SCOPE_OR_REGISTRATION_MISMATCH');
+need(controllerFeedback?.registeredProviders===3&&controllerFeedback.rows?.length===3&&controllerFeedback.rows[2].kind==='Neptune'&&controllerFeedback.rows[2].gameOnly===true&&controllerFeedback.gameOutputCallbackBound===false&&controllerFeedback.allControllerFeedbackConnected===false&&controllerFeedback.physicalAcceptance===false,'CONTROLLER_FEEDBACK_SCOPE_OR_REGISTRATION_MISMATCH');
 need(controllerFeedback?.hostRawOutputObservationBound===true&&controllerFeedback.hostClassicMotorDecodeConnected===true&&controllerFeedback.nativeMotorReceiptConnected===true&&controllerFeedback.gameFeedbackForwardingProven===false&&controllerFeedback.gameMotorReceiptProfiles?.length===3&&controllerFeedback.gameMotorReceiptProfiles[0].profileIdentity==='dualsense-edge'&&controllerFeedback.gameMotorReceiptProfiles[0].nativeReceiptOnly===true&&controllerFeedback.gameMotorReceiptProfiles[1].profileIdentity==='steam-deck-composite'&&controllerFeedback.gameMotorReceiptProfiles[1].token===2&&controllerFeedback.gameMotorReceiptProfiles[1].physicalAcceptance===false&&controllerFeedback.gameMotorReceiptProfiles[2].profileIdentity==='xbox-elite-v2'&&controllerFeedback.gameMotorReceiptProfiles[2].token===3&&controllerFeedback.gameMotorReceiptProfiles[2].physicalAcceptance===false,'CONTROLLER_GAME_MOTOR_RECEIPT_SCOPE_MISMATCH');
 // Verify actual generated configuration data and register its source/provider/consumer inputs for upgrade planning.
 try{

@@ -20204,11 +20204,11 @@
         },
         {
           "file": "native/BatteryHost/Controller.cs",
-          "sha256": "6b4085a41b9cf7747f6236ffd281df2111416d5310b3e5d2482deb5de0ae28c1"
+          "sha256": "aeb6332e952c2941e0c069cdd8f7b6ba1f92c0f27042a396df375041ba5826dd"
         },
         {
           "file": "native/BatteryHost/Providers.cs",
-          "sha256": "6574d8674e3637e2121c025ab18aad0cc17a4f880a81e07a73fba1624118d6ee"
+          "sha256": "4a0fe0376aef7adeda12575a532c83008d99112f68884df9185cafa8656b22e8"
         },
         {
           "file": "native/BatteryHost/MsiWmi.cs",
@@ -20264,7 +20264,7 @@
         },
         {
           "file": "native/BatteryHost/InProcessEntry.cs",
-          "sha256": "0b8b07bd64235287df2e49f71081d359843229905b396ab03f4f54fdf6946de0"
+          "sha256": "5266b8f773ac232e103a2b2a4c81a7607e9b8d4d5dac004b25a17dd65b8cc5e7"
         },
         {
           "file": "native/BatteryHost/HostDomainRouter.cs",
@@ -20272,7 +20272,7 @@
         },
         {
           "file": "native/BatteryHost/SecondaryDisplayController.cs",
-          "sha256": "6a4af7ba4298c51b87ee32ca893cf59116d445c0f8f96a7b2215d5bcc6aa0a2c"
+          "sha256": "8f3230fe24c30e2521ed61f0b91b606c39f00dd91f5c0057f0ef757f38bbcfe7"
         },
         {
           "file": "capabilities/upstream/f2e58468/OneXPlayer3.cs",
@@ -20283,7 +20283,7 @@
           "sha256": "5c0f9ae26f1b01233d0ffee78dc7831df2bf2447dacbbea7145f8a321617371a"
         }
       ],
-      "catalogSha256": "c091d249a756e94a8e6b2165465669e65ac5b8c69f3983ce5fa07f2b7f2e120e"
+      "catalogSha256": "6e01bf485dac813af26b6ef932529107c352eec4e0f61dc21f64c455ef4f7a4a"
     },
     "motion": {
       "schemaVersion": 1,
@@ -21888,8 +21888,8 @@
     },
     "controller": {
       "schemaVersion": 1,
-      "registeredInputProviders": 2,
-      "sourceAliases": 3,
+      "registeredInputProviders": 3,
+      "sourceAliases": 4,
       "sourceControllerFiles": 29,
       "sourceOnlyControllerDeclarations": 28,
       "frozenControllerSources": [
@@ -22104,6 +22104,35 @@
           "vendorExtrasAdmitted": false,
           "motionAdmitted": false,
           "feedbackAdmitted": false
+        },
+        {
+          "index": 2,
+          "id": "controller.input.neptune.standard",
+          "kind": "Neptune",
+          "sourceAliases": [
+            "neptune-hid"
+          ],
+          "requiresConnectedMask": false,
+          "frozenReferences": [
+            "Controllers/IController.cs",
+            "Controllers/Steam/NeptuneController.cs"
+          ],
+          "origin": "valve-neptune-physical-hid",
+          "provenance": [
+            {
+              "file": "Controllers/IController.cs",
+              "sha256": "4a9da4fe7e2f257df5c78b9af843f0bf424c80d92410a675e3e59c0c3ae68c8a"
+            },
+            {
+              "file": "Controllers/Steam/NeptuneController.cs",
+              "sha256": "406e99a0991193896773f58d66898ba328fd4074cfc720155f382d3d70e330e8"
+            }
+          ],
+          "standardFrameConsumer": true,
+          "runtimeAvailability": "live-read-and-original-final-consumer-owned",
+          "vendorExtrasAdmitted": false,
+          "motionAdmitted": false,
+          "feedbackAdmitted": false
         }
       ],
       "consumer": "inputHostFrameSubmissionSample",
@@ -22128,7 +22157,7 @@
         "virtual output and hiding proof binding"
       ],
       "chassisIdentityUsed": false,
-      "catalogSha256": "f7a85ab5634f71ae8d4e079d6f4cd1f42944265274ee4149bcd984f500a734a2",
+      "catalogSha256": "a1fde1a457ff217db28ef26336b6c1084ed20f29b03c66aa3d4e4f6d322d96e3",
       "onexVirtual": {
         "schemaVersion": 1,
         "scope": "immutable-OneX-source-identity-only",
@@ -22700,7 +22729,7 @@
     },
     "controllerFeedback": {
       "schemaVersion": 1,
-      "registeredProviders": 2,
+      "registeredProviders": 3,
       "rows": [
         {
           "token": 1,
@@ -22754,6 +22783,31 @@
             }
           ],
           "meaning": "existing physical transport; registration is not actual hardware readiness or game feedback support"
+        },
+        {
+          "token": 3,
+          "kind": "Neptune",
+          "id": "controller.feedback.neptune.physical",
+          "frozenReferences": [
+            "Controllers/IController.cs",
+            "Controllers/Steam/NeptuneController.cs"
+          ],
+          "writer": "neptune_source::MotorEndpoint::send",
+          "release": "physicalFeedbackStopTarget",
+          "ready": "neptune_source::current",
+          "consumer": "nativePhysicalFeedbackStart",
+          "gameOnly": true,
+          "provenance": [
+            {
+              "file": "Controllers/IController.cs",
+              "sha256": "4a9da4fe7e2f257df5c78b9af843f0bf424c80d92410a675e3e59c0c3ae68c8a"
+            },
+            {
+              "file": "Controllers/Steam/NeptuneController.cs",
+              "sha256": "406e99a0991193896773f58d66898ba328fd4074cfc720155f382d3d70e330e8"
+            }
+          ],
+          "meaning": "existing physical transport; registration is not actual hardware readiness or game feedback support"
         }
       ],
       "additionalGameMotorSoftwareConsumption": [
@@ -22779,7 +22833,8 @@
           "contract": "capabilities/CONTROLLER-XBOX-XINPUT-RUMBLE-RECEIPT.json",
           "supportedPhysicalSources": [
             "controller.feedback.xinput.physical",
-            "controller.feedback.msi-dinput.physical"
+            "controller.feedback.msi-dinput.physical",
+            "controller.feedback.neptune.physical"
           ],
           "softwareAcceptanceEvidenceRecordedSeparately": true,
           "physicalAcceptance": false,
@@ -22891,6 +22946,13 @@
               "msi-dinput"
             ],
             "writerCapabilityId": "controller.feedback.msi-dinput.physical"
+          },
+          {
+            "inputCapabilityId": "controller.input.neptune.standard",
+            "actualInputAliases": [
+              "neptune-hid"
+            ],
+            "writerCapabilityId": "controller.feedback.neptune.physical"
           }
         ],
         "consumers": [
@@ -22951,7 +23013,7 @@
       "gameOutputCallbackBound": false,
       "allControllerFeedbackConnected": false,
       "physicalAcceptance": false,
-      "catalogSha256": "ec609fdb31e5b2320d1dd067ee5eadf1b2ea4b89988a61d6f48175c17bfee041"
+      "catalogSha256": "b01506c8169cd2c854e48d251050d93b67bf030eb607a2ca2901797c96b56965"
     },
     "tdp": {
       "schemaVersion": 1,

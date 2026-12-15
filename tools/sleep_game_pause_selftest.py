@@ -180,6 +180,7 @@ static int SetTimer(HWND,int id,unsigned delay,void*){
  assert(id==kSleepPowerRedeliveryTimer&&delay==50);++readyRepairArms;return 1;
 }
 static void sgRedeliverS4Wake(HWND){}
+static void sgProbeMissingKernelWake(unsigned long long,bool,unsigned long long,bool) noexcept {}
 static void inputCaptureSensorThreadRetryPowerWake(HWND){}
 static void inputCaptureSensorThreadRecoverReturned(HWND){}
 static void sleepPowerRedeliverCommitted(HWND){}
@@ -199,7 +200,8 @@ void SendMessageW(HWND,int message,WPARAM generation,LPARAM ticket){
  readyRepairDeliveries.emplace_back(generation,ticket);
 }
 constexpr bool FALSE = false;
-constexpr int PROCESS_SUSPEND_RESUME = 1, PROCESS_QUERY_LIMITED_INFORMATION = 2;
+constexpr int PROCESS_SUSPEND_RESUME = 1, PROCESS_QUERY_LIMITED_INFORMATION = 2, SYNCHRONIZE = 4;
+constexpr DWORD WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 258;
 constexpr DWORD GENERIC_READ=0x80000000ul, FILE_SHARE_READ=1, FILE_SHARE_WRITE=2, FILE_SHARE_DELETE=4;
 constexpr DWORD OPEN_EXISTING=3, FILE_ATTRIBUTE_NORMAL=128, STILL_ACTIVE=259, ERROR_INVALID_PARAMETER=87;
 const HANDLE INVALID_HANDLE_VALUE=reinterpret_cast<HANDLE>(~uintptr_t(0));
@@ -252,7 +254,7 @@ struct CancelReceiptPort {ULONGLONG sequence=0,fileTime100ns=0;unsigned type=0;e
 extern "C" void returnedPublicReset();
 extern "C" void returnedPublicPublish(unsigned long type,unsigned long long time,bool posted);
 extern "C" void returnedPublicRead(unsigned long long* sequence,unsigned long long* time);
-struct CancelDispatchPort {CancelReceiptPort resume;CancelReceiptPort latestSleepBoundary()const{return {};}CancelReceiptPort latestResumeBoundary()const{
+struct CancelDispatchPort {CancelReceiptPort resume;CancelReceiptPort latestSleepBoundary()const{return {};}CancelReceiptPort latestActualSuspend()const{return {};}CancelReceiptPort latestResumeBoundary()const{
 #ifdef YMCC_RETURNED_PUBLIC_DISPATCH
  CancelReceiptPort value;returnedPublicRead(&value.sequence,&value.fileTime100ns);return value;
 #else
@@ -262,7 +264,8 @@ struct CancelDispatchPort {CancelReceiptPort resume;CancelReceiptPort latestSlee
  CancelReceiptPort pendingReplay()const{return readyRepairSuspend?CancelReceiptPort{1,0,4}:CancelReceiptPort{};}
  template<class Forward> void scheduleReceiptReplay(Forward&&){assert(false && "unselected timer rejection");}
 } g_sleepPowerDispatch;
-ULONGLONG sgNowFileTime(){return 1000000000ULL;}
+static std::function<void()> pauseClockReadHook;
+ULONGLONG sgNowFileTime(){if(auto hook=std::exchange(pauseClockReadHook,{}))hook();return 1000000000ULL;}
 std::atomic<bool> g_sgInSuspend{false}, g_sgGameActuallySuspended{false}, g_sgSleepCycleActive{true};
 std::atomic<bool> g_inputReady{true}, g_inputHostPowerAdmissionRevoked{false}, g_wakeHoldPhysicalUnhide{false};
 std::atomic<bool> g_exitRequested{false}, g_sgWakeRecoveryPending{false};
@@ -365,6 +368,10 @@ bool focusQueryProcessIdentity(DWORD,void*,ULONGLONG* created){*created=actualCr
 HANDLE OpenProcess(int,bool,DWORD pid){if(resumeOpenHook){auto hook=std::exchange(resumeOpenHook,{});hook();}if(swapOnOpen){actualCreated++;swapOnOpen=false;}return processAlive?reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pid)):nullptr;}
 ULONGLONG nativeProcessCreatedFromHandle(HANDLE){return actualCreated;}
 void CloseHandle(HANDLE){}
+DWORD WaitForSingleObject(HANDLE process,DWORD timeout){
+ assert(process==reinterpret_cast<HANDLE>(100)&&timeout==0);
+ return processAlive?WAIT_TIMEOUT:WAIT_OBJECT_0;
+}
 DWORD GetCurrentProcessId(){return 901;}
 DWORD GetLastError(){return processAlive?5:ERROR_INVALID_PARAMETER;}
 bool ProcessIdToSessionId(DWORD,DWORD* session){*session=1;return true;}
@@ -441,7 +448,7 @@ void sgStopMonitorEntryFailureTimer(const char*){}
 void fanHostScheduleEmergencySuspend(const char*,ULONGLONG,ULONGLONG=0){}
 void sleepRecoveryAutoCancelPreparedSuspend(){}
 bool sgHibernateAvailable(){return true;}
-void sgQueueWork(SgWork work,ULONGLONG gen,ULONGLONG=0,const SgWorkItem* =nullptr){queue.emplace_back(work,gen);}
+void sgQueueWork(SgWork work,ULONGLONG gen,ULONGLONG=0,const SgWorkItem* =nullptr,const void* =nullptr,bool =false){queue.emplace_back(work,gen);}
 void sgMarkSleepTrigger(){g_sgTask.generation=currentPowerGeneration();g_sgRepairEligible=g_guardEnabled&&g_sgSleepIntentArmed;g_sgSleepCycleActive=g_sgRepairEligible;g_sgGameActuallySuspended=false;g_sgSleepIntentArmed=false;}
 void sgClearUserStandby(const char*){++abortCalls;}
 void inputHostRequestPowerRearm(ULONGLONG,const char*){}
@@ -463,7 +470,8 @@ preamble+=runpy.run_path(str(current_power_support))['bind'](globals())
 returned_source=(args.source.resolve().parent/'sleep_returned_pause_native.inc').read_text(encoding='utf-8-sig')
 preamble,returned_functions=runpy.run_path(str(Path(__file__).parent/'fixtures/sleep_non_user_wake/retained_delivery.py'))['bind_pause'](globals(),returned_source)
 ready_lifecycle=source[source.index('static bool powerLifecycleMatches('):source.index('static void closeHardwareWriteGate(')]
-functions=returned_functions+'\n'+ready_lifecycle+'\n'+'\n\n'.join(function(name) for name in names)
+s4_ingress = 'using UINT = unsigned int;\n' + source[source.index('static std::mutex g_sgFailedS4Mutex;'):source.index('static void sgPostKernelWake(')] if 'sgKernelEventSupersededByS4(' in ready_lifecycle else ''
+functions=returned_functions+'\n'+s4_ingress+'\n'+ready_lifecycle+'\n'+'\n\n'.join(function(name) for name in names)
 ready_repair_timer=section('        if(w==kSleepPowerRedeliveryTimer){','        // R2（')
 functions+='\n'+function('sleepPowerArmRedelivery')+'\nstatic int runReadyRepairTimer(HWND h,WPARAM w){\n'+ready_repair_timer+'\n return -1;\n}\n'
 drain_functions = function('sgDrainProcessSuspendCount')
@@ -485,7 +493,8 @@ if 'sgConfirmStrictWakeLeaseResume(' in strict_header:
     helpers+=function('sgWakeAcceptedMarkerMatches',strict_header,origin)+'\n'
     helpers+='template<class Current>\n'+function('sgWakeReserveAcceptedMarkerRoom',strict_header,origin)+'\n'
     helpers+='\n'.join(function(name,strict_header,origin) for name in
-        ('sgForgetAcceptedWakeMarker','sgConfirmStrictWakeLeaseResume','sgGameWakeBoundaryChanged','sgQueueStrictWakeConfirmationUnlocked'))+'\n'
+        ('sgForgetAcceptedWakeMarker','sgConfirmStrictWakeLeaseResume','sgGameWakeBoundaryChanged',
+         'sgRecordS4GameLeaseReturn','sgQueueStrictWakeConfirmationUnlocked'))+'\n'
     functions=functions.replace(drain_functions+'\n',drain_functions+'\n'+helpers,1)
 # These added contexts execute only memory state. The OEM production scheduler
 # remains outside this PID fixture; the port records generation/reason/order.
@@ -563,6 +572,13 @@ void reset(){
 }
 void freeze(){auto r=sgPauseSleepTarget(currentPowerGeneration());assert(r.frozen&&r.pid==100);g_sgInSuspend=true;g_sgGameActuallySuspended=true;}
 int main(){
+ reset();freeze();markerGeneration=9;
+ auto retiredOwner=sgResumeSleepTarget(7,false);
+ assert(retiredOwner.count==0&&ntResumeAttempts==0&&freezeDepth==1&&markerExists&&markerGeneration==9);
+ g_sgSleepTarget.powerGeneration=9;
+ auto currentOwner=sgResumeSleepTarget(9,false);
+ assert(currentOwner.count==1&&resumeCalls==1&&freezeDepth==0&&!markerExists);
+ std::cout<<"PASS old cleanup preserves a different generation's marker for its owner\n";
  reset();freeze();g_sgTask.retryKind=SgRetryKind::EntryFailure;g_sgRetryInProgress=true;g_sgRetryDueTick=10500;
  sgCancelEntryFailureRetry("setting-off");assert(!g_sgRetryInProgress&&freezeDepth==0&&resumeCalls==1&&g_powerLifecycle==PowerLifecycle::Ready);
  reset();freeze();g_sgTask.retryKind=SgRetryKind::EntryFailure;g_sgRetryInProgress=true;g_powerLifecycle=PowerLifecycle::Suspended;
@@ -679,8 +695,9 @@ int main(){
  g_powerLifecycle=PowerLifecycle::Ready;g_resumeReadyGeneration=7;
  const auto deliverS0Wake=[](bool user){
   const auto originalWake=sgNowFileTime();
+  std::uint64_t suspendSerial=g_sharedPowerSuspendSerial.load();
   if(user)sgHandleModernStandbyWake(true,originalWake,currentPowerGeneration(),
-      g_sleepPowerDispatch.observedSleepBoundarySequence(),g_sharedPowerSuspendSerial.load());
+      g_sleepPowerDispatch.observedSleepBoundarySequence(),&suspendSerial);
   else sgHandleModernStandbyWake(false,originalWake);
  };
  for(bool user:{true,false,true}){
@@ -700,8 +717,9 @@ int main(){
  // override a closed write gate or an isolated mock session.
  for(auto phase:{PowerLifecycle::Suspending,PowerLifecycle::Suspended}){
   reset();g_powerGeneration=8;g_powerLifecycle=phase;g_hardwareWriteGate=false;
+  std::uint64_t suspendSerial=g_sharedPowerSuspendSerial.load();
   sgHandleModernStandbyWake(true,sgNowFileTime(),7,
-      g_sleepPowerDispatch.observedSleepBoundarySequence(),g_sharedPowerSuspendSerial.load());
+      g_sleepPowerDispatch.observedSleepBoundarySequence(),&suspendSerial);
   assert(g_powerLifecycle==phase&&queue.empty()&&!hardwareWriteAllowed());
   deliverS0Wake(true);
   assert(g_powerLifecycle==PowerLifecycle::Resuming&&currentPowerGeneration()==8&&g_resumeReadyGeneration==0);
@@ -857,7 +875,7 @@ hibernate_dispatch = section('            } else if (item.kind == SgWork::WakeHi
                              '            } else if (item.kind == SgWork::WakeSuspend) {')
 hibernate_dispatch = hibernate_dispatch[hibernate_dispatch.index('{')+1:]
 wake_item='struct { ULONGLONG generation; } item{generation};'
-has_s4_witness='ULONGLONG wakeOriginal107=0;' in source
+has_s4_witness = re.search(r'\bULONGLONG\s+wakeOriginal107\s*=\s*0\s*[,;]', source) is not None
 if has_s4_witness:
     wake_item='SgWorkItem item{SgWork::WakeHibernate,generation};item.wakeSleepSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();item.wakeSuspendSerial=g_sharedPowerSuspendSerial.load();item.wakeOriginal107=originalWake;'
 elif 'item.wakeBoundaryMatches' in hibernate_dispatch:
@@ -942,7 +960,24 @@ checks=checks.replace(' std::cout<<"native sleep-game pause selftest:',r'''
  runProductionHibernateWake(8);
  assert(resumeCalls==1&&freezeDepth==0&&!markerExists&&!g_sgSleepTarget.markerOwned&&!g_sgInSuspend&&!g_sgGameActuallySuspended&&focusCalls==0);
  runProductionHibernateWake(8);assert(resumeCalls==1&&focusCalls==0);
+ unsigned s4LeaseReceipts=0;
+ for(const auto& [event,detail]:facts) if(event=="sleep-game-s4-lease-returned"){
+  ++s4LeaseReceipts;
+  assert(detail.at("generation")==8&&detail.at("sleepOwnerGeneration")==7&&
+         detail.at("originalWakeFileTime100ns")=="200"&&
+         detail.at("basis")=="zero-suspend-counts-and-marker-removed");
+ }
+ assert(s4LeaseReceipts==1);
  pass("actual S4 worker returns retained lease even with lost flags and duplicate S4 does no further resume or focus");
+ reset();freeze();g_powerGeneration=8;g_powerLifecycle=PowerLifecycle::Resuming;
+ pauseThreadProbeHook=[] {
+  if(freezeDepth!=0)return;
+  resumeMarkerReadHook=[] {resumeMarkerReadHook=[] {processAlive=false;};};
+ };
+ runProductionHibernateWake(8);
+ assert(!processAlive&&resumeCalls==1&&freezeDepth==0&&markerExists&&g_sgSleepTarget.markerOwned);
+ for(const auto& [event,detail]:facts)assert(event!="sleep-game-s4-lease-returned");
+ pass("direct S4 wake retains the marker if the exact process exits at final confirmation");
  reset();freeze();g_powerGeneration=8;g_sgTask.generation=8;g_powerLifecycle=PowerLifecycle::Resuming;
  runProductionHibernateWake(7);sgRealWake("resume_hibernate",7);
  assert(resumeCalls==0&&freezeDepth==1&&markerExists&&g_sgTask.generation==8&&g_sgInSuspend);
@@ -1213,7 +1248,7 @@ auto fnNtSuspend=&pauseActualNtPort;
 
 if args.ordinary_pause_only:
     # Execute the actual queue and Steam fan-out; replace only its three sinks.
-    fake='void sgQueueWork(SgWork work,ULONGLONG gen,ULONGLONG=0,const SgWorkItem* =nullptr){queue.emplace_back(work,gen);}'
+    fake='void sgQueueWork(SgWork work,ULONGLONG gen,ULONGLONG=0,const SgWorkItem* =nullptr,const void* =nullptr,bool =false){queue.emplace_back(work,gen);}'
     assert preamble.count(fake)==1
     dispatch=(repo/'native/sleep_power_dispatch.h').read_text(encoding='utf-8-sig')
     receipt=dispatch[dispatch.index('    struct Receipt {'):dispatch.index('    enum class QueryDisposition')]
@@ -1229,14 +1264,14 @@ namespace SleepRecoveryAuto {
 static void captureReady(ULONGLONG){++ordinarySteamReadyCalls;if(ordinarySteamFault==2)throw std::bad_alloc();}
 }
 static void steamOriginalRecoverySuspend(ULONGLONG){++ordinarySteamOriginalCalls;if(ordinarySteamFault==3)throw std::bad_alloc();}
-static void sgQueueWork(SgWork,unsigned long long,ULONGLONG=0,const SgWorkItem* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr);
+static void sgQueueWork(SgWork,unsigned long long,ULONGLONG=0,const SgWorkItem* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr,bool gameReadyOnly=false);
 """
     preamble=preamble.replace(fake,ports)
     steam_auto=args.source.parent/'sleep_recovery_auto.h'
     functions+='\n'+function('sleepRecoveryAutoCaptureSuspend',steam_auto.read_text(encoding='utf-8-sig'),'native/sleep_recovery_auto.h')+'\n'+function('sgQueueWork')+'\n'
 
 if args.returned_pause_only:
-    choices=['normal','newer-entry','duplicate-queue','ordinary-already-queued','manual-before-queue','manual-after-queue','manual-and-new-entry','manual-at-metadata','manual-at-final-nt','changed-generation','phase-ready','exit-after-queue','pause-disabled','target-changed','partial-return','unknown-return','queue-stopped','option-at-metadata','guard-at-final-nt','repair-at-final-nt', 'public-auto-after-queue', 'public-user-after-queue', 'public-critical-after-queue', 'public-auto-at-metadata', 'public-auto-final-nt', 'public-auto-post-failed', 'public-auto-during-return', 'public-old-before-entry', 'public-unknown-before-queue', 'public-clock-back-after-queue', 'public-suspend-only', 'public-successor-after-stale-returned', 'public-successor-after-stale-ordinary']
+    choices=['normal','newer-entry','duplicate-queue','ordinary-already-queued','manual-before-queue','manual-after-queue','manual-and-new-entry','manual-at-metadata','manual-at-final-nt','changed-generation','phase-ready','exit-after-queue','pause-disabled','target-changed','partial-return','unknown-return','queue-stopped','option-at-metadata','guard-at-final-nt','repair-at-final-nt', 'public-auto-after-queue', 'public-user-after-queue', 'public-critical-after-queue', 'public-auto-at-metadata', 'public-auto-final-nt', 'public-auto-post-failed', 'public-auto-during-return', 'public-old-before-entry', 'public-unknown-before-queue', 'public-clock-back-after-queue', 'public-auto-during-clock-read', 'public-suspend-only', 'public-successor-after-stale-returned', 'public-successor-after-stale-ordinary']
     if args.returned_pause_case is not None and args.returned_pause_case not in choices:parser.error('unknown returned-pause case')
     selected=[args.returned_pause_case] if args.returned_pause_case is not None else choices
     reset_end=checks.index('int main(){')
@@ -1307,6 +1342,10 @@ int main(){
    if(scenario=="public-critical-after-queue")returnedPublicPublish(6,350,true);
    if(scenario=="public-auto-post-failed")returnedPublicPublish(18,350,false);
    if(scenario=="public-clock-back-after-queue")returnedPublicPublish(18,50,true);
+   if(scenario=="public-auto-during-clock-read"){
+    pauseClockReadHook=[]{returnedPublicPublish(18,350,true);};
+    assert(!sgReturnedPauseCurrent(scope)&&!pauseClockReadHook);
+   }
    if(scenario=="public-suspend-only")returnedPublicPublish(4,350,true);
    if(scenario=="public-auto-at-metadata")pauseMetadataHook=[]{returnedPublicPublish(18,350,true);};
    if(scenario=="public-auto-final-nt")pauseFinalHook=[]{returnedPublicPublish(18,350,true);};
@@ -1333,10 +1372,12 @@ int main(){
 """.replace('SELECTED_VALUES','{'+','.join(report_json.dumps(x) for x in selected)+'}')
 
 if args.ordinary_pause_only:
-    cases=['normal', 'manual-after-queue', 'manual-during-capture', 'manual-at-metadata', 'manual-before-final-nt', 'manual-before-queue', 'manual-and-new-entry', 'old-manual-before-new-suspend', 'no-original-receipt-no-manual', 'no-original-receipt-after-manual', 'future-suspend-receipt', 'resume-before-queue', 'resume-after-queue', 'resume-at-final-nt', 'old-resume-before-new-suspend', 'duplicate-suspend-boundary', 'guard-off-still-capture', 'pause-off-still-capture', 'generation-after-queue', 'exit-after-queue', 'option-at-metadata', 'resume-sequence-with-older-time', 'successor-after-stale-ordinary-resume', 'successor-after-stale-ordinary-manual', 'successor-after-stale-ordinary-both', 'successor-after-stale-returned-resume', 'successor-after-stale-returned-manual', 'successor-after-stale-returned-both', 'current-returned-already-queued', 'legacy-pause-already-queued']
+    cases=['normal', 'manual-after-queue', 'manual-during-capture', 'manual-at-metadata', 'manual-before-final-nt', 'manual-before-queue', 'manual-and-new-entry', 'old-manual-before-new-suspend', 'no-original-receipt-no-manual', 'no-original-receipt-after-manual', 'future-suspend-receipt', 'resume-before-queue', 'resume-after-queue', 'resume-at-final-nt', 'resume-during-clock-read', 'old-resume-before-new-suspend', 'duplicate-suspend-boundary', 'guard-off-still-capture', 'pause-off-still-capture', 'generation-after-queue', 'exit-after-queue', 'option-at-metadata', 'resume-sequence-with-older-time', 'successor-after-stale-ordinary-resume', 'successor-after-stale-ordinary-manual', 'successor-after-stale-ordinary-both', 'successor-after-stale-returned-resume', 'successor-after-stale-returned-manual', 'successor-after-stale-returned-both', 'current-returned-already-queued', 'legacy-pause-already-queued']
     if args.ordinary_pause_case=='recovery-queue-ownership':cases=['recovery-queue-ownership']
     if args.ordinary_pause_case=='pause-completion-ownership':cases=['pause-completion-ownership']
     cases+=['steam-capture-failure','steam-ready-failure','steam-original-failure','steam-capture-failure-with-wake']
+    if args.ordinary_pause_case not in ('recovery-queue-ownership', 'pause-completion-ownership'):
+        cases+=['ready-only-before-game-wake','game-wake-before-ready-only','original-507-queue-cutoff','automatic-507-queue-cutoff','classified-wake-queue-cutoff']
     if args.ordinary_pause_case is not None:
         if args.ordinary_pause_case not in cases:parser.error('unknown ordinary pause case')
         cases=[args.ordinary_pause_case]
@@ -1346,8 +1387,123 @@ int main(){
  json observations=json::array();
  for(const auto& scenario:std::vector<std::string>CASE_VALUES){
   reset();g_sgWorkQ.clear();g_sgWorkStop=false;ordinarySteamCaptures=0;ordinaryCaptureHook={};pauseFinalHook={};returnedPublicReset();
+  // Each case starts a separate kernel event history with its own timestamps.
+  g_sgKernelCycles.reset();
   ordinarySteamReadyCalls=ordinarySteamOriginalCalls=0;
   ordinarySteamBoundary=0;
+  if(scenario=="automatic-507-queue-cutoff"){
+   const auto g=currentPowerGeneration();
+   SgWorkItem original{SgWork::WakeAutomatic,g};
+   original.wakeOriginalAutomatic507=100;
+   original.wakeSleepSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
+   original.wakeSuspendSerial=g_sharedPowerSuspendSerial.load();
+   g_sgKernelCycles.record(506,{110,g,12});
+   sgQueueWork(SgWork::WakeAutomatic,g,0,&original);
+   sgQueueWork(SgWork::WakeAutomatic,g,0,&original);
+   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeOriginalAutomatic507==100);
+   g_sgKernelCycles.record(506,{120,g,1});
+   sgQueueWork(SgWork::WakeAutomatic,g,0,&original);
+   assert(g_sgWorkQ.size()==1);
+   auto successor=original;
+   successor.wakeOriginalAutomatic507=130;
+   auto revoked=successor;
+   ++revoked.wakeSuspendSerial;
+   sgQueueWork(SgWork::WakeAutomatic,g,0,&revoked);
+   assert(g_sgWorkQ.size()==1);
+   sgQueueWork(SgWork::WakeAutomatic,g,0,&successor);
+   sgQueueWork(SgWork::WakeAutomatic,g);
+   assert(g_sgWorkQ.size()==3&&g_sgWorkQ[1].wakeOriginalAutomatic507==130&&
+          g_sgWorkQ[2].wakeOriginalAutomatic507==0);
+   g_sgWorkQ.clear();
+   assert(sgRetainWorkDeliveryLocked(original,false));
+   assert(!sgWorkDeliveryAlreadyQueuedLocked(successor,false));
+   assert(sgRetainWorkDeliveryLocked(successor,false));
+   assert(sgWorkDeliveryAlreadyQueuedLocked(successor,false));
+   SgWorkItem broadcast=successor;
+   broadcast.wakeOriginalAutomatic507=0;
+   assert(!sgWorkDeliveryAlreadyQueuedLocked(broadcast,false));
+   assert(sgRetainWorkDeliveryLocked(broadcast,false));
+   SgWorkItem taken{};
+   assert(sgTakeWorkDeliveryLocked(taken)&&taken.kind==SgWork::WakeAutomatic&&taken.wakeOriginalAutomatic507==0);
+   assert(!sgTakeWorkDeliveryLocked(taken)&&!suspendCalls&&!resumeCalls);
+   observations.push_back({{"scenario",scenario},{"newerCutoffRetained",true},{"broadcastNotCoveredByCutoff",true},
+      {"successorRejectedOldAdmission",true},{"retainedSlotReplaced",true}});
+   continue;
+  }
+  if(scenario=="classified-wake-queue-cutoff"){
+   const auto g=currentPowerGeneration();
+   g_sgLastQueuedGameWake={};
+   pauseClockReadHook=[g]{g_sgKernelCycles.record(506,{130,g,1});};
+   sgQueueWork(SgWork::WakeSuspend,g,100);
+   assert(!pauseClockReadHook&&g_sgWorkQ.empty());
+   g_sgManualPauseSerial=17;
+   sgQueueWork(SgWork::WakeSuspend,g,140);
+   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().gameWakeKernelCurrent(140));
+   assert(!g_sgWorkQ.front().gameWakeKernelCurrent(141));
+   g_sgManualPauseSerial=18;
+   sgQueueWork(SgWork::WakeSuspend,g,140);
+   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeManualPauseFence==17);
+   g_sgKernelCycles.record(506,{145,g,1});
+   assert(sgLatestKernelControlSuspendEntryFileTime()==145);
+   sgQueueWork(SgWork::WakeSuspend,g,150);
+   assert(g_sgWorkQ.size()==2&&g_sgWorkQ.back().gameWakeKernelCurrent(145));
+   assert(g_sgWorkQ.back().wakeManualPauseFence==18);
+   assert(!suspendCalls&&!resumeCalls);
+   observations.push_back({{"scenario",scenario},{"lateEntryVetoed",true},{"classifiedCutoffRetained",true},{"duplicateKeptPauseFence",true},{"successorUsedCurrentPauseFence",true}});
+   continue;
+  }
+  if(scenario=="original-507-queue-cutoff"){
+   const auto g=currentPowerGeneration();
+   g_sgLastQueuedGameWake={};
+   SgWorkItem original{SgWork::WakeSuspend,g};
+   original.wakeGameOriginal507=100;
+   original.wakeSleepSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
+   original.wakeSuspendSerial=g_sharedPowerSuspendSerial.load();
+   g_sgKernelCycles.record(506,{120,g,12});
+   sgQueueWork(SgWork::WakeSuspend,g,0,&original);
+   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeGameOriginal507==100&&
+       g_sgWorkQ.front().wakeGameQueuedFileTime>130);
+   const auto old=g_sgWorkQ.front();g_sgWorkQ.clear();
+   auto stale=original;
+   ++stale.wakeSleepSequence;
+   sgQueueWork(SgWork::WakeSuspend,g,0,&stale);
+   stale=original;
+   ++stale.wakeSuspendSerial;
+   sgQueueWork(SgWork::WakeSuspend,g,0,&stale);
+   assert(g_sgWorkQ.empty());
+   g_sgKernelCycles.record(506,{130,g,1});
+   assert(!old.gameWakeKernelCurrent(sgLatestKernelControlSuspendEntryFileTime()));
+   sgQueueWork(SgWork::WakeSuspend,g,0,&original);
+   assert(g_sgWorkQ.empty());
+   original.wakeGameOriginal507=140;
+   sgQueueWork(SgWork::WakeSuspend,g,0,&original);
+   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeGameOriginal507==140&&
+       g_sgWorkQ.front().wakeGameQueuedFileTime>140);
+   assert(!suspendCalls&&!resumeCalls);
+   observations.push_back({{"scenario",scenario},{"original507Preserved",true},{"originalNativeScopeRequired",true},{"successorBlockedOldWake",true}});
+   continue;
+  }
+  if(scenario=="ready-only-before-game-wake"||scenario=="game-wake-before-ready-only"){
+   const bool readyFirst=scenario=="ready-only-before-game-wake";
+   const auto generation=currentPowerGeneration();
+   g_sgLastQueuedGameWake={};g_sgManualPauseSerial=17;
+   sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr,readyFirst);
+   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeGameReadyOnly==readyFirst);
+   assert(g_sgLastQueuedGameWake.wakeManualPauseFence==(readyFirst?0U:17U));
+   g_sgManualPauseSerial=18;
+   sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr,!readyFirst);
+   const auto queued=g_sgWorkQ.size();
+   assert(queued==(readyFirst?2U:1U));
+   if(readyFirst)g_sgWorkQ.pop_front();
+   assert(!g_sgWorkQ.front().wakeGameReadyOnly);
+   assert(g_sgWorkQ.front().wakeManualPauseFence==(readyFirst?18U:17U));
+   assert(g_sgLastQueuedGameWake.wakeManualPauseFence==g_sgWorkQ.front().wakeManualPauseFence);
+   g_sgWorkQ.pop_front();
+   assert(g_sgWorkQ.empty()&&suspendCalls==0&&resumeCalls==0);
+   observations.push_back({{"scenario",scenario},{"queued",queued},{"gameWakeFence",g_sgLastQueuedGameWake.wakeManualPauseFence}});
+   g_sgLastQueuedGameWake={};g_sgManualPauseSerial=0;
+   continue;
+  }
   ordinarySteamFault=scenario.starts_with("steam-capture-failure")?1:scenario=="steam-ready-failure"?2:scenario=="steam-original-failure"?3:0;
   g_sgTask.generation=7;g_sgRepairEligible=true;g_guardEnabled=true;
   g_sgLastPowerButtonSleepIntentFileTime=200;g_sgLatestSleepEntryFileTime=200;
@@ -1386,6 +1542,11 @@ int main(){
   if(scenario=="resume-sequence-with-older-time")returnedPublicPublish(18,50,true);
   if(scenario=="duplicate-suspend-boundary")sgQueueWork(SgWork::Suspend,7,original);
   if(scenario=="resume-at-final-nt")pauseFinalHook=[]{returnedPublicPublish(18,300,true);};
+  if(scenario=="resume-during-clock-read"){
+   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().pauseOrdinaryWitness);
+   pauseClockReadHook=[]{returnedPublicPublish(18,300,true);};
+   assert(!sgOrdinaryPauseCurrent(g_sgWorkQ.front())&&!pauseClockReadHook);
+  }
   if(scenario=="generation-after-queue")g_powerGeneration=8;
   if(scenario=="exit-after-queue")g_exitRequested=true;
   if(scenario=="option-at-metadata")pauseMetadataHook=[]{g_sgPauseResume=false;};

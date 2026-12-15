@@ -1,11 +1,18 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';import {fileURLToPath} from 'node:url';
 import {MODULE,REPO,CASE_ID,INPUTS,moduleSources} from './adapter.mjs';
+import {fixturePowerShellJobEnvironment,displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 const digest=data=>crypto.createHash('sha256').update(data).digest('hex'),hash=file=>digest(fs.readFileSync(file));
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,'')),write=(file,value)=>fs.writeFileSync(file,JSON.stringify(value,null,2)+'\n');
 const need=(condition,code)=>{if(!condition)throw Error(code);};
 const inside=(root,target)=>{const rel=path.relative(root,target);return rel===''||(rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel));};
 function sourceFile(root,relative){need(typeof relative==='string'&&!path.isAbsolute(relative)&&!relative.split(/[\\/]/).includes('..'),'TDP_PROTOCOL_SOURCE_PATH_INVALID');const real=fs.realpathSync(path.join(root,relative));need(inside(fs.realpathSync(root),real),'TDP_PROTOCOL_SOURCE_ESCAPE');return real;}
-export function parseArgs(args){need(args.length===2&&args[0]==='--evidence-dir'&&typeof args[1]==='string'&&path.isAbsolute(args[1])&&!/[\0\r\n]/.test(args[1]),'TDP_PROTOCOL_ARGUMENT_INVALID');const root=path.resolve(args[1]);need(!inside(REPO,root)&&!fs.existsSync(root),'TDP_PROTOCOL_FRESH_EXTERNAL_EVIDENCE_REQUIRED');return{root};}
+function freshEvidence(root,repoRoot){
+ need(path.isAbsolute(root),'TDP_PROTOCOL_FRESH_EXTERNAL_EVIDENCE_REQUIRED');
+ const output=displayOwnerDirectory(root);
+ need(!inside(repoRoot,output)&&!inside(REPO,output)&&!fs.lstatSync(output,{throwIfNoEntry:false}),'TDP_PROTOCOL_FRESH_EXTERNAL_EVIDENCE_REQUIRED');
+ return output;
+}
+export function parseArgs(args){need(args.length===2&&args[0]==='--evidence-dir'&&typeof args[1]==='string'&&path.isAbsolute(args[1])&&!/[\0\r\n]/.test(args[1]),'TDP_PROTOCOL_ARGUMENT_INVALID');return{root:freshEvidence(args[1],REPO)};}
 export function verifyOriginal(raw,spec,{negative=false,processExitCode=0}={}){
  need(raw?.schemaVersion===1&&raw.kind==='tdp-original-python-protocol'&&raw.assertOptimization===0&&raw.isolated===true&&raw.noSite===true&&raw.noBytecodeWrite===true,'TDP_PROTOCOL_ASSERTION_OR_RUNTIME_MODE');
  need(raw.helperMainInvoked===false&&raw.physicalHardwareAccepted===false&&Array.isArray(raw.observation?.forbidden)&&raw.observation.forbidden.length===0,'TDP_PROTOCOL_BOUNDARY_VIOLATION');
@@ -19,14 +26,16 @@ export function verifyOriginal(raw,spec,{negative=false,processExitCode=0}={}){
 }
 function walk(root){const files=[];function visit(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,entry.name);need(!entry.isSymbolicLink(),'TDP_PROTOCOL_OUTPUT_REPARSE');if(entry.isDirectory())visit(file);else if(entry.isFile())files.push(file);else throw Error('TDP_PROTOCOL_OUTPUT_NOT_FILE');need(files.length<=500,'TDP_PROTOCOL_OUTPUT_LIMIT');}}visit(root);return files.sort();}
 export async function runProtocolConsumer(root,{repoRoot=REPO}={}){
- need(path.isAbsolute(root)&&!inside(repoRoot,root)&&!fs.existsSync(root),'TDP_PROTOCOL_FRESH_EXTERNAL_EVIDENCE_REQUIRED');
+ root=freshEvidence(root,repoRoot);
  const spec=read(path.join(repoRoot,MODULE,'spec.json')),tool=read(path.join(repoRoot,MODULE,'toolchain-inputs.json'));
  need(spec.schemaVersion===1&&tool.schemaVersion===1&&Array.isArray(tool.files)&&tool.files.length<640,'TDP_PROTOCOL_PROFILE_INVALID');
  need(fs.realpathSync(process.execPath)===fs.realpathSync(tool.nodeExecutable),'TDP_PROTOCOL_NODE_IDENTITY');
  for(const file of tool.files)need(hash(file.path)===file.sha256,'TDP_PROTOCOL_TOOLCHAIN_IDENTITY');
  const inputs=[...new Set([...moduleSources(),...INPUTS,'tools/ymcc_sim/global/host-process.ps1'])];
  const sourceHashes=inputs.map(relative=>({path:relative,sha256:hash(sourceFile(repoRoot,relative))}));
- fs.mkdirSync(root,{recursive:true});for(const row of sourceHashes){const target=path.join(root,'input-sources',row.path);fs.mkdirSync(path.dirname(target),{recursive:true});fs.copyFileSync(sourceFile(repoRoot,row.path),target);need(hash(target)===row.sha256,'TDP_PROTOCOL_SNAPSHOT_CHANGED');}
+ const parent=displayOwnerDirectory(path.dirname(root));fs.mkdirSync(parent,{recursive:true});
+ freshEvidence(root,repoRoot);fs.mkdirSync(root);displayOwnerDirectory(root);
+ for(const row of sourceHashes){const target=path.join(root,'input-sources',row.path);fs.mkdirSync(path.dirname(target),{recursive:true});fs.copyFileSync(sourceFile(repoRoot,row.path),target);need(hash(target)===row.sha256,'TDP_PROTOCOL_SNAPSHOT_CHANGED');}
  const processLedger=[];
  try{
   function execute(label,negative){
@@ -35,7 +44,8 @@ export async function runProtocolConsumer(root,{repoRoot=REPO}={}){
    const helper=path.join(dir,INPUTS[1]);if(negative){const text=fs.readFileSync(helper,'utf8');need(text.split(spec.fault.before).length===2,'TDP_PROTOCOL_FAULT_ANCHOR_CHANGED');fs.writeFileSync(helper,text.replace(spec.fault.before,spec.fault.after));}
    const argumentsPath=path.join(dir,'job-arguments.json');write(argumentsPath,['-Python',tool.pythonExecutable,'-Worker',path.join(repoRoot,MODULE,'worker.py'),'-TestScript',path.join(dir,INPUTS[0]),'-EvidenceRoot',dir]);
    const command=[tool.powershellExecutable,'-NoLogo','-NoProfile','-NonInteractive','-File',path.join(repoRoot,'tools/ymcc_sim/global/host-process.ps1'),'-ScriptPath',path.join(repoRoot,MODULE,'Run-Worker.ps1'),'-ArgumentsPath',argumentsPath];
-   const child=spawnSync(command[0],command.slice(1),{cwd:repoRoot,windowsHide:true,timeout:30000,encoding:'utf8',maxBuffer:2*1024*1024});
+   const env=fixturePowerShellJobEnvironment(dir);
+   const child=spawnSync(command[0],command.slice(1),{cwd:repoRoot,env,windowsHide:true,timeout:30000,encoding:'utf8',maxBuffer:2*1024*1024});
    fs.writeFileSync(path.join(dir,'stdout.log'),child.stdout??'');fs.writeFileSync(path.join(dir,'stderr.log'),child.stderr??'');processLedger.push({label,exitCode:child.status,signal:child.signal,error:child.error?.code??null,pid:child.pid,command});
    need(!child.error&&!child.signal&&Number.isInteger(child.status),'TDP_PROTOCOL_PRODUCER_TERMINATION');need(/^YMCC_SIM_OWNED_JOB childPid=\d+/m.test(child.stdout??''),'TDP_PROTOCOL_OWNED_JOB_NOT_OBSERVED');
    const reportPath=path.join(dir,'original-result.json'),raw=read(reportPath),verified=verifyOriginal(raw,spec,{negative,processExitCode:child.status});

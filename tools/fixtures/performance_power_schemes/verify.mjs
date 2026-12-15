@@ -23,10 +23,14 @@ const mirror=evaluate(read('decky-plugin/src/performanceModel.ts'));
 const adapter=evaluate(read('src/bridge/deckyPerformanceActions.ts'),{'../../decky-plugin/src/performanceModel':mirror,'./performanceControls':models});
 function gateway(f,onUpdate){
  const lock=evaluate(read('src/bridge/quickActionLock.ts'));
+ const power={phase:'ready',known:true,hardwareWritesAllowed:true,generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:0};
+ const performancePowerPermit={operationKey:f.sharedPowerOperationKey(power),wire:{powerScope:[1,0,0],powerPublicationRevision:0},current:()=>true};
  const actual=adapter.createPerformanceMirrorActions({allowed:()=>true,read:()=>f.schedule.getContinuousPerformanceSnapshot(),
-  update:(...args)=>{onUpdate?.(...args);return f.schedule.updateContinuousPerformanceControls(...args)},
-  power:async()=>({phase:'ready',hardwareWritesAllowed:true,generation:1}),acquire:lock.tryAcquireQuickAction});
- return {async send(patch,snapshot){const current=snapshot??await f.schedule.getContinuousPerformanceSnapshot();return actual.execute({patch},{generation:1,controlAdmission:{performance:adapter.performanceMirrorSource(current)},checkpoint(){}})}};
+  update:(identity,patch,admit,permit)=>{
+   onUpdate?.(identity,patch,admit,permit);
+   return f.schedule.updateContinuousPerformanceControls(identity,patch,admit,undefined,{scope:permit.wire.powerScope,publication:permit.wire.powerPublicationRevision,key:permit.operationKey,current:permit.current});
+  },power:async()=>power,acquire:lock.tryAcquireQuickAction});
+ return {async send(patch,snapshot){const current=snapshot??await f.schedule.getContinuousPerformanceSnapshot();return actual.execute({patch},{generation:1,performancePowerPermit,controlAdmission:{performance:adapter.performanceMirrorSource(current)},checkpoint(){}})}};
 }
 async function edit(f,patch,scope='effective',side){const s=await f.schedule.getContinuousPerformanceSnapshot(scope,side);return f.schedule.updateContinuousPerformanceControls(s.identity,patch)}
 function seedPair(f,pair){f.settings.performanceSchedule.powerSchemes=clone(pair)}
@@ -79,7 +83,7 @@ function extractedNode(file,ast,node,extractions,label,offset=0){
 function actualPowerReconcile(f,ports,extractions){
  const file='src/bridge/yeman.ts',ast=ts.createSourceFile(file,read(file),ts.ScriptTarget.Latest,true);
  const variables=['PW','SCHEMES','powerSchemeEnsureQueue','schemeProtectionSuspendUntil','schemeProtectionSuspendMode'];
- const names=['isGuid','readRememberedPowerScheme','rememberYemanScheme','rememberManualScheme','assertPowerSchemeSelectionCurrent','ensureRememberedYemanSchemeActive','reconcileRememberedPowerScheme','runScopedRememberedPowerScheme','queueRememberedPowerScheme','captureStaticWakeAdmission','captureSchemeSelectionPower','wakeSchemePublicationBinding','activatePublishedScheme'];
+ const names=['isGuid','readRememberedPowerScheme','readRememberedPowerSchemeForPublication','rememberYemanScheme','rememberManualScheme','assertPowerSchemeSelectionCurrent','ensureRememberedYemanSchemeActive','reconcileRememberedPowerScheme','reconcilePowerSchemeAfterWake','runScopedRememberedPowerScheme','queueRememberedPowerScheme','captureStaticWakeAdmission','captureSchemeSelectionPower','selectedPowerSchemeBase','ensureSelectedPowerScheme','switchSchemeUnsafe','readSchemeStep','wakeSchemePublicationBinding','activatePublishedScheme'];
  const selected=[...variables,...names].map(name=>{const node=ast.statements.find(node=>ts.isFunctionDeclaration(node)?node.name?.text===name:ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(ast)===name));assert(node,'actual power declaration '+name);return extractedNode(file,ast,node,extractions,name)});
  const pcieFile='src/bridge/pcieLinkSavings.ts',pcieAst=ts.createSourceFile(pcieFile,read(pcieFile),ts.ScriptTarget.Latest,true);
  const pcie=pcieAst.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='pcieWriteAdmission');
@@ -88,10 +92,32 @@ function actualPowerReconcile(f,ports,extractions){
  const terminal=f.powerTerminals;let actual;
  const realActive=()=>f.activeScheme==='test-yeman'?actual.PW.YEMAN:['test-bal','test-besteff','test-bestperf'].includes(f.activeScheme)?actual.PW.WIN_BAL:f.activeScheme;
  actual=evaluate(selected.join('\n')+'\nexport {readRememberedPowerScheme,rememberManualScheme};',{}, {
-  readSettingsSection:f.settingsRepository.readSettingsSection,saveSettingsSection:f.settingsRepository.saveSettingsSection,
+  readSettingsSection:async key=>{
+   await ports.beforeRememberedSchemeRead?.();
+   return f.settingsRepository.readSettingsSection(key);
+  },
+  loadScopedSettings:async scope=>{
+   scope.check();
+   const document=clone(f.settings);
+   await ports.beforeRememberedSchemeRead?.(scope);
+   scope.check();
+   return document;
+  },
+  getSettingsGeneration:()=>1,getSettingsRecoveryState:()=>({status:'ready'}),
+  schemeExists:async()=>true,
+  saveSettingsSection:f.settingsRepository.saveSettingsSection,
   ensureYemanScheme:async()=>{f.effects.push('ensure-yeman-base')},getActiveScheme:async()=>{await ports.beforeSchemeActiveRead?.();return realActive();},
-  setActiveScheme:async guid=>terminal.setActiveScheme(guid===actual.PW.YEMAN?'test-yeman':guid===actual.PW.WIN_BAL?'test-bal':guid),
-  setActiveSchemeForPowerScope:async(guid,scope,revision)=>terminal.setActiveSchemeForPowerScope(guid===actual.PW.YEMAN?'test-yeman':guid===actual.PW.WIN_BAL?'test-bal':guid,scope,revision),
+  setActiveScheme:async (guid,_isCurrent,_submitted,wake)=>{
+   const submit=async()=>{
+    await terminal.setActiveScheme(guid===actual.PW.YEMAN?'test-yeman':guid===actual.PW.WIN_BAL?'test-bal':guid);
+    await ports.afterRememberedSchemeActivation?.();
+   };
+   return wake ? wake.write(submit) : submit();
+  },
+  setActiveSchemeForPowerScope:async(guid,scope,revision)=>{
+   await terminal.setActiveSchemeForPowerScope(guid===actual.PW.YEMAN?'test-yeman':guid===actual.PW.WIN_BAL?'test-bal':guid,scope,revision);
+   await ports.afterRememberedSchemeActivation?.();
+  },
   captureSleepPowerWrite:options=>options,
   getSharedPowerLifecycle:f.readRuntimePower,isSharedPowerLifecycleAdmitted:f.isPowerAdmitted,
   sharedPowerWriteScope:f.powerWriteScope,sharedPowerOperationKey:f.sharedPowerOperationKey,onSharedPowerLifecycle:f.observePower,AbortController,
@@ -149,10 +175,110 @@ async function applyBoot(f,apply,value,expected='applied'){
  }else assert.deepEqual(receipt.applied,['performance']);
  return receipt;
 }
-export async function verifyPowerSchemes({output}={}){
+export async function verifyPowerSchemes({output,wakeOnly=false}={}){
  const writeEvidence=preparePerformanceEvidence(output,'performance-power-schemes.json');
  const started=performance.now(),sourceBefore=identity(),cases=[],extractions=[],observations=[];
  const check=async(id,run)=>{assert(!cases.some(c=>c.id===id),'duplicate selected case ID: '+id);const start=performance.now();try{await run();cases.push({id,pass:true,executedThisRun:true,elapsedMs:performance.now()-start})}catch(error){cases.push({id,pass:false,executedThisRun:true,elapsedMs:performance.now()-start,error:String(error.stack||error)})}};
+ for(const boundary of ['read-revoked','receipt-pending','auto-read-revoked','selected-wake-read-revoked','selected-resident-read-revoked','selected-receipt-pending'])await check('wake-remembered-scheme/'+boundary,async()=>{
+  const ports={},f=fixture({ports}),off=f.observePower();
+  const actual=actualPowerReconcile(f,ports,extractions);
+  const wake=()=>actual.reconcilePowerSchemeAfterWake();
+  const auto=boundary==='auto-read-revoked', selected=boundary.startsWith('selected-'), holdsRead=!boundary.endsWith('receipt-pending');
+  const nextReady=()=>f.publishRuntimePower({publicationRevision:11});
+  let release;
+  const pending=new Promise(resolve=>{release=resolve});
+  try{
+   await settle(f);
+   f.publishRuntimePower({publicationRevision:10});
+   const old=boundary==='read-revoked'?'8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c':'9e9bb687-3220-430b-b39e-4acaf5249575';
+   const fresh='e73a6a55-7836-4e7f-aaa9-e69c4589ed06';
+   const submitted=!holdsRead ? [selected ? 'test-bal' : old] : [];
+   const remember=guid=>{f.settings.power={scheme:{version:2,guid,mode:'manual',remembered:true}}};
+   const reads=[];
+   ports.beforeRememberedSchemeRead=scope=>{
+    reads.push(scope);
+    if(holdsRead&&reads.length===1)return pending;
+   };
+   if(!holdsRead)ports.afterRememberedSchemeActivation=()=>pending;
+   if(selected) f.settings.power={scheme:{version:2,guid:actual.PW.YEMAN,mode:'yeman',remembered:true}};
+   else remember(old);
+   let firstResult,secondResult;
+   const selectedRead=boundary==='selected-wake-read-revoked' ? {read:work=>work()} : undefined;
+   const retireResult=promise=>promise.then(()=>{firstResult='completed'},()=>{firstResult='retired'});
+   const first=selected
+    ? retireResult(actual.ensureSelectedPowerScheme(holdsRead?'yeman':'bal',async()=>true,selectedRead))
+    : auto
+      ? retireResult(actual.ensureRememberedYemanSchemeActive({current:()=>true,read:work=>work()}))
+      : wake().then(result=>{firstResult=result});
+   await settle(f);
+   assert.equal(reads.length,1);
+   assert.deepEqual(f.hardwareWrites.map(w=>w.guid),submitted);
+   remember(fresh);
+   nextReady();
+   const second=wake().then(result=>{secondResult=result});
+   await settle(f);
+   if(holdsRead){
+    assert.equal(secondResult,'manual','new Ready must finish before the old settings reply');
+    assert.equal(firstResult,auto||selected?'retired':'retry-on-ready');
+    assert.equal(reads[0].signal.aborted,true);
+   }else{
+    assert.equal(secondResult,undefined,'new Ready must await the submitted operation');
+    assert.equal(reads.length,1);
+    assert.deepEqual(f.hardwareWrites.map(w=>w.guid),submitted);
+   }
+   ports.afterRememberedSchemeActivation=undefined;
+   release();
+   await Promise.all([first,second]);
+   assert.equal(firstResult,auto||selected?'retired':holdsRead?'retry-on-ready':'unconfirmed');
+   assert.equal(secondResult,'manual');
+   assert.deepEqual(reads.map(scope=>scope.powerPublicationRevision),[10,11]);
+   assert.deepEqual(f.hardwareWrites.map(w=>w.guid),[...submitted,fresh]);
+   assert.equal(f.effects.some(effect=>effect.startsWith('overlay-')),false);
+   assert.equal(f.effects.includes('settings-save'),false);
+  }finally{release();off();}
+ });
+ for(const boundary of ['read-pending','tdp-receipt-pending'])await check('wake-performance-publication/'+boundary,async()=>{
+  const ports={},f=fixture({ports}),off=f.observePower();
+  const holdsRead=boundary==='read-pending';
+  let release;
+  const pending=new Promise(resolve=>{release=resolve});
+  const restore=()=>f.schedule.restorePerformanceScheduleAfterWake('ac',false,()=>true);
+  try{
+   await settle(f);
+   f.publishRuntimePower({publicationRevision:10});
+   let held=false;
+   if(holdsRead){
+    f.settings.performanceSchedule.suspended=true;
+    ports.beforeReliablePowerModeRead=()=>{if(!held){held=true;return pending}};
+   }else{
+    ports.afterTdpWrite=()=>{held=true;return pending};
+   }
+   let firstResult,secondResult;
+   const first=restore().then(result=>{firstResult=result});
+   await settle(f);
+   assert.equal(held,true);
+   const committed=f.hardwareWrites.length;
+   if(holdsRead)assert.equal(committed,0);
+   else assert.equal(f.hardwareWrites.filter(write=>write.kind==='tdp').length,1);
+   f.settings.performanceSchedule.suspended=true;
+   f.publishRuntimePower({publicationRevision:11});
+   const second=restore().then(result=>{secondResult=result});
+   await settle(f);
+   if(holdsRead){
+    assert.equal(secondResult,'settled','new Ready must finish before the old read responds');
+    assert.equal(firstResult,'retry-on-ready');
+   }else{
+    assert.equal(firstResult,undefined,'a submitted TDP operation still owns its receipt');
+    assert.equal(secondResult,undefined,'the successor must await the submitted receipt');
+   }
+   release();
+   await Promise.all([first,second]);
+   assert.equal(firstResult,holdsRead?'retry-on-ready':'unconfirmed');
+   assert.equal(secondResult,'settled');
+   assert.equal(f.hardwareWrites.length,committed);
+  }finally{release();off();}
+ });
+ if(!wakeOnly){
  for(const side of sides)await check('defaults/'+side,async()=>{
   const f=fixture({side}),s=await f.schedule.getContinuousPerformanceSnapshot();assert.equal(s.powerScheme,'yeman');assert.equal('scheme' in s.bank.manual,false);
   assert.deepEqual(plain((await f.schedule.loadPerformanceSchedule()).powerSchemes),{ac:'yeman',dc:'yeman'});assert.equal(f.hardwareWrites.length,0);
@@ -648,12 +774,13 @@ export async function verifyPowerSchemes({output}={}){
   }finally{stop()}
  });
 
+ }
  const sourceAfter=identity(),drift=sourceBefore.filter((v,i)=>v.sha256!==sourceAfter[i].sha256).map(v=>v.path);
  if(drift.length)cases.push({id:'identity/source-stable',pass:false,executedThisRun:true,error:'Source changed during selected regression: '+drift.join(',')});
  const esbuildRequire=createRequire(require.resolve('esbuild'));
  const dependencies=[...new Set([process.execPath,esbuildRequire.resolve('@esbuild/win32-x64/esbuild.exe'),...Object.keys(require.cache)])].filter(file=>fs.existsSync(file)).map(hash);
  const report={schema:1,pass:cases.every(c=>c.pass),count:cases.length,failed:cases.filter(c=>!c.pass).length,executedThisRun:cases.length,startedAt:new Date(Date.now()-(performance.now()-started)).toISOString(),finishedAt:new Date().toISOString(),elapsedMs:performance.now()-started,
-  canonicalEntry:'tools/performance_entry_parity_selftest.mjs --power-schemes-only',module:'performance',parentGate:'NOT_RUN; explicit selected extension only; no registration/minimum expansion',
+  canonicalEntry:'tools/performance_entry_parity_selftest.mjs --power-schemes-only'+(wakeOnly?' --wake-only':''),module:'performance',parentGate:'NOT_RUN; explicit selected extension only; no registration/minimum expansion',
   reuseSearch:['Existing performance_entry_parity_selftest covers actual Decky/backend parity; extended by an explicit branch.','Existing performance_memory_fixture keeps actual schedule/runtime; only terminal ports added.','No existing performance_power_schemes verifier or registered four-choice regression found.'],
   scope:'Actual performanceSchedule, gamePolicyRuntime observers, Decky adapter/model, Boot normalize/resolve and AST-extracted complete applyRuntimeModule performance branch; actual App startup performance AST nodes and real yeman reconcile/remember helper AST with memory terminals. Terminal filesystem/settings/IPC/power/TDP/CPU/RTSS are memory only.',
   notRun:['Real hardware and installed app','Actual yeman helper implementation/hardware semantics (peer owned)','Decky TSX renderer and Vue UI','Other Boot module branches and native launch pipeline; Boot once-per-Windows-boot claim uses a controlled test adapter','Whole App mount, live power.schemeChanged delivery and real-time timer duration are NOT_RUN','Default suite, parent/release gates, whole-system lifecycle'],realHardwareCalls:0,

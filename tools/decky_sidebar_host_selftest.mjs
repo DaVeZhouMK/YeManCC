@@ -54,6 +54,41 @@ await check('performance TDP owner receipt does not await diagnostics or record 
 });
 await check('input edit preserves full continuous controls',async()=>{const f=await fixture();f.ready();const s=await f.read();await f.request('performance.setControls',{patch:{tdp:24}},s);const fresh=await f.read();const before=structuredClone(f.memory.raw().entries['game.exe'].controls);const r=await f.request('game.setField',{field:'padPersona',value:'elite'},fresh);assert.equal(r.ok,true);assert.deepEqual(f.memory.raw().entries['game.exe'].controls,before);f.stop();});
 await check('performance source and power generation reject stale writes',async()=>{const f=await fixture();f.ready();const s=await f.read();f.state.power={...f.state.power,generation:2};f.powerChanged();await flush();const r=await f.request('performance.setControls',{patch:{tdp:25}},s);assert.equal(r.ok,false);assert.equal(f.counts.performanceUpdates??0,0);assert.deepEqual(ownerTdpDiagnostics(f),[]);f.stop();});
+await check('Decky performance keeps the publication captured before relay snapshot refresh',async()=>{
+ let release,armed=false,entered=false;
+ const gate=new Promise(resolve=>release=resolve);
+ const f=await fixture(seed(),{readHooks:{power:signal=>{
+  if(!signal&&armed&&!entered){entered=true;return gate;}
+ }}});
+ try{
+  Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
+  f.ready();
+  const old=await f.read();
+  assert.equal(old.actions.performance,true);
+  assert.equal(old.performancePowerRevision,10);
+  assert.equal(f.getSharedPower().publicationRevision,10);
+  armed=true;
+  f.emit('input.shortcutRuntime',{});
+  const first=f.replies.length;
+  assert.equal(await f.request('performance.setControls',{patch:{tdp:25}},old),undefined);
+  assert.equal(entered,true,'request waits for the relay snapshot power read');
+  f.state.power={...f.state.power,publicationRevision:11};
+  f.emit('power.lifecycleChanged',f.state.power);
+  await flush();
+  assert.equal(f.getSharedPower().publicationRevision,11);
+  release(f.state.power);
+  await flush();
+  const reply=f.replies.slice(first).find(row=>row.message.type==='reply')?.message;
+  assert.equal(reply?.ok,false);
+  assert.equal(f.counts.performanceUpdates??0,0);
+  const fresh=await f.read();
+  assert.equal(fresh.performancePowerRevision,11);
+  assert.equal((await f.request('performance.setControls',{patch:{tdp:25}},old))?.ok,false);
+  assert.equal(f.counts.performanceUpdates??0,0);
+  assert.equal((await f.request('performance.setControls',{patch:{tdp:25}},fresh))?.ok,true);
+  assert.equal(f.counts.performanceUpdates,1);
+ }finally{release(f.state.power);f.stop();}
+});
 await check('wake held by native power stays connected read-only then recovers after committed resume',async()=>{
  const f=await fixture(seed(),{invoke:async command=>command==='deckySidebar.mirrorAttach'?{connected:false,owner:'YMCC-native',pid:8612}:true});
  try{
@@ -234,6 +269,59 @@ await check(globalInputCase,async()=>{
   assert.deepEqual({ok:r?.ok,inputSaves:after.inputSaves,globalAllowed:fresh?.actions?.global},{ok:false,inputSaves:0,globalAllowed:false});
  }finally{f.stop();}
 });
+for(const lane of ['audio','global input','game-addressed input']) await check('Decky '+lane+' retains its publication through relay dispatch',async()=>{
+ const audio=lane==='audio', hasGame=lane==='game-addressed input';
+ const command=audio?'audioOptimization.setEnabled':hasGame?'game.setField':'global.setField';
+ const args=audio?{enabled:true}:{field:'padPersona',value:'elite'};
+ let armed=false,advanced=false,f;
+ f=await fixture(seed(),{scopedAudioPower:true,readHooks:{relayClone:value=>{
+   if(armed&&JSON.stringify(value)===JSON.stringify(args)){
+     armed=false;advanced=true;
+     f.state.power={...f.state.power,publicationRevision:f.state.power.publicationRevision+1};
+     f.emit('power.lifecycleChanged',structuredClone(f.state.power));
+   }
+   return structuredClone(value);
+ }}});
+ try{
+   if(!audio&&!hasGame)f.state.game=null;
+   f.ready();const snapshot=await f.read();
+   const writes=()=>audio?f.counts.fxSoundWrites:f.counts.inputSaves;
+   armed=true;const retired=await f.request(command,args,snapshot);
+   assert(advanced,'publication advanced at the dispatch boundary');
+   assert.equal(f.getSharedPower()?.publicationRevision,f.state.power.publicationRevision);
+   assert.equal(retired?.ok,false,'an old request cannot adopt the new publication');
+   assert.equal(writes(),0);
+   const fresh=await f.request(command,args,await f.read());
+   assert.equal(fresh?.ok,true,'a new user request can save');
+   assert.equal(writes(),1);
+ }finally{f.stop();}
+});
+await check('cached Decky mutation retains its save but cannot confirm current application after publication changes',async()=>{
+ const f=await fixture(seed(),{scopedAudioPower:true});
+ try{
+   f.ready();const snapshot=await f.read();
+   const request={command:'audioOptimization.setEnabled',runId,clientId:'audio-receipt',id:'audio-receipt:1',sequence:1,
+     generation:snapshot.generation,revision:snapshot.revision,args:{enabled:true}};
+   const send=async()=>{
+     const before=f.replies.length;
+     f.emit('deckySidebar.mirrorRequest',{...peer,request});await flush();
+     return f.replies.slice(before).find(row=>row.message.id===request.id)?.message;
+   };
+   const committed=await send();
+   assert.equal(committed?.result?.saved,true);
+   assert.equal(committed.result.applied,true);
+   assert.deepEqual(await send(),committed,'stable publication reuses the original result');
+   f.state.power={...f.state.power,publicationRevision:f.state.power.publicationRevision+1};
+   f.emit('power.lifecycleChanged',structuredClone(f.state.power));
+   assert.equal(f.getSharedPower()?.publicationRevision,f.state.power.publicationRevision);
+   const retired=await send();
+   assert.equal(retired?.result?.saved,true);
+   assert.equal(retired.result.applied,false,'a cached result from an old publication cannot confirm live application');
+   assert.equal(retired.result.pending,true);
+   assert.deepEqual(await send(),retired,'duplicate keeps the same pending result under the new publication');
+   assert.equal(f.counts.fxSoundWrites,1,'duplicate packets never repeat the original mutation');
+ }finally{f.stop();}
+});
 await check('global input refuses a stale power receipt across a new public suspend scope',async()=>{
  for(const [boundary,hasGame] of [['readback-pending',false],['coalesced-ready',false],['coalesced-ready',true]]){
   let release,reads=0,holdAt=0;
@@ -341,6 +429,57 @@ for(const edge of ['coalesced suspend','same-suspend notification'])await check(
  }
  (selected.size?console.log:console.error)(JSON.stringify({edge,sidebarPublicMutationScopes:outcomes}));
  assert.deepEqual(outcomes,outcomes.map(({command})=>({command,oldOk:false,oldWrites:0,newOk:true,newWrites:1})));
+});
+
+for(const {name:performanceControl,command,args,count} of [
+ {name:'TDP',command:'performance.setControls',args:{patch:{tdp:23}},count:'performanceUpdates'},
+ {name:'CPU',command:'performance.setControls',args:{patch:{bias:35}},count:'performanceUpdates'},
+ {name:'RTSS',command:'frame.setField',args:{field:'acFps',value:'45'},count:'frameApplies'},
+]) await check('terminal '+performanceControl+' reply keeps the saved edit pending after unseen Native sleep',async()=>{
+ let f;
+ const sleep=()=>Object.assign(f.state.power,{phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,
+  suspendSerial:4,observedNotificationSequence:22,publicationRevision:11});
+ f=await fixture(seed(),{readHooks:{
+  performanceReceipt:patch=>{sleep();return patch.tdp===undefined?undefined:{ok:true,proof:'write-ack',requested:patch.tdp,accepted:patch.tdp};},
+  frameApply:()=>{sleep();return true;},
+ }});
+ try{
+  Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
+  f.ready();const snapshot=await f.read();
+  const reply=await f.request(command,args,snapshot);
+  assert.equal(reply?.ok,true,JSON.stringify(reply));
+  assert.equal(f.counts[count],1);
+  assert.equal(reply.result.saved,true);
+  assert.equal(reply.result.applied,false);
+  assert.equal(reply.result.pending,true);
+  if(performanceControl==='TDP')assert.equal(ownerTdpDiagnostics(f).at(-1)?.outcome,'write-ack');
+ }finally{f.stop();}
+});
+
+for(const {name,command,args,count} of [
+ {name:'touchpad',command:'touchpad.setField',args:{field:'layout',value:'single'},count:'touchpadSaves'},
+ {name:'monitor',command:'monitor.setEnabled',args:{enabled:false},count:'monitorApplies'},
+ {name:'audio',command:'audioOptimization.setEnabled',args:{enabled:true},count:'fxSoundWrites'},
+]) await check('terminal '+name+' reply keeps the saved edit pending after unseen Native sleep',async()=>{
+ let f;
+ const sleep=()=>Object.assign(f.state.power,{phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,
+  suspendSerial:4,observedNotificationSequence:22,publicationRevision:11});
+ f=await fixture(seed(),{readHooks:{touchpadAfterSave:sleep}});
+ try{
+  Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,notificationPending:false});
+  f.state.monitorApplyHook=()=>{sleep();return {ok:true,applied:'off',phase:'done',reason:'Fixture display ACK'};};
+  f.state.fxSoundSetHook=()=>{
+   f.state.fxSound={...f.state.fxSound,running:true,enabled:true};
+   sleep();return {ok:true,copied:false,reused:false,repaired:false,reason:'Fixture audio ACK',state:structuredClone(f.state.fxSound)};
+  };
+  f.ready();const snapshot=await f.read();
+  const reply=await f.request(command,args,snapshot);
+  assert.equal(reply?.ok,true,JSON.stringify(reply));
+  assert.equal(f.counts[count],1);
+  assert.equal(reply.result.saved,true);
+  assert.equal(reply.result.applied,false);
+  assert.equal(reply.result.pending,true);
+ }finally{f.stop();}
 });
 
 await check('direct native readback retires the old sidebar scope without a public broadcast',async()=>{

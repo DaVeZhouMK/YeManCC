@@ -13,7 +13,8 @@ function select(text, ...names) {
   }).join('\n');
 }
 const power = select(source('src/views/PowerView.vue').split('<script setup lang="ts">')[1].split('</script>')[0], 'onBootToggle', 'retryBootToggle');
-const bridge = select(source('src/bridge/yeman.ts'), 'bootMirrorWriteTail', 'bootMirrorPreferenceUnconfirmed', 'queueBootMirrorWrite', 'bindScheduledTaskPower', 'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference', 'healBootMirror');
+const bridge = select(source('src/bridge/yeman.ts'), 'bootMirrorWriteTail', 'bootMirrorPreferenceUnconfirmed', 'queueBootMirrorWrite', 'bindScheduledTaskPower', 'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference', 'healBootMirror') + '\n' +
+  select(source('src/bridge/startupTaskPower.ts'), 'withStartupTaskPower');
 function fixture({ desired = false, task = false, known = true, taskFailure = false, lateTaskFailure = false, saveFailure = false, rotateAfterSave = false } = {}) {
   const calls = [];
   let refresh = Promise.resolve(), publication = 7, displayed = 7;
@@ -32,6 +33,7 @@ function fixture({ desired = false, task = false, known = true, taskFailure = fa
       return {origin:{current:()=>original===publication},permit:context.captureTaskBatchPower()};
     },
     taskSwitchState(key,known) { assert.equal(key,'boot');context.bootMirrorKnown.value=known; },
+    AbortController,
     withFirstTaskPower(signal, run) { return run(context.captureTaskBatchPower()); },
     getSettingsGeneration() { return 1; }, assertSettingsGeneration(generation) { assert.equal(generation, 1); },
     async toggleTask(name, on) {
@@ -132,3 +134,51 @@ assert.equal(committed.context.bootOn.value,true,'independent read should reflec
 assert.equal(committed.context.bootRetry.value,null,'revoked receipt must not grant a retry');
 assert(!committed.calls.some(([call])=>call==='accept'),'late success was credited to a retired gesture');
 console.log('PASS: control-center task persistence, serialization and same-direction retry; stale switch/retry denied');
+
+// Use the production refresh and permit, with all scheduler I/O held in memory.
+const refreshSource = select(source('src/views/PowerView.vue').split('<script setup lang="ts">')[1].split('</script>')[0], 'scheduledTaskPresentationPower', 'readRefresh');
+const permitSource = select(source('src/bridge/powerLifecycleState.ts'), 'isSharedPowerLifecycleAdmitted', 'sharedPowerWriteScope', 'formatPowerOperationKey', 'sharedPowerOperationKey', 'captureSharedPowerPublicationPermit');
+for (const mode of ['pending-at-start', 'late-failure', 'republished', 'current-failure', 'settings-failure']) {
+  const ready = { phase: 'ready', known: true, hardwareWritesAllowed: true, generation: 3,
+    suspendSerial: 1, observedNotificationSequence: 7, publicationRevision: 9 };
+  let live = mode === 'pending-at-start' ? { ...ready, notificationPending: true } : ready;
+  let taskCalls = 0;
+  let rejectDesktop;
+  const desktop = mode === 'late-failure' || mode === 'republished' ? new Promise((_, reject) => { rejectDesktop = reject; }) : null;
+  const taskRead = async () => { taskCalls++; return false; };
+  const ctx = vm.createContext({
+    getSharedPowerLifecycle: () => live,
+    refreshRevision: 0, fanBootSettingRevision: 0, desktopBootSettingRevision: 0, networkBootSettingRevision: 0,
+    steamOverlayBootRevision: 0, gameBarControllerRevision: 0, steamOverlayReadbackPending: false,
+    canRefresh: () => true, taskSwitchState() {}, tasks: {}, searchPresentationCurrent: undefined,
+    gameBarPresentationCurrent: undefined, DESKTOP_MODE_BOOT_TASK: 'desktop',
+    taskExists: async name => {
+      taskCalls++;
+      if (name === 'desktop' && desktop) return desktop;
+      if (name === 'desktop' && mode === 'current-failure') throw Error('scheduler failure');
+      return false;
+    },
+    readNetworkAccelerationStartup: taskRead, searchState: taskRead, readBootMirrorState: taskRead,
+    readBootRtssState: taskRead, readHardwareGpuSchedule: taskRead, readGameBarControllerEnabled: taskRead,
+    readSettingsSection: async () => {
+      if (mode === 'settings-failure') throw Error('settings read failed');
+      return { fanControl: true, steamOverlayOnBoot: true };
+    },
+    ...Object.fromEntries(['busy', 'refreshReadFailed', 'steamCommunityBoot', 'searchSt', 'bootOn', 'rtssBootOn',
+      'fanControlOnBoot', 'steamOverlayOnBoot', 'gpuScheduleReadFailed', 'hardwareGpuSchedule', 'desktopBootOn',
+      'gameBarControllerKnown', 'gameBarControllerOn'].map(key => [key, { value: false }])),
+  });
+  vm.runInContext(ts.transpile(`${permitSource}\n${refreshSource}`), ctx);
+  const pending = ctx.readRefresh();
+  if (desktop) {
+    live = mode === 'republished' ? { ...ready, publicationRevision: 10 } :
+      { ...ready, phase: 'suspended', hardwareWritesAllowed: false, observedNotificationSequence: 8 };
+    rejectDesktop(Error('retired scheduler failure'));
+  }
+  await pending;
+  assert.equal(taskCalls, mode === 'pending-at-start' ? 0 : 9, mode);
+  assert.equal(ctx.refreshReadFailed.value, mode === 'current-failure' || mode === 'settings-failure', mode);
+  assert.equal(ctx.fanControlOnBoot.value, mode !== 'settings-failure', mode);
+  assert.equal(ctx.gameBarControllerKnown.value, mode === 'current-failure' || mode === 'settings-failure', mode);
+}
+console.log('PASS: startup read status follows current power admission and preserves independent settings failures');

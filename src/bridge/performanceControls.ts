@@ -49,6 +49,8 @@ export interface ContinuousPerformanceSnapshot {
   /** Present only for a frame-rate edit; SDK dispatch receipt, not measured FPS. */
   frameRateApplied?: boolean;
   frameRateSaved?: boolean;
+  /** Failure from this invocation's RTSS dispatch, independent of the settings write. */
+  frameRateDispatchError?: string;
   /** Receipt from this invocation of the original TDP writer; never inferred from saved watts. */
   tdpWriteReceipt?: { requested: number; accepted: number | null; ok: boolean; proof: 'write-ack' | 'unconfirmed'; noWriteReason?: string };
   gameName?: string;
@@ -58,19 +60,20 @@ export interface ContinuousPerformanceSnapshot {
   hybrid: boolean; smtAvailable: boolean; hyperThreadMode: 'default' | 'on' | 'off'; configured: boolean;
 }
 /** Display only existing intent/receipts; never turn saved numbers into hardware proof. */
-export function continuousPerformanceSaveNotice(snapshot: Pick<ContinuousPerformanceSnapshot, 'tdpWriteReceipt' | 'frameRateApplied' | 'frameRateSaved'>): string {
+export function continuousPerformanceSaveNotice(snapshot: Pick<ContinuousPerformanceSnapshot, 'tdpWriteReceipt' | 'frameRateApplied' | 'frameRateSaved' | 'frameRateDispatchError'>): string {
   const receipt = snapshot.tdpWriteReceipt;
-  if (!receipt) {
-    const saved = snapshot.frameRateSaved === false ? '帧率设置未变' : '设置已保存';
-    if (snapshot.frameRateApplied === true) return `${saved}；已向 RTSS 下发帧率`;
-    if (snapshot.frameRateApplied === false) return `${saved}；当前 RTSS 帧率下发未确认`;
-    return saved;
+  const parts = [receipt || snapshot.frameRateSaved !== false ? '设置已保存' : '帧率设置未变'];
+  if (receipt) {
+    const accepted = receipt.accepted;
+    parts.push(!receipt.ok && receipt.noWriteReason ? receipt.noWriteReason :
+      receipt.ok && receipt.proof === 'write-ack' && typeof accepted === 'number' && Number.isFinite(accepted) && accepted >= 2 && accepted <= receipt.requested
+        ? `本次 TDP 写入回执 ${accepted} W` : '本次 TDP 写入未确认');
+    if (snapshot.frameRateSaved === false) parts.push('帧率设置未变');
   }
-  if (!receipt.ok && receipt.noWriteReason) return `设置已保存；${receipt.noWriteReason}`;
-  const accepted = receipt.accepted;
-  return receipt.ok && receipt.proof === 'write-ack' && typeof accepted === 'number' && Number.isFinite(accepted) && accepted >= 2 && accepted <= receipt.requested
-    ? `设置已保存；本次 TDP 写入回执 ${accepted} W`
-    : '设置已保存；本次 TDP 写入未确认';
+  if (snapshot.frameRateApplied === true) parts.push('已向 RTSS 下发帧率');
+  else if (snapshot.frameRateDispatchError !== undefined) parts.push(`RTSS 下发失败：${snapshot.frameRateDispatchError}`);
+  else if (snapshot.frameRateApplied === false) parts.push('当前 RTSS 帧率下发未确认');
+  return parts.join('；');
 }
 export function continuousPerformanceDataNotice(snapshot: Pick<ContinuousPerformanceSnapshot, 'configured' | 'side' | 'actualSide' | 'bank'>,
   runtime: { mode: string | null; watts: number | null } | null): string {
@@ -220,7 +223,7 @@ export interface ContinuousFloatSample {
 }
 const percent = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100;
 /** Fresh observations and acknowledged trials. Unknown sensors never become idle. */
-export function stepContinuousFloat(bank: ContinuousSideControls, state: ContinuousFloatState, sample: ContinuousFloatSample): ContinuousFloatState {
+export function stepContinuousFloat(bank: ContinuousSideControls, state: ContinuousFloatState, sample: ContinuousFloatSample, retireTrial = false): ContinuousFloatState {
   const cpu = automaticCpuControls(bank), rule = SAVING_RULES[bank.auto.saving], now = sample.now;
   // A previous trial/receipt never grants a higher limit than today's selection.
   // Zero is unlimited only when the selected policy explicitly allows it.
@@ -246,6 +249,7 @@ export function stepContinuousFloat(bank: ContinuousSideControls, state: Continu
     tdpBlockedUntil: trial!.axis !== 'cpu' ? now + blockedMs : state.tdpBlockedUntil,
     recoverUntil: now + 5000, action: 'rollback' });
   const floor = Math.max(sample.minimum, Math.floor(bank.tdp * (1 - rule.ratio)));
+  if (trial && retireTrial) return undo();
   // A transient accepted value cannot redefine the saving floor. Roll back
   // that experiment even if the FPS source disappeared after the write.
   if (trial && trial.axis !== 'cpu' && state.watts < floor) return undo();

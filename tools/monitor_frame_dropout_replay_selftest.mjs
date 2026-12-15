@@ -37,19 +37,21 @@ const native=`#include <windows.h>
 using json=nlohmann::json;
 #include "${root}/native/monitor_frame_output.h"
 int main(int argc,char**argv){if(argc!=2)return 2;const uint64_t n=1700000000000ULL;json all=json::array();
- for(const std::string name:{"short-low-gap","expired-low","stopped-producer","pid-reuse","silent-hardware-only"}){
-  const bool rtss=name!="silent-hardware-only";ymcc::monitorframe::Output o;o.bind(77,99);if(rtss){o.observeRtss({true,8.333,120,n-400});o.observeRtss({true,8.333,120,n-200});}json rows=json::array();
+ for(const std::string name:{"short-low-gap","expired-low","stopped-producer","pid-reuse","silent-hardware-only","producer-unavailable"}){
+  ymcc::monitorframe::Output o;o.bind(77,99);json rows=json::array();
   for(uint64_t dt=0;dt<=10000;dt+=200){const auto at=n+dt;
    if(name=="pid-reuse"&&dt==4000)o.bind(77,100);
+   const bool unavailable=name=="producer-unavailable"&&dt>=4000&&dt<7000;
    const bool stopped=name=="stopped-producer"&&dt>0&&dt<7000;
-   if(dt%1000==0&&!stopped){double low=89;bool missing=false;
+   if(unavailable)o.hardwareUnavailable();
+   if(dt%1000==0&&!stopped&&!unavailable){double low=89;bool missing=false;
     if(name=="short-low-gap"){missing=dt>=2000&&dt<4000;if(dt>=4000)low=73;}
     if(name=="expired-low"||name=="silent-hardware-only"){missing=dt>=1000&&dt<7000;if(dt>=7000)low=73;}
     if(name=="pid-reuse")missing=dt>=4000&&dt<6000;
     o.hardware(at/1000,120,missing?-1:low,20,30,"synthetic-case",at,8.333,1000);
    }
-   if(rtss&&!stopped)o.observeRtss({true,8.333,120,at});
-   rows.push_back({{"at",at},{"fps",o.packet(at)}});
+   if(name=="producer-unavailable"&&dt==4200)o.hardware((n+3000)/1000,120,89,20,30,"retired-poll",at,8.333,1000);
+   rows.push_back({{"at",at},{"hwDown",unavailable},{"fps",o.packet(at)}});
   }
   all.push_back({{"name",name},{"rows",rows}});
  }
@@ -79,7 +81,7 @@ if(!browserMode){
   await verifyCurrentReplay(build,scenarios,out,pinnedHeader);
   return;
 }
-scenarios.splice(scenarios.findIndex(s=>s.name==='silent-hardware-only'),1);
+for(const name of ['silent-hardware-only','producer-unavailable'])scenarios.splice(scenarios.findIndex(s=>s.name===name),1);
 const recorded=read(recordedPath).rows.filter(x=>x.type==='snapshot'&&x.fps);
 // A schema adaptation reflects this patch's 5s RTSS deadline. Original reading,
 // source, producer timestamps and frame samples are preserved; no observations added.
@@ -90,11 +92,11 @@ const entry=`import {normalizeMonitorOutput,hudFromUniformSnapshot,HUD_METRICS} 
 let seq=0,prefs=normalizeMonitorOutput();const hub=createMonitorDataHub({now:()=>globalThis.__time,invoke:async()=>{throw Error('replay must not acquire')},readTextFile:async()=>{throw Error('replay must not read files')},setTimer:()=>1,clearTimer:()=>{}});
 window.__reset=(layout,scale,hide)=>{prefs=normalizeMonitorOutput({ymcc:{layout,scale,hideUnavailable:hide,underlayPreset:'tifa',fields:Object.fromEntries(HUD_METRICS.map(m=>[m.id,['fps','fps1','frametimeGraph'].includes(m.id)]))}})};
 window.__feed=async row=>{window.__time=row.at;const publication={schema:1,available:true,session:1,generation:1,seq:++seq,relayEpoch:0,collectedAt:row.at,heartbeatAt:row.at,hwinfoOkAt:row.hwDown?0:row.at,topActive:false,fpsActive:true,hwDown:row.hwDown===true,top:null,fps:row.fps?JSON.stringify(row.fps):null};const view=hub.admitDisplayPublication(publication);if(!view)throw Error('production admission rejected replay row');const data=hudFromUniformSnapshot(view,row.at);window.__events['desktopHud.frame']({type:'desktop-hud',protocol:1,hudId:23,nonce:'replay-valid-nonce-123456',seq,expiresAt:row.at+6000,show:true,preferences:prefs,data});await nextTick();return {values:data.values,freshUntil:data.freshUntil}};
-window.__shape=()=>{const panel=document.querySelector('[data-monitor-hud]'),r=panel?.getBoundingClientRect(),img=panel?.querySelector('.hud-image-underlay'),im=img?.getBoundingClientRect(),low=panel?.querySelector('[data-hud-metric="fps1"]'),curve=panel?.querySelector('svg polyline');return {width:r?.width,height:r?.height,present:!!low,low:low?.innerText??null,imageCount:panel?.querySelectorAll('.hud-image-underlay').length??0,image:im?{width:im.width,height:im.height}:null,curve:!!curve,closes:window.__output.closes.length,layouts:window.__output.layouts.length,visibility:document.querySelector('#hud').style.visibility}};
+window.__shape=()=>{const panel=document.querySelector('[data-monitor-hud]'),r=panel?.getBoundingClientRect(),img=panel?.querySelector('.hud-image-underlay'),im=img?.getBoundingClientRect(),low=panel?.querySelector('[data-hud-metric="fps1"]'),curve=panel?.querySelector('svg polyline');return {width:r?.width,height:r?.height,present:!!low,low:low?.innerText??null,fpsState:panel?.querySelector('[data-hud-metric="fps"]')?.dataset.fpsState??null,imageCount:panel?.querySelectorAll('.hud-image-underlay').length??0,image:im?{width:im.width,height:im.height}:null,curve:!!curve,closes:window.__output.closes.length,layouts:window.__output.layouts.length,visibility:document.querySelector('#hud').style.visibility}};
 `;
 const built=await build({stdin:{contents:entry,loader:'ts',resolveDir:root},bundle:true,platform:'browser',format:'iife',alias:{'@':root+'/src'},write:false,plugins:[{name:'output-ipc-only',setup(b){b.onResolve({filter:/\/bridge\/ipc$/},x=>x.importer.endsWith('monitorHudOutputEntry.ts')?{path:'ipc',namespace:'replay'}:null);b.onLoad({filter:/.*/,namespace:'replay'},()=>({contents:ipc,loader:'ts',resolveDir:root}));b.onLoad({filter:/\.css$/},x=>({contents:'const style=document.createElement("style");style.textContent='+JSON.stringify(fs.readFileSync(x.path,'utf8'))+';document.head.appendChild(style);',loader:'js'}))}},monitorHudVuePlugin(root)]});
 fs.writeFileSync(out+'/fixture.js',built.outputFiles[0].text);
-const html='<meta charset="utf-8"><style>html,body{margin:0;background:#17212d}#hud{width:1920px}</style><div id="hud"></div><script>window.__time=1700000000000;window.__events={};window.__output={layouts:[],closes:[]};Date.now=()=>window.__time;</script><script src="/fixture.js"></script>';
+const html='<meta charset="utf-8"><style>html,body{margin:0;background:#17212d}#hud{width:1920px}</style><div id="hud"></div><script>window.__time=1700000000000;window.__events={};window.__output={layouts:[],closes:[]};if(!location.search.includes("clock=virtual"))Date.now=()=>window.__time;</script><script src="/fixture.js"></script>';
 const server=createServer((q,s)=>{s.setHeader('Content-Type',q.url==='/fixture.js'?'text/javascript':'text/html');s.end(q.url==='/fixture.js'?built.outputFiles[0].text:html)});const {chromium}=req(playwright);let browser,page;const errors=[],measurements=[],checks=[];
 const stable=(a,b,ctx)=>{for(const k of ['width','height'])assert(Math.abs(a[k]-b[k])<.1,JSON.stringify({ctx,key:k,a,b}));assert.equal(b.imageCount,1);assert(b.image&&Math.abs(b.image.width-b.width)<.15&&Math.abs(b.image.height-b.height)<.15,JSON.stringify({ctx,b}));assert.equal(b.closes,0);assert.equal(b.visibility,'visible')};
 try{await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});const url='http://127.0.0.1:'+server.address().port+'/?hudId=23&nonce=replay-valid-nonce-123456';browser=await chromium.launchPersistentContext(path.join(out,'profile'),{headless:true,executablePath,viewport:{width:1920,height:1080},env:{...env,USERPROFILE:out,HOME:out,APPDATA:out,LOCALAPPDATA:out,PLAYWRIGHT_BROWSERS_PATH:out},args:['--disable-breakpad','--disable-background-networking','--disk-cache-dir='+path.join(out,'disk-cache')]});page=await browser.newPage();page.on('pageerror',e=>errors.push(String(e)));
@@ -126,13 +128,39 @@ try{await new Promise((resolve,reject)=>{server.once('error',reject);server.list
  }
  // Silence starts after a genuine three-second admission, not an instant
  // bypass. LOW expires at 5s, FPS at 8s, transport at 9s after the final frame.
- await page.clock.install({time:new Date(1700000000000)});await page.goto(url);await page.waitForFunction(()=>window.__feed&&window.__events['desktopHud.frame']);await page.evaluate(()=>window.__reset('corner',1.4,true));
- const silent=scenarios.find(x=>x.name==='expired-low');await page.evaluate(x=>window.__feed(x),silent.rows[0]);await page.clock.runFor(40);
- await page.evaluate(()=>window.__time=1700000003000);await page.clock.runFor(2960);await page.evaluate(x=>window.__feed(x),silent.rows.find(x=>x.at===1700000003000));await page.clock.runFor(40);let held=await page.evaluate(()=>window.__shape());assert(held.present);assert.equal(held.closes,0);
- await page.evaluate(()=>window.__time=1700000004999);await page.clock.runFor(1959);held=await page.evaluate(()=>window.__shape());assert(held.present);assert.equal(held.closes,0);
- await page.evaluate(()=>window.__time=1700000005000);await page.clock.runFor(1);await page.evaluate(()=>Promise.resolve());held=await page.evaluate(()=>window.__shape());assert.equal(held.present,false);assert.equal(held.imageCount,1);assert.equal(held.closes,0);checks.push('silent transport: genuine LOW clears at 5s while the independent live FPS lease remains');
- await page.evaluate(()=>window.__time=1700000008000);await page.clock.runFor(3000);held=await page.evaluate(()=>window.__shape());assert.equal(held.imageCount,0);assert.equal(held.closes,0);checks.push('silent transport: FPS/curve age out at 8s without pretending the transport already closed');
- await page.evaluate(()=>window.__time=1700000009000);await page.clock.runFor(1000);held=await page.evaluate(()=>window.__shape());assert.equal(held.visibility,'hidden');assert.equal(held.closes,1);checks.push('silent transport: final frame at 3s closes exactly once at its independent 9s transport deadline');
+ const replayStart=1700000000000;
+ await page.clock.install({time:new Date(replayStart-60000)});
+ await page.clock.pauseAt(new Date(replayStart));
+ await page.goto(url+'&clock=virtual');
+ await page.evaluate(()=>window.__reset('corner',1.4,true));
+ assert.equal(await page.evaluate(()=>Date.now()),replayStart);
+ const silent=scenarios.find(x=>x.name==='expired-low');
+ await page.evaluate(row=>window.__feed(row),silent.rows[0]);
+ await page.clock.runFor(3000);
+ await page.evaluate(row=>window.__feed(row),silent.rows.find(row=>row.at===replayStart+3000));
+ await page.clock.runFor(1999);
+ let held=await page.evaluate(()=>window.__shape());
+ assert(held.present);
+ assert.equal(held.fpsState,'live');
+ assert.equal(held.closes,0);
+ await page.clock.runFor(1);
+ held=await page.evaluate(()=>window.__shape());
+ assert.equal(held.present,false);
+ assert.equal(held.imageCount,1);
+ assert.equal(held.closes,0);
+ checks.push('silent transport: genuine LOW clears at 5s while the independent live FPS lease remains');
+ await page.clock.runFor(3000);
+ held=await page.evaluate(()=>window.__shape());
+ assert.equal(held.fpsState,'unknown');
+ assert.equal(held.curve,false);
+ assert.equal(held.imageCount,1,'Selected FPS placeholder retains its underlay');
+ assert.equal(held.closes,0);
+ checks.push('silent transport: FPS/curve age out at 8s without pretending the transport already closed');
+ await page.clock.runFor(1000);
+ held=await page.evaluate(()=>window.__shape());
+ assert.equal(held.visibility,'hidden');
+ assert.equal(held.closes,1);
+ checks.push('silent transport: final frame at 3s closes exactly once at its independent 9s transport deadline');
  assert.deepEqual(errors,[]);await page.screenshot({path:out+'/replay-final.png'});fs.writeFileSync(out+'/REPLAY-RESULT.json',JSON.stringify({ok:true,checks,measurements,errors,recordedRows:realRows.length,nativeDeps,scope:'Actual output entry + snapshot admission + shared model/renderer + layout queue. Recorded unified packets adapted only to current RTSS deadline schema; outages are explicit synthetic production Output cases. Browser IPC receipt stubs; no live game/native-HWND acceptance, sensor acquisition, installed writes or CPU benchmark.'},null,2));console.log('Output dropout replay PASS',checks.length,'recorded rows',realRows.length);
 }catch(e){await page?.screenshot({path:out+'/replay-failure.png'});fs.writeFileSync(out+'/REPLAY-RESULT.json',JSON.stringify({ok:false,checks,errors,error:String(e),measurements},null,2));throw e}finally{try{await browser?.close();}finally{if(server.listening)await new Promise(r=>server.close(r));}}
 
@@ -183,7 +211,7 @@ async function verifyCurrentReplay(build,scenarios,out,producerSha256){
     const feed=row=>{
       advance(row.at);++seq;
       const view=hub.admitDisplayPublication({schema:1,available:true,session:1,generation:1,seq,relayEpoch:0,
-        collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,topActive:false,fpsActive:true,hwDown:false,top:null,fps:row.fps?JSON.stringify(row.fps):null});
+        collectedAt:now,heartbeatAt:now,hwinfoOkAt:row.hwDown?0:now,topActive:false,fpsActive:true,hwDown:row.hwDown,top:null,fps:row.fps?JSON.stringify(row.fps):null});
       assert(view,'unified publication rejected');
       const data=m.hudFromUniformSnapshot(view,now);
       const wire={type:'desktop-hud',protocol:1,hudId,nonce,seq,expiresAt:now+6000,show:true,preferences,data};
@@ -203,6 +231,7 @@ async function verifyCurrentReplay(build,scenarios,out,producerSha256){
     'stopped-producer':[[3000,false,null],[4800,false,null],[5000,false,null],[7000,false,null],[9800,false,null],[10000,true,89]],
     'pid-reuse':[[3800,true,89],[4000,false,null],[6800,false,null],[7000,true,89]],
     'silent-hardware-only':[[3000,true,89],[5000,true,null],[7000,true,73]],
+    'producer-unavailable':[[3800,true,89],[4000,false,null],[4200,false,null],[6800,false,null],[7000,true,89]],
   };
   assert.deepEqual(scenarios.map(s=>s.name),Object.keys(controls));
   let checks=0,rows=0;
@@ -212,16 +241,22 @@ async function verifyCurrentReplay(build,scenarios,out,producerSha256){
       assert.equal(row.at,start+i*200);
       replay.feed(row);++rows;
       const actual=replay.state();assert.equal(actual.closed,0);
+      if(row.hwDown){
+        assert.equal(actual.fps,null,`${name}/${row.at-start} retained FPS during an outage`);
+        assert.equal(actual.curve,false,`${name}/${row.at-start} retained the curve during an outage`);
+        assert.equal(row.fps?.fpsObservedAt??0,0,`${name}/${row.at-start} retained a Native FPS proof`);
+      }
       const control=expected.get(row.at-start);
       if(control){assert.deepEqual([actual.ready,actual.low],control,`${name}/${row.at-start}`);expected.delete(row.at-start);++checks;}
     }
     assert.equal(expected.size,0);replay.dispose();
   }
-  const mixed=makeReplay(),rtssRows=scenarios.find(s=>s.name==='expired-low').rows;
-  for(const row of rtssRows.filter(row=>row.at<=start+3000))mixed.feed(row);
-  const latestMixed=rtssRows.find(row=>row.at===start+3000).fps;
-  assert.equal(latestMixed.fpsSource,'hwinfo-presented');assert.equal(latestMixed.frameTimeSource,'rtss-current-frame');
-  assert(m.hasFrameTimeCurve(latestMixed.frameTimes));
+  // Replay the legacy mixed-source packet at the consumer boundary. Current
+  // Native Output produces HWiNFO frames without an RTSS acquisition path.
+  const mixed=makeReplay();
+  for(const row of scenarios.find(s=>s.name==='expired-low').rows.filter(row=>row.at<=start+3000)){
+    mixed.feed({...row,fps:{...row.fps,frameTimeSource:'rtss-current-frame'}});
+  }
   assert.deepEqual(mixed.state(),{ready:true,low:89,fps:120,curve:false,closed:0});++checks;
   mixed.dispose();
   const silent=makeReplay(),frames=scenarios.find(s=>s.name==='silent-hardware-only').rows;

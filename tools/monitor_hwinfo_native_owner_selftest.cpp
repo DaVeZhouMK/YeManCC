@@ -8,7 +8,7 @@ using namespace ymcc::hwinfo;
 static std::string bytesFromHex(const std::string&s){std::string out;require(s.size()%2==0,"bad hex");for(std::size_t i=0;i<s.size();i+=2)out.push_back(static_cast<char>(std::stoul(s.substr(i,2),nullptr,16)));return out;}
 static std::string hex(const std::string&s){constexpr char h[]="0123456789abcdef";std::string out;for(unsigned char c:s){out+=h[c>>4];out+=h[c&15];}return out;}
 struct Fake {
- std::vector<std::string> calls;bool lock=true,healthyValue=false,stopped=true,launched=false,die=false,cancel=false;int failAt=0;unsigned waits=0,released=0;std::vector<std::optional<Proof>> proofs;std::size_t index=0;std::string policy="configured",healthPolicy="confirmed";
+ std::vector<std::string> calls;bool lock=true,healthyValue=false,stopped=true,launched=false,die=false,cancel=false;int failAt=0;unsigned waits=0,released=0,dieAfterWait=0,cancelWait=0;std::vector<std::optional<Proof>> proofs;std::size_t index=0;std::string policy="configured",healthPolicy="confirmed";
  void call(const char*n){calls.push_back(n);if(failAt&&calls.size()==failAt)throw Error(5,"fixture-access-denied",true,5);}
  bool acquire(unsigned){call("lock");return lock;}void release(){calls.push_back("release");++released;}
  bool healthy(){call("healthy");return healthyValue;}void applyAffinity(){call("affinity");}
@@ -17,9 +17,12 @@ struct Fake {
  void prepare(const std::wstring&,const Request&){call("preflight");}void stop(){call("stop");stopped=true;}
  void configure(const std::wstring&,const Request&){call("configure");}std::string sensorBudget(const std::wstring&){call("sensor-budget");return policy;}
  void assertStopped(){call("assert-stopped");if(!stopped)throw Error(4,"fixture-producer-appeared");}void launch(const std::wstring&){call("launch");launched=true;}
- bool exited(){call("exit-check");return die;}
+ bool exited(){call("exit-check");return die||(dieAfterWait&&waits>=dieAfterWait);}
  std::optional<Proof> proof(unsigned){call("proof");if(index<proofs.size())return proofs[index++];return {};}
- bool wait(unsigned){call("wait");++waits;return !cancel;}
+ bool mappingsMissing=false,onlyRetired=false;unsigned firstOtherFailure=~0u;
+ bool lastProbeHadNoMappings()const{return mappingsMissing&&waits!=firstOtherFailure;}
+ bool lastProbeHadOnlyRetiredMappings()const{return onlyRetired&&waits!=firstOtherFailure;}
+ bool wait(unsigned){call("wait");++waits;return !cancel&&waits!=cancelWait;}
 };
 struct JournalFake {
  std::wstring destination=L"C:\\Fixture\\HWiNFO64.INI";std::map<std::string,std::optional<std::string>> files;std::map<std::wstring,SensorState> states;std::vector<std::string> writes;std::vector<std::pair<std::wstring,SensorState>> registryWrites;bool producer=false,failRestore=false,failCommit=false,verifiedValue=true;int failAfter=-1;bool firstFailure=false;
@@ -189,18 +192,94 @@ int main(int argc,char**argv){if(argc==3&&std::string(argv[1])=="--root-acquisit
  {Fake o;o.healthyValue=true;auto r=transaction(o,q);check("healthy start has no config writes, stop, launch or proof loop",r.code==0&&o.calls==std::vector<std::string>{"lock","healthy","affinity","release"}&&o.released==1);}
  {Fake o;o.healthyValue=true;auto requested=q;requested.period=1500;auto r=transaction(o,requested);check("explicit mismatching period on healthy start is deferred using general health without writes",r.code==12&&r.dataReady&&o.calls==std::vector<std::string>{"lock","healthy","release"});}
  {Fake o;o.lock=false;auto r=transaction(o,q);check("busy lock performs no process or config work",r.code==11&&o.calls==std::vector<std::string>{"lock"}&&o.released==0);}
- {Fake o;o.proofs={p,next};auto r=transaction(o,q);check("recovery validates before stop, configures after stop, then confirms advancing producer",r.code==0&&o.calls==std::vector<std::string>{"lock","healthy","resolve","preflight","stop","configure","sensor-budget","assert-stopped","launch","exit-check","proof","wait","exit-check","proof","release"}&&o.waits==1&&o.released==1);}
+ {Fake o;o.proofs={p,next};auto r=transaction(o,q);check("recovery rechecks producer health after preflight, then configures and confirms advancing production",r.code==0&&o.calls==std::vector<std::string>{"lock","healthy","resolve","preflight","healthy","stop","configure","sensor-budget","assert-stopped","launch","exit-check","proof","wait","exit-check","proof","exit-check","release"}&&o.waits==1&&o.released==1);}
  {Fake o;o.failAt=4;auto r=transaction(o,q);check("bad preflight preserves running upstream and releases recovery lock",r.code==5&&!o.launched&&std::find(o.calls.begin(),o.calls.end(),"stop")==o.calls.end()&&o.released==1&&r.needsElevation);}
  {Fake o;o.failAt=5;auto r=transaction(o,q);check("stop failure never configures or launches",r.code==5&&std::find(o.calls.begin(),o.calls.end(),"configure")==o.calls.end()&&!o.launched&&o.released==1);}
  {Fake o;o.failAt=6;auto r=transaction(o,q);check("configuration failure does not launch and returns elevation need after releasing lock",r.code==5&&!o.launched&&r.needsElevation&&o.released==1);}
- {Fake o;o.stopped=false;auto r=transaction(o,q);check("complete empty proof loop is bounded at 30 observations",r.code==7&&o.waits==30&&o.index==0&&o.released==1);}
- {Fake o;o.proofs.assign(30,p);auto r=transaction(o,q);check("stalled proof cannot be declared recovered",r.code==14&&o.waits==30&&o.released==1);}
+ {Fake o;o.stopped=false;auto r=transaction(o,q);check("all 30 waits have a following probe without extending empty startup",r.code==7&&o.waits==30&&asJson(r).at("producerTimeout").at("attempts")==31&&o.index==0&&o.released==1);}
+ {Fake o;o.proofs.assign(30,p);auto r=transaction(o,q);const auto wire=asJson(r).at("producerTimeout");check("stalled proof cannot be declared recovered",r.code==14&&o.waits==30&&o.released==1&&wire.at("qualified")==30&&wire.at("pollAdvances")==0&&wire.at("readableAfterGap")==0);}
  {Fake o;auto requested=q;requested.period=2000;auto r=transaction(o,requested);check("unconfirmed requested period returns its explicit code",r.code==13&&o.waits==30);}
  {Fake o;o.die=true;auto r=transaction(o,q);check("started process exit prevents false confirmation",r.code==6&&o.waits==0&&o.released==1);}
  {Fake o;o.cancel=true;auto r=transaction(o,q);check("application exit interrupts observation without terminating new producer",r.code==15&&o.launched&&o.waits==1&&o.released==1);}
- {Fake o;auto changed=next;changed.layout[3]=55;o.proofs={p,changed};auto r=transaction(o,q);check("different layout cannot count as continuous production",r.code==14&&o.waits==30);}
- {Fake o;o.proofs={p,std::nullopt,next};auto r=transaction(o,q);check("unreadable gap requires fresh consecutive producer proof",r.code==14&&o.waits==30);}
- {Fake o;o.proofs={p,p,next};auto r=transaction(o,q);check("same producer second does not count as progress",r.code==0&&o.waits==2);}
+ {Fake o;auto changed=next;changed.layout[3]=55;o.proofs={p,changed};auto r=transaction(o,q);const auto wire=asJson(r).at("producerTimeout");check("different layout cannot count as continuous production",r.code==14&&o.waits==30&&wire.at("attempts")==31&&wire.at("qualified")==2&&wire.at("layoutChanges")==1&&wire.at("pollAdvances")==1);}
+ {Fake o;o.proofs={p,std::nullopt,next,p};auto r=transaction(o,q);const auto wire=asJson(r).at("producerTimeout");check("unreadable gap requires fresh consecutive producer proof",r.code==14&&o.waits==30&&wire.at("readableAfterGap")==1&&wire.at("pollAdvances")==1&&wire.at("pollRegressions")==1);}
+ {Fake o;o.proofs={p,p,next};auto r=transaction(o,q);check("same producer second does not count as progress",r.code==0&&o.waits==2&&!asJson(r).contains("producerTimeout"));}
+ {
+  constexpr unsigned deadline=30;
+  auto saving=q;saving.restart=true;saving.sensorSaving=true;
+  auto first=p,advance=next;first.layout.back()=advance.layout.back()=3000;
+  const auto late=[&](unsigned firstAt,std::vector<std::optional<Proof>> frames){
+   Fake o;o.policy="budget-on";o.proofs.resize(firstAt);o.proofs.insert(o.proofs.end(),frames.begin(),frames.end());return o;
+  };
+  const auto verify=[&](const char* name,Fake o,const Request& request,int code,unsigned waits,unsigned lateWaits){
+   const auto r=transaction(o,request);
+   check(name,r.code==code&&r.dataReady==(code==0||code==16)&&o.waits==waits&&o.released==1&&
+    asJson(r).value("producerLateWaits",0u)==lateWaits&&std::count(o.calls.begin(),o.calls.end(),"stop")==1&&
+    std::count(o.calls.begin(),o.calls.end(),"launch")==1);
+  };
+  verify("deadline sample rescues a producer without extending the original waits",late(deadline-1,{first,advance}),q,0,deadline,0);
+  verify("committed saving can accept two late advancing samples on one producer",late(deadline,{first,first,first,advance}),saving,0,deadline+3,3);
+  verify("first frame before the deadline only gets the remaining allowance",late(deadline-2,{first,first,first,advance}),saving,0,deadline+1,1);
+  verify("late but frozen saving branch has an absolute four wait cap",late(deadline,{first,first,first,first,first,advance}),saving,14,deadline+4,4);
+  verify("early stalled saving does not earn another wait",late(0,std::vector<std::optional<Proof>>(deadline+1,first)),saving,14,deadline,0);
+  auto changed=advance;changed.layout[3]++;
+  verify("late layout replacement stops extra observation",late(deadline,{first,changed,advance}),saving,14,deadline+1,1);
+  verify("late unreadable gap stops extra observation",late(deadline,{first,std::nullopt,advance}),saving,14,deadline+1,1);
+  auto recovery=q;recovery.recoverOnly=true;
+  verify("automatic recovery accepts a late advancing publication",late(deadline,{first,advance}),recovery,0,deadline+1,1);
+  auto off=saving;off.sensorSaving=false;
+  auto offOps=late(28,{first,first,first,advance});offOps.policy="budget-off";offOps.mappingsMissing=true;
+  verify("saving OFF confirms the live trace with no advance until second 31",std::move(offOps),off,0,31,1);
+  auto preset=q;preset.restart=true;preset.period=3000;preset.preset=PollPreset::Slow;
+  verify("explicit slow preset can finish a late advancing proof",late(deadline,{first,advance}),preset,0,deadline+1,1);
+  struct ExitDuringProof : Fake {
+      bool exited(){return Fake::exited()||index==2;}
+  } exiting;
+  exiting.proofs={first,advance};
+  const auto lost=transaction(exiting,recovery);
+  check("producer exit during the advancing read cannot confirm data",lost.code==6&&!lost.dataReady&&exiting.released==1);
+  auto missingPeriod=first;missingPeriod.layout.back()=0;
+  verify("late publication without a managed interval has no extra wait",late(deadline,{missingPeriod,missingPeriod}),saving,14,deadline,0);
+  auto cancelled=late(deadline,{first,advance});cancelled.cancelWait=deadline+1;
+  verify("cancel during the late wait does not stop or launch another producer",std::move(cancelled),saving,15,deadline+1,0);
+  auto exited=late(deadline,{first,advance});exited.dieAfterWait=deadline+1;
+  verify("producer exit during the allowance is not a success",std::move(exited),saving,6,deadline+1,1);
+  const auto missing=[&](unsigned firstAt,std::vector<std::optional<Proof>> frames){
+   auto o=late(firstAt,std::move(frames));o.mappingsMissing=true;return o;
+  };
+  verify("field trajectory: all mappings absent at 30, first at 31, advancing at 34",missing(31,{first,first,first,advance}),saving,0,34,4);
+  verify("a permanently absent mapping gets only three extra waits",missing(40,{}),saving,7,33,3);
+  verify("a first mapping at the last creation probe has an absolute seven wait cap",missing(33,{first,first,first,first,first,advance}),saving,14,37,7);
+  auto denied=missing(31,{first,advance});denied.firstOtherFailure=0;
+  verify("an earlier mapping failure other than not-found excludes late creation",std::move(denied),saving,7,30,0);
+  auto broken=missing(32,{first,advance});broken.firstOtherFailure=31;
+  verify("an existing unreadable mapping during the allowance stops additional waits",std::move(broken),saving,7,31,1);
+  const auto retired=[&](unsigned firstAt,std::vector<std::optional<Proof>> frames){
+      auto o=late(firstAt,std::move(frames));o.onlyRetired=true;return o;
+  };
+  verify("retired maps permit late creation and two advancing current frames",
+      retired(31,{first,first,first,advance}),recovery,0,34,4);
+  const auto verifyRetiredTimeout=[&](const char* name,Fake o,unsigned waits,unsigned seen){
+      const auto result=transaction(o,recovery);
+      const auto wire=asJson(result).at("producerTimeout");
+      check(name,result.code==7&&!result.dataReady&&o.waits==waits&&o.released==1&&
+          wire.value("retiredMappingAttempts",0u)==seen&&wire.at("missingMappingAttempts")==0&&
+          std::count(o.calls.begin(),o.calls.end(),"launch")==1);
+  };
+  verifyRetiredTimeout("retired-only mappings use the original three extra waits",retired(40,{}),33,34);
+  auto unclassified=retired(40,{});unclassified.firstOtherFailure=31;
+  verifyRetiredTimeout("an unclassified sample stops the extra wait even with retired maps",std::move(unclassified),31,31);
+  auto pending=missing(31,{first,advance});pending.policy="unconfirmed-prior-debt";
+  verify("late producer data and unconfirmed settings remain independent",std::move(pending),saving,16,32,2);
+  verify("automatic recovery can wait for a late mapping",missing(31,{first,advance}),recovery,0,32,2);
+  verify("automatic recovery returns at the absolute cap without an advance",missing(33,{first,first,first,first,first,advance}),recovery,14,37,7);
+  auto missingCancelled=missing(32,{first,advance});missingCancelled.cancelWait=31;
+  verify("cancel aborts the wait for mapping creation without a second launch",std::move(missingCancelled),saving,15,31,0);
+  struct Parent : Fake { bool interrupted(){return false;} } parent;
+  parent.proofs=late(deadline-1,{first,advance}).proofs;
+  const auto confirmed=confirmParentProducer(parent,3000);
+  check("elevated parent also reads the sample after the last wait",confirmed.code==0&&confirmed.dataReady&&parent.waits==deadline);
+ }
  {Fake o;auto requested=q;requested.restart=true;o.healthyValue=true;o.proofs={p,next};auto r=transaction(o,requested);check("explicit restart actually restarts healthy producer",r.code==0&&o.launched&&std::find(o.calls.begin(),o.calls.end(),"healthy")==o.calls.end());}
  check("only fixed unused groups are allowed",sensorGroups().size()==65&&sensorGroupAllowed(L"F0000101_31")&&sensorGroupAllowed(L"F0000302_0")&&sensorGroupAllowed(L"F00F5000_0")&&!sensorGroupAllowed(L"F0000FF0_0")&&!sensorGroupAllowed(L"F0000101_32")&&!sensorGroupAllowed(L"F0000101_01")&&!sensorGroupAllowed(L"..\\Enabled"));
  {int code=-1;check("ordinary app command line is not captured",!tryCommandLine(L"YMCC.exe --dev http://127.0.0.1",q.powerControl,code));check("malformed private mode exits before normal app startup",tryCommandLine(L"YMCC.exe --hwinfo-manage restart --period 999",q.powerControl,code)&&code==8);check("duplicate private flag is rejected",tryCommandLine(L"YMCC.exe --hwinfo-manage restart --period 1000 --period 2000",q.powerControl,code)&&code==8);}

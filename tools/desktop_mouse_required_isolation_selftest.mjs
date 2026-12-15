@@ -11,6 +11,11 @@ const [output, header = path.join(root, 'native/msi_native_foreground_isolation_
 assert.ok(output, 'Expected an output directory');
 const dir = path.resolve(output);
 fs.mkdirSync(dir, { recursive: true });
+assert.equal(path.relative(dir, fs.realpathSync(dir)), '', 'Output directory must resolve to itself');
+for (const name of ['fixture.cpp', 'fixture.obj', 'compile.cmd', 'compile.log', 'test.exe', 'result.json']) {
+  assert.equal(fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }), undefined,
+    `Output already contains fixture file: ${name}`);
+}
 const main = fs.readFileSync(mainPath, 'utf8');
 const isolation = fs.readFileSync(header, 'utf8');
 const supported = extract(isolation, 'nativeDesktopMouseSupported').code;
@@ -60,16 +65,24 @@ static std::atomic<int> g_mousePolicyMode{1};
 static std::uint64_t fixturePower=1,fixtureTick=1000;
 static std::uint64_t currentPowerGeneration() { return fixturePower; }
 #define GetTickCount64() fixtureTick
+#include "external_controller_priority_policy.h"
+static std::atomic<std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan>> g_externalPriorityDesktopMouseLoan;
 struct NativeDesktopMouseRequest {
+    std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan> externalLoan;
     static constexpr int kFresh = 1, kOutputClaimed = 2;
     static constexpr unsigned kSourceDisconnected = 1, kLeaseReturned = 2, kColdTimeout = 4;
     static constexpr unsigned kColdSourceDisconnected = 8;
     static constexpr unsigned kSummonReturnHandoff = 16;
+    static constexpr unsigned kRefreshVetoReturned = 32;
+    static constexpr unsigned kStartupProofTimeoutReturned=64;
+    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned;
     static constexpr std::uint64_t kStartupTimeoutMs = 12000;
     mutable std::atomic<int> input{0};
+    mutable std::atomic<std::uint64_t> startupProofUntil{0};
     mutable std::atomic<unsigned> reconnect{0};
     mutable std::atomic<bool> visibilityStarted{false};
-    std::uint64_t sourceRetryDue=0;
+    std::uint64_t sourceRetryDue=0,logSequence=0;
+    bool refreshVetoRetrySpent=false;
     std::uint64_t power=1, suspend=1, started=1000, boundary=1, focus=0;
     int mode=1;
     std::string reader;
@@ -81,11 +94,16 @@ static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDes
 static bool focusCurrent=true;
 static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest&) noexcept { return focusCurrent; }
 static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMouseRequest> request) { g_nativeDesktopMouseRequest.store(std::move(request)); }
+static std::atomic<bool> g_externalPriorityPolicyEnabled{false},g_externalPriorityVirtualSuspended{false};
+static std::atomic<DWORD> g_externalPrioritySourceMask{0};
+${extract(isolation, 'externalPriorityOwnsNativeInput').code}
+${extract(isolation, 'externalPriorityDesktopMouseLoanCurrent').code}
 static unsigned inputWakes=0;
 static void nativeDesktopMouseInputChanged() { ++inputWakes; }
+static void nativeDesktopMouseRetryAvailable() { ++inputWakes; }
 struct NativeDesktopMouseCandidate { static constexpr unsigned kWakeStart=2, kWakeInitialStart=4; std::wstring route; bool singlePad; };
 static std::shared_ptr<const NativeDesktopMouseCandidate> liveCandidate;
-static auto nativeDesktopMouseCandidate(std::uint64_t generation,const std::wstring* =nullptr,unsigned=0) { return generation==fixturePower?liveCandidate:nullptr; }
+static auto nativeDesktopMouseCandidate(std::uint64_t generation,const std::wstring* =nullptr,unsigned=0,bool=false) { return generation==fixturePower?liveCandidate:nullptr; }
 static unsigned queues=0;
 [[maybe_unused]] static void msiNativeForegroundQueue() { ++queues; }
 static bool inputHostQueueLifecycleWork(const char*) { return true; }
@@ -104,6 +122,9 @@ struct FixtureSession {
 struct MsiNativeForegroundLease {
     bool active=false, nativeRefreshWriter=false, cycleProcess=false, gameSourceRecheck=false;
     bool cloakChanged=false, coldReturnCycle=false, postHideCycle=false;
+    bool desktopStartupProofTimedOut=false,desktopStartupRefreshVeto=false,configurationReturned=false,cycleForRestore=false;
+    bool cycleIssued=false,cycleAccepted=false,refreshSeriesActive=false,restorePending=false;
+    std::uint64_t desktopRefreshProofDeadline=0;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
     std::shared_ptr<const NativeDesktopMouseRequest> desktopMouse;
     std::optional<FixtureSession> nativeVisibilitySession;
@@ -112,14 +133,18 @@ struct MsiNativeForegroundLease {
     std::vector<std::wstring> owned;
     HANDLE postHideCancelEvent=nullptr;
     HANDLE postHideHostProcess=nullptr;
-    std::uint64_t desktopReturnPlanRetryDue=0;
+    std::uint64_t desktopReturnPlanRetryDue=0,desktopLoanReturnRefreshDeadline=0;
 };
 static MsiNativeForegroundLease g_msiNativeForegroundLease;
 ${supported}
 ${samePower}
 ${current}
+static std::mutex g_msiNativeForegroundMx;
+${extract(isolation, 'msiNativeForegroundDesktopMouseRefreshing').code}
 ${matches}
 ${fseRetry}
+${extract(main, 'nativeDesktopMouseStartupRetryCurrent').code}
+${extract(main, 'nativeDesktopMouseColdHandoffCurrent').code}
 ${startCandidate}
 ${state}
 ${claim}
@@ -127,16 +152,18 @@ ${fail}
 ${release}
 ${reoffer}
 ${coldReturn}
+${extract(isolation, 'nativeDesktopMouseCompletedReturnFlags').code}
 ${clear}
 namespace ymcc::sleeppower {struct SharedPowerV1 {std::uint64_t generation;};}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& power){power.generation=fixturePower;return true;}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){return power.generation==fixturePower;}
 static std::string fixturePersona="disabled";
 static const std::string& inputHostConfiguredPersona(){return fixturePersona;}
+static std::string_view pendingStage;
 static int prepareReconnect(const std::function<bool()>& requestCurrent){
     const bool prepare=true;
     const auto requestRetired=[]{return -1;};
-    const auto inputPending=[]{return 0;};
+    const auto inputPending=[](const NativeDesktopMouseRequest*,const char* stage){pendingStage=stage;return 0;};
 ${prepare}
     return 1;
 }
@@ -239,6 +266,80 @@ int main() {
         std::fputs("confirmed reconnect was not offered after terminal return\\n",stderr);
         return 19;
     }
+    g_externalPriorityPolicyEnabled=true;
+    g_externalPrioritySourceMask=2;
+    if(prepareReconnect([]{return true;})!=0 || g_nativeDesktopMouseRequest.load()!=failed || pendingStage!="external-priority-owner") return 60;
+    g_externalPrioritySourceMask=0;
+    g_externalPriorityVirtualSuspended=true;
+    if(prepareReconnect([]{return true;})!=0 || g_nativeDesktopMouseRequest.load()!=failed || pendingStage!="external-priority-owner") return 61;
+    g_externalPriorityPolicyEnabled=false;
+    if(prepareReconnect([]{return true;})!=0 || g_nativeDesktopMouseRequest.load()!=failed || pendingStage!="external-priority-owner") return 63;
+    g_externalPriorityVirtualSuspended=false;
+    g_externalPriorityPolicyEnabled=true;
+    unsigned ownerRaceRechecks=0;
+    if(prepareReconnect([&]{if(++ownerRaceRechecks==2)g_externalPrioritySourceMask=2;return true;})!=0 ||
+       g_nativeDesktopMouseRequest.load()!=failed || ownerRaceRechecks!=2 || pendingStage!="external-priority-owner") return 62;
+    g_externalPrioritySourceMask=0;
+    g_externalPriorityPolicyEnabled=false;
+    // The exact, current route can submit while priority retains its own hide.
+    g_externalPriorityPolicyEnabled=true;
+    g_externalPriorityVirtualSuspended=true;
+    const auto activeLoan=std::make_shared<ymcc::externalpad::DesktopMouseLoan>();
+    activeLoan->power=fixturePower;
+    activeLoan->suspend=g_sharedPowerSuspendSerial.load();
+    activeLoan->route=L"replacement";
+    g_externalPriorityDesktopMouseLoan=activeLoan;
+    if(prepareReconnect([]{return true;})!=0 || pendingStage!="external-priority-owner" ||
+       g_nativeDesktopMouseRequest.load()!=failed) return 66;
+    activeLoan->route=candidate->route;
+    if(prepareReconnect([]{return true;})!=0 || pendingStage!="submitted" ||
+       g_nativeDesktopMouseRequest.load()->externalLoan!=activeLoan) return 67;
+    {
+        const auto submitted=g_nativeDesktopMouseRequest.load();
+        MsiNativeForegroundLease refreshing;
+        refreshing.active=true;
+        refreshing.refreshSeriesActive=true;
+        refreshing.desktopMouse=submitted;
+        std::swap(refreshing, g_msiNativeForegroundLease);
+        auto& active=g_msiNativeForegroundLease;
+        if(!msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 68;
+        active.refreshSeriesActive=false;
+        if(msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 69;
+        active.desktopRefreshProofDeadline=fixtureTick+20;
+        if(!msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 70;
+        active.restorePending=true;
+        if(msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 71;
+        active.restorePending=false;
+        ++g_sharedPowerSuspendSerial;
+        if(msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 72;
+        --g_sharedPowerSuspendSerial;
+        const auto priorTick=fixtureTick;
+        fixtureTick=submitted->started+NativeDesktopMouseRequest::kStartupTimeoutMs;
+        if(msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 73;
+        active.cycleForRestore=true;
+        active.restorePending=true;
+        active.refreshSeriesActive=true;
+        active.desktopLoanReturnRefreshDeadline=fixtureTick+200;
+        if(msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 74;
+        active.configurationReturned=true;
+        if(msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 75;
+        submitted->input=-1;
+        g_nativeDesktopMouseRequest.store({});
+        if(!msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 76;
+        fixtureTick=active.desktopLoanReturnRefreshDeadline;
+        if(msiNativeForegroundDesktopMouseRefreshing(activeLoan))return 77;
+        fixtureTick=priorTick;
+        std::swap(refreshing, g_msiNativeForegroundLease);
+    }
+    g_externalPriorityDesktopMouseLoan.store({});
+    g_externalPriorityVirtualSuspended=false;
+    g_externalPriorityPolicyEnabled=false;
+    g_nativeDesktopMouseRequest.store(failed);
+    liveCandidate.reset();
+    if(prepareReconnect([]{return true;})!=0 || pendingStage!="retry-route-not-ready") return 64;
+    nativeDesktopMouseSetRequest(nullptr);
+    if(prepareReconnect([]{return true;})!=0 || pendingStage!="initial-route-not-ready") return 65;
+    nativeDesktopMouseSetRequest(failed);
     for(int scenario=0;scenario<7;++scenario){
         liveCandidate=scenario==0?nullptr:candidate;
         candidate->route=scenario==1?L"replacement":L"physical";
@@ -247,7 +348,8 @@ int main() {
         failed->boundary=scenario==4?0:1;
         failed->input=scenario==5?ymcc::mousePolicy::ExclusiveInputStopping:-1;
         g_desktopMouseBackendSelected=scenario!=6;
-        if(nativeDesktopMouseStartCandidate(failed,fixturePower))return 20+scenario;
+        const auto offered=nativeDesktopMouseStartCandidate(failed,fixturePower);
+        if(offered!=(scenario==2?candidate:nullptr))return 20+scenario;
     }
     g_desktopMouseBackendSelected=true;
     failed->input=-1;
@@ -264,7 +366,7 @@ int main() {
     const auto replacement=std::make_shared<NativeDesktopMouseCandidate>(NativeDesktopMouseCandidate{L"other",true});
     unsigned rechecks=0;
     if(prepareReconnect([&]{if(++rechecks==2)liveCandidate=replacement;return true;})!=0 ||
-       rechecks!=2 || g_nativeDesktopMouseRequest.load()!=failed)return 31;
+       rechecks!=2 || g_nativeDesktopMouseRequest.load()!=failed || pendingStage!="source-binding-changed")return 31;
     liveCandidate=candidate;
     focusCurrent=false;
     if(prepareReconnect([]{return true;})!=0 || g_nativeDesktopMouseRequest.load()!=failed)return 32;
@@ -325,19 +427,51 @@ int main() {
         g_nativeDesktopMouseRefreshed=fresh;
         if(!nativeDesktopMouseClaimOutput())return 48;
     }
+    for(unsigned scenario=0;scenario<7;++scenario){
+        using R=NativeDesktopMouseRequest;
+        auto donor=std::make_shared<R>();
+        donor->route=L"physical";donor->power=fixturePower;
+        donor->visibilityStarted=true;donor->input=-1;
+        auto pending=std::make_shared<R>();
+        pending->route=scenario==2?L"replacement":donor->route;
+        pending->power=fixturePower;pending->suspend=g_sharedPowerSuspendSerial.load();
+        if(scenario==3)++donor->suspend;
+        pending->visibilityStarted=scenario==5;
+        pending->input=scenario==6?0:-1;
+        pending->reconnect=scenario==6?0:R::kColdTimeout;
+        fixtureTick=pending->started+R::kStartupTimeoutMs-(scenario==6?1:0);
+        g_nativeDesktopMouseRequest=pending;g_nativeDesktopMouseRefreshed={};
+        lease.active=true;lease.desktopMouse=donor;
+        lease.configurationReturned=lease.cycleForRestore=lease.cycleIssued=true;
+        lease.cycleAccepted=scenario!=1;
+        if(scenario==4)lease.deferredVirtualWork.push_back("virtual");
+        const auto beforeWakes=inputWakes;
+        msiNativeForegroundClearLeaseLocked();
+        const bool canReoffer=scenario==0||scenario==6;
+        if(bool(pending->reconnect.load()&R::kSummonReturnHandoff)!=canReoffer ||
+           inputWakes!=beforeWakes+(scenario==0?1:0) || nativeDesktopMouseClaimOutput()){
+            std::fprintf(stderr,"cold successor handoff mismatch, case %u\\n",scenario);
+            return 49;
+        }
+        if(scenario==6){
+            ++fixtureTick;nativeDesktopMouseFail();
+        }
+        liveCandidate=candidate;
+        if(bool(nativeDesktopMouseStartCandidate(pending,fixturePower))!=canReoffer)return 50;
+    }
     g_machineIdentity.deviceClass = "HandheldCompanion.Devices.GPDWin4";
     if (nativeDesktopMouseSupported() || nativeDesktopMouseState() != 0) return 6;
     g_machineIdentity.deviceClass = "HandheldCompanion.Devices.SteamDeck";
     if (nativeDesktopMouseSupported() || nativeDesktopMouseState() != 0) return 7;
     return 0;
 }
-`);
+`, { flag: 'wx' });
 const preamble = calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat', { boundInheritedPath: true });
 fs.writeFileSync(path.join(dir, 'compile.cmd'), preamble +
-  `cl /nologo /std:c++20 /utf-8 /DNOMINMAX /EHsc /W4 /WX /O2 /I"${root}/native" /I"${root}/deps/json" fixture.cpp /Fetest.exe\r\nexit /b %errorlevel%\r\n`);
+  `cl /nologo /std:c++20 /utf-8 /DNOMINMAX /EHsc /W4 /WX /O2 /I"${root}/native" /I"${root}/deps/json" fixture.cpp /Fetest.exe\r\nexit /b %errorlevel%\r\n`, { flag: 'wx' });
 const options = { cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 90000 };
 const build = spawnSync('cmd.exe', ['/d', '/c', 'compile.cmd'], options);
-fs.writeFileSync(path.join(dir, 'compile.log'), (build.stdout ?? '') + (build.stderr ?? ''));
+fs.writeFileSync(path.join(dir, 'compile.log'), (build.stdout ?? '') + (build.stderr ?? ''), { flag: 'wx' });
 assert.equal(build.status, 0, build.error?.message ?? (build.stdout + build.stderr));
 const key = 'YMCC_DESKTOP_MOUSE_EXCLUSIVE';
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== key));
@@ -345,6 +479,12 @@ const runs = [undefined, '0', '1', '', 'invalid'].map(value => {
   const run = spawnSync(path.join(dir, 'test.exe'), [], { ...options, env: value === undefined ? env : { ...env, [key]: value } });
   return { override: value ?? null, exit: run.status, error: run.error?.message ?? run.stderr.trim() };
 });
-fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify(runs, null, 2));
+fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify(runs, null, 2), { flag: 'wx' });
 assert.deepEqual(runs.map(run => run.exit), [0, 0, 0, 0, 0], JSON.stringify(runs));
+const object = path.join(dir, 'fixture.obj');
+const objectInfo = fs.lstatSync(object);
+assert.ok(objectInfo.isFile() && !objectInfo.isSymbolicLink(), 'Expected the standalone fixture object');
+assert.equal(path.relative(dir, fs.realpathSync(dir)), '', 'Output directory changed during the run');
+fs.unlinkSync(object);
+console.log(`Reclaimed ${objectInfo.size} fixture object bytes`);
 console.log('PASS: Win5 isolation, power retirement, terminal reoffer and bounded reconnect');

@@ -9,24 +9,54 @@ namespace ymcc::deckyupgrade::running {
 using Json=nlohmann::json;
 struct Build {std::string id,sha256,version;};
 inline bool build(const Build& b){detail::Version v{};return detail::hash(b.id)&&detail::hash(b.sha256)&&detail::version(b.version,v);}
-inline bool valid(const Json& h){try{
-    if(!detail::keys(h,{"schema","owner","exePath","current","maximumVersion","builds"})||h.at("schema")!=1||h.at("owner")!="YMCC.DeckyRunningBuildRecovery"||
-       !h.at("exePath").is_string()||!detail::text(h.at("exePath").get<std::string>(),32768)||!h.at("current").is_string()||
-       !h.at("builds").is_object()||h.at("builds").empty()||!h.at("builds").contains(h.at("current").get<std::string>()))return false;
-    detail::Version maximum{},observed{};if(!detail::version(h.at("maximumVersion").get<std::string>(),maximum))return false;
-    for(auto it=h.at("builds").begin();it!=h.at("builds").end();++it){
-        const auto& x=it.value();if(!detail::keys(x,{"sha256","version","granted","retired","steamTicket","page","bpm"})||
-           !build({it.key(),x.at("sha256").get<std::string>(),x.at("version").get<std::string>()})||!x.at("granted").is_boolean()||!x.at("retired").is_boolean()||!x.at("steamTicket").is_string())return false;
-        detail::Version v{};detail::version(x.at("version").get<std::string>(),v);if(v>observed)observed=v;
-        if(it.key()!=h.at("current").get_ref<const std::string&>()&&x.at("retired")!=true)return false;
-        const auto steam=x.at("steamTicket").get<std::string>();if(!steam.empty()&&!detail::ticket(steam))return false;
-        for(const bool reopen:{false,true}){const auto& slot=x.at(reopen?"bpm":"page");if(slot.is_null())continue;
-            if(x.at("granted")!=true||steam.empty()||!detail::reservation(slot,reopen,steam))return false;
+inline bool valid(const Json& history) {
+    try {
+        if (!detail::keys(history, {"schema", "owner", "exePath", "current", "maximumVersion", "builds"}) ||
+            history.at("schema") != 1 || history.at("owner") != "YMCC.DeckyRunningBuildRecovery") return false;
+        const auto& exe = history.at("exePath").get_ref<const std::string&>();
+        const auto& current = history.at("current").get_ref<const std::string&>();
+        const auto& builds = history.at("builds");
+        if (!detail::text(exe, 32768) || !builds.is_object() || builds.empty() || !builds.contains(current)) return false;
+
+        detail::Version maximum{}, observed{};
+        if (!detail::version(history.at("maximumVersion").get_ref<const std::string&>(), maximum)) return false;
+        for (auto it = builds.begin(); it != builds.end(); ++it) {
+            const auto& entry = it.value();
+            detail::Version version{};
+            if (!detail::keys(entry, {"sha256", "version", "granted", "retired", "steamTicket", "page", "bpm"}) ||
+                !detail::hash(it.key()) || !detail::hash(entry.at("sha256").get_ref<const std::string&>()) ||
+                !detail::version(entry.at("version").get_ref<const std::string&>(), version) ||
+                !entry.at("granted").is_boolean() || !entry.at("retired").is_boolean()) return false;
+            if (version > observed) observed = version;
+            if (it.key() != current && entry.at("retired") != true) return false;
+
+            const auto& steam = entry.at("steamTicket").get_ref<const std::string&>();
+            if (!steam.empty() && !detail::ticket(steam)) return false;
+            for (bool reopen : {false, true}) {
+                const auto& slot = entry.at(reopen ? "bpm" : "page");
+                if (slot.is_null()) continue;
+                if (entry.at("granted") != true || steam.empty() || !detail::reservation(slot, reopen, steam)) return false;
+            }
+            if (steam.empty() != (entry.at("page").is_null() && entry.at("bpm").is_null())) return false;
         }
-        if(steam.empty()!= (x.at("page").is_null()&&x.at("bpm").is_null()))return false;
+        return observed == maximum;
+    } catch (...) {
+        return false;
     }
-    return observed==maximum;
-}catch(...){return false;}}
+}
+// True only when observing this build would leave a valid history unchanged.
+inline bool alreadyObserved(const Json& history, const Build& current, const std::string& exe) {
+    try {
+        if (history.at("current") != current.id || history.at("exePath") != exe) return false;
+        const auto& row = history.at("builds").at(current.id);
+        if (row.at("sha256") != current.sha256 || row.at("version") != current.version) return false;
+        // Valid history retires every other row and has a canonical maximum.
+        // A rollback observation would also retire its own row.
+        return (row.at("retired") == true || history.at("maximumVersion") == current.version) && valid(history);
+    } catch (...) {
+        return false;
+    }
+}
 inline Json observe(Json h,const Build& b,const std::string& exe){try{
     if(!build(b)||!detail::text(exe,32768))return nullptr;
     const bool initial=h.is_object()&&h.empty();

@@ -44,6 +44,8 @@ if a.classifier_log:
                 'original107','entryOriginal','nativeBoundaryTick','queuedTick')
     if 'queuedGameFileTime' in handoff or 'knownGameEntry' in handoff:
         unsigned+=('queuedGameFileTime','knownGameEntry')
+    if 'interactiveTick' in handoff:
+        unsigned+=('interactiveTick',)
     if (any(type(handoff.get(key)) is not int or not 0 <= handoff[key] < 2**64 for key in unsigned) or
             handoff.get('schema') != 1 or handoff.get('kind') != 'WakeSuspend' or
             handoff.get('source') != 'actual-classifier-fixture-queue-port' or
@@ -56,6 +58,8 @@ if a.classifier_log:
     if 'queuedGameFileTime' in handoff and (handoff['knownGameEntry']!=handoff['entryOriginal'] or
             handoff['queuedGameFileTime']!=handoff['entryOriginal']+(handoff['queuedTick']-handoff['nativeBoundaryTick'])*10000):
         parser.error('game wake cutoff must retain the queue fixture clock and qualified entry')
+    if 'interactiveTick' in handoff and not handoff['nativeBoundaryTick']+1375 < handoff['interactiveTick'] <= handoff['queuedTick']:
+        parser.error('interactive receipt must follow the original automatic receipt and precede dispatch')
 out = scope['reserve_output'](parser, workspace, a.output)
 if handoff:
     (out/'classifier-input.json').write_text(json.dumps({'path':str(log),'sha256':hashlib.sha256(raw).hexdigest(),
@@ -155,6 +159,8 @@ std::shared_ptr<const Snapshot> read(){
 }
 }
 std::vector<std::pair<std::string,json>> facts;int focusCalls=0,emitCalls=0;
+std::array<uint64_t,3> lastGameCompletion{};
+ULONGLONG fixtureFocusKernelCutoff=0;
 std::vector<std::wstring> blacklist;
 bool markerWritesAllowed=true;
 std::function<void(DWORD)> onThreadQuery,onIdentityQuery,onProcessOpen,onNtResume,onHandleIdentity;
@@ -227,13 +233,15 @@ bool sgReadSleepTarget(SgSleepTarget& t){t=owner;return owner.pid!=0;}
 void sgClearSleepTargetIfMatches(const SgSleepTarget& t){if(owner.pid==t.pid&&owner.processCreated==t.processCreated&&owner.powerGeneration==t.powerGeneration)owner={};}
 std::string fixtureThrowWakeFact;
 unsigned fixtureWakeFactThrows=0;
+std::function<void()> onWakeRecoveryQueued;
 void sgRecordFact(const char* name,json data=json::object()){
  if(fixtureThrowWakeFact==name){fixtureThrowWakeFact.clear();++fixtureWakeFactThrows;throw std::runtime_error("C387 wake diagnostic injection");}
  facts.push_back({name,data});
+ if(std::strcmp(name,"sleep-game-recovery-queued")==0){auto hook=std::exchange(onWakeRecoveryQueued,{});if(hook)hook();}
 }
 void focusSingleResumedGame(std::vector<DWORD>,ULONGLONG,const ymcc::sleeppower::SharedPowerV1& power,
- std::optional<std::uint64_t> = std::nullopt){
- assert(power.generation==generation);++focusCalls;
+ std::optional<std::uint64_t> = std::nullopt,ULONGLONG cutoff = 0){
+ assert(power.generation==generation);++focusCalls;fixtureFocusKernelCutoff=cutoff;
 }
 void ipc_emit(const char*,json){++emitCalls;}
 void sgInitNt(){}
@@ -291,10 +299,11 @@ void pass(const char* n){assert(legacyEnumerationCalls==0&&fixtureOpenHandles==0
 const json& lastFact(const char* name){for(auto i=facts.rbegin();i!=facts.rend();++i)if(i->first==name)return i->second;assert(false);return facts.back().second;}
 void reset(){
  fixtureDispatch=std::make_unique<ymcc::sleeppower::Dispatch>();
+ onWakeRecoveryQueued={};
  fixturePublicGameWakeAllowed=true;fixtureAdvanceSuspendOnPowerRead=false;g_sharedPowerSuspendSerial=0;
  for(auto& dir:{SG_SLEEP_LEASE_DIR,SG_MANUAL_DIR})for(auto& f:fspath::directory_iterator(dir)){assert(f.is_regular_file());fspath::remove(f.path());}
  fspath::remove(SG_DIR+L"\\quickapp_suspended.json");
- procs.clear();enumeration.clear();blacklist.clear();facts.clear();focusCalls=emitCalls=0;
+ procs.clear();enumeration.clear();blacklist.clear();facts.clear();focusCalls=emitCalls=0;fixtureFocusKernelCutoff=0;
  assert(fixtureOpenHandles==0);fixtureNtDispatches.clear();markerWritesAllowed=true;onThreadQuery={};onIdentityQuery={};onProcessOpen={};onNtResume={};onHandleIdentity={};onFileReadComplete={};
  inventoryReads=legacyEnumerationCalls=0;markerDirectoryUnknown=false;ymcc::processInventory::inventoryStatus=ymcc::processInventory::Status::Complete;
  g_sgKernelCycles.reset();generation=7;tick=0;error=0;retry=false;owner={};g_sgWakeRecovery={};g_sgWakeAcceptedMarkers.clear();g_sgLastGameWakeGeneration=0;
@@ -980,14 +989,35 @@ int fixtureRunWakeAdmissionReplay(){
      {"bothReturned",cancelReturnedBoth},{"originalManualRetained",exists(101,true)},
      {"openHandles",fixtureOpenHandles}}).dump()<<std::endl;
  if(!cancelJoined||!originalBatchKept||!cancelReturnedBoth)return 64;
+ reset();marker(100);
+ auto classifiedWake=fixtureWakeDelivery(7);
+ classifiedWake.wakeGameClassifiedAt=100;
+ classifiedWake.wakeGameQueuedFileTime=300;
+ assert(sgBeginWakeGameRecovery(7,&classifiedWake));
+ g_sgKernelCycles.record(506,{200,7,1});
+ at(tick);
+ assert(procs[100].ntCalls==0&&exists(100)&&owner.markerOwned&&g_sgWakeRecovery.waitingForNextWake);
+ classifiedWake.wakeGameClassifiedAt=250;
+ assert(sgBeginWakeGameRecovery(7,&classifiedWake));
+ at(tick);
+ // The bounded drain uses eight NT calls, but only one lowers the suspend count.
+ assert(procs[100].calls==1&&procs[100].ntCalls==8&&procs[100].depth==0);
+ assert(!exists(100)&&!owner.markerOwned&&!sgWakeGameRecoveryHasWork()&&fixtureOpenHandles==0);
+ assert(focusCalls==1&&fixtureFocusKernelCutoff==250);
+ assert(sgBeginWakeGameRecovery(7,&classifiedWake));
+ at(tick);
+ assert(procs[100].calls==1&&procs[100].ntCalls==8&&fixtureOpenHandles==0);
+ std::cout<<"WAKE_CLASSIFIED_BATCH_CUTOFF PASS"<<std::endl;
  unsigned replacementFailures=0;
- for(const bool exhausted:{false,true}){
+ for(const bool exhausted:{false,true})for(const bool kernelOnly:{false,true}){
   reset();marker(100);marker(101,true);
   const auto exactSleep=owner;
   const auto sleepBytes=sgReadFile(SG_SLEEP_LEASE_DIR+L"\\100.txt");
   const auto manualPath=SG_MANUAL_DIR+L"\\101.txt";
   const auto manualBytes=sgReadFile(manualPath);
-  const auto oldWake=fixtureWakeDelivery(7);
+  auto oldWake=fixtureWakeDelivery(7);
+  oldWake.wakeGameOriginal507=100;
+  oldWake.wakeGameQueuedFileTime=300; // A delayed delivery does not move the original wake cutoff.
   assert(sgBeginWakeGameRecovery(7,&oldWake));
   if(exhausted){
    procs[100].openError=procs[101].openError=ERROR_ACCESS_DENIED;window();
@@ -1003,14 +1033,27 @@ int fixtureRunWakeAdmissionReplay(){
   assert(procs[100].calls==1&&!exists(100)&&!owner.markerOwned&&!sgWakeGameRecoveryHasWork());
   assert(sgBeginWakeGameRecovery(7,&oldWake));at(tick);
   const bool duplicateQuiet=procs[101].ntCalls==0&&sgReadFile(manualPath)==manualBytes;
-  const auto suspend=g_sleepPowerDispatch.window(PBT_APMSUSPEND,++tick);assert(suspend);
-  g_sleepPowerDispatch.complete(suspend,tick);
-  ++g_sharedPowerSuspendSerial;
+  const auto seq=g_sleepPowerDispatch.observedSleepBoundarySequence();
+  const auto serial=g_sharedPowerSuspendSerial.load();
+  if(kernelOnly){
+   g_sgKernelCycles.record(506,{150,7,12}); // Display-only entry is not a new sleep.
+   assert(sgBeginWakeGameRecovery(7,&oldWake));at(tick);
+   assert(procs[101].ntCalls==0&&sgReadFile(manualPath)==manualBytes);
+   g_sgKernelCycles.record(506,{200,7,1});
+   assert(g_sgKernelCycles.latestControlSuspendEntryAt()==200);
+  }else{
+   const auto suspend=g_sleepPowerDispatch.window(PBT_APMSUSPEND,++tick);assert(suspend);
+   g_sleepPowerDispatch.complete(suspend,tick);
+   ++g_sharedPowerSuspendSerial;
+  }
   assert(!sgBeginWakeGameRecovery(7,&oldWake));at(tick);
   const bool suspendQuiet=procs[101].ntCalls==0&&sgReadFile(manualPath)==manualBytes;
   const auto wake=g_sleepPowerDispatch.window(PBT_APMRESUMESUSPEND,++tick);assert(wake);
   g_sleepPowerDispatch.complete(wake,tick);
-  const auto current=fixtureWakeDelivery(7,1);
+  auto current=fixtureWakeDelivery(7,1);
+  current.wakeGameOriginal507=250;
+  current.wakeGameQueuedFileTime=400;
+  if(kernelOnly)assert(current.wakeBoundaryMatches(seq,serial));
   marker(102,true);
   const auto newerPath=SG_MANUAL_DIR+L"\\102.txt";
   assert(sgWriteFileAtomic(newerPath,sgReadFile(newerPath)+"|pauseRun=runA|pauseSerial=2"));
@@ -1019,7 +1062,7 @@ int fixtureRunWakeAdmissionReplay(){
   const bool continued=procs[101].calls==1&&!exists(101,true)&&!sgWakeGameRecoveryHasWork();
   const bool afterWakePauseUntouched=procs[102].ntCalls==0&&sgReadFile(newerPath)==newerBytes;
   assert(fixtureOpenHandles==0&&inventoryReads==0);
-  std::cout<<"WAKE_ZERO_DISPATCH_REPLACED "<<json({{"exhausted",exhausted},{"duplicateQuiet",duplicateQuiet},
+  std::cout<<"WAKE_ZERO_DISPATCH_REPLACED "<<json({{"exhausted",exhausted},{"kernelOnly",kernelOnly},{"duplicateQuiet",duplicateQuiet},
       {"suspendQuiet",suspendQuiet},{"continued",continued},{"afterWakePauseUntouched",afterWakePauseUntouched}}).dump()<<std::endl;
   replacementFailures+=!duplicateQuiet||!suspendQuiet||!continued||!afterWakePauseUntouched;
  }
@@ -1227,10 +1270,26 @@ int wmain(int argc,wchar_t** argv){assert(argc==2||argc==3);SG_DIR=argv[1];asser
  pass("known owner with unavailable identity remains retained without broad recovery");
  reset();markerDirectoryUnknown=true;procs[100]={};enumeration={100};sgBeginWakeGameRecovery(7);
  assert(inventoryReads==0&&!g_sgWakeRecoveryPending&&procs[100].calls==0&&!exists(100));
+ assert(emitCalls==0);
  pass("unavailable marker evidence cannot authorize global discovery");
+ reset();g_sharedPowerSuspendSerial=3;
+ const auto emptyWake=fixtureWakeDelivery(7);
+ assert(sgBeginWakeGameRecovery(7,&emptyWake));
+ assert(!g_sgWakeRecoveryPending&&fixtureNtDispatches.empty()&&focusCalls==0);
+ const std::array<uint64_t,3> emptyWakeCompletion{7,emptyWake.wakeSleepSequence,3};
+ assert(emitCalls==1&&lastGameCompletion==emptyWakeCompletion);
+ assert(sgBeginWakeGameRecovery(7,&emptyWake));at(0);
+ assert(emitCalls==1&&inventoryReads==1);
+ ++g_sharedPowerSuspendSerial;
+ assert(!sgBeginWakeGameRecovery(7,&emptyWake)&&emitCalls==1);
+ const auto successorEmptyWake=fixtureWakeDelivery(7);
+ assert(sgBeginWakeGameRecovery(7,&successorEmptyWake));
+ const std::array<uint64_t,3> successorCompletion{7,successorEmptyWake.wakeSleepSequence,4};
+ assert(emitCalls==2&&lastGameCompletion==successorCompletion&&fixtureNtDispatches.empty());
+ pass("empty wake recovery completes once per admitted boundary without dispatching a target");
  for(auto state:{ymcc::processInventory::Status::Unavailable,ymcc::processInventory::Status::Failed}){
   reset();procs[100]={};enumeration={100};ymcc::processInventory::inventoryStatus=state;
-  sgBeginWakeGameRecovery(7);assert(inventoryReads==1&&!g_sgWakeRecoveryPending&&!exists(100)&&procs[100].calls==0);
+  sgBeginWakeGameRecovery(7);assert(inventoryReads==1&&!g_sgWakeRecoveryPending&&!exists(100)&&procs[100].calls==0&&emitCalls==0);
  }pass("unavailable/failed shared topology rejects even present rows without resuming");
  reset();procs[100]={};enumeration={100};sgBeginWakeGameRecovery(7);
  assert(inventoryReads==1&&g_sgWakeRecovery.entries.size()==1&&g_sgWakeRecovery.entries[0].fallback);
@@ -1299,12 +1358,91 @@ bool sgResumeClassificationObserved(unsigned long long){return fixtureClassifica
     intent_open=masked.index('{',intent_match.start());intent_end=intent_open+1;intent_depth=1
     while intent_depth:intent_depth+=(masked[intent_end]=='{')-(masked[intent_end]=='}');intent_end+=1
     wake_boundaries+='\n'+source[intent_match.start():intent_end]+'\n'
+    if 'sgKernelEventSupersededByS4(' in wake_dispatch:
+        wake_boundaries += source[source.index('static std::mutex g_sgFailedS4Mutex;'):
+                                  source.index('static void sgPostKernelWake(')]
     cpp=cpp.replace('int passed=0;',wake_boundaries+'\n#undef CloseHandle\n'+marker_dispatch+'\n#define CloseHandle fakeClose\n'+hibernate_dispatch+'\n'+wake_dispatch+'\nint passed=0;')
     cpp=cpp.replace(' g_sgKernelCycles.reset();generation=7;tick=0;', ' g_sgKernelCycles.reset();g_sleepRecoveryAutoEnabled=false;g_sleepRecoveryAutoPending=false;g_sleepRecoveryAutoConfigEpoch=1;g_sgTask={};g_sgRepairEligible=true;g_sgRetryInProgress=false;g_sgSleepCycleActive=true;inlineResumeCalls=0;generation=7;tick=0;')
     if a.p0_case == 'wake-admission-replay':
+        worker_start=source.index('static void sgWorkLoop() {')
+        worker_end=source.index('static void sgStartWorkThread()',worker_start)
+        worker=source[worker_start:worker_end]
+        interactive_start=worker.index('} else if (item.kind == SgWork::WakeSuspend) {')
+        interactive_start=worker.index('{',interactive_start)+1
+        interactive_end=worker.index('\n            }\n        } catch (...) {',interactive_start)
+        trace_port='template<class... T>void traceLog(const char*,T...){}'
+        assert cpp.count(trace_port)==1
+        cpp=cpp.replace(trace_port,r'''
+std::function<void()> onInteractiveReadyTrace;
+template<class... T>void traceLog(const char* format,T...){
+ if(std::strcmp(format,"sleep game resume source=resume-user generation=%llu")==0){
+  auto hook=std::exchange(onInteractiveReadyTrace,{});if(hook)hook();
+ }
+}''',1)
+        cpp=cpp.replace('int passed=0;',r'''
+struct PowerResumeBoundary { std::uint64_t sequence,suspendSerial; };
+struct PowerResumeReadyReceipt { enum class Origin { Automatic, Interactive }; };
+unsigned fixtureInteractiveReady=0;
+void publishPowerResumeReady(ULONGLONG,PowerResumeBoundary,PowerResumeReadyReceipt::Origin origin){
+ if(origin==PowerResumeReadyReceipt::Origin::Interactive)++fixtureInteractiveReady;
+}
+void sgApplyLongSleepResumeGrace(ULONGLONG){}
+bool sgSleepLeaseOwnedByGeneration(ULONGLONG g){return owner.markerOwned&&owner.powerGeneration==g;}
+void sgClearInternalSleepRequest(const char*){}
+constexpr HWND g_hwnd=nullptr;
+constexpr UINT SG_RETRY_TIMER_ID=1;
+BOOL fixtureUnexpectedKillTimer(HWND,UINT){assert(false);return FALSE;}
+#define KillTimer fixtureUnexpectedKillTimer
+void fixtureInteractiveWorker(SgWorkItem item){do {
+'''+worker[interactive_start:interactive_end]+r'''
+}while(false);}
+#undef KillTimer
+int passed=0;''',1)
+        cpp=cpp.replace('struct Task{ULONGLONG generation=7;SgSleepMode mode=SgSleepMode::S3;}','enum class SgRetryKind{None}; ULONGLONG g_sgRetryDueTick=0;\n    struct Task{ULONGLONG generation=7;SgSleepMode mode=SgSleepMode::S3;SgRetryKind retryKind=SgRetryKind::None;}',1)
         replay_anchor=' if(rejections)return 23;'
         assert cpp.count(replay_anchor)==1
         cpp=cpp.replace(replay_anchor,replay_anchor+r'''
+ for(const bool successor:{true,false}){
+  reset();marker(100);fixtureAutoArmCalls=0;
+  SgWorkItem wake{SgWork::WakeSuspend,generation};
+  wake.wakeSleepSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
+  wake.wakeSuspendSerial=g_sharedPowerSuspendSerial.load();
+  wake.wakeGameQueuedFileTime=100;
+  bool queuedHookRan=false;
+  onWakeRecoveryQueued=[&]{queuedHookRan=true;g_sgKernelCycles.record(506,{successor?101ULL:99ULL,generation,1});};
+  sgRealWake("resume_suspend",generation,&wake);
+  assert(queuedHookRan&&g_sgKernelCycles.latestControlSuspendEntryAt()==(successor?101ULL:99ULL));
+  assert(g_sleepPowerDispatch.observedSleepBoundarySequence()==wake.wakeSleepSequence&&
+      g_sharedPowerSuspendSerial.load()==wake.wakeSuspendSerial&&generation==wake.generation);
+  assert(fixtureAutoArmCalls==!successor&&"superseded game wake armed old Steam recovery");
+  assert(g_sgRepairEligible==successor&&g_sgSleepCycleActive.load()==successor);
+  at(0);
+  if(successor)assert(fixtureNtDispatches.empty()&&exists(100)&&owner.markerOwned);
+  else assert(!fixtureNtDispatches.empty()&&!exists(100)&&!owner.markerOwned);
+  std::cout<<"WAKE_HANDOFF_ENTRY "<<json({{"newerEntry",successor},{"autoArms",fixtureAutoArmCalls},
+      {"ntCalls",fixtureNtDispatches.size()},{"originalMarkerRetained",exists(100)}}).dump()<<std::endl;
+  reset();marker(100);fixtureInteractiveReady=0;fixtureAutoArmCalls=0;
+  onWakeRecoveryQueued=[&]{g_sgKernelCycles.record(506,{successor?101ULL:99ULL,generation,1});};
+  fixtureInteractiveWorker(wake);
+  assert(!onWakeRecoveryQueued&&fixtureAutoArmCalls==!successor);
+  assert(fixtureInteractiveReady==!successor&&"superseded worker published interactive Ready");
+  std::cout<<"WAKE_HANDOFF_READY "<<json({{"newerEntry",successor},{"interactiveReady",fixtureInteractiveReady}}).dump()<<std::endl;
+ }
+ for(const int reason:{1,12}){
+  reset();marker(100);fixtureInteractiveReady=0;fixtureAutoArmCalls=0;
+  SgWorkItem wake{SgWork::WakeSuspend,generation};
+  wake.wakeSleepSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
+  wake.wakeSuspendSerial=g_sharedPowerSuspendSerial.load();
+  wake.wakeGameQueuedFileTime=100;
+  onInteractiveReadyTrace=[&]{g_sgKernelCycles.record(506,{101,generation,reason});};
+  fixtureInteractiveWorker(wake);
+  assert(!onInteractiveReadyTrace&&fixtureAutoArmCalls==1);
+  const auto qualifiedEntry=g_sgKernelCycles.latestControlSuspendEntryAt();
+  assert(qualifiedEntry==(reason==1?101ULL:0ULL));
+  assert(fixtureInteractiveReady==(reason==12?1U:0U)&&"late kernel entry crossed the final Ready boundary");
+  std::cout<<"WAKE_READY_TRACE_BOUNDARY "<<json({{"reason",reason},{"qualifiedEntry",qualifiedEntry},
+      {"interactiveReady",fixtureInteractiveReady}}).dump()<<std::endl;
+ }
  unsigned inventoryBoundaryFailures=0;
  for(const bool duringInventory:{true,false}){
  reset();
@@ -1564,8 +1702,56 @@ int passed=0;''')
        assert(g_sgLatestSleepEntryFileTime.load()==published&&g_sleepPowerDispatch.observedSleepBoundarySequence()==seq&&
               g_sharedPowerSuspendSerial.load()==serial&&procs[100].ntCalls==0);
        assert(exists(100)==successor&&owner.markerOwned==successor&&"strict S4 confirmation retired a lease across a journal-only successor");
+       at(10000);
+       const auto returns=std::count_if(facts.begin(),facts.end(),[](const auto& fact){
+           return fact.first=="sleep-game-s4-lease-returned";
+       });
+       assert(returns==(successor?0:1));
+       if(!successor){
+           const auto& receipt=lastFact("sleep-game-s4-lease-returned");
+           assert(receipt["originalWakeFileTime100ns"]==std::to_string(original)&&receipt["generation"]==generation&&
+                  receipt["sleepOwnerGeneration"]==7&&receipt["pid"]==100&&
+                  receipt["processCreated"]==std::to_string(procs[100].created)&&
+                  receipt["basis"]=="zero-suspend-counts-and-marker-removed"&&receipt["mandatoryEvidence"]==true&&
+                  receipt["detailLogsRequired"]==false);
+       }
      }
-     pass("strict S4 confirmation leaves newer-cycle lease intact without repeating a resume call");
+     pass("strict S4 confirmation emits one exact lease return and rejects a journal-only successor without repeating resume");
+     for (const bool exitsDuringConfirmation : {false, true}) {
+       reset();marker(100);procs[100].depth=0;g_powerLifecycle=PowerLifecycle::Ready;
+       const auto text=sgReadFile(SG_SLEEP_LEASE_DIR+L"\\100.txt");
+       g_sgWakeAcceptedMarkers[{SG_SLEEP_LEASE_DIR,100}]={procs[100].created,text};
+       const auto original=g_sgLatestSleepEntryFileTime.load()+1000;
+       sgQueueStrictWakeConfirmationUnlocked(owner,generation,g_sleepPowerDispatch.observedSleepBoundarySequence(),
+           g_sharedPowerSuspendSerial.load(),text,original);
+       assert(g_sgWakeRecoveryPending);
+       if (exitsDuringConfirmation) onThreadQuery=[](DWORD pid){procs.at(pid).exited=true;};
+       sgCancelWakeGameRecoveryUnlocked("fixture-cancel-strict-s4");
+       assert(!g_sgWakeRecoveryPending&&procs[100].ntCalls==0&&fixtureOpenHandles==0);
+       assert(exists(100)==exitsDuringConfirmation&&owner.markerOwned==exitsDuringConfirmation);
+       assert(lastFact("sleep-game-recovery-canceled")["retiredConfirmedRunning"]==(exitsDuringConfirmation?0:1));
+     }
+     pass("cancellation confirms an exact live S4 lease and rejects exit during the thread query");
+     reset();marker(100);procs[100].depth=0;g_powerLifecycle=PowerLifecycle::Ready;
+     const auto exitMarkerPath=SG_SLEEP_LEASE_DIR+L"\\100.txt";
+     const auto exitMarkerText=sgReadFile(exitMarkerPath);
+     g_sgWakeAcceptedMarkers[{SG_SLEEP_LEASE_DIR,100}]={procs[100].created,exitMarkerText};
+     sgQueueStrictWakeConfirmationUnlocked(owner,generation,g_sleepPowerDispatch.observedSleepBoundarySequence(),
+         g_sharedPowerSuspendSerial.load(),exitMarkerText,g_sgLatestSleepEntryFileTime.load()+1000);
+     assert(g_sgWakeRecoveryPending);
+     onIdentityQuery=[&](DWORD pid){
+       assert(pid==100);
+       onFileReadComplete=[&](const std::wstring& path,const std::string&){
+         if(path==exitMarkerPath)procs.at(100).exited=true;
+       };
+     };
+     at(0);
+     assert(procs[100].exited&&procs[100].ntCalls==0&&fixtureOpenHandles==0);
+     assert(exists(100)&&owner.markerOwned);
+     assert(std::none_of(facts.begin(),facts.end(),[](const auto& fact){
+       return fact.first=="sleep-game-s4-lease-returned"||fact.first=="sleep-game-recovery-confirmed";
+     }));
+     pass("normal S4 confirmation rejects exit during the final marker read");
      std::cout<<"sleep wake recovery production-header selftest:""")
 
     def production_function(name):
@@ -1609,7 +1795,12 @@ int passed=0;''')
 static std::atomic<ULONGLONG> g_sgManualPauseSerial{0};
 static SgWorkItem g_sgLastQueuedGameWake{};
 static void sleepRecoveryAutoCaptureSuspend(ULONGLONG,ULONGLONG){assert(false);}
-"""+queue_definition(source,r'\bstatic void sgQueueWork\([^;{}]*\)\s*\{')+'\n'
+"""
+            for pattern in (r'\bstruct PowerResumeBoundary\s*\{',
+                            r'\bstatic PowerResumeBoundary capturePowerResumeBoundary\([^;{}]*\)\s*noexcept\s*\{',
+                            r'\bstatic bool powerResumeBoundaryCurrent\([^;{}]*\)\s*noexcept\s*\{',
+                            r'\bstatic void sgQueueWork\([^;{}]*\)\s*\{'):
+                queue_helpers+=queue_definition(source,pattern)+(';\n' if pattern.startswith(r'\bstruct') else '\n')
         cpp=cpp.replace('int passed=0;',queue_helpers+'\nint passed=0;')
     cpp=cpp.replace('int passed=0;',production_function('sgWaitForWork').replace('sleepRecoveryAutoWaitMs(', 'sleepFixtureAutoWaitMs(')+'\nint passed=0;')
     cpp=cpp.replace(' std::cout<<"sleep wake recovery production-header selftest:',r'''
@@ -1699,6 +1890,10 @@ entry_check=re.search(r'^static bool sgKernelPowerWakePredatesLatestEntry\([^;{}
 assert entry_check, 'production kernel entry guard missing'
 current_headers=['#include "sleep_kernel_cycle.h"']
 current_wake_ports=['static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;',entry_check[0]]
+if 'sgS4WakeEntryConflict(' in source:
+    conflict=re.search(r'^static const char\* sgS4WakeEntryConflict\([^;{}]*\) \{.*?^\}',source,re.M|re.S)
+    assert conflict, 'production S4 wake conflict check missing'
+    current_wake_ports.append(conflict[0])
 if 'sgLatestKernelControlSuspendEntryFileTime()' in h:
     current_wake_ports.append('static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {return g_sgKernelCycles.latestControlSuspendEntryAt();}')
 if 'sgAcquireResumeFiles(' in h:
@@ -1722,7 +1917,7 @@ BOOL fixtureCloseResumeLeaseHandle(HANDLE value) {
     cpp=cpp.replace('static_cast<uintptr_t>(pid));}', 'fixtureProcessHandleTag|static_cast<uintptr_t>(pid));}')
     cpp=cpp.replace('void releaseMarker(HANDLE h){', 'BOOL releaseRealResumeLeaseHandle(HANDLE value){return CloseHandle(value);}\nvoid releaseMarker(HANDLE h){')
 if 'postWakeGameRecoveryStatus(' in h:
-    current_wake_ports.append('static void postWakeGameRecoveryStatus() noexcept {++emitCalls;}')
+    current_wake_ports.append('static void postWakeGameRecoveryStatus(uint64_t generation,uint64_t sequence,uint64_t serial,uint64_t) noexcept {++emitCalls;lastGameCompletion={generation,sequence,serial};}')
 if 'sgPrepareWakeRecoveryForPauseUnlocked(rootPid, requestCurrent)' in source:
     cpp=cpp.replace('sgPrepareWakeRecoveryForPauseUnlocked(100)', 'sgPrepareWakeRecoveryForPauseUnlocked(100, []{return true;})')
 if 'g_startupResumeDelivery.runnable()' in source:
@@ -1752,6 +1947,12 @@ if 'userRepairPower' in h:
      pass("public manual repair revocation rejects queued work and a late process-open without retiring its lease");
      for(const std::string stage:{"before-submit","before-worker","before-NT","only-display"}){
       reset();marker(100);const auto file=SG_SLEEP_LEASE_DIR+L"\\100.txt";const auto prior=sgReadFile(file);
+      const auto suspend=g_sleepPowerDispatch.window(PBT_APMSUSPEND,10);assert(suspend);
+      g_sleepPowerDispatch.complete(suspend,10);
+      const auto wake=g_sleepPowerDispatch.window(PBT_APMRESUMEAUTOMATIC,20);assert(wake);
+      g_sleepPowerDispatch.complete(wake,20);
+      g_sharedPowerSuspendSerial=5;
+      const std::array<uint64_t,3> expectedCompletion{7,suspend.sequence,5};
       SgWakeRecoveryEntry entry{SG_SLEEP_LEASE_DIR,100,procs[100].created,prior};entry.sleepOwnerGeneration=7;
       g_sgKernelCycles.record(506,{100,7,1});const auto original=sgLatestKernelControlSuspendEntryFileTime();
       const auto power=fixtureSleepRepairAdmission();assert(original==100&&power&&power->current());
@@ -1766,6 +1967,7 @@ if 'userRepairPower' in h:
       assert(power->current()&&opened==(stage=="before-NT")&&!g_sgWakeRecoveryPending);
       if(stage=="only-display"){
        assert(sgLatestKernelControlSuspendEntryFileTime()==original&&!exists(100)&&procs[100].calls==1);
+       assert(emitCalls==1&&lastGameCompletion==expectedCompletion);
       }else{
        assert(sgLatestKernelControlSuspendEntryFileTime()==200&&fixtureNtDispatches.empty()&&owner.markerOwned&&
               sgReadFile(file)==prior&&procs[100].depth==1&&!g_sgWakeRecovery.waitingForNextWake);
@@ -1775,6 +1977,7 @@ if 'userRepairPower' in h:
        const auto fresh=fixtureSleepRepairAdmission();
        assert(sgBeginUserSleepGameRecoveryUnlocked(7,{entry},"fresh-inspection",0,fresh,200));at(0);
        assert(!exists(100)&&procs[100].calls==1);
+       assert(emitCalls==1&&lastGameCompletion==expectedCompletion);
       }
       pass(("manual repair qualified kernel fence: "+stage).c_str());
      }
@@ -1787,6 +1990,8 @@ if handoff:
     names=('generation','suspendSerial','sleepSequence','observedSequence','manualPauseFence',
            'original107','entryOriginal','nativeBoundaryTick','queuedTick')
     constants='\n'.join(f' constexpr ULONGLONG {key}={handoff[key]}ULL;' for key in names)
+    interactive_tick=handoff.get('interactiveTick',handoff['nativeBoundaryTick']+1375)
+    constants+=f'\n constexpr ULONGLONG interactiveTick={interactive_tick}ULL;'
     cutoff=handoff.get('queuedGameFileTime',handoff['entryOriginal']+(handoff['queuedTick']-handoff['nativeBoundaryTick'])*10000)
     constants+=f'\n constexpr ULONGLONG queuedGameFileTime={cutoff}ULL;'
     relay=(r/'tools/fixtures/sleep_residency/classifier_game_handoff.inc').read_text('utf-8')

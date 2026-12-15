@@ -3156,30 +3156,10 @@ def _sha256(p):
         return None
 
 def _optiscaler_cache_roots():
-    """Return cache roots in priority order, with the user-managed AppData cache first."""
+    """Return the current user's OptiScaler Client cache."""
     appdata = os.environ.get("APPDATA") or os.path.expandvars(r"%APPDATA%")
     client_base = os.path.join(appdata, "OptiscalerClient")
-    # In a PyInstaller build __file__ may resolve inside _internal; the
-    # executable directory is the stable sibling of PowerControl/pawnio.
-    runtime_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(__file__)
-    this_dir = os.path.abspath(runtime_dir)
-    power_control = os.path.dirname(this_dir)
-    candidates = [
-        os.path.join(client_base, "Cache"),
-        r"C:\SOFT\OptiscalerClient\Cache",
-        os.path.join(power_control, "OptiScalerCache"),
-        os.path.join(power_control, "OptiscalerClient", "Cache"),
-        os.path.join(power_control, "OptiScaler", "Cache"),
-    ]
-    result = []
-    seen = set()
-    for path in candidates:
-        key = os.path.normcase(os.path.abspath(path))
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(path)
-    return client_base, result
+    return client_base, [os.path.join(client_base, "Cache")] if os.path.isabs(appdata) else []
 
 # Fixed, tested release ceiling. No GitHub requests, nightly, future or FP8 caches.
 # A YMCC update changes this list; older locally supplied releases remain usable.
@@ -3188,9 +3168,21 @@ OPTI_FSR_412_RELEASE = "0.9.5"
 # A valid PE or a matching filename cannot identify the official shader build.
 OPTI_FSR_412_DX12_SR = "amd_fidelityfx_upscaler_dx12.dll"
 OPTI_FSR_412_DX12_SHA256 = "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace"
+OPTI_SDK_INT8 = "FSR_4.1.2.4555_SDK_INT8"
+OPTI_SDK_INT8_FILES = {
+    OPTI_FSR_412_DX12_SR: OPTI_FSR_412_DX12_SHA256,
+    "amd_fidelityfx_framegeneration_dx12.dll": "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6",
+    "amd_fidelityfx_loader_dx12.dll": "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb",
+    "amd_fidelityfx_denoiser_dx12.dll": "4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c",
+    "amd_fidelityfx_radiancecache_dx12.dll": "c87394ebf928e681cd66bea3a3a90e9ce43d0b8682fc8a404ba4512b38d88f50",
+}
+OPTI_PATCHER_PINS = {
+    "rolling": "8b0898b3bf9df26e2267d8ce32f8a6191271124944247c51013cdc0fe531bf00",
+    "0.42": "2a6e033aeda72d63281889480b2380da830530cf6e1e448e2056d451ade75f1b",
+    "0.41": "fb12735bfcc0d47f534f2206d57ec34129dc3d22b6405a1c2ef86745ab48b2eb",
+}
 OPTI_SUPPORTED_VERSIONS = {
     "OptiScaler": (OPTI_FSR_412_RELEASE, "0.9.5-pre4", "0.9.4"),
-    "OptiPatcher": ("0.41",),
 }
 
 
@@ -3299,6 +3291,65 @@ def _optiscaler_pick_component(cache_roots, section, validator):
                 continue
     return None, None, None
 
+
+def _opti_pinned_cache_file(path, digest):
+    try:
+        _opti_plain_path(path)
+        return _optiscaler_valid_dll(path) and _sha256(path) == digest
+    except (OSError, ValueError):
+        return False
+
+
+def _opti_sdk_int8_cache(root):
+    base = os.path.join(root, "Extras", OPTI_SDK_INT8)
+    files = {name: os.path.join(base, name) for name in OPTI_SDK_INT8_FILES}
+    return files if all(_opti_pinned_cache_file(path, OPTI_SDK_INT8_FILES[name])
+                        for name, path in files.items()) else {}
+
+
+def _opti_target_patcher(cfg, executable):
+    client = cfg.get("client_base")
+    roots = cfg.get("cache_roots") or []
+    if not client or not roots:
+        return None, None
+    try:
+        try:
+            settings, _ = _opti_json_snapshot(os.path.join(client, "config.json"))
+        except FileNotFoundError:
+            settings = {}
+        version = settings.get("DefaultOptiPatcherVersion") or "auto"
+        if not isinstance(version, str):
+            return None, None
+        version = version.strip().lower()
+        if version == "auto":
+            if not executable:
+                return None, None
+            rows, _ = _opti_json_snapshot(os.path.join(client, "games.json"), 16 << 20, list)
+            target = _canonical_game_dir(executable)
+            names = [row.get("Name") for row in rows if isinstance(row, dict)
+                     and isinstance(row.get("ExecutablePath"), str)
+                     and _canonical_game_dir(row["ExecutablePath"]) == target]
+            if len(names) != 1 or not isinstance(names[0], str) or not names[0].strip():
+                return None, None
+            entries, _ = _opti_json_snapshot(os.path.join(client, "compatibility_list_cache.json"))
+            key = names[0].strip().casefold()
+            matches = [row for row in entries.get("Entries", []) if isinstance(row, dict)
+                       and isinstance(row.get("GameName"), str) and row["GameName"].strip().casefold() == key]
+            if len(matches) != 1 or matches[0].get("OptiPatcherSupported") is not True:
+                return None, None
+            releases, _ = _opti_json_snapshot(os.path.join(client, "optipatcher_cache.json"))
+            latest = [row.get("Version") for row in releases.get("Releases", [])
+                      if isinstance(row, dict) and row.get("IsLatest") is True]
+            version = latest[0] if len(latest) == 1 and isinstance(latest[0], str) else ""
+        digest = OPTI_PATCHER_PINS.get(version)
+        if digest:
+            folder = os.path.join(roots[0], "OptiPatcher", version)
+            if _opti_pinned_cache_file(os.path.join(folder, "OptiPatcher.asi"), digest):
+                return folder, version
+    except (OSError, ValueError, TypeError):
+        pass
+    return None, None
+
 OPTI_BACKENDS = ("fsr", "xess")
 OPTI_BACKEND_LABELS = {"fsr": "FSR4", "xess": "XeSS"}
 
@@ -3395,9 +3446,6 @@ def _optiscaler_cfg():
         return True
 
     src_opti, opti_version, opti_root = _optiscaler_pick_component(cache_roots, "OptiScaler", valid_package)
-    src_patch, patch_version, patch_root = _optiscaler_pick_component(
-        cache_roots, "OptiPatcher", lambda p: _optiscaler_valid_dll(os.path.join(p, "OptiPatcher.asi")))
-
     runtime_files = {backend: _optiscaler_runtime_files(src_opti, names)
                      for backend, names in OPTI_RUNTIME_NAMES.items()}
     available = []
@@ -3412,15 +3460,13 @@ def _optiscaler_cfg():
         missing.append("OptiScaler.dll / OptiScaler.ini（支持 0.9.5、0.9.5-pre4、0.9.4）")
     elif opti_version != OPTI_SUPPORTED_VERSIONS["OptiScaler"][0]:
         warnings.append("正式版 0.9.5 缓存缺失或损坏，已回退到 " + opti_version + "；FSR 模式使用基础包 FSR3.1")
-    if not src_patch:
-        warnings.append("未找到 OptiPatcher 0.41，继续使用 OptiScaler 默认伪装；部分游戏需手动配置")
     if not available:
         missing.append("FSR 或 XeSS 运行库（请准备本地受支持缓存，不自动联网下载）")
     return {
         "client_base": client_base, "cache_roots": cache_roots,
-        "source_root": opti_root or patch_root,
-        "src_opti": src_opti, "src_patch": src_patch,
-        "opti_version": opti_version, "patch_version": patch_version,
+        "source_root": opti_root,
+        "src_opti": src_opti, "src_patch": None,
+        "opti_version": opti_version,
         "runtime_files": runtime_files, "available_backends": available,
         "missing": missing, "warnings": warnings, "inject": "dxgi.dll",
     }
@@ -3481,6 +3527,27 @@ def _optiscaler_plan(game_dir, cfg, backend="auto", analysis=None):
         add(os.path.join(cfg["src_patch"], "OptiPatcher.asi"),
             "plugins\\OptiPatcher.asi", "OptiPatcher")
     return list(by_rel.values())
+
+
+def _opti_target_components(cfg, backend, analysis, executable):
+    patch, patch_version = _opti_target_patcher(cfg, executable)
+    target = dict(cfg, src_patch=patch, patch_version=patch_version)
+    pins = {}
+    if patch:
+        pins[os.path.join(patch, "OptiPatcher.asi")] = OPTI_PATCHER_PINS[patch_version]
+    if backend == "fsr" and analysis.get("api") == "dx12" and cfg.get("opti_version") == OPTI_FSR_412_RELEASE:
+        extras = _opti_sdk_int8_cache(cfg["source_root"])
+        fsr = dict(cfg["runtime_files"]["fsr"])
+        # Only substitute known compatible slots, not the extra effect or loader DLLs.
+        selected = (OPTI_FSR_412_DX12_SR, "amd_fidelityfx_framegeneration_dx12.dll")
+        if extras and all(name in fsr and _sha256(fsr[name]) == OPTI_SDK_INT8_FILES[name] for name in selected):
+            for name in selected:
+                fsr[name] = extras[name]
+                pins[extras[name]] = OPTI_SDK_INT8_FILES[name]
+            target["runtime_files"] = dict(cfg["runtime_files"], fsr=fsr)
+            target["fsr_sdk_extras"] = OPTI_SDK_INT8
+    target["component_pins"] = pins
+    return target
 
 
 def _optiscaler_game_scan_root(game_dir):
@@ -4438,6 +4505,7 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
         return {"ok": False, "msgs": ["未找到可用的 FSR/XeSS 运行库"
                                        + ("，当前可用: " + available if available else "")
                                        + "；游戏文件未修改"]}
+    cfg = _opti_target_components(cfg, selected_backend, analysis, executable)
     slot = _opti_card_slot(game_dir, executable) if executable else None
     if executable and not slot:
         raise ValueError("未找到本次 EXE 的 OPT 游戏卡片，游戏文件未修改")
@@ -4476,6 +4544,7 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
         return {"ok": True, "dry": True, "count": len(plan),
                 "plan": [p["rel"] for p in plan],
                 "backend": selected_backend,
+                "components": {"fsr_sdk_extras": cfg.get("fsr_sdk_extras"), "patcher": cfg.get("patch_version")},
                 "analysis": analysis,
                 "source": cfg.get("source_root"),
                 "version": _optiscaler_source_version(cfg)}
@@ -4545,6 +4614,9 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
             source_sha256 = _sha256(p["src"])
             if not source_sha256:
                 raise RuntimeError("源文件不可读取: " + p["src"])
+            pin = cfg["component_pins"].get(p["src"])
+            if pin and source_sha256 != pin:
+                raise RuntimeError("可选组件在确认后发生变化: " + p["rel"])
             if (cfg.get("opti_version") == OPTI_FSR_412_RELEASE
                     and p["rel"].lower() == OPTI_FSR_412_DX12_SR
                     and source_sha256 != OPTI_FSR_412_DX12_SHA256):
@@ -4664,6 +4736,7 @@ def _optiscaler_install_locked(game_dir, cfg, dry, backend="auto", acknowledge_a
         warnings.append("检测到反作弊：已按本次风险确认部署 OPT，未执行绕过；不保证加载/插帧或联机安全，请自行使用已确认的离线方式启动。")
     return {"ok": True, "written": written, "anti_cheat": bool(analysis.get("anti_cheat")), "warnings": warnings, "backup": bdir,
             "backend": selected_backend, "analysis": analysis,
+            "components": {"fsr_sdk_extras": cfg.get("fsr_sdk_extras"), "patcher": cfg.get("patch_version")},
             "source": cfg.get("source_root"),
             "version": manifest["source_version"]}
 

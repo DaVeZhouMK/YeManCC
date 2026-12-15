@@ -73,8 +73,8 @@ remain required. No global option selects a prototype, contract-only run or
 smaller suite. The original 900-second global budget includes execution and
 archiving.
 
-The requested fresh outer evidence directory can be on D or below the configured
-Build root. It cannot be a repository, installed tree, UNC/reparse path, arbitrary
+The requested fresh outer evidence directory must be below core `Testing/YMCC/Evidence`
+or the configured `Build`, within `G:\YeManCC-Work`. It cannot be a repository, installed tree, UNC/reparse path, arbitrary
 other drive or reused directory. A nonce ownership receipt binds the new Build
 container to this exact outer directory and leaf. The actual producer case root
 is absent until the producer creates it itself.
@@ -83,7 +83,7 @@ The outer `result.json` retains all business fields and actual G load/source
 paths, adds `executionBridge`, and owns a separate `sourceHashes` list: original
 repository identities plus byte-identical copies under `producer-files/`.
 `producer-files/result.json` is the unchanged raw producer result. `bridge.json`
-records each actual G path, archived D path, hash and size; `build-owner.json`
+records each actual path, archived path, hash and size; `build-owner.json`
 records the actual execution owner. No assembly, MVID, manifest or path in the
 raw result is rewritten, and archived copies are never claimed as the loaded
 files. Original G execution outputs remain present. The generic audit checks

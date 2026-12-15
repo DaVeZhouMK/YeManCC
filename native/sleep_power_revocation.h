@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "sleep_power_state.h"
@@ -108,6 +109,12 @@ public:
                 return link;
             }catch(...){if(duplicate)CloseHandle(duplicate);return {};}
         }
+        // Identity for deduplication within this registry, never an IO permit.
+        // Revision zero is valid before the first revocation.
+        std::optional<std::uint64_t> activeRevision() const noexcept {
+            if(cancelled())return std::nullopt;
+            return revision_;
+        }
         bool cancelled() const noexcept {
             return !state_||!node_||state_->closed.load(std::memory_order_acquire)||
                 node_->revoked.load(std::memory_order_acquire)||
@@ -202,6 +209,10 @@ public:
         if(!powerObservationCurrent(read,captured)||result.cancelled()){result.reset();return {};}
         return result;
     }
+    // Delivery identity only. Never a substitute for checking live admission.
+    std::uint64_t revocationRevision() const noexcept {
+        return state_ ? state_->revision.load(std::memory_order_acquire) : 0;
+    }
     // Reject delayed work that was submitted before an existing revocation.
     std::uint64_t lastRevocationTick() const noexcept {
         return state_ ? state_->lastRevocationTick.load(std::memory_order_acquire) : 0;
@@ -213,8 +224,10 @@ public:
         auto previous=state->lastRevocationTick.load(std::memory_order_relaxed);
         while(previous<now&&!state->lastRevocationTick.compare_exchange_weak(
             previous,now,std::memory_order_release,std::memory_order_relaxed)) {}
-        state->revision.fetch_add(1,std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lock(state->mutex);
+        // Publish and traverse under the same lock used to link registrations.
+        // A new revision must not be linked into its own cancellation pass.
+        state->revision.fetch_add(1,std::memory_order_acq_rel);
         // Nodes and events stay owned through this short traversal. No Reader,
         // owner callback, allocation, device/Steam action or other lock here.
         for(auto* node=state->first;node;node=node->next)signal(*node);

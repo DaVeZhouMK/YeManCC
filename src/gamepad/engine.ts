@@ -6,8 +6,8 @@ import { EDIT_REPEAT_BASE_MS, editRepeatInterval, editRepeatRate, heldEditSteps 
 import { emitNativeEvent, isNativeRuntime } from '@/bridge/ipc';
 import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, feedbackOnGamepadFocusMove, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, isSharedPowerLifecycleAdmitted, isUiPowerReady, onSharedPowerLifecycle,
-  requestSharedPowerLifecycleReconcile, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, gamepadUiActionPowerCurrent, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, isSharedPowerLifecycleAdmitted, isUiPowerReady, onSharedPowerLifecycle,
+  requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 // gamepad/engine.ts — 手柄全量导航引擎（对齐 PLAN §五）
 //
 // Native Raw Input/XInput supplies page actions; this module maps those
@@ -91,8 +91,33 @@ let gpSettings: GamepadSettings = {
 // 快捷应用「模拟鼠标」开启时：屏蔽内页按键选择/功能（上下导航、A/X），
 // 保留 LR 切页、B 返回和 Y 编辑游戏；只消费统一准入后的鼠标状态。
 let mouseModeSuppress = false;
+let mouseModePowerKey: string | undefined;
+let pendingMouseMode: { on: boolean; scope: SharedPowerWriteScope } | undefined;
+function inputPowerScopeFloor(power: SharedPowerLifecycleSnapshot | null): SharedPowerWriteScope {
+  return [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
+}
+function reconcilePendingMouseMode(power: SharedPowerLifecycleSnapshot | null,
+    scope = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null): void {
+  if (pendingMouseMode) {
+    const pending = pendingMouseMode;
+    if (scope?.every((part, index) => part === pending.scope[index])) {
+      pendingMouseMode = undefined;
+      if (!power?.publicationAdmissionReused) {
+        mouseModeSuppress = pending.on;
+        mouseModePowerKey = sharedPowerOperationKey(power);
+      }
+    } else if (inputPowerScopeFloor(power).some((part, index) => part > pending.scope[index])) {
+      pendingMouseMode = undefined;
+    }
+  }
+}
 export function isMouseModeSuppressed(): boolean {
-  return mouseModeSuppress;
+  if (isNativeRuntime !== true) return mouseModeSuppress;
+  const power = getSharedPowerLifecycle();
+  const scope = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
+  reconcilePendingMouseMode(power, scope);
+  return mouseModeSuppress && mouseModePowerKey !== undefined && scope !== null &&
+    mouseModePowerKey === sharedPowerOperationKey(power);
 }
 let startUsedAsModifier = false; // Start 键是否在本轮按住中被用作快捷调节修饰键
 
@@ -173,6 +198,9 @@ let overlayPresentationSession = "";
 // here so visibility/recovery decisions do not fall back to the browser
 // Gamepad API (which is intentionally not an acquisition path in WebView2).
 let nativePadConnected = false;
+type NativePadPresence = { connected: boolean; scope: SharedPowerWriteScope; publication: number };
+let nativePadPresence: (NativePadPresence & { admissionRevision: number }) | null = null;
+let pendingNativePadPresence: NativePadPresence | null = null;
 // This is a native decision mirror, not a second gate. While true the
 // renderer only advances its browser snapshot and never dispatches actions;
 // YeManCC native has already forwarded the semantic action to the child.
@@ -261,8 +289,45 @@ type NativeUiAction =
   | 'slider-decrease' | 'slider-increase';
 
 // 是否有任意已连接手柄
+function padPresenceMatchesPower(receipt: NativePadPresence, power: SharedPowerLifecycleSnapshot | null): boolean {
+  const scope = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
+  return !!scope && scope.every((part, index) => part === receipt.scope[index]) &&
+    typeof power?.publicationRevision === 'number' && receipt.publication <= power.publicationRevision;
+}
+function applyPadConnection(connected: boolean): void {
+  nativePadConnected = connected;
+  if (connected) {
+    if (engineOpts && browserLoopAllowed()) ensureLoop(engineOpts);
+  } else if (!summonActive) {
+    gamepadConnected = false;
+    stopGamepadLoop();
+  }
+}
+function reconcileNativePadPresence(power: SharedPowerLifecycleSnapshot | null): void {
+  const receipt = pendingNativePadPresence;
+  if (!receipt) return;
+  if (inputPowerScopeFloor(power).some((part, index) => part > receipt.scope[index])) {
+    pendingNativePadPresence = null;
+    return;
+  }
+  applyCurrentPadReceipt(receipt, power);
+}
+function applyCurrentPadReceipt(receipt: NativePadPresence, power: SharedPowerLifecycleSnapshot | null): void {
+  if (!padPresenceMatchesPower(receipt, power)) return;
+  pendingNativePadPresence = null;
+  if (power?.publicationAdmissionReused) return;
+  const admissionRevision = power?.admissionRevision ?? 0;
+  if (receipt !== nativePadPresence || nativePadPresence.admissionRevision !== admissionRevision) {
+    nativePadPresence = { ...receipt, admissionRevision };
+  }
+  applyPadConnection(receipt.connected);
+}
 function hasConnectedPad(): boolean {
-  return nativePadConnected;
+  if (!isNativeRuntime) return nativePadConnected;
+  const power = getSharedPowerLifecycle();
+  return !!nativePadPresence?.connected && !power?.publicationAdmissionReused &&
+    nativePadPresence.admissionRevision === (power?.admissionRevision ?? 0) &&
+    padPresenceMatchesPower(nativePadPresence, power);
 }
 
 // Native owns the controller state in every visibility state. The renderer
@@ -293,14 +358,31 @@ if (typeof window !== 'undefined') {
   // renderer-side readiness mirror; it does not read the device or create a
   // second input loop.  It also provides the missing restart/stop signal for
   // the semantic UI loop after show/hide, reconnect and resume.
-  window.addEventListener('ipc:gamepad.state', ((e: CustomEvent<{ connected?: boolean }>) => {
-    nativePadConnected = e.detail?.connected === true;
-    if (nativePadConnected) {
-      if (engineOpts && browserLoopAllowed()) ensureLoop(engineOpts);
-    } else if (!summonActive) {
-      gamepadConnected = false;
-      stopGamepadLoop();
-    }
+  window.addEventListener('ipc:gamepad.state', ((e: CustomEvent<{
+    connected?: boolean; inputReceiptPowerScope?: unknown; inputReceiptPowerPublicationRevision?: unknown;
+  }>) => {
+    const connected = e.detail?.connected === true;
+    if (!isNativeRuntime) { applyPadConnection(connected); return; }
+    const wire = e.detail?.inputReceiptPowerScope;
+    const publication = e.detail?.inputReceiptPowerPublicationRevision;
+    if (!Array.isArray(wire) || wire.length !== 3 || wire[0] <= 0 ||
+        wire.some(part => !Number.isSafeInteger(part) || part < 0) ||
+        typeof publication !== 'number' || !Number.isSafeInteger(publication) || publication < 0) return;
+    const power = getSharedPowerLifecycle();
+    const floor = inputPowerScopeFloor(power);
+    const newest = pendingNativePadPresence ?? nativePadPresence;
+    const scope: SharedPowerWriteScope = newest && newest.scope.every((part, index) => part === wire[index])
+      ? newest.scope : [wire[0], wire[1], wire[2]];
+    if (scope.some((part, index) => part < floor[index] || (newest && part < newest.scope[index])) ||
+        (newest && publication < newest.publication)) return;
+    // Native coalesces unchanged snapshots. Hold one ahead-of-Ready receipt
+    // so a later power publication can settle it without a second pad event.
+    const newScope = scope.some((part, index) => part > floor[index]);
+    const requestReadback = newScope && !pendingNativePadPresence?.scope.every((part, index) => part === scope[index]);
+    pendingNativePadPresence = newest && newest.scope === scope && newest.connected === connected && newest.publication === publication
+      ? newest : { connected, scope, publication };
+    applyCurrentPadReceipt(pendingNativePadPresence, power);
+    if (requestReadback) requestSharedPowerLifecycleScopedReadback(scope);
   }) as EventListener);
   // 插入/切换手柄 → 立即重启循环
   window.addEventListener('native-pad-added', () => {
@@ -343,13 +425,17 @@ if (typeof window !== 'undefined') {
       if (action) traceNativeGamepadAction('entry-drop', action, uiSeq, prov, { entryGate: !engineOpts ? 'engine-not-ready' : 'test-mode' });
       return;
     }
-    nativeUiInputActive = true;
     // The native event can already be queued when blur/hidden/close advances
     // the renderer epoch. Capture the admission tuple at enqueue time and
     // re-check it at execution time so a stale semantic action cannot run
     // after ownership has been revoked.
+    const entryPower = getSharedPowerLifecycle();
+    if (isNativeRuntime === true && !gamepadUiActionPowerCurrent(prov, entryPower)) {
+      traceNativeGamepadAction('entry-drop', action, uiSeq, prov, { entryGate: 'power-scope-changed' });
+      return;
+    }
+    nativeUiInputActive = true;
     const admission = inputOwnerRuntime.semanticAction();
-    const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
     const feedbackPresentation = captureKeyFeedbackInputPresentation();
     publishOwnerTrace();
     if (traceable) traceNativeGamepadAction('entry-pass', action, uiSeq, prov, { admissionEpoch: admission.epoch });
@@ -383,7 +469,9 @@ if (typeof window !== 'undefined') {
         traceNativeGamepadAction('exec-drop', action, uiSeq, prov, { entryGate: 'engine-gone-at-exec' });
         return;
       }
-      if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== powerScope) {
+      const livePower = getSharedPowerLifecycle();
+      if (isNativeRuntime === true && (!gamepadUiActionPowerCurrent(prov, livePower) ||
+          (entryPower?.admissionRevision ?? 0) !== (livePower?.admissionRevision ?? 0))) {
         traceNativeGamepadAction('exec-drop', action, uiSeq, prov, { entryGate: 'power-scope-changed' });
         return;
       }
@@ -903,15 +991,19 @@ function moveGameRuleFocus(menu: HTMLElement, base: HTMLElement, dy: number): HT
   return controls[activeIndex + (dy > 0 ? 1 : -1)] || null;
 }
 
-function moveGameMenuFocus(menu: HTMLElement, base: HTMLElement, dy: number): HTMLElement | null {
+function moveGameMenuFocus(menu: HTMLElement, base: HTMLElement, dy: number,
+    candidates = focusables(), measurements?: SpatialMeasurements): HTMLElement | null {
   const currentRow = base.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow || '';
   const rows = [
     'controls',
     'custom-entry',
-    'rules-entry',
     'actions-1',
     'actions-2',
     'actions-3',
+    'resolution',
+    'brightness',
+    'volume',
+    'rules-entry',
     'footer',
   ];
   const rulesPanel = menu.querySelector<HTMLElement>('[data-gp-game-rules][data-gp-expanded="true"]');
@@ -924,25 +1016,36 @@ function moveGameMenuFocus(menu: HTMLElement, base: HTMLElement, dy: number): HT
   const index = rows.indexOf(currentRow);
   if (index < 0) return null;
 
+  const bx = measurements?.rect(base) ?? base.getBoundingClientRect();
+  const x = bx.left + bx.width / 2;
+  const byRow = new Map<string, HTMLElement[]>();
+  for (const el of candidates) {
+    if (!menu.contains(el)) continue;
+    const key = el.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow;
+    if (!key) continue;
+    const row = byRow.get(key);
+    if (row) row.push(el);
+    else byRow.set(key, [el]);
+  }
+
   // Follow the visible order, including the new profile/rules rows above FSR.
   for (let i = index + (dy > 0 ? 1 : -1); i >= 0 && i < rows.length; i += dy > 0 ? 1 : -1) {
 
     // FSR spans one row, then LS toggle/unbind and trainer/speed each form
     // a pair. Preserve the visible column across enabled action rows.
     const actionPair = currentRow.startsWith('actions-') && rows[i].startsWith('actions-');
-    const sameColumn = actionPair ? focusables().find((el) =>
-      menu.contains(el) && el.dataset.gpCol === base.dataset.gpCol &&
-      el.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow === rows[i],
-    ) : null;
-    const bx = base.getBoundingClientRect();
-    const x = bx.left + bx.width / 2;
-    const candidates = focusables().filter(el => menu.contains(el) &&
-      el.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow === rows[i]);
-    candidates.sort((a,b) => {
-      const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();
-      return Math.abs(ar.left+ar.width/2-x)-Math.abs(br.left+br.width/2-x);
-    });
-    const target = sameColumn || candidates[0] || gameMenuControlForRow(menu, rows[i]);
+    let nearest: HTMLElement | null = null;
+    let distance = Infinity;
+    for (const el of byRow.get(rows[i]) ?? []) {
+      if (actionPair && el.dataset.gpCol === base.dataset.gpCol) {
+        nearest = el;
+        break;
+      }
+      const rect = measurements?.rect(el) ?? el.getBoundingClientRect();
+      const delta = Math.abs(rect.left + rect.width / 2 - x);
+      if (delta < distance) { nearest = el; distance = delta; }
+    }
+    const target = nearest || gameMenuControlForRow(menu, rows[i]);
     if (target && target !== base) return target;
   }
   return null;
@@ -1095,7 +1198,9 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
     if (base.closest('[data-gp-game-rules-body]') &&
       ruleMarker !== 'current-blacklist' && ruleMarker !== 'current-whitelist') return;
     const currentGameRow = base.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow || '';
-    const target = moveGameMenuFocus(activeGameMenu, base, dy);
+    // A non-consuming inline edit can still change which buttons are enabled.
+    const menuCandidates = inlineEditor ? focusables(measurements) : navEls;
+    const target = moveGameMenuFocus(activeGameMenu, base, dy, menuCandidates, measurements);
     if (target) {
       try {
         moveTo(target);
@@ -1108,7 +1213,7 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
     // 停在当前行，禁止旧的全页空间算法把焦点穿到其它控件。
     if (currentGameRow) return;
   }
-  const br = base.getBoundingClientRect();
+  const br = measurements.rect(base);
   const bx = br.left + br.width / 2;
   const by = br.top + br.height / 2;
   let best: HTMLElement | null = null;
@@ -1116,7 +1221,7 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
   const boxes: FocusBox[] = navEls
     .filter((el) => el !== base)
     .map((el) => {
-      const r = el.getBoundingClientRect();
+      const r = measurements.rect(el);
       return { el, r, x: r.left + r.width / 2, y: r.top + r.height / 2 };
     });
 
@@ -1131,16 +1236,9 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
     };
     const nearestGameRow = (rowKey: string): HTMLElement | null => {
       if (!rowKey) return null;
-      const candidates = navEls.filter((el) => el !== base && gameRowKey(el) === rowKey);
-      if (!candidates.length) return null;
-      candidates.sort((a, b) => {
-        const ar = a.getBoundingClientRect();
-        const br = b.getBoundingClientRect();
-        const ax = ar.left + ar.width / 2;
-        const bx2 = br.left + br.width / 2;
-        return Math.abs(ax - bx) - Math.abs(bx2 - bx);
-      });
-      return candidates[0];
+      const candidates = boxes.filter(({ el }) => gameRowKey(el) === rowKey);
+      candidates.sort((a, b) => Math.abs(a.x - bx) - Math.abs(b.x - bx));
+      return candidates[0]?.el ?? null;
     };
     // 一级入口必须是“可直接聚焦”的目标。不要只依赖空间导航的候选数组：
     // Vue 在切换气泡/动画的中间帧可能会让入口暂时不在 navEls 中，导致
@@ -1175,10 +1273,10 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
       !customTarget.matches('[data-gp-ignore]') &&
       customTarget.getAttribute('aria-disabled') !== 'true';
     const insideRules = !!base.closest('[data-gp-game-rules-body]');
-    // 黑白名单位于专属配置下方；向上回到专属配置，不再按旧顺序跳转。
+    // The rules entry follows the last action. An expanded editor returns to its entry.
     if (dy < 0 && customTarget && customTargetAvailable &&
       (base === rulesEntry || insideRules)) {
-      best = customTarget;
+      best = insideRules ? rulesEntry : (nearestGameRow('volume') || nearestGameRow('brightness') || nearestGameRow('resolution') || nearestGameRow('actions-2') || customTarget);
     }
     // 专属配置现在位于控制行下方；跨区域向上返回顶部控制行。
     if (dy < 0 && (isInsideCustomPanel(base) || base === customEntry)) {
@@ -1186,22 +1284,28 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
     }
 
     // 顶部游戏菜单是固定的菜单序列，不让浮动布局/动画参与“下一个气泡”
-    // 的判断。专属配置与黑白名单分别是第二、第三排，快捷功能位于其后。
+    // 的判断。黑白名单紧靠页脚。
     if (!best && activeGameMenu) {
       const currentRow = gameRowKey(base);
       const targetRow = dy > 0
         ? ({
             controls: 'custom-entry',
-            'custom-entry': 'rules-entry',
-            'rules-entry': 'actions-1',
+            'custom-entry': 'actions-1',
+            'rules-entry': 'footer',
             'actions-1': 'actions-2',
-            'actions-2': 'footer',
+            'actions-2': 'resolution',
+            resolution: 'brightness',
+            brightness: 'volume',
+            volume: 'rules-entry',
           } as Record<string, string>)[currentRow]
         : ({
-            footer: 'actions-2',
+            footer: 'rules-entry',
             'actions-2': 'actions-1',
-            'actions-1': 'rules-entry',
-            'rules-entry': 'custom-entry',
+            'actions-1': 'custom-entry',
+            'rules-entry': 'volume',
+            volume: 'brightness',
+            brightness: 'resolution',
+            resolution: 'actions-2',
             'custom-entry': 'controls',
           } as Record<string, string>)[currentRow];
       best = directGameMenuTarget(targetRow) || nearestGameRow(targetRow);
@@ -1212,14 +1316,11 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
     const ROW_BAND = 28; // 同一行内 center-y 容差（px）
     type Cand = { el: HTMLElement; y: number; x: number; dyAbs: number };
     const cands: Cand[] = [];
-    for (const el of navEls) {
-      if (el === base) continue;
-      const r = el.getBoundingClientRect();
-      const ey = r.top + r.height / 2;
+    for (const { el, x, y: ey } of boxes) {
       const ddy = ey - by;
       if (dy > 0 && ddy <= 0) continue;
       if (dy < 0 && ddy >= 0) continue;
-      cands.push({ el, y: ey, x: r.left + r.width / 2, dyAbs: Math.abs(ddy) });
+      cands.push({ el, y: ey, x, dyAbs: Math.abs(ddy) });
     }
     if (cands.length === 0) {
       if (!best) return;
@@ -1252,14 +1353,10 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
       : null;
     const baseGameRowKey = baseGameRow?.dataset.gpGameRow || '';
     const sameRow = baseGameRowKey
-      ? navEls
+      ? boxes
         // Some rows mark the individual button (FSR), while others mark the
         // wrapping container (游戏加速). Compare row keys, never DOM identity.
-        .filter((el) => el !== base && el.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow === baseGameRowKey)
-        .map((el) => {
-          const r = el.getBoundingClientRect();
-          return { el, r, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-        })
+        .filter(({ el }) => el.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow === baseGameRowKey)
         .filter((box) => dx > 0 ? box.x > bx : box.x < bx)
       : boxes.filter((box) => {
         const distance = box.x - bx;
@@ -1601,7 +1698,7 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     return;
   }
   const gameMenuOpen = !!document.querySelector('[data-gp-game-quick-menu]');
-  if (mouseModeSuppress && !gameMenuOpen) return;
+  if (isMouseModeSuppressed() && !gameMenuOpen) return;
   if (action === 'debug') {
     handleGamepadStart(opts);
     return;
@@ -1767,7 +1864,7 @@ function tick(opts: GamepadEngineOptions) {
     // ── 模拟鼠标开启：屏蔽内页按键选择/功能 ──
     // LR、B、Y are deliberately handled outside this suppression boundary:
     // LR changes pages, B exits/backs out, and Y edits the current game rule.
-    if (mouseModeSuppress) {
+    if (isMouseModeSuppressed()) {
       const gameMenuOpen = !!document.querySelector('[data-gp-game-quick-menu]');
       if (gameMenuOpen) {
         if (pressed(0)) enqueueGamepadTaskDetached(() => activate(opts));
@@ -1933,6 +2030,11 @@ function watchGamepadWake(opts: GamepadEngineOptions): () => void {
     focusTimer = timer;
   };
   const stop = onSharedPowerLifecycle(state => {
+    if (engineOpts === opts) {
+      const power = getSharedPowerLifecycle();
+      reconcilePendingMouseMode(power);
+      if (isNativeRuntime) reconcileNativePadPresence(power);
+    }
     const scope = gamepadWakeScope(state);
     if (!scope || engineOpts !== opts) { cancelTimer(); return; }
     const current = () => engineOpts === opts && gamepadWakeScope(getSharedPowerLifecycle()) === scope;
@@ -1964,7 +2066,7 @@ function watchGamepadWake(opts: GamepadEngineOptions): () => void {
     } finally {
       restarting = previous;
     }
-  }, { observeSuspendSerial: true });
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
   // This compatibility event can ask for a read; it cannot reset input itself.
   const hint = (event: Event) => {
     const generation = (event as CustomEvent<{ generation?: number }>).detail?.generation;
@@ -1990,8 +2092,42 @@ export function startGamepad(opts: GamepadEngineOptions): () => void {
   prevButtons = [];
   prevAxes = [];
   mouseModeCleanup?.();
-  mouseModeCleanup = watchMouseModeState((state) => {
-    mouseModeSuppress = state?.on === true;
+  mouseModeCleanup = watchMouseModeState((state, readbackPermit) => {
+    if (isNativeRuntime !== true || state === null) {
+      mouseModeSuppress = state?.on === true;
+      mouseModePowerKey = undefined;
+      pendingMouseMode = undefined;
+      return;
+    }
+    if (readbackPermit) {
+      const power = getSharedPowerLifecycle();
+      if (state.stateKnown === true && !state.pending && isUiPowerReady(power) &&
+          readbackPermit.current() && readbackPermit.operationKey === sharedPowerOperationKey(power)) {
+        pendingMouseMode = undefined;
+        mouseModeSuppress = state.on;
+        mouseModePowerKey = readbackPermit.operationKey;
+      }
+      return;
+    }
+    const original = state.noticePowerScope;
+    if (!original) return;
+    const power = getSharedPowerLifecycle();
+    const floor = inputPowerScopeFloor(power);
+    if (original.some((part, index) => part < floor[index]) ||
+        pendingMouseMode?.scope.some((part, index) => part > original[index])) return;
+    const atFloor = original.every((part, index) => part === floor[index]);
+    if (atFloor && isUiPowerReady(power) && sharedPowerWriteScope(power)) {
+      pendingMouseMode = undefined;
+      if (power?.publicationAdmissionReused) return;
+      mouseModeSuppress = state.on;
+      mouseModePowerKey = sharedPowerOperationKey(power);
+      return;
+    }
+    // An early receipt can request readback. Only a matching Ready can use it.
+    if (atFloor && mouseModePowerKey?.startsWith(original.join(':') + ':')) return;
+    const alreadyPending = pendingMouseMode?.scope.every((part, index) => part === original[index]);
+    pendingMouseMode = { on: state.on, scope: original };
+    if (!atFloor && !alreadyPending) requestSharedPowerLifecycleScopedReadback(original);
   });
   // 仅检测到手柄时才启动 60fps 循环；无手柄保持停止，由连接/可见/唤醒事件拉起（省 CPU）
   if (hasConnectedPad() && browserLoopAllowed()) {
@@ -2010,6 +2146,9 @@ function stopGamepadLoop() {
 export function stopGamepad() {
   traceGamepadAdmission('engine-stop', '', { ownerTransitionSchema: 1, phase: 'before-call', transition: 'stop', trigger: 'engine-stop' });
   if (mouseModeCleanup) { mouseModeCleanup(); mouseModeCleanup = null; }
+  mouseModeSuppress = false;
+  mouseModePowerKey = undefined;
+  pendingMouseMode = undefined;
   gamepadWakeCleanup?.();
   gamepadWakeCleanup = null;
   gamepadSettingsCleanup?.();

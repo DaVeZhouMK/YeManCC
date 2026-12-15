@@ -1,9 +1,12 @@
 // Transactional optional routing tests. Synthetic acknowledgements, no app/game IO.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_ROUTING_OUT||path.join(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/global-followup-20261011/tests'));fs.mkdirSync(out,{recursive:true});
+import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
+import {withHudModule} from './fixtures/monitor_hud_module.mjs';
+const root=process.cwd();
+await withHudModule('carrier',process.env.YMCC_MONITOR_ROUTING_OUT,async({args,emitArtifact,loadModule})=>{
+assert(!args.length,'Unknown carrier fixture option');
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const b=await build({stdin:{contents:"export * from './src/bridge/monitorHudCarrierRouter.ts';export * from './src/bridge/monitorOutputCoordinator.ts';export * from './src/bridge/monitorHudModel.ts';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'esm',write:false});
-const file=path.join(out,'optional-carrier-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);const m=await import('file:///'+file.replaceAll('\\','/'));
+const m=await loadModule(b.outputFiles[0].contents);
 const prefs=m.normalizeMonitorOutput(),optional=m.normalizeMonitorOutput({ymccCarrier:'steam-preferred'}),cases=[];
 const check=(name,fn)=>{fn();cases.push(name)};
 function harness(options={}){
@@ -79,6 +82,7 @@ for(const failure of ['unconfirmed','throw']){
  offCases.push({name:'known-desktop-closes-before-held-Steam-ACK',ok:immediate.desktop==='hidden'&&!immediate.settled&&immediate.active===null&&!closed.confirmed&&h.router.state()==='unknown',immediate,closed});
  delete options.steamCloseGate;options.failSteamClose=true;const start=h.calls.length;const shown=await h.router.setVisible(true,prefs);offCases.push({name:'enable-still-blocked-by-unconfirmed-old-Steam',ok:!shown.confirmed&&!h.calls.slice(start).includes('desktop:true')&&!h.calls.slice(start).includes('steam:true')&&h.states.desktop==='hidden',calls:h.calls.slice(start),shown});
 }
-fs.writeFileSync(path.join(out,'CARRIER-OFF-BOUNDARIES.json'),JSON.stringify({ok:offCases.every(c=>c.ok),cases:offCases,scope:'Original public carrier-router sequence with synthetic ports; full host reachability of mixed state not claimed.'},null,2));
+emitArtifact('CARRIER-OFF-BOUNDARIES.json',JSON.stringify({ok:offCases.every(c=>c.ok),cases:offCases,scope:'Original public carrier-router sequence with synthetic ports; full host reachability of mixed state not claimed.'},null,2));
 for(const c of offCases)check('Carrier OFF boundary: '+c.name,()=>assert(c.ok,JSON.stringify(c)));
-const report={passed:cases.length,cases,scope:'Exact production optional router/coordinator/model using synthetic carrier ACKs; not installed Steam/desktop pixel acceptance. Default desktop behavior and sole telemetry layer retained.'};fs.writeFileSync(path.join(out,'OPTIONAL-STEAM-CARRIER-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+const report={passed:cases.length,cases,scope:'Exact production optional router/coordinator/model using synthetic carrier ACKs; not installed Steam/desktop pixel acceptance. Default desktop behavior and sole telemetry layer retained.'};emitArtifact('OPTIONAL-STEAM-CARRIER-SELFTEST.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+});

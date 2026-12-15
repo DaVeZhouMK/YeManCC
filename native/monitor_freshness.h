@@ -24,8 +24,10 @@ inline bool monitorProducerTimeRepresentable(unsigned long long seconds) {
 inline unsigned long long monitorProducerAgeMs(unsigned long long seconds, unsigned long long nowMs) {
     if (!monitorProducerTimeRepresentable(seconds)) return (std::numeric_limits<unsigned long long>::max)();
     const auto sourceMs = seconds * 1000ULL;
-    // Keep the existing clock-rollback contract; monotonic expiry still applies.
-    return nowMs > sourceMs ? nowMs - sourceMs : 0;
+    // Allow one second of clock skew. A future map must not mask a live
+    // alternate or keep the collector healthy while the producer is stalled.
+    if (sourceMs <= nowMs) return nowMs - sourceMs;
+    return sourceMs - nowMs <= 1000ULL ? 0ULL : (std::numeric_limits<unsigned long long>::max)();
 }
 
 struct MonitorFreshnessState {
@@ -95,14 +97,16 @@ inline bool monitorHwHealthyVerdict(bool readable, bool sharedOk, unsigned long 
 
 // 199：展示时间（top 载荷 ts）的**唯一入口**——输入必须是"完整有效性"的四个原始条件
 //（读成功 + 布局有效 + 生产者时间存在 + 数据够新），而不是分项 hwFresh：
-//   有效   ⇒ 用本次采集时间（now）
+//   有效   ⇒ 用 HW 生产者时间，不晚于本次采集时间
 //   否则   ⇒ 沿用最近一次确实有效的采集时间（lastFreshMs；0 = 从未有效过）
 // 这样"读取失败/pollTime=0/数据陈旧"都不会给旧或空的数值盖上当前时间。
 // 注意：198 的 monitorTopTimestampMs(bool dataValid,...) 已删除——只吃布尔"是否新鲜"的旧入口
 // 正是本项缺陷的来源，故不保留该形态，强制调用方走完整判定。
 inline long long monitorDisplayTimestampMs(bool readable, bool sharedOk, unsigned long long pollTime,
                                           bool fresh, long long nowMs, long long lastFreshMs) {
-    return monitorHwHealthyVerdict(readable, sharedOk, pollTime, fresh) ? nowMs : lastFreshMs;
+    if (!monitorHwHealthyVerdict(readable, sharedOk, pollTime, fresh)) return lastFreshMs;
+    const auto observed = static_cast<long long>(pollTime * 1000ULL);
+    return observed < nowMs ? observed : nowMs;
 }
 
 // 199：FPS 有效载荷是否允许产出（供控制的上游）的**唯一入口**：与展示/健康同一份完整有效性，
@@ -130,6 +134,15 @@ struct MonitorHeaderStamp {
     unsigned long long readingSize = 0;
     unsigned long long readingCount = 0;
 };
+
+// A declared sensor table must fit before the first reading. Preserve the
+// legacy header-only layout with no sensor entries.
+inline bool monitorSensorTableFits(const MonitorHeaderStamp& stamp) {
+    if (stamp.readingOffset < stamp.sensorOffset) return false;
+    if (stamp.sensorCount == 0) return true;
+    return stamp.sensorSize != 0 &&
+        stamp.sensorCount <= (stamp.readingOffset - stamp.sensorOffset) / stamp.sensorSize;
+}
 
 inline bool monitorHeaderStable(const MonitorHeaderStamp& a, const MonitorHeaderStamp& b) {
     return a.signature == b.signature && a.version == b.version && a.revision == b.revision &&

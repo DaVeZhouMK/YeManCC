@@ -21,6 +21,7 @@ SIGNATURES = [
     'static std::wstring domainLogPath(const char* domain) {',
     'static int domainLogStreamIndex(const char* domain) {',
     'static void flushDomainLogs(bool closeStreams) {',
+    'static void decorateDomainLogWriter(json& line) {',
     'static void appendDomainLog(const char* domain, const char* event, const json& detail) {',
 ]
 HANDLERS = ['logs.domainSetEnabled', 'logs.domainClear', 'logs.domainExport', 'fanLog.setEnabled']
@@ -31,17 +32,72 @@ PRELUDE = r"""
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
 #include <sstream>
+#include <semaphore>
 #include <string>
+#include <thread>
 #include <vector>
 #include "json.hpp"
 #include "log_frequency_policy.h"
+#include "log_snapshot_state.h"
+#include "gamepad_driver_setup.h"
+#include "hidhide_snapshot_target_log.h"
+#include "oem_key_catalog_log.h"
+#include "screen_touchpad_log_scope.h"
 #include "buffered_domain_log.h"
+#include "log_export_evidence.h"
+#include "sleep_fact_log_record.h"
+#include "input_host_diagnostic_dispatch.h"
+#include "diagnostic_log_maintenance.h"
+#include "oem_shortcut_trace.h"
 using json = nlohmann::json;
+static const std::string* inputHostCriticalDiagnosticReplayDomainPayload() noexcept;
+static const std::string* inputHostCriticalDiagnosticReplayTime() noexcept;
+static void inputHostDeferDomainDiagnostic(const char*,const char*,const json&) noexcept;
+static void inputHostDeferNativeDiagnostic(const char*,json,bool,bool=false) noexcept;
+static void monitorDetailGateChanged(bool){}
+static std::mutex g_domainLogGateWriteMx;
+static std::atomic<bool> g_exitRequested{false};
+static ymcc::oemShortcutTrace::Buffer g_oemShortcutTrace;
+struct PowerWriteAdmissionRejected { explicit PowerWriteAdmissionRejected(const char* = nullptr){} };
+static std::function<void()> onMaintenanceCheck;
+// The extracted writers take std::lock_guard<std::mutex>. Observe the same
+// mutex immediately before acquisition, only on the selected replay thread.
+struct FixtureWriterMutex {
+    std::mutex value;
+    inline static thread_local FixtureWriterMutex* target=nullptr;
+    inline static thread_local std::binary_semaphore* blocked=nullptr;
+    operator std::mutex&() {
+        if(this==target){
+            target=nullptr;
+            if(value.try_lock())value.unlock();
+            else blocked->release();
+        }
+        return value;
+    }
+    void lock(){value.lock();}
+    bool try_lock(){return value.try_lock();}
+    void unlock(){value.unlock();}
+};
+struct PowerPolicyWriteScope {
+    explicit PowerPolicyWriteScope(const json& args) {
+        if(args.at("powerScope")!=json::array({7,2,11}) || args.at("powerPublicationRevision")!=13)
+            throw PowerWriteAdmissionRejected{};
+    }
+    bool publicationCurrent() const {
+        if(onMaintenanceCheck)std::exchange(onMaintenanceCheck,{})();
+        return !g_exitRequested.load();
+    }
+};
+static json fixturePermit(json args){
+    args["powerScope"]=json::array({7,2,11});args["powerPublicationRevision"]=13;
+    return args;
+}
 static void flushTdpObservationLogs(bool = false) {}
 namespace fspath = std::filesystem;
 static std::wstring g_fixtureRoot, g_exportRoot;
@@ -49,8 +105,8 @@ static std::wstring yemancc_data_dir() { return g_fixtureRoot; }
 static std::wstring fan_host_state_dir() { return g_fixtureRoot; }
 static std::string W2U(const std::wstring& v) { return std::string(v.begin(), v.end()); }
 static unsigned long long kLogMaxBytes = 5ull * 1024 * 1024;
-static std::mutex g_domainLogMx;
-static ymcc::logging::BufferedDomainLog g_domainLogStreams[3];
+static FixtureWriterMutex g_domainLogMx;
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
 static std::atomic<bool> g_domainLogEnabled[2] = {false, false};
 static std::atomic<bool> g_sensorDetailLogging{false}, g_fanLogEnabled{false};
 static std::wstring g_fanLogFile;
@@ -59,7 +115,8 @@ static std::vector<std::string> g_domainLogGateTimeline;
 static bool g_domainLogGateKnown = false, g_domainLogGateLast = false;
 static json fixtureSettings = json::object(), baseRows = json::array();
 static unsigned settingsWrites = 0;
-static std::string nativeLifecycleTimestamp() { return "2000-01-01T00:00:00.000"; }
+static std::string fixtureTime="2000-01-01T00:00:00.000";
+static std::string nativeLifecycleTimestamp() { return fixtureTime; }
 static json ymSettingsSection(const char* name) { return fixtureSettings.value(name, json::object()); }
 static bool ymSettingsWriteSection(const char* name, json value) { ++settingsWrites; fixtureSettings[name] = std::move(value); return true; }
 static void appendNativeLifecycleLog(const char* event, json detail) { detail["event"] = event; baseRows.push_back(std::move(detail)); }
@@ -87,6 +144,8 @@ static std::vector<json> readRows(const fspath::path& path) {
     for(std::string line; std::getline(f,line);) if(!line.empty()) rows.push_back(json::parse(line));
     return rows;
 }
+// FOCUS_RESULT_FIXTURE
+// SWITCH_SETTLE_FIXTURE
 static void reset(const fspath::path& root, const wchar_t* name) {
     flushDomainLogs(true);
     g_fixtureRoot = (root/name).wstring(); fspath::create_directories(g_fixtureRoot);
@@ -99,10 +158,79 @@ static void reset(const fspath::path& root, const wchar_t* name) {
 static void flag(std::string_view content) {
     std::ofstream f(fspath::path(g_fixtureRoot)/L"fan-logging-enabled.flag", std::ios::binary); f.write(content.data(),content.size());
 }
+static void blockedRotation(const fspath::path& root,bool holdBackup) {
+    reset(root,holdBackup?L"held-backup":L"held-active");
+    const auto active=domainLogPath("gyro-sampling"), history=active+L".1";
+    constexpr unsigned long long limit=2ull*1024*1024;
+    const std::string seed=std::string(limit-1,'x')+'\n',old="{\"event\":\"previous-evidence\"}\n";
+    {std::ofstream f(active,std::ios::binary);f<<seed;}
+    {std::ofstream f(history,std::ios::binary);f<<old;}
+    const auto read=[](const std::wstring& path){
+        std::ifstream f(path,std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f),{});
+    };
+    HANDLE held=CreateFileW((holdBackup?history:active).c_str(),GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    check("rotation-fixture-file-held",held!=INVALID_HANDLE_VALUE);
+    if(held==INVALID_HANDLE_VALUE)return;
+    ymcc::logging::BufferedDomainLog stream;
+    const auto add=[&](const char* row,unsigned long long tick){
+        return stream.append(active,row,tick,true,limit,ymcc::logging::rotateLogHistory);
+    };
+    const bool wrote=add("first",100)&&add("held",1099);
+    const auto blocked=stream.evidenceSnapshot();
+    const auto prior=read(history);
+    const auto before=read(active);
+    CloseHandle(held);
+    check(holdBackup?"held-backup-preserves-both-files":"held-active-preserves-both-files",
+          wrote&&prior==old&&before==seed+"first\nheld\n");
+    check("blocked-rotation-records-one-reopen-and-waits-999ms",
+          blocked.rotation.attempts==1&&blocked.rotation.reopenedAtOrAboveLimit==1&&
+          blocked.failureObservations==1&&blocked.last.stage&&
+          std::string_view(blocked.last.stage)=="rotation-size-still-at-limit");
+    const bool resumed=add("recovered",1100);
+    const auto after=stream.evidenceSnapshot();
+    stream.close();
+    const auto beforeReceipt=ymcc::logexport::bufferedLogEvidence("gyro-motion-samples.log",blocked);
+    const auto afterReceipt=ymcc::logexport::bufferedLogEvidence("gyro-motion-samples.log",after);
+    std::ofstream evidence(fspath::path(g_fixtureRoot)/"rotation.json");
+    evidence<<json{{"blocked",beforeReceipt},{"recovered",afterReceipt},
+        {"oldBackupBytesAtBlock",prior.size()},{"expectedOldBackupBytes",old.size()},{"activeBytesAtBlock",before.size()}};
+    evidence.close();
+    const auto& outcome=afterReceipt.at("rotationCallsV1");
+    check("replacement-error-code-survives-next-success",evidence.good()&&outcome.at("replaced")==1&&
+          outcome.at("replaceErrors")==1&&outcome.at("sizeErrors")==0&&outcome.at("belowLimit")==0&&
+          outcome.at("lastError")==beforeReceipt.at("rotationCallsV1").at("lastError")&&
+          outcome.at("lastError").at("stage")=="replace"&&outcome.at("lastError").at("attemptTickMs")==100&&
+          outcome.at("lastError").at("code").is_number_unsigned());
+    check("rotation-recovery-at-1000ms-retains-exact-prefix",
+          resumed&&after.rotation.attempts==2&&after.rotation.reopenedBelowLimit==1&&
+          after.rotation.reopenedAtOrAboveLimit==1&&after.failureObservations==1&&
+          read(history)==before&&read(active)=="recovered\n");
+}
 int wmain(int argc, wchar_t** argv) {
     if(argc!=2)return 2;
     const fspath::path root(argv[1]);
+    checkFocusSubmitEvidence(root);
+    switchFixture::run(root);
+    blockedRotation(root,false);
+    blockedRotation(root,true);
+    {
+        const auto path=(root/L"rotation-wrapper.log").wstring();
+        const auto missing=ymcc::logging::rotateLogHistory(path,4);
+        {std::ofstream f(path,std::ios::binary);f<<"1234";}
+        {std::ofstream f(path+L".1",std::ios::binary);f<<"old";}
+        const auto belowLimit=ymcc::logging::rotateLogHistory(path,5);
+        check("rotation-query-error-and-below-limit-distinct",
+            missing.state==ymcc::logging::LogRotationResult::State::SizeError&&missing.code!=0&&
+            belowLimit.state==ymcc::logging::LogRotationResult::State::BelowLimit&&fspath::file_size(path+L".1")==3);
+        rotateOneLogFile(path,4);
+        check("unbuffered-wrapper-replaces-on-exact-threshold",!fspath::exists(path)&&fspath::file_size(path+L".1")==4);
+    }
     reset(root,L"fresh"); domainLogsLoadConfig();
+    check("unbound-set-clear-export-denied",domainSetHandler({{"domain","virtual"},{"enabled",true}})["ok"]==false &&
+          domainClearHandler({{"domain","virtual"}})["ok"]==false && domainExportHandler({{"domain","virtual"}})["ok"]==false &&
+          settingsWrites==0 && !g_domainLogEnabled[1]);
     check("fresh-no-config-all-high-frequency-gates-off", !g_domainLogEnabled[0] && !g_domainLogEnabled[1] && !g_sensorDetailLogging && !g_fanLogEnabled);
     check("fresh-no-config-no-cost-flag-no-settings-write", !fspath::exists(fspath::path(g_fixtureRoot)/L"input-host-cost-enabled.flag") && settingsWrites==0);
     for(int i=0;i<1000;++i) appendDomainLog("virtual","fixture-sample",{{"index",i}});
@@ -195,6 +323,42 @@ int wmain(int argc, wchar_t** argv) {
 }
 """
 
+def audit_focus_files(root, *, deferred=False):
+    """Use the actual two files without rewriting timestamps or envelopes."""
+    from io import BytesIO
+    from zipfile import ZipFile
+    from audit_focus_export_drain import activity_lanes
+
+    identity = json.loads((root / 'focus-writer.json').read_bytes())
+    operation = dict(schema=1, id=f"{identity['pid']}-100-1", writerPid=identity['pid'],
+                     writerProcessCreation100ns=identity['birth'], startedTickMs='100', ordinal='1',
+                     scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+    folder = root / ('focus-deferred' if deferred else 'focus-sinks')
+    files = {name: (folder / name).read_bytes()
+             for name in ('native-lifecycle.log', 'focus-trace.log' if deferred else 'focus-trace.log.1')}
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w') as archive:
+        archive.writestr('YeManCC-export-manifest.txt',
+                         f"processId={identity['pid']}\nexportOperation={json.dumps(operation)}\n")
+        for name, data in files.items():
+            archive.writestr(name, data)
+    with ZipFile(buffer) as archive:
+        summary = activity_lanes(archive)['exportWriterSubmitMirrorsV1']
+    valid = (summary['state'] == 'retained-scan' and summary['paired'] == (1 if deferred else 5) and
+             summary.get('nativeOnlyIds') == (2 if deferred else 1) and
+             summary.get('nativeOnlyProducerGateOff') == 1 and
+             summary.get('nativeOnlyProducerGateOn', 0) == int(deferred) and
+             summary.get('firstPair', {}).get('submitObservationV1') == (7 if deferred else 1))
+    if valid:
+        for lane in ('native', 'focus'):
+            ref = summary['firstPair'][lane]
+            start = ref['byteOffset']
+            data = files[ref['member']][start:start + ref['byteLength']]
+            valid &= hashlib.sha256(data).hexdigest() == ref['rawLineSha256']
+    return dict(passed=valid, syntheticManifest=True, summary=summary,
+                memberSha256={name: hashlib.sha256(data).hexdigest() for name, data in files.items()})
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', type=pathlib.Path,
@@ -207,14 +371,58 @@ def main() -> int:
     source = source_bytes.decode('utf-8-sig').replace('\r\n','\n')
     # Normal text-file newline normalization, not textual backslash replacement.
     source = source_bytes.decode('utf-8-sig').replace(chr(13)+chr(10),chr(10))
-    bound = {rel:(ROOT/rel).read_bytes() for rel in ['native/log_frequency_policy.h','native/buffered_domain_log.h','native/log_jsonl_boundary.h']}
+    bound = {rel:(ROOT/rel).read_bytes() for rel in ['native/log_frequency_policy.h','native/buffered_domain_log.h','native/log_jsonl_boundary.h',
+        'native/sleep_fact_log_record.h','native/input_host_diagnostic_dispatch.h','native/diagnostic_log_maintenance.h','native/oem_shortcut_trace.h',
+        'native/gamepad_driver_setup.h','native/hidhide_snapshot_target_log.h','native/oem_key_catalog_log.h','native/screen_touchpad_log_scope.h',
+        'native/log_export_evidence.h','native/log_snapshot_state.h','native/virtual_controller_ui_output_runtime.h','tools/fixtures/focus_submit_log.cpp.in',
+        'native/input_host_diagnostic_runtime.h','native/diagnostic_log_epoch.h','tools/audit_focus_export_drain.py','tools/ai_log_reader.py',
+        'tools/fixtures/switch_settle_log.cpp.in']}
     (run/'bound-main.cpp').write_bytes(source_bytes)
     for rel,content in bound.items():(run/('bound-'+pathlib.Path(rel).name)).write_bytes(content)
     functions = [extract(source,x) for x in SIGNATURES]
     handlers = {name:extract(source,'ipc_on("'+name+'", [](const json& a) -> json {') for name in HANDLERS}
     names={'logs.domainSetEnabled':'domainSet','logs.domainClear':'domainClear','logs.domainExport':'domainExport','fanLog.setEnabled':'fanSet'}
-    handler_code='\n'.join('static json '+names[name]+'(const json& a) '+code[code.index('{'):] for name,code in handlers.items())
-    cpp=run/'high-frequency-harness.cpp';cpp.write_text(PRELUDE+'\n\n'.join(functions)+'\n'+handler_code+'\n'+TESTS,encoding='utf-8')
+    handler_code='\n'.join('static json '+names[name]+'Handler(const json& a) '+code[code.index('{'):] for name,code in handlers.items())
+    handler_code+='\n'+'\n'.join(f'static json {name}(const json& args) {{ return {name}Handler(fixturePermit(args)); }}' for name in names.values())
+    focus=bound['native/virtual_controller_ui_output_runtime.h'].decode('utf-8-sig')
+    focus_code='\n'.join(extract(focus, sig)+';' for sig in (
+        'enum class FocusSubmitOutcome {', 'struct FocusSubmitIdentity {', 'static FocusSubmitOutcome focusIsolationClassifySubmission(',
+        'static const char* focusSubmitOutcomeName(', 'static void focusIsolationAttachSubmitEvidence(',
+        'static void focusIsolationNoteSubmitResult('))
+    sink_signatures=(
+        'static void writeLog(const std::string& level, const std::string& msg) {',
+        'static bool nativeCalibrationWaitIsStreaming(', 'static bool nativeLateHideOffIsStreaming(',
+        'static void mirrorLifecycleToDomains(const char* event, const json& detail) {',
+        'static bool nativeLifecycleEventIsBase(const char* event) {',
+        'static bool nativeLifecycleRecordIsStreaming(const char* event, const json& detail) {',
+        'static void appendNativeLifecyclePrepared(const char* event,const json& detail,bool baseEvent,const std::string* encoded) {',
+        'static void appendNativeLifecycleLog(const char* event, const json& observed) {',
+        'static void flushNativeLifecycleLogs(bool closeDetail) {')
+    sink_code='\n'.join(extract(source,sig) for sig in sink_signatures)
+    maintenance={'logs.deleteCurrent':('deleteCurrent','const json& args'), 'log.clear':('clearApp','const json&')}
+    maintenance_code={}
+    for name,(fn,parameters) in maintenance.items():
+        sig='ipc_on("'+name+'", []('+parameters+') -> json {'
+        body=extract(source,sig)
+        maintenance_code[sig]=body
+        sink_code+='\nstatic json '+fn+'('+parameters+') '+body[body.index('{'):]
+    focus_test=bound['tools/fixtures/focus_submit_log.cpp.in'].decode('utf-8-sig').replace(
+        '// FOCUS_RESULT_FUNCTIONS',focus_code).replace('// FOCUS_WRITERS',sink_code)
+    def switch_source(text):
+        parts=[extract(text,sig)+';' for sig in ('struct InputHostSwitchAudit {',
+            'static bool inputHostSwitchSettleLogFirst(', 'static json inputHostLastSwitchWaitEvidence(',
+            'static void inputHostSwitchSettleLogReset(',
+            'static bool inputHostSwitchAuditApplies(', 'static void inputHostSwitchAuditDequeued(',
+            'static void inputHostSwitchAuditNoteDefer(', 'static bool inputHostSwitchSettleApplies(',
+            'static void inputHostStampBuildSettle(')]
+        parts.insert(1,'static InputHostSwitchAudit g_switchAudit;')
+        branch=extract(text,'if (!reason.empty() && inputHostSwitchSettleApplies(reason) &&')
+        return '\n'.join(parts),branch
+    switch_parts,branch=switch_source(source)
+    switch_test=bound['tools/fixtures/switch_settle_log.cpp.in'].decode('utf-8-sig').replace(
+        '// SWITCH_FUNCTIONS',switch_parts).replace('// SWITCH_BRANCH',branch)
+    cpp=run/'high-frequency-harness.cpp';cpp.write_text(PRELUDE+'\n\n'.join(functions)+'\n'+handler_code+'\n'+
+        TESTS.replace('// FOCUS_RESULT_FIXTURE',focus_test).replace('// SWITCH_SETTLE_FIXTURE',switch_test),encoding='utf-8')
     vcvars=pathlib.Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
     if not vcvars.is_file():raise RuntimeError('Existing compiler unavailable; no installation attempted')
     exe=run/'high-frequency-harness.exe'
@@ -228,19 +436,32 @@ def main() -> int:
     (run/'result.json').write_text(result.stdout,encoding='utf-8')
     if result.stderr:(run/'stderr.log').write_text(result.stderr,encoding='utf-8')
     report=json.loads(result.stdout)
+    if not result.returncode and not report['failures']:
+        report['focusFileAudit']=audit_focus_files(run/'fixtures')
+        report['deferredFocusFileAudit']=audit_focus_files(run/'fixtures',deferred=True)
+        if not report['focusFileAudit']['passed'] or not report['deferredFocusFileAudit']['passed']:
+            report['failures']+=1
     current_bytes=source_path.read_bytes();current=current_bytes.decode('utf-8-sig').replace(chr(13)+chr(10),chr(10))
     signatures_stable=all(extract(current,x)==f for x,f in zip(SIGNATURES,functions))
     handlers_stable=all(extract(current,'ipc_on("'+name+'", [](const json& a) -> json {')==f for name,f in handlers.items())
     export_all=extract(source,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {')
     native_flush=extract(source,'static void flushNativeLifecycleLogs(bool closeDetail) {')
     default_checks={
+        'switch-settle-functions-stable':switch_source(current)==(switch_parts,branch),
+        'switch-wait-summary-ordinary-export':all('implementation.emplace("lastSwitchWaitV1",inputHostLastSwitchWaitEvidence())'
+            in extract(text,'ipc_on("logs.exportAll", [](const json& exportArgs) -> json {') for text in (source,current)),
+        'focus-native-sinks-stable':all(extract(source,sig)==extract(current,sig) for sig in sink_signatures),
+        'maintenance-handlers-stable':all(extract(current,sig)==body for sig,body in maintenance_code.items()),
+        'focus-result-both-local-frame-paths-bound':all(text.count('focusIsolationNoteSubmitResult(')==2 and
+            'focusPlan.neutralCleanup, hostFrame, false);' in text and 'focusPlan.neutralCleanup, hostFrame, true);' in text
+            for text in (source,current)),
         'native-domain-array-default-off':'g_domainLogEnabled[2] = { false, false }' in source,
         'frontend-detail-switch-default-off':'const detailLoggingEnabled = ref(false);' in (ROOT/'src/views/SettingsView.vue').read_text(encoding='utf-8-sig'),
         'off-check-before-path-or-json':functions[-1].index('!domainLogEnabled(domain)')<functions[-1].index('domainLogPath(') and functions[-1].index('!domainLogEnabled(domain)')<functions[-1].index('json line'),
         'writer-rechecks-gate-under-lock':functions[-1].index('std::lock_guard')<functions[-1].index('if (!domainLogEnabled(domain)) return;'),
         'export-all-flushes-before-collecting':export_all.index('flushNativeLifecycleLogs();')<export_all.index('std::vector<std::wstring> files'),
         'native-flush-includes-domain-flush':'flushDomainLogs(closeDetail);' in native_flush,
-        'clear-closes-domain-stream-before-remove':handlers['logs.domainClear'].index('.close();')<handlers['logs.domainClear'].index('fspath::remove(path,'),
+        'clear-closes-domain-stream-before-remove':handlers['logs.domainClear'].index('.close();')<handlers['logs.domainClear'].index('deleteCurrentDiagnosticLogFile('),
         'bound-log-functions-and-handlers-stable':signatures_stable and handlers_stable,
         'policy-and-buffer-headers-stable':all((ROOT/rel).read_bytes()==b for rel,b in bound.items()),
     }

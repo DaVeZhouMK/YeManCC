@@ -9,7 +9,7 @@ import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.v
 import { defaultRadialSettings } from '@/radial/model';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
 import { invoke, isNativeRuntime, on as onNative } from '@/bridge/ipc';
-import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 const settings=ref(defaultRadialSettings()),editorOpen=ref(false),recordOpen=ref(false),busy=ref(false),status=ref(''),holdDraft=ref(650),page=ref<HTMLElement|null>(null);
@@ -30,11 +30,16 @@ function open(event:MouseEvent,recorder:boolean){
 let alive=true,previewTicket=0;
 let stopTouchStatus:(()=>void)|undefined,stopStatusPower:(()=>void)|undefined,stopStatusVisibility:(()=>void)|undefined;
 type PresentationPermit=NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
-let touchFlight:{permit:PresentationPermit;revision:number;refreshQueued:boolean}|undefined;
+let touchFlight:{permit:PresentationPermit;revision:number;refreshQueued:boolean;transport:AbortController}|undefined;
 function statusVisible(){return alive&&pageActive&&isUiVisible();}
-function retireTouchStatus(){touchFlight=undefined;touchStatus.value='';}
+function retireTouchStatus(){
+  const retired=touchFlight;
+  touchFlight=undefined;
+  touchStatus.value='';
+  retired?.transport.abort();
+}
 const touchStatus=ref('');
-interface TouchSourceStatus {ok?:boolean;fullScreenRequested?:boolean;fullScreenInstalled?:boolean;rawObservedDevices?:number}
+interface TouchSourceStatus {ok?:boolean;reason?:string;fullScreenRequested?:boolean;fullScreenInstalled?:boolean;rawObservedDevices?:number}
 function showTouchStatus(source:TouchSourceStatus){
   if(!alive||!settings.value.fullScreenHold)return;
   if(source.fullScreenRequested===false)touchStatus.value='全屏长按正在准备…';
@@ -51,13 +56,18 @@ async function readTouchStatus(hint=false){
     touchFlight.refreshQueued ||= hint;
     return;
   }
-  const flight={permit,revision,refreshQueued:false};
+  const retired=touchFlight;
+  const flight={permit,revision,refreshQueued:false,transport:new AbortController()};
   touchFlight=flight;
+  retired?.transport.abort();
+  const current = () => touchFlight === flight && statusVisible() && permit.current() &&
+    revision === settings.value.revision && settings.value.fullScreenHold && !busy.value;
   try{
-    const source=await invoke<TouchSourceStatus>('radial.status',permit.wire);
-    if(touchFlight!==flight||!statusVisible()||!permit.current()||revision!==settings.value.revision||
-       !settings.value.fullScreenHold||busy.value||!source||source.ok===false)return;
-    showTouchStatus(source);
+    const source=await invoke<TouchSourceStatus>('radial.status',permit.wire,
+      {timeoutMs:2500,signal:flight.transport.signal});
+    if (!current() || !source || (source.ok === false && source.reason !== 'radial-power-transition')) return;
+    if (!await confirmSharedPowerPublication({ wire: permit.wire, current }, flight.transport.signal) || !current()) return;
+    if (source.ok !== false) showTouchStatus(source);
   }catch{}finally{
     if(touchFlight===flight){
       touchFlight=undefined;
@@ -66,13 +76,25 @@ async function readTouchStatus(hint=false){
   }
 }
 async function load(){retireTouchStatus();try{settings.value=await loadRadialSettings();holdDraft.value=settings.value.holdMs;void readTouchStatus();}catch(e){status.value=(e as Error).message;}}
-async function save(patch:Partial<typeof settings.value>){if(busy.value)return;busy.value=true;try{const result=await saveRadialSettings(settings.value.revision,{...settings.value,...patch});settings.value=result;status.value='已保存。';return result;}catch(e){status.value=(e as Error).message;await load();}finally{busy.value=false;retireTouchStatus();void readTouchStatus();}}
+async function save(patch:Partial<typeof settings.value>,permit:PresentationPermit|null){
+  if(busy.value)return;
+  if(isNativeRuntime&&!permit?.current()){status.value='电源尚未就绪，请重新操作。';return;}
+  const owner=presentation,current=()=>statusVisible()&&presentation===owner;
+  busy.value=true;
+  try{
+    const result=await saveRadialSettings(settings.value.revision,{...settings.value,...patch},permit??undefined);
+    if(!current()||permit&&!permit.current())return;
+    settings.value=result;status.value='已保存。';return result;
+  }catch(e){if(current()){status.value=(e as Error).message;await load();}}
+  finally{busy.value=false;retireTouchStatus();void readTouchStatus();}
+}
 function toggle(key:'enabled'|'monitorHold'|'feedback'|'fullScreenHold', event: MouseEvent){
   if (busy.value || !ownsControl(event.currentTarget)) return;
-  const next = !settings.value[key],owner=presentation;
+  const next = !settings.value[key],owner=presentation,permit=captureSharedPowerPublicationPermit();
   return feedbackOnSwitch(event,next,()=>settings.value[key],async(value,accepted)=>{
-    const saved=await save({[key]:value});
-    if(alive&&pageActive&&presentation===owner&&saved?.[key]===value)accepted();
+    if(!statusVisible()||presentation!==owner)return;
+    const saved=await save({[key]:value},permit);
+    if(statusVisible()&&presentation===owner&&(!permit||permit.current())&&saved?.[key]===value)accepted();
   });
 }
 async function applyHold(event:MouseEvent){
@@ -81,8 +103,9 @@ async function applyHold(event:MouseEvent){
   if(!ownsControl(event.currentTarget))return;
   const accepted=captureKeyFeedbackControlChange(event),owner=presentation;
   if(!accepted)return;
-  const saved=await save({holdMs:value});
-  if(alive&&pageActive&&presentation===owner&&saved?.holdMs===value)accepted('DefaultOk');
+  const permit=captureSharedPowerPublicationPermit();
+  const saved=await save({holdMs:value},permit);
+  if(statusVisible()&&presentation===owner&&(!permit||permit.current())&&saved?.holdMs===value)accepted('DefaultOk');
 }
 async function preview(event:MouseEvent){
   const target=event.currentTarget;
@@ -91,11 +114,14 @@ async function preview(event:MouseEvent){
   if(!isNativeRuntime){status.value='使用端可在主线测试窗口中呼出。';return;}
   const permit=captureSharedPowerPublicationPermit();
   if(!permit||permit.wire.powerPublicationRevision<=0){status.value='当前无法提交轮盘请求，请在唤醒后重试';return;}
-  try{
-    const result=await invoke<{ok:boolean;reason?:string}>('radial.request',{source:'settings',...permit.wire});
-    if(!result.ok)throw new Error(result.reason||'呼出失败');
-  }catch(e){
-    if(ticket===previewTicket&&owner===presentation&&alive&&ownsControl(target)&&permit.current())status.value=(e as Error).message;
+  const current = () => ticket === previewTicket && owner === presentation && alive && ownsControl(target) && permit.current();
+  try {
+    const result = await invoke<{ok:boolean;reason?:string}>('radial.request', {source:'settings', ...permit.wire});
+    if (!result.ok) throw new Error(result.reason || '呼出失败');
+  } catch (error) {
+    if (!current()) return;
+    const confirmed = await confirmSharedPowerPublication({wire: permit.wire, current}).catch(() => false);
+    if (confirmed && current()) status.value = error instanceof Error ? error.message : String(error);
   }
 }
 function closed(restoreFocus:boolean){

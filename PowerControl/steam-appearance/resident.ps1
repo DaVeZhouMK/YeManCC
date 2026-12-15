@@ -57,8 +57,18 @@ namespace Ymcc {
    return result;
   }
   public sealed class ThemeInputSnapshot {
-   public readonly string raw,hash;
-   internal ThemeInputSnapshot(string text,string digest){raw=text;hash=digest;}
+   private readonly byte[] bytes;
+   public readonly string hash;
+   internal ThemeInputSnapshot(byte[] input,string digest){bytes=input;hash=digest;}
+   // Unchanged projections need only the digest. Parse the captured bytes,
+   // never a second file read, when a caller actually requests text.
+   public string raw {
+    get {
+     using(var buffer=new MemoryStream(bytes,false))
+     using(var reader=new StreamReader(buffer,Encoding.UTF8,true))
+      return reader.ReadToEnd();
+    }
+   }
   }
   private static ThemeInputSnapshot ReadThemeInput(string path,HashAlgorithm sha) {
    using(var stream=File.OpenRead(path)) {
@@ -72,9 +82,7 @@ namespace Ymcc {
     }
     if(stream.ReadByte()!=-1)return null;
     string digest=BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-",String.Empty);
-    using(var buffer=new MemoryStream(bytes,false))
-    using(var reader=new StreamReader(buffer,Encoding.UTF8,true))
-     return new ThemeInputSnapshot(reader.ReadToEnd(),digest);
+    return new ThemeInputSnapshot(bytes,digest);
    }
   }
   // Callers still validate schema and selections, and independently re-read

@@ -16,7 +16,7 @@ def run(args,repo):
     baseline=args.baseline.read_bytes() if args.baseline else raw
     live=(repo/'native/main.cpp').read_bytes()
     patterns={
-        'read':rb'^static void gamepadReadStateUnlocked\(bool publishUi\) \{',
+        'read':rb'^static void gamepadReadStateUnlocked\(bool publishUi(?:, bool\* discoveryObserved = nullptr(?:,\s*bool statusAccessoryTick=false)?)?\) \{',
         'resolver':rb'^static ComPtr<ICoreWebView2> ipc_view_for_child\(int childId\) \{',
         'generated':rb'^static void ipc_broadcast_controller_snapshot_generated\(',
         'broadcast':rb'^static void ipc_broadcast_controller_snapshot\(',
@@ -27,6 +27,10 @@ def run(args,repo):
         'formatter':rb'^static json inputHostStartProtectionJson\(',
     }
     parts={name:extract(raw,pattern) for name,pattern in patterns.items()}
+    versioned=rb'^static void ipc_emit_versioned_gamepad_state\(json data, const json& output, std::uint64_t version\) \{'
+    versioned_emitter=extract(raw,versioned)
+    if versioned_emitter!=extract(live,versioned):
+        raise ValueError('Versioned gamepad emitter drift')
     for name,pattern in patterns.items():
         if name!='read':
             if parts[name]!=extract(baseline,pattern) or parts[name]!=extract(live,pattern):
@@ -62,6 +66,9 @@ static std::chrono::system_clock::time_point fixtureWallNow(){return std::chrono
     if observed.replace(wall,'',1).replace('UI_SYSTEM_WALL_NOW()','std::chrono::system_clock::now()',1)!=canonical:
         raise ValueError('Whole original status consumer port inverse failed')
     put('Canonical.observed.cpp',observed)
+    view_path=repo/'native/monitor_gamepad_state.h'
+    view=view_path.read_text(encoding='utf-8-sig')
+    put('PadView.inc',view[view.index('namespace ymcc::monitorgamepad {'):view.index('struct PadMark {')]+'}\n')
     ports_path=repo/'tools/fixtures/controller_snapshot_state_publication_ports.inc'
     template_path=repo/'tools/fixtures/controller_snapshot_state_publication.cpp'
     ports=ports_path.read_bytes().decode('utf-8');wide=parts['wide']+'\n'+parts['wide-overload']
@@ -72,19 +79,41 @@ static std::chrono::system_clock::time_point fixtureWallNow(){return std::chrono
     resolver='static ComPtr<ICoreWebView2> ipc_view_for_child(int childId) {'
     if emitter.count(resolver)!=1:raise ValueError('Resolver definition drift')
     emitter=emitter.replace(resolver,resolver+'\n    if(observing) resolutions.push_back(childId);',1)
+    # Without a historical source, compare against the original full JSON emitter.
+    reference=extract(baseline,patterns['read'])
+    if not args.baseline:
+        for current,original in [
+            ('const auto outputVersion = g_virtualOutputSnapshotVersion.value();', ''),
+            ('if (outputVersion) state["virtualOutput"] = nullptr;', ''),
+            ('else state["virtualOutput"] = virtualOutput;', 'state["virtualOutput"] = virtualOutput;'),
+            ('if (outputVersion) ipc_emit_versioned_gamepad_state(std::move(state), virtualOutput, outputVersion);', ''),
+            ('else ipc_emit_owned_gamepad_state(std::move(state));', 'ipc_emit_owned_gamepad_state(std::move(state));')]:
+            if reference.count(current)!=1:raise ValueError('Full-encoding reference drift: '+current)
+            reference=reference.replace(current,original)
     generated={}
-    for name,whole in [('baseline',extract(baseline,patterns['read'])),('candidate',parts['read']),('oldControl',extract(baseline,patterns['read']))]:
+    for name,whole in [('baseline',reference),('candidate',parts['read']),('oldControl',reference)]:
         anchor='    if (!publishUi || !g_view) return;'
         if whole.count(anchor)!=1:raise ValueError('UI publication boundary drift')
         tail=whole[whole.index(anchor):]
-        wrapper='static void publication(bool publishUi, bool live, const XINPUT_GAMEPAD& pad, const std::string& inputSource, const ymcc::VirtualOutputSourceWindow& statusSourceWindow, unsigned admittedMask) {\n'+tail
+        wrapper='static void publication(bool publishUi, bool live, const XINPUT_GAMEPAD& pad, const std::string& inputSource, const ymcc::VirtualOutputSourceWindow& statusSourceWindow, unsigned admittedMask) {\n'
+        wrapper+='''    const auto diagnosticReadTopology=statusSourceWindow.readTopologyGeneration;
+    const auto diagnosticReadIdentity=g_xinputSlotIdentityEpoch.load();
+    ymcc::sleeppower::SharedPowerV1 diagnosticReadSharedPower{};
+    diagnosticReadSharedPower.generation=statusSourceWindow.readPowerGeneration;
+    diagnosticReadSharedPower.publicationRevision=1;
+    const bool diagnosticReadPowerKnown=true, externalPriority=false, statusAccessoryTick=accessoryTick;
+'''+tail
+        if 'ipc_emit_versioned_gamepad_state(' in tail:
+            wrapper=(versioned_emitter if name=='candidate' else extract(baseline,versioned))+'\n'+wrapper
         generated[name]='namespace '+name+' {\n'+wire+'\n'+ports+'\n#ifndef UI_COST_REAL_WALL\n#define MultiByteToWideChar observedConvert\n#endif\n'+emitter+'\n#ifndef UI_COST_REAL_WALL\n#undef MultiByteToWideChar\n#endif\n'+wrapper+'\n}\n'
         put(name+'.inc',generated[name])
     control='state["connected"] = live;'
     if generated['candidate'].count(control)!=1:raise ValueError('Connected field mutation anchor drift')
     put('negative.inc',generated['candidate'].replace('namespace candidate {','namespace negative {',1).replace(control,'state["connected"] = false;',1))
     put('Probe.cpp',template_path.read_bytes())
-    put('SOURCE-BINDING.json',json.dumps(dict(source=pin(source),baseline=pin(args.baseline) if args.baseline else pin(source),generator=pin(repo/'tools/virtual_output_transition_status_selftest.mjs'),ports=pin(ports_path),template=pin(template_path),runner=pin(Path(__file__)),wholeOriginalStatusConsumerPortInverse=True,completePublicationAndEmitters=True,physicalReadExecuted=False,newPermanentIds=0),indent=2)+'\n')
+    put('SOURCE-BINDING.json',json.dumps(dict(source=pin(source),baseline=pin(args.baseline) if args.baseline else pin(source),
+        referenceMode='source' if args.baseline else 'full-encoding',padView=pin(view_path),overlayEnabled=False,
+        generator=pin(repo/'tools/virtual_output_transition_status_selftest.mjs'),ports=pin(ports_path),template=pin(template_path),runner=pin(Path(__file__)),wholeOriginalStatusConsumerPortInverse=True,completePublicationAndEmitters=True,physicalReadExecuted=False,newPermanentIds=0),indent=2)+'\n')
     if args.prepare_only:
         print(json.dumps(dict(run=str(out),preparedOnly=True,nativeExecuted=False)));return
     results=[]

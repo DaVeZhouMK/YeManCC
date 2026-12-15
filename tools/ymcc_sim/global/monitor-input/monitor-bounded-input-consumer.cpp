@@ -429,13 +429,28 @@ int wmain(int argc,wchar_t** argv){
     failedScreenConversion=nullptr;
     check("unavailable screen transform retires the admitted contact at every phase",!s->touchContact&&!s->drag.contact()&&!s->radialContact&&!IsWindowVisible(s->inputWindow),{{"type",type},{"message",failedPhase}});
    }
-   reset();s->drag.position.locked=true;++s->drag.position.revision;owner.refresh(s);check("explicit lock hides the interactive panel while display remains visible",!IsWindowVisible(s->inputWindow)&&IsWindowVisible(s->hwnd));
+   reset();s->crosshair=true;s->drag.position.locked=true;++s->drag.position.revision;owner.refresh(s);check("explicit lock hides the interactive panel while display remains visible",!IsWindowVisible(s->inputWindow)&&IsWindowVisible(s->hwnd));
    Carrier::inputEvent(s->inputWindow,{10,41,PT_TOUCH,screeninput::Phase::Down,30,25,false},s.get());check("late input cannot revive a hidden locked panel",!s->drag.contact());
    radial=true;owner.refresh(s);unsigned beforeSummons=summons;
+   // A locked crosshair must remain click-through even with the radial shortcut configured.
+   const POINT panelHit{s->panel.left+30,s->panel.top+25};
+   need(SetWindowPos(lower,HWND_NOTOPMOST,panelHit.x-10,panelHit.y-10,80,80,SWP_NOACTIVATE|SWP_SHOWWINDOW),"Panel hit target unavailable");
+   check("locked crosshair passes panel hits to the underlying window with radial hold enabled",
+         IsWindowVisible(s->hwnd)&&!IsWindowVisible(s->inputWindow)&&WindowFromPoint(panelHit)==lower);
+   pointer(WM_POINTERDOWN,42,PT_TOUCH,30,25,POINTER_FLAG_DOWN|POINTER_FLAG_INCONTACT,POINTER_CHANGE_NONE,700);
+   SendMessageW(s->hwnd,WM_TIMER,Carrier::holdTimer,0);
+   check("late hold cannot arm the locked crosshair panel",!s->radialContact&&!s->radialArmed);
+   pointer(WM_POINTERUP,42,PT_TOUCH,30,25,POINTER_FLAG_UP);
+   check("late release cannot summon through a locked crosshair",summons==beforeSummons&&GetCapture()!=s->inputWindow);
+   s->crosshair=false;owner.refresh(s);
+   check("disabling the crosshair restores only the configured locked panel shortcut",
+         s->drag.position.locked&&IsWindowVisible(s->inputWindow)&&WindowFromPoint(panelHit)==s->inputWindow);
    pointer(WM_POINTERDOWN,43,PT_TOUCH,30,25,POINTER_FLAG_DOWN|POINTER_FLAG_INCONTACT,POINTER_CHANGE_NONE,700);SendMessageW(s->hwnd,WM_TIMER,Carrier::holdTimer,0);
    check("configured radial hold only arms while held",s->radialContact&&summons==beforeSummons);pointer(WM_POINTERUP,43,PT_TOUCH,30,25,POINTER_FLAG_UP);
    check("configured radial hold summons once on matching release",summons==beforeSummons+1&&!s->radialContact&&s->drag.position.locked);
    SendMessageW(s->hwnd,WM_TIMER,Carrier::holdTimer,0);check("late radial timer cannot repeat the action",summons==beforeSummons+1);
+   s->crosshair=true;owner.refresh(s);
+   check("returning to the locked crosshair withdraws the shortcut surface",!IsWindowVisible(s->inputWindow)&&WindowFromPoint(panelHit)==lower);
    radial=false;reset();
    for(unsigned i=0;i<4;++i){mouse(WM_LBUTTONDOWN,MK_LBUTTON,30,25);
     if(i==0)owner.stopInteraction(s);if(i==1)ShowWindow(s->inputWindow,SW_HIDE);if(i==2)SendMessageW(s->inputWindow,WM_CANCELMODE,0,0);if(i==3){s->expires=wallNow()-1;owner.refresh(s);}

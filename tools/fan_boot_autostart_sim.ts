@@ -40,7 +40,8 @@ const signature = fnSource.split('\n');
 assert(signature[0].startsWith('function ensureFanAutoStart('),
   'the auto-start entry signature must stay on one line for the simulation to strip its TypeScript types');
 signature[0] = 'function ensureFanAutoStart(reason, generation = 0) {';
-fnSource = signature.join('\n').replace(/readSettingsSection<[^<>]*>/g, 'readSettingsSection');
+fnSource = signature.join('\n').replace(/readSettingsSection<[^<>]*>/g, 'readSettingsSection')
+  .replace('fanStartupPreferenceReader(current: () => boolean)', 'fanStartupPreferenceReader(current)');
 // The public wake event keeps its original request before the automatic
 // preference is read. Include that actual App owner, not a direct ensure call.
 const wakeStart = appSource.indexOf('function onFanResumeReady(');
@@ -59,7 +60,7 @@ const resumingStart = appSource.indexOf('function onPowerResuming(');
 const resumingEnd = appSource.indexOf('\nfunction onPowerResumeReady(', resumingStart);
 assert(resumingStart >= 0 && resumingEnd > resumingStart, 'APP_FAN_RESUMING_ENTRY_UNIQUE');
 const resumingLines = appSource.slice(resumingStart, resumingEnd).trimEnd().split('\n');
-resumingLines[0] = 'function onPowerResuming(e) {';
+resumingLines[0] = resumingLines[0].replace('e: Event', 'e').replace('): void {', ') {');
 const resumingSource = resumingLines.join('\n');
 const committedStart = appSource.indexOf('function requestFanCommittedResume(');
 const committedEnd = appSource.indexOf('\n// FAN-938 R4:', committedStart);
@@ -249,7 +250,9 @@ interface SimEnv {
   lifecycle: FanHostLifecycle;
   sharedPower?: SharedPowerLifecycleSnapshot;
   preference: boolean;
-  readPreference?: () => Promise<{ fanControl?: boolean }>;
+  readPreference?: (strict: boolean) => Promise<{ fanControl?: boolean }>;
+  readFailed?: boolean;
+  settingsGeneration?: number;
   autoApplyInputs: FanNode[][];
   autoStartInputs: Array<{ manualRecovery?: boolean; publishedWakeGeneration?: number; reason?: string } | undefined>;
   featureEnabled: boolean;
@@ -298,9 +301,12 @@ function buildOrchestrator(lifecycle: FanHostLifecycle, logs: string[]) {
     '  start: (options) => { env.autoStartInputs.push(options ? {...options} : undefined); return env.lifecycle.start(options); },',
     '  apply: (nodes, wakeGeneration) => { env.autoApplyInputs.push(nodes.map(n => ({...n}))); return env.lifecycle.apply(nodes, wakeGeneration); },',
     '};',
-    'const readSettingsSection = async () => env.readPreference ? env.readPreference() : ({ fanControl: env.preference });',
+    'const getSettingsGeneration = () => env.settingsGeneration ?? 1;',
+    'const getSettingsRecoveryState = () => env.readFailed ? {status:"runtime-fallback",reason:"read-failed"} : {status:"ready",reason:null};',
+    'const readSettingsSection = async (_, options) => env.readPreference ? env.readPreference(options?.retryTransientRead === true) : ({ fanControl: env.preference });',
     // No scene override: these cases consume the enabled/disabled startup preference.
     'const readBootModeFanIntent = async () => null;',
+    'const isFanFeatureRequested = () => env.featureEnabled === true;',
     'const getFanFeatureSettings = () => ({ featureEnabled: env.featureEnabled, preset: "balanced" });',
     'const getFanPresetCurve = () => env.curve.map((n) => ({ ...n }));',
     'const fanDiagnosticLog = (event, detail) => { env.logs.push(event + (detail ? " " + JSON.stringify(detail) : "")); };',
@@ -398,6 +404,98 @@ async function test(name: string, run: () => Promise<void>): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  for (const reason of ['boot', 'resume'] as const) {
+    for (const fault of ['cold-once', 'stale-on', 'stale-before-apply', 'settings-changed', 'other-error'] as const) {
+      await test(`AUTO-PREF ${reason} ${fault}`, async () => {
+        const adapter = new AutoOwnerHost(), launcher = new SimLauncher();
+        const lifecycle = newLifecycle(adapter, launcher, 500);
+        const {env, api} = buildOrchestrator(lifecycle, []);
+        if (reason === 'resume') {
+          lifecycle.setPowerGeneration(3);
+          lifecycle.observePowerBoundary('resume-ready', 3);
+          api.setLatestResumeGeneration(3);
+        }
+        let reads = 0, failed = 0;
+        env.readPreference = async strict => {
+          ++reads;
+          if (fault === 'other-error') throw new Error('not a settings fallback');
+          if (fault === 'settings-changed') {
+            env.settingsGeneration = 2;
+            return {fanControl: true};
+          }
+          env.readFailed = fault === 'stale-before-apply' ? !!env.autoStartInputs.length
+            : fault === 'stale-on' || reads === 1;
+          if (env.readFailed) {
+            ++failed;
+            if (strict) throw new Error('simulated transient settings fault');
+            return {fanControl: fault !== 'cold-once'};
+          }
+          return {fanControl: true};
+        };
+        await api.ensureFanAutoStart(reason, reason === 'resume' ? 3 : 0);
+        observations.push({reason, fault, reads, failed, starts:env.autoStartInputs.length, enables:adapter.enables});
+        const recover = fault === 'cold-once';
+        assert.equal(env.autoStartInputs.length, recover || fault === 'stale-before-apply' ? 1 : 0);
+        assert.equal(adapter.enables, recover ? 1 : 0);
+        assert.equal(env.autoApplyInputs.length, recover ? 1 : 0);
+        if (recover) assert.deepEqual(adapter.enabledNodeSets, [SAVED_CURVE]);
+        if (fault === 'stale-on' || fault === 'stale-before-apply') assert.equal(failed, 2);
+        if (fault === 'other-error' || fault === 'settings-changed') assert.equal(reads, 1);
+      });
+    }
+  }
+  for (const stage of ['start', 'apply'] as const) {
+    await test(`AUTO-PREF resume OFF during Native grant for ${stage}`, async () => {
+      const adapter = new AutoOwnerHost(), launcher = new SimLauncher();
+      let armed = false, flipped = false, on = true;
+      const lifecycle = newLifecycle(adapter, launcher, 500, 0, async () => {
+        if (armed) { on = false; flipped = true; }
+        return { phase:'ready', generation:3, hardwareWritesAllowed:true, inputReady:true,
+          resumeReady:true, hibernateAvailable:false };
+      });
+      const {env, api} = buildOrchestrator(lifecycle, []);
+      lifecycle.setPowerGeneration(3);
+      lifecycle.observePowerBoundary('resume-ready', 3);
+      api.setLatestResumeGeneration(3);
+      const start = lifecycle.start.bind(lifecycle);
+      lifecycle.start = async options => {
+        const gate = await start(options);
+        if (stage === 'apply') armed = true;
+        return gate;
+      };
+      env.readPreference = async () => {
+        if (stage === 'start') armed = true;
+        return {fanControl:on};
+      };
+      await api.ensureFanAutoStart('resume', 3);
+      observations.push({stage, flipped, starts:env.autoStartInputs.length, applies:env.autoApplyInputs.length});
+      assert.ok(flipped, 'power read was not reached');
+      assert.equal(env.autoStartInputs.length, stage === 'start' ? 0 : 1);
+      assert.equal(env.autoApplyInputs.length, 0);
+      assert.equal(adapter.enables, 0);
+    });
+  }
+  for (const reason of ['boot','resume'] as const) {
+    await test('AUTO-FEATURE disabled control skips Host preparation on ' + reason, async () => {
+      const adapter = new SimAdapter();
+      const launcher = new SimLauncher();
+      const lifecycle = newLifecycle(adapter, launcher);
+      const {env, api} = buildOrchestrator(lifecycle, []);
+      env.preference = true;
+      env.featureEnabled = false;
+      if (reason === 'resume') {
+        lifecycle.setPowerGeneration(3);
+        lifecycle.observePowerBoundary('resume-ready', 3);
+        api.setLatestResumeGeneration(3);
+      }
+      await api.ensureFanAutoStart(reason, reason === 'resume' ? 3 : 0);
+      observations.push({reason, disabledFeature:true, calls:[...adapter.calls], launcher:[...launcher.calls]});
+      assert.deepEqual(launcher.calls, []);
+      assert.deepEqual(adapter.calls, []);
+      assert.equal(env.autoStartInputs.length, 0);
+      assert.equal(lifecycle.hasControlIntent, false);
+    });
+  }
   // ── S1 默认关：开机边界零动作 ───────────────────────────────────────────────
   await test('S1 偏好关闭：开机边界零动作（不起 Host、不握手、不写）', async () => {
     const logs: string[] = [];
@@ -756,7 +854,8 @@ async function main(): Promise<void> {
       assert.ok(logs.some(log => log.includes('auto-start-applied') && log.includes('"reason":"' + reason + '"')));
       observations.push({ reason, shape, enabledOwners: adapter.enabledOwners, closedOwners: adapter.closedOwners, trace: adapter.trace });
     });
-  for (const reason of ['boot', 'resume'] as const) for (const phase of ['read-1', 'start', 'read-2'] as const) for (const action of ['disable', 'close', 'manual-curve'] as const)
+  const autoPhases = { boot: ['read-1', 'start', 'read-2'], resume: ['read-1', 'read-2', 'start', 'read-3'] } as const;
+  for (const reason of ['boot', 'resume'] as const) for (const phase of autoPhases[reason]) for (const action of ['disable', 'close', 'manual-curve'] as const)
     await test(`AUTO-OWNER ${reason} ${phase} yields to ${action}`, async () => {
       const adapter = new AutoOwnerHost(), launcher = new SimLauncher(), lifecycle = newLifecycle(adapter, launcher, 250);
       const startHost=launcher.start.bind(launcher);launcher.start=async()=>{if(adapter.closed){adapter.closed=false;adapter.opened=adapter.events=false;adapter.lease=null;adapter.stateName="AwaitingControl";adapter.powerState="On";}return startHost();};
@@ -775,7 +874,7 @@ async function main(): Promise<void> {
       else {assert.equal(lifecycle.hasControlIntent,false,'old auto-start revived explicit OFF/Close');assert.equal(adapter.enables,0,'old auto-start wrote after explicit OFF/Close');}
       lifecycle.stagePendingControlCurve(manualCurve);await lifecycle.start({manualRecovery:true,reason:'fixture-current-manual-retry'});await lifecycle.apply(manualCurve);assert.equal(adapter.enables,beforeRetry+1,'next current manual ON was blocked');
     });
-  for (const phase of ['read-1','read-2'] as const) await test(`AUTO-OWNER resume ${phase} retires before a newer ready generation`,async()=>{
+  for (const phase of ['read-1','read-2','read-3'] as const) await test(`AUTO-OWNER resume ${phase} retires before a newer ready generation`,async()=>{
     const adapter=new AutoOwnerHost(),launcher=new SimLauncher(),lifecycle=newLifecycle(adapter,launcher,250);const {env,api}=buildOrchestrator(lifecycle,[]);env.preference=true;
     lifecycle.setPowerGeneration(1);lifecycle.observePowerBoundary('suspending',1);lifecycle.observePowerBoundary('resuming',1);lifecycle.observePowerBoundary('resume-ready',1);await lifecycle.resume();api.setLatestResumeGeneration(1);
     let enter!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>{enter=r;}),held=new Promise<void>(r=>{release=r;});let reads=0;
@@ -793,7 +892,7 @@ async function main(): Promise<void> {
     assert.equal(env.autoApplyInputs.length,0,'queued automatic work rebound authority after user cancellation');assert.equal(adapter.enables,0);assert.equal(launcher.calls.filter(c=>c==='start').length,0,'canceled queued work launched a Host');
     const manualCurve=SAVED_CURVE.map(n=>({...n,dutyPercent:Math.min(100,n.dutyPercent+6)}));lifecycle.stagePendingControlCurve(manualCurve);await lifecycle.start({manualRecovery:true,reason:'fixture-manual-after-queued-cancel'});await lifecycle.apply(manualCurve);assert.equal(adapter.enables,1,'next manual ON blocked after retiring queued auto-start');
   });
-  if (process.env.YMCC_FAN_AUTO_CASE === 'DELIVERED-WAKE') await test('DELIVERED-WAKE OFF rejects a late same-wake auto-start and preserves explicit ON and next wake', async () => {
+  await test('DELIVERED-WAKE OFF rejects a late same-wake auto-start and preserves explicit ON and next wake', async () => {
     let hold=false,entered=false,release:(()=>void)|null=null;
     class HeldWakeHost extends AutoOwnerHost {
       override async getState(){const state=await super.getState();if(hold){hold=false;entered=true;await new Promise<void>(r=>release=r);}return state;}
@@ -815,7 +914,7 @@ async function main(): Promise<void> {
       observations.push({reason:'delivered-wake-cancellation',sameWakeOffPreserved:true,manualOn:true,nextWakeAutoOn:true,enables:adapter.enables,autoApplyCalls:env.autoApplyInputs.length,actualAppWakeEntry:true});
     } finally {(release as (()=>void)|null)?.();}
   });
-  if (process.env.YMCC_FAN_AUTO_CASE === 'WAKE-BOUNDARY') await test('WAKE-BOUNDARY OFF before first F5 keeps ownership until the next actual wake', async () => {
+  await test('WAKE-BOUNDARY OFF before first F5 keeps ownership until the next actual wake', async () => {
     const adapter=new AutoOwnerHost(),launcher=new SimLauncher(),lifecycle=newLifecycle(adapter,launcher,250,1);
     const {env,api}=buildOrchestrator(lifecycle,[]);env.preference=true;
     const flush=async()=>{for(let i=0;i<1000;i++)await Promise.resolve();await api.autoStartSettled();};
@@ -828,7 +927,7 @@ async function main(): Promise<void> {
     await lifecycle.disable();await begin(3);await ready(3);assert.equal(adapter.enables,before+2,'future actual wake automatic start blocked');
     observations.push({reason:'public-wake-cancellation',knownResumingBeforeOff:true,firstFanReadyAfterOff:true,manualOn:true,nextWakeAutoOn:true,enables:adapter.enables});
   });
-  if (process.env.YMCC_FAN_AUTO_CASE === 'PUBLIC-READY') await test('PUBLIC-READY automatic preference survives a missing Fan-only notification and preserves OFF', async () => {
+  await test('PUBLIC-READY automatic preference survives a missing Fan-only notification and preserves OFF', async () => {
     class PublicReadyReceiptHost extends AutoOwnerHost {
       private active: readonly FanNode[] | null = null;
       override snapshot(): FanState { const result=super.snapshot();return {...result,activeCurve:this.active,hardwareWrites:!!this.active,hardwareWritesEnabled:!!this.active,hardwareWritesObserved:!!this.active,lastControlWriteEvidence:'transported'}; }
@@ -851,7 +950,7 @@ async function main(): Promise<void> {
       await lifecycle.close();observations.push({reason:'public-ready-auto',variant,enables:adapter.enables,manualClicks:0,fanOnlyEventsBeforeFirstResult:0});
     }
   });
-  if (process.env.YMCC_FAN_AUTO_CASE === 'PUBLIC-READY') await test('PUBLIC-READY cannot manufacture current Fan readiness', async () => {
+  await test('PUBLIC-READY cannot manufacture current Fan readiness', async () => {
     const ready = { known: true, phase: 'ready', generation: 1, hardwareWritesAllowed: true,
       inputReady: true, resumeReady: true, hibernateAvailable: false, notificationPending: false } as const;
     for (const variant of ['pending', 'suspended', 'newer'] as const) {
@@ -885,7 +984,7 @@ async function main(): Promise<void> {
       } finally { await lifecycle.close(); }
     }
   });
-  if (process.env.YMCC_FAN_AUTO_CASE === 'FAN-PUBLIC-ERROR') await test('FAN-PUBLIC-ERROR a pre-admission exception retains only current bounded handoffs', async () => {
+  await test('FAN-PUBLIC-ERROR a pre-admission exception retains only current bounded handoffs', async () => {
     for (const variant of ['scoped-commit', 'public-ready', 'off', 'next-wake', 'already-admitted'] as const) {
       const adapter = new AutoOwnerHost();
       const pending = { phase: 'suspended', generation: 2, hardwareWritesAllowed: false,
@@ -936,7 +1035,7 @@ async function main(): Promise<void> {
       await lifecycle.close();
     }
   });
-  if (process.env.YMCC_FAN_AUTO_CASE === 'FAN-PUBLIC-RETRY') await test('FAN-PUBLIC-RETRY one newer public admission continues the refused physical wake', async () => {
+  await test('FAN-PUBLIC-RETRY one newer public admission continues the refused physical wake', async () => {
     for (const variant of ['public-before-denial', 'redelivery-before-denial', 'public-after-denial', 'off-before-public', 'new-fan-sleep', 'new-public-sleep', 'second-denial', 'serial-redelivery-commit', 'serial-redelivery-public-ready', 'serial-redelivery-off', 'unconfirmed-newer-hint', 'coalesced-suspend-serial'] as const) {
       const adapter = new AutoOwnerHost(), launcher = new SimLauncher();
       const pending = { phase: 'ready', generation: 2, hardwareWritesAllowed: false,
@@ -1039,7 +1138,7 @@ async function main(): Promise<void> {
       observations.push({ reason: 'fan-public-ready-continuation', variant, cancelled, continued: adapter.enables > initialWrites });
     }
   });
-  if (process.env.YMCC_FAN_AUTO_CASE === 'AUTO-GENERATION') await test('AUTO-GENERATION new wake does not inherit a retired preflight and old boot never adopts the new wake', async () => {
+  await test('AUTO-GENERATION new wake does not inherit a retired preflight and old boot never adopts the new wake', async () => {
     for (const reason of ['boot','resume'] as const) {
       const adapter=new AutoOwnerHost(),launcher=new SimLauncher(),lifecycle=newLifecycle(adapter,launcher,250,1);
       const {env,api}=buildOrchestrator(lifecycle,[]);env.preference=true;
@@ -1072,15 +1171,17 @@ async function main(): Promise<void> {
     observations.push({reason:'same-generation-serialized',enables:sameHost.enables});
 
   });
-  if (process.env.YMCC_FAN_AUTO_CASE === 'AUTO-COLD') await test('AUTO-COLD initial native synchronization preserves configured boot control', async () => {
+  await test('AUTO-COLD initial native synchronization preserves configured boot control', async () => {
     const adapter=new AutoOwnerHost(),launcher=new SimLauncher(),lifecycle=newLifecycle(adapter,launcher,250,1),{env,api}=buildOrchestrator(lifecycle,[]);env.preference=true;
     assert.equal(lifecycle.coordinatorSnapshot.powerGeneration,0,'begin at actual uninitialized frontend generation');
     await api.ensureFanAutoStart('boot');assert.equal(lifecycle.coordinatorSnapshot.powerGeneration,1,'ordinary native synchronization must occur');
     assert.equal(adapter.enables,1,'initial Native generation sync was mistaken for a later sleep transition');assert.deepEqual(adapter.enabledNodeSets,[SAVED_CURVE]);await lifecycle.close();
     observations.push({reason:'initial-native-generation',before:0,after:1,enables:adapter.enables});
   });
-  console.log(JSON.stringify({ok:cases.every(c=>c.ok),checks:cases.length,cases,observations,hardwareCalls:0,scope:'extracted production App fan auto-start function + real FanHostLifecycle/coordinator, inert settings/native/adapter/launcher; no App mount, Steam/device/OS sleep/CPU benchmark'}));
-  if(cases.some(c=>!c.ok))process.exitCode=1;
+  const ok = cases.length > 0 && cases.every(c => c.ok);
+  if (!cases.length) console.error('No fan auto-start case matched YMCC_FAN_AUTO_CASE');
+  console.log(JSON.stringify({ok,checks:cases.length,cases,observations,hardwareCalls:0,scope:'extracted production App fan auto-start function + real FanHostLifecycle/coordinator, inert settings/native/adapter/launcher; no App mount, Steam/device/OS sleep/CPU benchmark'}));
+  if (!ok) process.exitCode = 1;
 }
 
 main().catch((error) => {

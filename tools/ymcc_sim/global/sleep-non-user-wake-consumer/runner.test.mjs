@@ -3,6 +3,7 @@ import {inspectNonUserWakeOwnedJob,runNonUserWake} from './run.mjs';
 import path from 'node:path';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
 import {toolchainSpec,COMPILER_DIAGNOSTIC_ENVIRONMENT} from './adapter.mjs';
 test('original script,three original plus one reviewed replay and actual source helpers are explicit',()=>{const [a]=getSleepNonUserWakeConsumerAdapters();for(const p of['tools/sleep_non_user_wake_selftest.py','native/main.cpp','native/sleep_retry_budget.h','native/fan_physical_wake.h'])assert(a.evidenceInputs.includes(p));assert.deepEqual(a.evidenceInputs.filter(x=>x.startsWith('tools/fixtures/sleep_non_user_wake/')&&x.endsWith('.json')).sort(),["tools/fixtures/sleep_non_user_wake/amd_power_button_wake.json","tools/fixtures/sleep_non_user_wake/amd_usb4_failure.json","tools/fixtures/sleep_non_user_wake/g3e_usb4_delayed_entry.json","tools/fixtures/sleep_non_user_wake/intel_usb4_failure.json","tools/fixtures/sleep_non_user_wake/win5_mouse_entry_failure.json"]);assert(a.artifactInputs.length<640);});
 test('shared ownership and OS/compiler/Python boundaries are referenced from the frozen module',()=>{const files=inputFiles();for(const f of['scratch.mjs','boundary.h','sitecustomize.py','worker.mjs'])assert(files.includes('tools/ymcc_sim/global/sleep-native-recovery-consumer/'+f));const s=JSON.parse(fs.readFileSync(REPO+'/'+MODULE+'/spec.json','utf8'));assert.equal(s.ioReview.realSystemSleepFunctionActuallyExecuted,false);});
@@ -312,10 +313,9 @@ test('joined build reference context relocates owned scratch, retains drift and 
  }
  for(const malformed of [roleRows.slice(1),[...roleRows,roleRows[0]],roleRows.map((row,index)=>index===0?{...row,path:'../README.md'}:row),roleRows.map((row,index)=>index===0?{...row,path:MODULE+'/readme.md'}:row)])
   assert.throws(()=>joinedCompilationSourceIdentity(malformed),/^Error: NONUSER_BUILD_REFERENCE_(?:SOURCE_MEMBERSHIP|NONCOMPILATION_ROLE_MISSING)$/);
- const controlBase=path.resolve(REPO,'../../../Testing/YMCC/Workspace/SleepJoinedBuildReferenceControls');
- fs.mkdirSync(controlBase,{recursive:true});
- const controlRoot=fs.mkdtempSync(path.join(controlBase,'runner-context-'));
- t.diagnostic('Pure joined build reference controls retained at '+controlRoot);
+ const scratch=createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace');
+ const controlRoot=scratch.root;
+ t.after(()=>scratch.remove());
  const firstRoot=path.join(controlRoot,'owned-a'),secondRoot=path.join(controlRoot,'owned-b');
  const fixedTools=path.join(controlRoot,'fixed-tools');
  const environmentFor=root=>({
@@ -394,8 +394,10 @@ test('joined build reference context relocates owned scratch, retains drift and 
  fs.writeFileSync(path.join(reparseTarget,'result.json'),originalBytes,{flag:'wx'});
  const reparse=path.join(controlRoot,'authority-junction');
  fs.symlinkSync(reparseTarget,reparse,process.platform==='win32'?'junction':'dir');
- assert(fs.lstatSync(reparse).isSymbolicLink(),'Reparse control was not created');
- assert.throws(()=>pinJoinedBuildReference(path.join(reparse,'result.json')),refusal,'Reparse authority ancestor');
+ try{
+  assert(fs.lstatSync(reparse).isSymbolicLink(),'Reparse control was not created');
+  assert.throws(()=>pinJoinedBuildReference(path.join(reparse,'result.json')),refusal,'Reparse authority ancestor');
+ }finally{fs.unlinkSync(reparse);}
  const snapshot={sources:[],tool:{files:[]}};
  for(const [index,delta] of [{status:'FAIL'},{status:'UNKNOWN'},{status:'NOT_RUN'},
   {status:'BUILD_REFERENCE'},{status:'PASS',passed:false},{status:'PASS',prototypeOnly:true}].entries()){

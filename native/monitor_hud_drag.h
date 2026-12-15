@@ -16,6 +16,14 @@ inline std::uint64_t nextRevision(std::uint64_t previous,std::uint64_t now){
  const auto current=std::min(now,maxSafeRevision);
  return previous<maxSafeRevision?std::max(previous+1,current):current;
 }
+template<class Json>
+inline bool sameGesturePowerPublication(const Json& started,const Json& current){
+ const auto scope=started.find("powerScope"),liveScope=current.find("powerScope");
+ const auto revision=started.find("powerPublicationRevision"),liveRevision=current.find("powerPublicationRevision");
+ return scope!=started.end()&&liveScope!=current.end()&&scope->is_array()&&scope->size()==3&&*scope==*liveScope&&
+    revision!=started.end()&&liveRevision!=current.end()&&revision->is_number_integer()&&
+    liveRevision->is_number_integer()&&*revision>0&&*revision<=maxSafeRevision&&*revision==*liveRevision;
+}
 struct Position {double x=0,y=0;bool placed=false,locked=false;std::uint64_t revision=0;};
 inline bool samePlacement(const Position& a,const Position& b){
  return a.locked==b.locked&&a.placed==b.placed&&(!a.placed||(a.x==b.x&&a.y==b.y));

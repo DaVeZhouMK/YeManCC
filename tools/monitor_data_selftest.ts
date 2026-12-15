@@ -151,13 +151,84 @@ function fakeTimers(): {
 }
 
 const focusedFps = process.argv.includes('--hwinfo-fps');
+const focusedPower = process.argv.includes('--power-receipts');
 async function test(name: string, run: () => Promise<void>): Promise<void> {
   if (focusedFps && !name.startsWith('[HW FPS]')) return;
+  if (focusedPower && !name.startsWith('[Power receipt]')) return;
   await run();
   console.log(`PASS ${name}`);
 }
 
 async function main(): Promise<void> {
+  await test('[Power receipt] late monitor start ACK cannot confirm demand in the next Ready', async () => {
+    const deps = makeDeps({});
+    let power = { phase: 'ready' as const, generation: 1, suspendSerial: 0,
+      observedNotificationSequence: 0, publicationRevision: 1, hardwareWritesAllowed: true, known: true };
+    let onPower: (() => void) | undefined;
+    deps.mutationPower = {
+      current: () => power,
+      watch: listener => { onPower = listener; return () => { onPower = undefined; }; },
+    };
+    const finishes: Array<(value: unknown) => void> = [];
+    const invoke = deps.invoke;
+    deps.invoke = (cmd, args) => {
+      if (cmd !== 'monitor.start') return invoke(cmd, args);
+      deps.calls.push({ cmd, args: args as Record<string, unknown> });
+      return new Promise(resolve => finishes.push(resolve));
+    };
+    const hub = createMonitorDataHub(deps);
+    const release = hub.acquire('hud', { top: true, fps: false });
+    assert.equal(finishes.length, 1);
+    power = { ...power, suspendSerial: 1, observedNotificationSequence: 1, publicationRevision: 2 };
+    onPower?.();
+    finishes[0]({ ok: true });
+    await flush();
+    assert.equal(hub.applied().top, false, 'old start ACK confirmed the new Ready');
+    assert.equal(finishes.length, 2, 'current demand should get one fresh start');
+    assert.deepEqual(deps.calls.at(-1)?.args.powerScope, [1, 1, 1]);
+    finishes[1]({ ok: true });
+    await flush();
+    assert.equal(hub.applied().top, true);
+    release();
+    await flush();
+  });
+
+  await test('[Power receipt] stop while held and late stop ACK after Ready', async () => {
+    const deps = makeDeps({});
+    let power: ReturnType<NonNullable<MonitorHubDeps['mutationPower']>['current']> = {
+      phase: 'ready', generation: 1, suspendSerial: 0, observedNotificationSequence: 0,
+      publicationRevision: 1, hardwareWritesAllowed: true, known: true,
+    };
+    let onPower: (() => void) | undefined;
+    deps.mutationPower = {
+      current: () => power,
+      watch: listener => { onPower = listener; return () => { onPower = undefined; }; },
+    };
+    const finishes: Array<(value: unknown) => void> = [];
+    const invoke = deps.invoke;
+    deps.invoke = (cmd, args) => {
+      if (cmd !== 'monitor.stop') return invoke(cmd, args);
+      deps.calls.push({ cmd, args: args as Record<string, unknown> });
+      return new Promise(resolve => finishes.push(resolve));
+    };
+    const hub = createMonitorDataHub(deps);
+    const release = hub.acquire('hud', { top: true, fps: false });
+    await flush();
+    assert.equal(hub.applied().top, true);
+    power = { ...power, phase: 'suspended', hardwareWritesAllowed: false, suspendSerial: 1,
+      observedNotificationSequence: 1, publicationRevision: 2 };
+    onPower?.();
+    release();
+    assert.equal(finishes.length, 1, 'cleanup must be available while held');
+    power = { ...power, phase: 'ready', hardwareWritesAllowed: true, publicationRevision: 3 };
+    finishes[0]({ ok: true });
+    await flush();
+    assert.equal(hub.applied().top, true, 'retired stop ACK cannot settle the new Ready');
+    assert.equal(finishes.length, 2, 'the still-required cleanup should be submitted in the current scope');
+    finishes[1]({ ok: true });
+    await flush();
+    assert.equal(hub.applied().top, false);
+  });
   await test('snapshot 模式：解析/source/并发合并/takeover 仅一次', async () => {
     const deps = makeDeps({ snapshot: () => snap() });
     const hub = createMonitorDataHub(deps);
@@ -876,6 +947,20 @@ async function main(): Promise<void> {
     }
   });
 
+  await test('[HUD pulse] Compact idle publication clears readings and retires old samples', async () => {
+    const hub = createMonitorDataHub(makeDeps({}));
+    const measured = snap({ session: 44, relayEpoch: 2, generation: 10, seq: 3 });
+    assert.ok(hub.admitDisplayPublication(measured)?.top);
+
+    const idle = { schema: 1, available: false, session: 44, relayEpoch: 2, generation: 11, seq: 3 };
+    assert.equal(hub.admitDisplayPublication(idle), null);
+    assert.equal(hub.admitDisplayPublication(measured), undefined);
+
+    const resumed = { ...measured, generation: 12, seq: 4 };
+    assert.ok(hub.admitDisplayPublication(resumed)?.top);
+    assert.equal(hub.admitDisplayPublication(idle), undefined);
+  });
+
   await test('[HW FPS] HUD Presented and backend Displayed stay independent; old RTSS FPS is rejected', async () => {
     const displayed = { source: 'hwinfo-displayed', fps: 75, fps1: 40, pid: 4242, processCreated: '99', game: 'Hades', observedAt: NOW, validUntil: NOW + 6000, pollPeriodMs: 3000 };
     for (const [source, shown] of [['hwinfo-presented', 160], ['hwinfo-displayed', 75], ['rtss', 200]] as const) {
@@ -942,7 +1027,8 @@ async function main(): Promise<void> {
     assert.equal(displayedFramerateForControl({ ...view, top: { ...view.top!, displayedFramerate: null } }, NOW), null);
   });
 
-  console.log(focusedFps ? 'monitor-data HWiNFO FPS cases: PASS' : 'monitor-data selftest: ALL PASS');
+  console.log(focusedPower ? 'monitor-data power receipt cases: PASS' :
+    focusedFps ? 'monitor-data HWiNFO FPS cases: PASS' : 'monitor-data selftest: ALL PASS');
 }
 
 main().catch((err) => {

@@ -112,6 +112,14 @@ static void remoteProviderLifecycle(){
  reset();
  require(GetProcessHandleCount(authenticatedPeer,&handlesAfter)!=FALSE&&handlesAfter==handlesBefore,"all-source-events-held-processes-and-private-duplicates-returned");
 }
+#ifdef YMCC_TEST_FAN_WRITE_REJECTION
+static ymcc::sleeppower::remote::NativeScope* fanWriteRetireDuringRead=nullptr;
+static int __cdecl readFanWriteRetirementTestPower(ymcc::sleeppower::SharedPowerV1* output, std::uint32_t bytes){
+ const int result=readSharedSystemPower(output,bytes);
+ if(auto* scope=std::exchange(fanWriteRetireDuringRead,nullptr))scope->cancel();
+ return result;
+}
+#endif
 static void remoteProviderNativeAccessor(){
  using namespace ymcc::sleeppower::remote;
  ProcessHold peer;require(peer.bind(GetCurrentProcess()),"native-accessor-holds-real-authenticated-peer");
@@ -131,4 +139,65 @@ static void remoteProviderNativeAccessor(){
  require(provider.settle(peer.get(),receipt)&&provider.outstanding()==0,"actual-native-entry-retires-only-authenticated-resource-return");
  require(GetProcessHandleCount(peer.get(),&handlesAfter)!=FALSE&&handlesAfter==handlesBefore,"native-entry-returns-all-owned-kernel-handles");
  require(provider.changeEvent()==changeEvent,"settlement-keeps-the-original-provider-change-event");
+#ifdef YMCC_TEST_FAN_WRITE_REJECTION
+ fanWriteRejectionFacts.clear();
+ auto write=provider.capture(peer.get(),{32,1},Purpose::FanWrite,[](Purpose p){return p==Purpose::FanWrite;});
+ require(bool(write),"fan-write-diagnostic-captures-owned-scope");if(!write)return;
+ const auto incoming=write->binding().captured;
+ g_sharedPowerPublicationRevision.fetch_add(1);
+ require(provider.current(write->binding().scope,peer.get(),Purpose::FanWrite)&&fanWriteRejectionFacts.empty(),
+     "publication-only-advance-does-not-reject-or-log-fan-write");
+ g_sharedPowerSuspendSerial.fetch_add(1);
+ require(!provider.current(write->binding().scope,nullptr,Purpose::FanWrite)&&fanWriteRejectionFacts.empty(),
+     "foreign-peer-does-not-emit-owner-diagnostics");
+ require(!provider.current(write->binding().scope,peer.get(),Purpose::FanWrite)&&
+     !provider.current(write->binding().scope,peer.get(),Purpose::FanWrite)&&fanWriteRejectionFacts.size()==1,
+     "same-generation-suspend-edge-rejects-and-logs-once");
+ if(fanWriteRejectionFacts.size()==1){
+  const auto& fact=fanWriteRejectionFacts.front();
+  const auto& details=fact.at("details");
+  require(fact.at("event")=="fan-write-power-rejected"&&details.at("reason")=="observation-changed"&&
+      details.at("nativeRequest")=="00000000000000010000000000000020"&&
+      details.at("capturedPower").at("suspendSerial")==incoming.suspendSerial&&
+      details.at("observedPower").at("suspendSerial")==incoming.suspendSerial+1,
+      "journal-uses-the-exact-compared-snapshots-and-settlement-key-format");
+ }
+ require(provider.settle(peer.get(),returnedReceipt(write->binding())),"diagnostic-does-not-interfere-with-return");
+ fanWriteRejectionFacts.clear();
+ auto retired=provider.capture(peer.get(),{33,1},Purpose::FanWrite,[](Purpose p){return p==Purpose::FanWrite;});
+ require(bool(retired),"fan-write-retirement-captures-owned-scope");
+ if(!retired)return;
+ const auto captured=retired->binding().captured;
+ retired->cancel();
+ require(!retired->current(peer.get(),Purpose::FanWrite)&&
+     !retired->current(peer.get(),Purpose::FanWrite)&&fanWriteRejectionFacts.size()==1,
+     "already-retired-fan-write-logs-once");
+ if(fanWriteRejectionFacts.size()==1){
+  const auto& details=fanWriteRejectionFacts.front().at("details");
+  const auto& sample=details.at("sharedPowerAtRejectionLogRead");
+  require(details.at("reason")=="scope-not-live"&&details.at("observedPower").is_null()&&
+      sample.at("known")==true&&sample.at("generation")==captured.generation&&
+      sample.at("flags")==captured.flags&&sample.at("suspendSerial")==captured.suspendSerial,
+      "scope retirement can occur during unchanged public Ready and reports the separate diagnostic read");
+ }
+ require(provider.settle(peer.get(),returnedReceipt(retired->binding())),"locally-retired-write-keeps-resource-return");
+ fanWriteRejectionFacts.clear();
+ NativeProvider raceProvider(&readFanWriteRetirementTestPower,g_sharedPowerRevocations,32,&recordFanWritePowerRejection);
+ auto race=raceProvider.capture(peer.get(),{34,1},Purpose::FanWrite,[](Purpose p){return p==Purpose::FanWrite;});
+ require(bool(race),"fan-write-read-race-captures-owned-scope");
+ if(!race)return;
+ fanWriteRetireDuringRead=race.get();
+ const auto racePower=race->binding().captured;
+ require(!race->current(peer.get(),Purpose::FanWrite)&&!fanWriteRetireDuringRead&&fanWriteRejectionFacts.size()==1,
+     "retirement-during-first-read-still-denies-fan-write");
+ if(fanWriteRejectionFacts.size()==1){
+  const auto& details=fanWriteRejectionFacts.front().at("details");
+  const auto observed=details.value("observedPower",json{});
+  require(details.at("reason")=="scope-lost-after-observation"&&observed.is_object()&&
+      observed.at("suspendSerial")==racePower.suspendSerial&&
+      observed.at("publicationRevision")==racePower.publicationRevision&&
+      !details.contains("sharedPowerAtRejectionLogRead"),"retirement-keeps-the-coherent-first-read");
+ }
+ require(raceProvider.settle(peer.get(),returnedReceipt(race->binding())),"read-race-retains-owned-settlement");
+#endif
 }

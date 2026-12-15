@@ -66,13 +66,16 @@ function extract(text) {
     sections.push({name, startLine: text.slice(0, match.index).split('\n').length,
       endLine: text.slice(0, match.index).split('\n').length, sha256: sha256(match[0]), code: match[0]});
   }
+  between('shortcut-slider-state', 'struct ShortcutSliderHold {', 'static WORD g_uiShoulderPending = 0;');
   between('ui-state-and-session', 'static WORD g_uiShoulderPending = 0;', 'static void writeLog(const std::string& level, const std::string& msg);');
   between('native-ui-eligibility', 'static bool gamepadUiInputEligible() {', '// Output/visibility ownership is separate from navigation admission.');
   between('native-ui-action-types', 'struct UiActionSharedHidSample {', 'static void keyFeedbackSetSoundEnabled(');
-  between('native-ui-consumer', 'static void gamepadEmitUiAction(const char* action, bool repeat = false, ULONGLONG heldMs = 0,' +
-    (text.includes('\r\n') ? '\r\n' : '\n') + '                               const UiActionSharedHidSample& sample = {},', 'static uint64_t gamepadShortcutRecordingMask(');
+  between('native-ui-consumer', 'static void gamepadEmitUiAction(const char* action,', 'static uint64_t gamepadShortcutRecordingMask(');
+  between('native-ui-wire', 'static void ipc_emit_gamepad_ui_action(json data, const ymcc::sleeppower::SharedPowerV1& power) {',
+    'static bool sharedPowerFanRecoveryRevoked(');
   between('native-ui-reset', '\n    g_uiShoulderPending = 0;', '    if (g_gpHoldTimerOn && g_hwnd) {');
-  between('ui-edit-ipc-consumer', '        if (req.value("event", std::string{}) == "gamepad.fan-node-edit") {', '        const auto generation = fromChild ? 0 : g_webviewGeneration.load(');
+  between('ui-ipc-event-name', '        const auto eventField = req.find("event");', '        using KeyFeedbackEvent=');
+  between('ui-edit-ipc-consumer', '        if (eventName == "gamepad.fan-node-edit") {', '        const auto generation = fromChild ? 0 : g_webviewGeneration.load(');
   return sections;
 }
 const sections = extract(source);
@@ -90,8 +93,9 @@ const preamble = String.raw`
 #include <vector>
 #include "json.hpp"
 #include "touch_haptic_dispatch.h"
-#include "sleep_power_state.h"
+#include "presentation_power_scope.h"
 #include "gamepad_ui_gate_evidence.h"
+#include "library_key_feedback.h"
 using json = nlohmann::json;
 using WORD = std::uint16_t;
 using BYTE = std::uint8_t;
@@ -124,7 +128,8 @@ static bool focusMainWindowIsForeground() { return foreground; }
 static bool radialHasInputOwner() { return radialOwner; }
 static bool customSteamLibraryInputSuppressed() { return childSuppressed; }
 static bool customSteamLibraryChildForeground() { return childForeground; }
-static bool customSteamLibrarySendSemanticAction(const char* action, bool) {
+static bool captureCustomSteamLibraryActionPower(ymcc::libraryfeedback::SemanticRequest&) { return true; }
+static bool customSteamLibrarySendSemanticAction(const char* action, ymcc::libraryfeedback::SemanticRequest, bool) {
     childEvents.push_back({{"action", action}, {"at", virtualNow}}); return true;
 }
 // This cadence suite does not own a game overlay, haptics or power publication.
@@ -145,8 +150,23 @@ static std::uint32_t GetCurrentProcessId() { return 4242; }
 static void appendNativeLifecycleLog(const char* event, const json& payload) {
     lifecycle.push_back({{"event", event}, {"data", payload}, {"at", virtualNow}});
 }
-static void ipc_emit(const char* event, const json& payload) {
-    events.push_back({{"event", event}, {"data", payload}, {"at", virtualNow}});
+static ymcc::sleeppower::SharedPowerV1 uiPower=[] {
+    ymcc::sleeppower::SharedPowerV1 value;
+    value.generation=1;value.flags=ymcc::sleeppower::kKnown;value.publicationRevision=1;
+    return value;
+}();
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t){*out=uiPower;return 1;}
+static bool revokeDuringWire=false;
+static std::atomic<bool> g_exitRequested{false};
+static bool g_view=true;
+struct FixtureChild {bool view=true;};
+static std::vector<std::pair<int,FixtureChild*>> g_children;
+struct UiCostIpcScope {explicit UiCostIpcScope(const char*){}};
+static void logGamepadMainTargetUnavailable(const json&){}
+static bool ipc_post_json(int,const json& message,const std::string&,std::optional<std::wstring>*,const std::function<bool()>& current) {
+    if(revokeDuringWire){revokeDuringWire=false;++uiPower.observedNotificationSequence;}
+    if(!current())return false;
+    auto evidence=message;evidence["at"]=virtualNow;events.push_back(std::move(evidence));return true;
 }
 `;
 
@@ -183,7 +203,7 @@ static void tick(ULONGLONG now, WORD buttons = 0, SHORT lx = 0, SHORT ly = 0, BY
     const auto before = events.size();
     // The caller's previous-button snapshot is advanced only after the actual
     // consumer returns, as in gamepadEval. No consumer state is reset here.
-    gamepadProcessUiInput(buttons, now, {});
+    gamepadProcessUiInput(buttons, now, {0,0,uiPower});
     g_prevW = buttons;
     unsigned navEvents = 0, triggerEvents = 0;
     for (auto index = before; index < events.size(); ++index) {
@@ -401,6 +421,24 @@ static std::vector<TestCase> testCases() {
         tick(11001); tick(11002, XINPUT_GAMEPAD_B); count(2); event(1, "back", false, 0);
         tick(11003); tick(11004, XINPUT_GAMEPAD_Y); count(3); event(2, "edit-game", false, 0);
     }});
+    tests.push_back({"presentation-power-guards", [] {
+        const UiActionSharedHidSample original{0,0,uiPower};
+        ++uiPower.publicationRevision;
+        gamepadEmitUiAction("confirm",false,0,original);count(1);
+        const auto& provenance=events.at(0).at("data").at("provenance");
+        check(provenance.at("inputPowerScope")==json::array({1,0,0}),"original input scope");
+        check(provenance.at("inputPowerPublicationRevision")==1,"original publication revision");
+        revokeDuringWire=true;
+        gamepadEmitUiAction("confirm",false,0,original);count(1);
+        check(!revokeDuringWire,"wire preparation ran before scope was revoked");
+        gamepadEmitUiAction("confirm",false,0,original);count(1);
+        const auto shoulder=XINPUT_GAMEPAD_LEFT_SHOULDER;
+        tick(10000,shoulder);count(1);
+        ++uiPower.suspendSerial;
+        tick(10100,shoulder);count(1);
+        tick(10101);tick(10102,shoulder);tick(10202,shoulder);count(2);
+        check(events.back().at("data").at("action")=="page-prev","fresh shoulder emits after boundary");
+    }});
     tests.push_back({"emitter-guards-and-sequence", [] {
         gamepadEmitUiAction(nullptr); gamepadEmitUiAction(""); count(0);
         radialOwner = true; gamepadEmitUiAction("nav-right", true, 777); count(0);
@@ -414,8 +452,8 @@ static std::vector<TestCase> testCases() {
         check(lifecycle.size() == 2 && lifecycle.back().at("event") == "gamepad-ui-input-dropped" &&
               lifecycle.back().at("data").at("repeat") == true, "repeat refusal is logged with detail enabled");
         g_domainLogEnabled[1] = false;
-        foreground = true; gamepadEmitUiAction("nav-right", true, 777); count(1); event(0, "nav-right", true, 777);
-        gamepadEmitUiAction("confirm"); count(2); event(1, "confirm", false, 0);
+        foreground = true; gamepadEmitUiAction("nav-right", true, 777, {0,0,uiPower}); count(1); event(0, "nav-right", true, 777);
+        gamepadEmitUiAction("confirm", false, 0, {0,0,uiPower}); count(2); event(1, "confirm", false, 0);
     }});
     tests.push_back({"child-owner-never-duplicates-parent-ipc", [] {
         childSuppressed = true; childForeground = false;
@@ -436,6 +474,20 @@ static std::vector<TestCase> testCases() {
         for (ULONGLONG held = 0; held <= 2500; ++held)
             check(gamepadUiEditRepeatInterval(held) == expectedEditInterval(held), "exact cadence formula " + std::to_string(held));
         check(gamepadUiEditRepeatInterval(~ULONGLONG{0}) == 25, "64-bit hold clamps before multiplication");
+    }});
+    tests.push_back({"shortcut-slider-repeat-and-reversal", [] {
+        check(shortcutSliderRepeatInterval(0) == 79, "shortcut starts at the FPS repeat rate");
+        check(shortcutSliderRepeatInterval(2000) == 36, "shortcut reaches the FPS fast repeat rate");
+        ShortcutSliderHold hold;
+        check(hold.step(1, 1000), "press advances once");
+        check(!hold.step(1, 1078), "no early repeat");
+        check(hold.step(1, 1079), "repeat at the base interval");
+        check(hold.step(-1, 1080), "reversal immediately takes one step");
+        check(!hold.step(-1, 1081), "reversal restarts the cadence");
+        check(!hold.step(0, 1082), "release does not emit");
+        check(hold.step(-1, 1083), "new press after release");
+        check(hold.step(-1, 5000), "stalled sample takes only one step");
+        check(!hold.step(-1, 5000), "no catch-up burst");
     }});
     for (const std::string profile : {"fan", "slider"}) {
         for (const auto& [button, direction] : directions) {
@@ -714,7 +766,7 @@ int main(int argc, char** argv) {
 `;
 
 function fixture(mutation) {
-  const code = sections.filter(section => !['ui-edit-ipc-consumer', 'native-ui-reset'].includes(section.name)).map(section => {
+  const code = sections.filter(section => !['ui-ipc-event-name', 'ui-edit-ipc-consumer', 'native-ui-reset'].includes(section.name)).map(section => {
     let text = section.code;
     if (mutation) text = mutation(section.name, text);
     return `\n#line ${section.startLine} "native/main.cpp"\n${text}\n`;
@@ -722,7 +774,7 @@ function fixture(mutation) {
   return preamble + code + '\n#line 1 "native-ui-reset-fixture"\nstatic void resetUiFixture() {\n' +
     sectionCode('native-ui-reset') + '\n}\n#line 1 "ui-edit-ipc-fixture"\n' +
     'static void dispatchUiEditFixture(const json& req, bool fromChild = false) {\n' +
-    sectionCode('ui-edit-ipc-consumer') + '\n}\n#line 1 "native-repeat-tests"\n' + cases;
+    sectionCode('ui-ipc-event-name') + sectionCode('ui-edit-ipc-consumer') + '\n}\n#line 1 "native-repeat-tests"\n' + cases;
 }
 
 function build(name, text) {
@@ -772,7 +824,7 @@ function run() {
     testSha256: sha256(fs.readFileSync(fileURLToPath(import.meta.url))),
     startedAt: new Date().toISOString(),
     buildInputs: ['deps/json/json.hpp', 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs',
-      'native/touch_haptic_dispatch.h', 'native/sleep_power_state.h', 'native/gamepad_ui_gate_evidence.h'].map(relative => ({
+      'native/touch_haptic_dispatch.h', 'native/sleep_power_state.h', 'native/sleep_power_observation.h', 'native/presentation_power_scope.h', 'native/gamepad_ui_gate_evidence.h'].map(relative => ({
       path: path.join(root, relative), sha256: sha256(fs.readFileSync(path.join(root, relative))),
     })),
     sections: sections.map(({code, ...section}) => section),
@@ -801,9 +853,9 @@ function run() {
     {name: 'missing-repeat-metadata', testCase: 'nav-right', section: 'native-ui-consumer',
       from: ', {"repeat", repeat}, {"heldMs", heldMs}', to: ''},
     {name: 'lost-trigger-held-age', testCase: 'trigger-right', section: 'native-ui-consumer',
-      from: 'now - uiTriggerHoldStarted);', to: '0);'},
+      from: 'now - uiTriggerHoldStarted, sample);', to: '0, sample);'},
     {name: 'fan-rate-fixed-55ms', testCase: 'fan-accelerated-nav-right', section: 'ui-state-and-session',
-      from: '(GP_UI_EDIT_REPEAT_START_MS - GP_UI_EDIT_REPEAT_MIN_MS) / GP_UI_EDIT_REPEAT_RAMP_MS;', to: '0;'},
+      from: '(base - (std::min)(base, GP_UI_EDIT_REPEAT_MIN_MS)) / GP_UI_EDIT_REPEAT_RAMP_MS;', to: '0;'},
     {name: 'ignored-slider-rate', testCase: 'slider-rate-70', section: 'ui-state-and-session',
       from: '(interval * 100 + rate - 1) / rate;', to: 'interval;'},
   ];

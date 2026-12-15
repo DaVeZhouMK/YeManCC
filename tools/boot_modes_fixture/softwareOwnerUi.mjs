@@ -1,6 +1,33 @@
 import assert from 'node:assert/strict';
 const APP_NAME='Four-mode software owner',APP_PATH='C:/fixture/software-owner.exe';
 
+async function checkAudioDraft({page,mode,focus,command,read,reopened}){
+ const before=read();
+ const press=async button=>{await focus(page,button);await command(page,'confirm');};
+ const audio=page.locator('[data-boot-module="audioOptimization"]'),toggle=audio.getByRole('switch');
+ const checked=()=>toggle.getAttribute('aria-checked');
+ const scope=name=>press(audio.getByRole('button',{name,exact:true}));
+ assert.equal(await checked(),'false');
+ assert.equal(await toggle.isDisabled(),mode!=='global');
+ if(mode!=='global'){
+  await scope('模式单独设置');
+  if(!reopened){
+   assert.equal(await checked(),'false');
+   await press(toggle);
+   assert.equal(await checked(),'true');
+   await press(page.getByRole('button',{name:'收回',exact:true}));
+   await page.locator('.boot-workbench').waitFor({state:'hidden'});
+   await press(page.getByRole('button',{name:'继续编辑',exact:true}));
+   await page.locator('.boot-workbench').waitFor();
+  }
+  assert.equal(await page.locator('[data-preview-mode][aria-pressed="true"]').getAttribute('data-preview-mode'),mode);
+  assert.equal(await checked(),'true','independent audio ON was lost');
+  await scope('跟随全局');
+  assert.equal(await checked(),'false');assert(await toggle.isDisabled());
+ }
+ assert.deepEqual(read(),before,'draft-only audio actions wrote settings');
+}
+
 async function addLibraryWithoutConsent({page,article,focus,command,read,name:appName,path:appPath}){
  const before=read(),inputBefore=structuredClone(before.input),templatesBefore=structuredClone(before.extensions?.bootModes);
  const manage=article.getByRole('button',{name:'管理全局快捷应用',exact:true});assert.equal(await manage.isEnabled(),true);
@@ -20,6 +47,7 @@ export async function editSoftwareOwner({page,mode,focus,command,read,ids}){
  const article=page.locator('[data-boot-module="softwareLaunch"]');
  const baseline=await page.evaluate(()=>structuredClone(window.__bootFileDocument));
  const durableBefore=read(),inputBefore=structuredClone(durableBefore.input),templatesBefore=structuredClone(durableBefore.extensions?.bootModes);
+ await checkAudioDraft({page,mode,focus,command,read,reopened:false});
  if(mode!=='global'){
   const own=article.getByRole('button',{name:'模式单独设置',exact:true});
   if(await own.getAttribute('aria-pressed')!=='true'){await focus(page,own);await command(page,'confirm');}
@@ -30,7 +58,7 @@ export async function editSoftwareOwner({page,mode,focus,command,read,ids}){
  assert.equal(library.quickApps.apps.filter(row=>row.path===APP_PATH).length,1);
  const timing=page.locator('[data-field="softwareLaunch.timing"] button');await focus(page,timing);await command(page,'confirm');
  await page.locator('[role="listbox"]').waitFor();
- const positions=await page.getByRole('option').evaluateAll(nodes=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()==='仅手动')}));
+ const positions=await page.locator('[role="listbox"]').getByRole('option').evaluateAll(nodes=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()==='仅手动')}));
  assert(positions.current>=0&&positions.target>=0,'manual timing must be reachable');
  for(let n=0;n<Math.abs(positions.target-positions.current);n++)await command(page,positions.target>positions.current?'nav-down':'nav-up');
  await command(page,'confirm');await page.locator('[role="listbox"]').waitFor({state:'detached'});
@@ -54,6 +82,12 @@ export async function verifySoftwareOwner({page,mode,owner,saved,focus,command,r
  for(const id of ['xbox','steam','xbox-steam'])if(id!==mode)
   assert.deepEqual(saved.scenes[id].overrides.softwareLaunch,owner.baseline.scenes[id].overrides.softwareLaunch,'editing one mode contaminated sibling policy '+id);
  await focus(page,page.locator('[data-boot-category="optimization"]'));await command(page,'confirm');
+ assert.equal(saved.global.audioOptimization.enabled,false);
+ if(mode!=='global'){
+  assert.equal(saved.scenes[mode].overrides.audioOptimization,undefined);
+  assert.equal(saved.scenes[mode].rememberedOverrides.audioOptimization.enabled,true);
+ }
+ await checkAudioDraft({page,mode,focus,command,read,reopened:true});
  assert.equal((await page.locator('[data-field="softwareLaunch.timing"] button').innerText()).trim(),'仅手动');
  assert.equal(Number(await page.locator('[data-field="softwareLaunch.delay"] input').inputValue()),owner.expected.delay);
  assert.equal(await page.locator('[data-boot-module="softwareLaunch"]').getByRole('switch',{name:APP_NAME,exact:true}).getAttribute('aria-checked'),'true');

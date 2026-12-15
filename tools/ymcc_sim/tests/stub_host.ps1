@@ -10,10 +10,18 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+. (Join-Path $PSScriptRoot '..\lib\sim_core.ps1')
+$LogPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogPath)
+$logParent = Resolve-SimEvidenceDirectory (Split-Path -Parent $LogPath)
+$logName = Split-Path -Leaf $LogPath
+if ($logName -notmatch '^[A-Za-z0-9_-]+\.jsonl$' -or $logName -match '^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.') {
+  throw 'STUB_LOG_INVALID_NAME'
+}
+$LogPath = Join-Path $logParent $logName
 
 function Write-Log($obj) {
   $line = ($obj | ConvertTo-Json -Compress -Depth 5)
-  [IO.File]::AppendAllText($LogPath, $line + "`n", [Text.UTF8Encoding]::new($false))
+  $logWriter.Write($line + "`n")
 }
 
 $stateObj = switch ($State) {
@@ -33,11 +41,13 @@ $stateJson = $stateObj | ConvertTo-Json -Depth 6 -Compress
 
 $listener = [System.Net.HttpListener]::new()
 $listener.Prefixes.Add("http://127.0.0.1:$Port/")
-$listener.Start()
-Write-Log @{ ev = 'stub-listening'; port = $Port; state = $State; at = (Get-Date).ToString('o') }
-
-$deadline = (Get-Date).AddSeconds($MaxSeconds)
+$logStream = [IO.File]::Open($LogPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+$logWriter = [IO.StreamWriter]::new($logStream, [Text.UTF8Encoding]::new($false))
+$logWriter.AutoFlush = $true
 try {
+  $listener.Start()
+  Write-Log @{ ev = 'stub-listening'; port = $Port; state = $State; pid = $PID; at = (Get-Date).ToString('o') }
+  $deadline = (Get-Date).AddSeconds($MaxSeconds)
   while ((Get-Date) -lt $deadline) {
     # BLOCKING GetContext: this process exists only to serve the stub, and abandoning a pending async context
     # (the first draft) left the request unserved so the client saw a null response.
@@ -74,6 +84,9 @@ try {
     $ctx.Response.OutputStream.Close()
   }
 } finally {
-  try { $listener.Stop(); $listener.Close() } catch { }
-  Write-Log @{ ev = 'stub-stopped'; at = (Get-Date).ToString('o') }
+  try {
+    $wasListening = $listener.IsListening
+    $listener.Close()
+    if ($wasListening) { Write-Log @{ ev = 'stub-stopped'; at = (Get-Date).ToString('o') } }
+  } finally { $logWriter.Dispose() }
 }

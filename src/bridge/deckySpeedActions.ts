@@ -22,25 +22,35 @@ export function createSpeedMirrorActions(deps: {
       !Number.isSafeInteger(selected.pid) || selected.pid <= 0 || !selected.processCreated) throw Error('SPEED_MIRROR_TARGET_CHANGED');
     const target = structuredClone(selected), admittedSource = context.gameAdmission?.speed;
     if (typeof admittedSource !== 'string') throw Error('SPEED_MIRROR_SOURCE_REQUIRED');
-    const checkpoint = () => { context.checkpoint(); if (!deps.featureAllowed() || gameMirrorIdentity(deps.game()) !== context.gameIdentity) throw Error('SPEED_MIRROR_TARGET_CHANGED'); };
+    const permit = context.gameActionPermit;
+    if (!permit || permit.wire.powerScope[0] !== context.generation) throw Error('SPEED_MIRROR_POWER_NOT_READY');
+    const {powerScope:[generation,suspendSerial,notificationSequence],powerPublicationRevision:publicationRevision} = permit.wire;
+    const checkpoint = () => {
+      context.checkpoint();
+      if (!permit.current()) throw Error('SPEED_MIRROR_POWER_NOT_READY');
+      if (!deps.featureAllowed() || gameMirrorIdentity(deps.game()) !== context.gameIdentity) throw Error('SPEED_MIRROR_TARGET_CHANGED');
+    };
+    const confirmPower = async () => {
+      checkpoint();
+      const power = await deps.power(context);
+      checkpoint();
+      if (!isSharedPowerLifecycleAdmitted(power) || power.generation !== generation || power.suspendSerial !== suspendSerial ||
+          power.observedNotificationSequence !== notificationSequence || power.publicationRevision !== publicationRevision) throw Error('SPEED_MIRROR_POWER_NOT_READY');
+    };
     checkpoint();
     if (deps.blocked(target)) throw Error('SPEED_MIRROR_UNSUPPORTED');
     const release = deps.acquire('decky-game-speed');
     if (!release) throw Error('SPEED_MIRROR_BUSY');
     try {
-      const power = await deps.power(context); checkpoint();
-      if (power.generation !== context.generation || !isSharedPowerLifecycleAdmitted(power)) throw Error('SPEED_MIRROR_POWER_NOT_READY');
-      const {observedNotificationSequence: notificationSequence, suspendSerial} = power;
+      await confirmPower();
       const state = deps.state();
       if (JSON.stringify(state) !== admittedSource) throw Error('SPEED_MIRROR_SOURCE_CHANGED');
       const own = state?.pid === target.pid && state.processCreated === target.processCreated;
       if (!state?.cleanupPending && factor === (own && state?.enabled ? state.factor : 1)) return { saved:false, applied:false, notice:'游戏变速倍率未改变' };
       // The original owner rechecks the native valve and PID creation identity.
-      const admission:SpeedOperationAdmission={generation:context.generation,notificationSequence,suspendSerial,nativePeer:context.nativePeer,checkpoint:async()=>{
+      const admission:SpeedOperationAdmission={generation,notificationSequence,suspendSerial,publicationRevision,nativePeer:context.nativePeer,checkpoint:async()=>{
+        await confirmPower();
         checkpoint();
-        const fresh=await deps.power(context);checkpoint();
-        if(!isSharedPowerLifecycleAdmitted(fresh)||fresh.generation!==context.generation||
-          fresh.observedNotificationSequence!==notificationSequence||fresh.suspendSerial!==suspendSerial) throw Error('SPEED_MIRROR_POWER_NOT_READY');
         if(context.nativePeer){
           if(!deps.nativeState)throw Error('SPEED_MIRROR_NATIVE_ADMISSION_REQUIRED');
           const current=await deps.nativeState();checkpoint();
@@ -48,8 +58,15 @@ export function createSpeedMirrorActions(deps: {
         }
       }};
       const result = await (factor === 1 ? deps.clear(target,admission) : deps.apply(target, factor,admission));
-      if (!result.ok || result.safeFallback || result.skipped) return {saved:false,applied:false,pending:result.reason==='unconfirmed',notice:result.msgs.join('；') || '变速结果待确认，不自动重放'};
-      try{await admission.checkpoint();}catch{return {saved:false,applied:false,pending:true,notice:'变速请求完成时上下文已变化；实际效果待确认，不自动重放'};}
+      // Every outcome belongs to the original scope, even when the owner could not confirm an effect.
+      try {
+        await admission.checkpoint();
+      } catch {
+        return { saved:false, applied:false, pending:true, notice:'变速请求完成时上下文已变化；实际效果待确认，不自动重放' };
+      }
+      if (!result.ok || result.safeFallback || result.skipped) {
+        return { saved:false, applied:false, pending:result.reason==='unconfirmed', notice:result.msgs.join('；') || '变速结果待确认，不自动重放' };
+      }
       return {saved:false,applied:true,notice:factor === 1 ? '已恢复 1× 游戏变速' : `已应用 ${factor}× 游戏变速`};
     } finally { release(); }
   } };

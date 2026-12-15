@@ -944,6 +944,27 @@ internal static partial class FanCapabilityRoundtrip
             RealHcBackend.SelectLegacyFanFactoryAlias(null, "ONEXPLAYER F1 EVA-01", null) is null &&
             RealHcBackend.SelectLegacyFanFactoryAlias(vendor, null, null) is null,
             "onex-fly-missing-or-foreign-board-identity-is-not-an-alias");
+        const string deck = "HandheldCompanion.Devices.SteamDeck";
+        foreach (var model in new[] { "Jupiter", "Galileo" })
+        {
+            Require(RealHcBackend.SelectLegacyFanFactoryAlias("Valve", model, null, model) is null,
+                "deck-original-factory-" + model);
+            Require(RealHcBackend.SelectLegacyFanFactoryAlias(" Valve ", model, null, model) == deck,
+                "deck-padded-manufacturer-" + model);
+            Require(RealHcBackend.SelectLegacyFanFactoryAlias("VALVE", model, null, model) is null,
+                "deck-uppercase-manufacturer-original-factory-" + model);
+            Require(RealHcBackend.SelectLegacyFanFactoryAlias("Valve", "4030", null, model) == deck,
+                "deck-system-product-" + model);
+            Require(RealHcBackend.SelectLegacyFanFactoryAlias("Valve", model.ToUpperInvariant(), null) == deck,
+                "deck-board-case-" + model);
+            Require(RealHcBackend.SelectLegacyFanFactoryAlias("Valve", "Fremont", null, model) is null &&
+                RealHcBackend.SelectLegacyFanFactoryAlias("NotValve", model, null, model) is null,
+                "deck-identity-guard-" + model);
+            Reject(() => RealHcBackend.SelectLegacyFanFactoryAlias("Valve", "4030", f1Pro, model),
+                "deck-diagnostic-override-rejected-" + model);
+        }
+        Reject(() => RealHcBackend.SelectLegacyFanFactoryAlias("Valve", "Jupiter", null, "Galileo"),
+            "deck-conflicting-products-rejected");
         Reject(() => RealHcBackend.SelectLegacyFanFactoryAlias(vendor, "ONEXPLAYER F1 EVA-01", f1Pro),
             "onex-fly-alias-rejects-conflicting-diagnostic-factory");
 

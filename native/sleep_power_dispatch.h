@@ -47,6 +47,7 @@ private:
     Receipt latest_; // Latest receipt eligible for delivery, independent of diagnostic-only receipts.
     Receipt latestSleepBoundary_; // Original ingress witness; never a second power owner.
     Receipt latestActualSuspend_; // A later query cannot erase actual suspend ingress.
+    Sequence acceptedActualSuspend_=0; // Exact sequence completed by the shared UI owner.
     Receipt latestResumeBoundary_; // Same ordered ingress, only a scalar pause-work veto witness.
     Receipt unclaimedSuspend_; // Actual suspend delivery debt, independent of the post result and diagnostic history.
     Receipt unclaimedResume_;  // Wake after the latest pending suspend, or without one.
@@ -294,8 +295,11 @@ public:
         if(receipt.sequence>completed_)completed_=receipt.sequence;
         if(receipt.sequence==active_.sequence){
             if(receipt.type==PBT_APMSUSPEND){
-                if(suspendDisposition==SuspendDisposition::Ignored)
+                if(suspendDisposition==SuspendDisposition::Ignored){
                     retainResume(unclaimedSuspend_?beforeSuspendResume_:unclaimedResume_,activeBeforeSuspendResume_);
+                }else{
+                    acceptedActualSuspend_=active_.sequence;
+                }
                 activeBeforeSuspendResume_={};
             }
             consuming_=false;active_={};
@@ -317,13 +321,25 @@ public:
         std::lock_guard lock(mutex_);
         return resumeRank(active_.type)?active_.tick:0;
     }
-    Receipt latestSleepBoundary() const {
+    Receipt latestSleepBoundary(Sequence* acceptedActualSuspendAt=nullptr) const {
         std::lock_guard lock(mutex_);
+        // Keep the ingress fence and the UI-completed witness in one snapshot.
+        if(acceptedActualSuspendAt)
+            *acceptedActualSuspendAt=latestSleepBoundary_.sequence==acceptedActualSuspend_ &&
+                latestSleepBoundary_.type==PBT_APMSUSPEND ? latestSleepBoundary_.fileTime100ns : 0;
         return latestSleepBoundary_;
     }
     Receipt latestActualSuspend() const {
         std::lock_guard lock(mutex_);
         return latestActualSuspend_;
+    }
+    // An ambiguous kernel entry requires the latest actual suspend to have completed UI admission.
+    bool corroboratesKernelEntry(Sequence originalEntry, Sequence maxAge100ns) const {
+        std::lock_guard lock(mutex_);
+        const auto& suspend = latestActualSuspend_;
+        return suspend.sequence > latestResumeBoundary_.sequence && suspend.sequence == acceptedActualSuspend_ &&
+            suspend.fileTime100ns &&
+            originalEntry >= suspend.fileTime100ns && originalEntry - suspend.fileTime100ns <= maxAge100ns;
     }
     Receipt latestResumeBoundary() const {
         std::lock_guard lock(mutex_);

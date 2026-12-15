@@ -5,6 +5,7 @@
   "originalScope": "Deterministic production TS logic, virtual monotonic clock, no hardware/runtime",
   "expectedNames": [
     "No-subscriber updates allocate no timer, store latest only",
+    "Idle monitor feed defers freshness to the first subscriber and admits the first fresh frame immediately",
     "Initial unavailable cache does not delay first real sample",
     "10000 duplicates cause no pending timer or extra display",
     "Burst keeps one timer/one value, flushes latest at 1000ms without catch-up",
@@ -24,6 +25,7 @@
   "sources": [
     "package.json",
     "tools/monitor_display_feed_selftest.mjs",
+    "tools/boot_modes_fixture/harness.mjs",
     "src/bridge/monitorDisplayFeed.ts",
     "src/bridge/monitorLayout.ts",
     "tools/ymcc_sim/global/tdp-runtime-display-consumer/observe.cjs",
@@ -43,7 +45,7 @@
       "path": "src/bridge/monitorDisplayFeed.ts",
       "before": "if (!urgent && remaining > 0)",
       "after": "if (false && remaining > 0)",
-      "originalLine": 12,
+      "originalLine": 55,
       "expectedCase": "Burst keeps one timer/one value, flushes latest at 1000ms without catch-up",
       "expectedActual": 0,
       "expectedExpected": 1
@@ -53,7 +55,7 @@
       "path": "src/bridge/monitorDisplayFeed.ts",
       "before": "if (!listeners.size && timer !== null) cancel();",
       "after": "if (false && timer !== null) cancel();",
-      "originalLine": 17,
+      "originalLine": 60,
       "expectedCase": "Last unsubscribe cancels pending timer; inactive owner never wakes",
       "expectedActual": 1,
       "expectedExpected": 0

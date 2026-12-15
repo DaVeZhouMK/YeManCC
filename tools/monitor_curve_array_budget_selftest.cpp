@@ -15,6 +15,7 @@ void operator delete(void* p,std::size_t)noexcept{std::free(p);}
 void operator delete[](void* p,std::size_t)noexcept{std::free(p);}
 #include YMCC_FRAME_OUTPUT_HEADER
 using namespace ymcc::monitorframe;
+#ifndef YMCC_CURVE_CURRENT
 int main(int argc,char** argv){
  if(argc!=2)return 2;
  constexpr std::uint64_t now=1700000000000ULL;
@@ -80,3 +81,92 @@ int main(int argc,char** argv){
  std::ofstream(argv[1])<<json({{"ok",ok},{"checks",cases.size()},{"cases",cases},{"packetComparisons",trace.size()},{"trace",trace},{"work",work},{"hardwareOrRtssReads",false},{"newTimers",false},{"timingOrCpuPercentageMeasured",false}}).dump(2)<<'\n';
  return ok?0:1;
 }
+#else
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    constexpr std::uint64_t start = 1700000000000ULL;
+    constexpr std::size_t capacity = 120;
+    const std::string title = "fixture / \xe4\xb8\xad\xe6\x96\x87 / \"\\\n";
+    json cases = json::array(), work = json::array();
+    bool ok = true;
+    std::size_t packetComparisons = 0;
+    const auto check = [&](const char* name, bool passed) {
+        cases.push_back({{"name", name}, {"ok", passed}});
+        if (!passed) std::cerr << name << '\n';
+        ok = ok && passed;
+    };
+    const auto duration = [](std::size_t index) { return 5.5 + (index % 17) * 0.125; };
+    const auto wireMatches = [&](Output& output, std::uint64_t at, const json& packet) {
+        ++packetComparisons;
+        return output.packetTextView(at) == (packet.is_null() ? std::string{} : packet.dump());
+    };
+
+    for (const auto period : {1000ULL, 2000ULL, 3000ULL}) {
+        Output output;
+        output.bind(2077, 99, start - 10000);
+        output.hardware(start / 1000, 180, 101, 70, 30, title, start, -1, period);
+        const auto empty = output.packet(start);
+        check("invalid initial duration leaves FPS available without a curve",
+              empty.is_object() && empty["fps"] == 180 && !empty.contains("frameTimes") && wireMatches(output, start, empty));
+        for (std::size_t index = 0; index < 300; ++index) {
+            const auto at = start + (index + 1) * period;
+            output.hardware(at / 1000, 180, 101, 70, 30, title, at, duration(index), period);
+            const auto beforeCount = allocations, beforeBytes = allocatedBytes;
+            tracking = true;
+            const auto packet = output.packet(at);
+            tracking = false;
+            const auto calls = allocations - beforeCount, bytes = allocatedBytes - beforeBytes;
+            const auto& frames = packet.at("frameTimes");
+            const auto count = (std::min)(index + 1, capacity);
+            bool ordered = frames.size() == count;
+            for (std::size_t sample = 0; ordered && sample < count; ++sample)
+                ordered = frames[sample] == duration(index + 1 - count + sample);
+            check("curve retains the exact bounded chronological producer samples",
+                  ordered && packet["frametime"] == duration(index) && packet["frameTimeTs"] == at &&
+                  packet["fps"] == 180 && packet["fpsSource"] == "hwinfo-presented" && wireMatches(output, at, packet));
+            if (index == 0) work.push_back({{"producerPeriodMs", period}, {"packets", 0}, {"allocations", 0ULL}, {"allocatedBytes", 0ULL}});
+            auto& workload = work.back();
+            workload["packets"] = index + 1;
+            workload["allocations"] = workload["allocations"].get<std::uint64_t>() + calls;
+            workload["allocatedBytes"] = workload["allocatedBytes"].get<std::uint64_t>() + bytes;
+        }
+    }
+    Output edge;
+    edge.bind(2077, 99, start - 10000);
+    edge.hardware(start / 1000, 180, 101, 70, 30, title, start, 5.5, 3000);
+    edge.hardware(start / 1000 + 1, 180, 101, 70, 30, title, start + 1000, 6.5, 3000);
+    const auto initial = edge.packet(start + 1000);
+    const auto held = edge.packet(start + 2000);
+    check("missing observations keep exact history and deadline", held == initial && wireMatches(edge, start + 2000, held));
+    edge.hardware(start / 1000 + 1, 180, -1, 70, 30, title, start + 2100, 7.5, 3000);
+    const auto corrected = edge.packet(start + 2100);
+    check("same-poll correction replaces the last point without extending validity",
+          corrected["frameTimes"] == json::array({5.5, 7.5}) &&
+          corrected["frameTimeValidUntil"] == initial["frameTimeValidUntil"] && wireMatches(edge, start + 2100, corrected));
+    edge.hardware(start / 1000 + 2, 180, -1, 70, 30, title, start + 2200, -1, 3000);
+    const auto invalid = edge.packet(start + 2200);
+    check("invalid duration leaves the previous curve proof intact",
+          invalid["frameTimes"] == corrected["frameTimes"] &&
+          invalid["frameTimeValidUntil"] == corrected["frameTimeValidUntil"] && wireMatches(edge, start + 2200, invalid));
+    const auto curveExpired = edge.packet(start + 7000);
+    check("expired curve leaves a still-current FPS receipt", curveExpired.is_object() &&
+          !curveExpired.contains("frameTimes") && wireMatches(edge, start + 7000, curveExpired));
+    const auto expired = edge.packet(start + 8000);
+    check("fully expired FPS clears reused serialized text", expired.is_null() && wireMatches(edge, start + 8000, expired));
+    edge.hardware(start / 1000 + 9, 120, -1, 70, 30, title, start + 9000, 8.5, 3000);
+    const auto recovered = edge.packet(start + 9000);
+    check("fresh receipt after expiry starts one point and carries no expired LOW",
+          recovered["frameTimes"] == json::array({8.5}) && recovered["fps1"] == -1 && wireMatches(edge, start + 9000, recovered));
+    edge.bind(2077, 100, start + 10000);
+    const auto retired = edge.packet(start + 10000);
+    check("reused PID clears the prior lifetime curve", retired.is_null() && wireMatches(edge, start + 10000, retired));
+    edge.hardware(start / 1000 + 11, 120, -1, 70, 30, title, start + 11000, 8.0, 3000);
+    const auto rebound = edge.packet(start + 11000);
+    check("new lifetime publishes only its own point", rebound["frameTimes"] == json::array({8.0}) &&
+          rebound["processCreated"] == "100" && wireMatches(edge, start + 11000, rebound));
+
+    std::ofstream(argv[1]) << json({{"ok", ok}, {"checks", cases.size()}, {"cases", cases},
+        {"packetComparisons", packetComparisons}, {"work", work}}).dump(2) << '\n';
+    return ok ? 0 : 1;
+}
+#endif

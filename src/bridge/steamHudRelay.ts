@@ -3,7 +3,7 @@ import type { MirrorPeer, MirrorRequest } from './deckyMirrorRelay';
 import { HUD_PROTOCOL, HUD_LEASE_MS, validHudStatus, type HudClientStatus, type HudFrame, type HudReady } from './monitorHudProtocol';
 import { hudFromUniformSnapshot, normalizeMonitorOutput, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
 import type { OutputAck, MonitorOutputCurrent } from './monitorOutputCoordinator';
-import { hudWirePreferences, hudWireData } from './monitorHudWire';
+import { hudDisplayWirePreferences, hudWireData } from './monitorHudWire';
 export interface SteamHudRelayDeps {
   now():number;session():string;
   reply(connection:string,message:HudFrame|HudReady,current?:MonitorOutputCurrent):Promise<boolean>;
@@ -51,7 +51,7 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
     if(!cleanup&&expireIfDue())return false;
     const data=wanted?deps.sample():hudFromUniformSnapshot(null,deps.now(),null,false);
     const frame:HudFrame={type:'hud',protocol:HUD_PROTOCOL,runId:own.runId,session,seq:++seq,operation,show:wanted,
-      expiresAt:deps.now()+HUD_LEASE_MS,game:status?.game??null,preferences:hudWirePreferences(prefs),data:hudWireData(data,prefs)};
+      expiresAt:deps.now()+HUD_LEASE_MS,game:status?.game??null,preferences:hudDisplayWirePreferences(prefs),data:hudWireData(data,prefs)};
     if(frame.data.source!=='ymcc-uniform')throw Error('Fixture is forbidden in product HUD relay');
     if(!cleanup&&expireIfDue())return false;
     lastExternalPublish=deps.now();const accepted=await deps.reply(own.connection,frame,current);
@@ -120,6 +120,7 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
     },
     preferencesReady:()=>hello(false),available,visible:()=>confirmed||uncertain||!hiddenKnown,
     bindingKey:()=>peer&&status?.game&&!absent?JSON.stringify([peer.connection,peer.runId,status.game]):null,
+    recoveryGameKey:()=>JSON.stringify(status?.game??null),
     state:():'shown'|'hidden'|'unknown'=>confirmed?'shown':uncertain||!hiddenKnown?'unknown':'hidden',
     async setVisible(show:boolean,preferences:MonitorOutputPreferences,current?:MonitorOutputCurrent):Promise<OutputAck>{
       if(current&&!await currentNow(current))return {confirmed:false,reason:expired};

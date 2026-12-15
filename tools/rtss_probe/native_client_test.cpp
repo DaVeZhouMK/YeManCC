@@ -104,10 +104,10 @@ struct ProbePowerOwner {
     }
     NativeRtssOverlayPower permit(){return {runtime.transport(),value,std::make_shared<ymcc::sleeppower::RevocationMirrors::Registration>(mirrors.observe(&read,value)),{}};}
 };
-static json probeLoadOverlay(const std::wstring& dir,const std::string& layout){
+static json probeLoadOverlay(const std::wstring& dir,const std::string& layout,const std::wstring& repairAssets={}){
     if(!ownedProbeHost(dir))return nativeRtssLoadOverlay(dir,layout); // diagnostics only; no test permit
     if(!nativeRtssInstallAnchor(dir,{}))return {{"ok",false},{"error","probe anchor"}};
-    auto permit=ProbePowerOwner::instance().permit();return nativeRtssLoadOverlay(dir,layout,{},&permit);
+    auto permit=ProbePowerOwner::instance().permit();return nativeRtssLoadOverlay(dir,layout,{},&permit,repairAssets);
 }
 static json probeSetOsdVisible(const std::wstring& dir,bool visible,const std::function<bool()>& current={}){
     nativeRtssRequireCurrent(current);
@@ -142,8 +142,50 @@ static void verifyProfileReload(const std::wstring& root){
     fspath::remove(fspath::path(root)/L"mock-fault-sdk");
     require(nativeRtssReloadProfiles(root+L"\\RTSSHooks64.dll")["ok"],"recover after helper exception");
 }
+static void checkFrameTemplateFormula(){
+    const std::string prefix="[General]\r\nLayers=1\r\nSources=1\r\n[Layer0]\r\nText=FPS\r\n[Source0]\r\n";
+    for(const auto* reading:{"ReadingName=YMCC FPS\r\n","ReadingName=YMCC Low\r\n"}){
+        const auto source=prefix+reading;
+        require(!nativeRtssValidTemplate(source,false),"missing formula in final source");
+        require(!nativeRtssValidTemplate(source+"Formula= \r\n[Extra]\r\nKey=1",false),"empty frame formula");
+        require(!nativeRtssValidTemplate(prefix+"Formula=max(HWP,HWD\r\n"+reading,false),"truncated frame formula");
+        require(nativeRtssValidTemplate(source+"Formula=HWP",false),"keep custom frame formula");
+    }
+    require(nativeRtssValidTemplate(prefix+"ReadingName=CPU Package\r\nFormula=",false),"ordinary sensor needs no formula");
+}
+static void checkRepeatedOverlayRepair(const fspath::path& root){
+    const auto target=root/L"OverlayEditor.cfg";
+    const auto backup=target.wstring()+L".ymcc-corrupt-original.bak";
+    require(fspath::create_directory(root),"fresh private repair directory");
+    bool staged=false;
+    const auto current=[&]{
+        WIN32_FIND_DATAW data{};
+        const HANDLE h=FindFirstFileW((backup+L".tmp-*").c_str(),&data);
+        if(h!=INVALID_HANDLE_VALUE){FindClose(h);staged=true;}
+        return true;
+    };
+    const auto repair=[&]{
+        return ymcc::rtssprofiletext::normalize(target.wstring(),
+            [](const auto& path,const auto& bytes){write(path,bytes);return true;},current,true);
+    };
+    write(target,"broken-first");
+    const auto first=repair();
+    require(first.ok&&first.restored&&first.backupCreated&&staged&&sha256File(backup)=="broken-first",
+        "first repair saves the original config");
+    staged=false;
+    write(target,"broken-again");
+    const auto second=repair();
+    require(second.ok&&second.restored&&!second.backupCreated&&!staged&&sha256File(backup)=="broken-first"&&
+        sha256File(target.wstring())==ymcc::rtssprofiletext::defaultOverlayConfig,
+        "repeated repair retains the first config without staging another backup");
+}
 int wmain(int argc,wchar_t**argv){
  try {
+    checkFrameTemplateFormula();
+    if(argc==2&&!std::wcscmp(argv[1],L"--repeat-repair-only")){
+        checkRepeatedOverlayRepair(fspath::path(exe_dir())/L"repeat-repair");
+        return 0;
+    }
     if(argc==2&&!std::wcscmp(argv[1],L"--osd-support-readback-only")){
         const auto profile=fspath::path(exe_dir())/L"fixture-osd.ini";
         require(!fspath::exists(profile),"OSD fixture needs a clean private directory");
@@ -376,6 +418,152 @@ int wmain(int argc,wchar_t**argv){
         const auto start=GetTickCount64();const auto result=probeLoadOverlay(argv[2],"YeManOBS-W-1.ovl");
         std::cout<<json{{"result",result},{"elapsedMs",GetTickCount64()-start},{"scope","actual native client against owned delayed x86 host"}}.dump(2)<<"\n";
         return result.value("ok",false)?0:1;
+    }
+    if (argc == 3 && !std::wcscmp(argv[1], L"--layout-padding-only")) {
+        const std::wstring root = argv[2];
+        require(ownedProbeHost(root), "layout padding tests use only the private host");
+        const auto client = fspath::path(root) / L"Plugins/Client";
+        const auto config = client / L"OverlayEditor.cfg";
+        const auto backup = client / L"OverlayEditor.cfg.ymcc-encoding-original.bak";
+        const auto editorState = client / L"mock-state.ini";
+        require(!fspath::exists(backup), "layout padding tests start without a first backup");
+
+        const std::string plain = "[Settings]\r\nLayout=Empty.ovl\r\n";
+        const std::string padding(8, '\0');
+        const auto unchangedEditor = sha256File(editorState.wstring());
+        auto reject = [&](const std::string& raw, const char* code) {
+            write(config, raw);
+            const auto result = ymcc::rtssprofiletext::normalize(config.wstring(),
+                [](const auto&, const auto&) { throw std::logic_error("invalid input reached commit"); return false; });
+            if (result.ok || std::string(result.code) != code)
+                throw std::runtime_error(std::string("expected ") + code + ", received " + result.code);
+            require(sha256File(config.wstring()) == raw && !fspath::exists(backup) &&
+                    sha256File(editorState.wstring()) == unchangedEditor, code);
+        };
+        reject(plain + padding + "[Other]\r\nKeep=1\r\n", "RTSS_CONFIG_ENCODING_INVALID");
+        reject("[Settings]\r\nLayout=Empty.ovl" + padding, "RTSS_CONFIG_ENCODING_INVALID");
+        reject(padding, "RTSS_CONFIG_ENCODING_INVALID");
+        reject("[Other]\r\nLayout=Empty.ovl\r\n" + padding, "RTSS_CONFIG_ENCODING_INVALID");
+        reject(plain + "[Other\r\nKeep=1\r\n" + padding, "RTSS_CONFIG_ENCODING_INVALID");
+        reject(plain + "layout=Empty.ovl\r\n" + padding, "RTSS_CONFIG_LAYOUT_DUPLICATE");
+        reject(plain + "[settings]\r\nKeep=1\r\n" + padding, "RTSS_CONFIG_LAYOUT_DUPLICATE");
+        reject("\xef\xbb\xbf" + plain + padding, "RTSS_CONFIG_ENCODING_INVALID");
+        reject("\xef\xbb\xbf\xc0\x80" + plain, "RTSS_CONFIG_ENCODING_INVALID");
+        reject(ymcc::rtssprofiletext::utf16le(L"[Settings]\nLayout=Empty.ovl\n") + '\0',
+               "RTSS_CONFIG_ENCODING_INVALID");
+        reject(ymcc::rtssprofiletext::utf16le(L"[Settings]\nLayout=Empty.ovl\n") + padding,
+               "RTSS_CONFIG_ENCODING_INVALID");
+
+        // Same shape as the report, with extra settings to check their preservation.
+        const auto extra = std::string("SMART=7\r\n[Other]\r\nLayout=untouched.ovl\r\nKeep=19\r\n");
+        const auto original = plain + extra + padding;
+        write(config, original);
+        const auto loaded = probeLoadOverlay(root, "YeManOBS-W-1.ovl");
+        if (!loaded.value("configurationConfirmed", false)) throw std::runtime_error(loaded.dump());
+        require(loaded.value("configurationEncodingNormalized", false) &&
+                loaded.value("encodingBackupCreated", false) && sha256File(backup.wstring()) == original,
+                "padded layout switched with complete original bytes retained");
+        require(sha256File(config.wstring()) == "[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n" + extra,
+                "only Layout and the NUL tail changed in OverlayEditor.cfg");
+        wchar_t applied[64]{};
+        GetPrivateProfileStringW(L"Mock", L"Layout", L"", applied, 64, editorState.c_str());
+        require(std::wcscmp(applied, L"YeManOBS-W-1.ovl") == 0, "queued editor load reached the requested layout");
+
+        const auto repeated = probeLoadOverlay(root, "YeManOBS-L-1.ovl");
+        require(repeated.value("configurationConfirmed", false) &&
+                !repeated.value("configurationEncodingNormalized", true) &&
+                sha256File(backup.wstring()) == original, "next switch needs no repair and keeps the first backup");
+        const auto loadedBytes = sha256File(config.wstring());
+        write(config, loadedBytes + padding);
+        require(ymcc::rtssprofiletext::verifyLayout(config.wstring(), "YeManOBS-L-1.ovl").ok &&
+                sha256File(config.wstring()) == loadedBytes + padding, "padded layout readback matches without writing");
+        write(config, loadedBytes + "[Settings]\r\nLayout=YeManOBS-L-1.ovl\r\n" + padding);
+        require(std::string(ymcc::rtssprofiletext::verifyLayout(config.wstring(), "YeManOBS-L-1.ovl").code) ==
+                "RTSS_CONFIG_LAYOUT_DUPLICATE", "padded readback still rejects duplicate Settings");
+        return 0;
+    }
+    if (argc == 4 && !std::wcscmp(argv[1], L"--layout-offline-selfheal-only")) {
+        const std::wstring root = argv[2], assets = argv[3];
+        require(ownedProbeHost(root), "offline repair uses only the private fixture");
+        privateRtssInventory = true;
+        const auto client = fspath::path(root) / L"Plugins/Client";
+        const auto file = client / L"Overlays/YeManOBS-W-1.ovl";
+        const auto config = client / L"OverlayEditor.cfg";
+        const auto templateOriginal = file.wstring() + L".ymcc-corrupt-original.bak";
+        const auto configOriginal = config.wstring() + L".ymcc-corrupt-original.bak";
+        const auto bundled = fspath::path(assets) / L"RTSS-Overlays/YeManOBS-W-1.ovl";
+        const auto dirtyConfig = "[Settings]\r\nLayout=Empty.ovl\r\n" + std::string(1, '\0') + "invalid";
+        const std::string dirtyTemplate = "[General]\r\nLayers=2\r\n[Layer0]\r\nText=incomplete\r\n";
+        fspath::create_directories(file.parent_path());
+        write(file, dirtyTemplate);
+        write(config, dirtyConfig);
+        const auto recovered = nativeRtssPrepareOverlay(root, assets, {}, true, "YeManOBS-W-1.ovl");
+        if (!recovered["ok"]) throw std::runtime_error(recovered.dump());
+        require(recovered.value("templateRestored", false) && sha256File(file.wstring()) == sha256File(bundled.wstring()) &&
+                sha256File(templateOriginal) == dirtyTemplate, "offline repair restores the selected template and preserves the evidence");
+        require(recovered.value("configurationRestored", false) &&
+                sha256File(config.wstring()) == ymcc::rtssprofiletext::defaultOverlayConfig &&
+                sha256File(configOriginal) == dirtyConfig, "offline repair restores the default configuration and preserves the evidence");
+        const auto custom = sha256File(file.wstring()) + "\r\n; user edit\r\n";
+        const std::string healthyConfig = "[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\nSMART=7\r\n";
+        write(file, custom);
+        write(config, healthyConfig);
+        const auto healthy = nativeRtssPrepareOverlay(root, assets, {}, true, "YeManOBS-W-1.ovl");
+        require(healthy.value("ok", false) && !healthy.value("templateRestored", true) && !healthy.value("configurationRestored", true) &&
+                sha256File(file.wstring()) == custom && sha256File(config.wstring()) == healthyConfig,
+                "offline preparation preserves valid user files");
+        const auto invalid = nativeRtssPrepareOverlay(root, assets, {}, true, "..\\Empty.ovl");
+        require(invalid.value("errorCode", std::string{}) == "RTSS_TEMPLATE_UNSUPPORTED", "offline preparation rejects unowned names");
+        return 0;
+    }
+    if (argc == 4 && !std::wcscmp(argv[1], L"--layout-selfheal-only")) {
+        const std::wstring root = argv[2];
+        require(ownedProbeHost(root), "self-heal uses only the private host");
+        const fspath::path assets = argv[3];
+        const auto liveRefusal = nativeRtssPrepareOverlay(root, assets.wstring(), {}, true, "Empty.ovl");
+        require(liveRefusal.value("errorCode", std::string{}) == "RTSS_OFFLINE_HOST_STARTED",
+                "offline preparation refuses a live host");
+        const auto client = fspath::path(root) / L"Plugins/Client";
+        const auto config = client / L"OverlayEditor.cfg";
+        const auto configBackup = config.wstring() + L".ymcc-corrupt-original.bak";
+        const auto global = fspath::path(root) / L"Profiles/Global";
+        const auto dirtyConfig = "[Settings]\r\nLayout=Empty.ovl\r\n" + std::string(1, '\0') + "SMART=1\r\n";
+        const std::string dirtyTemplate = "[General]\r\nLayers=2\r\n[Layer0]\r\nText=incomplete\r\n";
+        write(config, dirtyConfig);
+        for (const auto* name : {"YeManOBS-W-1.ovl", "YeManOBS-L-1.ovl", "YeManOBS-JJ-1.ovl", "Empty.ovl"}) {
+            const auto file = client / L"Overlays" / name;
+            const auto backup = file.wstring() + L".ymcc-corrupt-original.bak";
+            const auto source = assets / L"RTSS-Overlays" / name;
+            write(file, dirtyTemplate);
+            const auto reply = probeLoadOverlay(root, name, assets.wstring());
+            if (!reply.value("configurationConfirmed", false)) throw std::runtime_error(reply.dump());
+            require(reply.value("templateRestored", false) && reply.value("templateBackupCreated", false) &&
+                sha256File(file.wstring()) == sha256File(source.wstring()) && sha256File(backup) == dirtyTemplate, name);
+            if (std::string_view(name) == "YeManOBS-W-1.ovl")
+                require(reply.value("configurationRestored", false) && sha256File(configBackup) == dirtyConfig,
+                        "broken config restored from default and original retained");
+        }
+        const auto customized = client / L"Overlays/YeManOBS-W-1.ovl";
+        const auto customBytes = sha256File(customized.wstring()) + "\r\n; user edit\r\n";
+        write(customized, customBytes);
+        write(config,"[Settings]\r\nSMART=7\r\n");
+        const auto healthy = probeLoadOverlay(root, "YeManOBS-W-1.ovl", assets.wstring());
+        require(healthy.value("configurationConfirmed", false) && !healthy.value("templateRestored", true) &&
+                !healthy.value("configurationRestored", true) && sha256File(customized.wstring()) == customBytes &&
+                GetPrivateProfileIntW(L"Settings", L"SMART", 0, config.c_str()) == 7, "preserve healthy user edits");
+        write(customized, dirtyTemplate);
+        const auto rejected = probeLoadOverlay(root, "YeManOBS-W-1.ovl", (assets / L"absent").wstring());
+        require(rejected.value("errorCode", std::string{}) == "RTSS_TEMPLATE_SOURCE_MISSING" &&
+                sha256File(customized.wstring()) == dirtyTemplate, "no repair without a valid bundled source");
+        fspath::remove(customized);
+        fspath::remove(config);
+        const auto missing = probeLoadOverlay(root, "YeManOBS-W-1.ovl", assets.wstring());
+        require(missing.value("configurationConfirmed", false) && missing.value("configurationRestored", false) &&
+                missing.value("templateRestored", false) && sha256File(configBackup) == dirtyConfig,
+                "recreate missing files and preserve earlier backups");
+        require(GetPrivateProfileIntW(L"Framerate", L"Limit", -1, global.c_str()) == 120,
+                "layout and config recovery preserve the frame limit");
+        return 0;
     }
     if(argc==3&&!std::wcscmp(argv[1],L"--persist-retry")){
         const fspath::path root=argv[2],privateRoot=exe_dir();

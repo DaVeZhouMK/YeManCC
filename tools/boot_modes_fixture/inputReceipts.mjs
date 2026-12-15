@@ -13,7 +13,7 @@ const evidence=(a,states={})=>{
   hostEpoch:request.target?'3':'0',powerGeneration:request.target?'2':'0',outputSequence:request.target?'21':'0',
   sourceSequence:request.target?'20':'0',sourceIdentity:1,sourceTopology:2,
   meaning:'current-config-local-host-frame;not-game-consumption',...states};
- return {inputReceiptPowerScope:[2,0,0],virtualOutput:{requestedPersona:request.persona,boundPersona:request.persona,hostEpoch:3,hostAlive:true,
+ return {inputReceiptPowerScope:[2,0,0],inputReceiptPowerPublicationRevision:a.ports.getSharedPowerLifecycle().publicationRevision,virtualOutput:{requestedPersona:request.persona,boundPersona:request.persona,hostEpoch:3,hostAlive:true,
   prepared:request.target,neutralized:true,frameAccepted:true,sourceLive:true,sourceCurrent:true,
   physicalReturnPending:false,physicalReturnFailed:false,inputApplication:proof}};
 };
@@ -83,6 +83,72 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    assert.equal(q.ipcListenerCount('gamepad.state'),0);assert.equal(q.ipcListenerCount('input.shortcutRuntime'),0);
   }
   return rows;
+ });
+ await test('input receipt retires a write on same-scope Ready republication',async()=>{
+  const rows=[];
+  for(const mode of ['native-rejects','late-commit']){
+   const a=await runtimeBundle(out),q=a.ports;await start(a,'steam');
+   const stop=a.boot.observeBootModeRuntimeReceipts(),events=[];
+   const listener=event=>events.push(event.detail);
+   window.addEventListener('boot-mode:changed',listener);
+   let commits=0;
+   try{
+    await settle();
+    const base=writes(q),revision=q.defaultReceiptPower.publicationRevision;
+    const republish=()=>q.emitMemoryIpc('power.lifecycleChanged',{...q.defaultReceiptPower,publicationRevision:revision+1});
+    q.hooks.inputReceiptCommit=()=>{if(mode==='native-rejects')throw new q.SettingsPowerSuperseded();};
+    q.hooks.scopedInputReceiptAfterCommit=async(_draft,permit)=>{
+     assert.equal(permit.wire.powerPublicationRevision,revision);commits++;
+     await republish();assert.equal(permit.current(),false);
+    };
+    const raw=evidence(a);await emit(a,raw);
+    if(mode==='native-rejects')await republish();
+    await settle();
+    assert.equal(writes(q),base+1);assert.equal(events.length,0);
+    assert.equal(commits,Number(mode==='late-commit'));
+    assert.equal(result(q).modules.input.state,commits?'active':'saved');
+    rows.push({mode,writes:1,commits,events:0});
+   }finally{window.removeEventListener('boot-mode:changed',listener);stop();}
+  }
+  return rows;
+ });
+ await test('input receipt joins only its matching Ready publication',async()=>{
+  const a=await runtimeBundle(out),q=a.ports;await start(a,'global');
+  const stop=a.boot.observeBootModeRuntimeReceipts();
+  const publish=async publicationRevision=>{
+   const value={...q.defaultReceiptPower,publicationRevision};
+   q.state.powerLifecycle=value;
+   await q.emitMemoryIpc('power.lifecycleChanged',value);await settle();
+  };
+  try{
+   await settle();
+   const baseline=writes(q),proof=outputSequence=>evidence(a,{outputSequence});
+   await publish(2);
+   await emit(a,{...proof('21'),inputReceiptPowerPublicationRevision:1});
+   await emit(a,{...proof('21'),inputReceiptPowerPublicationRevision:undefined});
+   assert.equal(writes(q),baseline,'old or unversioned receipts cannot write');
+   await emit(a,{...proof('23'),inputReceiptPowerPublicationRevision:4});
+   await emit(a,{...proof('22'),inputReceiptPowerPublicationRevision:3});
+   await publish(3);
+   assert.equal(writes(q),baseline,'an older future frame cannot replace the buffered publication');
+   await publish(4);
+   assert.equal(result(q).modules.input.proof?.outputSequence,'23');
+   assert.equal(writes(q),baseline+1);
+  }finally{stop();}
+  const missed=await runtimeBundle(out),m=missed.ports;await start(missed,'global');
+  const stopMissed=missed.boot.observeBootModeRuntimeReceipts();
+  try{
+   await settle();
+   const baseline=writes(m),reads=m.calls.filter(row=>row.op==='ipc.power.lifecycle').length;
+   const next={...m.defaultReceiptPower,publicationRevision:2};
+   const frame={...evidence(missed,{outputSequence:'24'}),inputReceiptPowerPublicationRevision:2};
+   m.state.powerLifecycle=next;
+   await emit(missed,frame);
+   assert(m.calls.filter(row=>row.op==='ipc.power.lifecycle').length>reads,'a newer frame requests owner readback');
+   assert.equal(result(m).modules.input.proof?.outputSequence,'24');
+   assert.equal(writes(m),baseline+1,'the owner readback admits the frame once without a broadcast');
+  }finally{stopMissed();}
+  return {oldRejected:true,unversionedRejected:true,newestJoined:true,missedBroadcastReadback:true};
  });
  await test('input receipt OFF waits for real stop and never invents Host acknowledgement in four modes',async()=>{
   const rows=[];
@@ -168,7 +234,7 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    await power(suspending);release();await settle();delete q.hooks.inputReceiptCommit;
    assert.equal(result(q).modules.input.state,'saved','suspend retires a receipt waiting to commit');
    await emit(a,old);assert.equal(result(q).modules.input.state,'saved');
-   const fresh={...evidence(a,{powerGeneration:'3'}),inputReceiptPowerScope:[3,1,2]};
+   const fresh={...evidence(a,{powerGeneration:'3'}),inputReceiptPowerScope:[3,1,2],inputReceiptPowerPublicationRevision:resumed.publicationRevision};
    await emit(a,fresh);assert.equal(result(q).modules.input.state,'saved','early current proof cannot open admission');
    await emit(a,old);
    await power(resumed);
@@ -185,7 +251,7 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    await settle();
    const ready={...q.defaultReceiptPower,generation:3,suspendSerial:1,observedNotificationSequence:2,publicationRevision:5};
    await publish({...ready,phase:'resuming',hardwareWritesAllowed:false,notificationPending:true,publicationRevision:3});
-   const old={...evidence(a,{powerGeneration:'3',outputSequence:'22'}),inputReceiptPowerScope:[3,1,2]};
+   const old={...evidence(a,{powerGeneration:'3',outputSequence:'22'}),inputReceiptPowerScope:[3,1,2],inputReceiptPowerPublicationRevision:ready.publicationRevision};
    await emit(a,old);
    assert.equal(result(q).modules.input.state,'saved');
    await publish({...ready,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:4});
@@ -228,6 +294,87 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    return {oldCommitRejected:true,currentProofSaved:true,duplicateWrites:0};
   }finally{release?.();stop();}
  });
+ await test('performance receipt rejects a reused PID and accepts the current game only',async()=>{
+  const a=await runtimeBundle(out),q=a.ports;q.state.performanceOwnership='none';
+  const startup=await start(a,'global');
+  assert.equal(startup.modules.performance.state,'waiting');
+  const stop=a.boot.observeBootModeRuntimeReceipts();
+  try{
+   await settle();
+   q.state.policyGame={pid:42,processCreated:'200',path:'Q:/Fixture.exe',identityGeneration:2};
+   const schedule=q.settings.performanceSchedule;
+   const send=async(birth,generation,owner=['global',true,true],withContext=true,older=false,previousClaim=false)=>{
+    const identity=JSON.stringify([42,birth,'q:/fixture.exe',generation]);
+    const signature=q.performanceConsumptionSignature(owner,identity,'ac',q.settings.rtss.frameRates.ac.fps,schedule.controls.ac,schedule.powerSchemes.ac);
+    const context={generation:q.getSettingsGeneration(),boot:startup.boot,mode:startup.mode,sourceRevision:startup.sourceRevision,revision:startup.revision,writeId:q.settings.extensions.bootModesClaimWriteId??null};
+    if(older){
+     context.revision--;assert(context.revision>=0);
+     if(older==='steam')context.mode='steam';
+    }
+    if(previousClaim)context.writeId='retired-claim';
+    await q.emitMemoryIpc('performance.applied',{signature,context:withContext?context:undefined});await settle();
+   };
+   await send('100',2);assert.equal(result(q).modules.performance.state,'waiting');
+   await send('200',1);assert.equal(result(q).modules.performance.state,'waiting');
+   for(const withContext of [true,false]){
+    let releaseGlobal;
+    const pauseGlobal=new Promise(resolve=>releaseGlobal=resolve);
+    let saving=false;
+    q.hooks.settingsWrite=async()=>{saving=true;await pauseGlobal;};
+    try{
+     await send('200',2);assert(saving);
+     await send('200',2,['dedicated','fixture.exe'],withContext);
+    }finally{releaseGlobal();}
+    await settle();assert.equal(result(q).modules.performance.state,'waiting','dedicated ownership supersedes the global receipt, context='+withContext);
+   }
+   let release;
+   const hold=new Promise(resolve=>release=resolve);
+   let entered=false;
+   q.hooks.settingsWrite=async()=>{entered=true;await hold;};
+   try{
+    await send('200',2);assert(entered,'current receipt did not reach the write');
+    await send('100',2);
+    await send('100',2,['dedicated','fixture.exe'],false);
+    await send('200',2,['global',true,true],true,true);
+    await send('200',2,['global',true,true],true,false,true);
+    await send('200',2,['global',true,true],true,'steam');
+   }finally{release();}
+   await settle();assert.equal(result(q).modules.performance.state,'active');
+   assert(!result(q).pending.some(item=>item.startsWith('性能调度：')));
+   // Start a new pending write, then replace its persisted claim before it commits.
+   result(q).modules.performance.state='waiting';
+   let releasePrior,attempts=0;
+   const heldPrior=new Promise(resolve=>releasePrior=resolve);
+   q.hooks.settingsWrite=async()=>{if(++attempts===1)await heldPrior;};
+   const committed=[];
+   q.hooks.scopedInputReceiptAfterCommit=draft=>committed.push(draft.extensions.bootModesClaimWriteId);
+   try{
+    await send('200',2);assert.equal(attempts,1);
+    q.settings.extensions.bootModesClaimWriteId='successor-claim';
+    await Promise.all([send('200',2),send('200',2,['dedicated','fixture.exe'])]);
+   }finally{releasePrior();}
+   await settle();
+   assert.equal(result(q).modules.performance.state,'waiting','successor dedicated receipt must supersede concurrent global receipt');
+   assert.deepEqual(committed,[]);
+   await Promise.all([send('200',2,['dedicated','fixture.exe']),send('200',2)]);
+   await settle();
+   assert.equal(result(q).modules.performance.state,'active');
+   assert.deepEqual(committed,['successor-claim']);
+   result(q).modules.performance.state='waiting';
+   let releaseSecond;
+   const heldSecond=new Promise(resolve=>releaseSecond=resolve);
+   let secondStarted=false;
+   q.hooks.settingsWrite=async()=>{secondStarted=true;await heldSecond;};
+   try{
+    await send('200',2);assert(secondStarted);
+    q.settings.extensions.bootModesClaimWriteId='third-claim';
+    await Promise.all([send('200',2),send('200',2,['dedicated','fixture.exe'],true,true)]);
+   }finally{releaseSecond();}
+   await settle();
+   assert.equal(result(q).modules.performance.state,'active','older revision cannot retire the new claim during its read');
+   assert.deepEqual(committed,['successor-claim','third-claim']);
+  }finally{stop();}
+ });
  await test('performance receipt survives a rejected old commit after public Ready',async()=>{
   const a=await runtimeBundle(out),q=a.ports;q.state.performanceOwnership='none';
   const startup=await start(a,'global');
@@ -237,6 +384,8 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
   try{
    await settle();
    let entered,attempts=0;
+   const revisions=[];
+   q.hooks.scopedInputReceiptAfterCommit=(_draft,permit)=>revisions.push(permit.wire.powerPublicationRevision);
    const atCommit=new Promise(resolve=>entered=resolve),hold=new Promise(resolve=>release=resolve);
    q.hooks.settingsWrite=async()=>{if(++attempts===1){entered();await hold;throw Error('old performance commit response lost');}};
    const schedule=q.settings.performanceSchedule;
@@ -255,6 +404,7 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    release();await settle();
    assert.equal(result(q).modules.performance.state,'active','new performance completion must survive the rejected old commit');
    await q.emitMemoryIpc('performance.applied',receipt('dc'));await settle();assert.equal(attempts,2);
+   assert.deepEqual(revisions,[3]);
    return {oldCommitRejected:true,currentProofSaved:true,duplicateWrites:0};
   }finally{release?.();stop();}
  });
@@ -271,7 +421,7 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    await emit(a,evidence(a));await atCommit;
    const ready={...q.defaultReceiptPower,generation:3,suspendSerial:1,observedNotificationSequence:2,publicationRevision:3};
    q.state.powerLifecycle=oldRead?q.defaultReceiptPower:{...ready,phase:'resuming',hardwareWritesAllowed:false};
-   const fresh={...evidence(a,{powerGeneration:'3',outputSequence:'22'}),inputReceiptPowerScope:[3,1,2]};
+   const fresh={...evidence(a,{powerGeneration:'3',outputSequence:'22'}),inputReceiptPowerScope:[3,1,2],inputReceiptPowerPublicationRevision:ready.publicationRevision};
    const reads=()=>q.calls.filter(row=>row.op==='ipc.power.lifecycle').length;
    const initialReads=reads();await emit(a,fresh);
    release();await settle();delete q.hooks.inputReceiptCommit;

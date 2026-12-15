@@ -11,6 +11,8 @@
 #include <utility>
 #include <algorithm>
 #include <array>
+#include <initializer_list>
+#include <iterator>
 #include <system_error>
 #include <new>
 #include "json.hpp"
@@ -18,6 +20,46 @@
 #pragma comment(lib,"bcrypt.lib")
 namespace ymcc::logexport {
 using EvidenceJson=nlohmann::json;
+
+// Renderer observation only: do not read settings or infer hardware application.
+inline void addBootModeStartupEvidence(EvidenceJson& availability, const EvidenceJson& args) noexcept {
+    try {
+        const auto it=args.find("bootModeStartup");
+        if(it==args.end()||!it->is_object()||it->size()!=10)return;
+        const auto& row=*it;
+        const auto integer=[&](const char* key,long long minimum,long long maximum){
+            const auto& value=row.at(key);
+            return value.is_number_integer()&&value>=minimum&&value<=maximum;
+        };
+        const auto oneOf=[](const EvidenceJson& value,std::initializer_list<const char*> allowed) {
+            return value.is_string()&&std::any_of(allowed.begin(),allowed.end(),[&](const char* name){return value==name;});
+        };
+        constexpr long long maxSafe=9007199254740991LL;
+        if(!integer("schema",1,1)||!integer("attempt",1,maxSafe)||
+           (!row.at("publication").is_null()&&!integer("publication",0,maxSafe))||
+           (!row.at("sourceRevision").is_null()&&!integer("sourceRevision",0,maxSafe))||
+           !integer("elapsedMs",0,86400000)||!integer("stageMs",0,86400000)||row.at("stageMs")>row.at("elapsedMs")||
+           (!row.at("mode").is_null()&&!oneOf(row.at("mode"),{"global","xbox","steam","xbox-steam"}))||
+           !oneOf(row.at("claim"),{"none","submitted","confirmed"})||
+           !oneOf(row.at("outcome"),{"running","active-marked","power-retired","refused-before-write","already-claimed","deferred","failed","stopped"}))return;
+        const auto& stage=row.at("stage");
+        if(!oneOf(stage,{"queue","identity","settings","initial-performance","claim","steam-startup",
+            "capture:settings","capture:preferences","capture:owners","apply:settings",
+            "apply-capture:settings","apply-capture:preferences","apply-capture:owners",
+            "apply:input-mode","apply:snapshot","apply:publish","active-boot"})){
+            if(!stage.is_string())return;
+            const std::string_view text=stage.get_ref<const std::string&>();
+            if(!text.starts_with("module:")||(!text.ends_with(":read")&&!text.ends_with(":apply")))return;
+            const auto name=text.substr(7,text.rfind(':')-7);
+            constexpr std::string_view modules[]={"performance","charge","input","gyro","touch","audioOptimization",
+                "frameGeneration","softwareLaunch","steamAppearance","steamWallpaper","steamDecky","monitor","display","background"};
+            if(std::find(std::begin(modules),std::end(modules),name)==std::end(modules))return;
+        }
+        auto result=row;
+        result["scope"]="current-renderer-last-attempt;not-proof-of-hardware-application";
+        availability["bootModeStartup"].swap(result);
+    }catch(...){/* Optional evidence must not block the archive. */}
+}
 
 // An export-only byte observation, not a substitute for the Host's own gate read.
 inline const char* observeFanHostLoggingFlag(const wchar_t* path) noexcept {
@@ -346,6 +388,7 @@ inline void addPriorSnapshotCopyFailure(EvidenceJson& receipt,const EvidenceJson
                 const char* boundary=entry=="monitor-detail.log"?"monitorWriterBoundary":
                     entry=="virtual-gamepad.log"?"virtualGamepadWriterBoundary":
                     entry=="virtual-gamepad-samples.log"?"virtualGamepadSamplesWriterBoundary":
+                    entry=="gyro-motion-samples.log"?"gyroMotionSamplesWriterBoundary":
                     entry=="focus-trace.log"?"focusTraceWriterBoundary":
                     entry=="input-capture.jsonl"?"inputCaptureWriterBoundary":
                     entry=="tdp.log"?"tdpWriterBoundary":entry=="tdp-detail.log"?"tdpDetailWriterBoundary":
@@ -507,7 +550,9 @@ inline EvidenceJson bufferedLogEvidence(const char* file,const ymcc::logging::Bu
         }
         last["precedingBytes"]={{"length",value.lastTailWitness.bytes},{"sha256",std::move(digest)}};
     }
-    return {{"file",file},{"failureObservations",value.failureObservations},
+    EvidenceJson result={{"file",file},{"failureObservations",value.failureObservations},
+        {"appendActivityV1",{{"calls",value.appendCalls},{"streamAcceptedLines",value.acceptedLines},
+            {"scope","writer-instance-cumulative;before-flush;not-durability-or-retained-rows"}}},
         {"counterSaturated",value.failureObservations==ymcc::logging::BufferedDomainLog::CounterLimit},
         {"pendingRows",value.pendingRows},{"streamOpen",value.streamOpen},{"streamGood",value.streamGood},
         {"tailSeparatorEvidence",{{"schemaVersion",1},{"accepted",value.tailSeparators},
@@ -516,6 +561,15 @@ inline EvidenceJson bufferedLogEvidence(const char* file,const ymcc::logging::Bu
             {"reopenedBelowLimit",value.rotation.reopenedBelowLimit},
             {"reopenedAtOrAboveLimit",value.rotation.reopenedAtOrAboveLimit}}},
         {"first",failure(value.first)},{"last",failure(value.last)}};
+    const auto& r=value.rotation;
+    if(r.replaced||r.belowLimit||r.sizeErrors||r.replaceErrors){
+        EvidenceJson error=nullptr;
+        if(r.lastErrorStage)error={{"stage",r.lastErrorStage},{"attemptTickMs",r.lastErrorTick},
+            {"code",r.lastErrorCode?EvidenceJson(r.lastErrorCode):EvidenceJson(nullptr)}};
+        result["rotationCallsV1"]={{"replaced",r.replaced},{"belowLimit",r.belowLimit},
+            {"sizeErrors",r.sizeErrors},{"replaceErrors",r.replaceErrors},{"lastError",std::move(error)}};
+    }
+    return result;
 }
 inline EvidenceJson rendererExportCounter(const EvidenceJson& args,const char* key) {
     EvidenceJson out={{"state","not-reported"},{"known",false},{"value",nullptr}};
@@ -554,6 +608,46 @@ inline EvidenceJson tdpRendererDeliveryEvidence(const EvidenceJson& source) {
         result["reported"][field]=rendererExportCounter(source,field)["value"];
     return result;
 }
+inline EvidenceJson rendererQuickPauseReads(const EvidenceJson& delivery) {
+    EvidenceJson out={{"schema",1},{"status","not-reported"},{"rows",EvidenceJson::array()},
+        {"scope","renderer-accepted-menu-reads-only;first-marker-filename-not-owner-or-pause-proof"}};
+    if(!delivery.is_object() || !delivery.contains("quickPauseReads"))return out;
+    out["status"]="invalid";
+    const auto& snapshot=delivery["quickPauseReads"];
+    if(!delivery.contains("schema") || !delivery["schema"].is_number_integer() || delivery["schema"]!=1 ||
+        !snapshot.contains("schema") || !snapshot["schema"].is_number_integer() || snapshot["schema"]!=1 ||
+        !snapshot.contains("rows") || !snapshot["rows"].is_array() || snapshot["rows"].size()>4)return out;
+    const auto positive=[](const EvidenceJson& value,std::uint64_t limit){
+        return value.is_number_integer() && value>0 && value.get<std::uint64_t>()<=limit;
+    };
+    EvidenceJson rows=EvidenceJson::array();
+    for(const auto& row:snapshot["rows"]){
+        for(const auto* key:{"targetReady","targetPid","targetCreated","source","firstMarkerPid","lastReadUnixMs"})
+            if(!row.contains(key))return out;
+        if(!row["targetReady"].is_boolean() || !row["source"].is_string() ||
+            !positive(row["lastReadUnixMs"],9007199254740991ULL))return out;
+        const auto& source=row["source"].get_ref<const std::string&>();
+        const auto& marker=row["firstMarkerPid"];
+        const auto& pid=row["targetPid"];
+        const auto& birth=row["targetCreated"];
+        const bool hasMarker=source=="marker" || source=="resume-journal" || source=="suspend-pending";
+        if(!hasMarker && source!="clear" && source!="legacy-active" && source!="legacy-clear" &&
+            source!="busy" && source!="unavailable" && source!="unknown" && source!="read-failed")return out;
+        if(hasMarker ? !positive(marker,UINT32_MAX) : !marker.is_null())return out;
+        if(row["targetReady"]==false && (!pid.is_null() || source=="clear" || source=="legacy-clear"))return out;
+        if(!pid.is_null()){
+            if(!positive(pid,UINT32_MAX) || !birth.is_string())return out;
+            const auto& s=birth.get_ref<const std::string&>();
+            if(s.empty() || s.size()>20 || s.front()=='0' || s.find_first_not_of("0123456789")!=std::string::npos ||
+                (s.size()==20 && s>"18446744073709551615"))return out;
+        }else if(!birth.is_null())return out;
+        rows.push_back({{"source",source},{"firstMarkerPid",marker},{"targetReady",row["targetReady"]},
+            {"targetPid",pid},{"targetCreated",birth},{"lastReadUnixMs",row["lastReadUnixMs"]}});
+    }
+    out["status"]="projected";out["rows"]=std::move(rows);
+    return out;
+}
+
 inline EvidenceJson rendererOverlaySessionEntryEvidence(const EvidenceJson* source) {
     EvidenceJson result={{"schema",1},{"status","not-reported"},{"known",false},
         {"scope","renderer-reported-session-entry-counts-only"},{"counterLimit",9007199254740991ULL},

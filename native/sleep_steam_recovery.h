@@ -22,6 +22,7 @@ static std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> nativeSte
 // local backend overview chain can authorize Valve's native UI rescope.
 // Defined by the Steam automatic owner, never by a controller/fan gate.
 static bool sleepSteamWakeOperationAllows(unsigned long long generation,unsigned long long configEpoch);
+namespace SleepRecoveryAuto { static void captureReady(unsigned long long generation); }
 namespace SleepSteamRecovery {
 using namespace ymcc::sleepsteam;
 struct Game {DWORD pid=0;ULONGLONG created=0;std::wstring path;};
@@ -367,7 +368,8 @@ static json observeRejectedYmccGame(const Game& game,const CaptureGameRules& rul
 }
 struct NativePrimaryRead {NativePrimaryProcessInventory inventory;json log;};
 static NativePrimaryRead nativePrimaryFromSource(const Session& client,ULONGLONG boundary,
-    const std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView>& source) {
+    const std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView>& source,
+    const ymcc::steamgamefacts::SteamProcessGroupObservation* observed=nullptr) {
     NativePrimaryRead result;
     if(!source||!source->observation.availableKnown||!source->observation.readAttempted||
         source->observation.readReason==ymcc::steamgamefacts::TrackerSourceObservation::ReadReason::IdentityUnavailable||
@@ -381,6 +383,11 @@ static NativePrimaryRead nativePrimaryFromSource(const Session& client,ULONGLONG
     if(flag(result.log,"truncated")){result.inventory.complete=false;result.inventory.reason="steam-native-primary-log-truncated";return result;}
     if(!source->complete||source->diagnosticOnly||!source->observation.bytes){
         result.inventory.complete=false;result.inventory.reason="steam-native-primary-source-unknown";return result;}
+    // Reuse only this read's projection, never the previous freshness check.
+    if(observed&&observed->sourcesComplete()&&observed->consoleSource()==source&&
+        observed->absoluteBoundary()==boundary&&observed->matchesPrimaryWindow(localSecond(client.created),localSecond(boundary))){
+        result.inventory=*observed->nativePrimary();return result;
+    }
     result.inventory=nativePrimaryProcessInventoryText(*source->observation.bytes,localSecond(client.created),localSecond(boundary));return result;
 }
 static NativePrimaryRead readNativePrimary(const Session& client,ULONGLONG boundary,
@@ -426,7 +433,7 @@ static bool nativePrimaryAllowsOriginal(const Session& client,const Game& game,s
     const auto binding=source->binding(game.pid,W2U(game.path),localSecond(game.created>20000000ULL?game.created-20000000ULL:0),localSecond(game.created<=ULLONG_MAX-30000000ULL?game.created+30000000ULL:game.created));
     // A second actual two-source observation is the original final freshness check.
     // Do not recycle the first primary or reset the caller's cumulative budget.
-    const auto primary=held?nativePrimaryFromSource(client,observed->absoluteBoundary(),observed->consoleSource()):readNativePrimary(client,sgNowFileTime(),admit);
+    const auto primary=held?nativePrimaryFromSource(client,observed->absoluteBoundary(),observed->consoleSource(),&*observed):readNativePrimary(client,sgNowFileTime(),admit);
     const auto proof=nativePrimaryJoin(primary,source->runningInventory,app,game.pid);
     return binding.status=="tracked"&&binding.appid==app&&flag(proof,"originalAllowed")&&(!requireVerified||flag(proof,"nativePrimaryVerified"));
 }
@@ -498,7 +505,7 @@ static TargetSelection selectPreSleepSteamTarget(const Session& client,ULONGLONG
     const auto& lines=logSource->lines;
     const auto& inventory=logSource->runningInventory;
     if(expired("tracker-parse")){result.evidence["reason"]=captureFailure;return result;}
-    const auto primary=held?nativePrimaryFromSource(client,boundary,observed->consoleSource()):readNativePrimary(client,boundary,sourceAdmit);result.evidence["nativePrimaryLog"]=primary.log;
+    const auto primary=held?nativePrimaryFromSource(client,boundary,observed->consoleSource(),&*observed):readNativePrimary(client,boundary,sourceAdmit);result.evidence["nativePrimaryLog"]=primary.log;
     if(expired("native-primary-read-and-parse")){result.evidence["reason"]=captureFailure;return result;}
     if(!inventory.complete){result.evidence["reason"]=inventory.reason;return result;}
     const auto bound=[&](const Game& game){
@@ -660,7 +667,9 @@ struct CaptureRequest {
     std::shared_ptr<NativeOriginalGameRulesLease> ruleLease;
     bool revoked=false; // captureMx; the cancellation event is polled outside this lock.
     unsigned long long boundaryGeneration=0,pendingCaptureGeneration=0;
-    ULONGLONG pendingCaptureBoundary=0;
+    ULONGLONG pendingCaptureBoundary=0,preparingBoundary=0;
+    ULONGLONG fallbackBoundary=0; // Ordering only; never a prepared confirmation.
+    bool pendingPreparedOnly=false;
     CaptureRequest(unsigned long long s,unsigned long long e,unsigned long long r,
         std::shared_ptr<ymcc::steamgamefacts::RequestCancellation> c):serial(s),configEpoch(e),rulesEpoch(r),cancellation(std::move(c)){}
 };
@@ -1129,35 +1138,96 @@ static json inspect(unsigned long long generation, const char* diagnosticPurpose
 // Capture BEFORE unrelated suspend handlers or a delayed Kernel-Power 506 can
 // run after wake. Only an unbound fallback account permits a fixed bounded
 // read from the verified Steam process; this never suspends or touches devices.
-static void captureSuspend(unsigned long long generation,const std::shared_ptr<CaptureRequest>& expected={},ULONGLONG originalBoundary=0);
+static void captureSuspend(unsigned long long generation,const std::shared_ptr<CaptureRequest>& expected={},ULONGLONG originalBoundary=0,bool preparedOnly=false);
 static void prepareSuspend(ULONGLONG originalBoundary=0,ULONGLONG gen=currentPowerGeneration(),
     PowerLifecycle originLifecycle=g_powerLifecycle.load(std::memory_order_acquire)) {
     if(!g_sleepRecoveryAutoEnabled.load()||g_exitRequested.load())return;
     const auto now=sgNowFileTime();
-    if(originalBoundary>now)return;
     const auto admittedGeneration=currentPowerGeneration();
-    if(gen!=admittedGeneration&&(gen==ULLONG_MAX||gen+1!=admittedGeneration||
-        g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Suspending))return;
+    const auto phase=g_powerLifecycle.load(std::memory_order_acquire);
+    const auto rejectAdmission=[&](const char* reason) noexcept {
+        try {
+            sgRecordFact("sleep-steam-boundary-preparation-rejected",{
+                {"originGeneration",gen},{"generation",admittedGeneration},
+                {"boundaryFileTime100ns",originalBoundary},{"reason",reason},
+                {"identityAvailable",false},
+            });
+        } catch (...) { /* The journal must not affect suspend delivery. */ }
+    };
+    if(originalBoundary>now){rejectAdmission("boundary-after-current-clock");return;}
+    if(gen!=admittedGeneration){
+        if(gen==ULLONG_MAX||gen+1!=admittedGeneration){rejectAdmission("origin-generation-retired");return;}
+        if(phase!=PowerLifecycle::Suspending){rejectAdmission("adjacent-generation-not-suspending");return;}
+    }
     const auto epoch=g_sleepRecoveryAutoConfigEpoch.load();
     std::shared_ptr<CaptureRequest> request;
     {std::lock_guard<std::mutex> lock(captureMx);
+        // A newer suspend or preference commit can win while we wait for captureMx.
+        if(!sleepSteamRecoveryAllows(admittedGeneration,epoch))return;
+        // A deferred claim belongs to the generation taking the target,
+        // even when a competing broadcast originated in its predecessor.
+        if(preparedPending&&captureRequestCurrentLocked(prepared.request)){
+            if(prepared.request->pendingCaptureGeneration==admittedGeneration)return;
+            if(gen==admittedGeneration&&prepared.generation!=ULLONG_MAX&&
+               prepared.generation+1==gen&&originalBoundary<=prepared.powerBoundaryFileTime)return;
+        }
+        // A delayed Ready-origin broadcast can still pass the adjacent-generation
+        // check after this generation has already started its own preparation.
+        if(gen<admittedGeneration&&captureRequestCurrentLocked(captureRequest)){
+            // Commit transfers ownership but retains the generation that prepared the target.
+            ULONGLONG currentBoundary=0;
+            if(captured.generation==admittedGeneration&&captured.request==captureRequest)
+                currentBoundary=captured.powerBoundaryFileTime;
+            else if(captureRequest->boundaryGeneration==admittedGeneration)
+                currentBoundary=captureRequest->preparingBoundary?
+                    captureRequest->preparingBoundary:captureRequest->fallbackBoundary;
+            if(currentBoundary&&originalBoundary<=currentBoundary)return;
+        }
         repeatedSuspendGeneration=0;repeatedSuspendEpoch=0;
-        if((capturePreparing&&captureRequestCurrentLocked(captureRequest)&&
+        // A suspend admitted from Ready owns its newer boundary, even if
+        // the previous boundary's target read is still waiting for confirmation.
+        const bool newSuspendFromReady=originLifecycle==PowerLifecycle::Ready&&
+            gen!=admittedGeneration&&currentPowerGeneration()==admittedGeneration;
+        bool replacesInFlightPreparation=false;
+        if(capturePreparing&&captureRequestCurrentLocked(captureRequest)){
+            const auto previousGeneration=captureRequest->boundaryGeneration;
+            const auto pendingGeneration=captureRequest->pendingCaptureGeneration;
+            // A deferred worker belongs to the preceding generation too. It
+            // cannot reserve the target across a strictly newer Ready suspend.
+            const bool pendingPredecessor=pendingGeneration==gen&&originalBoundary>captureRequest->pendingCaptureBoundary;
+            const bool unconfirmedPredecessor=!pendingGeneration&&
+                (previousGeneration==gen||(previousGeneration!=ULLONG_MAX&&previousGeneration+1==gen));
+            const bool olderPreparation=captureRequest->preparingBoundary&&originalBoundary>captureRequest->preparingBoundary;
+            const bool olderFallback=captureRequest->fallbackBoundary&&originalBoundary>captureRequest->fallbackBoundary&&
+                previousGeneration==gen&&(!pendingGeneration||pendingGeneration==gen);
+            // Match the completed-preparation ordering even if its target read is still running.
+            const bool inheritedUnconfirmed=gen==admittedGeneration&&originLifecycle==PowerLifecycle::Suspending&&
+                phase==PowerLifecycle::Suspending&&!pendingGeneration&&previousGeneration!=ULLONG_MAX&&
+                previousGeneration+1==gen&&olderPreparation;
+            replacesInFlightPreparation=inheritedUnconfirmed||
+                (newSuspendFromReady&&(olderFallback||(olderPreparation&&(pendingPredecessor||unconfirmedPredecessor))));
+        }
+        const bool replacesCompletedPreparation=newSuspendFromReady&&
+            originalBoundary>prepared.powerBoundaryFileTime;
+        if((!replacesInFlightPreparation&&capturePreparing&&captureRequestCurrentLocked(captureRequest)&&
             (captureRequest->boundaryGeneration==gen||(captureRequest->boundaryGeneration!=ULLONG_MAX&&captureRequest->boundaryGeneration+1==gen)))||
-            (preparedPending&&prepared.generation==gen&&prepared.configEpoch==epoch&&captureRequestCurrentLocked(prepared.request)))return;
+            (!replacesCompletedPreparation&&preparedPending&&prepared.generation==gen&&
+             prepared.configEpoch==epoch&&captureRequestCurrentLocked(prepared.request)))return;
         const auto lifecycle=originLifecycle;
         if(captured.generation==gen&&captured.configEpoch==epoch&&lifecycle!=PowerLifecycle::Ready&&captureRequestCurrentLocked(captured.request)){
             if(lifecycle==PowerLifecycle::Suspending||lifecycle==PowerLifecycle::Suspended){repeatedSuspendGeneration=gen;repeatedSuspendEpoch=epoch;}
             return;
         }
-        request=beginCaptureRequestLocked(epoch,gen);if(!request)return;capturePreparing=true;
+        request=beginCaptureRequestLocked(epoch,gen);if(!request)return;
+        request->preparingBoundary=originalBoundary?originalBoundary:now;
+        capturePreparing=true;
     }
     // Finish only our own in-flight preparation, including exceptional exits.
     const auto finish=[&]{std::lock_guard<std::mutex> lock(captureMx);
         if(captureRequest==request)capturePreparing=false;};
     try{
         Captured value;value.request=request;value.generation=gen;value.configEpoch=epoch;
-        value.boundaryGeneration=gen;value.at=GetTickCount64();value.powerBoundaryFileTime=originalBoundary?originalBoundary:now;
+        value.boundaryGeneration=gen;value.at=GetTickCount64();value.powerBoundaryFileTime=request->preparingBoundary;
         value.client=prepareSession();value.boundary="power-suspend-notification";
         if(!captureRequestCurrent(request)){finish();return;}
         value.identitySnapshot=g_steamSettingsObserver.identitySnapshot();
@@ -1173,19 +1243,40 @@ static void prepareSuspend(ULONGLONG originalBoundary=0,ULONGLONG gen=currentPow
                 {value.game.pid,value.game.created,value.game.path});
         if(!captureRequestCurrent(request)){finish();return;}
         bindNativeRecordIdentity(value);
-        if(!bindOriginalRuleLease(request,selected)){finish();return;}
+        if(!bindOriginalRuleLease(request,selected)) {
+            finish();
+            try {
+                sgRecordFact("sleep-steam-boundary-preparation-rejected",{
+                    {"originGeneration",gen},{"generation",admittedGeneration},
+                    {"boundaryFileTime100ns",value.powerBoundaryFileTime},
+                    {"reason",selected.game.pid?"original-rule-lease-rejected":"original-target-unavailable"},
+                    {"targetSelection",selected.evidence},{"identityAvailable",selected.game.pid!=0},
+                });
+            } catch (...) { /* The journal must not affect suspend delivery. */ }
+            return;
+        }
         unsigned long long continuation=0;
         ULONGLONG continuationBoundary=0;
+        bool continuationPreparedOnly=false;
         {std::lock_guard<std::mutex> lock(captureMx);
             if(!captureRequestCurrentLocked(request)){if(captureRequest==request)capturePreparing=false;return;}
+            // Both a pause worker and a confirmation defer for one generation only.
+            if(request->pendingCaptureGeneration &&
+               !sleepSteamRecoveryAllows(request->pendingCaptureGeneration,epoch)) {
+                cancelCaptureRequestLocked();
+                return;
+            }
             prepared=value;preparedPending=true;capturePreparing=false;
-            continuation=request->pendingCaptureGeneration;request->pendingCaptureGeneration=0;
-            continuationBoundary=request->pendingCaptureBoundary;request->pendingCaptureBoundary=0;
+            // Keep the deferred claim visible until captureSuspend takes the prepared target.
+            continuation=request->pendingCaptureGeneration;
+            continuationBoundary=request->pendingCaptureBoundary;
+            continuationPreparedOnly=request->pendingPreparedOnly;
         }
         // Complete only this original request. Replacement between publication
         // and continuation cannot turn the late call into a new target's capture.
-        if(continuation)captureSuspend(continuation,request,continuationBoundary);
-        sgRecordFact("sleep-steam-boundary-prepared",{{"generation",value.generation},{"pid",value.game.pid},{"created",std::to_string(value.game.created)},
+        if(continuation)captureSuspend(continuation,request,continuationBoundary,continuationPreparedOnly);
+        sgRecordFact("sleep-steam-boundary-prepared",{{"generation",value.generation},{"admittedGeneration",admittedGeneration},
+            {"boundaryFileTime100ns",value.powerBoundaryFileTime},{"pid",value.game.pid},{"created",std::to_string(value.game.created)},
             {"boundary",value.boundary},{"identityAvailable",value.game.pid!=0},{"steamClient",clientIdentity(value.client)},{"targetSelection",value.targetSelection},
             {"nativeRecordIdentityBound",value.nativeRecord.bound},{"nativeRecordIdentityReason",value.nativeRecord.reason},{"physicalPreSleepVerified",false}});
     }catch(...){finish();throw;}
@@ -1197,35 +1288,73 @@ static void cancelPreparedSuspend(){
     std::lock_guard<std::mutex> lock(captureMx);cancelCaptureRequestLocked();preparedPending=false;prepared={};
     repeatedSuspendGeneration=0;repeatedSuspendEpoch=0;
 }
-static void captureSuspend(unsigned long long generation,const std::shared_ptr<CaptureRequest>& expected,ULONGLONG originalBoundary) {
+static void captureSuspend(unsigned long long generation,const std::shared_ptr<CaptureRequest>& expected,ULONGLONG originalBoundary,bool preparedOnly) {
     const auto epoch=g_sleepRecoveryAutoConfigEpoch.load();if(!sleepSteamRecoveryAllows(generation,epoch))return;
     const auto now=sgNowFileTime();
     if(originalBoundary>now)return;
     Captured value;value.generation=generation;value.configEpoch=epoch;value.boundaryGeneration=generation;
     value.at=GetTickCount64();value.powerBoundaryFileTime=originalBoundary?originalBoundary:now;
-    bool early=false,repeatedOriginal=false;
+    bool early=false,repeatedOriginal=false,confirmedCapture=preparedOnly;
     {std::lock_guard<std::mutex> lock(captureMx);
+        // Validate before consuming a preparation or replacing the request.
+        if(!sleepSteamRecoveryAllows(generation,epoch))return;
         if(expected&&(!captureRequestCurrentLocked(expected)||captureRequest!=expected))return;
         if(captured.generation==generation&&captureRequestCurrentLocked(captured.request))return;
+        // A confirmed broadcast can publish its prepared target even when the
+        // pause worker is retired. This path requires the exact ingress time.
+        if(preparedOnly&&!originalBoundary)return;
         if(capturePreparing&&captureRequestCurrentLocked(captureRequest)&&
             (captureRequest->boundaryGeneration==generation||
              (captureRequest->boundaryGeneration!=ULLONG_MAX&&captureRequest->boundaryGeneration+1==generation))){
+            if(preparedOnly&&captureRequest->preparingBoundary!=originalBoundary)return;
+            // An older pause cannot consume this preparation or displace its exact confirmation.
+            if(originalBoundary&&originalBoundary<captureRequest->preparingBoundary)return;
             auto& pendingBoundary=captureRequest->pendingCaptureBoundary;
             if(captureRequest->pendingCaptureGeneration!=generation ||
-               (originalBoundary&&(!pendingBoundary||originalBoundary<pendingBoundary)))pendingBoundary=originalBoundary;
+               (originalBoundary&&(!pendingBoundary||originalBoundary<pendingBoundary))) {
+                pendingBoundary=originalBoundary;
+                captureRequest->pendingPreparedOnly=preparedOnly;
+            }else if(preparedOnly&&pendingBoundary==originalBoundary){
+                // Explicit confirmation can arrive after the worker queued
+                // this same boundary. Keep the Ready handoff on completion.
+                captureRequest->pendingPreparedOnly=true;
+            }
             captureRequest->pendingCaptureGeneration=generation;return;
         }
+        if(preparedOnly&&(!preparedPending||prepared.powerBoundaryFileTime!=originalBoundary))return;
         if(preparedPending&&prepared.configEpoch==epoch&&captureRequestCurrentLocked(prepared.request)&&
-            (!originalBoundary||prepared.powerBoundaryFileTime<=originalBoundary)&&
             (prepared.generation==generation||(prepared.generation!=ULLONG_MAX&&prepared.generation+1==generation))){
+            // Keep the newer target for its owner instead of falling through to a fresh read.
+            if(originalBoundary&&originalBoundary<prepared.powerBoundaryFileTime)return;
             value=prepared;value.generation=generation;early=true;
+            // A pause worker can take the slot before its deferred confirmation
+            // resumes. Carry only the exact confirmation bound to this target.
+            if(value.request->pendingPreparedOnly&&value.request->pendingCaptureGeneration==generation&&
+               value.request->pendingCaptureBoundary==value.powerBoundaryFileTime)
+                confirmedCapture=true;
+        }else if(preparedOnly||expected){
+            return;
         }else if(repeatedSuspendGeneration&&repeatedSuspendEpoch==epoch&&
             (g_powerLifecycle.load()==PowerLifecycle::Suspending||g_powerLifecycle.load()==PowerLifecycle::Suspended)&&
             captured.generation==repeatedSuspendGeneration&&captured.configEpoch==epoch&&captureRequestCurrentLocked(captured.request)&&
             (!originalBoundary||captured.powerBoundaryFileTime<=originalBoundary)&&
             repeatedSuspendGeneration!=ULLONG_MAX&&repeatedSuspendGeneration+1==generation){
             value=captured;value.generation=generation;early=true;repeatedOriginal=true;
-        }else{value.request=beginCaptureRequestLocked(epoch,generation);if(!value.request)return;capturePreparing=true;}
+        }else{
+            value.request=beginCaptureRequestLocked(epoch,generation);if(!value.request)return;
+            value.request->fallbackBoundary=originalBoundary;
+            capturePreparing=true;
+        }
+        // Publish before dropping the prepared slot. A concurrent pause must
+        // see either the preparation or its committed target, never a gap.
+        if(early){
+            if(!sleepSteamRecoveryAllows(generation,epoch)||!captureRequestCurrentLocked(value.request))return;
+            captured=value;
+            value.request->pendingCaptureGeneration=0;
+            value.request->pendingCaptureBoundary=0;
+            value.request->pendingPreparedOnly=false;
+            capturePreparing=false;
+        }
         preparedPending=false;prepared={};repeatedSuspendGeneration=0;repeatedSuspendEpoch=0;
     }
     const auto request=value.request;
@@ -1245,10 +1374,25 @@ static void captureSuspend(unsigned long long generation,const std::shared_ptr<C
                     {value.game.pid,value.game.created,value.game.path});
             if(!captureRequestCurrent(request)){finish();return;}bindNativeRecordIdentity(value);
             if(!bindOriginalRuleLease(request,selected)){finish();return;}
+            std::lock_guard<std::mutex> lock(captureMx);if(!captureRequestCurrentLocked(request))return;
+            if(!sleepSteamRecoveryAllows(generation,epoch)){
+                cancelCaptureRequestLocked();
+                return;
+            }
+            if(captured.generation==generation&&captured.request==request)return;
+            captured=value;capturePreparing=false;
         }
-        {std::lock_guard<std::mutex> lock(captureMx);if(!captureRequestCurrentLocked(request))return;
-            if(captured.generation==generation&&captured.request==request)return;captured=value;capturePreparing=false;}
-        sgRecordFact("sleep-steam-original-captured",{{"generation",generation},{"pid",value.game.pid},{"created",std::to_string(value.game.created)},
+        // Capture completion is not another Ready. S0 must join its proof
+        // before reoffering a consumed Wake; only known classic uses PBT alone.
+        if((confirmedCapture||expected)&&g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready&&
+           sleepSteamRecoveryAllows(generation,epoch)) {
+            try {
+                if(confirmedCapture&&sgModernStandbyRepairCapability()==false)sleepRecoveryAutoPowerReady(generation);
+                else SleepRecoveryAuto::captureReady(generation);
+            } catch (...) {}
+        }
+        sgRecordFact("sleep-steam-original-captured",{{"generation",generation},{"boundaryGeneration",value.boundaryGeneration},
+            {"boundaryFileTime100ns",value.powerBoundaryFileTime},{"pid",value.game.pid},{"created",std::to_string(value.game.created)},
             {"identityAvailable",value.game.pid!=0},{"boundary",value.boundary},{"originalRetainedForRepeatedSuspend",repeatedOriginal},
             {"steamClient",clientIdentity(value.client)},{"targetSelection",value.targetSelection},{"nativeRecordIdentityBound",value.nativeRecord.bound},
             {"nativeRecordIdentityReason",value.nativeRecord.reason},{"healthVerified",false}});
@@ -1453,7 +1597,12 @@ static json resumeInputContext(const json& inspected,unsigned long long generati
         result.value("mutated",json())==json(false)&&!flag(result,"actionAcknowledged");
     if(flag(result,"preflightDeferred"))result["preflightOnly"]=true;
     result["accepted"]=flag(result,"ok")&&flag(result,"runtimeAccepted")&&stable&&originalWindowFocused;result["scope"]="steam-input";result["healthVerified"]=false;result["gameInput"]="not-tested";
-    if(!stable){result["ok"]=false;result["reason"]="steam-input-state-changed-after-request";}
+    if(!stable){
+        result["ok"]=false;
+        // Preserve the transport's typed Busy receipt for automatic accounting.
+        if(!attempt||attempt->disposition!=ymcc::steamcommand::Disposition::Busy)
+            result["reason"]="steam-input-state-changed-after-request";
+    }
     else if((flag(result,"ok")||uiPending)&&!originalWindowFocused){result["ok"]=false;result["reason"]="steam-original-window-not-confirmed";}
     sgRecordFact("sleep-steam-input-resume-result",{{"generation",generation},{"configEpoch",configEpoch},{"pid",original.game.pid},{"created",std::to_string(original.game.created)},
         {"accepted",result["accepted"]},{"mutated",result.value("mutated",false)},{"reason",result.value("reason",std::string())},
@@ -1496,7 +1645,12 @@ static json reconcile(const json& inspected,unsigned long long generation,unsign
         flag(contactReceipt,"proofAccepted")&&flag(contactReceipt,"accepted"));
     const bool stable=admit();result["accepted"]=flag(result,"ok")&&flag(result,"runtimeAccepted")&&stable&&contactConfirmed;
     if(contactRecovery&&flag(result,"ok")&&!contactConfirmed){result["ok"]=false;result["reason"]="steam-contact-rescope-not-confirmed";}
-    if(!stable){result["ok"]=false;result["reason"]="steam-recovery-state-changed-after-request";}
+    if(!stable){
+        result["ok"]=false;
+        // Preserve the transport's typed Busy receipt for automatic accounting.
+        if(!attempt||attempt->disposition!=ymcc::steamcommand::Disposition::Busy)
+            result["reason"]="steam-recovery-state-changed-after-request";
+    }
     sgRecordFact("sleep-steam-reconcile-result",{{"generation",generation},{"appid",number(fresh["tracker"],"appid")},
         {"accepted",result["accepted"]},{"mutated",result.value("mutated",false)},{"reason",result.value("reason",std::string())},{"scope","steam"},{"healthVerified",false}});
     return result;

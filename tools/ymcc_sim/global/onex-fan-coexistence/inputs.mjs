@@ -33,12 +33,6 @@ export function parseArgs(args) {
   if(result.prepareParentBuildOnly&&result.parentBuildRequest===undefined)throw Error('Parent build preparation requires exact request and SHA');
   return result;
 }
-export function prepareFreshEvidence(value) {
-  if(typeof value!=='string'||!value.trim())throw Error('--evidence-dir is required');
-  const out=path.resolve(value);
-  if(fs.existsSync(out))throw Error('Evidence directory already exists: '+out);
-  fs.mkdirSync(out,{recursive:true});return out;
-}
 export function resolveInputs({repoRoot,legacyRoot,hcAssembly,cecilPath,env,userHome}) {
   const fixed=path.join(repoRoot,baselineRelativeRoot),manifestPath=path.join(fixed,'provenance.json');
   if(!isFile(manifestPath))throw new BlockedInputError('ONEX_BASELINE_MISSING','Fixed pre-fix provenance is missing',{path:manifestPath});

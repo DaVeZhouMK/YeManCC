@@ -50,7 +50,54 @@ function createActualAppResume(ports: any = {}): any {
 const flushApp = async () => { for (let i = 0; i < 80; i++) await Promise.resolve(); };
 const sharedAppState = (generation: number, phase = 'ready', known = true) => ({ generation, phase, known, suspendSerial: 0, notificationPending: false, hardwareWritesAllowed: phase === 'ready' });
 
+async function verifyReusedPublicationAfterSubscriberRestart() {
+  const listeners = new Map<string, (value: any) => void>();
+  const pending: { resolve: (value: unknown) => void; signal: AbortSignal }[] = [];
+  const source = createSharedPowerLifecycleSource({
+    read: signal => new Promise(resolve => { pending.push({ resolve, signal }); }),
+    listen(name, listener) { listeners.set(name, listener); return () => { listeners.delete(name); }; },
+  });
+  const fact = { phase: 'ready', known: true, generation: 3, suspendSerial: 1,
+    observedNotificationSequence: 5, publicationRevision: 10, notificationPending: false,
+    hardwareWritesAllowed: true, inputReady: true };
+  const emit = (value: any) => listeners.get('power.lifecycleChanged')!(value);
+  let stop = source.onSharedPowerLifecycle(() => {});
+  try {
+    await flushApp();
+    pending.shift()!.resolve(fact);
+    await flushApp();
+    assert.equal(source.getSharedPowerLifecycle()?.publicationAdmissionReused, undefined);
+    emit({ ...fact, hardwareWritesAllowed: false });
+    emit(fact);
+    assert.equal(source.getSharedPowerLifecycle()?.hardwareWritesAllowed, false, 'queued copy cannot reopen admission');
+    await flushApp();
+    const renewal = pending.shift()!;
+    assert.equal(renewal.signal.aborted, false);
+    renewal.resolve(fact);
+    await flushApp();
+    assert.equal(source.getSharedPowerLifecycle()?.hardwareWritesAllowed, true);
+    assert.equal(source.getSharedPowerLifecycle()?.publicationAdmissionReused, true, 'the read confirms reuse of the same stamp');
+    stop();
+    assert.equal(source.getSharedPowerLifecycle(), null);
+    stop = source.onSharedPowerLifecycle(() => {});
+    emit(fact);
+    assert.equal(source.getSharedPowerLifecycle()?.publicationAdmissionReused, true);
+    emit(fact);
+    assert.equal(source.getSharedPowerLifecycle()?.publicationAdmissionReused, true, 'duplicate Ready keeps the receipt fence');
+    let replay: any;
+    const late = source.onSharedPowerLifecycle(value => { replay = value; });
+    try { assert.equal(replay?.publicationAdmissionReused, true, 'new consumer gets the recorded fence'); }
+    finally { late(); }
+    emit({ ...fact, publicationRevision: 11, publicationAdmissionReused: true });
+    assert.equal(source.getSharedPowerLifecycle()?.publicationAdmissionReused, undefined, 'new Native proof clears the local fence and cannot inject it');
+  } finally {
+    stop();
+    assert.equal(listeners.size, 0);
+  }
+}
+
 await test('actual App shared source stops old confirmation fanout and retains current demand', async () => {
+  await verifyReusedPublicationAfterSubscriberRestart();
   const f = createSharedAppFixture();
   const deliveries: string[] = [];
   const released: Array<() => void> = [];
@@ -358,6 +405,42 @@ await test('new generation supersedes daemon work after native commit', async ()
   assert.equal(result.committed, true);
   assert.equal(result.reason, 'superseded_after_commit');
   assert.equal(daemonCalled, false);
+
+  // A daemon reply is not a new wake authorization. Cover success, rejection
+  // and transport failure after the shared owner was retired while awaiting it.
+  for (const reply of ['success', 'failure', 'throw'] as const) {
+    let owned = true, calls = 0, waits = 0;
+    let daemonStarted!: () => void;
+    const started = new Promise<void>(resolve => { daemonStarted = resolve; });
+    let replyReceived!: (ready: boolean) => void;
+    let transportFailed!: (error: Error) => void;
+    const pendingReply = new Promise<boolean>((resolve, reject) => {
+      replyReceived = resolve;
+      transportFailed = reject;
+    });
+    const transaction = runPowerResumeTransaction(11, true, {
+      completeResume: async () => ({ ok: true }),
+      resumeDaemon: () => {
+        calls++;
+        daemonStarted();
+        return pendingReply;
+      },
+      isGenerationCurrent: () => owned,
+      sleep: async () => { waits++; },
+    });
+    await Promise.race([started, transaction]);
+    assert.equal(calls, 1, 'daemon request must be in flight before retirement');
+    owned = false;
+    if (reply === 'throw') transportFailed(new Error('retired transport'));
+    else replyReceived(reply === 'success');
+    const stale = await transaction;
+    assert.equal(stale.committed, true, 'preserve the historical Native acknowledgement');
+    assert.equal(stale.daemonReady, false, reply + ': stale receipt must not publish Ready');
+    assert.equal(stale.reason, 'superseded_after_commit', reply);
+    assert.equal(stale.daemonAttempts, 1, 'count the settled operation');
+    assert.equal(calls, 1, 'never replay a retired daemon action');
+    assert.equal(waits, 0, 'do not arm a retry after observed retirement');
+  }
 });
 
 await test('a pending old generation cannot block its successor', async () => {
@@ -438,6 +521,24 @@ await test('twenty interrupted cycles return ownership and reject late callbacks
 });
 
 await test('actual App retains resume-ready before its first known Ready and leaves cold Ready idle', async () => {
+  for (const fault of ['empty', 'rejected']) {
+    const sides: Array<string | null> = [];
+    const wake = createActualAppResume({
+      mode: async () => {
+        if (fault === 'rejected') throw Error('power source unavailable');
+        return null;
+      },
+      performance: async (side: string | null) => { sides.push(side); },
+    });
+    try {
+      wake.observe(sharedAppState(2, 'resuming'));
+      wake.ready(2);
+      await flushApp();
+      wake.observe(sharedAppState(2));
+      await flushApp();
+      assert.deepEqual(sides, [null], fault + ': preparation must not substitute AC');
+    } finally { wake.stop(); }
+  }
   const cold = createActualAppResume(); cold.observe(sharedAppState(1)); await flushApp();
   assert.equal(cold.calls.filter((r: any) => r[0] === 'commit').length, 0); cold.stop();
   const f = createSharedAppFixture();

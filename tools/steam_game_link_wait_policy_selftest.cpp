@@ -284,14 +284,19 @@ static Client discoverClient(unsigned long long epoch,json* diagnostic){
     return clientAvailable?1:0;
 }
 namespace SleepSteamRecovery { static bool validSession(Client client){return client!=0;} }
-static Game discoverGame(Client,DWORD session,json& binding,NativeGameSelectionReceipt* receipt){
+static bool missingWindow=false;
+static ULONGLONG birth=901;
+static Game discoverGame(Client,DWORD session,json& binding,NativeGameSelectionReceipt* receipt,
+                         std::pair<DWORD,ULONGLONG>* windowMiss=nullptr){
     expect(session==5,"original Windows session reaches game read");
-    ++gameReads;receipt->pid=selected;binding=discoveryEvidence();return selected;
+    ++gameReads;binding=discoveryEvidence();
+    if(missingWindow){if(windowMiss)*windowMiss={selected,birth};return 0;}
+    receipt->pid=selected;return selected;
 }
 #include "runtime_idle_discovery.inc"
 static void run(){
     Consumer wait;clockTick=0;Client client=0;Game game=0;json binding;NativeGameSelectionReceipt receipt;
-    const auto read=[&]{receipt={};binding.clear();discoverIdleGame(wait.c,7,5,client,game,binding,receipt);};
+    const auto read=[&]{receipt={};binding.clear();discoverIdleGame(wait.c,7,5,client,game,binding,receipt,wait.waitPolicy);};
     for(unsigned i=0;i<50;++i){wait.windowHint();wait.waitOnce();
         expect(wait.pending,"unqualified window hint keeps discovery available");wait.pending=false;read();}
     expect(clientReads==0&&gameReads==0&&!client&&!game&&!receipt.pid&&outcome=="skipped-selection-unavailable"&&
@@ -308,6 +313,27 @@ static void run(){
     expect(clientReads==2&&gameReads==2&&!game&&!receipt.pid,"Steam read cannot bind a selection discarded during the call");
     clientAvailable=false;selected=41;read();
     expect(clientReads==3&&gameReads==2&&!game&&!receipt.pid,"unavailable Steam still prevents association");
+    clientAvailable=true;missingWindow=true;clockTick=20000;
+    const auto idleRead=[&]{wait.pending=false;wait.forceObserve=false;wait.waitPolicy.observed(clockTick);read();};
+    idleRead();
+    expect(!game&&!receipt.pid,"missing window grants no binding");
+    wait.waitOnce();
+    expect(lastTimeout==3000&&clockTick==23000,"late game window gets one discovery without another hint");
+    wait.directoryCheck();
+    expect(wait.pending&&wait.idleDue==clockTick,"window deadline wakes original idle discovery");
+    missingWindow=false;idleRead();
+    expect(game==41&&receipt.pid==41,"late window re-enters ordinary selection");
+    wait.waitOnce();expect(lastTimeout==INFINITE,"late window resolution leaves no polling");
+    ++birth;missingWindow=true;idleRead();
+    clockTick+=500;wait.normalHint();wait.waitOnce();
+    expect(wait.pending&&wait.idleDue==clockTick,"an earlier hint keeps its own urgency");
+    idleRead();wait.waitOnce();
+    expect(lastTimeout==2500,"same PID successor gets a fresh deadline and early events do not postpone it");
+    wait.directoryCheck();idleRead();wait.waitOnce();
+    expect(lastTimeout==INFINITE&&!game&&!receipt.pid,"permanent window miss does not poll");
+    ++birth;idleRead();selected=0;clockTick+=200;idleRead();wait.waitOnce();
+    expect(lastTimeout==INFINITE&&!game&&!receipt.pid,"retired selection clears window deadline");
+    missingWindow=false;
     std::cout<<"unqualified_idle_windows=50 Steam_reads=0 selected_and_loss_paths=3\n";
 }
 }

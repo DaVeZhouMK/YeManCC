@@ -15,6 +15,25 @@ function desktop(module,prefs){let listener,users=0,reads=0,time=10000,nextTimer
 }
 const legacy=desktop(before,preferences());const baseline=await legacy.start();const oldFrame=legacy.sent[0];check('frozen production owner reproduces double-image frame rejection',()=>{assert(!baseline.confirmed);assert(Buffer.byteLength(JSON.stringify(oldFrame))>65536);assert.equal(oldFrame.preferences.ymcc.underlayImage,custom);assert.equal(oldFrame.data.gameLogo,logo)});fs.writeFileSync(out+'/BEFORE-FRAME.json',JSON.stringify(oldFrame));await legacy.owner.dispose();
 const prefs=preferences(),saved=JSON.stringify(prefs),current=desktop(m,prefs);assert((await current.start()).confirmed);fs.writeFileSync(out+'/AFTER-FRAME.json',JSON.stringify(current.sent[0]));
+check('desktop projects active fields without editing saved preset banks',()=>{
+ const frame=current.sent[0];
+ assert(!('dataPresetFields' in frame.preferences.ymcc));
+ for(const {value:dataPreset} of m.HUD_DATA_PRESETS){
+  const source=freeze(m.normalizeMonitorOutput({ymcc:{dataPreset,fields:{fps:false,cpuPower:true}}}));
+  const previous=m.hudWirePreferences(source),next=m.hudDisplayWirePreferences(source);
+  assert.strictEqual(previous.ymcc.dataPresetFields,source.ymcc.dataPresetFields);
+  assert(previous.ymcc.dataPresetFields[dataPreset]);
+  assert(!('dataPresetFields' in next.ymcc));
+  const read=preferences=>m.admitDesktopHudFrame(JSON.parse(JSON.stringify({...frame,preferences})),1,nonce,frame.expiresAt-6000,frame.seq-1);
+  const admitted=read(previous);assert(admitted);assert.deepEqual(read(next),admitted);
+  for(const fields of [undefined,{}]){
+   const legacy={...source,ymcc:{...source.ymcc,fields}};
+   const wire=m.hudDisplayWirePreferences(legacy);
+   assert.strictEqual(wire.ymcc.dataPresetFields,source.ymcc.dataPresetFields);
+   assert.deepEqual(read(wire),read(m.hudWirePreferences(legacy)));
+  }
+ }
+});
 for(const mode of ['game-logo','custom','none','tifa','ac8-pink','custom','game-logo']){
  const frame=await current.step(mode),bytes=Buffer.byteLength(JSON.stringify(frame));fs.writeFileSync(out+'/'+mode.toUpperCase()+'-FRAME.json',JSON.stringify(frame));frames.push({mode,bytes,custom:!!frame.preferences.ymcc.underlayImage,logo:!!frame.data.gameLogo});
  check('desktop '+mode+' preserves only active raster and unchanged sensor data',()=>{assert(bytes<=65536);assert.equal(frame.preferences.ymcc.underlayImage,mode==='custom'?custom:'');assert.equal(frame.data.gameLogo,mode==='game-logo'?logo:'');assert.strictEqual(frame.data.values,data.values);assert.strictEqual(frame.data.coreUsage,data.coreUsage);assert.equal(m.admitDesktopHudFrame(frame,1,nonce,frame.expiresAt-6000,frame.seq-1)?.preferences.ymcc.underlay,mode)});
@@ -24,6 +43,24 @@ const runId='a'.repeat(32),peer={connection:'1',runId,connected:true},game={appI
 let time=10000,relay,users=0,reads=0,timer=0;const timers=new Map(),steam=[];
 relay=m.createSteamHudRelay({now:()=>time,session:()=>nonce,sample:()=>{reads++;return data},acquire:()=>{users++;return()=>{users--}},externalClock:true,setTimer:(fn,ms)=>{timers.set(++timer,{fn,ms});return timer},clearTimer:id=>timers.delete(id),reply:async(connection,message)=>{assert.equal(connection,'1');if(message.type==='hud'){steam.push(message);queueMicrotask(()=>relay.request({...peer,request:{runId,command:'hud.ack',ok:true,status:{capable:true,game,shown:message.show,hiddenConfirmed:!message.show,session:message.session,operation:message.operation,reason:''}}}))}return true}});
 relay.connected(peer);relay.request({...peer,request:{runId,command:'hud.status',status:{capable:true,game,shown:false,hiddenConfirmed:true,session:null,operation:0,reason:''}}});assert((await relay.setVisible(true,prefs)).confirmed);
+check('Steam display accepts both full and compact preference frames, with legacy fallback',()=>{
+ const frame=steam.at(-1);
+ assert(frame.show&&!('dataPresetFields' in frame.preferences.ymcc));
+ const read=preferences=>m.admitHudFrame(JSON.parse(JSON.stringify({...frame,preferences})),runId,time,frame.seq-1);
+ for(const {value:dataPreset} of m.HUD_DATA_PRESETS){
+  const source=freeze(m.normalizeMonitorOutput({ymcc:{dataPreset,fields:{fps:false,cpuPower:true}}}));
+  for(const fields of [source.ymcc.fields,undefined,{}, {fps:undefined}]){
+   const configured={...source,ymcc:{...source.ymcc,fields}};
+   const full=m.hudWirePreferences(configured),compact=m.hudDisplayWirePreferences(configured);
+   assert.equal('dataPresetFields' in compact.ymcc,fields!==source.ymcc.fields);
+   const prior=read(full);assert(prior);
+   assert.deepEqual(read(compact),prior);
+   const oldRenderer=wire=>m.normalizeHudDisplayPreferences(m.normalizeMonitorOutput(JSON.parse(JSON.stringify(wire)),false));
+   assert.deepEqual(oldRenderer(full),oldRenderer(compact));
+   assert.deepEqual(m.normalizeHudDisplayPreferences(prior.preferences),oldRenderer(full));
+  }
+ }
+});
 for(const mode of ['game-logo','custom','none','tifa','ac8-pink','custom','game-logo']){relay.updateAppearance(preferences(mode));time+=1000;relay.advance();await flush();const frame=steam.at(-1);check('existing Steam relay '+mode+' uses same image selection and unchanged protocol',()=>{assert.equal(frame.preferences.ymcc.underlayImage,mode==='custom'?custom:'');assert.equal(frame.data.gameLogo,mode==='game-logo'?logo:'');assert(Buffer.byteLength(JSON.stringify(frame))<=65536);assert.equal(m.admitHudFrame(frame,runId,time,frame.seq-1)?.preferences.ymcc.underlay,mode)});}
 check('Steam relay retains one data lease and one sample per shown frame',()=>{assert.equal(users,1);assert.equal(reads,steam.filter(f=>f.show).length);assert.equal(JSON.stringify(prefs),saved);assert.equal(JSON.stringify(data),originalData)});await relay.setVisible(false,prefs);relay.dispose();check('Steam hide/dispose releases data and timers',()=>{assert.equal(users,0);assert.equal(timers.size,0)});
 for(const mode of ['none','custom','game-logo']){const p=mode==='custom'?preferences(mode):m.normalizeMonitorOutput({ymcc:{underlay:mode,underlayPreset:mode}}),d=mode==='game-logo'?data:{...data,gameLogo:''};check('minimal '+mode+' packets omit inactive editable templates and preserve data identity',()=>{const wire=m.hudWirePreferences(p);assert.equal(wire.ymccTemplates,undefined);assert.equal(wire.ymccTemplate,p.ymccTemplate);assert.strictEqual(m.hudWireData(d,p),d)});}

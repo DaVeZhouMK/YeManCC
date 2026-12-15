@@ -95,6 +95,10 @@ if ($UserSettingsOnly) {
         }
     }
     Need (!(Test-YmccUpdaterUserSettingsTarget $root 'install-sibling/game-custom.json')) 'unrelated root claimed'
+    foreach ($pausePath in @('Sleep/quickapp_suspended.json','Sleep/manual-suspended/123.txt','Sleep/manual-suspended/.123.resume.json','Sleep/suspended/.123.suspend-pending.json')) {
+        Need (Test-YmccUpdaterUserSettingsTarget $pcDir $pausePath) ('local pause recovery state is not protected '+$pausePath)
+    }
+    Need (!(Test-YmccUpdaterUserSettingsTarget $pcDir 'Sleep/manual-suspended-other/resource.json')) 'unrelated resource claimed by pause path exclusion'
     Need (!(Test-YmccUpdaterUserSettingsTarget $pcDir 'settings-defaults-v1.json')) 'immutable defaults claimed'
     $exeDir=Join-Path $root 'YeManCC'
     $legacyBackup=Put $exeDir 'PowerControl/yeman-settings.json.bak' 'legacy user backup'

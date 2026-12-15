@@ -10,7 +10,7 @@ def consumers(mainSource,ui,touch,edge):
     assert len(calls)==1,'exactly one actual observer call required'
     expected=('inputHostNativeSignalEvidence(effectiveContent,commonFrameReceipt,diagSubmitAttempted,accepted,'
         'semanticNeutral,nativeSignalWireTick,nativeSignalWireSample,nativeSignalRequestPower,barrierMask,'
-        'pad,outputPad,blend,analogAdmitted);')
+        'pad,outputPad,blend,analogAdmitted,calibrationPad,axisCalibration);')
     assert re.sub(r'\s+','',calls[0])==expected,'actual submit composition wiring missing'
     serializer='namespace ymcc::screenpads {using Json=json;\n'+extract(touch,'struct Contact {')+';\n'+extract(touch,'struct Snapshot {')+';\n'+extract(touch,'inline Json snapshotJson(')+'\n}\n'
     serializer+=extract(mainSource,'static constexpr float inputHostNormalizeAxis(')+'\n'+extract(ui,'struct FocusFrameContent {')+';\n'+extract(ui,'static FocusFrameContent focusIsolationNeutralContent(')+'\n'+extract(ui,'static json focusIsolationAssembleFrame(')+'\n'
@@ -32,23 +32,32 @@ def consumers(mainSource,ui,touch,edge):
     exitReceipt=extract(edge,'struct InputEdgeDrainReceipt {')+';\nstatic std::atomic<std::uint64_t> g_inputEdgeDrainContention{0};\n'+extract(edge,'static json inputEdgeDrainReceiptJson(')+'\n'
     return {'actual-exit-receipt.inc':exitReceipt,'actual-exit-consumer.inc':extract(mainSource,'static void inputEvidenceFlushForExit(')+'\n','actual-source-snapshot.inc':extract(mainSource,'struct InputCaptureGamepadSnapshot {')+';\n','actual-guide-assembly.inc':guide,'actual-serializer.inc':serializer,'actual-blend.inc':blend,
         'actual-frame-consumer.inc':projection,'actual-observer-call.inc':calls[0]+'\n',
-        'actual-classifier.inc':extract(mainSource,'static bool nativeLifecycleRecordIsStreaming(')}
+        'actual-classifier.inc':'\n'.join(extract(mainSource,sig) for sig in (
+            'static bool nativeCalibrationWaitIsStreaming(', 'static bool nativeLateHideOffIsStreaming(',
+            'static bool nativeLifecycleRecordIsStreaming('))}
 def main():
     p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);p.add_argument('--main',type=Path,default=ROOT/'native/main.cpp');p.add_argument('--selection',choices=['default','control-drain'],default='default');a=p.parse_args()
     mainBytes=a.main.read_bytes();mainSource=mainBytes.decode('utf-8-sig').replace('\r\n','\n')
     assert '#include "virtual_signal_evidence_runtime.h"' in mainSource,'actual native runtime include missing'
     assert 'inputHostNativeSignalEvidence(effectiveContent,commonFrameReceipt,diagSubmitAttempted,accepted,' in mainSource,'actual submit wiring missing'
-    assert 'pad,outputPad,blend,analogAdmitted);' in mainSource
+    assert 'pad,outputPad,blend,analogAdmitted,calibrationPad,axisCalibration);' in mainSource
     assert 'if (abnormal) {\n            // GP-926R5' in mainSource,'existing control branch changed'
-    assert 'busRateLogState.observe(evidenceRateFlags)' in mainSource
+    assert 'busRateLogState.closeWindow(static_cast<unsigned long long>(busWindowMs),readyPower,evidenceRateFlags)' in mainSource
+    assert 'if (window.interruptionBoundary)' in mainSource and 'else if (window.transition)' in mainSource
     assert 'addRotated(dataDir + L"\\\\input-host-signal.log")' in mainSource
     files=['native/sleep_power_state.h','native/touch_haptic_dispatch.h','native/virtual_signal_evidence.h','native/virtual_signal_evidence_runtime.h','native/virtual_control_window_evidence.h','native/virtual_controller_ui_output_runtime.h','native/screen_touchpads.h','native/log_frequency_policy.h','native/log_snapshot_state.h','native/input_edge_evidence_runtime.h','tools/fixtures/native_signal_evidence_20261022/control_drain_cases.inc','deps/json/json.hpp','tools/fixtures/native_signal_evidence_20261022/fixture.cpp','tools/virtual_signal_evidence_selftest.py','tools/log_frequency_selftest.py']
     files.append('native/native_signal_window_log_scope.h')
+    files.extend(('native/controller_hid_source_lane.h','native/gamepad_driver_setup.h','native/controller_axis_calibration.h'))
     original={name:(ROOT/name).read_bytes() for name in files}
     run=a.out.resolve()/('run-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'));run.mkdir(parents=True)
     ui=original['native/virtual_controller_ui_output_runtime.h'].decode('utf-8-sig');touch=original['native/screen_touchpads.h'].decode('utf-8-sig')
     edge=original['native/input_edge_evidence_runtime.h'].decode('utf-8-sig')
     extracted=consumers(mainSource,ui,touch,edge)
+    fallback=extract(original['native/controller_hid_source_lane.h'].decode('utf-8-sig'),'struct CombinedTriggerFallback {')
+    driver_state=extract(original['native/gamepad_driver_setup.h'].decode('utf-8-sig'),'enum State {')
+    (run/'actual-dependencies.inc').write_text('namespace ymcc::commonhid {\n'+fallback+';\n}\n'
+        'namespace ymcc {class GamepadDriverSetup { public: '+driver_state+'; }; }\n',encoding='utf-8')
+    (run/'controller_axis_calibration.h').write_bytes(original['native/controller_axis_calibration.h'])
     for name,text in extracted.items():(run/name).write_text(text,encoding='utf-8')
     (run/'control_drain_cases.inc').write_bytes(original['tools/fixtures/native_signal_evidence_20261022/control_drain_cases.inc'])
     (run/'bound-main.cpp').write_bytes(mainBytes)
@@ -69,7 +78,7 @@ def main():
         if c.returncode:raise RuntimeError(name+' compile failed: '+(c.stdout+c.stderr)[-1600:])
         c=subprocess.run([str(exe)],cwd=run,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=30);(run/(name+'-result.json')).write_text(c.stdout,encoding='utf-8');result=json.loads(c.stdout)
         if c.returncode or not result.get('pass'):raise RuntimeError(name+' fixture failed: '+c.stdout)
-        profiles.append({'profile':name,**result});print(json.dumps({k:v for k,v in profiles[-1].items() if k!='compositionWitnesses'}))
+        profiles.append({'profile':name,**result});print(json.dumps({k:v for k,v in profiles[-1].items() if k not in ('compositionWitnesses','triggerCalibrationWitnesses')}))
     assert all((ROOT/n).read_bytes()==b for n,b in original.items()),'fixture or dependency changed during run'
     finalMain=a.main.read_bytes()
     assert consumers(finalMain.decode('utf-8-sig').replace('\r\n','\n'),ui,touch,edge)==extracted,'extracted main consumers changed during run'

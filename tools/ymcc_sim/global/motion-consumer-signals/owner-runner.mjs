@@ -3,7 +3,7 @@ import path from 'node:path';
 import {runProcess} from '../runner.mjs';
 import {runOwnerFaults} from './owner-fault-scheduler.mjs';
 import {ADAPTER_TIMEOUT_MS} from './contracts.mjs';
-import {hashFile,readJson,ownedFile,ownedTree} from './evidence.mjs';
+import {hashFile,readJson,ownedFile,ownedTree,validateSupplementOutput} from './evidence.mjs';
 import {sha} from './matrix-evidence.mjs';
 import {OWNER_CONTRACT,OWNER_BUDGET_MS,OWNER_CHILD_TIMEOUT_MS,OWNER_OUTPUT_LIMIT,assertOwnerProcess,ownerCheckerArguments,createOwnerFaults,verifyOwnerEvidence,validateOwnerStage} from './owner-evidence.mjs';
 const need=(value,code)=>{if(!value)throw Error(code);};
@@ -67,7 +67,8 @@ export async function prepareOwnerFaultInputs({repo,folder,control,env,deadline}
 }
 /** Mandatory after all unchanged original producer/trace and matrix gates. */
 export async function runOwnerSupplement({repo,out,generated,source,sourceBytes,sourceInputs,externalInputs,tools,generatedClosure,env,adapterStartedAt}){
- need(path.isAbsolute(out)&&path.parse(out).root.toLowerCase()==='d:\\'&&path.resolve(out)===path.join(path.dirname(path.resolve(generated)),'o')&&Number.isFinite(adapterStartedAt),'OWNER_D_OWNED_CASE_REQUIRED');
+ need(Number.isFinite(adapterStartedAt),'OWNER_OWNED_CASE_REQUIRED');
+ out=validateSupplementOutput(out,generated,repo,'o','OWNER_OWNED_CASE_REQUIRED');
  need(!fs.existsSync(out),'OWNER_FRESH_OUTPUT_REQUIRED');fs.mkdirSync(out);
  const start=Date.now(),deadline=Math.min(start+OWNER_BUDGET_MS,adapterStartedAt+ADAPTER_TIMEOUT_MS-10000);
  const result={schemaVersion:1,kind:'motion-primary-owner-supplement',status:'FAIL',startedAt:new Date(start).toISOString(),budget:{supplementMs:OWNER_BUDGET_MS,childMaxMs:OWNER_CHILD_TIMEOUT_MS,originalProducerMs:840000,unchangedAdapterMs:ADAPTER_TIMEOUT_MS,reservedFinishMs:10000,availableMs:Math.max(0,deadline-start)},positive:null,faults:[],fullBusExecuted:false,hardwareIo:false,physicalAcceptance:false,wholeProcessCpuReduction:null};

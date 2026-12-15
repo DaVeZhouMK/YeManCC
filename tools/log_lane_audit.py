@@ -18,8 +18,18 @@ import json
 import math
 import os
 import re
+import stat
+import sys
 import zipfile
 from pathlib import Path
+
+if __name__ == '__main__':  # The bundled isolated Python omits the script directory.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).absolute().parent))
+
+from fixtures.sleep_residency.output_scope import publish_new_text, windows_reserved
+import tick_reason_codec
+from ai_log_reader import backend_cost_routes_projection
 from ai_log_reader import iter_log_members, canonical_name, ZIP_READ_ERRORS, evidence_json_loads, COST_ARCHIVE, json_rejection_evidence, evidence_error_type, checked_zip_member_bytes
 from ai_log_reader import (fan_dispatch_begin_copies_projection, fan_remote_settlement_resource_projection,
                            frontend_trace_message_projection)
@@ -111,6 +121,7 @@ _ROOT_LOG_ROTATION = r'(?:\.log(?:\.(?:prev|previous|[0-9]+))?|\.(?:prev|previou
 NATIVE_LOW_ROOT_MEMBER = re.compile(r'native-lifecycle' + _ROOT_LOG_ROTATION)
 APP_LOW_ROOT_MEMBER = re.compile(r'app' + _ROOT_LOG_ROTATION)
 VIRTUAL_SAMPLES_ROOT_MEMBER = re.compile(r'virtual-gamepad-samples' + _ROOT_LOG_ROTATION)
+VIRTUAL_LANE_ROOT_MEMBER = re.compile(r'virtual-gamepad(?:-samples)?' + _ROOT_LOG_ROTATION)
 VIRTUAL_PERIODIC_EVENTS = frozenset(('input-idle-window', 'input-capture-tick-cost',
                                      'input-capture-ui-cost', 'system-xinput-heartbeat'))
 
@@ -2709,6 +2720,36 @@ def native_menu_activation_evidence(value):
     return report
 
 
+def menu_popup_handoff(row):
+    """The deferred attempt has its own receipt; never change the initial flag."""
+    target = row.get('menuTarget')
+    if not isinstance(target, dict) or target.get('buttonDispatch') != 'returned' or row.get('keyDelivered') is not True:
+        return None
+    carrier = event_name(row)
+    if not ((carrier == 'screen-standalone-special' and row.get('phase') == 'completed' and
+             type(row.get('action')) is int and row['action'] == 2) or
+            (carrier == 'shortcut-frontend-button' and 'phase' not in row and
+             type(row.get('button')) is int and row['button'] == 5)):
+        return None
+    initial = target.get('composition')
+    focus = target.get('windowFocus')
+    tree = focus.get('menuTreeActivation') if isinstance(focus, dict) else None
+    if not isinstance(tree, dict) or tree.get('compositionHandoff') not in ('submitted', 'skipped', 'uncertain'):
+        return None
+    for value, scope in ((initial, 'same-key-per-browser-composition'), (tree, 'held-active-qam-popup-original-activation')):
+        if (not isinstance(value, dict) or type(value.get('schema')) is not int or value['schema'] != 1 or
+                value.get('scope') != scope or value.get('physicalInputProven') is not False or
+                value.get('inputCapabilityGranted') is not False):
+            return None
+    if (initial.get('status') == 'per-browser-composition-awaiting-popup' and initial.get('diagnosticOnly') is False and
+            initial.get('nativeRequestSubmitted') is False and initial.get('sameTupleInputReassert') is True and
+            initial.get('sourceTupleMatchesSelected') is True and initial.get('browserMountedDuringKey') is False and
+            tree.get('activationPhase') == 'native-followup' and tree.get('callbackSubmitted') is True and
+            tree.get('status') == 'original-popup-tree-activation-submitted'):
+        return tree['compositionHandoff']
+    return None
+
+
 def menu_timing_receipt_fields(row):
     """Original carrier fields only; never infer a successful key or input."""
     fields = {}
@@ -2768,6 +2809,9 @@ def menu_timing_receipt_fields(row):
                     (state == 'none' and event is None or state in ('active','inactive','invalid') and
                      type(event) is int and 0 <= event <= sample)):
                 continuation['activationBeforeCallback'] = {'state':state,'sampleMs':sample,'eventMs':event}
+        handoff = menu_popup_handoff(row)
+        if handoff is not None:
+            continuation['compositionHandoff'] = handoff
         fields['treeContinuation'] = continuation
     return fields
 
@@ -3595,7 +3639,7 @@ def menu_composition_evidence(members, current_pid):
             return ('invalid', type(value).__name__)
         return ('value', type(value).__name__, tuple(value) if isinstance(value, list) else value)
 
-    def describe(value):
+    def describe(value, row):
         if value is None:
             return ('explicit-null',), {'compositionState': 'explicit-null'}, False
         if not known(value):
@@ -3616,9 +3660,13 @@ def menu_composition_evidence(members, current_pid):
             'not-recorded' if 'nativeRequestSubmitted' not in value else 'invalid')
         bad = (any(item[0] == 'invalid' for item in top + cached) or cache_state in ('unrecognized-cache', 'explicit-null') or
                any(key in value and value[key] is not False for key in ('inputCapabilityGranted', 'physicalInputProven')))
-        return ('recognized-schema1', top, cache_state, cached), {
+        description = {
             'compositionState': 'recognized-schema1', 'reportedStatus': value.get('status') if text(value.get('status')) else None,
-            'submissionFlagState': submission, 'cacheState': cache_state}, bad
+            'submissionFlagState': submission, 'cacheState': cache_state}
+        handoff = menu_popup_handoff(row)
+        if handoff is not None:
+            description['reportedPopupHandoff'] = handoff
+        return ('recognized-schema1', top, cache_state, cached, handoff), description, bad
 
     for filename, rows, metadata in members:
         if not re.fullmatch(r'native-(?:lifecycle|detail)\.log(?:\.(?:prev|previous|\d+))?', filename):
@@ -3639,7 +3687,7 @@ def menu_composition_evidence(members, current_pid):
             total += 1
             nulls += value is None
             unrecognized += value is not None and not known(value)
-            descriptor, description, bad = describe(value)
+            descriptor, description, bad = describe(value, row)
             issue_rows += bad
             ref = (total, filename, line, row, metadata, value)
             if len(head) < 32:
@@ -3662,7 +3710,7 @@ def menu_composition_evidence(members, current_pid):
         birth = row.get('writerProcessCreation100ns')
         birth_known = (isinstance(birth, str) and 0 < len(birth) <= 20 and birth.isascii() and
                        birth.isdecimal() and 0 < int(birth) < (1 << 64))
-        descriptor, description, _ = describe(value)
+        descriptor, description, _ = describe(value, row)
         item = {'file': filename, 'line': line, **metadata, 'event': event_name(row), 'time': stamp(row, filename),
             'location': 'menuTarget.composition', 'encounterOrdinal': ordinal,
             'writerPid': None if writer == 'unknown' else writer, 'writerIdentityField': field,
@@ -3728,6 +3776,7 @@ def menu_composition_evidence(members, current_pid):
         'nativeCompletionInferred': False, 'physicalDeliveryInferred': False, 'resourceReturnInferred': False,
         'capabilityGrantedByReader': False, 'manifestOrOtherRowsSupplyWriterBirth': False,
         'readingRules': ['nativeRequestSubmitted is set before the original call;true may coexist with throw,Promise uncertainty or ended ownership',
+            'reportedPopupHandoff is a separate same-row continuation;the initial false flag does not describe it',
             'status,submission and reported flags never prove Native completion,controller capability,physical input or recovery',
             'cachedComposition is a non-atomic before-supplement JS cache copy;not the current Native queue or applied state',
             'keep exact signed AppID values and queue order;do not force unsigned normalization or substitute full GameID',
@@ -6876,6 +6925,50 @@ def foreground_helper_diagnostic_overlap(data, events, export_writer):
     return None
 
 
+def foreground_return_diagnostic_copies(rows, export_writer):
+    """Count adjacent terminal diagnostic copies without merging either receipt."""
+    writer = _native_low_reported_writer(export_writer)
+    if not writer:
+        return None
+    count, examples = 0, []
+    previous = None
+    uint_fields = ('powerGeneration', 'edge', 'refreshAttemptEdge', 'helperExitCode')
+    text_fields = ('sourceRoot', 'helperGameTarget', 'family')
+    for line, close in rows:
+        prior, previous = previous, (line, close)
+        if (prior is None or prior[0] + 1 != line or close.get('phase') != 'restore-refresh-unverified'
+                or close.get('reason') != 'foreground-or-config-transition'):
+            continue
+        terminal = prior[1]
+        if (not all(_native_low_writer_bucket(row, export_writer) == 'export-writer'
+                    and row.get('cycleForRestore') is True and row.get('helperPending') is False
+                    for row in (terminal, close)) or
+                not all(type(close.get(k)) is int and close[k] > 0 and
+                        type(terminal.get(k)) is int and terminal[k] == close[k] for k in uint_fields) or
+                not all(isinstance(close.get(k), str) and close[k] and terminal.get(k) == close[k]
+                        for k in text_fields) or
+                native_foreground_helper_outcome(terminal) != 'reported-nonzero-exit'):
+            continue
+        attempt = foreground_refresh_attempt(terminal, terminal=True)
+        if attempt is None or foreground_refresh_attempt(close, terminal=True) != attempt:
+            continue
+        diagnostic = terminal.get('helperDiagnostic')
+        if (not isinstance(diagnostic, dict) or diagnostic.get('state') != 'record-accepted' or
+                not isinstance(diagnostic.get('reportedFacts'), dict) or not diagnostic['reportedFacts'] or
+                json.dumps(diagnostic, sort_keys=True) != json.dumps(close.get('helperDiagnostic'), sort_keys=True)):
+            continue
+        count += 1
+        if len(examples) < 8:
+            examples.append(dict(terminalLine=prior[0], returnStateLine=line, leaseEdge=close['edge'],
+                                 refreshAttemptEdge=close['refreshAttemptEdge']))
+    if count:
+        return dict(reportedExportWriter=writer, matchedPairs=count, examplePairs=examples,
+                    examplesOmitted=count-len(examples),
+                    scope='adjacent same-attempt diagnostic values in one root low-frequency member; '
+                          'counts receipt pairs, not failures, byte savings, or physical outcomes')
+    return None
+
+
 def foreground_authority_failure_facts(row):
     row, encoding = restore_foreground_helper_accepted_defaults(row)
     if encoding not in (None, 'restored'):
@@ -6955,6 +7048,13 @@ def _foreground_return_terminal_clock(row, cache, latest_wait_capture_end):
     begin, _ = _foreground_return_capture_window(row)
     if begin and tick > begin:
         return dict(result,state='observation-after-capture-start')
+    poll_path = row.get('helperTerminalPollPathV1')
+    if poll_path in ('maintenance', 'other-poll'):
+        result['reportedPollPathV1'] = poll_path
+    if begin and latest_wait_capture_end:
+        result['waitCaptureToTerminalObservationV1'] = dict(
+            waitCaptureEndTick=latest_wait_capture_end, terminalObservationTick=tick,
+            elapsedMs=tick-latest_wait_capture_end)
     if cache['state']!='reported-current-xinput-cache':
         return dict(result,state='cache-window-not-qualified')
     state=('cache-read-started-after-native-terminal-observation' if tick<cache['readStartedTick'] else
@@ -6982,9 +7082,50 @@ def _foreground_return_cache_comparison(wait, terminal):
             'scope':'same-member exact attempt; cached canonical reads, not an independently timed helper exit or external input receipt'}
 
 
-def foreground_configuration_return_progress(data, event, rows, export_writer, *, admission_rows=None):
+def _disable_node_readback(facts):
+    """The helper locates the same node on both sides of its status call."""
+    node = facts.get('DisableFailureStatus')
+    if not isinstance(node, dict):
+        return dict(state='unavailable')
+    if (node.get('State') != 'observed' or node.get('SameNode') is not True or
+            node.get('PostSameNode') is not True or facts.get('SameNode') is not True or
+            any(type(facts.get(k)) is not int or facts[k] != 0 for k in ('PrepareLocateResult','CurrentLocateResult')) or
+            any(type(node.get(k)) is not int or node[k] != 0 for k in ('LocateResult','StatusResult','PostLocateResult')) or
+            not _control_uint(node.get('Status'), 32) or not _control_uint(node.get('Problem'), 32)):
+        return dict(state='unqualified')
+    # cfg.h flags, not a successful refresh or a continuous device observation.
+    return dict(state='observed-same-node', status=node['Status'], problem=node['Problem'],
+                started=bool(node['Status'] & 0x8), hasProblem=bool(node['Status'] & 0x400))
+
+
+def _return_disable_failure(row):
+    """Only explicit helper facts, never infer a disable result from the exit code."""
+    if (row.get('phase') != 'refresh-failed' or row.get('helperOperation') != 'game-interface-refresh' or
+            not native_foreground_exit_query_record(row)['exitValueValidatedByReportedQuery']):
+        return None
+    diagnostic = native_foreground_helper_record(row)['helperDiagnostic']
+    envelope = diagnostic['reported']
+    facts = diagnostic['reportedFacts']['reported']
+    if (envelope.get('state') != 'record-accepted' or envelope.get('hardwareSuccessProven') is not False or
+            facts.get('Schema') != 1 or facts.get('Kind') != 'ymcc.gameRefresh.failure' or
+            facts.get('Stage') != 'disable' or facts.get('Result') != row.get('helperExitCode') or
+            facts.get('DisableCallEntered') is not True or facts.get('EnableCallEntered') is not False or
+            not facts.get('DisableResult')):
+        return None
+    return (facts['Result'], facts['DisableResult'],
+            facts.get('DisableCallElapsedMs') if facts.get('TimingClock') == 'monotonic' else None)
+
+
+def foreground_configuration_return_progress(data, event, rows, export_writer, *, admission_rows=None,
+                                             expand_return_edges=False):
     """Track reported return and subsequent observations, not a full restore proof."""
     edges, counts = {}, collections.Counter()
+    unanchored_counts = collections.Counter()
+    unanchored_examples = []
+    unanchored_waits = []
+    unanchored_wait_count = 0
+    unanchored_closes = []
+    unanchored_close_count = 0
     limit = 1024
     terminal_phases = {
         'restored': 'restore-reported',
@@ -7028,6 +7169,58 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
         key = generation, edge, root
         span = (line, start, end)
         observed = edges.get(key)
+        if phase in ('return-continuation-queue', 'return-continuation-work-entry'):
+            if observed is not None and 'close' in observed:
+                continue
+            attempt = row.get('previousHelperAttemptId')
+            attempt_edge_value = attempt_edge(row)
+            index, count = row.get('refreshTargetIndex'), row.get('refreshTargetCount')
+            if (not isinstance(attempt, str) or not 0 < len(attempt) <= 256 or attempt_edge_value is None or
+                    not _control_uint(index) or not _control_uint(count) or not 0 < index < count):
+                continue
+            tick = row.get('returnContinuationObservedTick')
+            submission = row.get('queueSubmission')
+            valid_submission = (submission in ('enqueued', 'coalesced', 'refused')
+                                if phase == 'return-continuation-queue' else 'queueSubmission' not in row)
+            valid = _control_uint(tick) and tick > 0 and valid_submission
+            if observed is None:
+                if valid:
+                    unanchored_counts[phase] += 1
+                    if len(unanchored_examples) < 8:
+                        example = dict(phase=phase, powerGeneration=generation, edge=edge, sourceRoot=root,
+                                       previousHelperAttemptId=attempt, refreshAttemptEdge=attempt_edge_value,
+                                       refreshTargetIndex=index, refreshTargetCount=count,
+                                       returnContinuationObservedTick=tick)
+                        if submission is not None:
+                            example['queueSubmission'] = submission
+                        if admission_local_stamp(row.get('time')) is not None:
+                            example['reportedTimeLocal'] = row['time']
+                        unanchored_examples.append((example, span))
+                continue
+            receipts = observed.setdefault('continuationReceipts', {})
+            receipt_key = (attempt, attempt_edge_value, index, count, phase)
+            if receipt_key in receipts:
+                receipts[receipt_key] = None
+            elif len(receipts) < 128:
+                receipts[receipt_key] = (span, tick, submission, row.get('time')) if valid else None
+            else:
+                counts['continuation-rows-beyond-receipt-limit'] += 1
+            continue
+        if (observed is None and phase == 'restore-wait' and reason == 'port-refresh-pending' and
+                row.get('configurationReturned') is True and row.get('cycleForRestore') is True):
+            unanchored_wait_count += 1
+            if len(unanchored_waits) < 8:
+                index, count = row.get('refreshTargetIndex'), row.get('refreshTargetCount')
+                pending = pending_attempt(row)
+                begin, end = _foreground_return_capture_window(row)
+                item = dict(powerGeneration=generation, edge=edge, sourceRoot=root)
+                if (pending is not None and begin and _control_uint(index) and _control_uint(count) and
+                        0 < index <= count and 'foregroundWaitRepeat' not in row and
+                        row.get('refreshSeriesActive') is True and admission_local_stamp(row.get('time')) is not None):
+                    (attempt, _, _), refresh_edge = pending
+                    item.update(targetIndex=index, targetCount=count, attemptId=attempt, refreshAttemptEdge=refresh_edge,
+                                reportedTimeLocal=row['time'], captureBeginTick=begin, captureEndTick=end)
+                unanchored_waits.append((item, span))
         if phase == 'restore-wait' and reason == 'port-refresh-pending' and observed and 'close' not in observed:
             handoff = observed.get('handoff')
             if handoff is not None and 'firstWait' not in handoff:
@@ -7039,6 +7232,21 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
                         _control_uint(row.get('refreshTargetCount')) and row['refreshTargetCount'] > 0 and
                         (pending := pending_attempt(row)) is not None):
                     handoff['firstWait'] = (pending, span)
+        if (phase == 'restore-wait' and reason == 'same-cycle-helper-still-live' and observed and
+                'close' not in observed and (handoff := observed.get('handoff')) is not None and
+                'isolationTerminal' not in handoff and row.get('configurationReturned') is True and
+                row.get('cycleForRestore') is False and row.get('refreshSeriesActive') is True and
+                pending_attempt(row) == handoff['isolation']):
+            handoff.setdefault('pendingIsolationWait', span)
+        if (phase == 'restore-refresh-unverified' and reason == 'foreground-or-config-transition' and
+                observed and 'close' not in observed and (handoff := observed.get('handoff')) and
+                (terminal := handoff.get('isolationTerminal')) and line == terminal[0][0] + 1 and
+                row.get('configurationReturned') is True and row.get('cycleForRestore') is False and
+                row.get('helperPending') is False and row.get('refreshFailed') is True and
+                row.get('refreshSeriesActive') is False and type(row.get('helperExitCode')) is int and
+                row['helperExitCode'] == terminal[1] and
+                (foreground_refresh_attempt(row, terminal=True), attempt_edge(row)) == handoff['isolation']):
+            handoff['isolationReturnUnverified'] = span
         # Do not filter a conflicting terminal claim out before checking uniqueness.
         if (observed and 'close' not in observed and reason == 'same-helper-terminal-receipt' and
                 (handoff := observed.get('handoff')) is not None):
@@ -7069,6 +7277,10 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
                 if qualified and item['terminal'] is None:
                     item['terminal'] = outcome, span
                     item['terminalEdge'] = attempt_edge(row)
+                    item['terminalOperation'] = row.get('helperOperation')
+                    item['terminalTimeLocal'] = row.get('time')
+                    if outcome == 'reported-nonzero-exit':
+                        item['disableFailure'] = _return_disable_failure(row)
                     item['terminalCache'] = _foreground_return_cache_sample(row)
                     if 'helperTerminalObservedTick' in row:
                         item['terminalClock'] = _foreground_return_terminal_clock(
@@ -7093,19 +7305,23 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
             else:
                 counts['return-rows-beyond-edge-limit'] += 1
             continue
-        if observed is None:
-            continue
         if isinstance(phase, str) and phase in terminal_phases:
             if phase == 'restored-config' and reason != 'no-port-refresh-during-power-transition':
                 continue
             if phase == 'restored-old-config' and reason != 'old-root-no-longer-current':
                 continue
-            if 'close' in observed:
+            if observed is None:
+                unanchored_close_count += 1
+                if len(unanchored_closes) < 8:
+                    unanchored_closes.append((dict(powerGeneration=generation, edge=edge, sourceRoot=root,
+                                                   state=terminal_phases[phase],
+                                                   reportedTimeLocal=row.get('time')), span))
+            elif 'close' in observed:
                 observed['ambiguous'] = True
             else:
                 observed['close'] = terminal_phases[phase], span
             continue
-        if 'close' in observed:
+        if observed is None or 'close' in observed:
             continue
         if row.get('cycleForRestore') is not True:
             continue
@@ -7155,13 +7371,15 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
                     elif len(observed['attempts']) < 64:
                         sample = _foreground_return_cache_sample(row)
                         observed['attempts'][attempt_key] = dict(wait=span, terminal=None,
-                            waitEdge=edge_value, edgeReported='refreshAttemptEdge' in row,
-                            waitCache=sample, latestWaitCaptureEnd=_foreground_return_capture_window(row)[1], latestWaitCaptureSpan=span,
+                            waitEdge=edge_value, edgeReported='refreshAttemptEdge' in row, waitTimeLocal=row.get('time'),
+                            waitOperation=row.get('helperOperation'), explicitPendingWait=pending_wait_status(row),
+                            waitCache=sample, latestWaitCaptureEnd=_foreground_return_capture_window(row)[1],
+                            latestWaitCaptureSpan=span,
                             **({} if status_ok else {'waitStatusConflict':span}))
                     else:
                         observed['attemptLimitReached'] = True
 
-    if not edges and not counts:
+    if not (edges or counts or unanchored_counts or unanchored_wait_count or unanchored_close_count):
         return None
 
     def witness(span):
@@ -7179,7 +7397,11 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
         if not (terminal[0] < wait[0] and old_edge < new_edge and
                 old_attempt[0] != new_attempt[0] and old_attempt[2] != new_attempt[2]):
             return None
+        pending_wait = handoff.get('pendingIsolationWait')
         return dict(state='reported-isolation-terminal-before-distinct-return-wait',
+                    **({'pendingIsolationWaitV1': witness(pending_wait)} if pending_wait else {}),
+                    **({'isolationReturnUnverifiedV1': witness(unverified)}
+                       if (unverified := handoff.get('isolationReturnUnverified')) and unverified[0] < wait[0] else {}),
                     configurationReturnedWhileIsolationPending=witness(observed['configurationReturn']),
                     isolationTerminal=witness(terminal), firstReturnWait=witness(wait),
                     isolationHelperAttempt=list(old_attempt), returnHelperAttempt=list(new_attempt),
@@ -7234,6 +7456,10 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
         row = dict(targetIndex=index, reportedTargetCount=count, helperAttempt=list(attempt), wait=witness(item['wait']),
                    terminal=witness(item['terminal'][1]) if item['terminal'] and item['terminal'][1] else None,
                    outcome=item['terminal'][0] if item['terminal'] else 'terminal-not-observed')
+        for key in ('terminalTimeLocal', 'waitTimeLocal'):
+            value = item.get(key)
+            if admission_local_stamp(value) is not None:
+                row[key] = value
         if 'waitStatusConflict' in item:
             row['conflictingWaitStatusV1']=witness(item['waitStatusConflict'])
         elif row['terminal'] is not None:
@@ -7242,14 +7468,86 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
         edge = matched_edge(item)
         if edge is not None:
             row['refreshAttemptEdge'] = edge
+            operation = item['waitOperation']
+            if (operation in ('game-interface-refresh', 'xusb-game-interface-refresh') and
+                    operation == item['terminalOperation']):
+                row['helperOperation'] = operation
             if 'terminalClock' in item:
                 clock = item['terminalClock']
                 if clock['state'] == 'observation-before-wait-capture-end':
                     clock = dict(clock, conflictingWaitCapture=witness(item['latestWaitCaptureSpan']))
+                if 'waitCaptureToTerminalObservationV1' in clock:
+                    timing = dict(clock['waitCaptureToTerminalObservationV1'],
+                                  waitCapture=witness(item['latestWaitCaptureSpan']))
+                    clock = dict(clock, waitCaptureToTerminalObservationV1=timing)
                 row['terminalObservationClockV1'] = clock
             if admission_rows is not None:
                 row['overlayEdgeContext'] = overlay_context(generation, edge, item['wait'])
         return row
+
+    def continuation_view(observed, previous, *, before_line, before_tick=None):
+        clock = previous.get('terminalObservationClockV1', {})
+        timing = clock.get('waitCaptureToTerminalObservationV1')
+        if previous['outcome'] != 'reported-zero-exit' or clock.get('reportedPollPathV1') != 'maintenance' or not timing:
+            return None
+        start = timing['terminalObservationTick']
+        receipts = observed.get('continuationReceipts', {})
+        key = (previous['helperAttempt'][0], previous['refreshAttemptEdge'],
+               previous['targetIndex'], previous['reportedTargetCount'])
+
+        def fits(receipt, previous_line, previous_tick):
+            if receipt is None:
+                return False
+            (line, _, _), tick, _, _ = receipt
+            return (previous_line < line and (before_line is None or line < before_line) and
+                    previous_tick <= tick and (before_tick is None or tick <= before_tick))
+
+        queue = receipts.get((*key, 'return-continuation-queue'))
+        if not fits(queue, previous['terminal']['line'], start):
+            return None
+        queue_span, queue_tick, submission, queue_time = queue
+        continuation = dict(queueSubmission=submission, queueReceipt=witness(queue_span), queueTick=queue_tick,
+                            terminalToQueueMs=queue_tick-start, sameQueuedItemProven=False)
+        if admission_local_stamp(queue_time) is not None:
+            continuation['queueTimeLocal'] = queue_time
+        work = receipts.get((*key, 'return-continuation-work-entry'))
+        if fits(work, queue_span[0], queue_tick):
+            work_span, work_tick, _, work_time = work
+            continuation.update(workEntry=witness(work_span), workEntryTick=work_tick,
+                                queueReceiptToWorkEntryMs=work_tick-queue_tick)
+            if admission_local_stamp(work_time) is not None:
+                continuation['workEntryTimeLocal'] = work_time
+        return continuation
+
+    def failure_view(attempts):
+        groups = {}
+        qualified = unclassified = 0
+        for (index, count, _), item in attempts.items():
+            if not item['terminal'] or item['terminal'][0] != 'reported-nonzero-exit':
+                continue
+            edge = matched_edge(item)
+            detail = item.get('disableFailure')
+            if edge is None or not detail or item['waitOperation'] != item['terminalOperation']:
+                unclassified += 1
+                continue
+            exit_code, disable_result, elapsed = detail
+            key = index, count, exit_code, disable_result
+            group = groups.setdefault(key, dict(targetIndex=index, reportedTargetCount=count, helperExitCode=exit_code,
+                disableResult=disable_result, attempts=0, timedCalls=0))
+            qualified += 1
+            group['attempts'] += 1
+            ref = dict(refreshAttemptEdge=edge, wait=witness(item['wait']), terminal=witness(item['terminal'][1]))
+            if elapsed is not None:
+                ref['disableCallElapsedMs'] = elapsed
+                group['timedCalls'] += 1
+                group['minDisableCallMs'] = min(group.get('minDisableCallMs', elapsed), elapsed)
+                group['maxDisableCallMs'] = max(group.get('maxDisableCallMs', elapsed), elapsed)
+            if 'first' not in group or ref['terminal']['line'] < group['first']['terminal']['line']:
+                group['first'] = ref
+            if 'last' not in group or ref['terminal']['line'] > group['last']['terminal']['line']:
+                group['last'] = ref
+        return dict(qualifiedAttempts=qualified, otherNonzeroAttempts=unclassified, groups=list(groups.values()),
+                    scope='indexed restore waits and matched terminals only; helper-reported disable calls, not retry cause or game latency')
 
     def series_view(observed, generation):
         attempts = observed['attempts']
@@ -7272,18 +7570,105 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
                               retryCauseProven=False, scope='reported attempt edge on exact same-member wait and terminal; '
                               'counts retained matched attempts, not retry cadence or complete coverage')
                          if any(item['edgeReported'] for item in attempts.values()) else None)
+        example_items = list(attempts.items())[:8]
+        examples = [attempt_view(index, count, attempt, item, generation)
+                    for (index, count, attempt), item in example_items]
+        gaps = []
+        if not (conflicted or limited or observed.get('unverifiedWait') or observed.get('unpairedTerminal')):
+            for position, (previous, current) in enumerate(zip(examples, examples[1:]), 1):
+                if (previous['terminal'] is None or
+                        current['targetIndex'] != previous['targetIndex'] + 1 or
+                        previous['terminal']['line'] >= current['wait']['line']):
+                    continue
+                previous_clock = previous.get('terminalObservationClockV1', {})
+                current_clock = current.get('terminalObservationClockV1', {})
+                previous_timing = previous_clock.get('waitCaptureToTerminalObservationV1')
+                current_timing = current_clock.get('waitCaptureToTerminalObservationV1')
+                if not previous_timing:
+                    continue
+                if all_linked and current_timing and current_timing['waitCapture'] == current['wait']:
+                    end = current_timing['waitCaptureEndTick']
+                elif (previous['outcome'] == 'reported-zero-exit' and current['outcome'] == 'terminal-not-observed'
+                      and position == len(attempts) - 1 and 'close' not in observed):
+                    # An export can end while the next target helper is still live.
+                    _, item = example_items[position]
+                    if (item['waitEdge'] is None or item.get('waitEdgeConflict') or
+                            not item['explicitPendingWait'] or item['latestWaitCaptureSpan'] != item['wait']):
+                        continue
+                    end = item['latestWaitCaptureEnd']
+                else:
+                    continue
+                start = previous_timing['terminalObservationTick']
+                if end >= start:
+                    gap = dict(previousTargetIndex=previous['targetIndex'], nextTargetIndex=current['targetIndex'],
+                               previousTerminal=previous['terminal'], nextWait=current['wait'],
+                               terminalObservationTick=start, nextWaitCaptureEndTick=end, elapsedMs=end-start)
+                    if current['terminal'] is None:
+                        gap['nextTerminalState'] = 'terminal-not-observed'
+                    if 'reportedPollPathV1' in previous_clock:
+                        gap['previousTerminalPollPathV1'] = previous_clock['reportedPollPathV1']
+                        gap['previousTerminalOutcomeV1'] = previous['outcome']
+                    if 'terminalTimeLocal' in previous and 'waitTimeLocal' in current:
+                        gap['previousTerminalTimeLocal'] = previous['terminalTimeLocal']
+                        gap['nextWaitTimeLocal'] = current['waitTimeLocal']
+                    attempt_id, parent_pid, _ = current['helperAttempt']
+                    writer = _native_low_reported_writer(export_writer)
+                    # LaunchScope::prepareAttempt embeds its monotonic tick before reservation and CreateProcess.
+                    prefix = f"{parent_pid}-{writer['writerProcessCreation100ns']}-"
+                    parts = re.fullmatch(r'([1-9][0-9]{0,19})-(0|[1-9][0-9]{0,19})', attempt_id[len(prefix):])
+                    if attempt_id.startswith(prefix) and parts is not None:
+                        prepare_tick = int(parts[1])
+                        if start <= prepare_tick <= end:
+                            gap['nextAttemptIdClockV1'] = dict(prepareTick=prepare_tick,
+                                elapsedFromPreviousTerminalMs=prepare_tick-start,
+                                elapsedToNextWaitCaptureEndMs=end-prepare_tick,
+                                scope='timestamp encoded at attempt ID preparation')
+                    preparation = gap.get('nextAttemptIdClockV1', {}).get('prepareTick')
+                    continuation = continuation_view(observed, previous, before_line=current['wait']['line'],
+                                                     before_tick=end if preparation is None else preparation)
+                    if continuation:
+                        if preparation is not None and 'workEntryTick' in continuation:
+                            continuation['workEntryToNextAttemptPreparationMs'] = preparation-continuation['workEntryTick']
+                        gap['returnContinuationV1'] = continuation
+                    boundaries = [('previousTerminal', start)]
+                    for stage, tick in (('queueReceipt', (continuation or {}).get('queueTick')),
+                                        ('workEntry', (continuation or {}).get('workEntryTick')),
+                                        ('nextAttemptPreparation', preparation)):
+                        if tick is not None:
+                            boundaries.append((stage, tick))
+                    boundaries.append(('nextWaitCaptureEnd', end))
+                    gap['observedIntervalsV1'] = [dict(fromStage=left, toStage=right, elapsedMs=right_tick-left_tick)
+                        for (left, left_tick), (right, right_tick) in zip(boundaries, boundaries[1:])]
+                    gaps.append(gap)
+        pending_continuation = None
+        if (examples and len(examples) == len(attempts) and not conflicted and not limited and
+                not observed.get('unverifiedWait') and not observed.get('unpairedTerminal')):
+            last = examples[-1]
+            if last['targetIndex'] < last['reportedTargetCount'] and not any(
+                    example['targetIndex'] > last['targetIndex'] for example in examples):
+                close_line = observed['close'][1][0] if 'close' in observed else None
+                continuation = continuation_view(observed, last, before_line=close_line)
+                if continuation:
+                    pending_continuation = dict(previousTargetIndex=last['targetIndex'], previousTerminal=last['terminal'],
+                                                nextWaitState='not-observed', **continuation)
+                    if 'terminalTimeLocal' in last:
+                        pending_continuation['previousTerminalTimeLocal'] = last['terminalTimeLocal']
         return dict(state='conflicting-or-repeated-target-evidence' if conflicted else
                           'all-reported-targets-have-matched-terminals' if all_linked else 'incomplete-target-evidence',
                     reportedTargetCount=None if observed.get('targetCountConflict') else total,
                     matchedAttemptOutcomes=dict(outcomes), attemptLimitReached=limited,
                     unverifiedWaitObserved=observed.get('unverifiedWait', False),
                     unpairedTerminalObserved=observed.get('unpairedTerminal', False),
-                    attempts=[attempt_view(index, count, attempt, item, generation)
-                              for (index, count, attempt), item in list(attempts.items())[:8]],
+                    attempts=examples,
+                    **({'returnDisableFailuresV1': failure_view(attempts)} if outcomes['reported-nonzero-exit'] else {}),
+                    **({'returnContinuationWithoutNextWaitV1': pending_continuation} if pending_continuation else {}),
+                    **({'interTargetReceiptGapsV1': dict(gaps=gaps, triggerProven=False,
+                        scope='Native monotonic terminal observation to next target wait snapshot')} if gaps else {}),
                     attemptsOmitted=max(0, len(attempts)-8),
                     **({'attemptEdgeEvidence': edge_evidence} if edge_evidence is not None else {}))
 
-    states, examples = collections.Counter(), collections.deque(maxlen=16)
+    states = collections.Counter()
+    examples = collections.deque(maxlen=limit if expand_return_edges else 16)
     for (generation, edge, root), observed in edges.items():
         close = observed.get('close')
         state = ('ambiguous-edge-observations' if observed.get('ambiguous') else close[0] if close else
@@ -7306,8 +7691,22 @@ def foreground_configuration_return_progress(data, event, rows, export_writer, *
             if 'close' in observed:
                 row['reportedClose'] = witness(observed['close'][1])
         rows.append(row)
+    unanchored = dict(rowsByPhase=dict(unanchored_counts),
+                      witnesses=[dict(example, receipt=witness(span)) for example, span in unanchored_examples],
+                      rowsOmitted=unanchored_counts.total()-len(unanchored_examples),
+                      crossMemberPairingPerformed=False,
+                      scope='Retained receipts without an indexed preceding configuration return in this member.')
     return dict(reportedExportWriter=_native_low_reported_writer(export_writer), states=dict(states),
                 rows=rows, edgesOmitted=len(edges)-len(rows), returnRowsBeyondEdgeLimit=counts['return-rows-beyond-edge-limit'],
+                **({'continuationRowsBeyondReceiptLimit': counts['continuation-rows-beyond-receipt-limit']}
+                   if counts['continuation-rows-beyond-receipt-limit'] else {}),
+                **({'continuationWithoutIndexedReturnV1': unanchored} if unanchored_counts else {}),
+                **({'waitsWithoutIndexedReturnV1': dict(
+                    witnesses=[dict(item, receipt=witness(span)) for item, span in unanchored_waits],
+                    rowsOmitted=unanchored_wait_count-len(unanchored_waits))} if unanchored_wait_count else {}),
+                **({'closesWithoutIndexedReturnV1': dict(
+                    witnesses=[dict(item, receipt=witness(span)) for item, span in unanchored_closes],
+                    rowsOmitted=unanchored_close_count-len(unanchored_closes))} if unanchored_close_count else {}),
                 scope='one root Native member occurrence; exact reported writer, power, edge and source root; '
                       'matches retained waits to helper terminals; target coverage is not proof of current port or game input')
 
@@ -7329,6 +7728,92 @@ def _win5_guide_raw_locations(data, rows, name, occurrence, archive_sha, writer,
     for loc in locations.values():
         loc['spanIncludesLf'] = data[loc['byteOffset']+loc['byteLength']-1] == 10
     return locations, len(refs)
+
+
+def foreground_close_slot_context(data, events, progress, writer):
+    """Local log timestamps around a retained close, not device or input latency."""
+    if writer is None or progress.get('reportedExportWriter') != _native_low_reported_writer(writer):
+        return None
+    anchors = {item['reportedClose']['line']: item for item in progress['rows']
+               if 'reportedClose' in item and item['state'] in ('restore-reported', 'old-root-no-longer-current')}
+    if not anchors:
+        return None
+    phases = ('config-returned', 'restored', 'restored-config', 'restored-old-config')
+    streams = {'xinput-slot-devices': 'slot', 'system-xinput-readback': 'system'}
+    selected = [(line, row) for line, row in events.get('native-foreground-isolation', ())
+                if row.get('phase') in phases and _native_low_writer_bucket(row, writer) == 'export-writer']
+    for event in streams:
+        selected.extend((line, row) for line, row in events.get(event, ())
+                        if _native_low_writer_bucket(row, writer) == 'export-writer')
+    selected.sort(key=lambda pair: pair[0])
+    observations, previous = [], {}
+    active = None
+    limit, window = 64, 5000
+
+    def clock(row):
+        stamp = _reported_native_wall_time(row.get('time'))
+        return datetime.datetime.fromisoformat(stamp) if stamp else None
+
+    def sample(record, close, before):
+        row, locator = record
+        if (not _control_uint(row.get('powerGeneration')) or row['powerGeneration'] != close['powerGeneration']
+                or row.get('powerLifecycle') != 'ready'):
+            return dict(locator, state='power-unqualified')
+        stamp = clock(row)
+        if not stamp:
+            return dict(locator, state='time-unqualified')
+        delta = (stamp - datetime.datetime.fromisoformat(close['closeTimeLocal'])) // datetime.timedelta(milliseconds=1)
+        if (before and delta > 0) or (not before and delta < 0):
+            return dict(locator, state='inconsistent-local-order')
+        if abs(delta) > window:
+            return dict(locator, state='outside-window')
+        masks = ('connectedMask',)
+        if row['event'] == 'xinput-slot-devices':
+            masks += ('admittedMask', 'prevMask', 'prevAdmittedMask', 'virtualEndpointMask')
+        elif row.get('source') != 'system32-xinput1_4':
+            return dict(locator, state='source-unqualified')
+        if any(not _control_uint(row.get(k), 4) for k in masks):
+            return dict(locator, state='mask-unqualified')
+        flags = ('pendingDelete','physicalStable') if row['event'] == 'xinput-slot-devices' else ('hostPrepared','virtualTargetEnabled')
+        return dict(locator, state='observed', timeLocal=row['time'], relativeLocalMs=delta,
+                    **{k:row[k] for k in masks}, **{k:row[k] for k in flags if type(row.get(k)) is bool})
+
+    for line, row, start, end in _native_low_row_spans(data, selected):
+        stream = streams.get(row['event'])
+        if stream is None:
+            # Do not carry a neighbor across another return or lease close.
+            active = None
+            anchor = anchors.get(line)
+            if (anchor and len(observations) < limit and row.get('powerLifecycle') == 'ready' and
+                    row.get('powerTransitionObserved',False) is False and clock(row) is not None and
+                    _control_uint(row.get('powerGeneration')) and _control_uint(row.get('edge')) and
+                    row.get('powerGeneration') == anchor['powerGeneration'] and row.get('edge') == anchor['edge']):
+                active = dict(leaseEdge=anchor['edge'], powerGeneration=anchor['powerGeneration'],
+                              closeState=anchor['state'], close=anchor['reportedClose'], closeTimeLocal=row['time'],
+                              slot={}, system={})
+                for key, record in previous.items():
+                    active[key]['before'] = sample(record, active, True)
+                observations.append(active)
+            previous.clear()
+            continue
+        locator = dict(line=line, byteOffset=start, byteLength=end-start,
+                       rawLineSha256=hashlib.sha256(data[start:end]).hexdigest())
+        previous[stream] = row, locator
+        if active is None:
+            continue
+        channel = active[stream]
+        if 'after' not in channel:
+            channel['after'] = sample(previous[stream], active, False)
+        elif 'nextChange' not in channel and channel['after']['state'] == 'observed':
+            item = sample(previous[stream], active, False)
+            if item['state'] == 'observed' and item['relativeLocalMs'] < channel['after']['relativeLocalMs']:
+                item = dict(locator, state='inconsistent-local-order')
+            if item['state'] != 'observed' or item['connectedMask'] != channel['after']['connectedMask']:
+                channel['nextChange'] = item
+    return dict(observations=observations, indexedClosesNotShown=len(anchors)-len(observations),
+                reportedExportWriter=progress['reportedExportWriter'], windowMs=window,
+                scope='same member and writer; local log labels relative to close, not device or game latency',
+                samePhysicalDeviceProven=False, continuousPresenceProven=False, gameConsumptionProven=False)
 
 
 def win5_return_slot_context(files, members):
@@ -8262,6 +8747,7 @@ def native_foreground_helper_record(row):
             valid = (type(part) is bool if kind == 'bool' else
                      type(part) is int and 0 <= part < (1 << 32) if kind == 'uint32' else
                      type(part) is int and 0 <= part < (1 << 63) if kind == 'elapsed-ms' else
+                     _valid_utc_filetime(part) if kind == 'utc-filetime' else
                      type(part) is int and -(1 << 31) <= part < (1 << 31) if kind == 'int32' else
                      isinstance(part, str))
             if not valid:
@@ -8294,6 +8780,9 @@ def native_foreground_helper_record(row):
         diag_facts = diagnostic['reportedFacts']
         for key, values in projected.items():
             diag_facts[key].update(values)
+        if 'DisableCallUtc' in facts:
+            diag_facts['disableCallUtc'] = child(facts, 'DisableCallUtc', {
+                'BeforeFileTime':'utc-filetime','AfterFileTime':'utc-filetime'})
         if 'DisableFailureStatus' in facts:
             diag_facts['disableFailureStatus'] = child(facts, 'DisableFailureStatus', {
                 'State':'text','LocateResult':'uint32','SameNode':'bool','StatusResult':'uint32',
@@ -11295,9 +11784,472 @@ def recovery_timing_evidence(members, current_pid):
 MONITOR_EXPORT_STATE = 'monitor-export-state.json'
 MONITOR_EXPORT_PARSE_BYTES = 32 * 1024
 RTSS_CONFIG_EXPORT = 'rtss-config-export.json'
+GAME_TARGET_EXPORT = 'game-target.json'
+PNP_VETO_EXPORT = 'controller-pnp-veto-evidence.json'
 RTSS_CONFIG_FILE_LIMIT = 1024 * 1024
 AUDIT_RECEIPT_NAMES = ('log-export-snapshot.json', 'steam/steam-log-export.json', 'log-export-availability.json',
-                       TOUCHPAD_EXPORT_SNAPSHOT, MONITOR_EXPORT_STATE, RTSS_CONFIG_EXPORT)
+                       TOUCHPAD_EXPORT_SNAPSHOT, MONITOR_EXPORT_STATE, RTSS_CONFIG_EXPORT, GAME_TARGET_EXPORT,
+                       PNP_VETO_EXPORT)
+
+
+def _pnp_veto_record(entry):
+    """Parse bounded, inert Event 225 XML. Do not retain command lines, paths or host names."""
+    import xml.etree.ElementTree as ET
+    ns = '{http://schemas.microsoft.com/win/2004/08/events/event}'
+    if not isinstance(entry, dict) or entry.get('status') != 'raw-system-record':
+        return None
+    xml = entry.get('xml')
+    if (not isinstance(xml, str) or len(xml) > 32768 or '<!' in xml or '<?' in xml or
+            not _control_uint(entry.get('xmlUtf8Bytes'),32) or
+            not 0 < entry['xmlUtf8Bytes'] <= 32768):
+        return None
+    try:
+        if len(xml.encode('utf-8')) != entry['xmlUtf8Bytes']:
+            return None
+        root = ET.fromstring(xml)
+        if root.tag != ns+'Event':
+            return None
+        system, = root.findall(ns+'System')
+        payload, = root.findall(ns+'EventData')
+        def one(name):
+            element, = system.findall(ns+name)
+            return element
+        if (one('Provider').get('Name') != 'Microsoft-Windows-Kernel-PnP' or
+                one('EventID').text != '225' or one('Channel').text != 'System'):
+            return None
+        record = one('EventRecordID').text or ''
+        utc = one('TimeCreated').get('SystemTime', '')
+        match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,7}))?Z', utc)
+        if not match or not re.fullmatch('[1-9][0-9]{0,19}',record) or int(record) >= 1 << 64:
+            return None
+        # Keep the seventh fractional digit for boundary and process-birth comparisons.
+        seconds = datetime.datetime.fromisoformat(match[1]) - datetime.datetime(1601,1,1)
+        ticks = seconds // datetime.timedelta(seconds=1) * 10000000 + int((match[2] or '').ljust(7,'0'))
+        def field(name, optional=False):
+            values = [d for d in payload.findall(ns+'Data') if d.get('Name') == name]
+            if not values and optional:
+                return ''
+            item, = values
+            return item.text if len(item) == 0 and item.text else ''
+        instance, pid = field('DeviceInstance'), field('ProcessId')
+        if (not re.fullmatch('[1-9][0-9]{0,9}',pid) or int(pid) >= 1 << 32 or
+                not re.fullmatch(r'[!-~]{1,2048}',instance)):
+            return None
+        devices = field('VetoingDevices',optional=True).splitlines()
+        device_relation = ('not-reported' if not devices else 'multiple' if len(devices) > 1 else
+                           'same-instance' if devices[0].isascii() and devices[0].upper() == instance.upper() else 'different')
+        image = field('ProcessName',optional=True).rsplit('\\',1)[-1]
+        return dict(recordId=record, utc=utc, ticks=ticks, instance=instance.upper(), pid=int(pid),
+                    deviceRelation=device_relation, image=image)
+    except (ValueError, ET.ParseError, OverflowError):
+        return None
+
+
+def _pnp_veto_clock(members, writer, bias):
+    # The manifest's base bias alone is not a historical UTC offset.
+    if not isinstance(bias,str) or not re.fullmatch(r'-?[0-9]{1,4}',bias) or abs(int(bias)) >= 1440:
+        return None
+    expected = -int(bias)
+    observed = False
+    for name, rows, meta in members:
+        if not SLEEP_FACTS_ROOT_MEMBER.fullmatch(name) or meta.get('containerOnly') or 'container' in meta:
+            continue
+        for _, row in rows:
+            if _reported_writer_bucket(row.get('writerPid'),row.get('writerProcessCreation100ns'),writer) != 'export-writer':
+                continue
+            local, utc = row.get('timestampLocal'), row.get('timestampUtc')
+            if not isinstance(local,str) or not isinstance(utc,str) or not utc.endswith('Z'):
+                continue
+            try:
+                stamp = datetime.datetime.fromisoformat(local)
+                if (stamp.utcoffset() != datetime.timedelta(minutes=expected) or
+                        stamp != datetime.datetime.fromisoformat(utc)):
+                    return None
+            except (ValueError,OverflowError):
+                return None
+            observed = True
+    return expected if observed else None
+
+
+def _pnp_veto_retention_limit(snapshot, raw):
+    """Extended retention requires the producer's unchanged byte and read budgets."""
+    limits = snapshot.get('limits', {})
+    if not isinstance(limits, dict) or not isinstance(raw, list):
+        return None
+    limit = limits.get('events', 16)
+    if type(limit) is not int or limit not in (16, 24) or len(raw) > limit:
+        return None
+    if limit == 16:
+        return limit
+    for key, expected in (('readAttempts',64), ('xmlBytesPerEvent',32768),
+                          ('totalXmlBytes',65536), ('checkpointBudgetUs',250000)):
+        if type(limits.get(key)) is not int or limits[key] != expected:
+            return None
+    counts = snapshot.get('counts')
+    if not isinstance(counts,dict) or any(not _control_uint(counts.get(k),32) for k in
+            ('kept','readAttempts','nextCalls','renderBytesAttempted','renderedUtf16Bytes','retainedXmlUtf8Bytes')):
+        return None
+    if (counts['kept'] != len(raw) or not len(raw) <= counts['readAttempts'] <= counts['nextCalls'] <= 64 or
+            not counts['renderedUtf16Bytes'] <= counts['renderBytesAttempted'] <= 65536 or
+            counts['retainedXmlUtf8Bytes'] > 65536):
+        return None
+    previous = utf8 = rendered = 0
+    for entry in raw:
+        if (not isinstance(entry,dict) or not _control_uint(entry.get('readAttempt'),32) or
+                not previous < entry['readAttempt'] <= counts['readAttempts'] or
+                not _control_uint(entry.get('xmlUtf8Bytes'),32) or not 0 < entry['xmlUtf8Bytes'] <= 32768 or
+                not _control_uint(entry.get('renderedUtf16Bytes'),32) or
+                not 0 < entry['renderedUtf16Bytes'] <= 32768 or not isinstance(entry.get('xml'),str) or
+                len(entry['xml']) > 32768):
+            return None
+        try:
+            if len(entry['xml'].encode('utf-16-le')) + 2 != entry['renderedUtf16Bytes']:
+                return None
+        except UnicodeError:
+            return None
+        previous = entry['readAttempt']
+        utf8 += entry['xmlUtf8Bytes']
+        rendered += entry['renderedUtf16Bytes']
+    # Render attempts can consume budget even if conversion or validation fails.
+    if utf8 != counts['retainedXmlUtf8Bytes'] or rendered > counts['renderedUtf16Bytes']:
+        return None
+    if len(raw) == limit and (snapshot.get('stopReason') != 'event-limit' or
+            snapshot.get('truncated') is not True or snapshot.get('queryExhausted') is not False or
+            snapshot.get('status') != 'partial'):
+        return None
+    return limit
+
+
+def pnp_veto_xml_index(entries, records):
+    """Hash the XML itself, not its outer JSON escaping or its position in the query."""
+    return [dict(recordId=record['recordId'], xmlUtf8Bytes=entry['xmlUtf8Bytes'],
+                 xmlSha256=hashlib.sha256(entry['xml'].encode('utf-8')).hexdigest())
+            for entry, record in zip(entries, records, strict=True)]
+
+
+def veto_game_target(value):
+    if not isinstance(value,dict):
+        return None, None
+    pid, birth = value.get('pid'), value.get('processCreated')
+    if (value.get('valid') is not True or value.get('observationState') != 'complete' or
+            not _control_uint(pid,32) or not pid or not _hidhide_writer_birth(birth)):
+        return None, None
+    path = value.get('path')
+    image = path.replace('/','\\').rsplit('\\',1)[-1] if isinstance(path,str) else None
+    return dict(pid=pid,processCreated=birth), image
+
+
+def _valid_utc_filetime(value):
+    # Positive UTC FILETIME inside the producer's DateTime range; never accept rounded JSON numbers.
+    return _hidhide_writer_birth(value) and int(value) <= 2650467743999999999
+
+
+def _disable_utc_window(bounds, elapsed_ms, writer_birth, terminal_tick):
+    if not isinstance(bounds, dict) or not all(_valid_utc_filetime(bounds.get(k))
+                                               for k in ('BeforeFileTime','AfterFileTime')):
+        return None, 'missing-or-invalid-label'
+    start, end = int(bounds['BeforeFileTime']), int(bounds['AfterFileTime'])
+    if end < start:
+        return None, 'backwards-labels'
+    if not _valid_utc_filetime(writer_birth) or start < int(writer_birth):
+        return None, 'writer-lifetime-conflict'
+    # Native labels have millisecond precision. Never widen the event window for this check.
+    if terminal_tick is not None and end >= terminal_tick + 10000:
+        return None, 'terminal-before-call-end'
+    if elapsed_ms is None:
+        return None, 'monotonic-duration-unavailable'
+    # Diagnostic consistency gate for coarse UTC reads and whole-ms Stopwatch truncation.
+    # This is not a bound on clock error and is not added to either endpoint.
+    if abs(end-start-elapsed_ms*10000) > 32*10000:
+        return None, 'duration-conflict'
+    return (start,end), 'consistent-labels'
+
+
+def _veto_window_relation(records, window):
+    """Timestamp extrema of the retained XML only, not a continuous coverage interval."""
+    result = dict(continuousCoverageProven=False, omissionCauseProven=False)
+    if not records:
+        return dict(result, state='no-retained-events')
+    start, end = window
+    first = min(records, key=lambda r: r['ticks'])
+    last = max(records, key=lambda r: r['ticks'])
+    if end < first['ticks']:
+        return dict(result, state='before-retained-labels', boundaryUtc=first['utc'],
+                    boundaryRecordId=first['recordId'], gap100ns=str(first['ticks']-end))
+    if start > last['ticks']:
+        return dict(result, state='after-retained-labels', boundaryUtc=last['utc'],
+                    boundaryRecordId=last['recordId'], gap100ns=str(start-last['ticks']))
+    inside = sum(start <= record['ticks'] <= end for record in records)
+    return dict(result, state='other-instance-in-window' if inside else 'between-retained-labels',
+                otherInstanceRecordsInWindow=inside)
+
+
+def _veto_capture_stop(snapshot, limit):
+    """Check the producer's stop branch separately from the retained XML."""
+    reason = snapshot.get('stopReason')
+    counts = snapshot.get('counts')
+    fields = ('nextCalls','readAttempts','kept','queryFailures','nextFailures','nextTimeouts',
+              'renderBytesAttempted','retainedXmlUtf8Bytes','totalBudgetSkipped','unretainedReads',
+              'omissionDetails','closeFailures','failures')
+    invalid = dict(state='inconsistent-or-incomplete')
+    if (not isinstance(counts,dict) or any(not _control_uint(counts.get(k),32) for k in fields) or
+            any(type(snapshot.get(k)) is not bool for k in ('queryExhausted','checkpointBudgetReached','truncated'))):
+        return invalid
+    calls,reads,kept = (counts[k] for k in fields[:3])
+    exhausted,checkpoint,truncated = (snapshot[k] for k in ('queryExhausted','checkpointBudgetReached','truncated'))
+    render,utf8 = counts['renderBytesAttempted'],counts['retainedXmlUtf8Bytes']
+    if (not kept==len(snapshot['events'])<=reads<=calls<=64 or calls-reads>1 or
+            counts['unretainedReads']!=reads-kept or counts['omissionDetails']>reads-kept or
+            counts['totalBudgetSkipped']>counts['omissionDetails'] or max(render,utf8)>65536 or
+            counts['nextTimeouts']>counts['nextFailures'] or
+            exhausted!=(reason=='no-more-items') or checkpoint!=(reason=='checkpoint-budget') or
+            counts['queryFailures']!=int(reason=='query-failed') or
+            counts['nextFailures']!=int(reason in ('next-failed-or-timed-out','next-result-contract-unknown')) or
+            counts['failures']<counts['queryFailures']+counts['nextFailures']+counts['closeFailures']):
+        return invalid
+    expected = ('partial' if counts['failures'] or truncated else 'captured') if kept else (
+        'empty-observation' if exhausted and not counts['failures'] and not truncated else 'unknown')
+    if snapshot.get('status')!=expected:return invalid
+    if reason=='query-failed' and calls==0:
+        category='query-failure'
+    elif reason=='no-more-items' and calls==reads+1:
+        category='query-exhausted'
+    elif reason=='next-failed-or-timed-out' and calls==reads+1:
+        category='read-timeout' if counts['nextTimeouts'] else 'read-failure'
+    elif reason=='next-result-contract-unknown' and calls==reads and reads>kept:
+        category='invalid-read-result'
+    elif checkpoint and truncated and calls==reads:
+        category='checkpoint-budget'
+    elif reason=='read-attempt-limit' and truncated and calls==reads==64 and kept<limit:
+        category='read-attempt-limit'
+    elif reason=='event-limit' and truncated and calls==reads and kept==limit:
+        category='event-limit'
+    elif reason=='total-xml-budget' and truncated and calls==reads and max(render,utf8)==65536:
+        category='xml-byte-limit'
+    else:return invalid
+    return dict(state='reported',category=category,counts={k:counts[k] for k in fields},
+                additionalRecordsProven=False,completeHistoryProven=False)
+
+
+def _veto_target_times(records, target, snapshot):
+    """Use the monitor's truncated Unix millisecond labels, not export wall time."""
+    result = dict(sameExportOperationProven=False, continuousObservationProven=False,
+                  processIdentityProven=False, disableCausalityProven=False)
+    if not target or not isinstance(snapshot,dict):
+        return dict(result,state='target-unavailable')
+    if snapshot.get('identityPolicy')!='ymcc-original-game-identity-v2':
+        return dict(result,state='clock-contract-unavailable')
+    selected,seen,written = (snapshot.get(k) for k in ('selectedAt','lastSeen','ts'))
+    if not all(_control_uint(t) and 0<t<=253402300799999 for t in (selected,seen,written)):
+        return dict(result,state='invalid-or-missing-labels')
+    epoch=116444736000000000
+    birth_ms=(int(target['processCreated'])-epoch)//10000
+    if not birth_ms<=selected<=seen<=written:
+        return dict(result,state='inconsistent-order')
+    buckets=collections.Counter()
+    for record in records:
+        if record['pid']!=target['pid']:continue
+        t=(record['ticks']-epoch)//10000
+        if record['ticks']<int(target['processCreated']):key='before-target-birth'
+        elif t<selected:key='before-selection'
+        elif t>seen:key='after-last-seen'
+        elif t==selected==seen:key='shared-boundary-ms'
+        elif t==selected:key='selection-ms'
+        elif t==seen:key='last-seen-ms'
+        else:key='between-labels'
+        buckets[key]+=1
+    return dict(result,state='compared',selectedAtUnixMs=selected,lastSeenUnixMs=seen,
+                snapshotUnixMs=written,samePidRecords=sum(buckets.values()),counts=dict(buckets))
+
+
+def _veto_pid_groups(records, observations, target, target_image):
+    # Same numeric PID can span multiple process lifetimes, even within a single capture.
+    roles = {item['recordId']:item['role'] for item in observations if item['state']=='unique-retained-candidate'}
+    grouped = collections.defaultdict(list)
+    for record in records:
+        grouped[record['pid']].append(record)
+    groups = []
+    for pid, events in sorted(grouped.items()):
+        images = [r['image'].casefold() for r in events if r['image']]
+        same_pid = pid==target['pid'] if target else None
+        counts = collections.Counter(roles.get(r['recordId']) for r in events)
+        groups.append(dict(reportedPid=pid, retainedRecords=len(events),
+            distinctDeviceInstances=len({r['instance'] for r in events}),
+            distinctReportedBasenames=len(set(images)), missingBasenames=len(events)-len(images),
+            targetBasenameMatches=images.count(target_image.casefold()) if target and target_image else None,
+            targetPidMatches=same_pid,
+            eventsBeforeTargetBirth=sum(r['ticks']<int(target['processCreated']) for r in events) if same_pid else None,
+            earliestUtc=min(events,key=lambda r:r['ticks'])['utc'], latestUtc=max(events,key=lambda r:r['ticks'])['utc'],
+            isolationCandidates=counts['isolation'],returnCandidates=counts['return'],
+            withoutUniqueCandidate=counts[None]))
+    return dict(groups=groups, processIdentityProven=False, disableCausalityProven=False,
+                scope='Retained XML per reported PID, not distinct processes. Basename comparisons exclude missing names. '
+                      'Birth comparison only for matching target PID. Candidates are unique time and device matches only.')
+
+
+def controller_veto_context(snapshot, selection, members, writer, bias, target, target_image=None, *,
+                            export_operation=None, include_window_relation=True, include_stop=True, include_pid_groups=True,
+                            target_snapshot=None):
+    """Compare retained records, not process ownership, disable causality or device health."""
+    result = dict(state='snapshot-unavailable', selection=selection['status'], observations=[],
+                  windowBeforeTerminalMs=1000, gameProcessIdentityProven=False,
+                  disableCausalityProven=False, noVetoProven=False,
+                  scope='same ZIP; device instance and wall time candidates only; event PID is not a process birth')
+    if selection['status'] != 'selected' or not isinstance(snapshot,dict):
+        return result
+    if (not writer or not _control_uint(snapshot.get('exportPid'),32) or
+            str(snapshot['exportPid']) != writer[0]):
+        return dict(result, state='export-writer-unqualified')
+    if 'exportOperation' in snapshot:
+        actual = export_operation_record(snapshot)
+        expected = export_operation_record({'exportOperation':export_operation})
+        if (actual['state'] != 'reported-process-operation' or expected['state'] != 'reported-process-operation' or
+                manifest_operation_writer(expected['reported']) != writer):
+            return dict(result, state='export-operation-unqualified')
+        if actual['reported'] != expected['reported']:
+            return dict(result, state='export-operation-mismatch')
+        result['reportedExportOperationMatchV1'] = True
+    raw = snapshot.get('events')
+    if (type(snapshot.get('schemaVersion')) is not int or snapshot['schemaVersion'] != 1 or
+            snapshot.get('provider') != 'Microsoft-Windows-Kernel-PnP' or snapshot.get('channel') != 'System' or
+            type(snapshot.get('eventId')) is not int or snapshot['eventId'] != 225 or
+            snapshot.get('captureInvoked') is not True or snapshot.get('readOnly') is not True or
+            snapshot.get('status') not in ('captured','partial','empty-observation','unknown') or
+            type(snapshot.get('truncated')) is not bool):
+        return dict(result, state='snapshot-unqualified')
+    if snapshot['status']=='unknown' and (not include_stop or raw!=[]):
+        return dict(result, state='snapshot-unqualified')
+    limit = _pnp_veto_retention_limit(snapshot, raw)
+    if limit is None:
+        return dict(result, state='retention-unqualified')
+    if include_stop and 'counts' in snapshot:
+        result['captureStopV1']=_veto_capture_stop(snapshot,limit)
+    if snapshot['status']=='unknown':
+        return dict(result,state='snapshot-unqualified')
+    reason = snapshot.get('stopReason')
+    result.update(eventLimit=limit, keptBeyondLegacyLimit=max(0,len(raw)-16),
+                  stopReason=reason if reason in ('event-limit','no-more-items','total-xml-budget','checkpoint-budget',
+                      'read-attempt-limit','next-failed-or-timed-out','next-result-contract-unknown') else None,
+                  queryExhausted=snapshot.get('queryExhausted') if type(snapshot.get('queryExhausted')) is bool else None)
+    records = [_pnp_veto_record(row) for row in raw]
+    result.update(captureStatus=snapshot['status'], truncated=snapshot['truncated'],
+                  retainedEvents=len(raw), invalidEvents=records.count(None))
+    if None in records or len({r['recordId'] for r in records}) != len(records):
+        return dict(result, state='invalid-or-repeated-system-record')
+    # Even without a comparable wall clock the snapshot can repeat older XML.
+    result['retainedXmlIndexV1'] = pnp_veto_xml_index(raw, records)
+    if records and target_snapshot is not None:
+        result['targetObservationTimesV1']=_veto_target_times(records,target,target_snapshot)
+    offset = _pnp_veto_clock(members,writer,bias)
+    if offset is not None:
+        result['utcOffsetMinutes'] = offset
+        result['reportedExportWriter'] = _native_low_reported_writer(writer)
+        result['clockBasis'] = 'manifest base bias corroborated by same-writer sleep timestamp offsets; clock continuity unproven'
+    roots = [(name, rows, meta) for name,rows,meta in members if NATIVE_LOW_ROOT_MEMBER.fullmatch(name)
+             and not meta.get('containerOnly') and 'container' not in meta]
+    if len(roots) != len({name for name,_,_ in roots}):
+        return dict(result, state='ambiguous-native-members' if offset is not None else 'clock-unqualified')
+    # Keep a single unambiguous candidate in both directions. Do not assign
+    # the nearest 225 when two failures or two records share a window.
+    terminals = []
+    call_labels_seen = False
+    attempts, usage = collections.Counter(), collections.Counter()
+    for name, rows, meta in roots:
+        for line,row in rows:
+            if (row.get('event') != 'native-foreground-isolation' or
+                    row.get('reason') != 'same-helper-terminal-receipt' or
+                    _native_low_writer_bucket(row,writer) != 'export-writer'):
+                continue
+            attempt = foreground_refresh_attempt(row,terminal=True)
+            if not attempt:
+                continue
+            attempts[attempt] += 1
+            if (native_foreground_helper_outcome(row) != 'reported-nonzero-exit' or
+                    type(row.get('cycleForRestore')) is not bool or
+                    any(not _control_uint(row.get(k)) or row[k] == 0 for k in ('edge','refreshAttemptEdge','powerGeneration'))):
+                continue
+            failure = _return_disable_failure(row)
+            if not failure or failure[:2] != (6,23):
+                continue
+            facts = row['helperDiagnostic']['reportedFacts']
+            if facts.get('Xusb') is not False:
+                continue
+            restored, marker = restore_foreground_helper_target(row)
+            instance = restored.get('helperGameTarget')
+            wall = _reported_native_wall_time(row.get('time'))
+            has_bounds = 'DisableCallUtc' in facts
+            if ((not has_bounds and (offset is None or not wall)) or marker not in (None,'sourceRoot','gameSourceCandidate') or
+                    not isinstance(instance,str) or not re.fullmatch(r'[!-~]{1,2048}',instance)):
+                continue
+            if len(terminals) >= 1024:
+                return dict(result, state='terminal-index-limit')
+            tick = None
+            if wall and offset is not None:
+                relative = datetime.datetime.fromisoformat(wall) - datetime.datetime(1601,1,1)
+                tick = (relative // datetime.timedelta(microseconds=1) - offset*60000000)*10
+            item = dict(member=name, archiveEntryOccurrence=meta.get('archiveEntryOccurrence'), line=line,
+                        powerGeneration=row['powerGeneration'], leaseEdge=row['edge'],
+                        refreshAttemptEdge=row['refreshAttemptEdge'], role='return' if row['cycleForRestore'] else 'isolation',
+                        terminalTimeLocal=wall, disableCallElapsedMs=failure[2], nodeReadback=_disable_node_readback(facts))
+            if has_bounds:
+                call_labels_seen = True
+                window, status = _disable_utc_window(facts['DisableCallUtc'],failure[2],writer[1],tick)
+                item.update(clockBasis='helper-disable-utc', callClockState=status)
+                if window:
+                    item.update(beforeFileTimeUtc=str(window[0]), afterFileTimeUtc=str(window[1]))
+            else:
+                window = tick - 10000000, tick
+            matches = [r for r in records if r['instance'] == instance.upper() and
+                       window[0] <= r['ticks'] <= window[1]] if window else []
+            usage.update(r['recordId'] for r in matches)
+            terminals.append((attempt,item,tick,matches,window))
+    if call_labels_seen:
+        result['reportedExportWriter'] = _native_low_reported_writer(writer)
+        result['clockBasis'] = 'helper UTC bounds checked against monotonic duration; clock continuity unproven'
+        result['durationConsistencyToleranceMs'] = 32
+        result.pop('windowBeforeTerminalMs')
+        for _,item,_,_,_ in terminals:
+            if 'clockBasis' not in item:
+                item.update(clockBasis='corroborated-local-terminal', windowBeforeTerminalMs=1000)
+    elif offset is None:
+        return dict(result, state='clock-unqualified')
+    states = collections.Counter()
+    for attempt,item,tick,matches,window in terminals:
+        if attempts[attempt] != 1:
+            state = 'repeated-terminal'
+        elif item.get('callClockState') not in (None,'consistent-labels'):
+            state = 'call-clock-unqualified'
+        elif not matches:
+            state = 'no-retained-candidate'
+            if include_window_relation and window is not None:
+                item['retainedWindowV1'] = _veto_window_relation(records,window)
+        elif len(matches) != 1 or usage[matches[0]['recordId']] != 1:
+            state = 'ambiguous-candidates'
+        else:
+            state = 'unique-retained-candidate'
+            event, = matches
+            relation = 'target-unavailable'
+            if target:
+                relation = ('different-pid' if target['pid'] != event['pid'] else
+                            'event-before-target-birth' if event['ticks'] < int(target['processCreated']) else
+                            'same-pid-birth-not-proven')
+            item.update(recordId=event['recordId'], eventTimeUtc=event['utc'], reportedProcessId=event['pid'],
+                        exportTargetRelation=relation,
+                        vetoingDevicesRelation=event['deviceRelation'],
+                        targetImageBasenameMatches=(target_image.casefold() == event['image'].casefold()
+                                                   if target and target_image and event['image'] else None))
+            if tick is not None:
+                item['eventToTerminalLabel100ns'] = tick-event['ticks']
+            if 'afterFileTimeUtc' in item:
+                item['eventToCallEndLabel100ns'] = int(item['afterFileTimeUtc'])-event['ticks']
+        item['state'] = state
+        states[state] += 1
+    # Preserve all unique event candidates even when older failures fill the display budget.
+    terminals.sort(key=lambda t: t[1]['state'] != 'unique-retained-candidate')
+    if include_pid_groups and records:
+        result['reportedPidGroupsV1']=_veto_pid_groups(records,(t[1] for t in terminals),target,target_image)
+    return dict(result, state='compared', countsByState=dict(states), observations=[v[1] for v in terminals[:64]],
+                omittedObservations=max(0,len(terminals)-64))
 
 
 def rtss_capture_consistency(row, count):
@@ -11346,14 +12298,26 @@ def _rtss_saved_frame_limit_fields(raw):
     try:
         encoding = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
         text = raw.decode(encoding)
-        # Python treats these controls as whitespace even though the runtime does not.
-        if re.search(r'[\x00\x1c-\x1f\x85]', text) or '\r' in text.replace('\r\n', ''):
+        # Reject alternate line boundaries before ConfigParser can strip them.
+        if re.search(r'[\x00\x1c-\x1f\x85\u2028\u2029]', text) or '\r' in text.replace('\r\n', ''):
             return None
         ini = configparser.ConfigParser(interpolation=None, delimiters=('=',), empty_lines_in_values=False)
         ini.SECTCRE = re.compile(r'\[(?P<header>[^\]]+)\]$')
         # RTSS keys and section headers are line-based, not INI continuations.
         # JavaScript treats U+FEFF as whitespace around keys, values and headers.
-        ini.read_string('\n'.join(line.lstrip() for line in text.replace('\ufeff', ' ').split('\n')))
+        lines = [line.lstrip() for line in text.replace('\ufeff', ' ').split('\n')]
+        active = False
+        for line in lines:
+            if not line.startswith('['):
+                continue
+            line = line.rstrip()
+            header = ini.SECTCRE.fullmatch(line)
+            name = line[1:].split(']', 1)[0].lower()
+            # A malformed header containing '=' can parse as an ordinary key.
+            if (active or name.strip() == 'framerate') and (not header or not name.strip()):
+                return None
+            active = bool(header and name == 'framerate')
+        ini.read_string('\n'.join(lines))
     except (UnicodeError, configparser.Error):
         return None
     # The frontend matches section names literally but checks aliases with
@@ -11363,9 +12327,6 @@ def _rtss_saved_frame_limit_fields(raw):
     if len(targets) != 1 or sections[targets[0]].lower() != 'framerate' or ini.defaults():
         return None
     target = targets[0]
-    # A whitespace-only header is not a valid boundary out of Framerate.
-    if target + 1 < len(sections) and not sections[target + 1].strip():
-        return None
     saved = ini[sections[target]]
     fields = {}
     for key, minimum in (('limit', 0), ('limitDenominator', 1)):
@@ -11381,7 +12342,7 @@ def _rtss_saved_frame_limit_fields(raw):
     return fields
 
 
-def rtss_config_export_evidence(value):
+def rtss_config_export_evidence(value, *, export_operation=None):
     scope = 'export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session'
     result = {'scope': scope}
     version = value.get('schemaVersion')
@@ -11390,7 +12351,27 @@ def rtss_config_export_evidence(value):
             any(value.get(key) is not False for key in ('discoveryPerformed', 'configurationWrites',
                                                        'sdkCalls', 'activeProcessMatchChecked'))):
         return dict(result, state='unverified-envelope')
+    frame_observation = dict(savedProfile='not-observed', dedicatedDispatch='not-observed',
+                             effectiveLimit='not-verified')
+    result['frameLimitObservation'] = frame_observation
+    if version == 2:
+        frame_slot = dict(state='present-unverified' if 'latestFrameLimitReply' in value else 'absent',
+                          scope='export field only; absence does not identify producer support or dispatch')
+        if 'frameLimitReplyCacheV1' in value:
+            marker = value['frameLimitReplyCacheV1']
+            frame_slot['cacheMarker'] = ('reported-supported' if type(marker) is int and marker == 1
+                                         else 'present-unverified')
+            if frame_slot['cacheMarker'] == 'reported-supported':
+                frame_slot['stageValidation'] = 'unverified'
+        result['frameLimitReplySlotV1'] = frame_slot
     if version == 2 and value.get('nativeReplyScope') == 'last-reply-per-stage-this-ymcc-process;not-one-switch':
+        frame_reply_flags = ('profileDispatchCompleted', 'frameLimitUiRefreshed', 'frameLimitUiNotificationCompleted')
+
+        def valid_frame_reply_fields(reply):
+            # Absence is compatible with earlier producers; malformed present fields are not.
+            return (('requestedFrameLimitFps' not in reply or _control_uint(reply['requestedFrameLimitFps'], 31)) and
+                    all(key not in reply or type(reply[key]) is bool for key in frame_reply_flags))
+
         def project_profile_reply(reply, item):
             mode = reply.get('profileReloadRequest')
             if mode in ('profile-only', 'frame-limit', 'frame-limit-explicit'):
@@ -11398,7 +12379,7 @@ def rtss_config_export_evidence(value):
             requested_fps = reply.get('requestedFrameLimitFps')
             if mode in ('frame-limit', 'frame-limit-explicit') and _control_uint(requested_fps, 31):
                 item['requestedFrameLimitFps'] = requested_fps
-            for key in ('profileDispatchCompleted', 'frameLimitUiRefreshed', 'frameLimitUiNotificationCompleted'):
+            for key in frame_reply_flags:
                 if type(reply.get(key)) is bool:
                     item[key] = reply[key]
 
@@ -11415,6 +12396,7 @@ def rtss_config_export_evidence(value):
         replies = value.get('nativeReplies')
         if isinstance(replies, list) and len(replies) <= len(stages):
             projected = {}
+            raw_profile = None
             for reply in replies:
                 if not isinstance(reply, dict):
                     break
@@ -11425,6 +12407,7 @@ def rtss_config_export_evidence(value):
                 item = {k: reply[k] for k in ('stage', 'ok', 'observedAtMonotonicMs')}
                 project_reply_details(reply, item)
                 if stage == 'profile-reload':
+                    raw_profile = reply
                     project_profile_reply(reply, item)
                 if stage == 'start':
                     for k in ('alreadyRunning', 'launchDispatched', 'startupCleanupPending'):
@@ -11441,17 +12424,77 @@ def rtss_config_export_evidence(value):
                 projected[stage] = item
             else:
                 result.update(nativeReplyScope=value['nativeReplyScope'], nativeReplies=list(projected.values()))
-                frame = value.get('latestFrameLimitReply')
+                has_frame_slot = 'latestFrameLimitReply' in value
+                frame = value['latestFrameLimitReply'] if has_frame_slot else raw_profile
                 profile = projected.get('profile-reload')
-                if (profile and isinstance(frame, dict) and frame.get('stage') == 'profile-reload' and
-                        frame.get('profileReloadRequest') in ('frame-limit', 'frame-limit-explicit') and
-                        type(frame.get('ok')) is bool and _control_uint(frame.get('observedAtMonotonicMs')) and
+                if frame_slot.get('cacheMarker') == 'reported-supported' and (
+                        raw_profile is None or (valid_frame_reply_fields(raw_profile) and (
+                            'profileReloadRequest' not in raw_profile or 'profileReloadRequest' in profile))):
+                    frame_slot['stageValidation'] = 'validated'
+                valid_frame = (isinstance(frame, dict) and frame.get('stage') == 'profile-reload' and
+                    frame.get('profileReloadRequest') in ('frame-limit', 'frame-limit-explicit') and
+                    type(frame.get('ok')) is bool and valid_frame_reply_fields(frame) and
+                    _control_uint(frame.get('observedAtMonotonicMs')))
+                if frame_slot.get('stageValidation') == 'validated':
+                    if (profile and profile.get('profileReloadRequest') in ('frame-limit', 'frame-limit-explicit')
+                            and valid_frame_reply_fields(raw_profile)):
+                        # A typed latest stage and the dedicated slot are copies of the same row.
+                        if not has_frame_slot:
+                            frame_slot['consistency'] = 'typed-stage-without-required-dedicated-slot'
+                        elif json.dumps(frame, sort_keys=True) != json.dumps(raw_profile, sort_keys=True):
+                            frame_slot['consistency'] = 'typed-stage-and-dedicated-slot-disagree'
+                    elif has_frame_slot and valid_frame:
+                        # The dedicated slot is a subset of the stage updates under the same lock.
+                        if profile is None:
+                            frame_slot['consistency'] = 'dedicated-slot-without-profile-stage'
+                        elif frame['observedAtMonotonicMs'] > profile['observedAtMonotonicMs']:
+                            frame_slot['consistency'] = 'dedicated-slot-newer-than-profile-stage'
+                if (profile and 'profileReloadRequest' not in raw_profile and
+                        'requestedFrameLimitFps' not in raw_profile and
+                        not any(key in raw_profile for key in frame_reply_flags)):
+                    frame_observation['untypedProfileReloadReply'] = {
+                        key: profile[key] for key in ('ok', 'observedAtMonotonicMs')}
+                if (profile and valid_frame and frame_slot.get('stageValidation') != 'unverified' and
+                        'consistency' not in frame_slot and
                         frame['observedAtMonotonicMs'] <= profile['observedAtMonotonicMs']):
                     item = {k: frame[k] for k in ('stage', 'ok', 'observedAtMonotonicMs')}
                     project_reply_details(frame, item)
                     project_profile_reply(frame, item)
-                    if profile.get('profileReloadRequest') == 'profile-only' or item == profile:
+                    if profile.get('profileReloadRequest') == 'profile-only' or (
+                            valid_frame_reply_fields(raw_profile) and item == profile):
                         result['latestFrameLimitReply'] = item
+                        result['latestFrameLimitReplySource'] = (
+                            'dedicated-slot' if has_frame_slot else 'typed-profile-stage')
+                        if has_frame_slot:
+                            frame_slot['state'] = 'present-validated'
+                        dispatched = item.get('profileDispatchCompleted')
+                        frame_observation['dedicatedDispatch'] = (
+                            'reported-completed' if dispatched is True else
+                            'reported-not-completed' if dispatched is False else 'reply-without-dispatch-flag')
+    if 'observedAtMonotonicMs' in value:
+        capture_tick = value['observedAtMonotonicMs']
+        clock_context = {}
+        for kind, reply in (('dedicated', result.get('latestFrameLimitReply')),
+                            ('untypedProfileReload', frame_observation.get('untypedProfileReloadReply'))):
+            if reply is not None:
+                if not _control_uint(capture_tick):
+                    clock_context[kind] = dict(state='capture-tick-unverified')
+                    continue
+                delta = capture_tick - reply['observedAtMonotonicMs']
+                state = ('before-capture-tick' if delta > 0 else 'equal-capture-tick' if delta == 0
+                         else 'after-capture-tick')
+                clock_context[kind] = dict(state=state, captureTickMinusReplyTickMs=delta)
+        if clock_context:
+            result['frameLimitReplyClockContextV1'] = dict(replies=clock_context,
+                scope='reported tick labels only; capture tick precedes cache and file reads; no action or FPS attribution')
+    dedicated = result.get('latestFrameLimitReply')
+    if dedicated is not None and export_operation is not None:
+        export_tick = int(export_operation['startedTickMs'])
+        delta = export_tick - dedicated['observedAtMonotonicMs']
+        state = ('before-export-start' if delta > 0 else 'shares-export-start-tick' if delta == 0
+                 else 'after-export-start')
+        result['frameLimitReplyExportStartV1'] = dict(state=state, exportStartTickMinusReplyTickMs=delta,
+            scope='Reported dedicated reply and manifest export start ticks. Action association remains unestablished.')
     entries = ('Plugins/Client/OverlayEditor.cfg', 'Profiles/Global')
     if version == 2:
         entries += ('Profiles/Config',)
@@ -11506,13 +12549,29 @@ def rtss_config_export_evidence(value):
                     fields = _rtss_saved_frame_limit_fields(raw)
                     if fields is not None:
                         view['savedFrameLimitFields'] = fields
+                        frame_observation['savedProfile'] = 'fields-observed'
+                        reply = result.get('latestFrameLimitReply')
+                        comparison = dict(savedLimit=fields['limit'], savedDenominator=fields.get('limitDenominator'),
+                            scope='Numeric labels only; no same-action, application, or measured FPS proof.')
+                        requested = (reply or {}).get('requestedFrameLimitFps')
+                        if reply is None:
+                            state = 'validated-request-not-observed'
+                        elif requested is None:
+                            state = 'requested-fps-not-reported'
+                        elif fields.get('limitDenominator') != 1:
+                            state = 'saved-denominator-not-one'
+                        else:
+                            state = ('numeric-labels-equal' if requested == fields['limit'] else 'numeric-labels-differ')
+                        if requested is not None:
+                            comparison['requestedFps'] = requested
+                        result['frameLimitSavedRequestComparisonV1'] = dict(comparison, state=state)
             except ValueError:
                 view['state'] = 'invalid-byte-receipt'
         files.append(view)
     return dict(result, state='observed', files=files)
 AUDIT_MANIFEST_NAME = 'YeManCC-export-manifest.txt'
 AUDIT_MANIFEST_FIELDS = ('processId', 'nativeSha256', 'exportedAtLocal', 'timeZoneBiasMinutes',
-                         'appVersion', 'detailedLogging', 'domainLogsVirtual', 'fanDiagnosticEnabled', 'logExportMode',
+                         'appVersion', 'detailedLogging', 'domainLogsVirtual', 'domainLogsGyro', 'fanDiagnosticEnabled', 'logExportMode',
                          'inputFrameEvidenceVersion', 'inputFrameEvidenceFile', 'mouseShortcutLifecycleEvidenceVersion',
                          'mouseLegacyRouteBlockedEvidenceVersion',
                          'frontendLogDeliveryFailures', 'frontendLogDeliveryFailuresSource', 'frontendLogDeliveryFailuresState',
@@ -11848,6 +12907,35 @@ CRITICAL_POST_REASONS=('busy','closed','oversized','cooldown','full','submission
 CRITICAL_POST_KINDS=('native-resident','native-detail','mirror','domain','app','unknown')
 
 
+def critical_post_kind_counts(rows):
+    """Sparse nonzero cells only. No inferred events or totals from separately sampled counters."""
+    if not isinstance(rows,list) or len(rows)>len(CRITICAL_POST_REASONS)*len(CRITICAL_POST_KINDS):
+        return None
+    seen=set()
+    for row in rows:
+        if not isinstance(row,dict) or row.keys()!={'reason','recordKind','count'}:
+            return None
+        reason,kind,count=row['reason'],row['recordKind'],row['count']
+        if (reason not in CRITICAL_POST_REASONS or kind not in CRITICAL_POST_KINDS or
+                type(count) is not int or not 0<count<1<<64 or (reason,kind) in seen):
+            return None
+        seen.add((reason,kind))
+    return rows
+
+
+def _valid_refusal_clock(clock):
+    if not isinstance(clock,dict) or clock.keys()!={'offerTickMs','producerLocalTime'}:
+        return False
+    tick,local=clock['offerTickMs'],clock['producerLocalTime']
+    if type(tick) is not int or not 0<=tick<1<<64:return False
+    if local is None:return True
+    if not isinstance(local,str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}',local):
+        return False
+    try:datetime.datetime.fromisoformat(local)
+    except ValueError:return False
+    return True
+
+
 def critical_diagnostic_post_witness_evidence(queue):
     """Bounded first claim per post refusal;never a complete failure/loss history."""
     result={'state':'not-reported','rows':[],'fieldIssues':[],'completeFailedEventHistory':False,
@@ -11895,16 +12983,44 @@ def critical_diagnostic_post_witness_evidence(queue):
             result['fieldIssues'].append(prefix+'invalid-submission-failure-kind');continue
         parsed.append({key:row[key] for key in ('reason','state','recordKind','nameBytes','namePrefix','nameTruncated','namePrefixSanitized')+tuple(['submissionFailureKind'] if schema==2 and reason=='submission-not-accepted' else [])})
     if result['fieldIssues'] or seen!=set(CRITICAL_POST_REASONS):result['state']='invalid-fields';return result
+    if 'sampleClocksV1' in witness:
+        clocks=witness['sampleClocksV1']
+        published={row['reason'] for row in parsed if row['state']=='published'}
+        if (schema!=2 or not isinstance(clocks,dict) or clocks.keys()!=published or
+                not all(_valid_refusal_clock(clock) for clock in clocks.values())):
+            result['fieldIssues'].append('sampleClocksV1:invalid')
+            result.update(state='reported-with-issues',rows=parsed,reportedSchemaVersion=schema)
+            return result
+        result['sampleClocksV1']=clocks
     result.update(state='reported',rows=parsed,reportedSchemaVersion=schema)
     return result
 
 
-def critical_diagnostic_queue_evidence(manifest_data, selection, current_pid):
+def last_switch_wait_evidence(value):
+    if not isinstance(value,dict):return None
+    if value.get('state') in ('busy','not-observed') and len(value)==1:return value
+    numbers=('firstDecisionTickMs','lastDecisionTickMs','deadlineTickMs','decisionCount','powerGeneration')
+    if 'readTickMs' in value or 'readPowerGeneration' in value:
+        numbers+=('readTickMs','readPowerGeneration')
+    limits=('requeueProven','deliveryProven','currentlyWaitingProven')
+    if (value.keys()!={'state','reason',*numbers,*limits} or value['state']!='last-observed' or
+            value['reason'] not in ('initial-target-admission','persona-transition','virtual-target-disabled','other') or
+            any(type(value[k]) is not int or not 0<=value[k]<1<<64 for k in numbers) or
+            any(value[k] is not False for k in limits)):
+        return None
+    first,last,deadline,count=(value[k] for k in numbers[:4])
+    if not first<=last<deadline or not count or (count==1 and first!=last):return None
+    if 'readTickMs' in value and value['readTickMs']<last:return None
+    return value
+
+
+def critical_diagnostic_queue_evidence(manifest_data, selection, current_pid, export_writer=None):
     """Existing manifest queue reports only;not file loss or device outcomes."""
     result={'schemaVersion':1,'state':'receipt-unavailable','receiptSelectionStatus':selection.get('status'),
         'archiveEntryOccurrence':selection.get('selectedOccurrence'),'manifestBytes':None,'manifestSha256':None,
         'implementationFieldOccurrences':0,'implementationLine':None,'maxImplementationBytes':MAX_CRITICAL_IMPLEMENTATION_BYTES,
         'reportedPid':None,'reportedProcessCreation100ns':None,'reportedWriterIdentityKnown':False,'currentPidMatch':None,
+        'exportWriterRelation':'writer-unresolved',
         'reported':{},'fieldIssues':[],'nonzeroFailureObservations':[],
         'snapshotAtomicAcrossCounters':False,'countsSummedAcrossFailureStages':False,'uniqueLostRowsInferred':False,
         'failedEventNamesKnown':False,'fileFailureProven':False,'durableWriteProven':False,'deviceOrInputRecoveryInferred':False,
@@ -11943,7 +13059,21 @@ def critical_diagnostic_queue_evidence(manifest_data, selection, current_pid):
     if type(birth) is int and 0<birth<(1<<64):result['reportedProcessCreation100ns']=str(birth)
     else:result['fieldIssues'].append('processCreationFileTime:invalid-or-missing')
     result['reportedWriterIdentityKnown']=result['reportedPid'] is not None and result['reportedProcessCreation100ns'] is not None
+    result['exportWriterRelation']=_reported_writer_bucket(process,result['reportedProcessCreation100ns'],export_writer)
+    if result['exportWriterRelation']=='same-pid-other-birth':
+        result['fieldIssues'].append('reported-process-birth-disagrees-with-export-operation')
     if result['currentPidMatch'] is False:result['fieldIssues'].append('reported-pid-disagrees-with-manifest-processId')
+    if 'lastSwitchWaitV1' in implementation:
+        wait=last_switch_wait_evidence(implementation['lastSwitchWaitV1'])
+        if wait is None:result['fieldIssues'].append('lastSwitchWaitV1:invalid-or-unavailable')
+        else:
+            result['lastSwitchWaitV1']=wait
+            if 'readTickMs' in wait:
+                result['switchWaitReadBoundaryV1']={
+                    'ageSinceLastDecisionMs':wait['readTickMs']-wait['lastDecisionTickMs'],
+                    'deadlineElapsed':wait['readTickMs']>=wait['deadlineTickMs'],
+                    'powerGenerationChanged':wait['readPowerGeneration']!=wait['powerGeneration'],
+                    'currentlyWaitingProven':False,'completionProven':False}
     queue=implementation.get('criticalDiagnostics')
     if not isinstance(queue,dict):
         result['state']='missing-queue-report' if 'criticalDiagnostics' not in implementation else 'null-queue-report' if queue is None else 'invalid-queue-report';return result
@@ -11967,13 +13097,34 @@ def critical_diagnostic_queue_evidence(manifest_data, selection, current_pid):
         else:result['fieldIssues'].append(key+':invalid-or-missing')
     for key,limit in (('pendingRows',32),('payloadBytes',262144)):
         if key in result['reported'] and result['reported'][key]>limit:result['fieldIssues'].append(key+':exceeds-declared-limit')
+    if 'retiredSinkWritesV1' in queue:
+        retired=queue['retiredSinkWritesV1']
+        if type(retired) is int and 0<=retired<(1<<64):
+            result['reported']['retiredSinkWritesV1']=retired
+        else:result['fieldIssues'].append('retiredSinkWritesV1:invalid')
+    if 'retiredSinkWritesByLaneV1' in queue:
+        lanes=queue['retiredSinkWritesByLaneV1']
+        expected_lanes={'gyro','virtual','focus','gyro-sampling','virtual-sampling','native-resident','native-detail','app'}
+        if (isinstance(lanes,dict) and lanes.keys()==expected_lanes and
+                all(type(n) is int and 0<=n<(1<<64) for n in lanes.values())):
+            result['reported']['retiredSinkWritesByLaneV1']=dict(lanes)
+        else:result['fieldIssues'].append('retiredSinkWritesByLaneV1:invalid')
+    if 'postRejectionsByKindV1' in queue:
+        breakdown=critical_post_kind_counts(queue['postRejectionsByKindV1'])
+        if breakdown is None:result['fieldIssues'].append('postRejectionsByKindV1:invalid')
+        else:result['reported']['postRejectionsByKindV1']=breakdown
     result['postRejectionWitnesses']=critical_diagnostic_post_witness_evidence(queue)
     result['nonzeroFailureObservations']=[{'counter':key,'reportedCount':result['reported'][key]} for key in CRITICAL_DIAGNOSTIC_FAILURE_COUNTERS if result['reported'].get(key,0)>0]
     result['state']='reported-with-issues' if result['fieldIssues'] else 'reported'
     result['readingRules']=['same manifest field reports a Native writer identity;not independent OS lifetime,loaded-source or action permission',
+        'currentPidMatch compares only PID; queue and lastSwitchWaitV1 belong to the reported writer. Only export-writer also matches the export operation birth',
         'queue rejection,executor submission,preparation,sink exception,callback abandonment and discarded pending data are separate overlapping observation scopes',
         'do not add pendingDiscarded to submitFailed or infer unique lost rows or event names;counter snapshots are not atomic and uint64 wrap is not excluded',
         'accepted and sinkReturned are handoff/callback reports,not actual file write,flush,durability or device recovery',
+        'retiredSinkWritesV1 counts deferred sink offers refused at generation checks,not distinct events,queue rejections or disk failures',
+        'retiredSinkWritesByLaneV1 is a non-atomic breakdown of that counter,not additional failures;missing lanes are not zero',
+        'postRejectionsByKindV1 reports nonzero refusal counts by reason and record kind,not extra failures or counts of the first witnessed event;not atomic with totals',
+        'sampleClocksV1 describes only the published claim per reason: producer local time and GetTickCount64 at offer,not exact refusal time,full interval or causality',
         'missing legacy fields remain unknown;only the selected implementation line is strict UTF8/JSON decoded;unrelated manifest text is not certified']
     return result
 
@@ -12752,6 +13903,7 @@ def previous_archive_attempt_record(document):
 SNAPSHOT_WRITER_BOUNDARIES = (('monitorWriterBoundary', 'monitor-detail.log'),
                               ('virtualGamepadWriterBoundary', 'virtual-gamepad.log'),
                               ('virtualGamepadSamplesWriterBoundary', 'virtual-gamepad-samples.log'),
+                              ('gyroMotionSamplesWriterBoundary', 'gyro-motion-samples.log'),
                               ('focusTraceWriterBoundary', 'focus-trace.log'),
                               ('inputCaptureWriterBoundary', 'input-capture.jsonl'),
                               ('tdpWriterBoundary', 'tdp.log'),
@@ -12804,12 +13956,12 @@ def tdp_flush_at_source_open(observation, filename, entry, item):
             'failureCounterAtLimit': after == (1 << 53) - 1}
 
 
-def tdp_detail_staged_parse_comparison(snapshot, entries, quality):
+def staged_json_lines_parse_comparison(snapshot, member_name, entries, quality):
     if (not isinstance(snapshot, dict) or type(snapshot.get('schemaVersion')) is not int or
             snapshot['schemaVersion'] != 1 or snapshot.get('evidenceScope') != 'actual-staged-files' or
             snapshot.get('tailBytesRetained') is not True or not isinstance(snapshot.get('files'), list)):
         return None
-    rows = [row for row in snapshot['files'] if isinstance(row, dict) and row.get('entry') == 'tdp-detail.log']
+    rows = [row for row in snapshot['files'] if isinstance(row, dict) and row.get('entry') == member_name]
     if not rows:
         return None
     if len(rows) != 1 or len(entries) != 1:
@@ -12839,6 +13991,10 @@ def tdp_detail_staged_parse_comparison(snapshot, entries, quality):
             quality.get('errorDetailRetention', {}).get('invalidRowsByKind', {}).get('invalid-json-evidence', 0)):
         return dict(view, state='not-comparable', reason='row-coverage-or-parser-policy-differs')
     return dict(view, state='counts-agree' if staged['invalidRows'] == retained['invalidRows'] else 'counts-differ')
+
+
+def tdp_detail_staged_parse_comparison(snapshot, entries, quality):
+    return staged_json_lines_parse_comparison(snapshot, 'tdp-detail.log', entries, quality)
 
 
 def tdp_detail_copy_digest_receipt(copy):
@@ -13109,6 +14265,14 @@ def copy_observation_evidence(receipts, selections, *, retained_members=None, re
                         active['countsByState'][status] = active['countsByState'].get(status, 0) + 1
                         active['firstLocationByState'].setdefault(status,
                             {'receipt': filename, 'fileRowIndex': index, 'entry': carrier})
+                        if state == 'reported-incomplete':
+                            stage = item['reported']['stage']
+                            incomplete = active.setdefault('incompleteCopyStagesV1', {
+                                'countsByStage': {}, 'firstLocationByStage': {}})
+                            counts = incomplete['countsByStage']
+                            counts[stage] = counts.get(stage, 0) + 1
+                            incomplete['firstLocationByStage'].setdefault(stage,
+                                {'receipt': filename, 'fileRowIndex': index, 'entry': carrier})
                     if status == 'flush-failed':
                         outcome = writer_boundaries[key].setdefault('flushFailureCopyOutcomes', {
                             'countsByCopyStage': {}, 'completedCopyBytes': 0})
@@ -15028,7 +16192,11 @@ BUFFERED_NATIVE_FAILURE_STAGES = (
 )
 
 
-def input_capture_queue_evidence(availability, selection, current_pid):
+CAPTURE_DRAIN_FAILURE_KEYS = ('no-path','stream-open-or-tail','stream-not-ready','stream-write',
+                              'stream-flush','append-threw','not-attempted')
+
+
+def input_capture_queue_evidence(availability, selection, current_pid, export_writer=None):
     """Existing queue scalars at export;detached writer work is deliberately unknown."""
     result = {'schemaVersion': 1, 'receipt': 'log-export-availability.json',
         'receiptSelectionStatus': selection['status'], 'archiveEntryOccurrence': selection['selectedOccurrence'],
@@ -15051,18 +16219,47 @@ def input_capture_queue_evidence(availability, selection, current_pid):
     result['wrapperState'] = ('missing' if key not in availability else 'null' if value is None else
         'object' if isinstance(value, dict) else 'invalid-type')
     if result['wrapperState'] != 'object':return result
+    modern = value.get('schema') == 'ymcc.input-capture-queue-export/2'
     def uint(v):return type(v) is int and 0 <= v < (1 << 64)
+    limit = (1 << 53) - 1
+    def counter(v):return uint(v) and v <= limit
     specs = (
         ('schema', lambda v: isinstance(v, str) and 0 < len(v) <= 96),
         ('writerPid', lambda v: type(v) is int and 0 < v < (1 << 32)),
         ('queuedRows', uint), ('capacityRows', lambda v: uint(v) and v > 0),
         ('evictionsSinceLastDrainOrReset', uint), ('pendingSignal', lambda v: type(v) is bool),
-        ('writerLifetimeKnown', lambda v: v is False), ('counterSaturationProtected', lambda v: v is False),
+        ('writerLifetimeKnown', lambda v: type(v) is bool if modern else v is False), ('counterSaturationProtected', lambda v: v is False),
         ('evictionCounterIsLifetimeHistory', lambda v: v is False), ('detachedRowsKnown', lambda v: v is False),
-        ('detachedRows', lambda v: v is None), ('snapshotTickKnown', lambda v: v is False), ('snapshotTickMs', lambda v: v is None),
+        ('detachedRows', lambda v: v is None), ('snapshotTickKnown', lambda v: v is modern),
+        ('snapshotTickMs', lambda v: uint(v) if modern else v is None),
         ('queueDrainedByExport', lambda v: v is False), ('atomicWithStreamFlushOrFileCopy', lambda v: v is False),
         ('completeDeliveryProven', lambda v: v is False),
-        ('scope', lambda v: isinstance(v, str) and v == 'current-Native-queue-under-original-mutex;not-in-flight-or-file-delivery'))
+        ('scope', lambda v: v == ('current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery'
+                                 if modern else 'current-Native-queue-under-original-mutex;not-in-flight-or-file-delivery')))
+    if modern:
+        specs += (('writerProcessCreation100ns', lambda v: v is None or _valid_utc_filetime(v)),
+                  ('activeDrainBatches', uint), ('drainBatchesStarted', counter),
+                  ('rowsTakenByDrains', counter), ('evictionsTakenByDrains', counter),
+                  ('drainCounterLimit',lambda v: uint(v) and v == limit),
+                  ('drainCounterSaturated', lambda v: type(v) is bool))
+        result.update(drainObservationStatus='unknown',exportWriterRelation='unknown')
+        if 'queueClearV1' in value:
+            clear_keys = ('clears','queuedRowsRemoved','queuedEvictionsRemoved','takenRowsSkipped','takenDropNoticesSkipped')
+            def valid_clear(part):
+                return (isinstance(part,dict) and len(part)==len(clear_keys) and
+                        all(counter(part.get(k)) for k in clear_keys))
+            specs += (('queueClearV1',valid_clear),)
+            result.update(queueClearState='unqualified')
+        if 'drainFailuresV1' in value:
+            def valid_failures(part):
+                return (isinstance(part,dict) and len(part)==len(CAPTURE_DRAIN_FAILURE_KEYS) and
+                        all(counter(part.get(k)) for k in CAPTURE_DRAIN_FAILURE_KEYS))
+            specs += (('drainFailuresV1', valid_failures),)
+            result.update(drainOutcomeState='unqualified',appendReturnedWithoutErrorRows=None)
+        result['readingRules'][-1:] = [
+            'activeDrainBatches counts scopes, not remaining rows; an exception also ends a scope',
+            'starts and rows/evictions taken by drains are capped process totals, not completed writes',
+            'snapshotTickMs is a boot tick near the queue observation, not a sample or file timestamp']
     fields, states = result['reported'], result['fieldStates']
     for name, valid in specs:
         if name not in value:states[name] = 'missing';continue
@@ -15073,11 +16270,62 @@ def input_capture_queue_evidence(availability, selection, current_pid):
     if 'writerPid' in fields:
         result['writerPid'] = str(fields['writerPid'])
         result['currentPidMatch'] = None if current_pid is None else str(fields['writerPid']) == str(current_pid)
-    if fields.get('schema') != 'ymcc.input-capture-queue-export/1':result['wrapperState'] = 'unsupported-schema';return result
+    if not modern and fields.get('schema') != 'ymcc.input-capture-queue-export/1':result['wrapperState'] = 'unsupported-schema';return result
     if result['fieldIssues']:result['wrapperState'] = 'invalid-fields';return result
     result['wrapperState'] = 'recognized'
     if fields['queuedRows'] > fields['capacityRows']:result['consistencyProblems'].append('queue-exceeds-reported-capacity')
     if fields['queuedRows'] > 0 and not fields['pendingSignal']:result['consistencyProblems'].append('queued-rows-without-original-pending-signal')
+    if modern:
+        problems = result['consistencyProblems']
+        birth = fields['writerProcessCreation100ns']
+        active, started = fields['activeDrainBatches'], fields['drainBatchesStarted']
+        rows, evicted = fields['rowsTakenByDrains'], fields['evictionsTakenByDrains']
+        if fields['writerLifetimeKnown'] != (birth is not None):
+            problems.append('drain-writer-birth-conflict')
+        if fields['drainCounterSaturated'] != (max(started,rows,evicted) == limit):
+            problems.append('drain-saturation-conflict')
+        if started < limit and (active > started or rows > started * fields['capacityRows'] or
+                                (not started and evicted)):
+            problems.append('drain-counts-exceed-starts')
+        if started > rows + evicted:
+            problems.append('drain-start-without-transfer')
+        if 'queueClearV1' in fields:
+            clear = fields['queueClearV1']
+            clears, skipped = clear['clears'], clear['takenRowsSkipped']
+            notices = clear['takenDropNoticesSkipped']
+            if ((not clears and any(clear.values())) or clear['queuedRowsRemoved'] > clears * fields['capacityRows'] or
+                    skipped > rows or notices > min(started,evicted) or 'drainFailuresV1' not in fields or
+                    (not active and skipped > fields['drainFailuresV1']['not-attempted'])):
+                problems.append('queue-clear-transfer-conflict')
+            result['readingRules'].append(
+                'queued removals were never taken; taken rows skipped by clear are included in not-attempted '
+                'after batch retirement; dropped notices are not rows; totals are not per-clear or disk loss')
+        if 'drainFailuresV1' in fields:
+            failures = fields['drainFailuresV1']
+            classified = sum(failures.values())
+            if ((rows < limit and classified > rows) or failures['append-threw'] > started or
+                    (started < limit and failures['not-attempted'] > started * fields['capacityRows'])):
+                problems.append('drain-failures-exceed-transfers')
+            result['readingRules'].append(
+                'queued rows only; flush can cover earlier rows; not additive to I/O errors; '
+                'return without error does not prove file retention, durable writes or delivery')
+            if not problems:
+                if active:
+                    result['drainOutcomeState']='active-batches-unsettled'
+                elif fields['drainCounterSaturated']:
+                    result['drainOutcomeState']='saturated'
+                else:
+                    result.update(drainOutcomeState='no-active-batch-at-observation',
+                                  appendReturnedWithoutErrorRows=rows-classified)
+        if not problems:
+            if 'queueClearV1' in fields:
+                result['queueClearState'] = ('saturated' if limit in clear.values() else
+                                             'active-batches-unsettled' if active else
+                                             'clear-observed' if clears else 'no-clear-observed')
+            result.update(writerLifetimeKnown=fields['writerLifetimeKnown'],writerProcessCreation100ns=birth,
+                          exportWriterRelation=_reported_writer_bucket(fields['writerPid'],birth,export_writer),
+                          snapshotTickKnown=True,snapshotTickMs=fields['snapshotTickMs'],
+                          drainObservationStatus='active-batches-observed' if active else 'no-active-batches-observed')
     if not result['consistencyProblems']:
         result['queueObservationStatus'] = 'queued-rows-observed' if fields['queuedRows'] else 'no-queued-rows-observed'
     return result
@@ -15087,7 +16335,193 @@ INPUT_CAPTURE_FAILURE_STAGES = ('stream-open-or-tail', 'stream-not-ready', 'stre
     'stream-flush', 'export-flush', 'export-flush-exception')
 
 
-def input_capture_log_failure_evidence(availability, selection, current_pid):
+def capture_rotation_evidence(value, limit):
+    bad = dict(state='unqualified')
+    keys = ('replaced','closeFailures','replaceFailures')
+    if (not isinstance(value,dict) or set(value) != {*keys,'lastAttemptFailed','lastFailure'} or
+            type(value['lastAttemptFailed']) is not bool or
+            any(type(value[k]) is not int or not 0 <= value[k] <= limit for k in keys)):
+        return bad
+    last, failed = value['lastFailure'], value['lastAttemptFailed']
+    if value['closeFailures'] or value['replaceFailures']:
+        if (not isinstance(last,dict) or set(last) != {'stage','tickMs','win32Error'} or
+                not _control_uint(last['tickMs']) or last['stage'] not in ('close','replace') or
+                not value[last['stage']+'Failures'] or (not failed and not value['replaced'])):
+            return bad
+        error = last['win32Error']
+        if error is not None and (last['stage'] != 'replace' or not _control_uint(error,32) or not error):
+            return bad
+        state = 'last-attempt-failed' if failed else 'replacement-after-failure'
+    elif last is not None or failed:
+        return bad
+    else:
+        state = 'replacement-observed' if value['replaced'] else 'no-attempt-observed'
+    return dict(state=state, reported=value, saturatedFields=[k for k in keys if value[k]==limit],
+                scope='rotation attempts only; separate from stream failures; no file retention or durability inferred')
+
+
+def capture_maintenance_evidence(value, limit):
+    bad = dict(state='unqualified')
+    if not isinstance(value,dict) or set(value) != {
+            'resets','resetFailures','lastReset','lastResetFailure','lastClear'}:
+        return bad
+    total, failures = value['resets'],value['resetFailures']
+    if type(total) is not int or type(failures) is not int or not 0 <= failures <= total <= limit:
+        return bad
+    last, failed, clear = value['lastReset'],value['lastResetFailure'],value['lastClear']
+    reset_state = 'no-reset-observed'
+    if total:
+        if (not isinstance(last,dict) or set(last) != {'tickMs','ok'} or
+                not _control_uint(last['tickMs']) or type(last['ok']) is not bool or
+                (not last['ok'] and not failures) or (last['ok'] and total == failures < limit)):
+            return bad
+        reset_state = ('last-reset-failed' if not last['ok'] else
+                       'reset-after-failure' if failures else 'reset-observed')
+    elif last is not None:
+        return bad
+    if failures:
+        if (not isinstance(failed,dict) or set(failed) != {'tickMs','observedBytes'} or
+                not _control_uint(failed['tickMs']) or failed['tickMs'] > last['tickMs'] or
+                (not last['ok'] and failed['tickMs'] != last['tickMs']) or
+                (failed['observedBytes'] is not None and not _control_uint(failed['observedBytes']))):
+            return bad
+    elif failed is not None:
+        return bad
+    clear_state = 'no-admitted-clear-observed'
+    if clear is not None:
+        keys = {'tickMs','closeFailed','active','previous'}
+        if (not isinstance(clear,dict) or set(clear) not in (keys,keys|{'queueBoundaryApplied'}) or
+                not _control_uint(clear['tickMs']) or type(clear['closeFailed']) is not bool):
+            return bad
+        pair = clear['active'],clear['previous']
+        if (any(item not in ('not-attempted','skipped','error','deleted','missing') for item in pair) or
+                (pair[0]=='not-attempted' and pair[1]!='not-attempted') or
+                (clear['closeFailed'] and pair != ('not-attempted','not-attempted'))):
+            return bad
+        cleared = sum(item in ('deleted','missing') for item in pair)
+        if 'queueBoundaryApplied' in clear and (type(clear['queueBoundaryApplied']) is not bool or
+                                               (clear['queueBoundaryApplied'] and cleared!=2)):
+            return bad
+        clear_state = ('close-failed' if clear['closeFailed'] else 'both-cleared-or-missing' if cleared==2
+                       else 'partial-clear' if cleared else 'neither-cleared')
+    return dict(state='recognized',reported=value,resetState=reset_state,clearState=clear_state,
+                **({'queueBoundaryApplied':clear['queueBoundaryApplied']} if clear and 'queueBoundaryApplied' in clear else {}),
+                countersCapped=total==limit,
+                scope='Latest admitted file clear only; no queue drain, lasting absence or device state inferred.')
+
+
+def capture_restart_evidence(value, maintenance, previous):
+    bad = dict(state='unqualified')
+    if maintenance.get('state') != 'recognized':
+        return bad
+    last = maintenance['reported']['lastReset']
+    if value is None and last is None:
+        return dict(state='no-startup-observed')
+    if (not isinstance(value,dict) or set(value) != {'state','priorBytes','tickMs','movedTailSha256'} or
+            not last or not _control_uint(value['tickMs']) or value['tickMs'] != last['tickMs']):
+        return bad
+    state, size, digest = value['state'],value['priorBytes'],value['movedTailSha256']
+    success = ('empty','stop-reset','moved-to-previous')
+    if (state not in success+('open-failed','inspect-failed','replace-failed','truncate-failed',
+                              'close-failed','moved-new-file-failed') or
+            last['ok'] != (state in success) or (size is not None and not _control_uint(size)) or
+            (state=='empty' and size!=0) or (state=='open-failed' and size is not None) or
+            (state in ('stop-reset','moved-to-previous','replace-failed','truncate-failed','moved-new-file-failed') and not size)):
+        return bad
+    moved = state in ('moved-to-previous','moved-new-file-failed')
+    if digest is not None and (not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest) or
+                               not size or not (moved or state=='close-failed')):
+        return bad
+    comparison='not-applicable'
+    if moved:
+        if digest is None:
+            comparison='digest-unavailable'
+        elif previous is None or previous['state'] != 'read':
+            comparison=previous['state'] if previous else 'not-inspected'
+        elif previous['bytes'] != size:
+            comparison='size-different'
+        else:
+            comparison='size-and-tail-match' if previous['sha256']==digest else 'tail-different'
+    return dict(state='recognized',reported=value,previousComparison=comparison,
+                comparedTailBytes=min(size,512) if comparison in ('size-and-tail-match','tail-different') else 0,
+                scope='Last startup and root .prev only; no crash, whole-file identity or continued retention inferred.')
+
+
+def capture_restart_window(value, restart, previous):
+    """A bounded projection from the startup handle, not necessarily the current .prev."""
+    bad = dict(state='unqualified')
+    prior = restart.get('reported',{})
+    size = prior.get('priorBytes')
+    if (restart.get('state')!='recognized' or prior.get('state') not in ('moved-to-previous','moved-new-file-failed') or
+            not size or not isinstance(value,dict) or
+            set(value)!={'windowBytes','sha256','trailingBytes','tailStartKnown','rows'}):
+        return bad
+    length, trailing, rows, digest = (value[k] for k in ('windowBytes','trailingBytes','rows','sha256'))
+    if (type(length) is not int or length!=min(size,32768) or type(trailing) is not int or
+            not 0<=trailing<=length or value['tailStartKnown'] is not (length==size or trailing<length) or
+            not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest) or
+            (length<=512 and prior['movedTailSha256'] not in (None,digest)) or
+            not isinstance(rows,list) or len(rows)>4):
+        return bad
+    base = size-length
+    end = size-trailing
+    for row in reversed(rows):
+        if not isinstance(row,dict) or not _control_uint(row.get('offset')) or not _control_uint(row.get('bytes')):
+            return bad
+        if row['offset']<base+int(base!=0) or not row['bytes'] or row['offset']+row['bytes']!=end:
+            return bad
+        end = row['offset']
+        keys = {'offset','bytes','state'}
+        if row.get('state')=='unqualified' and set(row)==keys:
+            continue
+        if (row.get('state')!='sample' or row['bytes']>8193 or
+                set(row)-keys-{'t','writerPid','writerProcessCreation100ns','busTick','connected'} or
+                not _control_uint(row.get('t')) or not _control_uint(row.get('writerPid'),32) or
+                not row['writerPid'] or not _hidhide_writer_birth(row.get('writerProcessCreation100ns')) or
+                ('busTick' in row and not _control_uint(row['busTick'])) or
+                ('connected' in row and type(row['connected']) is not bool)):
+            return bad
+    if not base and len(rows)<4 and end:
+        return bad
+    comparison = 'not-inspected' if previous is None else previous['state']
+    if comparison=='read':
+        data=previous.get('window')
+        if previous['bytes']!=size:
+            comparison='size-different'
+        elif not isinstance(data,bytes) or len(data)!=length:
+            comparison='read-unavailable'
+        elif hashlib.sha256(data).hexdigest()!=digest:
+            comparison='window-different'
+        else:
+            if (prior['movedTailSha256'] not in (None,hashlib.sha256(data[-512:]).hexdigest()) or
+                    len(data)-data.rfind(b'\n')-1!=trailing):
+                return dict(state='contradictory-window')
+            # Exclude the first partial line when the read starts inside a file.
+            parts=data.split(b'\n')[:-1]
+            if base:parts=parts[1:]
+            if len(rows)!=min(4,len(parts)):
+                return dict(state='contradictory-window')
+            for row,raw in zip(rows,parts[-4:],strict=True):
+                if row['bytes']!=len(raw)+1:
+                    return dict(state='contradictory-window')
+                if row['state']!='sample':
+                    continue
+                try:source=evidence_json_loads(raw)
+                except (ValueError,RecursionError):return dict(state='contradictory-window')
+                if not isinstance(source,dict) or source.get('kind')!='sample':
+                    return dict(state='contradictory-window')
+                for k in ('writerPid','writerProcessCreation100ns','t','busTick','connected'):
+                    if k=='busTick' and k not in row and not _control_uint(source.get(k)):continue
+                    if k=='connected' and k not in row and type(source.get(k)) is not bool:continue
+                    if k not in row or type(row[k]) is not type(source.get(k)) or row[k]!=source[k]:
+                        return dict(state='contradictory-window')
+            comparison='window-and-reported-labels-match'
+    return dict(state='corroborated' if comparison=='window-and-reported-labels-match' else 'receipt-only',
+                previousComparison=comparison,reported=value,
+                scope='Startup LF labels only. No current writer, crash, delivery or full file identity inferred.')
+
+
+def input_capture_log_failure_evidence(availability, selection, current_pid, *, previous=None):
     """One selected export snapshot; never a healthy-stream or delivery certificate."""
     limit = 9007199254740991
     scope = 'current-Native-input-capture-IO-failure-observations;not-lost-row-or-complete-delivery-proof'
@@ -15202,6 +16636,18 @@ def input_capture_log_failure_evidence(availability, selection, current_pid):
         result['failureObservationStatus'] = 'failures-recorded' if count else 'no-recorded-failures'
         result['stagesWithRecordedFailures'] = [key for key in INPUT_CAPTURE_FAILURE_STAGES if counts['reported'][key] > 0]
         result['goodStreamWithFailureHistoryObserved'] = count > 0 and reported['streamGood']
+        if 'rotationV1' in value:
+            result['unknownRootFields'] -= 1
+            result['rotationV1'] = capture_rotation_evidence(value['rotationV1'],limit)
+        if 'maintenanceV1' in value:
+            result['unknownRootFields'] -= 1
+            result['maintenanceV1'] = capture_maintenance_evidence(value['maintenanceV1'],limit)
+        if 'restartV1' in value:
+            result['unknownRootFields'] -= 1
+            result['restartV1'] = capture_restart_evidence(value['restartV1'],result.get('maintenanceV1',{}),previous)
+        if 'restartWindowV1' in value:
+            result['unknownRootFields'] -= 1
+            result['restartWindowV1'] = capture_restart_window(value['restartWindowV1'],result.get('restartV1',{}),previous)
     return result
 
 
@@ -15792,7 +17238,35 @@ def fan_lifecycle_log_failure_evidence(availability, selection, current_pid):
     return view
 
 
-def buffered_native_sink_evidence(availability, selection, current_pid, *, names=(), warnings=(), read_member=None):
+def buffered_rotation_calls(value, observations, limit):
+    """Keep callback results distinct from observations made after reopen."""
+    bad = dict(state='invalid-fields')
+    keys = ('replaced','belowLimit','sizeErrors','replaceErrors')
+    if (observations.get('state')!='reported' or not isinstance(value,dict) or
+            set(value)!={*keys,'lastError'} or
+            any(type(value[k]) is not int or not 0<=value[k]<=limit for k in keys)):
+        return bad
+    total = sum(value[k] for k in keys)
+    attempts = observations['attempts']
+    if not total or (attempts<limit and total>attempts):
+        return bad
+    error = value['lastError']
+    if value['sizeErrors'] or value['replaceErrors']:
+        if (not isinstance(error,dict) or set(error)!={'stage','attemptTickMs','code'} or
+                error['stage'] not in ('file-size','replace') or not _control_uint(error['attemptTickMs']) or
+                not value['sizeErrors' if error['stage']=='file-size' else 'replaceErrors'] or
+                (error['code'] is not None and (not _control_uint(error['code'],32) or not error['code']))):
+            return bad
+    elif error is not None:
+        return bad
+    return dict(state='reported',reported=value,unclassifiedAttempts=attempts-total if attempts<limit else None,
+                counterSaturated=attempts==limit,
+                lastErrorDomain=None if not error else 'win32' if error['stage']=='replace' else 'filesystem-error-code',
+                scope='Append tick, not failure time. Callback and reopen counters overlap; not lost rows or retained history.')
+
+
+def buffered_native_sink_evidence(availability, selection, current_pid, *, names=(), warnings=(), read_member=None,
+                                  unread_members=()):
     """Fixed in-process buffer slots;never a successful-write certificate."""
     limit = 9007199254740991
     result = {'schemaVersion': 1, 'scope': 'bounded-current-Native-buffer-slot-observations;not-file-delivery-proof',
@@ -15903,6 +17377,16 @@ def buffered_native_sink_evidence(availability, selection, current_pid, *, names
         if count != 1:
             continue
         index, row = matches[name][0];item['sourceRowIndex'] = index
+        if 'appendActivityV1' in row:
+            activity = row['appendActivityV1']
+            view = item['appendActivityV1'] = {'state':'invalid-fields'}
+            if isinstance(activity, dict):
+                calls, accepted = activity.get('calls'), activity.get('streamAcceptedLines')
+                if (activity.get('scope') == 'writer-instance-cumulative;before-flush;not-durability-or-retained-rows'
+                        and type(calls) is int and type(accepted) is int and 0 <= accepted <= calls <= limit
+                        and uint(row.get('pendingRows'),32) and row['pendingRows'] <= accepted):
+                    view.update(state='reported', calls=calls, streamAcceptedLines=accepted,
+                                counterSaturated=calls == limit, scope=activity['scope'])
         rotation = row.get('rotationObservationsV1')
         if 'rotationObservationsV1' in row:
             keys = ('attempts', 'reopenedBelowLimit', 'reopenedAtOrAboveLimit')
@@ -15912,15 +17396,17 @@ def buffered_native_sink_evidence(availability, selection, current_pid, *, names
                 if attempts == limit or below + above <= attempts:
                     view.update({k: rotation[k] for k in keys}, state='reported', counterSaturated=attempts == limit,
                                 unknownOutcomeAttempts=None if attempts == limit else attempts - below - above)
+        if 'rotationCallsV1' in row:
+            item['rotationCallsV1'] = buffered_rotation_calls(row['rotationCallsV1'],item.get('rotationObservationsV1',{}),limit)
         if 'tailSeparatorEvidence' in row:
             candidates = (name, name + '.1')
-            if TDP_AUTOFLOAT_ROOT_MEMBER.fullmatch(name):
-                rotations = {member for member in names if TDP_AUTOFLOAT_ROOT_MEMBER.fullmatch(member)
-                             and canonical_log_name(member) == name}
-                candidates += tuple(sorted(rotations.difference(candidates)))
+            family = re.compile(re.escape(name.removesuffix('.log')) + _ROOT_LOG_ROTATION)
+            rotations = {member for member in names if family.fullmatch(member)}
+            candidates += tuple(sorted(rotations.difference(candidates)))
             item['tailSeparatorEvidence'] = tail_separator_offset_evidence(
                 row['tailSeparatorEvidence'], candidates, names, warnings,
-                accepted_state='reported-separator-flushed', counter_limit=limit, read_member=read_member)
+                accepted_state='reported-separator-flushed', counter_limit=limit, read_member=read_member,
+                unread_members=unread_members)
         selected, errors = item['reported'], item['fieldIssues']
         for key in ('failureObservations', 'counterSaturated', 'pendingRows', 'streamOpen', 'streamGood'):
             if key not in row:
@@ -16760,6 +18246,16 @@ def fan_initialization_failure_evidence(rows, *, failure_window_ms=None, expecte
                       'No runtime mirror join, disk hash fallback or independent loaded-binary verification.')
 
 
+def fan_background_submitted_mode(row):
+    details = row.get('details')
+    metadata = details.get('metadata') if isinstance(details, dict) else None
+    if (not isinstance(metadata, dict) or metadata.get('owner') != 'FanHost.HC.ProfileCallback' or
+            metadata.get('callSite') != 'ApplyPowerProfile/Background'):
+        return None
+    mode = metadata.get('fanMode')
+    return mode if mode in ('Software', 'Hardware') else 'unreported-or-unrecognized'
+
+
 class FanHostOutcomeEvidence:
     """Per-member counts of selected FanHost observations and exact boundary pairs."""
 
@@ -16929,7 +18425,7 @@ class FanHostOutcomeEvidence:
             site = site if isinstance(site, str) and site in self.BOUNDARY_CALL_SITES else None
             tick = self._boundary_timer_field(details, 'monotonicTick')
             duration = self._boundary_timer_field(details, 'durationMs') if phase == 'scope-ended' else None
-            witnesses.append((line, phase, terminal, site, tick, duration))
+            witnesses.append((line, phase, terminal, site, tick, duration, fan_background_submitted_mode(row)))
 
     @staticmethod
     def _boundary_timer_field(details, field):
@@ -16943,7 +18439,7 @@ class FanHostOutcomeEvidence:
         return value if 0 <= value < (1 << 63) else 'out-of-range'
 
     def _observe_boundary_timing(self, witnesses, timing):
-        (start_line, _, _, start_site, start_tick, _), (end_line, _, _, end_site, end_tick, duration) = witnesses
+        (start_line, _, _, start_site, start_tick, _, start_mode), (end_line, _, _, end_site, end_tick, duration, end_mode) = witnesses
         fields = (('entered-tick', start_tick), ('terminal-tick', end_tick), ('terminal-duration', duration))
         lines = [start_line, end_line]
         witness = {'lines': lines}
@@ -16965,6 +18461,12 @@ class FanHostOutcomeEvidence:
                 bucket['pairs'] += 1
                 if bucket['maxMs'] is None or duration > bucket['maxMs']:
                     bucket.update(maxMs=duration, maxLines=lines)
+                if start_mode == end_mode and start_mode in ('Software', 'Hardware'):
+                    mode = timing.setdefault('matchingByBackgroundSubmittedMode', {}).setdefault(
+                        start_mode, {'pairs': 0, 'maxMs': None, 'maxLines': None})
+                    mode['pairs'] += 1
+                    if mode['maxMs'] is None or duration > mode['maxMs']:
+                        mode.update(maxMs=duration, maxLines=lines)
         timing['stateCounts'][state] += 1
         timing['firstWitnesses'].setdefault(state, witness)
 
@@ -17214,6 +18716,106 @@ RESIDENT_BYTE_REVIEW_MIN = 64 * 1024
 RESIDENT_VOLUME_PER_FILE_CAP = 8
 
 
+_BIRTH_STREAM = re.compile(r'(input-host-cost|fan-host-fault|virtual-adaptation)' + _ROOT_LOG_ROTATION)
+_STREAM_UTC = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,7}))?(?:Z|\+00:00)')
+
+
+def _stream_utc_bounds(value):
+    match = _STREAM_UTC.fullmatch(value) if isinstance(value,str) and len(value) <= 40 else None
+    if not match:
+        return None
+    try:
+        since_epoch = datetime.datetime.fromisoformat(match[1]) - datetime.datetime(1601,1,1)
+    except ValueError:
+        return None
+    fraction = match[2] or ''
+    tick = since_epoch // datetime.timedelta(seconds=1) * 10000000 + int(fraction.ljust(7,'0'))
+    return (tick, tick + 10**(7-len(fraction))) if tick > 0 else None
+
+
+def _stream_time_bounds(stream, row):
+    # Only this cost stream defines t as Unix milliseconds. Capture ticks are unrelated.
+    if stream == 'input-host-cost':
+        ms = row.get('t')
+        if type(ms) is not int or not 0 < ms <= 253402300799999:
+            return None
+        tick = (ms + 11644473600000) * 10000
+        return tick, tick+10000
+    bounds = _stream_utc_bounds(row.get('timestampUtc'))
+    if stream == 'fan-host-fault' and 'atUtc' in row:
+        other = _stream_utc_bounds(row['atUtc'])
+        if not other or not bounds or bounds[0] != other[0]:
+            return None
+    return bounds
+
+
+def stream_birth_evidence(name, data, rows, quality, writer, *, projection_version=3):
+    """Partition retained LF spans, not unique events, using only declared wall-clock precision."""
+    stream = _BIRTH_STREAM.fullmatch(name)[1]
+    markers = set()
+    if projection_version >= 3 and stream == 'input-host-cost':
+        evidence = cost_compaction_member_evidence(name, rows, {}, data)
+        for pair in evidence['compactions']:
+            if pair['status'] == 'consistent-retained-range':
+                markers.update((pair['begin']['line'], pair['end']['line']))
+    birth = int(writer[1]) if writer and _valid_utc_filetime(writer[1]) else None
+    groups = {}
+    locations = {}
+    latest = None
+    measured = 0
+    for line, row, size in _measured_native_low_rows(data, rows):
+        bounds = _stream_time_bounds(stream,row)
+        if bounds is None:
+            key = 'retention-marker' if line in markers and 't' not in row else 'time-unavailable'
+        else:
+            start, exclusive_end = bounds
+            if latest is None or start > latest[0]:
+                latest = start, line
+            key = ('birth-unavailable' if birth is None else
+                   'before-birth' if exclusive_end <= birth else
+                   'at-or-after-birth' if start >= birth else 'overlaps-birth')
+        group = groups.setdefault(key,dict(rows=0,bytes=0))
+        group['rows'] += 1
+        group['bytes'] += size
+        if key not in locations:
+            locations[key] = dict(lastRanges=[], omittedRanges=0)
+        location = locations[key]
+        ranges = location['lastRanges']
+        if ranges and ranges[-1]['lastLine'] + 1 == line:
+            ranges[-1]['lastLine'] = line
+        else:
+            if len(ranges) == 8:
+                ranges.pop(0)
+                location['omittedRanges'] += 1
+            ranges.append(dict(firstLine=line, lastLine=line))
+        measured += size
+    invalid, non_objects = _quality_error_counts(quality)
+    return dict(stream=stream, reportedExportWriter=_native_low_reported_writer(writer), byTime=groups,
+                physicalLinesByTime=locations,
+                latestLabel=None if latest is None else dict(fileTimeUtc=str(latest[0]),line=latest[1]),
+                nonObjectOrBlank=dict(lines=quality['lineCount']-len(rows),bytes=len(data)-measured,
+                                      invalidLines=invalid,nonObjectLines=non_objects),
+                scope='Retained labels versus Native export writer birth only; not writer identity, continuity or current activity.')
+
+
+def stream_birth_summary(files):
+    totals = {}
+    for entry in files:
+        view = entry.get('streamBirthV1')
+        if view is None:
+            continue
+        counts = totals.setdefault(view['stream'], dict(members=0, bytes=0, byTime={}, nonObjectOrBlankBytes=0))
+        counts['members'] += 1
+        counts['bytes'] += entry['bytes']
+        counts['nonObjectOrBlankBytes'] += view['nonObjectOrBlank']['bytes']
+        for state, group in view['byTime'].items():
+            total = counts['byTime'].setdefault(state,dict(rows=0,bytes=0))
+            total['rows'] += group['rows']
+            total['bytes'] += group['bytes']
+    return dict(streams=totals,scope='Root members including rotations and duplicate occurrences; '
+                'time relative to Native export writer birth does not prove session ownership.') if totals else None
+
+
 def resident_event_byte_evidence(data, rows):
     """Measure parsed object rows without reserializing or retaining their bytes."""
     measured = {}
@@ -17244,7 +18846,358 @@ def _native_low_reported_writer(writer):
     return None if writer is None else {'writerPid': int(writer[0]), 'writerProcessCreation100ns': writer[1]}
 
 
-def _observe_gamepad_ipc_window(view, data, rows, metadata, name, archive_sha, writer, window):
+def virtual_sample_open_delta(snapshot, operation, availability, slot):
+    return sample_open_delta(snapshot, operation, availability, slot, gyro=False)
+
+
+def sample_open_delta(snapshot, operation, availability, slot, *, gyro):
+    key = 'gyroSampleOpenV1' if gyro else 'virtualSampleOpenV1'
+    filename = 'gyro-motion-samples.log' if gyro else 'virtual-gamepad-samples.log'
+    boundary = 'gyroMotionSamplesWriterBoundary' if gyro else 'virtualGamepadSamplesWriterBoundary'
+    if not isinstance(snapshot,dict) or key not in snapshot:
+        return {'state':'unreported'}
+    context = archive_attempt_context_record(snapshot)
+    if (not operation or context['state'] != 'reported-staging-attempt' or
+            context['exportOperation']['reported'] != operation or slot['state'] != 'reported'):
+        return {'state':'unbound'}
+    record = snapshot[key]
+    files = snapshot.get('files')
+    if (not isinstance(record,dict) or not isinstance(files,list) or type(record.get('schema')) is not int
+            or record['schema'] != 1 or type(record.get('listIndex')) is not int or record['listIndex'] < 0
+            or record.get('scope') != filename + ';writer-cumulative-after-source-open;not-durability'):
+        return {'state':'invalid-fields'}
+    matches = [f for f in files if isinstance(f,dict) and f.get('entry') == filename]
+    if (len(matches) != 1 or type(matches[0].get('listIndex')) is not int
+            or matches[0]['listIndex'] != record['listIndex']
+            or any(isinstance(f,dict) and f is not matches[0] and f.get('listIndex') == record['listIndex']
+                   for f in files)):
+        return {'state':'unbound-file'}
+    copy = matches[0].get('copyObservation')
+    if (not isinstance(copy,dict) or copy.get('copyComplete') is not True or
+            copy.get(boundary) != 'captured-under-writer-lock'
+            or record.get('flushReturned') is not True):
+        return {'state':'unconfirmed-boundary'}
+    ticks = (availability['bufferedNativeLogEvidence'].get('domainSnapshotTickMs'),record.get('tickMs'))
+    if not all(isinstance(t,str) and re.fullmatch(r'0|[1-9][0-9]{0,19}',t) and int(t)<1<<64 for t in ticks):
+        return {'state':'invalid-clock'}
+    before = slot['appendActivity']
+    calls, accepted = record.get('calls'),record.get('streamAcceptedLines')
+    if type(calls) is not int or type(accepted) is not int or not 0 <= accepted <= calls <= (1<<53)-1:
+        return {'state':'invalid-counters'}
+    if calls == (1<<53)-1 or before['counterSaturated']:
+        return {'state':'saturated'}
+    elapsed = int(ticks[1])-int(ticks[0])
+    added = accepted-before['streamAcceptedLines']
+    attempts = calls-before['calls']
+    if elapsed < 0 or not 0 <= added <= attempts:
+        return {'state':'inconsistent-snapshots'}
+    return dict(state='reported',elapsedMs=elapsed,additionalCalls=attempts,
+                additionalStreamAcceptedLines=added,scope='Same writer snapshots only; not retained row counts.')
+
+
+def sample_sink_activity(buffered, manifest_operation, availability, lanes):
+    operation = export_operation_record(availability)
+    binding = 'matched'
+    if buffered['receiptSelectionStatus'] != 'selected':
+        binding = 'receipt-unavailable'
+    elif not manifest_operation or operation['state'] != 'reported-process-operation':
+        binding = 'operation-unverified'
+    elif operation['reported'] != manifest_operation:
+        binding = 'operation-mismatch'
+    elif buffered['wrapperState'] != 'recognized':
+        binding = 'wrapper-unverified'
+    elif buffered['writerPid'] != str(manifest_operation['writerPid']):
+        binding = 'writer-pid-mismatch'
+    slots = {slot['file']:slot for slot in buffered['sinks']}
+    result = {}
+    for filename, members, occurrences in lanes:
+        files = [coverage for base, _, coverage in members.values() if base == filename]
+        total = sum(n for name,n in occurrences.items() if canonical_log_name(name) == filename)
+        slot = slots.get(filename, {})
+        state = binding
+        if state == 'matched':
+            state = slot.get('selectionStatus','missing-slot')
+            if state == 'selected':
+                state = slot.get('appendActivityV1',{}).get('state','counters-unreported')
+        accepted = slot['appendActivityV1'] if state == 'reported' else None
+        incomplete = len(files) != total or any(
+            c['invalidLines'] != 0 or c['nonObjectLines'] != 0 for c in files)
+        unresolved = sum(c['unresolvedWriterRows'] for c in files)
+        observed = sum(c['exportWriterRows'] for c in files) if files and manifest_operation else None
+        result[filename] = dict(state=state, appendActivity=accepted,
+            memberOccurrences=total, uniqueMembersRead=len(files),
+            retainedExportWriterRows=observed if not incomplete and not unresolved else None,
+            observedExportWriterRows=observed, unresolvedWriterRows=unresolved if files else None,
+            incompleteRead=incomplete)
+        if filename == 'virtual-gamepad-samples.log' and state == 'reported':
+            tick = availability['bufferedNativeLogEvidence'].get('domainSnapshotTickMs')
+            if isinstance(tick,str) and re.fullmatch(r'0|[1-9][0-9]{0,19}',tick) and int(tick) < 1 << 64:
+                latest = max(((c['latestIdleEnd'],name) for name,(base,_,c) in members.items()
+                              if base == filename and c.get('latestIdleEnd')),
+                             key=lambda pair: pair[0]['tickMs'], default=None)
+                if latest:
+                    window, name = latest
+                    result[filename]['idleWindowVsSnapshotV1'] = dict(
+                        file=name, line=window['line'], domainSnapshotTickMs=tick,
+                        windowEndTickMs=str(window['tickMs']), deltaMs=window['tickMs']-int(tick),
+                        scope='Latest retained valid export-writer idle window end, not append time or row loss.')
+    return dict(sinks=result, scope='One cumulative pre-flush counter per sample sink, not per event. '
+                'Rows in unique readable members only. Snapshot and copy are not atomic; no loss or delivery inferred.')
+
+
+def gyro_export_gate(manifest_gate, manifest_operation, availability, selection):
+    receipt = 'receipt-unavailable'
+    if selection['status'] == 'selected':
+        operation = export_operation_record(availability)
+        value = availability.get('gyroDetailEnabled')
+        if operation['state'] != 'reported-process-operation' or not manifest_operation:
+            receipt = 'operation-unverified'
+        elif operation['reported'] != manifest_operation:
+            receipt = 'operation-mismatch'
+        elif 'gyroDetailEnabled' not in availability:
+            receipt = 'missing'
+        elif type(value) is not bool:
+            receipt = 'invalid'
+        else:
+            receipt = 'reported-on' if value else 'reported-off'
+    result = dict(manifest_gate, manifestState=manifest_gate['state'], availabilityState=receipt)
+    if receipt in ('reported-on', 'reported-off'):
+        if result['state'] == 'missing':
+            result.update(state=receipt, source='gyroDetailEnabled')
+        elif result['state'] in ('reported-on', 'reported-off'):
+            result['source'] = 'domainLogsGyro+gyroDetailEnabled'
+            if result['state'] != receipt:
+                result['state'] = 'snapshots-disagree'
+    return result
+
+
+def gyro_gate_observations(members, names, writer):
+    counts = collections.Counter(names)
+    states = collections.Counter()
+    first, tail = [], collections.deque(maxlen=4)
+    for name, rows, meta in members:
+        if counts[name] != 1 or meta.get('containerOnly') or not NATIVE_LOW_ROOT_MEMBER.fullmatch(name):
+            continue
+        for line, row in rows:
+            if row.get('event') != 'domain-log-gate' or _native_low_writer_bucket(row, writer) != 'export-writer':
+                continue
+            value = row.get('gyro')
+            state = ('on' if value is True else 'off' if value is False else
+                     'missing' if 'gyro' not in row else 'invalid')
+            states[state] += 1
+            source = row.get('source')
+            item = dict(file=name, line=line, gyro=state,
+                        source=source if source in ('settings-load','logs.domainSetEnabled') else 'other-or-unknown')
+            if len(first) < 4:
+                first.append(item)
+            else:
+                tail.append(item)
+    return dict(reportedExportWriter=_native_low_reported_writer(writer), countsByState=dict(states),
+                examples=first + list(tail), omittedExamples=sum(states.values())-len(first)-len(tail),
+                scope='Retained gyro flag observations on domain-log-gate rows in unique root members. '
+                      'First and last four in scan order, not chronology, continuous state or proof of sampling.')
+
+
+def native_detail_short_capture_evidence(members, names, writer, fields, manifest_selection):
+    if writer is None:
+        return None
+    active_low = 'native-lifecycle.log'
+    root_detail = [name for name in names if NATIVE_DETAIL_ROOT_MEMBER.fullmatch(name)]
+    if not root_detail:
+        return None
+    unique_detail = {name for name, count in collections.Counter(root_detail).items() if count == 1}
+    detail = [(name, rows) for name, rows, meta in members
+              if name in unique_detail and not meta.get('containerOnly')]
+    low = [rows for name, rows, meta in members if name == active_low and not meta.get('containerOnly')]
+    export_label = admission_local_stamp(fields.get('exportedAtLocal'))
+    transitions = []
+    if names.count(active_low) == 1 and len(low) == 1:
+        for line, row in low[0]:
+            if row.get('event') == 'domain-log-gate' and _native_low_writer_bucket(row, writer) == 'export-writer':
+                transitions.append((admission_local_stamp(row.get('time')), line, row))
+    bounds = None
+    if (len(transitions) >= 2 and all(item[0] is not None for item in transitions) and
+            all(a[0] < b[0] for a, b in zip(transitions, transitions[1:]))):
+        on, off = transitions[-2:]
+        if (on[2].get('enabled') is True and off[2].get('enabled') is False and
+                all(item[2].get('source') == 'logs.domainSetEnabled' for item in (on, off)) and
+                export_label is not None and off[0].replace(microsecond=0) < export_label.replace(microsecond=0) and
+                fields.get('detailedLogging') == 'off' and fields.get('domainLogsVirtual') in (None, '0') and
+                'domainLogsVirtual' not in manifest_selection.get('ambiguousFieldOccurrences', {})):
+            bounds = (on, off)
+    report = dict(reportedExportWriter=_native_low_reported_writer(writer),
+                  scope='Retained root detail rows and active low gate receipts. Local label agreement only.',
+                  captureCoverageProven=False, gateAtExport=fields.get('detailedLogging'),
+                  membersNotCompared=sorted(set(root_detail) - {name for name, _ in detail}), members={})
+    if bounds:
+        report['lastClosedGateWindowV1'] = {
+            label: dict(member=active_low, line=entry[1], timeLocal=entry[2]['time'])
+            for label, entry in zip(('on', 'off'), bounds)}
+    for name, rows in detail:
+        writers, window = collections.Counter(), collections.Counter()
+        for _, row in rows:
+            relation = _native_low_writer_bucket(row, writer)
+            writers[relation] += 1
+            if bounds and relation == 'export-writer':
+                stamp = admission_local_stamp(row.get('time'))
+                if stamp is None:
+                    label = 'unqualified-local-label'
+                elif stamp <= bounds[0][0]:
+                    label = 'before-on' if stamp < bounds[0][0] else 'at-on'
+                elif stamp >= bounds[1][0]:
+                    label = 'after-off' if stamp > bounds[1][0] else 'at-off'
+                else:
+                    label = 'between-on-and-off'
+                window[label] += 1
+        member = dict(parsedRowsByWriter=dict(writers))
+        if bounds:
+            member['exportWriterRowsByClosedGateWindowV1'] = dict(window)
+        report['members'][name] = member
+    return report
+
+
+STEAM_SHORTCUT_QAM_REFUSAL_FIELDS = (
+    ('menu-game-existing-receiver-selection', 'steamShortcutQamAssociationEvidenceV1'),
+    ('menu-game-tracker-association', 'steamShortcutQamTrackerAssociationEvidenceV1'),
+)
+
+
+def steam_shortcut_qam_association_evidence(data, rows, writer, name, occurrence, archive_sha, *,
+                                            stage='menu-game-existing-receiver-selection', observe_request=None):
+    groups, coverage, parser_counts = {}, collections.Counter(), collections.Counter()
+    parser_witnesses = {}
+    max_groups = 24
+    for line, row in rows:
+        if (row.get('event') != 'shortcut-frontend-button' or type(row.get('button')) is not int or
+                row['button'] != 5 or row.get('reason') != 'steam-menu-unavailable' or
+                row.get('stage') != stage or
+                row.get('liveReason') != 'steam-menu-game-not-tracked'):
+            continue
+        relation = _native_low_writer_bucket(row, writer)
+        if relation != 'export-writer':
+            coverage[relation] += 1
+            continue
+        association = row.get('menuGameAssociation')
+        power = row.get('powerGeneration')
+        if not isinstance(association, dict):
+            coverage['unverified-receipt-shape'] += 1
+            continue
+        game_pid, game_birth = association.get('gamePid'), association.get('gameCreated')
+        request, source_reason = association.get('requestId'), association.get('reason')
+        if (row.get('signal') != 'steam-native-button' or row.get('ok') is not False or
+                row.get('mutated') is not False or not _control_uint(power) or not power or
+                not _control_uint(game_pid, 32) or not game_pid or not _hidhide_writer_birth(game_birth) or
+                not _hidhide_writer_birth(request) or association.get('kind') != 'ObservedNegative' or
+                not isinstance(source_reason, str) or re.fullmatch(r'[a-z][a-z0-9-]{0,95}', source_reason) is None):
+            coverage['unverified-receipt-shape'] += 1
+            continue
+        if observe_request is not None:
+            observe_request((power, game_pid, game_birth, request), stage)
+        parser_outcome = association.get('parserOutcomeV1')
+        if parser_outcome == 'unknown-binding' and source_reason == 'association-source-unconfirmed':
+            parser_counts['unknown-binding'] += 1
+            witness = dict(line=line, reportedRequestId=request, powerGeneration=power,
+                           gamePid=game_pid, gameCreated=game_birth)
+            parser_witnesses.setdefault('first', witness)
+            parser_witnesses['last'] = witness
+        else:
+            parser_counts['unqualified' if 'parserOutcomeV1' in association else 'missing'] += 1
+            parser_outcome = None
+        key = power, game_pid, game_birth, source_reason, parser_outcome
+        if key not in groups and len(groups) >= max_groups:
+            coverage['group-limit'] += 1
+            continue
+        witness = dict(line=line, reportedRequestId=request)
+        group = groups.setdefault(key, dict(powerGeneration=power, gamePid=game_pid, gameCreated=game_birth,
+            reportedAssociationReason=source_reason, retainedRows=0, first=witness))
+        if parser_outcome is not None:
+            group['reportedParserOutcomeV1'] = parser_outcome
+        group['retainedRows'] += 1
+        group['last'] = witness
+        coverage['indexed'] += 1
+    if not coverage:
+        return None
+    witnesses = [group[key] for group in groups.values() for key in ('first', 'last')]
+    witnesses.extend(parser_witnesses.values())
+    locations = _selected_physical_row_locations(data, witnesses, name, occurrence, archive_sha)
+    for witness in witnesses:
+        if witness['line'] in locations:
+            witness['rawLineLocationV1'] = locations[witness['line']]
+    return dict(scope='retained root Native low-lane shortcut refusals in one member', reportedStage=stage,
+                countUnit='receipt rows', reportedExportWriter=_native_low_reported_writer(writer),
+                coverage=dict(coverage), parserOutcomeCountsV1=dict(parser_counts),
+                maxGroups=max_groups, groups=list(groups.values()),
+                **({'parserOutcomeWitnessesV1': parser_witnesses} if parser_witnesses else {}),
+                physicalPressesInferred=False, crossMemberPairingPerformed=False)
+
+
+def native_cold_return_deferred_evidence(data, rows, writer, name, occurrence, archive_sha):
+    by_writer, rejected = {}, 0
+    for line, row in rows:
+        if row.get('event') != 'native-foreground-isolation' or row.get('phase') != 'cold-return-deferred':
+            continue
+        reason, tx = row.get('reason'), row.get('transactionId')
+        if (row.get('policy') != 'VC-GPD-NATIVE-VISIBILITY-20261111' or row.get('family') != 'gpd' or
+                row.get('configurationOnly') is not True or row.get('physicalInputObserved') is not False or
+                row.get('externalAccess') != 'unverified' or not isinstance(reason, str) or
+                re.fullmatch(r'[a-z][a-z0-9-]{0,95}', reason) is None or not isinstance(tx, str)):
+            rejected += 1
+            continue
+        bucket = by_writer.setdefault(_native_low_writer_bucket(row, writer), {'rows': 0, 'examples': []})
+        bucket['rows'] += 1
+        if len(bucket['examples']) < 4:
+            bucket['examples'].append(dict(line=line, reason=reason, transactionIdReported=bool(tx)))
+    if not by_writer and not rejected:
+        return None
+    refs = [row for bucket in by_writer.values() for row in bucket['examples']]
+    locations = _selected_physical_row_locations(data, refs, name, occurrence, archive_sha)
+    for row in refs:
+        if (loc := locations.get(row['line'])) is not None:
+            row['rawLineLocationV1'] = {**loc, 'spanIncludesLf': data[loc['byteOffset']+loc['byteLength']-1] == 10}
+    for bucket in by_writer.values():
+        bucket['examplesOmitted'] = bucket['rows'] - len(bucket['examples'])
+    return dict(scope='retained configuration-only cold reader receipts per member; no wrapper branch, overlay join, '
+                      'physical outcome, or absence inference',
+                reportedExportWriter=_native_low_reported_writer(writer), byReportedWriter=by_writer,
+                rowsWithUnverifiedShape=rejected)
+
+
+def _observe_gamepad_ui_refusal_window(view, data, rows, metadata, name, archive_sha, writer, window, operator_clock):
+    if writer is None or metadata.get('containerOnly') is not False or not IPC_FAILURE_ROOT_MEMBER.fullmatch(name):
+        return
+    lane = 'resident' if NATIVE_LOW_ROOT_MEMBER.fullmatch(name) else 'detail'
+    reasons = ('child-owner-or-not-foreground', 'window-iconic', 'not-foreground', 'window-hidden')
+    pending = []
+    for line, row in rows:
+        if (row.get('event') != 'gamepad-ui-input-dropped' or
+                _native_low_writer_bucket(row, writer) != 'export-writer'):
+            continue
+        wall = admission_local_stamp(row.get('time'))
+        relation = ('unqualified-time' if wall is None else 'in-window' if window[0] <= wall < window[1]
+                    else 'outside-window')
+        expected_lane = ui_admission_drop_lane(row)
+        reason = row.get('reason')
+        state = ('unqualified-receipt' if expected_lane is None or
+                 row.get('uiAdmissionWindowObservedAfterDecision') is not True or reason not in reasons else
+                 'lane-mismatch' if expected_lane != lane else reason)
+        counts = view['rowsByLaneAndWindow'][lane].setdefault(relation, {})
+        counts[state] = counts.get(state, 0) + 1
+        if lane == 'resident' and relation != 'outside-window':
+            sample_group = counts
+            position = dict(member=name, line=line, windowRelation=relation, classification=state)
+            if operator_clock:
+                phase = receipt_wall_relation(wall, operator_clock)
+                sample_group = view['residentRowsByOperatorClockV1'].setdefault(phase, {})
+                sample_group[state] = sample_group.get(state, 0) + 1
+                position['operatorClockRelation'] = phase
+            if sample_group[state] <= view['maxSamplesPerGroup']:
+                pending.append(position)
+    if pending:
+        locators = _selected_physical_row_locations(data, pending, name, metadata['archiveEntryOccurrence'], archive_sha)
+        view['residentSamples'].extend(dict(row, rawLineLocationV1=locators.get(row['line'])) for row in pending)
+
+
+def _observe_gamepad_ipc_window(view, data, rows, metadata, name, archive_sha, writer, window, operator_clock):
     if writer is None or metadata.get('containerOnly') is not False or not IPC_FAILURE_ROOT_MEMBER.fullmatch(name):
         return
     lane = 'low' if canonical_log_name(name) == 'native-lifecycle.log' else 'detail'
@@ -17275,17 +19228,33 @@ def _observe_gamepad_ipc_window(view, data, rows, metadata, name, archive_sha, w
         if rejected is not None:
             counts = view['rejectedRowsByLaneAndWindowV1'][lane].setdefault(relation, {})
             counts[rejected] = counts.get(rejected, 0) + 1
-            if (lane == 'low' and relation != 'outside-window' and
-                    counts[rejected] <= view['maxWitnessesPerLaneAndRelation']):
-                pending.append((dict(member=name, line=line, event=row['event'], lane=lane,
-                                     windowRelation=relation, rejectionReason=rejected),
-                                ['lowRejectedRowSamplesV1']))
+            if lane == 'low' and relation != 'outside-window':
+                sample = dict(member=name, line=line, event=row['event'], lane=lane,
+                              windowRelation=relation, rejectionReason=rejected)
+                destinations = []
+                if counts[rejected] <= view['maxWitnessesPerLaneAndRelation']:
+                    destinations.append('lowRejectedRowSamplesV1')
+                if operator_clock:
+                    phase = receipt_wall_relation(wall, operator_clock)
+                    phase_counts = view['lowRejectedRowsByOperatorClockV1'].setdefault(phase, {})
+                    phase_counts[rejected] = phase_counts.get(rejected, 0) + 1
+                    if phase_counts[rejected] <= view['maxWitnessesPerLaneAndRelation']:
+                        sample['operatorClockRelation'] = phase
+                        destinations.append('lowRejectedOperatorClockSamplesV1')
+                if destinations:
+                    pending.append((sample, destinations))
             continue
         counts = view['retainedRowsByLane'][lane]
         counts[relation] = counts.get(relation, 0) + 1
         if main_target_missing:
             missing = view['mainTargetUnavailableRowsByLane'][lane]
             missing[relation] = missing.get(relation, 0) + 1
+        phase_counts = None
+        if operator_clock and lane == 'low' and relation != 'outside-window':
+            phase = receipt_wall_relation(wall, operator_clock)
+            phase_counts = view['lowRowsByOperatorClockV1'].setdefault(phase, dict(rows=0, mainTargetUnavailable=0))
+            phase_counts['rows'] += 1
+            phase_counts['mainTargetUnavailable'] += int(main_target_missing)
         link = row.get('gamepadUiActionFailureV1')
         link_state = 'not-reported' if 'gamepadUiActionFailureV1' not in row else 'invalid'
         if isinstance(link, list) and len(link) == 3:
@@ -17300,7 +19269,8 @@ def _observe_gamepad_ipc_window(view, data, rows, metadata, name, archive_sha, w
         sample = relation != 'outside-window' and counts[relation] <= view['maxWitnessesPerLaneAndRelation']
         sample_main = (main_target_missing and lane == 'low' and relation != 'outside-window' and
                        missing[relation] <= view['maxWitnessesPerLaneAndRelation'])
-        if sample or sample_main:
+        phase_sample = phase_counts is not None and phase_counts['rows'] <= view['maxWitnessesPerLaneAndRelation']
+        if sample or sample_main or phase_sample:
             item = dict(member=name, line=line, event=row['event'], lane=lane, windowRelation=relation,
                         actionLinkState=link_state)
             if link_state == 'reported':
@@ -17310,6 +19280,9 @@ def _observe_gamepad_ipc_window(view, data, rows, metadata, name, archive_sha, w
                 destinations.append('witnesses')
             if sample_main:
                 destinations.append('lowMainTargetUnavailableWitnessesV1')
+            if phase_sample:
+                item['operatorClockRelation'] = phase
+                destinations.append('lowOperatorClockWitnessesV1')
             pending.append((item, destinations))
     if pending:
         locators = _selected_physical_row_locations(data, (row for row, _ in pending), name,
@@ -17517,6 +19490,121 @@ def mouse_mode_cycle_projection(row):
                 revisionEvidence=revision_evidence, cycleTiming=timing, **optional)
 
 
+def mouse_pending_request_evidence(data, rows, writer, name, occurrence, archive_sha, *, observe=None):
+    field = 'desktopMousePendingRequestV1'
+    detached_field = 'desktopMouseNoRequestStageV1'
+    # Older builds report a combined admission change; don't infer a specific failed guard.
+    detached_stages = ('mode-off', 'external-priority-owner', 'power-not-ready', 'virtual-persona',
+                       'initial-route-not-ready', 'retry-route-not-ready', 'admission-changed', 'waiting',
+                       'request-context-changed', 'power-context-changed', 'policy-context-changed',
+                       'request-replaced', 'source-binding-changed')
+    stages = ('submitted', 'waiting', 'topology-proof')
+    counts = collections.defaultdict(collections.Counter)
+    detached_counts = collections.defaultdict(collections.Counter)
+    examples = collections.defaultdict(lambda: collections.deque(maxlen=2))
+    groups = {}
+    group_limit = 64
+    ungrouped_export_writer_rows = 0
+    for line, row in rows:
+        if row.get('event') != 'mouse-mode-context':
+            continue
+        pending = row.get('reason') == 'desktop_exclusive_input_pending' and row.get('desktopInputPending') is True
+        if not pending and field not in row and detached_field not in row:
+            continue
+        bucket = _native_low_writer_bucket(row, writer)
+        stamp = row.get(field)
+        witness = {'line': line, 'writerRelation': bucket}
+        if field not in row and detached_field not in row:
+            state = 'request-identity-unreported'
+        elif (not pending or 'cachedWindowSample' in row or row.get('provider') != 'ymcc' or
+                row.get('backend') != 'ymcc' or row.get('ok') is not True or row.get('on') is not False or
+                row.get('stateKnown') is not False):
+            state = 'invalid-request-identity'
+        elif detached_field in row:
+            stage = row[detached_field]
+            if field in row or stage not in detached_stages:
+                state = 'invalid-request-identity'
+            else:
+                state = 'no-request-attached'
+                detached_counts[bucket][stage] += 1
+                witness['noRequestStage'] = stage
+        elif (not isinstance(stamp, dict) or
+                stamp.keys() != {'requestSequence', 'requestPowerGeneration', 'stage'} or
+                not all(_control_uint(stamp[key]) and stamp[key] > 0
+                        for key in ('requestSequence', 'requestPowerGeneration')) or stamp['stage'] not in stages):
+            state = 'invalid-request-identity'
+        elif bucket == 'writer-unresolved':
+            state = 'request-writer-unresolved'
+        else:
+            state = stamp['stage']
+            witness.update(stamp)
+            witness.update(pid=row['pid'], writerProcessCreation100ns=row['writerProcessCreation100ns'])
+            if bucket == 'export-writer':
+                key = (row['pid'], row['writerProcessCreation100ns'],
+                       stamp['requestPowerGeneration'], stamp['requestSequence'])
+                if observe is not None:
+                    observe(key, state, line, row)
+                group = groups.get(key)
+                if group is None and len(groups) < group_limit:
+                    group = dict(pid=key[0], writerProcessCreation100ns=key[1],
+                                 requestPowerGeneration=key[2], requestSequence=key[3],
+                                 rowsByStage={}, firstLine=line, lastLine=line)
+                    groups[key] = group
+                if group is None:
+                    ungrouped_export_writer_rows += 1
+                else:
+                    group['rowsByStage'][state] = group['rowsByStage'].get(state, 0) + 1
+                    group['lastLine'] = line
+        counts[bucket][state] += 1
+        examples[bucket, state, witness.get('noRequestStage')].append(dict(witness, state=state))
+    if not counts:
+        return None
+    witnesses = sorted((row for group in examples.values() for row in group), key=lambda row: row['line'])
+    group_examples = list(groups.values())[-8:]
+    group_endpoints = [{'line': group[key]} for group in group_examples for key in ('firstLine', 'lastLine')]
+    locations = _selected_physical_row_locations(data, witnesses + group_endpoints, name, occurrence, archive_sha)
+    for row in witnesses:
+        if location := locations.get(row['line']):
+            row['rawLineLocationV1'] = location
+    for group in group_examples:
+        for key, location_key in (('firstLine', 'firstRawLineLocationV1'), ('lastLine', 'lastRawLineLocationV1')):
+            if location := locations.get(group[key]):
+                group[location_key] = location
+    grouping = dict(groupsCounted=len(groups), examples=group_examples,
+                    examplesOmitted=len(groups) - len(group_examples),
+                    rowsOutsideGroupBudget=ungrouped_export_writer_rows,
+                    countUnit='retained rows within one physical member occurrence')
+    return dict(exportWriterRequestGroupsV1=grouping, countsByWriterRelation={bucket: dict(states) for bucket, states in counts.items()},
+                **({'noRequestStagesByWriterRelationV1': {k: dict(v) for k, v in detached_counts.items()}}
+                   if detached_counts else {}),
+                witnesses=witnesses, witnessesOmitted=sum(sum(states.values()) for states in counts.values())-len(witnesses),
+                scope='Retained ordinary-lane receipt rows. Match positive request sequence and power only within one PID and birth.')
+
+
+def mouse_pending_request_summary(archive):
+    counts = collections.defaultdict(collections.Counter)
+    detached_counts = collections.defaultdict(collections.Counter)
+    group_totals = collections.Counter()
+    for member in archive.get('files', ()):
+        evidence = member.get('mousePendingRequestEvidenceV1', {})
+        grouping = evidence.get('exportWriterRequestGroupsV1', {})
+        for key in ('groupsCounted', 'rowsOutsideGroupBudget'):
+            group_totals[key] += grouping.get(key, 0)
+        for relation, states in evidence.get('countsByWriterRelation', {}).items():
+            counts[relation].update(states)
+        for relation, stages in evidence.get('noRequestStagesByWriterRelationV1', {}).items():
+            detached_counts[relation].update(stages)
+    if not counts:
+        return None
+    return dict(countsByWriterRelation={bucket: dict(states) for bucket, states in counts.items()},
+                **({'noRequestStagesByWriterRelationV1': {k: dict(v) for k, v in detached_counts.items()}}
+                   if detached_counts else {}),
+                memberReadCoverageComplete=archive.get('memberReadCoverageComplete'),
+                nativeLowParseCoverage=archive.get('commonEvidence', {}).get('nativeLowParseCoverage'),
+                exportWriterRequestGroupTotalsV1=dict(group_totals),
+                countUnit='retained receipt rows per physical member occurrence')
+
+
 def mouse_mode_cycle_evidence(data, rows, writer):
     counts, sources, examples = collections.Counter(), collections.Counter(), collections.deque(maxlen=16)
     revision_coverage = {}
@@ -17560,6 +19648,48 @@ def mouse_mode_cycle_evidence(data, rows, writer):
             scope='one root Native member occurrence; revision coverage counts all retained export-writer receipt rows, '
                   'independent of the tail sample; not physical press count, '
                   'settlement, input delivery, or complete handler history; no row means not observed')
+
+
+def input_capture_sample_writer_evidence(data, rows, writer):
+    counts = collections.Counter()
+    pairs = collections.Counter()
+    examples = {}
+    for line, row, start, end in _native_low_row_spans(data, rows):
+        if row.get('kind') == 'sample' and data[end-1:end] == b'\n':
+            relation = _reported_writer_bucket(row.get('writerPid'), row.get('writerProcessCreation100ns'), writer)
+            counts[relation] += 1
+            if relation != 'export-writer':
+                continue
+            lt, rt = row.get('lt'), row.get('rt')
+            if row.get('connected') is False:
+                state = 'disconnected'
+            elif row.get('connected') is not True or not (_control_uint(lt, 8) and _control_uint(rt, 8)):
+                state = 'unqualified'
+            else:
+                state = ('both-nonzero' if lt and rt else 'lt-only' if lt else 'rt-only' if rt else 'both-zero')
+            pairs[state] += 1
+            if state not in examples and state in ('both-nonzero', 'lt-only', 'rt-only'):
+                examples[state] = dict(line=line, byteOffset=start, byteLength=end-start,
+                                       rawLineSha256=hashlib.sha256(memoryview(data)[start:end]).hexdigest(),
+                                       lt=lt, rt=rt)
+    result = dict(completeSampleRowsByWriterRelation=dict(counts),
+                  reportedExportWriter=_native_low_reported_writer(writer))
+    if pairs:
+        result['exportWriterTriggerSamplesV1'] = dict(rowsByState=dict(pairs), firstNonzeroByState=examples,
+            scope='LF-terminated samples in this member only. Reported trigger bytes do not prove physical presses, '
+                  'virtual output delivery or game consumption.')
+    return result
+
+
+def input_capture_sample_writer_projection(data, rows, writer, quality):
+    capture_writer = input_capture_sample_writer_evidence(data, rows, writer)
+    capture_writer['parseCoverage'] = dict(
+        memberTailState=quality['tailBoundary']['state'],
+        invalidUnterminatedEofRows=quality['tailBoundary']['invalidUnterminatedEofRows'],
+        invalidNonTailRows=quality['tailBoundary']['invalidNonTailRows'],
+        uninterpretedPhysicalLines=quality.get('errorDetailRetention', {}).get('uninterpretedPhysicalLines', 0),
+        utf8ReplacementCharacters=quality['utf8ReplacementCharacters'])
+    return capture_writer
 
 
 def mouse_default_chord_samples(data, rows, writer):
@@ -18501,6 +20631,11 @@ def mouse_mode_context_projection(row, freshness):
         readback = 'steam-owned-output-not-established'
     elif freshness != 'reported-fresh-readback':
         readback = 'no-fresh-readback'
+    elif (provider == 'ymcc' and observed is not None and row.get('ok') is True and
+          row.get('reason') == 'desktop_exclusive_input_pending' and
+          row.get('desktopInputPending') is True and row.get('stateKnown') is False and
+          row.get('controlAllowed') is True and requested is True and on is False and 'verification' not in row):
+        readback = 'fresh-policy-receipt-desktop-input-pending'
     elif (provider != 'ymcc' or observed is None or row.get('stateKnown') is not True or on is None or
           row.get('controlAllowed') is not True or
           verification not in ('backend-state', 'process-liveness')):
@@ -19806,10 +21941,134 @@ def fan_host_runtime_envelope_valid(row):
             re.fullmatch(r'[0-9a-f]{32}', instance) is not None and row.get('runId') == f'fan-host:{pid}:{instance}')
 
 
+class FanHostBoundaryPidContext:
+    """Compare retained PID labels without joining Native and Host lifetimes."""
+
+    def __init__(self, writer, archive_sha):
+        self.writer = writer
+        self.archive_sha = archive_sha
+        self.observations = {}
+
+    def observe(self, data, rows, name, occurrence):
+        if self.writer is None or len(self.observations) == 2:
+            return
+        for line, row in rows:
+            pid, start = row.get('hostProcessPid'), row.get('hostProcessStartMs')
+            gates = row.get('gates')
+            if (row.get('event') != 'fan-host-instance-observed' or
+                    _native_low_writer_bucket(row, self.writer) != 'export-writer' or
+                    row.get('source') != 'fanHostExactProcessRunning' or
+                    row.get('hostInstanceSource') != 'native-observed-pid+creation-time' or
+                    not isinstance(gates, dict) or not all(gates.get(key) is True for key in ('process', 'image', 'port')) or
+                    not _control_uint(pid, 32) or not pid or not _control_uint(start) or not start or
+                    (pid, start) in self.observations):
+                continue
+            location = _selected_physical_row_locations(data, [{'line': line}], name, occurrence,
+                                                        self.archive_sha, max_end=len(data)).get(line)
+            self.observations[pid, start] = dict(hostProcessPid=pid, hostProcessStartMs=start,
+                                                 rawLineLocationV1=location)
+            if len(self.observations) == 2:
+                break
+
+    def evidence(self):
+        state = ('export-writer-unresolved' if self.writer is None else
+                 'no-qualified-retained-observation' if not self.observations else
+                 'multiple-retained-observations' if len(self.observations) > 1 else 'one-retained-observation')
+        return {'scope': 'retained PID labels only; no instance join, current-at-export claim, or action attribution',
+                'state': state, 'nativeExportWriter': _native_low_reported_writer(self.writer),
+                'retainedObservationWitnesses': list(self.observations.values())}
+
+    @staticmethod
+    def compare(evidence, buckets):
+        state = evidence['state']
+        observed_pid = (evidence['retainedObservationWitnesses'][0]['hostProcessPid']
+                        if state == 'one-retained-observation' else None)
+        counts = {}
+        for pid, classes in buckets.items():
+            relation = ('host-envelope-unverified' if pid is None else 'pid-budget-exceeded' if pid == 0 else
+                        state if observed_pid is None else 'same-pid-instance-unverified' if pid == observed_pid else
+                        'different-pid-from-retained-observation')
+            counts.setdefault(relation, collections.Counter()).update(classes)
+        return {key: dict(value) for key, value in counts.items()}
+
+
+class FanHostRepeatAcrossRotation:
+    MAX_ROWS = 8192
+    MAX_EXAMPLES = 8
+
+    @staticmethod
+    def runtime_member(name):
+        return (name.startswith('yeman-fan-host-runtime') and
+                FAN_HOST_POWER_BOUNDARY_ROOT_MEMBER.fullmatch(name) is not None)
+
+    def __init__(self):
+        self.groups = collections.defaultdict(list)
+        self.rows = 0
+
+    def observe(self, data, rows, name, occurrence, archive_sha):
+        selected = []
+        for line, row in rows:
+            if row.get('eventName') != FanHostOutcomeEvidence.POWER_BOUNDARY_SAMPLE:
+                continue
+            self.rows += 1
+            if self.rows > self.MAX_ROWS or not fan_host_runtime_envelope_valid(row):
+                continue
+            detail = row.get('details')
+            key = FanHostOutcomeEvidence._boundary_pair_key(row, detail)
+            if key is not None:
+                meta = detail['metadata']
+                marker = meta.get(FanHostOutcomeEvidence.POWER_SCOPE_MARKER)
+                selected.append((line, key, (detail.get('state'), detail.get('repeatCount'),
+                    detail.get('monotonicTick'), detail.get('durationMs'), meta.get('callSite'),
+                    type(marker) is int and marker == 1)))
+        if not selected:
+            return
+        locators = _selected_physical_row_locations(data, ({'line': line} for line, _, _ in selected),
+                                                   name, occurrence, archive_sha, max_end=len(data))
+        for line, key, detail in selected:
+            self.groups[key].append((name, detail, locators.get(line)))
+
+    def evidence(self, archive, member_names):
+        if not self.rows:
+            return None
+        ready = (archive['memberReadCoverageComplete'] and archive['crcFirstBadEntry'] is None and
+                 archive['zipSizeBytes'] is not None and self.rows <= self.MAX_ROWS)
+        result = dict(scope='root runtime repeat samples only; no callback, export-writer, or physical attribution',
+                      sampleRows=self.rows, sampleRowLimit=self.MAX_ROWS, examples=[], crossMemberPairs=None)
+        if not ready:
+            return dict(result, state='coverage-unqualified')
+        counts = collections.Counter(name for name in member_names if self.runtime_member(name))
+        if any(count > 1 for count in counts.values()):
+            return dict(result, state='ambiguous-runtime-members')
+        pairs = 0
+        for (pid, instance, operation), witnesses in self.groups.items():
+            if len(witnesses) != 2 or witnesses[0][0] == witnesses[1][0] or any(w[2] is None for w in witnesses):
+                continue
+            by_phase = {w[1][0]: w for w in witnesses if isinstance(w[1][0], str)}
+            if set(by_phase) != {'entered', 'scope-ended'}:
+                continue
+            _, start, start_location = by_phase['entered']
+            _, end, end_location = by_phase['scope-ended']
+            _, count, begin, _, site, start_marked = start
+            _, end_count, finish, duration, end_site, end_marked = end
+            if not (start_marked and end_marked and type(count) is int and 1 < count < 1 << 31 and
+                    type(end_count) is int and end_count == count and isinstance(site, str) and site and
+                    site == end_site and
+                    all(_control_uint(v) for v in (begin, finish, duration)) and finish - begin == duration):
+                continue
+            pairs += 1
+            if len(result['examples']) < self.MAX_EXAMPLES:
+                result['examples'].append(dict(processId=int(pid), hostInstanceId=instance, operationId=operation,
+                                               repeatCount=count, durationMs=duration,
+                                               entered=start_location, scopeEnded=end_location))
+        return dict(result, state='inspected-retained-samples', crossMemberPairs=pairs,
+                    examplesOmitted=pairs - len(result['examples']))
+
+
 def fan_host_lane_evidence(data, rows, fault):
     counts, examples, hits = collections.Counter(), collections.defaultdict(list), {}
     hit_rows = collections.defaultdict(list)
-    routine, unverified, dispatch_formats = {}, {}, {}
+    routine, unverified, dispatch_formats, boundary_pids = {}, {}, {}, {}
     for line, row, size in _measured_native_low_rows(data, rows):
         event = row.get('eventName')
         if event in FAN_HOST_RUNTIME_ONLY_EVENTS:
@@ -19835,6 +22094,11 @@ def fan_host_lane_evidence(data, rows, fault):
         if state is None:
             continue
         counts[state] += 1
+        pid = row['processId'] if fan_host_runtime_envelope_valid(row) else None
+        if (pid is not None and pid not in boundary_pids and
+                len(boundary_pids) - (None in boundary_pids) - (0 in boundary_pids) >= 64):
+            pid = 0  # Overflow is never compared; zero is not a valid Host PID.
+        boundary_pids.setdefault(pid, collections.Counter())[state] += 1
         if len(examples[state]) < 8:
             examples[state].append(line)
         if not fault or state not in FAN_POWER_BOUNDARY_REPEAT_STATES:
@@ -19856,7 +22120,7 @@ def fan_host_lane_evidence(data, rows, fault):
     if dispatch_formats:
         runtime['dispatchBeginStorage'] = {'scope': 'retained dispatch begin payload shape only; independent of writer attribution and lane verdict',
                                            'countsByFormat': dispatch_formats}
-    return boundary, hits, runtime
+    return boundary, hits, runtime, boundary_pids
 
 
 TDP_AUTOFLOAT_ROOT_MEMBER = re.compile(r'tdp(?:-detail)?' + _ROOT_LOG_ROTATION)
@@ -19884,7 +22148,39 @@ def tdp_logged_operation(row):
     return pid, run, operation
 
 
-def tdp_amd_failure_receipt_evidence(rows):
+def tdp_writer_evidence(rows, export_writer):
+    """One log member: distinguish retained rows from hardware operations."""
+    writers, completions, matches = collections.Counter(), collections.Counter(), collections.Counter()
+    examples = collections.deque(maxlen=12)
+    for line, row in rows:
+        bucket = _reported_writer_bucket(row.get('pid'), row.get('writerProcessCreation100ns'), export_writer)
+        writers[bucket] += 1
+        if row.get('event') != 'tdp.completed' or row.get('source') != 'schedule':
+            continue
+        completions[bucket] += 1
+        if bucket != 'export-writer':
+            continue
+        operation = tdp_logged_operation(row)
+        if not operation:
+            matches['unqualified-operation'] += 1
+            continue
+        readback = row.get('readbackMatched')
+        state = ('matched' if readback is True else 'mismatch' if readback is False else
+                 'not-observed' if readback == 'not-observed' else 'unknown')
+        matches[state] += 1
+        watts = row.get('effectiveW')
+        examples.append(dict(line=line, runId=operation[1], operationId=operation[2], readbackState=state,
+            effectiveW=watts if type(watts) in (int, float) and 0 < watts < 1000 else None,
+            hardwareCommandReturned=row.get('hardwareCommandReturned') if type(row.get('hardwareCommandReturned')) is bool else None,
+            stale=row.get('stale') if type(row.get('stale')) is bool else None,
+            ignored=row.get('ignored') if type(row.get('ignored')) is bool else None))
+    return dict(scope='one-root-member;reported-native-writer;retained-rows-not-distinct-writes',
+                rowsByWriter=dict(writers), scheduleCompletionsByWriter=dict(completions),
+                exportWriterScheduleReadbacks=dict(matches), lastQualifiedScheduleRows=list(examples),
+                physicalPowerVerified=False, completeHistoryProven=False)
+
+
+def tdp_amd_failure_receipt_evidence(rows, export_writer=None):
     """Compare retained Strix Halo readback receipts without counting physical writes."""
     mismatch = 'amd_tdp_readback_mismatch'
     backoff = 'TDP hardware write is in backoff'
@@ -19912,6 +22208,13 @@ def tdp_amd_failure_receipt_evidence(rows):
             continue
         error, request = row.get('error'), row.get('requestId')
         operation = tdp_logged_operation(row)
+        # Legacy candidates may pair only with other legacy rows. A reported but
+        # unavailable/invalid birth cannot authorize any cross-row association.
+        if operation:
+            birth = row.get('writerProcessCreation100ns')
+            lifetime = (None if 'writerProcessCreation100ns' not in row else
+                        birth if _hidhide_writer_birth(birth) else ('unresolved', line))
+            operation = operation + (lifetime,)
         request_key = (operation + (request,) if operation and isinstance(request, str) and
                        re.fullmatch(rf'{operation[0]}-(?:0|[1-9][0-9]{{0,19}})', request) and
                        int(request.rsplit('-', 1)[1]) < 1 << 64 else None)
@@ -19953,16 +22256,48 @@ def tdp_amd_failure_receipt_evidence(rows):
                 count('mismatch-shape-unverified', line)
         if request_key:
             by_request[request_key].append((line, row, reported))
-            operations_by_request[(request_key[0], request_key[1], request)].add(request_key[2])
+            operations_by_request[(request_key[0], request_key[1], request_key[3], request)].add(request_key[2])
 
     if not counts:
         return None
     group_counts, examples, text_echoes = collections.Counter(), [], 0
-    mismatch_requests_by_op = collections.Counter(key[:3] for key, records in by_request.items() if any(r[2] for r in records))
+    # Count every qualified pair, independently of the individual example cap.
+    # No cross-member, cross-run or rounded-watt grouping.
+    patterns, pair_writers = {}, collections.Counter()
+    omitted_pairs = 0
+    limit_keys = ('stapm', 'fast', 'slow')
+    def record_pair(helper_line, failure_line, helper_row):
+        nonlocal omitted_pairs
+        amd = helper_row['helperResult']['amdObservation']
+        requested, observed = amd['requestedLimitsW'], amd['observedLimitsW']
+        birth = helper_row.get('writerProcessCreation100ns')
+        writer = _reported_writer_bucket(helper_row['pid'], birth, export_writer)
+        pair_writers[writer] += 1
+        source = helper_row.get('source')
+        if source not in ('schedule', 'resume', 'autofloat'):
+            source = 'other-or-unknown'
+        key = (helper_row['pid'], birth, helper_row['runId'], helper_row['powerGeneration'], source,
+               tuple(requested[k] for k in limit_keys), tuple(observed[k] for k in limit_keys))
+        if key not in patterns and len(patterns) >= 16:
+            omitted_pairs += 1
+            return
+        witness = dict(helperLine=helper_line, failureLine=failure_line,
+                       operationId=helper_row['operationId'], requestId=helper_row['requestId'])
+        if key not in patterns:
+            patterns[key] = dict(pid=helper_row['pid'], writerProcessCreation100ns=birth, writerRelation=writer,
+                                 runId=helper_row['runId'], powerGeneration=helper_row['powerGeneration'],
+                                 source=source, requestedLimitsW=requested, observedLimitsW=observed,
+                                 pairs=0, firstRetained=witness)
+        group = patterns[key]
+        group['pairs'] += 1
+        group['lastRetained'] = witness
+
+    mismatch_requests_by_op = collections.Counter(key[:-1] for key, records in by_request.items() if any(r[2] for r in records))
     for key, records in by_request.items():
         if not any(record[2] for record in records):
             continue
-        undisputed_operation = len(operations_by_request[(key[0], key[1], key[3])]) == 1
+        pid, run, operation_id, lifetime, request = key
+        undisputed_operation = len(operations_by_request[(pid, run, lifetime, request)]) == 1
         paired = False
         if len(records) == 2 and undisputed_operation:
             (result_line, result, result_known), (failed_line, failed, failed_known) = records
@@ -19973,17 +22308,21 @@ def tdp_amd_failure_receipt_evidence(rows):
         state = ('same-request-pair' if paired else
                  'single-structured-receipt' if len(records) == 1 and undisputed_operation else 'ambiguous-or-conflicting')
         group_counts[state] += 1
+        if paired:
+            record_pair(result_line, failed_line, result)
         example = None
         if len(examples) < 16:
-            example = dict(state=state, pid=key[0], runId=key[1], operationId=key[2], requestId=key[3],
+            example = dict(state=state, pid=pid, runId=run, operationId=operation_id, requestId=request,
                            lines=[line for line, _, _ in records[:8]], retainedRows=len(records))
+            if lifetime is not None:
+                example['writerProcessCreation100ns'] = lifetime if isinstance(lifetime, str) else None
             if paired:
                 observed = result['helperResult']['amdObservation']
                 example.update(requestedLimitsW=observed['requestedLimitsW'], observedLimitsW=observed['observedLimitsW'])
             examples.append(example)
-        if not paired or mismatch_requests_by_op[key[:3]] != 1:
+        if not paired or mismatch_requests_by_op[key[:-1]] != 1:
             continue
-        possible_echoes = contextual.get(key[:3], ())
+        possible_echoes = contextual.get(key[:-1], ())
         if len(possible_echoes) == 1:
             line, row = possible_echoes[0]
             if (line > failed_line and type(row.get('powerGeneration')) is int and
@@ -19994,6 +22333,10 @@ def tdp_amd_failure_receipt_evidence(rows):
                     example['textEchoCandidateLine'] = line
     return {'schemaVersion': 1, 'rowsByClass': dict(counts), 'exampleLinesByClass': dict(example_lines),
             'requestGroupsByClass': dict(group_counts), 'requestGroupExamples': examples, 'textEchoCandidates': text_echoes,
+            'requestGroupExamplesOmitted': sum(group_counts.values()) - len(examples),
+            'pairedLimitPatternsV1': dict(groups=list(patterns.values()), pairsByWriter=dict(pair_writers),
+                groupLimit=16, pairsBeyondGroupLimit=omitted_pairs,
+                scope='one member; exact reported PM limits; first and last in retained line order; not physical power'),
             'backoffRowsBySource': dict(backoff_sources), 'writerLifetimeVerified': False, 'physicalPowerVerified': False,
             'scope': 'one retained root member; reported PID, TDP run, operation and matching daemon IDs; '
                      'text only is not a hardware attempt; counts are not a complete operation history or device power proof'}
@@ -20295,6 +22638,41 @@ def xinput_slot_gate_evidence(data, rows, writer, *, detail=False):
                      'not a lane violation, proof of physical connection change, or complete gate history'}
 
 
+def xinput_slot_gate_window(data, rows, writer, window):
+    counts, witnesses = {}, []
+    unknown_time, rejected_cause, omitted = 0, 0, 0
+    for line, row, start, end in _native_low_row_spans(data, rows):
+        if _native_low_writer_bucket(row, writer) != 'export-writer':
+            continue
+        stamp = admission_local_stamp(row.get('time'))
+        if stamp is None:
+            unknown_time += 1
+            continue
+        if not window[0] <= stamp < window[1]:
+            continue
+        if 'slotGateCauseV1' in row and xinput_slot_reported_gate_state(row) != 'matches-masks':
+            rejected_cause += 1
+            continue
+        kind = xinput_slot_gate_kind(row)
+        counts[kind] = counts.get(kind, 0) + 1
+        if kind not in ('admission-only', 'both-changed'):
+            continue
+        if len(witnesses) == 16:
+            omitted += 1
+            continue
+        witnesses.append(dict(line=line, byteOffset=start, byteLength=end-start,
+                              rawLineSha256=hashlib.sha256(data[start:end]).hexdigest(),
+                              timeLocal=row['time'], kind=kind,
+                              **{key: row[key] for key in ('connectedMask', 'prevMask',
+                                                           'admittedMask', 'prevAdmittedMask')}))
+    return dict(startLocal=window[0].isoformat(), endLocalExclusive=window[1].isoformat(),
+                reportedExportWriter=_native_low_reported_writer(writer), countsByKind=counts,
+                exportWriterRowsWithoutComparableTime=unknown_time,
+                inWindowRowsWithUnqualifiedCause=rejected_cause,
+                admissionChangeWitnesses=witnesses, admissionChangeWitnessesOmitted=omitted,
+                scope='Retained same-writer rows in the requested local-label window only; not a lease or game-input join.')
+
+
 def resident_reported_ok_field_evidence(records, current_pid, filename):
     """Read only the root ok field; no event/status/nested-field inference."""
     categories = ('true', 'false', 'missing', 'null', 'nonBoolean')
@@ -20384,7 +22762,7 @@ def domain_writer_envelope_record(row):
     return result
 
 
-GYRO_LANE_ROOT_MEMBER = re.compile(r'gyro-motion(?:-samples)?\.log(?:\.(?:prev|previous|[0-9]+))?')
+GYRO_LANE_ROOT_MEMBER = re.compile(r'gyro-motion(?:-samples)?' + _ROOT_LOG_ROTATION)
 
 
 SUMMON_SELECTION_EVENT = 'summon-isolation-selected'
@@ -20504,17 +22882,40 @@ def manifest_operation_writer(operation):
     return None if operation is None else (str(operation['writerPid']), operation['writerProcessCreation100ns'])
 
 
-def gyro_sample_lane_evidence(samples, writer):
-    counts, examples = collections.defaultdict(collections.Counter), collections.defaultdict(list)
-    for line, row in samples:
-        envelope = domain_writer_envelope_record(row)
-        if not envelope['reportedWriterTupleComplete']:
-            relation = 'writer-unresolved'
-        elif writer is None:
-            relation = 'export-writer-unresolved'
-        else:
-            identity = envelope['writerPid'], envelope['writerProcessCreation100ns']
-            relation = 'export-writer' if identity == writer else 'other-writer'
+def periodic_writer_relation(row, writer):
+    envelope = domain_writer_envelope_record(row)
+    if not envelope['reportedWriterTupleComplete']:
+        return 'writer-unresolved'
+    if writer is None:
+        return 'export-writer-unresolved'
+    identity = envelope['writerPid'], envelope['writerProcessCreation100ns']
+    return 'export-writer' if identity == writer else 'other-writer'
+
+
+def periodic_member_evidence(rows, quality, writer, events, *, legacy_names=False):
+    latest_idle = None
+    buckets = {event: (collections.defaultdict(collections.Counter), collections.defaultdict(list))
+               for event in events}
+    matched = unnamed = unresolved = 0
+    for line, row in rows:
+        relation = periodic_writer_relation(row, writer)
+        if relation == 'writer-unresolved':
+            unresolved += 1
+        elif relation == 'export-writer':
+            matched += 1
+        event = row.get('event')
+        if not isinstance(event, str) or not event.strip():
+            unnamed += 1
+        if legacy_names:
+            event = event_name(row)
+        if not isinstance(event, str) or event not in buckets:
+            continue
+        if event == 'input-idle-window' and relation == 'export-writer':
+            start, end, duration = (row.get(k) for k in ('windowStartTick','windowEndTick','windowMs'))
+            if (all(type(t) is int and 0 <= t < 1 << 64 for t in (start,end,duration))
+                    and end-start == duration and (latest_idle is None or end > latest_idle['tickMs'])):
+                latest_idle = dict(line=line,tickMs=end)
+        counts, examples = buckets[event]
         if row.get('ok') is False or row.get('success') is False:
             shape = 'explicit-failure'
         elif any(key in row and type(row[key]) is not bool for key in ('ok', 'success')):
@@ -20524,36 +22925,99 @@ def gyro_sample_lane_evidence(samples, writer):
         counts[relation][shape] += 1
         if relation == 'export-writer' and len(examples[shape]) < 8:
             examples[shape].append(line)
-    return {'schema': 1, 'countsByWriterAndShape': dict(counts), 'exportWriterExampleLines': dict(examples),
-            'scope': 'retained gyro-status-second rows;manifest PID and birth match is reported, not verified OS identity'}
+    invalid, nonobjects = _quality_error_counts(quality)
+    coverage = dict(exportWriterRows=matched, unresolvedWriterRows=unresolved,
+                    unnamedRows=unnamed, invalidLines=invalid, nonObjectLines=nonobjects)
+    if latest_idle is not None:
+        coverage['latestIdleEnd'] = latest_idle
+    evidence = {event: {
+        'schema': 1, 'countsByWriterAndShape': dict(counts), 'exportWriterExampleLines': dict(examples),
+        'scope': f'retained {event} rows;manifest PID and birth match is reported, not verified OS identity'}
+        for event, (counts, examples) in buckets.items()}
+    return coverage, evidence
 
 
-def gyro_sample_lane_comparison(members, occurrences, writer):
+def periodic_lane_comparison(members, occurrences, writer, event, domain, sample_file):
     supporting, candidates = [], []
-    for name, (base, evidence) in members.items():
+    coverage = {}
+    sample_counts = collections.defaultdict(collections.Counter)
+    sample_members = sample_read = sample_incomplete = 0
+    gaps = []
+    for name, n in occurrences.items():
+        if canonical_log_name(name) == sample_file:
+            sample_members += n
+        elif n != 1 or name not in members:
+            gaps.append('excluded-or-unread-event-member')
+    for name, (base, evidence, member_coverage) in members.items():
+        if base == sample_file:
+            sample_read += 1
+            if any(member_coverage[k] != 0 for k in ('invalidLines','nonObjectLines','unnamedRows')):
+                sample_incomplete += 1
+            for relation, counts in evidence['countsByWriterAndShape'].items():
+                sample_counts[relation].update(counts)
+        else:
+            coverage[name] = member_coverage
+            if any(member_coverage[k] != 0 for k in ('invalidLines','nonObjectLines','unnamedRows')):
+                gaps.append('unclassified-event-lines')
+            shapes = evidence['countsByWriterAndShape']
+            if shapes.get('writer-unresolved', {}).get('periodic-sample') or any(
+                    shapes.get(key, {}).get('unknown-result-fields') for key in ('writer-unresolved','export-writer')):
+                gaps.append('unresolved-periodic-rows')
         count = evidence['countsByWriterAndShape'].get('export-writer', {}).get('periodic-sample', 0)
         if not count:
             continue
-        if base == 'gyro-motion-samples.log':
+        if base == sample_file:
             supporting.append(name)
         else:
-            candidates.append({'file': name, 'event': 'gyro-status-second',
-                'kind': 'gyro-periodic-sample-in-event-carrier', 'archiveEntryOccurrence': 0,
+            candidates.append({'file': name, 'event': event,
+                'kind': f'{domain}-periodic-sample-in-event-carrier', 'archiveEntryOccurrence': 0,
                 'containerOnly': False, 'counts': {'all': count, 'currentPidMatch': count, 'otherPid': 0,
                     'pidUnknown': 0, 'byPid': {writer[0]: count}},
                 'exampleLines': evidence['exportWriterExampleLines']['periodic-sample'],
                 'scope': 'same reported writer also has periodic rows in the dedicated sample carrier'})
     findings = candidates if supporting else []
+    if not coverage:
+        gaps.append('no-readable-event-member')
+    elif not any(c['exportWriterRows'] for c in coverage.values()):
+        gaps.append('no-export-writer-event-rows')
+    if not supporting:
+        gaps.append('no-dedicated-sample-witness')
+    if not sample_members:
+        sample_state = 'no-member'
+    elif sample_read != sample_members or sample_incomplete:
+        sample_state = 'incomplete-read'
+    elif not sample_counts:
+        sample_state = 'event-not-observed'
+    elif set(sample_counts) == {'other-writer'}:
+        sample_state = 'other-writers-only'
+    elif supporting:
+        sample_state = 'export-writer-sample-observed'
+    else:
+        sample_state = 'no-qualified-sample'
+    confirmed = sum(item['counts']['all'] for item in findings)
+    # Legacy builds may write periodic rows only to the event stream.
+    unconfirmed = [] if supporting else candidates
     return {'schema': 1,
         'state': 'separate-sampling-observed' if supporting else 'export-writer-unresolved' if writer is None
                  else 'separate-sampling-not-observed',
         'reportedExportWriter': None if writer is None else {
             'writerPid': int(writer[0]), 'writerProcessCreation100ns': writer[1]},
         'eligibleReadMembers': list(members), 'dedicatedSampleWitnessMembers': supporting,
+        'dedicatedSampleCoverage': {
+            'state': sample_state, 'memberOccurrences': sample_members, 'uniqueMembersRead': sample_read,
+            'membersWithLineGaps': sample_incomplete,
+            'eventRowsByWriterAndShape': {key: dict(counts) for key, counts in sample_counts.items()}},
         'excludedRepeatedMembers': {name: n for name, n in occurrences.items() if n > 1},
         'uninspectedUniqueMembers': [name for name, n in occurrences.items() if n == 1 and name not in members],
-        'confirmedEventCarrierSampleRows': sum(item['counts']['all'] for item in findings) if supporting else None,
-        'scope': 'retained valid rows in readable unique root gyro members;no inference for missing or undecodable rows'}, findings
+        'eventMemberCoverage': coverage, 'comparisonGaps': sorted(set(gaps)),
+        'unconfirmedEventCarrierEvidence': {
+            'observedRows': sum(item['counts']['all'] for item in unconfirmed),
+            'members': [{'file': item['file'], 'rows': item['counts']['all'],
+                         'exampleLines': item['exampleLines']} for item in unconfirmed[:8]],
+            'omittedMembers': max(0, len(unconfirmed) - 8),
+            'scope': 'Observed export-writer periodic rows without a matching dedicated witness; not a violation.'},
+        'confirmedEventCarrierSampleRows': confirmed if confirmed or not gaps else None,
+        'scope': f'retained valid rows in readable unique root {domain} members;no inference for missing or undecodable rows'}, findings
 
 
 def gyro_sample_tick(row):
@@ -20829,18 +23293,74 @@ class InputSourceReadbackEvidence:
 class DomainWriterEnvelopeEvidence:
     """Observe fixed Domain carriers; bounded typed head/tail/state witnesses."""
     _states=('legacy-writer-unavailable','legacy-pid-only','unsupported-envelope','invalid-fields','reported-pid-and-birth','reported-pid-birth-unavailable')
-    CARRIER_RE=r'(?:gyro-motion(?:-samples)?|virtual-gamepad|focus-trace)\.log(?:\.(?:prev|previous|\d+))?'
+    CARRIER_RE = r'(?:(?:gyro-motion|virtual-gamepad)(?:-samples)?|focus-trace)' + _ROOT_LOG_ROTATION
     SCOPE='retained-three-Domain-writer-envelope-observations;not-OS-lifetime-or-device-proof'
     def row_record(self,row,filename):
         return domain_writer_envelope_record(row)
-    def __init__(self,current_pid=None):
+    def __init__(self,current_pid=None,*,export_writer=None):
+        self.export_writer = export_writer
+        self.writer_counts = collections.defaultdict(collections.Counter)
+        self.virtual_volume = {}
         self.current_pid=current_pid;self.counts=collections.Counter();self.carriers=collections.Counter()
         self.relations=collections.Counter();self.total=0;self.head=[];self.tail=collections.deque(maxlen=8);self.witnesses={};self.unversionedBirthCounts=collections.Counter();self.unversionedBirthWitnesses={}
-    def observe(self,filename,rows,metadata):
+    def observe(self,filename,rows,metadata,*,data=None):
         if not isinstance(filename,str) or re.fullmatch(self.CARRIER_RE,filename) is None:return
         base=canonical_log_name(filename)
-        for line,row in rows:
+        measure = data is not None and base in ('virtual-gamepad.log','virtual-gamepad-samples.log')
+        records = _measured_native_low_rows(data,rows) if measure else ((i,r,None) for i,r in rows)
+        for line,row,size in records:
             self.total+=1;value=self.row_record(row,filename);state=value['state'];self.counts[state]+=1;self.carriers[base]+=1
+            if not value['reportedWriterTupleComplete']:
+                match = 'row-writer-unavailable'
+            elif not self.export_writer or not self.export_writer[1]:
+                match = 'export-writer-unavailable'
+            elif value['writerPid'] != self.export_writer[0]:
+                match = 'other-pid'
+            elif value['writerProcessCreation100ns'] != self.export_writer[1]:
+                match = 'same-pid-other-birth'
+            else:
+                match = 'reported-tuple-match'
+            self.writer_counts[base][match] += 1
+            if measure:
+                event = row.get('event')
+                if not isinstance(event,str) or event not in VIRTUAL_PERIODIC_EVENTS:
+                    event = 'other-or-unknown'
+                groups = self.virtual_volume.setdefault(base,{}).setdefault(match,{})
+                volume = groups.setdefault(event,dict(rows=0,physicalLineBytes=0,
+                                                      explicitFailureRows=0,explicitFailureBytes=0))
+                volume['rows'] += 1
+                volume['physicalLineBytes'] += size
+                if event == tick_reason_codec.EVENT:
+                    if tick_reason_codec.MARKER in row:
+                        state = ('invalid-or-conflicting-marker' if tick_reason_codec.restore(row) is row
+                                 else 'restorable')
+                    else:
+                        state = ('keep-inline' if tick_reason_codec.compact(row) is row
+                                 else 'all-zero-candidate')
+                    counts = volume.setdefault('reasonMapStatesV1', {})
+                    counts[state] = counts.get(state, 0) + 1
+                    backend = backend_cost_routes_projection(row, validate_only=True)
+                    if backend is not None:
+                        status = backend['state']
+                    elif 'gpBackendCost' not in row:
+                        status = 'missing'
+                    elif isinstance(row['gpBackendCost'], dict) and isinstance(row['gpBackendCost'].get('schema'), str):
+                        status = 'unsupported-schema'
+                    else:
+                        status = 'invalid-block'
+                    states = volume.setdefault('backendCostStatesV1', {})
+                    states[status] = states.get(status, 0) + 1
+                    if status in ('invalid-v3-shape', 'invalid-block'):
+                        issue = backend['issue'] if backend else dict(path='gpBackendCost', reason='invalid-block')
+                        reasons = volume.setdefault('backendCostFirstIssueCountsV1', {})
+                        reasons[issue['reason']] = reasons.get(issue['reason'], 0) + 1
+                        examples = volume.setdefault('backendCostInvalidExamplesV1', [])
+                        if len(examples) < 8:
+                            examples.append(dict(file=filename[:160], archiveEntryOccurrence=metadata.get('archiveEntryOccurrence'),
+                                                 line=line, state=status, issue=issue))
+                if row.get('ok') is False or row.get('success') is False:
+                    volume['explicitFailureRows'] += 1
+                    volume['explicitFailureBytes'] += size
             writer=value['writerPid'];relation='pid-unknown' if writer is None else 'current-pid-unspecified' if self.current_pid is None else 'current-pid-match' if writer==str(self.current_pid) else 'other-pid';self.relations[relation]+=1
             ref={'encounterOrdinal':self.total,'file':filename[:160],'line':line if type(line) is int and 0<line<(1<<64) else None,
                 'pidRelation':relation,'record':value}
@@ -20857,17 +23377,22 @@ class DomainWriterEnvelopeEvidence:
     def evidence(self):
         selected={q['encounterOrdinal']:q for q in self.head+list(self.tail)+list(self.witnesses.values())+list(self.unversionedBirthWitnesses.values())}
         scope = ('retained-Domain-writer-envelope-observations;not-OS-lifetime-or-device-proof'
-                 if self.carriers['gyro-motion-samples.log'] else self.SCOPE)
+                 if self.carriers['gyro-motion-samples.log'] or self.carriers['virtual-gamepad-samples.log'] else self.SCOPE)
         return {'schema':1,'scope':scope,
+            'exportWriterRelationByCarrier':{k:dict(v) for k,v in self.writer_counts.items()},
+            **({'virtualPeriodicVolumeV1':self.virtual_volume} if self.virtual_volume else {}),
             'rowsObserved':self.total,'countsByState':dict(self.counts),'rowsByCarrier':dict(self.carriers),'countsByPidRelation':dict(self.relations),'countsByUnversionedBirthState':dict(self.unversionedBirthCounts),
             'observations':[selected[k] for k in sorted(selected)],'maxListedObservations':44,'rowsNotListed':self.total-len(selected),
             'selection':'first8,last8,first6-fixed-envelope-states-by4-fixed-PID-relations,first4-fixed-unversioned-birth-states','rowsJoined':False,'rawRowsRemoved':False,
             'manifestBirthInferred':False,'samePidMeansSameLifetime':False,'currentPidMatchIsLifetimeProof':False,
             'oldUnversionedBirthPromotedToWriter':False,'rowsAreUniqueOperations':False}
 
+FAN_NATIVE_WRITER_MEMBER = r'(?:fan-api|hardware-coordinator)' + _ROOT_LOG_ROTATION
+
+
 def fan_native_writer_envelope_record(row,filename):
     """Fan Native root writer metadata;legacy subject fields never supply birth."""
-    selected=isinstance(filename,str) and re.fullmatch(r'(?:fan-api|hardware-coordinator)\.log(?:\.(?:prev|previous|\d+))?',filename)
+    selected=isinstance(filename,str) and re.fullmatch(FAN_NATIVE_WRITER_MEMBER,filename)
     if not selected:
         value=domain_writer_envelope_record({});value['state']='unsupported-carrier';return value
     if not isinstance(row,dict):return domain_writer_envelope_record(row)
@@ -20876,7 +23401,7 @@ def fan_native_writer_envelope_record(row,filename):
     if 'writerEnvelopeSchema' not in row:
         mapped.pop('writerPid',None)
         pid=row.get('pid')
-        if filename.startswith('hardware-coordinator.log') and type(pid) is int and 0<pid<(1<<32):mapped['writerPid']=pid;legacyRootPid=True
+        if canonical_log_name(filename)=='hardware-coordinator.log' and type(pid) is int and 0<pid<(1<<32):mapped['writerPid']=pid;legacyRootPid=True
     value=domain_writer_envelope_record(mapped)
     value['scope']='same-row-Fan-Native-writer-envelope;not-FanHost-or-OS-lifetime'
     value['legacyRootPidUsedAsReportedWriter']=legacyRootPid
@@ -20885,7 +23410,7 @@ def fan_native_writer_envelope_record(row,filename):
 
 
 class FanNativeWriterEnvelopeEvidence(DomainWriterEnvelopeEvidence):
-    CARRIER_RE=r'(?:fan-api|hardware-coordinator)\.log(?:\.(?:prev|previous|\d+))?'
+    CARRIER_RE = FAN_NATIVE_WRITER_MEMBER
     SCOPE='retained-two-Fan-Native-writer-envelope-observations;not-FanHost-or-OS-lifetime'
 
     def row_record(self,row,filename):
@@ -21201,6 +23726,208 @@ def wake_execution_evidence(members, occurrences):
 OVERLAY_ENTRY_COUNTERS=('activePass','activeReject','inactivePass','inactiveReject')
 
 
+def quick_game_submission_evidence(availability, selection, operation, manifest_writer):
+    """Native lifetime totals. Never attribute a bucket to the closest menu read."""
+    result = dict(state='receipt-unavailable', failures=None, receiptSelectionStatus=selection.get('status'),
+                  scope='native-quick-menu-submission-rejections;process-lifetime', perActionMatchProven=False)
+    if selection.get('status') != 'selected' or not isinstance(availability, dict):
+        return result
+    if 'quickGameSubmissions' not in availability:
+        return dict(result, state='missing')
+    snapshot = availability['quickGameSubmissions']
+    invalid = dict(result, state='invalid-or-unsupported')
+    if (not isinstance(snapshot, dict) or type(snapshot.get('schema')) is not int or snapshot['schema'] != 1 or
+            snapshot.get('scope') != result['scope'] or not _control_uint(snapshot.get('observedTickMs'))):
+        return invalid
+    pid, birth = snapshot.get('writerPid'), snapshot.get('writerProcessCreation100ns')
+    if not _control_uint(pid, 32) or not pid or not _hidhide_writer_birth(birth):
+        return invalid
+    if not manifest_writer or operation.get('state') != 'reported-process-operation':
+        return dict(result, state='export-writer-unavailable')
+    op = operation['reported']
+    if manifest_writer != (str(pid), birth) or (pid, birth) != (op['writerPid'], op['writerProcessCreation100ns']):
+        return dict(result, state='writer-conflict')
+    tick = snapshot['observedTickMs']
+    fields = {'pauseBind','resumeBind','resumeReservation','pauseQueue','resumeQueue',
+              'pauseQueueException','resumeQueueException'}
+    raw = snapshot.get('failures')
+    if not isinstance(raw, dict) or not raw.keys() <= fields:
+        return invalid
+    failures = {}
+    for key, bucket in raw.items():
+        if (not isinstance(bucket, dict) or not _control_uint(bucket.get('count')) or not bucket['count'] or
+                not _control_uint(bucket.get('lastTickMs')) or bucket['lastTickMs'] > tick):
+            return invalid
+        failures[key] = dict(count=bucket['count'], saturated=bucket['count'] == (1 << 64)-1,
+                             lastTickMs=bucket['lastTickMs'], lastAgeAtSnapshotMs=tick-bucket['lastTickMs'])
+    return dict(result, state='reported', writerPid=pid, writerProcessCreation100ns=birth,
+                observedTickMs=tick, failures=failures)
+
+
+def quick_pause_worker_evidence(members, writer):
+    """Worker receipts can precede or follow window rows, including across rotation."""
+    worker_event = 'manual-game-worker-result'
+    handoff_event = 'manual-game-window-handoff'
+    roots = [(name, rows) for name, rows, meta in members
+             if not meta.get('containerOnly') and NATIVE_LOW_ROOT_MEMBER.fullmatch(name)]
+    counts = collections.Counter(name for name, _ in roots)
+    duplicate = sorted(name for name, n in counts.items() if n != 1)
+    excluded = collections.Counter()
+    workers, handoffs = [], collections.defaultdict(list)
+    presentations = collections.Counter()
+    for name, rows in roots:
+        if name in duplicate:
+            continue
+        for line, row in rows:
+            event = row.get('event')
+            if event not in (worker_event, handoff_event):
+                continue
+            bucket = _native_low_writer_bucket(row, writer)
+            if bucket != 'export-writer':
+                excluded[bucket] += 1
+                continue
+            presentation = row.get('presentation')
+            if not _control_uint(presentation) or type(row.get('resume')) is not bool:
+                excluded['invalid-key'] += 1
+                continue
+            if event == handoff_event:
+                if presentation:
+                    handoffs[presentation].append((name, line, row))
+                continue
+            presentations[presentation] += 1
+            if (type(row.get('schema')) is not int or row['schema'] != 1 or
+                    not all(_control_uint(row.get(key)) for key in ('observedTickMs','queueWaitMs','workerElapsedMs')) or
+                    row.get('outcome') not in ('returned','worker-error','no-object-result','resume-start-rejected') or
+                    (row.get('outcome') == 'resume-start-rejected' and not row['resume'])):
+                excluded['invalid-or-unsupported-worker'] += 1
+                continue
+            workers.append((name, line, row))
+
+    def identity(obj):
+        if not isinstance(obj, dict):
+            return None
+        pid, birth = obj.get('pid'), obj.get('processCreated')
+        if not _control_uint(pid, 32) or pid <= 4 or not _hidhide_writer_birth(birth):
+            return None
+        return dict(pid=pid, processCreated=birth)
+
+    def count(value):
+        return value if _control_uint(value, 32) else None
+
+    examples = []
+    for name, line, row in sorted(workers, key=lambda item: item[2]['observedTickMs'], reverse=True)[:32]:
+        presentation, resume = row['presentation'], row['resume']
+        sample = dict(member=name, line=line, presentation=presentation, resume=resume, outcome=row['outcome'],
+                      observedTickMs=row['observedTickMs'], queueWaitMs=row['queueWaitMs'], workerElapsedMs=row['workerElapsedMs'])
+        returned = row['outcome'] == 'returned'
+        if resume:
+            sample['requestedCount'] = count(row.get('requestedCount'))
+            if returned:
+                for key in ('resumed','failedPidCount','stalePidCount','confirmationPendingCount'):
+                    sample[key] = count(row.get(key))
+                sample['recoveryPending'] = row.get('recoveryPending') if type(row.get('recoveryPending')) is bool else None
+                if sample['failedPidCount'] == 1 and count(row.get('singleFailedPid')):
+                    sample['singleFailedPid'] = row['singleFailedPid']
+            game = identity(row.get('singleResumedGame')) if sample.get('resumed') == 1 else None
+            sample['singleResumedGame'] = game
+        else:
+            game = sample['requestedGame'] = identity(row.get('requestedGame'))
+            if returned:
+                for key in ('paused','ntApiAttempted','existingMarkerReused','pauseRecordPublished'):
+                    sample[key] = row.get(key) if type(row.get(key)) is bool else None
+                for key in ('okCount','failCount'):
+                    sample[key] = count(row.get(key))
+                reason = row.get('pauseReason')
+                sample['pauseReason'] = reason if isinstance(reason, str) and re.fullmatch('[a-z-]{1,48}', reason) else None
+        candidates = handoffs.get(presentation, ())
+        if not presentation:
+            state = 'no-presentation'
+        elif duplicate or presentations[presentation] != 1 or len(candidates) > 1:
+            state = 'ambiguous'
+        elif not candidates:
+            state = 'not-observed'
+        else:
+            member, number, handoff = candidates[0]
+            owner = identity(dict(pid=handoff.get('gamePid'), processCreated=handoff.get('processCreated')))
+            if handoff['resume'] != resume:
+                state = 'direction-conflict'
+            elif (not returned or (not resume and sample['paused'] is not True) or
+                  (resume and (sample.get('recoveryPending') is True or sample.get('failedPidCount') or
+                               sample.get('confirmationPendingCount') or sample.get('resumed') != 1))):
+                state = 'outcome-conflict'
+            elif game is None or owner is None:
+                state = 'identity-unavailable'
+            elif owner != game:
+                state = 'identity-conflict'
+            else:
+                state = 'same-game-presentation'
+                status = handoff.get('gameWindow')
+                sample['handoff'] = dict(member=member, line=number,
+                    gameWindow=status if status in ('resumed','minimized','minimize-unconfirmed','no-owned-window',
+                        'minimize-worker-busy','minimize-worker-unavailable') else None,
+                    ymccHidden=handoff.get('ymccHidden') if type(handoff.get('ymccHidden')) is bool else None)
+        sample['handoffState'] = state
+        examples.append(sample)
+    return dict(scope='retained-export-writer-quick-menu-worker-replies-only;no-renderer-or-thread-state-inference',
+                retainedWorkerRows=len(workers), examples=examples, omittedExamples=len(workers)-len(examples),
+                ambiguousMembers=duplicate, excluded=dict(excluded), missingProvesNoAction=False)
+
+
+def quick_pause_menu_evidence(availability, selection):
+    """Interpret accepted menu reads, never the current game state or a resume outcome."""
+    result = dict(state='receipt-unavailable', rows=[], receiptSelectionStatus=selection.get('status'),
+                  scope='renderer-accepted-read-changes;not-click-paint-or-command-result',
+                  markerOwnerConfirmed=False, gameSuspensionProven=False)
+    if selection.get('status') != 'selected' or not isinstance(availability, dict):
+        return result
+    if 'rendererQuickPauseReads' not in availability:
+        return dict(result, state='missing')
+    snap = availability['rendererQuickPauseReads']
+    invalid = dict(result, state='invalid-or-unsupported')
+    if (not isinstance(snap, dict) or type(snap.get('schema')) is not int or snap['schema'] != 1 or
+            snap.get('scope') != 'renderer-accepted-menu-reads-only;first-marker-filename-not-owner-or-pause-proof' or
+            not isinstance(snap.get('rows'), list) or len(snap['rows']) > 4):
+        return invalid
+    if snap.get('status') != 'projected':
+        return dict(result, state='not-reported') if snap.get('status') == 'not-reported' and not snap['rows'] else invalid
+    rows = []
+    def pid(n):
+        return type(n) is int and 0 < n < 1 << 32
+    for row in snap['rows']:
+        if not isinstance(row, dict) or not {'targetReady','targetPid','targetCreated','source','firstMarkerPid','lastReadUnixMs'} <= row.keys():
+            return invalid
+        ready, target, birth = row['targetReady'], row['targetPid'], row['targetCreated']
+        source, marker, stamp = row['source'], row['firstMarkerPid'], row['lastReadUnixMs']
+        if type(ready) is not bool or type(stamp) is not int or not 0 < stamp < 1 << 53:
+            return invalid
+        if target is None:
+            if birth is not None:
+                return invalid
+        elif (not ready or not pid(target) or not isinstance(birth, str) or
+              not re.fullmatch(r'[1-9][0-9]{0,19}', birth) or int(birth) >= 1 << 64):
+            return invalid
+        relation = 'not-comparable'
+        if source in ('marker','suspend-pending','resume-journal'):
+            if not pid(marker):
+                return invalid
+            direction = 'resume'
+            if target is not None:
+                relation = 'same-pid-only' if target == marker else 'different-pid'
+        elif marker is not None:
+            return invalid
+        elif source == 'legacy-active':
+            direction = 'resume'
+        elif ready and source in ('clear','legacy-clear'):
+            direction = 'pause'
+        elif source in ('busy','unavailable','unknown','read-failed'):
+            direction = 'unconfirmed'
+        else:
+            return invalid
+        rows.append(dict(targetReady=ready, targetPid=target, targetCreated=birth, source=source, firstMarkerPid=marker,
+                         lastReadUnixMs=stamp, readDirection=direction, filenameRelation=relation))
+    return dict(result, state='observed' if rows else 'no-retained-reads', rows=rows)
+
+
 def renderer_overlay_session_entry_evidence(availability):
     result=dict(state='not-observed',counts={k:None for k in OVERLAY_ENTRY_COUNTERS},atLimit={k:None for k in OVERLAY_ENTRY_COUNTERS},
                 counterFieldsKnown=0,known=False,scope='reported-renderer-completed-session-gate-only;no-cross-input-or-Native-join',
@@ -21404,6 +24131,78 @@ def frontend_visibility_focus_evidence(rows):
     return dict(scope='one root frontend member;focus observed only when visible is true;no painted or lasting focus proof',
                 visibilityCounts=dict(visible), sourceCounts=dict(sources), documentFocusCounts=dict(doc_focus),
                 activeElementFocusedClassCounts=dict(focused_class), lastVisibleWitnesses=list(witnesses))
+
+
+def frontend_export_writer_visibility_evidence(data, rows, writer, member, occurrence, archive_sha):
+    counts = collections.Counter()
+    last = {}
+    prior_by_power = {}
+    clock_counts = collections.Counter()
+    first_backward = None
+    for line, row in rows:
+        if row.get('event') != 'frontend-trace' or row.get('where') != 'gamepad-admission':
+            continue
+        trace = row.get('trace')
+        if not isinstance(trace, dict):
+            continue
+        stage = trace.get('stage')
+        if stage == 'ui-visible-change' and type(trace.get('visible')) is bool:
+            state = 'ui-visible' if trace['visible'] else 'ui-hidden'
+        elif stage == 'doc-visibility' and trace.get('docVis') in ('visible', 'hidden'):
+            state = 'document-' + trace['docVis']
+        else:
+            continue
+        # The compact gamepad trace omits origin and pid. Its writer envelope remains on the row.
+        compact_writer = (row.get('frontendTraceFromMessageV1') is True and row.get('lane') == 'event' and
+                          row.get('severity') == 'trace' and row.get('traceParseStatus') == 'parsed' and
+                          row.get('messageTruncated') is False and type(row.get('writerEnvelopeSchema')) is int and
+                          row['writerEnvelopeSchema'] == 1 and
+                          ('pid' not in row or row['pid'] == row.get('writerPid')) and
+                          ('origin' not in row or row['origin'] == 'renderer-observation'))
+        if not compact_writer and frontend_resident_trace_envelope(row) != 'writer-envelope-v1':
+            counts['unqualified-envelope'] += 1
+            continue
+        relation = _reported_writer_bucket(row.get('writerPid'), row.get('writerProcessCreation100ns'), writer)
+        if relation != 'export-writer':
+            counts[relation] += 1
+            continue
+        counts[state] += 1
+        witness = dict(line=line)
+        stamp = admission_local_stamp(row.get('time'))
+        if stamp is not None:
+            witness['timeLocal'] = row['time']
+        power = row.get('powerGeneration')
+        if _control_uint(power) and power:
+            witness['reportedPowerGeneration'] = power
+            if stamp is not None:
+                prior = prior_by_power.get(power)
+                if prior is not None:
+                    prior_stamp, prior_witness = prior
+                    if stamp < prior_stamp:
+                        clock_counts['backward'] += 1
+                        if first_backward is None:
+                            first_backward = dict(previous=prior_witness, current=witness)
+                    elif stamp == prior_stamp:
+                        clock_counts['equal'] += 1
+                    else:
+                        clock_counts['forward'] += 1
+                prior_by_power[power] = stamp, witness
+        last[state] = witness
+    if not counts:
+        return None
+    witnesses = list(last.values())
+    if first_backward:
+        witnesses.extend(first_backward.values())
+    locations = _selected_physical_row_locations(data, witnesses, member, occurrence, archive_sha)
+    for witness in witnesses:
+        if witness['line'] in locations:
+            witness['rawLineLocationV1'] = locations[witness['line']]
+    return dict(countsByState=dict(counts), lastByState=last,
+                samePowerLocalLabelOrderV1=dict(comparisonsByRelation=dict(clock_counts),
+                    firstBackwardPair=first_backward,
+                    scope='Consecutive dated export-writer visibility rows within the same member and reported power generation.'),
+                scope='Retained gamepad-admission visibility rows in one root frontend low member.',
+                overlaySessionJoinProven=False, physicalInputReturnProven=False)
 
 
 def frontend_hud_startup_is_resident(row):
@@ -21668,6 +24467,8 @@ FAN_WAKE_CURVE_ROOT_MEMBER = re.compile(r'fan-lifecycle\.log(?:\.(?:1|prev|previ
 FAN_WAKE_CURVE_RECEIPT = 'lifecycle.resume-curve-restored'
 FAN_ACL_REFUSAL_ROOT_MEMBER = re.compile(r'fan-lifecycle\.log(?:\.(?:prev|previous|[0-9]+))?')
 FAN_ACL_REFUSAL_EVENT = 'fan-session-acl-refused'
+FAN_DEVICE_GATE_REFUSAL_EVENT = 'lifecycle.start-device-gate-refused'
+FAN_HEARTBEAT_FAILURE_WINDOW_EVENT = 'lifecycle.heartbeat-failure-window'
 
 
 DECKY_LANE_ROOT_MEMBER = re.compile(
@@ -21705,28 +24506,172 @@ def decky_mode_publication_evidence(rows):
                 missingMeans='unknown-trigger', laneViolationInferred=False)
 
 
+def decky_recovery_episode_evidence(rows, export_writer):
+    groups = {}
+    actions = {}
+    rejected = overflow = 0
+    for line, row in rows:
+        event = row.get('event')
+        trace = event == 'steam-recovery-trace'
+        phase = row.get('actionPhase')
+        if not ((trace and phase in ('started', 'finished')) or
+                (event == 'connection-recovery' and row.get('reason') == 'decky-channels-connected')):
+            continue
+        pid = row.get('processPid')
+        if type(pid) is not int or (str(pid), row.get('writerProcessCreation100ns')) != export_writer:
+            continue
+        steam_pid, birth, power, episode = (row.get(k) for k in
+            ('steamPid', 'steamBirth', 'nativePowerGeneration', 'recoveryEpisode'))
+        if (type(row.get('diagnosticSchema')) is not int or row['diagnosticSchema'] != 2 or
+                not all(_control_uint(v, bits) and v > 0 for v, bits in ((steam_pid, 32), (power, 64), (episode, 64))) or
+                not isinstance(birth, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', birth) or int(birth) >= 1 << 64):
+            rejected += 1
+            continue
+        witness = dict(line=line)
+        if trace:
+            action, operation, generation = (row.get(k) for k in ('actionId', 'actionOperation', 'generation'))
+            if (type(row.get('schema')) is not int or row['schema'] != 1 or
+                    not _control_uint(row.get('writerPowerGeneration')) or row['writerPowerGeneration'] != power or
+                    not isinstance(action, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', action) or int(action) >= 1 << 64 or
+                    not isinstance(operation, str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,63}', operation) or
+                    not _control_uint(generation) or generation == 0):
+                rejected += 1
+                continue
+            witness.update(kind='action-' + phase, actionId=action, actionOperation=operation,
+                           actionGeneration=generation)
+            for flag in ('ok', 'requestDispatched'):
+                if type(row.get(flag)) is bool:
+                    witness[flag] = row[flag]
+        elif row.get('connected') is True:
+            witness['kind'] = 'channels-connected'
+        else:
+            rejected += 1
+            continue
+        key = (steam_pid, birth, power, episode)
+        if key not in groups and len(groups) >= 32:
+            overflow += 1
+            continue
+        group = groups.setdefault(key, dict(steamPid=steam_pid, steamBirth=birth, nativePowerGeneration=power,
+            recoveryEpisode=episode, rowsByKind={}, examples=[], examplesOmitted=0))
+        kind = witness['kind']
+        group['rowsByKind'][kind] = 1 + group['rowsByKind'].get(kind, 0)
+        if trace:
+            if phase == 'finished':
+                receipt_fields = group.setdefault('actionFinishReceiptFieldsV1', {})
+                for field in ('ok', 'requestDispatched'):
+                    value = row.get(field)
+                    state = ('reported-true' if value is True else 'reported-false' if value is False else
+                             'invalid' if field in row else 'missing')
+                    counts = receipt_fields.setdefault(field, {})
+                    counts[state] = counts.get(state, 0) + 1
+            index = actions.setdefault(key, {})
+            action_key = (action, operation, generation)
+            if action_key in index or len(index) < 32:
+                phases = index.setdefault(action_key, {})
+                count, first = phases.get(phase, (0, line))
+                phases[phase] = (count + 1, first)
+            else:
+                group['actionRowsBeyondIndexLimitV1'] = group.get('actionRowsBeyondIndexLimitV1', 0) + 1
+        if len(group['examples']) < 8:
+            group['examples'].append(witness)
+        else:
+            group['examplesOmitted'] += 1
+    for key, index in actions.items():
+        counts = collections.Counter()
+        examples = []
+        for (action, operation, generation), phases in index.items():
+            starts, begin = phases.get('started', (0, None))
+            finishes, end = phases.get('finished', (0, None))
+            state = ('ambiguous-repeated-phase' if max(starts, finishes) > 1 else
+                     'finish-only' if not starts else 'start-only' if not finishes else
+                     'paired-retained' if begin < end else 'paired-reversed-member-order')
+            counts[state] += 1
+            if len(examples) < 8:
+                examples.append(dict(actionId=action, actionOperation=operation, actionGeneration=generation,
+                                     state=state, startRows=starts, finishRows=finishes,
+                                     firstStartLine=begin, firstFinishLine=end))
+        groups[key]['actionReceiptPairingV1'] = dict(actionsByState=dict(counts), examples=examples,
+            examplesOmitted=len(index)-len(examples), scope='Same-member action receipt correspondence; '
+                'member order is not timestamps, dispatch proof or connection attribution.')
+    if groups or rejected or overflow:
+        return dict(groups=list(groups.values()), unqualifiedRows=rejected, rowsBeyondGroupLimit=overflow,
+                    scope='Exact export writer and retained episode keys in one member; action and connection '
+                          'receipts only; finish fields count rows (including repeats), not distinct actions. '
+                          'No causal link, automatic recovery, or visible sidebar proof.')
+    return None
+
+
+def decky_manual_repair_evidence(rows, export_writer):
+    counts = collections.Counter()
+    examples = []
+    for line, row in rows:
+        pid = row.get('processPid')
+        if (row.get('event') != 'manual-repair' or type(pid) is not int or
+                (str(pid), row.get('writerProcessCreation100ns')) != export_writer):
+            continue
+        ok = row.get('ok')
+        state = 'reported-ok' if ok is True else 'reported-failure' if ok is False else 'unverified-result'
+        counts[state] += 1
+        if len(examples) < 8:
+            examples.append(dict(line=line, state=state))
+    if counts:
+        return dict(rowsByResult=dict(counts), examples=examples, examplesOmitted=sum(counts.values())-len(examples),
+                    scope='Same export writer, retained manual action replies only; no recovery episode, '
+                          'causal attribution, or visible sidebar outcome.')
+    return None
+
+
 def decky_qam_panel_evidence(rows, export_writer):
     counts, writer_counts, examples = collections.Counter(), collections.Counter(), {}
+    writer_field_coverage = collections.Counter()
+    writer_examples, writer_last = {}, {}
+    writer_last_panel = None
+    writer_panel_verification = collections.defaultdict(collections.Counter)
     for line, row in rows:
-        if row.get('event') != 'steam-mode-read' or 'deckyQamPanelState' not in row:
+        if row.get('event') != 'steam-mode-read':
             continue
-        label = row['deckyQamPanelState']
-        qualified = (label in ('unobserved', 'committed', 'native-ready-commit')
-                     and type(row.get('diagnosticSchema')) is int and row['diagnosticSchema'] == 2
+        label = row.get('deckyQamPanelState')
+        live_mode = (type(row.get('diagnosticSchema')) is int and row['diagnosticSchema'] == 2
                      and row.get('modeReadPath') == 'live-path' and row.get('launchMode') == 'bigpicture'
                      and all(row.get(key) is True for key in ('modeKnown', 'modeRunning', 'modeIdentityConfirmed')))
+        pid, birth = row.get('processPid'), row.get('writerProcessCreation100ns')
+        own = (type(pid) is int and 0 < pid < 1 << 32 and isinstance(birth, str)
+                and re.fullmatch(r'[1-9][0-9]{0,19}', birth) and int(birth) < 1 << 64
+                and (str(pid), birth) == export_writer)
+        present = 'deckyQamPanelState' in row
+        qualified = live_mode and label in ('unobserved', 'committed', 'native-ready-commit')
+        if own and live_mode:
+            writer_field_coverage[label if qualified else 'unqualified-field' if present else 'missing-field'] += 1
+        if not present:
+            continue
         kind = label if qualified else 'unqualified'
         counts[kind] += 1
-        pid, birth = row.get('processPid'), row.get('writerProcessCreation100ns')
-        if (qualified and type(pid) is int and 0 < pid < 1 << 32 and isinstance(birth, str)
-                and re.fullmatch(r'[1-9][0-9]{0,19}', birth) and int(birth) < 1 << 64
-                and (str(pid), birth) == export_writer):
+        if qualified and own:
             writer_counts[kind] += 1
+            known, verified = row.get('deckyClientVerifiedKnown'), row.get('deckyClientVerified')
+            if known is True and type(verified) is bool:
+                verification = 'reported-verified' if verified else 'reported-not-verified'
+            elif known is False and 'deckyClientVerified' not in row:
+                verification = 'reported-unknown'
+            elif 'deckyClientVerifiedKnown' in row or 'deckyClientVerified' in row:
+                verification = 'unverified-field'
+            else:
+                verification = 'missing'
+            writer_panel_verification[kind][verification] += 1
+            witness = writer_examples.setdefault(kind, [])
+            if len(witness) < 4:
+                witness.append(line)
+            writer_last[kind] = line
+            writer_last_panel = dict(line=line, panelState=kind, clientVerification=verification)
         lines = examples.setdefault(kind, [])
         if len(lines) < 4:
             lines.append(line)
-    if counts:
+    if counts or writer_field_coverage:
         return dict(counts=dict(counts), exportWriterCounts=dict(writer_counts), exampleLines=examples,
+                    exportWriterExampleLines=writer_examples, exportWriterLastLines=writer_last,
+                    exportWriterLiveBigPicturePanelFieldCoverageV1=dict(writer_field_coverage),
+                    **({'exportWriterLastQualifiedRow': writer_last_panel} if writer_last_panel else {}),
+                    exportWriterPanelClientVerificationCounts={k: dict(v) for k, v in writer_panel_verification.items()},
                     scope='retained live big-picture panel labels in one member occurrence; '
                           'not screen presentation, outage duration, or recovery outcome',
                     missingMeans='no-qualified-observation;not-failed-mount')
@@ -21853,6 +24798,251 @@ def fan_acl_refusal_member_evidence(data, observations, export_writer, name, occ
     return projected
 
 
+def fan_device_gate_refusal_evidence(data, observations, writer, name, occurrence, archive_sha):
+    counts = collections.Counter()
+    witnesses = collections.deque(maxlen=4)
+    for line, row in observations:
+        generation = row.get('generation')
+        if (row.get('event') != FAN_DEVICE_GATE_REFUSAL_EVENT or row.get('caller') != 'fanHost-lifecycle' or
+                row.get('reason') != 'FAN_DEVICE_GATE_DENIED' or not _control_uint(generation)):
+            counts['invalid-receipt'] += 1
+            continue
+        pid, birth = row.get('pid'), row.get('writerProcessCreation100ns')
+        if (not _control_uint(pid, 32) or pid == 0 or not isinstance(birth, str) or
+                re.fullmatch(r'[1-9][0-9]{0,19}', birth) is None or int(birth) >= 1 << 64):
+            counts['row-writer-unresolved'] += 1
+        elif writer is None or writer[1] is None:
+            counts['export-writer-unresolved'] += 1
+        elif (str(pid), birth) != writer:
+            counts['other-writer'] += 1
+        else:
+            counts['export-writer'] += 1
+            witnesses.append(dict(line=line, reportedGeneration=generation))
+    locations = _selected_physical_row_locations(data, witnesses, name, occurrence, archive_sha)
+    for witness in witnesses:
+        if location := locations.get(witness['line']):
+            witness['rawLineLocationV1'] = {**location, 'spanIncludesLf':
+                data[location['byteOffset']+location['byteLength']-1] == 10}
+    return dict(countsByState=dict(counts), exportWriterWitnesses=list(witnesses),
+                exportWriterWitnessesOmitted=counts['export-writer']-len(witnesses),
+                scope='Retained rows in one root low-frequency member; not distinct startup attempts or physical fan outcomes.')
+
+
+def fan_heartbeat_failure_window_evidence(data, observations, writer, name, occurrence, archive_sha, *, observe=None):
+    actions = ('first', 'category-changed', 'continuing', 'renewed', 'scope-changed', 'stopped')
+    categories = ('power-superseded', 'result-unknown', 'busy', 'lease-refused', 'other')
+    scope_fields = ('viewTimeOriginMs', 'windowNumber', 'generation', 'controlScope', 'heartbeatEpoch', 'intentRevision')
+    common_fields = ('event', 'time', 'pid', 'writerProcessCreation100ns')
+    fields = frozenset((*common_fields, *scope_fields, 'action', 'reason', 'failureCount', 'elapsedMs'))
+    counts = collections.Counter()
+    by_action = collections.defaultdict(collections.Counter)
+    examples = collections.defaultdict(lambda: collections.deque(maxlen=2))
+    for line, row in observations:
+        action, category = row.get('action'), row.get('reason')
+        count, elapsed = row.get('failureCount'), row.get('elapsedMs')
+        if (row.get('event') != FAN_HEARTBEAT_FAILURE_WINDOW_EVENT or row.keys() != fields or
+                action not in actions or category not in categories or
+                not all(_control_uint(row.get(key)) for key in (*scope_fields, 'failureCount', 'elapsedMs')) or
+                row['viewTimeOriginMs'] == 0 or row['windowNumber'] == 0 or count == 0 or
+                (action == 'first' and (count != 1 or elapsed != 0)) or
+                (action in ('category-changed', 'continuing') and count < 2) or
+                (action == 'continuing' and elapsed < 60000)):
+            counts['invalid-receipt'] += 1
+            continue
+        pid, birth = row.get('pid'), row.get('writerProcessCreation100ns')
+        if (not _control_uint(pid, 32) or pid == 0 or not isinstance(birth, str) or
+                re.fullmatch(r'[1-9][0-9]{0,19}', birth) is None or int(birth) >= 1 << 64):
+            counts['row-writer-unresolved'] += 1
+            continue
+        relation = ('export-writer-unresolved' if writer is None or writer[1] is None else
+                    'export-writer' if (str(pid), birth) == writer else 'other-writer')
+        counts[relation] += 1
+        by_action[relation][action] += 1
+        if observe is not None and relation == 'export-writer':
+            observe((pid, birth, *(row[key] for key in scope_fields)), action)
+        examples[relation, action].append(dict(line=line, writerPid=pid, writerProcessCreation100ns=birth,
+            **{key: row[key] for key in scope_fields}, action=action, category=category,
+            writerRelation=relation, failureCount=count, elapsedMs=elapsed))
+    witnesses = sorted((row for group in examples.values() for row in group), key=lambda row: row['line'])
+    locations = _selected_physical_row_locations(data, witnesses, name, occurrence, archive_sha)
+    for witness in witnesses:
+        if location := locations.get(witness['line']):
+            witness['rawLineLocationV1'] = {**location, 'spanIncludesLf':
+                data[location['byteOffset']+location['byteLength']-1] == 10}
+    return dict(countsByState=dict(counts), actionsByWriterRelation={k: dict(v) for k, v in by_action.items()},
+                witnesses=witnesses, validWitnessesOmitted=sum(sum(v.values()) for v in by_action.values())-len(witnesses),
+                scope='Retained receipt rows in one root low-frequency member. Cumulative counts are not additive. '
+                      'No completion inferred from missing terminal rows. Renewed is not physical fan recovery.')
+
+
+def fan_keepalive_success_scope_evidence(data, rows, writer, name, occurrence, archive_sha):
+    counts = collections.defaultdict(collections.Counter)
+    examples = {}
+    for line, row in rows:
+        if row.get('event') != 'native-lease-keepalive-success':
+            continue
+        relation = _native_low_writer_bucket(row, writer)
+        fields = ('requestLeaseSequence', 'requestFanPowerGeneration')
+        values = [row.get(key) for key in fields]
+        if all(type(value) is int and 0 < value < 2**64 for value in values):
+            state = 'reported'
+        elif any(key in row and (type(row[key]) is not int or not 0 <= row[key] < 2**64)
+                 for key in fields):
+            state = 'invalid'
+        else:
+            state = 'unreported-or-zero'
+        counts[relation][state] += 1
+        if relation == 'export-writer' and state not in examples:
+            examples[state] = dict(line=line, **(dict(zip(fields, values)) if state == 'reported' else {}))
+    if not counts:
+        return None
+    locations = _selected_physical_row_locations(data, examples.values(), name, occurrence, archive_sha)
+    for example in examples.values():
+        if location := locations.get(example['line']):
+            example['rawLineLocationV1'] = location
+    return dict(countsByWriterRelation={key: dict(value) for key, value in counts.items()},
+                firstExportWriterExampleByState=examples)
+
+
+def fan_keepalive_miss_selection_evidence(data, rows, writer, name, occurrence, archive_sha):
+    selections = ('rejection', 'unclassified', 'first-failure', 'request-scope-changed',
+                  'reported-outcome-changed', 'clock-reset', 'continuing-failure')
+    counts = collections.defaultdict(collections.Counter)
+    examples = {}
+    for line, row in rows:
+        if row.get('event') != 'native-lease-keepalive-miss':
+            continue
+        relation = _native_low_writer_bucket(row, writer)
+        selection = row.get('missLogSelection')
+        rejected = row.get('rejected')
+        if 'missLogSelection' not in row:
+            state = 'unreported'
+        elif selection not in selections or type(rejected) is not bool or rejected != (selection == 'rejection'):
+            state = 'invalid'
+        else:
+            state = selection
+        counts[relation][state] += 1
+        if relation == 'export-writer' and state not in examples:
+            examples[state] = dict(line=line)
+    if not counts:
+        return None
+    locations = _selected_physical_row_locations(data, examples.values(), name, occurrence, archive_sha)
+    for example in examples.values():
+        if location := locations.get(example['line']):
+            example['rawLineLocationV1'] = location
+    return dict(countsByWriterRelation={key: dict(value) for key, value in counts.items()},
+                firstExportWriterExampleByState=examples,
+                scope='Retained Native low-lane miss rows. Suppressed miss observations and request rates are not measured.')
+
+
+def fan_keepalive_selection_summary(archive, field, scope):
+    coverage = archive.get('commonEvidence', {}).get('fanDeviceGateRefusalParseCoverageV1') or {}
+    counts = collections.defaultdict(collections.Counter)
+    examples = {}
+    for member in archive.get('files', ()):
+        evidence = member.get(field)
+        if evidence is None:
+            continue
+        for relation, states in evidence['countsByWriterRelation'].items():
+            counts[relation].update(states)
+        for state, example in evidence['firstExportWriterExampleByState'].items():
+            examples.setdefault(state, example)
+    if not counts:
+        return None
+    complete = (archive.get('memberReadCoverageComplete') is True and archive.get('crcFirstBadEntry') is None
+                and coverage.get('state') == 'retained-members-parsed' and not coverage.get('duplicateRootMembers'))
+    return dict(memberReadCoverageComplete=complete,
+                countsByWriterRelation={key: dict(value) for key, value in counts.items()},
+                firstExportWriterExampleByState=examples,
+                scope=scope)
+
+
+def fan_keepalive_success_scope_summary(archive):
+    return fan_keepalive_selection_summary(archive, 'fanKeepaliveSuccessScopeV1',
+        'Retained Native renewal success rows by writer and request scope. Physical fan recovery remains unknown.')
+
+
+def fan_heartbeat_failure_window_summary(archive):
+    coverage = archive.get('commonEvidence', {}).get('fanDeviceGateRefusalParseCoverageV1')
+    if coverage is None:
+        return None
+    counts = collections.Counter()
+    by_action = collections.defaultdict(collections.Counter)
+    for member in archive.get('files', ()):
+        view = member.get('fanHeartbeatFailureWindowEvidenceV1')
+        if view is None:
+            continue
+        counts.update(view['countsByState'])
+        for relation, actions in view['actionsByWriterRelation'].items():
+            by_action[relation].update(actions)
+    complete = (archive.get('memberReadCoverageComplete') is True and
+                archive.get('crcFirstBadEntry') is None and coverage.get('state') == 'retained-members-parsed' and
+                not coverage.get('duplicateRootMembers'))
+    return dict(state=('retained-coverage-incomplete' if not complete else
+                       'window-rows-observed' if counts else 'no-window-rows-observed'),
+                countsByState=dict(counts), actionsByWriterRelation={k: dict(v) for k, v in by_action.items()},
+                rootParseCoverageV1=coverage, countUnit='retained rows per physical member occurrence',
+                physicalFanRecoveryInferred=False)
+
+
+def steam_shortcut_qam_refusal_summary(archive):
+    coverage = archive.get('commonEvidence', {}).get('nativeLowParseCoverage', {})
+    stages = {}
+    for stage, field in STEAM_SHORTCUT_QAM_REFUSAL_FIELDS:
+        counts, parser_counts = collections.Counter(), collections.Counter()
+        groups, parser_members = [], []
+        group_count = parser_members_omitted = 0
+        for member in archive.get('files', ()):
+            evidence = member.get(field)
+            if evidence is None:
+                continue
+            counts.update(evidence['coverage'])
+            parser_counts.update(evidence.get('parserOutcomeCountsV1', {}))
+            if witnesses := evidence.get('parserOutcomeWitnessesV1'):
+                if len(parser_members) < 4:
+                    parser_members.append(dict(member=member['file'],
+                        archiveEntryOccurrence=member['archiveEntryOccurrence'], **witnesses))
+                else:
+                    parser_members_omitted += 1
+            group_count += len(evidence['groups'])
+            for group in evidence['groups'][:max(0, 4 - len(groups))]:
+                groups.append(dict(group, member=member['file'],
+                                   archiveEntryOccurrence=member['archiveEntryOccurrence']))
+        if counts:
+            stages[stage] = dict(countsByState=dict(counts), parserOutcomeCountsV1=dict(parser_counts),
+                                 groups=groups, groupsOmitted=group_count-len(groups))
+            if parser_members:
+                stages[stage]['parserOutcomeWitnessesV1'] = dict(
+                    members=parser_members, membersOmitted=parser_members_omitted)
+    if not stages:
+        return None
+    complete = archive.get('memberReadCoverageComplete') is True and archive.get('crcFirstBadEntry') is None
+    return dict(stages=stages, memberReadCoverageComplete=complete, rootParseCoverageV1=coverage,
+                state=('member-read-coverage-incomplete' if not complete else
+                       'root-parse-coverage-incomplete' if coverage.get('state') != 'retained-members-parsed'
+                       or coverage.get('duplicateRootMembers') else 'retained-refusal-rows-reviewed'),
+                countUnit='retained receipt rows per physical member occurrence', physicalPressesInferred=False)
+
+
+def fan_device_gate_refusal_summary(archive):
+    coverage = archive.get('commonEvidence', {}).get('fanDeviceGateRefusalParseCoverageV1')
+    if not coverage or not coverage['listedMembers']:
+        return None
+    members = [member for member in archive.get('files', ()) if member.get('containerOnly') is False and
+               FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(member['file'])]
+    counts = collections.Counter()
+    for member in members:
+        counts.update(member.get('fanDeviceGateRefusalEvidenceV1', {}).get('countsByState', {}))
+    complete = archive.get('memberReadCoverageComplete') is True
+    parse_complete = coverage['state'] == 'retained-members-parsed' and not coverage.get('duplicateRootMembers')
+    return dict(rootMembersRead=len(members), countsByState=dict(counts), memberReadCoverageComplete=complete,
+                rootParseCoverageV1=coverage,
+                state=('member-read-coverage-incomplete' if not complete else
+                       'root-parse-coverage-incomplete' if not parse_complete else
+                       'retained-gate-refusal-rows' if counts else 'no-retained-gate-refusal-rows'),
+                scope='Retained low-lane rows only; no absence, distinct attempt, actual fan outcome or root cause proof.')
+
+
 def fan_wake_curve_receipt_evidence(observations):
     labels = ('transported', 'compat-route-callback-returned-no-scope', 'not-observed')
     counts = dict.fromkeys((*labels, 'missing', 'unrecognized', 'invalid-receipt'), 0)
@@ -21962,22 +25152,56 @@ class UiActionLinkEvidence:
 
     def window_action_evidence(self):
         states = collections.defaultdict(collections.Counter)
+        navigation_completions = collections.Counter()
+        navigation_order_unqualified = collections.Counter()
+        resident_navigation_pairs = collections.defaultdict(collections.Counter)
+        navigation_examples = []
+        required_navigation_stages = ('native-before-send', 'nav-start', 'nav-done')
         for key, item in self.window_actions.items():
             stages = item['stages']
             native = stages.get('native-before-send', 0)
             if not item['agrees'] or any(count > 1 for count in stages.values()):
                 states[item['action']]['ambiguous'] += 1
+                continue
             elif key in self.undated_window_action_keys:
                 states[item['action']]['same-key-time-unqualified'] += 1
+                continue
             elif self.undated_window_action_overflow:
                 states[item['action']]['undated-key-index-limited'] += 1
+                continue
             elif native == 1:
                 states[item['action']]['matched-reported-stages' if len(stages) > 1 else 'native-only'] += 1
             else:
                 states[item['action']]['frontend-only'] += 1
+            if (item['action'] not in ('page-prev', 'page-next') or
+                    not {'nav-start', 'nav-done'} <= stages.keys() or
+                    stages.keys() & {'nav-not-started', 'nav-rejected', 'nav-fail',
+                                     'entry-drop', 'exec-drop', 'exec-dedup'}):
+                continue
+            start = item['lines']['nav-start']
+            done = item['lines']['nav-done']
+            if start[:2] != done[:2] or start[2] >= done[2]:
+                if native == 1:
+                    navigation_order_unqualified[item['action']] += 1
+                continue
+            if canonical_log_name(start[0]) == 'frontend-trace.log':
+                resident_navigation_pairs[item['action']][
+                    'with-native-before-send' if native else 'without-native-before-send'] += 1
+            if native == 1:
+                navigation_completions[item['action']] += 1
+                if len(navigation_examples) < self.MAX_EXAMPLES:
+                    navigation_examples.append(dict(action=item['action'], session=key[2], sequence=key[3],
+                        stageLines={stage: dict(zip(('member', 'archiveEntryOccurrence', 'line'), item['lines'][stage]))
+                                    for stage in required_navigation_stages}))
         return dict(validLinkRowsByLane={lane: {relation: dict(counts) for relation, counts in relations.items()}
                                         for lane, relations in self.window_action_rows.items()},
                     indexedKeysByAction={action: dict(counts) for action, counts in states.items()},
+                    residentFrontendPageNavigationPairsByActionV1={
+                        action: dict(counts) for action, counts in resident_navigation_pairs.items()},
+                    indexedPageNavigationCompletionsByActionV1=dict(navigation_completions),
+                    indexedPageNavigationOrderUnqualifiedByActionV1=dict(navigation_order_unqualified),
+                    pageNavigationCompletionExamplesV1=navigation_examples,
+                    pageNavigationCompletionExamplesOmittedV1=sum(navigation_completions.values())-len(navigation_examples),
                     maxKeys=self.MAX_KEYS, rowsBeyondKeyLimit=self.window_action_overflow,
                     undatedRowsBeyondKeyLimit=self.undated_window_action_overflow,
                     missingStageIsUnknown=True, provesActionDelivery=False,
@@ -25185,7 +28409,7 @@ def malformed_row_at_lf(data, offset, kinds):
 def tail_separator_offset_evidence(receipt, member_names, names, warnings, *,
                                    accepted_state='reported-stream-accepted', counter_limit=(1 << 64)-1,
                                    malformed_kinds=('invalid-json-row', 'invalid-utf8-row', 'invalid-json-evidence'),
-                                   read_member=None):
+                                   read_member=None, unread_members=()):
     view = dict(state='invalid-fields', accepted=None, last=None, offsetMatches=[],
                 scope='retained-malformed-lines-at-reported-lf-offset;not-file-identity-or-causation',
                 fileIdentityProven=False)
@@ -25208,7 +28432,23 @@ def tail_separator_offset_evidence(receipt, member_names, names, warnings, *,
     counts = collections.Counter(name for name in names if name in member_name_set)
     member_counts = {name: counts[name] for name in member_names}
     comparable = {name for name, count in member_counts.items() if count == 1}
+    unresolved_offsets = {name for name, count in member_counts.items() if count > 1}
+    unresolved_offsets.update(comparable.intersection(unread_members))
     view['candidateMemberOccurrences'] = member_counts
+    # Keep only the small suffix verdict when a direct offset check already
+    # needs the same member. Both checks must describe the same read.
+    suffix_checks = {}
+    def suffix_at_lf(data, witness):
+        if offset >= len(data) or data[offset] != 10:
+            return 'lf-offset-not-confirmed', None
+        suffix = data[offset - witness['length']:offset]
+        state = 'matches' if hashlib.sha256(suffix).hexdigest() == witness['sha256'] else 'differs'
+        return state, data.count(b'\n', 0, offset) + 1
+
+    witness = last.get('precedingBytes')
+    valid = (isinstance(witness, dict) and set(witness) == {'length', 'sha256'} and
+             type(witness['length']) is int and witness['length'] == min(offset, 256) and
+             isinstance(witness['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', witness['sha256']))
     omitted = 0
     for warning in warnings:
         name = warning['file']
@@ -25224,11 +28464,19 @@ def tail_separator_offset_evidence(receipt, member_names, names, warnings, *,
                 view['offsetMatches'].append(dict(file=name, archiveEntryOccurrence=0,
                     line=row['line'], rawLineSha256=row['rawLineSha256']))
                 matched = True
+        if unlisted and not matched and read_member is None:
+            unresolved_offsets.add(name)
         if unlisted and not matched and read_member is not None:
             check = dict(file=name, state='no-eligible-malformed-row-at-offset')
             try:
-                row = malformed_row_at_lf(read_member(name), offset, malformed_kinds)
+                data = read_member(name)
+                row = malformed_row_at_lf(data, offset, malformed_kinds)
+                if valid:
+                    suffix_checks[name] = suffix_at_lf(data, witness)
+                del data
             except ZIP_READ_ERRORS as exc:
+                unresolved_offsets.add(name)
+                suffix_checks[name] = ('member-reread-failed', None)
                 check.update(state='member-reread-failed', errorType=type(exc).__name__)
             else:
                 if row is not None:
@@ -25238,10 +28486,6 @@ def tail_separator_offset_evidence(receipt, member_names, names, warnings, *,
             view.setdefault('directOffsetChecks', []).append(check)
     matches = len(view['offsetMatches'])
     if 'precedingBytes' in last:
-        witness = last['precedingBytes']
-        valid = (isinstance(witness, dict) and set(witness) == {'length', 'sha256'} and
-                 type(witness['length']) is int and witness['length'] == min(offset, 256) and
-                 isinstance(witness['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', witness['sha256']))
         compared = []
         excluded = sum(count > 1 for count in member_counts.values())
         comparison = view['precedingBytesComparison'] = dict(
@@ -25254,18 +28498,13 @@ def tail_separator_offset_evidence(receipt, member_names, names, warnings, *,
                     continue
                 state = 'member-not-reread'
                 line = None
-                if read_member is not None:
+                if name in suffix_checks:
+                    state, line = suffix_checks[name]
+                elif read_member is not None:
                     try:
-                        data = read_member(name)
+                        state, line = suffix_at_lf(read_member(name), witness)
                     except ZIP_READ_ERRORS:
                         state = 'member-reread-failed'
-                    else:
-                        if offset >= len(data) or data[offset] != 10:
-                            state = 'lf-offset-not-confirmed'
-                        else:
-                            suffix = data[offset - witness['length']:offset]
-                            state = 'matches' if hashlib.sha256(suffix).hexdigest() == witness['sha256'] else 'differs'
-                            line = data.count(b'\n', 0, offset) + 1
                 compared.append(dict(file=name, archiveEntryOccurrence=0, line=line, state=state))
             states = collections.Counter(item['state'] for item in compared)
             unresolved = excluded + states['member-not-reread'] + states['member-reread-failed']
@@ -25275,7 +28514,9 @@ def tail_separator_offset_evidence(receipt, member_names, names, warnings, *,
                             'comparison-incomplete' if unresolved else
                             'one-candidate-match' if matched else
                             'no-unique-candidate-member' if not compared else 'no-candidate-match'))
+    view['unresolvedOffsetMemberNames'] = len(unresolved_offsets)
     view['offsetMatchState'] = ('multiple-candidate-matches' if matches > 1 else
+                                'comparison-incomplete' if comparable and unresolved_offsets else
                                 'one-candidate-match' if matches else
                                 'no-unique-candidate-member' if not comparable else
                                 'no-match-in-inspected-evidence')
@@ -25399,11 +28640,15 @@ def frontend_detail_capture_evidence(fields, manifest_selection, availability, a
     counter_state = ('receipt-unavailable' if availability_selection['status'] != 'selected' else
                      'reported' if valid else 'invalid' if 'frontendTraceDetailSuppressed' in availability else 'missing')
     return dict(manifestSelection=manifest_selection['status'], gateState=gate, gateFieldStates=states,
+                gateSource='domainLogs.virtual', gateBothFieldsAgree=all(
+                    state in ('on', 'off') for state in states.values()) and len(values) == 1,
+                relevantSampleCoverageProven=False,
                 availabilitySelection=availability_selection['status'],
                 suppressionCounterState=counter_state, suppressedRows=counter if counter_state == 'reported' else None,
                 retainedDetailCoverageState=detail_coverage['state'],
-                scope='manifest gate at export and separately sampled cumulative suppression counter;'
-                      'not gate history, per-row attribution, or reason for missing members')
+                scope='Two manifest fields observe the same Native gate at export, separate from the cumulative '
+                      'suppression counter. Neither establishes gate history, consumer capture, delivery, '
+                      'per-row attribution, or the reason for missing members.')
 
 
 def native_parse_coverage(names, files, *, detail=False, event_keys=None):
@@ -25529,6 +28774,42 @@ def monitor_pre_summary_append_evidence(raw, target):
             'scope': 'last successful append observed at early flush; not durability or retained membership'}
 
 
+def monitor_linked_fps_context(row):
+    if row.get('evidenceScope') != 'existing-uniform-cache-not-new-measurements':
+        return None
+    snapshot = row['snapshot']
+    payload = snapshot.get('fps')
+    if not isinstance(payload, str) or not payload or len(payload) > 12 * 1024:
+        return None
+    try:
+        fps = evidence_json_loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(fps, dict):
+        return None
+    result = {}
+    sources = {'fps': ('rtss', 'hwinfo-presented', 'hwinfo-displayed', 'hwinfo-lossless-presented'),
+               'fps1': ('hwinfo-presented-1percent-low',)}
+    for channel, known_sources in sources.items():
+        source = fps.get(channel + 'Source')
+        observed, valid_until = (fps.get(channel + key) for key in ('ObservedAt', 'ValidUntil'))
+        collected = snapshot['collectedAt']
+        validity = 'unverified'
+        if type(observed) is int and type(valid_until) is int and 0 < observed < valid_until < 2**63:
+            validity = ('observation-after-snapshot' if observed > collected else
+                        'expired-at-snapshot' if valid_until <= collected else 'within-reported-window')
+        value = fps.get(channel)
+        value_state = 'not-reported' if channel not in fps else 'unverified'
+        if type(value) in (int, float):
+            if value == -1:
+                value_state = 'unavailable-sentinel'
+            elif 0 <= value <= 1000000:
+                value_state = 'reported-numeric'
+        result[channel] = dict(source=source if source in known_sources else None,
+                               reportedWindowState=validity, reportedValueState=value_state)
+    return result
+
+
 class MonitorSampleLink:
     def __init__(self, archive, selections):
         infos = archive.infolist()
@@ -25536,6 +28817,8 @@ class MonitorSampleLink:
         self.read = self.uninterpreted = self.invalid_keys = self.count = 0
         self.missing_lane = self.invalid_lane = 0
         self.examples = []
+        self.fps_context = None
+        self.fps_payload_bytes = None
         self.append_count = 0
         self.append_examples = []
         self.neighbors = {}
@@ -25602,6 +28885,21 @@ class MonitorSampleLink:
                     self.invalid_keys += 1
             elif key == self.target:
                 self.count += 1
+                if self.count == 1:
+                    self.fps_context = monitor_linked_fps_context(row)
+                    if row.get('evidenceScope') == 'existing-uniform-cache-not-new-measurements':
+                        payload = snapshot.get('fps')
+                        if isinstance(payload, str):
+                            try:
+                                self.fps_payload_bytes = (len(payload.encode('utf-8')), 'retained-utf8-payload')
+                            except UnicodeEncodeError:
+                                pass
+                        elif 'fps' in snapshot and payload is None:
+                            self.fps_payload_bytes = (0, 'explicit-null')
+                        elif ('fps' not in snapshot and snapshot.get('rawPayloadOmitted') is True and
+                              snapshot.get('omissionReason') == 'raw-snapshot-byte-limit' and
+                              _control_uint(snapshot.get('fpsBytes'))):
+                            self.fps_payload_bytes = (snapshot['fpsBytes'], 'reported-omitted-payload-size')
                 if len(self.examples) + len(matches) < 8:
                     matches[line] = row
             elif self.target is not None and key[:3] == self.target[:3]:
@@ -25633,6 +28931,11 @@ class MonitorSampleLink:
                 pid = row.get('writerPid')
                 if type(pid) is int and 0 < pid < 2**32:
                     example['reportedWriterPid'] = pid
+                birth = row.get('writerProcessCreation100ns')
+                if isinstance(birth, str) and re.fullmatch(r'[1-9][0-9]{0,19}', birth) and int(birth) < 2**64:
+                    example['reportedWriterCreation100ns'] = birth
+                elif birth is not None:
+                    example['writerCreationInvalid'] = True
                 top = row['snapshot'].get('top')
                 if isinstance(top, str) and len(top) <= 12 * 1024:
                     try:
@@ -25662,7 +28965,7 @@ class MonitorSampleLink:
                 'observedMatches': self.append_count, 'examples': self.append_examples,
                 'examplesOmitted': self.append_count - len(self.append_examples)}
 
-    def result(self, summary, selection):
+    def result(self, summary, selection, export_writer=None):
         coverage = {'declaredMembers': self.declared, 'readMembers': self.read,
                     'uninterpretedPhysicalLines': self.uninterpreted, 'invalidSnapshotKeys': self.invalid_keys,
                     'missingSnapshotLaneMarkers': self.missing_lane, 'invalidSnapshotLaneMarkers': self.invalid_lane}
@@ -25678,6 +28981,41 @@ class MonitorSampleLink:
             return dict(result, state='summary-key-not-verified', retainedReadCoverageComplete=False)
         state = ('multiple-matches' if self.count > 1 else 'coverage-incomplete' if not complete else
                  'unique-match' if self.count else 'no-match')
+        if state == 'unique-match':
+            pid = self.examples[0].get('reportedWriterPid') if self.examples else None
+            relation = ('export-writer-unqualified' if export_writer is None else 'detail-pid-unreported' if pid is None
+                        else 'same-reported-pid' if str(pid) == export_writer[0] else 'reported-pid-conflict')
+            result['detailWriterPidRelationV1'] = relation
+            birth_relation = None
+            if relation == 'same-reported-pid':
+                example = self.examples[0]
+                birth = example.get('reportedWriterCreation100ns')
+                birth_relation = ('invalid' if example.get('writerCreationInvalid') else
+                                  'not-reported' if birth is None else
+                                  'same-reported-birth' if birth == export_writer[1] else 'reported-birth-conflict')
+                result['detailWriterBirthRelationV1'] = birth_relation
+                # Mirrors nativeMonitorSessionId; the 53-bit label is not a birth receipt.
+                mixed_pid = pid * 0x9E3779B97F4A7C15
+                mask = 0x1FFFFFFFFFFFFF
+                expected = ((int(export_writer[1]) ^ mixed_pid) & mask) or 1
+                fallback = (mixed_pid & mask) or 1
+                result['detailSessionDerivationV1'] = (
+                    'consistent-with-export-writer-formula' if target[0] == expected else
+                    'consistent-with-zero-birth-fallback' if target[0] == fallback else
+                    'does-not-match-current-writer-formula')
+            if relation != 'reported-pid-conflict' and birth_relation not in ('reported-birth-conflict', 'invalid'):
+                conflict = False
+                if (self.fps_payload_bytes is not None and monitor_fps_export_evidence(summary)['state']
+                        in ('payload-present', 'payload-absent')):
+                    size = summary['snapshot']['fpsBytes']
+                    detail_size, detail_source = self.fps_payload_bytes
+                    conflict = size != detail_size
+                    result['fpsPayloadByteComparisonV1'] = dict(
+                        state='byte-count-conflict' if conflict else 'byte-count-agrees',
+                        summaryBytes=size, detailBytes=detail_size, detailByteSource=detail_source)
+                if not conflict and self.fps_context is not None:
+                    result['linkedFpsCacheContextV1'] = dict(self.fps_context,
+                        scope='No known writer or payload size conflict for the exact sample key; not live FPS or HUD proof.')
         if not self.count and (self.neighbors or self.order_conflicts):
             result['sameKeyStreamContext'] = {
                 'nearestRetainedBySequence': {direction: witness for direction, (_, witness) in self.neighbors.items()},
@@ -25718,6 +29056,205 @@ def monitor_temperature_candidate_coverage(data, rows):
     return None
 
 
+HUD_CLOSE_TRIGGERS = ('opening-timeout', 'request-expired', 'frame-rejected', 'frame-unconfirmed',
+                      'visibility-repair', 'carrier-unavailable', 'carrier-expired', 'output-switch',
+                      'create-failed', 'owner-disposed', 'unadopted-create')
+
+
+class InputRecoveryCommits:
+    """Inspect software input settlements. A resume notification does not identify a commit."""
+    def __init__(self, writer, native_low_names):
+        self.writer = writer
+        self.names = native_low_names
+        self.counts = collections.Counter()
+        self.commits = {}
+
+    def observe(self, name, rows, data, sha):
+        if self.writer is None or self.names[name] != 1:
+            return
+        examples = []
+        flags = ('retainedWriter', 'inputReady', 'rawRegistrationSucceeded')
+        for line, row in rows:
+            event = row.get('event')
+            if event not in ('power-resume-notification', 'power-input-recovery-settled'):
+                continue
+            if _native_low_writer_bucket(row, self.writer) != 'export-writer':
+                continue
+            if event == 'power-resume-notification':
+                self.counts['notificationRows'] += 1
+                continue
+            self.counts['settledRows'] += 1
+            if (row.get('clock') != 'windows-boot-tick-ms' or
+                    not all(_control_uint(row.get(k)) for k in ('generation', 'powerGeneration',
+                                                                'suspendSerial', 'resumeCommitTickMs')) or
+                    not row['generation'] or not row['resumeCommitTickMs'] or
+                    not all(type(row.get(k)) is bool for k in flags) or
+                    row.get('physicalReportRecoveryProven') is not False or
+                    row.get('gameInputRecoveryProven') is not False):
+                self.counts['invalidRows'] += 1
+                continue
+            if row['generation'] != row['powerGeneration']:
+                self.counts['generationMismatchRows'] += 1
+                continue
+            key = row['generation'], row['suspendSerial'], row['resumeCommitTickMs']
+            group = self.commits.get(key)
+            if group is None:
+                if len(self.commits) >= 64:
+                    self.counts['rowsOverGroupLimit'] += 1
+                    continue
+                group = dict(generation=key[0], suspendSerial=key[1], resumeCommitTickMs=key[2],
+                             rows=0, state='reported')
+                self.commits[key] = group
+            group['rows'] += 1
+            field = 'example'
+            if group['rows'] > 1:
+                if 'conflict' in group or all(row[k] == group['example'][k] for k in flags):
+                    continue
+                field = 'conflict'
+                group['state'] = 'conflicting-outcomes'
+            sample = dict(member=name, line=line, **{k: row[k] for k in flags})
+            if admission_local_stamp(row.get('time')) is not None:
+                sample['timeLocal'] = row['time']
+            group[field] = sample
+            examples.append(sample)
+        if examples:
+            locations = _selected_physical_row_locations(data, examples, name, 0, sha)
+            for sample in examples:
+                if sample['line'] in locations:
+                    sample['rawLineLocationV1'] = locations[sample['line']]
+                else:
+                    self.counts['missingLocators'] += 1
+
+    def summary(self, coverage):
+        if not self.counts:
+            return None
+        return dict(reportedWriter=_native_low_reported_writer(self.writer),
+                    laneCoverage='duplicate-root-members' if coverage.get('duplicateRootMembers') else coverage['state'],
+                    **{k: self.counts[k] for k in ('notificationRows', 'settledRows', 'invalidRows',
+                                                  'generationMismatchRows', 'rowsOverGroupLimit', 'missingLocators')},
+                    distinctCommitKeys=len(self.commits), commits=[self.commits[k] for k in sorted(self.commits)],
+                    physicalRecoveryProven=False, gameInputRecoveryProven=False,
+                    scope='Indexed Native input commit stamps in unique retained resident members. '
+                          'Notifications are independent rows. Neither count measures actual sleep or wake cycles.')
+
+
+class DesktopHudReceipts:
+    """Keep the Native HUD lifecycle separate from gamepad status and FPS cache observations."""
+    def __init__(self, writer, names):
+        self.writer = writer
+        self.occurrences = collections.Counter(names)
+        self.groups = {}
+        self.rejected = collections.Counter()
+
+    def observe(self, name, rows, data, sha, low):
+        if self.writer is None or self.occurrences[name] != 1:
+            return
+        witnesses = []
+        for line, row in rows:
+            if row.get('event') != 'desktop-hud-event' or _native_low_writer_bucket(row, self.writer) != 'export-writer':
+                continue
+            event = row.get('hudEvent')
+            if event not in ('desktopHud.ready', 'desktopHud.prepared', 'desktopHud.visibility',
+                             'desktopHud.closed', 'desktopHud.painted'):
+                continue
+            stage = event.partition('.')[2]
+            if (stage == 'painted') == low:
+                self.rejected['wrongLaneRows'] += 1
+                continue
+            hud, power = row.get('hud'), row.get('powerGeneration')
+            if (not isinstance(hud, dict) or not _control_uint(power) or not power or
+                    not all(_control_uint(hud.get(k)) for k in ('id', 'seq', 'visibilityRevision')) or not hud['id'] or
+                    not all(type(hud.get(k)) is bool for k in ('ready', 'armed', 'visible')) or
+                    (stage == 'ready' and not hud['ready']) or
+                    (stage == 'painted' and (not hud['visible'] or not hud['seq']))):
+                self.rejected['invalidRows'] += 1
+                continue
+            key = power, hud['id']
+            if key not in self.groups:
+                if len(self.groups) >= 64:
+                    self.rejected['rowsOverGroupLimit'] += 1
+                    continue
+                self.groups[key] = dict(powerGeneration=power, hudId=hud['id'], rowsByStage={}, examples={})
+            group = self.groups[key]
+            counts = group['rowsByStage']
+            counts[stage] = counts.get(stage, 0) + 1
+            trigger = None
+            if stage == 'closed' and hud.get('reason') == 'explicit-close':
+                trigger = hud.get('closeTriggerV1')
+                if trigger not in HUD_CLOSE_TRIGGERS:
+                    trigger = 'unverified' if 'closeTriggerV1' in hud else 'not-reported'
+                triggers = group.setdefault('reportedCloseTriggersV1', {})
+                triggers[trigger] = triggers.get(trigger, 0) + 1
+            elif 'closeTriggerV1' in hud:
+                self.rejected['unexpectedCloseTriggerRows'] += 1
+            if stage in group['examples']:
+                continue
+            sample = dict(line=line, member=name, lane='resident' if low else 'detail',
+                          ready=hud['ready'], armed=hud['armed'], visible=hud['visible'],
+                          seq=hud['seq'], visibilityRevision=hud['visibilityRevision'])
+            if admission_local_stamp(row.get('time')) is not None:
+                sample['timeLocal'] = row['time']
+            if trigger is not None:
+                sample['reportedCloseTriggerV1'] = trigger
+            if hud.get('reason') in ('renderer-ready', 'waiting-game', 'waiting-game-focus',
+                                     'active', 'renderer-close', 'explicit-close'):
+                sample['reason'] = hud['reason']
+            group['examples'][stage] = sample
+            witnesses.append(sample)
+        if witnesses:
+            locations = _selected_physical_row_locations(data, witnesses, name, 0, sha)
+            for sample in witnesses:
+                if sample['line'] in locations:
+                    sample['rawLineLocationV1'] = locations[sample['line']]
+                else:
+                    self.rejected['missingLocators'] += 1
+
+    def summary(self, common):
+        if not self.groups and not self.rejected:
+            return None
+        coverage = {}
+        for lane, key in (('resident', 'nativeLowParseCoverage'), ('detail', 'nativeDetailParseCoverage')):
+            info = common[key]
+            coverage[lane] = 'duplicate-root-members' if info.get('duplicateRootMembers') else info['state']
+        return dict(reportedWriter=_native_low_reported_writer(self.writer), groups=list(self.groups.values()),
+                    laneCoverage=coverage, screenVisibilityProven=False,
+                    **{k: self.rejected[k] for k in ('invalidRows', 'wrongLaneRows', 'rowsOverGroupLimit',
+                                                    'missingLocators', 'unexpectedCloseTriggerRows')},
+                    scope='Retained Native HUD reports by power and HUD ID. Examples are not chronological; '
+                          'explicit close triggers are caller labels, not verified causes. '
+                          'painted is a detail-lane layout receipt, not proof of visible output or continuous capture.')
+
+
+def monitor_gamepad_display_evidence(members, writer, native_low_names):
+    if writer is None:
+        return None
+    stages = ('admitted', 'first-frame', 'composition-fallback', 'layout-failed',
+              'submit-failed', 'show-failed', 'desktop-retry', 'withdrawn')
+    counts, examples = collections.Counter(), []
+    for name, rows, metadata in members:
+        if metadata.get('containerOnly') is not False or native_low_names[name] != 1:
+            continue
+        for line, row in rows:
+            if row.get('event') != 'monitor-gamepad-display' or _native_low_writer_bucket(row, writer) != 'export-writer':
+                continue
+            stage, carrier, scope = (row.get(key) for key in ('stage', 'carrier', 'scope'))
+            if (stage not in stages or carrier not in ('composition', 'layered') or
+                    not isinstance(scope, list) or len(scope) != 3 or
+                    not all(_control_uint(value) for value in scope) or scope[0] == 0):
+                continue
+            counts[stage] += 1
+            if len(examples) < 16:
+                time = row.get('time')
+                examples.append(dict(file=name, line=line, archiveEntryOccurrence=metadata['archiveEntryOccurrence'],
+                    stage=stage, carrier=carrier, scope=scope,
+                    time=time if admission_local_stamp(time) is not None else None))
+    if counts:
+        return dict(scope='retained native display receipts only; no continuous visibility or input proof',
+                    reportedWriter=_native_low_reported_writer(writer), countsByStage=dict(counts),
+                    observations=examples, omittedObservations=sum(counts.values()) - len(examples))
+    return None
+
+
 def monitor_gamepad_status_preferences(summary, selection):
     if (selection['status'] != 'selected' or not isinstance(summary, dict) or
             type(summary.get('schemaVersion')) is not int or summary['schemaVersion'] != 2 or
@@ -25750,6 +29287,29 @@ def monitor_gamepad_status_preferences(summary, selection):
     if isinstance(ymcc, dict) and type(ymcc.get('dragLocked')) is bool:
         result['dragLocked'] = ymcc['dragLocked']
     return dict(result, scope='saved preferences only; no live overlay proof')
+
+
+def monitor_fps_export_evidence(summary):
+    result = dict(state='unverified-summary', scope='Export-time cache only; no FPS source, live reading or rendered HUD proof.')
+    if (type(summary.get('schemaVersion')) is not int or summary['schemaVersion'] != 2 or
+            summary.get('evidenceScope') != 'bounded-export-metadata-only-raw-snapshots-in-detailed-log' or
+            any(summary.get(key) is not False for key in ('hardwareProbes', 'newCollectionDemand',
+                                                          'historicalSamplesIncluded', 'rawSnapshotIncluded'))):
+        return result
+    snapshot = summary.get('snapshot')
+    if not isinstance(snapshot, dict):
+        return result
+    present, size = snapshot.get('fpsPresent'), snapshot.get('fpsBytes')
+    if type(present) is bool and type(size) is int and size >= 0:
+        result['state'] = ('payload-present' if present else 'payload-absent') if present == (size > 0) else 'presence-byte-conflict'
+    else:
+        result['state'] = 'presence-unverified'
+    if type(snapshot.get('fpsActive')) is bool:
+        result['reportedFpsActive'] = snapshot['fpsActive']
+    age = summary.get('cacheAgeMs')
+    if type(age) is int and age >= 0:
+        result['reportedCacheAgeMs'] = age
+    return result
 
 
 def monitor_temperature_export_evidence(summary, selection):
@@ -25854,26 +29414,62 @@ def native_detail_resident_finding_rules():
     )
 
 
+def observe_admission_member(admission_evidence, data, rows, low, export_writer, name, occurrence, archive_sha):
+    pending_admission = []
+    for line, row in rows:
+        if row.get('event') in ADMISSION_CANDIDATES:
+            admission_row = row
+            if row.get('event') in LEASE_EVENTS:
+                expanded, scope_state = restore_foreground_static_scopes(row)
+                proof = foreground_proof_limits(row)
+                if scope_state in (None, 'reported-defaults') and (
+                        proof is None or proof['state'] == 'reported-defaults'):
+                    admission_row = {**expanded, **proof['restored']} if proof else expanded
+                else:
+                    admission_row = {**row, 'verificationScope': None}
+            selected = admission_evidence.select(admission_row, low=low,
+                writer_relation=_native_low_writer_bucket(row, export_writer))
+            if selected is not None:
+                pending_admission.append((line, selected))
+    if pending_admission:
+        locators = _selected_physical_row_locations(data,
+            [{'line': line} for line, _ in pending_admission], name, occurrence, archive_sha)
+        for line, selected in pending_admission:
+            loc = locators.get(line)
+            if loc and data[loc['byteOffset']+loc['byteLength']-1] == 10:
+                selected[2] = {**loc, 'spanIncludesLf': True}
+
+
 def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foreground_helpers=None,
               tdp_detail_prefixes=False, admission_action_window=None, lighting_action_window=None,
-              admission_operator_clock=(), fan_initialization_window_ms=None, fan_initialization_expected_mvid=None):
+              admission_operator_clock=(), fan_initialization_window_ms=None, fan_initialization_expected_mvid=None,
+              expand_return_edges=False):
     ui_action_links = UiActionLinkEvidence()
     foreground_attempt_volume = ForegroundRefreshAttemptVolume()
+    fan_repeat_rotation = FanHostRepeatAcrossRotation()
     native_low_event_keys = collections.Counter()
     registered_events = frozenset(policy['baseEvents'])
     result = {'zipPath': str(path),
+              'steamShortcutQamRefusalReplayVersion': 1,
+              'fanHeartbeatFailureWindowReplayVersion': 1,
+              'fanKeepaliveSuccessScopeReplayVersion': 1,
+              'nativeSourceDiscoveryReplayVersion': 1,
               'crcFirstBadEntry': None, 'manifest': {}, 'files': [], 'violations': [],
               'eventVolumeCandidates': [], 'transactionSummaries': [], 'nativeProcessCostSummaries': [], 'coverageWarnings': [], 'excludedExternalFiles': [],
               'memberReadFailures': [], 'memberReadCoverageComplete': True}
     with path.open('rb') as stream, ExitStack() as stack:
         initial_stat = os.fstat(stream.fileno())
+        archive = stack.enter_context(zipfile.ZipFile(stream))
+        stream.seek(0)
         archive_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
         result['zipSha256'] = archive_hash
-        archive = stack.enter_context(zipfile.ZipFile(stream))
         index_export_terminals = cross_archive_exports is not None and cross_archive_exports.begin_archive(archive_hash)
         index_foreground_helpers = (cross_archive_foreground_helpers is not None and
                                     cross_archive_foreground_helpers.begin_archive(archive_hash))
         names = archive.namelist()
+        capture_previous_count = names.count('input-capture.jsonl.prev')
+        capture_previous = dict(state='missing' if not capture_previous_count else
+                                'duplicate-member' if capture_previous_count>1 else 'read-unavailable')
         windows_power_receipt_count = sum(WINDOWS_POWER_RECEIPT_MEMBER.fullmatch(name) is not None for name in names)
         windows_power_receipt = None
         steam_mirrors = SteamTailMirrorAudit(archive.infolist())
@@ -25882,6 +29478,9 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         reserved = (AUDIT_MANIFEST_NAME,) + metadata_names
         occurrences = collections.Counter(name for name in names if name in reserved)
         gyro_member_counts = collections.Counter(name for name in names if GYRO_LANE_ROOT_MEMBER.fullmatch(name))
+        virtual_lane_counts = collections.Counter(name for name in names if VIRTUAL_LANE_ROOT_MEMBER.fullmatch(name))
+        if virtual_lane_counts:
+            result['virtualSampleWriterRelationVersion'] = 1
         virtual_member_counts = collections.Counter(name for name in names if name in (VIRTUAL_JOURNAL, VIRTUAL_SESSION))
         virtual_journal_member = virtual_session_member = None
         selections = {name: {'file': name, 'archiveEntries': occurrences[name],
@@ -25937,22 +29536,41 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         manifest_mode = ordinary_export_manifest_mode(fields, state)
         result['manifest'] = {key: fields.get(key) for key in AUDIT_MANIFEST_FIELDS}
         result['manifest']['logExportMode'] = manifest_mode['reportedMode']
+        gyro_gate = fields.get('domainLogsGyro')
+        result['gyroLogGateAtExport'] = dict(
+            state=('ambiguous' if 'domainLogsGyro' in duplicates else
+                   'manifest-unavailable' if manifest_data is None else
+                   'missing' if gyro_gate is None else
+                   {'1':'reported-on','0':'reported-off'}.get(gyro_gate,'invalid')),
+            source='domainLogsGyro',
+            scope='Export-time gyro logging gate only; not sensor activity, gate history or sample coverage.')
         current_pid = fields.get('processId')
         manifest_operation = manifest_export_operation(pairs, current_pid, state['status'])
         result['manifestExportOperation'] = manifest_operation
         export_writer = manifest_operation_writer(manifest_operation)
+        desktop_hud = DesktopHudReceipts(export_writer, names)
+        fan_boundary_context = FanHostBoundaryPidContext(export_writer, archive_hash)
+        fan_boundary_members = []
         mouse_mode_return_links = MouseModeReturnLinks()
         mouse_shortcut_submit_links = MouseShortcutSubmitLinks()
         foreground_rotation_links = ForegroundReturnRotationLinks()
         native_low_names = collections.Counter(name for name in names if NATIVE_LOW_ROOT_MEMBER.fullmatch(name))
+        input_recovery = InputRecoveryCommits(export_writer, native_low_names)
         admission_evidence = AdmissionEvidence(duplicate_low_members=any(n>1 for n in native_low_names.values()))
         admission_window_members = []
+        gamepad_ui_refusal_window = dict(rowsByLaneAndWindow={'resident': {}, 'detail': {}},
+                                        operatorClockCompared=bool(admission_operator_clock),
+                                        residentRowsByOperatorClockV1={}, maxSamplesPerGroup=2, residentSamples=[])
         gyro_lane_members = {}
+        virtual_lane_members = {event: {} for event in sorted(VIRTUAL_PERIODIC_EVENTS)}
         common_members=[]
         win5_guide_raw_budget=WIN5_GUIDE_RAW_LOCATION_LIMIT
         hidhide_failure_locations={}
         lighting_locator_slots = {}
         gamepad_ipc_window = dict(reportedExportWriter=_native_low_reported_writer(export_writer),
+                                  operatorClockCompared=bool(admission_operator_clock),
+                                  lowRowsByOperatorClockV1={}, lowOperatorClockWitnessesV1=[],
+                                  lowRejectedRowsByOperatorClockV1={}, lowRejectedOperatorClockSamplesV1=[],
                                   retainedRowsByLane={'low': {}, 'detail': {}}, unqualifiedMessageRows=0,
                                   mainTargetUnavailableRowsByLane={'low': {}, 'detail': {}},
                                   unqualifiedMainTargetUnavailableRows=0,
@@ -25975,15 +29593,16 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         overlay_probe_witness_keys, overlay_probe_later_keys, overlay_probe_raw_locations = {}, {}, {}
         overlay_export_started_tick = int(manifest_operation['startedTickMs']) if manifest_operation else None
         gyro_power_members=[]
-        domain_writer_envelopes=DomainWriterEnvelopeEvidence(current_pid)
+        domain_writer_envelopes=DomainWriterEnvelopeEvidence(current_pid,export_writer=export_writer)
         input_source_readback=InputSourceReadbackEvidence()
-        fan_native_writer_envelopes=FanNativeWriterEnvelopeEvidence(current_pid)
+        fan_native_writer_envelopes=FanNativeWriterEnvelopeEvidence(current_pid,export_writer=export_writer)
         fan_host_instance_members=[];fan_host_instance_members_omitted=0
         process_export_envelopes=ProcessExportEnvelopeEvidence()
         cost_compactions=CostCompactionEvidence()
         virtual_recovery_firsts=VirtualRecoveryFirstWitnessEvidence()
         recovery_timing_members=[]
         common_availability={}
+        veto_snapshot=target_image=target_snapshot=None
         touchpad_snapshot=None
         monitor_export_summary=None
         recovery_documents=[]
@@ -26056,6 +29675,9 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                     result['coverageWarnings'].append({'file':name,**member_metadata,'metadataParseError':str(exc),**json_rejection_evidence(exc)})
                 recovery_documents.append(document)
                 continue
+            if name=='input-capture.jsonl.prev' and capture_previous_count==1 and 'container' not in member_metadata:
+                capture_previous = dict(state='read',bytes=len(data),sha256=hashlib.sha256(data[-512:]).hexdigest(),
+                                        window=data[-32768:])
             carrier = carrier_policy(name)
             if carrier['disposition']=='excluded-external':
                 result['excludedExternalFiles'].append(name)
@@ -26103,6 +29725,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                                 TDP_AUTOFLOAT_ROOT_MEMBER.fullmatch(name) and not member_metadata['containerOnly'] else None)
             rows, quality = load_rows(data, compact_quality=True, complete_line_counts=tdp_prefix_counts,
                                       syntax_lines=tdp_syntax_lines)
+            if _BIRTH_STREAM.fullmatch(name) and member_metadata.get('containerOnly') is False and 'container' not in member_metadata:
+                entry['streamBirthV1'] = stream_birth_evidence(name, data, rows, quality, export_writer)
             if NATIVE_LOW_ROOT_MEMBER.fullmatch(name) and member_metadata.get('containerOnly') is False:
                 index_cold_return_copy_rows(switch_cold_copy_index, data, rows, name, member_metadata['archiveEntryOccurrence'])
                 switch_source_quality.update(virtual_switch_member_quality(quality))
@@ -26211,7 +29835,7 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                     fan_host_instance_members.append((name,member_metadata,hostInstances,FanHostOutcomeEvidence(rows),initialization))
                 else:fan_host_instance_members_omitted+=1
             virtual_recovery_firsts.observe(name,rows,member_metadata)
-            domain_writer_envelopes.observe(name,rows,member_metadata)
+            domain_writer_envelopes.observe(name,rows,member_metadata,data=data)
             fan_native_writer_envelopes.observe(name,rows,member_metadata)
             if base == 'input-host-cost.log':
                 cost_compactions.observe(name,rows,member_metadata,data)
@@ -26267,7 +29891,11 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
             if base in ('sleep-facts.log','steam-original-recovery.jsonl','decky-sidebar.log','native-lifecycle.log','native-detail.log','virtual-adaptation-session.jsonl','model-adaptation-session.jsonl','model-adaptation-signals-session.jsonl'):
                 if admission_action_window is not None and base in ('native-lifecycle.log', 'native-detail.log'):
                     _observe_gamepad_ipc_window(gamepad_ipc_window, data, rows, member_metadata, name,
-                                                archive_hash, export_writer, admission_action_window)
+                                                archive_hash, export_writer, admission_action_window,
+                                                admission_operator_clock)
+                    _observe_gamepad_ui_refusal_window(gamepad_ui_refusal_window, data, rows, member_metadata, name,
+                                                       archive_hash, export_writer, admission_action_window,
+                                                       admission_operator_clock)
                 ipc_locations = (_ipc_failure_raw_locations(data, rows, member_metadata, name, archive_hash, export_writer)
                                  if base in ('native-lifecycle.log', 'native-detail.log') else {})
                 common_metadata = {**member_metadata, 'ipcFailureRawLocations': ipc_locations} if ipc_locations else member_metadata
@@ -26304,15 +29932,19 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 common_members.append((name,rows,common_metadata))
                 if not member_metadata['containerOnly'] and (NATIVE_LOW_ROOT_MEMBER.fullmatch(name) or
                         NATIVE_DETAIL_ROOT_MEMBER.fullmatch(name)):
-                    pending_admission = []
                     low = NATIVE_LOW_ROOT_MEMBER.fullmatch(name) is not None
+                    desktop_hud.observe(name, rows, data, archive_hash, low)
+                    if low:
+                        input_recovery.observe(name, rows, data, archive_hash)
                     if admission_action_window is not None:
                         presence = member_window_presence(rows, *admission_action_window,
                                                            lambda row: _native_low_writer_bucket(row, export_writer),
                                                            operator_clock=admission_operator_clock if not low else (),
-                                                           include_overlay_routes=low)
+                                                           include_overlay_routes=low, include_detail_witnesses=not low)
                         examples = presence['overlayUiRequestContextV1']['examples'] + [
                             target['example'] for target in presence.get('overlayRouteDecisionContextV1', {}).get('targets', ())]
+                        examples += presence.get('mainWindowSelectionContextV1', {}).get('examples', [])
+                        examples += presence.get('detailPresenceWitnessesV1', [])
                         if examples:
                             locations = _selected_physical_row_locations(data, examples, name,
                                 member_metadata['archiveEntryOccurrence'], archive_hash)
@@ -26323,29 +29955,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                             lane='native-low' if low else 'native-detail', bytes=len(data),
                             sha256=hashlib.sha256(data).hexdigest(), physicalLines=quality['lineCount'],
                             validObjectRows=quality['validObjectRows'], endsWithLf=quality['endsWithNewline'], **presence))
-                    for line, row in rows:
-                        if row.get('event') in ADMISSION_CANDIDATES:
-                            admission_row = row
-                            if row.get('event') in LEASE_EVENTS:
-                                expanded, scope_state = restore_foreground_static_scopes(row)
-                                proof = foreground_proof_limits(row)
-                                if scope_state in (None, 'reported-defaults') and (
-                                        proof is None or proof['state'] == 'reported-defaults'):
-                                    admission_row = {**expanded, **proof['restored']} if proof else expanded
-                                else:
-                                    admission_row = {**row, 'verificationScope': None}
-                            selected = admission_evidence.select(admission_row, low=low,
-                                writer_relation=_native_low_writer_bucket(row, export_writer))
-                            if selected is not None:
-                                pending_admission.append((line, selected))
-                    if pending_admission:
-                        occurrence = member_metadata['archiveEntryOccurrence']
-                        locators = _selected_physical_row_locations(data,
-                            [{'line': line} for line, _ in pending_admission], name, occurrence, archive_hash)
-                        for line, selected in pending_admission:
-                            loc = locators.get(line)
-                            if loc and data[loc['byteOffset']+loc['byteLength']-1] == 10:
-                                selected[2] = {**loc, 'spanIncludesLf': True}
+                    observe_admission_member(admission_evidence, data, rows, low, export_writer, name,
+                                             member_metadata['archiveEntryOccurrence'], archive_hash)
                 if base in ('native-lifecycle.log', 'native-detail.log') and not member_metadata['containerOnly']:
                     # Global first/last and first-by-kind witnesses are also selected within their own member.
                     first = hidhide_output_bytes_evidence(((name,rows,member_metadata),),None)['observations']
@@ -26386,6 +29997,11 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                     visibility_focus = frontend_visibility_focus_evidence(rows)
                     if visibility_focus is not None:
                         entry['frontendVisibilityFocusEvidence'] = visibility_focus
+                    if lane == 'frontend-low':
+                        writer_visibility = frontend_export_writer_visibility_evidence(
+                            data, rows, export_writer, name, member_metadata['archiveEntryOccurrence'], archive_hash)
+                        if writer_visibility is not None:
+                            entry['frontendExportWriterVisibilityEvidenceV1'] = writer_visibility
                     lane_evidence, wrong_low, wrong_detail, wrong_fingerprint = frontend_trace_lane_evidence(
                         data, rows, export_writer, lane == 'frontend-low')
                     entry['frontendTraceLaneEvidence'] = lane_evidence
@@ -26448,9 +30064,27 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                             break
             if lane == 'input-detail' and member_metadata['containerOnly'] is False and '/' not in name and '\\' not in name:
                 entry['mouseDefaultChordSampleEvidence'] = mouse_default_chord_samples(data, rows, export_writer)
+                entry['inputCaptureSampleWriterEvidenceV1'] = input_capture_sample_writer_projection(
+                    data, rows, export_writer, quality)
             events = collections.defaultdict(list)
             for line, row in rows:
                 events[event_name(row)].append((line, row))
+            if NATIVE_LOW_ROOT_MEMBER.fullmatch(name) and member_metadata.get('containerOnly') is False:
+                pending_mouse = mouse_pending_request_evidence(data, events.get('mouse-mode-context', ()),
+                    export_writer, name, member_metadata['archiveEntryOccurrence'], archive_hash)
+                if pending_mouse is not None:
+                    entry['mousePendingRequestEvidenceV1'] = pending_mouse
+                cold_deferred = native_cold_return_deferred_evidence(data,
+                    events.get('native-foreground-isolation', ()), export_writer, name,
+                    member_metadata['archiveEntryOccurrence'], archive_hash)
+                if cold_deferred is not None:
+                    entry['nativeColdReturnDeferredEvidenceV1'] = cold_deferred
+                for stage, field in STEAM_SHORTCUT_QAM_REFUSAL_FIELDS:
+                    steam_qam = steam_shortcut_qam_association_evidence(data,
+                        events.get('shortcut-frontend-button', ()), export_writer, name,
+                        member_metadata['archiveEntryOccurrence'], archive_hash, stage=stage)
+                    if steam_qam is not None:
+                        entry[field] = steam_qam
             if ((NATIVE_LOW_ROOT_MEMBER.fullmatch(name) or NATIVE_DETAIL_ROOT_MEMBER.fullmatch(name))
                     and member_metadata.get('containerOnly') is False):
                 topology_cause = frame_topology_only_evidence(data, events.get(COMMON_FRAME_EVIDENCE_EVENT, ()))
@@ -26487,9 +30121,12 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                             result[output].append(finding)
             if FAN_HOST_POWER_BOUNDARY_ROOT_MEMBER.fullmatch(name) and not member_metadata['containerOnly']:
                 fault = lane == 'fan-host-fault'
-                view, hits, runtime = fan_host_lane_evidence(data, rows, fault)
+                if fan_repeat_rotation.runtime_member(name):
+                    fan_repeat_rotation.observe(data, rows, name, member_metadata['archiveEntryOccurrence'], archive_hash)
+                view, hits, runtime, boundary_pids = fan_host_lane_evidence(data, rows, fault)
                 if view['counts']:
                     entry['fanHostPowerBoundaryLaneEvidence'] = view
+                    fan_boundary_members.append((view, boundary_pids))
                 for event, hit in hits.items():
                     result['violations'].append({'kind': 'fan-host-power-boundary-repeat-in-fault', 'file': name,
                         'event': event, **member_metadata, **hit})
@@ -26500,6 +30137,7 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                         result['violations'].append({'kind': 'fan-host-runtime-only-in-fault', 'file': name,
                             'event': event, **member_metadata, **hit})
             if TDP_AUTOFLOAT_ROOT_MEMBER.fullmatch(name) and not member_metadata['containerOnly']:
+                entry['tdpWriterEvidenceV1'] = tdp_writer_evidence(rows, export_writer)
                 if lane == 'tdp-detail':
                     if len(active_tdp_detail) == 1 and name == 'tdp-detail.log':
                         active_tdp_quality = quality
@@ -26519,7 +30157,7 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                             entry.get('tdpDetailMemberSha256') or
                             (retained_tdp_detail[0] if name == 'tdp-detail.log' and retained_tdp_detail is not None
                              else hashlib.sha256(data).hexdigest()))
-                failure_receipts = tdp_amd_failure_receipt_evidence(rows)
+                failure_receipts = tdp_amd_failure_receipt_evidence(rows, export_writer)
                 if failure_receipts:
                     entry['tdpAmdFailureReceiptEvidence'] = failure_receipts
                 evidence, misplaced, byte_counts, witness_hits = tdp_autofloat_lane_evidence(data, rows, lane == 'tdp-low')
@@ -26543,6 +30181,23 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                         **row_stats(items, current_pid, name), 'rawRowBytes': hit['bytes'],
                         'writerLifetimeVerified': False, 'exampleLines': [line for line, _ in items[:8]]})
             decky_lane_member = DECKY_LANE_ROOT_MEMBER.fullmatch(name) and not member_metadata['containerOnly']
+            if decky_lane_member and base == 'decky-sidebar.log':
+                episode_rows = sorted(item for event in ('steam-recovery-trace', 'connection-recovery')
+                                      for item in events.get(event, ()))
+                if (episodes := decky_recovery_episode_evidence(episode_rows, export_writer)) is not None:
+                    examples = [w for group in episodes['groups'] for w in group['examples']]
+                    locations = _selected_physical_row_locations(data, examples, name,
+                        member_metadata['archiveEntryOccurrence'], archive_hash)
+                    for witness in examples:
+                        witness['rawLocation'] = locations.get(witness['line'])
+                    entry['deckyRecoveryEpisodeEvidenceV1'] = episodes
+            if decky_lane_member and base == 'decky-sidebar.log' and 'manual-repair' in events:
+                if (manual := decky_manual_repair_evidence(events['manual-repair'], export_writer)) is not None:
+                    locations = _selected_physical_row_locations(data, manual['examples'], name,
+                        member_metadata['archiveEntryOccurrence'], archive_hash)
+                    for witness in manual['examples']:
+                        witness['rawLocation'] = locations.get(witness['line'])
+                    entry['deckyManualRepairEvidenceV1'] = manual
             if decky_lane_member and base == 'decky-sidebar.log' and DECKY_MODE_SIGNAL in events:
                 publication = decky_mode_publication_evidence(events[DECKY_MODE_SIGNAL])
                 if publication is not None:
@@ -26570,10 +30225,28 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                         kind = 'decky-admission-repeat-in-low' if state == 'slow-repeat' else 'decky-admission-checkpoint-in-detail'
                         result['violations'].append({'kind': kind, 'file': name, 'event': event, **member_metadata, **hit})
             if FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(name) and not member_metadata.get('containerOnly'):
+                fan_boundary_context.observe(data, events.get('fan-host-instance-observed', ()), name,
+                                             member_metadata['archiveEntryOccurrence'])
                 acl_receipts = events.get(FAN_ACL_REFUSAL_EVENT)
                 if acl_receipts:
                     entry['fanAclRefusalEvidence'] = fan_acl_refusal_member_evidence(
                         data, acl_receipts, export_writer, name, member_metadata['archiveEntryOccurrence'], archive_hash)
+                keepalive_success = events.get('native-lease-keepalive-success')
+                if keepalive_success and (scope := fan_keepalive_success_scope_evidence(
+                        data, keepalive_success, export_writer, name, member_metadata['archiveEntryOccurrence'], archive_hash)):
+                    entry['fanKeepaliveSuccessScopeV1'] = scope
+                keepalive_misses = events.get('native-lease-keepalive-miss')
+                if keepalive_misses and (selection := fan_keepalive_miss_selection_evidence(
+                        data, keepalive_misses, export_writer, name, member_metadata['archiveEntryOccurrence'], archive_hash)):
+                    entry['fanKeepaliveMissSelectionV1'] = selection
+                heartbeat_windows = events.get(FAN_HEARTBEAT_FAILURE_WINDOW_EVENT)
+                if heartbeat_windows:
+                    entry['fanHeartbeatFailureWindowEvidenceV1'] = fan_heartbeat_failure_window_evidence(
+                        data, heartbeat_windows, export_writer, name, member_metadata['archiveEntryOccurrence'], archive_hash)
+                gate_refusals = events.get(FAN_DEVICE_GATE_REFUSAL_EVENT)
+                if gate_refusals:
+                    entry['fanDeviceGateRefusalEvidenceV1'] = fan_device_gate_refusal_evidence(
+                        data, gate_refusals, export_writer, name, member_metadata['archiveEntryOccurrence'], archive_hash)
             if FAN_WAKE_CURVE_ROOT_MEMBER.fullmatch(name) and not member_metadata.get('containerOnly'):
                 curve_receipts = events.get(FAN_WAKE_CURVE_RECEIPT)
                 if curve_receipts:
@@ -26596,10 +30269,12 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                             'scope': 'missing or unrecognized snapshotReason;not a lane violation'})
             if base in ('gyro-motion.log', 'gyro-motion-samples.log'):
                 gyro_samples = events.get('gyro-status-second', ())
-                lane_evidence = gyro_sample_lane_evidence(gyro_samples, export_writer)
+                coverage, gyro_evidence = periodic_member_evidence(
+                    rows, quality, export_writer, ('gyro-status-second',), legacy_names=True)
+                lane_evidence = gyro_evidence['gyro-status-second']
                 entry['gyroSampleLaneEvidence'] = lane_evidence
                 if gyro_member_counts[name] == 1 and not member_metadata['containerOnly']:
-                    gyro_lane_members[name] = (base, lane_evidence)
+                    gyro_lane_members[name] = (base, lane_evidence, coverage)
                 if gyro_samples:
                     entry['gyroReceiptAgeEvidence'] = gyro_receipt_age_evidence(gyro_samples)
                     cadence = gyro_sample_cadence_evidence(gyro_samples)
@@ -26982,6 +30657,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 states, misplaced = {}, []
                 mode_rows = collections.deque(maxlen=16)
                 policy_boundaries = {}
+                pending_first = pending_last = None
+                pending_rows = pending_bytes = 0
                 writers, readbacks, dispositions = (collections.Counter() for _ in range(3))
                 for line, row, start, end in _native_low_row_spans(data, events.get(event, ())):
                     if row.get('event') != event:
@@ -27003,6 +30680,12 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                         dispositions[disposition] += 1
                         located = line, start, end, sample
                         mode_rows.append(located)
+                        if sample['readback'] == 'fresh-policy-receipt-desktop-input-pending':
+                            if pending_first is None:
+                                pending_first = located
+                            pending_last = located
+                            pending_rows += 1
+                            pending_bytes += end - start
                         if disposition in ('manual-off-with-fresh-off', 'ymcc-foreground-pause-with-mode-retained'):
                             first = policy_boundaries.get(disposition, (located, None))[0]
                             policy_boundaries[disposition] = first, located
@@ -27019,6 +30702,11 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                         scope='one root Native member occurrence; exact reported PID and birth; last rows in member order; '
                               'raw bytes include LF when present; policy receipts do not prove button count, input delivery, '
                               'cursor movement, or cross-member continuity')
+                    if pending_first is not None:
+                        entry['mouseModeContextEvidence']['exportWriterDesktopInputPendingV1'] = dict(
+                            rows=pending_rows, bytes=pending_bytes,
+                            first=mouse_mode_context_witness(data, pending_first),
+                            last=mouse_mode_context_witness(data, pending_last))
                 if misplaced:
                     key = (event, 'mouse-fresh-readback-in-native-detail')
                     footprint = native_low_finding_footprints(data, {key: misplaced}, export_writer)[key]
@@ -27258,6 +30946,10 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 diagnostic_overlap = foreground_helper_diagnostic_overlap(data, events, export_writer)
                 if diagnostic_overlap is not None:
                     entry['nativeForegroundHelperDiagnosticOverlap'] = diagnostic_overlap
+                return_copies = foreground_return_diagnostic_copies(events.get('native-foreground-isolation', ()),
+                                                                    export_writer)
+                if return_copies is not None:
+                    entry['nativeForegroundReturnDiagnosticCopiesV1'] = return_copies
             if root_native_low or root_native_detail:
                 foreground_lanes = {}
                 foreground_volume = {}
@@ -27273,9 +30965,13 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                             cross_archive=cross_archive_foreground_helpers if index_foreground_helpers else None,
                             archive_sha=archive_hash)
                         return_progress = foreground_configuration_return_progress(data, event, foreground_rows, export_writer,
-                            admission_rows=events.get(ADMISSION_EVENT, ()))
+                            admission_rows=events.get(ADMISSION_EVENT, ()), expand_return_edges=expand_return_edges)
                         if return_progress is not None:
                             configuration_returns[event] = return_progress
+                            if event == 'native-foreground-isolation':
+                                close_slots = foreground_close_slot_context(data, events, return_progress, export_writer)
+                                if close_slots is not None:
+                                    entry['foregroundCloseSlotContextV1'] = close_slots
                     wait_hash = hashlib.sha256() if root_native_low else None
                     wait_rows = wait_bytes = 0
                     for line, row, start, end in _native_low_row_spans(data, foreground_rows):
@@ -27527,6 +31223,9 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                              if row.get('event') == 'xinput-slot-devices']
                 if slot_rows:
                     entry['xinputSlotGateEvidence'] = xinput_slot_gate_evidence(data, slot_rows, export_writer, detail=root_native_detail)
+                    if root_native_low and admission_action_window is not None and export_writer is not None:
+                        entry['xinputSlotGateWindowV1'] = xinput_slot_gate_window(data, slot_rows, export_writer,
+                                                                                admission_action_window)
                     if root_native_detail:
                         selected = [(line, row) for line, row in slot_rows
                                     if xinput_slot_gate_kind(row) not in ('both-reported-unchanged', 'insufficient-mask-evidence')
@@ -27558,15 +31257,26 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 focus_completion = focus_resume_completion_evidence(data, focus_receipts)
                 if focus_completion is not None:
                     entry['focusResumeCompletionEvidence'] = focus_completion
+            if virtual_lane_counts[name] == 1 and member_metadata.get('containerOnly') is False:
+                by_event = {}
+                coverage, virtual_evidence = periodic_member_evidence(rows, quality, export_writer, virtual_lane_members)
+                for periodic, members in virtual_lane_members.items():
+                    evidence = virtual_evidence[periodic]
+                    members[name] = (base, evidence, coverage)
+                    if evidence['countsByWriterAndShape']:
+                        by_event[periodic] = evidence
+                entry['virtualSampleLaneEvidence'] = by_event
             result['files'].append(entry)
             if VIRTUAL_SAMPLES_ROOT_MEMBER.fullmatch(name) and member_metadata.get('containerOnly') is False:
                 wrong_samples = collections.defaultdict(list)
                 for line, row in rows:
                     if virtual_sampling_wrong_lane(row):
-                        wrong_samples[row['event']].append((line, row))
-                for event, items in wrong_samples.items():
+                        relation = periodic_writer_relation(row, export_writer)
+                        wrong_samples[row['event'], relation].append((line, row))
+                for (event, relation), items in wrong_samples.items():
                     result['violations'].append(dict(file=name, event=event,
                         kind='virtual-event-in-periodic-samples', count=len(items), **member_metadata,
+                        reportedWriterRelation=relation,
                         exampleLines=[line for line, _ in items[:8]],
                         rawLineWitnesses=frontend_lane_raw_witnesses(data, items)))
             if base in ('virtual-gamepad.log', 'virtual-gamepad-samples.log'):
@@ -27715,10 +31425,24 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                     elif name == 'log-export-availability.json':
                         common_availability=value
                         result['availabilityReceipt'] = {k: value.get(k) for k in ('evidenceScope', 'frontendLogFailureCount', 'rendererDiagnosticDeliveryFailures', 'rendererDiagnosticDeliveryEvidence', 'diagnosticDeliveryCounterEvidence', 'tdpDiagnosticDeliveryEvidence', 'nativeIpcFailureEvidence', 'monitorDetail', 'bufferedNativeLogEvidence', 'frontendTraceDetailSuppressed')}
+                        rtss_claim = value.get('rtssConfigurationEvidence')
+                        if 'rtssConfigurationEvidence' in value:
+                            result['availabilityReceipt']['rtssSnapshotSaveStateV1'] = (
+                                ('reported-saved' if rtss_claim['saved'] else 'reported-not-saved')
+                                if isinstance(rtss_claim, dict) and rtss_claim.get('file') == RTSS_CONFIG_EXPORT
+                                and type(rtss_claim.get('saved')) is bool else 'unverified')
                     elif name==TOUCHPAD_EXPORT_SNAPSHOT:
                         touchpad_snapshot=value
                     elif name==RTSS_CONFIG_EXPORT:
-                        result['rtssConfigurationEvidence'] = rtss_config_export_evidence(value)
+                        result['rtssConfigurationEvidence'] = rtss_config_export_evidence(
+                            value, export_operation=manifest_operation)
+                    elif name == PNP_VETO_EXPORT:
+                        veto_snapshot=value
+                    elif name == GAME_TARGET_EXPORT:
+                        target_snapshot=value
+                        game_target, target_image = veto_game_target(value)
+                        if game_target:
+                            result['reportedGameTargetV1'] = game_target
                     elif name==MONITOR_EXPORT_STATE:
                         monitor_export_summary=value
                     else:
@@ -27734,16 +31458,26 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
             export_writer=export_writer,hidhide_failure_locations=hidhide_failure_locations,
             lighting_action_window=lighting_action_window)
         result['commonEvidence']['win5ReturnSlotContext']=win5_return_slot_context(result['files'],common_members)
+        if selections[PNP_VETO_EXPORT]['status'] != 'missing':
+            result['commonEvidence']['controllerVetoContextV1']=controller_veto_context(
+                veto_snapshot, selections[PNP_VETO_EXPORT], common_members, export_writer,
+                fields.get('timeZoneBiasMinutes'), result.get('reportedGameTargetV1'), target_image,
+                export_operation=manifest_operation,target_snapshot=target_snapshot)
         crash_mirrors = crash_module_mirror_evidence(ui_presentation_members)
         if crash_mirrors is not None:
             result['commonEvidence']['webviewCrashModuleMirrorEvidence'] = crash_mirrors
         result['commonEvidence']['monitorCpuTemperatureExportEvidence'] = monitor_temperature_export_evidence(
             monitor_export_summary, selections[MONITOR_EXPORT_STATE])
+        if monitor_export_summary is not None:
+            result['commonEvidence']['monitorFpsExportEvidenceV1'] = monitor_fps_export_evidence(monitor_export_summary)
         gamepad_status = monitor_gamepad_status_preferences(monitor_export_summary, selections[MONITOR_EXPORT_STATE])
         if gamepad_status is not None:
             result['commonEvidence']['monitorGamepadStatusPreferences'] = gamepad_status
+        gamepad_display = monitor_gamepad_display_evidence(common_members, export_writer, native_low_names)
+        if gamepad_display is not None:
+            result['commonEvidence']['monitorGamepadDisplayEvidence'] = gamepad_display
         result['commonEvidence']['monitorExportSnapshotLink'] = monitor_link.result(
-            monitor_export_summary, selections[MONITOR_EXPORT_STATE])
+            monitor_export_summary, selections[MONITOR_EXPORT_STATE], export_writer)
         monitor_detail = common_availability.get('monitorDetail')
         if isinstance(monitor_detail, dict) and 'preSummaryFlushOk' in monitor_detail:
             flushed = monitor_detail['preSummaryFlushOk']
@@ -27772,6 +31506,34 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 tdp_staged_parse, retained_tdp_detail, tdp_copy_digest)
             if tdp_staged_digest is not None:
                 result['commonEvidence']['tdpDetailStagedDigestComparison'] = tdp_staged_digest
+        staged_snapshot = copy_receipts.get('log-export-snapshot.json')
+        if staged_snapshot is not None:
+            native_members = collections.defaultdict(list)
+            for info in archive.infolist():
+                if NATIVE_DETAIL_ROOT_MEMBER.fullmatch(info.filename) or NATIVE_LOW_ROOT_MEMBER.fullmatch(info.filename):
+                    native_members[info.filename].append(info)
+            native_quality = {entry['file']: entry['quality'] for entry in result['files']
+                if entry['file'] in native_members and entry.get('format') == 'json-lines'
+                and entry.get('containerOnly') is False}
+            staged_names = set()
+            if isinstance(staged_snapshot.get('files'), list):
+                staged_names = {row['entry'] for row in staged_snapshot['files']
+                                if isinstance(row, dict) and isinstance(row.get('entry'), str)}
+            for pattern, active_name, key in (
+                    (NATIVE_DETAIL_ROOT_MEMBER, 'native-detail.log', 'nativeDetail'),
+                    (NATIVE_LOW_ROOT_MEMBER, 'native-lifecycle.log', 'nativeLifecycle')):
+                for name in sorted(native_members.keys() | staged_names):
+                    if not pattern.fullmatch(name):
+                        continue
+                    comparison = staged_json_lines_parse_comparison(
+                        staged_snapshot, name, native_members.get(name, ()), native_quality.get(name))
+                    if comparison is None:
+                        continue
+                    if name == active_name:
+                        result['commonEvidence'][key + 'StagedParseComparisonV1'] = comparison
+                    else:
+                        result['commonEvidence'].setdefault(key + 'RotatedStagedParseComparisonsV1', {})[
+                            name] = comparison
         fallback_edges = gamepad_fallback_edge_evidence(common_members, export_writer)
         if fallback_edges is not None:
             result['commonEvidence']['gamepadFallbackEdgeEvidence'] = fallback_edges
@@ -27781,6 +31543,10 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         if admission is not None:
             result['commonEvidence']['nativeForegroundAdmission'] = admission
         if admission_action_window is not None:
+            result['commonEvidence']['gamepadUiRefusalWindowV1'] = dict(gamepad_ui_refusal_window,
+                reportedExportWriter=_native_low_reported_writer(export_writer),
+                scope='Retained root Native rows from the exact export writer. Refusal precedes IPC; window '
+                      'facts are observed after the gate. No press, delivery, or physical outcome attribution.')
             result['commonEvidence']['gamepadIpcFailureWindowV1'] = dict(
                 gamepad_ipc_window, startLocal=admission_action_window[0].isoformat(),
                 endLocalExclusive=admission_action_window[1].isoformat(),
@@ -27788,7 +31554,7 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                                           'No ordering, target equivalence or delivery proof.',
                 **{key: [dict(witness, sameWindowActionContext=_gamepad_failure_action_context(
                     witness, export_writer, ui_action_links)) for witness in gamepad_ipc_window[key]]
-                   for key in ('witnesses', 'lowMainTargetUnavailableWitnessesV1')})
+                   for key in ('witnesses', 'lowMainTargetUnavailableWitnessesV1', 'lowOperatorClockWitnessesV1')})
             result['commonEvidence']['isolationWindowLanePresenceV1'] = dict(
                 scope='Root native lifecycle and detail members; exact export-writer retained wall labels only. '
                       'Counted rows include other events. No continuous coverage, retention, or gate-state proof.',
@@ -27807,6 +31573,11 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         result['commonEvidence']['steamTailMirrors']=steam_mirrors.evidence(copy_receipts.get('log-export-snapshot.json'))
         if steam_windows_menu_input.members:
             result['commonEvidence']['steamWindowsMenuInputEvidence']=steam_windows_menu_input.evidence()
+        if fan_boundary_members:
+            context = fan_boundary_context.evidence()
+            result['commonEvidence']['fanHostBoundaryPidContextV1'] = context
+            for view, boundary_pids in fan_boundary_members:
+                view['retainedHostPidComparisonV1'] = fan_boundary_context.compare(context, boundary_pids)
         result['commonEvidence']['fanHostDiagnosticInstances']={
             'scope':'bounded-per-retained-carrier;not-OS-lifetime-or-global-unique-hosts',
             'maxMembers':FanHostDiagnosticInstanceEvidence.MAX_MEMBERS,'membersNotInspected':fan_host_instance_members_omitted,
@@ -27834,8 +31605,20 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         annotate_surface_export_overlap(admission, result['commonEvidence']['overlayRendererProbeEvidence'])
         result['commonEvidence']['overlaySurfaceSessionEvidence']=overlay_surface_session_evidence(ui_presentation_members)
         result['commonEvidence']['gyroPowerObservationEvidence']=gyro_power_observation_evidence(gyro_power_members,current_pid)
+        if virtual_lane_counts:
+            comparisons = {}
+            for periodic, members in virtual_lane_members.items():
+                comparisons[periodic], findings = periodic_lane_comparison(
+                    members, virtual_lane_counts, export_writer, periodic, 'virtual', 'virtual-gamepad-samples.log')
+                result['violations'].extend(findings)
+            result['commonEvidence']['virtualSampleLaneComparison'] = comparisons
+        result['gyroLogGateAtExport'] = gyro_export_gate(
+            result['gyroLogGateAtExport'], manifest_operation, common_availability,
+            selections['log-export-availability.json'])
         if gyro_member_counts:
-            comparison, gyro_findings = gyro_sample_lane_comparison(gyro_lane_members, gyro_member_counts, export_writer)
+            comparison, gyro_findings = periodic_lane_comparison(
+                gyro_lane_members, gyro_member_counts, export_writer, 'gyro-status-second', 'gyro', 'gyro-motion-samples.log')
+            comparison['logGateAtExport'] = result['gyroLogGateAtExport']
             result['commonEvidence']['gyroSampleLaneComparison'] = comparison
             result['violations'].extend(gyro_findings)
         result['commonEvidence']['domainWriterEnvelopeEvidence']=domain_writer_envelopes.evidence()
@@ -27879,7 +31662,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                                                          include_cold_progress=True, include_cold_target_scan=True,
                                                          include_cold_writer_probes=True, include_cold_target_gate=True,
                                                          include_unjoined_cold_target_gate=True,
-                                                         include_unjoined_gate_witnesses=True, include_target_gate_extents=True)
+                                                         include_unjoined_gate_witnesses=True, include_target_gate_extents=True,
+                                                         include_cold_family_match=True)
         if switch_requests is not None:
             result['commonEvidence']['virtualSwitchRequestsV1'] = switch_requests
         bind_virtual_switch_request_bytes(archive, switch_requests, unkeyed_deadlines=switch_unkeyed_deadlines,
@@ -27910,7 +31694,11 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         if 'monitorActiveCopy' in copies:
             result['commonEvidence']['monitorExportSnapshotLink']['activeSourceCopy'] = copies['monitorActiveCopy']
         operationSelection=selections['log-export-availability.json']
+        result['commonEvidence']['quickPauseMenu']=quick_pause_menu_evidence(common_availability,operationSelection)
+        result['commonEvidence']['quickPauseWorkers']=quick_pause_worker_evidence(common_members,export_writer)
         transaction=ordinary_export_transaction_evidence(common_availability,operationSelection,common_members)
+        result['commonEvidence']['quickGameSubmissions']=quick_game_submission_evidence(
+            common_availability, operationSelection, transaction['operation'], export_writer)
         terminal = transaction['terminal']
         if (byte_witness := ordinary_export_local_terminal_bytes(archive, terminal)) is not None:
             transaction['localTerminalBytes'] = byte_witness
@@ -27942,9 +31730,9 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
             'record':export_operation_record(common_availability) if operationSelection['status']=='selected' else {'state':'receipt-unavailable'},
             'terminalRowsPaired':False,'currentExportOutcomeProven':False}
         result['commonEvidence']['inputCaptureQueueEvidence']=input_capture_queue_evidence(
-            common_availability,selections['log-export-availability.json'],current_pid)
+            common_availability,selections['log-export-availability.json'],current_pid,export_writer)
         result['commonEvidence']['inputCaptureLogFailureEvidence']=input_capture_log_failure_evidence(
-            common_availability,selections['log-export-availability.json'],current_pid)
+            common_availability,selections['log-export-availability.json'],current_pid,previous=capture_previous)
         result['commonEvidence']['touchHapticSummaryPreparationEvidence']=touch_haptic_preparation_evidence(
             common_availability,selections['log-export-availability.json'],current_pid)
         mouse_mode_return_links.link_receipts(result['files'])
@@ -27967,10 +31755,20 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         result['commonEvidence']['coordinatorRewriteCommitEvidence']=coordinator_rewrite_commit_evidence(
             common_availability,selections['log-export-availability.json'],current_pid)
         result['commonEvidence']['criticalDiagnosticQueueEvidence']=critical_diagnostic_queue_evidence(
-            manifest_data,selections[AUDIT_MANIFEST_NAME],current_pid)
+            manifest_data,selections[AUDIT_MANIFEST_NAME],current_pid,export_writer)
         result['commonEvidence']['bufferedNativeSinkEvidence']=buffered_native_sink_evidence(
             common_availability,selections['log-export-availability.json'],current_pid,
-            names=names,warnings=result['coverageWarnings'],read_member=archive.read)
+            names=names,warnings=result['coverageWarnings'],read_member=archive.read,
+            unread_members={f['entry'] for f in result['memberReadFailures'] if f['stage']=='outer-member-read'})
+        # Every virtual event shares the same member coverage and the same physical sink.
+        result['commonEvidence']['sampleSinkActivityV1'] = sample_sink_activity(
+            result['commonEvidence']['bufferedNativeSinkEvidence'], manifest_operation, common_availability,
+            [('gyro-motion-samples.log', gyro_lane_members, gyro_member_counts),
+             ('virtual-gamepad-samples.log', virtual_lane_members['input-idle-window'], virtual_lane_counts)])
+        for filename, sample_slot in result['commonEvidence']['sampleSinkActivityV1']['sinks'].items():
+            sample_slot['openDeltaV1'] = sample_open_delta(
+                staged_snapshot, manifest_operation, common_availability, sample_slot,
+                gyro=filename == 'gyro-motion-samples.log')
         result['commonEvidence']['adaptationStoreCoverageEvidence']=adaptation_store_coverage_evidence(
             common_availability,selections['log-export-availability.json'])
         result['commonEvidence']['costRetentionEvidence']=cost_retention_evidence(
@@ -27988,6 +31786,16 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
             names, result['files'], event_keys=native_low_event_keys)
         result['commonEvidence']['nativeDetailParseCoverage'] = native_parse_coverage(
             names, result['files'], detail=True)
+        if hud_view := desktop_hud.summary(result['commonEvidence']):
+            result['commonEvidence']['desktopHudReceiptsV1'] = hud_view
+        if recovery := input_recovery.summary(result['commonEvidence']['nativeLowParseCoverage']):
+            result['commonEvidence']['inputRecoveryCommitEvidenceV1'] = recovery
+        result['commonEvidence']['gyroGateObservationsV1'] = gyro_gate_observations(
+            common_members, names, export_writer)
+        short_capture = native_detail_short_capture_evidence(
+            common_members, names, export_writer, fields, selections[AUDIT_MANIFEST_NAME])
+        if short_capture is not None:
+            result['commonEvidence']['nativeDetailShortCaptureV1'] = short_capture
         result['commonEvidence']['keyFeedbackReceiptScanV1'] = key_feedback_receipt_scan_evidence(
             result['commonEvidence']['nativeLowParseCoverage'], result['commonEvidence']['nativeDetailParseCoverage'],
             result['files'])
@@ -28019,6 +31827,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 scope='retained root FanHost entries and rotations;not event-rule coverage or complete producer history')
             for lane, base in (('fan-host-fault', 'fan-host-fault.log'),
                                ('fan-host-mixed', 'yeman-fan-host-runtime.log'))}
+        result['commonEvidence']['fanDeviceGateRefusalParseCoverageV1'] = root_lane_parse_coverage(
+            names, result['files'], FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch, 'no-root-fan-lifecycle-member')
         result['commonEvidence']['frontendDetailCaptureEvidence'] = frontend_detail_capture_evidence(
             fields, selections[AUDIT_MANIFEST_NAME], common_availability, selections['log-export-availability.json'],
             result['commonEvidence']['frontendTraceParseCoverage']['frontend-detail'])
@@ -28036,6 +31846,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                                   (final_stat.st_size, final_stat.st_mtime_ns) else None)
         result['zipMemberFootprint'] = zip_member_footprint(archive.infolist(), result['zipSizeBytes'],
                                                            audited_files=result['files'])
+        if (repeat_rotation := fan_repeat_rotation.evidence(result, archive.namelist())) is not None:
+            result['fanHostRepeatAcrossRotationV1'] = repeat_rotation
     result['residentEventVolumeEvidence'] = resident_event_volume_evidence(result['files'])
     result['residentEventByteVolumeEvidence'] = resident_event_volume_evidence(result['files'], by_bytes=True)
     if (attempt_volume := foreground_attempt_volume.result(result['memberReadCoverageComplete'], archive_hash)) is not None:
@@ -28506,7 +32318,8 @@ def virtual_switch_request_evidence(members, writer, *, include_wall_time=False,
                                     include_cleanup_history=False, include_cold_progress=False,
                                     include_cold_target_scan=False, include_cold_writer_probes=False,
                                     include_cold_target_gate=False, include_unjoined_cold_target_gate=False,
-                                    include_unjoined_gate_witnesses=False, include_target_gate_extents=False):
+                                    include_unjoined_gate_witnesses=False, include_target_gate_extents=False,
+                                    include_cold_family_match=False):
     if writer is None:
         return None
     groups, cold_groups, coverage = {}, {}, collections.Counter()
@@ -28582,6 +32395,10 @@ def virtual_switch_request_evidence(members, writer, *, include_wall_time=False,
                         if field in row:
                             value = row[field]
                             scan[key] = value if type(value) is int and 0 <= value < 1 << 32 else None
+                    if include_cold_family_match and _cold_return_target_gate_state(witness) == 'supported-device-family-present':
+                        rule = row.get('targetAbsenceFamilyMatchV1')
+                        if rule in ('hidmaestro-root', 'hidmaestro-xusb', 'steam-deck-composite', 'ps-hardware', 'ps-instance'):
+                            scan['familyMatchV1'] = rule
                     if scan:
                         witness['targetAbsenceScanV1'] = scan
                 if include_cold_progress:
@@ -30672,6 +34489,25 @@ def mouse_reset_sample_timing(groups, files, writer):
                       'do not establish the same action, uninterrupted hold, physical press, or reset cause.')
 
 
+def mouse_desktop_input_pending_summary(files):
+    """Summarize retained rows while keeping raw endpoints scoped to member occurrences."""
+    rows = size = count = 0
+    members = []
+    for member in files:
+        pending = member.get('mouseModeContextEvidence', {}).get('exportWriterDesktopInputPendingV1')
+        if pending is None:
+            continue
+        count += 1
+        rows += pending['rows']
+        size += pending['bytes']
+        if len(members) < 8:
+            members.append(dict(pending, file=member['file'], archiveEntryOccurrence=member['archiveEntryOccurrence']))
+    if count:
+        return dict(rows=rows, bytes=size, members=members, membersOmitted=count-len(members),
+            scope='Export writer PID and birth; retained rows across root Native members. Endpoints are in member order.')
+    return None
+
+
 def _mouse_shortcut_decision_evidence(archive):
     def sample_timing(view):
         return {key: view[key] for key in ('state', 'matchingListedWindows', 'matchingListedEndpointWindows',
@@ -30764,6 +34600,8 @@ def _mouse_shortcut_decision_evidence(archive):
         scope='Retained sample rows are not presses or attempts. PID-only samples do not establish writer lifetime. '
               'Missing retained receipts do not prove an action did not occur. See the archive commonEvidence '
               'mouseModeReceiptCoverage and mouseShortcutSubmissionCoverage for details.')
+    if pending := mouse_desktop_input_pending_summary(archive.get('files', ())):
+        evidence['desktopInputPendingV1'] = pending
     route_blocked = mouse_legacy_route_blocked_summary(archive.get('files', ()))
     if route_blocked is not None:
         evidence['legacyRouteBlocked'] = route_blocked
@@ -31499,6 +35337,45 @@ def steam_game_link_cross_archive_observations(archives):
               'Does not prove lost logs, intervening attempts, or a live state change.')
 
 
+def controller_veto_copy_cohort(archives):
+    """Count copies across distinct complete ZIPs, without joining operations across them."""
+    seen, copies = set(), {}
+    repeated_inputs = eligible = incomplete = 0
+    for i, archive in enumerate(archives):
+        context = archive.get('commonEvidence', {}).get('controllerVetoContextV1', {})
+        records = context.get('retainedXmlIndexV1')
+        if records is None:
+            continue
+        sha = archive.get('zipSha256')
+        if (not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha) or
+                archive.get('memberReadCoverageComplete') is not True or archive.get('crcFirstBadEntry') is not None):
+            incomplete += 1
+            continue
+        if sha in seen:
+            repeated_inputs += 1
+            continue
+        seen.add(sha)
+        eligible += 1
+        for position, item in enumerate(records):
+            key = item['xmlUtf8Bytes'], item['xmlSha256']
+            group = copies.setdefault(key, dict(**item, archives=0, locations=[]))
+            group['archives'] += 1
+            if len(group['locations']) < 4:
+                group['locations'].append(dict(inputIndex=i, archiveSha256=sha, eventIndex=position))
+    if eligible < 2 and not repeated_inputs:
+        return None
+    histogram = collections.Counter(group['archives'] for group in copies.values())
+    total = sum(n * count for n, count in histogram.items())
+    repeated = [g for g in copies.values() if g['archives'] > 1]
+    return dict(indexedArchives=eligible, duplicateArchiveInputs=repeated_inputs, incompleteInputsExcluded=incomplete,
+                retainedEventRows=total, distinctXmlRecords=len(copies), extraArchiveCopies=total-len(copies),
+                distinctXmlByArchiveCount={str(n):count for n,count in sorted(histogram.items())},
+                examples=[dict(g, locationsOmitted=g['archives']-len(g['locations'])) for g in repeated[:8]],
+                repeatedGroupsOmitted=max(0,len(repeated)-8),
+                scope='Only validated retained XML in distinct read-complete archives; zero-based events array indices. '
+                      'Matching bytes are not proof of a common device, process or number of incidents.')
+
+
 def virtual_switch_final_copy_cohort(archives, *, include_opposing_finals=False, include_reason_variants=False,
                                      include_witness_accounting=False):
     seen, copies = set(), collections.defaultdict(list)
@@ -31791,7 +35668,122 @@ def cold_return_export_writer_coverage(archives):
                       'physical return or game input.')
 
 
+def _queue_cumulative_fields(counters):
+    values={key:counters[key] for key in CRITICAL_DIAGNOSTIC_COUNTERS}
+    if 'retiredSinkWritesV1' in counters:
+        values['retiredSinkWritesV1']=counters['retiredSinkWritesV1']
+    if 'retiredSinkWritesByLaneV1' in counters:
+        for lane,count in counters['retiredSinkWritesByLaneV1'].items():
+            values['retiredSinkWritesByLaneV1.'+lane]=count
+    if 'postRejectionsByKindV1' in counters:
+        # The validated sparse table reports only nonzero cells. Missing
+        # tables (legacy archives) supply no cells, including implicit zeros.
+        observed={(r['reason'],r['recordKind']):r['count'] for r in counters['postRejectionsByKindV1']}
+        for reason in CRITICAL_POST_REASONS:
+            for kind in CRITICAL_POST_KINDS:
+                values['postRejectionsByKindV1.'+reason+'.'+kind]=observed.get((reason,kind),0)
+    return values
+
+
+def critical_queue_snapshot_comparisons(archives):
+    """Differences between adjacent reported snapshots, not a wall-time rate."""
+    if len(archives)<2:return None
+    writers=collections.defaultdict(lambda:collections.defaultdict(list))
+    seen=set()
+    duplicates=unqualified=0
+    for index,archive in enumerate(archives):
+        digest=archive.get('zipSha256')
+        operation=archive.get('manifestExportOperation')
+        queue=archive.get('commonEvidence',{}).get('criticalDiagnosticQueueEvidence',{})
+        if (not isinstance(digest,str) or not re.fullmatch('[0-9a-fA-F]{64}',digest) or
+                export_operation_record({'exportOperation':operation})['state']!='reported-process-operation' or
+                queue.get('state')!='reported' or queue.get('exportWriterRelation')!='export-writer'):
+            unqualified+=1
+            continue
+        writer=manifest_operation_writer(operation)
+        counters=queue.get('reported',{})
+        if (writer!=(queue.get('reportedPid'),queue.get('reportedProcessCreation100ns')) or
+                any(type(counters.get(key)) is not int or not 0<=counters[key]<1<<64 for key in CRITICAL_DIAGNOSTIC_COUNTERS)):
+            unqualified+=1
+            continue
+        if digest.lower() in seen:
+            duplicates+=1
+            continue
+        seen.add(digest.lower())
+        writers[writer][int(operation['ordinal'])].append((index,int(operation['startedTickMs']),_queue_cumulative_fields(counters)))
+    if not writers:return None
+    rows=[]
+    counts=collections.Counter()
+    for (pid,birth),snapshots in sorted(writers.items()):
+        ordinals=sorted(snapshots)
+        for a,b in zip(ordinals,ordinals[1:]):
+            row=dict(writerPid=pid,writerProcessCreation100ns=birth,fromOrdinal=str(a),toOrdinal=str(b))
+            if len(snapshots[a])!=1 or len(snapshots[b])!=1:
+                row['state']='ambiguous-ordinal'
+            else:
+                first,t0,left=snapshots[a][0]
+                last,t1,right=snapshots[b][0]
+                row.update(fromInput=first,toInput=last)
+                fields=[k for k in left if k in right]
+                if b!=a+1:row['state']='ordinal-gap'
+                elif t1<=t0:row['state']='start-order-unresolved'
+                elif any(right[k]<left[k] for k in fields):
+                    row.update(state='counter-regression',regressed=[k for k in fields if right[k]<left[k]])
+                else:
+                    row.update(state='reported-difference',delta={k:right[k]-left[k] for k in fields
+                        if '.' not in k or right[k]!=left[k]})
+                    row['comparableBreakdowns']=[name for name in ('postRejectionsByKindV1','retiredSinkWritesByLaneV1')
+                                                if any(k.startswith(name+'.') for k in fields)]
+            counts[row['state']]+=1
+            if len(rows)<16:rows.append(row)
+    ambiguous=sum(len(group)>1 for snapshots in writers.values() for group in snapshots.values())
+    if not rows and not duplicates and not ambiguous:return None
+    return dict(comparisons=rows,states=dict(counts),omitted=sum(counts.values())-len(rows),
+                duplicateZipInputs=duplicates,unqualifiedInputs=unqualified,ambiguousOrdinals=ambiguous,
+                scope='Same reported PID and birth, adjacent export ordinals. Non-atomic counter differences only; '
+                      'not machine identity, exact time windows, rates or distinct losses. Only changed cells in '
+                      'comparable breakdowns are shown. Never sum overlapping stages.')
+
+
+def periodic_sample_summary(archive, *, include_activity=False, include_gyro_delta=False):
+    common = archive.get('commonEvidence', {})
+    sinks = common.get('sampleSinkActivityV1', {}).get('sinks', {})
+    if not sinks:
+        return None
+    events = dict(common.get('virtualSampleLaneComparison', {}))
+    if 'gyroSampleLaneComparison' in common:
+        events['gyro-status-second'] = common['gyroSampleLaneComparison']
+    volumes = common.get('domainWriterEnvelopeEvidence', {}).get('virtualPeriodicVolumeV1', {})
+    tick = volumes.get('virtual-gamepad-samples.log', {}).get('reported-tuple-match', {}).get(
+        'input-capture-tick-cost', {})
+    summary = dict(
+        sinks={name: {k: slot.get(k) for k in (
+            'state', 'memberOccurrences', 'uniqueMembersRead', 'incompleteRead',
+            'retainedExportWriterRows', 'observedExportWriterRows', 'unresolvedWriterRows')}
+            for name, slot in sinks.items()},
+        events={name: dict(sampleState=view['dedicatedSampleCoverage']['state'],
+                           comparisonGaps=view['comparisonGaps'],
+                           confirmedMixedRows=view['confirmedEventCarrierSampleRows'])
+                for name, view in events.items()},
+        gyroGateAtExport=archive.get('gyroLogGateAtExport', {}).get('state'),
+        backendStates=tick.get('backendCostStatesV1'),
+        backendFirstIssues=tick.get('backendCostFirstIssueCountsV1'),
+        scope='Retained rows only. Backend counts include duplicate member occurrences matching the reported '
+              'export writer; sink counts exclude duplicate members. Null is not zero.')
+    if include_activity:
+        for name, slot in sinks.items():
+            target = summary['sinks'][name]
+            activity = slot['appendActivity']
+            target['appendActivity'] = None if activity is None else dict(activity)
+            if name == 'virtual-gamepad-samples.log' or include_gyro_delta:
+                target['openDeltaV1'] = dict(slot['openDeltaV1'])
+        summary['scope'] = ('Writer counters and source-open deltas do not establish durability or retained rows. '
+                            + summary['scope'].removeprefix('Retained rows only. '))
+    return summary
+
+
 def lane_audit_decision_summary(archives, input_counts, cross_archive_exports=None, *, include_export_timing=False,
+                                include_sample_activity=False, include_gyro_delta=False,
                                 include_export_deadline_wait=False, include_export_deadline_output=False,
                                 include_export_deadline_finalization=False, include_export_deadline_output_boundary=False,
                                 compare_local_terminal=False, include_steam_state_receipt=False,
@@ -31813,9 +35805,116 @@ def lane_audit_decision_summary(archives, input_counts, cross_archive_exports=No
             inputs.append(dict(inputIndex=index, archiveName=Path(archive['zipPath']).name, archiveSha256=identity,
                 violations=len(archive['violations']), coverageWarnings=len(archive['coverageWarnings']),
                 memberReadCoverageComplete=read_complete, memberReadFailures=len(archive.get('memberReadFailures', ()))))
+            if stream_ages := stream_birth_summary(archive.get('files', ())):
+                inputs[-1]['streamBirthV1'] = stream_ages
+            if samples := periodic_sample_summary(archive, include_activity=include_sample_activity,
+                                                  include_gyro_delta=include_gyro_delta):
+                inputs[-1]['periodicSamplesV1'] = samples
+            if pending_mouse := mouse_pending_request_summary(archive):
+                inputs[-1]['mousePendingRequestEvidenceV1'] = pending_mouse
+            if hud_view := archive.get('commonEvidence', {}).get('desktopHudReceiptsV1'):
+                inputs[-1]['desktopHudReceiptsV1'] = hud_view
+            if recovery := archive.get('commonEvidence', {}).get('inputRecoveryCommitEvidenceV1'):
+                inputs[-1]['inputRecoveryCommitEvidenceV1'] = recovery
             mouse = _mouse_shortcut_decision_evidence(archive)
             if mouse is not None:
                 inputs[-1]['mouseShortcutEvidence'] = mouse
+            if monitor_fps := archive.get('commonEvidence', {}).get('monitorFpsExportEvidenceV1'):
+                fps_view = dict(monitor_fps, memberReadCoverageComplete=read_complete)
+                link = archive['commonEvidence'].get('monitorExportSnapshotLink', {})
+                if link.get('state') in ('unique-match', 'multiple-matches', 'coverage-incomplete', 'no-match'):
+                    fps_view['retainedDetailLinkV1'] = {key: link[key] for key in (
+                        'state', 'retainedReadCoverageComplete', 'detailWriterPidRelationV1',
+                        'detailWriterBirthRelationV1', 'detailSessionDerivationV1',
+                        'fpsPayloadByteComparisonV1', 'linkedFpsCacheContextV1') if key in link}
+                inputs[-1]['monitorFpsExportEvidenceV1'] = fps_view
+            admission = archive.get('commonEvidence', {}).get('nativeForegroundAdmission') or {}
+            if discovery := admission.get('nativeSourceDiscoveryIntakeV1'):
+                inputs[-1]['nativeSourceDiscoveryIntakeV1'] = dict(discovery,
+                    memberReadCoverageComplete=archive.get('memberReadCoverageComplete'))
+            if fan_repeat := archive.get('fanHostRepeatAcrossRotationV1'):
+                witness = fan_repeat['examples'][:1]
+                pairs = fan_repeat['crossMemberPairs']
+                inputs[-1]['fanHostRepeatAcrossRotationV1'] = dict(fan_repeat, examples=witness,
+                    examplesOmitted=None if pairs is None else pairs - len(witness))
+            if steam_qam := steam_shortcut_qam_refusal_summary(archive):
+                inputs[-1]['steamShortcutQamRefusalEvidenceV1'] = steam_qam
+            if fan_gate := fan_device_gate_refusal_summary(archive):
+                inputs[-1]['fanDeviceGateRefusalEvidenceV1'] = fan_gate
+            if keepalive_scope := fan_keepalive_success_scope_summary(archive):
+                inputs[-1]['fanKeepaliveSuccessScopeV1'] = keepalive_scope
+            if miss_selection := fan_keepalive_selection_summary(archive, 'fanKeepaliveMissSelectionV1',
+                    'Retained Native low-lane miss rows by writer and emission reason. Counts describe the exported rows.'):
+                inputs[-1]['fanKeepaliveMissSelectionV1'] = miss_selection
+            if fan_windows := fan_heartbeat_failure_window_summary(archive):
+                inputs[-1]['fanHeartbeatFailureWindowEvidenceV1'] = fan_windows
+            rtss = archive.get('rtssConfigurationEvidence')
+            if rtss is not None:
+                frame_limit = {'exportState': rtss['state']}
+                frame_limit.update(rtss.get('frameLimitObservation', {}))
+                if 'frameLimitReplySlotV1' in rtss:
+                    frame_limit['frameLimitReplySlotV1'] = rtss['frameLimitReplySlotV1']
+                if 'frameLimitReplyClockContextV1' in rtss:
+                    frame_limit['frameLimitReplyClockContextV1'] = rtss['frameLimitReplyClockContextV1']
+                if 'frameLimitReplyExportStartV1' in rtss:
+                    frame_limit['frameLimitReplyExportStartV1'] = rtss['frameLimitReplyExportStartV1']
+                if 'frameLimitSavedRequestComparisonV1' in rtss:
+                    frame_limit['frameLimitSavedRequestComparisonV1'] = rtss['frameLimitSavedRequestComparisonV1']
+                for member in rtss.get('files', ()):
+                    if member['entry'] == 'Profiles/Global' and 'savedFrameLimitFields' in member:
+                        frame_limit['savedFrameLimitFields'] = member['savedFrameLimitFields']
+                reply = rtss.get('latestFrameLimitReply')
+                if reply is not None:
+                    frame_limit['latestDedicatedReply'] = {
+                        key: reply[key] for key in ('ok', 'requestedFrameLimitFps', 'profileReloadRequest',
+                            'profileDispatchCompleted', 'frameLimitUiRefreshed', 'frameLimitUiNotificationCompleted')
+                        if key in reply}
+                    frame_limit['latestDedicatedReplySource'] = rtss['latestFrameLimitReplySource']
+                if target := archive.get('reportedGameTargetV1'):
+                    frame_limit['exportGameTargetContextV1'] = dict(target, frameLimitActionBinding='unestablished')
+                inputs[-1]['rtssFrameLimitEvidence'] = frame_limit
+            panel_counts, writer_panel_counts = collections.Counter(), collections.Counter()
+            panel_field_coverage = collections.Counter()
+            writer_panel_verification = collections.defaultdict(collections.Counter)
+            root_panel_members = []
+            manual_members = []
+            episode_members = []
+            for member in archive.get('files', ()):
+                panel = member.get('deckyQamPanelEvidenceV1')
+                if manual := member.get('deckyManualRepairEvidenceV1'):
+                    manual_members.append(dict(member=member['file'],
+                        archiveEntryOccurrence=member['archiveEntryOccurrence'], **manual))
+                if episode := member.get('deckyRecoveryEpisodeEvidenceV1'):
+                    episode_members.append(dict(member=member['file'],
+                        archiveEntryOccurrence=member['archiveEntryOccurrence'], **episode))
+                if member.get('file') == 'decky-sidebar.log':
+                    root_panel_members.append(panel)
+                if panel is not None:
+                    panel_counts.update(panel['counts'])
+                    writer_panel_counts.update(panel['exportWriterCounts'])
+                    panel_field_coverage.update(panel.get('exportWriterLiveBigPicturePanelFieldCoverageV1', {}))
+                    for label, verification_counts in panel.get('exportWriterPanelClientVerificationCounts', {}).items():
+                        writer_panel_verification[label].update(verification_counts)
+            if manual_members:
+                inputs[-1]['deckyManualRepairEvidenceV1'] = dict(members=manual_members,
+                    scope='Member occurrences listed separately; no action deduplication or episode attribution.')
+            if episode_members:
+                inputs[-1]['deckyRecoveryEpisodeEvidenceV1'] = dict(members=episode_members,
+                    scope='Member occurrences listed separately; no cross-member join or visible outcome.')
+            if panel_counts or panel_field_coverage:
+                writer_known = manifest_operation_writer(archive.get('manifestExportOperation')) is not None
+                inputs[-1]['deckyQamPanelEvidence'] = dict(
+                    scope='audited-root-decky-sidebar-rows;not-screen-presentation-or-recovery-outcome',
+                    counts=dict(panel_counts), exportWriterKnown=writer_known,
+                    exportWriterCounts=dict(writer_panel_counts),
+                    exportWriterLiveBigPicturePanelFieldCoverageV1=dict(panel_field_coverage),
+                    exportWriterPanelClientVerificationCounts={
+                        label: dict(verification_counts)
+                        for label, verification_counts in writer_panel_verification.items()})
+                if (writer_known and len(root_panel_members) == 1 and root_panel_members[0] and
+                        (last_panel := root_panel_members[0].get('exportWriterLastQualifiedRow'))):
+                    inputs[-1]['deckyQamPanelEvidence']['exportWriterLastQualifiedRootRow'] = dict(
+                        member='decky-sidebar.log', **last_panel)
             game_link = steam_game_link_decision_evidence(archive.get('files', ()), archive.get('manifestExportOperation'),
                 include_state_receipt=include_steam_state_receipt, include_pre_export_receipt=include_steam_pre_export_receipt,
                 include_state_receipt_timing=include_steam_state_receipt_timing,
@@ -31906,6 +36005,7 @@ def lane_audit_decision_summary(archives, input_counts, cross_archive_exports=No
                 for field, rows in examples.items()}
     evidence['violations']['rawLineCoverage'] = finding_locations
     steam_comparison = steam_game_link_cross_archive_observations(archives)
+    queue_comparison = critical_queue_snapshot_comparisons(archives)
     steam_overlap = steam_game_link_lifecycle_overlap(archives)
     startup_no_game_cohort = steam_startup_no_game_line_cohort(archives)
     switch_final_copies = virtual_switch_final_copy_cohort(archives, include_opposing_finals=True,
@@ -31913,12 +36013,14 @@ def lane_audit_decision_summary(archives, input_counts, cross_archive_exports=No
     cold_return_copies = cold_return_attribution_copy_cohort(archives)
     cold_return_row_copies = cold_return_attribution_copy_cohort(archives, use_row_index=True)
     cold_return_stage_coverage = cold_return_copy_stage_coverage(archives)
+    veto_copies = controller_veto_copy_cohort(archives)
     cold_return_writer_coverage = cold_return_export_writer_coverage(archives)
     export_cohort = ordinary_export_decision_cohort(archives, cross_receipts, include_wall=True,
                                                    include_report_wall=True, include_capture_timing=True)
     return dict(schemaVersion=1, inputCounts=input_counts, inputs=inputs, inputsOmitted=len(archives)-len(inputs),
         inputsWithoutCompleteMemberReads=counts['inputsWithoutCompleteMemberReads'],
         coverageWarningBoundaries=warnings,
+        **({'criticalQueueSnapshotComparisonsV1':queue_comparison} if queue_comparison else {}),
         **({'steamGameLinkCrossArchiveObservationsV1': steam_comparison} if steam_comparison else {}),
         **({'steamGameLinkStateReceiptCopiesV1': steam_game_link_state_receipt_copies(archives)}
            if include_steam_state_receipt_copies else {}),
@@ -31927,6 +36029,7 @@ def lane_audit_decision_summary(archives, input_counts, cross_archive_exports=No
            if include_steam_timed_receipt_index else {}),
         **({'steamGameLinkLifecycleOverlapV1': steam_overlap} if steam_overlap else {}),
         **({'steamStartupNoGameLineCohortV1': startup_no_game_cohort} if startup_no_game_cohort else {}),
+        **({'controllerVetoCopiesV1': veto_copies} if veto_copies is not None else {}),
         **({'virtualSwitchFinalCopyCohortV1': switch_final_copies} if switch_final_copies is not None else {}),
         **({'coldReturnAttributionCopyCohortV1': cold_return_copies} if cold_return_copies is not None else {}),
         **({'coldReturnIndexedRowCopyCohortV1': cold_return_row_copies} if cold_return_row_copies is not None else {}),
@@ -32306,22 +36409,39 @@ def scoped_audit_output(root: Path, output: Path) -> None:
     if resolved_root != Path(os.path.abspath(root)) or not resolved_root.is_dir():
         raise ValueError('workspace output root must be an existing, non-redirected directory')
     target = Path(os.path.abspath(output))
-    if target == resolved_root or not target.is_relative_to(resolved_root) or output.resolve() != target:
+    if target == resolved_root or not target.is_relative_to(resolved_root):
         raise ValueError('audit output must be within the workspace output root without redirection')
-    if target.exists() and (not target.is_file() or target.stat().st_nlink != 1):
-        raise ValueError('existing audit output must be a singly linked regular file')
+    if os.name == 'nt' and (output.drive and not output.is_absolute() or any(
+            part not in (output.anchor, '..') and windows_reserved(part) for part in output.parts)):
+        raise ValueError('unsupported Windows audit output path spelling')
+    if output.resolve() != target:
+        raise ValueError('audit output must be within the workspace output root without redirection')
+    for part in reversed((target, *target.parents)):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('audit output must be within the workspace output root without redirection')
+        if part != target and not stat.S_ISDIR(info.st_mode):
+            raise ValueError('audit output ancestors must be directories')
+        if part == target and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            raise ValueError('existing audit output must be a singly linked regular file')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--zip', type=Path, action='append', required=True)
-    output_options = parser.add_mutually_exclusive_group(required=True)
+    output_options = parser.add_mutually_exclusive_group()
     output_options.add_argument('--output', type=Path, help='write a full report to a new file')
     output_options.add_argument('--stdout-summary', action='store_true',
-                                help='print decision summary only, without retaining a full report')
-    parser.add_argument('--compact-output', action='store_true',
-                        help='omit JSON formatting whitespace in the report and any decision summary')
+                                help='print decision summary without retaining a full report (default)')
+    layout_options = parser.add_mutually_exclusive_group()
+    layout_options.add_argument('--compact-output', action='store_true',
+                                help='omit JSON formatting whitespace (default for retained reports)')
+    layout_options.add_argument('--pretty-output', action='store_true',
+                                help='indent the report and any decision summary (default on stdout)')
     parser.add_argument('--workspace-output-root', type=Path,
                         help='confine report and decision summary writes to an existing workspace directory')
     parser.add_argument('--baseline', type=Path, help='compare ZIP identity, lane findings and coverage with a prior audit report')
@@ -32329,6 +36449,8 @@ def main():
                         help='reread active Native low members to verify LF-ended raw prefixes across archives')
     parser.add_argument('--verify-native-detail-prefixes', action='store_true',
                         help='verify LF-ended prefixes of active Native detail logs and classify up to 1 MiB of appended bytes')
+    parser.add_argument('--expand-return-edges', action='store_true',
+                        help='list all indexed Native lifecycle return edges per log member (up to 1024)')
     parser.add_argument('--extended-native-low-deltas', action='store_true',
                         help='with --verify-native-low-prefixes, classify suffixes up to 1 MiB instead of 256 KiB')
     parser.add_argument('--verify-frontend-low-prefixes', action='store_true',
@@ -32352,14 +36474,19 @@ def main():
     if args.tdp_summary_output is not None and not args.verify_tdp_detail_prefixes:
         parser.error('--tdp-summary-output requires --verify-tdp-detail-prefixes')
     summary_output = args.decision_summary_output or args.tdp_summary_output
-    if args.stdout_summary and summary_output is not None:
-        parser.error('--stdout-summary cannot write a summary sidecar')
+    if args.output is None and summary_output is not None:
+        parser.error('a summary sidecar requires --output; stdout mode does not retain a full report')
+    workspace = Path('G:/YeManCC-Work')
+    output_roots = [] if args.workspace_output_root is None else [args.workspace_output_root]
+    if (os.name == 'nt' and Path(os.path.abspath(__file__)).is_relative_to(workspace)
+            and workspace not in output_roots):
+        output_roots.append(workspace)
     def check_output_scope():
-        if args.workspace_output_root is not None:
+        for root in output_roots:
             try:
                 for output in (args.output, summary_output):
                     if output is not None:
-                        scoped_audit_output(args.workspace_output_root, output)
+                        scoped_audit_output(root, output)
             except (OSError, RuntimeError, ValueError) as exc:
                 parser.error(str(exc))
     check_output_scope()
@@ -32384,8 +36511,21 @@ def main():
     policy = source_policy(raw.decode('utf-8-sig'))
     cross_archive_exports = CrossArchiveExportTerminals() if len(args.zip) > 1 else None
     foreground_helpers = CrossArchiveForegroundHelperTerminals() if len(args.zip) > 1 else None
+
+    def audit_input(path):
+        try:
+            return audit_zip(path, policy, cross_archive_exports=cross_archive_exports,
+                             cross_archive_foreground_helpers=foreground_helpers,
+                             tdp_detail_prefixes=args.verify_tdp_detail_prefixes,
+                             expand_return_edges=args.expand_return_edges)
+        except zipfile.BadZipFile:
+            parser.error(f'cannot read ZIP archive; re-export and resend the original: {path}')
+
     report = {'schemaVersion': 7, 'keyFeedbackAssetEvidenceVersion': 1, 'keyFeedbackOutputEvidenceVersion': 2,
-              'virtualSwitchRequestProjectionVersion': 48,
+              'controllerVetoProjectionVersion': 5,
+              'streamBirthProjectionVersion': 3,
+              'periodicSampleProjectionVersion': 4,
+              'virtualSwitchRequestProjectionVersion': 49,
               'keyFeedbackReceiptScanVersion': 1, 'keyFeedbackReceiptTimingVersion': 1,
               'tdpMalformedOverlapProjectionVersion': 1,
               'prefixDecisionProjectionVersion': 5,
@@ -32405,9 +36545,7 @@ def main():
               'generatedAt': datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
               'scope': 'READ_ONLY_ARCHIVES_AND_ADVISORY_CURRENT_SOURCE_POLICY',
               'source': {'path': str(args.source), 'sha256': hashlib.sha256(raw).hexdigest(), **policy},
-              'archives': [audit_zip(path, policy, cross_archive_exports=cross_archive_exports,
-                                     cross_archive_foreground_helpers=foreground_helpers,
-                                     tdp_detail_prefixes=args.verify_tdp_detail_prefixes) for path in args.zip]}
+              'archives': [audit_input(path) for path in args.zip]}
     report['auditInputCounts'] = audit_input_counts(report['archives'])
     if args.verify_native_low_prefixes:
         report['crossArchiveNativeLowPrefixes'] = cross_archive_native_low_prefixes(
@@ -32435,6 +36573,7 @@ def main():
         report['crossArchiveForegroundHelperTerminals'] = foreground_helpers.evidence(report['archives'])
     report['laneAuditDecisionSummary'] = lane_audit_decision_summary(
         report['archives'], report['auditInputCounts'], report.get('crossArchiveOrdinaryExports'),
+        include_sample_activity=True, include_gyro_delta=True,
         include_export_timing=True, include_export_deadline_wait=True, include_export_deadline_output=True,
         include_export_deadline_finalization=True, include_export_deadline_output_boundary=True,
         compare_local_terminal=True, include_steam_state_receipt=True,
@@ -32457,8 +36596,9 @@ def main():
         report['laneAuditDecisionSummary']['baselineComparison'] = dict(
             strictState=comparison['baselineComparisonState'], warningLocatorComparison=warning_comparison)
     report['laneAuditDecisionSummary']['prefixCheckCoverage'] = _prefix_check_decision_coverage(report)
-    json_layout = {'separators': (',', ':')} if args.compact_output else {'indent': 2}
-    if args.stdout_summary:
+    compact = args.compact_output or (args.output is not None and not args.pretty_output)
+    json_layout = {'separators': (',', ':')} if compact else {'indent': 2}
+    if args.output is None:
         summary = dict(schemaVersion=1, mode='stdout-decision-summary', fullReportRetained=False,
                        source=report['source'], auditInputCounts=report['auditInputCounts'],
                        laneAuditDecisionSummary=report['laneAuditDecisionSummary'], **comparison)
@@ -32470,8 +36610,7 @@ def main():
     check_output_scope()
     try:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        with args.output.open('x', encoding='utf-8') as stream:
-            stream.write(serialized)
+        publish_new_text(args.output, serialized, check_output_scope)
     except OSError as exc:
         parser.error('cannot create full audit output: ' + str(exc))
     extra_outputs = {}
@@ -32486,8 +36625,9 @@ def main():
             if 'tdpDetailDecisionSummary' in report:
                 summary['tdpDetailDecisionSummary'] = report['tdpDetailDecisionSummary']
             summary_output.parent.mkdir(parents=True, exist_ok=True)
-            with summary_output.open('x', encoding='utf-8') as stream:
-                stream.write(json.dumps(summary, ensure_ascii=False, allow_nan=False, **json_layout) + '\n')
+            publish_new_text(summary_output,
+                             json.dumps(summary, ensure_ascii=False, allow_nan=False, **json_layout) + '\n',
+                             check_output_scope)
         except OSError as exc:
             parser.error('cannot write decision summary: ' + str(exc))
         extra_outputs['tdpSummaryOutput' if args.tdp_summary_output else 'decisionSummaryOutput'] = str(summary_output)

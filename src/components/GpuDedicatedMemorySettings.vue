@@ -3,15 +3,18 @@ import { computed, ref, onMounted, onActivated, onDeactivated, onBeforeUnmount }
 import Dropdown from './Dropdown.vue';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
-import { onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { confirmSharedPowerPublication, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { captureDedicatedMemoryPower, gpuDedicatedMemory, parseDedicatedMemorySnapshot, formatDedicatedCapacity, dedicatedOptionLabel,
   dedicatedMemoryStatus, type DedicatedMemoryPower, type DedicatedMemorySnapshot } from '@/bridge/gpuDedicatedMemory';
 const snapshot = ref<DedicatedMemorySnapshot | null>(null);
 const draft = ref(''), busy = ref(false), error = ref(''), clock = ref(Date.now());
 let inPage = true, active = false, generation = 0, receivedAt = 0;
 let pendingRead: AbortController | null = null;
+let pendingSave: AbortController | null = null;
 let snapshotPermit: DedicatedMemoryPower | null = null;
 let powerKey: string | undefined, stopPower: (() => void) | undefined;
+let stopVisibility: (() => void) | undefined;
 let powerPublication: number | undefined;
 let refreshRequested = false;
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -57,13 +60,20 @@ async function refresh(feedback?: () => void) {
   const current = feedback && snapshotPermit?.current() ? snapshot.value : null;
   const ticket = new AbortController(), epoch = generation; pendingRead = ticket;
   try {
-    const raw = await gpuDedicatedMemory.read(permit, ticket.signal);
+    let raw: unknown;
+    let readFailed = false;
+    try {
+      raw = await gpuDedicatedMemory.read(permit, ticket.signal);
+    } catch {
+      readFailed = true;
+    }
+    if (!active || epoch !== generation || pendingRead !== ticket || !permit.current()) return;
+    const confirmed = await confirmSharedPowerPublication(permit, ticket.signal).catch(() => false);
     if (active && epoch === generation && pendingRead === ticket && permit.current()) {
+      if (!confirmed || readFailed) { clearSnapshot(); return; }
       const next = accept(raw, permit);
       if (feedback && current && sameAdapter(current, next)) feedback();
     }
-  } catch {
-    if (active && epoch === generation && pendingRead === ticket && permit.current()) clearSnapshot();
   } finally {
     if (pendingRead === ticket) {
       pendingRead = null;
@@ -90,11 +100,33 @@ async function save(event: MouseEvent) {
   }
   const feedback = captureKeyFeedbackAction(event);
   const option = draft.value;
+  const ticket = new AbortController(), epoch = ++generation;
+  pendingSave = ticket;
   busy.value = true; error.value = '';
-  const epoch = ++generation;
+  retireRead();
+  const currentSave = () => active && epoch === generation && pendingSave === ticket && permit.current();
+  let waitForPower = false;
   try {
-    const raw = await gpuDedicatedMemory.save(current.fence, option, permit);
-    if (active && epoch === generation && permit.current()) {
+    let raw: unknown;
+    let writeFailed = false;
+    try {
+      raw = await gpuDedicatedMemory.save(current.fence, option, permit, ticket.signal);
+    } catch {
+      writeFailed = true;
+    }
+    if (!currentSave()) return;
+    const confirmed = await confirmSharedPowerPublication(permit, ticket.signal).catch(() => false);
+    if (currentSave()) {
+      if (!confirmed) {
+        clearSnapshot();
+        waitForPower = true;
+        return;
+      }
+      if (writeFailed) {
+        clearSnapshot();
+        error.value = '保存未确认';
+        return;
+      }
       const next = accept(raw, permit, true);
       // The same request must prove configuration readback, not post-reboot capacity adoption.
       if (feedback && sameAdapter(current, next) && next.ok && next.selected === option &&
@@ -102,18 +134,24 @@ async function save(event: MouseEvent) {
       if (raw && typeof raw === 'object' && 'ok' in raw && raw.ok !== true)
         error.value = '保存未确认，请读取';
     }
-  } catch {
-    if (active && epoch === generation && permit.current()) {
-      clearSnapshot();
-      error.value = '保存未确认';
-    }
   } finally {
-    busy.value = false;
-    if (active) { refreshRequested = true; drainRefresh(); }
+    if (pendingSave === ticket) {
+      pendingSave = null;
+      busy.value = false;
+      if (active && !waitForPower) { refreshRequested = true; drainRefresh(); }
+    }
   }
 }
+function retireSave() {
+  const save = pendingSave;
+  if (!save) return;
+  pendingSave = null;
+  busy.value = false;
+  // The native runtime serializes subsequent reads with the in-flight write.
+  save.abort();
+}
 function activate() {
-  if (!inPage || document.hidden || active) return;
+  if (!inPage || !isUiVisible() || active) return;
   active = true; ++generation;
   stopPower = onSharedPowerLifecycle(state => {
     const next = state.known === true && !state.scopeReadbackPending && state.publicationRevision !== undefined
@@ -123,24 +161,31 @@ function activate() {
     const changedScope = next !== powerKey;
     powerKey = next; powerPublication = publication; ++generation;
     retireRead();
+    retireSave();
     if (changedScope) clearSnapshot();
     refreshRequested = !!next;
     drainRefresh();
   }, {observeSuspendSerial:true, observeNotificationSequence:true, observePublicationRevision:true});
 }
 function suspend() {
+  if (!active) return;
   active = false; ++generation;
   stopPower?.(); stopPower = undefined; powerKey = undefined; powerPublication = undefined; refreshRequested = false;
   retireRead();
+  retireSave();
   clearSnapshot();
 }
-function visibilityChanged() { if (document.hidden) suspend(); else activate(); }
+function visibilityChanged({ visible }: { visible: boolean }) { if (visible) activate(); else suspend(); }
 function focusChanged() { if (active) void refresh(); }
-onMounted(() => { activate(); document.addEventListener('visibilitychange', visibilityChanged); window.addEventListener('focus', focusChanged); });
+onMounted(() => {
+  stopVisibility = onUiVisibilityChange(visibilityChanged);
+  window.addEventListener('focus', focusChanged);
+});
 onActivated(() => { inPage = true; activate(); });
 onDeactivated(() => { inPage = false; suspend(); });
 onBeforeUnmount(() => {
-  inPage = false; suspend(); document.removeEventListener('visibilitychange', visibilityChanged); window.removeEventListener('focus', focusChanged);
+  inPage = false; stopVisibility?.(); stopVisibility = undefined; suspend();
+  window.removeEventListener('focus', focusChanged);
 });
 </script>
 <template>

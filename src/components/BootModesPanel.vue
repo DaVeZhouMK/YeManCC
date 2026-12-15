@@ -11,7 +11,7 @@ import InlineIcon from './InlineIcon.vue';
 import BootModeWorkbench from './BootModeWorkbench.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
-import { BOOT_MODE_IDS, BOOT_MODE_LABELS, cloneBootValue, resolveBootMode, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootDeviceCapabilities } from '@/bridge/bootModeModel';
+import { BOOT_MODE_IDS, BOOT_MODE_LABELS, BootSettingsVersionError, cloneBootValue, resolveBootMode, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootDeviceCapabilities } from '@/bridge/bootModeModel';
 import { loadBootModes, readBootModeSupport, saveBootModes, chooseBootMode, bootModeConnections, addBootSharedApplication, type BootModeReceipt, type BootModeInitialSource } from '@/bridge/bootModes';
 
 const documentState = ref<BootModeDocument | null>(null), baseline = ref<BootModeSnapshot>();
@@ -22,17 +22,23 @@ const panel = ref<HTMLElement | null>(null), requiresCapture = ref(false);
 let selectedByUser = false;
 let documentInitialSource: BootModeInitialSource | undefined, editorInitialSource: BootModeInitialSource | undefined;
 const busy = ref(false), reloadAvailable = ref(false), editorError = ref(''), saveReceipt = ref(0);
+const incompatible = ref(false);
+const retryHint = computed(() => incompatible.value ? '配置版本不兼容，原文件已保留。请使用匹配版本或恢复兼容配置后重新读取。' : undefined);
 const retryingOverview = ref(false);
 let overviewActivation = 0;
 const connections = ref<Array<{ label: string; connected: boolean; detail?: string }> | null>(null);
-const mute = ref(false), pendingMode = ref<BootModeId>('global');
+const mute = ref(false);
+type BootSelection = { id: BootModeId; document: BootModeDocument; source?: BootModeInitialSource; capture: boolean };
+let pendingSelection: BootSelection | undefined;
+// Only preflight reads can be abandoned. A dispatched save still owns busy.
+let checkingSelection: BootSelection | undefined;
 const appDialog = ref(false), appName = ref(''), appPath = ref(''), dialogError = ref('');
 const dialog = ref<HTMLElement | null>(null);
 const modalOpen = computed(() => !!connections.value || appDialog.value);
 const noticeFeedback = createPopupKeyFeedback();
 let noticeOrigin: KeyFeedbackScope | null = null;
 let noticeOpener: HTMLElement | null = null;
-const snapshot = computed(() => documentState.value ? resolveBootMode(documentState.value, selected.value) : null);
+const snapshot = computed(() => !incompatible.value && documentState.value ? resolveBootMode(documentState.value, selected.value) : null);
 const personaLabels: Record<string, string> = { disabled: '关闭', elite: 'Xbox', steamdeck: 'SteamDeck', 'dualsense-edge': 'PS5' };
 const mouseLabels: Record<string, string> = { off: '关闭', auto: '自动', ymcc: 'YMCC 鼠标', microsoft: 'YMCC 鼠标', joyxoff: 'JoyXoff', steamdeck: 'SteamDeck 鼠标' };
 let disposed = false, returnFocus: HTMLElement | null = null;
@@ -55,6 +61,7 @@ async function readEditorCategory(category: BootModeCategory) {
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 function overviewError(action: string, error: unknown) {
   if (disposed) return;
+  if (error instanceof BootSettingsVersionError) incompatible.value = true;
   reloadAvailable.value = true;
   console.warn(`[开机模式] ${action}：`, message(error));
 }
@@ -64,6 +71,7 @@ async function load(): Promise<boolean> {
   try {
     const state = await loadBootModes({ overviewOnly: true });
     if (disposed) return false;
+    incompatible.value = false;
     documentState.value = state.document; documentInitialSource = state.initialSource;
     requiresCapture.value = state.requiresCapture === true;
     // Keep the initial capture stable across saves and mode switches.
@@ -90,18 +98,22 @@ async function retryOverview(event: MouseEvent) {
 }
 const editorOpener = ref<HTMLElement | null>(null);
 const editorFeedback = ref<KeyFeedbackScope | null>(null);
+let openingEditor = false;
 async function openEditor(event: MouseEvent) {
-  if (!documentState.value || busy.value) return;
+  if (!panelActive || disposed || incompatible.value || !documentState.value || busy.value) return;
   editorOpener.value = event.currentTarget as HTMLElement;
   editorFeedback.value = captureKeyFeedbackPopupActivation(event);
   editorError.value = ''; reloadAvailable.value = false;
   if (editorMounted.value) { editor.value = true; return; }
+  const activation = overviewActivation;
+  const ownsOpen = () => !disposed && activation === overviewActivation;
+  openingEditor = true;
   busy.value = true;
   try {
     // Saved presets are sufficient to edit. Native capability reads are
     // started by the active category after the editor is already visible.
     const state = await loadBootModes({ editorOnly: true });
-    if (disposed) return;
+    if (!ownsOpen()) return;
     documentState.value = state.document; documentInitialSource = state.initialSource;
     baseline.value = cloneBootValue(state.baseline || state.document.global);
     requiresCapture.value = state.requiresCapture === true;
@@ -109,8 +121,11 @@ async function openEditor(event: MouseEvent) {
     editorSupportEpoch++; editorSupportReads.clear();
     editorInitialSource = state.initialSource;
     editorMounted.value = true; editor.value = true;
-  } catch (e) { overviewError('打开编辑器未完成', e); }
-  finally { if (!disposed) busy.value = false; }
+  } catch (e) {
+    if (ownsOpen()) overviewError('打开编辑器未完成', e);
+  } finally {
+    if (ownsOpen()) { openingEditor = false; busy.value = false; }
+  }
 }
 async function save(value: BootModeDocument, draftSource: BootModeDocument) {
   if (busy.value) return;
@@ -118,23 +133,34 @@ async function save(value: BootModeDocument, draftSource: BootModeDocument) {
   try {
     const saved = await saveBootModes(value, value.revision, editorInitialSource, draftSource);
     if (disposed) return;
+    incompatible.value = false; reloadAvailable.value = false;
     documentState.value = saved; documentInitialSource = undefined; editorInitialSource = undefined; retainedDirty.value = false; saveReceipt.value++;
-  } catch (e) { if (!disposed) editorError.value = message(e); }
+  } catch (e) {
+    if (!disposed) editorError.value = message(e);
+    if (e instanceof BootSettingsVersionError) overviewError('保存预设未完成', e);
+  }
   finally { if (!disposed) busy.value = false; }
 }
 function closeEditor() { editorInitialSource = undefined; editorSupportEpoch++; editorSupportReads.clear(); editor.value = false; editorMounted.value = false; retainedDirty.value = false; editorError.value = ''; }
-function minimize(value: BootModeDocument) {
-  retainedDirty.value = JSON.stringify(value) !== JSON.stringify(documentState.value);
+function minimize() {
+  retainedDirty.value = true;
   editor.value = false;
 }
 let refreshPending = false, refreshRunning = false;
 async function refreshStartupDocument() {
   if (disposed || busy.value || refreshRunning || !refreshPending || !documentState.value) return;
   refreshRunning = true; refreshPending = false;
+  // A newer foreground read can replace the document without changing its revision.
+  const source = documentState.value;
+  const superseded = () => {
+    if (disposed) return true;
+    if (!busy.value && documentState.value === source) return false;
+    refreshPending = true;
+    return true;
+  };
   try {
     const state = await loadBootModes({ overviewOnly: true });
-    if (disposed) return;
-    if (busy.value) { refreshPending = true; return; }
+    if (superseded()) return;
     // A read started before a save/selection may finish afterwards. Never
     // replace a newer local commit with that stale snapshot or erase its draft.
     if (documentState.value && state.document.revision < documentState.value.revision) return;
@@ -144,7 +170,7 @@ async function refreshStartupDocument() {
     requiresCapture.value = state.requiresCapture === true;
     if (Object.keys(state.support).length) support.value = state.support;
     apps.value = state.apps;
-  } catch (e) { overviewError('刷新配置未完成', e); }
+  } catch (e) { if (!superseded()) overviewError('刷新配置未完成', e); }
   finally {
     refreshRunning = false;
     if (!disposed && !busy.value && refreshPending) void refreshStartupDocument();
@@ -158,21 +184,27 @@ function bootModeChanged(event: Event) {
   void refreshStartupDocument();
 }
 watch(busy, value => { if (!value && refreshPending) void refreshStartupDocument(); });
-async function execute(id: BootModeId, origin: KeyFeedbackScope | null) {
-  if (!documentState.value) return;
+async function execute(selection: BootSelection, origin: KeyFeedbackScope | null) {
+  if (!panelActive || disposed || incompatible.value || !documentState.value) return;
+  const { id, document: shown, source } = selection;
+  let dispatched = false;
+  checkingSelection = selection;
   busy.value = true; reloadAvailable.value = false;
   try {
-    // A settings-only first overview is display data, never a complete scene
-    // to persist. Capture on this explicit action before writing the preset.
-    if (requiresCapture.value) {
-      const state = await loadBootModes();
-      if (disposed) return;
-      documentState.value = state.document; documentInitialSource = state.initialSource; baseline.value = cloneBootValue(state.baseline || state.document.global);
-      support.value = state.support; apps.value = state.apps;
+    // Capture may supply missing first-install values, never a newer write
+    // baseline. A peer can create or replace the document during confirmation.
+    const captured = selection.capture ? await loadBootModes() : undefined;
+    if (disposed || incompatible.value || checkingSelection !== selection) return;
+    if (captured && !!captured.initialSource !== !!source) throw Error('开机模式配置已变化，请重新读取');
+    checkingSelection = undefined;
+    dispatched = true;
+    const saved = await chooseBootMode(id, captured && source ? captured.document : shown, true, source);
+    if (disposed) return;
+    if (captured) {
+      baseline.value = cloneBootValue(captured.baseline || captured.document.global);
+      support.value = captured.support; apps.value = captured.apps;
       requiresCapture.value = false;
     }
-    const saved = await chooseBootMode(id, documentState.value, true, documentInitialSource);
-    if (disposed) return;
     documentState.value = saved; documentInitialSource = undefined;
     const target = panel.value;
     const preparation = saved.preparation;
@@ -181,32 +213,50 @@ async function execute(id: BootModeId, origin: KeyFeedbackScope | null) {
         target?.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
       sendKeyFeedback('DefaultOk', target, origin);
     }
-  } catch (e) { overviewError('保存开机模式未完成', e); }
-  finally { if (!disposed) busy.value = false; }
+  } catch (e) {
+    if (!disposed && (dispatched || checkingSelection === selection)) {
+      overviewError('保存开机模式未完成', e);
+      // Selection can already be durable when a later preparation write fails.
+      if (dispatched && !incompatible.value) refreshPending = true;
+    }
+  } finally {
+    if (!disposed && (dispatched || checkingSelection === selection)) busy.value = false;
+    if (checkingSelection === selection) checkingSelection = undefined;
+  }
 }
 async function requestBoot(event: MouseEvent) {
-  if (busy.value || !documentState.value) return;
+  if (!panelActive || disposed || incompatible.value || busy.value || !documentState.value) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   const opener = event.currentTarget as HTMLElement;
-  pendingMode.value = selected.value;
-  if (mutedThisSession) { await execute(pendingMode.value, origin); return; }
+  const selection = { id: selected.value, document: documentState.value, source: documentInitialSource, capture: requiresCapture.value };
+  if (mutedThisSession) { await execute(selection, origin); return; }
   busy.value = true; reloadAvailable.value = false;
   let rows: Array<{ label: string; connected: boolean; detail?: string }> = [];
-  try { rows = await bootModeConnections(pendingMode.value); }
-  catch (e) { overviewError('检查连接未完成', e); return; }
-  finally { if (!disposed) busy.value = false; }
-  if (disposed) return;
+  checkingSelection = selection;
+  try { rows = await bootModeConnections(selection.id); }
+  catch (e) {
+    if (checkingSelection === selection && !disposed) {
+      checkingSelection = undefined; busy.value = false;
+      overviewError('检查连接未完成', e);
+    }
+    return;
+  }
+  if (disposed || checkingSelection !== selection) return;
+  checkingSelection = undefined; busy.value = false;
   if (rows.some(row => !row.connected)) {
+    pendingSelection = selection;
     noticeOrigin = origin; noticeOpener = opener;
     mute.value = false; connections.value = rows;
-  } else await execute(pendingMode.value, origin);
+  } else await execute(selection, origin);
 }
 async function continueConnection(event: MouseEvent) {
-  if (busy.value) return;
+  if (busy.value || !pendingSelection) return;
+  const selection = pendingSelection;
+  pendingSelection = undefined;
   const origin = captureKeyFeedbackPopupActivation(event);
   noticeFeedback.close(false);
   mutedThisSession ||= mute.value; connections.value = null;
-  await execute(pendingMode.value, origin);
+  await execute(selection, origin);
 }
 function toggleMute(event: MouseEvent) {
   const next = (event.currentTarget as HTMLInputElement).checked;
@@ -267,6 +317,7 @@ watch(modalOpen, async value => {
 function dismissNotice(origin: KeyFeedbackScope | null) {
   if (busy.value || !ownsNotice()) return;
   noticeFeedback.close(true, origin);
+  pendingSelection = undefined;
   connections.value = null; appDialog.value = false;
 }
 function cancelNotice(event: MouseEvent) {
@@ -295,6 +346,13 @@ onBeforeUnmount(() => { disposed = true; noticeFeedback.close(false); editorSupp
 onActivated(() => { panelActive = true; const content = panel.value?.closest<HTMLElement>('.app-content'); if (content) content.scrollTop = 0; });
 onDeactivated(() => {
   panelActive = false; ++overviewActivation;
+  if (openingEditor) { openingEditor = false; busy.value = false; }
+  if (checkingSelection) { checkingSelection = undefined; busy.value = false; }
+  pendingSelection = undefined;
+  if (connections.value) {
+    noticeFeedback.close(false);
+    connections.value = null; mute.value = false;
+  }
   if (appDialog.value) {
     noticeFeedback.close(false);
     appDialog.value = false; appName.value = ''; appPath.value = '';
@@ -321,15 +379,15 @@ function revealOverviewTop() {
         </div>
         <div class="boot-main-image"><BootModePreview :mode="selected" :active="!editor && !modalOpen"/><header class="boot-mode-caption"><strong>{{selected==='steam'?'Steam 大屏':selected==='xbox-steam'?'Steam 大屏 · Xbox全屏':BOOT_MODE_LABELS[selected]}}</strong></header></div>
         <div class="boot-panel-actions">
-          <button :disabled="busy || !documentState" data-key-feedback-own-cue @click="openEditor">{{ retainedDirty ? '继续编辑' : '编辑配置' }}</button>
-          <button class="primary" :disabled="busy || !documentState" data-key-feedback-own-cue @click="requestBoot">设为开机模式</button>
+          <button :disabled="busy || incompatible || !documentState" data-key-feedback-own-cue @click="openEditor">{{ retainedDirty ? '继续编辑' : '编辑配置' }}</button>
+          <button class="primary" :disabled="busy || incompatible || !documentState" data-key-feedback-own-cue @click="requestBoot">设为开机模式</button>
           
         </div>
         <div class="boot-summary">
-          <div class="boot-current"><template v-if="documentState"><div>当前：{{ BOOT_MODE_LABELS[documentState.current] }}</div><div>开机：{{ BOOT_MODE_LABELS[documentState.bootEnabled ? documentState.boot : 'global'] }}</div></template></div>
+          <div class="boot-current"><template v-if="documentState && !incompatible"><div>当前：{{ BOOT_MODE_LABELS[documentState.current] }}</div><div>开机：{{ BOOT_MODE_LABELS[documentState.bootEnabled ? documentState.boot : 'global'] }}</div></template></div>
           <span>手柄<b>{{ personaLabels[String(snapshot?.input.persona)] || snapshot?.input.persona || '未读取' }}</b></span><span>鼠标<b>{{ mouseLabels[String(snapshot?.input.mouse)] || snapshot?.input.mouse || '未读取' }}</b></span><span>联动<b>{{ (snapshot?.softwareLaunch.paths as any[])?.length || 0 }} 个</b></span>
         </div>
-        <button v-if="retryingOverview || (!busy && (!documentState || reloadAvailable))" type="button" class="boot-panel-reload" data-key-feedback-own-cue :disabled="busy || retryingOverview" @click="retryOverview">重新读取</button>
+        <button v-if="retryingOverview || (!busy && (!documentState || reloadAvailable))" type="button" class="boot-panel-reload" :title="retryHint" :aria-description="retryHint" data-key-feedback-own-cue :disabled="busy || retryingOverview" @click="retryOverview">重新读取</button>
     </div>
     <BootModeWorkbench v-if="editorMounted && documentState" :document="documentState" :baseline="baseline" :active="editor" :initial-mode="selected" :return-focus="editorOpener" :open-feedback="editorFeedback" :support="support" :apps="apps" :saving="busy" :save-receipt="saveReceipt" :error="editorError" :external-modal="appDialog" @category-change="readEditorCategory" @save="save" @close="closeEditor" @minimize="minimize" @shared-apps="sharedApps"/>
     <Teleport to="body">

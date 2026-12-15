@@ -14,50 +14,104 @@ import Dropdown from '@/components/Dropdown.vue';
 import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
-import {getUiSetting,setUiSettings} from '@/bridge/uiSettings';
-import {getSettingsRecoveryState} from '@/bridge/settingsRepository';
+import {getUiSetting,setUiScopedSwitch,refreshUiScopedSwitch,setUiWallpaperDownloadCpuThreshold,refreshUiWallpaperDownloadCpuThreshold} from '@/bridge/uiSettings';
+import {setWallpaperBatteryPreference} from '@/bridge/wallpaperPowerPolicy';
 import {sharedGameMedia,steamWallpaperEnabled,setSteamWallpaperEnabled} from '@/bridge/sharedGameMedia';
-import {gameMediaDownloads,backgroundDownloadEnabled,setBackgroundDownloadEnabled,downloadDescription,setDownloadCpuThreshold} from '@/bridge/gameMediaDownloads';
+import {gameMediaDownloads,backgroundDownloadEnabled,downloadDescription,accelerationWaitCount} from '@/bridge/gameMediaDownloads';
 const downloadCpuThreshold=ref(getUiSetting('steamWallpaperDownloadCpuThreshold'));
 const downloadCpuBusy=ref(false),downloadCpuError=ref(false);
 const controllerCursorHide=ref(getUiSetting('steamControllerCursorHide'));
 const controllerCursorBusy=ref(false),controllerCursorError=ref('');
 const menuGameIdRepair=ref(getUiSetting('steamMenuGameIdRepair'));
 const menuGameIdBusy=ref(false),menuGameIdError=ref('');
+const steamIntegrationPreferences = {
+  steamMenuGameIdRepair: { value: menuGameIdRepair, busy: menuGameIdBusy, error: menuGameIdError, pending: false },
+  steamControllerCursorHide: { value: controllerCursorHide, busy: controllerCursorBusy, error: controllerCursorError, pending: false },
+};
+let steamSettingsSection = '';
+function selectSteamSettingsSection(section: string) {
+  steamSettingsSection = section;
+  retireSteamSectionFeedback();
+  reconcileSteamIntegrationPreferences();
+  reconcileWallpaperDownloadPreferences();
+}
+function reconcileSteamIntegrationPreferences() {
+  if (!steamActive || !isUiVisible() || steamSettingsSection !== 'integration') return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const epoch = steamSectionFeedbackEpoch;
+  for (const key of Object.keys(steamIntegrationPreferences) as (keyof typeof steamIntegrationPreferences)[]) {
+    const target = steamIntegrationPreferences[key];
+    if (!target.pending || target.busy.value) continue;
+    target.busy.value = true;
+    void refreshUiScopedSwitch(key, permit).then(saved => {
+      if (!permit.current() || epoch !== steamSectionFeedbackEpoch || !steamActive || !isUiVisible()) return;
+      target.value.value = saved;
+      target.pending = false;
+    }).catch(() => { /* Keep the pending read for the next Ready or activation. */ }).finally(() => {
+      target.busy.value = false;
+      if (!permit.current() || epoch !== steamSectionFeedbackEpoch) reconcileSteamIntegrationPreferences();
+    });
+  }
+}
+async function changeSteamIntegrationPreference(key: keyof typeof steamIntegrationPreferences, enabled: boolean, accepted: () => void) {
+  const target = steamIntegrationPreferences[key];
+  if (target.busy.value || !steamActive || !isUiVisible() || steamSettingsSection !== 'integration') return;
+  if (target.pending) { reconcileSteamIntegrationPreferences(); return; }
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const epoch = steamSectionFeedbackEpoch;
+  const current = () => permit.current() && epoch === steamSectionFeedbackEpoch && steamActive && isUiVisible();
+  target.busy.value = target.pending = true;
+  target.error.value = '';
+  try {
+    const saved = await setUiScopedSwitch(key, enabled, permit);
+    if (!permit.current()) return;
+    target.value.value = saved;
+    target.pending = false;
+    if (!current()) return;
+    if (saved === enabled) accepted();
+    else target.error.value = '设置保存回读不一致';
+  } catch (error) {
+    if (current()) target.error.value = String(error instanceof Error ? error.message : error);
+  } finally {
+    target.busy.value = false;
+    reconcileSteamIntegrationPreferences();
+  }
+}
 async function changeMenuGameIdRepair(enabled:boolean, accepted:()=>void){
-  if(menuGameIdBusy.value)return;menuGameIdBusy.value=true;menuGameIdError.value='';
-  try{await setUiSettings({steamMenuGameIdRepair:enabled});menuGameIdRepair.value=getUiSetting('steamMenuGameIdRepair');if(menuGameIdRepair.value===enabled)accepted();}
-  catch(error){menuGameIdError.value=String(error instanceof Error?error.message:error);}
-  finally{menuGameIdRepair.value=getUiSetting('steamMenuGameIdRepair');menuGameIdBusy.value=false;}
+  await changeSteamIntegrationPreference('steamMenuGameIdRepair', enabled, accepted);
 }
 async function changeControllerCursorHide(enabled:boolean, accepted:()=>void){
-  if(controllerCursorBusy.value)return;controllerCursorBusy.value=true;controllerCursorError.value='';
-  try{await setUiSettings({steamControllerCursorHide:enabled});controllerCursorHide.value=getUiSetting('steamControllerCursorHide');if(controllerCursorHide.value===enabled)accepted();}
-  catch(error){controllerCursorError.value=String(error instanceof Error?error.message:error);}
-  finally{controllerCursorBusy.value=false;}
+  await changeSteamIntegrationPreference('steamControllerCursorHide', enabled, accepted);
 }
 const downloadCpuOptions=[10,15,20,30,50].map(value=>({value,label:value+'%'}));
 async function changeDownloadCpuThreshold(value:string|number, accepted:()=>void){
-  if(downloadCpuBusy.value)return;
+  if(downloadCpuBusy.value||!canUseWallpaperDownloadPreferences())return;
+  if(wallpaperDownloadReadback.has('cpu')){reconcileWallpaperDownloadPreferences();return;}
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit)return;
   const threshold=Number(value);
   const sectionEpoch=steamSectionFeedbackEpoch;
+  const current=()=>permit.current()&&sectionEpoch===steamSectionFeedbackEpoch&&canUseWallpaperDownloadPreferences();
   downloadCpuBusy.value=true;downloadCpuError.value=false;
   let confirmed=false;
   try{
-    await setDownloadCpuThreshold(threshold);
-    downloadCpuThreshold.value=getUiSetting('steamWallpaperDownloadCpuThreshold');
-    const readback=getSettingsRecoveryState();
-    confirmed=readback.status==='ready'&&readback.persisted&&downloadCpuThreshold.value===threshold;
-  }catch{/* A failed write is not a committed selection. */}
+    const saved=await setUiWallpaperDownloadCpuThreshold(threshold,permit);
+    if(!permit.current())return;
+    downloadCpuThreshold.value=saved;
+    confirmed=saved===threshold;
+    if(current())downloadCpuError.value=!confirmed;
+  }catch{if(current())downloadCpuError.value=true;}
   finally{
+    if(!permit.current())wallpaperDownloadReadback.add('cpu');
     downloadCpuBusy.value=false;
-    downloadCpuError.value=!confirmed;
+    if(!permit.current())reconcileWallpaperDownloadPreferences();
   }
   if(confirmed){
     // Dropdown checks its rendered disabled state before playing the cue.
     await nextTick();
-    if(sectionEpoch===steamSectionFeedbackEpoch&&steamActive&&isUiVisible()&&
-       !downloadCpuBusy.value&&downloadCpuThreshold.value===threshold)accepted();
+    if(current()&&!downloadCpuBusy.value&&downloadCpuThreshold.value===threshold)accepted();
   }
 }
 const wallpaperDownloadEnabled=ref(backgroundDownloadEnabled());
@@ -70,18 +124,18 @@ async function requestWallpaperDownloads(event:MouseEvent){
   const cancel=wallpaperManualActive.value, prior=wallpaperDownloads.value.manualRequestId;
   const acknowledge=captureKeyFeedbackAction(event), target=event.currentTarget as HTMLElement;
   const sectionEpoch=steamSectionFeedbackEpoch;
-  const powerAtClick=cancel?null:getSharedPowerLifecycle();
-  const powerKey=sharedPowerOperationKey(powerAtClick),publication=powerAtClick?.publicationRevision;
-  const current=()=>sectionEpoch===steamSectionFeedbackEpoch&&steamActive&&isUiVisible()&&target.isConnected;
+  const permit = cancel ? null : captureSharedPowerPublicationPermit();
+  if (!cancel && !permit) {
+    wallpaperDownloadError.value = '电源状态未确认，暂时无法开始补齐';
+    return;
+  }
+  const current = () => sectionEpoch === steamSectionFeedbackEpoch && steamActive && isUiVisible() &&
+    target.isConnected && (cancel || permit?.current() === true);
   wallpaperDownloadBusy.value=true;wallpaperDownloadError.value='';
   try{
     if(cancel&&!prior){wallpaperDownloadError.value='未确认当前补齐批次';return;}
     const result=cancel?await gameMediaDownloads.cancelManual(prior!):await gameMediaDownloads.requestNow();
     if(!current()||!result)return;
-    if(!cancel){
-      const live=getSharedPowerLifecycle();
-      if(live?.scopeReadbackPending||sharedPowerOperationKey(live)!==powerKey||live?.publicationRevision!==publication)return;
-    }
     const receipt=result?.manualReceipt;
     const accepted=receipt?.action===(cancel?'cancel':'start')&&typeof receipt.requestId==='string'&&receipt.requestId!==''&&
       (cancel?receipt.requestId===prior:receipt.requestId!==prior);
@@ -95,40 +149,88 @@ async function requestWallpaperDownloads(event:MouseEvent){
   finally{wallpaperDownloadBusy.value=false;}
 }
 let stopWallpaperDownloads:(()=>void)|null=null;
+const wallpaperDownloadReadback=new Set<'download'|'cpu'>();
+function canUseWallpaperDownloadPreferences(){
+  return steamActive&&isUiVisible()&&steamSettingsSection==='wallpaper';
+}
+function reconcileWallpaperDownloadPreferences(){
+  if(!wallpaperDownloadReadback.size||!canUseWallpaperDownloadPreferences())return;
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit)return;
+  for(const key of wallpaperDownloadReadback){
+    const busy=key==='cpu'?downloadCpuBusy:wallpaperDownloadSettingBusy;
+    if(busy.value)continue;
+    busy.value=true;
+    const read=key==='cpu'?refreshUiWallpaperDownloadCpuThreshold(permit):refreshUiScopedSwitch('steamWallpaperBackgroundDownload',permit);
+    void read.then(saved=>{
+      if(!permit.current())return;
+      if(typeof saved==='number')downloadCpuThreshold.value=saved;
+      else wallpaperDownloadEnabled.value=saved;
+      wallpaperDownloadReadback.delete(key);
+    }).catch(()=>{}).finally(()=>{
+      busy.value=false;
+      if(!permit.current())reconcileWallpaperDownloadPreferences();
+    });
+  }
+}
 async function changeWallpaperDownloads(enabled:boolean, accepted:()=>void){
-  if(wallpaperDownloadSettingBusy.value)return;
+  if(wallpaperDownloadSettingBusy.value||!canUseWallpaperDownloadPreferences())return;
+  if(wallpaperDownloadReadback.has('download')){reconcileWallpaperDownloadPreferences();return;}
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit)return;
+  const sectionEpoch=steamSectionFeedbackEpoch;
+  const current=()=>permit.current()&&sectionEpoch===steamSectionFeedbackEpoch&&canUseWallpaperDownloadPreferences();
   wallpaperDownloadSettingBusy.value=true;wallpaperDownloadSettingError.value='';
   try{
-    await setBackgroundDownloadEnabled(enabled);
-    wallpaperDownloadEnabled.value=backgroundDownloadEnabled();
-    if(wallpaperDownloadEnabled.value===enabled)accepted();
-  }catch(error){wallpaperDownloadSettingError.value=String(error instanceof Error?error.message:error);}
-  finally{wallpaperDownloadSettingBusy.value=false;}
+    const saved=await setUiScopedSwitch('steamWallpaperBackgroundDownload',enabled,permit);
+    if(!permit.current())return;
+    wallpaperDownloadEnabled.value=saved;
+    if(!current())return;
+    if(saved===enabled)accepted();
+    else wallpaperDownloadSettingError.value='设置保存回读不一致';
+  }catch(error){if(current())wallpaperDownloadSettingError.value=String(error instanceof Error?error.message:error);}
+  finally{
+    if(!permit.current())wallpaperDownloadReadback.add('download');
+    wallpaperDownloadSettingBusy.value=false;
+    if(!permit.current())reconcileWallpaperDownloadPreferences();
+  }
 }
 const wallpaperEnabled=ref(steamWallpaperEnabled());
 const wallpaperBusy=ref(false),wallpaperError=ref('');
 const wallpaperPauseOnBattery=ref(getUiSetting('steamWallpaperPauseOnBattery')===true);
 const wallpaperBatteryBusy=ref(false),wallpaperBatteryError=ref('');
 async function changeWallpaperPauseOnBattery(enabled:boolean, accepted:()=>void){
-  if(wallpaperBatteryBusy.value)return;
+  if(wallpaperBatteryBusy.value||!steamActive||!isUiVisible()||steamSettingsSection!=='wallpaper')return;
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit)return;
+  const epoch=steamSectionFeedbackEpoch;
+  const current=()=>permit.current()&&steamActive&&isUiVisible()&&epoch===steamSectionFeedbackEpoch;
   wallpaperBatteryBusy.value=true;wallpaperBatteryError.value='';
   try{
-    await setUiSettings({steamWallpaperPauseOnBattery:enabled});
-    wallpaperPauseOnBattery.value=getUiSetting('steamWallpaperPauseOnBattery')===true;
-    if(wallpaperPauseOnBattery.value===enabled)accepted();
-  }catch(error){wallpaperBatteryError.value=String(error instanceof Error?error.message:error);}
-  finally{wallpaperPauseOnBattery.value=getUiSetting('steamWallpaperPauseOnBattery')===true;wallpaperBatteryBusy.value=false;}
+    const saved=await setWallpaperBatteryPreference(enabled,permit);
+    if(!current()||saved===undefined)return;
+    wallpaperPauseOnBattery.value=saved;
+    if(saved===enabled)accepted();
+    else wallpaperBatteryError.value='设置保存回读不一致';
+  }catch(error){if(current())wallpaperBatteryError.value=String(error instanceof Error?error.message:error);}
+  finally{wallpaperBatteryBusy.value=false;}
 }
 const wallpaperPreparation=ref(sharedGameMedia.preparationDescription());
 let stopWallpaperPreparation:(()=>void)|null=null;
 async function changeWallpaper(enabled:boolean, accepted:()=>void){
-  if(wallpaperBusy.value)return;
+  if(wallpaperBusy.value||!canUseWallpaperDownloadPreferences())return;
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit)return;
+  const epoch=steamSectionFeedbackEpoch;
+  const current=()=>permit.current()&&epoch===steamSectionFeedbackEpoch&&canUseWallpaperDownloadPreferences();
   wallpaperBusy.value=true;wallpaperError.value='';
   try{
-    await setSteamWallpaperEnabled(enabled);
-    wallpaperEnabled.value=steamWallpaperEnabled();
-    if(wallpaperEnabled.value===enabled)accepted();
-  }catch(error){wallpaperError.value=String(error instanceof Error?error.message:error);}
+    const saved=await setSteamWallpaperEnabled(enabled,permit);
+    if(!current()||saved===undefined)return;
+    wallpaperEnabled.value=saved;
+    if(saved===enabled)accepted();
+    else wallpaperError.value='设置保存回读不一致';
+  }catch(error){if(current())wallpaperError.value=String(error instanceof Error?error.message:error);}
   finally{wallpaperBusy.value=false;}
 }
 const syncWallpaper=()=>{menuGameIdRepair.value=getUiSetting('steamMenuGameIdRepair');controllerCursorHide.value=getUiSetting('steamControllerCursorHide');wallpaperEnabled.value=steamWallpaperEnabled();wallpaperPauseOnBattery.value=getUiSetting('steamWallpaperPauseOnBattery')===true;wallpaperDownloadEnabled.value=backgroundDownloadEnabled();downloadCpuThreshold.value=getUiSetting('steamWallpaperDownloadCpuThreshold');};
@@ -140,13 +242,14 @@ import { deckySidebar, deckySidebarCanRepair, deckyConnectionSummary, deckySideb
 import InlineIcon from '@/components/InlineIcon.vue';
 import { dialog, shell } from '@/bridge/api';
 import { isUiVisible, onUiVisibilityChange, getUiVisibilityState } from '@/bridge/uiLifecycle';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey,
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey,
   sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { steamUi, type SteamUiState } from '@/bridge/steamUi';
 import { createSteamReadBudget, STEAM_AUTOMATIC_READ_GAP_MS } from '@/bridge/steamReadBudget';
 import {
   STEAM_ADDONS,
   type SteamAddonKey,
+  captureTaskBatchPower,
   launchSteam,
   launchSteamAddon,
 } from '@/bridge/yeman';
@@ -191,24 +294,31 @@ const deckyRepairDetail = computed(()=>{
 async function repairDeckyConnection(event: MouseEvent) {
   const state=deckyState.value,steam=steamUiState.value;
   if(deckyBusy.value||!state||state.powerReady===false||!deckySidebarCanRepair(state)||!steam?.known||!steam.running||steam.mode!=='bigpicture')return;
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit)return;
   const feedback = captureKeyFeedbackPopupActivation(event);
   const feedbackEpoch = deckyRepairFeedbackEpoch;
   const sectionEpoch = steamSectionFeedbackEpoch;
   const surface = feedback && (event.currentTarget as HTMLElement).closest('.decky-connection');
   deckyBusy.value=true;const epoch=deckyViewEpoch;
   deckyRepairMessage.value={text:'正在修复连接…',revision:state.revision,connectionRevision:state.connectionRevision??0,pid:steam.pid,birth:steam.birth};
+  const pendingNotice=deckyRepairMessage.value;
   // A command reply describes the requested action, not the current connection.
   // Push/readback can have already replaced this owner before await resumes.
   const settle=(text:string)=>{
     if(epoch!==deckyViewEpoch)return;
     const notice=deckyRepairMessage.value;
+    if(!permit.current()){
+      if(notice===pendingNotice)deckyRepairMessage.value=null;
+      return;
+    }
     deckyRepairMessage.value=notice&&isCurrentDeckyRepairNotice(notice)?{...notice,text}:null;
   };
   try {
-    const result=await deckySidebar.repairConnection(steam.pid,steam.birth,state.revision);
+    const result=await deckySidebar.repairConnection(steam.pid,steam.birth,state.revision,permit);
     const dispatched=result.ok===true&&result.requestDispatched===true&&result.uncertain!==true;
     settle(dispatched?'已请求恢复，等待连接':result.ok||result.mutated||result.uncertain?'正在确认恢复结果，请稍候':result.reason==='decky-repair-power-expired'?'电源状态已变化，本次未发送修复请求':result.reason==='decky-repair-wait'||result.reason==='decky-repair-already-requested'?'已有恢复请求，请稍候':'暂时无法修复，请检查连接状态');
-    if (dispatched && feedback && surface?.isConnected && feedbackEpoch === deckyRepairFeedbackEpoch && sectionEpoch === steamSectionFeedbackEpoch &&
+    if (dispatched && permit.current() && feedback && surface?.isConnected && feedbackEpoch === deckyRepairFeedbackEpoch && sectionEpoch === steamSectionFeedbackEpoch &&
         epoch === deckyViewEpoch && steamActive && isUiVisible() && surface.getClientRects().length &&
         getComputedStyle(surface).visibility === 'visible') sendKeyFeedback('DefaultOk', surface, feedback);
   } catch { settle('正在确认恢复结果，请稍候'); }
@@ -216,21 +326,24 @@ async function repairDeckyConnection(event: MouseEvent) {
 }
 async function setDeckyEnabled(enabled: boolean, accepted: () => void) {
   if (deckyBusy.value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (enabled && !permit) return;
   deckyBusy.value = true;
   const epoch = deckyViewEpoch;
+  const canPublish = () => epoch === deckyViewEpoch && permit?.current() === true;
   try {
-    const state = await deckySidebar.setEnabled(enabled);
-    if (epoch === deckyViewEpoch) {
-      acceptDeckyState(state);
-      if (state.enabled === enabled && deckyState.value?.enabled === enabled) accepted();
-    }
+    const state = await deckySidebar.setEnabled(enabled, {}, permit ?? undefined);
+    if (epoch !== deckyViewEpoch) return;
+    // A committed disable can settle during suspend; its old click cannot publish feedback.
+    if (!canPublish() && (enabled || state.enabled)) return;
+    acceptDeckyState(state);
+    if (canPublish() && state.enabled === enabled && deckyState.value?.enabled === enabled) accepted();
   }
   catch (error) {
-    if (epoch !== deckyViewEpoch) return;
+    if (!canPublish()) return;
     const powerExpired=error instanceof Error&&error.message==='DECKY_ENABLE_POWER_EXPIRED';
-    // A revoked enable is not authority for a new disk check after waking.
-    const environment=powerExpired?null:await deckySidebar.environment().catch(()=>null);
-    if(epoch===deckyViewEpoch)showNotice(deckySidebarSetupFailure(error,environment));
+    const environment=enabled&&!powerExpired?await deckySidebar.environment(permit ?? undefined).catch(()=>null):null;
+    if(canPublish())showNotice(deckySidebarSetupFailure(error,environment));
   }
   finally { if (epoch === deckyViewEpoch) deckyBusy.value = false; }
 }
@@ -275,6 +388,7 @@ let steamVisibilitySeedPending = false;
 const customLibrarySummary = ref<CustomSteamLibrarySummary | null>(null);
 const customLibraryBusy = ref(false);
 const customLibraryRunning = ref(false);
+let customLibraryLaunchEpoch = 0;
 
 const STEAM_CONFIRM_TIMEOUT_MS = 40000;
 const STEAM_LAUNCH_BACKSTOPS_MS = [5000, 9000, 16000, 23000, 30000, 37000] as const;
@@ -323,7 +437,7 @@ function steamObservationDelay(kind: SteamObservationKind): number | null {
 function resumeQueuedSteamObservation(): void {
   if (steamStateRefreshQueued) queueSteamStateRefresh(steamStateRefreshQueued);
 }
-async function refreshSteamState(options?: { automatic?: true; publishedOnly?: true; wakeObservation?: true }): Promise<SteamUiState | null> {
+async function refreshSteamState(options?: { automatic?: true; publishedOnly?: true; wakeObservation?: true; manualCurrent?: () => boolean }): Promise<SteamUiState | null> {
   if (steamObservationBlocked) return null;
   const automatic = options?.automatic === true;
   const kind = options?.publishedOnly ? 'published' : 'passive';
@@ -371,6 +485,7 @@ async function refreshSteamState(options?: { automatic?: true; publishedOnly?: t
         state = await detectSteamState(true, signal);
       }
     } else state = await detectSteamState(automatic, signal);
+    if (options?.manualCurrent && !options.manualCurrent()) return null;
     const confirmed = !!state?.known && (!state.running || state.mode !== 'unknown');
     if (probing && epoch === steamObservationEpoch) steamReadBudget.finished(confirmed);
     if (epoch === steamObservationEpoch && steamActive && steamReadVisible()) {
@@ -736,22 +851,23 @@ function captureSteamButtonFeedback(event: MouseEvent) {
 
 async function launch(accepted?: () => void) {
   if (busy.value) return;
-  const power = getSharedPowerLifecycle();
-  const powerScope = sharedPowerWriteScope(power);
-  const origin = sharedPowerOperationKey(power);
-  if (!powerScope || !origin) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
   stopSteamConfirmation();
   const intent = ++steamPowerIntent;
-  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() &&
-    sharedPowerOperationKey(getSharedPowerLifecycle()) === origin;
+  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() && permit.current();
   ++steamReadEpoch; ++steamObservationEpoch;
   if (steamEventTimer) { clearTimeout(steamEventTimer); steamEventTimer = null; }
   steamPowerPending = true; busy.value = true; steamPendingTarget.value = 'running';
+  let nativeDispatched = false;
   try {
     if (!isCurrent()) return;
-    const dispatched = await launchSteam({ userInitiated: true, powerScope, isCurrent });
+    const power = captureTaskBatchPower(undefined, undefined, permit);
+    const dispatched = await launchSteam({ userInitiated: true, power, isCurrent,
+      onNativeDispatch: () => { nativeDispatched = true; } });
     if (!isCurrent()) return;
     if (dispatched) accepted?.();
+    if (!isCurrent()) return;
     // Command return is not proof Steam is running; this is a finite confirmation window.
     // Confirmation only reports the actual mode. Never send another mode command
     // later: the user may already have chosen desktop outside YMCC.
@@ -761,7 +877,8 @@ async function launch(accepted?: () => void) {
       () => { finishSteamPower(intent); showNotice('Steam 启动后暂未检测到运行进程，请稍后确认。'); },
       () => finishSteamPower(intent));
   } catch (error) {
-    if (isCurrent()) showNotice('Steam 启动失败：' + (error as Error).message);
+    if (isCurrent()) showNotice(nativeDispatched ? 'Steam 启动请求已发出，后续状态未确认。' :
+      'Steam 启动未确认：' + (error as Error).message);
   } finally {
     if (intent === steamPowerIntent && !steamChecking.value) finishSteamPower(intent);
   }
@@ -778,25 +895,26 @@ function recoverAddonConfig(status: 'conflict' | 'unavailable' | 'unconfirmed') 
 }
 
 async function runAddonEdit(
-  prepare: () => SteamLinkedEdit | Promise<SteamLinkedEdit | null>,
+  prepare: (wire: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>['wire']) => SteamLinkedEdit | Promise<SteamLinkedEdit | null>,
   accepted?: (current: () => boolean) => void,
 ) {
   const list = addonList.value;
-  const key = linkedPowerKey(getSharedPowerLifecycle());
-  if (!list || !key || !addonControlsReady.value || addonEditBusy.value || addonLaunchBusy.value ||
+  const permit = captureSharedPowerPublicationPermit();
+  if (!list || !permit?.current() || !addonControlsReady.value || addonEditBusy.value || addonLaunchBusy.value ||
       !ownsSteamButtonPresentation(list)) return;
+  const key = permit.operationKey;
   const section = steamSectionFeedbackEpoch, view = addonViewEpoch;
   const current = () => section === steamSectionFeedbackEpoch && view === addonViewEpoch &&
-    key === linkedPowerKey(getSharedPowerLifecycle()) && ownsSteamButtonPresentation(list);
+    permit.current() && ownsSteamButtonPresentation(list);
   addonEditBusy.value = true;
   let submitted = false;
   try {
-    const pending = prepare();
+    const pending = prepare(permit.wire);
     const edit = pending instanceof Promise ? await pending : pending;
     if (!edit || !current() || busy.value || !addonConfirmed.value) return;
     const config = addonConfig.value;
-    const powerScope = sharedPowerWriteScope(getSharedPowerLifecycle());
-    if (!config || !powerScope) return;
+    const { powerScope, powerPublicationRevision } = permit.wire;
+    if (!config) return;
 
     // Only an actual edit supersedes the old read. The picker alone does not.
     retireAddonRead(false);
@@ -804,8 +922,8 @@ async function runAddonEdit(
     submitted = true;
     const reply = new AbortController();
     addonSubmitted = { scope: powerScope, reply, key, requestId };
-    const result = await editSteamLinkedConfig(config, edit, powerScope, reply.signal, requestId);
-    if (key !== linkedPowerKey(getSharedPowerLifecycle())) {
+    const result = await editSteamLinkedConfig(config, edit, powerScope, reply.signal, requestId, powerPublicationRevision);
+    if (!permit.current()) {
       recoverAddonConfig('unconfirmed');
     } else if ('config' in result) {
       // Reconcile a verified write even if the user navigated away. Presentation
@@ -840,13 +958,13 @@ function onAddon(key: SteamAddonKey, row: SteamLinkedFixedRow | undefined, enabl
 
 function addCustomAddon(event: MouseEvent) {
   const accepted = captureSteamButtonFeedback(event);
-  return runAddonEdit(async () => {
+  return runAddonEdit(async (wire) => {
     const picked = await dialog.openFile([
       { name: '所有程序文件', extensions: ['*'] },
       { name: '可执行程序', extensions: ['exe'] },
       { name: '快捷方式', extensions: ['lnk'] },
       { name: '脚本/批处理', extensions: ['bat', 'cmd', 'ps1'] },
-    ]);
+    ], undefined, wire);
     const exe = typeof picked === 'string' ? picked.trim() : '';
     return exe ? { op: 'add', exe } : null;
   }, accepted);
@@ -856,23 +974,26 @@ async function launchLinkedAddon(event: MouseEvent, exe: string, source: SteamAd
   if (!addonControlsReady.value || addonLaunchBusy.value || addonEditBusy.value) return;
   const readRow = () => typeof source === 'string' ? addonConfig.value?.fixed[source] :
     addonConfig.value?.custom.find(row => row.id === source.id && row.exe === exe);
-  const row = readRow(), power = linkedPowerKey(getSharedPowerLifecycle());
-  if (!row?.token || !power || (typeof source !== 'string' && row !== source)) return;
+  const row = readRow(), permit = captureSharedPowerPublicationPermit();
+  if (!row?.token || !permit || (typeof source !== 'string' && row !== source)) return;
   const target = event.currentTarget as HTMLElement;
   if (!ownsSteamButtonPresentation(target)) return;
   const accepted = captureSteamButtonFeedback(event);
   const section = steamSectionFeedbackEpoch, view = addonViewEpoch;
   const current = () => section === steamSectionFeedbackEpoch && view === addonViewEpoch &&
-    power === linkedPowerKey(getSharedPowerLifecycle()) && addonConfirmed.value &&
+    permit.current() && addonConfirmed.value &&
     readRow()?.token === row.token && ownsSteamButtonPresentation(target);
   errMsg.value = '';
   addonLaunchBusy.value = true;
+  let dispatched = false;
   try {
-    const result = await launchSteamAddon(exe, { userInitiated: true, isCurrent: current,
+    const power = captureTaskBatchPower(undefined, undefined, permit);
+    const result = await launchSteamAddon(exe, { userInitiated: true, isCurrent: current, power,
+      onNativeDispatch: () => { dispatched = true; },
       onDispatched: () => { if (current()) accepted?.(); } });
     if (result !== true && current()) errMsg.value = '启动失败：原生组件未确认启动请求';
   } catch (e) {
-    if (current()) errMsg.value = '启动失败：' + (e as Error).message;
+    if (current()) errMsg.value = dispatched ? '启动请求已发出，后续状态未确认。' : '启动未确认：' + (e as Error).message;
   } finally {
     addonLaunchBusy.value = false;
   }
@@ -910,16 +1031,13 @@ function removeCustomAddon(event: MouseEvent, addon: SteamLinkedCustomRow) {
 
 async function switchSteamMode(accepted?: () => void) {
   if (busy.value) return;
-  const power = getSharedPowerLifecycle();
-  const powerScope = sharedPowerWriteScope(power);
-  const origin = sharedPowerOperationKey(power);
-  if (!powerScope || !origin) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
   stopSteamConfirmation();
   const original = steamUiState.value;
   const target = original?.mode === 'desktop' ? 'bigpicture' : original?.mode === 'bigpicture' ? 'desktop' : null;
   const intent = ++steamPowerIntent;
-  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() &&
-    sharedPowerOperationKey(getSharedPowerLifecycle()) === origin;
+  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() && permit.current();
   ++steamReadEpoch; ++steamObservationEpoch;
   if (steamEventTimer) { clearTimeout(steamEventTimer); steamEventTimer = null; }
   steamPowerPending = true; busy.value = true; steamPendingTarget.value = target;
@@ -937,7 +1055,8 @@ async function switchSteamMode(accepted?: () => void) {
     // Preserve the clicked direction even if Steam changed externally while
     // reading. An already-completed target is a no-op, never an inverse toggle.
     if (state.mode === target) return;
-    await steamUi.switchMode(state, target, { userInitiated: true, powerScope,
+    const power = captureTaskBatchPower(undefined, undefined, permit);
+    await steamUi.switchMode(state, target, { userInitiated: true, power,
       onSubmitted: () => { if (isCurrent()) accepted?.(); } });
     if (!isCurrent()) return;
     steamPendingTarget.value = target;
@@ -946,7 +1065,7 @@ async function switchSteamMode(accepted?: () => void) {
       () => { finishSteamPower(intent); showNotice('已提交模式切换，但尚未确认目标界面，请稍后重新检测。'); },
       () => finishSteamPower(intent), state);
   } catch (error) {
-    if (isCurrent()) showNotice('Steam 模式切换失败：' + (error as Error).message);
+    if (isCurrent()) showNotice('Steam 模式切换未确认：' + (error as Error).message);
   } finally {
     if (intent === steamPowerIntent && !steamChecking.value) finishSteamPower(intent);
   }
@@ -962,27 +1081,25 @@ async function onSteamStateClick(event: MouseEvent) {
     if (state?.known && intent === steamPowerIntent) accepted?.();
     return;
   }
-  const power = getSharedPowerLifecycle();
-  const powerScope = sharedPowerWriteScope(power);
-  const origin = sharedPowerOperationKey(power);
-  if (!powerScope || !origin) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) { showNotice('电源状态尚未就绪，请稍后重试。'); return; }
   const intent = ++steamPowerIntent;
-  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() &&
-    sharedPowerOperationKey(getSharedPowerLifecycle()) === origin;
+  const isCurrent = () => intent === steamPowerIntent && steamActive && isUiVisible() && permit.current();
   ++steamReadEpoch; ++steamObservationEpoch;
   if (steamEventTimer) { clearTimeout(steamEventTimer); steamEventTimer = null; }
   steamPowerPending = true; busy.value = true;
   try {
-    const state = await refreshSteamState();
+    const state = await refreshSteamState({ manualCurrent: isCurrent });
     if (!isCurrent()) return;
     if (!state?.known || !state.running || state.pid !== original.pid || state.birth !== original.birth) {
       showNotice('Steam 运行状态或会话已改变，请按当前状态重试。'); return;
     }
     if (state.mode !== 'bigpicture') { showNotice('Steam 已不在大屏模式，已更新当前状态。'); return; }
-    await steamUi.showBigPicture(state, { userInitiated: true, powerScope,
+    const power = captureTaskBatchPower(undefined, undefined, permit);
+    await steamUi.showBigPicture(state, { userInitiated: true, power,
       onSubmitted: () => { if (isCurrent()) accepted?.(); } });
   } catch (error) {
-    if (isCurrent()) showNotice('显示 Steam 大屏失败：' + (error as Error).message);
+    if (isCurrent()) showNotice('显示 Steam 大屏未确认：' + (error as Error).message);
   } finally {
     finishSteamPower(intent);
   }
@@ -1014,34 +1131,68 @@ async function toggleSteamPower(event: MouseEvent) {
   else await launch(accepted);
 }
 
-async function refreshCustomLibrarySummary() {
-  customLibrarySummary.value = await readCustomSteamLibrarySummary();
+let customLibrarySummaryRead: { key: string; controller: AbortController } | undefined;
+
+function retireCustomLibrarySummaryRead() {
+  const read = customLibrarySummaryRead;
+  customLibrarySummaryRead = undefined;
+  read?.controller.abort();
+}
+
+function customLibrarySummaryPowerKey() {
+  const power = getSharedPowerLifecycle();
+  return power?.known === true && !power.scopeReadbackPending ? sharedPowerOperationKey(power) : undefined;
+}
+
+async function refreshCustomLibrarySummary(force = false) {
+  const key = steamActive ? customLibrarySummaryPowerKey() : undefined;
+  if (key && !force && key === customLibrarySummaryRead?.key) return;
+  retireCustomLibrarySummaryRead();
+  if (!key) return;
+  const read = { key, controller: new AbortController() };
+  customLibrarySummaryRead = read;
+  try {
+    const summary = await readCustomSteamLibrarySummary(read.controller.signal);
+    if (steamActive && customLibrarySummaryRead === read && customLibrarySummaryPowerKey() === key)
+      customLibrarySummary.value = summary;
+  } catch {
+    if (customLibrarySummaryRead === read) retireCustomLibrarySummaryRead();
+  }
 }
 
 async function openCustomLibrary() {
   if (customLibraryBusy.value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const launchEpoch = ++customLibraryLaunchEpoch;
+  const sectionEpoch = steamSectionFeedbackEpoch;
+  const mayPublish = () => launchEpoch === customLibraryLaunchEpoch &&
+    sectionEpoch === steamSectionFeedbackEpoch && steamActive && permit.current();
   customLibraryBusy.value = true;
   errMsg.value = '';
   try {
-    const result = await launchCustomSteamLibrary();
+    const result = await launchCustomSteamLibrary(permit);
+    if (!mayPublish()) return;
     if (!result.ok) throw new Error(result.reason || '自定义游戏库启动失败');
     customLibraryRunning.value = true;
   } catch (error) {
-    showNotice(error instanceof Error ? error.message : String(error));
+    if (mayPublish() && isUiVisible()) showNotice(error instanceof Error ? error.message : String(error));
   } finally {
-    customLibraryBusy.value = false;
+    if (launchEpoch === customLibraryLaunchEpoch) customLibraryBusy.value = false;
   }
 }
 
 function onCustomLibraryClosed(event: Event) {
+  ++customLibraryLaunchEpoch;
   customLibraryRunning.value = false;
   customLibraryBusy.value = false;
   const startupError = (event as CustomEvent<{ startupError?: string }>).detail?.startupError;
   if (startupError) showNotice(startupError);
-  void refreshCustomLibrarySummary();
+  void refreshCustomLibrarySummary(true);
 }
 
 function onCustomLibraryConflict(event: Event) {
+  ++customLibraryLaunchEpoch;
   const detail = (event as CustomEvent<{ inputOwner?: string }>).detail;
   customLibraryRunning.value = false;
   customLibraryBusy.value = false;
@@ -1060,10 +1211,14 @@ if (globalRefreshKey) {
 
 onMounted(() => {
   steamActive = true;
+  reconcileSteamIntegrationPreferences();
   if (!stopSteamUiState) stopSteamUiState = steamUi.subscribe(onSteamStateChanged, { publishedMediaState: true });
   let sawPower = false, wakeGeneration = 0, wakeSuspendSerial = 0, wakeStage = 0;
   let wakeNotificationSequence: number | undefined, wakeAdmissionRevision = 0;
   stopSteamPowerObservation = onSharedPowerLifecycle(power => {
+    void refreshCustomLibrarySummary();
+    reconcileSteamIntegrationPreferences();
+    reconcileWallpaperDownloadPreferences();
     updateAddonPower(power);
     const first = !sawPower;
     sawPower = true;
@@ -1097,9 +1252,12 @@ onMounted(() => {
       steamWakeObservation = 'queued';
       queueSteamResumeRefresh();
     }
-  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck: power => {
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true, onReadyRecheck: power => {
+    reconcileSteamIntegrationPreferences();
+    reconcileWallpaperDownloadPreferences();
     recheckSteamWakeObservation();
     recheckAddonRecovery(power);
+    void refreshCustomLibrarySummary();
   } });
   for (const event of steamReadonlyEvents) window.addEventListener(event, queueSteamResumeRefresh);
   // document visibility can return after resume-ready while powerReady is still false.
@@ -1113,10 +1271,13 @@ onMounted(() => {
   let subscribing = true;
   stopUiVisibility = onUiVisibilityChange(({ visible }) => {
     if (!visible) {
+      retireSteamSectionFeedback();
       retireAddonRefresh();
       cancelSteamPowerWait();
     }
     else if (steamActive) {
+      reconcileSteamIntegrationPreferences();
+      reconcileWallpaperDownloadPreferences();
       void flushAddonRefresh();
       // The subscription's synchronous first value is not a visibility edge.
       if (subscribing) steamVisibilitySeedPending = true;
@@ -1125,23 +1286,25 @@ onMounted(() => {
   });
   subscribing = false;
   void refresh();
-
-  void refreshCustomLibrarySummary();
 });
 onActivated(() => {
   if (steamActive) return; // The initial mount already started the page reads.
   steamActive = true;
+  reconcileSteamIntegrationPreferences();
+  reconcileWallpaperDownloadPreferences();
   void refresh();
 
   void refreshCustomLibrarySummary();
 });
 onDeactivated(() => {
+  retireCustomLibrarySummaryRead();
   steamActive = false;
   retireSteamSectionFeedback();
   retireAddonRefresh();
   cancelSteamPowerWait();
 });
 onBeforeUnmount(() => {
+  retireCustomLibrarySummaryRead();
   stopSteamUiState?.(); stopSteamUiState = null;
   stopSteamPowerObservation?.(); stopSteamPowerObservation = null;
   for (const event of steamReadonlyEvents) window.removeEventListener(event, queueSteamResumeRefresh);
@@ -1163,7 +1326,7 @@ onBeforeUnmount(() => {
  <IntegratedPage title="Steam 大屏">
   <div class="page steam-console" data-gp-scope="steam-page" data-gp-spatial="nearest">
    <div v-if="errMsg" class="err-bar" role="alert">{{errMsg}}</div>
-   <SettingsSections :sections="steamSections" label="Steam 大屏" @section-change="retireSteamSectionFeedback">
+   <SettingsSections :sections="steamSections" label="Steam 大屏" @section-change="selectSteamSettingsSection">
     <template #top>
      <div class="steam-session-bar" aria-label="Steam 运行与大屏操作">
       <div class="states-row steam-session-actions" data-gp-row="0">
@@ -1249,7 +1412,7 @@ onBeforeUnmount(() => {
        <button type="button" class="button steam-wallpaper-download-now" data-gp-id="steam-wallpaper-download-now" data-key-feedback-own-cue :disabled="wallpaperDownloadBusy" @click="requestWallpaperDownloads">{{wallpaperDownloadBusy?'正在提交…':wallpaperManualActive?'停止本轮补齐':'立即补齐壁纸'}}</button>
        <p v-if="wallpaperDownloadError" role="alert">{{wallpaperDownloadError}}</p>
        <p class="steam-section-note">手动补齐本轮忽略 CPU 与游戏暂停；电池、启动和磁盘保护保留。</p>
-       <progress v-if="wallpaperDownloadEnabled && (wallpaperDownloads.total || wallpaperDownloads.workerPid)" :value="wallpaperInventoryPending ? undefined : wallpaperDownloads.totalBytes ? wallpaperDownloads.bytes : wallpaperDownloads.current?.appId ? undefined : wallpaperDownloads.completed" :max="wallpaperDownloads.totalBytes || wallpaperDownloads.total || 1" aria-label="动态壁纸下载进度"></progress>
+       <progress v-if="wallpaperDownloadEnabled && (wallpaperDownloads.total || wallpaperDownloads.workerPid)" :value="wallpaperInventoryPending ? undefined : wallpaperDownloads.totalBytes ? wallpaperDownloads.bytes : wallpaperDownloads.current?.appId ? undefined : (wallpaperDownloads.completed ?? 0) - accelerationWaitCount(wallpaperDownloads)" :max="wallpaperDownloads.totalBytes || wallpaperDownloads.total || 1" aria-label="动态壁纸下载进度"></progress>
        <p v-if="wallpaperEnabled && wallpaperPreparation" class="steam-preparation-state">{{wallpaperPreparation}}</p>
       </div>
       <p class="steam-section-note">壁纸素材可在“自定义游戏库”中编辑。</p>

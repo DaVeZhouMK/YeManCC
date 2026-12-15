@@ -2,12 +2,12 @@ import { normalizeMonitorOutput, type MonitorOutputPreferences, type HudTemplate
 import type { SteamUiState } from '@/bridge/steamUi';
 import type { MirrorMutationContext } from '@/bridge/deckyFanActions';
 import type { PowerLifecycleState } from '@/bridge/api';
-import type { SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import type { TaskPower } from '@/bridge/yeman';
 import type { MonitorTemplatePower } from '@/bridge/monitorOutput';
 import { UTILITY_OPTIONS, emptyRadialUtilities, type RadialUtilityGroup, type RadialUtilityState, type RadialUtilityIntent } from './utilities';
 export interface RadialUtilityDeps {
  monitor:{read:()=>Promise<MonitorOutputPreferences>;save:(template:HudTemplateId,revision:number,admit:(current:MonitorOutputPreferences)=>boolean,power?:MonitorTemplatePower)=>Promise<MonitorOutputPreferences|undefined>;busy:()=>boolean};
- steam:{read:(force:boolean,signal?:AbortSignal)=>Promise<SteamUiState>;launch:(admit:()=>boolean,powerScope?:SharedPowerWriteScope)=>Promise<boolean>;launchPending:()=>boolean;switchMode:(state:SteamUiState,powerScope?:SharedPowerWriteScope)=>Promise<void>;shutdown:(state:SteamUiState,powerScope?:SharedPowerWriteScope)=>Promise<void>};
+ steam:{read:(force:boolean,signal?:AbortSignal)=>Promise<SteamUiState>;launch:(admit:()=>boolean,power?:TaskPower)=>Promise<boolean>;launchPending:()=>boolean;switchMode:(state:SteamUiState,power?:TaskPower)=>Promise<void>;shutdown:(state:SteamUiState,power?:TaskPower)=>Promise<void>};
  power:(signal?:AbortSignal)=>Promise<PowerLifecycleState>;alive:()=>boolean;nextRevision:()=>string;now:()=>number;
 }
 type SteamPending={kind:'launch'|'mode'|'shutdown';target:'running'|'bigpicture'|'stopped';pid:number;birth:string};
@@ -46,7 +46,7 @@ export function createRadialUtilityActions(deps:RadialUtilityDeps){
  return {
   async read(group:RadialUtilityGroup,context?:()=>void,force=false,observe?:ReadUtilityObservation){return (await read(group,context,force,observe)).frame;},
   resetSession(){pending=null;steamNotice='';observedSource='';exitConfirmed=false;},
-  async apply(group:RadialUtilityGroup,intent:RadialUtilityIntent,context:MirrorMutationContext&{checkAdmission?:()=>void;observe?:ReadUtilityObservation;onSteamDispatched?:()=>void;steamPowerScope?:SharedPowerWriteScope;monitorPower?:MonitorTemplatePower}){
+  async apply(group:RadialUtilityGroup,intent:RadialUtilityIntent,context:MirrorMutationContext&{checkAdmission?:()=>void;observe?:ReadUtilityObservation;onSteamDispatched?:()=>void;steamPower?:TaskPower;monitorPower?:MonitorTemplatePower}){
    if(executing)throw Error('菜单操作正在处理中');executing=true;
    try{
     if(!intent||typeof intent.choice!=='string'||typeof intent.sourceRevision!=='string')throw Error('菜单选项请求无效');
@@ -72,10 +72,11 @@ export function createRadialUtilityActions(deps:RadialUtilityDeps){
     const state=current.steam!;
     if(intent.choice==='bigpicture'&&state.running&&state.mode==='bigpicture')return {saved:false,applied:true,pending:false,notice:'Steam 当前已为大屏',frame:current.frame,proof:'observed-state'};
     let dispatched=true;
-    const scope=context.steamPowerScope;
-    if(intent.choice==='stop'){await deps.steam.shutdown(state,scope);checkpoint(actionCheckpoint);pending={kind:'shutdown',target:'stopped',pid:state.pid,birth:state.birth};}
-    else if(!state.running){dispatched=await deps.steam.launch(()=>{try{checkpoint(actionCheckpoint);return true;}catch{return false;}},scope);checkpoint(actionCheckpoint);pending={kind:'launch',target:intent.choice==='bigpicture'?'bigpicture':'running',pid:0,birth:'0'};}
-    else {await deps.steam.switchMode(state,scope);checkpoint(actionCheckpoint);pending={kind:'mode',target:'bigpicture',pid:state.pid,birth:state.birth};}
+    const submitted=context.steamPower;
+    const confirm=async()=>{checkpoint(actionCheckpoint);await submitted?.confirm();checkpoint(actionCheckpoint);};
+    if(intent.choice==='stop'){await deps.steam.shutdown(state,submitted);await confirm();pending={kind:'shutdown',target:'stopped',pid:state.pid,birth:state.birth};}
+    else if(!state.running){dispatched=await deps.steam.launch(()=>{try{checkpoint(actionCheckpoint);return true;}catch{return false;}},submitted);checkpoint(actionCheckpoint);pending={kind:'launch',target:intent.choice==='bigpicture'?'bigpicture':'running',pid:0,birth:'0'};}
+    else {await deps.steam.switchMode(state,submitted);await confirm();pending={kind:'mode',target:'bigpicture',pid:state.pid,birth:state.birth};}
     // The command receipt acknowledges the press, not the eventual UI state.
     // A slow or unavailable original observation must not delay this cue.
     if(dispatched===true)context.onSteamDispatched?.();

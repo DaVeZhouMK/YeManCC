@@ -7,7 +7,10 @@ ADMISSION_EVENT = 'native-foreground-admission'
 OVERLAY_ANCHOR = 'game-overlay-input-admission'
 LEASE_EVENTS = ('native-foreground-isolation', 'msi-native-foreground-isolation')
 SURFACE_EVENT = 'game-overlay-surface'
-SURFACE_PHASES = frozenset(('presented', 'hidden', 'surface-return', 'hide-request'))
+SURFACE_PHASES = frozenset((
+    'presented', 'hidden', 'surface-return', 'hide-request',
+    'display-child-restore-incomplete', 'surface-return-exception',
+))
 CANDIDATES = (ADMISSION_EVENT, OVERLAY_ANCHOR, SURFACE_EVENT, *LEASE_EVENTS)
 LEASE_PHASES = frozenset(('before-hide', 'hide-wait', 'config-cycle-accepted', 'refresh-completed',
     'refresh-failed', 'config-returned', 'restore-failed', 'restored', 'restored-config',
@@ -16,6 +19,7 @@ LEASE_PHASES = frozenset(('before-hide', 'hide-wait', 'config-cycle-accepted', '
 # admission. Keep their display budget separate from the lease receipts.
 LEASE_STAGE_ROLES = {'deferred': 'prepare-deferred', 'source-recheck-queued': 'source-recheck-requested',
                      'reader-registration-verified': 'native-reader-registration-readback',
+                     'game-source-refresh-wait': 'game-source-refresh-pending',
                      'before-return': 'return-about-to-start', 'restore-wait': 'return-waiting'}
 HID_INVENTORY_FAILURE_STAGES = frozenset((
     'hid-source-selector-missing', 'hid-class-enumeration-unavailable', 'hid-enumeration-interrupted',
@@ -79,14 +83,18 @@ def reported_local(row):
     return value if local_stamp(value) is not None else None
 
 
-def member_window_presence(rows, start, end, writer_relation, *, operator_clock=(), include_overlay_routes=False):
+def member_window_presence(rows, start, end, writer_relation, *, operator_clock=(), include_overlay_routes=False,
+                           include_detail_witnesses=False):
     """Describe exact-writer retained labels; no inference over intervals between rows."""
     counts = Counter()
     operator_counts = Counter()
+    detail_witnesses = {}
     endpoint = {}
     relations = Counter()
     ui_request_counts = Counter()
     ui_requests = []
+    main_window_rows = 0
+    main_window_examples = []
     route_flags = Counter()
     route_targets = {}
     unresolved_targets = unindexed_targets = 0
@@ -99,11 +107,22 @@ def member_window_presence(rows, start, end, writer_relation, *, operator_clock=
         stamp = local_stamp(time)
         if stamp is None:
             counts['unqualified-time'] += 1
+            if include_detail_witnesses:
+                detail_witnesses.setdefault('unqualified-time', dict(line=line))
             continue
         group = 'before' if stamp < start else 'at-or-after' if stamp >= end else 'in-window'
         counts[group] += 1
-        if operator_clock and group == 'in-window':
-            operator_counts[receipt_wall_relation(stamp, operator_clock)] += 1
+        if group == 'in-window':
+            relation = receipt_wall_relation(stamp, operator_clock) if operator_clock else 'in-window'
+            if operator_clock:
+                operator_counts[relation] += 1
+            if include_detail_witnesses:
+                detail_witnesses.setdefault(relation, dict(line=line, timeLocal=time))
+        if (include_overlay_routes and group == 'in-window' and row.get('event') == 'summon-isolation-selected' and
+                row.get('entrypoint') == 'foreground-main-window' and row.get('mode') == 'light-no-game'):
+            main_window_rows += 1
+            if len(main_window_examples) < MAX_UI_REQUEST_EXAMPLES:
+                main_window_examples.append(dict(line=line, timeLocal=time))
         if group == 'in-window' and row.get('event') == OVERLAY_ANCHOR:
             kind = row_kind(row)
             ui_request_counts[kind] += 1
@@ -141,6 +160,14 @@ def member_window_presence(rows, start, end, writer_relation, *, operator_clock=
                     examples=ui_requests, examplesOmitted=sum(ui_request_counts.values())-len(ui_requests),
                     scope='Per-member UI request context only, including legacy rows without a join key. '
                           'Not a worker decision, configuration readback, game-input or return receipt.'))
+    if detail_witnesses:
+        result['detailPresenceWitnessesV1'] = [dict(operatorClockRelation=relation, **example)
+                                              for relation, example in detail_witnesses.items()]
+    if main_window_rows:
+        result['mainWindowSelectionContextV1'] = dict(rows=main_window_rows, examples=main_window_examples,
+            examplesOmitted=main_window_rows-len(main_window_examples),
+            scope='Exact-writer low-lane rows reporting foreground-main-window and light-no-game. '
+                  'Not a game-overlay anchor, press attribution, or proof that no overlay occurred.')
     if include_overlay_routes and route_flags:
         result['overlayRouteDecisionContextV1'] = dict(
             rowsByFse=dict(route_flags), targets=list(route_targets.values()),
@@ -160,6 +187,8 @@ def admission_local_window(evidence, start, end):
         return dict(result, state=evidence['state'], indexCoverageV1={
             key: evidence[key] for key in ('rowLimit', 'rowsOverLimit', 'rowsWithoutByteLocator',
                                            'duplicateLowMembers') if key in evidence})
+    result['leaseStageCoverage'] = dict(rowsOverLimit=evidence.get('leaseStageRowsOverLimit', 0),
+                                        rowsWithoutByteLocator=evidence.get('leaseStageRowsWithoutByteLocator', 0))
 
     def relation(value):
         stamp = local_stamp(value)
@@ -172,7 +201,8 @@ def admission_local_window(evidence, start, end):
             dict(row, windowRelation=relation(row['reportedTimeLocal'])) for row in unlinked['examples']])
 
     bounds = dict(startLocal=result['startLocal'], endLocalExclusive=result['endLocalExclusive'])
-    for name in ('surfaceSessionContextV1', 'indexedUnlinkedWorkerWindowV1', 'unjoinedHidInventoryStagesV1'):
+    for name in ('surfaceSessionContextV1', 'indexedUnlinkedWorkerWindowV1', 'unjoinedHidInventoryStagesV1',
+                 'unjoinedNativeSourceStagesV1'):
         context = evidence.get(name)
         if context is not None and context['actionWindow'] == bounds:
             result[name] = context
@@ -221,13 +251,11 @@ def admission_local_window(evidence, start, end):
         return dict(result, state='both-action-anchors-not-in-window')
     if x['state'] not in ('linked-worker-decisions', 'worker-decision-not-retained'):
         return dict(result, state=x['state'])
-    if 'surfaceSessionV1' in x:
+    if exact_scope and 'surfaceSessionV1' in x:
         result['candidate']['surfaceSessionV1'] = x['surfaceSessionV1']
     result['candidate']['leaseLinkStateV1'] = x.get('leaseLinkStateV1', 'not-reported')
     for name in ('workers', 'leaseObservations', 'leaseStageObservations', 'returnDiagnosticObservationsV1'):
         result['candidate'][name] = [dict(row, windowRelation=relation(row['reportedTimeLocal'])) for row in x.get(name, ())]
-    result['leaseStageCoverage'] = dict(rowsOverLimit=evidence['leaseStageRowsOverLimit'],
-                                        rowsWithoutByteLocator=evidence['leaseStageRowsWithoutByteLocator'])
     result['returnDiagnosticCoverageV1'] = dict(rowsOverLimit=evidence.get('returnDiagnosticRowsOverLimitV1', 0),
                                                 rowsWithoutByteLocator=evidence.get('returnDiagnosticRowsWithoutByteLocatorV1', 0))
     result['candidate'].update(returnDiagnosticRowsV1=x.get('returnDiagnosticRowsV1', 0),
@@ -235,6 +263,8 @@ def admission_local_window(evidence, start, end):
                                workerExamplesOmitted=x['workerExamplesOmitted'],
                                leaseExamplesOmitted=x['leaseExamplesOmitted'],
                                leaseStageExamplesOmitted=x['leaseStageExamplesOmitted'])
+    if 'gameSourceRefreshAttemptsV1' in x:
+        result['candidate']['gameSourceRefreshAttemptsV1'] = x['gameSourceRefreshAttemptsV1']
     if exact_scope and 'leasePhaseWindowEvidenceV1' in x:
         phase_evidence = x['leasePhaseWindowEvidenceV1']
         # The field reader releases these only once the operator and overlay anchors join.
@@ -248,6 +278,18 @@ def admission_local_window(evidence, start, end):
     if x['state'] == 'worker-decision-not-retained':
         return dict(result, state=x['state'])
     return dict(result, state='linked-retained-edge-in-window')
+
+
+def reported_refresh_attempt(row):
+    fields = {}
+    if uint64(row.get('refreshAttemptEdge')):
+        fields['refreshAttemptEdge'] = row['refreshAttemptEdge']
+    writer = row.get('nativeRefreshWriter')
+    attempt = writer.get('attemptId') if isinstance(writer, dict) else None
+    if (type(attempt) is str and 0 < len(attempt) <= 100 and attempt not in ('.', '..')
+            and re.fullmatch(r'[A-Za-z0-9_{}:.\-]+', attempt)):
+        fields['refreshAttemptId'] = attempt
+    return fields
 
 
 def uint64(value):
@@ -270,16 +312,84 @@ def hid_inventory_blocker(row):
     return None
 
 
+def native_source_blocker(row):
+    if row.get('phase') == 'deferred':
+        reason = row.get('reason')
+        blocker = reported_stage_token(row.get('admissionBlocker'))
+        if reason == 'native-source-not-unique' and blocker in (
+                'no-native-game-source', 'native-root-not-unique-or-unrecognized'):
+            return blocker
+        if reason == blocker == 'mixed-msi-native-and-dinput-sources':
+            return blocker
+    return None
+
+
 def lease_stage_blocker(row):
     if row.get('reason') == 'native-visibility-contract-not-admitted':
         return reported_stage_token(row.get('admissionBlocker'))
-    return hid_inventory_blocker(row)
+    return native_source_blocker(row) or hid_inventory_blocker(row)
 
 
-def count_inventory_blocker(group, blocker, witness):
-    counted = group.setdefault('hidInventoryBlockersV1', {}).setdefault(blocker,
+def native_source_discovery_state(row):
+    if row.get('event') != 'native-foreground-isolation' or 'nativeSourceDiscoveryCompleteV1' not in row:
+        return 'not-reported'
+    complete = row['nativeSourceDiscoveryCompleteV1']
+    return 'reported-complete' if complete is True else 'reported-incomplete' if complete is False else 'unverified'
+
+
+def source_refusal_cache_state(row):
+    if 'inputBoundary' not in row:
+        return 'not-reported'
+    cache = row['inputBoundary']
+    if not isinstance(cache, dict):
+        return 'unverified'
+    if cache.get('captured') is False:
+        return 'reported-not-captured'
+    if (cache.get('captured') is True and cache.get('readContextStable') is True and
+            cache.get('readWindowCurrent') is True and uint64(cache.get('readAgeMs')) and
+            cache.get('inputSource') == 'none' and uint64(cache.get('connectedMask')) and
+            cache['connectedMask'] == 0 and cache.get('live') is False):
+        return 'reported-current-empty-cache'
+    return 'unverified'
+
+
+def native_source_evaluation_state(row):
+    if 'nativeSourceEvaluationV1' not in row:
+        return 'not-reported'
+    value = row['nativeSourceEvaluationV1']
+    if row.get('event') == 'native-foreground-isolation' and value in ('regular', 'same-edge-rescan'):
+        return value
+    return 'unverified'
+
+
+def count_blocker(group, field, blocker, witness, row):
+    counted = group.setdefault(field, {}).setdefault(blocker,
         dict(rows=0, firstEncountered=witness))
     counted['rows'] += 1
+    if field != 'nativeSourceBlockersV1':
+        return
+    state = native_source_discovery_state(row)
+    if (evaluation := native_source_evaluation_state(row)) != 'not-reported':
+        sample = counted.setdefault('sourceEvaluationV1', {}).setdefault(evaluation,
+            dict(rows=0, firstEncountered=witness))
+        sample['rows'] += 1
+    if state != 'not-reported':
+        scan = counted.setdefault('discoveryCompletenessV1', {}).setdefault(state,
+            dict(rows=0, firstEncountered=witness))
+        scan['rows'] += 1
+    if blocker == 'no-native-game-source':
+        cache_state = source_refusal_cache_state(row)
+        pair = counted.setdefault('sameRowByDiscoveryAndCacheV1', {}).setdefault(state, {}).setdefault(
+            cache_state, dict(rows=0, firstEncountered=witness))
+        pair['rows'] += 1
+
+
+def indexed_lease_stage_blockers(row):
+    for field, classify in (('hidInventoryBlockersV1', hid_inventory_blocker),
+                            ('nativeSourceBlockersV1', native_source_blocker)):
+        blocker = classify(row)
+        if blocker is not None:
+            yield field, blocker
 
 
 def row_kind(row):
@@ -300,6 +410,9 @@ def row_kind(row):
         if phase == 'reader-registration-verified' and (
                 row.get('event') != 'native-foreground-isolation' or row.get('family') != 'gpd' or
                 row.get('reason') != 'current-native-reader-restored'):
+            return 'lease-correlation-unverified'
+        if (phase == 'game-source-refresh-wait' and
+                row.get('reason') != 'current-same-root-game-interface'):
             return 'lease-correlation-unverified'
         if phase in RETURN_DIAGNOSTIC_ROLES:
             return 'return-diagnostic'
@@ -395,6 +508,52 @@ def operator_worker_evidence(records, operator_clock):
     return [buckets[key] for key in sorted(buckets)], dict(virtual_facts)
 
 
+def game_source_refresh_attempts(stages, leases):
+    """Pair retained receipts within one qualified lease and physical member."""
+    attempts = defaultdict(lambda: ([], []))
+    for slot, records in enumerate((stages, leases)):
+        for row, locator in records:
+            if row.get('helperOperation') != 'game-interface-refresh':
+                continue
+            if slot == 0:
+                if row['phase'] != 'game-source-refresh-wait':
+                    continue
+            elif (row['phase'] not in ('refresh-completed', 'refresh-failed') or
+                    row.get('reason') != 'same-helper-terminal-receipt'):
+                continue
+            identity = reported_refresh_attempt(row)
+            if 'refreshAttemptId' not in identity or not positive(identity.get('refreshAttemptEdge')):
+                continue
+            key = row['event'], identity['refreshAttemptEdge'], identity['refreshAttemptId']
+            attempts[key][slot].append(dict(phase=row['phase'], reportedTimeLocal=reported_local(row), locator=locator))
+    counts, examples = Counter(), []
+    for (event, edge, attempt), (waits, terminals) in attempts.items():
+        if not waits:
+            continue
+        if len(waits) > 1 or len(terminals) > 1:
+            state = 'ambiguous-retained-receipts'
+        elif not terminals:
+            state = 'terminal-not-retained-for-pair'
+        else:
+            start, end = waits[0]['locator'], terminals[0]['locator']
+            member_fields = ('archiveSha256', 'member', 'archiveEntryOccurrence')
+            if any(start[field] != end[field] for field in member_fields):
+                state = 'different-retained-members'
+            elif start['byteOffset'] >= end['byteOffset']:
+                state = 'terminal-not-after-wait-in-member'
+            else:
+                state = terminals[0]['phase']
+        counts[state] += 1
+        if len(examples) < MAX_WORKER_EXAMPLES:
+            examples.append(dict(event=event, refreshAttemptEdge=edge, refreshAttemptId=attempt, state=state,
+                                 waitRows=len(waits), terminalRows=len(terminals), wait=waits[0],
+                                 terminal=terminals[0] if len(terminals) == 1 else None))
+    if counts:
+        return dict(scope='retained same-lease helper receipts; pair requires matching attempt and physical member order',
+                    countsByState=dict(counts), examples=examples, examplesOmitted=sum(counts.values())-len(examples))
+    return None
+
+
 def scoped_lease_phase_evidence(lease_groups, action_window, operator_clock=()):
     """Count every indexed qualified record; display at most two witnesses per bucket."""
     start, end = action_window
@@ -411,8 +570,8 @@ def scoped_lease_phase_evidence(lease_groups, action_window, operator_clock=()):
                                       dict(kind=kind, event=event, phase=phase, windowRelation=relation,
                                            rows=0, examples=[]))
             witness = dict(reportedTimeLocal=time, locator=locator,
-                           reason=reported_stage_token(row.get('reason')))
-            blocker = hid_inventory_blocker(row) if kind == 'lease-stage' else None
+                           reason=reported_stage_token(row.get('reason')), **reported_refresh_attempt(row))
+            blockers = tuple(indexed_lease_stage_blockers(row)) if kind == 'lease-stage' else ()
             buckets = [group]
             if operator_clock:
                 label = receipt_wall_relation(stamp, operator_clock)
@@ -420,8 +579,8 @@ def scoped_lease_phase_evidence(lease_groups, action_window, operator_clock=()):
                     dict(kind=kind, event=event, phase=phase, operatorClockRelation=label, rows=0, examples=[])))
             for bucket in buckets:
                 bucket['rows'] += 1
-                if blocker is not None:
-                    count_inventory_blocker(bucket, blocker, witness)
+                for field, blocker in blockers:
+                    count_blocker(bucket, field, blocker, witness, row)
                 cause = witness['reason']
                 if phase in ROLLBACK_CAUSE_PHASES and cause in ROLLBACK_CAUSES:
                     counted = bucket.setdefault('rollbackCausesV1', {}).setdefault(cause,
@@ -493,9 +652,9 @@ def unlinked_lease_receipts(edges, lease_groups, action_window):
                 # of preparation rows must not hide a different failure phase.
                 example = dict(edge=edge, producerPowerGeneration=power, event=event, phase=phase,
                                reason=reported_stage_token(row.get('reason')), reportedTimeLocal=label, locator=locator)
-                blocker = hid_inventory_blocker(row) if kind == 'lease-stage' else None
-                if blocker is not None:
-                    count_inventory_blocker(group, blocker, example)
+                if kind == 'lease-stage':
+                    for field, blocker in indexed_lease_stage_blockers(row):
+                        count_blocker(group, field, blocker, example, row)
                 slot = group['exampleSlots'].get((event, phase))
                 if slot is None:
                     group['exampleSlots'][event, phase] = [example, None]
@@ -514,24 +673,22 @@ def unlinked_lease_receipts(edges, lease_groups, action_window):
                       'No operator attribution, worker or physical outcome proof.')
 
 
-def unjoined_hid_inventory_stages(rejected_edges, stages, action_window):
-    groups = {}
+def unjoined_lease_stage_blockers(rejected_edges, stages, action_window):
+    groups_by_field = defaultdict(dict)
     for (power, edge), state in rejected_edges.items():
         for row, locator in stages[power, edge]:
-            blocker = hid_inventory_blocker(row)
-            if blocker is None:
-                continue
-            label = reported_local(row)
-            relation = lease_window_relation(label, action_window)
-            group = groups.setdefault((state, relation), dict(linkState=state, windowRelation=relation))
-            count_inventory_blocker(group, blocker, dict(edge=edge, producerPowerGeneration=power,
-                event=row['event'], reportedTimeLocal=label, locator=locator))
-    if not groups:
-        return None
-    return dict(actionWindow=None if action_window is None else dict(startLocal=action_window[0].isoformat(),
+            for field, blocker in indexed_lease_stage_blockers(row):
+                label = reported_local(row)
+                relation = lease_window_relation(label, action_window)
+                group = groups_by_field[field].setdefault((state, relation),
+                    dict(linkState=state, windowRelation=relation))
+                count_blocker(group, field, blocker, dict(edge=edge, producerPowerGeneration=power,
+                    event=row['event'], reportedTimeLocal=label, locator=locator), row)
+    return {field: dict(actionWindow=None if action_window is None else dict(startLocal=action_window[0].isoformat(),
                     endLocalExclusive=action_window[1].isoformat()), groups=[g for _, g in sorted(groups.items())],
                 scope='Same export writer and low-frequency lease stage. A same-key overlay edge exists but the '
                       'overlay join was rejected. Window labels are context only, not action linkage or physical proof.')
+            for field, groups in groups_by_field.items()}
 
 
 def annotate_surface_export_overlap(admission, renderer):
@@ -680,6 +837,23 @@ class SurfaceEvidence:
             example = dict(phase=phase, locator=loc, reportedTimeLocal=time, windowRelation=relation,
                            reason=reported_stage_token(row.get('reason')), observedPowerGeneration=observed_power,
                            **facts)
+            if phase == 'hide-request':
+                example['recordedAfterDispatch'] = True
+                entrypoint = reported_stage_token(row.get('entrypoint'))
+                if entrypoint is not None:
+                    example['reportedEntrypoint'] = entrypoint
+                dismiss_us = row.get('dismissUs')
+                if uint64(dismiss_us):
+                    example['reportedDismissUs'] = dismiss_us
+            if phase == 'surface-return':
+                hresult = row.get('hresult')
+                if type(hresult) is int and -(1 << 31) <= hresult < (1 << 31):
+                    example['reportedRetargetHresult'] = hresult
+                for source, output in (('prepareReturnUs', 'reportedPrepareReturnUs'),
+                                       ('retargetUs', 'reportedRetargetUs')):
+                    value = row.get(source)
+                    if uint64(value):
+                        example[output] = value
             if len(bucket[phase]) < 2:
                 bucket[phase].append(example)
             if operator_clock:
@@ -763,7 +937,8 @@ class AdmissionEvidence:
         return selected
 
     def summarize(self, *, export_writer_known, action_window=None, operator_clock=()):
-        if not self.counts and not self.surface.rows and not self.surface.overflow:
+        if (not self.counts and not self.surface.rows and not self.surface.overflow and
+                not (action_window is not None and self.duplicate_low_members)):
             return None
         result = dict(schemaVersion=1, scope='retained-export-writer-native-lifecycle;exact-key-join-not-hardware-proof',
                       state='inspected', rowLimit=self.row_limit, rowsOverLimit=self.overflow,
@@ -788,11 +963,48 @@ class AdmissionEvidence:
                 returns[row['producerPowerGeneration'], row['edge']].append((row, loc))
             else:
                 result['returnDiagnosticRowsWithoutByteLocatorV1'] += 1
+        discovery_counts, discovery_examples = defaultdict(Counter), {}
+        evaluation_counts, evaluation_examples = defaultdict(Counter), {}
+        cache_counts, cache_examples = Counter(), {}
+        paired_counts, paired_examples = defaultdict(Counter), {}
         for _, row, loc in self.stage_rows:
             if loc:
                 stages[row['producerPowerGeneration'], row['edge']].append((row, loc))
+                if row['event'] == 'native-foreground-isolation' and (blocker := native_source_blocker(row)):
+                    state = native_source_discovery_state(row)
+                    discovery_counts[blocker][state] += 1
+                    discovery_examples.setdefault(blocker, {}).setdefault(state, loc)
+                    evaluation = native_source_evaluation_state(row)
+                    evaluation_counts[blocker][evaluation] += 1
+                    evaluation_examples.setdefault(blocker, {}).setdefault(evaluation, loc)
+                    if blocker == 'no-native-game-source':
+                        cache = source_refusal_cache_state(row)
+                        cache_counts[cache] += 1
+                        cache_examples.setdefault(cache, loc)
+                        paired_counts[state][cache] += 1
+                        paired_examples.setdefault(state, {}).setdefault(cache, loc)
             else:
                 result['leaseStageRowsWithoutByteLocator'] += 1
+        if discovery_counts:
+            result['nativeSourceDiscoveryIntakeV1'] = dict(
+                scope='Byte-located retained low-frequency source refusals by the export writer; '
+                      'not unique attempts, an action-window match, device absence or isolation proof.',
+                rowsByBlockerAndState={blocker: dict(counts) for blocker, counts in discovery_counts.items()},
+                firstLocationByBlockerAndState=discovery_examples,
+                sourceEvaluationV1=dict(
+                    rowsByBlockerAndState={blocker: dict(counts) for blocker, counts in evaluation_counts.items()},
+                    firstLocationByBlockerAndState=evaluation_examples),
+                leaseStageRowsOverLimit=self.stage_overflow,
+                leaseStageRowsWithoutByteLocator=result['leaseStageRowsWithoutByteLocator'])
+            if cache_counts:
+                result['nativeSourceDiscoveryIntakeV1']['noNativeGameSourceCacheV1'] = dict(
+                    rowsByState=dict(cache_counts), firstLocationByState=cache_examples,
+                    sameRowByDiscoveryAndCacheV1=dict(
+                        rowsByState={state: dict(counts) for state, counts in paired_counts.items()},
+                        firstLocationByState=paired_examples,
+                        scope='Same retained refusal row only; not a same-action or physical-device conclusion.'),
+                    scope='Existing input cache observations on the same retained refusal rows; '
+                          'not HID enumeration, device absence, game input, or a capture recommendation.')
         unresolved_locator = 0
         for kind, row, loc in self.rows:
             # A non-byte-backed row cannot silently supply a join key.
@@ -930,17 +1142,26 @@ class AdmissionEvidence:
                         leaseLinkStateV1=(
                             'with-retained-worker' if state=='linked-worker-decisions' else
                             'anchored-edge-without-retained-worker' if lease_link_qualified else 'ambiguous-or-missing-anchor'),
-                        leaseObservations=[dict(event=w['event'], phase=w['phase'], reportedTimeLocal=reported_local(w), locator=where)
+                        leaseObservations=[dict(event=w['event'], phase=w['phase'], reportedTimeLocal=reported_local(w), locator=where,
+                            **reported_refresh_attempt(w))
                             for w,where in matching_leases[:MAX_WORKER_EXAMPLES]] if lease_link_qualified else [],
                         leaseExamplesOmitted=max(0,len(matching_leases)-MAX_WORKER_EXAMPLES) if lease_link_qualified else 0,
                         leaseStageObservations=[dict(event=w['event'], phase=w['phase'],
                             role=LEASE_STAGE_ROLES[w['phase']], reason=reported_stage_token(w.get('reason')),
                             admissionBlocker=lease_stage_blocker(w),
-                            reportedTimeLocal=reported_local(w), locator=where)
+                            reportedTimeLocal=reported_local(w), locator=where,
+                            **reported_refresh_attempt(w))
                             for w,where in matching_stages[:MAX_WORKER_EXAMPLES]] if lease_link_qualified else [],
                         leaseStageExamplesOmitted=max(0,len(matching_stages)-MAX_WORKER_EXAMPLES)
                             if lease_link_qualified else 0)
+                    if (lease_link_qualified and not self.stage_overflow and
+                            not result['rowsWithoutByteLocator'] and not result['leaseStageRowsWithoutByteLocator']):
+                        attempts = game_source_refresh_attempts(matching_stages, matching_leases)
+                        if attempts is not None:
+                            example['gameSourceRefreshAttemptsV1'] = attempts
                     if keep_overview:
+                        if lease_link_qualified:
+                            example['surfaceSessionV1'] = self.surface.for_summon(power, summon, None)
                         result['examples'].append(example)
                     if keep_scoped:
                         scoped_example = dict(example)
@@ -955,9 +1176,11 @@ class AdmissionEvidence:
                             scoped_example['operatorWindowWorkerVirtualFactsV1'] = virtual_facts
                             scoped_example['operatorClockWorkerGroupsV1'] = worker_groups
                         scoped['examples'].append(scoped_example)
-        rejected_inventory = unjoined_hid_inventory_stages(rejected_stage_edges, stages, action_window)
-        if rejected_inventory is not None:
-            result['unjoinedHidInventoryStagesV1'] = rejected_inventory
+        rejected_blockers = unjoined_lease_stage_blockers(rejected_stage_edges, stages, action_window)
+        for field, name in (('hidInventoryBlockersV1', 'unjoinedHidInventoryStagesV1'),
+                            ('nativeSourceBlockersV1', 'unjoinedNativeSourceStagesV1')):
+            if field in rejected_blockers:
+                result[name] = rejected_blockers[field]
         result['linksByState'] = dict(states)
         result['reasonsOnLinkedEdges'] = dict(reasons)
         result['leasePhasesOnLinkedEdges'] = dict(phases)

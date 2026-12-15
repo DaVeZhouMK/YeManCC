@@ -2319,6 +2319,7 @@ public:
         if(wake_)SetEvent(wake_);
     }
     State snapshot() { std::lock_guard lock(stateMutex_); return state_; }
+    bool isEnabled() { std::lock_guard lock(stateMutex_); return state_.enabled; }
     // Reuse the existing explicit-enable/verified-session epoch. This is only
     // observation lifetime, never a new recovery permission or budget refund.
     unsigned long long connectionEvidenceEpoch() { std::lock_guard lock(stateMutex_); return crashResetEpoch_; }

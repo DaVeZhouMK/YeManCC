@@ -6,7 +6,7 @@ import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, feedbackOn
 import { migrateControllerPersona, type ControllerPersona } from '@/bridge/controllerPersona';
 import GyroInputOutputPreview from '@/components/GyroInputOutputPreview.vue';
 import GameProfileRemoveDialog from '@/components/GameProfileRemoveDialog.vue';
-import { loadGameCustomConfig, removeGameCustomProfile, restorePerformanceScheduleIfConfigured, type GameCustomProfileTarget } from '@/bridge/performanceSchedule';
+import { allowsGameCustomAutoMemory, loadGameCustomConfig, removeGameCustomProfile, restorePerformanceScheduleIfConfigured, type GameCustomProfileTarget } from '@/bridge/performanceSchedule';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GyroSimulationWindow from '@/components/GyroSimulationWindow.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
@@ -31,7 +31,7 @@ import {equalSettingsDocuments} from '@/bridge/settingsBaseline';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 const simulationOpen = ref(false);
 let simulationFeedbackOrigin: KeyFeedbackScope | null = null;
@@ -56,7 +56,7 @@ const snapshot = ref<InputSettingsSnapshot | null>(null);
 const busy = ref(false);
 const gyroSettingsRoot = ref<HTMLElement|null>(null);
 const removalBusy = ref(false), removalError = ref('');
-const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
+const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;exclude:boolean;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
 const inputEditor = ref<GameInputEditor | null>(null);
 const editingGame = computed(() => inputEditor.value?.gameName || '');
 const gameLocked = computed(() => !inputEditor.value);
@@ -75,7 +75,7 @@ async function requestProfileRemoval(): Promise<void> {
     if(!current?.profile || (current.target.exe!==target.exe || current.target.pid!==target.pid || current.target.processCreated!==target.processCreated || current.target.generation!==target.generation) || !entry)
       throw new Error('当前游戏已变化，请重新确认退出专属');
     removalError.value='';
-    removal.value={target,gameName,power,revision:JSON.stringify([entry,config.rtss[target.exe]])};
+    removal.value={target,gameName,power,exclude:allowsGameCustomAutoMemory(config,target.exe),revision:JSON.stringify([entry,config.rtss[target.exe]])};
   } catch(error) {status.value=`退出专属失败：${(error as Error).message}`;}
   finally {removalBusy.value=false;}
 }
@@ -92,7 +92,7 @@ async function confirmProfileRemoval(): Promise<void> {
   if(!release){removalError.value='已有其它快捷操作正在执行，请稍候';return;}
   removalBusy.value=true;removalError.value='';let deleted=false;
   try {
-    await removeGameCustomProfile(request.target, request.revision, request.power);
+    await removeGameCustomProfile(request.target, request.revision, request.power, request.exclude);
     deleted=true;removal.value=null;
     if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
     await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest: request.power?.current});
@@ -171,7 +171,7 @@ let lastReadyVirtualScope: SharedPowerWriteScope | null = null;
 let virtualOperation: string | undefined;
 let requestFloor = -1;
 let lastReceiptPersona: string | undefined;
-type VirtualReceipt = { scope: SharedPowerWriteScope; output: VirtualOutputRuntimeState | null };
+type VirtualReceipt = { scope: SharedPowerWriteScope; publication?: number; output: VirtualOutputRuntimeState | null };
 let pendingVirtualReceipt: VirtualReceipt | null = null;
 const sameScope = (a: SharedPowerWriteScope | null, b: SharedPowerWriteScope) => a?.every((n, i) => n === b[i]) === true;
 const olderScope = (a: SharedPowerWriteScope, b: SharedPowerWriteScope) => a.some((n, i) => n < b[i]);
@@ -417,7 +417,13 @@ type CalibResultDetail = CalibPowerReceipt & { ok?: boolean; saved?: boolean; so
 type CalibStatusDetail = CalibPowerReceipt & { status?: string; trusted?: boolean; provider?: string; requestId?: number | string };
 let calibrationAdmission: { permit: GyroPowerPermit } | null = null;
 let calibrationStatusRead = 0;
+let calibrationEvents = { controller: new AbortController(), tail: Promise.resolve() };
+function resetCalibrationEvents(): void {
+  calibrationEvents.controller.abort();
+  calibrationEvents = { controller: new AbortController(), tail: Promise.resolve() };
+}
 function retireCalibrationPresentation(): void {
+  resetCalibrationEvents();
   ++calibrationStatusRead;
   calibrationAdmission = null;
   controllerCalibRequest = null;
@@ -427,20 +433,43 @@ function retireCalibrationPresentation(): void {
   calibResult.value = null;
   calibError.value = '';
 }
-function controllerCalibrationReceiptCurrent(detail: CalibPowerReceipt): boolean {
+function controllerCalibrationReceiptCurrent(detail: CalibPowerReceipt, permit = captureSharedPowerPublicationPermit()): boolean {
   if (!isNativeRuntime) return true;
-  const permit = captureSharedPowerPublicationPermit();
   const scope = detail.powerScope;
   return !!permit && detail.powerPublicationRevision === permit.wire.powerPublicationRevision &&
     Array.isArray(scope) && scope.length === 3 && permit.wire.powerScope.every((value, index) => value === scope[index]);
+}
+function receiveCalibrationEvent<T extends CalibPowerReceipt & { provider?: string }>(detail: T, apply: (value: T) => void): void {
+  if (!gyroPageActive) return;
+  if (!isNativeRuntime) { apply(detail); return; }
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit || !controllerCalibrationReceiptCurrent(detail ?? {}, permit)) return;
+  if (isScopedCalibrationProvider(detail.provider) && controllerCalibRequest?.awaitingAck) {
+    // The matching ACK confirms the publication before replaying buffered events.
+    apply(detail);
+    return;
+  }
+  const owner = calibrationEvents;
+  const current = () => gyroPageActive && calibrationEvents === owner && permit.current();
+  // A status and its result can arrive consecutively. Keep their delivery order
+  // while the shared coordinator checks whether an unseen power edge retired them.
+  owner.tail = owner.tail.then(async () => {
+    if (!current()) return;
+    const confirmed = await confirmSharedPowerPublication({ wire: permit.wire, current }, owner.controller.signal);
+    if (!current()) return;
+    if (confirmed) apply(detail);
+    else retireCalibrationPresentation();
+  }).catch(() => {});
 }
 function readCalibrationStatus(): void {
   const permit = captureSharedPowerPublicationPermit();
   if (isNativeRuntime && !permit) return;
   const read = ++calibrationStatusRead;
-  void invoke<CalibStatusDetail>('gyro.calibrate.status', {}).then(detail => {
-    if (!gyroPageActive || read !== calibrationStatusRead || (permit && !permit.current()) || calibrationAdmission) return;
-    handleCalibStatus(detail, true);
+  const current = () => gyroPageActive && read === calibrationStatusRead && !calibrationAdmission &&
+    (permit?.current() ?? !isNativeRuntime);
+  void invoke<CalibStatusDetail>('gyro.calibrate.status', {}).then(async detail => {
+    if (!current() || (permit && !await confirmSharedPowerPublication({ wire: permit.wire, current }))) return;
+    if (current()) handleCalibStatus(detail, true);
   }).catch(() => {});
 }
 // Correlate Controller events after ACK; early events cannot identify this invocation.
@@ -521,6 +550,7 @@ async function startCalibration(event: MouseEvent): Promise<void> {
   if (!loaded.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
   const permit = captureSharedPowerPublicationPermit();
   if (isNativeRuntime && !permit) return;
+  resetCalibrationEvents();
   ++calibrationStatusRead;
   const admission = { permit };
   calibrationAdmission = admission;
@@ -533,6 +563,11 @@ async function startCalibration(event: MouseEvent): Promise<void> {
   controllerCalibRequest = request;
   try {
     const resp = await invoke<{ ok: boolean; reason?: string; pollWindowMs?: number; provider?: string; requestId?: number | string }>('gyro.calibrate', permit?.wire ?? {});
+    if (!current()) return;
+    if (permit && !await confirmSharedPowerPublication({ wire: permit.wire, current })) {
+      if (calibrationAdmission === admission) retireCalibrationPresentation();
+      return;
+    }
     if (!current()) return;
     // Y-1 诊断埋点（LegB 取证）：native ack/拒绝、UI 超时、result 到达三处
     // 都写 console + diagnostics.frontendError（进 native 导出日志），下次
@@ -1383,7 +1418,10 @@ async function saveNow(): Promise<void> {
     // Only an explicit page save ends the temporary shortcut; hydration never saves.
     const committedEditor = inputEditor.value;
     const cleared = await invoke<boolean | { ok?: boolean }>('input.shortcutRuntime.clear', permit?.wire ?? {}, {timeoutMs:1500}).catch(() => undefined);
-    if (!current() || inputEditor.value !== committedEditor) return;
+    const followUpCurrent = () => current() && inputEditor.value === committedEditor;
+    if (!followUpCurrent()) return;
+    if (permit && !await confirmSharedPowerPublication({ wire: permit.wire, current: followUpCurrent })) return;
+    if (!followUpCurrent()) return;
     if (cleared === true || (cleared && typeof cleared === 'object' && cleared.ok === true)) shortcutGyroEnabled.value = null;
     // The save helper already returns the exact confirmed editor/revision.
     // Another game-detect/read here could block the next queued preset.
@@ -1451,48 +1489,63 @@ function observeVirtualPower(power: SharedPowerLifecycleSnapshot): void {
       void load().catch(() => undefined);
     }
   }
+  const publicationChanged = virtualPower?.publicationRevision !== power.publicationRevision;
   virtualPower = power;
   virtualScope = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
   if (virtualScope) lastReadyVirtualScope = virtualScope;
   const next = virtualScope ? sharedPowerOperationKey(power) : undefined;
   if (next !== virtualOperation) retireGyroRange();
-  if (!next || next !== virtualOperation) {
+  if (!next || next !== virtualOperation || publicationChanged) {
     virtualOutputRuntime.value = null;
   }
   virtualOperation = next;
   const pending = pendingVirtualReceipt;
   if (!pending) return;
-  if (sameScope(virtualScope, pending.scope)) {
-    pendingVirtualReceipt = null;
-    applyVirtualReceipt(pending.output);
-  } else if (olderScope(pending.scope, powerFloor(power)) ||
+  const revision = power.publicationRevision;
+  if (olderScope(pending.scope, powerFloor(power)) ||
+      (pending.publication !== undefined && revision !== undefined && pending.publication < revision) ||
       (sameScope(powerFloor(power), pending.scope) && power.phase === 'suspended')) {
     pendingVirtualReceipt = null;
+  } else if (sameScope(virtualScope, pending.scope) && (pending.publication === undefined || pending.publication === revision)) {
+    pendingVirtualReceipt = null;
+    const live = getSharedPowerLifecycle();
+    if (isUiPowerReady(live) && !live?.publicationAdmissionReused && live?.publicationRevision === revision &&
+        sharedPowerOperationKey(live) === next) applyVirtualReceipt(pending.output);
   }
 }
-function observeVirtualOutput(state: { virtualOutput?: VirtualOutputRuntimeState; inputReceiptPowerScope?: unknown }): void {
+function observeVirtualOutput(state: { virtualOutput?: VirtualOutputRuntimeState; inputReceiptPowerScope?: unknown; inputReceiptPowerPublicationRevision?: unknown }): void {
   const wire = state.inputReceiptPowerScope;
-  if (!Array.isArray(wire) || wire.length !== 3) return;
+  const stamp = state.inputReceiptPowerPublicationRevision;
+  if (stamp !== undefined && (typeof stamp !== 'number' || !Number.isSafeInteger(stamp) || stamp < 0)) return;
+  const publication = typeof stamp === 'number' ? stamp : undefined;
+  if (!Array.isArray(wire) || wire.length !== 3 || wire.some((n, i) => !Number.isSafeInteger(n) || n < (i === 0 ? 1 : 0))) return;
+  const scope: SharedPowerWriteScope = [wire[0], wire[1], wire[2]];
+  const live = getSharedPowerLifecycle();
+  const revision = live?.publicationRevision;
   const output = state.virtualOutput ?? null;
-  // The common input event only compares the three existing scope fields.
-  if (virtualScope && wire[0] === virtualScope[0] && wire[1] === virtualScope[1] && wire[2] === virtualScope[2]) {
-    applyVirtualReceipt(output);
+  const matchesReady = isUiPowerReady(live) && sameScope(sharedPowerWriteScope(live), scope);
+  if (matchesReady && (publication === undefined || publication === revision)) {
+    if (!live?.publicationAdmissionReused && virtualPower?.publicationRevision === revision &&
+        sharedPowerOperationKey(live) === virtualOperation) applyVirtualReceipt(output);
     return;
   }
-  if (wire.some((n, i) => !Number.isSafeInteger(n) || n < (i === 0 ? 1 : 0))) return;
-  const scope: SharedPowerWriteScope = [wire[0], wire[1], wire[2]];
-  const floor = powerFloor(virtualPower);
-  if (olderScope(scope, floor) || (pendingVirtualReceipt && olderScope(scope, pendingVirtualReceipt.scope))) return;
-  if (pendingVirtualReceipt && sameScope(pendingVirtualReceipt.scope, scope)) {
-    pendingVirtualReceipt.output = acceptVirtualOutputRuntime(pendingVirtualReceipt.output, output);
-  } else if (!sameScope(floor, scope)) {
-    pendingVirtualReceipt = { scope, output };
-    requestSharedPowerLifecycleScopedReadback(scope);
-  } else if (!sameScope(lastReadyVirtualScope, scope) && (virtualPower?.phase === 'resuming' ||
-      (virtualPower?.phase === 'ready' && virtualPower.known === true && virtualPower.notificationPending === true))) {
-    // The new scope can be visible before its Ready is confirmed.
-    pendingVirtualReceipt = { scope, output };
+  if (publication !== undefined && revision !== undefined && publication < revision) return;
+  const floor = powerFloor(live);
+  const prior = pendingVirtualReceipt;
+  if (olderScope(scope, floor) || (prior && (olderScope(scope, prior.scope) ||
+      (prior.publication !== undefined && (publication === undefined || publication < prior.publication))))) return;
+  if (prior && sameScope(prior.scope, scope) && prior.publication === publication) {
+    prior.output = acceptVirtualOutputRuntime(prior.output, output);
+    return;
   }
+  const futureScope = !sameScope(floor, scope);
+  const futurePublication = matchesReady && publication !== undefined && revision !== undefined && publication > revision;
+  const awaitingReady = !sameScope(lastReadyVirtualScope, scope) && (live?.phase === 'resuming' ||
+    (live?.phase === 'ready' && live.known === true && live.notificationPending === true));
+  if (!futureScope && !futurePublication && !awaitingReady) return;
+  pendingVirtualReceipt = { scope, publication, output };
+  if (futureScope) requestSharedPowerLifecycleScopedReadback(scope);
+  else if (futurePublication) requestSharedPowerLifecycleReconcile('gyro-output-publication');
 }
 onMounted(() => {
   offVirtualPower = onSharedPowerLifecycle(observeVirtualPower, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
@@ -1514,8 +1567,8 @@ onMounted(() => {
   // 抖动根因 A 配套：拖拽检测（冻结页面级 XYZ 刷新；气泡照常）
   window.addEventListener('pointerdown', onGyroPreviewPointerDown, { capture: true });
   window.addEventListener('pointerup', onGyroPreviewPointerUp, { capture: true });
-  offCalibResult = on('gyro.calibrate.result', handleCalibResult);
-  offCalibStatus = on('gyro.calibrate.status', detail => handleCalibStatus(detail as CalibStatusDetail));
+  offCalibResult = on('gyro.calibrate.result', detail => receiveCalibrationEvent(detail as CalibResultDetail, handleCalibResult));
+  offCalibStatus = on('gyro.calibrate.status', detail => receiveCalibrationEvent(detail as CalibStatusDetail, handleCalibStatus));
   readCalibrationStatus();
   void load().catch((error) => { status.value = `读取失败：${(error as Error).message}`; });
 });
@@ -1591,21 +1644,22 @@ function waitSourceProbePoll(signal: AbortSignal): Promise<void> {
 }
 async function detectMotionSources(event: MouseEvent): Promise<void> {
   if (!gyroPageActive || !loaded.value || sourceProbeRunning.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
-  const power = getSharedPowerLifecycle();
-  const powerScope = sharedPowerWriteScope(power), powerPublicationRevision = power?.publicationRevision;
-  const operation = sharedPowerOperationKey(power);
-  if (isNativeRuntime && (!isUiPowerReady(power) || power?.known !== true || power.scopeReadbackPending || !operation || !powerScope ||
-    typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0)) return;
+  const permit = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && (!permit || !isUiPowerReady(getSharedPowerLifecycle()))) return;
   const accepted = captureGyroConfirmation(event);
-  const powerCurrent = () => {
-    if (!isNativeRuntime) return true;
-    const live = getSharedPowerLifecycle();
-    return isUiPowerReady(live) && live?.known === true && !live.scopeReadbackPending &&
-      live.publicationRevision === powerPublicationRevision && sharedPowerOperationKey(live) === operation;
-  };
+  const powerCurrent = () => !isNativeRuntime ||
+    (permit?.current() === true && isUiPowerReady(getSharedPowerLifecycle()));
   const owned = { abort: new AbortController(), powerCurrent };
   sourceProbe = owned;
   const current = () => sourceProbe === owned && gyroPageActive && powerCurrent();
+  const confirmPower = async () => {
+    if (!current()) return false;
+    if (permit && !await confirmSharedPowerPublication({ wire: permit.wire, current }, owned.abort.signal)) {
+      if (sourceProbe === owned) retireSourceProbe(sourceProbePowerInterrupted);
+      return false;
+    }
+    return current();
+  };
   sourceProbeRunning.value = true;
   sourceProbeMessage.value = '正在检测，请轻轻转动设备';
   const messages: Record<string, string> = {
@@ -1621,8 +1675,8 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
   try {
     if (!current()) return;
     const request = await invoke<{ ok: boolean; reason?: string; requestId?: number; truncated?: boolean }>('gyro.windowsSourceProbe.start',
-      isNativeRuntime ? { powerScope, powerPublicationRevision } : {}, { signal: owned.abort.signal });
-    if (!current()) return;
+      permit?.wire ?? {}, { signal: owned.abort.signal });
+    if (!await confirmPower() || !current()) return;
     if (request?.ok !== true || !Number.isSafeInteger(request.requestId) || Number(request.requestId) <= 0) {
       sourceProbeMessage.value = messages[request?.reason || ''] || '暂时无法检测，请导出日志';
       return;
@@ -1634,8 +1688,8 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
       const result = await invoke<{ busy?: boolean; contextCurrent?: boolean; observationState?: string;
         lastObservation?: { requestId?: number }; currentPairEvidence?: { parts?: { kind?: string; rawSourceCurrent?: boolean }[] }[] }>('gyro.windowsSourceProbe.get', {}, { signal: owned.abort.signal });
       if (!current()) return;
-      if (result.lastObservation?.requestId !== request.requestId) continue;
-      if (result.busy) continue;
+      if (result.lastObservation?.requestId !== request.requestId || result.busy) continue;
+      if (!await confirmPower() || !current()) return;
       const sources = (result.currentPairEvidence || []).flatMap((entry) => entry.parts || []).filter((part) => part.rawSourceCurrent === true);
       const gyros = sources.filter((part) => part.kind === 'gyro').length;
       const accels = sources.filter((part) => part.kind === 'accel').length;
@@ -1852,7 +1906,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
 
   </Teleport>
   <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroConnected" :enabled="gyroPowerState === 'on'" :admitted="virtualControllerReady && preset !== 'steam' && simulationAdmitted" :feedback-origin="simulationFeedbackOrigin" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
-  <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :busy="removalBusy" :error="removalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
+  <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :auto-memory="removal.exclude" :busy="removalBusy" :error="removalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
   </IntegratedPage>
 </template>
 

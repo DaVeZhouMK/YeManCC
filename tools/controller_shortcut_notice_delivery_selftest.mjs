@@ -13,8 +13,11 @@ fs.mkdirSync(out, { recursive: true });
 const read = file => fs.readFileSync(path.join(root, file));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const inputs = ['native/main.cpp', 'native/shortcut_feedback_native.h', 'native/shortcut_action_protocol.h', 'native/sleep_power_state.h', 'native/keyboard_shortcut_sequence.h', 'native/keyboard_shortcut_sequence_runtime.h', 'native/ipc_result_mailbox.h', 'deps/json/json.hpp', 'tools/controller_shortcut_notice_delivery_selftest.mjs'];
+inputs.push('native/radial_system_levels.h','native/monitor_desktop_hud.h');
 const sourceHashes = Object.fromEntries(inputs.map(file => [file, hash(read(file))]));
 const main = read('native/main.cpp').toString('utf8');
+const noticeFrame = read('native/monitor_desktop_hud.h').toString('utf8').match(/^ bool noticeFrame\(int id,[\s\S]*?^ \}/m)?.[0];
+assert(noticeFrame?.includes('rendererFrame["reuseLayout"]'));
 const declarations = [
   /^#define WM_GAMEPAD_SERIAL_EVENT .*$/m,
   /^static thread_local unsigned long long g_gamepadSerialActionPower=.*;$/m,
@@ -24,9 +27,15 @@ const declarations = [
 const receiver = main.match(/^    case WM_GAMEPAD_SERIAL_EVENT: \{\r?\n[\s\S]*?^    \}/m)?.[0];
 assert(receiver?.includes('g_gamepadSerialEventMailbox->take('));
 const keyboardOwner = extract(read('native/keyboard_shortcut_sequence_runtime.h').toString('utf8'), 'NativeKeyboardSequenceOwner', 'class').code;
+const audio = read('native/radial_system_levels.h').toString('utf8');
+const playback = audio.slice(audio.indexOf('template<class Current, class Utf8>'), audio.indexOf('// Reuse the same fixed power scheme'));
+assert(playback.includes('SetMasterVolumeLevelScalar') && playback.includes('GetMasterVolumeLevelScalar'));
+const volumeBranch = main.match(/^    if \(action == "audio\.volumeAdjust"\) return nativeYmccShortcutSubmit\(\[delta\] \{\r?\n([\s\S]*?)^    \}, SerialJobKind::YmccOwn,/m)?.[1];
+assert(volumeBranch?.includes('ymcc::radial::playbackLevel'));
 const source = `#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <objbase.h>
 #include <json.hpp>
 #include <atomic>
 #include <array>
@@ -124,6 +133,139 @@ static LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l){
 static unsigned checks=0;
 static void check(bool pass,const char* reason){++checks;if(!pass)throw std::runtime_error(reason);}
 static void drain(){MSG m;while(PeekMessageW(&m,g_hwnd,WM_GAMEPAD_SERIAL_EVENT,WM_GAMEPAD_SERIAL_EVENT,PM_REMOVE))DispatchMessageW(&m);}
+// Only replace the COM boundary. The real shortcut branch and playback
+// implementation still decide which endpoint, write, readback and cue to use.
+namespace ymcc::radial {
+struct EndpointPort {
+ float scalar=.5f;
+ unsigned queries=0, reads=0, writes=0, replaceAt=0;
+ bool failWrite=false, ignoreWrite=false, muted=false;
+ HRESULT GetMasterVolumeLevelScalar(float* out){++reads;*out=scalar;return S_OK;}
+ HRESULT SetMasterVolumeLevelScalar(float value,void*){
+  ++writes;if(failWrite)return E_FAIL;if(!ignoreWrite)scalar=value;return S_OK;
+ }
+ HRESULT GetMute(BOOL* out){*out=muted;return S_OK;}
+} endpoint;
+using IAudioEndpointVolume=EndpointPort;
+struct IMMDevice {
+ const wchar_t* id;
+ HRESULT GetId(LPWSTR* out){*out=_wcsdup(id);return S_OK;}
+ HRESULT Activate(int,int,void*,void** out){*out=&endpoint;return S_OK;}
+} original{L"A"}, replacement{L"B"};
+constexpr int eRender=1,eMultimedia=2;
+struct IMMDeviceEnumerator {
+ HRESULT GetDefaultAudioEndpoint(int flow,int role,IMMDevice** out){
+  check(flow==eRender&&role==eMultimedia,"playback only");
+  *out=++endpoint.queries==endpoint.replaceAt?&replacement:&original;return S_OK;
+ }
+} enumeratorPort;
+namespace Microsoft::WRL {
+ template<class T> struct ComPtr {
+  T* obj=nullptr;
+  T* operator->(){return obj;}
+  T** operator&(){return &obj;}
+  T* Get(){return obj;}
+  T** GetAddressOf(){return &obj;}
+ };
+}
+static void freeEndpoint(void* ptr){free(ptr);}
+#define CoTaskMemFree freeEndpoint
+#define CoCreateInstance(...) (enumerator.obj=&enumeratorPort,S_OK)
+#define __uuidof(type) 0
+${playback}
+#undef __uuidof
+#undef CoCreateInstance
+#undef CoTaskMemFree
+}
+static std::atomic<bool> g_inputReady{true};
+static std::string W2U(const wchar_t* id){return std::string(1,static_cast<char>(*id));}
+static std::vector<std::wstring> cues;
+static void keyFeedbackRequest(std::wstring_view cue,const ymcc::sleeppower::SharedPowerV1&){cues.emplace_back(cue);}
+static void volumeStep(int delta){
+${volumeBranch}
+}
+// Exercise the production notice admission and renewal method, with window,
+// clock, placement and timer calls recorded instead of touching the desktop.
+struct NoticeProbe {
+ using Json=json;
+ struct State {
+  bool notice=true, ready=true, armed=false, layout=false, crosshair=false;
+  int id=77, hwnd=1;
+  std::string nonce="test-notice", reason;
+  unsigned long long seq=0, expires=0;
+  Json noticeSliderIdentity,noticeOccupied;
+  std::function<bool()> noticeFrameOwner;
+  struct Controller {HRESULT put_IsVisible(BOOL){return S_OK;}} *controller=nullptr;
+ };
+ std::shared_ptr<State> current=std::make_shared<State>();
+ unsigned long long now=100000, deadline=0;
+ int hides=0, renewals=0, leaseTimer=1;
+ bool visible=false;
+ bool owns(const std::shared_ptr<State>& s){return s==current;}
+ bool powerPermits(){return true;}
+ bool requestCurrent(const std::function<bool()>& f){return !f||f();}
+ unsigned long long wallNow(){return now;}
+ void hideOutput(State*){visible=false;++hides;}
+ bool IsWindowVisible(int){return visible;}
+ void KillTimer(int,int){deadline=0;}
+ bool SetTimer(int,int,UINT ms,void*){deadline=now+ms;return true;}
+ void fail(std::shared_ptr<State>,const char*){throw std::logic_error("timer failure");}
+ void close(int,const std::string&,const std::string&){}
+ void send(std::shared_ptr<State>,Json data){if(data.at("data").at("reuseLayout")==true)++renewals;}
+ void refresh(std::shared_ptr<State>){}
+ ${noticeFrame}
+};
+static void verifySliderLease(){
+ NoticeProbe probe;
+ auto& owner=*probe.current;
+ auto publish=[&](const char* name,int n){
+  const bool watts=std::string(name)=="power.tdpAdjust";
+  json feedback={{"actionId",name},{"title",name},{"state","applied"},{"powerScope",{2,3,11}},
+    {"value",{{"text","level"},{"number",n},{"unit",watts?"W":"%"},{"min",4},{"max",30}}},
+    {"expiresAtUnixMs",probe.now+2500}};
+  return probe.noticeFrame(owner.id,owner.nonce,{{"type","monitor-notice"},{"protocol",1},
+    {"hudId",owner.id},{"nonce",owner.nonce},{"seq",owner.seq+1},{"expiresAt",probe.now+2500},{"feedback",feedback}});
+ };
+ for(const auto* action:{"audio.volumeAdjust","power.tdpAdjust","display.brightnessAdjust"}){
+  const int hides=probe.hides, renewals=probe.renewals;
+  check(publish(action,10)&&!owner.layout&&!probe.visible,"first frame requires matching layout");
+  probe.visible=owner.layout=true;
+  for(int i=0;i<80;++i){
+   probe.now+=36;
+   check(publish(action,5+i%25)&&owner.layout&&probe.visible&&probe.deadline==probe.now+2500,
+    "each same-slider receipt renews without hiding or dropping layout");
+  }
+  check(probe.renewals==renewals+80&&probe.hides==hides+1,"only first frame hides for measurement");
+  probe.now=probe.deadline;
+  check(publish(action,10)&&!owner.layout&&!probe.visible,"expired presentation must be measured again");
+ }
+}
+static void verifyVolume(){
+ auto& port=ymcc::radial::endpoint;
+ for(const int delta:{-1,1}){
+  for(const int change:{0,2,3}){
+   port={};port.replaceAt=change;port.muted=true;cues.clear();
+   const auto before=delivered.size();
+   std::thread worker([&]{captureSharedPowerLifecycle(g_gamepadSerialReady);volumeStep(delta);});
+   worker.join();drain();
+   check(port.muted&&port.writes==(change==2?0u:1u),"preserve mute and never replay a device write");
+   check(delivered.size()==before+1&&delivered.back()["data"]["actionId"]=="audio.volumeAdjust","one volume receipt");
+   if(change){
+    check(cues.empty()&&delivered.back()["data"]["state"]=="failed","device replacement cannot confirm or sound");
+   }else{
+    check(cues.size()==1&&cues.front()==(delta>0?L"SliderUp":L"SliderDown"),"confirmed volume cue direction");
+    check(delivered.back()["data"]["value"]["number"]==50+delta,"confirmed volume readback");
+   }
+  }
+  for(int mode:{0,1,2}){
+   port={};port.failWrite=mode==1;port.ignoreWrite=mode==2;cues.clear();
+   if(!mode)port.scalar=delta>0?1.f:0.f;
+   std::thread worker([&]{captureSharedPowerLifecycle(g_gamepadSerialReady);volumeStep(delta);});
+   worker.join();drain();
+   check(cues.empty()&&port.writes==(mode?1u:0u),"no sound for bounds, failed or unchanged volume");
+  }
+ }
+}
 static void reportOnWorker(const char* action,const char* state,unsigned long long generation=0,unsigned long long revision=0){
  std::thread worker([=]{nativeShortcutFeedback(action,state,"Fixture","Notice queued",json::object(),generation,revision);});
  worker.join();
@@ -171,11 +313,22 @@ int main(){
   const auto ticket=mailbox.issueResultTicket("power.tdpAdjust",scope,1,1,1,[]{return true;},source.publicationRevision);
   const auto id=ticket.at("id").get<std::string>();
   check(!mailbox.claim(id,2).empty(),"claim exact TDP outcome once");
-  const auto feedback=mailbox.complete(id,{{"state","applied"},{"title","TDP"},{"message","done"}},3,3);
+  const auto feedback=mailbox.complete(id,{{"state","applied"},{"title","TDP"},{"message","done"},
+    {"value",{{"text","18 W"},{"number",18},{"unit","W"},{"min",4},{"max",30}}}},3,3);
   check(feedback.at("powerScope")==ticket.at("powerScope")&&
         feedback.at("powerPublicationRevision")==ticket.at("powerPublicationRevision"),"completion retains original power scope and exact publication");
   ipc_emit_shortcut_feedback(feedback,0);
   check(delivered.size()==3,"scoped completion reaches current renderer");
+  const auto& level=delivered.back().at("data").at("value");
+  check(level.at("min")==4&&level.at("max")==30&&level.at("number")==18,"preserve confirmed TDP slider bounds");
+  for(const int n:{3,31}){
+   const auto bad=mailbox.issueResultTicket("power.tdpAdjust",scope,1,4,4,[]{return true;},source.publicationRevision);
+   const auto key=bad.at("id").get<std::string>();
+   check(!mailbox.claim(key,5).empty(),"claim out-of-range test receipt");
+   const auto result=mailbox.complete(key,{{"state","applied"},{"title","TDP"},{"message","done"},
+     {"value",{{"text",std::to_string(n)+" W"},{"number",n},{"unit","W"},{"min",4},{"max",30}}}},6,6);
+   check(!result.at("value").contains("min")&&!result.at("value").contains("max"),"invalid slider range stays text-only");
+  }
   ++notification;ipc_emit_shortcut_feedback(feedback,0);
   check(delivered.size()==3,"completed action's stale notice is not delivered again");
   {
@@ -188,6 +341,8 @@ int main(){
    owner.stop();
    check(inputTrace==std::vector<std::pair<WORD,bool>>{{'7',false},{'7',true}},"mid-chord revocation retains key-up and denies subsequent down");
   }
+  verifyVolume();
+  verifySliderLease();
   std::cout<<json{{"pass",true},{"checks",checks},{"wrongThread",wrongThread},{"retired",retired},{"delivered",delivered}}.dump(2);
  }catch(const std::exception& error){std::cerr<<error.what();exitCode=1;}
  g_gamepadSerialEventMailbox->retire();DestroyWindow(g_hwnd);g_hwnd=nullptr;

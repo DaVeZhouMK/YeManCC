@@ -385,7 +385,8 @@ class NativeRemoteRuntime final {
     NativeProvider provider_;
     NativeRemoteTransport transport_;
 public:
-    NativeRemoteRuntime(Reader reader,RevocationMirrors& mirrors) noexcept:provider_(reader,mirrors),transport_(provider_){}
+    NativeRemoteRuntime(Reader reader,RevocationMirrors& mirrors,FanWriteRejectionObserver observer=nullptr) noexcept
+        :provider_(reader,mirrors,256,observer),transport_(provider_){}
     NativeRemoteRuntime(const NativeRemoteRuntime&)=delete;
     ~NativeRemoteRuntime(){finishStop();}
     NativeProvider& provider() noexcept{return provider_;}

@@ -21,7 +21,9 @@ if __name__ == '__main__':
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from ai_log_reader import restore_win5_guide_slot_defaults
-from fixtures.sleep_residency.output_scope import bind_output_environment, checked_output, project_workspace
+from fixtures.sleep_residency.output_scope import (
+    bind_output_environment, checked_output, project_workspace, scratch_parent, simulator_areas, simulator_output,
+)
 from log_frequency_selftest import ROOT, extract
 from log_lane_audit import audit_zip, source_policy
 
@@ -173,7 +175,7 @@ def verify_return_link(work, exe, env, source):
 
 
 def reclaim_guide_scratch(parser, workspace, work, owned):
-    if work != workspace / 'Temp' / 'ymcc-guide-writer-scratch':
+    if work != simulator_areas(parser, workspace)[0] / 'ymcc-guide-writer-scratch':
         raise RuntimeError(f'refusing to clean non-Guide scratch: {work}')
 
     def verify_owner():
@@ -202,20 +204,20 @@ def reclaim_guide_scratch(parser, workspace, work, owned):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--baseline', type=pathlib.Path, help='Compare with a pinned pre-change main.cpp')
-    parser.add_argument('--output-dir', type=pathlib.Path, help='Keep generated test evidence in a new directory')
+    parser.add_argument('--output-dir', help='Keep generated test evidence in a new simulator directory')
     args = parser.parse_args()
     workspace = project_workspace(ROOT)
     if workspace != pathlib.Path(r'G:\YeManCC-Work'):
         parser.error('run this fixture from the G: workspace mainline')
-    slot = workspace / 'Temp' / 'ymcc-guide-writer-scratch'
+    slot = simulator_areas(parser, workspace)[0] / 'ymcc-guide-writer-scratch'
     if args.output_dir is not None:
-        work = checked_output(parser, workspace, args.output_dir)
+        work = simulator_output(parser, workspace, args.output_dir)
         if work.is_relative_to(slot) or slot.is_relative_to(work):
             parser.error('explicit evidence cannot overlap the reserved scratch slot')
         work.mkdir()
         run(work, args.baseline)
     else:
-        work = checked_output(parser, workspace, slot)
+        work = checked_output(parser, workspace, scratch_parent(parser, workspace) / slot.name)
         try:
             work.mkdir()
         except FileExistsError:

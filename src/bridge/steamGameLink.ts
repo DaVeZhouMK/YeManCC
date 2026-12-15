@@ -1,4 +1,5 @@
 import { invoke, isNativeRuntime } from './ipc';
+import type { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
 export interface SteamNativeFocusTuple {
   appid: number;
@@ -114,7 +115,10 @@ export interface SteamGameLinkSnapshot {
   history?: unknown[];
 }
 
-export function getSteamGameLink(signal?: AbortSignal): Promise<SteamGameLinkSnapshot> {
+export async function getSteamGameLink(
+  permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>,
+  signal?: AbortSignal,
+): Promise<SteamGameLinkSnapshot> {
   if (!isNativeRuntime) {
     return Promise.resolve({
       schemaVersion: 1, phase: 'unavailable', reason: 'native-runtime-required',
@@ -123,5 +127,6 @@ export function getSteamGameLink(signal?: AbortSignal): Promise<SteamGameLinkSna
       steamWrites: 0, gameLaunches: 0, focusWrites: 0, deviceWrites: 0, sleepWrites: 0,
     });
   }
-  return invoke<SteamGameLinkSnapshot>('steamGameLink.get', {}, { timeoutMs: 3000, signal });
+  if (!permit.current()) throw new Error('Steam contact power scope expired');
+  return invoke<SteamGameLinkSnapshot>('steamGameLink.get', permit.wire, { timeoutMs: 3000, signal });
 }

@@ -25,6 +25,36 @@ check('same-count reused native array refreshes the current plugin owner/provide
 check('reinstall after normal unload fills only the missing own tab without duplicating the native Decky home',()=>{const f=fixture(),a=install(ui,f.host,f.content,'Y'),tabs=f.make();f.hook.render(tabs,true);a.dispose();const oldHome=tabs.find(t=>t.key===999),replacement={type:'NewContent',oneMirror:true},b=install(ui,f.host,replacement,'Y');for(let i=0;i<6;i++){f.hook.render(tabs,true);assert.equal(tabs.filter(t=>t.key===id).length,1);assert.equal(tabs.filter(t=>t.key===999).length,1);assert.equal(tabs.find(t=>t.key===999),oldHome);assert.equal(tabs.find(t=>t.key===id).panel.props.children.props.children,replacement);}b.dispose();});
 check('replaced host hook makes placement inactive without unregistering a foreign replacement',()=>{const f=fixture(),h=install(ui,f.host,f.content,'Y'),tabs=f.make();f.hook.render(tabs,true);const replacement={tabs:[{id:999},{id,content:{foreign:true}}]};f.host.__TABS_HOOK_INSTANCE=replacement;assert.equal(h.active,false);h.dispose();assert.equal(replacement.tabs.length,2);assert.equal(replacement.tabs[1].content.foreign,true);assert.equal(tabs.filter(t=>t.key===id).length,0);assert.equal(f.hook.tabs.length,1);});
 check('external removal of either owned render patch makes placement inactive and unload still cleans arrays',()=>{for(const position of ['before','after']){const f=fixture(),original=f.hook.render,h=install(ui,f.host,f.content,'Y'),tabs=f.make();f.hook.render(tabs,true);const after=f.hook.render.__deckyPatch,before=after.original.__deckyPatch;(position==='before'?before:after).unpatch();assert.equal(h.active,false);h.dispose();assert.equal(tabs.filter(t=>t.key===id).length,0);assert.equal(f.hook.tabs.length,1);assert.equal(f.hook.render,original);}});
+for(const count of [0,2])check('unload retires the owned panel even with '+count+' notification anchors',()=>{
+ const f=fixture(),tabs=f.make().slice(1),handle=install(ui,f.host,f.content,'Y');
+ for(let i=0;i<count;i++)tabs.unshift({key:0});
+ const original=[...tabs];
+ f.hook.render(tabs,true);
+ assert.equal(tabs.at(-1).key,id,'an uncertain Steam layout must keep its original order');
+ const home=tabs.at(-2);assert.equal(home.key,999);
+ handle.dispose();
+ assert.deepEqual(tabs.map(t=>t.key),[...original.map(t=>t.key),999]);
+ assert.equal(tabs.at(-1),home);
+ const replacement=install(ui,f.host,{type:'AnotherPanel'},'Y');
+ f.hook.render(tabs,true);assert.equal(tabs.filter(t=>t.key===id).length,1);
+ replacement.dispose();assert.equal(tabs.at(-1),home);
+});
+check('steady QAM placement reads each Steam anchor once without temporary filter arrays',()=>{
+ const f=fixture(),tabs=f.make(),handle=install(ui,f.host,f.content,'Y');
+ let filters=0,reads=0,notifications=0;
+ const native=tabs[0];
+ Object.defineProperty(native,'key',{get(){reads++;return 0;}});
+ f.hook.render(tabs,true);
+ const own=tabs[0];own.qAMVisibilitySetter=()=>{notifications++;};
+ Object.defineProperty(tabs,'filter',{value:function(...args){filters++;return Array.prototype.filter.apply(this,args);}});
+ reads=0;
+ try{
+  for(let i=0;i<100;i++)f.hook.render(tabs,i%2===0);
+  assert.equal(tabs[0],own);assert.equal(tabs[1],native);
+  console.log('PLACEMENT_REPEAT '+JSON.stringify({reads,filters,notifications}));
+  assert.deepEqual({reads,filters,notifications},{reads:100,filters:0,notifications:100});
+ }finally{handle.dispose();}
+});
 check('reused native cache follows third-party add, same-count remove/add, content replacement and removal without rebuilding healthy tabs',()=>{
  const f=fixture(),steam=f.make(),tabs=[...steam],h=install(ui,f.host,f.content,'Y');
  const foreign=(id,version)=>({id,title:`Plugin ${id}`,icon:`icon-${id}`,content:{version}});

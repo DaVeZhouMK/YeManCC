@@ -75,8 +75,10 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $scriptDir)) 'lib\sim_core.ps1')
 
 $D = Get-SimDefaults
-if (-not $OutDir) { $OutDir = Join-Path $env:LOCALAPPDATA 'YeManCC\sim-evidence\gamepad-selfloop' }
 if (-not $EvidenceDir) { $EvidenceDir = $D.evidenceDir }
+$EvidenceDir = Resolve-SimEvidenceDirectory $EvidenceDir
+if (-not $OutDir) { $OutDir = Join-Path $EvidenceDir 'gamepad-selfloop' }
+$OutDir = Resolve-SimEvidenceDirectory $OutDir
 if (-not (Test-Path -LiteralPath $EvidenceDir)) { New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null }
 
 $script:Run = New-SimRun -Domain 'gamepad' -Mode $Mode -ToolPath $PSCommandPath

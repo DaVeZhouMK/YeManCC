@@ -1,4 +1,5 @@
 // FPS is independent from performance combinations; 0 disables only RTSS capping.
+import type { UnifiedSettings } from './settingsRepository';
 export type FrameRateSide = 'ac' | 'dc';
 export const FRAME_RATE_DEFAULTS: Record<FrameRateSide, number> = { ac: 120, dc: 60 };
 export const FRAME_RATE_CEILINGS = [0,15,30,45,60,90,120,200,300];
@@ -16,6 +17,19 @@ export function frameRateSetting(value:unknown,fallback:unknown=0):FrameRateSett
 export function frameRatePair(value:unknown,ac:unknown=FRAME_RATE_DEFAULTS.ac,dc:unknown=FRAME_RATE_DEFAULTS.dc):FrameRatePair {
   const raw=value && typeof value==='object'?value as Partial<FrameRatePair>:{};
   return {ac:frameRateSetting(raw.ac,ac),dc:frameRateSetting(raw.dc,dc)};
+}
+export function templateFrameRatePair(template:'portable'|'desktop'):FrameRatePair {
+  return frameRatePair(null,template==='desktop'?200:120,60);
+}
+/** Resolve old profile/scalar limits from one settings snapshot, without migrating it. */
+export function legacyFrameRatePair(rates:UnifiedSettings['rtss']['frameRates'],tdp:UnifiedSettings['tdp'],schedule:UnifiedSettings['performanceSchedule']):FrameRatePair {
+  const legacy=(side:FrameRateSide)=>{
+    const active=schedule.active?.[side];
+    const profile=active===undefined?undefined:schedule.profiles?.[side]?.[active];
+    if((schedule.enabled===true || (schedule.configured===true && schedule.enabled===undefined)) && typeof profile?.fpsTarget==='number')return profile.fpsTarget;
+    return typeof tdp?.fpsLimit==='number'?tdp.fpsLimit:FRAME_RATE_DEFAULTS[side];
+  };
+  return frameRatePair(rates,legacy('ac'),legacy('dc'));
 }
 export interface DedicatedFrameRate {enabled:boolean;acFps:number;dcFps:number;acCeiling?:number;dcCeiling?:number;acLastFps?:number;dcLastFps?:number;}
 export function dedicatedFrameRatePair(value:DedicatedFrameRate|undefined,fallback:FrameRatePair):FrameRatePair {

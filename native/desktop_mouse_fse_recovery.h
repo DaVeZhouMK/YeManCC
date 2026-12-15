@@ -3,12 +3,16 @@
 
 namespace ymcc::desktopMouse {
 inline constexpr std::uint64_t FseQuietProbeGapMs=1000;
+inline constexpr std::uint64_t FseFinalProbeGapMs=3000;
 // Written only by the existing asynchronous foreground identity reader.
 struct FseExitObservation {
     std::uint64_t focus=0,power=0,suspend=0,safety=0;
     std::uint64_t exitFocus=0,exitAt=0,observedAt=0;
     bool wasActive=false,inactiveKnown=false,firstActiveEdge=false,attempted=false;
-    bool desktopSettleQueued=false;
+    bool desktopSettleSpent=false,desktopFinalRetrySpent=false;
+    bool desktopFinalFocusRetryUsed=false;
+    bool desktopSettleInterrupted=false;
+    std::uint64_t desktopFinalRetryAt=0; // absolute reservation; identity replacement cannot renew it
 
     bool sameScope(std::uint64_t p,std::uint64_t s,std::uint64_t b) const noexcept {
         return power==p && suspend==s && safety==b;
@@ -43,7 +47,11 @@ struct FseExitObservation {
         inactiveKnown=known && !active;
         const bool exited=inactiveKnown && wasActive;
         firstActiveEdge=known && active && !wasActive;
-        if(firstActiveEdge)desktopSettleQueued=false;
+        if(firstActiveEdge){
+            desktopSettleSpent=desktopFinalRetrySpent=desktopFinalFocusRetryUsed=false;
+            desktopFinalRetryAt=0;
+        }
+        if(known&&!active){desktopFinalRetryAt=0;desktopSettleInterrupted=false;}
         if(known && active)exitFocus=exitAt=0;
         if(exited){exitFocus=f;exitAt=now;}
         if(known)wasActive=active;

@@ -118,6 +118,17 @@ internal sealed class Rig
     public Snapshot Apply(int target)=>Controller.Apply(Controller.Read().Fence,target);
     public static Identity X2MiniProFieldIdentity()=>new("ONE-NETBOOK","ONEXPLAYER X2Mini PRO","ONEXPLAYER X2Mini PRO","AMD RYZEN AI MAX+ 395 w/ Radeon 8060S","0.22",0,12);
 }
+internal sealed class ReturnFaultPort(Fake device,Func<bool> failReturn) : IEcAccess
+{
+    public byte Read(ushort register)=>checked((byte)device.Raw);
+    public void Write(ushort register,byte value)
+    {
+        if(value==0xaa&&failReturn())throw new IOException("fixture return failed before submission");
+        device.Raw=value;
+        device.Writes++;
+    }
+    public void Dispose(){}
+}
 internal static class Program
 {
     static int count,assertions;
@@ -657,6 +668,28 @@ internal static class Program
             Check(reader.Read()==(false,false,(int?)null)&&source.Reads==reads,"stopped reader entered native callback");
             GC.KeepAlive(source.Callback);
         });
+        Test("OneX Mini Pro power admission distinguishes unknown from absent",()=>{
+            var rig=new Rig(EcProvider.X2MiniProRouteId);
+            var source=new PackedFacts();var reader=new NativePowerReader();
+            reader.Bind(PowerEnvelope(source.Address.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            var controller=new Controller(rig.Id,rig.Store,_=>{rig.Opens++;return rig.Device;},reader.Read,
+                batteryPresentForAdmission:reader.BatteryPresentForAdmission);
+            foreach(var (packed,reason) in new[]{
+                (PackedFacts.Pack(readable:false),"系统电源状态暂不可读"),
+                (PackedFacts.Pack(known:false),"供电来源暂时未知"),
+                (PackedFacts.Pack(batteryKnown:false),"内置电池状态暂时未知"),
+                (PackedFacts.Pack(hasBattery:false),"未检测到内置电池")})
+            {
+                source.Value=packed;
+                var state=controller.Read();
+                Check(!state.Ok&&!state.Supported&&state.Reason==reason,state.Reason);
+                Check(rig.Opens==0);
+            }
+            source.Value=PackedFacts.Pack(percent:75);
+            var recovered=controller.Read();
+            Check(recovered.Ok&&recovered.Supported&&rig.Opens==1,recovered.Reason);
+            reader.Stop();GC.KeepAlive(source.Callback);
+        });
         Test("native shared power binding is immutable and never samples",()=>{
             var source=new PackedFacts();var other=new PackedFacts();var reader=new NativePowerReader();
             static void Reject(NativePowerReader target,JsonElement envelope)
@@ -938,6 +971,23 @@ internal static class Program
         Test("partial bypass write is recovered, failure is reported",()=>{var r=new Rig("ayaneo-cec-bypass");r.Percent=90;r.Device.ThrowAfterWrite=true;Check(!r.Apply(80).Ok);Check(r.Device.Raw==0xaa);r.Device.ThrowAfterWrite=false;Check(r.Controller.Release().Ok);});
         Test("software journal save failure does not lose previous ownership",()=>{var r=new Rig("ayaneo-cec-bypass");r.Percent=90;r.Apply(80);r.Store.FailSave=Controller.RecoveryFile;r.Percent=70;r.Controller.Tick();Check(r.Device.Raw==0xaa);Check(!r.Controller.Read().Supported);});
         Test("malformed storage is fail closed and does not kill reads",()=>{var r=new Rig();r.Store.Data[Controller.RecoveryFile]="broken";r.Controller=r.New();r.Controller.RecoverSoftware();Check(!r.Controller.Read().Supported);Check(!r.Apply(80).Ok);Check(r.Device.Writes==0);});
+        Test("failed software return retains pause ownership for suspend",()=>
+        {
+            var rig=new Rig("ayaneo-cec-bypass"){Percent=90};
+            bool failReturn=false;
+            var controller=new Controller(rig.Id,rig.Store,route=>new EcProvider(route,_=>new ReturnFaultPort(rig.Device,()=>failReturn)),
+                ()=> (rig.Present,rig.Ac,rig.Percent));
+            Check(controller.Apply(controller.Read().Fence,80).Ok&&rig.Device.Raw==0x55);
+            rig.Percent=70;
+            failReturn=true;
+            controller.Tick();
+            Check(rig.Device.Raw==0x55&&rig.Store.Load<Recovery>(Controller.RecoveryFile) is {OriginalRaw:0xaa,OwnedRaw:0x55},
+                "failed software return discarded ownership of the paused byte");
+            failReturn=false;
+            controller.Suspend();
+            Check(rig.Device.Raw==0xaa&&rig.Device.Writes==2&&!rig.Store.Data.ContainsKey(Controller.RecoveryFile),
+                "suspend did not return the exact paused byte once");
+        });
         Test("invalid software journal never restores guessed bytes",()=>{var r=new Rig("ayaneo-cec-bypass");r.Store.Save(Controller.RecoveryFile,new Recovery(1,r.Id.Key,r.Route.RouteId,42,0x55,true));r.Controller=r.New();r.Controller.RecoverSoftware();Check(!r.Controller.Release().Ok);Check(r.Device.Writes==0);});
         Test("firmware mismatch never opens a low-level provider",()=>{
             var r=new Rig();var controller=new Controller(r.Id with {EcMinor=255},r.Store,_=>{throw new Exception("must not open");},()=> (true,true,70));
@@ -963,7 +1013,16 @@ internal static class Program
                     Check(opens==beforeOpens&&fake.Writes==0,"firmware rejection opened a provider or replayed saved target");
                 }
                 if(route.Identity.DeviceClass=="OneXPlayerApex"){
-                    Check(Policy.Resolve(id with {SystemProduct="ONEXPLAYER 3"})?.RouteId==route.RouteId,"product label overrode exact APEX board route");
+                    // Both the APEX board and OXP3 system product are exact route matches.
+                    var mixed=id with {SystemProduct="ONEXPLAYER 3"};
+                    Check(Policy.Resolve(mixed) is null,"ambiguous APEX and OXP3 charge transports must not be selected");
+                    var before=opens;
+                    var ambiguous=New(mixed,new MemoryStore());
+                    var snapshot=ambiguous.Read();
+                    Check(!snapshot.Supported&&!ambiguous.Apply(snapshot.Fence,80).Ok);
+                    ambiguous.StartSaved();ambiguous.Suspend();ambiguous.Resume();ambiguous.Tick();
+                    Check(opens==before&&fake.Writes==0,"conflicting APEX and OXP3 identities opened a provider");
+                    Check(Policy.Resolve(id with {SystemProduct="unmatched"})?.RouteId==route.RouteId,"unmatched product label overrode exact APEX board route");
                 }
             }
             var op3=new Identity("ONE-NETBOOK","ONEXPLAYER 3","ONEXPLAYER 3","fixture CPU","fixture BIOS",255,255);

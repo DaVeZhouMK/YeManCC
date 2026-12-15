@@ -9,8 +9,8 @@ static int64_t nativeShortcutUnixMs() {
 static bool nativeShortcutUiDispatch(const NativeKeyboardShortcutRule& rule,uint64_t sourceEpoch,
     uint64_t wmiGeneration,uint64_t wmiSequence,bool keyboardWmiFallback,OemProducerTokens producerTokens) {
     const auto action=rule.uiAction;const auto params=rule.uiParams;
-    ymcc::sleeppower::SharedPowerV1 power;
-    if(!captureSharedPowerLifecycle(power))return false;
+    auto power = g_gamepadSerialReady;
+    if (power.generation ? !sharedPowerLifecycleCurrent(power) : !captureSharedPowerLifecycle(power)) return false;
     const auto actionRevision=GamepadSerialEvent::captureRevision();
     const auto revision=ymSettingsSection("input").value("revision",0ll);
     // Issue, claim and verification copy this guard. Once any copy observes
@@ -70,9 +70,12 @@ static json nativeShortcutTdpEvent(int delta,const ymcc::sleeppower::SharedPower
     else event["delta"]=0; // bounded admission: never enqueue an untracked duplicate burst
     return event;
 }
-static std::function<void()> nativeShortcutTdpJob(int delta) {
-    ymcc::sleeppower::SharedPowerV1 power;
-    if(!captureSharedPowerLifecycle(power))return {};
+static std::function<void()> nativeShortcutTdpJob(int delta, const ymcc::sleeppower::SharedPowerV1* samplePower) {
+    auto power = g_gamepadSerialReady;
+    if (power.generation
+        ? !ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower, power)
+        : !captureSharedPowerLifecycle(power)) return {};
+    if (samplePower && !ymcc::sleeppower::samePowerRevocation(*samplePower, power)) return {};
     return [delta,power] {
         if(!g_inputReady.load(std::memory_order_acquire))return;
         const auto event=nativeShortcutTdpEvent(delta,power);
@@ -91,6 +94,14 @@ static void nativeShortcutActionRegisterIpc() {
         if(feedback.empty())return {{"ok",false}};
         appendNativeLifecycleLog("shortcut-action-result",feedback);
         const bool silent=args["outcome"].is_object() && args["outcome"].value("silent",false);
+        if (!silent && feedback["actionId"] == "power.tdpAdjust" && feedback["state"] == "applied") {
+            const auto direction = args["outcome"].find("sliderDirection");
+            ymcc::sleeppower::SharedPowerV1 power;
+            if (direction != args["outcome"].end() && (*direction == 1 || *direction == -1) &&
+                captureSharedPowerLifecycle(power) &&
+                ymcc::shortcutActionDeliveryCurrent("input.shortcutFeedback", feedback, &readSharedSystemPower))
+                keyFeedbackRequest(*direction == 1 ? L"SliderUp" : L"SliderDown", power);
+        }
         if(!silent)ipc_emit("input.shortcutFeedback",feedback);
         return {{"ok",true}};
     });

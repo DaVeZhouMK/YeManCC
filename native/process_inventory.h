@@ -113,18 +113,14 @@ public:
     DetailReadScope& operator=(const DetailReadScope&) = delete;
 };
 inline std::unique_ptr<wchar_t[]> packDetailNames(const std::vector<DetailView>& source,
-    std::vector<DetailEntry>& rows) {
-    // On the Store path each name was bounded inside its own nonoverlapping
-    // record in the <=64 MiB query buffer. Include a terminator per row.
-    std::size_t chars = 0;
-    for (const auto& entry : source) chars += entry.name.size() + 1;
+    std::vector<DetailEntry>& rows, std::size_t chars, bool keepBirths) {
     auto names = std::make_unique_for_overwrite<wchar_t[]>(chars);
     wchar_t* dest = names.get();
     for (const auto& entry : source) {
         const auto len = entry.name.size();
         if (len) std::memcpy(dest, entry.name.data(), len * sizeof(wchar_t));
         dest[len] = L'\0';
-        rows.push_back({entry.pid, std::wstring_view(dest, len), entry.workingSet, entry.processCreated});
+        rows.push_back({entry.pid, std::wstring_view(dest, len), entry.workingSet, keepBirths ? entry.processCreated : 0});
         dest += len + 1;
     }
     return names;
@@ -145,12 +141,14 @@ inline std::shared_ptr<const DetailSnapshot> failedDetailsReceipt(
     return receipt;
 }
 
-inline bool parseDetailRows(const void* data, std::size_t bytes, std::vector<DetailView>& rows) {
+inline bool parseDetailRows(const void* data, std::size_t bytes, std::vector<DetailView>& rows,
+    std::size_t& packedChars) {
     rows.clear();
     if (!data || bytes < sizeof(SYSTEM_PROCESS_INFORMATION)) return false;
     const auto base = reinterpret_cast<std::uintptr_t>(data);
     if (bytes > (std::numeric_limits<std::uintptr_t>::max)() - base) return false;
     std::size_t offset = 0;
+    std::size_t chars = 0;
     for (;;) {
         if (bytes - offset < sizeof(SYSTEM_PROCESS_INFORMATION)) { rows.clear(); return false; }
         using Record = SYSTEM_PROCESS_INFORMATION;
@@ -183,11 +181,15 @@ inline bool parseDetailRows(const void* data, std::size_t bytes, std::vector<Det
         constexpr std::size_t creationOffset = 32;
         static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, ImageName) >= creationOffset + sizeof(LARGE_INTEGER));
         const auto created = field.template operator()<LARGE_INTEGER>(creationOffset);
+        // The validated name is bounded by this row's extent. Count its
+        // terminator here so the owning receipt need not rescan the views.
+        const auto nameChars = length / sizeof(wchar_t);
+        chars += nameChars + 1;
         rows.push_back({static_cast<DWORD>(pid), name ? std::wstring_view(
-            image.Buffer, length / sizeof(wchar_t)) : std::wstring_view{},
+            image.Buffer, nameChars) : std::wstring_view{},
             field.template operator()<SIZE_T>(offsetof(Record, WorkingSetSize)),
             created.QuadPart > 0 ? static_cast<ULONGLONG>(created.QuadPart) : 0});
-        if (!next) return true;
+        if (!next) { packedChars = chars; return true; }
         offset += extent;
     }
 }
@@ -287,7 +289,8 @@ inline bool parseBasic(const void* data, std::size_t bytes, std::vector<Entry>& 
 }
 
 inline bool parseDetails(const void* data, std::size_t bytes, std::vector<DetailView>& rows) {
-    return detail::parseDetailRows(data, bytes, rows);
+    std::size_t unused = 0;
+    return detail::parseDetailRows(data, bytes, rows, unused);
 }
 
 class Store {
@@ -420,8 +423,9 @@ class Store {
             }
 #endif
             if (status >= 0) {
+                std::size_t packedChars = 0;
                 if (!returned || returned > detailsScratch_.size() ||
-                    !detail::parseDetailRows(detailsScratch_.data(), returned, detailRows_)) {
+                    !detail::parseDetailRows(detailsScratch_.data(), returned, detailRows_, packedChars)) {
                     detail::failDetails(snapshot, ERROR_INVALID_DATA);
                     return;
                 }
@@ -433,10 +437,9 @@ class Store {
                         [&](const DetailView& entry) { return entry.pid == selfPid; });
                     snapshot.creationTimesVerified = selfCreated && self != detailRows_.end() && self->processCreated == selfCreated;
                 }
-                if (!snapshot.creationTimesVerified)
-                    for (auto& entry : detailRows_) entry.processCreated = 0;
                 snapshot.rows.reserve(detailRows_.size());
-                auto names = detail::packDetailNames(detailRows_, snapshot.rows);
+                auto names = detail::packDetailNames(detailRows_, snapshot.rows, packedChars,
+                    snapshot.creationTimesVerified);
                 snapshot.names_ = std::move(names);
                 detailRows_.clear();
                 snapshot.status = Status::Complete;
@@ -505,6 +508,20 @@ public:
     std::shared_ptr<const Snapshot> tryRead(Query query = resolveQuery(),
         ULONGLONG now = currentTime, ULONGLONG maxAge = 250, bool allowToolhelp = true) {
         return readWithMode(query, now, maxAge, allowToolhelp, false);
+    }
+    // A one-shot census must neither consume nor displace another caller's
+    // cached topology. Let the caller use its own fallback if the owner is busy.
+    bool tryReadFreshNames(Query query, std::vector<Entry>& rows) noexcept {
+        detail::LastErrorScope restore;
+        rows.clear();
+        if (!query) return false;
+        try {
+            std::unique_lock lock(mutex_, std::try_to_lock);
+            DWORD error = ERROR_SUCCESS;
+            if (lock && queryBasic(query, rows, error) == Status::Complete) return true;
+        } catch (...) {}
+        rows.clear();
+        return false;
     }
     // This fresh, name-free receipt never replaces the shared name inventory.
     bool readFreshParents(Query query, std::vector<ParentEntry>& rows) noexcept {

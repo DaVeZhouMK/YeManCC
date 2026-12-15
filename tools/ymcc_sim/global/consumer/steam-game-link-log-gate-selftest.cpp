@@ -101,6 +101,27 @@ int main(int argc, char** argv) {
     }
     if (!ordinaryOnly) {
         {
+            auto c = scenario(root, "running-loss-hint");
+            json detail = {{"phase", "contact-degraded"}, {"reason", "same-original-contact-steam-not-running"},
+                {"linked", false}, {"active", true}, {"runningLossHintV1", "wake-not-admitted"}};
+            SteamGameLink::publish(c, detail, true);
+            detail["runningLossHintV1"] = "wake-relay-requested";
+            SteamGameLink::publish(c, detail, false);
+            const auto first = rows(L"native-lifecycle.log");
+            check("running-loss-preserves-log-cadence", first.size() == 1 &&
+                first[0].value("runningLossHintV1", "") == "wake-not-admitted" &&
+                c->snapshot.value("runningLossHintV1", "") == "wake-relay-requested" && c->history.size() == 1);
+            detail["runningLossHintV1"] = "private-path";
+            SteamGameLink::publish(c, detail, true);
+            const auto logged = rows(L"native-lifecycle.log");
+            check("running-loss-rejects-unknown-labels", logged.size() == 2 && !logged.back().contains("runningLossHintV1") &&
+                !ymcc::steamlink::logpolicy::compact(detail).contains("runningLossHintV1") &&
+                !nativeSteamGameLinkLogDetail(detail).contains("runningLossHintV1"));
+            detail["runningLossHintV1"] = {{"path", "private-path"}};
+            check("running-loss-rejects-nested-data", !ymcc::steamlink::logpolicy::compact(detail).contains("runningLossHintV1") &&
+                !nativeSteamGameLinkLogDetail(detail).contains("runningLossHintV1"));
+        }
+        {
             scenario(root, "key-feedback-asset-failure");
             appendNativeLifecycleLog("key-feedback-sound-unavailable",
                 {{"file", "deck_ui_into_game_detail.wav"}, {"assetFailureV1", "open-failed"}});

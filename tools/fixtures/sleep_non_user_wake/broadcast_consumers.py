@@ -9,6 +9,8 @@ def bind(c):
 #include <map>
 #include "sleep_wake_admission.h"
 #include <stdexcept>
+[[maybe_unused]] static void fanHostSessionDisplayChanged(DWORD) {}
+[[maybe_unused]] static void traceLogTry(const char*, ...) noexcept {}
 static std::string fault;
 static bool faultHit=false,failFailureLog=false,failNextAllocation=false;
 static void armSuspendNotificationAllocation(){if(fault.rfind("suspend-",0)==0&&fault.find("allocation")!=std::string::npos&&!faultHit)failNextAllocation=true;}
@@ -124,25 +126,25 @@ static void inputCaptureResumeSensorsForPower(){visit("sensor-resume");}
     p+='void appendNativeLifecycleLog(const char* event,const json& =json::object()){if(std::string_view(event)=="power-resume-notification"&&fault=="common-s4-entry-boundary"){faultHit=true;const auto sleep=g_sleepPowerDispatch.window(PBT_APMSUSPEND,nowTick,nowFile);g_sleepPowerDispatch.complete(sleep,nowTick);}else if(std::string(event)=="power-broadcast-consumer-failed"){visit("failure-log");if(failFailureLog)throw std::bad_alloc();}else if(std::string(event)=="power-device-wake"||std::string(event)=="power-device-sleep"){if(std::string_view(event)=="power-device-sleep")fixtureFanAtSleepLog=fixtureFanCount;visit("device-log");}}\n'
     # Consume the complete current shared entry as well as the caller case.
     common=c['function']('handlePowerResumeNotification')
-    original='void handlePowerResumeNotification(SgWork w,const char*,SgWorkItem* =nullptr){'
+    original='void handlePowerResumeNotification(SgWork w,const char*,SgWorkItem* =nullptr,bool gameReadyOnly=false,ULONGLONG=0){'
     if p.count(original)!=1:raise RuntimeError('unique original memory common port')
     at=p.index(original);opening=p.index('{',at);end=c['braced'](opening,c['mask_cpp'](p))
-    p=p[:at]+'static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* =nullptr,bool=false);'+p[end:]
-    common=common.replace('SgWorkItem* originalS4=nullptr,bool gameReadyOnly=false','SgWorkItem* originalS4,bool gameReadyOnly',1)
-    p=p.replace('using json = nlohmann::json;', 'using json = nlohmann::json;\nstatic bool fixtureCommonScope=false;\nstatic unsigned fixtureWakeQueueCalls=0;\nstatic unsigned long long fixtureWakeQueueGeneration=0;\nstatic int fixtureWakeQueueKind=-1;\nstatic void armCommonNotificationAllocation();')
+    p=p[:at]+'static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* =nullptr,bool=false,ULONGLONG=0);'+p[end:]
+    common=common.replace('SgWorkItem* originalS4=nullptr,bool gameReadyOnly=false,ULONGLONG classifiedWakeAt=0','SgWorkItem* originalS4,bool gameReadyOnly,ULONGLONG classifiedWakeAt',1)
+    p=p.replace('using json = nlohmann::json;', 'using json = nlohmann::json;\nstatic bool fixtureCommonScope=false;\nstatic unsigned fixtureWakeQueueCalls=0;\nstatic unsigned long long fixtureWakeQueueGeneration=0;\nstatic int fixtureWakeQueueKind=-1;\nstatic void armCommonNotificationAllocation();\nstatic void fixtureRevokeCommonInput(const char* scenario);')
     queue_port='void sgQueueWork(SgWork w,ULONGLONG g,ULONGLONG=0,const void* =nullptr,const ymcc::sleeppower::Dispatch::Receipt* =nullptr){'
     if p.count(queue_port)!=1:raise RuntimeError('exact original queue port')
     p=p.replace(queue_port,queue_port+'if(fixtureCommonScope){++fixtureWakeQueueCalls;fixtureWakeQueueGeneration=g;fixtureWakeQueueKind=static_cast<int>(w);return;}')
-    p=p.replace('void inputHostRequestPowerRelease(ULONGLONG,const char*){++suspendLeafCalls;}','void inputHostRequestPowerRelease(ULONGLONG,const char*){++suspendLeafCalls;visit("common-input-release");}')
+    p=p.replace('void inputHostRequestPowerRelease(ULONGLONG,const char*){++suspendLeafCalls;}','void inputHostRequestPowerRelease(ULONGLONG,const char*){++suspendLeafCalls;visit("common-input-release");fixtureRevokeCommonInput("common-s4-input-release-revocation");}')
     p=p.replace('void gamepadResetNativeState(bool){++suspendLeafCalls;}','void gamepadResetNativeState(bool){++suspendLeafCalls;visit("common-input-reset");}')
-    p=p.replace('void sgHandheldResumeInputOnWake(const char*){}','void sgHandheldResumeInputOnWake(const char*){visit("common-handheld");if(fixtureCommonScope)armDiagnosticAllocation();}')
+    p=p.replace('void sgHandheldResumeInputOnWake(const char*){}','void sgHandheldResumeInputOnWake(const char*){visit("common-handheld");if(fixtureCommonScope)armDiagnosticAllocation();fixtureRevokeCommonInput("common-s4-input-revocation");}')
     p=p.replace('void inputHostRequestWakeRescan(ULONGLONG){}','void inputHostRequestWakeRescan(ULONGLONG){visit("common-input-rescan");}')
     p=p.replace('void ipc_emit(const char*,const json&){++suspendLeafCalls;}','void ipc_emit(const char* event,const json&){++suspendLeafCalls;if(std::string(event)=="power.resuming")visit("common-resuming");if(std::strcmp(event,"power.suspending")==0)visit("suspending-public");}')
     p=p.replace('void armPowerResumeWatchdog(ULONGLONG){}','void armPowerResumeWatchdog(ULONGLONG){armCommonNotificationAllocation();}')
     p=p.replace('static void msiVisibilityObserverNoteResume(ULONGLONG){visit("msi-observation");}','static void msiVisibilityObserverNoteResume(ULONGLONG){visit(fixtureCommonScope?"common-msi-observation":"msi-observation");}')
     p=p.replace('std::string(event)=="power-broadcast-consumer-failed"','(std::string(event)=="power-broadcast-consumer-failed"||std::string(event)=="power-resume-entry-consumer-failed")')
     p=p.replace('else if(std::string(event)=="power-device-wake"','else if(std::string(event)=="power-resume-notification")visit("common-entry-log");else if(std::string(event)=="power-device-wake"')
-    p+='\nstatic void armCommonNotificationAllocation(){if(fixtureCommonScope&&fault=="common-notification-allocation")failNextAllocation=true;}\n'
+    p+='\nstatic void armCommonNotificationAllocation(){if(fixtureCommonScope&&fault=="common-notification-allocation")failNextAllocation=true;}\nstatic void fixtureRevokeCommonInput(const char* scenario){if(fault==scenario){faultHit=true;++g_sharedPowerSuspendSerial;}}\n'
     p=p.replace('if(fault=="argument-allocation")failNextAllocation=true;','if(fault=="argument-allocation"||fault=="common-keep-journal-allocation")failNextAllocation=true;')
     p+='\nstatic void appendFanLifecycleLog(const char*,const json&){visit("common-fan-retry");}\nstatic void xinputSlotsMarkDiscoveryDirty(){}\n'
     # Retained delivery reads the same inert captured target identity.
@@ -191,7 +193,8 @@ static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){visit(
     notify_stub='static void sgNotifyWork(){++fixtureEntryHandoffNotifies;}'
     if p.count(notify_stub)!=1:raise RuntimeError('exact work notification port')
     p=p.replace(notify_stub,'static void sgNotifyWork();')
-    f+='\n'+retained_helpers+'\n'+queue+'\n'+c['function']('sgNotifyWork')+'\n'
+    ready=source[source.index('static bool powerLifecycleMatches('):source.index('static void postPowerResumeReady(')]
+    f+='\n'+ready+'\n'+retained_helpers+'\n'+queue+'\n'+c['function']('sgNotifyWork')+'\n'
 
     with (c['out']/'native-queue-bindings.json').open('x',encoding='utf-8') as output:
         json.dump({'originalQueue':originalQueue,'sha256':hashlib.sha256(originalQueue.encode()).hexdigest(),'onlyDefinitionNameRebound':True,'originalWorkItem':workItem,'actualQueueMutexDequeAndConditionVariable':True,'workerNotStarted':True,'steamCaptureTerminal':'counted observer','returnedPausePortRejects':True,'retainedDeliveryHelpers':retained_helpers,'retainedDeliveryHelpersSha256':hashlib.sha256(retained_helpers.encode()).hexdigest()},output,indent=2)
@@ -201,8 +204,7 @@ static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){visit(
     f=rebound_record+'\n'+f
     with (c['out']/'actual-journal-bindings.json').open('x',encoding='utf-8') as output:
         json.dump({'actualRecord':actual_record,'sha256':hashlib.sha256(actual_record.encode()).hexdigest(),'onlyDefinitionNameRebound':True,'actualDecoratorHeader':'native/sleep_fact_log_record.h','actualFrequencyHeader':'native/log_frequency_policy.h','actualFilesystemJournalUnderOwnedRoot':True,'timestampTerminal':'inert clock arms next original allocation only;does not throw itself','activityObserverTerminal':'no-op;does not grant actions'},output,indent=2)
-    ready=source[source.index('static bool powerLifecycleMatches('):source.index('static void postPowerResumeReady(')]
-    f+='\n'+ready+'\n'+common+'\n'
+    f+='\n'+common+'\n'
     with (c['out']/'common-entry-bindings.json').open('x',encoding='utf-8') as output:
         json.dump({'actualCommonEntry':common,'sha256':hashlib.sha256(common.encode()).hexdigest(),'completeOriginalFunction':True,'primaryClassifiersUnchanged':True,'queueTerminal':'original memory port; selected common cases count accepted calls without executing game worker'},output,indent=2)
 
@@ -227,7 +229,10 @@ static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){visit(
 #include "sensor_thread_mailbox.h"
 #include <memory>
 using SensorThreadRequest=ymcc::sensors::ThreadRequest;
-struct {YmccFamily family=YmccFamily::Unknown;} g_machineIdentity;
+struct {YmccFamily family=YmccFamily::Unknown;std::string deviceClass;} g_machineIdentity;
+// The sleep broadcast fixture does not own FanHost activity or write permits.
+[[maybe_unused]] static bool fanActivityIntentPresent() noexcept {return false;}
+[[maybe_unused]] static bool fanHostPowerMayWrite() noexcept {return false;}
 static unsigned fixtureSensorCancels=0,fixtureSensorPosts=0,fixtureSensorBindings=0,fixtureSensorResets=0,fixtureSensorDomainLogs=0;
 struct FixtureSensorLease {void cancel()noexcept{++fixtureSensorCancels;}};
 static std::atomic<std::shared_ptr<FixtureSensorLease>> g_sensorActivePower;
@@ -430,10 +435,12 @@ int main(int argc,char** argv){
    setting(ymcc::idle::sessionDisplay,2);
    setting(ymcc::idle::sessionDisplay,1);
   }else if(selected.rfind("common-s4-",0)==0){
-   fixtureUseNativeQueue=true;fixtureCommonScope=true;keepInput=false;g_sgWorkQ.clear();
+   const bool inputRevoked=selected=="common-s4-input-revocation";
+   const bool releaseRevoked=selected=="common-s4-input-release-revocation";
+   fixtureUseNativeQueue=true;fixtureCommonScope=true;keepInput=inputRevoked;g_sgWorkQ.clear();
    const auto generation=currentPowerGeneration();const auto serial=g_sharedPowerSuspendSerial.load();
    const bool ownClose=selected=="common-s4-own-gate-close";
-   g_powerLifecycle=ownClose?PowerLifecycle::Suspended:PowerLifecycle::Resuming;
+   g_powerLifecycle=(ownClose||inputRevoked||releaseRevoked)?PowerLifecycle::Suspended:PowerLifecycle::Resuming;
    nowFile+=100;
    fault=selected;
    handleS4(generation,static_cast<LPARAM>(nowFile));
@@ -444,6 +451,10 @@ int main(int argc,char** argv){
    }else{
     check(faultHit,"selected interleaving happened inside the accepted original 107");
     check(!sgTakeWorkDeliveryLocked(item),"old S4 cannot take the newer common boundary");
+    if(inputRevoked)check(!visits.contains("common-input-rescan"),
+          "old S4 cannot arm InputHost rescan after its boundary is revoked during sensor resume");
+    if(releaseRevoked)check(visits.contains("common-input-release")&&!visits.contains("common-input-reset"),
+          "old S4 cannot reset input after its boundary is revoked during InputHost release");
    }
    fault.clear();nowFile+=100;
    handleS4(generation,static_cast<LPARAM>(nowFile));
@@ -519,10 +530,14 @@ int main(int argc,char** argv){
    check(g_sgAutomaticSleepBudget.consume(),"classic cutoff: could not seed one charged retry");
    at(nowTick+2000);
    Receipt wake;
-   g_sleepPowerDispatch.callback(critical?PBT_APMRESUMECRITICAL:PBT_APMRESUMESUSPEND,nowTick,[&](Receipt r){wake=r;return true;},nowFile);
+   // The ingress FILETIME can fall between two whole tick milliseconds.
+   g_sleepPowerDispatch.callback(critical?PBT_APMRESUMECRITICAL:PBT_APMRESUMESUSPEND,nowTick,[&](Receipt r){wake=r;return true;},nowFile-3217);
    at(nowTick+1000);const auto successor=nowFile;
    at(nowTick+1000);
    broadcast(g_hwnd,kSleepPowerForwardMessage,wake.type,static_cast<LPARAM>(wake.sequence));
+   const auto interactive=ymcc::sleeppower::nativeWakeFacts.snapshot().interactiveResume;
+   check(interactive.generation==gen&&interactive.receiptTick==wake.tick&&interactive.eventFileTime==wake.fileTime100ns,
+      "interactive proof drifted from the original broadcast timestamp");
    check(fixtureWakeQueueCalls==1&&fixtureWakeQueueGeneration==gen&&fixtureWakeQueueKind==static_cast<int>(SgWork::WakeSuspend),
       "classic cutoff: original interactive wake did not enqueue its ordinary recovery");
    check(!g_sgLastPowerButtonSleepIntentFileTime.load()&&g_sgClosedSleepIntentFileTime.load()==wake.fileTime100ns&&
@@ -594,6 +609,7 @@ int main(int argc,char** argv){
     check(r.sequence&&r.fileTime100ns==nowFile,"journal return: missing original resume receipt");
     const auto stamp=order<0?r.fileTime100ns-1:order>0?r.fileTime100ns+1:r.fileTime100ns;
     at(nowTick+1);g_sgKernelCycles.record(506,{stamp,gen,7});
+    const auto readbackHints=fixtureWakeReadbackHints;
     broadcast(g_hwnd,kSleepPowerForwardMessage,code,static_cast<LPARAM>(r.sequence));
     const bool stale=order>0;
     std::cout<<"RESUME_RETURN_JOURNAL_506 "<<json{{"code",code},{"order",order},{"queue",fixtureWakeQueueCalls},
@@ -601,6 +617,8 @@ int main(int argc,char** argv){
      {"sensorResume",visits["sensor-resume"]},{"phase",static_cast<int>(g_powerLifecycle.load())}}.dump()<<std::endl;
     check(!g_sleepPowerDispatch.hasPending()&&g_sgKernelCycles.latest().entry.at==stamp&&g_sgLatestSleepEntryFileTime.load()==0,
      "journal return: receipt not retired or fixture published the entry");
+    check(fixtureWakeReadbackHints==readbackHints+(stale?0:1),
+      "journal return: rejected receipt triggered kernel wake readback or current receipt lost it");
     if(stale)check(!fixtureWakeQueueCalls&&g_powerLifecycle==PowerLifecycle::Suspended&&currentPowerGeneration()==gen&&
       !visits["steam-close"]&&!visits["steam-interactive"]&&!visits["sensor-resume"]&&!g_hardwareWriteGate,
       "journal return: retired resume crossed successor recovery boundary");

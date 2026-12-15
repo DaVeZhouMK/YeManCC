@@ -21,11 +21,13 @@ const sourceOf=buf=>buf.toString('utf8').replaceAll('\r\n','\n');
 const text=sourceOf(manager),sensor=sourceOf(journal);
 const part=(src,start,end,include=0)=>{const a=src.indexOf(start),b=src.indexOf(end,a+start.length);assert(a>=0&&b>a,start);return src.slice(a,b+include);};
 const fixture=fs.readFileSync('tools/fixtures/monitor_hwinfo_commit_power.cpp.in','utf8');
-const source='#define FIXTURE_SCOPED '+Number(!baseline)+'\n'+fixture
+const hasReplacementGuard=text.includes('const std::function<void()>& validateReplacement={}');
+const source='#define FIXTURE_SCOPED '+Number(!baseline)+'\n'+
+  '#define FIXTURE_REPLACEMENT_GUARD '+Number(hasReplacementGuard)+'\n'+fixture
   .replace('// ACTUAL_ATOMIC',part(text,'inline void writeAtomic(', '\n}\n',2))
   .replace('// ACTUAL_JOURNAL',part(sensor,'template<class Ops> std::string sensorJournalBudget(', '\n}\n}',2))
   .replace('// ACTUAL_CONFIGURE',part(text,'    void configure(', '    std::string sensorBudget('))
-  .replace('// ACTUAL_LAUNCH',part(text,'    void launch(', '\n    bool exited('))
+  .replace('// ACTUAL_LAUNCH',part(text,text.includes('    void recordLaunchedProducer(')?'    void recordLaunchedProducer(':'    void launch(', '\n    bool exited('))
   .replace('// ACTUAL_REGISTRY_SET',part(text,'inline void writeSensor(', '\nstruct SensorJournalOperations'));
 fs.mkdirSync(out,{recursive:true});
 fs.writeFileSync(path.join(out,'fixture.cpp'),source);

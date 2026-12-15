@@ -2,7 +2,7 @@ import {compareVersions} from '../../decky-plugin/src/deckyStoreClient';
 import {validUpdateTarget,type UpdaterView,type UpdaterRequest} from '../../decky-plugin/src/deckyUpdaterProtocol';
 import type {MirrorPeer,MirrorRequest} from './deckyMirrorRelay';
 interface UpdateState {phase:string;version?:string;sha256?:string;percent?:number;message?:string;error?:string;downloadActive?:boolean;operationId?:string;}
-export interface DeckyUpdaterDeps {version:string;read:()=>{state:UpdateState;target:{version:string;sha256:string}|null};ready:()=>boolean;gameRunning:()=>boolean;powerReady:()=>boolean;check:()=>Promise<boolean|void>;download:()=>Promise<boolean>;install:()=>Promise<void>;validateInstall:()=>Promise<void|(()=>void)>;observe:(changed:()=>void)=>()=>void;reply:(connection:string,message:unknown)=>Promise<boolean>;}
+export interface DeckyUpdaterDeps {version:string;read:()=>{state:UpdateState;target:{version:string;sha256:string}|null};ready:()=>boolean;gameRunning:()=>boolean;powerReady:()=>boolean;check:()=>Promise<boolean|void>;download:()=>Promise<boolean>;install:()=>Promise<void>;captureActionAdmission?:(action:UpdaterRequest['action'])=>()=>boolean;validateInstall:()=>Promise<void|(()=>void)>;observe:(changed:()=>void)=>()=>void;reply:(connection:string,message:unknown)=>Promise<boolean>;}
 // Own only request admission and message receipts. Download/install ownership stays in updateManager.
 export function createDeckyUpdaterService(deps:DeckyUpdaterDeps){
   let peer:MirrorPeer|null=null,watching=false,disposed=false,revision=0,task:Promise<void>|null=null,lastWire='',notice='';
@@ -41,13 +41,28 @@ export function createDeckyUpdaterService(deps:DeckyUpdaterDeps){
     if(id<=client.highest){void rejected(id,'stale','旧更新请求已失效，请重新确认。',owner,clientId);return;}client.highest=id;
     const respond=async(message:Record<string,unknown>)=>{const record=client!.receipts.get(id);const response={type:'ymcc-updater-result',id,clientId,...message};if(record)record.response=response;await send(response,owner);};
     const deny=(code:string,message:string)=>respond({ok:false,code,message});
+    const action=r.action;
+    const admission=action==='check'||action==='download'||action==='install'?deps.captureActionAdmission?.(action):undefined;
+    const retiredMessage=action==='install'?'正在恢复电源状态，请恢复完成后重新确认安装。':'电源状态已变化，请恢复后重新发起更新操作。';
+    const requireAdmission=()=>{if(admission?.()===false)throw Error(retiredMessage);};
     const execute=async()=>{
-      const v=view(),action=r.action as UpdaterRequest['action'];
-      if(!['check','download','install'].includes(action)){await deny('action','不支持的更新操作。');return;}
+      if(action!=='check'&&action!=='download'&&action!=='install'){await deny('action','不支持的更新操作。');return;}
+      const v=view();
       if(action==='check'?!v.canCheck:action==='download'?!v.canDownload:!v.canInstall){await deny('unavailable',action==='install'&&v.gameRunning?'游戏运行中，请退出游戏后安装。':'当前状态不能执行此更新操作，请刷新后重试。');return;}
       if(action!=='check'&&(!validUpdateTarget(r.version,r.sha256)||r.version!==v.targetVersion||String(r.sha256).toLowerCase()!==v.targetHash)){await deny('target','更新包已改变，请重新检查并确认版本。');return;}
+      if(admission?.()===false){await deny('unavailable',retiredMessage);return;}
       notice=action==='check'?'正在检查兼容更新':action==='download'?'正在下载兼容更新':'正在核验安装条件';
-      const operation=Promise.resolve().then(async()=>{if(disposed||!matches(owner)||!deps.ready())throw Error('连接已改变，请重新确认更新。');const checkInstall=action==='install'?await deps.validateInstall():undefined;if(disposed||!matches(owner)||!deps.ready())throw Error('连接已改变，请重新确认更新。');if(action==='install'&&(deps.gameRunning()||!deps.powerReady()))throw Error('当前不能安装，请退出游戏并等待电源恢复完成。');const current=target();if(action!=='check'&&(!current||current.version!==r.version||current.sha256!==String(r.sha256).toLowerCase()))throw Error('更新包已改变，请重新确认。');if(action==='check')await deps.check();else if(action==='download')await deps.download();else {if(typeof checkInstall==='function')checkInstall();await deps.install();}});
+      const operation=Promise.resolve().then(async()=>{
+        if(disposed||!matches(owner)||!deps.ready())throw Error('连接已改变，请重新确认更新。');
+        requireAdmission();
+        const checkInstall=action==='install'?await deps.validateInstall():undefined;
+        if(disposed||!matches(owner)||!deps.ready())throw Error('连接已改变，请重新确认更新。');
+        if(action==='install'&&(deps.gameRunning()||!deps.powerReady()))throw Error('当前不能安装，请退出游戏并等待电源恢复完成。');
+        const current=target();
+        if(action!=='check'&&(!current||current.version!==r.version||current.sha256!==String(r.sha256).toLowerCase()))throw Error('更新包已改变，请重新确认。');
+        requireAdmission();
+        if(action==='check')await deps.check();else if(action==='download')await deps.download();else {if(typeof checkInstall==='function')checkInstall();await deps.install();}
+      });
       void operation.catch(()=>{});task=operation;publish();await respond({ok:true,code:'accepted',message:action==='check'?'正在检查兼容更新':action==='download'?'已交给 YMCC 下载并校验':'已交给 YMCC 核验安装条件'});
       try{await operation;notice='';}catch(e){notice=e instanceof Error?e.message.slice(0,600):'更新操作失败，请查看 YMCC 更新状态。';}
       finally{if(task===operation)task=null;publish(true);}

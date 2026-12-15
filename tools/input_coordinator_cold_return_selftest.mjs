@@ -58,8 +58,11 @@ try{for(const variant of variants){
  }
  const used=new Set(results.flatMap(v=>read(path.join(path.dirname(v.result.path),'COMPILE-CLOSURE.json')).inputs.map(i=>key(i.path))));const actualSource=records.filter(r=>used.has(key(r.snapshot))||primary.includes(r)||r.relative.startsWith('tools/'));
  const changed=actualSource.filter(r=>!fs.existsSync(r.original)||hash(r.original)!==r.sha256||hash(r.snapshot)!==r.sha256).map(r=>r.relative);for(const f of generated)assert.equal(hash(f.path),f.sha256);for(const t of boundTools.values())assert.equal(hash(t.path),t.sha256);
- save(path.join(out,'SOURCE-MANIFEST.json'),{records:actualSource,expanded:read(path.join(out,'EXPANSION.json')),core:prepared.core,structCore:prepared.structCore,requiredCompilerHeaders:prepared.compilerHeaderBindings,baselineSubstitutions:prepared.substitutions,coldOnlyLeaves:localLeaves,generated,tools,sourceToolPolicy,selection,preparationMs,boundToolchainInputs:[...boundTools.values()],changed,wholeProductMainExecuted:false});assert.deepEqual(changed,[],'actual source changed during independent cold run');
+ save(path.join(out,'SOURCE-MANIFEST.json'),{records:actualSource,expanded:read(path.join(out,'EXPANSION.json')),core:prepared.core,structCore:prepared.structCore,
+  fragments:prepared.fragments,requiredCompilerHeaders:prepared.compilerHeaderBindings,baselineSubstitutions:prepared.substitutions,coldOnlyLeaves:localLeaves,generated,tools,sourceToolPolicy,selection,preparationMs,boundToolchainInputs:[...boundTools.values()],changed,wholeProductMainExecuted:false});
+ // Fingerprint and retire successful builds even when mutable source readback rejects the run.
  retireColdBuilds(out,results,options.retainBuilds,buildArtifacts);
+ assert.deepEqual(changed,[],'actual source changed during independent cold run');
  save(path.join(out,'RESULT.json'),{task:131,pass:true,status:selection==='original-cold-environment'?'PASS_ACTUAL_FULL_TU_COLD_CONSUMERS_ONLY':'PASS_SELECTED_FULL_TU_COLD_SCOPE_ONLY',selection,sourceToolPolicy,preparationMs,results,buildArtifacts,mainSha256:primary.find(r=>r.relative==='native/main.cpp').sha256,sourceManifest:id(path.join(out,'SOURCE-MANIFEST.json')),coldEnvironmentSha256:sha(coldStruct),sourceChanged:changed,oldAllSuiteRun:false,fullProductOrHardwareAccepted:false});console.log(JSON.stringify({pass:true,out,results}));
 }catch(error){save(path.join(out,'FAILED.json'),{task:131,pass:false,error:error.message,stack:error.stack,completed:results,buildArtifacts,localLeaves,primarySources:primary,tools});throw error;}
 }

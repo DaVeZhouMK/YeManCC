@@ -2,6 +2,7 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <map>
 #include <limits>
 #include "json.hpp"
 
@@ -64,20 +65,63 @@ inline bool inputGate(bool isolated,bool exiting,bool ready,bool writesAllowed,b
 }
 inline Json checks(const Json& state,const std::vector<std::string>& lines) {
     Json result=Json::array();auto add=[&](const char* id,const char* severity,const char* detail){result.push_back({{"id",id},{"severity",severity},{"detail",detail}});};
-    unsigned skipped=0,empty=0,retained=0;bool inputResultKnown=false,inputApplied=false;std::set<std::string> seen;
-    for(const auto& line:lines){if(!seen.insert(line).second)continue;auto row=Json::parse(line,nullptr,false);if(!row.is_object())continue;
+    const auto pid=number(state,"writerPid"),generation=number(state,"generation"),epoch=number(state,"inputEpoch");
+    const auto birth=text(state,"writerProcessCreation100ns");
+    unsigned long long created=0,inputSeq=0,recoverySeq=0;
+    const bool identified=pid&&decimal(birth,created)&&created;
+    bool skipped=false,empty=false,legacySkipped=false,legacyEmpty=false;
+    bool retained=false,inputResultKnown=false,inputApplied=false;
+    // Sequence numbers are process-wide, even across event types and wakes.
+    struct Receipt {const std::string* line=nullptr;bool disputed=false,pause=false,emptyQueue=false;};
+    std::map<unsigned long long,Receipt> receipts;
+    for(const auto& line:lines){
+        const auto row=Json::parse(line,nullptr,false);if(!row.is_object())continue;
+        const auto seq=number(row,"writerSequence");
+        Receipt* receipt=nullptr;
+        if(identified&&seq&&number(row,"writerPid")==pid&&text(row,"writerProcessCreation100ns")==birth){
+            receipt=&receipts[seq];
+            if(!receipt->line)receipt->line=&line;
+            else if(*receipt->line==line)continue;
+            else receipt->disputed=true;
+        }
         const auto event=text(row,"event");auto d=row.find("details");if(d==row.end()||!d->is_object())continue;
-        if(event=="sleep-game-pause-skipped"&&flag(*d,"alreadyPaused"))++skipped;
-        if(event=="sleep-game-recovery-queued"&&d->contains("targets")&&number(*d,"targets")==0)++empty;
-        if(event=="sleep-game-recovery-complete")retained=static_cast<unsigned>(number(*d,"retainedTargets"));
-        if(event=="sleep-input-user-repair-result"&&number(*d,"generation")==number(state,"generation")&&number(*d,"epoch")==number(state,"inputEpoch")){inputResultKnown=true;inputApplied=flag(*d,"applied");}
+        const bool pauseSkipped=event=="sleep-game-pause-skipped"&&flag(*d,"alreadyPaused");
+        const bool emptyQueue=event=="sleep-game-recovery-queued"&&d->contains("targets")&&
+            d->at("targets").is_number_integer()&&d->at("targets")==0;
+        if(!pauseSkipped&&!emptyQueue&&event!="sleep-game-recovery-complete"&&event!="sleep-input-user-repair-result")continue;
+        // Unscoped historical clues never corroborate a current receipt.
+        if(!row.contains("factSchemaVersion")&&!row.contains("writerPid")&&!row.contains("writerProcessCreation100ns")&&
+           !row.contains("writerPowerGeneration")&&!row.contains("writerSequence")){
+            legacySkipped|=pauseSkipped;legacyEmpty|=emptyQueue;
+            continue;
+        }
+        if(!receipt||!generation||number(row,"writerPowerGeneration")!=generation||
+           number(*d,"generation")!=generation)continue;
+        receipt->pause=pauseSkipped;receipt->emptyQueue=emptyQueue;
+        // The on-disk tail and memory buffer overlap; traversal order is not receipt order.
+        if(event=="sleep-game-recovery-complete"&&seq>=recoverySeq){
+            retained=seq>recoverySeq&&number(*d,"retainedTargets")>0;
+            recoverySeq=seq;
+        }
+        if(event=="sleep-input-user-repair-result"&&epoch&&number(*d,"epoch")==epoch&&seq>=inputSeq){
+            inputResultKnown=seq>inputSeq&&d->contains("applied")&&d->at("applied").is_boolean();
+            inputApplied=flag(*d,"applied");inputSeq=seq;
+        }
+    }
+    for(const auto& [seq,receipt]:receipts){
+        if(receipt.disputed){
+            if(seq==recoverySeq)retained=false;
+            if(seq==inputSeq)inputResultKnown=false;
+            continue;
+        }
+        skipped|=receipt.pause;empty|=receipt.emptyQueue;
     }
     const auto count=number(state,"leaseCount");
     if(!count&&!flag(state,"ownerPresent")&&(flag(state,"inSuspend")||flag(state,"gameSuspended")))
         add("stale-flags","warning","没有睡眠租约却仍标记为暂停；可尝试对账恢复。");
     if(count)add("retained-leases","warning","仍有睡眠游戏租约；恢复只处理原 PID 与创建时间匹配的实例。");
     if(flag(state,"recoveryPending"))add("recovery-pending","info","自动恢复正在有界确认中，请等待后重新检查。");
-    if(skipped&&empty)add("historical-empty-recovery","info","日志出现过已暂停与空恢复队列；历史记录不等于当前仍故障，需连续两轮验证。");
+    if((skipped&&empty)||(legacySkipped&&legacyEmpty))add("historical-empty-recovery","info","日志分别出现过已暂停和空恢复队列，不能据此确认当前游戏仍被暂停。");
     if(retained&&count)add("recovery-retained","warning","最近恢复仍保留租约；API 接受不等于线程、画面和输入已恢复。");
     if(!flag(state,"inputReady"))add("input-not-ready","warning","输入采集尚未就绪；不会强行打开电源闸门或重建手柄。");
     if(inputResultKnown)add(inputApplied?"input-refresh-applied":"input-refresh-rejected",inputApplied?"info":"warning",inputApplied?"本代日志记录原输入会话刷新已执行；没有重建目标，真实游戏输入仍未验。":"本代原输入会话刷新被安全闸门拒绝；不会以重建手柄代替恢复，请保留反馈。");

@@ -18,7 +18,15 @@ function pub(now,data,patch={}){return{schema:1,available:true,session:1,relayEp
 function harness(){let now=100000;const hub=m.createMonitorDataHub({now:()=>now,invoke:async(cmd,a)=>cmd==='monitor.takeover'?{ok:true,cleaned:true}:cmd==='monitor.snapshot'?pub(now,top(now)):{ok:true,top:a?.top===true,fps:a?.fps===true},readTextFile:async()=>{throw Error('no separate reader')},setTimer:()=>1,clearTimer(){}});return{hub,now:()=>now,setNow:v=>now=v};}
 function view(now,patch={}){const h=harness();h.setNow(now);return h.hub.admitDisplayPublication(pub(now,top(now,patch)));}
 const pref=m.normalizeMonitorOutput({ymcc:{fields:{fpsLimit:true}}});
-function wires(data,now){const d=m.admitDesktopHudFrame({type:'desktop-hud',protocol:1,hudId:1,nonce:'audit-native-nonce',seq:1,expiresAt:now+6000,show:true,preferences:pref,data},1,'audit-native-nonce',now,0);const s=m.admitHudFrame({type:'hud',protocol:1,runId:'a'.repeat(32),session:'audit-session-token',seq:1,operation:1,show:false,expiresAt:now+6000,game:null,preferences:pref,data},'a'.repeat(32),now,0);assert(d&&s);return[d.data,s.data];}
+function wirePackets(data,now,seq){return[
+  {type:'desktop-hud',protocol:1,hudId:1,nonce:'audit-native-nonce',seq,expiresAt:now+6000,show:true,preferences:pref,data},
+  {type:'hud',protocol:1,runId:'a'.repeat(32),session:'audit-session-token',seq,operation:1,show:false,expiresAt:now+6000,game:null,preferences:pref,data},
+];}
+function admitWires([desktop,steam],now,lastSeq){return[
+  m.admitDesktopHudFrame(desktop,1,'audit-native-nonce',now,lastSeq),
+  m.admitHudFrame(steam,'a'.repeat(32),now,lastSeq),
+];}
+function wires(data,now){return admitWires(wirePackets(data,now,1),now,0).map(frame=>{assert(frame);return frame.data;});}
 await test('cap has one independent switch and supports explicit enable and disable',()=>{assert.equal(m.HUD_METRICS.filter(metric=>metric.id==='fpsLimit').length,1);assert.equal(pref.ymcc.fields.fpsLimit,true);assert.equal(m.normalizeMonitorOutput({ymcc:{fields:{fpsLimit:false}}}).ymcc.fields.fpsLimit,false);});
 await test('hardware/FPS/battery down does not discard confirmed Global cap',()=>{const v=view(100000);assert(m.monitorSnapshotHasFreshData(v,100000));const d=m.hudFromUniformSnapshot(v,100000);assert.equal(d.stale,false);assert.equal(m.hudValue(d,'fpsLimit'),'120');assert.equal(m.hudValue(d,'fps'),'—');assert.equal(m.hudValue(d,'cpuPower'),'—');assert.deepEqual(d.freshUntil,{fpsLimit:106000});});
 await test('explicit valid zero displays unlimited and is not auto-hidden',()=>{const d=m.hudFromUniformSnapshot(view(100000,{fpsLimit:0}),100000);assert.equal(m.hudValue(d,'fpsLimit'),'不限');assert.equal(m.hudVisibleFields(pref.ymcc.fields,d,true).fpsLimit,true);});
@@ -33,6 +41,28 @@ await test('new cap in either child wire requires its own freshness proof; legac
 await test('stop/start removes pre-stop cap even when new HWiNFO data is valid',async()=>{const h=harness(),off=h.hub.acquire('test',{top:true});await flush();off();await flush();h.setNow(101000);const v=h.hub.admitDisplayPublication(pub(h.now(),top(h.now(),{ts:h.now(),hwDown:false,fpsLimitTs:99999}),{hwDown:false}));assert(v.top);assert.equal(v.top.fpsLimitValid,false);assert.equal(v.top.fpsLimit,null);assert.equal(v.top.fpsLimitTs,0);});
 await test('stop floor preserves new cap without reviving old HWiNFO values',async()=>{const h=harness(),off=h.hub.acquire('test',{top:true});await flush();off();await flush();h.setNow(101000);const v=h.hub.admitDisplayPublication(pub(h.now(),top(h.now(),{ts:99000,hwDown:false}),{hwDown:false}));assert(v.top);assert.equal(v.top.ts,0);assert.equal(v.top.hwDown,true);assert.equal(v.top.fpsLimit,120);assert.equal(m.hudValue(m.hudFromUniformSnapshot(v,h.now()),'cpuPower'),'—');});
 await test('out-of-order or retired-session cap cannot overwrite current publication',()=>{const h=harness();assert(h.hub.admitDisplayPublication(pub(h.now(),top(h.now()),{seq:2})));assert.equal(h.hub.admitDisplayPublication(pub(h.now(),top(h.now(),{fpsLimit:0}),{seq:1})),undefined);assert(h.hub.admitDisplayPublication(pub(h.now(),top(h.now(),{fpsLimit:60}),{session:2})));assert.equal(h.hub.admitDisplayPublication(pub(h.now(),top(h.now(),{fpsLimit:0}),{session:1,seq:999})),undefined);});
+await test('same-session cap revocation reaches both HUDs before the old cap deadline without revoking FPS',()=>{
+  const h=harness();
+  const publish=(seq,patch)=>pub(h.now(),top(h.now(),patch),{seq,fpsActive:true,
+    fps:JSON.stringify({ts:h.now(),fps:100,pid:77,processCreated:'99',fpsSource:'hwinfo-presented',fpsObservedAt:h.now()})});
+  const first=publish(1),revoked={fpsLimit:null,fpsLimitValid:false,fpsLimitTs:0,fpsLimitSource:'unavailable'};
+  const observe=(raw,seq,lastSeq,expected)=>{
+    const snapshot=h.hub.admitDisplayPublication(raw);assert(snapshot);
+    const data=m.hudFromUniformSnapshot(snapshot,h.now());
+    const packets=wirePackets(data,h.now(),seq);
+    for(const frame of admitWires(packets,h.now(),lastSeq)){
+      assert(frame);assert.equal(m.hudValue(frame.data,'fpsLimit'),expected);
+      assert.equal(m.hudValue(frame.data,'fps'),'100');assert.equal(frame.data.stale,false);
+      if(expected==='—')assert.equal(frame.data.freshUntil?.fpsLimit,undefined);
+    }
+    return packets;
+  };
+  const older=observe(first,1,0,'120');
+  h.setNow(101000);observe(publish(2,revoked),2,1,'—');
+  assert.equal(h.hub.admitDisplayPublication(first),undefined);
+  assert.deepEqual(admitWires(older,h.now(),2),[null,null]);
+  h.setNow(102000);observe(publish(3,{fpsLimit:80}),3,2,'80');
+});
 await test('legacy sequence-zero display key changes on cap value/validity/time/source',()=>{const v=view(100000);v.seq=0;for(const patch of [{fpsLimit:60},{fpsLimitValid:false},{fpsLimitTs:100001},{fpsLimitSource:'unavailable'}])assert.notEqual(m.monitorSnapshotDisplayKey(v),m.monitorSnapshotDisplayKey({...v,top:{...v.top,...patch}}));});
 await test('latest feed coalesces cap-only updates to 1 Hz and has one timer',()=>{let now=100000,id=0;const timers=new Map(),seen=[];const feed=m.createLatestDisplayFeed(null,{now:()=>now,key:m.monitorSnapshotDisplayKey,unavailable:v=>!m.monitorSnapshotHasFreshData(v,now),setTimer:(fn,ms)=>{timers.set(++id,{fn,ms});return id},clearTimer:id=>timers.delete(id)});feed.subscribe(v=>seen.push(v));feed.push(view(now));for(let i=1;i<=500;i++)feed.push(view(now,{fpsLimit:60+i}));assert.equal(timers.size,1);assert(seen.length<=2);now+=1000;const t=[...timers.values()][0];timers.clear();t.fn();assert.equal(seen.at(-1).top.fpsLimit,560);feed.dispose();assert.equal(timers.size,0);});
 await test('cap has an independent bounded freshness deadline',()=>{assert.equal(m.HUD_FRESH_FAMILIES.filter(family=>family==='fpsLimit').length,1);const raw={...m.makeHudFixture(),freshUntil:{fpsLimit:106000,unknown:106000}};const d=m.boundedHudData(raw);raw.freshUntil.fpsLimit=999999;assert.deepEqual(d.freshUntil,{fpsLimit:106000});assert.equal(m.hudValue(m.ageHudData(d,106000),'fpsLimit'),'—');});

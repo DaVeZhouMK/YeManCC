@@ -12,8 +12,13 @@ async function fixture(initial={version:1,entries:{},rtss:{}},options={}) {
  f.request=async(value,snapshot,args={field:'profile',value},command='game.setField')=>{
   const before=f.replies.length,s=snapshot??await f.read(),n=++sequence;
   const packet={...peer,request:{command,runId,id:'profile:'+n,clientId:'profile',sequence:n,generation:s.generation,revision:s.revision,identity:s.game?.identity??'',args}};
-  f.lastPacket=packet;f.emit('deckySidebar.mirrorRequest',packet);await flush();
-  const reply=f.replies.slice(before).find(x=>x.message.type==='reply')?.message;assert(reply,'Profile command must produce a receipt');return reply;
+  f.lastPacket=packet;f.emit('deckySidebar.mirrorRequest',packet);
+  for(let turn=0;turn<12;turn++){
+   await flush();
+   const reply=f.replies.slice(before).find(x=>x.message.type==='reply'&&x.message.id===packet.request.id)?.message;
+   if(reply)return reply;
+  }
+  assert.fail('No matching profile receipt for '+packet.request.id);
  };
  return f;
 }
@@ -31,6 +36,18 @@ await check('setting dedicated imports performance and exact FPS without remembe
  assert.equal(c.rtss['game.exe'].acFps,95);assert.equal(c.rtss['game.exe'].dcFps,0);assert.equal(c.rtss['game.exe'].dcLastFps,45);
  same(f.state.globalFrames,frames);same(f.state.schedule.controls,controls);assert.equal(f.counts.profileImports,1);assert.equal((await f.read()).game.fields.profile.value,'dedicated');f.stop();
 });
+await check('restore keeps dormant banks and frame settings instead of importing global',async()=>{
+ const initial=seed(),key='game.exe';
+ initial.entries[key].enabled=false;
+ initial.entries[key].controls=performanceControlsModule.normalizeContinuousControls({ac:{tdp:17},dc:{tdp:9}});
+ const f=await fixture(initial),s=await f.read(),before=structuredClone(f.memory.view());
+ assert.equal(s.game.fields.profile.value,'global');assert.equal(s.game.fields.profile.inherited,false);
+ const r=await f.request('restore',s);assert.equal(r.ok,true,JSON.stringify(r));
+ same(f.memory.view().entries[key],{...before.entries[key],enabled:true});
+ same(f.memory.view().rtss,before.rtss);
+ assert.equal((await f.request('restore')).ok,false);
+ assert.equal(f.counts.profileImports,1);f.stop();
+});
 await check('import replaces a dormant old record with the currently displayed global configuration',async()=>{
  const initial=seed();initial.entries['game.exe'].enabled=false;initial.entries['game.exe'].controls=performanceControlsModule.normalizeContinuousControls({ac:{tdp:7}});
  const f=await fixture(initial),s=await f.read(),r=await f.request('dedicated',s);assert.equal(r.ok,true,JSON.stringify(r));assert.notEqual(f.memory.view().entries['game.exe'].controls.ac.tdp,7);f.stop();
@@ -38,6 +55,25 @@ await check('import replaces a dormant old record with the currently displayed g
 await check('import preserves every unrelated EXE record and RTSS record',async()=>{
  const initial=seed();delete initial.entries['game.exe'];const f=await fixture(initial),before=structuredClone(f.memory.view());assert.equal((await f.request('dedicated')).ok,true);
  same(f.memory.view().entries['other.exe'],before.entries['other.exe']);same(f.memory.view().rtss['other.exe'],before.rtss['other.exe']);f.stop();
+});
+await check('changed auto-memory outcome invalidates a pending sidebar deletion',async()=>{
+ for(const autoMemory of [false,true]){
+  const f=await fixture({...seed(),autoMemory});
+  try{
+   const s=await f.read(),changed={...f.memory.raw(),autoMemory:!autoMemory};
+   f.memory.documents.set(main,JSON.stringify(changed));
+   const before=structuredClone(f.memory.view());
+   const stale=await f.request('global',s);
+   assert.equal(stale.ok,false,'the original removal prompt no longer describes the write');
+   same(f.memory.view(),before);
+   assert.equal(s.game.fields.profile.excludeOnRemove,autoMemory);
+   const fresh=await f.read();
+   assert.notEqual(fresh.game.fields.profile.sourceRevision,s.game.fields.profile.sourceRevision);
+   assert.equal(fresh.game.fields.profile.excludeOnRemove,!autoMemory);
+   assert.equal((await f.request('global',fresh)).ok,true);
+   assert.equal(f.memory.view().autoMemoryExcluded?.includes('game.exe')??false,!autoMemory);
+  }finally{f.stop();}
+ }
 });
 await check('deleting dedicated removes its complete profile and RTSS entry and returns the display to global',async()=>{
  const f=await fixture(seed()),before=structuredClone(f.memory.view()),r=await f.request('global');assert.equal(r.ok,true,JSON.stringify(r));

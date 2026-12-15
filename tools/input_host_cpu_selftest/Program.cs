@@ -54,6 +54,12 @@ internal static class CpuSelftest
     }
     private static int Main(string[] args)
     {
+        if (!bool.TryParse(AppContext.GetData("System.Runtime.TieredCompilation")?.ToString(), out var tiered) || tiered)
+        {
+            Console.Error.WriteLine("InputHost CPU tests require TieredCompilation=false.");
+            return 2;
+        }
+        if (args.Length == 1 && args[0] == "--check-runtime") return 0;
         if (args.Length == 2 && args[0] == "--child-wait") { Thread.Sleep(int.Parse(args[1], CultureInfo.InvariantCulture)); return 0; }
         if (args.Length != 3) throw new ArgumentException("usage: runner before.dll after.dll output.json");
         var beforePath = Path.GetFullPath(args[0]); var afterPath = Path.GetFullPath(args[1]); var output = Path.GetFullPath(args[2]);

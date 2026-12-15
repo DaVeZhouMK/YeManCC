@@ -1,4 +1,4 @@
-param([string]$ToolRoot='G:\YeManCC-Work\Temp\SleepSdk6',[switch]$WindowOnly,[switch]$Composition,[switch]$MonitorOnly,[switch]$IpcOnly)
+param([string]$ToolRoot,[switch]$WindowOnly,[switch]$Composition,[switch]$MonitorOnly,[switch]$IpcOnly)
 $ErrorActionPreference='Stop'
 if($IpcOnly -and ($WindowOnly -or $Composition -or $MonitorOnly)){throw '-IpcOnly is a mocked-window IPC fixture run'}
 if($MonitorOnly -and (!$Composition -or $WindowOnly)){throw '-MonitorOnly requires -Composition without -WindowOnly'}
@@ -13,7 +13,13 @@ function Assert-WorkspaceDirectory([string]$Path){
         if($cursor -eq $workspace){break}; $cursor=Split-Path -Parent $cursor
     }
 }
-$parent=Join-Path $workspace 'Temp'
+. (Join-Path $PSScriptRoot 'ymcc_sim\optimization\fixture-storage.ps1')
+if(!$PSBoundParameters.ContainsKey('ToolRoot')){
+    $nativeTools=Get-FixtureNativeToolchain
+    if($nativeTools.missingOrRedirected.Count){throw ('INCOMPLETE_WORKSPACE_TOOLCHAIN: '+$nativeTools.selected)}
+    $ToolRoot=$nativeTools.selected
+}
+$parent=Get-FixtureScratchParent
 $bin=Join-Path $ToolRoot 'vc\bin\Hostx64\x64'
 $cl=Join-Path $bin 'cl.exe'
 foreach($dir in $repo,$parent,$bin){Assert-WorkspaceDirectory $dir}
@@ -54,6 +60,7 @@ $post=(Get-Unique '(?ms)^static bool ipc_post_json\(int childId,.*?^}').Value
 $power=(Get-Unique '(?ms)^static bool gamepadStatusPowerCurrent\([^\r\n]+\{\r?\n.*?^}').Value
 $seed=(Get-Unique '(?ms)^static ymcc::monitorgamepad::Frame seedGamepadStatusFrame\([^\r\n]+\{\r?\n.*?^}').Value
 $dragPower=(Get-Unique '(?ms)^static ymcc::monitorgamepad::DragPowerPermit observeGamepadStatusDragPower\([^\r\n]+\{\r?\n.*?^}').Value
+$dragCurrent=(Get-Unique '(?ms)^static bool gamepadStatusDragPowerCurrent\(.*?^}').Value
 $powerError=(Get-Unique '(?ms)^struct PowerWriteAdmissionRejected : std::runtime_error \{.*?^};').Value
 $powerPermit=(Get-Unique '(?ms)^class PowerPolicyWriteScope \{.*?^};').Value
 $gate=(Get-Unique '(?ms)^        if \(sourceView != g_view\.Get\(\) && \(cmd == "monitor\.controlFeed\.set" .*?^        }').Value
@@ -71,11 +78,15 @@ $windowPowerProjection=@(
     '    [[maybe_unused]] const struct {uint64_t generation,suspendSerial,observedNotificationSequence,publicationRevision;} power{scope[0],scope[1],scope[2],revision};'
     ($overlayPower.Replace('g_gamepadStatusOverlay','overlay').Replace('g_hwnd','owner') -creplace '\badmitted\b','projectionAdmitted')
     '}'
-    'template<class Sink,class Current> static PowerScope projectReadReceipt(Sink& g_gamepadStatusOverlay,HWND g_hwnd,bool diagnosticReadPowerKnown,const ymcc::sleeppower::SharedPowerV1& diagnosticReadSharedPower,Current sharedPowerLifecycleCurrent){'
-    '    const bool live=true;XINPUT_GAMEPAD pad{};pad.wButtons=XINPUT_GAMEPAD_A;'
-    '    const bool g_xinputSpecialButton=false;const std::uint64_t oemMask=0;'
+    'template<class Sink,class Current> static std::pair<PowerScope,std::uint64_t> projectReadReceipt(Sink& g_gamepadStatusOverlay,HWND g_hwnd,bool diagnosticReadPowerKnown,const ymcc::sleeppower::SharedPowerV1& diagnosticReadSharedPower,Current sharedPowerLifecycleCurrent,const std::array<XINPUT_GAMEPAD,4>& g_xinputPads,const std::array<bool,4>& g_xinputSpecialButtons,DWORD admittedMask,DWORD g_xinputPrimarySlot,bool externalPriority=false,bool contextStable=true){'
+    '    const bool live=admittedMask!=0;const auto& pad=g_xinputPads[g_xinputPrimarySlot];'
+    '    const auto g_xinputSpecialButton=g_xinputSpecialButtons[g_xinputPrimarySlot];const std::uint64_t oemMask=0;'
+    '    const struct {bool readContextStable;} statusSourceWindow{contextStable};'
+    '    const unsigned diagnosticReadTopology=9,diagnosticReadIdentity=4;'
+    '    const auto inputCanonicalizeGamepad=[](XINPUT_GAMEPAD p){return p;};'
+    '    const auto xinputPadHasMeaningfulInput=[](const XINPUT_GAMEPAD& p){return p.wButtons!=0||p.sThumbRX>4096||p.bLeftTrigger>=XINPUT_GAMEPAD_TRIGGER_THRESHOLD;};'
     $inputProjection
-    '    return inputReceiptScope;'
+    '    return {inputReceiptScope,inputReceiptPublication};'
     '}'
 ) -join "`n"
 $body=@(
@@ -106,7 +117,7 @@ function Get-ScratchBytes(){
 function Remove-VariantOutputs([string]$Variant){
     Assert-WorkspaceDirectory $work
     $files=@('obj','exe'|ForEach-Object {Get-Item -LiteralPath (Join-Path $work "$Variant.$_") -Force})
-    if($files|Where-Object {$_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}){throw 'Unexpected or redirected variant outputs'}
+    if($files|Where-Object {$_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_.LinkType -eq 'HardLink'}){throw 'Unexpected or redirected variant outputs'}
     $bytes=0L
     foreach($file in $files){
         $bytes+=$file.Length
@@ -140,17 +151,18 @@ try{
             [string[]]$resources=if($variant -eq 'atlas-omitted'){@()}else{@('atlas.res')}
             $selected=if($variant -ne 'owner-gate-removed'){$gate}else{$gate.Replace($guard,'')}
             $statusHandler=$handler
+            $selectedDragCurrent=$dragCurrent
             if($variant -eq 'drag-revision-check-removed'){
-                $guardText='!dragPermit.currentFor(power.publicationRevision)'
-                if(([regex]::Matches($statusHandler,[regex]::Escape($guardText))).Count -ne 1){throw 'Cannot bind drag publication control'}
-                $statusHandler=$statusHandler.Replace($guardText,'dragPermit.cancelled()')
+                $guardText='permit.currentFor(power.publicationRevision)'
+                if(([regex]::Matches($selectedDragCurrent,[regex]::Escape($guardText))).Count -ne 1){throw 'Cannot bind drag publication control'}
+                $selectedDragCurrent=$selectedDragCurrent.Replace($guardText,'!permit.cancelled()')
             }
             if($variant -eq 'drag-wire-guard-removed'){
-                $guardText='}}, {}, nullptr, current);}'
+                $guardText='}}, {}, nullptr, current);'
                 if(([regex]::Matches($statusHandler,[regex]::Escape($guardText))).Count -ne 1){throw 'Cannot bind drag wire guard control'}
-                $statusHandler=$statusHandler.Replace($guardText,'}}, {}, nullptr);}')
+                $statusHandler=$statusHandler.Replace($guardText,'}}, {}, nullptr);')
             }
-            $projection=$post+"`n"+$powerError+"`n"+$powerPermit+"`n"+$power+"`n"+$seed+"`n"+$dragPower+"`n"+$body.Replace('/OWNER_GATE/',$selected).Replace('/STATUS_HANDLER/',$statusHandler)
+            $projection=$post+"`n"+$powerError+"`n"+$powerPermit+"`n"+$power+"`n"+$seed+"`n"+$dragPower+"`n"+$selectedDragCurrent+"`n"+$body.Replace('/OWNER_GATE/',$selected).Replace('/STATUS_HANDLER/',$statusHandler)
             $raw=if($variant -eq 'radial-raw-guard-removed'){'false'}else{$rawDragCheck}
             $promoted=if($variant -eq 'radial-promoted-guard-removed'){'false'}else{$promotedDragCheck}
             $projection+="`nstatic bool rawRadialBlocked([[maybe_unused]] const Overlay& overlay){return $($raw.Replace('g_gamepadStatusOverlay.','overlay.'));}`n"
@@ -186,7 +198,7 @@ try{
         $overlayPath=Join-Path $repo 'native\monitor_gamepad_overlay.h'
         $overlaySource=[IO.File]::ReadAllText($overlayPath)
         $mutantPath=Join-Path $work 'monitor_gamepad_overlay.h'
-        $windowVariants=@('window','window-raise-removed','window-ready-seed-removed','window-drag-publication-removed')
+        $windowVariants=@('window','window-raise-removed','window-ready-seed-removed','window-drag-publication-removed','window-drag-input-publication-removed')
         if($Composition){$windowVariants+=@('window-composition-failure','window-desktop-retry-removed','window-desktop-retry-cap-removed')}
         if($MonitorOnly){$windowVariants=@();'Mapping-only window variants NOT_RUN (-MonitorOnly)'}
         if($IpcOnly){$windowVariants=@();'Real HWND variants NOT_RUN (-IpcOnly)'}
@@ -198,6 +210,8 @@ try{
                     'if(needsFrame(scope))offer(owner,seed(scope),scope);','if(needsFrame(scope)){(void)seed;return;}'
                 }elseif($variant -eq 'window-drag-publication-removed'){
                     'return permit.cancelled()||publicationRevision>permit.publicationRevision;','(void)publicationRevision;return permit.cancelled();'
+                }elseif($variant -eq 'window-drag-input-publication-removed'){
+                    'dragPowerCurrent_(dragPower_,dragPermit_)','current_(power_)&&!dragPermit_.cancelled()'
                 }else{
                     'return composition_.submit(frame_.pixels,static_cast<UINT>(frame_.width),static_cast<UINT>(frame_.height));','return false;'
                 }
@@ -228,6 +242,7 @@ try{
                     'window-raise-removed'{'stationary controller must repair late TOPMOST occlusion'}
                     'window-ready-seed-removed'{'current Ready must seed a neutral overlay'}
                     'window-drag-publication-removed'{'new publication left an unconfirmed position'}
+                    'window-drag-input-publication-removed'{'retired drag moved before window power delivery'}
                     'window-desktop-retry-removed'{'visible monitor must retry and restore the failed mapping'}
                     'window-desktop-retry-cap-removed'{'persistent failure must exhaust the one-retry budget'}
                 }
@@ -311,6 +326,7 @@ try{
     $owned='gamepad_status_ipc_projection.h','gamepad_status_power_projection.h','current.obj','current.exe','owner-gate-removed.obj','owner-gate-removed.exe','atlas.rc','atlas.res','atlas-omitted.obj','atlas-omitted.exe','window.obj','window.exe','radial-promoted-guard-removed.obj','radial-promoted-guard-removed.exe','radial-raw-guard-removed.obj','radial-raw-guard-removed.exe'
     $owned+=@('drag-wire-guard-removed.obj','drag-wire-guard-removed.exe')
     $owned+=@('drag-revision-check-removed.obj','drag-revision-check-removed.exe','monitor_gamepad_overlay.h','window-raise-removed.obj','window-raise-removed.exe','window-ready-seed-removed.obj','window-ready-seed-removed.exe')
+    $owned+=@('window-drag-input-publication-removed.obj','window-drag-input-publication-removed.exe')
     $owned+=@('window-composition-failure.obj','window-composition-failure.exe')
     $owned+=@('window-drag-publication-removed.obj','window-drag-publication-removed.exe')
     $owned+=@('window-desktop-retry-removed.obj','window-desktop-retry-removed.exe','window-desktop-retry-cap-removed.obj','window-desktop-retry-cap-removed.exe')
@@ -318,7 +334,7 @@ try{
     $owned+=@('monitor_desktop_hud.h','monitor-placement-stale-accepted.obj','monitor-placement-stale-accepted.exe','monitor-placement-callback-removed.obj','monitor-placement-callback-removed.exe')
     $owned+=@('monitor-placement-occlusion-ignored.obj','monitor-placement-occlusion-ignored.exe')
     $owned+=@('monitor-retry-dispatch-ignored.obj','monitor-retry-dispatch-ignored.exe','monitor-stack-dispatch-ignored.obj','monitor-stack-dispatch-ignored.exe')
-    if($files|Where-Object {$_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_.Name -notin $owned}){throw 'Unexpected temp files; refusing cleanup'}
+    if($files|Where-Object {$_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_.LinkType -eq 'HardLink' -or $_.Name -notin $owned}){throw 'Unexpected temp files; refusing cleanup'}
     $bytes=($files|Measure-Object Length -Sum).Sum
     foreach($file in $files){
         Write-Host "Retiring $($file.Name) / $($file.Length) bytes / SHA-256 $((Get-FileHash -LiteralPath $file.FullName).Hash)"

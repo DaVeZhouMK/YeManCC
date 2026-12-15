@@ -11,6 +11,10 @@
 // All network reads, HTTP framing and timeouts use the real WinHTTP engine.
 static INTERNET_PORT fixturePort = 0;
 static bool supervisedFixture = false;
+static bool directFixture = false;
+static UINT WINAPI fixtureSystemDirectory(LPWSTR path, UINT size) {
+  return directFixture ? 0 : GetSystemDirectoryW(path, size);
+}
 static std::function<void()> afterRead;
 static std::mutex fixtureMutex;
 static std::map<HINTERNET,std::wstring> fixturePaths;
@@ -55,6 +59,7 @@ static BOOL WINAPI fixturePower(LPSYSTEM_POWER_STATUS status) {
 #define WinHttpSetOption fixtureOption
 #define WinHttpReadData fixtureRead
 #define GetSystemPowerStatus fixturePower
+#define GetSystemDirectoryW fixtureSystemDirectory
 #include "shared_game_media_download_worker.h"
 #undef WinHttpOpen
 #undef WinHttpConnect
@@ -63,6 +68,7 @@ static BOOL WINAPI fixturePower(LPSYSTEM_POWER_STATUS status) {
 #undef WinHttpSetOption
 #undef WinHttpReadData
 #undef GetSystemPowerStatus
+#undef GetSystemDirectoryW
 #include "shared_game_media_download_supervisor.h"
 #include <iostream>
 using namespace ymcc::media;
@@ -85,8 +91,10 @@ int wmain(int argc,wchar_t** argv) {
   if(argc!=4)throw std::runtime_error("fresh root, loopback port and case required");
   const auto root=fs::absolute(argv[1]);if(fs::exists(root))throw std::runtime_error("root exists");
   fixturePort=static_cast<INTERNET_PORT>(_wtoi(argv[2]));const auto mode=utf8(argv[3]);
+  directFixture = mode.starts_with("hls-fresh-");
   const bool parallel=mode.starts_with("parallel")||mode=="auto-five-resume";
-  const auto count=parallel?(mode=="auto-five-resume"||mode=="parallel-cancel"?5:12):1;
+  const bool retryPair=mode=="parallel-retry-due"||mode=="parallel-retry-original";
+  const auto count=retryPair?2:parallel?(mode=="auto-five-resume"||mode=="parallel-cancel"?5:12):1;
   Json targets=Json::array();for(int n=0;n<count;++n)targets.push_back({{"appId",570+n},{"name","fixture "+std::to_string(570+n)},{"verified",true},{"lastPlayed",1000-n}});
   Queue queue(root);Store store(root);queue.enqueue(targets);
   std::atomic<size_t> maximum{0};std::atomic<uint64_t> resumed{0};
@@ -112,22 +120,54 @@ int wmain(int argc,wchar_t** argv) {
     recovery={{"complete",complete},{"firstFailureMs",failedAt},{"elapsedMs",GetTickCount64()-start},{"retryAccelerated",false}};
     firstState=queue.snapshot();firstJobs=queue.document()["jobs"];
   } else {
+    // Automatic sessions are serial. Exercise parallelism through actual
+    // bounded manual scopes rather than overriding a normalized checkpoint.
+    const auto admitBatch=[&](int first,int size){
+      for(int id=first;id<first+size;++id)queue.requestSupplement(true,"steam-"+std::to_string(id));
+    };
+    if(mode=="parallel-two"||retryPair)admitBatch(570,2);
+    if(mode=="parallel-cancel")admitBatch(570,count);
     auto token=queue.start();
-    if(mode=="parallel-two")queue.update(token,[](Json&j){j["maxParallel"]=2;});
+    if(retryPair){
+      const auto failed=queue.claim(token);const auto key=failed.at("key").get<std::string>();
+      queue.result(token,key,false,"media-network-read-failed");
+      const auto job=queue.document()["jobs"][key];
+      if(job.value("attempts",0)!=1||job.value("retryAt",int64_t{0})<=now())throw std::runtime_error("expected original retry cooldown");
+      auto due=job.at("retryAt").get<int64_t>();
+      if(mode=="parallel-retry-due"){
+        due=now()+700;
+        queue.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=due;});
+      }
+      recovery={{"key",key},{"due",due},{"originalDue",job["retryAt"]}};
+    }
     if(mode=="parallel-clamp")queue.update(token,[](Json&j){j["maxParallel"]=100;});
-    if(mode=="parallel-cancel")afterRead=[&]{queue.configure(false,"");};
-    firstCode=Worker(root,token,GetCurrentProcess()).run();sample();
+    if(mode=="parallel-cancel")afterRead=[&]{queue.configure(false,"");queue.cancelManual();};
+    struct FixturePermit final : ymcc::sleeppower::task::Permit {
+      bool current() noexcept override { return true; }
+      HANDLE event() const noexcept override { return nullptr; }
+    };
+    auto permit=std::make_shared<FixturePermit>();
+    firstCode=Worker(root,token,GetCurrentProcess(),{},{},{},permit).run();sample();
+    if(mode=="parallel-two"){
+      for(int i=2;i<count;i+=2){
+        if(firstCode||manualRun(queue.document()))throw std::runtime_error("previous pair did not settle");
+        admitBatch(570+i,2);
+        token=queue.start();
+        if(token.empty())throw std::runtime_error("next pair not admitted");
+        firstCode=Worker(root,token,GetCurrentProcess(),{},{},{},permit).run();sample();
+      }
+    }
     firstState=queue.snapshot();firstJobs=queue.document()["jobs"];partials=partialCount(root);
     for(const auto &target:targets)firstEntries[std::to_string(target.value("appId",0))]=store.resolve(target);
     if(!parallel||mode=="parallel-cancel") {
-      if(mode=="resume-corrupt-meta"||mode=="resume-missing-part"||mode=="resume-416") {
+      if(mode=="resume-corrupt-meta"||mode=="resume-missing-part"||mode=="resume-416"||mode=="resume-complete-200") {
         const auto folder=root/L"cache"/L"jobs"/L"game-media";std::error_code ec;
         for(fs::directory_iterator it(custom_steam_library::ioPath(folder),ec),end;!ec&&it!=end;it.increment(ec)) {
           if(it->path().extension()!=L".part")continue;
           auto metadata=it->path();metadata.replace_extension(L".resume.json");
           if(mode=="resume-corrupt-meta"){std::ofstream file(metadata);file<<"{damaged";}
           if(mode=="resume-missing-part")fs::remove(it->path());
-          if(mode=="resume-416") {
+          if(mode=="resume-416"||mode=="resume-complete-200") {
             wchar_t seed[32768]{};GetEnvironmentVariableW(L"YMCC_RESUME_SEED_VIDEO",seed,32768);
             if(!*seed)throw std::runtime_error("complete-cache fixture required");
             fs::copy_file(seed,it->path(),fs::copy_options::overwrite_existing);
@@ -137,12 +177,16 @@ int wmain(int argc,wchar_t** argv) {
       }
       if(mode=="resume-app-isolation") {
         targets=Json::array({{{"appId",571},{"name","fixture 571"},{"verified",true}}});queue.enqueue(targets);
+      } else if(mode=="parallel-cancel"){
+        if(manualRun(firstState)||stringField(firstState,"manualState")!="cancelled")
+          throw std::runtime_error("manual cancellation not recorded");
+        queue.configure(true,"");admitBatch(570,count);
       } else {
         for(const auto &target:targets) {auto entry=store.resolve(target);entry["action"]="redownload";entry["slot"]="dynamic";store.edit(entry);}
         queue.configure(true,"");queue.enqueue(targets);
       }
       token=queue.start();if(token.empty())throw std::runtime_error("explicit retry was not admitted");
-      secondCode=Worker(root,token,GetCurrentProcess()).run();sample();
+      secondCode=Worker(root,token,GetCurrentProcess(),{},{},{},permit).run();sample();
     }
   }
   Json entries=Json::object();for(const auto &target:targets)entries[std::to_string(target.value("appId",0))]=store.resolve(target);

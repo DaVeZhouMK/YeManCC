@@ -29,13 +29,27 @@ export function validSteamObservation(value:unknown):value is SteamRunningObserv
 export function observeSteamRunning(router:unknown):SteamRunningObservation {
   try {
     if(!router||typeof router!=='object'||!('MainRunningApp' in router))return {availability:'unavailable'};
-    const source=router as {MainRunningApp?:{appid?:unknown;gameid?:unknown};RunningApps?:unknown[]};
+    type Card={appid?:unknown;gameid?:unknown};
+    const source=router as {MainRunningApp?:Card;RunningApps?:Card[]};
     const app=source.MainRunningApp;
     const apps=source.RunningApps;
-    const count=Array.isArray(apps)&&apps.length<=256?apps.length:undefined;
+    const length=Array.isArray(apps)?apps.length:undefined;
+    const count=length!==undefined&&length<=256?length:undefined;
     if(!app)return count===0?{availability:'none',runningCount:0}:{availability:'unavailable'};
     const appId=decimalId(app.appid,4294967295n);if(!appId)return {availability:'unavailable'};
     const gameId=decimalId(app.gameid,18446744073709551615n);
-    return {availability:count!==undefined&&count!==1?'ambiguous':'observed',appId,...(gameId?{gameId}:{}),...(count!==undefined?{runningCount:count}:{})};
+    // During a handoff the two Router getters can describe different games.
+    // Only compare exact IDs; the list is never a replacement target.
+    let ambiguous=length!==undefined&&length!==1;
+    const sole=count===1?apps?.[0]:undefined;
+    if(sole&&sole!==app){
+      const listedApp=decimalId(sole.appid,4294967295n);
+      ambiguous=listedApp!==undefined&&listedApp!==appId;
+      if(!ambiguous&&gameId){
+        const listedGame=decimalId(sole.gameid,18446744073709551615n);
+        ambiguous=listedGame!==undefined&&listedGame!==gameId;
+      }
+    }
+    return {availability:ambiguous?'ambiguous':'observed',appId,...(gameId?{gameId}:{}),...(count!==undefined?{runningCount:count}:{})};
   }catch{return {availability:'unavailable'};}
 }

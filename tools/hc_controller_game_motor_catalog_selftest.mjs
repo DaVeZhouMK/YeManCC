@@ -13,11 +13,14 @@ const controller=path.join(repo,'capabilities/CONTROLLER-CONSUMPTION.json'),inve
 for(const relative of new Set([...inventory.files.map(r=>r.file),'Targets/VIIPERTarget.cs','Targets/DualSenseTarget.cs','Targets/SteamDeckTarget.cs','Targets/Xbox360Target.cs']))copy(path.join(repo,'deps/handheldcompanion-runtime/source',relative),path.join('deps/handheldcompanion-runtime/source',relative));
 copy(path.join(repo,'deps/hidmaestro/HIDMaestro.Core.dll'),'deps/hidmaestro/HIDMaestro.Core.dll');inputs.push({file:generator,sha256:sha(generator)},{file:fileURLToPath(import.meta.url),sha256:sha(fileURLToPath(import.meta.url))});
 const positive=buildControllerFeedbackArtifacts({repo:sandbox});
-if(positive.metadata.gameMotorReceiptProfiles.length!==3||positive.metadata.registeredProviders!==2)throw Error('Positive library scope');
+if(positive.metadata.gameMotorReceiptProfiles.length!==3||positive.metadata.registeredProviders!==3)throw Error('Positive library scope');
 const cases=[];
 function fault(id,relative,mutate,expected){const file=path.join(sandbox,relative),before=fs.readFileSync(file);let error=null;try{fs.writeFileSync(file,mutate(before));try{buildControllerFeedbackArtifacts({repo:sandbox});}catch(e){error=e.message;}}finally{fs.writeFileSync(file,before);}cases.push({id,expected,error,pass:error===expected});}
 function jsonFault(id,relative,mutate,expected){fault(id,relative,b=>{const doc=JSON.parse(b);mutate(doc);return JSON.stringify(doc,null,2)+'\n';},expected);}
 const policyRel='capabilities/hc-controller-feedback-policy.json',receiptRel='capabilities/CONTROLLER-GAME-MOTOR-RECEIPT.json';
+jsonFault('neptune-classic-game-only',policyRel,p=>p.providers[2].gameOnly=false,'UNREVIEWED_PHYSICAL_FEEDBACK_PROVIDER');
+jsonFault('neptune-no-self-output',policyRel,p=>p.additionalGameMotorSoftwareConsumption[0].supportedPhysicalSources.push('controller.feedback.neptune.physical'),'STEAM_RUMBLE_SOURCE_CONSUMPTION_SCOPE');
+jsonFault('neptune-no-touch-writer',policyRel,p=>p.providers[2].ready='nativePhysicalFeedbackReady','UNREVIEWED_PHYSICAL_FEEDBACK_PROVIDER');
 jsonFault('unreviewed-profile',policyRel,p=>p.gameMotorReceiptProfiles[0].profileIdentity='xbox-elite-v2','UNREVIEWED_GAME_FEEDBACK_PROFILE:profileIdentity');
 jsonFault('unreviewed-token',policyRel,p=>p.gameMotorReceiptProfiles[0].token=2,'UNREVIEWED_GAME_FEEDBACK_PROFILE:token');
 jsonFault('extra-profile',policyRel,p=>p.gameMotorReceiptProfiles.push({...p.gameMotorReceiptProfiles[0],token:2}),'GAME_FEEDBACK_PROFILE_SCOPE');

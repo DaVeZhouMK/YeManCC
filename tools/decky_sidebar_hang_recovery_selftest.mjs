@@ -5,6 +5,15 @@ import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';i
 import {fileURLToPath} from 'node:url';
 const root=fileURLToPath(new URL('../',import.meta.url));
 const noArtifacts=process.argv.includes('--no-artifacts');
+const requestedOutput=noArtifacts?undefined:process.env.YMCC_DECKY_ARTIFACT_ROOT;
+const reportName='MIRROR-HANG-RECOVERY.json';
+let validation,displayOwnerDirectory;
+if(requestedOutput!==undefined){
+ assert(requestedOutput.trim(),'Decky fixture output must not be blank');
+ ({displayOwnerDirectory}=await import('./boot_modes_fixture/harness.mjs'));
+ validation=displayOwnerDirectory(path.join(displayOwnerDirectory(requestedOutput),'validation'));
+ assert(!fs.lstatSync(path.join(validation,reportName),{throwIfNoEntry:false}),'Decky hang recovery receipt already exists');
+}
 const {transformSync}=createRequire(path.join(root,'package.json'))('esbuild');
 const contextModule={exports:{}};
 vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module:contextModule,exports:contextModule.exports});
@@ -300,6 +309,36 @@ await check('the base Decky connection survives hidden QAM with zero business po
   f.advance(7200000);assert.equal(socket.sent.length,2);assert.equal(f.sockets.length,2);assert.equal(f.sockets[0].sent.filter(m=>m.command==='snapshot'&&m.subscribe!==false).length,reads);assert.equal(f.timers.size,0);
  }finally{f.client.dispose();}assert.equal(f.timers.size,0);
 });
+await check('a native QAM check follows a silently replaced binding before the sidebar mounts',async()=>{
+ const f=fixture(),completions=[];
+ f.client.deps.connectionCheckCompleted=()=>completions.push(f.client.connectionVerified(f.bootstrap().runId));
+ try{
+  f.client.setPassiveDemand('connection',true);
+  const old=f.sockets[0];old.emit('open');
+  const first=old.sent[0];
+  old.emit('message',{type:'snapshot',runId:f.bootstrap().runId,probeId:first.probeId,snapshot:f.snap()});
+  await Promise.resolve();await Promise.resolve();
+  assert.deepEqual(completions,[true]);assert.equal(f.timers.size,0);
+  const sent=old.sent.length,run=f.bootstrap().runId;
+  f.setBootstrap({...f.bootstrap(),token:'inert-replacement'});
+  let settled=false;
+  const opening=f.client.checkConnectionOnOpen().then(value=>{settled=true;return value;});
+  assert.equal(old.closed,true);assert.equal(old.sent.length,sent);assert.equal(f.sockets.length,2);
+  const current=f.sockets[1];current.emit('open');
+  const [probe]=current.sent;assert.equal(current.sent.length,1);assert.match(probe.probeId,/^probe:/);
+  assert.equal(f.client.connectionChecking(run),true);
+  old.emit('message',{type:'snapshot',runId:run,probeId:probe.probeId,snapshot:f.snap(2)});
+  for(let i=0;i<8;i++)await Promise.resolve();
+  assert.equal(settled,false,'The original opening must await its successor probe, not a separate check');
+  assert.equal(f.client.connectionVerified(run),false);
+  current.emit('message',{type:'snapshot',runId:run,probeId:probe.probeId,snapshot:{...f.snap(2),ready:false}});
+  assert.equal(await opening,true);
+  assert.deepEqual(completions,[true,true]);assert.equal(f.client.connectionVerified(run),true);
+  assert.equal(f.client.snapshot().snapshot,null);assert.equal(f.client.snapshot().qamReadyReceipt,undefined);
+  assert.deepEqual(current.sent.map(m=>[m.command,m.subscribe!==false]),[['snapshot',true],['snapshot',false]]);
+  assert.equal(f.timers.size,0);
+ }finally{f.client.dispose();}
+});
 await check('QAM checks during remote-close backoff share the successor probe, not the retired reply',async()=>{
  const f=fixture();try{
   f.client.setPassiveDemand('connection',true);
@@ -399,8 +438,11 @@ await check('platform monotonic connection probe measures elapsed work through a
  }finally{f.client.dispose();assert.equal(f.timers.size,0);}
 });
 
-if(!noArtifacts){
- const {validation}=await import('./fixtures/decky_task_paths.mjs');
- fs.writeFileSync(path.join(validation,'MIRROR-HANG-RECOVERY.json'),JSON.stringify({status:'passed',cases:cases.length,results:cases,platformClockMeasurements,healthyRecoveryMeasurements,compoundOrderingMeasurements,realProcesses:false,realSettings:false,clock:'virtual'},null,2)+'\n');
+if(validation!==undefined){
+ displayOwnerDirectory(validation);
+ fs.mkdirSync(validation,{recursive:true});
+ displayOwnerDirectory(validation);
+ const report={status:'passed',cases:cases.length,results:cases,platformClockMeasurements,healthyRecoveryMeasurements,compoundOrderingMeasurements,realProcesses:false,realSettings:false,clock:'virtual'};
+ fs.writeFileSync(path.join(validation,reportName),JSON.stringify(report,null,2)+'\n',{flag:'wx'});
 }
 console.log(JSON.stringify({status:'passed',mirrorHangCases:cases.length}));

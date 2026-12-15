@@ -8,8 +8,8 @@ const old=before('native/main.cpp'),current=read('native/main.cpp');
 for(const [start,end,label] of [
  ['static void nativeMonitorLoop()','static bool nativeMonitorSetMode(','sole collection loop, 1Hz active/5s idle cadence, game identity, battery fallback, commit/freshness'],
  ['static std::string nativeMonitorTopPayloadText(','static void nativeMonitorLoop()','top payload values/schema/timestamps'],
- ['static void monitorSnapshotPublish(','static json monitorSnapshotServeFn()','generation-bound publish'],
- ['static json monitorSnapshotServeFn()','static bool nativeMonitorOutputsExist();','snapshot serve and live-demand/relay semantics'],
+ ['static void monitorSnapshotPublish(','static json monitorSnapshotServeFn(','generation-bound publish'],
+ ['static json monitorSnapshotServeFn(','static bool nativeMonitorOutputsExist();','snapshot serve and live-demand/relay semantics'],
  ['static bool monitorReadHWiNFO(','// Remains the sole CPU sampling entry','mapping open/close, consistency retries and sole CPU sampler boundary'],
  ]){assert.equal(cut(current,start,end),cut(old,start,end),label);cases.push(label+': unchanged');}
 let parser=cut(current,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(');

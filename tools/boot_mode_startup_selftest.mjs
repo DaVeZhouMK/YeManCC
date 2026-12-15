@@ -4,15 +4,22 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {bootFixtureChildEnvironment,bootFixtureOutputFile,createBootStartupScratch,hash,outputDirectory,repo} from './boot_modes_fixture/harness.mjs';
-const out=outputDirectory(process.argv.slice(2));
+import {bootFixtureChildEnvironment,bootFixtureOutputFile,createBootStartupScratch,hash,requestedBootOutput,repo} from './boot_modes_fixture/harness.mjs';
+import {withBootFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const args=process.argv.slice(2);
+const out=requestedBootOutput(args);
 const stageNames=['current','negative-process-replay','windows-identity','kernel-session'];
 const resultFile=bootFixtureOutputFile(out,'boot-mode-startup-native.json');
 const stages=Object.fromEntries(stageNames.map(name=>[name,path.join(out,name)]));
 // Check all retained names before any build, run or stage creation.
-for(const target of [resultFile,...Object.values(stages)]){
- if(fs.lstatSync(target,{throwIfNoEntry:false}))throw Error('Startup fixture requires fresh evidence: '+target);
+function requireFresh(){
+ for(const target of [resultFile,...Object.values(stages)]){
+  if(fs.lstatSync(target,{throwIfNoEntry:false}))throw Error('Startup fixture requires fresh evidence: '+target);
+ }
 }
+requireFresh();
+await withBootFixtureOutput(args,async()=>{
+requireFresh();
 for(const dir of Object.values(stages))fs.mkdirSync(dir);
 const scratch=createBootStartupScratch();
 let terminal=true;
@@ -77,3 +84,4 @@ result={pass:true,readOnlyIdentity,kernelSession,scope:'Production native input 
 result.temporaryArtifacts={removed:true,files:artifacts};
 fs.writeFileSync(resultFile,JSON.stringify(result,null,2),{flag:'wx'});
 console.log(JSON.stringify({pass:true,cases:result.runs[0].consumer.passed,negativeCases:1}));
+});

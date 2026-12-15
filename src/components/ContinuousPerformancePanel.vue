@@ -54,6 +54,7 @@ async function openUvSettings(event: MouseEvent) {
   }
 }
 async function toggleUv(event: MouseEvent) {
+  if (awaitingPerformanceOwner.value) return;
   const feedback = captureKeyFeedbackAction(event, uv.enabled ? 'ToggleOff' : 'ToggleOn');
   quickAction.value = 'uv';
   if (await toggleUndervolt()) feedback?.();
@@ -67,9 +68,9 @@ import Dropdown from './Dropdown.vue';
 import AppIcon from './AppIcon.vue';
 import { powerSourceMode } from '@/bridge/powerSource';
 import { subscribeMonitorTdpState } from '@/bridge/monitorAppliedTdp';
-import { subscribePolicyGameStatus } from '@/bridge/gamePolicyTarget';
+import { subscribePolicyGameReadiness, subscribePolicyGameStatus } from '@/bridge/gamePolicyTarget';
 import { getContinuousPerformanceSnapshot, updateContinuousPerformanceControls,
-  loadGameCustomConfig, removeGameCustomProfile, restorePerformanceScheduleIfConfigured,
+  allowsGameCustomAutoMemory, loadGameCustomConfig, removeGameCustomProfile, restorePerformanceScheduleIfConfigured,
   type GameCustomProfileTarget, type ContinuousPerformanceSnapshot, onPerformanceScheduleChanged, onGameCustomConfigChanged } from '@/bridge/performanceSchedule';
 import { onFrameRatesChanged, frameRateSetting, FRAME_RATE_CEILINGS,
   type FrameRatePair, type FrameRateSetting } from '@/bridge/frameRateLimits';
@@ -109,7 +110,7 @@ watch([showCcd, () => snapshot.value?.hybrid, () => ccd.capability], () => {
 const frames = ref<FrameRatePair | null>(null), frame = ref<FrameRateSetting | null>(null);
 watch(draft, value => { if (value && snapshot.value) props.panelSource?.preview?.(JSON.parse(JSON.stringify(value)), {...snapshot.value.identity}); }, {deep:true,flush:'sync'});
 const panelElement=ref<HTMLElement|null>(null);
-const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;feedbackOrigin:KeyFeedbackScope|null;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
+const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;exclude:boolean;feedbackOrigin:KeyFeedbackScope|null;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
 const removalError = ref(''), removalBusy = ref(false);
 let removalActive = true, removalPresentation = 0;
 const removalCurrent = (presentation: number) => alive && removalActive && presentation === removalPresentation;
@@ -121,7 +122,7 @@ function restoreRemovalFocus(presentation: number, selector: string) {
   });
 }
 async function requestRemoval(event: MouseEvent) {
-  if (!removalActive || props.summaryOnly || props.readonlyPreview || saving.value || removal.value || removalBusy.value || snapshot.value?.identity.scope !== 'dedicated') return;
+  if (!removalActive || awaitingPerformanceOwner.value || props.summaryOnly || props.readonlyPreview || saving.value || removal.value || removalBusy.value || snapshot.value?.identity.scope !== 'dedicated') return;
   const opener = event.currentTarget as HTMLElement;
   if (!isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
   const power = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
@@ -141,7 +142,8 @@ async function requestRemoval(event: MouseEvent) {
         current.identityGeneration !== identity.identityGeneration || current.generation !== identity.generation || !entry)
       throw new Error('当前游戏已变化，请重新打开专属配置');
     removalError.value = '';
-    removal.value = {target:identity,gameName,power,revision:JSON.stringify([entry,config.rtss[identity.exe]]),feedbackOrigin};
+    removal.value = {target:identity,gameName,power,revision:JSON.stringify([entry,config.rtss[identity.exe]]),
+      exclude:allowsGameCustomAutoMemory(config,identity.exe),feedbackOrigin};
   } catch(error) { if(ownsRequest()) note.value = (error as Error).message; }
   finally { removalBusy.value = false; }
 }
@@ -151,7 +153,7 @@ function cancelRemoval() {
   restoreRemovalFocus(++removalPresentation, '[data-performance-remove]');
 }
 async function confirmRemoval(accepted: () => boolean) {
-  if(!removalActive || props.summaryOnly || props.readonlyPreview)return;
+  if(!removalActive || awaitingPerformanceOwner.value || props.summaryOnly || props.readonlyPreview)return;
   const request=removal.value;if(!request || removalBusy.value)return;
   const presentation = removalPresentation;
   if (isNativeRuntime && !request.power?.current()) { cancelRemoval(); return; }
@@ -159,7 +161,7 @@ async function confirmRemoval(accepted: () => boolean) {
   if(!release){removalError.value='已有其它快捷操作正在执行，请稍候';return;}
   removalBusy.value=true;removalError.value='';let deleted=false, returnFocus=false;
   try {
-    await removeGameCustomProfile(request.target, request.revision, request.power);
+    await removeGameCustomProfile(request.target, request.revision, request.power, request.exclude);
     deleted = true;
     if (removalCurrent(presentation) && removal.value === request) {
       returnFocus = request.power?.current() !== false && accepted();
@@ -182,14 +184,30 @@ async function confirmRemoval(accepted: () => boolean) {
     }
   }
 }
+const gameTargetPending = ref(false);
+const awaitingPerformanceOwner = ref(false);
+const snapshotIsPreview = ref(false);
+const waitingForPerformancePower = ref(false);
+const performanceReadFailed = ref(false);
+let performanceReadRetry: ReturnType<typeof setTimeout> | undefined;
 const note = ref(''), saving = ref(false), savingChoice = ref(false), editSide = ref<ControlSide | null>(null);
 // Reads, saves and the local edit have separate revisions. A late read/ACK
 // may update the saved identity, but must not replace a newer slider draft.
 let epoch = 0, readEpoch = 0, draftRevision = 0, alive = true;
-let pending: ContinuousSidePatch | null = null;
+type PanelPowerPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+let pending: { patch: ContinuousSidePatch; power: PanelPowerPermit | null } | null = null;
 let writingScheme: ManualPowerScheme | undefined;
+let activeCommit: object | undefined;
+let observedPowerPublication: string | null | undefined;
 let editingInput: HTMLInputElement | null = null, refreshPending = false, contextInvalidated = false;
-const performanceSliderRepeat = computed(() => ({ accelerate: true, repeatIntervalMs: EDIT_REPEAT_BASE_MS, repeatRatePercent: PERFORMANCE_EDIT_REPEAT_RATE, disabled: savingChoice.value }));
+const usesNativePerformancePower = () => isNativeRuntime && !props.panelSource;
+const tracksEffectiveOwner = () => props.scope === 'effective' && usesNativePerformancePower() && !props.readonlyPreview;
+function performanceSliderEditScope() {
+  const power = captureSharedPowerPublicationPermit();
+  return power && !contextInvalidated ? `${epoch}:${power.operationKey}:${power.wire.powerPublicationRevision}` : undefined;
+}
+const performanceSliderRepeat = computed(() => ({ accelerate: true, repeatIntervalMs: EDIT_REPEAT_BASE_MS, repeatRatePercent: PERFORMANCE_EDIT_REPEAT_RATE, disabled: savingChoice.value,
+  editScope: usesNativePerformancePower() ? performanceSliderEditScope : undefined }));
 const stops: (() => void)[] = [];
 const side = computed(() => snapshot.value?.side || null);
 const actualSide = computed(() => snapshot.value?.actualSide ?? powerSourceMode.value ?? snapshot.value?.side);
@@ -218,7 +236,12 @@ const autoFrequency = computed(() => !cpu.value ? '' : cpu.value.maxMHz === 0 ? 
 function merge(a: ContinuousSidePatch | null, b: ContinuousSidePatch): ContinuousSidePatch {
   return { ...a, ...b, ...(a?.auto || b.auto ? { auto: { ...a?.auto, ...b.auto } } : {}), ...(a?.manual || b.manual ? { manual: { ...a?.manual, ...b.manual } } : {}) };
 }
+function cancelPerformanceReadRetry() {
+  clearTimeout(performanceReadRetry);
+  performanceReadRetry = undefined;
+}
 function invalidateDraft() {
+  cancelPerformanceReadRetry();
   const input = editingInput;
   epoch++; readEpoch++; draftRevision++; pending = null; editingInput = null;
   contextInvalidated = true;
@@ -231,6 +254,42 @@ function finishSave() {
   writingScheme = undefined;
   savingChoice.value = saving.value = false;
   flushRefresh();
+}
+function lockEffectiveOwner(keepPreview = false) {
+  awaitingPerformanceOwner.value = true;
+  performanceReadFailed.value = false;
+  if (!keepPreview) snapshotIsPreview.value = false;
+  ++removalPresentation;
+  removal.value = null;
+  // Epoch checks retire the UI receipt. The existing write owner still owns
+  // any storage/IPC operation that was already submitted.
+  invalidateDraft();
+  refreshPending = false;
+  if (activeCommit) {
+    activeCommit = undefined;
+    finishSave();
+  }
+}
+function onPerformancePowerChanged() {
+  const power = captureSharedPowerPublicationPermit();
+  const publication = power ? `${power.operationKey}:${power.wire.powerPublicationRevision}` : null;
+  if (publication === observedPowerPublication) return;
+  observedPowerPublication = publication;
+  if (tracksEffectiveOwner()) {
+    waitingForPerformancePower.value = !power;
+    lockEffectiveOwner();
+    note.value = '';
+    if (power) void load();
+    return;
+  }
+  invalidateDraft();
+  note.value = '';
+  refreshPending = false;
+  if (activeCommit) {
+    activeCommit = undefined;
+    finishSave();
+  }
+  if (power) void load();
 }
 function cancelActiveDraft() {
   if (editingInput) void load(true);
@@ -252,17 +311,25 @@ function sameEditContext(a: ContinuousPerformanceSnapshot['identity'], b: Contin
     a.exe === b.exe && a.pid === b.pid && a.processCreated === b.processCreated &&
     a.path === b.path && a.identityGeneration === b.identityGeneration && a.generation === b.generation;
 }
-async function load(force = false, checkContext = false) {
+async function load(force = false, checkContext = false, retry = false) {
   if (!alive) return;
   if (force) invalidateDraft();
+  const power = usesNativePerformancePower() ? captureSharedPowerPublicationPermit() : null;
+  if (usesNativePerformancePower() && !power) return;
   if ((editingInput || saving.value) && !checkContext) { refreshPending = true; return; }
+  const preview = props.scope === 'effective' && gameTargetPending.value;
+  if (preview) awaitingPerformanceOwner.value = true;
+  cancelPerformanceReadRetry();
+  performanceReadFailed.value = false;
   const ticket = ++readEpoch, context = epoch, revision = draftRevision;
+  const readIsCurrent = () => alive && ticket === readEpoch && context === epoch && power?.current() !== false;
   refreshPending = false;
   try {
     const side = editSide.value ?? undefined;
     const value = await (props.panelSource ? props.panelSource.read(side)
-      : getContinuousPerformanceSnapshot(props.scope, side, undefined, 'ensure', undefined, undefined, 'observe'));
-    if (!alive || ticket !== readEpoch || context !== epoch) return;
+      : preview ? getContinuousPerformanceSnapshot('global', side, undefined, 'read-only', undefined, undefined, 'global-preview')
+      : getContinuousPerformanceSnapshot(props.scope, side, undefined, power ? 'read-only' : 'ensure', undefined, undefined, 'observe'));
+    if (!readIsCurrent()) return;
     // The writer publishes before returning its receipt. Its own scheme
     // notification is not an external context switch.
     const schemeChanged = snapshot.value && (snapshot.value.powerScheme ?? 'yeman') !== (value.powerScheme ?? 'yeman');
@@ -274,8 +341,27 @@ async function load(force = false, checkContext = false) {
     snapshot.value = value; draft.value = value.bank ? structuredClone(value.bank) : null;
     frames.value = structuredClone(value.frameRates);
     frame.value = value.side ? { ...frames.value[value.side] } : null;
-    contextInvalidated = false;
-  } catch (error) { if (alive && ticket === readEpoch && context === epoch) note.value = (error as Error).message; }
+    snapshotIsPreview.value = preview;
+    contextInvalidated = preview;
+    if (!preview && awaitingPerformanceOwner.value) {
+      awaitingPerformanceOwner.value = false;
+      note.value = '';
+    }
+  } catch (error) {
+    if (!readIsCurrent()) return;
+    if (!tracksEffectiveOwner()) {
+      note.value = (error as Error).message;
+      return;
+    }
+    if (!retry) {
+      performanceReadRetry = setTimeout(() => {
+        performanceReadRetry = undefined;
+        if (readIsCurrent()) void load(false, false, true);
+      }, 350);
+    } else {
+      performanceReadFailed.value = true;
+    }
+  }
 }
 function change(patch: ContinuousSidePatch) {
   if (props.summaryOnly || props.readonlyPreview || contextInvalidated || savingChoice.value || (!cpuManaged.value && (patch.manual || patch.auto))) return;
@@ -291,21 +377,34 @@ type ChoiceMatch = (value: ContinuousPerformanceSnapshot) => boolean;
 async function commit(patch: ContinuousSidePatch, matches?: ChoiceMatch): Promise<boolean> {
   if (props.summaryOnly || props.readonlyPreview || contextInvalidated || (!cpuManaged.value && (patch.manual || patch.auto))) return false;
   if (removalBusy.value || savingChoice.value || !snapshot.value?.side || !draft.value || (matches && (saving.value || editingInput))) return false;
+  const power = usesNativePerformancePower() ? captureSharedPowerPublicationPermit() : null;
+  if (usesNativePerformancePower() && !power) {
+    note.value = '电源状态已变化，请重新操作';
+    await load(true);
+    return false;
+  }
   // A discrete selection belongs to one write, never to a merged slider edit.
   // Leave the selection alone until its own receipt arrives.
   if (!matches) change(patch);
-  pending = merge(pending, patch);
+  pending = { patch: merge(pending && (!pending.power || pending.power.current()) ? pending.patch : null, patch), power };
   if (saving.value) return false;
+  const submission = {};
+  activeCommit = submission;
   saving.value = true; savingChoice.value = !!matches;
   const ticket = epoch; note.value = ''; let savedNotice = '';
   let confirmed = false;
   try {
     while (pending && alive && ticket === epoch) {
-      const submitted: ContinuousSidePatch = pending, revision = draftRevision, identity = snapshot.value!.identity; pending = null;
-      writingScheme = submitted.powerScheme;
-      const next = await (props.panelSource ? props.panelSource.commit(identity, submitted) :
-        updateContinuousPerformanceControls(identity, submitted, () => alive && ticket === epoch));
+      const submitted = pending, revision = draftRevision, identity = snapshot.value!.identity; pending = null;
+      const admit = () => alive && ticket === epoch && (!submitted.power || submitted.power.current());
+      if (!admit()) throw Error('电源状态已变化，请重新操作');
+      const owner = submitted.power && { scope: submitted.power.wire.powerScope, publication: submitted.power.wire.powerPublicationRevision,
+        key: submitted.power.operationKey, current: submitted.power.current };
+      writingScheme = submitted.patch.powerScheme;
+      const next = await (props.panelSource ? props.panelSource.commit(identity, submitted.patch) :
+        updateContinuousPerformanceControls(identity, submitted.patch, admit, undefined, owner ?? undefined));
       if (!alive || ticket !== epoch) return false;
+      if (!admit()) { await load(true); return false; }
       if (!sameEditContext(identity, next.identity)) { await load(true); return false; }
       if (writingScheme !== undefined) { ++readEpoch; refreshPending = true; }
       snapshot.value = next;
@@ -333,7 +432,10 @@ async function commit(patch: ContinuousSidePatch, matches?: ChoiceMatch): Promis
     if (alive && ticket === epoch) { note.value = (error as Error).message; await load(true); }
     return false;
   } finally {
-    finishSave();
+    if (activeCommit === submission) {
+      activeCommit = undefined;
+      finishSave();
+    }
   }
 }
 function saveFrame(value: number) {
@@ -428,16 +530,46 @@ onMounted(() => {
   // Synchronous subscription replays are covered by the mount read below.
   let subscriptionsReady = false;
   if (props.panelSource) stops.push(props.panelSource.subscribe(() => { void load(false, true); }));
-  else stops.push(subscribePolicyGameStatus(game => {
-    if (!subscriptionsReady) return;
-    const identity = snapshot.value?.identity;
-    const changed = !identity || identity.pid !== (game?.pid || 0) || identity.processCreated !== String(game?.processCreated || '') ||
-      (identity.path || '').toLowerCase() !== (game?.path || '').toLowerCase() || identity.identityGeneration !== game?.identityGeneration;
-    void load(changed);
-  }), onPerformanceScheduleChanged(() => { if (subscriptionsReady) void load(false, true); }),
+  else {
+    // Readiness can recover for the same target without a game-status event.
+    // Batch both notifications from one publication into a single panel read.
+    let queued = false;
+    function queueGameRefresh() {
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        void load();
+      });
+    }
+    if (usesNativePerformancePower()) {
+      stops.push(subscribePolicyGameReadiness(ready => {
+        if (gameTargetPending.value === !ready) return;
+        gameTargetPending.value = !ready;
+        if (props.scope !== 'effective') return;
+        lockEffectiveOwner(ready);
+        if (subscriptionsReady) queueGameRefresh();
+      }));
+    }
+    stops.push(subscribePolicyGameStatus(game => {
+      if (!subscriptionsReady) return;
+      const identity = snapshot.value?.identity;
+      const changed = !identity || identity.pid !== (game?.pid || 0) || identity.processCreated !== String(game?.processCreated || '') ||
+        (identity.path || '').toLowerCase() !== (game?.path || '').toLowerCase() || identity.identityGeneration !== game?.identityGeneration;
+      if (tracksEffectiveOwner()) {
+        if (changed && !awaitingPerformanceOwner.value) lockEffectiveOwner();
+        queueGameRefresh();
+      } else void load(changed);
+    }), onPerformanceScheduleChanged(() => { if (subscriptionsReady) void load(false, true); }),
     onGameCustomConfigChanged(() => { void load(false, true); }), onFrameRatesChanged(() => { void load(); }));
+  }
   subscriptionsReady = true;
-  void load();
+  if (usesNativePerformancePower()) {
+    stops.push(onSharedPowerLifecycle(onPerformancePowerChanged, {
+      observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true,
+    }));
+    onPerformancePowerChanged();
+  } else void load();
 });
 onBeforeUnmount(() => { retireRemoval(); invalidateDraft(); alive = false; epoch++; pending = null; for (const stop of stops) stop(); });
 defineExpose({ reload: () => load(true) });
@@ -447,8 +579,14 @@ defineExpose({ reload: () => load(true) });
   <section ref="panelElement" class="continuous-performance" :class="[side,{'performance-compact':nativeLayout,'integrated-ui':nativeLayout}]" aria-label="连续性能调度" :inert="readonlyPreview || undefined" :data-gp-scope="panelSource?.sharedNavigation ? undefined : 'performance-controls'" data-gp-performance-panel @gp:performance-edit-cancel="load(true)" @gp:slider-edit-start="beginSliderEdit" @gp:slider-edit-end="endSliderEdit" @gp:slider-edit-cancel="load(true)">
     <header v-if="!summaryOnly && !panelSource" class="integrated-heading"><div class="integrated-title"><AppIcon v-if="scope!=='dedicated'" name="gauge"/><h1 v-if="scope!=='dedicated'">性能调度</h1><span class="integrated-supply" role="status"><i :class="{battery:actualSide==='dc'}"/>{{actualSide==='ac'?'插电 · AC':actualSide==='dc'?'电池 · DC':'确认供电中'}}</span></div><button v-if="showSimulation" class="simulation-entry" data-performance-simulation-entry data-gp-row="-1" data-gp-col="3" data-key-feedback-own-cue @click="requestSimulation"><AppIcon name="play"/>模拟测试/重置<span>↗</span></button></header>
     <div v-else-if="!summaryOnly && !nativeLayout" class="supply-status" role="status"><AppIcon :name="actualSide === 'dc' ? 'battery' : 'plug'" /><strong>{{ actualSide === 'ac' ? '当前插电 AC 模式' : actualSide === 'dc' ? '当前电池 DC 模式' : '正在确认供电状态' }}</strong></div>
-    <GameProfileModeBanner v-if="!summaryOnly && !panelSource && scope !== 'dedicated' && snapshot?.identity.scope === 'dedicated'" :game-name="snapshot.gameName || snapshot.identity.exe"><template #actions><button class="profile-delete" data-performance-remove data-gp-row="-0.5" data-gp-col="3" data-key-feedback-own-cue :disabled="saving || removalBusy" @click="requestRemoval">删除预设</button></template></GameProfileModeBanner>
-    <template v-if="draft && snapshot && frame">
+    <p v-if="awaitingPerformanceOwner || performanceReadFailed" class="save-note" role="status">
+      {{ performanceReadFailed ? '性能设置读取失败' : waitingForPerformancePower ? '正在确认供电状态' :
+        gameTargetPending ? (snapshotIsPreview ? '正在确认游戏，暂时只读显示公用性能设置' : '正在读取公用性能设置') : '正在读取当前性能配置' }}
+    </p>
+    <button v-if="performanceReadFailed && !summaryOnly" type="button" class="simulation-entry" data-gp-row="0" data-gp-col="0" @click="load()">重试读取性能设置</button>
+    <div class="performance-owner-controls" :inert="awaitingPerformanceOwner || undefined">
+    <GameProfileModeBanner v-if="!summaryOnly && !panelSource && !awaitingPerformanceOwner && scope !== 'dedicated' && snapshot?.identity.scope === 'dedicated'" :game-name="snapshot.gameName || snapshot.identity.exe"><template #actions><button class="profile-delete" data-performance-remove data-gp-row="-0.5" data-gp-col="3" data-key-feedback-own-cue :disabled="saving || removalBusy" @click="requestRemoval">删除预设</button></template></GameProfileModeBanner>
+    <template v-if="draft && snapshot && frame && (!awaitingPerformanceOwner || snapshotIsPreview)">
       <div v-if="!summaryOnly" class="integrated-switchboard" :class="{'simulation-switchboard':panelSource && !nativeLayout}">
       <div class="control-modes control-bubble" :class="{ three: showSimulation && !!panelSource }" data-gp-group="continuous-modes">
         <button :class="{ active: draft.mode === 'auto' }" :aria-pressed="draft.mode === 'auto'" :disabled="saving || readonlyPreview || removalBusy" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="selectMode('auto', $event)">自动模式</button>
@@ -524,9 +662,10 @@ defineExpose({ reload: () => load(true) });
       </div>
       </template>
     </template>
-    <div v-if="!summaryOnly && (statusNotice || quickNotice)" class="save-note uv-click-note" role="status" aria-live="polite"><span data-performance-status>{{quickNotice || statusNotice}}</span><button v-if="quickNotice" type="button" data-gp-row="8" data-gp-col="1" data-key-feedback-own-cue @click="openUvSettings">前往设置 ›</button></div>
+    </div>
+    <div v-if="!summaryOnly && !awaitingPerformanceOwner && (statusNotice || quickNotice)" class="save-note uv-click-note" role="status" aria-live="polite"><span data-performance-status>{{quickNotice || statusNotice}}</span><button v-if="quickNotice" type="button" data-gp-row="8" data-gp-col="1" data-key-feedback-own-cue @click="openUvSettings">前往设置 ›</button></div>
   </section>
-  <GameProfileRemoveDialog v-if="!summaryOnly && removal" :game-name="removal.gameName" :busy="removalBusy" :error="removalError" :feedback-origin="removal.feedbackOrigin" @cancel="cancelRemoval" @confirm="confirmRemoval" />
+  <GameProfileRemoveDialog v-if="!summaryOnly && removal" :game-name="removal.gameName" :auto-memory="removal.exclude" :busy="removalBusy" :error="removalError" :feedback-origin="removal.feedbackOrigin" @cancel="cancelRemoval" @confirm="confirmRemoval" />
 </template>
 <style scoped>
 .continuous-performance{--control-accent:var(--accent);--performance-density:1;--performance-space:calc(1px * var(--performance-density));--performance-control-h:calc((var(--btn-min-h,33px) + 2px) * var(--performance-density));--performance-track-h:calc(32px * var(--performance-density));--control-thumb:var(--control-accent);--control-thumb-ring:var(--control-accent);--surface:var(--bg-panel);--surface-alt:var(--bg-input);--border:color-mix(in srgb,var(--text) 15%,transparent);--text-secondary:var(--text-dim);--text-muted:var(--text-dim);display:grid;gap:calc(10 * var(--performance-space));min-width:0;width:100%;font-size:13px}.performance-compact{--performance-density:.8;line-height:1.1}
@@ -544,6 +683,7 @@ defineExpose({ reload: () => load(true) });
 .core-section{padding-top:calc(12 * var(--performance-space))}.core-heading{display:flex;justify-content:space-between;align-items:center;color:var(--text-secondary)}.core-heading b{color:var(--text);font-size:21px}.core-heading small{font-size:11px;font-weight:400}.core-topology{display:flex;justify-content:space-between;gap:8px;margin:calc(8 * var(--performance-space)) 0 calc(2 * var(--performance-space));flex-wrap:wrap;font-size:12px;color:var(--text-secondary)}.core-slider :deep(.slider-fill){display:none}.core-slider :deep(.slider-track-bg){background:linear-gradient(90deg,#5ed2c4 0 var(--core-split),#b6a1ef var(--core-split) 100%);border:0}.auto-core-row{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:8px;align-items:end;margin-top:calc(6 * var(--performance-space))}.core-choice{display:grid;gap:calc(6 * var(--performance-space));min-width:0}.core-choice>small{font-size:11px;color:var(--text-secondary);white-space:nowrap}.auto-core-row :deep(.dd-trigger){height:var(--performance-control-h);min-height:var(--performance-control-h);padding-block:calc(6 * var(--performance-space))}.smt-control{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;min-height:var(--performance-control-h)}.smt-control>span,.smt-control>b{font-size:inherit;white-space:nowrap}.smt-button{width:100%;font-size:12px;padding-inline:8px}.manual-actions-grid>.smt-button:last-child:nth-child(odd){grid-column:1/-1}.core-section.unavailable .core-heading,.core-section.unavailable .core-topology{opacity:.45}
 .manual-sliders{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:end}.manual-frequency-heading{display:flex;justify-content:space-between;font-size:11px;color:var(--text-secondary);gap:5px;margin-bottom:6px}.manual-frequency-heading>span:first-child{display:none}.manual-actions-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:calc(8 * var(--performance-space)) 8px;align-items:stretch;margin-top:calc(12 * var(--performance-space))}.manual-actions-grid>*{width:100%;min-width:0;min-height:var(--performance-control-h)}.manual-actions-grid .toggle{display:flex;align-items:center;justify-content:space-between;gap:8px}.manual-actions-grid :deep(.dd-trigger){height:var(--performance-control-h);min-height:var(--performance-control-h);padding-block:calc(6 * var(--performance-space))}.continuous-performance :deep(.core-active .dd-trigger:disabled){opacity:.4;filter:saturate(.1)}button:disabled{opacity:.4;cursor:default}.save-note:empty{display:none}.save-note{min-height:calc(16 * var(--performance-space));margin:0;font-size:11px;color:var(--text-secondary,#b7bec7)}button:focus-visible{outline:2px solid var(--control-accent);outline-offset:3px}
 .performance-compact :deep(.slider-head){margin-bottom:calc(8 * var(--performance-space))}
+.performance-owner-controls{display:contents}
 .profile-delete{min-height:34px;padding:5px 12px;border:1px solid color-mix(in srgb,var(--danger) 50%,transparent);border-radius:7px;background:color-mix(in srgb,var(--danger) 12%,var(--bg-input));color:var(--danger);font:inherit;font-size:13px;font-weight:650;white-space:nowrap;cursor:pointer}.profile-delete:disabled{opacity:.5}
 </style>
 

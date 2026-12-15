@@ -14,7 +14,8 @@ $ingress=Extract '(?ms)^        if\(cmd=="monitor\.start"\|\|cmd=="monitor\.take
 $delete=Extract '(?ms)^static void nativeMonitorDeleteOutputs\(.*?^}\r?\n'
 $relay=(Extract '(?ms)^static void monitorRelayOffLocked\(.*?^}\r?\n')+(Extract '(?ms)^static json monitorTakeoverApplyFn\(.*?^}\r?\n')+(Extract '(?ms)^static json monitorReleaseRelayFn\(.*?^}\r?\n')
 $mode=Extract '(?ms)^static bool nativeMonitorSetMode\(.*?^}\r?\n'
+$snapshotScope=Extract '(?ms)^static bool captureTdpPowerScope\([^\r\n]+\) \{.*?^}\r?\n'
 $commands=Extract '(?ms)^    const auto monitorRequestPower=.*?(?=^    // TDP daemon)'
 $template=Read-MediaPowerProjectionInput (Join-Path $PSScriptRoot 'fixtures/monitor_demand_power.cpp.in')
-$text=$template.Replace('/* SCOPE */',$scope).Replace('/* INGRESS */',$ingress).Replace('/* DELETE */',$delete).Replace('/* RELAY */',$relay).Replace('/* MODE */',$mode).Replace('/* COMMANDS */',$commands).Replace('/* DISPATCH_CLASSIFIER */',$classifier)
+$text=$template.Replace('/* SCOPE */',$scope).Replace('/* INGRESS */',$ingress).Replace('/* DELETE */',$delete).Replace('/* RELAY */',$relay).Replace('/* MODE */',$mode).Replace('/* SNAPSHOT_SCOPE */',$snapshotScope).Replace('/* COMMANDS */',$commands).Replace('/* DISPATCH_CLASSIFIER */',$classifier)
 Write-MediaPowerProjection $target $text

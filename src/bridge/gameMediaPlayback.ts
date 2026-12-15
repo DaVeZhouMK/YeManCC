@@ -2,14 +2,16 @@ export interface GameMediaPlayback {start:number;end:number;fit?:'cover'|'contai
 export const DEFAULT_GAME_MEDIA_PLAYBACK:Readonly<GameMediaPlayback>={start:8,end:38,fit:'cover'};
 export function effectiveGameMediaRange(duration:number,playback:GameMediaPlayback){
   if(!Number.isFinite(duration)||duration<=0)return {start:0,end:0};
-  const requested=Math.max(0,Number(playback.start)||0),length=Number(playback.end)>requested?Number(playback.end)-requested:0;
+  const requested=Math.max(0,Number(playback.start)||0),end=Number(playback.end);
+  const length=end>requested?end-requested:0;
   // Do not let the default intro trim discard half or more of a short clip.
-  const shortDefault=requested===DEFAULT_GAME_MEDIA_PLAYBACK.start&&Number(playback.end)===DEFAULT_GAME_MEDIA_PLAYBACK.end&&duration<=requested*2;
+  const shortDefault=requested===DEFAULT_GAME_MEDIA_PLAYBACK.start&&end===DEFAULT_GAME_MEDIA_PLAYBACK.end&&duration<=requested*2;
   const start=playback.startMode!=='from-start'&&!shortDefault&&requested<duration-1?requested:0;return {start,end:length?Math.min(duration,start+length):duration};
 }
 export function applyGameMediaRange(video:HTMLVideoElement,playback:GameMediaPlayback){
-  if(video.readyState<1)return;const range=effectiveGameMediaRange(video.duration,playback);
-  if(video.currentTime<range.start||range.end>range.start&&video.currentTime>=range.end)video.currentTime=range.start;
+  if(video.readyState<1)return;
+  const range=effectiveGameMediaRange(video.duration,playback),position=video.currentTime;
+  if((position<range.start||range.end>range.start&&position>=range.end)&&!video.seeking)video.currentTime=range.start;
 }
 
 // Steam samples the whole playable clip. Intro skip remains the loop boundary;

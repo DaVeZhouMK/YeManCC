@@ -21,6 +21,35 @@ public static partial class FanCapabilityCatalog
     private static bool legacyDispatchInProgress;
     private static long ownershipGeneration;
 
+    // The frozen HC factory looks at Product only, while Native can resolve
+    // Valve's model from SystemModel. Preserve the HC firmware and open gates.
+    public static HcDeviceDescriptor? MatchSteamDeckFan(string? manufacturer, string? product, string? systemModel)
+    {
+        if (!string.Equals(manufacturer?.Trim(), "VALVE", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var board = product?.Trim().ToUpperInvariant();
+        var system = systemModel?.Trim().ToUpperInvariant();
+        if (board == "FREMONT") return null;
+        static bool IsDeck(string? value) => value is "JUPITER" or "GALILEO";
+        if (IsDeck(board) && IsDeck(system) && board != system)
+            throw new InvalidOperationException("STEAM_DECK_FAN_DMI_CONFLICT");
+        if (!IsDeck(board) && !IsDeck(system)) return null;
+        return HcDeviceCapabilityCatalog.Find("hc.device.SteamDeck")
+            ?? throw new InvalidOperationException("STEAM_DECK_FAN_DESCRIPTOR_MISSING");
+    }
+
+    // Mini 2025 8840U field DMI. All HC Mini variants inherit GPDWinMini's fan implementation.
+    // Do not remove suffixes from other GPD boards or alias the battery/motion selectors.
+    public static HcDeviceDescriptor? MatchGpdFanAlias(string? manufacturer, string? product, string? systemModel)
+    {
+        if (!string.Equals(manufacturer?.Trim(), "GPD", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(product?.Trim(), "G1617-02-L", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(systemModel?.Trim(), "G1617-02-L", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return HcDeviceCapabilityCatalog.Find("hc.device.GPDWinMini_8840U")
+            ?? throw new InvalidOperationException("GPD_MINI_FAN_DESCRIPTOR_MISSING");
+    }
+
     // Fan-only DMI aliases omitted by the frozen HC factory. Linux oxpec.c at
     // 493f34eacd779e6551e5405440008ea5488c22b0 groups these with F1 for fan
     // mode, duty and automatic return. This is not a general device alias.

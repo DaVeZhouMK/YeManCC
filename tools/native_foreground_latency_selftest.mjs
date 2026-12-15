@@ -284,11 +284,13 @@ function runHelperExitQuery(){
  const terminalClock=extract(runtime,'function','msiNativeForegroundTerminalObservationTick',files[0],spans);
  const clockCapture=receipt.match(/const auto helperTerminalObservedTick=msiNativeForegroundTerminalObservationTick\(phase,reason,helper,s\);/);
  const clockEmission=receipt.match(/if\(helperTerminalObservedTick\)detail\["helperTerminalObservedTick"\]=helperTerminalObservedTick;/);
+ const pollPathEmission=receipt.match(/if\(helperTerminalObservedTick && terminalPollPath\)detail\["helperTerminalPollPathV1"\]=terminalPollPath;/);
+ assert(pollPathEmission);
  const inputCapture=receipt.indexOf('{"inputBoundary",controllerIsolationPhysicalEvidence()}');
  assert(clockCapture&&clockEmission&&inputCapture>clockCapture.index&&inputCapture<clockEmission.index,
   'Terminal tick must be captured before the original input cache port');
  const bindings={'@@QUERY_STATE@@':state[0],'@@QUERY_RESET@@':reset[0],'@@QUERY_DIRECT@@':direct,'@@QUERY_JSON@@':jsonMember,'@@POLL@@':poll,
-  '@@TERMINAL_CLOCK@@':terminalClock,'@@CLOCK_CAPTURE@@':clockCapture[0],'@@CLOCK_EMISSION@@':clockEmission[0]};
+  '@@TERMINAL_CLOCK@@':terminalClock,'@@CLOCK_CAPTURE@@':clockCapture[0],'@@CLOCK_EMISSION@@':clockEmission[0],'@@POLL_PATH_EMISSION@@':pollPathEmission[0]};
  let generated=template;for(const [marker,body] of Object.entries(bindings)){assert.equal(generated.split(marker).length,2,marker);generated=generated.replace(marker,()=>body);}assert(!generated.includes('@@'));
  const capture='s.helperExitQueryAttempted=true;\n    s.helperExitQuerySucceeded=GetExitCodeProcess(s.cycleProcess,&code)!=FALSE;\n    s.helperExitQueryError=s.helperExitQuerySucceeded?ERROR_SUCCESS:GetLastError();\n    const bool ok=s.helperExitQuerySucceeded && code==0;';
  const normalized=generated.replace(/\r\n/g,'\n');assert.equal(normalized.split(capture).length,2);

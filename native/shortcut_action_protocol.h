@@ -28,15 +28,16 @@ inline bool shortcutDeliveryPowerMatches(const ShortcutActionJson& data,sleeppow
 inline bool shortcutActionDeliveryCurrent(std::string_view event,const ShortcutActionJson& data,
                                           sleeppower::Reader reader) noexcept {
     const bool tdp=event=="gamepad.tdp-delta";
+    const bool frontendButton=event=="input.frontendButton";
     const bool feedback=event=="input.shortcutFeedback";
     const bool exactFeedback=feedback&&data.contains("powerPublicationRevision");
-    if(!tdp&&!feedback&&event!="input.shortcutAction"&&event!="gamepad.brightness")return true;
+    if(!tdp&&!frontendButton&&!feedback&&event!="input.shortcutAction"&&event!="gamepad.brightness")return true;
     if(feedback){
         const auto scope=data.find("powerScope"),generation=data.find("powerGeneration");
         if(scope==data.end()||!scope->is_array()||scope->size()!=3||generation==data.end()||
             !generation->is_number_unsigned()||*generation!=(*scope)[0])return false;
     }
-    return shortcutDeliveryPowerMatches(data,reader,tdp||exactFeedback);
+    return shortcutDeliveryPowerMatches(data,reader,tdp||frontendButton||exactFeedback);
 }
 inline bool shortcutUiAction(const std::string& id) {
     return id=="os.switchProgram" || id=="monitor.toggle" || id=="display.frameRateControl" || id=="fan.switchPreset" || id=="app.launchQuickApp";
@@ -151,6 +152,15 @@ public:
             const auto& raw=outcome["value"];ShortcutActionJson value={{"text",raw["text"]}};
             if(raw.contains("number")&&raw["number"].is_number())value["number"]=raw["number"];
             if(raw.contains("unit")&&shortcutFeedbackText(raw["unit"],48))value["unit"]=raw["unit"];
+            if (entry.wire["actionId"] == "power.tdpAdjust" && raw.contains("min") && raw["min"].is_number() &&
+                raw.contains("max") && raw["max"].is_number() && value.contains("number") && value.value("unit", "") == "W") {
+                const double min = raw["min"].get<double>(), max = raw["max"].get<double>();
+                const double level = value["number"].get<double>();
+                if (min >= 0 && min < max && max <= 150 && level >= min && level <= max) {
+                    value["min"] = min;
+                    value["max"] = max;
+                }
+            }
             feedback["value"]=std::move(value);
         }
         return feedback;

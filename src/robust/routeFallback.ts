@@ -1,5 +1,6 @@
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '../bridge/powerLifecycleState';
+import { gamepadUiActionPowerCurrent, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '../bridge/powerLifecycleState';
 import { resetApplicationSettings } from '../bridge/settingsRepository';
+import { isNativeRuntime } from '../bridge/ipc';
 
 const FALLBACK_ID = 'yemancc-route-fallback';
 let inertRoot: HTMLElement | null = null;
@@ -24,7 +25,9 @@ function onFallbackAction(event: Event): void {
   const node = document.getElementById(FALLBACK_ID);
   if (!node) return;
   event.stopImmediatePropagation();
-  if ((event as CustomEvent<{ action?: string }>).detail?.action === 'confirm') {
+  const detail = (event as CustomEvent<{ action?: string; provenance?: unknown }>).detail;
+  if (isNativeRuntime === true && !gamepadUiActionPowerCurrent(detail?.provenance, getSharedPowerLifecycle())) return;
+  if (detail?.action === 'confirm') {
     const active = document.activeElement;
     const focused = active instanceof HTMLButtonElement && node.contains(active) ? active : null;
     (focused ?? node.querySelector<HTMLButtonElement>('button'))?.click();

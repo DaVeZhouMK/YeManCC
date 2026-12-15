@@ -75,6 +75,46 @@ internal static class Checks {
  static void Fresh(){using var f=new Fixture();f.Callbacks(f.Healthy,f.Changed);f.Poll();long revision=(long)Get(f.Backend,"temperatureHealthRevision")!;Check(f.Device.Writes==1,"fresh source: actual backend callback still reaches one fake duty write");f.Poll();Check(f.Device.Writes==1&&(long)Get(f.Backend,"temperatureHealthRevision")!>revision,"fresh source: same temperature refreshes health without a duplicate write");
   var now=Environment.TickCount64;long newer=now-50;Set(f.Backend,"lastTemperatureTick",newer);f.Source.GetType().GetField("sampleReadTick",F)?.SetValue(f.Source,now-100);f.Healthy();
   Check((long)Get(f.Backend,"lastTemperatureTick")!>=newer,"fresh source: an older accepted sample cannot roll back a newer health tick");}
+ static void InterruptedDelivery(){
+  foreach(var boundary in new[]{"before-poll","before-callback","before-write","changed-again","returned-to-original"}){
+   using var f=new Fixture();
+   var profile=new DoubleTemperatureProfile();
+   Set(f.Backend,"activeFanProfile",profile);
+   int changes=0;
+   void Changed(float? v){changes++;f.Changed(v);}
+   f.Callbacks(f.Healthy,Changed);
+   f.Poll();
+   Check(f.Device.Writes==1&&f.Device.LastDuty==61d,boundary+": initial sample applied");
+   var epoch=(long)Get(f.Backend,"suspendGateEpoch")!+1;
+   void Block()=>Set(f.Backend,"suspendGateEpoch",epoch);
+   if(boundary=="before-write")profile.BeforeRead=Block;
+   else if(boundary=="before-callback")f.Callbacks(()=>{f.Healthy();Block();},Changed);
+   else Block();
+   var revision=(long)Get(f.Backend,"temperatureHealthRevision")!;
+   f.Producer.Temperature(79d);
+   f.Poll();
+   profile.BeforeRead=null;
+   f.Callbacks(f.Healthy,Changed);
+   Check(changes==(boundary is "before-callback" or "before-write"?2:1),
+    boundary+": injection reached the selected callback boundary");
+   var beforeBlockedPoll=changes;
+   f.Poll();
+   Check(changes==beforeBlockedPoll,boundary+": known block skips repeated changed callback");
+   Check(f.Device.Writes==1&&(long)Get(f.Backend,"temperatureHealthRevision")!>revision,
+    boundary+": blocked samples are healthy but never reach the writer");
+   Check(Get(f.Source,"lastPublishedTemperature") is 61f,boundary+": rejection cannot consume the new temperature");
+   var current=boundary switch{"changed-again"=>85d,"returned-to-original"=>61d,_=>79d};
+   f.Producer.Temperature(current);
+   Set(f.Backend,"writeAllowEpoch",epoch);
+   f.Poll();
+   var expected=current==61d?1:2;
+   Check(f.Device.Writes==expected&&f.Device.LastDuty==current,
+    boundary+": first fresh eligible sample writes only the current value");
+   f.Poll();
+   Check(f.Device.Writes==expected&&Get(f.Source,"lastPublishedTemperature") is float t&&t==current,
+    boundary+": stable input suppresses duplicates after delivery");
+  }
+ }
  static void NewProfile(){
   foreach(var duty in new[]{25d,75d}){
    using var f=new Fixture();f.Callbacks(f.Healthy,f.Changed);f.Poll();var n=f.Device.Writes;
@@ -134,7 +174,11 @@ internal static class Checks {
   var owner=T("RealHcBackend").GetField("fanTemperatureWriterProfile",F);var writer=T("RealHcBackend").GetField("fanTemperatureWriter",F);Check(owner is null&&writer is null||owner is not null&&writer is not null&&ReferenceEquals(owner.GetValue(f.Backend),special)&&writer.GetValue(f.Backend) is Delegate,"bound temperature ownership: any binding belongs to exact current profile");Call(f.Backend,"DetachCpuTemperatureLoop");Check(owner?.GetValue(f.Backend) is null&&writer?.GetValue(f.Backend) is null,"bound temperature ownership: detach releases writer and target");
  }
  static int? DutyReflectionCount()=>T("RealHcBackend").GetField("FanDutyReflectionCallsForSelfTest",F)?.GetValue(null) is int count?count:null;
- static void Duty(object backend,object? device,double value){Set(backend,"device",device);var helper=T("RealHcBackend").GetMethod("WriteFanProfileDuty",F);if(helper is not null){Call(backend,"WriteFanProfileDuty",value);return;}if(device is null)throw new InvalidOperationException("HC device unavailable");var inv=T("RealHcBackend").GetMethods(F).Single(m=>m.Name=="Invoke"&&m.IsStatic&&m.GetParameters().Length==3);try{inv.Invoke(null,[device,"SetFanDuty",new object?[]{value}]);}catch(TargetInvocationException e)when(e.InnerException is not null){throw e.InnerException;}}
+ static void Duty(object backend,object? device,double value){Set(backend,"device",device);var backendType=T("RealHcBackend");
+  if(backendType.GetMethod("WriteFanProfileDuty",F,null,[typeof(double),typeof(long?)],null) is not null){Call(backend,"WriteFanProfileDuty",value,null);return;}
+  if(backendType.GetMethod("WriteFanProfileDuty",F,null,[typeof(double)],null) is not null){Call(backend,"WriteFanProfileDuty",value);return;}
+  if(backendType.GetMethods(F).Any(m=>m.Name=="WriteFanProfileDuty"))throw new InvalidOperationException("Unsupported WriteFanProfileDuty signature");
+  if(device is null)throw new InvalidOperationException("HC device unavailable");var inv=T("RealHcBackend").GetMethods(F).Single(m=>m.Name=="Invoke"&&m.IsStatic&&m.GetParameters().Length==3);try{inv.Invoke(null,[device,"SetFanDuty",new object?[]{value}]);}catch(TargetInvocationException e)when(e.InnerException is not null){throw e.InnerException;}}
  static void BoundDutyPipeline(){using var f=new Fixture();var profile=new DoubleTemperatureProfile();Set(f.Backend,"activeFanProfile",profile);f.Callbacks(f.Healthy,f.Changed);var before=DutyReflectionCount();
   for(var i=0;i<6;i++){var temp=50.1+i;f.Producer.Temperature(temp);f.Poll();Check(f.Device.Writes==i+1&&f.Device.LastDuty==(double)(float)temp,"bound duty: every actual fresh sample reaches current device with exact current result "+i);}
   Check(profile.Samples.Count==6&&profile.Reads==6&&f.Device.Writes==6,"bound duty: temperature/speed/device sequence counts remain six");var after=DutyReflectionCount();if(before.HasValue&&after.HasValue){observations.Add(new{scenario="six-changing-temperature-duty-samples",setFanDutyReflectionCalls=after-before,temperatureCalls=profile.Samples.Count,speedReads=profile.Reads,dutyWrites=f.Device.Writes});Check(after-before==1,"bound duty: eligible device reflects only its first successful dispatch");}
@@ -162,7 +206,7 @@ internal static class Checks {
   if(deliveryOnly&&(dutyOnly||temperatureOnly||bindingOnly))throw new ArgumentException("Delivery-age selection cannot include binding selections");
   var requireProbe=Environment.GetEnvironmentVariable("YMCC_FAN_SPEED_REFLECTION_PROBE")=="1";
   Check(requireProbe?SpeedReflectionCount().HasValue:!SpeedReflectionCount().HasValue,"reflection witness is available only in explicit scratch-probe mode");
-  if(!bindingOnly&&!temperatureOnly&&!dutyOnly){Delayed(true);Delayed(false);Fresh();if(!deliveryOnly){NewProfile();ProfileAfterHealthy();ProfileDuringChanged();ProfileReplaySameOwner();}}
+  if(!bindingOnly&&!temperatureOnly&&!dutyOnly){Delayed(true);Delayed(false);Fresh();InterruptedDelivery();if(!deliveryOnly){NewProfile();ProfileAfterHealthy();ProfileDuringChanged();ProfileReplaySameOwner();}}
   if(!deliveryOnly){
    if(!temperatureOnly&&!dutyOnly){BoundSpeedPipeline();BoundSpeedIdentityAndFallback();}
    if(!dutyOnly){BoundTemperaturePipeline();BoundTemperatureIdentityAndFallback();}

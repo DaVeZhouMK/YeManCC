@@ -1,9 +1,136 @@
-import{MAX_ARTIFACT_INPUTS}from'./runner.mjs';
-import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {createHash}from'node:crypto';import{auditReceipts}from'./receipt-audit.mjs';
+import{MAX_ARTIFACT_INPUTS,defaultEvidenceRoot,evidenceParent,makeRunDirectory}from'./runner.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {createHash}from'node:crypto';import{auditReceipts}from'./receipt-audit.mjs';
+import {createFixtureCaseScratch} from '../../boot_modes_fixture/harness.mjs';
+
 const sha=s=>createHash('sha256').update(s).digest('hex');
-function fixture(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'ymcc-audit-'));t.after(()=>{assert(path.basename(root).startsWith('ymcc-audit-'));fs.rmSync(root,{recursive:true,force:true});});const repo=path.join(root,'repo');fs.mkdirSync(repo);fs.writeFileSync(path.join(repo,'a.ts'),'actual');return{repo,root,write(name,rows){const run=path.join(root,name);fs.mkdirSync(run,{recursive:true});const data={schemaVersion:1,tool:'ymcc_sim-global',mode:'run',runId:name,results:rows};const file=path.join(run,'result.json');fs.writeFileSync(file,JSON.stringify(data));return file;}};}
+function fixture(t){const scratch=createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace'),{root}=scratch;t.after(()=>scratch.remove());const repo=path.join(root,'repo');fs.mkdirSync(repo);fs.writeFileSync(path.join(repo,'a.ts'),'actual');return{repo,root,write(name,rows){const run=path.join(root,name);fs.mkdirSync(run,{recursive:true});const data={schemaVersion:1,tool:'ymcc_sim-global',mode:'run',runId:name,results:rows};const file=path.join(run,'result.json');fs.writeFileSync(file,JSON.stringify(data));return file;}};}
+
 const passed=id=>({id,status:'PASS',exitCode:0,sourceInputs:[{path:'a.ts',sha256:sha('actual')}],structuredEvidence:[]});
+test('local evidence allocation rejects foreign or redirected roots before mkdir',async t=>{
+ const {main}=await import('./cli.mjs'),f=fixture(t),alias=path.join(f.root,'alias');
+ assert.equal(defaultEvidenceRoot(),path.resolve('G:/YeManCC-Work/Testing/YMCC/Evidence/GlobalSimulator'));
+ assert.equal(evidenceParent(),defaultEvidenceRoot());
+ const local=makeRunDirectory(path.join(f.root,'ordinary','parent'));
+ assert.equal(path.dirname(local.runDir),path.join(f.root,'ordinary','parent'));
+ assert.deepEqual(fs.readdirSync(local.runDir),[]);
+ fs.symlinkSync(local.runDir,alias,'junction');
+ const identity=()=>fs.lstatSync(alias,{bigint:true}),id=identity(),reference=fs.readlinkSync(alias);
+ const allocate=t.mock.method(fs,'mkdirSync',()=>assert.fail('Rejected evidence root reached mkdir'));
+ try{
+  for(const [out,error] of [['C:/never-create-sim-evidence',/inside G:/],[path.join(alias,'output'),/ordinary directories/]]){
+   assert.throws(()=>makeRunDirectory(out),error);
+   await assert.rejects(main(['--mode','inventory','--out-dir',out]),error);
+  }
+  assert.equal(allocate.mock.callCount(),0);
+  assert.deepEqual(fs.readdirSync(local.runDir),[]);
+ }finally{
+  const current=identity();
+  assert(current.isSymbolicLink()&&current.dev===id.dev&&current.ino===id.ino&&current.birthtimeNs===id.birthtimeNs&&fs.readlinkSync(alias)===reference);
+  fs.unlinkSync(alias);
+ }
+});
+
+test('missing mode inputs and invalid signal domains fail before any evidence allocation', async t=>{
+ const {main}=await import('./cli.mjs');
+ const f=fixture(t),out=path.join(f.root,'not-created');
+ for(const [mode,args,message] of [
+  ['audit',[],'AUDIT_REQUIRES_RECEIPTS'],
+  ['compare',['--baseline','unread.json'],'COMPARE_REQUIRES_BASELINE_AND_CANDIDATE'],
+  ['corpus',[],'CORPUS_REQUIRES_LOG_ROOT'],
+  ['replay-plan',[],'REPLAY_PLAN_REQUIRES_ARCHIVE'],
+  ['replay',[],'REPLAY_REQUIRES_LOG_PATH'],
+  ['log-check',[],'LOG_CHECK_REQUIRES_ARCHIVE'],
+  ['signal-check',[],'SIGNAL_CHECK_REQUIRES_ARCHIVE'],
+  ['signal-check',['--archive','unread.zip','--domain','unknown'],'INVALID_SIGNAL_DOMAIN'],
+ ]){
+  await assert.rejects(main(['--mode',mode,'--out-dir',out,...args]),{message});
+  assert.equal(fs.existsSync(out),false,mode);
+ }
+});
+
+test('compare rejects unreadable or malformed inputs without allocating evidence', async t=>{
+ const {main}=await import('./cli.mjs');
+ const f=fixture(t),baseline=f.write('old',[passed('a')]),out=path.join(f.root,'not-created');
+ const missing=path.join(f.root,'missing.json'),invalid=path.join(f.root,'invalid.json');
+ fs.writeFileSync(invalid,'{');
+ for(const [candidate,error] of [[missing,{code:'ENOENT'}],[invalid,SyntaxError]]){
+  await assert.rejects(main(['--mode','compare','--baseline',baseline,'--candidate',candidate,'--out-dir',out]),error);
+  assert.equal(fs.existsSync(out),false);
+ }
+ const candidate=f.write('new',[passed('a')]);
+ assert.equal(await main(['--mode','compare','--baseline',baseline,'--candidate',candidate,'--out-dir',out]),0);
+ const [run]=fs.readdirSync(out);
+ assert.deepEqual(fs.readdirSync(path.join(out,run)),['diff.json']);
+ const raw=fs.readFileSync(path.join(out,run,'diff.json'),'utf8'),diff=JSON.parse(raw);
+ assert.equal(raw,JSON.stringify(diff));
+ assert.equal(diff.regressions,0);
+ assert.equal(diff.inputs[1].sha256,sha(fs.readFileSync(candidate)));
+});
+
+test('compare and audit default to stdout and support explicit evidence', async t=>{
+ const {main}=await import('./cli.mjs');
+ const f=fixture(t),baseline=f.write('old',[passed('a')]),failed=f.write('new',[{id:'a',status:'FAIL'}]),
+  blocked=f.write('blocked',[{id:'a',status:'BLOCKED'}]);
+ const read=fs.readFileSync, baselineBytes=read(baseline), log=[];
+ let baselineReads=0;
+ const reader=t.mock.method(fs,'readFileSync',(file,...args)=>{
+  if(file===baseline)baselineReads++;
+  return read(file,...args);
+ });
+ t.mock.method(fs,'mkdirSync',()=>assert.fail('stdout-only created a directory'));
+ t.mock.method(fs,'writeFileSync',()=>assert.fail('stdout-only wrote a file'));
+ t.mock.method(console,'log',line=>log.push(JSON.parse(line)));
+ for(const [candidate,code,regressions,scopeGaps] of [[failed,2,1,0],[blocked,10,0,1]]){
+  assert.equal(await main(['--mode','compare','--baseline',baseline,'--candidate',candidate,...(code===10?['--stdout-only']:[])]),code);
+  const result=log.shift();
+  assert.deepEqual([result.regressions,result.scopeGaps],[regressions,scopeGaps]);
+  assert.equal(result.inputs[0].sha256,sha(baselineBytes));
+ }
+ assert.equal(baselineReads,2);
+ reader.mock.restore();
+ assert.equal(await main(['--mode','audit','--receipt',baseline],{repoRoot:f.repo}),0);
+ const report=log.shift();
+ assert.equal(report.status,'CURRENT_RECEIPTS_VALID');
+ assert.equal(report.executedTests,0);
+ assert.equal(report.fullProductAcceptance,false);
+ assert.deepEqual(log,[]);
+ t.mock.restoreAll();
+ const out=path.join(f.root,'audit-output');
+ assert.equal(await main(['--mode','audit','--receipt',baseline,'--out-dir',out],{repoRoot:f.repo}),0);
+ const [run]=fs.readdirSync(out),dir=path.join(out,run);
+ assert.deepEqual(fs.readdirSync(dir),['receipt-audit.json']);
+ const raw=fs.readFileSync(path.join(dir,'receipt-audit.json'),'utf8'),retained=JSON.parse(raw);
+ assert.equal(raw,JSON.stringify(retained));
+ assert.equal(new Date(retained.generatedAt).toISOString(),retained.generatedAt);
+ assert.deepEqual(retained,{...report,generatedAt:retained.generatedAt});
+});
+
 test('current receipts are scope validation only and execute no tests',t=>{const f=fixture(t);const r=auditReceipts([f.write('one',[passed('a')])],{repoRoot:f.repo});assert.equal(r.status,'CURRENT_RECEIPTS_VALID');assert.equal(r.executedTests,0);assert.equal(r.fullProductAcceptance,false);});
+test('first report publication failure reclaims only newly created output directories', async t=>{
+ const {main}=await import('./cli.mjs');
+ const f=fixture(t),baseline=f.write('original',[passed('a')]);
+ const replay=path.join(f.root,'empty.jsonl');
+ fs.writeFileSync(replay,'',{flag:'wx'});
+ const parent=path.join(f.root,'caller-owned');
+ fs.mkdirSync(parent);
+ const out=path.join(parent,'new','nested');
+ for(const [args,name] of [
+  [['--mode','compare','--baseline',baseline,'--candidate',baseline],'diff.json'],
+  [['--mode','audit','--receipt',baseline],'receipt-audit.json'],
+  [['--mode','replay','--log-path',replay],'sleep-replay.json'],
+ ]){
+  const publish=t.mock.method(fs,'linkSync',(pending,final)=>{
+   assert.equal(path.basename(final),name);
+   assert.doesNotThrow(()=>JSON.parse(fs.readFileSync(pending,'utf8')));
+   throw Object.assign(Error('injected report publish failure'),{code:'ENOSPC'});
+  });
+  try {
+   await assert.rejects(main([...args,'--out-dir',out],{repoRoot:f.repo}),{code:'ENOSPC'});
+   assert.deepEqual(fs.readdirSync(parent),[]);
+  } finally { publish.mock.restore(); }
+ }
+});
+
 test('changed source produces a precise dirty list; latest partial run preserves omitted cases',t=>{const f=fixture(t),one=f.write('one',[passed('a'),passed('b')]),two=f.write('two',[passed('b')]);fs.writeFileSync(path.join(f.repo,'a.ts'),'changed');const r=auditReceipts([one,two],{repoRoot:f.repo});assert.equal(r.summary.cases,2);assert.deepEqual(r.needsRerun,['a','b']);assert.equal(r.status,'REVALIDATION_REQUIRED');});
 test('blocked latest result cannot fall back to historical pass',t=>{const f=fixture(t);const r=auditReceipts([f.write('one',[passed('a')]),f.write('two',[{id:'a',status:'BLOCKED'}])],{repoRoot:f.repo});assert.equal(r.summary.currentPass,0);assert.equal(r.summary.blocked,1);});
 test('empty, invalid, traversal and inventory receipts cannot certify anything',t=>{const f=fixture(t);assert.equal(auditReceipts([],{repoRoot:f.repo}).status,'BLOCKED');assert.equal(auditReceipts([f.write('one',[{...passed('a'),id:'../outside'}])],{repoRoot:f.repo}).status,'BLOCKED');const invalid=f.write('two',[]);assert.equal(auditReceipts([invalid],{repoRoot:f.repo}).status,'BLOCKED');});

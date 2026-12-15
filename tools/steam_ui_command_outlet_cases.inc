@@ -398,6 +398,23 @@ static int runCommandOutlet(int argc,char** argv){
             fixture::onRead=[]{++fixturePowerPublication;};const auto result=handlers.at("steam.ui.showBigPicture")(commandArgs());
             commandNeed(result.value("ok",false)&&fixture::shells==1&&fixture::closes==1,"diagnostic publication alone does not revoke the original shared power owner");
         }},
+        {"manual-ipc-exact-publication",[]{
+            auto args=commandArgs();args["powerScope"]=json::array({1,0,0});args["powerPublicationRevision"]=1;
+            auto stale=args;stale["powerPublicationRevision"]=0;
+            commandNeed(!bindManualSteamPower(stale).current(),"stale publication at ingress must not acquire admission");
+            auto malformed=args;malformed["powerPublicationRevision"]=1.0;
+            commandNeed(!bindManualSteamPower(malformed).current(),"non-integer publication must fail closed");
+            auto unbound=args;unbound.erase("powerScope");
+            commandNeed(!bindManualSteamPower(unbound).current(),"publication without scope must fail closed");
+            auto current=args;auto admission=bindManualSteamPower(current);
+            commandNeed(admission.current()&&!current.contains("powerScope")&&!current.contains("powerPublicationRevision"),"current witness binds and wire fields are consumed");
+            fixture::onRead=[]{++fixturePowerPublication;};
+            const auto result=handlers.at("steam.ui.showBigPicture")(args);
+            commandNeed(!admission.current()&&!result.value("ok",true)&&fixture::shells==0,"queued exact admission must reject replacement before the action");
+            args["powerPublicationRevision"]=fixturePowerPublication;fixture::onRead={};
+            const auto next=handlers.at("steam.ui.showBigPicture")(args);
+            commandNeed(next.value("ok",false)&&fixture::shells==1,"new exact admission can execute normally");
+        }},
         {"show-pending-notification-revokes",[]{
             fixture::onRead=[]{fixturePowerPending=true;};const auto result=handlers.at("steam.ui.showBigPicture")(commandArgs());
             commandNeed(!result.value("ok",true)&&fixture::shells==0,"same-generation pending notification revokes manual command");

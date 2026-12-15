@@ -146,6 +146,14 @@ static void ownerTests(){
  withPower.erase("powerPublicationRevision");
  check(!inputCaptureWindowsSourceSelectionRequest(withPower).value("ok",true),"wire rejects partial power scope");
  withPower["powerPublicationRevision"]=fixturePowerRevision;
+ for(const bool restore:{false,true}){
+  bool live=true;
+  const auto stickyQueued=inputCaptureWindowsSourceSelectionRequest(withPower,restore,[&]() noexcept{return live;});
+  live=false; // Keep every public Ready field unchanged.
+  inputCaptureRunWindowsSelection();const auto retired=inputCaptureWindowsSourceSelectionStatus();
+  check(stickyQueued.value("accepted",false)&&retired.value("reason",std::string{})=="selection-scope-retired-before-execution"&&opened==0,
+      "sticky ingress revocation retires queued selection or restore with unchanged Ready fields");
+ }
  const auto powerQueued=inputCaptureWindowsSourceSelectionRequest(withPower);
  ++fixturePowerRevision;
  inputCaptureRunWindowsSelection();state=inputCaptureWindowsSourceSelectionStatus();

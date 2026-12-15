@@ -7,7 +7,7 @@ export const MODULE_ROOT='tools/ymcc_sim/global/motion-consumer-signals/';
 const fixedSources=[
  MATRIX_CHECKER,MATRIX_PROBE,...MATRIX_TOOL_MANIFESTS,
  'tools/ymcc_sim/global/execution-completion/index.mjs','tools/lib/hc_controller_motion_fixture.mjs',
- 'tools/ymcc_sim/global/machine-capability-signals/adapter.mjs','tools/ymcc_sim/global/runner.mjs','tools/ymcc_sim/global/host-process.ps1',
+ 'tools/ymcc_sim/global/machine-capability-signals/adapter.mjs','tools/ymcc_sim/global/runner.mjs','tools/ymcc_sim/global/host-process.ps1','tools/boot_modes_fixture/harness.mjs',
  'tools/ymcc_sim/global/bundled-node-tool-authority.mjs','tools/ymcc_sim/global/snapshot-node-tools.mjs','tools/fixtures/battery_ui_native_recovery/snapshot-node-binding.mjs','tools/ymcc_sim/global/source-snapshot.mjs',
  'tools/lib/hc_motion_compiler_trace.mjs','tools/ymcc_sim/global/motion-consumer-signals/original-compiler-trace.mjs','tools/ymcc_sim/global/motion-consumer-signals/original-compiler-trace-worker.mjs',
  'tools/hc_motion_primary_owner_selftest.mjs','tools/fixtures/hc_model_motion_consumer/primary-owner-contract.json','tools/fixtures/hc_model_motion_consumer/owner_binding_probe.cpp',

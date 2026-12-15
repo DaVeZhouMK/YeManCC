@@ -47,7 +47,7 @@ internal static class Checks
     private static void Target(double percent, long sampledAt)
     {
         var owner = Call(backend, "CaptureFanDispatchOwner", new object?[] { null })!;
-        var target = Activator.CreateInstance(targetType, Any, null, [owner, percent, sampledAt], null)!;
+        var target = Activator.CreateInstance(targetType, Any, null, [owner, percent, sampledAt, false], null)!;
         Field(backend, "monitorTarget", target); reads = 0;
     }
     private static object Build(object state) => Call(engine, "BuildMonitorFanSnapshot", state)!;

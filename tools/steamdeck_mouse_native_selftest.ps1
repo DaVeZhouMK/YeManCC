@@ -1,4 +1,4 @@
-param([string]$OutputDirectory='G:\YeManCC-Work\_scratch\steamdeck-mouse-20261005\native-selftest', [string]$CompilerEnvironment='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat', [switch]$ReceiptStormOnly, [switch]$ReadObservationOnly, [switch]$PrepareOnly, [string]$CaseFilter="read-observation")
+param([string]$OutputDirectory, [string]$CompilerEnvironment='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat', [switch]$ReceiptStormOnly, [switch]$ReadObservationOnly, [switch]$PrepareOnly, [string]$CaseFilter="read-observation")
 $ErrorActionPreference='Stop'
 if($CaseFilter -notin @('read-observation','read-probe-owner-control','reconcile-identity','reconcile-after-get','reconcile-target-after-get','apply-identity','apply-post-set-control','apply-offline-guards','apply-target-control','apply-final-value-control','enqueue-identity','enqueue-stale-control','power-boundaries')){throw 'Unknown or empty native mouse case filter'}
 if($CaseFilter -ne 'read-observation' -and -not $ReadObservationOnly){throw 'Reconcile selection requires original ReadObservationOnly scope'}
@@ -60,14 +60,37 @@ $fixture=$fixture.Replace('//__PRODUCTION_OBSERVER__',$main.Substring($observerS
 
 $fixture=$fixture.Replace('//__PUBLIC_IDENTITY_TYPES__',$identityTypes).Replace('//__PUBLIC_IDENTITY_CURRENT__',$identityCurrent)
 if($fixture.Contains('//__PUBLIC_IDENTITY_')){throw 'Public identity fixture source was not paired'}
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    $workspace = 'G:\YeManCC-Work\Testing\YMCC\Workspace'
+    $OutputDirectory = Join-Path $workspace ('SteamDeckMouseNative-' + [guid]::NewGuid().ToString('N'))
+}
+$OutputDirectory = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($OutputDirectory))
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
-$source=Join-Path $OutputDirectory 'native-selftest.cpp'
-if($ReadObservationOnly -and [IO.File]::Exists($source)){throw 'Native mouse generated source already exists'}
-[IO.File]::WriteAllText($source,$fixture,[Text.UTF8Encoding]::new($false))
-if($PrepareOnly){Write-Output $source;return}
+function Assert-FixtureDirectory {
+    for ($directory = Get-Item -LiteralPath $OutputDirectory; $null -ne $directory; $directory = $directory.Parent) {
+        if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Redirected fixture directory: $($directory.FullName)"
+        }
+    }
+}
+Assert-FixtureDirectory
+$source = Join-Path $OutputDirectory 'native-selftest.cpp'
+foreach ($name in 'native-selftest.cpp', 'compile.bat', 'native-selftest.obj', 'native-selftest.exe') {
+    if (Test-Path -LiteralPath (Join-Path $OutputDirectory $name)) { throw "Native mouse fixture output already exists: $name" }
+}
+$sourceStream = [IO.File]::Open($source, [IO.FileMode]::CreateNew)
+try {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($fixture)
+    $sourceStream.Write($bytes, 0, $bytes.Length)
+} finally { $sourceStream.Dispose() }
+if ($PrepareOnly) { Write-Output $source; return }
 $bat=Join-Path $OutputDirectory 'compile.bat'
 @"
 @echo off
+setlocal
+set "TEMP=$OutputDirectory"
+set "TMP=$OutputDirectory"
+set "TMPDIR=$OutputDirectory"
 call "$CompilerEnvironment" >nul
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /utf-8 /EHsc /MT /I"$root\deps\json" /I"$root\native" "$source" /Fo"$OutputDirectory\native-selftest.obj" /Fe"$OutputDirectory\native-selftest.exe"
@@ -76,3 +99,18 @@ if errorlevel 1 exit /b 1
 "@ | Set-Content -LiteralPath $bat -Encoding ascii
 & $bat
 if($LASTEXITCODE -ne 0){throw "SteamDeck native selftest failed: $LASTEXITCODE"}
+
+Assert-FixtureDirectory
+$reclaimedBytes = 0L
+foreach ($name in 'native-selftest.obj', 'native-selftest.exe') {
+    $path = Join-Path $OutputDirectory $name
+    $file = Get-Item -LiteralPath $path
+    if ($file.PSIsContainer -or $file.DirectoryName -ne $OutputDirectory -or
+        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected native mouse fixture output: $path"
+    }
+    $reclaimedBytes += $file.Length
+    Remove-Item -LiteralPath $path
+}
+Write-Output "STEAMDECK_MOUSE_RECLAIMED_BYTES $reclaimedBytes"
+Write-Output "STEAMDECK_MOUSE_OUTPUT $OutputDirectory"

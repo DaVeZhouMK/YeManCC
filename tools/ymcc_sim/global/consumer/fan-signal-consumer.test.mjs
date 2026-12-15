@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { replayFanSignals, runFanSignalRegressions } from './fan-signal-consumer.mjs';
 import { createFanSignalFixture, SIMULATED_HANDSHAKE } from './fan-signal-fixture.mjs';
+import { compactFanReport, expandFanReport } from '../signal-regressions.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 const fixture = fields => ({ domain: 'fan', provenance: 'source-derived-fixture', ...fields });
@@ -13,6 +14,33 @@ const intent = (id, action, extra = {}) => fixture({ id, event: 'fan.intent', ac
 
 let suite;
 const regression = () => suite ??= runFanSignalRegressions({ repoRoot });
+
+test('managed fan regression report round-trips every replay and rejects altered references',async()=>{
+  const report=await regression();
+  const original=JSON.stringify(report);
+  const packed=JSON.stringify(compactFanReport(report));
+  const read=()=>JSON.parse(packed);
+  assert.equal(JSON.stringify(report),original);
+  assert.equal(JSON.stringify(expandFanReport(read())),original);
+  assert.equal(JSON.stringify(expandFanReport(JSON.parse(original))),original);
+  assert.ok(Buffer.byteLength(packed)<Buffer.byteLength(original));
+  const crossCase=read();
+  crossCase.inputConsumerStateFeedback[0].evidence.$ref='/cases/1/replay/evidence';
+  assert.throws(()=>expandFanReport(crossCase),/REFERENCE_INVALID/);
+  const changed=read();
+  changed.cases[0].replay.evidence[0].feedback.status='changed';
+  assert.throws(()=>expandFanReport(changed),/CONTENT_CHANGED/);
+  const missing=read();
+  delete missing.storage;
+  assert.throws(()=>expandFanReport(missing),/STORAGE_MISSING/);
+  const distinct=structuredClone(report);
+  distinct.cases[0].replay.sourceHashes=[];
+  distinct.inputConsumerStateFeedback[1].evidence=[{status:'independent'}];
+  const projected=compactFanReport(distinct);
+  assert.deepEqual(projected.cases[0].replay.sourceHashes,[]);
+  assert.deepEqual(projected.inputConsumerStateFeedback[1].evidence,[{status:'independent'}]);
+  assert.equal(JSON.stringify(expandFanReport(projected)),JSON.stringify(distinct));
+});
 
 test('all sixteen input-driven scenarios exercise production consumers and their negative expectations', async () => {
   const result = await regression();
@@ -141,6 +169,22 @@ test('sleep cancels the old request with exact event ownership and no curve repl
   assert.equal(item.summary.powerGeneration, 2);
   assert.equal(item.summary.curveWrites, 0);
   assert.equal(item.summary.lifecycle, 'stopped');
+});
+
+test('interleaved fan reads keep their requests, receipts and duplicate suppression separate', async () => {
+  const ids = Array.from({length:96}, (_,i)=>'read-'+i);
+  const events = [handshake, ...ids.map((id,i)=>intent(id,'state',{settle:i%3===0?false:true})), intent(ids[0],'state')];
+  const result = await replayFanSignals({repoRoot,events});
+  assert.equal(result.status,'PASS');
+  assert.equal(result.summary.duplicateCount,1);
+  assert.equal(result.summary.requestCount,ids.length+1);
+  assert.equal(result.summary.simulatedReceipts,ids.length+1);
+  for(const row of result.evidence.slice(1,-1)){
+    assert.deepEqual(row.consumer.requests.map(r=>r.ownerEventId),[row.input.eventId]);
+    assert.deepEqual(row.feedback.receipts.map(r=>r.ownerEventId),[row.input.eventId]);
+  }
+  assert.equal(result.evidence.at(-1).consumer.status,'duplicate-suppressed');
+  assert.deepEqual(result.evidence.at(-1).consumer.requests,[]);
 });
 
 test('unsupported fan diagnostics are reported as missing consumers, never turned into control', async () => {

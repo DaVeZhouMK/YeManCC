@@ -17,6 +17,7 @@ struct State {
     unsigned coldPasses=0;
     std::uint64_t nextObservation=0;
     std::uint64_t deadline=0; // Original R3 deadline; repeated Carry cannot renew it.
+    bool coldStartExhausted=false;
 };
 static State state; // g_inputHostMx, including optional logging.
 static void logLocked(const char* stage,const char* reason,bool startReturned=false) noexcept {
@@ -85,12 +86,41 @@ static void retireLocked(const char* reason) {
 static void exhaustLocked() {
     const auto ticket=state.requestId;
     retireLocked("cold-return-bounded-observations-exhausted");
+    // Cold failure precedes BeginBuildPersona. Remember this attempt too,
+    // otherwise BUS treats every later tick as a different requested persona.
+    if(ymcc::controllerPersona::currentOutput(state.persona)){
+        std::lock_guard<std::mutex> lock(g_inputHostPersonaMx);
+        g_inputHostAttemptPersona=state.persona;
+        state.coldStartExhausted=true;
+    }
     g_inputHostFaultHoldsStart.store(true,std::memory_order_release);
     inputHostStartProtectionFinish(ticket,"failure","cold-return-still-unproven");
 }
 
 }
 
+static bool inputHostColdSwitchMayRearmLocked(std::uint64_t ticket,std::uint64_t power,
+                                              const std::string& persona) {
+    using namespace ymcc::inputHost::switchExecutionReturnRuntime;
+    if(!state.coldStartExhausted || state.pending || state.power!=power || ticket<=state.requestId ||
+        state.persona==persona || !ymcc::controllerPersona::currentOutput(persona) ||
+        !ymcc::inputHost::targetReturnRuntime::state.coldHistoryPending ||
+        g_inputHostStartBlocked || !coldPredecessorsReturnedLocked() ||
+        g_inputHostSwitchRecoveryPending.load(std::memory_order_acquire) ||
+        g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) ||
+        !g_realStickTest.enabled || !g_realStickTest.virtualTargetEnabled)return false;
+    // A continuation may run during verification, but a fresh rearm may not.
+    return ymcc::inputHost::targetReturnRuntime::ColdEnvironment{ticket,power,persona}.current() &&
+        g_virtualStartProtection.pendingTicket(persona,inputHostStartProtectionNow())==ticket;
+}
+static bool inputHostRearmColdSwitch(const ymcc::inputHost::queuedPlayerStart::Work& work) {
+    if(!work.bound)return false;
+    std::lock_guard<InputHostMutex> lock(g_inputHostMx);
+    if(inputHostStartProtectionNow()>=work.deadline ||
+        !inputHostColdSwitchMayRearmLocked(work.request,work.power,work.persona))return false;
+    ymcc::inputHost::switchExecutionReturnRuntime::state.coldStartExhausted=false;
+    return true;
+}
 static bool inputHostSwitchExecutionAwaitingLocked(std::uint64_t ticket) {
     using namespace ymcc::inputHost::switchExecutionReturnRuntime;
     if(!state.pending)return false;
@@ -415,7 +445,7 @@ static void inputHostPerformSwitchExecutionReturn(std::uint64_t ticket) {
                 ymcc::targetReturn::coldExecution::State::Clean,ymcc::targetReturn::coldExecution::Reason::Complete};
             if(!flushed)result={ymcc::targetReturn::coldExecution::State::Deferred,
                 ymcc::targetReturn::coldExecution::Reason::OriginCommitFailed};
-            else if(hasCold)result=inputHostTargetReturnColdPassLocked(ticket,state.power,state.persona);
+            else if(hasCold)result=inputHostTargetReturnColdPassLocked(ticket,state.power,state.persona,state.coldPasses==2);
             if(!currentLocked() || inputHostStartProtectionNow()>=ioDeadline){retireLocked("cold-observation-context-retired");return;}
             if(!result.clean())chargeFailureOnce(result.reason);
             if(pausedLocked() || currentProofPausedLocked())return;

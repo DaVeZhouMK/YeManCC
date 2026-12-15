@@ -201,6 +201,8 @@ static json inspect(const json& a) {
     if(refusal.empty()&&t.entries.empty()&&!t.stale&&!t.inputAllowed)refusal="no-safe-action";
     if(!refusal.empty())t.repairPower.reset();
     state["generation"]=t.generation;state["inputEpoch"]=t.inputEpoch;
+    state["writerPid"]=ymcc::sleepfactlog::writerIdentity().pid;
+    state["writerProcessCreation100ns"]=ymcc::sleepfactlog::writerCreation100nsJson();
     const auto findings=checks(state,lines);
     t.report={{"ok",true},{"inspectionToken",t.id},{"expiresInMs",30000},{"generation",t.generation},
         {"healthVerified",false},{"inspectionEpoch",sgNowEpoch()},

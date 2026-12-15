@@ -1,4 +1,5 @@
 using System.IO;
+using System.Buffers;
 using System.Collections;
 using System.Diagnostics;
 using System.Reflection;
@@ -29,6 +30,41 @@ internal static class Checks
  }
  static void Check(string name,Action work){try{work();Results.Add(new{name,ok=true});Console.WriteLine("PASS "+name);}catch(Exception error){Failures.Add(name+": "+error.Message);Results.Add(new{name,ok=false,error=error.Message});Console.WriteLine("FAIL "+name+": "+error.Message);}}
  static bool Attributed(JsonElement row)=>row.GetProperty("threadsAttributed").GetBoolean();
+ static void CheckRuntimeJson()
+ {
+  var contextType=host.GetType("YeManFanHost.FanSampleJson",true)!;
+  var context=(System.Text.Json.Serialization.JsonSerializerContext)contextType.GetProperty("Default",All)!.GetValue(null)!;
+  var options=(JsonSerializerOptions)host.GetType("YeManFanHost.JsonDefaults",true)!.GetField("Options",All)!.GetValue(null)!;
+  foreach(var name in new[]{"RealHcBackend+HcStaThreadIdentity","RealHcBackend+ProfileWatchdogSample",
+      "RealHcBackend+ReadyWaitSample","RealHcBackend+LoopMaintenanceSample","HWiNFOTemperatureMonitor+MonitorSample",
+      "FanHostEngine+StaCpuSample"})
+  {
+   var type=host.GetType("YeManFanHost."+name,true)!;
+   var metadata=context.GetTypeInfo(type)??throw new InvalidOperationException("missing generated JSON: "+name);
+   foreach(var omit in new[]{false,true})
+   {
+    object? Value(ParameterInfo p)
+    {
+     var t=p.ParameterType;
+     if(omit && (t==typeof(string)||Nullable.GetUnderlyingType(t)!=null))return null;
+     if(t==typeof(string))return "温度\"\\\n<test>";
+     if(t==typeof(string[]))return new[]{"a","b\\c"};
+     if(t==typeof(bool))return !omit;
+     if(t==typeof(long))return long.MaxValue-1;
+     if(t==typeof(ulong))return ulong.MaxValue;
+     if(t==typeof(int))return -19;
+     if(t==typeof(uint))return uint.MaxValue;
+     if(t==typeof(double))return 17.125;
+     if(t==typeof(DateTimeOffset?))return new DateTimeOffset(2026,12,14,0,0,0,TimeSpan.FromHours(8));
+     throw new InvalidOperationException("unexpected runtime property "+p.Name);
+    }
+    var ctor=type.GetConstructors().Single();
+    var row=ctor.Invoke(ctor.GetParameters().Select(Value).ToArray());
+    var expected=JsonSerializer.Serialize(row,options);
+    Assert(JsonSerializer.Serialize(row,metadata)==expected,"generated JSON differs: "+name);
+   }
+  }
+ }
  static void Metadata(JsonElement row,bool baseline,double? interval){Assert(row.GetProperty("threadCpuIdKind").GetString()=="os-thread-id","managed/OS identity not explicit");Assert(row.GetProperty("threadCpuIntervalBasis").GetString()=="collection-start-to-start","thread interval basis absent");Assert(row.GetProperty("threadCpuBaseline").GetBoolean()==baseline,"baseline label wrong");var present=row.TryGetProperty("threadCpuIntervalMs",out var value);Assert(interval is null?(!present||value.ValueKind==JsonValueKind.Null):(present&&Math.Abs(value.GetDouble()-interval.Value)<.01),"thread CPU interval differs from attribution start interval");}
  public static int Main(string[] args){try{
   var dll=Path.GetFullPath(args[0]);root=Path.GetFullPath(args[1]);bounded=args[2]=="bounded";Directory.CreateDirectory(root);AssemblyLoadContext.Default.Resolving+=(_,name)=>{var p=Path.Combine(Path.GetDirectoryName(dll)!,name.Name+".dll");return File.Exists(p)?AssemblyLoadContext.Default.LoadFromAssemblyPath(p):null;};host=AssemblyLoadContext.Default.LoadFromAssemblyPath(dll);engineType=host.GetType("YeManFanHost.FanHostEngine",true)!;logType=host.GetType("YeManFanHost.HostDiagnosticLog",true)!;
@@ -44,6 +80,55 @@ internal static class Checks
   Check("logging value 1 remains supported with the same bounded window",()=>{using var f=new Fixture("legacy-flag");f.Gate("1");for(int i=0;i<5;i++)f.Step();Assert(f.Samples.Count==5&&f.Probes==(bounded?3:0),"legacy flag or budget changed");});
   Check("sampling never grants a lease, changes control, or loads HC",()=>{using var f=new Fixture("control");f.Gate("enabled");var state=Get(f.Engine,"state")!;var before=(string)state.GetType().GetProperty("State",All)!.GetValue(state)!;for(int i=0;i<5;i++)f.Step();Assert((string)state.GetType().GetProperty("State",All)!.GetValue(state)! == before,"sampling changed control state");Assert(state.GetType().GetProperty("Lease",All)!.GetValue(state) is null&&!(bool)state.GetType().GetProperty("HardwareWritesEnabled",All)!.GetValue(state)!,"sampling granted writes/lease");Assert(!AppDomain.CurrentDomain.GetAssemblies().Any(x=>x.GetName().Name=="HandheldCompanion"),"HC loaded during diagnostic-only gate");});
   if(bounded){
+  Check("runtime JSON storage belongs to one engine, clears after publishing and retires at gate close",()=>{
+   using var a=new Fixture("scratch-a");
+   using var b=new Fixture("scratch-b");
+   ArrayBufferWriter<byte>? Buffer(Fixture target)=>(ArrayBufferWriter<byte>?)Get(target.Engine,"runtimeSampleBuffer");
+   a.Step();
+   Assert(Buffer(a) is null,"closed logging allocated scratch");
+   a.Gate("enabled");b.Gate("enabled");a.Step();b.Step();
+   var first=Buffer(a)!;
+   Assert(first is not null && first.WrittenCount==0,"sample retained JSON bytes");
+   Assert(!ReferenceEquals(first,Buffer(b)),"engines share storage");
+   a.Step();
+   Assert(ReferenceEquals(first,Buffer(a)) && first!.WrittenCount==0,"stable sample did not reuse clean storage");
+   Assert(a.Samples.Count==2 && b.Samples.Count==1,"engine sample ownership changed");
+   a.Gate("disabled");a.Step();
+   Assert(Buffer(a) is null && Buffer(b) is not null && a.Maintenance==4,"gate closure did not release local storage");
+  });
+  Check("failed JSON emission and large records cannot contaminate a later sample",()=>{
+   using var f=new Fixture("scratch-failure");f.Gate("enabled");f.Step();
+   var buffer=(ArrayBufferWriter<byte>)Get(f.Engine,"runtimeSampleBuffer")!;
+   buffer.GetSpan(1)[0]=(byte)'!';
+   buffer.Advance(1);
+   Set(f.Engine,"runtimeSampleInFlight",1);
+   f.Step();
+   Assert(buffer.WrittenCount==1,"reentrant attempt touched the owner's bytes");
+   Set(f.Engine,"runtimeSampleInFlight",0);
+   f.Step();
+   Assert(f.Samples.Count==1 && f.Maintenance==2,"invalid sample was published or skipped maintenance");
+   f.Step();
+   Assert(f.Samples.Count==2 && f.Maintenance==3,"dirty bytes poisoned the next sample");
+   var large=(ArrayBufferWriter<byte>)Get(f.Engine,"runtimeSampleBuffer")!;
+   large.GetMemory(65536);
+   f.Step();
+   Assert(f.Samples.Count==3 && !ReferenceEquals(large,Get(f.Engine,"runtimeSampleBuffer")),"oversized buffer lost the sample or was retained");
+  });
+  Check("six generated runtime records preserve JSON escaping, numeric limits, time and omitted nulls",CheckRuntimeJson);
+  Check("runtime sample preserves first baseline, current counters and omitted inactive sections",()=>{
+   using var f=new Fixture("runtime-json");
+   Set(f.Engine,"lastProcessSampleTimestamp",0L);
+   f.Gate("enabled");f.Step();f.Step();
+   var rows=f.Samples;
+   Assert(rows.Count==2 && !rows[0].TryGetProperty("cpuMsPerSec",out _) && !rows[0].TryGetProperty("intervalMs",out _),"first baseline was fabricated");
+   Assert(rows[1].GetProperty("intervalMs").GetDouble()==30000,"second interval was lost");
+   foreach(var row in rows){
+    foreach(var key in new[]{"jitTimeTotalMs","jitMethodCount","runtimeSampleMonoMs","gcPauseTotalMs","processCpuTimeMs","gcHeapBytes","privateMemoryBytes","workingSetBytes","threadCount"})
+      Assert(row.GetProperty(key).GetDouble()>=0,"missing runtime counter "+key);
+    foreach(var key in new[]{"hcStaCpu","hcStaThread","temperatureMonitor","profileWatchdog","hcLoopStopEvidence","hcReadyWaitEvidence"})
+      Assert(!row.TryGetProperty(key,out _),"inactive section was fabricated: "+key);
+   }
+  });
   Check("stable fault snapshots become sparse while all maintenance ticks remain",()=>{foreach(var mode in new[]{"FaultLocked","Suspended","Unknown","UnknownState"}){using var f=new Fixture("stable-"+mode);f.Gate("enabled");if(mode=="UnknownState")f.StateValue("UnknownState",true);else f.StateValue("State",mode);for(int i=0;i<120;i++)f.Step(.3,1);Assert(f.Samples.Count==33&&f.Details==33,"stable fault kept unbounded1Hz snapshots: "+mode+" rows="+f.Samples.Count);Assert(f.Maintenance==120,"snapshot thinning skipped maintenance: "+mode);Assert(f.Probes==3,"stable fault restarted thread evidence budget");Assert(f.Samples.All(x=>x.GetProperty("sampleCadenceMs").GetInt32()==1000),"fault maintenance cadence was slowed");}});
   Check("generation phase state and unknown changes each preserve immediate fault evidence",()=>{using var f=new Fixture("fault-transition");f.Gate("enabled");f.StateValue("State","FaultLocked");for(int i=0;i<40;i++)f.Step(.3,1);foreach(var item in new (string Name,object Value)[]{("PowerOperationGeneration",1L),("ResumePhase","Reopening"),("State","Suspended"),("UnknownState",true)}){var before=f.Samples.Count;f.StateValue(item.Name,item.Value);f.Step(.3,1);Assert(f.Samples.Count==before+1,"transition snapshot delayed: "+item.Name);for(int i=0;i<40;i++)f.Step(.3,1);}Assert(f.Maintenance==204,"transition affected maintenance ticks");});
   Check("high CPU evidence bypasses stable fault thinning without periodic catchup",()=>{using var f=new Fixture("fault-high-cpu");f.Gate("enabled");f.StateValue("State","FaultLocked");for(int i=0;i<40;i++)f.Step(.3,1);var before=f.Samples.Count;f.Step(2,1);f.Step(2,1);Assert(f.Samples.Count==before+2&&f.Samples.TakeLast(2).All(Attributed),"high CPU evidence throttled");Assert(f.Probes==5,"high CPU lost original thread attribution");f.Step(.3,1);Assert(f.Samples.Count==before+2&&f.Maintenance==43,"low CPU caused catchup or skipped maintenance");});

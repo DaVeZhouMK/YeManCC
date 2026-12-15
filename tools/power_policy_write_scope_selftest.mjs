@@ -6,7 +6,8 @@ import {spawnSync} from 'node:child_process';
 
 const out=process.argv[2];
 assert(out&&path.isAbsolute(out)&&!fs.existsSync(out),'Supply a fresh absolute evidence directory');
-const inputs=['native/main.cpp','native/sleep_power_state.h','deps/json/json.hpp','tools/fixtures/power_policy_write_scope.cpp','tools/power_policy_write_scope_selftest.mjs'];
+const inputs=['native/main.cpp','native/sleep_power_state.h','deps/json/json.hpp','tools/fixtures/power_policy_write_scope.cpp','tools/power_policy_write_scope_selftest.mjs',
+ 'native/sleep_power_revocation.h','native/sleep_power_observation.h'];
 const bytes=new Map(inputs.map(file=>[file,fs.readFileSync(file)]));
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const main=bytes.get('native/main.cpp').toString('utf8');
@@ -18,13 +19,15 @@ function part(start,end){
 const sections={
  lease:part('static bool beginHardwareWriteLease(', 'static bool isPowerRegistryPath('),
  capture:part('[[maybe_unused]] static bool captureSharedPowerLifecycle(', '[[maybe_unused]] static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation('),
+ observe:part('[[maybe_unused]] static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation(',
+  'static ymcc::sleeppower::remote::NativeRemoteRuntime& sharedNativeRemotePowerRuntime() noexcept {'),
  registry:part('    ipc_on("registry.writePowerBatch",', '    const auto deleteRegistryValue ='),
  active:part('    ipc_on("power.setActiveScheme",','    ipc_on("power.activeScheme",'),
 };
 fs.mkdirSync(out,{recursive:true});
 const save=(name,text)=>fs.writeFileSync(path.join(out,name),text,{flag:'wx'});
 for(const [name,text] of Object.entries(sections))save(name+'.inc',text);
-for(const file of inputs.slice(1,4))save(path.basename(file),bytes.get(file));
+for(const file of [...inputs.slice(1,4),...inputs.slice(5)])save(path.basename(file),bytes.get(file));
 const vcvars=process.env.YMCC_VCVARS64??'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
 assert(fs.statSync(vcvars).isFile()&&!/["%\r\n]/.test(vcvars));
 save('compile.cmd',`@echo off\r\ncall "${vcvars}" > toolchain.log 2>&1\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /EHsc /utf-8 power_policy_write_scope.cpp /Fe:fixture.exe\r\n`);

@@ -9,60 +9,72 @@ import {isNativeRuntime,on} from '@/bridge/ipc';
 import {captureKeyFeedbackActivationPower,captureKeyFeedbackPopupActivation,keyFeedbackNativeActivation,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 import {isControlAvailable,topGamepadModal} from '@/gamepad/controlScope';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
-import {getSharedPowerLifecycle,isUiPowerReady,onSharedPowerLifecycle,sharedPowerOperationKey} from '@/bridge/powerLifecycleState';
+import {confirmSharedPowerPublication,getSharedPowerLifecycle,isUiPowerReady,onSharedPowerLifecycle,sharedPowerOperationKey} from '@/bridge/powerLifecycleState';
 const root=ref<HTMLElement|null>(null),config=ref(customTouchDefaults()),stored=ref(customTouchDefaults());
 const loaded=ref(false),busy=ref(false),error=ref(''),editing=ref(false);
 const picker=ref<{key:CustomTouchKey;trigger:HTMLElement;isNew:boolean;permit:CustomTouchWrite}|null>(null);
 const disabled=computed(()=>!loaded.value||busy.value||editing.value);
 const templates=[{value:'steamdeck',label:'SD',name:'SD 按键模板'},{value:'ps5',label:'PS',name:'PS 按键模板'},{value:'xbox',label:'Xbox',name:'Xbox 按键模板'}] as const;
 let alive=true,request=0;
-let powerScope:string|undefined,scopeEpoch=0,loading=false,recheckLoad=false;
-let published:CustomTouchState|undefined;
+let powerScope:string|undefined,scopeEpoch=0,loading=false,recheckLoad=false,updatedReadPending=false;
+let mutationRevision=0;
 let editorTicket:number|undefined;
 let openFeedback:KeyFeedbackScope|null=null;
 const clone=<T,>(value:T):T=>JSON.parse(JSON.stringify(value));
 function accept(state:CustomTouchState){if(!alive)return;if(state.config){config.value=clone(state.config);stored.value=clone(state.config);}editing.value=!!state.editing;editorTicket=state.editing?state.editorTicket:undefined;error.value=state.ok?'':state.reason==='native-custom-touch-failed'?'触控设置已保存，窗口未能应用，请重新选择重试':state.reason||'读取自定义触控失败';loaded.value=!!state.config;}
 function scopeCurrent(epoch:number){return alive&&epoch===scopeEpoch&&!!powerScope&&powerScope===scalePower();}
+async function confirmTouchReceipt(permit: CustomTouchWrite): Promise<boolean> {
+  if (!permit.wire) return permit.current();
+  return confirmSharedPowerPublication({ wire: permit.wire, current: permit.current });
+}
 async function load(){
   const epoch=scopeEpoch;
   const permit=captureCustomTouchWrite();
   if(loading||!permit||!scopeCurrent(epoch))return;
-  const ticket=++request,publication=published;
+  const ticket=++request,mutation=mutationRevision;
   loading=true;
+  updatedReadPending=false;
   let failed=false;
   try{
     const state=await customTouchGet(permit);
-    if(scopeCurrent(epoch)&&ticket===request&&publication===published&&permit.current()){
-      if(state.reason!=='custom-touch-power-superseded')accept(state);
-      failed=!state.config;
+    if(scopeCurrent(epoch)&&ticket===request&&permit.current()&&mutation===mutationRevision&&!updatedReadPending){
+      const confirmed = await confirmTouchReceipt(permit);
+      if (scopeCurrent(epoch) && ticket === request && permit.current() && mutation === mutationRevision && !updatedReadPending) {
+        if (confirmed && state.reason !== 'custom-touch-power-superseded') accept(state);
+        failed = !confirmed || !state.config;
+      }
     }
   }catch{
-    if(scopeCurrent(epoch)&&ticket===request&&publication===published&&permit.current()){failed=true;error.value='读取自定义触控失败，请重新进入页面';}
+    if(scopeCurrent(epoch)&&ticket===request&&permit.current()&&mutation===mutationRevision&&!updatedReadPending){failed=true;error.value='读取自定义触控失败，请重新进入页面';}
   }finally{
     if(scopeCurrent(epoch)&&ticket===request){
       loading=false;
-      const retry=!permit.current()||(failed&&recheckLoad);
+      const retry=!permit.current()||(failed&&recheckLoad)||(updatedReadPending&&!busy.value);
       recheckLoad=false;
       if(retry)void load();
     }
   }
 }
+function finishMutation(epoch:number){
+  if(!scopeCurrent(epoch))return;
+  busy.value=false;
+  if(updatedReadPending)void load();
+}
 async function update(patch:Partial<CustomTouchConfig>,permit=captureCustomTouchWrite()){
   const epoch=scopeEpoch;
   const current=()=>scopeCurrent(epoch)&&permit?.current()===true;
   if(!permit||!current()||disabled.value)return;
+  ++mutationRevision;
   busy.value=true;error.value='';
-  const publication=published;
   try{
     const expected=clone(stored.value);
     const state=await customTouchSet({...expected,...clone(patch)},expected,permit);
-    if(!current()||state.reason==='custom-touch-power-superseded'){
+    if(!current() || !await confirmTouchReceipt(permit) || !current() || state.reason==='custom-touch-power-superseded'){
       if(scopeCurrent(epoch)&&!permit.current())void load();
       return;
     }
     if(state.settingsSaved){
-      // Native publishes the updated state before replying. Do not replay an older snapshot over a newer event.
-      if(publication===published)accept(state);
+      accept(state);
       return {...state,current};
     }
     const message=state.reason==='custom-touch-settings-conflict'?'配置已变化，已重新读取；请再次选择':'设置未保存';
@@ -71,7 +83,7 @@ async function update(patch:Partial<CustomTouchConfig>,permit=captureCustomTouch
   }catch{
     if(current()){config.value=clone(stored.value);error.value='设置未保存，请重试';}
     else if(scopeCurrent(epoch)&&!permit.current())void load();
-  }finally{if(scopeCurrent(epoch))busy.value=false;}
+  }finally{finishMutation(epoch);}
 }
 async function commitSwitch(field:'enabled'|'gamepad',value:boolean,accepted:()=>void){
   if(stored.value[field]===value)return;
@@ -205,7 +217,35 @@ async function resetPositions(event:MouseEvent){
   const origin=captureKeyFeedbackActivationPower(event);
   await confirmSaved(await update({positions:{}}),config=>Object.keys(config.positions).length===0,target,origin);
 }
-async function adjust(event:MouseEvent){const epoch=scopeEpoch,permit=captureCustomTouchWrite();if(!permit||!scopeCurrent(epoch)||disabled.value||!ownsFeedback(event.currentTarget as HTMLElement))return;const current=()=>scopeCurrent(epoch)&&permit.current();const activation=keyFeedbackNativeActivation(event);busy.value=true;error.value='';try{const state=await customTouchEdit('begin',activation,permit);if(!current()||state.reason==='custom-touch-power-superseded')return;if(!state.ok)error.value='无法进入位置调整，请重试';else accept(state);}catch{if(current())error.value='无法进入位置调整，请重试';}finally{if(scopeCurrent(epoch)){busy.value=false;if(!permit.current())void load();}}}
+async function adjust(event: MouseEvent) {
+  const epoch = scopeEpoch, permit = captureCustomTouchWrite();
+  if (!permit || !scopeCurrent(epoch) || disabled.value || !ownsFeedback(event.currentTarget as HTMLElement)) return;
+  const current = () => scopeCurrent(epoch) && permit.current();
+  const activation = keyFeedbackNativeActivation(event);
+  ++mutationRevision;
+  busy.value = true;
+  error.value = '';
+  let state: CustomTouchState | undefined;
+  let accepted = false;
+  try {
+    state = await customTouchEdit('begin', activation, permit);
+    if (!current() || !await confirmTouchReceipt(permit) || !current() || state.reason === 'custom-touch-power-superseded') return;
+    if (!state.ok) error.value = '无法进入位置调整，请重试';
+    else { accept(state); accepted = true; }
+  } catch {
+    if (current()) error.value = '无法进入位置调整，请重试';
+  } finally {
+    if (!accepted && state?.editing && state.editorTicket !== undefined) {
+      await customTouchEdit('cancel', undefined, undefined, state.editorTicket).catch(() => undefined);
+      if (scopeCurrent(scopeEpoch)) {
+        updatedReadPending = true;
+        if (!busy.value) void load();
+      }
+    }
+    finishMutation(epoch);
+    if (scopeCurrent(epoch) && !permit.current()) void load();
+  }
+}
 let unsubscribe:(()=>void)|undefined,stopPagePower:(()=>void)|undefined;
 onMounted(()=>{
   powerScope=scalePower();
@@ -213,13 +253,20 @@ onMounted(()=>{
     const wire=captureCustomTouchWrite()?.wire;
     const current=!isNativeRuntime||(wire&&state?.powerPublicationRevision===wire.powerPublicationRevision&&
       state.powerScope?.length===3&&wire.powerScope.every((value,index)=>value===state.powerScope?.[index]));
-    if(current&&scopeCurrent(scopeEpoch)&&state?.scope==='global'){published=state;accept(state);}
+    if(!current||!scopeCurrent(scopeEpoch)||state?.scope!=='global')return;
+    if (isNativeRuntime) {
+      // Native can queue this event before the next power publication reaches this view.
+      updatedReadPending = true;
+      if (!busy.value) void load();
+      return;
+    }
+    accept(state);
   });
   if(isNativeRuntime)stopPagePower=onSharedPowerLifecycle(state=>{
     const next=scalePower(state);
     if(next===powerScope)return;
     powerScope=next;++scopeEpoch;
-    loading=recheckLoad=busy.value=loaded.value=editing.value=false;
+    loading=recheckLoad=updatedReadPending=busy.value=loaded.value=editing.value=false;
     picker.value=null;openFeedback=null;retireScale();
     if(next)void load();
   },{observeNotificationSequence:true,observeSuspendSerial:true,onReadyRecheck:state=>{

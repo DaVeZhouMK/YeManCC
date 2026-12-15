@@ -1,19 +1,26 @@
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$EvidenceDir, [string]$BaselineProgram = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../../lib/sim_core.ps1')
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../..'))
-$out = [IO.Path]::GetFullPath($EvidenceDir)
+$out = Resolve-SimEvidenceDirectory $EvidenceDir
 if ($out -eq $repo -or $out.StartsWith($repo.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Use evidence outside the source repository' }
+$artifacts = Resolve-SimEvidenceDirectory (Join-Path $out 'build')
+$targets = Join-Path $out 'isolated.targets'
+foreach ($name in @('build','isolated.targets','catalog-check','integrity','maintenance-checks','generation.log','integrity.log','maintenance-checks.log','host-build.log','runner-build.log','consumer.log','hotpath-build.log','hotpath.log','result.json','hotpath.json')) {
+ if (Get-Item -LiteralPath (Join-Path $out $name) -Force -ErrorAction SilentlyContinue) { throw "CATALOG_OUTPUT_ALREADY_EXISTS: $name" }
+}
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-$artifacts = Join-Path $out 'build'; $targets = Join-Path $out 'isolated.targets'
 $targetsXml = '<Project><Target Name="ExcludeWorkspaceOutputs" BeforeTargets="CoreCompile"><ItemGroup><Compile Remove="$(MSBuildProjectDirectory)/bin/**/*.cs"/><Compile Remove="$(MSBuildProjectDirectory)/obj/**/*.cs"/></ItemGroup><ItemGroup Condition="&apos;$(YmccCapabilityHostProgram)&apos; != &apos;&apos; and &apos;$(MSBuildProjectName)&apos; == &apos;YeManFanHost&apos;"><Compile Remove="Program.cs"/><Compile Remove="$(MSBuildProjectDirectory)/Program.cs"/><Compile Include="$(YmccCapabilityHostProgram)"/></ItemGroup></Target></Project>'
-Set-Content -LiteralPath $targets -Value $targetsXml -Encoding utf8
 $captureGlobalEvidence = $env:YMCC_SIM_GLOBAL_RUN -eq '1'
 $evidenceHelper = Join-Path $PSScriptRoot 'output-evidence.mjs'
+$savedEnvironment = Enter-SimDotnetCacheEnvironment -CapabilityCatalog
+try {
 if ($captureGlobalEvidence) {
  & node $evidenceHelper capture --case fan.unified-capability-dispatch --evidence-dir $out
  if ($LASTEXITCODE -ne 0) { throw 'Capability input capture failed' }
 }
+Write-SimNewEvidenceText $targets $targetsXml
 Push-Location -LiteralPath $repo
 try {
  & node tools/hc_capability_catalog_generate.mjs --check --out (Join-Path $out 'catalog-check') 2>&1 | Tee-Object -FilePath (Join-Path $out 'generation.log')
@@ -39,3 +46,4 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Capability output/source evidence closure failed' }
  }
 } finally { Pop-Location }
+} finally { Exit-SimDotnetCacheEnvironment $savedEnvironment }

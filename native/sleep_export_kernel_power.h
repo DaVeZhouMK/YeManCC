@@ -14,7 +14,9 @@ namespace ymcc::sleepexport {
 using KernelHistoryJson = nlohmann::json;
 // A delayed export after a long screen-off session can need both prior days.
 inline constexpr unsigned kernelHistoryLookbackMs = 72 * 60 * 60 * 1000;
-inline constexpr unsigned kernelHistoryMaxEvents = 64;
+// Win5 reached 64 records while using less than half of the XML budget.
+// Leave the byte and checkpoint limits unchanged while retaining more history.
+inline constexpr unsigned kernelHistoryMaxEvents = 128;
 inline constexpr unsigned kernelHistoryMaxXmlBytes = 32 * 1024;
 inline constexpr unsigned kernelHistoryMaxTotalXmlBytes = 256 * 1024;
 inline constexpr unsigned kernelHistoryCheckpointMs = 500;

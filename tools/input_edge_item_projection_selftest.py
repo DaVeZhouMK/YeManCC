@@ -6,7 +6,7 @@ from zipfile import ZipFile
 from fixtures.sleep_residency.output_scope import fixture_temporary_directory
 
 from ai_log_reader import (input_activity_proof_projection, input_edge_foreground_projection, input_edge_item_projection, input_key_state_ledger_projection,
-                           iter_summary_records, payload_records)
+                           input_held_counts_projection, iter_summary_records, payload_records)
 from verify_log_line_locator import verify_line
 from hashlib import sha256
 
@@ -200,6 +200,55 @@ class InputKeyStateLedgerProjectionTest(unittest.TestCase):
         row = self.row()
         del row['totalRows']
         self.assertEqual(input_key_state_ledger_projection(row), {'state': 'conflicting-ledgers'})
+
+    def held_row(self):
+        queue = dict(schemaVersion=1, callingThreadQueueReadOk=True, callingThreadQueueError=None)
+        row = self.row()
+        row['keyStateEvidence'].update(queue)
+        return dict(row, activityProofLimitsV1=1, heldOnlyZeroCountsV1=1, recordedEvents=0, totalRows=2,
+                    diagnosticFailures=0, unknownSelfSourceBatches=0, rawMouseCallbacksNotDecoded=0,
+                    keyboardModifiers=queue, selfSendBatches=[], eventRows=[
+                        dict(channel='YMCC-SendInput-count-prefix-assumption', events=0, selfHeldAssumption=True, observedHeld=None),
+                        dict(channel='existing-raw-keyboard', events=0, selfHeldAssumption=None, observedHeld=True)])
+
+    def test_held_counts_standalone_rotation_and_strict_defaults(self):
+        row = self.held_row()
+        fields = dict(downs=0, ups=0, repeatDowns=0, orphanUps=0, deltaSum=0, positiveDelta=0, negativeDelta=0)
+        for name in ('focus-trace.log', 'focus-trace.log.1', 'nested/focus-trace.log', 'virtual-gamepad.log'):
+            record, = payload_records(name, (json.dumps(row) + '\r\n').encode(), 1, 'json-lines')
+            self.assertEqual(record['value'], row)
+            if name in ('focus-trace.log', 'focus-trace.log.1'):
+                self.assertEqual(record['inputHeldOnlyZeroCountsV1'],
+                                 dict(state='restorable', itemCount=2, zeroFieldsPerItem=fields))
+            else:
+                self.assertNotIn('inputHeldOnlyZeroCountsV1', record)
+        del row['heldOnlyZeroCountsV1']
+        self.assertIsNone(input_held_counts_projection(row, recognize_inline=True))
+        for item in row['eventRows']:
+            item.update(fields)
+        self.assertIsNone(input_held_counts_projection(row))
+        self.assertEqual(input_held_counts_projection(row, recognize_inline=True), dict(state='inline'))
+        row['eventRows'][1]['downs'] = False
+        self.assertIsNone(input_held_counts_projection(row, recognize_inline=True))
+
+    def test_held_counts_never_restore_partial_or_unqualified_rows(self):
+        row = self.held_row()
+        for changes in (dict(heldOnlyZeroCountsV1=True), dict(heldOnlyZeroCountsV1=2), dict(activityProofLimitsV1=False),
+                        dict(omittedRows=1), dict(configChanged=True), dict(heldStateMayHaveGaps=True), dict(recordedEvents=False),
+                        dict(recordedEvents=1), dict(totalRows=3), dict(eventRows=[]), dict(diagnosticFailures=1),
+                        dict(unknownSelfSourceBatches=1), dict(rawMouseCallbacksNotDecoded=1), dict(selfSendBatches=[{}]),
+                        dict(keyboardModifiers={'schemaVersion': 1, 'callingThreadQueueReadOk': True}),
+                        dict(keyboardModifiers=dict(row['keyboardModifiers'], schemaVersion=True)),
+                        dict(keyStateEvidence=dict(row['keyStateEvidence'], callingThreadQueueError=5)),
+                        dict(totalRows=65, eventRows=[row['eventRows'][0]] * 65)):
+            with self.subTest(changes=changes):
+                self.assertNotEqual(input_held_counts_projection(dict(row, **changes))['state'], 'restorable')
+        for changes in (dict(events=True), dict(events=1), dict(downs=0), dict(ups=1), dict(deltaSum=False),
+                        dict(channel='future'), dict(observedHeld=1), dict(selfHeldAssumption=True)):
+            with self.subTest(changes=changes):
+                bad = self.held_row()
+                bad['eventRows'][1].update(changes)
+                self.assertNotEqual(input_held_counts_projection(bad)['state'], 'restorable')
 
     def test_activity_proof_limits_are_same_row_and_root_only(self):
         row = dict(self.row(), activityProofLimitsV1=1)

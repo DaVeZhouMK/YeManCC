@@ -14,6 +14,7 @@
 #include "sleep_power_state.h"
 #include "touch_haptic_dispatch.h"
 #include "input_host_diagnostic_dispatch.h"
+#include "controller_hid_source_lane.h"
 #include "@@JSON_HEADER@@"
 #include "xinput_identity_refresh_policy.h"
 using json=nlohmann::json;
@@ -32,6 +33,10 @@ static std::array<ymcc::input::identityRefresh::Slot,4> g_xinputFeedbackIdentity
 @@ACTUAL_SNAPSHOT@@
 using Snapshot=InputCaptureGamepadSnapshot;
 static Snapshot g_inputCaptureGamepadSnapshot;
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t) {
+    *out=g_inputCaptureGamepadSnapshot.sharedPower;
+    return 1;
+}
 static XINPUT_GAMEPAD g_curPad{};static WORD g_curW=0;
 static std::atomic<bool> g_inputReleaseRequired{false};
 static bool g_gamepadAxisNeutralAdmissionRequired=false;
@@ -78,6 +83,8 @@ int main(int argc,char** argv)try {
     g_inputCaptureGamepadSnapshot.inputSource="xinput";
     g_inputCaptureGamepadSnapshot.readContextStable=true;
     g_inputCaptureGamepadSnapshot.readPowerGeneration=1;
+    g_inputCaptureGamepadSnapshot.sharedPower.generation=1;
+    g_inputCaptureGamepadSnapshot.sharedPower.flags=ymcc::sleeppower::kKnown;
     g_inputCaptureGamepadSnapshot.readTopologyGeneration=2;
     g_inputCaptureGamepadSnapshot.readIdentityGeneration=3;
     g_axisCalibrationXinputKeys[0]=std::make_shared<const std::string>("\\\\?\\usb#actual-selected-source");

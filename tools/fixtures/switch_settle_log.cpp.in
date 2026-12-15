@@ -1,0 +1,124 @@
+namespace switchFixture {
+static ULONGLONG tick=0,step=0,g_inputHostBuildSettleUntilTick=0;
+static constexpr ULONGLONG kInputHostBuildSettleMs=1000;
+static std::string target="elite";
+static const char* inputHostPersona(){return target.c_str();}
+static std::atomic<unsigned long long> g_powerGeneration{1};
+static bool rejectWait=false;
+static void appendNativeLifecycleLog(const char* event,const json& row){
+    if(rejectWait&&std::strcmp(event,"input-host-switch-settle")==0){
+        ymcc::inputHost::diagnostics::Scope critical;
+        focusSink::appendNativeLifecycleLog(event,row);
+    }else ::appendNativeLifecycleLog(event,row);
+}
+static ULONGLONG nextClock(){const auto now=tick;tick+=step;return now;}
+static std::mutex g_inputHostLifecycleWorkMx;
+struct Item {std::string name;int power;bool ready,owner;};
+static std::deque<Item> g_inputHostLifecycleWorkQueue;
+static std::atomic<bool> g_inputHostLifecycleWorkRequested{false};
+static unsigned kept=0;
+static struct {bool bound=true;} powerWork;
+static struct {void keepQueued(){++kept;}} powerWorkScope;
+#define GetTickCount64 nextClock
+// SWITCH_FUNCTIONS
+static bool attempt(const std::string& reason){
+    const std::string queuedReason="queued";
+    const int sleepRepairPower=7;
+    const bool foregroundReady=true,desktopMouseOwner=false;
+    g_inputHostLifecycleWorkRequested=false;
+    inputHostSwitchAuditDequeued(reason);
+    [[maybe_unused]] ULONGLONG settleCheckTick=0;
+    // SWITCH_BRANCH
+    if(!g_inputHostLifecycleWorkRequested||g_inputHostLifecycleWorkQueue.size()!=1)return false;
+    const auto item=g_inputHostLifecycleWorkQueue.front();
+    g_inputHostLifecycleWorkQueue.pop_front();
+    return item.name==queuedReason&&item.power==7&&item.ready&&!item.owner;
+}
+#undef GetTickCount64
+static void run(const fspath::path& root){
+    baseRows=json::array();
+    check("switch-empty-summary",inputHostLastSwitchWaitEvidence()==json{{"state","not-observed"}});
+    const std::string initial="initial-target-admission";
+    tick=1000;
+    inputHostStampBuildSettle();
+    g_switchAudit.enqueuedTick=tick;
+    bool requeued=true;
+    for(unsigned i=0;i<100;++i){tick=1078+i*8;requeued&=attempt(initial);}
+    const auto count=[]{
+        return std::count_if(baseRows.begin(),baseRows.end(),[](const auto& r){return r.at("event")=="input-host-switch-settle";});
+    };
+    const auto firstWindow=count();
+    check("switch-100-real-requeues",requeued&&kept==100&&g_switchAudit.deferredCount==100);
+    check("switch-all-dequeue-counts-retained",baseRows.size()-firstWindow==99&&
+        std::count_if(baseRows.begin(),baseRows.end(),[](const auto& r){return r.contains("deferCount");})==99);
+    check("switch-single-settle-in-stable-window",firstWindow==1&&baseRows.front().at("deferMs")==922);
+    const auto stable=inputHostLastSwitchWaitEvidence();
+    check("switch-counted-without-repeat-log",stable.at("firstDecisionTickMs")==1078&&
+        stable.at("lastDecisionTickMs")==1870&&stable.at("deadlineTickMs")==2000&&stable.at("decisionCount")==100);
+    target="steamdeck";attempt(initial);
+    check("switch-new-persona-reoffers",count()==firstWindow+1);
+    check("switch-persona-new-segment",inputHostLastSwitchWaitEvidence().at("decisionCount")==1);
+    ++g_powerGeneration;attempt(initial);
+    check("switch-new-power-reoffers",count()==firstWindow+2);
+    attempt("persona-transition");
+    check("switch-new-reason-reoffers",count()==firstWindow+3);
+    tick=2000;
+    inputHostStampBuildSettle();
+    tick=2997;step=2; // dequeue=2997, decision=2999; a second clock would be 3001.
+    const bool last=attempt("persona-transition");
+    const auto remaining=baseRows.back().at("deferMs");
+    check("switch-first-decision-before-expiry",last&&remaining==1);
+    tick=3000;step=0;
+    check("switch-expiry-not-deferred",!attempt(initial)&&g_switchAudit.deferredCount==104&&kept==104);
+    std::ofstream(root/"switch-wait.json")<<json{{"firstWindowOffers",firstWindow},
+        {"lastRemaining",remaining},{"deferredCount",g_switchAudit.deferredCount},{"kept",kept}}.dump();
+    baseRows=json::array();
+    inputHostCriticalDiagnosticsStartup();
+    refuseDiagnostic=rejectWait=true;
+    tick=4000;inputHostStampBuildSettle();
+    bool keptAll=true;
+    for(unsigned i=0;i<3;++i){tick=4100+i*10;keptAll&=attempt(initial);}
+    refuseDiagnostic=rejectWait=false;
+    const auto lost=inputHostCriticalDiagnosticsEvidence();
+    check("switch-first-settle-queue-refused",keptAll&&count()==0&&lost.at("submitFailed")==1&&
+        lost.at("accepted")==0&&lost.at("offered")==1&&!pendingDiagnostic);
+    inputHostCriticalDiagnosticsClose();
+    delete inputHostCriticalDiagnostics::queue.exchange(nullptr);
+    json busy;
+    {
+        std::lock_guard<std::mutex> hold(g_switchAudit.mx);
+        std::thread reader([&]{busy=inputHostLastSwitchWaitEvidence();});
+        reader.join();
+    }
+    check("switch-busy-reader",busy==json{{"state","busy"}});
+    const auto summary=inputHostLastSwitchWaitEvidence();
+    check("switch-no-delivery-still-has-decisions",summary.at("decisionCount")==3&&
+        summary.at("firstDecisionTickMs")==4100&&summary.at("lastDecisionTickMs")==4120&&
+        summary.at("powerGeneration")==2&&summary.at("deadlineTickMs")==5000&&
+        summary.at("deliveryProven")==false&&summary.at("requeueProven")==false);
+    std::ofstream(root/"switch-refused.json")<<json{{"summary",summary},{"queue",lost}}.dump();
+    const auto privateRoot=root/L"switch-maintenance";
+    fspath::create_directories(privateRoot);
+    g_fixtureRoot=privateRoot.wstring();
+    focusSink::g_logFile.clear();
+    check("switch-domain-clear-preserves-resident-summary",
+        domainClear({{"domain","virtual"}}).at("ok")==true&&inputHostLastSwitchWaitEvidence()==summary);
+    const auto clear=focusSink::deleteCurrent(fixturePermit(json::object()));
+    const auto after=inputHostLastSwitchWaitEvidence();
+    check("switch-maintenance-clears-old-wait",clear.at("ok")==true&&after==json{{"state","not-observed"}});
+    const auto priorOffers=count();
+    tick=4130;
+    const auto didRequeue=attempt(initial);
+    const auto fresh=inputHostLastSwitchWaitEvidence();
+    check("switch-same-window-fresh-after-clear",didRequeue&&count()==priorOffers+1&&
+        fresh.at("firstDecisionTickMs")==4130&&fresh.at("decisionCount")==1);
+    tick=5000;
+    ++g_powerGeneration;
+    const auto expired=inputHostLastSwitchWaitEvidence();
+    check("switch-expired-decision-is-not-a-new-observation",expired.at("readTickMs")==5000&&
+        expired.at("readPowerGeneration")==3&&expired.at("powerGeneration")==2&&
+        expired.at("lastDecisionTickMs")==4130&&expired.at("currentlyWaitingProven")==false);
+    std::ofstream(root/"switch-clear.json")<<json{{"after",after},{"fresh",fresh},{"expired",expired}}.dump();
+    baseRows=json::array();
+}
+}

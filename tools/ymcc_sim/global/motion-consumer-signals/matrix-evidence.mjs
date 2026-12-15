@@ -131,17 +131,24 @@ export function createMatrixFaults(sourceBytes,fixtureBytes){
  need(validHash(pin)&&sha(frozen.replaceAll('\r\n','\n'))===pin,'MATRIX_FROZEN_BODY_CHANGED');
  const newline=before.includes('\r\n')?'\r\n':'\n',rollback=frozen.replaceAll('\r\n','\n').replaceAll('\n',newline);
  const unique=(from,to)=>{need(before.split(from).length===2,'MATRIX_FAULT_HUNK_NOT_UNIQUE');return before.replace(from,to);};
- // The rollback is the one exact table-lookup hunk; require the entire resulting
- // function to equal the independently frozen pre-D14 complete method.
+ // Keep the frozen comparator untouched. The current-source fault changes
+ // only lookup; its full body may retain the two reviewed production hunks.
  const from='ymcc::capabilities::motion::consume(g_hcMotionSelector.unifiedBinding,'+newline+'        ymcc::capabilities::motion::Kind::Reviewed, ymcc::hc_model_motion::recipes)';
  const bodies=[unique(from,'ymcc::hc_model_motion::find(g_machineIdentity.deviceClass)'),unique(' && inputCaptureNewHcMotionSelectorBound()',''),unique('motion::Kind::Reviewed, ymcc::hc_model_motion::recipes','motion::Kind::Legacy, ymcc::hc_model_motion::recipes'),unique('if (!gyroId.empty())','if (false && !gyroId.empty())')];
- need(bodies[0]===rollback,'MATRIX_ROLLBACK_NOT_FROZEN_BODY');
+ const familyTail='g_machineIdentity.family == YmccFamily::Minisforum;';
+ const legacyFields='    const auto legacyFields=inputCaptureLegacySensorFieldsSnapshot();';
+ need(rollback.split(familyTail).length===2&&rollback.split(legacyFields).length===2,'MATRIX_FROZEN_PROJECTION_ANCHOR');
+ const reviewedRollback=rollback
+  .replace(familyTail,familyTail.slice(0,-1)+' ||'+newline+'        (g_machineIdentity.family == YmccFamily::Gpd && g_machineIdentity.deviceClass == "HandheldCompanion.Devices.GPDWin5");')
+  .replace(legacyFields,legacyFields+newline+'    // Without legacy fields the MSI override cannot change either axis set.'+newline+'    if (!legacyFields.gyro && !legacyFields.accel) return;');
+ const rollbackBodyProfile=bodies[0]===rollback?'exact-frozen':bodies[0]===reviewedRollback?'win5-reviewed-and-msi-legacy-early-out':null;
+ need(rollbackBodyProfile!==null,'MATRIX_ROLLBACK_NOT_FROZEN_BODY');
  const prefix=sourceBytes.subarray(0,entry.startUtf8Byte),suffix=sourceBytes.subarray(entry.endUtf8ByteExclusive);
  return MATRIX_FAULTS.map((fault,i)=>{
   const modified=Buffer.from(bodies[i]);need(!modified.equals(Buffer.from(before)),'MATRIX_FAULT_UNCHANGED');
   const bytes=Buffer.concat([prefix,modified,suffix]);const reverse=Buffer.concat([bytes.subarray(0,prefix.length),Buffer.from(before),bytes.subarray(prefix.length+modified.length)]);
   need(reverse.equals(sourceBytes),'MATRIX_FAULT_REVERSE_FAILED');
-  return {...fault,bytes,proof:{sourceBeforeSha256:sha(sourceBytes),sourceAfterSha256:sha(bytes),functionBeforeSha256:sha(before),functionAfterSha256:sha(modified),prefixSha256:sha(prefix),suffixSha256:sha(suffix),startUtf8Byte:entry.startUtf8Byte,endUtf8ByteExclusive:entry.endUtf8ByteExclusive,reverseSha256:sha(reverse),frozenOriginalFunctionSha256:pin}};
+  return {...fault,bytes,proof:{sourceBeforeSha256:sha(sourceBytes),sourceAfterSha256:sha(bytes),functionBeforeSha256:sha(before),functionAfterSha256:sha(modified),prefixSha256:sha(prefix),suffixSha256:sha(suffix),startUtf8Byte:entry.startUtf8Byte,endUtf8ByteExclusive:entry.endUtf8ByteExclusive,reverseSha256:sha(reverse),frozenOriginalFunctionSha256:pin,...(i===0?{rollbackBodyProfile}:{})}};
  });
 }
 /** Structural contract only; the runner separately requires natural child exit and real files. */

@@ -95,6 +95,11 @@ try{
   });
   await page.goto(`http://127.0.0.1:${server.address().port}/?route=/steam`);
   await page.waitForFunction(()=>window.__previewReady===true);
+  await page.evaluate(()=>{
+   const ready={phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,
+    publicationRevision:10,notificationPending:false,hardwareWritesAllowed:true,inputReady:true,hibernateAvailable:true};
+   window.__uiPowerFixture.state=ready;window.__emitNativeEvent('power.lifecycleChanged',ready);
+  });
   await page.locator('[data-settings-section="wallpaper"]').click();
   const playback=page.getByRole('switch',{name:'动态壁纸播放',exact:true});
   const download=page.locator('[data-steam-wallpaper-setting="download"] [role="switch"]');

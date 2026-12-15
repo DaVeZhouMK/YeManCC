@@ -40,7 +40,10 @@ const native = readFileSync(resolve(root, 'native/main.cpp'), 'utf8');
 const release = readFileSync(resolve(root, 'tools/package-release.ps1'), 'utf8');
 const parentMaintenance = readFileSync(resolve(root, 'native/module_package_maintenance.ps1'), 'utf8');
 const installRecovery = readFileSync(resolve(root, 'native/update_install_recovery.ps1'), 'utf8');
-for (const token of ['function Stop-YmccUpdaterParent', '$null=$process.Handle', 'Get-YmccUpdaterProcessIdentity -Process $process', '$identity.Creation -cne $CreationFileTime', 'UPDATE_PARENT_IDENTITY_CHANGED', '$process.CloseMainWindow()', '$process.WaitForExit($GraceMilliseconds)', '$process.Kill()', '$process.WaitForExit($ForceMilliseconds)', 'UPDATE_PARENT_EXIT_TIMEOUT']) {
+for (const token of ['function Stop-YmccUpdaterParent', '$null=$process.Handle', 'Get-YmccUpdaterProcessIdentity -Process $process', '$identity.Creation -cne $CreationFileTime', 'UPDATE_PARENT_IDENTITY_CHANGED',
+  '$grace=[Diagnostics.Stopwatch]::StartNew()', '[Math]::Min(750,$GraceMilliseconds-$grace.ElapsedMilliseconds)',
+  '$process.CloseMainWindow()', '$process.WaitForExit([int][Math]::Max(0,$GraceMilliseconds-$grace.ElapsedMilliseconds))',
+  '$process.Kill()', '$process.WaitForExit($ForceMilliseconds)', 'UPDATE_PARENT_EXIT_TIMEOUT']) {
   assert.ok(parentMaintenance.includes(token), `authenticated parent shutdown policy missing: ${token}`);
 }
 
@@ -50,7 +53,8 @@ const fanHostPayloadManifest = JSON.parse(readFileSync(resolve(root, 'PowerContr
 const workflow = readFileSync(resolve(root, '.github/workflows/release.yml'), 'utf8');
 const candidateAction = readFileSync(resolve(root, '.github/actions/release-build/action.yml'), 'utf8');
 assert.ok(workflow.includes('Release/Packages/YeManCC.zip'));
-assert.ok(workflow.includes("$_.name -eq 'YeManCC-Complete.zip'"), 'CI must reject the incorrect alternate asset name');
+const publicReadback = readFileSync(resolve(root, 'tools/receive-release-attachments.ps1'), 'utf8');
+assert.ok(workflow.includes('& tools/receive-release-attachments.ps1') && publicReadback.includes("$_.name -eq 'YeManCC-Complete.zip'"), 'CI must reject the incorrect alternate asset name');
 const yeman = readFileSync(resolve(root, 'src/bridge/yeman.ts'), 'utf8');
 const updateManager = readFileSync(resolve(root, 'src/bridge/updateManager.ts'), 'utf8');
 const settings = readFileSync(resolve(root, 'src/views/SettingsView.vue'), 'utf8');
@@ -62,7 +66,11 @@ assert.equal(packageInfo.version, versionInfo.version, 'package.json and version
 for (const token of [
   'isStrictUpdateSha256',
   'requireNewerUpdateVersion(version)',
-  'sha256File(zip)',
+  'const auto installHash = sha256FileCancellable(zip, installCanceled);',
+  'if (!isStrictUpdateSha256(installHash))',
+  'UPDATE_PACKAGE_UNREADABLE: SHA-256',
+  'if (_stricmp(installHash.c_str(), sha.c_str()) != 0)',
+  'Update package checksum mismatch before installation',
   'Update package version does not match requested version',
   'updatePackageLayoutIsSafe(staging)',
   'update-manifest.json',
@@ -166,12 +174,15 @@ assert.ok(installRecovery.includes("Add-YmccInstallIssue 'old-file-backup'"), 'o
 assert.equal(native.includes('SG_GAME_LEGACY_BLACKLIST'), false, 'legacy exclude.txt constant must be removed');
 assert.equal(native.includes('sgMigrateLegacyGameBlacklist'), false, 'legacy exclude.txt migration must be removed');
 
-const updaterStart = native.indexOf('ipc_on("app.downloadUpdate"');
-const updaterEnd = native.indexOf('ipc_on("app.installUpdate"', updaterStart);
+const updaterStart = native.indexOf('static IpcFn bindUpdateDownload(const json& args) {');
+const updaterEnd = native.indexOf('// Install the complete release payload while preserving player-owned files.', updaterStart);
 assert.ok(updaterStart >= 0 && updaterEnd > updaterStart, 'native download updater block must exist');
 const updater = native.slice(updaterStart, updaterEnd);
+const attempt = updater.indexOf('downloadFileAttempt(url, part');
+const digest = updater.indexOf('const auto got = hashPackage(part)', attempt);
+const verified = updater.indexOf('_stricmp(got.c_str(), sha.c_str()) == 0', digest);
 assert.ok(
-  updater.indexOf('downloadFileAttempt(url, part') < updater.indexOf('const auto got = hashPackage(part)'),
+  attempt >= 0 && digest > attempt && verified > digest && updater.indexOf('MoveFileExW(part.c_str()', verified) > verified,
   'each downloaded package must be checksummed inside the retry loop',
 );
 assert.ok(
@@ -228,10 +239,23 @@ assert.ok(release.includes('runtimeManifestSha256 = Get-Sha256'));
 assert.ok(native.includes('expectedFanHostV2LhmSha256'));
 assert.ok(workflow.includes('uses: ./.github/actions/release-build'));
 assert.ok(candidateAction.includes('$tag = "v$version"') && candidateAction.includes('$env:GITHUB_REF_NAME -cne $tag'));
-assert.ok(candidateAction.includes('$requiredRoots = @($layoutManifest.requiredRoots'));
-assert.ok(candidateAction.includes('foreach ($definition in @($layoutManifest.roots))'));
-assert.ok(workflow.includes('Published asset SHA-256 mismatch'));
-assert.ok(workflow.includes('Refusing to replace main/version.json'));
+const outputChecks = readFileSync(resolve(root, 'tools/test-release-outputs.ps1'), 'utf8');
+const rehearsal = readFileSync(resolve(root, 'tools/test-local-github-release.ps1'), 'utf8');
+for (const check of ['test-release-outputs', 'test-release-declaration', 'new-release-attachments', 'test-release-attachments', 'test-release-updater']) {
+  assert.ok(candidateAction.includes('& tools/' + check + '.ps1 ') && rehearsal.includes("'tools/" + check + ".ps1'"));
+}
+assert.ok(outputChecks.includes('$requiredRoots = @($layoutManifest.requiredRoots'));
+assert.ok(outputChecks.includes('foreach ($definition in @($layoutManifest.roots))'));
+assert.ok(publicReadback.includes('Published asset SHA-256 mismatch'));
+const mainManifest = readFileSync(resolve(root, 'tools/release-main-manifest.ps1'), 'utf8');
+const localDelivery = readFileSync(resolve(root, 'tools/test-local-release-delivery.ps1'), 'utf8');
+assert.ok(localDelivery.includes('tools/receive-release-attachments.ps1'));
+assert.ok(mainManifest.includes('Refusing to replace main/version.json'));
+for (const fn of ['New-YmccMainManifestWrite', 'Confirm-YmccMainManifestWrite']) {
+  assert.ok(workflow.includes(fn) && localDelivery.includes(fn) && mainManifest.includes('function ' + fn));
+}
+assert.ok(workflow.includes('-ExpectedCommit $env:YMCC_RELEASE_COMMIT'));
+assert.ok(workflow.includes('-WrittenCommit $result.commit.sha'));
 assert.ok(workflow.includes('name: Commit version manifest back to main via API'));
 assert.ok(workflow.includes('gh api --method PUT'));
 

@@ -1,9 +1,15 @@
-import { task } from './fixtures/decky_task_paths.mjs';
 // Verify the exact native bootstrap expression with an in-memory JS target only.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+const artifactRoot=process.env.YMCC_DECKY_ARTIFACT_ROOT;
+let receiptPath;
+if(artifactRoot!==undefined){
+ assert(artifactRoot.trim(),'Fixture artifact root must not be blank');
+ receiptPath=path.resolve(artifactRoot,'validation','BOOTSTRAP-EXPRESSION-SELFTEST.json');
+ assert(!fs.lstatSync(receiptPath,{throwIfNoEntry:false}),'Fixture receipt already exists');
+}
 const root=path.resolve(import.meta.dirname,'..');const source=fs.readFileSync(path.join(root,'native/decky_sidebar_bootstrap.h'),'utf8');
 const line=source.split('\n').find(line=>line.includes('const std::string expression='));assert.ok(line);
 // Reconstruct the complete native expression, including generated scripts and pinned version.
@@ -53,4 +59,12 @@ for(const [name,options] of [['late render recovery',{health:''}],['late Loader 
  check(name+' declines the original teardown expression',()=>assert.deepEqual(teardownAt(a,options),{result:false,calls:[],events:[]}));
 }
 check('current incompatible frontend with no Loader emits only the stop event',()=>assert.deepEqual(teardownAt(a,{fatal:'decky-frontend-incompatible',loader:false}),{result:true,calls:[],events:['ymcc-decky-health-stop']}));
-fs.writeFileSync(path.resolve(task,'validation/BOOTSTRAP-EXPRESSION-SELFTEST.json'),JSON.stringify({project:'YMCC Decky 侧边栏',cases:cases.length,results:cases,actualSteam:false,sourceExtracted:true},null,2));console.log(`Bootstrap expression tests passed: ${cases.length}`);
+const report={project:'YMCC Decky 侧边栏',cases:cases.length,results:cases,actualSteam:false,sourceExtracted:true};
+const reportText=JSON.stringify(report,null,2);
+if(receiptPath){
+ fs.mkdirSync(path.dirname(receiptPath),{recursive:true});
+ fs.writeFileSync(receiptPath,reportText,{flag:'wx'});
+ console.log('Bootstrap expression tests passed: '+cases.length);
+}else{
+ console.log(reportText);
+}

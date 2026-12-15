@@ -79,39 +79,51 @@ BOOL WINAPI fakeClose(HANDLE process){if(process==&gameProcess){if(!gameHandleOp
 monitor_lossless_fixture::Readback monitor_lossless_fixture::find(unsigned long pid,std::uint64_t birth,std::uint64_t poll,Change during){
     using namespace ports;
     queried=false;gameHandleOpen=gameCanWait=false;opens=closes=0;change=during;
-    const auto proof=ymcc::simulated_monitorlossless::findOutput(pid,birth,poll);
-    return {proof,opens,closes,queried};
+    const auto current = [] {
+        return change != Change::PowerDenied && !(change == Change::PowerRevokedDuringImage && queried) &&
+            !(change == Change::PowerRevokedDuringClose && closes > 0);
+    };
+    const char* evidence=nullptr;
+    const auto proof=ymcc::simulated_monitorlossless::findOutput(pid,birth,poll,current,&evidence);
+    return {proof,opens,closes,queried,evidence};
 }
 
 #ifndef YMCC_LOSSLESS_WINDOW_LIBRARY
 int main(){
     using namespace monitor_lossless_fixture;
     using ymcc::simulated_monitorlossless::Output;
-    struct Row {const char* name;Change during;bool accept;ULONGLONG birth=gameBirth,poll=3;};
+    struct Row {const char* name;Change during;bool accept;const char* evidence;ULONGLONG birth=gameBirth,poll=3;};
     const Row rows[]={
-        {"stable-covering-output",Change::None,true},
-        {"output-moved-during-process-query",Change::OutputMoved,false},
-        {"game-moved-during-process-query",Change::GameMoved,false},
-        {"output-minimized-during-process-query",Change::OutputMinimized,false},
-        {"game-minimized-during-process-query",Change::GameMinimized,false},
-        {"game-hwnd-reused-during-process-query",Change::GameReused,false},
-        {"output-hwnd-reused-during-process-query",Change::OutputReused,false},
-        {"output-hidden-during-process-query",Change::OutputHidden,false},
-        {"foreground-changed-during-process-query",Change::ForegroundLost,false},
-        {"empty-game-window",Change::GameEmpty,false},
-        {"ambiguous-render-outputs",Change::SecondOutput,false},
-        {"wrong-render-application",Change::OtherImage,false},
-        {"output-exited",Change::OutputExited,false},
-        {"game-exited-during-image-query-with-unchanged-reported-window-pid",Change::GameExited,false},
-        {"game-lifetime-query-failed",Change::GameWaitFailed,false},
-        {"wrong-game-process-birth",Change::None,false,gameBirth-1},
-        {"poll-not-newer-than-output-instance",Change::None,false,gameBirth,2},
+        {"stable-covering-output",Change::None,true,"confirmed"},
+        {"output-moved-during-process-query",Change::OutputMoved,false,"render-window-does-not-cover-game"},
+        {"game-moved-during-process-query",Change::GameMoved,false,"render-window-does-not-cover-game"},
+        {"output-minimized-during-process-query",Change::OutputMinimized,false,"window-changed-or-invalid"},
+        {"game-minimized-during-process-query",Change::GameMinimized,false,"window-changed-or-invalid"},
+        {"game-hwnd-reused-during-process-query",Change::GameReused,false,"window-changed-or-invalid"},
+        {"output-hwnd-reused-during-process-query",Change::OutputReused,false,"window-changed-or-invalid"},
+        {"output-hidden-during-process-query",Change::OutputHidden,false,"window-changed-or-invalid"},
+        {"foreground-changed-during-process-query",Change::ForegroundLost,false,"game-lost-foreground"},
+        {"empty-game-window",Change::GameEmpty,false,"window-changed-or-invalid"},
+        {"ambiguous-render-outputs",Change::SecondOutput,false,"render-window-ambiguous"},
+        {"wrong-render-application",Change::OtherImage,false,"render-image-mismatch"},
+        {"output-exited",Change::OutputExited,false,"render-process-liveness-unconfirmed"},
+        {"game-exited-during-image-query-with-unchanged-reported-window-pid",Change::GameExited,false,"game-process-liveness-unconfirmed"},
+        {"game-lifetime-query-failed",Change::GameWaitFailed,false,"game-process-liveness-unconfirmed"},
+        {"wrong-game-process-birth",Change::None,false,"game-birth-unconfirmed",gameBirth-1},
+        {"poll-not-newer-than-output-instance",Change::None,false,"poll-not-newer-than-render-process",gameBirth,2},
+        {"power-denied-before-window-probe",Change::PowerDenied,false,"power-scope-retired"},
+        {"power-revoked-during-image-query",Change::PowerRevokedDuringImage,false,"power-scope-retired"},
+        {"power-revoked-at-handle-close",Change::PowerRevokedDuringClose,false,"power-scope-retired"},
     };
     unsigned passed=0;
     for(const auto& row:rows){
-        const auto [proof,fixtureOpens,fixtureCloses,imageQueried]=find(gamePid,row.birth,row.poll,row.during);
+        const auto [proof,fixtureOpens,fixtureCloses,imageQueried,evidence]=find(gamePid,row.birth,row.poll,row.during);
         const auto expected=row.accept?Output{reinterpret_cast<std::uintptr_t>(ports::output),outputPid,outputBirth}:Output{};
-        const bool ok=proof==expected&&fixtureOpens==fixtureCloses&&(!row.accept||imageQueried);
+        const bool powerProbeCorrect = row.during == Change::PowerDenied ? fixtureOpens == 0 && !imageQueried :
+            (row.during == Change::PowerRevokedDuringImage || row.during == Change::PowerRevokedDuringClose)
+                ? fixtureOpens == 2 && imageQueried : true;
+        const bool ok=proof==expected&&fixtureOpens==fixtureCloses&&(!row.accept||imageQueried)&&powerProbeCorrect &&
+            evidence && std::string_view(evidence)==row.evidence;
         passed+=ok;
         std::cout<<(ok?"PASS ":"FAIL ")<<row.name<<" proof="<<(proof[0]!=0)<<" opens="<<fixtureOpens<<" closes="<<fixtureCloses<<'\n';
     }

@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -18,6 +19,13 @@
 #include "sleep_recovery_diagnostics.h"
 #include "sleep_wake_admission.h"
 using json=nlohmann::json;
+struct PowerWriteAdmissionRejected : std::runtime_error { using std::runtime_error::runtime_error; };
+static bool publicationCurrent = true;
+static bool retireBeforePreferenceCommit = false, retireAfterPreferenceCommit = false;
+struct PowerPolicyWriteScope {
+    explicit PowerPolicyWriteScope(const json&) {}
+    bool publicationCurrent() const { return ::publicationCurrent; }
+};
 static json document;
 static std::mutex settingsMx;
 static const std::wstring YM_SETTINGS_FILE=L"owned-memory/automatic-recovery.json",SG_DIR=L"owned-memory/sleep";
@@ -33,7 +41,7 @@ static void boundary(const std::string&);
 template<class T> struct ObservedAtomic {
  std::atomic<T> value;const char* name;
  ObservedAtomic(T initial,const char* key):value(initial),name(key){}
- T load()const{return value.load();}
+ T load(std::memory_order order=std::memory_order_seq_cst)const{return value.load(order);}
  void store(T next,std::memory_order order){value.store(next,order);effects.push_back(name);}
  T fetch_add(T increment,std::memory_order order){const auto prior=value.fetch_add(increment,order);effects.push_back(name);return prior;}
 };
@@ -69,6 +77,7 @@ static std::mutex mx;
 // ORIGINAL_STATE
 static State state;
 // ORIGINAL_REPORT_PATH
+static std::uint64_t statusRevision=0;
 // ORIGINAL_GET
 static json get(){const auto snapshot=actualGet();++readbacks;boundary("final-readback");return snapshot;}
 // ORIGINAL_NOTIFY
@@ -97,9 +106,10 @@ SettingsFileGuard::~SettingsFileGuard(){
 static std::string ymSettingsReadRaw(const std::wstring& path){if(path!=YM_SETTINGS_FILE)throw std::runtime_error("Unexpected settings path");++ownerReads;return document.dump();}
 static json ymSettingsReadUnlocked(){++ownerReads;return document;}
 // ORIGINAL_OWNER
-static bool ymSettingsWriteSection(const char* name,const json&,const std::function<bool(json&,json&)>& prepare){
+static bool ymSettingsWriteSection(const char* name,const json&,const std::function<bool(json&,json&)>& prepare, const std::function<bool()>& current = {}){
  if(std::string(name)!="sleep")throw std::runtime_error("Unexpected settings section");boundary("save-prepare");bool saved=false;
- {SettingsFileGuard held;auto all=document;auto section=all.value("sleep",json::object());if(prepare(section,all)&&!failSave){all["sleep"]=section;document=all;++writes;effects.push_back("settings-write");saved=true;}}
+ {SettingsFileGuard held;auto all=document;auto section=all.value("sleep",json::object());const bool prepared=prepare(section,all);if(retireBeforePreferenceCommit)publicationCurrent=false;if(prepared&&!failSave&&(!current||current())){all["sleep"]=section;document=all;++writes;effects.push_back("settings-write");saved=true;}}
+ if(saved&&retireAfterPreferenceCommit)publicationCurrent=false;
  boundary("save-return");return saved;
 }
 static void steamGameLinkNotify(){effect("game-link-poke");}
@@ -137,8 +147,22 @@ int main(int argc,char** argv){
    else{need(late.empty()&&runtime()==runtimeAtChange,"expired automatic recovery reached later publication");need(error=="BOOT_AUTOMATIC_RECOVERY_REQUEST_EXPIRED","Expired automatic recovery request returned success");}
   }
   if(!before){
-   for(bool enable:{true,false}){reset(defaults,wire["modes"][0],enable);auto result=invoke({{"enabled",enable}});need(result.value("ok",false)&&ownerReads==0&&writes==1,"Ordinary setter changed provenance reads");controls.push_back({{"name",enable?"ordinary-on":"ordinary-off"},{"ownerReads",ownerReads}});}
-   reset(defaults,wire["modes"][0],true);g_sleepRecoveryAutoEnabled.value.store(true);const auto initial=runtime();auto result=invoke({{"enabled",true}});need(result.value("ok",false)&&runtime()==initial&&writes==1&&effects==std::vector<std::string>{"settings-write","game-link-poke"},"Same-state explicit save rearmed pending work");controls.push_back({{"name","explicit-same-state-saves-intent-without-rearm"}});
+   for(bool enable:{true,false}){reset(defaults,wire["modes"][0],enable);auto result=invoke({{"enabled",enable},{"powerScope",{1,1,1}},{"powerPublicationRevision",1}});need(result.value("ok",false)&&ownerReads==0&&writes==1,"Ordinary setter changed provenance reads");controls.push_back({{"name",enable?"ordinary-on":"ordinary-off"},{"ownerReads",ownerReads}});publicationCurrent=false;bool expired=false;try{invoke({{"enabled",!enable},{"powerScope",{1,1,1}},{"powerPublicationRevision",1}});}catch(const PowerWriteAdmissionRejected&){expired=true;}publicationCurrent=true;need(expired&&writes==1&&g_sleepRecoveryAutoEnabled.load()==enable,"Retired ordinary request changed preference");}
+   const auto ordinaryOn=json{{"enabled",true},{"powerScope",{1,1,1}},{"powerPublicationRevision",1}};
+   reset(defaults,wire["modes"][0],true);
+   retireBeforePreferenceCommit=true;
+   bool refusedBeforeCommit=false;
+   try{invoke(ordinaryOn);}catch(const PowerWriteAdmissionRejected&){refusedBeforeCommit=true;}
+   retireBeforePreferenceCommit=false;publicationCurrent=true;
+   need(refusedBeforeCommit&&writes==0&&effects.empty()&&!g_sleepRecoveryAutoEnabled.load(),"Revoked save reached durable commit or runtime");
+   controls.push_back({{"name","power-revoked-before-commit"}});
+   reset(defaults,wire["modes"][0],true);
+   retireAfterPreferenceCommit=true;
+   const auto committed=invoke(ordinaryOn);
+   retireAfterPreferenceCommit=false;publicationCurrent=true;
+   need(committed.value("ok",false)&&writes==1&&document["sleep"]["autoWakeRecovery"]==true&&g_sleepRecoveryAutoEnabled.load()&&g_sleepRecoveryAutoConfigEpoch.load()==6,"Committed preference did not reach runtime once");
+   controls.push_back({{"name","power-revoked-after-commit"}});
+   reset(defaults,wire["modes"][0],true);g_sleepRecoveryAutoEnabled.value.store(true);const auto initial=runtime();auto result=invoke({{"enabled",true},{"powerScope",{1,1,1}},{"powerPublicationRevision",1}});need(result.value("ok",false)&&runtime()==initial&&writes==1&&effects==std::vector<std::string>{"settings-write","game-link-poke"},"Same-state explicit save rearmed pending work");controls.push_back({{"name","explicit-same-state-saves-intent-without-rearm"}});
    reset(defaults,wire["modes"][0],true);g_sleepRecoveryAutoEnabled.value.store(true);const auto same=runtime();result=SleepRecoveryAuto::set({{"enabled",true}});need(result.value("ok",false)&&runtime()==same&&effects.empty()&&writes==0,"Default same-state setter changed work");controls.push_back({{"name","default-same-state-no-save-or-rearm"}});
    reset(defaults,wire["modes"][0],true);const auto old=runtime();failSave=true;result=invoke(wire["modes"][0]["request"]);need(!result.value("ok",true)&&runtime()==old&&effects.empty(),"Failed save changed runtime or poked worker");controls.push_back({{"name","save-failure-no-state-or-notification"}});
    for(const json value:{json(),json("yes"),json(1)}){reset(defaults,wire["modes"][0],true);auto invalid=wire["modes"][0]["request"];invalid["enabled"]=value;bool refused=false;try{invoke(invalid);}catch(...){refused=true;}need(refused&&effects.empty(),"Invalid enabled value reached save");}controls.push_back({{"name","invalid-enabled-no-effects"}});

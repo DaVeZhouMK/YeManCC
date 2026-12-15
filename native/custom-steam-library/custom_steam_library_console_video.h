@@ -12,6 +12,7 @@ struct Game {
     std::string_view title, platform;
     std::array<std::string_view, 6> aliases;
     std::array<std::string_view, 2> launcherAliases{};
+    bool requireSavedDirectory = false;
 };
 inline constexpr Game totk{"The Legend of Zelda: Tears of the Kingdom", "switch",
     {"Zelda: Tears of the Kingdom", "Tears of the Kingdom", "\u585e\u5c14\u8fbe\u4f20\u8bf4\uff1a\u738b\u56fd\u4e4b\u6cea",
@@ -27,7 +28,13 @@ inline constexpr Game unicornOverlord{"Unicorn Overlord", "switch-or-playstation
 inline constexpr Game animalCrossing{"Animal Crossing: New Horizons", "switch",
     {"\u96c6\u5408\u5566\uff01\u52a8\u7269\u68ee\u53cb\u4f1a", "\u96c6\u5408\u5566\uff01\u52d5\u7269\u68ee\u53cb\u6703",
      "\u52a8\u7269\u68ee\u53cb\u4f1a", "\u52d5\u7269\u68ee\u53cb\u6703"}, {"acnh"}};
-inline constexpr std::array games{&totk,&botw,&sentinels,&unicornOverlord,&animalCrossing,&granTurismo7};
+inline constexpr Game pokopia{"Pok\u00e9mon Pokopia", "switch2",
+    {"Pokemon Pokopia", "Pok\u00e9mon Pokopia PC", "Pokemon Pokopia PC",
+     "\u5b9d\u53ef\u68a6 Pokopia", "\u5bf6\u53ef\u5922 Pokopia", "Pok\u00e9mon\u2122 Pokopia"}, {"pkp"}, true};
+inline constexpr Game origamiKing{"Paper Mario: The Origami King", "switch",
+    {"Paper Mario\u2122: The Origami King", "\u7eb8\u7247\u9a6c\u529b\u6b27\uff1a\u6298\u7eb8\u56fd\u738b",
+     "\u7d19\u7247\u746a\u5229\u6b50\uff1a\u647a\u7d19\u570b\u738b"}, {"origamirecomp"}, true};
+inline constexpr std::array games{&totk,&botw,&sentinels,&unicornOverlord,&animalCrossing,&granTurismo7,&pokopia,&origamiKing};
 struct Offer {
     const Game& game;
     std::string_view id, provider, url, poster, quality, sha256;
@@ -48,6 +55,12 @@ inline constexpr std::string_view acnhNintendoPreviewUrl =
     "https://assets.nintendo.com/video/upload/f_mp4,fps_30-30/store/software/switch/70010000027619/Video/61277935eaf84edf6f241126d0130dd3b0c0838bf83765bbba54aa09b3d3f9d2.mp4";
 // Verified public MP4s, official first. Do not bundle the videos or infer media from a franchise tag.
 inline constexpr std::array offers{
+    Offer{pokopia, "pokemon-pokopia-nintendo-gallery-1", "nintendo",
+          "https://assets.nintendo.com/video/upload/f_mp4,fps_30-30/store/software/switch2/70010000107421/Video/c2929e372108f7d78233bd91069b82e9356225081e9006c90ebe04267b95c0a6.mp4", "", "720p MP4",
+          "081b9be18e6c4b8ffb596c8245e9842fcb48d3e5c2edcdd1be8c0af33c87339e", 29592020, true},
+    Offer{origamiKing, "paper-mario-origami-king-nintendo-gallery-1", "nintendo",
+          "https://assets.nintendo.com/video/upload/f_mp4,fps_30-30/store/software/switch/70010000029726/Video/cd518526c1955ac06a899a9bf3fbb2279c7a0f0936b5dafd67ed5d1a064039d5.mp4", "", "720p MP4",
+          "17ffe80d83cdfabf2055e9bbdd69c82ffb8eafe0f604528bdeff0b0aca6ed70e", 72948499, true},
     Offer{totk, "zelda-totk-nintendo-trailer-3", "nintendo",
           totkPreviewUrl, "", "720p / 30 FPS MP4",
           "f35429088f7fa0580589e4c5d9adf694bda36c95997d5026b8430a5f6c7f5a34", 79548420, true},

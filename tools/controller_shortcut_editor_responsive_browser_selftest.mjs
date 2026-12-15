@@ -8,10 +8,10 @@ import { createHash } from 'node:crypto';
 const root=process.cwd(), req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'), {parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
 const {chromium}=createRequire(path.join(runtime,'_editor-responsive-selftest.cjs'))('playwright');
-const out=process.env.YMCC_UI_BROWSER_OUT || 'G:/YeManCC-Work/Mainline/Build/Validation/controller-shortcut-editor-responsive-v0.0.33-20261008';
 const baseline=process.env.YMCC_EDITOR_BASELINE;
-fs.mkdirSync(out,{recursive:true});
 const styles=[];
 const mocks={
   '@/bridge/ipc': 'export function on(){return ()=>{}};export const isNativeRuntime=false;export async function invoke(){return {}}',
@@ -137,3 +137,4 @@ try{
   const report={suite:'Shortcut editor responsive UI',baseline:Boolean(baseline),passed:cases.length,cases,layouts,screenshots,visualRects,pageErrors:errors,scope:'real Vue editor and shared CSS/components, mock native/user storage; CSS viewport + DPR, not installed WebView2'};
   fs.writeFileSync(path.join(out,'browser-results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({passed:report.passed,clipped:layouts.filter(x=>x.clipped.length||x.outside.length||x.scroll>x.client+1),screenshots},null,2));
 }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
+});

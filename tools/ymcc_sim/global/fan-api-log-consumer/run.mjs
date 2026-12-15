@@ -28,7 +28,7 @@ export async function runFanApiLogConsumer({evidenceDir,inputJsonl,sourceSha256,
    fs.writeFileSync(projection,bytes,{flag:'wx'});
    report.sourceHashes.push({path:projection,sha256:createHash('sha256').update(bytes).digest('hex')});
   }
-  fs.writeFileSync(path.join(evidenceDir,'fan-api-log-consumer-result.json'),JSON.stringify(report,null,2)+'\n',{flag:'wx'});
+  fs.writeFileSync(path.join(evidenceDir,'fan-api-log-consumer-result.json'),JSON.stringify(report)+'\n',{flag:'wx'});
  }
  return report;
 }

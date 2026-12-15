@@ -110,6 +110,25 @@ int main(int argc,char** argv){
    expectedDetails=1;
   }else if(scenario=="early-gates"){
    g_fanLeaseKeepaliveArmed=false;tick();expect(postCalls==0,"unarmed request ran");g_fanLeaseKeepaliveArmed=true;mayRun=false;tick();expect(postCalls==0,"power-blocked request ran");mayRun=true;g_fanLeaseId="bad";tick();expect(postCalls==0&&!g_fanLeaseKeepaliveInFlight,"invalid lease entered transport or left in-flight set");g_fanLeaseId="fixture-lease-0001";failMayRunCall=mayRunCalls+2;tick();expect(postCalls==0&&!g_fanLeaseKeepaliveInFlight,"second admission check bypassed");failMayRunCall=0;tick();expect(postCalls==1&&countEvent("native-lease-keepalive-success")==1,"new admissible manual lease was cached denied");expectedDetails=1;
+  }else if(scenario=="renderer-renewal-during-clock-read"||scenario=="renewal-boundary"){
+   const bool race=scenario=="renderer-renewal-during-clock-read";
+   const ULONGLONG receipt=fixtureClock+1;
+   if(race){
+    // Return the sampled clock after the renderer has published a later receipt.
+    clockHook=[&](){g_fanLeaseKeepaliveLastRenewTick.store(receipt);};
+    fanLeaseKeepaliveTick();
+    expect(!clockHook&&postCalls==0,"renderer receipt between clock reads caused a duplicate POST");
+    expect(g_fanLeaseKeepaliveLastRenewTick==receipt,"old tick overwrote the renderer receipt");
+   }else g_fanLeaseKeepaliveLastRenewTick.store(receipt);
+   fixtureClock=receipt+1999;
+   fanLeaseKeepaliveTick();
+   expect(postCalls==0&&logs.empty()&&!g_fanLeaseKeepaliveInFlight,"renewed inside the 2s gate");
+   fixtureClock=receipt+2000;
+   tick();
+   expect(postCalls==1&&g_fanLeaseKeepaliveLastRenewTick==receipt+2000,"renewal blocked at 2s");
+   tick();
+   expect(postCalls==2&&g_fanLeaseKeepaliveLastRenewTick==receipt+7000,"next 5s renewal lost");
+   expectedDetails=guarded?1:2;
   }else if(scenario=="throttle-and-inflight"){
    tick();fixtureClock-=4000;fanLeaseKeepaliveTick();expect(postCalls==1,"two-second minimum changed");fixtureClock+=5000;g_fanLeaseKeepaliveInFlight=true;fanLeaseKeepaliveTick();expect(postCalls==1&&g_fanLeaseKeepaliveInFlight,"second owner entered or cleared prior in-flight owner");g_fanLeaseKeepaliveInFlight=false;tick();expect(postCalls==2&&countEvent("native-lease-keepalive-success")==1,"current worker failed after busy gate");expectedDetails=guarded?1:2;
   }else if(scenario=="renderer-grace"){
@@ -176,6 +195,21 @@ int main(int argc,char** argv){
    expect(postCalls==1&&countEvent("native-lease-keepalive-miss")==0,"diagnostic fault changed transport or invented a row");
    --failureDetailConstructions; // One explicitly failed construction, no row.
    expectedDetails=0;
+  }else if(scenario=="grant-miss-then-expiry"){
+   const auto expired=g_fanLeaseId;
+   postOk=false;postStatus=409;postError="FAN_PUBLIC_POWER_SUPERSEDED";tick();
+   expect(g_fanLeaseKeepaliveArmed&&g_fanLeaseId==expired&&disarmCalls==0,"grant miss lost retry owner");
+   expect(g_fanLeaseKeepaliveLastRenewTick==0,"grant miss extended lease");
+   postError="LEASE_INVALID";tick();
+   expect(!g_fanLeaseKeepaliveArmed&&disarmCalls==1&&postCalls==2,"expiry after grant miss did not retire owner");
+   expect(countEvent("native-lease-keepalive-miss")==2,"expiry hidden by previous miss throttle");
+   tick();expect(postCalls==2&&disarmCalls==1,"expired owner kept posting");
+   ++g_fanKeepaliveLogLeaseSequence;
+   g_fanLeaseId="fixture-new-lease-0002";g_fanLeaseKeepaliveArmed=true;
+   postOk=true;postStatus=200;postError.clear();tick();
+   expect(postCalls==3&&g_fanLeaseKeepaliveArmed&&g_fanLeaseKeepaliveLastRenewTick!=0,"new owner failed renewal");
+   expect(countEvent("native-lease-keepalive-success")==1,"new owner lacks success evidence");
+   expectedDetails=1;
   }else if(scenario=="busy-admission"||scenario=="public-power-admission"){
    const auto candidate=g_fanLeaseId;postOk=false;postStatus=409;postError=scenario=="public-power-admission"?"FAN_PUBLIC_POWER_SUPERSEDED":"HC_OPERATION_BUSY";
    tick();expect(g_fanLeaseKeepaliveArmed&&g_fanLeaseId==candidate&&disarmCalls==0,"unsubmitted HC busy retired the only native renewal owner");expect(g_fanLeaseKeepaliveLastRenewTick==0&&countEvent("native-lease-keepalive-success")==0,"busy response invented lease renewal");
@@ -220,7 +254,16 @@ int main(int argc,char** argv){
    expectedDetails=1;
   }else throw std::runtime_error("unknown scenario");
   expect(detailConstructions==expectedDetails,"unexpected success JSON materialization count");
-  for(const auto& row:logs)if(row.at("event")=="native-lease-keepalive-success")expect(row.at("details")==json{{"status",200},{"leasePresent",true},{"source","native.ready"}},"success log payload changed");
+  for(const auto& row:logs){
+   if(row.at("event")!="native-lease-keepalive-success")continue;
+   const auto& details=row.at("details");
+   json expected={{"status",200},{"leasePresent",true},{"source","native.ready"}};
+#ifdef FIXTURE_SUCCESS_REQUEST_SCOPE
+   expected["requestLeaseSequence"]=g_fanKeepaliveLogLeaseSequence;
+   expected["requestFanPowerGeneration"]=fixturePowerGeneration;
+#endif
+   expect(details==expected,"success receipt did not carry the accepted request scope");
+  }
   expect(failureDetailConstructions==countEvent("native-lease-keepalive-miss"),"suppressed misses still materialized failure JSON");
   const json control=FixtureControlSnapshot();
   std::cout<<json{{"ok",true},{"scenario",scenario},{"mode",mode},{"checks",assertions},{"successDetailsConstructed",detailConstructions},{"failureDetailsConstructed",failureDetailConstructions},{"control",control},{"hardwareCalls",0},{"cpuBenchmark",false}}.dump()<<'\n';return 0;

@@ -48,7 +48,7 @@ main删除、禁止强推、线性历史规则本身不阻止正常单文件提�
 
 - 正式作业45分钟上限，完整FastRelease公共入口与prepare构建一致。
 - Publisher要求四附件路径全部存在，显式使用校对tag，不覆盖同名附件。
-- 发布后要求稳定公开Release、四附件各一份、uploaded且非空。下载有步骤上限和3次传输重试；SHA不符立即拒绝，不以重试掩盖身份错误。
+- 发布后使用与本地模拟共用的 `tools/receive-release-attachments.ps1`。在下载前后核对公开稳定版、Release ID 和四个附件各自的 ID、名称、uploaded、长度和 SHA-256。传输中断或短包只重试该文件，含首次共最多 3 次，每次使用独立空目录；超长、哈希不符、附件身份变化立即拒绝。四件齐全才将目录交给风扇检查和清单回写。
 - 四附件公开下载哈希及FanHost身份通过后，才读取当前main清单、防降级、按当前文件SHA提交；读写API错误显式终止。
 - 诊断附件上传失败保留warning，不单独挡住已通过的业务门；真正编译、来源、身份失败仍停止发布。
 
@@ -57,8 +57,10 @@ main删除、禁止强推、线性历史规则本身不阻止正常单文件提�
 ## 正式发布后交付 ZIP 与安装包
 
 1. 在主线准备同版 `package.json`、`version.json` 与版本说明，走原 GitHub 发布门。ZIP 可公开回下载且校验通过后，工作流才将生成的发布清单写回 main，并校验 main 上两份版本声明。
-2. 把同一个 GitHub Release 的 `YeManCC.zip`、`version.json` 和 `SHA256SUMS.txt` 下载到新目录并核对散列，然后同步本地新主线的 `package.json`、`version.json` 与快速导出基线。新主线有并行编辑时，以已核验的远端版本为准，仅同步版本字段和基线，备份并比较同步前内容，不合并或重置整棵主线。在此工作区使用 `Environment/Bootstrap/Sync-YmccQuickExportVersion.ps1 -Version <已核验版本> -Apply`；读回两份版本及基线所绑定的远端 SHA。若本地 main 已精确处于发布清单回写提交且版本文件干净，`tools/sync-quick-export-release.ps1 -WorkspaceRoot <工作根> -ProgramZip <下载ZIP> -ReleaseManifest <下载version.json> -PublishedMainCommit <读回SHA>` 可用已下载文件校验并只更新基线。旧快照须重新抓取。
+2. 把同一个 GitHub Release 的 `YeManCC.zip`、`version.json` 和 `SHA256SUMS.txt` 下载到新目录并核对散列，然后同步本地新主线的 `package.json`、`version.json` 与快速导出基线。新主线有并行编辑时，以已核验的远端版本为准，仅同步版本字段和基线，备份并比较同步前内容，不合并或重置整棵主线。在此工作区使用 `Environment/Bootstrap/Sync-YmccQuickExportVersion.ps1 -Version <已核验版本> -ProgramZip <已下载的原版ZIP> -Apply`；读回两份版本、基线提交、清单和 ZIP 的 SHA-256。新清单有 `packageBytes` 时必须传入原始 ZIP。已核验原包后可重建损坏的旧基线，替换前的文件保存在 `Build/Exports/QuickExportSyncBackup`，同版不同包或降级仍拒绝。若本地 main 已精确处于发布清单回写提交且版本文件干净，`tools/sync-quick-export-release.ps1 -WorkspaceRoot <工作根> -ProgramZip <下载ZIP> -ReleaseManifest <下载version.json> -PublishedMainCommit <读回SHA>` 可用已下载文件校验并只更新基线。旧快照须重新抓取。
 3. 用 `installer/build.ps1 -ProgramZip <同一下载ZIP> -ReleaseManifest <同一下载version.json>` 构建安装包，确认安装器内 `program.zip` 与下载 ZIP 的 SHA-256 相同，做隔离验收后再单独发布安装器。交付原始 `YeManCC.zip` 与同版本安装包；不能用本地快速导出的同版本 ZIP 替换已发布 ZIP。
+
+4. 在标准工作区，安装包完成隔离 `--validate` 后，调用 `Environment/Bootstrap/Publish-YmccReleaseInstaller.ps1 -Version <版本> -InstallerRevision <修订号> -BuildRecord <build-record.json> -ValidationReceipt <validation.json>`。该入口不覆盖同名远端附件，确认上传文件的身份和 SHA-256 后，自动后台启动下载到工作区 `Deliverables/YeManCC完整安装包exe`。按 YMCC 更新的规则并行探测加速节点，必要时回退 GitHub。交付消息仍同时给两个公开链接，可在下载程序启动后发出；本地只有最终校验通过才出现正式文件名，不把“下载已启动”写成“已下载”。
 
 纯本地模拟使用独立目录与独立 Git 仓，不推送或上传；获准的托管模拟只允许推隔离准备分支和生成 Actions 准备附件。两者均不刷新正式基线、不打正式标签、不创建 Release，也不替代真机安装验收。
 

@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import subprocess
+import tempfile
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--output', type=Path, default=Path('../../Build/Validation/SleepGameIsolation-20260930'))
@@ -64,6 +65,8 @@ static ULONGLONG now=10000, created=123;
 static DWORD windowPid=42;
 static bool exited=false, openFails=false, responds=true, manualMarker=false, sleepMarker=false;
 static bool quickMainVisible=false;
+static ULONGLONG qualifiedKernelEntry=0;
+static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept { return qualifiedKernelEntry; }
 static bool inWorker=false, queueAccepts=true, postsSucceed=true, queueThrows=false, timersSucceed=true, logThrows=false;
 static int probes=0, activations=0, raises=0, timers=0, closes=0, posts=0;
 static std::function<void()> onFindWindow, onProbe, onPos;
@@ -213,7 +216,7 @@ static void reset(){
  gameWindow=(HWND)2;g_hwnd=(HWND)3;g_webviewReady=selfForeground=true;g_exitRequested=false;g_inputReady=true;g_manualPausedPid=0;
  g_powerLifecycle=PowerLifecycle::Ready;generation=1;g_resumeFocusMailbox={};g_resumeFocusPending={};
  g_resumeFocusPostDeferred=false;g_resumeFocusRetryOnMessageAt=0;
- notification=suspendSerial=sleepBoundary=0;publication=1;notificationPending=false;publicPowerKnown=true;
+ qualifiedKernelEntry=0;notification=suspendSerial=sleepBoundary=0;publication=1;notificationPending=false;publicPowerKnown=true;
  g_resumeFocusLatestTicket=0;g_resumeFocusWorkerBusy=false;g_wakeFocusNudgeTarget={};g_wakeFocusNudgePower=powerOrigin();
  g_quickGamePresentation=1;quickMainVisible=false;fakeForegroundWindow=nullptr;
  win5=false;desktopMouseClaimCurrent=true;g_mousePolicyMode=1;
@@ -351,6 +354,14 @@ int main(){
   now+=1000;focusResumeFocusTimerTickOnUiThread();run();
   assert(probes==1&&activations==0&&status("canceled-or-target-changed-after-probe"));
  }pass("an already dispatched thaw worker does not follow notices after its probe or async window action");
+ for(bool manual:{false,true}){
+  reset();submitThaw();onPos=[manual]{if(manual)manualMarker=true;else sleepMarker=true;};run();
+  assert(probes==1&&activations==0&&status("canceled-or-target-changed-after-probe"));
+ }pass("a pause marker added during async z-order vetoes thaw foreground activation");
+ for(bool processExited:{false,true}){
+  reset();submitThaw();onPos=[processExited]{if(processExited)exited=true;else windowPid=43;};run();
+  assert(probes==1&&raises==1&&activations==0&&status("canceled-or-target-changed-after-probe"));
+ }pass("thaw foreground activation rechecks the original window owner and held process after z-order");
  reset();focusSingleResumedGame({42,43},0,powerOrigin());assert(posts==0);
  assert(focusQueueResumedGame(0,123,powerOrigin(),0)==ResumeFocusDelivery::Rejected);
  assert(focusQueueResumedGame(42,0,powerOrigin(),0)==ResumeFocusDelivery::Rejected);pass("ambiguous or incomplete identity never posted");
@@ -422,6 +433,24 @@ int main(){
   if(when!=0)run();
   assert(activations==0&&probes==(when==2?1:0));
  }pass("original manual power can retire the UI mailbox, queued worker or final foreground probe with an unchanged snapshot");
+ for(int stage=0;stage<6;++stage){
+  reset();qualifiedKernelEntry=90;
+  if(stage==0)qualifiedKernelEntry=101;
+  focusSingleResumedGame({42},123,powerOrigin(),sleepBoundary,100);
+  if(stage==0){assert(posts==0&&jobs.empty());continue;}
+  assert(posts==1);
+  focusResumedGameOnUiThread();now+=1000;
+  if(stage==1)qualifiedKernelEntry=101;
+  if(stage==4)qualifiedKernelEntry=100;
+  focusResumeFocusTimerTickOnUiThread();
+  if(stage==1){assert(jobs.empty()&&probes==0&&activations==0);continue;}
+  if(stage==2)qualifiedKernelEntry=101;
+  if(stage==3)onProbe=[]{qualifiedKernelEntry=101;};
+  if(stage==5)onPos=[]{qualifiedKernelEntry=101;};
+  run();
+  assert(probes==(stage==2?0:1));
+  assert(activations==(stage==4?1:0));
+ }pass("new qualified kernel entry revokes sleep focus at queue, UI, worker and activation while equal entry stays admitted");
  std::cout<<"resume focus production selftest: "<<passed<<" groups PASS\n";
 }
 """
@@ -434,10 +463,15 @@ quick_end=source.index('static void sgFinishManualResumeFeedback(',quick_start)
 (out/'quick_game_handoff_extracted.h').write_text(source[quick_start:quick_end],'utf-8')
 if args.offline_model_only:
     exe = out/'resume_game_focus_native_selftest.exe'
-    compile_result = subprocess.run([os.environ['YMCC_OFFLINE_CL'], '/nologo', '/std:c++20', '/utf-8', '/EHsc', '/MT', '/W3',
-        str(cpp), f'/I{out}', f'/I{repo / "native"}', f'/I{repo / "deps/json"}',
-        f'/Fo{out / "resume_game_focus_native_selftest.obj"}', f'/Fe{exe}', '/link', 'user32.lib'],
-        cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    with tempfile.TemporaryDirectory(prefix='focus-build-', dir=out) as scratch:
+        child_env = dict(os.environ, TEMP=scratch, TMP=scratch, TMPDIR=scratch,
+                         VSCMD_SKIP_SENDTELEMETRY='1')
+        object_file = Path(scratch) / 'resume_game_focus_native_selftest.obj'
+        compile_result = subprocess.run(
+            [os.environ['YMCC_OFFLINE_CL'], '/nologo', '/std:c++20', '/utf-8', '/EHsc', '/MT', '/W3',
+             str(cpp), f'/I{out}', f'/I{repo / "native"}', f'/I{repo / "deps/json"}',
+             f'/Fo{object_file}', f'/Fe{exe}', '/link', 'user32.lib'],
+            cwd=out, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     (out/'compile.log').write_bytes(compile_result.stdout)
     if compile_result.returncode:
         print(compile_result.stdout.decode('utf-8', errors='replace'))
@@ -452,14 +486,18 @@ cmd=out/'run-focus-selftest.cmd'
 lines=['@echo off',f'call "{vs}" >nul','if not "%errorlevel%"=="0" exit /b 1']
 for src,stem in [(cpp,'resume_game_focus_native_selftest'),(repo/'tools/resume_game_focus_win32_smoketest.cpp','resume_game_focus_win32_smoketest')]:
     exe=out/(stem+'.exe')
-    lines += [f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{src}" /I"{out}" /I"{repo / "native"}" /I"{repo / "deps/json"}" /Fo"{out/(stem+".obj")}" /Fe"{exe}" /link user32.lib',
+    lines += [f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{src}" /I"{out}" /I"{repo / "native"}" /I"{repo / "deps/json"}" /Fo"%TEMP%\\{stem}.obj" /Fe"{exe}" /link user32.lib',
               'if not "%errorlevel%"=="0" exit /b 1',f'"{exe}"','if not "%errorlevel%"=="0" exit /b 1']
     if stem=='resume_game_focus_win32_smoketest':
         for mode in ['--maximized','--floating','--deferred-handoff','--retired-carrier','--retired-resume-carrier',
                      '--bounded-restore','--bounded-restore-maximized']:
             lines += [f'"{exe}" {mode}','if not "%errorlevel%"=="0" exit /b 1']
 cmd.write_text('\r\n'.join(lines)+'\r\n','ascii')
-result=subprocess.run(['cmd.exe','/d','/c',str(cmd)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+with tempfile.TemporaryDirectory(prefix='focus-build-', dir=out) as scratch:
+    child_env = dict(os.environ, TEMP=scratch, TMP=scratch, TMPDIR=scratch,
+                     VSCMD_SKIP_SENDTELEMETRY='1')
+    result = subprocess.run(['cmd.exe', '/d', '/c', str(cmd)], env=child_env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 (out/'resume-focus-selftest.log').write_bytes(result.stdout)
 print(result.stdout.decode('utf-8',errors='replace'))
 raise SystemExit(result.returncode or (b'Assertion failed:' in result.stdout))

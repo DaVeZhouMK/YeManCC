@@ -9,6 +9,9 @@ struct AutoOverrides {
 };
 // Match the same basename as gameApplications::base without making a copy.
 inline wchar_t autoOverrideLower(wchar_t c){return static_cast<wchar_t>(towlower(c));}
+inline bool sameMouseImageChar(wchar_t a,wchar_t b){
+ return a==b||autoOverrideLower(a)==autoOverrideLower(b);
+}
 // The held image is usually already folded. Preserve the current CRT fold
 // without copying unless a character actually changes.
 inline std::wstring_view borrowFoldedMouseImage(std::wstring_view image,std::wstring& storage){
@@ -34,16 +37,45 @@ inline bool matchesAutoOverrideName(std::wstring_view name,const std::vector<std
  return std::any_of(rules.begin(),rules.end(),[&](const auto& rule){
   const auto other=autoOverrideName(rule);
   return std::equal(name.begin(),name.end(),other.begin(),other.end(),
-   [](wchar_t a,wchar_t b){return autoOverrideLower(a)==autoOverrideLower(b);});
+   sameMouseImageChar);
  });
 }
+// Manual mode matches literal entries. Group by length once so unrelated
+// names never need a fold or allocation, even for a long foreground basename.
+inline constexpr auto kManualLibraryByLength=[] {
+ auto rules=ymcc::gameApplications::kGameLibraryRules;
+ std::sort(rules.begin(),rules.end(),[](auto a,auto b){return a.size()<b.size();});
+ return rules;
+}();
+inline constexpr auto kManualLibraryOffsets=[] {
+ std::array<std::size_t,kManualLibraryByLength.back().size()+2> offsets{};
+ std::size_t i=0;
+ for(std::size_t len=0;len<offsets.size();++len){
+  while(i<kManualLibraryByLength.size()&&kManualLibraryByLength[i].size()<len)++i;
+  offsets[len]=i;
+ }
+ return offsets;
+}();
 inline bool manualMouseGameLibraryName(std::wstring_view name){
- // Manual mode has always compared against literal catalog entries, not patterns.
- const auto& platforms=ymcc::gameApplications::gameLibraries();
- return std::any_of(platforms.begin(),platforms.end(),[&](const auto& platform){
+ if(name.size()>kManualLibraryByLength.back().size())return false;
+ const auto match=[&](std::wstring_view platform){
   return std::equal(name.begin(),name.end(),platform.begin(),platform.end(),
    [](wchar_t a,wchar_t b){return autoOverrideLower(a)==b;});
- });
+ };
+ constexpr auto first=ymcc::gameApplications::kGameLibraryRules.front();
+ if(match(first))return true;
+ const auto begin=kManualLibraryByLength.begin()+kManualLibraryOffsets[name.size()];
+ const auto end=kManualLibraryByLength.begin()+kManualLibraryOffsets[name.size()+1];
+ return std::any_of(begin,end,[&](auto candidate){return candidate!=first&&match(candidate);});
+}
+inline bool nativeMouseLibrarySurface(const Context& context,std::wstring_view executable){
+ if(!context.exclusiveDesktop||!context.identityKnown||!context.pid||!context.created||
+    context.foregroundClass!="YeManSteamLibraryWorkspace")return false;
+ const auto matches=[&](std::wstring_view name){
+  return std::equal(executable.begin(),executable.end(),name.begin(),name.end(),
+    [](wchar_t a,wchar_t b){return autoOverrideLower(a)==b;});
+ };
+ return matches(L"customsteamlibrary")||matches(L"steamlibraryworkspace");
 }
 inline void applyAutoOverrideName(Context& context,std::wstring_view name,bool imagePresent,const AutoOverrides& rules){
  context.customRulesKnown=rules.valid;context.customRulesEpoch=rules.epoch;
@@ -78,7 +110,7 @@ inline ApplicationClassification classifyExecutableFacts(const Context& context,
   return std::any_of(patterns.begin(),patterns.end(),[&](const auto& rule){return patternMatches(executable,rule);});
  };
  const bool emulator=matchesName(emulators());
- const bool gameLibrary=!emulator&&matchesGameLibraryName(executable);
+ const bool gameLibrary=nativeMouseLibrarySurface(context,executable)||(!emulator&&matchesGameLibraryName(executable));
  // A matching PID, process birth and full path already prove this foreground game.
  // Keep that proof through a shared observation refresh and skip the name rules.
  // Explicit whitelist and configured names still qualify other foreground games.
@@ -104,8 +136,10 @@ inline bool matchesGameTargetWithFoldedFilename(const Context& context,std::wstr
  if(context.pid!=rules.targetPid||context.created!=rules.targetCreated||image.size()!=rules.targetPath.size()||
     foldedFilename.size()>image.size())return false;
  const auto prefix=image.size()-foldedFilename.size();
- return std::equal(image.begin(),image.begin()+prefix,rules.targetPath.begin(),
-  [](wchar_t a,wchar_t b){return autoOverrideLower(a)==autoOverrideLower(b);})&&
+ const auto imageDirectory=image.substr(0,prefix);
+ const auto targetDirectory=rules.targetPath.substr(0,prefix);
+ return (imageDirectory==targetDirectory||
+  std::equal(imageDirectory.begin(),imageDirectory.end(),targetDirectory.begin(),sameMouseImageChar))&&
   std::equal(foldedFilename.begin(),foldedFilename.end(),rules.targetPath.begin()+prefix,
    [](wchar_t a,wchar_t b){return a==autoOverrideLower(b);});
 }

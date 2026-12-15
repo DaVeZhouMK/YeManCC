@@ -9,7 +9,7 @@
 using json=nlohmann::json;
 enum class YmccFamily {Unknown,AsusRogAlly,AsusRogAllyX,AsusRogAllyClassic,AsusRogAllyXClassic};
 struct {YmccFamily family=YmccFamily::Unknown;std::string deviceClass;} g_machineIdentity;
-static HWND g_hwnd=nullptr;static bool realTimer=false,timerOn=false,writeOk=true,compatible=true;static ULONGLONG fakeNow=0;static int writes=0,checks=0;static json disk;
+static HWND g_hwnd=nullptr;static bool realTimer=false,timerOn=false,writeOk=true,compatible=true;static ULONGLONG fakeNow=0, lastWriteTick=0;static int writes=0,checks=0;static json disk;
 static ymcc::sleeppower::SharedPowerV1 publicPower;
 static bool losePowerOnSettingsLock=false;
 static bool losePowerBeforeReplace=false,losePowerAfterReplace=false;
@@ -23,11 +23,13 @@ static bool ymSettingsHasCompatibleWriteBase(const std::string&,const json&){ret
 static bool cpuUvCommitTrialDocument(const std::string& next,const json&,const std::function<bool()>& current){
  if(losePowerBeforeReplace)++publicPower.suspendSerial;
  if(!writeOk||!current())return false;
+ if(realTimer)lastWriteTick=::GetTickCount64();
  disk=json::parse(next);++writes;
  if(losePowerAfterReplace)++publicPower.suspendSerial;
  return true;
 }
-static void ipc_emit(const std::string&,const json&){}
+static json trialEvent;
+static void ipc_emit(const std::string& event,const json& value){if(event=="cpu.undervolt.state")trialEvent=value;}
 static ULONGLONG testNow(){return realTimer?::GetTickCount64():fakeNow;}
 static UINT_PTR testSetTimer(HWND h,UINT_PTR id,UINT ms,TIMERPROC proc){timerOn=true;return realTimer?::SetTimer(h,id,ms,proc):id;}
 static BOOL testKillTimer(HWND h,UINT_PTR id){timerOn=false;return realTimer?::KillTimer(h,id):TRUE;}
@@ -42,7 +44,7 @@ static void check(const char* name,bool pass){++checks;std::cout<<name<<"="<<(pa
 static json pref(int value=-5,bool enabled=true){return {{"schema",1},{"enabled",enabled},{"value",value},{"vendor","amd"},{"unit","co_step"},{"identity",{{"vendor","amd"},{"family","fixture"}}}};}
 static json request(const json& p,unsigned long long token){return {{"token",token},{"preference",p},{"receipt",{{"accepted",true},{"vendor","amd"},{"unit","co_step"},{"requested",{{"value",p["enabled"].get<bool>()?p["value"].get<int>():0}}}}}};}
 static void reset(){cpuUvTrialStop("reset");g_cpuUvTrial=CpuUvTrialState{};fakeNow=0;writes=0;writeOk=true;compatible=true;losePowerOnSettingsLock=false;losePowerBeforeReplace=false;losePowerAfterReplace=false;publicPower={};publicPower.generation=1;publicPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;g_machineIdentity.family=YmccFamily::Unknown;disk={{"schemaVersion",1},{"cpu",{{"otherSetting",44}}},{"input",{{"unchanged",true}}}};}
-static json beginArgs(){return {{"powerScope",{publicPower.generation,publicPower.suspendSerial,publicPower.observedNotificationSequence}}};}
+static json beginArgs(){return {{"powerScope",{publicPower.generation,publicPower.suspendSerial,publicPower.observedNotificationSequence}},{"powerPublicationRevision",publicPower.publicationRevision}};}
 static json submitBegin(const json& args){return cpuUvTrialBegin(args);}
 static json cpuUvTrialBegin(){return submitBegin(beginArgs());}
 static void arm(const json& p){auto b=cpuUvTrialBegin();check("arm-accepted",cpuUvTrialArm(request(p,b["token"]))["pending"]==true);}
@@ -50,13 +52,18 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){if(m==WM_TIMER&&w=
 int main(int argc,char** argv){try{
  if(argc>1&&std::string(argv[1])=="--background"){
   realTimer=true;WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"YMCCUvIsolatedTimer";RegisterClassW(&wc);g_hwnd=CreateWindowW(wc.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,wc.hInstance,nullptr);
-  reset();arm(pref());const auto start=::GetTickCount64();bool earlyWrite=false;
-  while(::GetTickCount64()-start<34000&&writes==0){MsgWaitForMultipleObjects(0,nullptr,FALSE,100,QS_ALLINPUT);MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}if(writes&&::GetTickCount64()-start<30000)earlyWrite=true;}
-  check("hidden-native-window-saves-after-30s-without-renderer",writes==1&&!earlyWrite&&!g_cpuUvTrial.pending);check("native-timer-retired-after-save",!timerOn);DestroyWindow(g_hwnd);return 0;
+  reset();arm(pref());const auto start=g_cpuUvTrial.started;
+  while(::GetTickCount64()-start<34000&&writes==0){MsgWaitForMultipleObjects(0,nullptr,FALSE,100,QS_ALLINPUT);MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}}
+  check("hidden-native-window-saves-after-30s-without-renderer",writes==1&&lastWriteTick>=start&&lastWriteTick-start>=30000&&!g_cpuUvTrial.pending);check("native-timer-retired-after-save",!timerOn);DestroyWindow(g_hwnd);return 0;
  }
  reset();arm(pref());fakeNow=29999;cpuUvTrialTick();check("no-early-persistence",writes==0&&g_cpuUvTrial.pending);disk["cpu"]["otherSetting"]=33;fakeNow=30000;cpuUvTrialTick();check("one-save-at-30s",writes==1&&g_cpuUvTrial.stage=="saved");check("unrelated-concurrent-data-preserved",disk["cpu"]["otherSetting"]==33&&disk["input"]["unchanged"]==true);cpuUvTrialTick();check("no-duplicate-save",writes==1);
  for(const auto reason:{"exit","interrupted","suspended"}){reset();arm(pref());fakeNow=29000;cpuUvTrialStop(reason);fakeNow=40000;cpuUvTrialTick();check(reason,writes==0&&!timerOn);}
  reset();auto first=cpuUvTrialBegin(),second=cpuUvTrialBegin();check("old-result-cannot-arm-new-trial",cpuUvTrialArm(request(pref(),first["token"]))["ok"]==false);check("new-token-still-works",cpuUvTrialArm(request(pref(),second["token"]))["pending"]==true);
+ reset();const auto stalePublication=beginArgs();++publicPower.publicationRevision;arm(pref(-8));
+ const auto currentTrial=cpuUvTrialSnapshot();
+ check("same-scope-stale-begin-keeps-current-trial",submitBegin(stalePublication)["ok"]==false&&cpuUvTrialSnapshot()==currentTrial&&timerOn);
+ reset();const auto oldApplying=cpuUvTrialBegin();++publicPower.publicationRevision;
+ check("same-scope-stale-applying-cannot-arm",cpuUvTrialArm(request(pref(),oldApplying["token"]))["ok"]==false&&!timerOn);
  reset();const auto staleBegin=beginArgs();++publicPower.suspendSerial;arm(pref(-8));
  const auto freshTrial=cpuUvTrialSnapshot();const auto staleResult=submitBegin(staleBegin);
  check("late-begin-cannot-replace-current-trial",staleResult["ok"]==false&&cpuUvTrialSnapshot()==freshTrial&&timerOn);
@@ -88,5 +95,11 @@ int main(int argc,char** argv){try{
  for(const auto family:{YmccFamily::AsusRogAlly,YmccFamily::AsusRogAllyX,YmccFamily::AsusRogAllyClassic,YmccFamily::AsusRogAllyXClassic}){reset();g_machineIdentity.family=family;auto b=cpuUvTrialBegin();check("rog-family-rejected",cpuUvTrialArm(request(pref(),b["token"]))["ok"]==false&&!timerOn);}
  reset();check("unsigned-overflow-preference-rejected",!cpuUvPreferenceValid(json{{"schema",1},{"enabled",true},{"value",18446744073709551615ull},{"vendor","amd"},{"unit","co_step"},{"identity",json::object()}}));auto b=cpuUvTrialBegin();check("positive-voltage-rejected",cpuUvTrialArm(request(pref(1),b["token"]))["ok"]==false);auto bad=request(pref(),b["token"]);bad["receipt"]["requested"]["value"]=-8;check("mismatched-receipt-rejected",cpuUvTrialArm(bad)["ok"]==false);bad=request(pref(),b["token"]);bad["receipt"]["accepted"]=false;check("unaccepted-write-not-saved",cpuUvTrialArm(bad)["ok"]==false);
  reset();arm(pref(-5,false));fakeNow=30000;cpuUvTrialTick();check("disabled-state-remembers-offset-after-zero-write",disk["cpu"]["undervolt"]["enabled"]==false&&disk["cpu"]["undervolt"]["value"]==-5);
+ reset();publicPower.suspendSerial=8;publicPower.observedNotificationSequence=13;
+ trialEvent=nullptr;arm(pref());
+ check("trial-event-carries-producing-scope",trialEvent["powerScope"]==json::array({1,8,13})&&trialEvent["pending"]==true);
+ ++publicPower.suspendSerial;publicPower.flags=ymcc::sleeppower::kKnown;
+ trialEvent=nullptr;cpuUvTrialTick();
+ check("closed-scope-retires-trial-without-emitting",trialEvent.is_null()&&!timerOn&&!g_cpuUvTrial.pending&&writes==0);
  std::cout<<"checks="<<checks<<std::endl;return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<std::endl;return 1;}}

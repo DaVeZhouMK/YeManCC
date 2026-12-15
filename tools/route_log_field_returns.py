@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import stat
 import sys
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
@@ -16,7 +16,7 @@ if __name__ == '__main__':
 
 from check_log_field_inputs import (EXPORT_MANIFEST_NAME, MANIFEST_LIMIT, NATIVE_BUILD_MARKER, RUNNING_NATIVE_AVAILABILITY, SHA256,
                                     ZIP_READ_ERRORS, _reader_manifest_export_operation, log_identity, package_identity, packaged_marker_reference,
-                                    read_native_digest, running_native_observation)
+                                    read_native_digest, running_native_observation, unreadable_archive_byte_evidence)
 from measure_log_zip_delta import VerifiedZipChanged, verified_zip_stream
 
 
@@ -50,7 +50,14 @@ def classify_manifest(path, *, marker_targets=None):
                 stream = stack.enter_context(path.open('rb'))
             else:
                 stream, digest = stack.enter_context(verified_zip_stream(path))
-            archive = stack.enter_context(ZipFile(stream))
+            try:
+                archive = stack.enter_context(ZipFile(stream))
+            except BadZipFile:
+                if marker_targets is not None:
+                    evidence = unreadable_archive_byte_evidence(stream)
+                    if evidence is not None:
+                        return dict(state='unreadable', zipSha256=digest, archiveByteEvidenceV1=evidence)
+                return dict(state='unreadable')
             entries = archive.infolist()
             matches = [item for item in entries if item.filename == EXPORT_MANIFEST_NAME]
             if not matches:
@@ -83,14 +90,17 @@ def classify_manifest(path, *, marker_targets=None):
         return dict(state='unreadable')
 
 
-def route_field_returns(root, targets, *, check_running_marker=False, scan_running_only=False):
+def route_field_returns(root, targets, *, package_targets=(), check_running_marker=False, scan_running_only=False):
     if scan_running_only and not check_running_marker:
         raise ValueError('running-only scan requires running-marker verification of delivery packages')
     delivery, markers_by_native, marker_targets = {}, {}, {}
-    for label, directory in targets:
+    references = [(label, directory / 'YeManCC.zip', directory / 'DELIVERY-VERIFIED.json')
+                  for label, directory in targets]
+    references.extend(package_targets)
+    for label, package, receipt_path in references:
         if label in delivery:
             raise ValueError(f'duplicate delivery label: {label}')
-        receipt = json.loads((directory / 'DELIVERY-VERIFIED.json').read_bytes())
+        receipt = json.loads(receipt_path.read_bytes())
         if not isinstance(receipt, dict):
             raise ValueError(f'delivery receipt must be an object: {label}')
         build_id = receipt.get('nativeBuildId') if check_running_marker else None
@@ -98,12 +108,12 @@ def route_field_returns(root, targets, *, check_running_marker=False, scan_runni
             raise ValueError(f'invalid delivery nativeBuildId: {label}')
         marker = NATIVE_BUILD_MARKER + build_id.lower() if build_id else None
         wanted = {marker: False} if marker is not None else None
-        package_sha, native = package_identity(directory / 'YeManCC.zip', receipt, native_markers=wanted)
+        package_sha, native = package_identity(package, receipt, native_markers=wanted)
         delivery[label] = dict(packageSha256=package_sha, expectedNativeSha256=native)
         if marker is not None and not wanted[marker]:
             raise ValueError(f'delivery EXE lacks expected embedded Native marker: {label}')
         if scan_running_only and 'nativeBuildId' not in receipt:
-            reference = packaged_marker_reference(directory / 'YeManCC.zip', receipt, (package_sha, native))
+            reference = packaged_marker_reference(package, receipt, (package_sha, native))
             marker = reference.get('marker')
             delivery[label]['packagedMarkerReferenceV1'] = reference
         if marker is not None:
@@ -166,6 +176,12 @@ def route_field_returns(root, targets, *, check_running_marker=False, scan_runni
                                 identity.get('zipSha256') == first.get('markerScannedZipSha256'))
                 if same_archive and identity.get('manifestSha256') == first['manifestSha256']:
                     row.update(state='target-reported', matchingDeliveries=labels, fieldIdentity=identity)
+                    if candidate := row.get('runtimeOnlyCandidateV1'):
+                        row['state'] = 'registered-disk-runtime-conflict'
+                        row['routingConflictV1'] = dict(zipSha256=candidate['zipSha256'],
+                            diskDeliveryLabels=labels, runtimeDeliveryLabels=candidate['deliveryLabels'],
+                            nextCheck='reconcile-export-writer-and-disk-build-before-field-review',
+                            highFrequency='keep-off', fieldAdmissionProven=False)
                 else:
                     row.update(state='match-not-repeatable', initiallyMatchedDeliveries=labels, fieldIdentity=identity)
             elif native is not None:
@@ -197,7 +213,12 @@ def route_field_returns(root, targets, *, check_running_marker=False, scan_runni
                       'operator label, window, or loaded-build proof.')
     if scan_running_only:
         runtime_queue = {label: {} for label in delivery}
+        conflicts = {}
         for row in results:
+            if conflict := row.get('routingConflictV1'):
+                entry = conflicts.setdefault(conflict['zipSha256'], dict(conflict, paths=[]))
+                entry['paths'].append(row['path'])
+                continue
             candidate = row.get('runtimeOnlyCandidateV1')
             if candidate is None or row['state'] == 'match-not-repeatable':
                 continue
@@ -214,6 +235,7 @@ def route_field_returns(root, targets, *, check_running_marker=False, scan_runni
                                             if 'runningMarkerScanV1' in row)),
             deliveryQueue=[dict(delivery=label, distinctArchives=list(entries.values()))
                            for label, entries in runtime_queue.items()])
+        result['registeredDiskRuntimeConflictsV1'] = list(conflicts.values())
         result['scope'] = ('ZIP routing only; missing or unreadable manifest leaves identity unknown. '
                            'Runtime-marker scans pin complete archives before and after inspection. '
                            'Runtime-only candidates are reported separately; no field admission, '
@@ -224,14 +246,20 @@ def route_field_returns(root, targets, *, check_running_marker=False, scan_runni
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--inbox', type=Path, required=True)
-    cli.add_argument('--delivery', nargs=2, metavar=('LABEL', 'DIRECTORY'), action='append', required=True)
+    cli.add_argument('--delivery', nargs=2, metavar=('LABEL', 'DIRECTORY'), action='append', default=[])
+    cli.add_argument('--package-reference', nargs=3, metavar=('LABEL', 'PACKAGE', 'RECEIPT'), action='append', default=[],
+                     help='Route against an on-disk package with a separate identity receipt.')
     cli.add_argument('--check-running-marker', action='store_true',
                      help='Correlate the running Native marker for receipts that declare nativeBuildId.')
     cli.add_argument('--scan-running-only', action='store_true',
                      help='With --check-running-marker, separately route compiled-marker hits without matching disk identity.')
     args = cli.parse_args()
+    if not (args.delivery or args.package_reference):
+        cli.error('provide --delivery or --package-reference')
     try:
         result = route_field_returns(args.inbox.absolute(), [(label, Path(path)) for label, path in args.delivery],
+                                     package_targets=[(label, Path(package), Path(receipt))
+                                                      for label, package, receipt in args.package_reference],
                                      check_running_marker=args.check_running_marker,
                                      scan_running_only=args.scan_running_only)
     except (ValueError, *ZIP_READ_ERRORS) as error:

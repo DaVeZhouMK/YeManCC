@@ -69,9 +69,10 @@ struct CreateProof {
     Fingerprint fingerprint;
     std::string ownerToken,boot;
     std::uint64_t sequence=0;
+    bool recoveredRetiredOwner=false;
     bool operator==(const CreateProof&) const=default;
 };
-enum class ReturnRoute { Untracked, Blocked, Observe, MayRemove, VerifyAccepted };
+enum class ReturnRoute { Untracked, Blocked, Observe, MayRemove, VerifyAccepted, RecoverRetiredOwner };
 struct ReturnCheck {
     ReturnRoute route=ReturnRoute::Untracked;
     std::vector<std::string> ids;
@@ -194,7 +195,7 @@ inline bool validOwnerToken(std::string_view token) noexcept {
     });
 }
 inline bool valid(const CreateProof& proof) {
-    return proof.sequence&&validOwnerToken(proof.ownerToken)&&detail::psBootIdentity(proof.boot)&&complete(proof.fingerprint);
+    return (proof.recoveredRetiredOwner ? proof.sequence==0 : proof.sequence!=0)&&validOwnerToken(proof.ownerToken)&&detail::psBootIdentity(proof.boot)&&complete(proof.fingerprint);
 }
 inline bool targetGroup(const Obligation& group) {
     return group.targetMayExist&&group.paths.empty()&&!group.acceptedPsPin&&group.origin.physicalRoot.empty()&&
@@ -263,6 +264,7 @@ inline bool encode(const Record&r,std::string&out,std::string*error=nullptr,Reco
                 groups.back()["eliteCreateProof"]={{"ownerToken",p.ownerToken},{"boot",p.boot},{"sequence",p.sequence},
                     {"root",f.endpoint.root},{"token",f.endpoint.token},{"index",f.endpoint.index},{"child",f.child},
                     {"rootTime",times(f.rootTime)},{"childTime",times(f.childTime)}};
+                if(p.recoveredRetiredOwner)groups.back()["eliteCreateProof"]["source"]="retired-sdk-owner";
             }
         }J envelope={{"schemaVersion",r.schema},{"machineBinding",r.machineBinding},{"revision",r.revision},{"obligations",groups}};
         if(!r.psReclaimBoot.empty())envelope["psReclaimBoot"]=r.psReclaimBoot;
@@ -323,17 +325,24 @@ inline bool decode(std::string_view bytes,Record&out,std::string*error=nullptr,R
                 g.acceptedPsPin=std::move(pin);}
             if(v.contains("eliteCreateProof")){
                 const auto& p=v.at("eliteCreateProof");
-                if(!detail::keys(p,{"ownerToken","boot","sequence","root","token","index","child","rootTime","childTime"}))
+                const bool recovered=p.contains("source");
+                if(recovered ? (!detail::keys(p,{"ownerToken","boot","sequence","root","token","index","child","rootTime","childTime","source"})||
+                                p.at("source")!="retired-sdk-owner") :
+                               !detail::keys(p,{"ownerToken","boot","sequence","root","token","index","child","rootTime","childTime"}))
                     return detail::fail(error,"elite-witness-shape-invalid");
                 for(const auto key:{"ownerToken","boot","root","token","child"})if(!p.at(key).is_string())
                     return detail::fail(error,"elite-witness-type-invalid");
                 const auto& index=p.at("index");
                 eliteWitness::CreateProof proof;
+                proof.recoveredRetiredOwner=recovered;
                 constexpr auto max=(std::numeric_limits<std::uint64_t>::max)();
                 const auto times=[&](const J& j,eliteWitness::DeviceTimes& t){return detail::keys(j,{"firstInstall","lastInstall","lastArrival"})&&
                     detail::uintValue(j.at("firstInstall"),max,t.firstInstall)&&detail::uintValue(j.at("lastInstall"),max,t.lastInstall)&&
                     detail::uintValue(j.at("lastArrival"),max,t.lastArrival);};
-                if(!index.is_number_unsigned()||index.get<std::uint64_t>()>0x7fff'ffff||!detail::uintValue(p.at("sequence"),max,proof.sequence)||
+                const auto& sequence=p.at("sequence");
+                const bool sequenceValid=recovered ? (sequence.is_number_unsigned() && sequence.get<std::uint64_t>()==0) :
+                                                     detail::uintValue(sequence,max,proof.sequence);
+                if(!index.is_number_unsigned()||index.get<std::uint64_t>()>0x7fff'ffff||!sequenceValid||
                    !times(p.at("rootTime"),proof.fingerprint.rootTime)||!times(p.at("childTime"),proof.fingerprint.childTime))
                     return detail::fail(error,"elite-witness-numeric-invalid");
                 proof.ownerToken=p.at("ownerToken");proof.boot=p.at("boot");

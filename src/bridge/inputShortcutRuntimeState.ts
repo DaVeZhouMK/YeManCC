@@ -1,7 +1,7 @@
 import {onBeforeUnmount,onMounted,readonly,shallowRef,watch} from 'vue';
 import {invoke,on} from './ipc';
 import {isControllerPersona,type ControllerPersona} from './controllerPersona';
-import {getSharedPowerLifecycle,isUiPowerReady,onSharedPowerLifecycle,requestSharedPowerLifecycleReconcile,type SharedPowerLifecycleSnapshot} from './powerLifecycleState';
+import {beginSharedPowerLifecycleReadback,getSharedPowerLifecycle,isUiPowerReady,onSharedPowerLifecycle,requestSharedPowerLifecycleReconcile,type SharedPowerLifecycleSnapshot} from './powerLifecycleState';
 
 export interface InputShortcutRuntimeSnapshot {
   active:boolean;persona:ControllerPersona;virtualEnabled:boolean;gyroEnabled:boolean;
@@ -22,6 +22,7 @@ function observationKey(power:SharedPowerLifecycleSnapshot|null):string|undefine
 function observeRuntime():()=>void {
   type ReadIntent={rechecked:boolean;canRetainConfirmation:boolean};
   let active=true,scope:string|undefined,failed=false,repairRequested=false;
+  let publicationRevision: number | undefined;
   let queued:ReadIntent|undefined,reading:(ReadIntent&{controller:AbortController})|undefined;
   const retire=()=>{const old=reading;queued=reading=undefined;failed=false;old?.controller.abort();};
   const refresh=(canRetainConfirmation=true)=>{
@@ -31,10 +32,16 @@ function observeRuntime():()=>void {
       if(queued!==intent)return;
       queued=undefined;
       const origin=scope;
-      if(!active||!origin||reading||observationKey(getSharedPowerLifecycle())!==origin)return;
+      const originPower=getSharedPowerLifecycle();
+      if(!active||!origin||reading||!originPower||observationKey(originPower)!==origin||
+        originPower.publicationRevision!==publicationRevision)return;
       const read=reading={...intent,controller:new AbortController()};
       failed=false;
-      const current=()=>active&&reading===read&&scope===origin&&observationKey(getSharedPowerLifecycle())===origin;
+      const current=()=>{
+        const live=getSharedPowerLifecycle();
+        return active&&reading===read&&scope===origin&&observationKey(live)===origin&&
+          live?.publicationRevision===originPower.publicationRevision;
+      };
       const finish=(value:InputShortcutRuntimeSnapshot|null)=>{
         if(!current())return;
         reading=undefined;failed=value===null;
@@ -47,15 +54,45 @@ function observeRuntime():()=>void {
         }
       };
       void invoke<unknown>('input.shortcutRuntime.get',{},{signal:read.controller.signal,timeoutMs:3000})
-        .then(value=>finish(decode(value)),()=>finish(null))
+        .then(async raw=>{
+          if(!current())return;
+          const value=decode(raw);
+          if(value?.active){
+            // Native can cross a sleep boundary before the renderer receives its notice.
+            const accept=beginSharedPowerLifecycleReadback({confirmReady:true});
+            const fact=await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle',{},
+              {signal:read.controller.signal,timeoutMs:3000});
+            if(!current())return;
+            accept(fact);
+            if(fact?.known!==true||!isUiPowerReady(fact)||
+              fact.generation!==originPower.generation||fact.suspendSerial!==originPower.suspendSerial||
+              fact.observedNotificationSequence!==originPower.observedNotificationSequence||
+              typeof fact.publicationRevision!=='number'||!Number.isSafeInteger(fact.publicationRevision)||
+              fact.publicationRevision!==originPower.publicationRevision){
+              finish(null);
+              return;
+            }
+          }
+          finish(value);
+        })
+        .catch(()=>finish(null))
         .finally(()=>{if(reading===read)reading=undefined;});
     });
   };
   const offPower=onSharedPowerLifecycle(power=>{
     const next=observationKey(power);
-    if(!active||next===scope)return;
-    scope=next;repairRequested=false;retire();state.value=null;refresh();
-  },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:power=>{
+    if(!active)return;
+    const nextPublication=next===undefined?undefined:power.publicationRevision;
+    const scopeChanged=next!==scope;
+    if(!scopeChanged&&nextPublication===publicationRevision)return;
+    scope=next;
+    publicationRevision=nextPublication;
+    if(!scopeChanged&&!queued&&!reading&&!failed)return;
+    repairRequested=false;
+    retire();
+    if(scopeChanged)state.value=null;
+    refresh();
+  },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true,onReadyRecheck:power=>{
     if(!active||!scope||observationKey(power)!==scope)return;
     const intent=reading??queued;
     if(intent){

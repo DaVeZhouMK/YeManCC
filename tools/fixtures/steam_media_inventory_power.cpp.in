@@ -9,13 +9,13 @@ namespace power=ymcc::sleeppower;
 static power::SharedPowerV1 fact;
 static power::RevocationMirrors mirrors;
 static unsigned paths=0,probes=0,checks=0;
-static bool revokeOnPath=false,revokeOnRoots=false;
+static bool revokeOnPath=false,revokeOnRoots=false,publishOnPath=false;
 static void revoke(){++fact.observedNotificationSequence;++fact.publicationRevision;mirrors.revoke();}
 static int __cdecl readSharedSystemPower(power::SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(fact))return 0;*out=fact;return 1;}
 static bool captureSharedPowerLifecycle(power::SharedPowerV1& out) noexcept{return power::capturePower(readSharedSystemPower,out);}
 static bool sharedPowerLifecycleCurrent(const power::SharedPowerV1& old) noexcept{return power::powerCurrent(readSharedSystemPower,old);}
 static auto observeSharedPowerRevocation(const power::SharedPowerV1& old) noexcept{return mirrors.observe(readSharedSystemPower,old);}
-static std::wstring U2W(const std::string& name){++paths;if(revokeOnPath){revokeOnPath=false;revoke();}return ymcc::media::wide(name);}
+static std::wstring U2W(const std::string& name){++paths;if(revokeOnPath){revokeOnPath=false;revoke();}if(publishOnPath){publishOnPath=false;++fact.publicationRevision;}return ymcc::media::wide(name);}
 static std::string W2U(std::wstring_view name){return ymcc::media::utf8(std::wstring(name));}
 static std::string decodeWindowsConfigText(const std::string& bytes){return bytes;}
 namespace ymcc::steamsession {struct Session{};}
@@ -74,6 +74,23 @@ int wmain(int argc,wchar_t** argv){try{
     auto forbidden=rootArgs(currentScope());forbidden["mask"]=3;
     bool invalid=false;try{roots(ingress("steamInformation.get",forbidden));}catch(const std::runtime_error& e){invalid=std::string_view(e.what())=="Invalid Steam information query";}
     check(invalid&&probes==2,"scoped root query grew into a Session query");
+    auto exact=dirArgs(currentScope());exact["powerPublicationRevision"]=fact.publicationRevision;
+    const auto queued=ingress("fs.readDir",exact);
+    ++fact.publicationRevision;
+    const auto beforeStale=paths;
+    check(retired([&]{directory(ingress("fs.readDir",exact));})&&paths==beforeStale,"stale directory request borrowed the current publication at ingress");
+    check(retired([&]{directory(queued);})&&paths==beforeStale,"queued exact directory request crossed a publication before its worker started");
+    auto missingScope=exact;missingScope.erase("powerScope");
+    check(retired([&]{directory(ingress("fs.readDir",missingScope));})&&paths==beforeStale,"revision-only directory request downgraded to unscoped");
+    missingScope["_nativeMediaReadPower"]={{"powerScope",currentScope()},{"powerPublicationRevision",fact.publicationRevision}};
+    check(retired([&]{directory(ingress("fs.readDir",missingScope));})&&paths==beforeStale,"missing scope accepted a caller-supplied media proof");
+    exact["powerPublicationRevision"]=fact.publicationRevision;
+    publishOnPath=true;
+    check(retired([&]{directory(ingress("fs.readDir",exact));})&&paths==beforeStale+1,"exact directory result escaped after a revision-only publication");
+    exact["powerPublicationRevision"]=fact.publicationRevision;
+    check(directory(ingress("fs.readDir",exact)).size()==1,"current exact directory request failed");
+    publishOnPath=true;
+    check(directory(ingress("fs.readDir",dirArgs(currentScope()))).size()==1,"scope-only directory request unexpectedly acquired an exact publication requirement");
     fact.flags|=power::kNotificationPending;
     check(text(ingress("fs.readTextFile",{{"path",W2U(path.wstring())}}))=="fixture","ordinary filesystem read gained a media restriction");
     check(directory(ingress("fs.readDir",{{"path",W2U(root.wstring())}})).size()==1,"ordinary directory read gained a media restriction");

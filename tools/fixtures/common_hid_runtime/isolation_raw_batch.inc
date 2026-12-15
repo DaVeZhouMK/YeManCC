@@ -4,6 +4,7 @@ using Sample=ymcc::commonhid::Sample;
 enum class YmccFamily {Other,Gpd};
 static struct {YmccFamily family=YmccFamily::Gpd;std::string_view deviceClass="HandheldCompanion.Devices.GPDWin5";} g_machineIdentity;
 static std::atomic<bool> g_inputHostMatchedSteamDeck{false};
+static std::atomic<bool> g_inputHostRequestedPersonaMatchesBound{false};
 static bool domainLogEnabled(const char*){return true;}
 namespace ymccCommonHid {
 using ::pendingIsolationReader::Epoch;
@@ -12,6 +13,7 @@ using ::pendingIsolationReader::uiRetirementPending;
 namespace isolationDirect=::pendingIsolationReader;
 static std::uint64_t sequence=0,registrationGeneration=1,registrationFloor=0,epochStarted=0;
 static Epoch cacheEpoch;
+static ymcc::sleeppower::SharedPowerV1 rawCachePower, rawReportPower;
 static HANDLE boundDevice=nullptr;
 #include "common-device.inc"
 static std::unordered_map<HANDLE,Device> devices;
@@ -42,6 +44,7 @@ static XINPUT_GAMEPAD g_prevPad{};
 static std::vector<WORD> rawBatchAdmitted;
 static unsigned rawBatchEvaluations=0;
 static bool revokeOnRawBatchEvaluation=false;
+static bool advanceNotificationOnRawBatchEvaluation=false;
 static void suspendDefaultSummon(){} // No shortcut state in this projection.
 #define GetTickCount64 fixtureTick
 #define GetMessageTime fixtureTick
@@ -56,6 +59,9 @@ namespace ymccCommonHid {
 
 static void ymccCommonHid::gamepadEval(){
     ++rawBatchEvaluations;
+    if (std::exchange(advanceNotificationOnRawBatchEvaluation,false)) {
+        ++backgroundUiPower.observedNotificationSequence;
+    }
     if(std::exchange(revokeOnRawBatchEvaluation,false))g_controllerIsolationHidPermit.store(nullptr);
     std::lock_guard lock(g_gamepadReadMx);
     CommonControllerHidRead receipt;
@@ -102,9 +108,12 @@ static void checkRawBatchRetirement(){
         v.bitSize=i==5?4:16;v.reportCount=1;v.logicalMin=i==5?1:0;v.logicalMax=i==5?8:65535;
         v.isAbsolute=true;device.values.push_back(v);
     }
-    check(ymcc::controllerhid::qualified(device.descriptor()),"Raw test descriptor satisfies the production decoder");
+    device.reportLayout=ymcc::controllerhid::PreparedLayout::prepare(device.descriptor());
+    check(device.reportLayout.profile()!=ymcc::controllerhid::Profile::Unknown,"Raw test descriptor satisfies the production decoder");
     raw::boundDevice=reinterpret_cast<HANDLE>(std::uintptr_t{7});
-    raw::cacheEpoch=slot;raw::devices.emplace(raw::boundDevice,std::move(device));
+    raw::cacheEpoch=slot;
+    raw::rawCachePower=g_inputCaptureGamepadSnapshot.sharedPower;
+    raw::devices.emplace(raw::boundDevice,std::move(device));
     fse=true;g_gameOverlay.shown=true;
 
     tick();check(capture({true,false}) && rawBatchEvaluations==2 &&
@@ -136,4 +145,18 @@ static void checkRawBatchRetirement(){
         "a separate fresh Raw packet can deliver both edges without extra I/O or a cooldown");
     hw::complete(false,false,0);tick();raw::gamepadEval();
     hw::assertReturned(reader.port());
+
+    // A same-generation public notification can arrive inside an evaluator
+    // without any port retirement or dispatch-generation change.
+    const auto evaluationsBeforeNotification=rawBatchEvaluations;
+    const auto sequenceBeforeNotification=raw::sequence;
+    rawBatchAdmitted.clear();
+    advanceNotificationOnRawBatchEvaluation=true;
+    tick();
+    check(capture({false,true}),"common lane claims a batch interrupted by a shared notification");
+    check(rawBatchEvaluations==evaluationsBeforeNotification+1 && raw::sequence==sequenceBeforeNotification+1,
+        "same-generation notification drops the unprocessed Raw suffix");
+    check(!raw::lane.hasSample() && std::all_of(rawBatchAdmitted.begin(),rawBatchAdmitted.end(),
+        [](WORD buttons){return buttons==0;}),
+        "interrupted Raw input cannot publish a new DOWN");
 }

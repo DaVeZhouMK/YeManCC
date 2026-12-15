@@ -307,7 +307,58 @@ class OptiScalerTests(unittest.TestCase):
             self.assertEqual(plan["amd_fidelityfx_upscaler_dx12.dll"]["src"], str(self.base / self.extra.name))
             for name in ("libxell.dll", "fakenvapi.dll", "libxess_fg.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
                 self.assertIn(name, plan)
-            self.assertIn("plugins\\OptiPatcher.asi", plan)
+            self.assertNotIn("plugins\\OptiPatcher.asi", plan)
+
+    def test_sdk_int8_exact_package_is_only_selected_for_fsr_dx12(self):
+        stable = package(self.cache, "0.9.5")
+        names = ctl.OPTI_SDK_INT8_FILES
+        folder = self.cache / "Extras" / ctl.OPTI_SDK_INT8
+        tested_pins = {}
+        for name in names:
+            source = stable / name
+            contents = source.read_bytes() if source.is_file() else dll(self.root / name).read_bytes()
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(contents)
+            tested_pins[name] = hashlib.sha256(contents).hexdigest()
+        with patch.object(ctl, "OPTI_SDK_INT8_FILES", tested_pins):
+            cfg = self.cfg()
+            fsr = ctl._opti_target_components(cfg, "fsr", {"api": "dx12"}, None)
+            self.assertEqual(fsr["fsr_sdk_extras"], ctl.OPTI_SDK_INT8)
+            plan = {p["rel"]: p["src"] for p in ctl._optiscaler_plan(str(self.game), fsr, "fsr")}
+            self.assertEqual(plan[ctl.OPTI_FSR_412_DX12_SR], str(folder / ctl.OPTI_FSR_412_DX12_SR))
+            self.assertNotIn("amd_fidelityfx_loader_dx12.dll", plan)
+            self.assertNotIn("amdxc64.dll", plan)
+            for backend, api in (("xess", "dx12"), ("fsr", "vulkan"), ("fsr", "unknown")):
+                fallback = ctl._opti_target_components(cfg, backend, {"api": api}, None)
+                self.assertNotIn("fsr_sdk_extras", fallback)
+            (folder / "amd_fidelityfx_denoiser_dx12.dll").unlink()
+            self.assertNotIn("fsr_sdk_extras", ctl._opti_target_components(cfg, "fsr", {"api": "dx12"}, None))
+
+    def test_patcher_auto_matches_card_and_validates_current_asset(self):
+        client = self.root / "Client"
+        client.mkdir()
+        exe = str(self.game / "game.exe")
+        patcher = dll(self.cache / "OptiPatcher/rolling/OptiPatcher.asi")
+        def write(name, value):
+            (client / name).write_text(json.dumps(value), encoding="utf-8")
+        write("games.json", [{"Name": "Fixture Game", "ExecutablePath": exe}])
+        write("optipatcher_cache.json", {"Releases": [{"Version": "rolling", "IsLatest": True}]})
+        manifest = {"Entries": [{"GameName": "Fixture Game", "OptiPatcherSupported": True}]}
+        write("compatibility_list_cache.json", manifest)
+        cfg = self.cfg()
+        with patch.object(ctl, "OPTI_PATCHER_PINS", {"rolling": hashlib.sha256(patcher.read_bytes()).hexdigest()}):
+            self.assertEqual(ctl._opti_target_patcher(cfg, exe), (str(patcher.parent), "rolling"))
+            self.assertEqual(ctl._opti_target_patcher(cfg, str(self.game / "other.exe")), (None, None))
+            manifest["Entries"][0]["OptiPatcherSupported"] = False
+            write("compatibility_list_cache.json", manifest)
+            self.assertEqual(ctl._opti_target_patcher(cfg, exe), (None, None))
+            write("config.json", {"DefaultOptiPatcherVersion": "rolling"})
+            self.assertEqual(ctl._opti_target_patcher(cfg, None), (str(patcher.parent), "rolling"))
+            write("config.json", {"DefaultOptiPatcherVersion": "none"})
+            self.assertEqual(ctl._opti_target_patcher(cfg, exe), (None, None))
+            write("config.json", {"DefaultOptiPatcherVersion": "rolling"})
+            dll(patcher, b"different-rolling-asset")
+            self.assertEqual(ctl._opti_target_patcher(cfg, exe), (None, None))
 
     def test_stable_095_uses_its_bundled_fsr_even_with_old_extras(self):
         stable = package(self.cache, "0.9.5")
@@ -851,15 +902,42 @@ raise SystemExit(optiscaler_cmd(["install", "unused", "--ymcc-power-event=" + sy
         self.assertEqual(template["FSR"]["FGIndex"], "1")
 
     def test_nukem_pairing_and_optipatcher_spoofing(self):
+        cfg = self.cfg()
+        cfg["src_patch"] = str(self.cache / "OptiPatcher/0.41")
         for backend in ("fsr", "xess"):
-            template, _ = ctl._optiscaler_template(backend, {"native_fg_input": "nukems"}, self.cfg())
+            template, _ = ctl._optiscaler_template(backend, {"native_fg_input": "nukems"}, cfg)
             self.assertEqual(template["FrameGen"], {"Enabled": "true", "FGInput": "nukems", "FGOutput": "nukems"})
             self.assertEqual(template["Spoofing"]["Dxgi"], "true")
             self.assertEqual(template["Spoofing"]["StreamlineSpoofing"], "true")
-        cfg = self.cfg()
         cfg["src_patch"] = None
         template, _ = ctl._optiscaler_template("fsr", {"native_fg_input": "nukems"}, cfg)
         self.assertEqual(template["Spoofing"]["Dxgi"], "auto")
+
+    def test_current_patcher_install_restore_preserves_other_plugin_and_default_fg(self):
+        client = self.root / "Client"
+        client.mkdir()
+        (client / "config.json").write_text('{"DefaultOptiPatcherVersion":"rolling"}', encoding="utf-8")
+        patcher = dll(self.cache / "OptiPatcher/rolling/OptiPatcher.asi", b"pinned patcher")
+        digest = hashlib.sha256(patcher.read_bytes()).hexdigest()
+        dll(self.game / "plugins/OtherMod.asi", b"third party")
+        original = self.snapshot()
+        with patch.object(ctl, "OPTI_PATCHER_PINS", {"rolling": digest}):
+            for backend, output in (("fsr", "fsrfg"), ("xess", "xefg")):
+                cfg = self.cfg()
+                analysis = dict(ctl._optiscaler_analyze(str(self.game), cfg), api="dx12")
+                with patch.object(ctl, "_optiscaler_analyze", return_value=analysis):
+                    result = ctl._optiscaler_install(str(self.game), cfg, False, backend)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["components"]["patcher"], "rolling")
+                self.assertEqual((self.game / "plugins/OptiPatcher.asi").read_bytes(), patcher.read_bytes())
+                ini = self.read_ini()
+                self.assertTrue(ini.getboolean("Plugins", "LoadAsiPlugins"))
+                self.assertTrue(ini.getboolean("FrameGen", "Enabled"))
+                self.assertEqual(ini["FrameGen"]["FGOutput"], output)
+                self.assertEqual(ini["XeFG"]["InterpolationCount"], "1")
+                result = ctl._optiscaler_uninstall(str(self.game), cfg, False)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(self.snapshot(), original)
 
     def test_same_hash_untracked_runtime_is_never_deleted(self):
         (self.game / "amd_fidelityfx_upscaler_dx12.dll").write_bytes(self.extra.read_bytes())

@@ -1,5 +1,6 @@
 #pragma once
 #include "sleep_steam_input_context.h"
+#include <algorithm>
 namespace ymcc::sleepsteam {
 // Device enumeration and Steam's focus cache settle independently of power Ready.
 // A stable native context is still NOT proof the game consumed controller input.
@@ -29,12 +30,21 @@ inline Json continueVerdict(const Json& steam,const Json& association) {
 inline std::string settleReason(const Json& report) {
     if(!flag(report.value("game",Json::object()),"identityMatches"))return "original-game-identity-unavailable";
     if(!flag(report.value("suspendCapture",Json::object()),"available"))return "steam-original-target-not-captured-at-suspend";
-    if(report.contains("steamSessionState")&&!flag(report["steamSessionState"],"ready"))return report["steamSessionState"].value("reason",std::string("steam-session-not-ready"));
+    if(const auto session=report.find("steamSessionState");session!=report.end()&&!flag(*session,"ready")){
+        // An empty settling reason means success. A missing diagnostic cannot
+        // turn an explicit session refusal into a stable sample.
+        const auto reason=session->find("reason");
+        if(reason!=session->end()&&reason->is_string()&&!reason->get_ref<const std::string&>().empty())
+            return reason->get<std::string>();
+        return "steam-session-not-ready";
+    }
     if(flag(report.value("gamePause",Json::object()),"paused"))return "steam-original-game-paused";
     if(!flag(report.value("steamRecovery",Json::object()),"associationVerified"))return "steam-original-game-association-not-current";
     const auto steam=report.value("steam",Json::object()),context=steam.value("inputContext",Json::object());
     const auto controllers=context.find("controllers");
-    if(!flag(context,"controllerListValid")||controllers==context.end()||!controllers->is_array()||controllers->empty())return "steam-controller-reconnect-not-observed";
+    if(!flag(context,"controllerListValid")||controllers==context.end()||!controllers->is_array())return "steam-controller-not-observed";
+    if(controllers->empty())return "steam-controller-reconnect-not-observed";
+    if(!controllerRowsExact(*controllers))return "steam-controller-list-not-exact";
     const auto focus=context.value("focus",Json::object());
     if(!focus.contains("overlayAppid")||!focus["overlayAppid"].is_number_integer()||focus["overlayAppid"]!=Json(0))return "steam-overlay-focus-active-or-unknown";
     const auto interactionBlock=inputInteractionBlock(context,static_cast<std::uint32_t>(number(report.value("tracker",Json::object()),"appid")));
@@ -55,12 +65,20 @@ struct SettleWindow {
     bool observe(const Json& report,std::uint64_t elapsed) {
         ++samples;reason=settleReason(report);
         const auto context=report.value("steam",Json::object()).value("inputContext",Json::object());
-        const Json next={{"game",report.value("game",Json::object())},{"client",clientBindingStamp(report.value("steamClient",Json::object()))},
-            {"controllers",context.value("controllers",Json())},{"configs",context.value("configQueries",Json())},
-            {"focus",context.value("focus",Json::object())},{"continue",report.value("continueRecovery",Json::object())}};
+        auto controllers=context.value("controllers",Json());
+        auto configs=context.value("configQueries",Json());
         const bool good=reason.empty();
+        // Compare observation contents independent of enumeration order.
+        // Sort only the copies used for settling, keeping every row and field.
+        if(good) {
+            std::sort(controllers.begin(),controllers.end());
+            if(configs.is_array())std::sort(configs.begin(),configs.end());
+        }
+        Json next={{"game",report.value("game",Json::object())},{"client",clientBindingStamp(report.value("steamClient",Json::object()))},
+            {"controllers",std::move(controllers)},{"configs",std::move(configs)},
+            {"focus",context.value("focus",Json::object())},{"continue",report.value("continueRecovery",Json::object())}};
         if(!good||!ready||next!=stamp||elapsed<lastElapsed)stableSince=elapsed;
-        stamp=next;ready=good;lastElapsed=elapsed;
+        stamp=std::move(next);ready=good;lastElapsed=elapsed;
         return good&&samples>=3&&elapsed>=kWakeObserveMinimumMs&&elapsed>=stableSince&&elapsed-stableSince>=kWakeStableMs;
     }
     Json summary() const {return {{"minimumObserveMs",kWakeObserveMinimumMs},{"maxObserveMs",kWakeObserveLimitMs},

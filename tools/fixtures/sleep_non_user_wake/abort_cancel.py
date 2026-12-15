@@ -39,18 +39,65 @@ def run(c):
                'ready-wake':[('lifetime',e) for e in ['entry-current','entry-stale','entry-missing','entry-future','query-current','query-stale','exit']+(['display-idle'] if 'g_sgCancellationReady.allowsCurrent(' in source else [])],
                'kernel-wake-redelivery':[('kernel-wake-redelivery',e) for e in ['failed507','success507','new-generation','new-suspend','older-suspend','manual-before-late-suspend','manual-after-late-suspend','manual-drain-during-suspend','late-manual-before-current-exit','late-manual-after-current-exit','late-manual-replaced-entry','continue-to-s4','coalesce507','manual507','manual507-delayed','exit','failed506','success506','replace506','retired506','generation506','exit506','cross107failed','cross107posted','cross507failed','posted107-after507','posted107-before507']],
                'kernel-wake-readback':[('kernel-wake-readback',e) for e in ['only507','only107','live-first','readback-first','equal-live-s4','equal-recovered-s4','equal-recovered-s4-first','continuing-equal','continuing-newer','query-permutation','new506-before','new506-queued','new-generation','new-suspend','exit']]}
+        exact['kernel-wake-readback'].extend(('kernel-wake-readback',e) for e in [
+            'tie-owner-generation','tie-owner-source','tie-owner-boundary','tie-owner-expired',
+            'tie-owner-wrong-target','tie-owner-duplicate','tie-owner-new-entry'])
         exact['kernel-wake-redelivery'].extend(('kernel-wake-redelivery',e) for e in [
             'handoff-equal-posted','handoff-equal-failed','handoff-equal-superseded','handoff-older-failed','ordinary-equal-failed'])
         exact['kernel-wake-probe']=[('kernel-wake-probe',e) for e in ['live-after-empty','replay-after-empty','early-hint','new506','new-suspend','empty-followup-budget','hint-during-found','hint-during-empty','hint-during-superseded','new-cycle-hint','new-cycle-hint-expired','timeout-then-hint','hint-during-timeout','denied-then-hint','timeout-followup-budget','duplicate-then-s4','hint-during-duplicate','s3-evidence-then-s4','pool-refused-primary','pool-refused-followup']]
         if selected not in exact:raise RuntimeError('unknown cancellation selection')
+        exact['kernel-wake-probe'].extend(('kernel-wake-probe','resume-late-506-pool-'+v)
+                                          for v in ('once','twice','expired','new-suspend',
+                                                    'auto-once','auto-expired','auto-empty-once','auto-empty-expired',
+                                                    'owner-once','owner-expired','auto-owner-once','auto-empty-owner-once'))
         exact['kernel-wake-probe'].extend(('kernel-wake-probe',e) for e in [
             'hint-before-worker','queued-primary-expired-fresh-hint','queued-primary-expired-stale-hint',
             'queued-primary-expired-revoked-hint','active-primary-expired-fresh-hint','active-primary-expired-stale-hint',
             'active-primary-expired-revoked-hint','active-primary-expired-denied',
-            'classic-completion-scope-retired','classic-completion-scope-retired-queued','classic-completion-scope-current'])
+            'classic-completion-scope-retired','classic-completion-scope-retired-queued','classic-completion-scope-current',
+            'classic-completion-active-current','classic-completion-active-retired',
+            'classic-completion-active-prior','classic-completion-active-successor',
+            'journal-107-recovered-newer','journal-107-recovered-equal','journal-107-recovered-before-entry',
+            'journal-107-live-newer','journal-107-live-equal','journal-107-live-before-entry'])
         exact['kernel-wake-probe'].extend(('kernel-wake-probe',e) for e in [
             'held-display-found','held-display-empty','held-display-expired','held-display-superseded',
-            'held-display-entry-replaced','held-display-ignored','held-display-worker-start-expired'])
+            'held-display-entry-replaced','held-display-ignored','held-display-worker-start-expired',
+            'held-display-prior-watermark-before-release','held-display-prior-watermark-after-release',
+            'held-display-prior-watermark-stale-message','held-display-prior-watermark-newer-entry',
+            'held-display-prior-watermark-after-relight','held-display-prior-watermark-ignored',
+            'held-display-prior-watermark-duplicate-expired','held-display-prior-watermark-duplicate-before-message',
+            'held-display-prior-watermark-replaced-before-message',
+            'held-display-late-first-entry','held-display-late-first-after-relight','held-display-late-first-before-suspend',
+            'held-display-late-first-missing','held-display-after-release-found','held-display-after-release-expired',
+            'held-display-after-release-queued-resume','held-display-after-release-queued-resume-expired',
+            'held-display-after-release-queued-resume-ignored','held-display-after-release-queued-resume-after-relight',
+            'held-display-after-release-queued-resume-new-suspend',
+            'held-display-after-release-generation','held-display-after-release-serial','held-display-after-release-new-suspend',
+            'held-display-after-release-after-relight','held-display-after-release-stale-message',
+            'held-display-after-release-worker-expired','held-display-after-release-prior-entry',
+            'held-display-after-release-prior-entry-expired','held-display-after-release-prior-entry-after-relight','held-display-relight-after-release-found',
+            'held-display-relight-after-release-ignored','held-display-relight-after-release-expired',
+            'held-display-relight-after-release-generation','held-display-relight-after-release-ready',
+            'held-display-relight-after-release-refused-once','held-display-relight-after-release-refused-expired',
+            'held-display-relight-after-release-refused-twice','held-display-relight-after-release-refused-revoked',
+            'held-display-relight-after-release-refused-timer-unavailable',
+            'resume-late-506-button','resume-late-506-prior','resume-late-506-automatic','resume-late-506-critical',
+            'resume-late-506-empty','resume-late-506-ignored','resume-late-506-before-suspend',
+            'resume-late-506-after-resume','resume-late-506-expired','resume-late-506-worker-expired',
+            'resume-late-506-duplicate-expired','resume-late-506-nonuser','resume-late-506-closed',
+            'resume-late-506-new-suspend','resume-late-506-generation','resume-late-506-serial',
+            'resume-late-506-no-time','resume-late-506-stale-message',
+            'resume-late-506-closed-queued','resume-late-506-closed-active',
+            'resume-pre-506-9364','resume-pre-506-9580','resume-pre-506-stale-generation',
+            'resume-pre-506-no-identity','resume-pre-506-no-query-entry','resume-pre-506-wrong-query-entry',
+            'resume-pre-506-wrong-boot','resume-pre-506-wrong-scenario','resume-pre-506-missing-scenario',
+            'resume-pre-506-other-cycle','resume-pre-506-non-button','resume-pre-506-intermediate',
+            'resume-pre-506-conflict-active','resume-pre-506-closed-active','resume-pre-506-expired',
+            'resume-pre-506-again-queued','resume-pre-506-again-active','resume-pre-506-again-after',
+            'resume-pre-506-again-valid','resume-pre-506-again-expired',
+            'two-empty-live-9364','two-empty-live-9580','two-empty-live-journal-button',
+            'two-empty-live-journal-retry','two-empty-live-journal-display','two-empty-live-journal-prior',
+            'two-empty-live-journal-published','two-empty-live-new-generation'])
         cases=exact[selected]
     def write(name,data):
         with (out/name).open('xb') as f:f.write(data)
@@ -64,10 +111,13 @@ def run(c):
     names=['sgMarkSleepTrigger','sgRenewCancellationReady','sgAbortSleepIntent','sgKernelPowerEventCallback','sgPublishSleepEventTime','sgRememberKernelSleepEntry','currentPowerGeneration','openHardwareWriteGate','sgResumeSleepTargetUnlocked','hardwareWriteAllowed','sgReadSleepTarget','sgClearSleepTargetIfMatches','sgSleepLeaseOwnedByGeneration','sgDrainProcessSuspendCountIfCurrent','readSharedSystemPower']
     fragments=[]
     ready=source[source.index('static bool powerLifecycleMatches('):source.index('static uint64_t recordPowerResumeReady(')]
+    if 'sgKernelEventSupersededByS4(' in ready:
+        ready = 'static bool sgKernelEventSupersededByS4(unsigned long long, ULONGLONG, bool);\n' + ready
     text('ready_lifecycle.inc',ready)
     fragments.append(dict(name='ready_lifecycle',sha256=hashlib.sha256(ready.encode()).hexdigest(),verbatim=True))
     for n in names:
         s=function(n)
+        if n=='sgMarkSleepTrigger':trigger=s
         if n=='sgDrainProcessSuspendCountIfCurrent':assert 'template<class Current>\n'+s in source;s='template<class Current>\n'+s
         text(n+'.inc',s+'\n');fragments.append(dict(name=n,sha256=hashlib.sha256(s.encode()).hexdigest(),verbatim=True))
     for n in ['PowerLifecycle','SgSleepMode','SgRetryKind','SgSleepTask','SgSleepTarget','SgResumeResult','SgSuspendResult','SgWorkItem','SgDirectoryResumePurpose']:text(n+'.inc',type_body(n)+'\n')
@@ -100,7 +150,7 @@ def run(c):
     parked=re.findall(r'^static std::atomic<bool> g_sgWakeRecoveryParked\{false\};$',header,re.M);assert len(parked)==1
     batch.extend(parked)
     if 'g_sgZeroDispatchWakeBoundary' in hm:
-        declarations=re.findall(r'^static std::optional<std::pair<uint64_t,uint64_t>> g_sgZeroDispatchWakeBoundary;$',header,re.M)
+        declarations=re.findall(r'^struct SgZeroDispatchWakeBoundary \{[^{}]*^\};\s*^static std::optional<SgZeroDispatchWakeBoundary> g_sgZeroDispatchWakeBoundary;$',header,re.M)
         assert len(declarations)==1
         body=declarations[0]
         batch.append(body)
@@ -113,7 +163,7 @@ def run(c):
         limit=re.findall(r'^static constexpr size_t kSgWakeAcceptedMarkerLimit = [^;]+;$',header,re.M);assert len(limit)==1
         batch.extend([key[0],header_type('SgWakeAcceptedMarker'),table[0],limit[0]])
         helpers=['sgWakeAcceptedMarkerMatches','sgWakeReserveAcceptedMarkerRoom']
-        helpers.extend(name for name in ('sgForgetAcceptedWakeMarker','sgConfirmStrictWakeLeaseResume') if name in header)
+        helpers.extend(name for name in ('sgForgetAcceptedWakeMarker','sgConfirmStrictWakeLeaseResume','sgRecordS4GameLeaseReturn') if name in header)
         for name in helpers:
             body=function(name,header,'native/wake_game_recovery.h')
             if name=='sgWakeReserveAcceptedMarkerRoom':
@@ -158,12 +208,22 @@ def run(c):
                 body=function(name,cycle,'native/sleep_kernel_cycle_native.inc')
                 dependencies+=body+'\n'
                 fragments.append(dict(name=name,origin='native/sleep_kernel_cycle_native.inc',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
-        if 'sgKernelPowerWakePredatesLatestEntry(' in ready or 'sgKernelPowerWakePredatesLatestEntry(' in header:
+        for name,consumer in [('sgSleepTimeoutSuccessfulExitTime',trigger),
+                              ('sgButtonEntryConflicted',trigger),
+                              ('sgKernelPowerWakePredatesLatestEntry',ready+'\n'+header)]:
+            if name+'(' not in consumer:continue
             timeout_path=root/'native/sleep_timeout_native.inc'
-            name='sgKernelPowerWakePredatesLatestEntry'
             body=function(name,timeout_path.read_text(encoding='utf-8-sig'),'native/sleep_timeout_native.inc')
             dependencies+=body+'\n'
             fragments.append(dict(name=name,origin='native/sleep_timeout_native.inc',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
+        if 'sgSleepTriggerOrigin(' in trigger:
+            body=function('sgSleepTriggerOrigin')
+            ports=ports.replace('#include "sgMarkSleepTrigger.inc"',body+'\n#include "sgMarkSleepTrigger.inc"')
+            fragments.append(dict(name='sgSleepTriggerOrigin',origin='native/main.cpp',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
+        if 'static const char* sgS4WakeEntryConflict(' in source:
+            body=function('sgS4WakeEntryConflict')
+            dependencies+=body+'\n'
+            fragments.append(dict(name='sgS4WakeEntryConflict',origin='native/main.cpp',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
         text('kernel_cycle_journal_state.inc',dependencies)
         fragments.append(dict(name='kernel_cycle_journal_state',origin='native/sleep_kernel_cycle_native.inc',sha256=hashlib.sha256('\n'.join(declarations).encode()).hexdigest(),verbatim=True))
         anchor='#include "hardwareWriteAllowed.inc"'
@@ -177,6 +237,15 @@ def run(c):
         anchor='#include "sgKernelPowerEventCallback.inc"'
         assert ports.count(anchor)==1
         ports=ports.replace(anchor,'#define YMCC_FIXTURE_KERNEL_WAKE_READBACK 1\n#include "sleep_kernel_cycle.h"\n#include "kernel_wake_ingress.inc"\n'+anchor)
+    for name in ('sgOfferLateRetryWakeProjection','sgReofferRetainedLateRetryWakeProjection'):
+        if f'{name}(callbackGeneration,eventFileTime)' not in source:
+            continue
+        body=function(name,source,'native/main.cpp')
+        text(name+'.inc',body+'\n')
+        fragments.append(dict(name=name,origin='native/main.cpp',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
+        anchor='#include "sgKernelPowerEventCallback.inc"'
+        assert ports.count(anchor)==1
+        ports=ports.replace(anchor,'#include "'+name+'.inc"\n'+anchor)
     post_name='sgPostKernelWake' if 'static void sgPostKernelWake(' in source else 'sgPostS4Wake'
     if f'static void {post_name}(' in source:
         first='static std::mutex g_sgFailedS4Mutex;'
@@ -198,7 +267,22 @@ def run(c):
     ports=runpy.run_path(str(Path(__file__).with_name('retained_delivery.py')))['bind_abort'](c,ports,returned,text)
     if selected=='kernel-wake-probe':
         probe=function('sgProbeMissingKernelWake')
+        for name in ('sleepPowerArmRedelivery','sleepPowerReplayWindowDelivery'):
+            body=function(name)
+            text(name+'.inc',body+'\n')
+            fragments.append(dict(name=name,sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
         text('sgProbeMissingKernelWake.inc',probe+'\n')
+        declaration=source.index('static void sgProbeMissingKernelWake(')
+        text('sgProbeDeclaration.inc',source[declaration:source.index(';',declaration)+1]+'\n')
+        completion=source.index('struct SharedPowerDeliveryCompletion {')
+        resume_probe=source.index('sgProbeMissingKernelWake(',source.index('if(!resumeSuperseded',completion))
+        assert resume_probe < source.index('else if(releasedSuspend',completion)
+        text('sgProbeResume.inc',source[resume_probe:source.index(';',resume_probe)+1]+'\n')
+        intent_start=source.index('case WM_SG_S0_INTENT: {')
+        intent_end=source.index('case WM_SG_S0_WAKE:',intent_start)
+        late_hint=re.findall(r'^[ \t]*sgProbeMissingKernelWake\(0,false,eventFileTime\);',source[intent_start:intent_end],re.M)
+        assert len(late_hint)<=1
+        text('sgProbeOriginalEntryHint.inc','\n'.join(late_hint)+'\n')
         text('kernel_wake_probe_ports.inc',Path(__file__).with_name('kernel_wake_probe_ports.inc').read_text(encoding='utf-8'))
         fragments.append(dict(name='sgProbeMissingKernelWake',sha256=hashlib.sha256(probe.encode()).hexdigest(),verbatim=True))
         anchor='#include "sgKernelPowerEventCallback.inc"'
@@ -214,18 +298,40 @@ def run(c):
     text('compile.cmd',recipe)
     if getattr(args,'prepare_only',False):
         print(json.dumps(dict(status='PREPARED_NOT_RUN',source=str(out/'Fixture.cpp'),selection=selected)));return 0
+    retire = runpy.run_path(str(Path(__file__).with_name('resume_sender_join.py')))['retire_joined_build']
+
+    def write_result(result, *, allow_missing=False):
+        try:
+            retire(out, False, result, names=('Fixture.exe', 'Fixture.obj'), allow_missing=allow_missing)
+        except (OSError, RuntimeError) as exc:
+            result['buildCleanupError'] = str(exc)
+            if result['status'] != 'FAIL':
+                raise
+        finally:
+            text('RESULT.json', json.dumps(result, indent=2)+'\n')
+
     built=subprocess.run([os.environ.get('COMSPEC','cmd.exe'),'/d','/c',str(out/'compile.cmd')],cwd=out,capture_output=True,timeout=90000)
     write('compile.log',built.stdout+built.stderr)
-    if built.returncode:raise RuntimeError('cancellation body compile failed: '+str(built.returncode))
+    if built.returncode:
+        write_result(dict(status='FAIL', compileExitCode=built.returncode, results=[], cases=cases),
+                     allow_missing=True)
+        raise RuntimeError('cancellation body compile failed: '+str(built.returncode))
+
     results=[]
     for stage,event in cases:
         done=subprocess.run([str(out/'Fixture.exe'),stage,event],cwd=out,capture_output=True,text=True,encoding='utf-8',timeout=15000)
         text(stage+'-'+event+'.stdout',done.stdout);text(stage+'-'+event+'.stderr',done.stderr)
-        if not done.stdout:raise RuntimeError('cancellation process did not produce result')
-        row=json.loads(done.stdout);row['exitCode']=done.returncode;results.append(row)
-        if done.returncode or row['callbackPublished']!=row.get('callbackExpected',True) or not row['safe'] or not row['normal'] or (stage=='owned-lease' and not row['ownedResourcesReturned']):
-            text('RESULT.json',json.dumps(dict(status='FAIL',results=results,cases=cases),indent=2)+'\n')
-            raise RuntimeError('cancellation boundary failed: '+stage+'/'+event)
+        try:
+            row=json.loads(done.stdout)
+            row['exitCode']=done.returncode
+            results.append(row)
+            if done.returncode or row['callbackPublished']!=row.get('callbackExpected',True) or not row['safe'] or not row['normal'] or (stage=='owned-lease' and not row['ownedResourcesReturned']):
+                raise RuntimeError('cancellation boundary failed: '+stage+'/'+event)
+        except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+            write_result(dict(status='FAIL', results=results, cases=cases, exitCode=done.returncode,
+                              error=str(exc)))
+            raise
     result=dict(status='PASS_SCOPED_OWNED_LEASE_COLD_BASELINE_OPEN' if selected and selected.startswith('owned-lease') else 'PASS_DIRECTED_CANCEL_BOUNDARIES',selected=selected,cases=cases,results=results,defaultParentExecuted=False,physicalCalls=sum(row.get('productNtCalls',0) for row in results),ownedProcessCallsOnly=True,coldWholeProcessBaselinePassed=all(row.get('coldProcessBaselineEqual',True) for row in results))
-    text('RESULT.json',json.dumps(result,indent=2)+'\n');print(json.dumps(dict(status=result['status'],cases=len(results),selected=selected)))
+    write_result(result)
+    print(json.dumps(dict(status=result['status'], cases=len(results), selected=selected)))
     return 0

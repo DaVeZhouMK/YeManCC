@@ -6,7 +6,7 @@ export async function installationFlightCases(root){
  const helper=load(fs.readFileSync(root+'/src/bridge/steamInstallationFacts.ts','utf8')),api=fs.readFileSync(root+'/src/bridge/api.ts','utf8'),start=api.indexOf('export const steamInformation = {'),end=api.indexOf('export const registry = {',start);assert(start>=0&&end>start);
  const binding="import {invoke} from './ipc';import {createSteamInstallationReader} from './steamInstallationFacts';\n"+api.slice(start,end);
  const powerSource=fs.readFileSync(root+'/src/bridge/powerLifecycleState.ts','utf8');
- const power=load(powerSource.match(/export function isSharedPowerLifecycleAdmitted[\s\S]*?\n}/)[0]+['sharedPowerWriteScope','sharedPowerOperationKey'].map(name=>powerSource.match(new RegExp('export function '+name+'[\\s\\S]*?\\n}'))[0]).join('\n'));
+ const power=load(powerSource.match(/export function isSharedPowerLifecycleAdmitted[\s\S]*?\n}/)[0]+['sharedPowerWriteScope','formatPowerOperationKey','sharedPowerOperationKey'].map(name=>powerSource.match(new RegExp('(?:export )?function '+name+'[\\s\\S]*?\\n}'))[0]).join('\n'));
  const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:1,known:true,hardwareWritesAllowed:true};
  const quickSource=fs.readFileSync(root+'/src/bridge/quickapp.ts','utf8'),mediaSource=fs.readFileSync(root+'/src/bridge/steamMediaSource.ts','utf8'),profiles=load(fs.readFileSync(root+'/src/bridge/losslessProfiles.ts','utf8'));
  const steam='S:\\Steam',library='D:\\SharedLibrary',ls=library+'\\steamapps\\common\\Lossless Scaling\\LosslessScaling.exe';

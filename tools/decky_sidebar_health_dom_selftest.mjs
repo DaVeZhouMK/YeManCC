@@ -14,9 +14,20 @@ if(legacyManifestFile){
  for(const row of manifest.sources){const file=path.resolve(root,row.relative);assert(!path.relative(root,file).startsWith('..'));const bytes=fs.readFileSync(file);assert.equal(createHash('sha256').update(bytes).digest('hex'),row.sha256);legacySources.push({name:row.name,source:bytes.toString('utf8')});}
 }
 
-const out=path.resolve(process.env.YMCC_DECKY_ARTIFACT_ROOT||'work/decky-health'),cases=[],measurements=[];fs.mkdirSync(out,{recursive:true});
-// Original raw files are immutable even when an outer caller reuses an output lane.
-for(const name of ['HEALTH-DOM.json','HEALTH-DOM-PROGRESS.json'])assert(!fs.existsSync(path.join(out,name)),'HEALTH_DOM_RAW_ALREADY_EXISTS:'+name);
+const artifactRoot=process.env.YMCC_DECKY_ARTIFACT_ROOT;
+assert(artifactRoot===undefined||artifactRoot.trim(),'YMCC_DECKY_ARTIFACT_ROOT must be nonempty');
+const out=artifactRoot===undefined?null:path.resolve(artifactRoot);
+const cases=[],measurements=[];
+if(out){
+ fs.mkdirSync(out,{recursive:true});
+ for(const name of ['HEALTH-DOM.json','HEALTH-DOM-PROGRESS.json']){
+  assert(!fs.existsSync(path.join(out,name)),'HEALTH_DOM_RAW_ALREADY_EXISTS:'+name);
+ }
+}
+function emitReceipt(name,receipt){
+ if(out)fs.writeFileSync(path.join(out,name),JSON.stringify(receipt,null,2),{flag:'wx'});
+ else console.log(JSON.stringify(receipt));
+}
 const requested=[],argv=process.argv.slice(2);
 for(let i=0;i<argv.length;i+=2){assert.equal(argv[i],'--case','Expected exact original health case selector');assert.ok(argv[i+1]&&!argv[i+1].startsWith('--'));assert(!requested.includes(argv[i+1]),'Duplicate health case');requested.push(argv[i+1]);}
 const watchSource=fs.readFileSync(path.join(root,'native/decky_sidebar_bootstrap_watch.h'),'utf8');
@@ -27,7 +38,8 @@ function teardown(runId,fatal){let rest=expressionLine.trim(),term=true,result='
 const actualCapture=process.env.YMCC_HEALTH_NATIVE_CAPTURE?JSON.parse(fs.readFileSync(process.env.YMCC_HEALTH_NATIVE_CAPTURE,'utf8')):null;
 if(actualCapture){assert.ok(Array.isArray(actualCapture)&&actualCapture.every(x=>typeof x==='string'));for(const fatal of ['decky-frontend-incompatible','decky-render-failed'])assert.ok(actualCapture.includes(teardown('b'.repeat(32),fatal)),'Decoded source must equal actual C++ expression sent over the real fixture WebSocket');}
 
-const browser=await chromium.launch({channel:'msedge',headless:true});
+const executablePath=process.env.YMCC_UI_BROWSER_EXE;
+const browser=await chromium.launch(executablePath?{executablePath,headless:true}:{channel:'msedge',headless:true});
 try{
  const page=await browser.newPage();await page.route('https://steamloopback.host/**',r=>r.fulfill({contentType:'text/html',body:'<!doctype html><html><body></body></html>'}));await page.goto('https://steamloopback.host/health-fixture');
  const run='b'.repeat(32),loaderVersion=JSON.parse(fs.readFileSync(path.join(root,'decky-plugin/vendor/decky-loader.lock.json'),'utf8')).version;
@@ -598,6 +610,13 @@ try{
  });
  for(const name of requested)assert.ok(registered.some(c=>c.name===name),'Unknown exact health case: '+name);
  const selected=requested.length?registered.filter(c=>requested.includes(c.name)):registered;
- for(const {name,fn} of selected){try{await fn();cases.push(name);}catch(error){fs.writeFileSync(path.join(out,'HEALTH-DOM-PROGRESS.json'),JSON.stringify({passed:false,completed:cases,failed:name,error:String(error),measurements},null,2),{flag:'wx'});throw error;}}
- fs.writeFileSync(path.join(out,'HEALTH-DOM.json'),JSON.stringify({passed:true,cases:cases.length,results:cases,measurements,selectedCases:cases,skippedCases:registered.filter(c=>!selected.includes(c)).map(c=>c.name),fullSuite:!requested.length,actualCompiledTeardownCaptureVerified:!!actualCapture,realBrowser:true,realSteam:false},null,2),{flag:'wx'});console.log('Decky health real DOM tests passed: '+cases.length);
+ for(const {name,fn} of selected){
+  try{await fn();cases.push(name);}
+  catch(error){
+   emitReceipt('HEALTH-DOM-PROGRESS.json',{passed:false,completed:cases,failed:name,error:String(error),measurements});
+   throw error;
+  }
+ }
+ emitReceipt('HEALTH-DOM.json',{passed:true,cases:cases.length,results:cases,measurements,selectedCases:cases,skippedCases:registered.filter(c=>!selected.includes(c)).map(c=>c.name),fullSuite:!requested.length,actualCompiledTeardownCaptureVerified:!!actualCapture,realBrowser:true,realSteam:false});
+ if(out)console.log('Decky health real DOM tests passed: '+cases.length);
 }finally{await browser.close();}

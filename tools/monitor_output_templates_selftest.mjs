@@ -3,13 +3,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 const root = process.cwd(), req = createRequire(path.join(root, 'package.json'));
+await withHwinfoFixtureOutput(process.env.YMCC_MONITOR_MODEL_OUT, 'hud-templates', async out => {
+const layouts = ['corner', 'bar', 'capsule'];
+const outputs = ['model-under-test.mjs', 'OFF-FAILURE-BOUNDARIES.json', 'TEMPLATE-MODEL-SELFTEST.json',
+  ...layouts.map(layout => 'ymcc-' + layout + '.json')];
+for (const name of outputs) {
+  if (fs.lstatSync(path.join(out, name), {throwIfNoEntry:false})) {
+    throw Error('Template fixture requires fresh output: ' + name);
+  }
+}
+const write = (name, content) => fs.writeFileSync(path.join(out, name), content, {flag:'wx'});
 const { build } = req('esbuild');
-const out = path.resolve(process.env.YMCC_MONITOR_MODEL_OUT || path.join(root, '../../../Build/Tasks/YMCC-Steam-HUD-Probe/templates-tdp-content-20261010'));
-fs.mkdirSync(out, { recursive: true });
 const bundle = await build({ stdin: { contents: `export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorOutputCoordinator.ts';`, resolveDir: root, loader: 'ts' }, bundle: true, format: 'esm', platform: 'node', write: false });
-const modulePath = path.join(out, 'model-under-test.mjs'); fs.writeFileSync(modulePath, bundle.outputFiles[0].text);
-const m = await import('file:///' + modulePath.replaceAll('\\', '/') + '?test=' + Date.now());
+write('model-under-test.mjs', bundle.outputFiles[0].text);
+const m = await import(pathToFileURL(path.join(out, 'model-under-test.mjs')));
 const cases = []; const check = (label, fn) => { fn(); cases.push(label); };
 const defaults = m.normalizeMonitorOutput({ymccTemplate:'A'}); // Full bank A fixture; default B is covered by monitor_templates_selftest.
 check('Honeycomb is selectable and survives independent banks, display wire, and export without changing defaults',()=>{
@@ -130,9 +140,39 @@ check('Null/NaN/out-of-range meters stay bounded without changing readings', () 
   assert.equal(m.percentBar(NaN), 0); assert.equal(m.percentBar(null), 0); assert.equal(m.percentBar(140), 100); assert.equal(m.percentBar(-2), 0);
 });
 const ovlPath = path.join(root, 'PowerControl/RTSS-Overlays/YeManOBS-W-1.ovl'); const ovl = fs.readFileSync(ovlPath, 'latin1');
-check('Existing OVL has 80 sources / 74 layers, hardware aliases and actual 8/16 CPU load graphs', () => {
-  assert.match(ovl, /Sources=80/); assert.match(ovl, /Layers=74/); assert.match(ovl, /\[Layer39\][\s\S]*?<G=CPU1 usage/); assert.match(ovl, /\[Layer40\][\s\S]*?<G=CPU16 usage>/);
+check('W retains 74 layers, hardware aliases and actual 8/16 CPU load graphs with four additional FPS sources', () => {
+  assert.match(ovl, /Sources=84/); assert.match(ovl, /Layers=74/); assert.match(ovl, /\[Layer39\][\s\S]*?<G=CPU1 usage/); assert.match(ovl, /\[Layer40\][\s\S]*?<G=CPU16 usage>/);
   assert.match(ovl, /Name=Core 0 Clock/); assert.match(ovl, /Name=P-core 0 Clock/); assert.match(ovl, /<G=GPU D3D Usage/); assert.match(ovl, /Name=HWFrameTime/); assert.match(ovl, /<G=HWFrameTime/);
+});
+for (const [id, count] of [['W',84],['L',122],['JJ',46]]) check(id+' uses only same-instance HWiNFO inputs for the displayed FPS fields', () => {
+  const text=fs.readFileSync(path.join(path.dirname(ovlPath),'YeManOBS-'+id+'-1.ovl'),'latin1');
+  const sources=[...text.matchAll(/^\[Source(\d+)\]\r?\n([^\[]*?)(?=^\[)/gm)].map(([,index,body])=>({
+    index:Number(index),...Object.fromEntries([...body.matchAll(/^(\w+)=(.*)$/gm)].map(([,k,v])=>[k,v]))
+  }));
+  assert.equal(Number(text.match(/^Sources=(\d+)/m)[1]), count);
+  assert.equal(sources.length,count);
+  const source=name=>{
+    const matches=sources.filter(s=>s.Name===name);
+    assert.equal(matches.length,1,name);
+    const s=matches[0];
+    assert.equal(s.Provider,'HwInfo');assert.equal(s.SensorInst,'0');assert.equal(s.Units,'FPS');
+    return s;
+  };
+  function pair(label,stat,a,b) {
+    const left=source(a),right=source(b),result=source(label);
+    for(const [s,kind] of [[left,'Presented'],[right,'Displayed']]){
+      assert.equal(s.ReadingName,'Framerate '+kind+' ('+stat+')');
+      assert.equal(s.ReadingType,'8');assert.equal(s.Formula,'');
+      // OverlayEditor invalidates missing inputs in registration order.
+      // A formula-only row must run after both inputs, never on the first reading.
+      assert(s.index<result.index);
+    }
+    assert.equal(result.ReadingType,'0');
+    assert.equal(result.Formula,'if(validate('+a+'),if(validate('+b+'),max('+a+','+b+'),'+a+'),'+b+')');
+    assert(text.includes('%'+label+'%'));
+  }
+  pair('FPS','avg','HWP','HWD');
+  if(id==='W')pair('FPS Low','1%','HWLP','HWLD');
 });
 function harness(options = {}) {
   const calls = [], loadedLayouts = []; let active = new Set(options.active ?? ['rtss']); let backend = true; let layout = options.layout ?? 'YeManOBS-W-1.ovl';
@@ -249,12 +289,14 @@ for(const scenario of [
   result.ok&&result.applied==='off'&&closeCalls===1&&h.calls.length===1&&!h.active().includes('ymcc');
  offBoundaries.push({name:scenario.name,ok,calls:h.calls,active:h.active(),result});
 }
-fs.writeFileSync(path.join(out,'OFF-FAILURE-BOUNDARIES.json'),JSON.stringify({ok:offBoundaries.every(c=>c.ok),cases:offBoundaries,scope:'Original production coordinator; synthetic dependency failures; no installed/native control'},null,2));
+write('OFF-FAILURE-BOUNDARIES.json',JSON.stringify({ok:offBoundaries.every(c=>c.ok),cases:offBoundaries,scope:'Original production coordinator; synthetic dependency failures; no installed/native control'},null,2));
 for(const c of offBoundaries)check('OFF failure boundary: '+c.name,()=>assert(c.ok,JSON.stringify(c)));
-for (const layout of ['corner', 'bar', 'capsule']) {
+for (const layout of layouts) {
   const prefs = structuredClone(defaults); prefs.ymcc.layout = layout;
-  fs.writeFileSync(path.join(out, 'ymcc-' + layout + '.json'), JSON.stringify(m.monitorTemplateDocument(prefs), null, 2));
+  write('ymcc-' + layout + '.json', JSON.stringify(m.monitorTemplateDocument(prefs), null, 2));
 }
 const report = { suite: 'YMCC output templates and exclusive routing', passed: cases.length, cases,
   scope: 'Production pure TS model/coordinator with memory-only deps; no Steam/game/native/process IO. No fresh live carrier validation.' };
-fs.writeFileSync(path.join(out, 'TEMPLATE-MODEL-SELFTEST.json'), JSON.stringify(report, null, 2)); console.log(JSON.stringify(report, null, 2));
+write('TEMPLATE-MODEL-SELFTEST.json', JSON.stringify(report, null, 2));
+console.log(JSON.stringify(report, null, 2));
+});

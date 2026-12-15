@@ -13,10 +13,19 @@ struct Result {
 inline eliteWitness::ReturnCheck inspect(const Record& ledger,const Obligation& group,const LoadResult& saved,
                                         std::string_view boot){
     using Route=eliteWitness::ReturnRoute;
-    if(!eliteWitness::targetGroup(group)||saved.state==LoadState::Missing)return {};
+    if(!eliteWitness::targetGroup(group))return {};
+    const auto missing=[&]{return eliteWitness::ReturnCheck{detail::psBootIdentity(boot)?Route::RecoverRetiredOwner:Route::Untracked};};
+    if(saved.state==LoadState::Missing)return missing();
     if(saved.state!=LoadState::Valid||!saved.record)return {Route::Blocked};
     const auto& side=*saved.record;
-    if(side.obligations.empty()||side.obligations.front().origin.transactionId!=group.origin.transactionId)return {};
+    if(side.obligations.empty())return missing();
+    const auto& prior=side.obligations.front().origin;
+    if(prior.transactionId!=group.origin.transactionId){
+        const bool outstanding=std::any_of(ledger.obligations.begin(),ledger.obligations.end(),[&](const auto& item){
+            return item.origin.transactionId==prior.transactionId;
+        });
+        return outstanding?eliteWitness::ReturnCheck{}:missing();
+    }
     const auto* proof=matchingEliteWitness(ledger,group.origin,side);
     if(!proof)return {Route::Blocked};
     auto route=Route::Observe;

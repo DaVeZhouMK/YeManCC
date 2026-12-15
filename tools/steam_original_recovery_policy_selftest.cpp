@@ -694,6 +694,10 @@ void runningLostPreviewAndCompatibility() {
          true, true, "running-lost-bound-original-check");
   CHECK(policy.observedPair(scope, Trigger::RunningLost),
         "admit records the running-loss pair");
+  CHECK(readOnly.observedPair(scope.game, scope.steam, Trigger::RunningLost) &&
+        !readOnly.observedPair(scope.game, scope.steam, Trigger::Wake) &&
+        !readOnly.observedPair(scope.steam, scope.game, Trigger::RunningLost),
+        "borrowed pair keeps the event and process roles distinct");
   EXPECT(readOnly.preview(scope, {Trigger::RunningLost, 99, 99}, true),
          false, false, "running-lost-already-admitted");
 }
@@ -727,6 +731,8 @@ void runningLostPairBudgetDoesNotRefund() {
       if (field == 0) ++(changed.*role).pid;
       if (field == 1) ++(changed.*role).birth;
       if (field == 2) (changed.*role).path += L".new";
+      CHECK(!policy.observedPair(changed.game, changed.steam, Trigger::RunningLost),
+            "borrowed pair distinguishes each process identity field");
       EXPECT(policy.preview(changed, {Trigger::RunningLost}, true),
              true, true, "running-lost-bound-original-check");
       EXPECT(policy.admit(changed, {Trigger::RunningLost}, true),
@@ -737,6 +743,8 @@ void runningLostPairBudgetDoesNotRefund() {
   }
   auto changedSession = original;
   for (auto role : roles) ++(changedSession.*role).session;
+  CHECK(!policy.observedPair(changedSession.game, changedSession.steam, Trigger::RunningLost),
+        "borrowed pair distinguishes sessions");
   EXPECT(policy.admit(changedSession, {Trigger::RunningLost}, true),
          true, true, "running-lost-bound-original-check");
   EXPECT(policy.admit(original, {Trigger::RunningLost}, true),

@@ -22,7 +22,8 @@ export async function pickNativeHudUnderlayFile(current: () => boolean, signal: 
   const [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence] = power.powerScope;
   const admission = { expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence,
     expectedPowerPublicationRevision: power.powerPublicationRevision };
-  const picked = await dialog.openFile([{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }], signal);
+  const picked = await dialog.openFile([{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }], signal,
+    { powerScope: power.powerScope, powerPublicationRevision: power.powerPublicationRevision });
   if (!picked || !current()) return null;
   const pathData = base64(new TextEncoder().encode(picked));
   let size = 0, stamp = '', bytes = new Uint8Array(0), offset = 0;

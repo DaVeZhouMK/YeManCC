@@ -1,6 +1,11 @@
 // Actual HWiNFO parser + sole native publisher + exact Windows FileSystem PDH reader.
 import fs from 'node:fs';import path from 'node:path';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_MEMORY_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/memory-network-fs-20261012');const source=fs.readFileSync('native/main.cpp','utf8');const cut=(a,b)=>{let i=source.indexOf(a),j=source.indexOf(b,i);if(i<0||j<i)throw Error(a);return source.slice(i,j)};const r=root.replaceAll('\\','/');const structure=cut('struct NativeMonitorHw {','\n};')+'\n};',parser=cut('static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO('),publisher=cut('static std::string nativeMonitorTopPayloadText(','\n}')+'\n}';
+import {displayOwnerDirectory,fixtureScratchParent} from './boot_modes_fixture/harness.mjs';
+const emitSource=process.argv.length===3&&process.argv[2]==='--emit-source';
+const requested=process.env.YMCC_MONITOR_MEMORY_OUT;
+if(!emitSource&&!requested)throw Error('Use --emit-source or provide YMCC_MONITOR_MEMORY_OUT');
+const root=process.cwd();
+const source=fs.readFileSync('native/main.cpp','utf8');const cut=(a,b)=>{let i=source.indexOf(a),j=source.indexOf(b,i);if(i<0||j<i)throw Error(a);return source.slice(i,j)};const r=root.replaceAll('\\','/');const structure=cut('struct NativeMonitorHw {','\n};')+'\n};',parser=cut('static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO('),publisher=cut('static std::string nativeMonitorTopPayloadText(','\n}')+'\n}';
 const header=`#include <windows.h>\n#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <cstring>\n#include <limits>\n#include <vector>\n#include "${r}/native/monitor_frame_time.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_voltage.h"\n#include "${r}/native/monitor_text_fold.h"\n#include "${r}/native/monitor_freshness.h"\n#include "${r}/native/monitor_low_slots.h"\n#include "${r}/native/monitor_parse_reuse.h"\n#include "${r}/native/monitor_presented_target.h"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_fan_receipt.h"\nusing json=nlohmann::json;static void monitorTestBarrierPause(int){}\n`;
 const tests=String.raw`
 struct Row{const char* name;const char* unit;double value;uint32_t group=0,type=0;};
@@ -33,4 +38,16 @@ int main(int argc,char**argv){assert(argc>=2);json cases=json::array();auto save
  std::ofstream(argv[1])<<cases.dump(2);std::cout<<"Memory/network/parser/publisher + filesystem delta PASS: "<<cases.size()<<" scenarios\n";
 }
 `;
-fs.writeFileSync(path.join(out,'memory-publication.cpp'),header+structure+'\n'+parser+'\n'+publisher+'\n'+tests);fs.writeFileSync(path.join(out,'build-memory-test.cmd'),`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "${out}/memory-publication.cpp" /Fo"${out}/memory-publication.obj" /Fe"${out}/memory-publication.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/memory-publication.exe" "${out}/NATIVE-MEMORY-PAYLOADS.json" "${out}/LIVE-HWINFO-LABELS.json"\r\nexit /b %errorlevel%\r\n`);
+const generated=header+structure+'\n'+parser+'\n'+publisher+'\n'+tests;
+if(emitSource)process.stdout.write(generated);
+else{
+ const out=displayOwnerDirectory(requested);
+ if(process.env.YMCC_SIM_MANAGED_RUN){
+  const run=fixtureScratchParent();
+  if(path.relative(run,out)&&!out.toLowerCase().startsWith(run.toLowerCase()+path.sep))throw Error('FIXTURE_STORAGE_OUTPUT_ESCAPE');
+ }
+ const cpp=path.join(out,'memory-publication.cpp'),script=path.join(out,'build-memory-test.cmd');
+ if([cpp,script].some(f=>fs.lstatSync(f,{throwIfNoEntry:false})))throw Error('Monitor generation requires fresh files');
+ fs.writeFileSync(cpp,generated,{flag:'wx'});
+ fs.writeFileSync(script,`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "${out}/memory-publication.cpp" /Fo"${out}/memory-publication.obj" /Fe"${out}/memory-publication.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/memory-publication.exe" "${out}/NATIVE-MEMORY-PAYLOADS.json" "${out}/LIVE-HWINFO-LABELS.json"\r\nexit /b %errorlevel%\r\n`,{flag:'wx'});
+}

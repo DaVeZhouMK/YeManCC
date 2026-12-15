@@ -110,7 +110,7 @@ struct FocusIsolationState {
 // 屏障位图分区（B2）：低 16 位 = wButtons，16..17 = backButtons。
 static constexpr unsigned long long kFocusBarrierButtonBits = 0xFFFFull;
 static constexpr unsigned long long kFocusBarrierBackShift = 16;
-static constexpr unsigned long long kFocusBarrierBackBits = 0x3ull;
+static constexpr unsigned long long kFocusBarrierBackBits = 0xFull;
 static constexpr unsigned long long kFocusBarrierAllBits =
     kFocusBarrierButtonBits | (kFocusBarrierBackBits << kFocusBarrierBackShift);
 static std::mutex g_focusIsolationMx;
@@ -1113,10 +1113,48 @@ static FocusSubmitIdentity focusIsolationCaptureIdentity() {
     return id;
 }
 
+// Project only the local return at the existing category-change boundary.
+// A missing result flag is not false; the requested cleanup is not its receipt.
+static void focusIsolationAttachSubmitEvidence(json& row, const json& frame, bool submitPadCalled,
+                                               unsigned long long observation) noexcept {
+    try {
+        if (!frame.is_object()) return;
+        if (observation) row.emplace("submitObservationV1", observation);
+        const auto label = [&](const char* field, std::initializer_list<const char*> allowed) -> json {
+            const auto it = frame.find(field);
+            if (it == frame.end()) return nullptr;
+            if (!it->is_string()) return "invalid";
+            const auto& value = it->get_ref<const std::string&>();
+            if (value.empty()) return "empty";
+            for (const auto* name : allowed) if (value == name) return name;
+            return "other";
+        };
+        const auto flag = [&](const char* field) -> json {
+            const auto it = frame.find(field);
+            return it != frame.end() && it->is_boolean() ? *it : json(nullptr);
+        };
+        row.emplace("submitEvidenceV1", json{
+            {"submitPadCalled", submitPadCalled},
+            {"hostSubmission", label("hostSubmission", {"publication-suppressed", "publication-skipped-source-absent",
+                "publication-skipped-msi-source-unconfirmed", "not-admitted-or-failed", "not-running",
+                "frame-skipped-context-retired", "frame-accepted"})},
+            {"publicationReason", label("publicationReason", {"focus-isolation-host-unavailable", "shortcut-recording",
+                "backend-fault-hold", "opening-fresh-neutral", "physical-source-absent", "msi-dinput-confirmation-pending",
+                "windows-motion-publication-not-committed", "windows-motion-source-retired"})},
+            {"sourceContextReason", label("sourceContextReason", {"requested-persona-not-bound", "virtual-target-disabled",
+                "current-frame", "power-or-target-unavailable", "host-epoch-changed", "power-generation-changed",
+                "target-intent-changing-or-changed", "canonical-source-unavailable", "canonical-read-context-retired",
+                "windows-source-publication-not-committed"})},
+            {"hostActive", flag("hostActive")}, {"deviceWriteAttempted", flag("deviceWriteAttempted")},
+            {"focusIsolationSemanticNeutral", flag("focusIsolationSemanticNeutral")}
+        });
+    } catch (...) {} // Preserve the original transition even if enrichment fails.
+}
+
 // 提交结果：只有**同代次/同目标**的明确成功回执才置 applied；跳过/拒绝/失败分别记录。
 // 日志只在结果类别**变化**时落一条（替换 B0 的每拍 focus-isolation-frame）。
 static void focusIsolationNoteSubmitResult(FocusSubmitOutcome outcome, const FocusSubmitIdentity& identity,
-                                           bool neutralCleanup) {
+                                           bool neutralCleanup, const json& hostFrame, bool submitPadCalled) {
     if (neutralCleanup) g_focusIsolationCleanupFrames.fetch_add(1, std::memory_order_relaxed);
     bool stale = false;
     if (outcome == FocusSubmitOutcome::Accepted) {
@@ -1173,15 +1211,19 @@ static void focusIsolationNoteSubmitResult(FocusSubmitOutcome outcome, const Foc
     }
     const int code = static_cast<int>(outcome);
     bool logNow = false;
+    unsigned long long observation = 0;
     {
         std::lock_guard<std::mutex> lk(g_focusIsolationMx);
         if (g_focusIsolation.loggedOutcome != code) {
             g_focusIsolation.loggedOutcome = code;
+            // One ID for both sinks; local to this writer, never a frame or attempt count.
+            static unsigned long long lastObservation = 0;
+            if (lastObservation != UINT64_MAX) observation = ++lastObservation;
             logNow = true;
         }
     }
     if (logNow) {
-        appendNativeLifecycleLog("focus-isolation-submit-failed", {
+        json row = {
             {"outcome", focusSubmitOutcomeName(outcome)},
             {"epoch", identity.epoch}, {"hostGen", identity.hostGen},
             {"neutralCleanup", neutralCleanup},
@@ -1190,7 +1232,9 @@ static void focusIsolationNoteSubmitResult(FocusSubmitOutcome outcome, const Foc
             {"failures", g_focusIsolationSubmitFailures.load(std::memory_order_relaxed)},
             {"skipped", g_focusIsolationSubmitSkipped.load(std::memory_order_relaxed)},
             {"rejected", g_focusIsolationSubmitRejected.load(std::memory_order_relaxed)}
-        });
+        };
+        focusIsolationAttachSubmitEvidence(row, hostFrame, submitPadCalled, observation);
+        appendNativeLifecycleLog("focus-isolation-submit-failed", row);
     }
 }
 

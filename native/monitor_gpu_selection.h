@@ -225,7 +225,7 @@ public:
         if(metric==Metric::Memory){admitted=unit=="%"?((name=="gpu memory usage"||name=="gpu memory load")&&monitormemory::percent(value)?value:-1):monitormemory::toMb(unit,value);}
         else if(metric==Metric::Voltage){admitted=unit=="mv"?value/1000.0:unit=="v"?value:-1;if(!monitorvoltage::valid(admitted))admitted=-1;priority=name=="gpu voltage"?1:2;}
         else if(metric==Metric::Temperature)admitted=monitortemperature::celsius(monitortemperature::sourceUnit(readingType,unit.bytes()),value);
-        else if(metric==Metric::Power){const auto w=monitorunits::watts(unit,value);if(w>=0&&w<2000)admitted=w;priority=(name=="gpu power"||name=="total graphics power")?4:name=="gpu asic power"?2:name=="gpu chip power"?1:3;}
+        else if(metric==Metric::Power){const auto w=monitorunits::watts(unit,value,readingType);if(w>=0&&w<2000)admitted=w;priority=(name=="gpu power"||name=="total graphics power")?4:name=="gpu asic power"?2:name=="gpu chip power"?1:3;}
         else if(metric==Metric::Clock){const auto mhz=monitorunits::clockMHz(unit,value);if(mhz>=0&&mhz<=10000)admitted=mhz;}
         else if(metric==Metric::Load){if(unit=="%"&&monitormemory::percent(value))admitted=value;priority=name=="gpu core load"?3:name=="gpu utilization"?2:1;}
         if(admitted<0)return true;
@@ -260,7 +260,7 @@ public:
     bool pinned()const{return selectedValid_;}
     double peak()const{return peak_;}
     const Device* select(const Readings& readings,bool fresh) {
-        const auto* best=readings.best();
+        const auto* best=fresh && !selectedValid_ ? readings.best() : nullptr;
         if(fresh){
             if(!selectedValid_ && best && best->key.stable()){selected_=best->key;selectedValid_=true;peak_=best->power;}
             // Only fresh, identified rows affect the session latch. No HWiNFO

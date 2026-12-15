@@ -14,9 +14,15 @@ $backendDll = Join-Path $payload 'YeManFanBackend.dll'
 foreach ($file in @($hostDll,$backendDll)) { if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'EXPLICIT_HOST_OR_BACKEND_MISSING' } }
 $hostHash = (Get-FileHash -LiteralPath $hostDll -Algorithm SHA256).Hash.ToLowerInvariant()
 $backendHash = (Get-FileHash -LiteralPath $backendDll -Algorithm SHA256).Hash.ToLowerInvariant()
-& (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'consumer/sleep-engine/Invoke-SleepEngine.ps1') -HostPayloadRoot $payload -ExpectedHostSha256 $hostHash -ExpectedBackendSha256 $backendHash -EvidenceRoot $EvidenceDir -Mode $Mode
+$engineOutput = & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'consumer/sleep-engine/Invoke-SleepEngine.ps1') -HostPayloadRoot $payload -ExpectedHostSha256 $hostHash -ExpectedBackendSha256 $backendHash -EvidenceRoot $EvidenceDir -Mode $Mode
 $engineExit = $LASTEXITCODE
-if ($engineExit -ne 0) { exit $engineExit }
+# The full successful receipt is already required as a result file.
+if ($engineExit -ne 0) {
+  Write-Output $engineOutput
+  exit $engineExit
+}
 $nodeCommand = Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
 & $nodeCommand.Source (Join-Path $PSScriptRoot 'sleep-engine-verify.mjs') (Join-Path $EvidenceDir 'sleep-engine-result.json') $hostHash $backendHash $Mode (Join-Path $EvidenceDir 'receipt-audit.json')
-exit $LASTEXITCODE
+$auditExit = $LASTEXITCODE
+if ($auditExit -ne 0) { Write-Output $engineOutput }
+exit $auditExit

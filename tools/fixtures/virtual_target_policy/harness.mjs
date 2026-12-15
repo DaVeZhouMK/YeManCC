@@ -8,7 +8,7 @@ export function environment(repo,overrides={}) {
   const globals={console,structuredClone,queueMicrotask,setTimeout,clearTimeout,window,CustomEvent};
   const source=p=>overrides[p]??fs.readFileSync(path.join(repo,p),'utf8');
   function load(file){file=file.replaceAll('\\','/');if(cache.has(file))return cache.get(file).exports;const module={exports:{}};cache.set(file,module);const text=source(file),js=ts.transpileModule(text,{fileName:file,compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}}).outputText;
-    const scope={...globals,module,exports:module.exports,require:id=>{if(id==='vue')return vue;if(!id.startsWith('.'))throw Error('Unexpected test import '+id);const resolved=path.posix.normalize(path.posix.join(path.posix.dirname(file),id))+'.ts';return load(resolved);}};vm.createContext(scope);vm.runInContext(js,scope,{filename:file,timeout:1000});return module.exports;
+    const scope={...globals,module,exports:module.exports,require:id=>{if(id==='vue')return vue;if(!id.startsWith('.'))throw Error('Unexpected test import '+id);const resolved=path.posix.normalize(path.posix.join(path.posix.dirname(file),id));return resolved.endsWith('.json') ? JSON.parse(source(resolved)) : load(resolved+'.ts');}};vm.createContext(scope);vm.runInContext(js,scope,{filename:file,timeout:1000});return module.exports;
   }
   const ipc=load('src/bridge/ipc.ts'),policy=load('src/bridge/virtualTargetPolicy.ts'),state=load('src/bridge/virtualTargetPolicyState.ts');
   const emit=data=>nativeListeners.get('message')({data:{event:'gamepad.state',data}});
@@ -16,7 +16,7 @@ export function environment(repo,overrides={}) {
 }
 export function actualFunctions(env,file,names,scope,exports=names){
   const full=env.source(file),script=file.endsWith('.vue')?full.slice(full.indexOf('<script setup lang="ts">')+24,full.indexOf('</script>')):full;
-  const ast=ts.createSourceFile(file,script,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);const fragments=names.map(name=>{const all=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name);assert.equal(all.length,1,name);return all[0].getText(ast);});
+  const ast=ts.createSourceFile(file,script,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);const fragments=names.map(name=>{const all=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name);assert.equal(all.length,1,name);return all[0].getText(ast).replace(/^export\s+/,'');});
   const text=fragments.join('\n')+'\nglobalThis.actual = {'+exports.join(',')+'};';const js=ts.transpileModule(text,{compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.None}}).outputText;
   const context={...env.globals,...vue,...env.policy,...env.state,...scope};vm.createContext(context);vm.runInContext(js,context,{filename:file+'.extracted.js',timeout:1000});return context.actual;
 }
@@ -75,18 +75,210 @@ export async function suite(repo,overrides={},options={}) {
     stoppedScope.run(()=>{stopped=live.state.useVirtualTargetPolicy();});stoppedScope.stop();stoppedScope.stop();
     live.emit({virtualTargetPolicy:blocked});await Promise.resolve();eq(stopped.value,allowed,'Stop before queued replay prevents revival');eq(live.listenerCount(),liveBaseline);eq(live.posts.length,0);
   });
-  await test('blocked-runtime-never-pending-or-admitted',async()=>{const e=make(),status=e.load('src/bridge/virtualOutputStatus.ts');for(const busy of [true,false])for(const enabled of [true,false])for(const state of ['disabled','active','starting']){const p=status.virtualOutputPresentation({state,reason:blocked.reason,requestedPersona:'steamdeck',switchPending:true,steamRunning:false},enabled,'steamdeck',busy);eq(p.tone,'warning');ok(p.text.includes('不可用'));ok(!p.text.includes('等待'));}eq(status.virtualOutputPresentation(null,true,'steamdeck').tone,'pending');eq(status.virtualOutputPresentation(null,false,'disabled').tone,'off');});
-  function button(e,initial='steamdeck',beforeCas=()=>{}){
-    const refs={snapshot:vue.ref(snapshot(initial)),gameLocked:vue.ref(false),targetBusy:vue.ref(false),externalPriorityBusy:vue.ref(false),externalControllerPriority:vue.ref(false),targetEnabled:vue.ref(true),gyroEnabled:vue.ref(true),persona:vue.ref(initial),shortcutRuntime:vue.ref(null)};
-    const effects={cas:[],close:0,invoke:[],commits:[]};const context={...refs,getGameInputOverrideState:()=>({locked:false}),loadTarget:async()=>{},closeJoyxoffIfRunning:async()=>{++effects.close;return true;},invoke:async(name,args)=>{effects.invoke.push({name,args});return {};},compareAndSwapInputSettings:async(revision,patch,isCurrent)=>{effects.cas.push(clean(patch));await beforeCas();if(isCurrent&&!isCurrent())return {ok:false,reason:'cancelled',value:clean(refs.snapshot.value)};const next={...clean(refs.snapshot.value),revision:revision+1,outputTarget:{...clean(refs.snapshot.value.outputTarget),...patch.outputTarget}};effects.commits.push(next);return {ok:true,value:next};}};
-    const api=actualFunctions(e,'src/views/ButtonMappingView.vue',['applyInputSnapshot','saveTarget','onPersona'],context);return {api,refs,effects};
+  await test('blocked-runtime-after-current-selection', () => {
+    const { virtualOutputPresentation: present } = make().load('src/bridge/virtualOutputStatus.ts');
+    for (const state of ['disabled', 'active', 'starting']) {
+      const runtime = { state, reason: blocked.reason, requestedPersona: 'steamdeck', switchPending: true, steamRunning: false };
+      const blockedView = present(runtime, true, 'steamdeck');
+      eq(blockedView.tone, 'warning');
+      ok(blockedView.text.includes('不可用'));
+      eq(present(runtime, true, 'steamdeck', true).text, '虚拟手柄-正在切换');
+      eq(present(runtime, true, 'elite').text, '虚拟手柄-正在切换');
+      eq(present(runtime, false, 'steamdeck').tone, 'off');
+    }
+    eq(present(null, true, 'steamdeck').tone, 'pending');
+    eq(present(null, false, 'disabled').tone, 'off');
+  });
+  function button(e, initial = 'steamdeck', beforeCas = () => {}) {
+    const initialInput = snapshot(initial);
+    let savedInput = initialInput;
+    const editor = () => ({ ownerEpoch: 1, target: { generation: 1 }, input: savedInput });
+    const refs = {
+      snapshot: vue.ref(initialInput), inputEditor: vue.ref(editor()), gameLocked: vue.ref(false),
+      targetBusy: vue.ref(false), externalPriorityBusy: vue.ref(false), externalControllerPriority: vue.ref(false),
+      frontendIsolationBusy: vue.ref(false), frontendIsolationEnabled: vue.ref(true), profileRemovalBusy: vue.ref(false),
+      targetEnabled: vue.ref(true), gyroEnabled: vue.ref(true), persona: vue.ref(initial), shortcutRuntime: vue.ref(null),
+    };
+    const effects = { cas: [], close: 0, invoke: [], commits: [] };
+    const { isControllerPersona, migrateControllerPersona } = e.load('src/bridge/controllerPersona.ts');
+    const scope = vue.effectScope();
+    const virtualTargetPolicy = scope.run(e.state.useVirtualTargetPolicy);
+    const control = new (class FixtureButton {})();
+    const context = {
+      ...refs, performance, isControllerPersona, migrateControllerPersona, virtualTargetPolicy,
+      setupSnapshot: vue.ref({}), startProtectionLocked: vue.ref(false), targetProtectionNotice: vue.ref(''),
+      startProtectionView: { read: () => ({ requestId: 0 }) }, VIRTUAL_START_MAX_WAIT_MS: 30000,
+      targetSaveEpoch: 0, targetOperationEpoch: 0, targetOperationDeadline: null, targetOperationPersona: null,
+      targetOperationInitialRequestId: 0, refreshTargetWait: () => {},
+      captureSharedPowerPublicationPermit: () => ({ current: () => true, wire: {} }), isNativeRuntime: true, confirmSharedPowerPublication: async ({current}) => current(),
+      controllerActive: true, controllerPage: vue.ref('controller'), editorOpen: vue.ref(false),
+      profileRemoval: vue.ref(false), HTMLButtonElement: control.constructor, controllerRoot: vue.ref({ contains: node => node === control }),
+      isControlAvailable: () => true, gamepadTargetInCurrentLayer: () => true,
+      displayPersona: refs.persona, displayTargetEnabled: refs.targetEnabled, personaPresentation: 0,
+      captureKeyFeedbackPopupActivation: () => null,
+      loadTarget: async () => {}, readGameInputEditor: async () => editor(),
+      closeJoyxoffIfRunning: async () => { ++effects.close; return true; },
+      invoke: async (name, args) => { effects.invoke.push({ name, args }); return { ok: true }; },
+    };
+    const { gyroMotionForEnable } = e.load('src/bridge/gyroPresetModel.ts');
+    const { saveGameInputEditor } = actualFunctions(e, 'src/bridge/gameInputEditor.ts', [
+      'currentEditor', 'saveGameInputEditor',
+    ], {
+      gyroMotionForEnable,
+      getSettingsGeneration: () => 1,
+      compareAndSwapInputSettings: async (revision, patch, isCurrent, { powerPublication }) => {
+        effects.cas.push(clean({ revision, patch }));
+        await beforeCas();
+        if (!powerPublication.current() || !isCurrent()) return { ok: false, reason: 'cancelled', value: savedInput };
+        savedInput = {
+          ...savedInput, revision: savedInput.revision + 1, gameOverride: patch.gameOverride,
+          outputTarget: { ...savedInput.outputTarget, ...patch.outputTarget },
+        };
+        effects.commits.push(savedInput);
+        return { ok: true, value: savedInput };
+      },
+    }, ['saveGameInputEditor']);
+    context.saveGameInputEditor = saveGameInputEditor;
+    const api = actualFunctions(e, 'src/views/ButtonMappingView.vue', [
+      'applyInputSnapshot', 'publishInputEditor', 'controllerTargetSelectionError', 'targetRequestCurrent',
+      'finishTargetWait', 'saveTarget', 'onPersona',
+    ], context);
+    return { api, refs, effects, control, dispose: () => scope.stop() };
   }
-  await test('button-mapping-real-selection-and-hydration',async()=>{for(const native of [null,allowed,blocked]){const e=make();if(native)e.emit({virtualTargetPolicy:native});const b=button(e);b.api.applyInputSnapshot(snapshot());eq(b.refs.persona.value,'steamdeck');eq(b.effects.cas.length,0);b.api.onPersona('steamdeck');await Promise.resolve();await Promise.resolve();await Promise.resolve();eq(b.effects.close,native===blocked?0:1);eq(b.effects.cas.length,native===blocked?0:1);}for(const p of ['dualsense','dualsense-edge','xbox360','elite','disabled']){const e=make();e.emit({virtualTargetPolicy:blocked});const b=button(e);await b.api.saveTarget(p!=='disabled',p);eq(b.effects.commits.length,1);eq(b.refs.persona.value,p);}});
-  await test('button-queued-policy-change-cancels',async()=>{const e=make();e.emit({virtualTargetPolicy:allowed});const b=button(e,'disabled',async()=>{e.emit({virtualTargetPolicy:blocked});});await b.api.saveTarget(true,'steamdeck');eq(b.effects.cas.length,1);eq(b.effects.commits.length,0);eq(b.refs.persona.value,'disabled');eq(b.refs.targetBusy.value,false);});
-  await test('startup-preserved-and-selection-gated',async()=>{const e=make();e.emit({virtualTargetPolicy:blocked});const prefs=e.load('src/bridge/inputStartupPolicy.ts');const refs={startupPad:vue.ref('disabled'),startupGyro:vue.ref('off'),startupInputLoaded:vue.ref(false),startupInputBusy:vue.ref(false),busy:vue.ref(false),errMsg:vue.ref('')};let writes=[];const api=actualFunctions(e,'src/views/PowerView.vue',['refreshInputStartup','saveInputStartup','onStartupPad','onStartupGyro'],{...refs,...prefs,startupInputGeneration:0,readSettingsSection:async()=>({virtualGamepadPersona:'steamdeck',gyroPreset:'fps'}),saveSettingsSection:async(name,value)=>{writes.push({name,value});}});await api.refreshInputStartup();eq(refs.startupPad.value,'steamdeck');eq(refs.startupGyro.value,'fps');eq(writes.length,0);api.onStartupPad('steamdeck');eq(writes.length,0);ok(refs.errMsg.value.includes('真实 Steam Deck'));await api.saveInputStartup('dualsense-edge','fps');eq(writes.length,1);eq(refs.startupPad.value,'dualsense-edge');await api.saveInputStartup('elite','fps');eq(writes.length,2);await api.saveInputStartup('disabled','fps');eq(refs.startupGyro.value,'off');});
-  await test('game-panel-selector-and-toggle',async()=>{const e=make();e.emit({virtualTargetPolicy:blocked});const effects={save:[],close:0,announce:[]},entry=vue.ref({padPersona:'steamdeck',enabled:false});const context={entry,busy:vue.ref(false),props:{game:{name:'A'}},key:vue.ref('a.exe'),config:vue.ref({entries:{'a.exe':entry.value}}),isPadPersonaOverride:v=>['disabled','follow','steamdeck','dualsense-edge','elite'].includes(v),PAD_PERSONA_OPTIONS:[{value:'steamdeck',label:'SteamDeck'}],announce:(...v)=>effects.announce.push(v),saveInputPatch:async(v)=>effects.save.push(v),closeJoyxoffIfRunning:async()=>{++effects.close;return true;},tryAcquireQuickAction:()=>()=>{},saveGameCustomConfig:async(v)=>effects.save.push(v),loadGameCustomConfig:async()=>({entries:{'a.exe':entry.value}}),restorePerformanceScheduleIfConfigured:async()=> 'none',syncInputState:()=>{},emit:()=>{}};const api=actualFunctions(e,'src/components/GameCustomProfilePanel.vue',['selectPadPersona','selectSteamDeckPad','toggleCustomEnabled'],context);api.selectPadPersona('steamdeck');await api.selectSteamDeckPad('SteamDeck');await api.toggleCustomEnabled();eq(effects.close,0);eq(effects.save.length,0);ok(effects.announce.every(a=>a[1].includes('真实 Steam Deck')));api.selectPadPersona('elite');await Promise.resolve();eq(effects.save[0].padPersona,'elite');});
-  await test('game-panel-save-rechecks-live-policy',async()=>{const e=make();e.emit({virtualTargetPolicy:allowed});const before={padPersona:'disabled',enabled:true},effects={saves:[],errors:[]};const entry=vue.ref(before);const api=actualFunctions(e,'src/components/GameCustomProfilePanel.vue',['saveInputPatch'],{entry,busy:vue.ref(false),props:{game:{}},key:vue.ref('a.exe'),schedule:vue.ref({}),config:vue.ref({entries:{'a.exe':before}}),tryAcquireQuickAction:()=>()=>{},announce:(m,error)=>effects.errors.push(error),getContinuousPerformanceSnapshot:async()=>{e.emit({virtualTargetPolicy:blocked});return {controls:{}};},makeEntry:current=>({...current}),saveGameCustomConfig:async value=>effects.saves.push(value),loadGameCustomConfig:async()=>({entries:{'a.exe':before}}),syncInputState:()=>{},emit:()=>{}});await api.saveInputPatch({padPersona:'steamdeck'},'saved');eq(effects.saves.length,0);ok(effects.errors[0].includes('真实 Steam Deck'));eq(entry.value,before);});
-  await test('shortcut-old-rule-preserved-new-rule-denied',async()=>{const e=make(),rule=(preset='steamdeck',enabled=true)=>({id:'a',actionId:'input.virtualGamepadToggle',enabled,params:{preset}}),old=[rule()],copy=clean(old);eq(e.policy.virtualTargetShortcutError(old,old,blocked),'');eq(old,copy);ok(e.policy.virtualTargetShortcutError([],old,blocked));ok(e.policy.virtualTargetShortcutError([rule('steamdeck',false)],old,blocked));eq(e.policy.virtualTargetShortcutError([], [rule('elite')],blocked),'');eq(e.policy.virtualTargetShortcutError([],old,null),'');const ref=vue.ref(rule());const status=vue.ref('');e.emit({virtualTargetPolicy:blocked});const api=actualFunctions(e,'src/views/ControllerShortcutEditorView.vue',['updateParameter','chooseAction'],{activeRule:ref,status,isControllerShortcutActionVisible:()=>true,defaultParameters:()=>({preset:'steamdeck'}),updateRule:patch=>{ref.value={...ref.value,...patch};}});api.updateParameter('preset','steamdeck');eq(ref.value.params.preset,'steamdeck');ok(status.value.includes('真实 Steam Deck'));api.updateParameter('preset','elite');eq(ref.value.params.preset,'elite');api.chooseAction('input.virtualGamepadToggle');eq(ref.value.params.preset,'dualsense-edge');});
+  await test('button-mapping-real-selection-and-hydration', async () => {
+    for (const native of [null, allowed, blocked]) {
+      const e = make();
+      if (native) e.emit({ virtualTargetPolicy: native });
+      const b = button(e);
+      try {
+        b.api.applyInputSnapshot(snapshot());
+        eq(b.refs.persona.value, 'steamdeck');
+        eq(b.effects.cas.length, 0);
+        b.api.onPersona('steamdeck', { currentTarget: b.control });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        eq(b.effects.close, native === blocked ? 0 : 1);
+        eq(b.effects.cas.length, native === blocked ? 0 : 1);
+      } finally { b.dispose(); }
+    }
+    for (const [stored, displayed] of [['dualsense', 'dualsense-edge'], ['xbox360', 'elite']]) {
+      const b = button(make());
+      try {
+        b.api.applyInputSnapshot(snapshot(stored));
+        eq(b.refs.persona.value, displayed);
+        eq(b.effects.cas.length, 0);
+      } finally { b.dispose(); }
+    }
+    for (const requested of ['dualsense-edge', 'elite', 'disabled']) {
+      const e = make();
+      e.emit({ virtualTargetPolicy: blocked });
+      const b = button(e);
+      try {
+        await b.api.saveTarget(requested !== 'disabled', requested);
+        eq(b.effects.commits.length, 1);
+        eq(b.effects.commits[0].outputTarget.persona, requested);
+        eq(b.effects.cas[0].patch.gameOverride, null);
+        eq(b.refs.persona.value, requested);
+      } finally { b.dispose(); }
+    }
+  });
+  await test('button-queued-policy-change-cancels', async () => {
+    const e = make();
+    e.emit({ virtualTargetPolicy: allowed });
+    const b = button(e, 'disabled', async () => { e.emit({ virtualTargetPolicy: blocked }); });
+    try {
+      await b.api.saveTarget(true, 'steamdeck');
+      eq(b.effects.cas.length, 1);
+      eq(b.effects.commits.length, 0);
+      eq(b.refs.persona.value, 'disabled');
+      eq(b.refs.targetBusy.value, false);
+    } finally { b.dispose(); }
+  });
+  await test('startup-preserved-through-boot-mode-selection', () => {
+    const e = make();
+    e.emit({ virtualTargetPolicy: blocked });
+    const { resolveBootMode, startupBootMode } = e.load('src/bridge/bootModeModel.ts');
+    const { normalizeInputStartupPreferences } = e.load('src/bridge/inputStartupPolicy.ts');
+    const { gyroMotionParamsForPreset, isGyroPresetKey } = e.load('src/bridge/gyroPresetModel.ts');
+    const { syncStartupInput } = actualFunctions(e, 'src/bridge/bootModes.ts', ['bootGyroMotion', 'syncStartupInput'], {
+      resolveBootMode, startupBootMode, normalizeInputStartupPreferences, gyroMotionParamsForPreset, isGyroPresetKey,
+      object: value => value && typeof value === 'object' && !Array.isArray(value) ? value : {},
+    }, ['syncStartupInput']);
+    const document = {
+      global: { input: { persona: 'steamdeck' }, gyro: { motion: { enabled: true, activePreset: 'fps' } } },
+      scenes: {
+        xbox: { overrides: { input: { persona: 'elite' } } },
+        steam: { overrides: { input: { persona: 'dualsense-edge' } } },
+        'xbox-steam': { overrides: { input: { persona: 'disabled' } } },
+      },
+    };
+    const settings = { input: snapshot('elite'), startupDesired: { futureField: true } };
+    const liveInput = clean(settings.input);
+    for (const [selected, enabled, persona, preset] of [
+      ['global', true, 'steamdeck', 'fps'], ['xbox', true, 'elite', 'fps'],
+      ['steam', true, 'dualsense-edge', 'fps'], ['xbox-steam', true, 'disabled', 'off'],
+      ['xbox-steam', false, 'steamdeck', 'fps'],
+    ]) {
+      const selectedDocument = { ...document, boot: selected, bootEnabled: enabled };
+      const before = clean(selectedDocument);
+      syncStartupInput(settings, selectedDocument);
+      eq(settings.startupDesired, { futureField: true, virtualGamepadPersona: persona, gyroPreset: preset });
+      eq(settings.input, liveInput);
+      eq(selectedDocument, before);
+    }
+    ok(e.policy.virtualTargetSelectionError(settings.startupDesired.virtualGamepadPersona, e.state.currentVirtualTargetPolicy()));
+    eq(e.posts.length, 0);
+  });
+  // The dedicated profile panel no longer owns controller settings. The live
+  // selector and queued write checks above exercise the global input editor.
+  await test('game-panel-profile-ownership', () => {
+    const source = make().source('src/components/GameCustomProfilePanel.vue');
+    const script = source.slice(source.indexOf('<script setup lang="ts">') + 24, source.indexOf('</script>'));
+    const ast = ts.createSourceFile('GameCustomProfilePanel.ts', script, ts.ScriptTarget.Latest, true);
+    const functions = new Set(ast.statements.filter(ts.isFunctionDeclaration).map(node => node.name?.text));
+    ok(functions.has('addProfile') && functions.has('confirmRemoval'));
+    for (const name of ['selectPadPersona', 'selectSteamDeckPad', 'saveInputPatch']) eq(functions.has(name), false);
+    ok(!/\b(?:padPersona|outputTarget|saveGameInputEditor|compareAndSwapInputSettings)\b/.test(source));
+  });
+  await test('shortcut-old-rule-preserved-new-rule-denied', () => {
+    const e = make();
+    const rule = (preset = 'steamdeck', enabled = true) => ({ id: 'a', actionId: 'input.virtualGamepadToggle', enabled, params: { preset } });
+    const old = [rule()], copy = clean(old);
+    eq(e.policy.virtualTargetShortcutError(old, old, blocked), '');
+    eq(old, copy);
+    ok(e.policy.virtualTargetShortcutError([], old, blocked));
+    ok(e.policy.virtualTargetShortcutError([rule('steamdeck', false)], old, blocked));
+    eq(e.policy.virtualTargetShortcutError([], [rule('elite')], blocked), '');
+    eq(e.policy.virtualTargetShortcutError([], old, null), '');
+
+    const catalog = e.load('src/bridge/controllerShortcutRules.ts');
+    const activeRule = vue.ref(rule());
+    const status = vue.ref('');
+    const updates = [];
+    e.emit({ virtualTargetPolicy: blocked });
+    const api = actualFunctions(e, 'src/views/ControllerShortcutEditorView.vue', ['updateParameter', 'chooseAction'], {
+      activeRule, status, creating: vue.ref(false),
+      actionById: catalog.actionById,
+      defaultParameters: catalog.defaultParameters,
+      isControllerShortcutActionVisible: catalog.isControllerShortcutActionVisible,
+      actionParameters: vue.computed(() => catalog.actionById(activeRule.value.actionId)?.parameters ?? []),
+      updateRule: patch => { updates.push(patch); activeRule.value = { ...activeRule.value, ...patch }; },
+    });
+    eq(api.updateParameter('preset', 'steamdeck'), false);
+    eq(activeRule.value.params.preset, 'steamdeck');
+    eq(updates.length, 0);
+    eq(api.updateParameter('preset', 'elite'), true);
+    eq(activeRule.value.params.preset, 'elite');
+    eq(api.updateParameter('preset', 'steamdeck'), false);
+    ok(status.value.includes('真实 Steam Deck'));
+    eq(activeRule.value.params.preset, 'elite');
+    api.chooseAction('input.virtualGamepadToggle');
+    eq(activeRule.value.params.preset, 'elite');
+    api.chooseAction('input.gyroPower');
+    api.chooseAction('input.virtualGamepadToggle');
+    eq(activeRule.value.params.preset, 'dualsense-edge');
+  });
   function globalFixture(e,initial='disabled',flip=()=>{}){
     const global=e.load('src/bridge/deckyGlobalActions.ts'),schedule={},input=snapshot(initial);let reads=global.globalMirrorRead(schedule,input),saves=[],closes=0;const context={gameIdentity:'',generation:1,controlAdmission:{global:reads.source},checkpoint:()=>{}};
     const actions=global.createGlobalMirrorActions({targetPolicy:e.state.currentVirtualTargetPolicy,allowed:()=>true,game:()=>null,locked:()=>false,side:()=> 'ac',read:async()=>reads,power:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true}),acquire:()=>()=>{},cas:async(revision,patch,isCurrent)=>{await flip();if(isCurrent&&!isCurrent())return {ok:false,value:input};saves.push(patch);return {ok:true,value:{...input,outputTarget:{...input.outputTarget,...patch.outputTarget}}};},closeJoyxoff:async()=>{++closes;return true;},clearShortcut:async()=>{}});
@@ -94,6 +286,31 @@ export async function suite(repo,overrides={},options={}) {
   }
   await test('decky-global-choices-and-actual-guard',async()=>{for(const p of [null,allowed,blocked]){const e=make();if(p)e.emit({virtualTargetPolicy:p});const f=globalFixture(e);eq(f.reads.fields.padPersona.choices.find(o=>o.data==='steamdeck').disabled===true,p===blocked);const before=clean(f.input);let denied=false;try{await f.actions.execute({field:'padPersona',value:'steamdeck'},f.context);}catch(x){denied=true;ok(x.message.includes('真实 Steam Deck'));}eq(denied,p===blocked);eq(f.closes,p===blocked?0:1);eq(f.saves.length,p===blocked?0:1);eq(f.input,before);}const e=make();e.emit({virtualTargetPolicy:blocked});for(const persona of ['dualsense-edge','elite','disabled']){const f=globalFixture(e);await f.actions.execute({field:'padPersona',value:persona},f.context);eq(f.saves.length,1);}const f=globalFixture(e,'steamdeck');await f.actions.execute({field:'gyroEnabled',value:'off'},f.context);eq(f.saves.length,1);});
   await test('decky-global-queued-policy-change',async()=>{const e=make();e.emit({virtualTargetPolicy:allowed});const f=globalFixture(e,'disabled',async()=>e.emit({virtualTargetPolicy:blocked}));let denied=false;try{await f.actions.execute({field:'padPersona',value:'steamdeck'},f.context);}catch{denied=true;}ok(denied);eq(f.saves.length,0);});
-  await test('decky-game-actual-action-policy-and-preservation',async()=>{for(const p of [null,allowed,blocked]){const e=make();if(p)e.emit({virtualTargetPolicy:p});const game=e.load('src/bridge/deckyGameActions.ts'),target={name:'A',path:'C:/Games/a.exe',pid:11,processCreated:'created'},schedule={profiles:{ac:{performance:{}},dc:{performance:{}}}},config={entries:{'a.exe':{enabled:true,padPersona:'disabled',gyroOverride:'off',gyroPreset:'fps'}}},before=clean(config);let saves=[],closes=0;const admission=game.makeGameMirrorAdmission(config.entries['a.exe'],schedule);const context={gameIdentity:game.gameMirrorIdentity(target),generation:1,gameAdmission:admission,checkpoint:()=>{}};const actions=game.createGameMirrorActions({targetPolicy:e.state.currentVirtualTargetPolicy,featureAllowed:()=>true,game:()=>target,label:()=> 'A',power:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true}),acquire:()=>()=>{},load:async()=>config,current:()=>config,schedule:async()=>schedule,currentSchedule:()=>schedule,save:async v=>saves.push(v),closeJoyxoff:async()=>{++closes;return true;}});let denied=false;try{await actions.execute('game.setField',{field:'padPersona',value:'steamdeck'},context);}catch(x){denied=true;ok(x.message.includes('真实 Steam Deck'));}eq(denied,p===blocked);eq(saves.length,p===blocked?0:1);eq(closes,p===blocked?0:1);eq(config,before);if(p===blocked){await actions.execute('game.setField',{field:'padPersona',value:'elite'},context);eq(saves.length,1);}}});
+  await test('decky-game-input-routes-to-global-owner', async () => {
+    const e = make();
+    const game = e.load('src/bridge/deckyGameActions.ts');
+    const entry = { enabled: true, padPersona: 'steamdeck', gyroOverride: 'off', gyroPreset: 'fps', ac: { tdp: 19 } };
+    const before = clean(entry);
+    const schedule = { profiles: { ac: { performance: {} }, dc: { performance: {} } } };
+    const performanceEntry = game.makeGameMirrorEntry(entry, schedule, 'A');
+    eq(performanceEntry.ac, before.ac);
+    for (const field of ['padPersona', 'gyroOverride', 'gyroPreset', 'inputOverrides']) eq(Object.hasOwn(performanceEntry, field), false);
+    eq(entry, before);
+
+    const calls = [];
+    const actions = game.createGameMirrorActions({
+      targetPolicy: () => { calls.push('policy'); return e.state.currentVirtualTargetPolicy(); },
+      save: async () => { calls.push('save'); },
+      closeJoyxoff: async () => { calls.push('close'); },
+    });
+    for (const policy of [allowed, blocked]) {
+      e.emit({ virtualTargetPolicy: policy });
+      for (const [field, value] of [['padPersona', 'steamdeck'], ['padPersona', 'elite'], ['gyroEnabled', 'on'], ['gyroPreset', 'fps']]) {
+        ++checks;
+        await assert.rejects(actions.execute('game.setField', { field, value }, {}), { message: 'GAME_MIRROR_INPUT_GLOBAL' });
+      }
+    }
+    eq(calls, []);
+  });
   return {scenarios:results.length,checks,failures:results.reduce((n,r)=>n+r.failures,0),results,observations,selectedCases:cases?[...cases]:null,unselectedScenarios:names.length-results.length};
 }

@@ -1,18 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {createRequire} from 'node:module';
-import {parseArgs,verifyOriginalReport,verifyNegative} from './run.mjs';
+import {parseArgs,runDisplay,displayChildEnvironment,verifyOriginalReport,verifyNegative} from './run.mjs';
 import {getTdpRuntimeDisplayAdapters,CASE_ID,REPO} from './adapter.mjs';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
 const {makePaths}=createRequire(import.meta.url)('./paths.cjs');
 const spec=JSON.parse(fs.readFileSync(new URL('./spec.json',import.meta.url),'utf8'));
 const report=()=>({passed:52,cases:[...spec.expectedNames],actualHardwareTest:false,physicalHardwareReadback:false,scope:spec.originalScope});
 const fault=()=>({exitCode:1,signal:null,error:null,reportMissing:true,stderr:'AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n    at file:///private/source-repo/tools/'+path.basename(spec.script)+':55:159\n    at check (file:///private/source-repo/tools/'+path.basename(spec.script)+':44:34)'});
 function fixture(t){
- const parent=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(parent,'ymcc-tdp-display-contract-'));
- t.after(()=>{const actual=fs.realpathSync(root);assert.equal(path.dirname(actual),parent);assert(path.basename(actual).startsWith('ymcc-tdp-display-contract-'));fs.rmSync(actual,{recursive:true,force:true});});
+ const {root,remove}=createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace');
+ t.after(remove);
  return root;
 }
 test('descriptor executes the original runtime display consumers and declares their source evidence',()=>{
@@ -60,7 +60,27 @@ test('root mapping requires absolute roots and never reads the real installation
  const root=fixture(t);assert.throws(()=>makePaths('relative',root),/ABSOLUTE_ROOTS_REQUIRED/);assert.throws(()=>makePaths(root,'relative'),/ABSOLUTE_ROOTS_REQUIRED/);
  const mapping=makePaths(path.join(root,'case'),path.join(root,'source-repo'));assert.equal(mapping.redirect('C:/SOFT/YeMan/PowerControl/config.json').redirected,false);
 });
-test('CLI accepts only fresh absolute evidence outside the repository',t=>{
+test('CLI and direct entry accept only fresh workspace evidence',async t=>{
  const root=fixture(t);assert.equal(parseArgs(['--evidence-dir',path.join(root,'fresh')]).root,path.join(root,'fresh'));
  for(const args of [[],['--bad',root],['--evidence-dir','relative'],['--evidence-dir',root],['--evidence-dir',path.join(REPO,'fresh-display-evidence')],['--evidence-dir',root,'extra'],['--evidence-dir',root+'\n']])assert.throws(()=>parseArgs(args));
+ const outside='C:/never-create-'+path.basename(root);
+ assert.throws(()=>parseArgs(['--evidence-dir',outside]),/inside G:/);
+ await assert.rejects(runDisplay(outside),/inside G:/);
+ const target=path.join(root,'target'),alias=path.join(root,'alias');fs.mkdirSync(target);fs.symlinkSync(target,alias,'junction');
+ const identity=fs.lstatSync(alias,{bigint:true});
+ try{
+  const redirected=path.join(alias,'fresh');
+  assert.throws(()=>parseArgs(['--evidence-dir',redirected]),/ordinary directories/);
+  await assert.rejects(runDisplay(redirected),/ordinary directories/);
+  assert.deepEqual(fs.readdirSync(target),[]);
+ }finally{
+  const current=fs.lstatSync(alias,{bigint:true});
+  assert(current.isSymbolicLink()&&current.dev===identity.dev&&current.ino===identity.ino&&current.birthtimeNs===identity.birthtimeNs);
+  fs.unlinkSync(alias);
+ }
+ const poison='C:/outside',compiler=path.join(root,'esbuild.exe'),profile=path.join(root,'profile.json');
+ const env=displayChildEnvironment(root,compiler,profile,{tMp:poison,node_path:poison,node_compile_cache:poison,esbuild_binary_path:poison,ymcc_tdp_display_root:poison,ymcc_tdp_display_profile:poison});
+ assert(!Object.values(env).includes(poison));
+ for(const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'])assert.equal(env[key],root);
+ assert.equal(env.ESBUILD_BINARY_PATH,compiler);assert.equal(env.YMCC_TDP_DISPLAY_ROOT,root);assert.equal(env.YMCC_TDP_DISPLAY_PROFILE,profile);
 });

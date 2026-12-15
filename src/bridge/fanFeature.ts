@@ -242,6 +242,11 @@ export function getFanSelectedPreset(): FanPreset {
   return isFanPreset(preset) ? preset : DEFAULT_FAN_SETTINGS.preset;
 }
 
+// This is the configured intent, independent of a not-yet-started Host's handshake.
+export function isFanFeatureRequested(): boolean {
+  return settings.value.featureEnabled === true;
+}
+
 export function getFanFeatureSettings(): FanFeatureSettings {
   return snapshotFanSettings();
 }

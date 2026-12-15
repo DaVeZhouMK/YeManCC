@@ -16,6 +16,68 @@ const prefix = baseline ? git(['rev-parse', '--show-prefix']).trim() : '';
 const readSource = baseline ? path => git(['show', `fae972d6:${prefix}${path}`]) : read;
 const transform = source => transformSync(source, { loader: 'ts', format: 'cjs' }).code;
 const makeModule = source => new Function('require', 'module', 'exports', 'window', 'document', transform(source));
+function verifyFeedbackAdmissionRevision() {
+  const listeners = new Map();
+  const sounds = [];
+  const document = { visibilityState: 'visible', addEventListener() {} };
+  const window = { addEventListener() {} };
+  const ipc = {
+    invoke: () => new Promise(() => {}),
+    on(name, listener) { listeners.set(name, listener); return () => listeners.delete(name); },
+    emitNativeEvent(event, payload) { assert.equal(event, 'keyFeedback.sound'); sounds.push(payload); },
+  };
+  function loadSource(path, imports) {
+    const module = { exports: {} };
+    makeModule(read(path))(name => {
+      assert.ok(Object.hasOwn(imports, name), name);
+      return imports[name];
+    }, module, module.exports, window, document);
+    return module.exports;
+  }
+  const power = loadSource('src/bridge/powerLifecycleState.ts', { './ipc': ipc });
+  const feedback = loadSource('src/bridge/keyFeedback.ts', { vue, './ipc': ipc, './powerLifecycleState': power,
+    '@/gamepad/activationEvidence': {}, '@/gamepad/controlScope': {} });
+  const stop = power.onSharedPowerLifecycle(() => {});
+  const state = { phase: 'ready', generation: 3, suspendSerial: 2, observedNotificationSequence: 10,
+    known: true, hardwareWritesAllowed: true, notificationPending: false };
+  const publish = (publicationRevision, hardwareWritesAllowed = true) =>
+    listeners.get('power.lifecycleChanged')({ ...state, publicationRevision, hardwareWritesAllowed });
+  const wire = { document: 'feedback-fixture', windowEpoch: '7', power: [3, 2, 10], cue: 'DefaultOk' };
+  try {
+    feedback.bindKeyFeedbackDocument(wire.document, { sound: true, volume: 40 }, wire.windowEpoch);
+    publish(1);
+    const before = power.getSharedPowerLifecycle();
+    const origin = feedback.captureKeyFeedbackPower();
+    assert.ok(origin);
+    publish(2);
+    assert.equal(power.getSharedPowerLifecycle().admissionRevision, before.admissionRevision);
+    feedback.sendKeyFeedback('DefaultOk', null, origin);
+    assert.deepEqual(sounds.splice(0), [wire], 'metadata alone keeps a pending cue eligible');
+
+    publish(3, false);
+    assert.equal(feedback.captureKeyFeedbackPower(), null);
+    publish(4);
+    const after = power.getSharedPowerLifecycle();
+    assert.deepEqual(power.sharedPowerWriteScope(after), power.sharedPowerWriteScope(before));
+    assert.equal(after.admissionRevision, before.admissionRevision + 1);
+    const fresh = feedback.captureKeyFeedbackPower();
+    assert.ok(fresh);
+    feedback.sendKeyFeedback('DefaultOk', null, fresh);
+    assert.deepEqual(sounds.splice(0), [wire], 'a fresh cue retains the Native wire scope');
+    feedback.sendKeyFeedback('DefaultOk', null, origin);
+    assert.equal(sounds.length, 0, 'old cue cannot regain admission with the same Native tuple');
+    console.log('PASS key feedback shared-power revocation, fresh cue, and metadata-only control');
+  } finally {
+    stop();
+  }
+}
+
+if (process.argv.includes('--admission-revision-only')) {
+  assert.equal(baseline, false);
+  verifyFeedbackAdmissionRevision();
+  process.exit(0);
+}
+
 const filename = 'src/components/KeyFeedbackSettings.vue';
 const { descriptor, errors } = parse(readSource(filename), { filename });
 assert.deepEqual(errors, []);
@@ -68,6 +130,20 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, holdS
   const firstRead = deferred(), panelReads = [];
   const readyPost = deferred();
   let disk = { ...policy }, status = 'ready', writes = 0, failWrite = false;
+  let admission = 'initial', publication = 1, saveReply;
+  const powerListeners = new Set();
+  const power = {
+    captureSharedPowerPublicationPermit() {
+      const operationKey = admission;
+      const revision = publication;
+      return operationKey === null ? null : { operationKey, wire:{powerScope:[1,1,1],powerPublicationRevision:revision},
+        current: () => admission === operationKey && revision === publication };
+    },
+    onSharedPowerLifecycle(listener) {
+      powerListeners.add(listener);
+      return () => powerListeners.delete(listener);
+    },
+  };
   const modeConfig = (status, value) => status === 'ready' ? { policy: { ...value }, baseVibration: diskBase } : null;
   let receive, receiptId, boundDocument, nativePolicy, nativeBase = priorCommit;
   let pendingPolicy, revision = 0;
@@ -146,11 +222,14 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, holdS
         disk[channel === 'sound' ? 'soundIntensity' : 'intensity'] = level;
         if (channel === 'sound' && live.volume === 0) disk.volume = 100;
       }
-      return { conflict: false, policy: feedback.readKeyFeedback(disk) };
+      const receipt = { conflict: false, policy: feedback.readKeyFeedback(disk) };
+      if (saveReply) await saveReply.promise;
+      return receipt;
     },
   };
   const Component = load(componentModule, { vue, './Dropdown.vue': 'feedback-dropdown', '@/bridge/keyFeedback': feedback,
-    '@/bridge/settingsRepository': repo }).default;
+    '@/bridge/settingsRepository': repo,
+    '@/bridge/powerLifecycleState': power }).default;
   const run = startup({ ...ipc, ...feedback, window, document,
     initialRouteReady: Promise.resolve(!degraded), appStartupReady: Promise.resolve(true), initialPageWork: { settle: () => true },
     router: { currentRoute: { value: { fullPath: '/settings' } } }, lastSettingsStartupError: '',
@@ -172,6 +251,12 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, holdS
     get disk() { return disk; },
     peer(patch) { disk = { ...disk, ...patch }; },
     setFailWrite: value => { failWrite = value; },
+    setAdmission(value) { if (admission !== value) ++publication; admission = value; for (const listener of powerListeners) listener(); },
+    republish() { ++publication; for (const listener of powerListeners) listener(); },
+    holdSaveReply() { saveReply = deferred(); },
+    async releaseSaveReply() { saveReply.resolve(); saveReply = undefined; await tick(); },
+    get pendingReads() { return panelReads.length; },
+    get powerSubscriberCount() { return powerListeners.size; },
     boot() {
       if (boot === 'rejected') firstRead.reject(new Error('startup read failed'));
       else {
@@ -200,6 +285,8 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, holdS
     probe(receipt = structuredClone(window.__YMCC_STARTUP_READY__)) { acceptReceipt(receipt); },
   };
 }
+
+if (!baseline) verifyFeedbackAdmissionRevision();
 
 const sound = '\u58f0\u97f3\u5f3a\u5ea6', vibration = '\u9707\u52a8\u5f3a\u5ea6';
 for (const mode of ['fallback', 'rejected']) {
@@ -361,4 +448,59 @@ for (const controls of [{ priorCommit: 19 }, { diskBase: 0 }]) {
   f.ack(); await f.run;
 }
 
-console.log('KEY_FEEDBACK_SETTINGS_RECOVERY_PASS (15 cases; real Vue, startup and IPC; in-memory settings and Native guard model)');
+if (!baseline) for (const remount of [false, true]) {
+  const f = fixture({ boot: 'ready' });
+  f.boot(); await f.readyPost; f.ack(); await f.run;
+  f.mount(); await f.readPanel();
+  f.holdSaveReply();
+  await f.choose(vibration, 2);
+  assert.equal(f.writes, 1);
+  assert.equal(f.disk.intensity, 2, 'the original write may already have committed');
+  f.setAdmission(null);
+  await f.releaseSaveReply();
+  assert.equal(f.events.length, 0, 'a retired settings reply cannot publish a feedback policy');
+  assert.equal(f.pendingReads, 0, 'do not read back before admission is restored');
+  if (remount) {
+    f.unmount();
+    assert.equal(f.powerSubscriberCount, 0);
+    f.mount();
+    assert.equal(f.pendingReads, 0);
+  }
+  f.peer({ intensity: 0 });
+  f.setAdmission('wake');
+  assert.equal(f.pendingReads, 1);
+  f.setAdmission('wake');
+  assert.equal(f.pendingReads, 1, 'duplicate Ready does not schedule another read');
+  if (remount) {
+    f.republish();
+    await f.readPanel({ ...f.disk, intensity: 2 });
+    assert.equal(f.events.length, 0, 'a recovery read from a retired scope cannot publish');
+    assert.equal(f.pendingReads, 1, 'one fresh read serves the next admitted scope');
+  }
+  await f.readPanel();
+  assert.equal(f.events.length, 1);
+  assert.equal(f.current.intensity, 0, 'publish the verified current policy, not the retired receipt');
+  assert.equal(f.writes, 1, 'recovery does not repeat the write');
+  assert.equal(f.powerSubscriberCount, 0, 'the temporary subscription ends after recovery');
+  f.unmount();
+}
+
+if (!baseline) {
+  const f = fixture({ boot: 'ready' });
+  f.boot(); await f.readyPost; f.ack(); await f.run;
+  f.mount(); await f.readPanel();
+  f.holdSaveReply();
+  await f.choose(vibration, 2);
+  f.republish();
+  f.peer({ intensity: 0 });
+  await f.releaseSaveReply();
+  assert.equal(f.events.length, 0, 'a superseded save reply cannot publish on the same operation scope');
+  assert.equal(f.pendingReads, 1);
+  await f.readPanel();
+  assert.equal(f.events.length, 1);
+  assert.equal(f.current.intensity, 0);
+  assert.equal(f.writes, 1);
+  f.unmount();
+}
+
+console.log('KEY_FEEDBACK_SETTINGS_RECOVERY_PASS (original 15 cases plus shared-sleep boundaries; real Vue, startup and IPC; in-memory settings and Native guard model)');

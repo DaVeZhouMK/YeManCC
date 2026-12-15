@@ -36,7 +36,8 @@ class Fixture:
         class Handler(BaseHTTPRequestHandler):
             protocol_version='HTTP/1.1'
             def log_message(self, *args): pass
-            def date_time_string(self, timestamp=None): return 'Sun, 18 Oct 2026 01:02:00 GMT'
+            def date_time_string(self, timestamp=None):
+                return super().date_time_string(timestamp) if mode.startswith('hls-fresh-') else 'Sun, 18 Oct 2026 01:02:00 GMT'
             def send_body(self, data, status=200, extra=None, cut=None, delay=0, kind='asset'):
                 self.send_response(status)
                 self.send_header('Connection', 'close')
@@ -65,6 +66,8 @@ class Fixture:
                     app=int(parse_qs(urlparse(self.path).query)['appids'][0])
                     with fixture.lock: fixture.api_calls[app]=fixture.api_calls.get(app,0)+1
                     movie={'hls_h264':HOST+f'/assets/{app}/playlist.m3u8'} if fixture.hls else {'mp4':{'480':HOST+('/shared/video.mp4' if mode=='resume-app-isolation' else f'/assets/{app}/video.mp4')}}
+                    if mode.startswith('hls-fresh-'):
+                        movie={'hls_h264':f'https://video.akamai.steamstatic.com/store_trailers/{app}/playlist.m3u8'}
                     document={str(app):{'success':True,'data':{'steam_appid':app,'type':'game','name':f'fixture {app}','background_raw':HOST+f'/assets/{app}/poster.jpg','movies':[movie]}}}
                     return self.send_body(json.dumps(document).encode(), kind='metadata')
                 app=(571 if fixture.api_calls.get(571,0) else 570) if path=='/shared/video.mp4' else int(path.split('/')[2])
@@ -81,6 +84,10 @@ class Fixture:
                     attempt=fixture.attempts[key]
                 tag=f'"video-{app}-v{1 if mode=="hls-plan-changed" else version}"'
                 extra={'ETag':tag}
+                if mode.startswith('hls-fresh-'):
+                    extra['Cache-Control']='public, max-age=3600' if mode!='hls-fresh-denied' else 'public, max-age=3600, no-cache'
+                    if mode=='hls-fresh-expired': extra['Age']='3601'
+                    if mode=='hls-fresh-vary': extra['Vary']='Accept-Language'
                 if mode.startswith('resume-last-modified'): extra={'Last-Modified':'Sun, 18 Oct 2026 01:00:00 GMT'}
                 if mode=='resume-last-modified-recent': extra={'Last-Modified':'Sun, 18 Oct 2026 01:01:59 GMT'}
                 if mode=='resume-last-modified-invalid': extra={'Last-Modified':'not-a-date'}
@@ -94,8 +101,10 @@ class Fixture:
                         fixture.peak=max(fixture.peak,fixture.active)
                         if app in fixture.live: fixture.duplicate=True
                         fixture.live.add(app)
-                        if fixture.active>=(2 if mode=='parallel-two' else 5): fixture.gate.set()
+                        if fixture.active>=(2 if mode in ('parallel-two','parallel-retry-due') else 5): fixture.gate.set()
                     try:
+                        if mode=='parallel-retry-original':
+                            return self.send_body(data,extra=extra,delay=.36 if fixture.peak==1 else .001,kind='video')
                         fixture.gate.wait(2)
                         if mode=='auto-five-resume' and attempt==1:
                             if app==570:
@@ -121,10 +130,12 @@ class Fixture:
                 path=urlparse(self.path).path
                 cut=not fixture.parallel and (mode!='resume-app-isolation' or app==570) and phase==1 and attempt==1 and not path.endswith('init.mp4') and not path.endswith('segment-a.m4s')
                 if cut: return self.send_body(data,extra=extra,cut=131072,kind='video')
+                if mode.startswith('hls-fresh-') and phase==1 and path.endswith('segment-b.m4s'):
+                    return self.send_body(b'',503,kind='video')
                 raw=self.headers.get('Range','')
                 if raw:
                     start=int(re.fullmatch(r'bytes=(\d+)-',raw)[1])
-                    if mode in ['resume-ignored','resume-changed-200']: return self.send_body(data,extra=extra,kind='video')
+                    if mode in ['resume-ignored','resume-changed-200','resume-complete-200']: return self.send_body(data,extra=extra,kind='video')
                     if start>=len(data): return self.send_body(b'',416,{**extra,'Content-Range':f'bytes */{len(data)}'},kind='video')
                     first=start+1 if mode=='resume-bad-start' else start
                     total=len(data)+1 if mode=='resume-bad-total' else len(data)

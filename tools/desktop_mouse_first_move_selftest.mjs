@@ -25,10 +25,21 @@ const cursorFunctions=new Set([...hookFunctions,'desktopMouseNoteDisplayRelit','
 const cursor=cursorText.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
 assert.ok(cursor);
 const definitions=[extract(cursorText,'DesktopCursorObservation','struct'),
-  ...[...hookFunctions,'desktopMouseRecordMoveSubmission','desktopMouseCanBridgeFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseNoteDisplayRelit','desktopMouseCursorVisibility',
+  ...[...hookFunctions,'desktopMouseSend','desktopMouseRecordMoveSubmission','desktopMouseCanBridgeFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseNoteDisplayRelit','desktopMouseCursorVisibility',
     'desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch','desktopMouseDispatchUnbound',
     'desktopMouseSilenceRemainingMs','desktopMouseDeadline']
     .map(name=>extract(cursorFunctions.has(name)?cursorText:text,name))];
+const mapper=fs.readFileSync(path.join(path.dirname(fixtureSource),'ymcc_desktop_mouse.h'),'utf8');
+const mouseTypes=[/^enum Action \{[^}]+\};/gm,/^inline constexpr std::array<WORD,ActionCount> keys\{[^}]+\};/gm].map(pattern=>{
+  const matches=mapper.match(pattern);
+  assert.equal(matches?.length,1,'Expected a single production mouse action declaration');
+  return matches[0];
+});
+fs.writeFileSync(path.join(out,'events.inc'),[...mouseTypes,extract(mapper,'Event','struct').code].join('\n'));
+const exitBlocks=text.match(/^        if\(freshFseExit&&current\(\)&&sharedPowerLifecycleCurrent\(power\)&&[\s\S]*?^        \}\r?$/gm);
+assert.equal(exitBlocks?.length,1,'Expected a single current Xbox exit dispatch');
+assert.ok(exitBlocks[0].includes('"exit-observed"'));
+fs.writeFileSync(path.join(out,'exit.inc'),exitBlocks[0]);
 const pump=extract(text,'desktopMousePump').code;
 const routing=pump.match(/const bool routed=[^;]+;\s*if\(!g_desktopMouseMapper\.frame\(frame,p,[\s\S]*?\}(?:,c\.exclusiveDesktop&&frame\.source\.kind==Xbox)?\)\)\{/);
 assert.ok(routing,'Expected the production mapper routing inside the pump');

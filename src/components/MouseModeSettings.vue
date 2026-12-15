@@ -3,7 +3,7 @@ import {computed,nextTick,onActivated,onBeforeUnmount,onDeactivated,onMounted,re
 import AppIcon from './AppIcon.vue';
 import {dialog,keyboard} from '@/bridge/api';
 import {isNativeRuntime} from '@/bridge/ipc';
-import {getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey,type SharedPowerLifecycleSnapshot} from '@/bridge/powerLifecycleState';
+import {captureSharedPowerPublicationPermit,getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey,type SharedPowerLifecycleSnapshot} from '@/bridge/powerLifecycleState';
 import {getMouseModeState,setMouseModePolicy,type MouseModeState} from '@/bridge/gameproc';
 import {mouseModeState,acceptMouseModeState} from '@/bridge/mouseModeState';
 import type {MouseModePresentation,MousePolicyMode} from '@/bridge/mouseModePresentation';
@@ -167,12 +167,12 @@ async function showKeyboard(event:MouseEvent){
   }catch{/* A failed launch does not confirm. */}
   finally{if(current(owner,revision)&&session===editorSession)launchingKeyboard.value=false;}
 }
-async function save(kind:MouseRuleKind,values:string[],retryTarget?:HTMLElement){
+async function save(kind:MouseRuleKind,values:string[],retryTarget?:HTMLElement,permit?:ReturnType<typeof captureSharedPowerPublicationPermit>){
   const owner=scopeAbort,revision=readRevision;
   const session=editorSession;
   if(blocked.value||!loaded.value||!current(owner,revision))return false;busy.value=true;error.value='';
   try{
-    const result=await setMouseAutoRuleList(kind,values,rules.value,owner?.signal);
+    const result=await setMouseAutoRuleList(kind,values,rules.value,owner?.signal,permit);
     if(!current(owner,revision))return false;
     const value=result.rules;
     if(!result.ok){
@@ -198,12 +198,12 @@ async function save(kind:MouseRuleKind,values:string[],retryTarget?:HTMLElement)
 function confirmRule(origin:KeyFeedbackScope|null){
   if(origin&&ownsRulesPanel())sendKeyFeedback('DefaultOk',root.value,origin);
 }
-async function add(path=draft.value,origin:KeyFeedbackScope|null=null,retryTarget?:HTMLElement){
+async function add(path=draft.value,origin:KeyFeedbackScope|null=null,retryTarget?:HTMLElement,permit?:ReturnType<typeof captureSharedPowerPublicationPermit>){
   const kind=editor.value,session=editorSession;if(!kind||blocked.value||!loaded.value)return;
   const file=path.trim().split(/[\\/]/).pop()?.toLowerCase()??'';
   if(!file.endsWith('.exe')||/[<>:"|?*\x00-\x1f]/.test(file)||file.length>200||file.length<=4){error.value='请输入完整进程名，例如 program.exe';return;}
   if(rules.value[kind].includes(file)){error.value='该程序已在当前名单中';return;}
-  if(await save(kind,[...rules.value[kind],file],retryTarget)&&alive&&session===editorSession){
+  if(await save(kind,[...rules.value[kind],file],retryTarget,permit)&&alive&&session===editorSession&&(!permit||permit.current())){
     confirmRule(origin);
     closeEditor();
   }
@@ -222,10 +222,15 @@ async function remove(kind:MouseRuleKind,file:string,event:MouseEvent){
 }
 async function choose(event:MouseEvent){
   const owner=scopeAbort,revision=readRevision;
-  if(blocked.value||!editor.value||!current(owner,revision))return;
+  if(blocked.value||!editor.value||!current(owner,revision)||!ownsRulesPanel())return;
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit?.current())return;
   const origin=captureKeyFeedbackPopupActivation(event),session=editorSession;
-  try{const path=await dialog.openFile([{name:'可执行程序',extensions:['exe']}],owner?.signal);if(path&&current(owner,revision)&&session===editorSession)await add(path,origin);}
-  catch(e){if(current(owner,revision)&&session===editorSession)error.value=(e as Error).message;}
+  const ownsPicker=()=>permit.current()&&current(owner,revision)&&session===editorSession&&ownsRulesPanel();
+  try{
+    const path=await dialog.openFile([{name:'可执行程序',extensions:['exe']}],owner?.signal,permit.wire);
+    if(path&&ownsPicker())await add(path,origin,undefined,permit);
+  }catch(e){if(ownsPicker())error.value=(e as Error).message;}
 }
 function pageCommand(event:Event){if((event as CustomEvent<{action:string}>).detail?.action==='back')back(event);}
 function back(event:Event){if(!editor.value||event.defaultPrevented||!ownsRulesPanel())return;event.preventDefault();closeEditor(captureKeyFeedbackGamepadPower());}

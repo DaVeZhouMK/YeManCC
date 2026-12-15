@@ -1,4 +1,4 @@
-import { createGlobalMirrorActions, type GlobalMirrorRead, type ReadGlobalInputSettings } from '@/bridge/deckyGlobalActions';
+import { createGlobalMirrorActions, type GlobalInputPower, type GlobalMirrorRead, type ReadGlobalInputSettings } from '@/bridge/deckyGlobalActions';
 import type { GameMirrorDeps, GameMirrorGyroDefaults } from '@/bridge/deckyGameActions';
 import type { GameCustomProfile, PerformanceScheduleConfig } from '@/bridge/performanceSchedule';
 import type { DetectedGame } from '@/bridge/gamedetect';
@@ -50,7 +50,7 @@ export function createRadialInputActions(deps: RadialInputDeps) {
  }
  return {
   async read(checkpoint?: () => void, readSettings?: ReadGlobalInputSettings) { return (await read(checkpoint,readSettings)).frame; },
-  async apply(group: RadialInputGroup, intent: RadialInputIntent, context: MirrorMutationContext&{settlementCheckpoint?:()=>void;readSettings?:ReadGlobalInputSettings}) {
+  async apply(group: RadialInputGroup, intent: RadialInputIntent, context: MirrorMutationContext&{inputPower:GlobalInputPower;readSettings?:ReadGlobalInputSettings}) {
    if (stopped || applying) throw Error('输入操作正在处理，请稍后重试');
    if (!intent || !inputFieldsFor(group).includes(intent.field) || typeof intent.value !== 'string' || typeof intent.sourceRevision !== 'string') throw Error('输入选项请求无效');
    applying = true;
@@ -66,7 +66,7 @@ export function createRadialInputActions(deps: RadialInputDeps) {
     const outcome = await global.execute({ field: intent.field, value: intent.value }, relayContext, changed?(value,shortcutCleared)=>{
      commit.value=value;commit.shortcutCleared=shortcutCleared;
     }:undefined);
-    const refreshed = await read(context.settlementCheckpoint??context.checkpoint,context.readSettings);
+    const refreshed = await read(context.checkpoint,context.readSettings);
     const selected=refreshed.frame.controls.find(control=>control.key===intent.field);
     const feedbackProof=outcome.saved&&commit.value&&selected?.value===intent.value&&selected.enabled&&
      selected.choices.some(choice=>choice.value===intent.value&&choice.enabled)&&

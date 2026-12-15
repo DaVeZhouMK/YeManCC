@@ -2,8 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 const sourceRoot=process.cwd().replaceAll(String.fromCharCode(92),'/');
-const out=(process.env.YMCC_EDITOR_WIDTH_OUT || path.resolve(sourceRoot,'../../Build/Validation/controller-editor-width')).replaceAll(String.fromCharCode(92),'/');
-fs.mkdirSync(out,{recursive:true});
+const reports=path.resolve(process.env.YMCC_EDITOR_WIDTH_OUT || path.resolve(sourceRoot,'../../Build/Validation/controller-editor-width'));
+fs.mkdirSync(reports,{recursive:true});
+const out=process.env.YMCC_EDITOR_WIDTH_OUT ? reports : fs.mkdtempSync(path.join(reports,'compile-'));
+if(out!==reports)process.once('exit',()=>{
+  if(path.dirname(out)===reports && !fs.lstatSync(out).isSymbolicLink())fs.rmSync(out,{recursive:true,maxRetries:3});
+});
 const source=fs.readFileSync(sourceRoot+'/native/main.cpp','utf8').replace(/\r\n/g,'\n');
 function slice(start,end){const a=source.indexOf(start),b=source.indexOf(end,a);if(a<0||b<a)throw Error('Production slice missing: '+start);return source.slice(a,b);}
 const layout=slice('static HWND gameOverlayLayoutWindow()', 'static int  g_effectType');
@@ -46,7 +50,8 @@ static struct {void displayChanged(){if(revokeOnDisplay){revokeOnDisplay=false;+
 static bool g_fullHeight=true,g_frameless=true,dockLeft=false;
 static int g_baseW=580,g_baseH=780;
 static ymcc::editorwidth::Session g_controllerEditorWidth;
-static bool windowPlacementIsLeft(){return dockLeft;}
+static unsigned placementReads=0;
+static bool windowPlacementIsLeft(){++placementReads;return dockLeft;}
 ${layout}
 std::unordered_map<std::string,std::function<json(const json&)>> commands;
 template<class F>void ipc_on(const char* name,F fn){commands[name]=fn;}
@@ -80,6 +85,8 @@ int main(){
   dockLeft=left;check(applyFullHeightLayout(),"normal full-height layout applies");const RECT before=rect();
   POINT edge{left?before.right-1:before.left+1,before.top+20};
   check(SendMessageW(g_hwnd,WM_NCHITTEST,0,MAKELPARAM(edge.x,edge.y))==HTCLIENT,"normal docked window rejects edge resizing");
+  placementReads=0;
+  check(SendMessageW(g_hwnd,WM_NCLBUTTONDOWN,HTCAPTION,0)==0&&placementReads==0,"fixed dock ignores caption clicks without settings");
   auto receipt=request("editor-a",true);const RECT wide=rect();
   check(receipt.value("ok",false),"production IPC enters editor session");
   check(width(wide)==std::min(width(before)*2,static_cast<int>(area.right-area.left)),"real HWND doubles width or clamps to work area");
@@ -87,7 +94,15 @@ int main(){
   check(left?wide.left==before.left:wide.right==before.right,"expansion preserves docked outer edge");
   check((GetWindowLongPtrW(g_hwnd,GWL_STYLE)&WS_THICKFRAME)!=0,"editor adds a real native resize frame");
   edge={left?wide.right-1:wide.left+1,wide.top+20};
+  placementReads=0;
+  check(SendMessageW(g_hwnd,WM_NCHITTEST,0,MAKELPARAM((wide.left+wide.right)/2,edge.y))==HTCLIENT&&placementReads==0,"interior hit skips settings");
+  placementReads=0;
   check(SendMessageW(g_hwnd,WM_NCHITTEST,0,MAKELPARAM(edge.x,edge.y))==(left?HTRIGHT:HTLEFT),"inner edge reports native resize hit");
+  check(placementReads==1,"inner edge reads placement once");
+  placementReads=0;
+  check(SendMessageW(g_hwnd,WM_NCHITTEST,0,MAKELPARAM(left?wide.left+1:wide.right-1,edge.y))==HTCLIENT&&placementReads==1,"outer edge reads once and rejects resize");
+  placementReads=0;
+  check(SendMessageW(g_hwnd,WM_NCLBUTTONDOWN,HTCAPTION,0)==0&&placementReads==0,"editor ignores caption clicks without settings");
   check(!request("another-editor",false).value("ok",false),"other editor cannot end owned session");
   check(!request("another-editor",true).value("ok",false),"other editor cannot replace owned session");
   RECT proposed=wide;if(left)proposed.right=proposed.left+width(before)/2;else proposed.left=proposed.right-width(before)/2;
@@ -155,8 +170,9 @@ if(offline){
   if(compile.status===0)fs.writeFileSync(out+'/native-window-results.json',run.stdout||'');
   fs.writeFileSync(out+'/native-compile.log',(compile.stdout||'')+(compile.stderr||''));
 }else run=spawnSync('cmd.exe',['/d','/c',recipePath],{encoding:'utf8',windowsHide:true});
-fs.writeFileSync(path.join(out,'native-check.log'),(run.stdout||'')+(run.stderr||''));
+fs.writeFileSync(path.join(reports,'native-check.log'),(run.stdout||'')+(run.stderr||''));
 if(run.status!==0){console.error(run.stdout,run.stderr);process.exit(run.status||1);}
 const report=JSON.parse(fs.readFileSync(path.join(out,'native-window-results.json'),'utf8'));
-console.log(JSON.stringify({passed:report.checks.filter(check=>check.pass).length,failures:report.failures,report:path.join(out,'native-window-results.json')}));
+if(out!==reports)fs.copyFileSync(path.join(out,'native-window-results.json'),path.join(reports,'native-window-results.json'));
+console.log(JSON.stringify({passed:report.checks.filter(check=>check.pass).length,failures:report.failures,report:path.join(reports,'native-window-results.json')}));
 if(report.failures)process.exit(1);

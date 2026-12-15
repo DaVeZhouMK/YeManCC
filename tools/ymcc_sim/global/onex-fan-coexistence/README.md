@@ -196,6 +196,11 @@ Run `node --test tools/ymcc_sim/global/onex-fan-coexistence/installer-output-roo
 for the 14 path-admission tests, including the unchanged three-role installer
 consumer and its exact missing-backend failures. These standalone tests do not
 replace the complete parent run against the updated source snapshot.
+Default runs return their owned scratch directories. For a retained diagnostic,
+set `YMCC_SIM_TEST_EVIDENCE_ROOT` to a fresh path with an existing ordinary
+parent under `G:\YeManCC-Work`, outside the source and legacy Build roots.
+The legacy Build case still removes its scratch and retains only its receipt
+in the explicitly requested evidence directory.
 
 
 ### Formal capability ACL wrapper and real Windows descriptors (2026-10-20)

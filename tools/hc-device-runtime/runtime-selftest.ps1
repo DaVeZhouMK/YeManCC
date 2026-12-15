@@ -1,12 +1,14 @@
 ﻿[CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$ProjectRoot, [Parameter(Mandatory=$true)][string]$RuntimeRoot, [Parameter(Mandatory=$true)][string]$ScratchRoot)
+param([Parameter(Mandatory=$true)][string]$ProjectRoot, [Parameter(Mandatory=$true)][string]$RuntimeRoot, [Parameter(Mandatory=$true)][string]$ScratchRoot, [switch]$RecycleVerifiedCopies)
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + $env:PSModulePath
-$ScratchRoot = [IO.Path]::GetFullPath($ScratchRoot).TrimEnd('\')
-if (Test-Path -LiteralPath $ScratchRoot) { throw 'Require a new scratch directory.' }
+. (Join-Path $PSScriptRoot '..\ymcc_sim\lib\sim_core.ps1')
+$ScratchRoot = Resolve-SimEvidenceDirectory $ScratchRoot
 $sourceRoot = [IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\')
-if ($ScratchRoot.StartsWith($sourceRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Scratch cannot be under product source.' }
+if ($ScratchRoot -ieq $sourceRoot -or $ScratchRoot.StartsWith($sourceRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Scratch cannot be under product source.' }
 . (Join-Path $ProjectRoot 'tools\hc-device-runtime\verify-runtime.ps1')
+$ScratchRoot = New-SimSuiteOutputDirectory $ScratchRoot
+$scratchOwner = Get-Item -LiteralPath $ScratchRoot -Force
 $profileDest = Join-Path $ScratchRoot 'deps\ymcc-device-core-runtime'
 New-Item -ItemType Directory -Path $profileDest -Force | Out-Null
 foreach ($name in @('profile.json','upstream.runtime.json')) { Copy-Item -LiteralPath (Join-Path $ProjectRoot ('deps\ymcc-device-core-runtime\'+$name)) -Destination (Join-Path $profileDest $name) }
@@ -17,6 +19,16 @@ if ($profile.PSObject.Properties['sharedDependencies']) {
 $payload = Join-Path $ScratchRoot 'payload'
 Copy-Item -LiteralPath $RuntimeRoot -Destination $payload -Recurse
 $receipt = Assert-YmccDeviceCoreRuntime -ProjectRoot $ScratchRoot -RuntimeRoot $payload
+$reclaimRoots = @($payload, (Join-Path $ScratchRoot 'deps'))
+function Get-ReclaimInventory([string]$Path) {
+  $null = Resolve-SimEvidenceDirectory $Path
+  foreach ($item in @(Get-Item -LiteralPath $Path -Force) + @(Get-ChildItem -LiteralPath $Path -Force -Recurse | Sort-Object FullName)) {
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected reparse point in runtime scratch: $($item.FullName)" }
+    if ($item.PSIsContainer) { "directory|$($item.FullName)" }
+    else { "file|$($item.FullName)|$($item.Length)|$((Get-FileHash -LiteralPath $item.FullName).Hash)" }
+  }
+}
+$beforeCopies = if ($RecycleVerifiedCopies) { @($reclaimRoots | ForEach-Object { Get-ReclaimInventory $_ }) }
 $script:checks = [Collections.Generic.List[object]]::new()
 $script:checks.Add([pscustomobject]@{ name='Exact approved runtime accepted'; status='PASS' })
 function Check-Reject([string]$Name,[scriptblock]$Mutate,[scriptblock]$Restore,[string]$ExpectedReason = '') {
@@ -95,6 +107,20 @@ if ($profile.PSObject.Properties['sharedDependencies']) {
   Check-Reject 'Changed shared device dependency rejected' { $bytes=[byte[]]$sharedBytes.Clone();$bytes[$bytes.Length-1]=$bytes[$bytes.Length-1] -bxor 1;[IO.File]::WriteAllBytes($sharedBinary,$bytes) } { [IO.File]::WriteAllBytes($sharedBinary,$sharedBytes) }
   Check-Reject 'Omitted shared device contract rejected' { $j=Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json;$j.sharedDependencies.files=@($j.sharedDependencies.files | Select-Object -Skip 1);Write-Manifest $j } { [IO.File]::WriteAllBytes($manifest,$manifestBytes) }
 }
-$result=[ordered]@{status='PASS';checks=@($script:checks);runtime=$receipt;hardwareIo=$false;installedDeploymentPerformed=$false}
-$result|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $ScratchRoot 'verification.json') -Encoding UTF8
+$recycled = [int64]0
+if ($RecycleVerifiedCopies) {
+  $confirmedRoot = Resolve-SimEvidenceDirectory $ScratchRoot
+  $owner = Get-Item -LiteralPath $confirmedRoot -Force
+  if ($confirmedRoot -ine $scratchOwner.FullName -or $owner.CreationTimeUtc -ne $scratchOwner.CreationTimeUtc) { throw 'Runtime scratch ownership changed.' }
+  $afterCopies = @($reclaimRoots | ForEach-Object { Get-ReclaimInventory $_ })
+  if (Compare-Object $beforeCopies $afterCopies -CaseSensitive) { throw 'Runtime scratch differs from original copies; retained for investigation.' }
+  foreach ($path in $reclaimRoots) {
+    $checked = Resolve-SimEvidenceDirectory $path
+    if ((Split-Path -Parent $checked) -ine $confirmedRoot -or (Split-Path -Leaf $checked) -notin @('payload','deps')) { throw 'Runtime scratch target escaped the owned root.' }
+    $recycled += [int64](Get-ChildItem -LiteralPath $checked -Force -File -Recurse | Measure-Object Length -Sum).Sum
+    Remove-Item -LiteralPath $checked -Recurse -Force
+  }
+}
+$result=[ordered]@{status='PASS';checks=@($script:checks);runtime=$receipt;hardwareIo=$false;installedDeploymentPerformed=$false;verifiedCopiesRecycled=[bool]$RecycleVerifiedCopies;recycledBytes=$recycled}
+Write-SimNewEvidenceText (Join-Path $ScratchRoot 'verification.json') ($result|ConvertTo-Json -Depth 10)
 Write-Output ('DEVICECORE_EXPORT_SELFTEST_OK checks='+$script:checks.Count)

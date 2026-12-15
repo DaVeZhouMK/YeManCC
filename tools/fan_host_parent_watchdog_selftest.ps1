@@ -4,11 +4,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($EvidenceDir) {
-    $EvidenceDir = [IO.Path]::GetFullPath($EvidenceDir)
-    if (Test-Path -LiteralPath $EvidenceDir) { throw 'Fresh parent-watchdog evidence directory required' }
-    New-Item -ItemType Directory -Path $EvidenceDir | Out-Null
-}
+if ([string]::IsNullOrWhiteSpace($EvidenceDir)) { throw 'PARENT_WATCHDOG_REQUIRES_EVIDENCE_DIR' }
+. (Join-Path $PSScriptRoot 'ymcc_sim\lib\sim_core.ps1')
+$EvidenceDir = Resolve-SimEvidenceDirectory $EvidenceDir
 $passed = $false
 $failure = $null
 $forcedCleanup = $false
@@ -21,18 +19,20 @@ if ([string]::IsNullOrWhiteSpace($HostRoot)) {
 }
 $hostRoot = $HostRoot
 $hostExe = Join-Path $hostRoot 'YeManFanHost.exe'
+$EvidenceDir = New-SimSuiteOutputDirectory $EvidenceDir
 $hostHash = (Get-FileHash -LiteralPath (Join-Path $hostRoot 'YeManFanHost.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
 $portProbe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
 $portProbe.Start()
 $port = ([System.Net.IPEndPoint]$portProbe.LocalEndpoint).Port
 $portProbe.Stop()
 $base = "http://127.0.0.1:$port"
-$sessionPath = Join-Path ([System.IO.Path]::GetTempPath()) ("YeManFanHost-parent-watchdog-{0}.session" -f [guid]::NewGuid().ToString('N'))
+$sessionPath = Join-Path $EvidenceDir ("YeManFanHost-parent-watchdog-{0}.session" -f [guid]::NewGuid().ToString('N'))
+$sessionWritten = $false
 $session = -join (1..32 | ForEach-Object { '{0:x2}' -f (Get-Random -Minimum 0 -Maximum 256) })
 # FAN-926 (P3 / adjudication 5.2): the spawned Host must never append to the real
 # %LOCALAPPDATA% user ledger. Give this run its own isolated log root and restore
 # the caller's environment in the finally block.
-$isolatedLogRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("YeManFanHost-parent-watchdog-logs-{0}" -f [guid]::NewGuid().ToString('N'))
+$isolatedLogRoot = Join-Path $EvidenceDir 'host-diagnostics'
 $null = New-Item -ItemType Directory -Force -Path $isolatedLogRoot
 $previousLogRoot = $env:YEMANCC_SELFTEST_LOG_ROOT
 $env:YEMANCC_SELFTEST_LOG_ROOT = $isolatedLogRoot
@@ -47,7 +47,8 @@ $parentExitSignal = $null
 
 try {
     if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf)) { throw "current release Host executable missing: $hostExe" }
-    $session | Set-Content -LiteralPath $sessionPath -Encoding ASCII -NoNewline
+    Write-SimNewEvidenceText $sessionPath $session
+    $sessionWritten = $true
     # Keep the exact synthetic parent alive until readiness and settlement are proved.
     # Cold startup/logging must not consume an unrelated fixed parent sleep window.
     $signalName='Local\YeManFanHost-parent-test-'+[guid]::NewGuid().ToString('N')
@@ -64,7 +65,7 @@ try {
         '--port', [string]$port,
         '--protocol-version', '2',
         '--parent-pid', [string]$parent.Id,
-        '--session-token-file', $sessionPath,
+        '--session-token-file', ('"{0}"' -f $sessionPath),
         # 2026-09-23（s30 架构）：mock 只经显式开关；lane 旗标文件已不再生效。
         # 缺此参数时宿主按真装口径启动并拒绝 mock 断言（本夹具会看到"无健康"）。
         '--mock-handshake'
@@ -289,11 +290,11 @@ finally {
     if ($null -ne $duplicateProcess -and -not $duplicateProcess.HasExited) { Stop-Process -Id $duplicateProcess.Id -Force -ErrorAction SilentlyContinue }
     if ($null -ne $hostProcess -and -not $hostProcess.HasExited) { $forcedCleanup = $true; Stop-Process -Id $hostProcess.Id -Force -ErrorAction SilentlyContinue }
     if ($null -ne $parent -and -not $parent.HasExited) { Stop-Process -Id $parent.Id -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $sessionPath -PathType Leaf) { Remove-Item -LiteralPath $sessionPath -Force }
+    if ($sessionWritten -and (Test-Path -LiteralPath $sessionPath -PathType Leaf)) { Remove-Item -LiteralPath $sessionPath -Force }
     if ($null -ne $parentExitSignal) { $parentExitSignal.Dispose() }
     $env:YEMANCC_SELFTEST_LOG_ROOT = $previousLogRoot
     if ($EvidenceDir) {
-        [ordered]@{
+        $receipt = [ordered]@{
             status = $(if ($passed -and -not $forcedCleanup) {'PASS'} else {'FAIL'})
             passed = [bool]($passed -and -not $forcedCleanup)
             hostPayloadRoot = [IO.Path]::GetFullPath($hostRoot)
@@ -306,6 +307,7 @@ finally {
             hardwareAcceptance = $false
             isolatedLogRoot = $isolatedLogRoot
             failure = $failure
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $EvidenceDir 'verification.json') -Encoding UTF8
+        }
+        Write-SimNewEvidenceText (Join-Path $EvidenceDir 'verification.json') ($receipt | ConvertTo-Json -Depth 5)
     }
 }

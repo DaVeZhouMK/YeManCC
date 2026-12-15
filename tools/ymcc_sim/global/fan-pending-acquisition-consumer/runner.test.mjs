@@ -1,4 +1,6 @@
-import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import {parseArgs,verifyReport,verifyExecution} from './run.mjs';import {getFanPendingAcquisitionAdapters,REPO,CASE_ID} from './adapter.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {parseArgs,verifyReport,verifyExecution,runPending,pendingJobEnvironment} from './run.mjs';import {getFanPendingAcquisitionAdapters,REPO,CASE_ID} from './adapter.mjs';
+import {createFixtureCaseScratch,displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
+import {simulationCorePath} from '../release-host-environment.mjs';
 const spec=JSON.parse(fs.readFileSync(new URL('./spec.json',import.meta.url),'utf8'));
 function report(fault=null){const failures=new Map((fault?.expectedFailures??[]).map(r=>[r.index,r]));return {ok:!fault,checks:44,hardwareCalls:0,scope:spec.originalScope,results:spec.expectedRows.map((r,i)=>failures.has(i)?{...r,ok:false,error:failures.get(i).error,calls:[],adoptions:[],observations:[]}:{...r,ok:true,evidence:{original:true}})};}
 function raw(fault=null){return {exitCode:fault?1:0,signal:null,error:null,stdout:JSON.stringify(report(fault)),boundary:{kind:'fan-global-runtime-boundary',status:fault?'FAIL':'PASS',exitCode:fault?1:0,explicitExitCalled:false,denied:[],boundaries:{realNetwork:false,realChildProcess:false,nativeLibraryLoad:false,writesOutsideEvidence:false,realHostMain:false,hardwareAccess:false,operatingSystemSleep:false}}};}
@@ -12,4 +14,28 @@ test('wrong fault identity or failure-family cannot substitute for required reje
 test('failed rows require original assertion errors and retained calls/adoptions/observations',()=>{for(const key of['error','calls','adoptions','observations']){const fault=spec.faults[0],r=report(fault);delete r.results[fault.expectedFailures[0].index][key];assert.throws(()=>verifyReport(r,spec,{fault}));}});
 test('timeout, signal or wrong exit cannot substitute for natural completion',()=>{for(const patch of[{error:'ETIMEDOUT'},{signal:'SIGTERM'},{exitCode:1}])assert.throws(()=>verifyExecution({...raw(),...patch},spec));});
 test('missing/denied/explicit-exit runtime evidence invalidates valid-looking JSON',()=>{for(const patch of[{explicitExitCalled:true},{denied:['outside']},{status:'FAIL'},{boundaries:{}}])assert.throws(()=>verifyExecution({...raw(),boundary:{...raw().boundary,...patch}},spec));assert.throws(()=>verifyExecution({...raw(),boundary:null},spec));});
-test('CLI only accepts a fresh external absolute evidence directory',()=>{const fresh=path.join(os.tmpdir(),'ymcc-pending-never-created-'+process.pid);assert.equal(parseArgs(['--evidence-dir',fresh]).root,fresh);for(const args of[[],['--evidence-dir','relative'],['--evidence-dir',REPO],['--bad',fresh],['--evidence-dir',fresh,'extra']])assert.throws(()=>parseArgs(args));});
+test('CLI and direct runner require fresh G-workspace evidence with no redirected ancestors',async t=>{
+ const {root,remove}=createFixtureCaseScratch(simulationCorePath('Workspace'));t.after(remove);
+ const fresh=path.join(root,'fresh'),outside='D:/never-create-'+path.basename(root);
+ assert.equal(parseArgs(['--evidence-dir',fresh]).root,fresh);
+ for(const args of [[],['--bad',root],['--evidence-dir','relative'],['--evidence-dir',root],['--evidence-dir',path.join(REPO,'fresh-pending')],['--evidence-dir',root,'extra']])assert.throws(()=>parseArgs(args));
+ assert.throws(()=>parseArgs(['--evidence-dir',outside]),/inside G:/);
+ await assert.rejects(runPending(outside),/inside G:/);
+ const target=path.join(root,'target'),alias=path.join(root,'alias');fs.mkdirSync(target);fs.symlinkSync(target,alias,'junction');
+ const identity=fs.lstatSync(alias,{bigint:true});
+ try{
+  const redirected=path.join(alias,'fresh');
+  assert.throws(()=>parseArgs(['--evidence-dir',redirected]),/ordinary directories/);
+  await assert.rejects(runPending(redirected),/ordinary directories/);
+  assert.deepEqual(fs.readdirSync(target),[]);
+ }finally{
+  displayOwnerDirectory(path.dirname(alias));
+  const current=fs.lstatSync(alias,{bigint:true});
+  assert(current.isSymbolicLink()&&current.dev===identity.dev&&current.ino===identity.ino&&current.birthtimeNs===identity.birthtimeNs);
+  assert.equal(path.relative(target,fs.realpathSync.native(alias)),'');fs.unlinkSync(alias);
+ }
+ const env=pendingJobEnvironment(root,{Temp:'D:/temp',NODE_V8_COVERAGE:'C:/coverage',Node_Compile_Cache:'D:/cache',Node_Path:'C:/modules',PSModuleAnalysisCachePath:'C:/ps-cache'});
+ for(const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'])assert.equal(env[key],root);
+ assert.equal(env.NODE_DISABLE_COMPILE_CACHE,'1');assert.equal(env.PSModuleAnalysisCachePath,path.join(root,'ps-module-analysis-cache'));
+ assert(!Object.keys(env).some(key=>['NODE_OPTIONS','NODE_PATH','NODE_V8_COVERAGE','NODE_COMPILE_CACHE'].includes(key.toUpperCase())));
+});

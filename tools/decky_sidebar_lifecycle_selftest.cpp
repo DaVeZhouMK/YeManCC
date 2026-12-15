@@ -37,10 +37,10 @@ int main(){
         OwnedHandle entered(CreateEventW(nullptr,TRUE,FALSE,nullptr)),cancel(CreateEventW(nullptr,TRUE,FALSE,nullptr));
         if(!entered.h||!cancel.h)throw std::runtime_error("fixture event creation failed");
         Runtime runtime; // Destroy worker before captured events/counters/mutex on exceptions.
-        runtime.initialize({executable,home,[&]{++preflights;return std::string{};},
-            [&](const auto&){changed.notify_all();},
-            [&]{const int requestedMode=mode.load();{std::lock_guard lock(mutex);++refreshes;}changed.notify_all();if(requestedMode==2){SetEvent(entered.h);WaitForSingleObject(cancel.h,2000);}return requestedMode==1?std::string("mirror-bootstrap-context-unavailable"):std::string{};},
-            [&]{++beginnings;ResetEvent(cancel.h);},[&]{SetEvent(cancel.h);}});
+        runtime.initialize({.executable=executable,.home=home,.preflight=[&]{++preflights;return std::string{};},
+            .changed=[&](const auto&){changed.notify_all();},
+            .refreshBinding=[&]{const int requestedMode=mode.load();{std::lock_guard lock(mutex);++refreshes;}changed.notify_all();if(requestedMode==2){SetEvent(entered.h);WaitForSingleObject(cancel.h,2000);}return requestedMode==1?std::string("mirror-bootstrap-context-unavailable"):std::string{};},
+            .beginPending=[&]{++beginnings;ResetEvent(cancel.h);},.cancelPending=[&]{SetEvent(cancel.h);}});
         auto phase=[&](const char* name){std::unique_lock lock(mutex);return changed.wait_for(lock,std::chrono::seconds(3),[&]{return runtime.snapshot().phase==name;});};
         auto calls=[&](int value){std::unique_lock lock(mutex);return changed.wait_for(lock,std::chrono::seconds(2),[&]{return refreshes>=value;});};
         check(!runtime.requestBindingRefresh(1),"off cannot start rebind or loader");

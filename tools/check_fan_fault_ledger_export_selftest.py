@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import stat
@@ -63,7 +64,7 @@ class FaultLedgerExportTests(unittest.TestCase):
     receipt = (f'hostFaultLedgerStatus=present\nhostFaultLedgerPacked=1\n'
                f'hostFaultLedgerSize={len(data)}\nhostFaultLedgerSha256={sha256(data).hexdigest()}\n')
 
-    def report(self, entries, budget=64):
+    def report(self, entries, budget=64, **options):
         with ledger_scratch() as folder:
             path = Path(folder) / 'test.zip'
             with warnings.catch_warnings():
@@ -71,7 +72,68 @@ class FaultLedgerExportTests(unittest.TestCase):
                 with ZipFile(path, 'x', ZIP_DEFLATED) as archive:
                     for name, data in entries:
                         archive.writestr(name, data)
-            return audit(path, budget)
+            return audit(path, budget, **options)
+
+    def test_background_modes_stream_only_verified_complete_bounded_rows(self):
+        def row(mode, event='oem.power-boundary', phase='entered', **extra):
+            return json.dumps(dict(eventName=event, details=dict(state=phase, metadata=dict(
+                owner='FanHost.HC.ProfileCallback', callSite='ApplyPowerProfile/Background',
+                fanMode=mode)), **extra)).encode() + b'\n'
+
+        first = b'\xef\xbb\xbf' + row('Software')
+        marker = dict(contextScope='fan-power-boundary-terminal-v1', private='not-copied')
+        sample = row('Hardware', 'oem.power-boundary-sample', 'scope-ended', context=marker)
+        conflict = row('Hardware', context=marker)
+        # The oversize line ends with a valid JSON fragment; it is still one ignored line.
+        body = first + b' ' * 1024 + sample + b'{"x":1,"x":2}\n' + sample + conflict + row('private')[:-1]
+        receipt = (f'hostFaultLedgerStatus=present\nhostFaultLedgerPacked=1\n'
+                   f'hostFaultLedgerSize={len(body)}\nhostFaultLedgerSha256={sha256(body).hexdigest()}\n')
+        key = 'backgroundSubmittedFanModesV1'
+        with patch('check_fan_fault_ledger_export.MODE_LINE_LIMIT', 384):
+            report = self.report([(MANIFEST, receipt), (LEDGER, body)], include_background_modes=True)
+            mismatched = self.report([(MANIFEST, receipt), (LEDGER, body.replace(b'private', b'changed'))],
+                                     include_background_modes=True)
+        self.assertEqual((report['state'], report['budgetState']), ('receipt-bytes-match', 'over'))
+        scan = report[key]
+        self.assertEqual((scan['oversizedLinesSkipped'], scan['invalidCompleteRows'], scan['unterminatedTailSkipped']),
+                         (1, 1, True))
+        self.assertEqual(scan['byEvent'], {
+            'oem.power-boundary': {'entered': {'Software': dict(rows=1, bytes=len(first)),
+                                               'Hardware': dict(rows=1, bytes=len(conflict))}},
+            'oem.power-boundary-sample': {'scope-ended': {'Hardware': dict(rows=1, bytes=len(sample))}}})
+        self.assertEqual(scan['contextCoverageByEvent'], {
+            'oem.power-boundary': {'entered': {'missing': dict(rows=1, rawRowBytes=len(first)),
+                'scope-phase-conflict': dict(rows=1, rawRowBytes=len(conflict))}},
+            'oem.power-boundary-sample': {'scope-ended': {
+                'reported-compact-terminal': dict(rows=1, rawRowBytes=len(sample))}}})
+        self.assertNotIn('not-copied', json.dumps(scan))
+        self.assertEqual(mismatched['state'], 'receipt-byte-mismatch')
+        self.assertNotIn(key, mismatched)
+
+    def test_background_pairing_uses_lifetime_and_refuses_partial_counts_at_cap(self):
+        def row(seq, phase, *, instance='a'*32, schema=2):
+            scope = f'fan:37:{seq}'
+            return json.dumps(dict(eventName='oem.power-boundary', schemaVersion=schema, diagnosticSchemaVersion=1,
+                processId=37, hostInstanceId=instance, details=dict(state=phase, metadata=dict(
+                    owner='FanHost.HC.ProfileCallback', callSite='ApplyPowerProfile/Background', fanMode='Software',
+                    operationId=scope, fanScope=scope)))).encode() + b'\n'
+
+        body = (row(1, 'entered') + row(1, 'scope-ended') + row(2, 'entered') +
+                row(2, 'scope-ended', instance='b'*32) + row(3, 'entered', schema=True))
+        receipt = (f'hostFaultLedgerStatus=present\nhostFaultLedgerPacked=1\n'
+                   f'hostFaultLedgerSize={len(body)}\nhostFaultLedgerSha256={sha256(body).hexdigest()}\n')
+        entries = [(MANIFEST, receipt), (LEDGER, body)]
+        def pairing():
+            scan = self.report(entries, include_background_modes=True)['backgroundSubmittedFanModesV1']
+            return scan['boundaryPairingByEvent']['oem.power-boundary']
+
+        result = pairing()
+        self.assertEqual(result['scopeStateCounts'], {'paired-in-order': 1, 'entered-only': 1, 'terminal-only': 1})
+        self.assertEqual(result['firstWitnessLines']['paired-in-order'], [1, 2])
+        with patch('check_fan_fault_ledger_export.MODE_SCOPE_LIMIT', 2):
+            capped = pairing()
+        self.assertEqual(capped['state'], 'scope-limit-exceeded')
+        self.assertIsNone(capped['scopeStateCounts'])
 
     def test_budget_is_uncompressed_and_inclusive(self):
         for budget, verdict in ((len(self.data), 'within'), (len(self.data) - 1, 'over')):
@@ -81,9 +143,44 @@ class FaultLedgerExportTests(unittest.TestCase):
                 self.assertEqual(report['budgetState'], verdict)
                 self.assertEqual(report['bytesOverBudget'], len(self.data) - budget)
 
+    def test_sparse_duplicate_endpoint_blocks_mode_timing_credit_in_either_order(self):
+        def row(phase, tick, tagged):
+            metadata = dict(fanScope='fan:37:1', operationId='fan:37:1')
+            if tagged:
+                metadata.update(owner='FanHost.HC.ProfileCallback', callSite='ApplyPowerProfile/Background',
+                                fanMode='Software')
+            details = dict(state=phase, monotonicTick=tick, metadata=metadata)
+            if phase == 'scope-ended':
+                details['durationMs'] = 25
+            return json.dumps(dict(eventName='oem.power-boundary', schemaVersion=2, diagnosticSchemaVersion=1,
+                                   processId=37, hostInstanceId='a'*32, details=details)).encode() + b'\n'
+
+        start, end, sparse = row('entered', 100, True), row('scope-ended', 125, True), row('scope-ended', 125, False)
+        for body in (start + end, start + sparse + end, start + end + sparse):
+            with self.subTest(body=body):
+                receipt = (f'hostFaultLedgerStatus=present\nhostFaultLedgerPacked=1\n'
+                           f'hostFaultLedgerSize={len(body)}\nhostFaultLedgerSha256={sha256(body).hexdigest()}\n')
+                report = self.report([(MANIFEST, receipt), (LEDGER, body)], include_background_modes=True)
+                scan = report['backgroundSubmittedFanModesV1']
+                event = scan['boundaryPairingByEvent']['oem.power-boundary']
+                self.assertEqual(scan['byEvent']['oem.power-boundary']['scope-ended']['Software']['rows'], 1)
+                if body == start + end:
+                    self.assertEqual(event['pairedTiming']['matchingByBackgroundSubmittedMode']['Software']['pairs'], 1)
+                else:
+                    self.assertEqual(event['scopeStateCounts'], {'ambiguous': 1})
+                    self.assertNotIn('pairedTiming', event)
+
     def test_byte_mismatch(self):
         report = self.report([(MANIFEST, self.receipt), (LEDGER, self.data.replace(b'hc', b'xx'))])
         self.assertEqual(report['state'], 'receipt-byte-mismatch')
+
+    def test_manifest_receipt_fields_require_real_lf_or_crlf(self):
+        for separator in ('\n', '\r\n', '\r', '\x0b', '\x1e', '\x85', '\u2028', '\u2029'):
+            with self.subTest(separator=repr(separator)):
+                receipt = 'otherField=value' + separator + self.receipt.replace('\n', separator)
+                result = self.report([(MANIFEST, receipt), (LEDGER, self.data)], include_background_modes=True)
+                self.assertEqual(result['state'], 'receipt-bytes-match' if separator in ('\n', '\r\n') else 'receipt-not-reported')
+                self.assertEqual('backgroundSubmittedFanModesV1' in result, separator in ('\n', '\r\n'))
 
     def test_short_member_stream_cannot_bind_receipt_or_budget(self):
         for name in (MANIFEST, LEDGER):
@@ -149,6 +246,24 @@ class FaultLedgerExportTests(unittest.TestCase):
                 report = self.report([(MANIFEST, receipt), ('nested/' + LEDGER, self.data)])
                 self.assertEqual(report['state'], state)
                 self.assertEqual(report['budgetState'], 'unverified')
+
+    def test_missing_status_cannot_hide_partial_or_conflicting_receipt(self):
+        canonical = 'hostFaultLedgerStatus=missing (file absent; NOT proof that no fault occurred)\n'
+        for status, tail, with_ledger, state in (
+                (canonical, '', False, 'reported-missing'),
+                (canonical, '', True, 'receipt-member-conflict'),
+                (canonical, 'hostFaultLedgerSize=0\n', False, 'receipt-invalid'),
+                (canonical, f'hostFaultLedgerSha256={sha256(self.data).hexdigest()}\n', False, 'receipt-invalid'),
+                (canonical, 'hostFaultLedgerSha256=error:read-failed\n', False, 'receipt-invalid'),
+                (canonical.replace(')\n', '\n'), '', False, 'receipt-invalid'),
+                (canonical.replace(')\n', ') trailing\n'), '', False, 'receipt-invalid')):
+            with self.subTest(status=status, tail=tail, with_ledger=with_ledger):
+                entries = [(MANIFEST, status + 'hostFaultLedgerPacked=0\n' + tail)]
+                if with_ledger:
+                    entries.append((LEDGER, self.data))
+                report = self.report(entries, include_background_modes=True)
+                self.assertEqual(report['state'], state)
+                self.assertNotIn('backgroundSubmittedFanModesV1', report)
 
     def test_zero_filled_export_is_unreadable_not_missing(self):
         data = bytes(389_120)

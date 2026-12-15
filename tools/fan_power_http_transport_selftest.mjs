@@ -2,7 +2,7 @@ import {createServer} from 'node:http';import {execFile} from 'node:child_proces
 const root=process.argv[2],run=promisify(execFile),rows=[],sockets=new Set();let requestCounts={},receivedFormalHeaders=[];
 const requestLifetimeOnly=process.argv[3]==='--request-lifetime-only',lifetimeCase=requestLifetimeOnly?(process.argv[4]??null):null;
 if(requestLifetimeOnly&&process.argv.length===5&&!process.argv[4])throw Error('empty exact Fan business case');
-const lifetimeCases=['business-scheduler-zero-action','business-terminal','business-phase-conflict','business-awaiting-old-superseded','business-unknown','business-other-request','business-running-global-ready','business-duplicate-key'];
+const lifetimeCases=[...(lifetimeCase?['f5-queue-expired','f5-ready-retains-unknown']:[]),'business-scheduler-zero-action','business-terminal','business-phase-conflict','business-awaiting-old-superseded','business-unknown','business-other-request','business-running-global-ready','business-duplicate-key'];
 const lifetimeSelection=lifetimeCase?lifetimeCase.split(','):null;
 assert(!lifetimeSelection||requestLifetimeOnly&&lifetimeSelection.length>0&&lifetimeSelection.every(x=>lifetimeCases.includes(x))&&new Set(lifetimeSelection).size===lifetimeSelection.length,'exact F5 request lifetime selector');
 const expectedLifetime=lifetimeSelection?lifetimeCases.filter(x=>lifetimeSelection.includes(x)):lifetimeCases;

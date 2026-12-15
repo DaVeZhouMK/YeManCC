@@ -1,7 +1,12 @@
 // Actual native parser and JSON constructor, extracted without substitutions.
-import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_CPU_ROBUST_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/cpu-robustness-pass-20261012');fs.mkdirSync(out,{recursive:true});const s=fs.readFileSync('native/main.cpp','utf8');const cut=(a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);if(i<0||j<i)throw Error('anchor '+a);return s.slice(i,j);};const structure=cut('struct NativeMonitorHw {','\n};')+'\n};',parser=cut('static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO('),publisher=cut('static std::string nativeMonitorTopPayloadText(','\nstatic void nativeMonitorLoop()');const r=root.replaceAll('\\','/');
-const header=`#include <windows.h>\n#include <cassert>\n#include <cstring>\n#include <fstream>\n#include <iostream>\n#include <limits>\n#include <vector>\n#include "${r}/deps/json/json.hpp"\n#include "${r}/native/monitor_freshness.h"\n#include "${r}/native/monitor_frame_time.h"\n#include "${r}/native/monitor_low_slots.h"\n#include "${r}/native/monitor_text_fold.h"\n#include "${r}/native/monitor_voltage.h"\n#include "${r}/native/monitor_fan_receipt.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\nusing json=nlohmann::json;\nstatic void monitorTestBarrierPause(int) {}\n`;
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {publicationParts, publishFixture} from './fixtures/monitor_native_publication.mjs';
+
+const r = process.cwd().replaceAll('\\','/');
+const {structure, parser, publisher} = publicationParts(fs.readFileSync('native/main.cpp', 'utf8'));
+const header=`#include <windows.h>\n#include <cassert>\n#include <cstring>\n#include <fstream>\n#include <iostream>\n#include <limits>\n#include <vector>\n#include "${r}/deps/json/json.hpp"\n#include "${r}/native/monitor_freshness.h"\n#include "${r}/native/monitor_frame_time.h"\n#include "${r}/native/monitor_low_slots.h"\n#include "${r}/native/monitor_text_fold.h"\n#include "${r}/native/monitor_voltage.h"\n#include "${r}/native/monitor_fan_receipt.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_hw_text.h"\n#include "${r}/native/monitor_presented_target.h"\nusing json=nlohmann::json;\nstatic void monitorTestBarrierPause(int) {}\n`;
 const tests=String.raw`
 struct Row {const char* label;const char* unit;double value;double maximum=2.5,average=1.5;};
 template<class T> void put(std::vector<BYTE>& b,size_t off,T v){std::memcpy(b.data()+off,&v,sizeof(v));}
@@ -20,5 +25,14 @@ int main(int argc,char** argv){assert(argc==2);json cases=json::array();
  std::ofstream(argv[1])<<cases.dump();std::cout<<"Native voltage parser/publication PASS: "<<cases.size()<<" scenarios\n";
 }
 `;
-fs.writeFileSync(path.join(out,'native-voltage.cpp'),header+structure+'\n'+parser+'\n'+publisher+tests);fs.writeFileSync(path.join(out,'VOLTAGE-SOURCE-PIN.json'),JSON.stringify({parser:crypto.createHash('sha256').update(parser).digest('hex'),publisher:crypto.createHash('sha256').update(publisher).digest('hex'),source:path.resolve('native/main.cpp'),scope:'Unmodified production parser and serializer; synthetic mapped HWiNFO rows, no live mapping'},null,2));
-fs.writeFileSync(path.join(out,'build-voltage-test.cmd'),`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /DUNICODE /D_UNICODE "${out}/native-voltage.cpp" /Fo"${out}/native-voltage.obj" /Fe"${out}/native-voltage-test.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/native-voltage-test.exe" "${out}/NATIVE-VOLTAGE-PAYLOADS.json"\r\nexit /b %errorlevel%\r\n`);
+const hash = text => crypto.createHash('sha256').update(text).digest('hex');
+publishFixture({
+  variable: 'YMCC_MONITOR_CPU_ROBUST_OUT', name: 'voltage', stem: 'native-voltage',
+  executable: 'native-voltage-test', receipt: 'NATIVE-VOLTAGE-PAYLOADS.json',
+  consumer: 'monitor_cpu_robustness_selftest.mjs',
+  cpp: [header, structure, parser, publisher, tests].join('\n'),
+  pin: {file:'VOLTAGE-SOURCE-PIN.json', data:{
+    parser:hash(parser), publisher:hash(publisher), source:path.resolve('native/main.cpp'),
+    scope:'Unmodified production parser and serializer; synthetic mapped HWiNFO rows, no live mapping',
+  }},
+});

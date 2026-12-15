@@ -9,10 +9,20 @@ import { app, fs, shell, paths, steamInformation, proc, optiClient, losslessRunt
 import { syncOptiClientGame, flushOptiClientGames } from './optiscalerClientSync';
 import { parseLsProfiles, matchLsProfile, normalizeLsPath, lsExeKey, type LsProfile } from './losslessProfiles';
 import {readLosslessRuntime, invalidateLosslessRuntime, losslessRuntimeRevision, subscribeLosslessRuntime} from './losslessRuntimeState';
-import {getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope} from './powerLifecycleState';
+import {captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope} from './powerLifecycleState';
 import { captureTaskBatchPower, executePowerScoped, type TaskPower } from './yeman';
 
-type LosslessCheckpoint = (() => void) & { signal?: AbortSignal };
+export type LosslessPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+type LosslessCheckpoint = (() => void) & { signal?: AbortSignal; permit?: LosslessPermit };
+
+function bindLosslessCheckpoint(original: LosslessCheckpoint): LosslessCheckpoint & { permit: LosslessPermit } {
+  const permit = original.permit ?? captureSharedPowerPublicationPermit();
+  if (!permit?.current()) throw new Error('系统电源状态尚未就绪，请在恢复后重试小黄鸭操作');
+  return Object.assign(() => {
+    original();
+    if (!permit.current()) throw new Error('电源状态已变化，小黄鸭操作已结束，请重试');
+  }, { signal: original.signal, permit });
+}
 
 // Only read-only waits can retire early. A submitted write or control keeps
 // the queue slot until the original call settles.
@@ -54,10 +64,12 @@ async function getSteamPath(): Promise<string> {
   return roots[0] ?? '';
 }
 
-async function parseLibraryFolders(steamPath: string): Promise<string[]> {
+async function parseLibraryFolders(steamPath: string, check: () => void): Promise<string[]> {
   const vdf = joinPath(steamPath, 'steamapps', 'libraryfolders.vdf');
   const roots: string[] = [steamPath];
-  if (await fs.exists(vdf)) {
+  const exists = await fs.exists(vdf);
+  check();
+  if (exists) {
     try {
       const text = await fs.readTextFile(vdf);
       const re = /"path"\s+"([^"]+)"/g;
@@ -69,11 +81,13 @@ async function parseLibraryFolders(steamPath: string): Promise<string[]> {
       /* 解析失败则用基础库 */
     }
   }
+  check();
   return roots;
 }
 
-async function findSteamLs(steamPath: string): Promise<string> {
-  const libs = await parseLibraryFolders(steamPath);
+async function findSteamLs(steamPath: string, check: () => void): Promise<string> {
+  const libs = await parseLibraryFolders(steamPath, check);
+  check();
   for (const lib of libs) {
     const cand = joinPath(
       lib,
@@ -82,7 +96,9 @@ async function findSteamLs(steamPath: string): Promise<string> {
       'Lossless Scaling',
       'LosslessScaling.exe'
     );
-    if (await fs.exists(cand)) return cand;
+    const exists = await fs.exists(cand);
+    check();
+    if (exists) return cand;
   }
   return '';
 }
@@ -94,16 +110,22 @@ export interface LsResolve {
   alreadyHadProfile?: boolean; // 已有此 exe 的 Profile，跳过写入
 }
 
-export async function resolveLs(): Promise<LsResolve> {
+export async function resolveLs(check: () => void = () => {}): Promise<LsResolve> {
+  check();
   const runtime=await readLosslessRuntime();
+  check();
   if(!runtime.known)throw new Error('小黄鸭运行实例未确认：'+runtime.reason);
   if(runtime.running)return {exe:runtime.path,source:'runtime'};
-  if (await fs.exists(LS_PRIMARY)) {
+  const primaryExists = await fs.exists(LS_PRIMARY);
+  check();
+  if (primaryExists) {
     return { exe: LS_PRIMARY, source: 'primary' };
   }
   const steamPath = await getSteamPath();
+  check();
   if (steamPath) {
-    const steamExe = await findSteamLs(steamPath);
+    const steamExe = await findSteamLs(steamPath, check);
+    check();
     if (steamExe) return { exe: steamExe, source: 'steam' };
   }
   return { exe: '', source: 'none' };
@@ -332,7 +354,9 @@ async function writeLsSettingsFile(file:string,content:string,checkpoint:Lossles
 async function writeLsSettingsTransaction(file: string, original: string, next: string, checkpoint: LosslessCheckpoint): Promise<void> {
   validateLsSettingsText(next);
   const backup = file + '.ymccbak';
-  await waitForLosslessRead(checkpoint, async () => { if (await fs.exists(backup)) await readLsSettingsText(backup); });
+  if (await waitForLosslessRead(checkpoint, () => fs.exists(backup))) {
+    await waitForLosslessRead(checkpoint, () => readLsSettingsText(backup));
+  }
   await writeLsSettingsFile(backup,original,checkpoint);
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(backup)) !== original) throw new Error('小黄鸭配置备份回读不一致，未覆盖原文件');
   checkpoint();
@@ -394,18 +418,19 @@ function buildProfileXml(title: string, path: string): string {
 
 // 确保 Settings.xml 中存在该游戏的 Profile（字符串插入，保留原始格式/命名空间/缩进）
 let lsSettingsQueue: Promise<void> = Promise.resolve();
-export function ensureLsProfile(gamePath: string, checkpoint: LosslessCheckpoint = () => {}): Promise<void> {
+export async function ensureLsProfile(gamePath: string, original: LosslessCheckpoint = () => {}): Promise<void> {
+  const checkpoint = bindLosslessCheckpoint(original);
   return withLsSettingsLock(async () => {
     await prepareLsSettingsAccess(checkpoint);
     checkpoint();
     // Validate first; a malformed document is never a reason to close LS.
-    const before = await waitForLosslessRead(checkpoint, async () => {
-      const file = await getLsSettingsPath();
-      if (!await fs.exists(file)) throw new Error('未找到 Lossless Scaling 配置文件，请先手动启动一次小黄鸭');
-      return readLsSettingsText(file);
-    });
+    const file = await waitForLosslessRead(checkpoint, getLsSettingsPath);
+    if (!await waitForLosslessRead(checkpoint, () => fs.exists(file))) {
+      throw new Error('未找到 Lossless Scaling 配置文件，请先手动启动一次小黄鸭');
+    }
+    const before = await waitForLosslessRead(checkpoint, () => readLsSettingsText(file));
     parseLsProfiles(before);
-    const ls = await waitForLosslessRead(checkpoint, resolveLs);
+    const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint));
     const running = ls.source !== 'none' ? await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)) : {found:false,pid:0}; checkpoint();
     // LS retains Settings.xml in memory (and may hold the file). Close it
     // normally before taking the fresh document, so its later save cannot
@@ -507,8 +532,8 @@ export async function oneClickFrameGen(
   gameTarget?: LosslessReturnTarget,
 ): Promise<LsResolve> {
   const deadline=Date.now()+40000;
-  const check:LosslessCheckpoint=()=>{checkpoint();if(Date.now()>=deadline)throw new Error('小黄鸭自愈总预算已到，未追加重试');};
-  check.signal=checkpoint.signal;
+  const check=bindLosslessCheckpoint(Object.assign(()=>{checkpoint();if(Date.now()>=deadline)throw new Error('小黄鸭自愈总预算已到，未追加重试');},
+    {signal:checkpoint.signal,permit:checkpoint.permit}));
   let result=await oneClickFrameGenAttempt(gamePath,check,gameTarget,0);check();
   // Exactly one recovery retry, only after exit of the failed exact instance.
   if(result.activation?.ok!==true&&result.activation?.scalingTimedOut===true&&result.activation.failureResetClosed){
@@ -518,17 +543,18 @@ export async function oneClickFrameGen(
   return result;
 }
 async function oneClickFrameGenAttempt(
-  gamePath:string,checkpoint:LosslessCheckpoint,gameTarget:LosslessReturnTarget|undefined,retryAttempt:number,
+  gamePath:string,checkpoint:LosslessCheckpoint & {permit:LosslessPermit},gameTarget:LosslessReturnTarget|undefined,retryAttempt:number,
 ):Promise<LsResolve> {
   checkpoint();
   await prepareLsSettingsAccess(checkpoint);
   // 1. 已有 Profile 则跳过写入，直接最小化启动
   let already = false;
   try {
-    already = await waitForLosslessRead(checkpoint, async () => {
-      const file = await getLsSettingsPath();
-      return await fs.exists(file) && matchLsProfile((await readLsSettingsDocument(file)).profiles, gamePath)?.enabled === true;
-    });
+    const file = await waitForLosslessRead(checkpoint, getLsSettingsPath);
+    if (await waitForLosslessRead(checkpoint, () => fs.exists(file))) {
+      const document = await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(file));
+      already = matchLsProfile(document.profiles, gamePath)?.enabled === true;
+    }
   } catch {
     /* 检测失败视为不存在，正常写入 */
   }
@@ -552,7 +578,7 @@ async function oneClickFrameGenAttempt(
   }
 
   // 2. 解析 LS 路径（主路径 → Steam 回退）
-  const ls = await waitForLosslessRead(checkpoint, resolveLs); checkpoint();
+  const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint)); checkpoint();
   if (ls.source === 'none') {
     const settingsPath = joinPath(
       await getLocalAppData(),
@@ -593,7 +619,9 @@ throw '小黄鸭进程尚未就绪，原开启动作不重发'`;
       const createdHere=launchReceipt.started&&launchReceipt.pid===found.pid&&launchReceipt.processCreated===identity.processCreated;
       // Reusing an unreadable external process does not transfer its ownership.
       if(createdHere)losslessSession=session;
-      const configured=parseLsProfiles(await waitForLosslessRead(checkpoint, async () => fs.readTextFile(await getLsSettingsPath(),2*1024*1024))); checkpoint();
+      const file = await waitForLosslessRead(checkpoint, getLsSettingsPath);
+      const configured = parseLsProfiles(await waitForLosslessRead(checkpoint, () => fs.readTextFile(file, 2 * 1024 * 1024)));
+      checkpoint();
       const target=matchLsProfile(configured,gamePath);
       // The original profile remains the owner. Duplicate profile titles cannot
       // prove which active profile a native receipt belongs to, so do not toggle.
@@ -605,7 +633,7 @@ throw '小黄鸭进程尚未就绪，原开启动作不重发'`;
         if(!supplied||(gameTarget.pid&&gameTarget.processCreated&&normalizeLsPath(gameTarget.path)===normalizeLsPath(gamePath))){
           const gameIdentity=supplied?{gamePid:gameTarget.pid,gameProcessCreated:gameTarget.processCreated}:{};
           try { activation=await losslessRuntime.ensureScaling({exe:ls.exe,pid:found.pid,processCreated:identity.processCreated,
-            gamePath,...gameIdentity,profileTitle:target.title,reapply:true,refreshWindow:true,resetOnFailure:false,retryAttempt}); }
+            gamePath,...gameIdentity,profileTitle:target.title,reapply:true,refreshWindow:true,resetOnFailure:false,retryAttempt},checkpoint.permit.wire); }
           catch (error) {
             activation={ok:false,enabled:null,invoked:false,pending:true,cancelled:false,reason:'scaling-state-unavailable'};
             // IPC timeout is independent of the blocked UIA owner. Terminate
@@ -614,7 +642,7 @@ throw '小黄鸭进程尚未就绪，原开启动作不重发'`;
             if(timeout?.code==='IPC_TIMEOUT'&&timeout.command==='lossless.ensureScaling'){
               activation.scalingTimedOut=true;activation.reason='scaling-ipc-timeout';
               checkpoint();
-              try {const reset=await losslessRuntime.resetFailed({exe:ls.exe,pid:found.pid,processCreated:identity.processCreated,retryAttempt});
+              try {const reset=await losslessRuntime.resetFailed({exe:ls.exe,pid:found.pid,processCreated:identity.processCreated,retryAttempt},checkpoint.permit.wire);
                 activation={...activation,failureResetRequested:true,failureResetAttempted:reset.failureResetAttempted,failureResetTerminated:reset.failureResetTerminated,failureResetClosed:reset.failureResetClosed,failureResetReason:reset.failureResetReason};}
               catch {activation.failureResetRequested=true;activation.failureResetReason='failure-reset-unavailable';}
             }
@@ -703,10 +731,31 @@ function parseOptiBackend(value: unknown): OptiBackend | null {
   return value === 'fsr' || value === 'xess' ? value : null;
 }
 
-export async function optiscalerStatus(gamePath: string): Promise<OptiStatus> {
+type OptiReadPermit = Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>;
+
+async function runOptiRead(action: 'status' | 'analyze', gameDir: string, permit: OptiReadPermit | null) {
+  const retired = '电源或页面状态已变化，本次 OptiScaler 检查已取消';
+  if (!permit?.current()) throw new Error(retired);
+  const executable = await resolveOptiCtlExe();
+  if (!permit.current()) throw new Error(retired);
+  const { powerScope: [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence],
+    powerPublicationRevision: expectedPowerPublicationRevision } = permit.wire;
+  try {
+    const result = await shell.run(executable, ['optiscaler', action, gameDir], 20000, undefined, {
+      expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence, expectedPowerPublicationRevision,
+    });
+    if (!permit.current()) throw new Error(retired);
+    return result;
+  } catch (error) {
+    if (!permit.current()) throw new Error(retired);
+    throw error;
+  }
+}
+
+export async function optiscalerStatus(gamePath: string, permit: OptiReadPermit | null = captureSharedPowerPublicationPermit()): Promise<OptiStatus> {
   const gameDir = dirnameOf(gamePath);
   try {
-    const r = await shell.run(await resolveOptiCtlExe(), ['optiscaler', 'status', gameDir], 20000);
+    const r = await runOptiRead('status', gameDir, permit);
     const txt = (r.stdout || '').trim();
     if (!txt) return { ok: false, installed: false, msgs: [(r.stderr || 'OptiScaler 状态读取无输出').trim()] };
     const obj = JSON.parse(txt);
@@ -722,15 +771,15 @@ export async function optiscalerStatus(gamePath: string): Promise<OptiStatus> {
         ? obj.available_backends.map(parseOptiBackend).filter((v): v is OptiBackend => !!v)
         : undefined,
     };
-  } catch {
-    return { ok: false, installed: false, msgs: ['无法启动 YeManTdpCtl.exe 读取 OptiScaler 状态'] };
+  } catch (error) {
+    return { ok: false, installed: false, msgs: [permit?.current() ? '无法启动 YeManTdpCtl.exe 读取 OptiScaler 状态' : (error as Error).message] };
   }
 }
 
-export async function optiscalerAnalyze(gamePath: string): Promise<OptiAnalysis> {
+export async function optiscalerAnalyze(gamePath: string, permit: OptiReadPermit): Promise<OptiAnalysis> {
   const gameDir = dirnameOf(gamePath);
   try {
-    const r = await shell.run(await resolveOptiCtlExe(), ['optiscaler', 'analyze', gameDir], 20000);
+    const r = await runOptiRead('analyze', gameDir, permit);
     const txt = (r.stdout || '').trim();
     if (!txt) return { ok: false, missing: [(r.stderr || 'OptiScaler 分析无输出').trim()] };
     const obj = JSON.parse(txt);
@@ -889,14 +938,23 @@ export async function optiConsoleInstalled(): Promise<boolean> {
   return fs.exists(OPTISCALER_CLIENT_EXE).catch(() => false);
 }
 
-// Explicit Open reuses a running client. All UI entry points share one
-// in-flight promise, including preparation and the pending install-state flush.
-let optiConsoleOpening: Promise<string> | null = null;
-export function openOptiConsole(): Promise<string> {
-  if (optiConsoleOpening) return optiConsoleOpening;
+// Share repeated clicks within the same admission. Keep catalog preparation
+// serial across sleep transitions and retain only the latest waiting click.
+interface OptiConsoleOpenRequest {
+  power: TaskPower;
+  result: Promise<string>;
+  resolve: (notice: string) => void;
+  reject: (reason: unknown) => void;
+}
+let optiConsoleOpening: OptiConsoleOpenRequest | undefined;
+let optiConsoleWaiting: OptiConsoleOpenRequest | undefined;
+const optiOpenRetired = () => new Error('电源状态已变化，未确认打开 OPT 客户端');
+
+function startOptiConsoleOpen(request: OptiConsoleOpenRequest): void {
+  optiConsoleOpening = request;
+  const { power } = request;
   const task = (async () => {
-    const power = captureTaskBatchPower(undefined, () => new Error('电源状态已变化，未确认打开 OPT 客户端'));
-    if (power.publicationRevision === undefined) throw new Error('电源状态未确认，未打开 OPT 客户端');
+    power.check();
     let preparationNotice = '';
     let prepared: Awaited<ReturnType<typeof optiClient.prepareCatalog>>;
     try { prepared = await optiClient.prepareCatalog(power.powerScope, power.publicationRevision); }
@@ -924,10 +982,38 @@ export function openOptiConsole(): Promise<string> {
     if (!await executePowerScoped(OPTISCALER_CLIENT_EXE, [], undefined, power)) throw new Error('OPT 客户端启动请求失败');
     return [preparationNotice, sync.message].filter(Boolean).join('\n');
   })();
-  optiConsoleOpening = task;
-  const clear = () => { if (optiConsoleOpening === task) optiConsoleOpening = null; };
-  void task.then(clear, clear);
-  return task;
+  const finish = () => {
+    optiConsoleOpening = undefined;
+    const waiting = optiConsoleWaiting;
+    optiConsoleWaiting = undefined;
+    if (waiting) startOptiConsoleOpen(waiting);
+  };
+  void task.then(notice => { finish(); request.resolve(notice); }, error => { finish(); request.reject(error); });
+}
+
+export function openOptiConsole(): Promise<string> {
+  let power: TaskPower;
+  try {
+    const captured = captureTaskBatchPower(undefined, optiOpenRetired);
+    if (captured.publicationRevision === undefined) throw optiOpenRetired();
+    power = { ...captured, check() {
+      captured.check();
+      if (captureTaskBatchPower(undefined, optiOpenRetired).publicationRevision !== captured.publicationRevision) throw optiOpenRetired();
+    } };
+  } catch (error) { return Promise.reject(error); }
+  const existing = optiConsoleWaiting ?? optiConsoleOpening;
+  if (existing?.power.publicationRevision === power.publicationRevision) {
+    try { existing.power.check(); return existing.result; } catch { /* the original admission retired */ }
+  }
+  let resolve!: OptiConsoleOpenRequest['resolve'];
+  let reject!: OptiConsoleOpenRequest['reject'];
+  const result = new Promise<string>((accept, fail) => { resolve = accept; reject = fail; });
+  const request = { power, result, resolve, reject };
+  if (optiConsoleOpening) {
+    optiConsoleWaiting?.reject(optiOpenRetired());
+    optiConsoleWaiting = request;
+  } else startOptiConsoleOpen(request);
+  return result;
 }
 
 // Original YMCC owner for LS imports, starts and stops. The console calls this
@@ -948,16 +1034,17 @@ function encodeLosslessScript(script: string): string {
   for (let i = 0; i < script.length; i++) { const code = script.charCodeAt(i); bytes[2*i] = code & 255; bytes[2*i+1] = code >> 8; }
   return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
 }
-async function launchOriginalLossless(executable: string, checkpoint: () => void): Promise<{started:boolean;pid:number;processCreated:string}> {
+async function launchOriginalLossless(executable: string, checkpoint: LosslessCheckpoint & {permit:LosslessPermit}): Promise<{started:boolean;pid:number;processCreated:string}> {
   checkpoint();
   // The original game Profile/AutoScale remains responsible for scaling.
   // Fixed native arguments replace the old unhandled -path/-auto CLI request.
-  const result = await losslessRuntime.ensureRunning(executable); checkpoint();
+  const result = await losslessRuntime.ensureRunning(executable,checkpoint.permit.wire); checkpoint();
   if (!result.ok) throw new Error('YMCC 小黄鸭启动请求失败：' + result.reason +
     (result.win32Error ? '（Windows ' + result.win32Error + '）' : '') + '；未自动重发');
   return result;
 }
-async function closeOriginalLossless(executable: string, pid: number, checkpoint: LosslessCheckpoint): Promise<void> {
+async function closeOriginalLossless(executable: string, pid: number, original: LosslessCheckpoint): Promise<void> {
+  const checkpoint = bindLosslessCheckpoint(original);
   const identity = await waitForLosslessRead(checkpoint, () => proc.identity(pid)); checkpoint();
   if (!identity.valid || !identity.processCreated || normalizeLsPath(identity.path || '') !== normalizeLsPath(executable)) throw new Error('小黄鸭进程身份已变化，未关闭');
   // One asynchronous WM_CLOSE to the exact WPF main window, including hidden
@@ -1016,7 +1103,12 @@ public static class YmccLosslessClose {
 "@
 [YmccLosslessClose]::Close([uint32]${pid},${psQuoted(executable)},[uint64]${psQuoted(identity.processCreated)})`;
 
-  const result = await shell.run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodeLosslessScript(script)], 5000); checkpoint();
+  const { powerScope: [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence],
+    powerPublicationRevision: expectedPowerPublicationRevision } = checkpoint.permit.wire;
+  checkpoint();
+  const result = await shell.run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodeLosslessScript(script)], 5000, undefined, {
+    expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence, expectedPowerPublicationRevision,
+  }); checkpoint();
   if (result.exitCode !== 0) throw new Error((result.stderr || result.stdout || '小黄鸭正常退出失败').trim().slice(0, 600));
   const remaining = await waitForLosslessRead(checkpoint, () => proc.identity(pid)); checkpoint();
   if (remaining.valid && remaining.processCreated === identity.processCreated) throw new Error('小黄鸭进程未退出，未写配置');
@@ -1033,14 +1125,19 @@ export interface LosslessGameState {
 // UI observation is optional evidence. The game configuration switch remains
 // controllable in Xbox fullscreen even if LS's WPF window is not exposed to UIA.
 export async function getLosslessGameState(gamePath:string,waitForEnabled?:boolean):Promise<LosslessGameState>{
-  const admission=sharedPowerOperationKey(getSharedPowerLifecycle());
+  const operationKey = (state = getSharedPowerLifecycle()) => state?.known === true && !state.scopeReadbackPending
+    ? sharedPowerOperationKey(state) : undefined;
+  const retired = () => new Error('电源状态已变化，小黄鸭状态回读已结束');
+  const admission = operationKey();
+  if (admission === undefined) throw retired();
+  const checkDocument = () => { if (operationKey() !== admission) throw retired(); };
   const reader=new AbortController();
-  const revoke=()=>reader.abort(new Error('电源状态已变化，小黄鸭状态回读已结束'));
+  const revoke=()=>reader.abort(retired());
   const stop=onSharedPowerLifecycle(state=>{
-    if(sharedPowerOperationKey(state)!==admission)revoke();
+    if(operationKey(state)!==admission)revoke();
   },{observeSuspendSerial:true,observeNotificationSequence:true});
   const checkAdmission:LosslessCheckpoint=()=>{
-    if(sharedPowerOperationKey(getSharedPowerLifecycle())!==admission)revoke();
+    if(operationKey()!==admission)revoke();
     reader.signal.throwIfAborted();
   };
   checkAdmission.signal=reader.signal;
@@ -1050,7 +1147,7 @@ export async function getLosslessGameState(gamePath:string,waitForEnabled?:boole
       const key=normalizeLsPath(gamePath),revision=losslessRuntimeRevision();
       const existing=losslessDocuments.get(key);
       if(admission!==undefined&&existing?.admission===admission&&existing.revision===revision)return existing.task;
-      const task=readLosslessGameState(gamePath,waitForEnabled);
+      const task=readLosslessGameState(gamePath,waitForEnabled,checkDocument);
       if(admission!==undefined){
         losslessDocuments.set(key,{revision,admission,task});
         if(losslessDocuments.size>8)losslessDocuments.delete(losslessDocuments.keys().next().value!);
@@ -1065,17 +1162,25 @@ export async function getLosslessGameState(gamePath:string,waitForEnabled?:boole
   }
 }
 function withLosslessAction(document:LosslessGameState):LosslessGameState{return losslessAction?{...document,pending:true,phase:losslessAction.action==='remove'?'removing':losslessAction.action==='on'?'starting':'stopping'}:{...document,pending:false};}
-async function readLosslessGameState(gamePath:string,waitForEnabled?:boolean):Promise<LosslessGameState>{
+async function readLosslessGameState(gamePath: string, waitForEnabled: boolean | undefined, check: () => void): Promise<LosslessGameState> {
+  check();
   const settingsPath = await getLsSettingsPath();
-  if (!await fs.exists(settingsPath)) return {settingsPath,xml:'',profile:null,enabled:false,running:false,configuredEnabled:false,controlAvailable:false,reason:'未找到小黄鸭 Settings.xml；请先手动启动一次'};
+  check();
+  const exists = await fs.exists(settingsPath);
+  check();
+  if (!exists) return {settingsPath,xml:'',profile:null,enabled:false,running:false,configuredEnabled:false,controlAvailable:false,reason:'未找到小黄鸭 Settings.xml；请先手动启动一次'};
   const {xml, profiles} = await readLsSettingsDocument(settingsPath);
+  check();
   const profile = matchLsProfile(profiles, gamePath);
   const configuredEnabled = profile?.enabled === true;
   const runtime=await readLosslessRuntime();
+  check();
   const base={settingsPath,xml,profile,configuredEnabled,controlAvailable:true};
   if(!runtime.known)return {...base,controlAvailable:false,enabled:null,running:runtime.running,reason:'小黄鸭运行实例未确认：'+runtime.reason};
   if(!runtime.running){
-    const ls=await resolveLs();return {...base,controlAvailable:ls.source!=='none',enabled:false,running:false,reason:ls.source==='none'?'未找到小黄鸭程序':''};
+    const ls = await resolveLs(check);
+    check();
+    return {...base,controlAvailable:ls.source!=='none',enabled:false,running:false,reason:ls.source==='none'?'未找到小黄鸭程序':''};
   }
   if(!profile)return {...base,enabled:null,running:true,reason:'当前游戏未配置小黄鸭插帧'};
   // The native reader locates the exact WPF main window, including hidden
@@ -1120,7 +1225,7 @@ async function changeLosslessGameProfile(gamePath:string,remove:boolean,checkpoi
     if(!remove&&state.profile?.enabled===false&&state.enabled!==true&&!hasOwnedIntent)return;
     if (!state.profile && (!state.running || !hasOwnedIntent)) return;
     if (state.running) {
-      const ls = await waitForLosslessRead(checkpoint, resolveLs); checkpoint();
+      const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint)); checkpoint();
       const found = await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)); checkpoint();
       if (found.found) {
         const identity = await waitForLosslessRead(checkpoint, () => proc.identity(found.pid)); checkpoint();
@@ -1156,11 +1261,11 @@ let losslessAction:{key:string;action:LosslessAction;signal:AbortSignal;task:Pro
 function matchesLosslessScope(expected:SharedPowerWriteScope,current:SharedPowerWriteScope|null):boolean{
   return !!current&&expected.every((value,index)=>value===current[index]);
 }
-export function setLosslessScalingEnabled(gamePath:string,enabled:boolean,checkpoint:()=>void=()=>{},gameTarget?:LosslessReturnTarget):Promise<LosslessToggleResult>{
+export function setLosslessScalingEnabled(gamePath:string,enabled:boolean,checkpoint:LosslessCheckpoint=()=>{},gameTarget?:LosslessReturnTarget):Promise<LosslessToggleResult>{
   return queueLosslessAction(gamePath,enabled?'on':'off',checkpoint,gameTarget,
     check=>applyLosslessScalingEnabled(gamePath,enabled,check,gameTarget));
 }
-export function removeLosslessGameProfile(gamePath:string,checkpoint:()=>void=()=>{},gameTarget?:LosslessReturnTarget):Promise<LosslessToggleResult>{
+export function removeLosslessGameProfile(gamePath:string,checkpoint:LosslessCheckpoint=()=>{},gameTarget?:LosslessReturnTarget):Promise<LosslessToggleResult>{
   return queueLosslessAction(gamePath,'remove',checkpoint,gameTarget,async check=>{
     await changeLosslessGameProfile(gamePath,true,check);check();
     const state=await waitForLosslessRead(check,()=>getLosslessGameState(gamePath));check();
@@ -1168,25 +1273,26 @@ export function removeLosslessGameProfile(gamePath:string,checkpoint:()=>void=()
     return {confirmed,runtimeConfirmed:!state.running?false:null,notice:confirmed?'已解除此游戏的小黄鸭 EXE 绑定':'解除此游戏结果待确认，未自动重发',pending:false};
   });
 }
-function queueLosslessAction(gamePath:string,action:LosslessAction,checkpoint:()=>void,gameTarget:LosslessReturnTarget|undefined,
+function queueLosslessAction(gamePath:string,action:LosslessAction,checkpoint:LosslessCheckpoint,gameTarget:LosslessReturnTarget|undefined,
     run:(check:LosslessCheckpoint)=>Promise<LosslessToggleResult>):Promise<LosslessToggleResult>{
-  const admission=sharedPowerOperationKey(getSharedPowerLifecycle());
-  if(!admission)return Promise.reject(new Error('系统电源状态尚未就绪，请在恢复后重试小黄鸭操作'));
-  const key=JSON.stringify([normalizeLsPath(gamePath),action,gameTarget?.pid,gameTarget?.processCreated,admission]);
+  const permit=checkpoint.permit??captureSharedPowerPublicationPermit();
+  if(!permit?.current())return Promise.reject(new Error('系统电源状态尚未就绪，请在恢复后重试小黄鸭操作'));
+  const key=JSON.stringify([normalizeLsPath(gamePath),action,gameTarget?.pid,gameTarget?.processCreated,permit.operationKey,permit.wire.powerPublicationRevision]);
   if(losslessAction?.key===key&&!losslessAction.signal.aborted)return losslessAction.task;
   const serial=++losslessActionSerial;
   const owner=new AbortController();
   const revoke=()=>owner.abort(new Error('电源状态已变化，小黄鸭操作已结束，请重试'));
-  const stop=onSharedPowerLifecycle(state=>{
-    if(sharedPowerOperationKey(state)!==admission)revoke();
-  },{observeSuspendSerial:true,observeNotificationSequence:true});
+  const stop=onSharedPowerLifecycle(()=>{
+    if(!permit.current())revoke();
+  },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true});
   const check:LosslessCheckpoint=()=>{
-    if(sharedPowerOperationKey(getSharedPowerLifecycle())!==admission)revoke();
+    if(!permit.current())revoke();
     owner.signal.throwIfAborted();
     if(serial!==losslessActionSerial)throw new Error('小黄鸭操作已被较新的开关请求替代');
     checkpoint();
   };
   check.signal=owner.signal;
+  check.permit=permit;
   const task=losslessActionQueue.catch(()=>{}).then(()=>{check();notifyLosslessScalingChanged();return run(check);});
   losslessAction={key,action,signal:owner.signal,task};losslessActionQueue=task;
   void task.finally(()=>{stop();if(losslessAction?.task===task){losslessAction=null;notifyLosslessScalingChanged();}}).catch(()=>{});

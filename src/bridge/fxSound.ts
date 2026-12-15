@@ -2,12 +2,12 @@
 // sidebar retains observation only while visible; its close does not undo ON.
 import {invoke} from './ipc';
 import type {MouseBootContext} from './gameproc';
-import {captureSharedPowerPublicationPermit,onSharedPowerLifecycle} from './powerLifecycleState';
+import {captureSharedPowerPublicationPermit,confirmSharedPowerPublication,onSharedPowerLifecycle} from './powerLifecycleState';
 type FxSoundPermit=NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
 export interface FxSoundState {known:boolean;installed:boolean;running:boolean;enabled:boolean;selected:boolean;preset:string;output:string;reason:string;}
-export interface FxSoundResult {ok:boolean;copied:boolean;reused:boolean;repaired:boolean;reason:string;state:FxSoundState;}
+export interface FxSoundResult {ok:boolean;copied:boolean;reused:boolean;repaired:boolean;reason:string;state:FxSoundState;applicationPending?:true;}
 export const unknownFxSound=():FxSoundState=>({known:false,installed:false,running:false,enabled:false,selected:false,preset:'',output:'',reason:''});
-type ObservationPower={capture():FxSoundPermit|null; subscribe(change:()=>void):()=>void};
+type ObservationPower={capture():FxSoundPermit|null; subscribe(change:()=>void):()=>void; confirm?(permit:FxSoundPermit):Promise<boolean>};
 export class FxSoundOwner {
   private value=unknownFxSound();private valuePermit:FxSoundPermit|undefined;
   private flight:{task:Promise<FxSoundState>;epoch:number;permit:FxSoundPermit|undefined}|null=null;
@@ -50,7 +50,12 @@ export class FxSoundOwner {
       return flight.task.then(()=>this.readOriginal(epoch,permit));
     }
     if(this.busy)return Promise.resolve(this.samePublication(this.valuePermit,permit)&&this.valuePermit?.current()!==false?this.value:unknownFxSound());
-    const finish=(value:FxSoundState)=>{
+    const finish=async(value:FxSoundState)=>{
+      if(!current())return unknownFxSound();
+      if (value.known && !await this.confirmPower(permit)) {
+        if (current()) this.accept(unknownFxSound());
+        return unknownFxSound();
+      }
       if(!current())return unknownFxSound();
       const observed=this.accept(value,permit);
       return current()?observed:unknownFxSound();
@@ -61,8 +66,30 @@ export class FxSoundOwner {
     void task.then(clear,clear);
     return task;
   }
-  async setEnabled(enabled:boolean,expectedGeneration?:number,bootContext?:MouseBootContext,permit?:FxSoundPermit){if(this.busy)throw Error('音质开关正在处理');this.busy=true;this.epoch++;
-    try{const result=await this.api.set(enabled,expectedGeneration,bootContext,permit);if(permit&&!permit.current())throw Error('FXSOUND_POWER_NOT_READY');this.accept(result.state,permit);return result;}finally{this.busy=false;}}
+  private async confirmPower(permit?: FxSoundPermit): Promise<boolean> {
+    if (!permit) return true;
+    if (!permit.current()) return false;
+    try {
+      const confirm = this.power?.confirm;
+      return (!confirm || await confirm(permit)) && permit.current();
+    } catch { return false; }
+  }
+  async setEnabled(enabled:boolean,expectedGeneration?:number,bootContext?:MouseBootContext,permit?:FxSoundPermit) {
+    if(this.busy)throw Error('音质开关正在处理');
+    this.busy=true;
+    this.epoch++;
+    try {
+      const result = await this.api.set(enabled,expectedGeneration,bootContext,permit);
+      if (!await this.confirmPower(permit) || permit?.current() === false) {
+        const state = unknownFxSound();
+        // Drop the cached observation if the confirmation itself was unavailable.
+        this.accept(state);
+        return {...result, state, applicationPending:true, reason:result.ok?'音质优化操作已完成，当前应用状态待确认':result.reason};
+      }
+      this.accept(result.state,permit);
+      return result;
+    } finally { this.busy=false; }
+  }
   retain(listener:()=>void){
     const first=!this.listeners.size;
     this.listeners.add(listener);
@@ -110,6 +137,6 @@ export const fxSound=new FxSoundOwner({read:permit=>{
 },set:async(enabled,expectedGeneration,bootContext,permit)=>{
   if(!permit?.current())throw Error('FXSOUND_POWER_NOT_READY');
   return invoke<FxSoundResult>('fxsound.setEnabled',{enabled,...permit.wire,...(expectedGeneration===undefined?{}:{expectedGeneration}),...(bootContext===undefined?{}:{bootContext})},{timeoutMs:40000});
-}},undefined,undefined,{capture:captureSharedPowerPublicationPermit,subscribe:change=>onSharedPowerLifecycle(change,{
+}},undefined,undefined,{capture:captureSharedPowerPublicationPermit,confirm:confirmSharedPowerPublication,subscribe:change=>onSharedPowerLifecycle(change,{
   observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:change,
 })});

@@ -11,11 +11,12 @@ from zipfile import ZipFile
 from ai_log_reader import (LONG_JSON_RECHECK_LINE_BYTES, MAX_MEMBERS, ZIP_READ_ERRORS,
                            _reader_manifest_export_operation, evidence_json_loads, export_operation_record,
                            input_activity_proof_projection, input_edge_foreground_projection,
-                           input_edge_item_projection, input_key_state_ledger_projection)
+                           input_edge_item_projection, input_held_counts_projection, input_key_state_ledger_projection)
 
 
 FOCUS_FILES = ('focus-trace.log', 'focus-trace.log.1')
-ACTIVITY_FILES = FOCUS_FILES + ('virtual-gamepad.log', 'virtual-gamepad.log.1')
+NATIVE_FILES = ('native-lifecycle.log', 'native-lifecycle.log.1')
+ACTIVITY_FILES = FOCUS_FILES + ('virtual-gamepad.log', 'virtual-gamepad.log.1') + NATIVE_FILES
 SIDECAR = 'remote-input-environment.json'
 
 
@@ -40,16 +41,62 @@ def audit(path, *, include_activity_lanes=False):
     return dict(archiveSha256=digest, durableWriteProven=False, inputAbsenceProven=False, **view)
 
 
+SUBMIT_LABELS = {
+    'publication-suppressed': 'skipped', 'publication-skipped-source-absent': 'skipped',
+    'publication-skipped-msi-source-unconfirmed': 'failed', 'not-running': 'failed',
+    'frame-skipped-context-retired': 'failed', 'not-admitted-or-failed': 'rejected',
+    None: 'missing', 'empty': 'missing', 'other': 'failed',
+}
+SUBMIT_REASONS = {
+    'publicationReason': ('focus-isolation-host-unavailable', 'shortcut-recording', 'backend-fault-hold',
+                          'opening-fresh-neutral', 'physical-source-absent', 'msi-dinput-confirmation-pending',
+                          'windows-motion-publication-not-committed', 'windows-motion-source-retired'),
+    'sourceContextReason': ('requested-persona-not-bound', 'virtual-target-disabled', 'current-frame',
+                            'power-or-target-unavailable', 'host-epoch-changed', 'power-generation-changed',
+                            'target-intent-changing-or-changed', 'canonical-source-unavailable',
+                            'canonical-read-context-retired', 'windows-source-publication-not-committed'),
+}
+SUBMIT_FLAGS = ('hostActive', 'deviceWriteAttempted', 'focusIsolationSemanticNeutral')
+
+
+def submit_evidence_class(row):
+    detail = row['submitEvidenceV1']
+    if (not isinstance(detail, dict) or
+            detail.keys() != {'submitPadCalled', 'hostSubmission', *SUBMIT_REASONS, *SUBMIT_FLAGS} or
+            type(detail['submitPadCalled']) is not bool or
+            any(detail[k] is not None and type(detail[k]) is not bool for k in SUBMIT_FLAGS)):
+        return 'invalid-shape'
+    label = detail['hostSubmission']
+    if ((label is not None and not isinstance(label, str)) or label not in SUBMIT_LABELS or
+            any(detail[k] not in (*allowed, None, 'empty', 'other', 'invalid') for k, allowed in SUBMIT_REASONS.items())):
+        return 'unsupported-label'
+    if SUBMIT_LABELS[label] != row['outcome']:
+        return 'outcome-conflict'
+    before = detail['publicationReason'] == 'focus-isolation-host-unavailable'
+    if before == detail['submitPadCalled'] or (before and (
+            label != 'publication-suppressed' or detail['hostActive'] is not False or
+            any(detail[k] is not None for k in ('deviceWriteAttempted', 'focusIsolationSemanticNeutral', 'sourceContextReason')))):
+        return 'path-conflict'
+    if before:
+        return 'pre-submit-host-unavailable'
+    return 'submit-return:' + ':'.join(detail[k] or 'absent' for k in ('hostSubmission', *SUBMIT_REASONS))
+
+
 def activity_row_class(row, *, focus_member):
     if not isinstance(row, dict):
         return None
     event = row.get('event')
     if event == 'input-signal-activity':
+        if 'heldOnlyZeroCountsV1' in row and not focus_member:
+            return 'activity-window', 'held-counts-unexpected-lane'
         ledger = input_key_state_ledger_projection(row)
-        if 'activityProofLimitsV1' in row:
+        if 'activityProofLimitsV1' in row or 'heldOnlyZeroCountsV1' in row:
             if not focus_member:
                 return 'activity-window', 'proof-limits-unexpected-lane'
             proof = input_activity_proof_projection(row, ledger=ledger)
+            held = input_held_counts_projection(row, proof=proof, recognize_inline=True)
+            if held is not None:
+                return 'activity-window', 'held-counts-' + held['state']
             return 'activity-window', 'proof-limits-' + proof['state']
         return 'activity-window', 'ledger-' + ledger['state'] if ledger else 'unmarked'
     if event == 'input-edge-window':
@@ -73,22 +120,90 @@ def activity_row_class(row, *, focus_member):
         return 'edge-window', 'scope-unknown'
     if event == 'focus-shortcut-input':
         return 'shortcut-boundary', 'physical-row-only'
+    if focus_member and event == 'focus-isolation-submit-failed':
+        outcome, cleanup = row.get('outcome'), row.get('neutralCleanup')
+        if outcome not in ('skipped', 'rejected', 'missing', 'failed') or type(cleanup) is not bool:
+            return 'isolation-submit', 'unclassified'
+        category = outcome + ('-neutral-cleanup' if cleanup else '-non-cleanup')
+        if 'submitEvidenceV1' in row:
+            category += ':' + submit_evidence_class(row)
+        return 'isolation-submit', category
+    if focus_member and event in ('focus-foreground-changed', 'keyboard-modifier-events'):
+        return event, 'physical-row-only'
     return None
+
+
+def submit_writer_relation(row, operation, *, native):
+    if not operation or (not native and (not uint(row.get('writerEnvelopeSchema')) or row['writerEnvelopeSchema'] != 1)):
+        return 'unknown'
+    pid = row.get('pid' if native else 'writerPid')
+    birth = row.get('writerProcessCreation100ns')
+    if (not uint(pid, 1 << 32) or not pid or not isinstance(birth, str) or not 1 <= len(birth) <= 20 or
+            not birth.isascii() or not birth.isdecimal() or birth.startswith('0') or int(birth) >= 1 << 64):
+        return 'unknown'
+    return ('export-writer' if (pid, birth) == (operation['writerPid'], operation['writerProcessCreation100ns'])
+            else 'other-writer')
+
+
+SUBMIT_PAIR_LIMIT = 4096
+SUBMIT_COUNTERS = ('powerGeneration', 'epoch', 'hostGen', 'neutralFrames', 'cleanupFrames',
+                   'failures', 'skipped', 'rejected')
+
+
+def submit_mirror_summary(records, views, operation):
+    result = dict(scope='Export writer only; physical mirror matches, not independent attempts or delivery.',
+                  paired=0, attemptsProven=False)
+    if not operation:
+        return dict(result, state='manifest-writer-unavailable')
+    if len(records) > SUBMIT_PAIR_LIMIT:
+        return dict(result, state='record-limit-exceeded')
+    if any(m['state'] != 'retained-parsed' for m in views if m['lane'] in ('native', 'focus')):
+        return dict(result, state='scan-incomplete')
+    by_id = {}
+    counts = Counter()
+    for seq, lane, signature, ref in records:
+        if not uint(seq) or not seq:
+            counts['unsequencedRows'] += 1
+            continue
+        by_id.setdefault(seq, []).append((lane, signature, ref))
+    for seq, rows in by_id.items():
+        if len(rows) != len({lane for lane, _, _ in rows}):
+            counts['duplicateIds'] += 1
+        elif any(signature is None for _, signature, _ in rows):
+            counts['unqualifiedIds'] += 1
+        elif len(rows) == 1:
+            counts[rows[0][0] + 'OnlyIds'] += 1
+            if rows[0][0] == 'native':
+                gate = rows[0][1][-1]
+                counts['nativeOnlyProducerGate' + ('Unknown' if gate is None else 'On' if gate else 'Off')] += 1
+        elif rows[0][1] != rows[1][1]:
+            counts['conflictingIds'] += 1
+        else:
+            result['paired'] += 1
+            if 'firstPair' not in result:
+                result['firstPair'] = dict(submitObservationV1=seq, **{lane: ref for lane, _, ref in rows})
+    return dict(result, state='retained-scan', **counts)
 
 
 def activity_lanes(bundle):
     """Retained physical rows, not distinct events, rates or evidence of absence."""
-    scope = ('Only named root focus and legacy virtual active/rotation members. Counts are retained physical rows; '
-             'legacy mirrors may overlap and no writer, input or delivery is inferred across members.')
+    scope = ('Root focus, legacy virtual and native-lifecycle (isolation submit only), active and .1. '
+             'Counts are retained physical rows, not distinct attempts. Never sum native and focus mirrors. '
+             'held-counts groups describe encodings, not OS holds or releases. Isolation submit labels are '
+             'reported outcome changes, not counts of failed attempts. Legacy mirrors may overlap '
+             'and no writer, input or delivery is inferred across members.')
     infos = bundle.infolist()
     if len(infos) > MAX_MEMBERS:
         return dict(state='member-count-over-budget', scope=scope, members=[])
+    _, operation = _reader_manifest_export_operation(bundle, None, require_index_entry=False)
+    records = []
     views = []
     for member in ACTIVITY_FILES:
         matches = [i for i in infos if i.filename == member]
         if not matches:
             continue
-        view = dict(member=member, lane='focus' if member in FOCUS_FILES else 'legacy-virtual')
+        native = member in NATIVE_FILES
+        view = dict(member=member, lane='native' if native else 'focus' if member in FOCUS_FILES else 'legacy-virtual')
         views.append(view)
         if len(matches) != 1:
             view.update(state='ambiguous-member', occurrences=len(matches))
@@ -111,24 +226,46 @@ def activity_lanes(bundle):
                 if len(raw) > LONG_JSON_RECHECK_LINE_BYTES or not raw.endswith(b'\n'):
                     raise ValueError('row outside parse limits')
                 row = evidence_json_loads(raw.decode('utf-8-sig' if not start else 'utf-8'))
-                shape = activity_row_class(row, focus_member=member in FOCUS_FILES)
+                if native and (not isinstance(row, dict) or row.get('event') != 'focus-isolation-submit-failed'):
+                    continue
+                shape = activity_row_class(row, focus_member=native or member in FOCUS_FILES)
             except (ValueError, UnicodeError, RecursionError):
                 rejected += 1
                 continue
             if shape is None:
                 continue
+            if shape[0] == 'isolation-submit':
+                shape += (submit_writer_relation(row, operation, native=native),)
+                if shape[2] != 'other-writer' and len(records) <= SUBMIT_PAIR_LIMIT:
+                    seq = row.get('submitObservationV1')
+                    signature = None
+                    gate = row.get('submitFocusGateAtLogV1')
+                    if (shape[2] == 'export-writer' and all(uint(row.get(k)) for k in SUBMIT_COUNTERS) and
+                            ('submitFocusGateAtLogV1' not in row or type(gate) is bool and (native or gate)) and
+                            (':submit-return:' in shape[1] or shape[1].endswith(':pre-submit-host-unavailable'))):
+                        signature = (shape[1], tuple(row[k] for k in SUBMIT_COUNTERS),
+                                     tuple(row['submitEvidenceV1'][k] for k in SUBMIT_FLAGS), gate)
+                    if shape[2] == 'export-writer' or (uint(seq) and seq):
+                        records.append((seq, view['lane'], signature, dict(member=member, archiveEntryOccurrence=0,
+                            line=number, byteOffset=start, byteLength=len(raw), rawLineSha256=hashlib.sha256(raw).hexdigest())))
             counts[shape] += 1
             physical_bytes[shape] += len(raw)
             if shape not in witnesses:
                 witnesses[shape] = dict(member=member, archiveEntryOccurrence=0, line=number, byteOffset=start,
                                         byteLength=len(raw), rawLineSha256=hashlib.sha256(raw).hexdigest())
-        groups = [dict(kind=key[0], encoding=key[1], rows=counts[key], physicalBytes=physical_bytes[key],
-                       firstRetainedRow=witnesses[key]) for key in sorted(counts)]
+        groups = []
+        for key in sorted(counts):
+            group = dict(kind=key[0], encoding=key[1], rows=counts[key], physicalBytes=physical_bytes[key],
+                         firstRetainedRow=witnesses[key])
+            if key[0] == 'isolation-submit':
+                group['writerRelation'] = key[2]
+            groups.append(group)
         view.update(state='retained-with-parse-gaps' if rejected else 'retained-parsed', rowsNotParsed=rejected,
                     groups=groups)
     state = 'no-selected-members' if not views else (
         'retained-scan-with-gaps' if any(v['state'] != 'retained-parsed' for v in views) else 'retained-scan')
-    return dict(state=state, scope=scope, members=views)
+    return dict(state=state, scope=scope, members=views,
+                exportWriterSubmitMirrorsV1=submit_mirror_summary(records, views, operation))
 
 
 def correlate(bundle):

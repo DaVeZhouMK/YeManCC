@@ -20,6 +20,7 @@ const {build,stop}=createRequire(resolve(repo,'package.json'))('esbuild');
 const entry=String.raw`
 import assert from 'node:assert/strict';
 import {writeFileSync} from 'node:fs';
+import {stampSettingsBaseline} from './src/bridge/settingsBaseline';
 const YM='1cb8b882-a900-4b9f-9bac-99d151e64441',BAL='381b4222-f694-41f0-9685-ff5bb260df2e';
 const A='9e3d8a66-1513-451a-b489-f99dbdd37198',B='dfa153a8-6515-46c4-bb03-54a97e0fb8c0';
 const NONE='fea3413e-7e05-4911-9a71-700331f1c294',PERSONALITY='245d8541-3943-4422-b025-13a784f679b7';
@@ -66,6 +67,7 @@ function dispatch(cmd,args){
  if(cmd==='power.setActiveScheme'){
   if(!fixture.nativeSetActiveScheme)throw Error('unknown command: power.setActiveScheme');
   const keys=args.powerPublicationRevision!==undefined?['scheme','powerScope','powerPublicationRevision']:args.powerScope?['scheme','powerScope']:['scheme'];
+  if(args.refreshCurrentOnly===true)keys.push('refreshCurrentOnly');
   assert.deepEqual(Object.keys(args),keys);
   if(fixture.expectedScope)assert.deepEqual(args.powerScope,fixture.expectedScope);
   if(args.powerPublicationRevision!==undefined&&args.powerPublicationRevision!==fixture.power.publicationRevision)
@@ -73,17 +75,20 @@ function dispatch(cmd,args){
   if(fixture.nativeActivationScope && args.powerScope && JSON.stringify(args.powerScope)!==JSON.stringify(fixture.nativeActivationScope))
    throw Error('power policy write scope expired');
   const guid=args.scheme;
+  if(args.refreshCurrentOnly&&fixture.currentRefreshReceipt)return fixture.currentRefreshReceipt;
+  if(args.refreshCurrentOnly&&fixture.active!==guid)return {ok:false,code:1237,verified:false};
   if(fixture.activationFailure===guid||fixture.activationFailure?.includes?.(guid))return {ok:false,code:5};
   if(!fixture.plans.has(guid))return {ok:false,code:87};
   if(fixture.activationIgnored!==guid&&!fixture.activationIgnored?.includes?.(guid))fixture.active=guid;
   if(fixture.personalityAfterActivation)fixture.personality=[...fixture.personalityAfterActivation];
-  return {ok:true,code:0};
+  return {ok:true,code:0,...(args.refreshCurrentOnly?{verified:true}:{})};
  }
  if(cmd==='registry.writePowerBatch'){
   assert.deepEqual(args.powerScope,fixture.expectedScope);
   if(args.powerPublicationRevision!==undefined&&args.powerPublicationRevision!==fixture.power.publicationRevision)
    throw Error('power policy write publication expired');
-  return {ok:true,written:args.entries.length,failed:[]};
+  return fixture.coreBatchReceipt ?? {ok:true,written:args.entries.length,failed:[],
+   ...(args.verifyPowerReadback ? {verified:true} : {})};
  }
  if(cmd==='log.write'){
   assert.equal(args.level,'info');assert(args.message.startsWith('[power.personality] '));
@@ -104,7 +109,18 @@ function dispatch(cmd,args){
  if(cmd==='fs.exists')return /YM\.pow$/i.test(args.path)?fixture.hasPow:/yeman-settings\.json$/i.test(args.path);
  if(cmd==='settings.location')return {directory:fixture.directory,file:fixture.directory+'\\yeman-settings.json',backup:fixture.directory+'\\yeman-settings.json.bak'};
  if(cmd==='settings.read')return {stamp:String(fixture.revision),unchanged:false,content:JSON.stringify(fixture.settings)};
- if(cmd==='settings.write'){fixture.settings=JSON.parse(args.content);fixture.revision++;return true;}
+ if(cmd==='settings.write'){
+  const next=JSON.parse(args.content);
+  const renewal=fixture.renewReadyAtSettingsWrite;
+  if(renewal&&(renewal===true?fixture.active===YM&&next.power?.scheme?.mode==='yeman':renewal(fixture,next))){
+   fixture.settingsBeforeRenewal=structuredClone(fixture.settings);
+   fixture.renewedSettingsRequest=args;
+   fixture.renewReadyAtSettingsWrite=false;changePower({});
+  }
+  if(args.powerPublicationRevision!==undefined&&args.powerPublicationRevision!==fixture.power.publicationRevision)
+   return {ok:false,reason:'settings-power-superseded'};
+  fixture.settings=next;fixture.revision++;return true;
+ }
  if(cmd==='fs.readTextFile')return /yeman-settings\.json$/i.test(args.path)?JSON.stringify(fixture.settings):'';
  if(cmd==='shell.run'){
   assert.equal(args.program,'powercfg','Only in-memory powercfg is allowed');
@@ -171,6 +187,7 @@ function resetFixture(options={}){
 }
 async function run(name,options={},expectedError=null,action='rebuildYemanScheme'){
  resetFixture(options);
+ if(action==='switchScheme'||action==='rebuildYemanScheme')stampSettingsBaseline(fixture.settings);
  const beforeExternal=[...fixture.plans].filter(g=>g!==YM).sort();
  const beforeYeman=fixture.plans.has(YM),beforeActive=fixture.active;
  const beforePersonality=[...fixture.personality];
@@ -485,6 +502,45 @@ await wakeCase('Explicit overlay cannot borrow renewed Ready after the base plan
  assert.equal(overlays.length,1);assert.equal(overlays[0].args.expectedPowerPublicationRevision,revision);
  assert.equal(f.settings.power.scheme.selectedGuid,A);
 });
+await wakeCase('Explicit selection cannot remember its scheme after a publication-only change during final readback',{
+ active:B,plans:new Set([A,B,YM,BAL]),expectWakeOverlay:true,
+},async f=>{
+ let held,reads=0;
+ stampSettingsBaseline(f.settings);
+ f.deferReply=(request,result)=>{if(request.cmd==='power.activeScheme'&&++reads===2){held={id:request.id,result};return true;}return false;};
+ const old=yeman.switchScheme('bal').then(()=>null,error=>error);
+ await flushWake();assert(held);
+ const prior=structuredClone(f.settings);
+ changePower({});
+ deliver(held.id,held.result);
+ assert.match((await old)?.message??'',/电源方案请求已失效/);
+ assert.deepEqual(f.settings,prior);
+ assert.equal(f.active,BAL,'Retiring a receipt does not roll back a completed activation');
+ await yeman.switchScheme('bal');
+ assert.equal(f.settings.power.scheme.selectedKey,'bal');
+});
+await wakeCase('Explicit schedule selection keeps the submitted permit through scheme memory commit',{
+ active:B,plans:new Set([A,B,YM,BAL]),expectWakeOverlay:true,
+ renewReadyAtSettingsWrite:(f,next)=>f.active===BAL&&next.power?.scheme?.selectedKey==='bal',
+},async f=>{
+ stampSettingsBaseline(f.settings);
+ await flushWake();
+ const expired=power.captureSharedPowerPublicationPermit();assert(expired);
+ changePower({});
+ await assert.rejects(yeman.ensureSelectedPowerScheme('bal',undefined,undefined,expired),/公共电源准入/);
+ assert.equal(f.active,B);
+ assert(!f.ipc.some(r=>r.cmd==='power.setActiveScheme'));
+ const submitted=power.captureSharedPowerPublicationPermit();assert(submitted);
+ await assert.rejects(yeman.ensureSelectedPowerScheme('bal',undefined,undefined,submitted),/电源/);
+ assert.equal(f.active,BAL);
+ assert(f.settingsBeforeRenewal);
+ assert.deepEqual(f.settings,f.settingsBeforeRenewal);
+ assert.equal(f.renewedSettingsRequest.powerPublicationRevision,submitted.wire.powerPublicationRevision);
+ assert.deepEqual(f.renewedSettingsRequest.powerScope,submitted.wire.powerScope);
+ const current=power.captureSharedPowerPublicationPermit();assert(current);
+ await yeman.ensureSelectedPowerScheme('bal',undefined,undefined,current);
+ assert.equal(f.settings.power.scheme.selectedKey,'bal');
+});
 await wakeCase('Unscoped scheduled selection uses one publication for both base and overlay',{
  active:B,plans:new Set([A,B,YM,BAL]),expectWakeOverlay:true,
 },async f=>{
@@ -755,10 +811,24 @@ for(const side of ['ac','dc']){
  assert.deepEqual(f.ipc.map(row=>row.cmd),['registry.writePowerBatch','power.setActiveScheme']);
  const batch=f.ipc[0].args;
  assert.equal(batch.scheme,YM);assert.equal(batch.subGroup,yeman.PW.SUB);
+ assert.equal(batch.verifyPowerReadback,true);
  assert.equal(batch.valueName,side==='ac'?'ACSettingIndex':'DCSettingIndex');
  assert.deepEqual(batch.entries,[{setting:yeman.PW.G_CORE,value:2},{setting:yeman.PW.G_HETERO,value:3},{setting:yeman.PW.G_SHORT,value:3}]);
  assert.deepEqual(f.ipc.map(row=>row.args.powerScope),[expectedScope,expectedScope]);
  assert.deepEqual(f.ipc.map(row=>row.args.powerPublicationRevision),[revision,revision]);
+ for(const receipt of [
+  {ok:false,written:2,failed:[{setting:yeman.PW.G_SHORT,code:5}]},
+  {ok:true,written:2,failed:[]},
+  {ok:false,written:0,failed:[]},
+  {ok:true,written:3,failed:[]}, // an older host only acknowledges writes
+  {ok:true,written:3,verified:false,failed:[]},
+  {ok:false,written:3,verified:false,failed:[{setting:yeman.PW.G_HETERO,code:13,stage:'readback'}]},
+ ]){
+  f.coreBatchReceipt=receipt;
+  const start=f.ipc.length;
+  await assert.rejects(yeman.setCoreModeForPowerScope(side,'only-small',expectedScope,revision),/大小核/);
+  assert.deepEqual(f.ipc.slice(start).map(row=>row.cmd),['registry.writePowerBatch']);
+ }
  tests.push({name:'Scoped delayed core refresh wire '+side,action:'setCoreModeForPowerScope',pass:true,ipc:f.ipc});
 }
 {
@@ -766,6 +836,7 @@ for(const side of ['ac','dc']){
  const publication=f.power.publicationRevision;
  const params={acFreq:1800,dcFreq:1800,acAggr:50,dcAggr:50,acTurbo:false,dcTurbo:false};
  assert.equal(await yeman.applyManualPowerParams(params,{power:{scope,publication}}),true);
+ assert(f.ipc.every(row=>!Object.hasOwn(row.args,'verifyPowerReadback')),'ordinary CPU batches do not request readback');
  assert.deepEqual(f.ipc.map(row=>[row.cmd,row.args.valueName,row.args.powerScope,row.args.powerPublicationRevision]),
   [['registry.writePowerBatch','ACSettingIndex',scope,publication],['registry.writePowerBatch','DCSettingIndex',scope,publication]]);
  f.power.publicationRevision++;
@@ -778,6 +849,17 @@ for(const side of ['ac','dc']){
  await assert.rejects(yeman.setActiveSchemeForPowerScope(YM,[4,2,8]),/unknown command/);
  assert.deepEqual(f.ipc.map(row=>row.cmd),['power.setActiveScheme']);
  tests.push({name:'Scoped activation cannot fall back to an unscoped command',action:'setActiveSchemeForPowerScope',pass:true,ipc:f.ipc});
+}
+{
+ const scope=[4,2,8],f=resetFixture({active:YM,nativeSetActiveScheme:true,expectedScope:scope});
+ const revision=f.power.publicationRevision;
+ await yeman.setActiveSchemeForPowerScope(YM,scope,revision,true);
+ for(const receipt of [{ok:true,code:0},{ok:true,code:0,verified:false},{ok:false,code:1237,verified:false}]){
+  f.currentRefreshReceipt=receipt;
+  await assert.rejects(yeman.setActiveSchemeForPowerScope(YM,scope,revision,true),/回执无效/);
+ }
+ assert(f.ipc.every(({cmd,args})=>cmd==='power.setActiveScheme'&&args.refreshCurrentOnly===true&&args.powerPublicationRevision===revision));
+ tests.push({name:'Core refresh requires native confirmation and cannot fall back',pass:true,ipc:f.ipc});
 }
 for (const test of ['native','legacy','retired-before-post','retired-after-commit','retired-before-fallback']) {
  const f=resetFixture({active:A,nativeSetActiveScheme:test!=='legacy'&&test!=='retired-before-fallback',
@@ -807,6 +889,26 @@ for (const test of ['native','legacy','retired-before-post','retired-after-commi
   tests.push({name:'Original ordinary activation permit: '+test,action:'setActiveScheme',pass:true,ipc:writes});
  } finally {off();}
 }
+// Rebuild leaves a short broadcast protection window. Run it after wake cases.
+await wakeCase('Explicit rebuild cannot remember its scheme when Ready advances at the settings commit',{
+ plans:new Set([A,B]),renewReadyAtSettingsWrite:true,
+ power:{...readyPower(),suspendSerial:(power.getSharedPowerLifecycle()?.suspendSerial??0)+1},
+},async f=>{
+ stampSettingsBaseline(f.settings);
+ const revision=f.power.publicationRevision;
+ await flushWake();
+ assert.equal(power.getSharedPowerLifecycle().publicationRevision,revision);
+ await assert.rejects(yeman.rebuildYemanScheme(),error=>{
+  assert.match(error.message,/电源/,JSON.stringify({active:f.active,revision:f.power.publicationRevision,requested:revision,
+   tail:f.ipc.slice(-10).map(r=>[r.cmd,r.args?.args?.[0],r.args?.expectedPowerPublicationRevision])}));
+  return true;
+ });
+ assert(f.settingsBeforeRenewal);
+ assert.deepEqual(f.settings,f.settingsBeforeRenewal);
+ assert.equal(f.active,YM,'An already activated scheme is not rolled back');
+ assert.equal(f.renewedSettingsRequest.powerPublicationRevision,revision);
+ assert.deepEqual(f.renewedSettingsRequest.powerScope,[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence]);
+});
 const runtimeClosure={remainingOwnedTimers:ownedTimers.size,memoryWebViewOnly:true,realPowercfgExecuted:false,nativeApiExecuted:false,ipcTimeoutMs:5000,timeoutClock:'No-reply cases use the original bounded fast clock (10ms); requested IPC timeout is asserted as 5000ms'};
 writeFileSync(process.argv[2],JSON.stringify({passed:tests.length,total:tests.length,tests,coverage,runtimeClosure,actualBridgeModule:true,memoryIpcOnly:true,realPowercfgExecuted:false},null,2));
 console.log(tests.length+'/'+tests.length+' power-scheme rebuild tests passed');

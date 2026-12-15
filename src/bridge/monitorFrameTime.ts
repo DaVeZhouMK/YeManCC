@@ -3,9 +3,13 @@ export const FRAME_TIME_SOURCE = 'hwinfo-presented-avg' as const;
 export type FrameTimeSource = typeof FRAME_TIME_SOURCE;
 export const MONITOR_MISSING_GRACE_MS = 5000;
 export const MONITOR_CURVE_DISPLAY_MS = 200;
-export type HwinfoFpsSource = 'hwinfo-presented' | 'hwinfo-displayed' | 'hwinfo-lossless-presented';
+type LosslessFpsSource = 'hwinfo-lossless-presented' | 'hwinfo-lossless-displayed';
+export type HwinfoFpsSource = 'hwinfo-presented' | 'hwinfo-displayed' | LosslessFpsSource;
+export function isLosslessFpsSource(source: unknown): source is LosslessFpsSource {
+  return source === 'hwinfo-lossless-presented' || source === 'hwinfo-lossless-displayed';
+}
 export function isHwinfoFpsSource(source: unknown): source is HwinfoFpsSource {
-  return source === 'hwinfo-presented' || source === 'hwinfo-displayed' || source === 'hwinfo-lossless-presented';
+  return source === 'hwinfo-presented' || source === 'hwinfo-displayed' || isLosslessFpsSource(source);
 }
 // Feature detection only: presence of modern publisher metadata is not a
 // validity, hardware freshness or GPU identity proof. Keep parser and consumer

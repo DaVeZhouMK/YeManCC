@@ -28,26 +28,57 @@ for _bad in ['static void target(){', 'static void target(){} static void target
     else: raise AssertionError('native extraction accepted incomplete/ambiguous definition')
 
 p=argparse.ArgumentParser();p.add_argument('--output',help='Retain this run in a fresh workspace directory; default cleans scratch')
-p.add_argument('--wake-cpp-reference',type=Path)
+p.add_argument('--wake-cpp-reference',type=Path,help='Wake CPP or fixed workspace recovery ZIP; SHA-256 always identifies the CPP')
 p.add_argument('--wake-cpp-sha256')
 p.add_argument('--api-only',action='store_true',help='Run original API groups from a pinned original wake CPP; default full chain is unchanged')
+p.add_argument('--retain-native-build',action='store_true',help='Keep successful standalone API EXE/OBJ with --output')
 p.add_argument('--identity-compatibility-only',action='store_true',help='Run only actual API shared-identity compatibility from a pinned wake CPP; no original groups')
 p.add_argument('--identity-compatibility-stage',choices=['all','export'],default='all',help='Continue only affected export compatibility; requires identity-compatibility-only')
 args=p.parse_args()
+if args.retain_native_build and not args.output:
+    p.error('--retain-native-build requires --output')
 root=Path(__file__).resolve().parents[1]
 workspace=root.parents[2] if (root.parent.name.lower(),root.parents[1].name.lower())==('yemancc-source','mainline') else root
 scope=runpy.run_path(str(root/'tools/fixtures/sleep_residency/output_scope.py'))
 if bool(args.wake_cpp_reference)!=bool(args.wake_cpp_sha256) or ((args.api_only or args.identity_compatibility_only) and not args.wake_cpp_reference) or (args.api_only and args.identity_compatibility_only) or (args.identity_compatibility_stage!='all' and not args.identity_compatibility_only):
     p.error('pinned wake CPP reference pair required for api-only')
 if args.output is None:
+    # Reserve before creating scratch so the directory counts against this run.
+    if (args.api_only or args.identity_compatibility_only) and len(scope['simulator_areas'](p,workspace) or [])==2:
+        node=workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+        launcher=root/'tools/fixtures/sleep_residency/standalone.mjs'
+        raise SystemExit(subprocess.call([str(node),str(launcher),Path(__file__).name,
+                                         'scratch','-',sys.executable,*sys.argv[1:]]))
     raise SystemExit(scope['run_ephemeral'](p,workspace,args,Path(__file__).resolve(),
                                             'sleep-api-',output_flag='--output'))
-out=scope['reserve_output'](p,workspace,args.output)
+if args.api_only or args.identity_compatibility_only:
+    out=scope['simulator_output'](p,workspace,args.output)
+    if not scope['standalone_output'](p,workspace,out,Path(__file__)):
+        out=scope['reserve_output'](p,workspace,out)
+else:
+    out=scope['reserve_output'](p,workspace,args.output)
 if args.wake_cpp_reference:
-    reference=args.wake_cpp_reference.resolve();raw=reference.read_bytes()
-    if reference.name!='sleep_wake_resume_native_selftest.cpp' or not re.fullmatch('[0-9a-f]{64}',args.wake_cpp_sha256) or hashlib.sha256(raw).hexdigest()!=args.wake_cpp_sha256:
+    reference=args.wake_cpp_reference.resolve(strict=True)
+    source_name=str(reference)
+    if reference==workspace/'模拟夹具-唯一保留/恢复.zip' and (args.api_only or args.identity_compatibility_only):
+        import zipfile
+        member='Testing/YMCC/Evidence/Build/Sim/Runs/SleepTie-133043-117/wake/sleep_wake_resume_native_selftest.cpp'
+        if reference.stat().st_size>16*1024*1024 or args.wake_cpp_sha256!='655741bad989736b28d6272d59976df92bcfa0b1ded185198d2f717b87453bd9':
+            raise RuntimeError('wake archive size or identity mismatch')
+        with zipfile.ZipFile(reference) as archive:
+            entries=[entry for entry in archive.infolist() if entry.filename==member]
+            if len(entries)!=1 or entries[0].file_size!=164098:
+                raise RuntimeError('wake archive member missing, ambiguous or wrong size')
+            with archive.open(entries[0]) as stream:
+                raw=stream.read(164099)
+        source_name+='!/'+member
+    elif reference.name=='sleep_wake_resume_native_selftest.cpp':
+        raw=reference.read_bytes()
+    else:
+        raise RuntimeError('unexpected wake CPP reference')
+    if not re.fullmatch('[0-9a-f]{64}',args.wake_cpp_sha256) or hashlib.sha256(raw).hexdigest()!=args.wake_cpp_sha256:
         raise RuntimeError('wake CPP reference identity mismatch')
-    (out/'api-wake-reference.json').write_text(json.dumps({'source':str(reference),'sha256':args.wake_cpp_sha256,'apiOnly':args.api_only,'upstreamExecutedThisRun':False})+'\n',encoding='utf-8')
+    (out/'api-wake-reference.json').write_text(json.dumps({'source':source_name,'sha256':args.wake_cpp_sha256,'apiOnly':args.api_only,'upstreamExecutedThisRun':False})+'\n',encoding='utf-8')
     cpp=raw.decode('utf-8')
 else:
     upstream=out/'wake'
@@ -71,10 +102,11 @@ for wake_path_guard in (
         break
 # The original wake wait closure and the API share one explicit UTC port.
 # Retain only its declaration here; the original API definition below owns it.
-queue_clock='ULONGLONG sgNowFileTime(){return 100000ULL;}\n'
-if queue_clock in cpp:
-    assert cpp.count(queue_clock)==1
-    cpp=cpp.replace(queue_clock,'ULONGLONG sgNowFileTime();\n',1)
+# Keep one explicit UTC port for the API fixture. The wake fixture's clock
+# body has changed shape over time, so remove the first complete definition
+# instead of depending on one historical literal.
+cpp,clock_replacements=re.subn(r'ULONGLONG\s+sgNowFileTime\s*\(\)\s*\{[^{}]*\}', 'ULONGLONG sgNowFileTime();', cpp, count=1)
+assert clock_replacements==1
 
 # The wake fixture has either the original empty port or the counted replay port.
 arm_ports=('void sleepRecoveryAutoArm(ULONGLONG){}',
@@ -82,7 +114,13 @@ arm_ports=('void sleepRecoveryAutoArm(ULONGLONG){}',
 assert sum(cpp.count(port) for port in arm_ports)==1
 for port in arm_ports:
     cpp=cpp.replace(port,'static void sleepRecoveryAutoArm(ULONGLONG);',1)
-cpp=cpp.replace('#include <windows.h>','#include <windows.h>\n#include <shlobj.h>\n#include <sstream>\n#include <functional>\n#include "sleep_recovery_diagnostics.h"',1)
+# Newer wake inputs also stub the two callbacks defined by sleep_recovery_auto.h.
+for signature,body in (
+    ('static void sleepRecoveryAutoTick()', '{auto hook=std::exchange(fixtureAutoTickHook,{});if(hook)hook();}'),
+    ('static void sleepRecoveryAutoGameReleased(unsigned long long)', '{}'),
+):
+    cpp=cpp.replace(signature+body,signature+';',1)
+cpp=cpp.replace('#include <windows.h>','#include <windows.h>\n#include <shlobj.h>\n#include <sstream>\n#include <functional>\n#include "sleep_fact_log_record.h"\n#include "sleep_recovery_diagnostics.h"',1)
 
 # This also protects a direct original fixture run without the adapter's /FI guard.
 # It intercepts only OS ports. The production queryThreads algorithm still returns unknown.
@@ -163,7 +201,8 @@ bool autoQueueAllowed=true,preferenceSaveAllowed=true;
 bool poolSubmit(std::function<void()> job){if(!autoQueueAllowed)return false;autoJobs.push_back(std::move(job));return true;}
 bool ymSettingsPatchSection(const char*,const json&){return preferenceSaveAllowed;}
 bool sleepSteamRecoveryAllows(ULONGLONG gen,ULONGLONG epoch){return g_sleepRecoveryAutoEnabled&&epoch!=0&&epoch==g_sleepRecoveryAutoConfigEpoch&&gen==currentPowerGeneration()&&!g_exitRequested;}
-bool sgModernStandbyRepairSupported(){return false;}
+#include <optional>
+std::optional<bool> sgModernStandbyRepairCapability(){return false;}
 ULONGLONG sgNowFileTime(){return 134362144573220276ULL+GetTickCount64()*10000;}
 #include "sleep_steam_command_attempt.h"
 namespace SleepSteamRecovery {
@@ -173,7 +212,7 @@ struct Captured {ULONGLONG generation=0,configEpoch=0,boundaryGeneration=0,power
 bool originalTargetCurrent(const Captured&){return false;} // Fixed inactive API port, never action authority.
 Captured capturedFor(ULONGLONG){return {};}
 Captured wakeBoundaryFor(ULONGLONG){return {};}
-void prepareSuspend(ULONGLONG){}
+void prepareSuspend(ULONGLONG,ULONGLONG=0,PowerLifecycle=PowerLifecycle::Ready){}
 void cancelPreparedSuspend(){}
 std::mutex captureMx;
 unsigned long long repeatedSuspendGeneration=0,repeatedSuspendEpoch=0;
@@ -181,7 +220,7 @@ unsigned long long repeatedSuspendGeneration=0,repeatedSuspendEpoch=0;
 json inspect(ULONGLONG,const char* = "observation"){return {{"scope","steam"},{"steamRecovery",{{"status","unknown"},{"reason","fixture-not-used"}}}};}
 // Compatibility-only declarations. Actual Steam wake/input actions are covered
 // by sleep_steam_only_selftest.py against the production headers, not this stub.
-void captureSuspend(ULONGLONG,const std::shared_ptr<void>&,ULONGLONG){}
+void captureSuspend(ULONGLONG,const std::shared_ptr<void>&,ULONGLONG,bool=false){}
 json capturedPauseState(ULONGLONG){return {{"available",false}};}
 json reconcile(const json&,ULONGLONG,ULONGLONG,const std::function<bool()>& gate={},ymcc::sleepsteam::CommandAttempt* = nullptr){return {{"accepted",false}};}
 json resumeInputContext(const json&,ULONGLONG,ULONGLONG,const std::function<bool()>& gate={},ymcc::sleepsteam::CommandAttempt* = nullptr){return {{"accepted",false}};}
@@ -201,6 +240,7 @@ bool sgWriteFileAtomicFlags(const std::wstring& path,const std::string& text,boo
     if(prepare)prepare();
     return (!current||current())&&sgWriteFileAtomic(path,text);
 }
+static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept {return 0;}
 #include "sleep_recovery_auto.h"
 std::atomic<bool> g_xinputDiscoveryDirty{false};int sensorRefreshCalls=0;
 void inputCaptureResumeSensorsForPower(bool,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& admission){
@@ -325,6 +365,59 @@ tests=r'''
  auto findings=checks(state,{"{bad json}",R"({"event":"sleep-game-pause-skipped","details":{"alreadyPaused":true}})",R"({"event":"sleep-game-recovery-queued","details":{"targets":0}})"});
  assert(std::any_of(findings.begin(),findings.end(),[](const auto& v){return v["id"]=="historical-empty-recovery";}));
  assert(std::any_of(findings.begin(),findings.end(),[](const auto& v){return v["id"]=="game-input-unverified";}));pass("diagnostic findings distinguish historical clues, stale flags and unverified real input");
+ {
+  const json current={{"writerPid",8980},{"writerProcessCreation100ns","134415604140080546"},
+                      {"generation",13862},{"inputEpoch",4},{"leaseCount",1}};
+  const auto record=[](const char* event,unsigned seq,json details){
+    details["generation"]=13862;
+    return json{{"event",event},{"writerPid",8980},{"writerProcessCreation100ns","134415604140080546"},
+                {"writerPowerGeneration",13862},{"writerSequence",seq},{"details",details}};
+  };
+  const auto has=[&](const char* id,std::initializer_list<json> records){
+    std::vector<std::string> lines;
+    for(const auto& r:records)lines.push_back(r.dump());
+    const auto result=checks(current,lines);
+    return std::any_of(result.begin(),result.end(),[&](const auto& item){return item["id"]==id;});
+  };
+  const auto applied=record("sleep-input-user-repair-result",1,{{"epoch",4},{"applied",true}});
+  const auto denied=record("sleep-input-user-repair-result",2,{{"epoch",4},{"applied",false}});
+  auto previous=applied;previous["writerProcessCreation100ns"]="134415604140080545";
+  auto invalid=applied;invalid["details"].erase("applied");
+  auto foreign=applied;foreign["writerPid"]=8981;
+  auto oldPower=applied;oldPower["writerPowerGeneration"]=13861;
+  assert(!has("input-refresh-applied",{previous,foreign,oldPower}));
+  assert(!has("input-refresh-rejected",{invalid}));
+  assert(has("input-refresh-applied",{applied,applied}));
+  assert(has("input-refresh-rejected",{denied,applied,denied}));
+  assert(!has("input-refresh-applied",{denied,applied}));
+  auto conflict=denied;conflict["writerSequence"]=1;
+  assert(!has("input-refresh-applied",{conflict,applied}));
+  assert(!has("input-refresh-rejected",{applied,conflict}));
+  auto otherEpoch=applied;otherEpoch["details"]["epoch"]=5;
+  const auto otherEvent=record("power-broadcast",1,{{"code",7}});
+  assert(!has("input-refresh-applied",{applied,otherEpoch}));
+  assert(!has("input-refresh-applied",{otherEvent,applied,applied}));
+  assert(!has("input-refresh-applied",{applied,oldPower}));
+  assert(has("input-refresh-applied",{applied,previous,foreign}));
+  assert(has("input-refresh-rejected",{otherEvent,applied,denied}));
+  auto skip=record("sleep-game-pause-skipped",3,{{"alreadyPaused",true}});
+  auto empty=record("sleep-game-recovery-queued",4,{{"targets",0}});
+  assert(has("historical-empty-recovery",{skip,empty}));
+  assert(!has("historical-empty-recovery",{skip,empty,record("other",3,json::object())}));
+  assert(!has("historical-empty-recovery",{record("other",4,json::object()),skip,empty}));
+  const json legacySkip={{"event","sleep-game-pause-skipped"},{"details",{{"alreadyPaused",true}}}};
+  assert(!has("historical-empty-recovery",{legacySkip,empty}));
+  empty["details"]["generation"]=13861;empty["writerPowerGeneration"]=13861;
+  assert(!has("historical-empty-recovery",{skip,empty}));
+  auto retained=record("sleep-game-recovery-complete",5,{{"retainedTargets",1}});
+  auto done=record("sleep-game-recovery-complete",6,{{"retainedTargets",0}});
+  assert(has("recovery-retained",{retained}));
+  assert(!has("recovery-retained",{retained,record("other",5,json::object())}));
+  assert(!has("recovery-retained",{retained,done,record("other",6,json::object())}));
+  assert(!has("recovery-retained",{done,retained}));
+  retained["writerProcessCreation100ns"]=nullptr;
+  assert(!has("recovery-retained",{retained}));
+ }
 
  // New context checks follow every pre-existing assertion in its original order.
  resetApi();assert(!g_inputHostMx.ownedByCurrentThread());
@@ -418,4 +511,14 @@ if args.identity_compatibility_only:
 journal_lib=' crypt32.lib' if '#include "sleep_legacy_resume_journal.h"' in cpp else ''
 cmd.write_text(toolchain_prefix+f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{source}" /I"{root / "native"}" /I"{root / "deps/json"}" /Fo"{out / "sleep_recovery_api_selftest.obj"}" /Fe"{exe}" /link advapi32.lib ole32.lib shell32.lib{journal_lib}\r\nif errorlevel 1 exit /b 1\r\n"{exe}" "{runtime_state}"\r\n',encoding='ascii')
 res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-(out/'sleep-recovery-api-selftest.log').write_bytes(res.stdout);print(res.stdout.decode('utf-8',errors='replace'));print('Native fixture return:',res.returncode);raise SystemExit(res.returncode)
+(out/'sleep-recovery-api-selftest.log').write_bytes(res.stdout)
+print(res.stdout.decode('utf-8',errors='replace'))
+print('Native fixture return:',res.returncode)
+# The full-chain consumer fingerprints both binaries after this process exits.
+if res.returncode == 0 and (args.api_only or args.identity_compatibility_only) and not args.retain_native_build:
+    retire=scope['retire_native_wake_build']
+    stem='sleep_recovery_api_selftest'
+    linked=retire(p,workspace,out,stem=stem,linked_record=True)
+    artifacts=retire(p,workspace,out,stem=stem,expected_executable=linked[0])+linked[1:]
+    print(json.dumps({'removedBuildFiles':artifacts}))
+raise SystemExit(res.returncode)

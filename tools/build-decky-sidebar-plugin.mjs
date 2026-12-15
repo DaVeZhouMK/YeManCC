@@ -15,7 +15,7 @@ const check=args.includes('--check'),describe=args.includes('--describe'),hash=v
 const options={entryPoints:[path.join(root,'decky-plugin/src/index.tsx')],bundle:true,minify:true,sourcemap:false,format:'esm',platform:'browser',target:'es2020',define:{__YMCC_DECKY_PANEL_STYLE__:JSON.stringify(panelStyle),__YMCC_HUD_PROBE_BUILD__:args.includes('--hud-probe')?'true':'false',__YMCC_DECKY_BUILD_ID__:JSON.stringify('0'.repeat(64))},jsxFactory:'SP_REACT.createElement',jsxFragment:'SP_REACT.Fragment',plugins:[...deckyApiPlugins(),monitorHudVuePlugin(root)],write:false};
 const withFrontendVersion=(bytes,version)=>Buffer.concat([Buffer.from('// YMCC_DECKY_FRONTEND_BUILD_ID='+version+'\n'),Buffer.from(bytes)]);
 const template=await build(options),buildId=hash(withFrontendVersion(template.outputFiles[0].contents,'0'.repeat(64)));
-const output=await build({...options,define:{...options.define,__YMCC_DECKY_BUILD_ID__:JSON.stringify(buildId)}});
+const output=await build({...options,metafile:describe&&args.includes('--inputs'),define:{...options.define,__YMCC_DECKY_BUILD_ID__:JSON.stringify(buildId)}});
 const expected=[{name:'dist/index.js',bytes:withFrontendVersion(output.outputFiles[0].contents,buildId)},...['package.json','plugin.json','LICENSE.decky-api','LICENSE.vue'].map(name=>({name,bytes:fs.readFileSync(path.join(root,'decky-plugin',name))}))];
 const loader=path.join(root,'PowerControl/decky/PluginLoader_noconsole.exe');
 // Consume the unmodified official artifact; no fork/repack policy is part of this build.
@@ -24,4 +24,5 @@ const loaderLicense=path.join(root,'PowerControl/decky/LICENSE.decky-loader');if
 // Describe recompiles in memory for the final archive gate; it never refreshes cached dist.
 if(!describe)for(const item of expected){const target=path.join(outdir,item.name);if(check){if(!fs.existsSync(target)||hash(fs.readFileSync(target))!==hash(item.bytes))throw Error('Stale or mismatched plugin payload: '+item.name);}else{fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,item.bytes);}}
 const files=expected.map(item=>({name:item.name,bytes:item.bytes.length,sha256:hash(item.bytes)}));
+if(output.metafile)console.log(JSON.stringify(Object.keys(output.metafile.inputs)));
 console.log(JSON.stringify({keyword:'野蛮系统控制台',sourceRoot:root,buildId,panelStyle,outdir:describe?null:outdir,verified:check,described:describe,files,totalBytes:files.reduce((total,item)=>total+item.bytes,0),externalLoaderBytes:fs.statSync(loader).size,loaderVersion:officialLoader.version,loaderOrigin:officialLoader.origin,loaderModified:officialLoader.modified,loaderIncludesPython:true,externalDlls:0,frontendSourceSDKs:1,deckyApiVersion:'1.1.3',nodeModulesInstalled:false,PythonBackend:false,steamStarted:false}));

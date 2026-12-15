@@ -120,7 +120,8 @@ def _prepare_e4(args,extract):
  # real product worker was started by the allocation-failure case.
  tail=runtime[runtime.index(nsOriginal)+len(nsOriginal):]
  record('runtime-global-entrypoints-complete',tail,runtimePath)
- runningLost='static void steamOriginalRecoveryRunningLost('
+ runningLost='static const char* steamOriginalRecoveryRunningLost('
+ if runningLost not in tail:runningLost='static void steamOriginalRecoveryRunningLost('
  if runningLost in tail:
   tail=replace_once(tail,runningLost,'[[maybe_unused]] '+runningLost,'uninvoked live running-loss entrypoint')
  for name in ['steamOriginalRecoveryBusinessCommit','steamOriginalRecoveryTrackerObserved','steamOriginalRecoveryRequestStop']:

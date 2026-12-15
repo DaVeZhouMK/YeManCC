@@ -37,8 +37,12 @@
     };
     onReady = () => {
       // Decky calls the module before publishing the row, even for queued loads.
-      if(receiptOwner)void Promise.resolve().then(reconcileReady).catch(()=>{});
-      else reconcileReady();
+      const loader=host.DeckyPluginLoader;
+      void Promise.resolve().then(()=>{
+        if(!onReady)return;
+        if(host.DeckyPluginLoader!==loader)return stop('canceled');
+        reconcileReady();
+      }).catch(()=>{});
     };
     host.addEventListener('ymcc-decky-frontend-ready',onReady);
     const retry = (owner = current) => {

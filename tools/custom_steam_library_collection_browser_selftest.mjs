@@ -116,7 +116,7 @@ async function evaluate(expression) {
 }
 async function test(name, body) {
   if(requestedCase && name!==requestedCase)return;
-  try { await evaluate(`(async()=>{${body};return true;})()`);cases.push({name,passed:true}); }
+  try { await evaluate(`(async()=>{const editorOpen=()=>!document.querySelector('#edit-modal').classList.contains('hidden');${body};return true;})()`);cases.push({name,passed:true}); }
   catch(error){cases.push({name,passed:false,error:error.message});}
 }
 try {
@@ -148,9 +148,8 @@ try {
     window.check=(value,text)=>{if(!value)throw new Error(text);};
     window.frames=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
     window.keyboardCalls=()=>fixtureCalls.filter(call=>call.command==='keyboard');
-    window.editorOpen=()=>!document.querySelector('#edit-modal').classList.contains('hidden');
     window.resetEditor=async(native=false)=>{
-      if(editorOpen())closeEdit();controllerBackLastAt=0;
+      if(!document.querySelector('#edit-modal').classList.contains('hidden'))closeEdit();controllerBackLastAt=0;
       const game=structuredClone(fixtureGame);if(native)game.steamNative=true;
       openEdit(game);await frames();fixtureCalls.length=0;
     };

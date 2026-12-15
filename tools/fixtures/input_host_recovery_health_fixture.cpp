@@ -26,7 +26,7 @@ static std::atomic<unsigned> g_xinputTopologyEpoch{1},g_xinputSlotIdentityEpoch{
 static std::atomic<unsigned long long> g_msiMainSourceRevision{1};
 static std::atomic<unsigned long long> g_msiFeedbackModeGeneration{0};
 static auto currentPowerGeneration(){return fakePower.load();}
-struct InputCaptureGamepadSnapshot {bool live=true;unsigned connectedMask=1;std::string inputSource="xinput";unsigned long long readAttemptSequence=1,readPowerGeneration=1;ULONGLONG readStartedTick=100,readCompletedTick=100;unsigned readTopologyGeneration=1,readIdentityGeneration=1;bool readContextStable=true;unsigned long long readContinuityGeneration=0,readMsiSourceRevision=1;unsigned primarySlot=0;unsigned physicalReaderPid=0;unsigned long long readMsiModeGeneration=0,commonHidReportSequence=0,physicalReaderSequence=0;std::uint8_t readBindingOrdinal=0;};
+struct InputCaptureGamepadSnapshot {bool live=true;unsigned connectedMask=1;std::string inputSource="xinput";unsigned long long readAttemptSequence=1,readPowerGeneration=1;ULONGLONG readStartedTick=100,readCompletedTick=100;unsigned readTopologyGeneration=1,readIdentityGeneration=1;bool readContextStable=true;unsigned long long readContinuityGeneration=0,readMsiSourceRevision=1;unsigned primarySlot=0;unsigned physicalReaderPid=0;unsigned long long readMsiModeGeneration=0,commonHidReportSequence=0,physicalReaderSequence=0;std::uint8_t readBindingOrdinal=0;std::uint64_t neptuneRevision=0;};
 static InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot;static const InputCaptureGamepadSnapshot* t_commonFrameSource=nullptr;static std::mutex g_inputCaptureGamepadSnapshotMx;
 static std::mutex g_inputHostMx;static std::atomic<ULONGLONG> g_inputHostHealthySinceTick{0};
 static ymcc::input::recoveryHealth::Window g_inputHostRecoveryHealth;static bool g_inputHostRecoveryHealthWasTracking=false;
@@ -115,6 +115,19 @@ static void reset(){g_msiMainSourceRevision=1;fakeMsiBoard=true;fakeMsiEligible=
  source(100);}
 static json cases=json::array(),checks=json::array();static void expect(const char* name,json actual,json expected){checks.push_back({{"name",name},{"actual",actual},{"expected",expected},{"passed",actual==expected}});}static void finish(const std::string& name,bool witness=false){bool pass=true;for(const auto& c:checks)pass=pass&&c["passed"].get<bool>();cases.push_back({{"name",name},{"regressionWitness",witness},{"passed",pass},{"checks",checks},{"healthySince",g_inputHostHealthySinceTick.load()},{"attempts",g_inputHostRecoveryEpisodeAttempts.load()},{"ackCalls",ackCalls}});checks=json::array();}
 int main(){
+#if HEALTH_FIXED
+ {
+  InputCaptureGamepadSnapshot deck{};
+  deck.inputSource="neptune-hid";deck.connectedMask=0;
+  expect("Deck recovery refuses a source name without a reader",inputHostRecoveryHealthSource(&deck,true).live,false);
+  deck.neptuneRevision=23;
+  const auto owner=inputHostRecoveryHealthSource(&deck,true);
+  expect("Deck recovery has an independent reader",owner.live&&owner.incarnation==23&&std::string(ymcc::input::recoveryHealth::routeName(owner.route))=="neptune-hid",true);
+  expect("Deck neutral never validates recovery",inputHostRecoveryHealthSource(&deck,false).live,false);
+  deck.connectedMask=1;
+  expect("Deck recovery rejects XInput splicing",inputHostRecoveryHealthSource(&deck,true).live,false);
+ }
+#endif
  reset();frame();source(150,false);frame(false,false);fakeNow=3000;inputHostRecoveryMaintenanceTick();expect("source absence clears health",g_inputHostHealthySinceTick.load(),0);expect("single ACK then disconnect does not refund budget",g_inputHostRecoveryEpisodeAttempts.load(),2);finish("single-ACK-source-none-no-new-ACK",true);
  reset();frame();fakeNow=8000;inputHostRecoveryMaintenanceTick();expect("time alone does not refund budget",g_inputHostRecoveryEpisodeAttempts.load(),2);finish("one-ACK-wall-clock-only",true);
  reset();frame();source(150);frame(false,true,[]{fakeNow=8000;});inputHostRecoveryMaintenanceTick();expect("delayed response covers read time not waiting time",g_inputHostRecoveryEpisodeAttempts.load(),2);finish("long-ACK-source-read-horizon",true);

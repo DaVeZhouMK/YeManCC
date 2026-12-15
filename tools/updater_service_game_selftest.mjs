@@ -5,8 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const require=createRequire(path.join(root,'package.json')),{build}=require('esbuild');
-const stdoutOnly=process.argv[2]==='--stdout-only';
-const output=stdoutOnly?null:path.resolve(process.argv[2]||path.join(root,'../../Build/Validation/SelfTests/updater_service_game_selftest.mjs'));
+const outputArgument = process.argv[2];
+const stdoutOnly = outputArgument === undefined || outputArgument === '--stdout-only';
+const output = stdoutOnly ? null : path.resolve(outputArgument);
 if(output)fs.mkdirSync(path.dirname(output),{recursive:true});
 else{
  const workspace=path.resolve(fs.realpathSync(root),'..','..','..');

@@ -476,6 +476,28 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     }finally{cancel();f.stop();}
    }
   });
+  await notificationCase('notification scope: a pre-revocation direct read cannot deny a renewed same-stamp grant',async()=>{
+   for(const confirmReady of [false,true])for(const gate of ['hardwareWritesAllowed','resumeReady']){
+    const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,resumeReady:true});
+    const denied={...ready,[gate]:false};
+    const f=await boot(ready);
+    try{
+     const old=f.source.beginSharedPowerLifecycleReadback({confirmReady});
+     f.source.requestSharedPowerLifecycleReconcile('shared-denial');await flush();await f.reply(denied);
+     assert.equal(f.state()[gate],false);
+     f.source.requestSharedPowerLifecycleReconcile('shared-renewal');
+     if(f.timers.size)await f.fire();else await flush();
+     await f.reply(ready);
+     assert.equal(f.state()[gate],true);
+     const calls=f.calls;
+     old(denied);await flush();
+     assert.equal(f.state()[gate],true,gate+': pre-revocation direct read cannot deny the renewed grant');
+     assert.equal(f.calls,calls,'the retired denial must not issue another read');
+     f.source.beginSharedPowerLifecycleReadback({confirmReady})(denied);
+     assert.equal(f.state()[gate],false,'a fresh same-stamp denial must still work');
+    }finally{f.stop();}
+   }
+  });
   await notificationCase('notification scope: a pre-revocation direct read cannot advance game recovery after readmission',async()=>{
    const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,gameWakeRecoveryRevision:1});
    const f=await boot(ready),revisions=[];
@@ -507,13 +529,113 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      if(via==='event')f.emit('power.lifecycleChanged',closed);
      else{f.source.requestSharedPowerLifecycleReconcile('game-recovery');await flush();await f.reply(closed);}
      assert.equal(f.state().hardwareWritesAllowed,false);
-     assert.deepEqual(seen.at(-1),[false,1],via+': closed admission must not consume completion');
+     assert.deepEqual(seen.at(-1),[false,undefined],via+': closed admission cannot expose a completion');
      const reopened={...closed,phase:'ready',inputReady:true,hardwareWritesAllowed:true,publicationRevision:13};
      f.emit('power.lifecycleChanged',reopened);
      f.emit('power.lifecycleChanged',reopened);
      f.emit('power.lifecycleChanged',{...closed,gameWakeRecoveryRevision:3});
      assert.deepEqual(seen.filter(value=>value[1]===2),[[true,2]],via+': only current Ready delivers completion once');
      assert.equal(f.state().gameWakeRecoveryRevision,2);
+    }finally{off();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: game completion remains visible when wake Ready and projection are coalesced',async()=>{
+   for(const delivery of ['separate','coalesced','readback']){
+    const ready=fact(10908,'ready',12,{observedNotificationSequence:3,suspendSerial:1});
+    const f=await boot(ready),ordinary=[],recovery=[];
+    const offOrdinary=f.source.onSharedPowerLifecycle(value=>ordinary.push(value.hardwareWritesAllowed));
+    const offRecovery=f.source.onSharedPowerLifecycle(value=>recovery.push({
+      generation:value.generation,serial:value.suspendSerial,sequence:value.observedNotificationSequence,
+      publication:value.publicationRevision,admitted:value.hardwareWritesAllowed,revision:value.gameWakeRecoveryRevision,
+    }),{observeGameWakeRecovery:true});
+    try{
+     const held=fact(10909,'suspended',12,{observedNotificationSequence:4,suspendSerial:2});
+     const wake=fact(10909,'ready',13,{observedNotificationSequence:6,suspendSerial:2});
+     const completed={...wake,gameWakeRecoveryRevision:1};
+     f.emit('power.lifecycleChanged',held);
+     if(delivery==='coalesced')f.emit('power.lifecycleChanged',completed);
+     else{
+      f.emit('power.lifecycleChanged',wake);
+      if(delivery==='readback')f.source.beginSharedPowerLifecycleReadback()(completed);
+      else f.emit('power.lifecycleChanged',completed);
+     }
+     f.emit('power.lifecycleChanged',completed);
+     f.emit('power.lifecycleChanged',wake);
+     assert.deepEqual(ordinary,[true,false,true],delivery);
+     assert.deepEqual(recovery.filter(value=>value.revision!==undefined),[
+      {generation:10909,serial:2,sequence:6,publication:13,admitted:true,revision:1},
+     ],delivery);
+    }finally{offRecovery();offOrdinary();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: recovery replay cannot inherit another sleep boundary',async()=>{
+   const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,gameWakeRecoveryRevision:7});
+   for(const coalesced of [true,false]){
+    const f=await boot(ready),seen=[];
+    const off=f.source.onSharedPowerLifecycle(value=>seen.push(value.gameWakeRecoveryRevision),{
+      observeGameWakeRecovery:true,observeSuspendSerial:true,
+    });
+    try{
+     const next=fact(8,'ready',13,{observedNotificationSequence:23,suspendSerial:4});
+     if(!coalesced)f.emit('power.lifecycleChanged',fact(8,'suspended',12,{observedNotificationSequence:22,suspendSerial:4}));
+     f.emit('power.lifecycleChanged',next);
+     assert.equal(f.state().gameWakeRecoveryRevision,undefined,'the new Ready has no completion yet');
+     assert.equal(seen.at(-1),undefined);
+     const replay=[];
+     const offReplay=f.source.onSharedPowerLifecycle(value=>replay.push(value.gameWakeRecoveryRevision),{observeGameWakeRecovery:true});
+     try{
+      f.emit('power.lifecycleChanged',{...ready,gameWakeRecoveryRevision:9});
+      f.emit('power.lifecycleChanged',{...next,gameWakeRecoveryRevision:7});
+      assert.deepEqual(replay,[undefined],'the old boundary or a reused revision cannot deliver completion');
+      f.emit('power.lifecycleChanged',{...next,gameWakeRecoveryRevision:8});
+      f.emit('power.lifecycleChanged',{...next,publicationRevision:14});
+      assert.deepEqual(replay,[undefined,8]);
+      assert.equal(f.state().gameWakeRecoveryRevision,8,'same-scope metadata can retain the completion');
+     }finally{offReplay();}
+    }finally{off();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: explicit Native zero withdraws the cached game completion',async()=>{
+   const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,gameWakeRecoveryRevision:7});
+   for(const via of ['event','read','direct']){
+    const f=await boot(ready),seen=[];
+    const off=f.source.onSharedPowerLifecycle(value=>seen.push(value.gameWakeRecoveryRevision),{observeGameWakeRecovery:true});
+    try{
+     const zero={...ready,gameWakeRecoveryRevision:0};
+     if(via==='event')f.emit('power.lifecycleChanged',zero);
+     if(via==='read'){
+      f.source.requestSharedPowerLifecycleReconcile('game-recovery');await flush();await f.reply(zero);
+     }
+     if(via==='direct')f.source.beginSharedPowerLifecycleReadback()(zero);
+     assert.equal(f.state().gameWakeRecoveryRevision,undefined,via);
+     f.emit('power.lifecycleChanged',ready);
+     assert.deepEqual(seen,[7,undefined],via);
+     assert.equal(f.state().gameWakeRecoveryRevision,undefined,via);
+     const staleZero=f.source.beginSharedPowerLifecycleReadback();
+     f.source.requestSharedPowerLifecycleReconcile('game-recovery');await flush();
+     f.emit('power.lifecycleChanged',{...ready,gameWakeRecoveryRevision:8});
+     staleZero(zero);
+     await f.reply(zero);
+     assert.deepEqual(seen,[7,undefined,8],via);
+     assert.equal(f.state().gameWakeRecoveryRevision,8,via);
+    }finally{off();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: a withdrawal can precede the first game completion the renderer sees',async()=>{
+   const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3});
+   const zero={...ready,gameWakeRecoveryRevision:0,gameWakeRecoveryRevokedThrough:7};
+   for(const via of ['startup','event','direct']){
+    const f=await boot(via==='startup'?zero:ready),seen=[];
+    const off=f.source.onSharedPowerLifecycle(value=>seen.push(value.gameWakeRecoveryRevision),{observeGameWakeRecovery:true});
+    try{
+     if(via==='event')f.emit('power.lifecycleChanged',zero);
+     if(via==='direct')f.source.beginSharedPowerLifecycleReadback()(zero);
+     f.emit('power.lifecycleChanged',{...ready,gameWakeRecoveryRevision:7});
+     assert.deepEqual(seen,[undefined],via);
+     f.emit('power.lifecycleChanged',{...ready,gameWakeRecoveryRevision:8});
+     f.emit('power.lifecycleChanged',zero);
+     assert.equal(f.state().gameWakeRecoveryRevision,8,via);
+     assert.deepEqual(seen,[undefined,8],via);
     }finally{off();f.stop();}
    }
   });
@@ -554,7 +676,7 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     assert.equal(seen.at(-1)[1],undefined,'Fan-only delivery must not carry game recovery');
     f.emit('power.resuming',{...ready,generation:9,gameWakeRecoveryRevision:9});
     assert.equal(f.state().known,false,'compatibility still marks the newer phase unconfirmed');
-    assert.equal(f.state().gameWakeRecoveryRevision,1,'a provisional phase cannot advance game recovery');
+    assert.equal(f.state().gameWakeRecoveryRevision,undefined,'a provisional phase cannot expose game recovery');
     const next={...ready,generation:9,suspendSerial:4,observedNotificationSequence:22,publicationRevision:12,gameWakeRecoveryRevision:2};
     await flush();await f.reply(next);
     assert.equal(f.state().gameWakeRecoveryRevision,2);
@@ -712,7 +834,7 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await miss();}
     hint();await flush();assert.equal(f.calls,before+5);
     assert.equal(await f.fire(),30000);await f.reply(ready);
-    assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+    assert.deepEqual(wireState(f.state()),{...ready,publicationAdmissionReused:true});assert.equal(f.timers.size,0);
    }finally{f.stop();}
   });
   await notificationCase('notification scope: pre-renewal read cannot restore same-stamp permission',async()=>{
@@ -2202,8 +2324,10 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     const current=f.pending[0];assert(current);
     f.emit('webview.recovering',{generation:14});
     f.emit('webview.recovering',{generation:13});
+    f.emit('webview.recovering',{reason:'legacy recovery'});
+    f.emit('webview.recovering',{generation:0});
     old.resolve({...ready,publicationRevision:99});await flush();
-    assert.equal(f.calls,3,'a duplicate or older renderer recovery cannot retire current work');
+    assert.equal(f.calls,3,'a duplicate, older or untagged renderer recovery cannot retire current work');
     assert.equal(current.signal.aborted,false);
     assert.equal(f.state().publicationRevision,10,'a retired reply cannot update the shared fact');
     assert.deepEqual(confirmed,[]);
@@ -3014,9 +3138,10 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     assert.equal(f.state().fanStartupWakeGeneration,undefined);
     await flush();assert.equal(f.calls,2);
     await f.reply(wake);
-    assert.deepEqual(wireState(f.state()),wake,'the current shared read can restore the same stamped evidence');
-    assert.deepEqual({...seen.at(-1)}, {...wake,admissionRevision:1});
-    assert.deepEqual({...late.at(-1)}, {...wake,admissionRevision:1});
+    const restored={...wake,publicationAdmissionReused:true};
+    assert.deepEqual(wireState(f.state()),restored,'the current shared read can restore the same stamped evidence');
+    assert.deepEqual({...seen.at(-1)}, {...restored,admissionRevision:1});
+    assert.deepEqual({...late.at(-1)}, {...restored,admissionRevision:1});
    }finally{offLate();off();f.stop();}
   });
   await notificationCase('notification scope: Fan-only delivery cannot admit public work',async()=>{
@@ -3433,6 +3558,7 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     captureKeyFeedbackPopupActivation:actual=>{assert.equal(actual,event);return origin;},sendKeyFeedback:(...args)=>feedback.push(args),
     tdpDiagnosticDeliveryFailures:()=>0,frontendDiagnosticDeliveryFailures:()=>0,
     tdpDiagnosticDeliveryEvidence:()=>null,frontendDiagnosticDeliveryEvidence:()=>null,takeOrdinaryExportReplyEvidence:()=>null,
+    getBootModeStartupEvidence:()=>null,
     rememberOrdinaryExportReply:(...args)=>replies.push(args),
     captureSharedPowerPublicationPermit:()=>({wire:{powerScope:[1,2,3],powerPublicationRevision:4}}),
     getSharedPowerLifecycleDiagnostics:module.exports.getSharedPowerLifecycleDiagnostics,invoke:async(...args)=>{calls.push(args);assert.equal(args[0],'logs.exportAll');return reply;}};

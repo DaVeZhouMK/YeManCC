@@ -3,7 +3,7 @@
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import assert from 'node:assert/strict';import{createRequire}from'node:module';
 const root=process.cwd(),require=createRequire(path.join(root,'package.json')),{build}=require('esbuild');
 const savePorts={
- './gamedetect':'export const isGameStatusCurrent=()=>true,isCurrentGameTarget=()=>false;',
+ './gamedetect':'export const isGameStatusCurrent=()=>true,isCurrentGameTarget=()=>false,subscribeGameTargetReadiness=()=>()=>{};',
  './gamePolicyTarget':'export const getPolicyGame=()=>null,gamePolicyKey=()=>"",isPolicyGameInitialized=()=>true;',
  './powerSource':'export const powerSourceMode={value:"ac"};',
  './yeman':'export const detectPerformanceTemplate=()=>{throw Error("unexpected template probe")},detectPowerModeReliable=()=>null,reconcileRtssFrameLimit=()=>{throw Error("unexpected native dispatch")};',
@@ -165,6 +165,27 @@ await check('first queued save uses discovered directory, not submission-time de
 await check('initial shared CAS uses canonical directory before raw disk revision read',async()=>{const f=await fixture();const input=f.initial.input;const result=await f.repo.compareAndSwapInputSettings(input.revision,{...input,revision:input.revision+1});assert.equal(result.ok,true);assert(f.fx.calls.filter(c=>c.cmd==='fs.readTextFile').every(c=>key(c.args.path)===key(f.fx.file)))});
 await check('failed location discovery does not read/write defaults and can retry',async()=>{const f=await fixture();let n=0;f.fx.locationHook=()=>{if(++n===1)throw Error('location I/O unavailable');return{directory:f.fx.dir,file:f.fx.file}};await assert.rejects(f.repo.loadSettings({requireReady:true}),/location I\/O/);assert(f.fx.calls.every(c=>c.cmd==='settings.location'));assert.equal((await f.repo.loadSettings({requireReady:true})).tdp.tdpMax,37);assert.equal(n,2)});
 await check('malformed or mismatched native location blocks file access',async()=>{for(const value of [{directory:'relative',file:'relative\\yeman-settings.json'},{directory:'G:\\allowed',file:'G:\\other\\yeman-settings.json'}]){const f=await fixture();f.fx.locationHook=()=>value;await assert.rejects(f.repo.loadSettings({requireReady:true}),/配置位置|settings location/i);assert(f.fx.calls.every(c=>c.cmd==='settings.location'))}});
+await check('post-commit radial refresh does not join an older settings sample',async()=>{
+ const {fx,repo,initial}=await fixture();
+ initial.radialMenu={...initial.radialMenu,enabled:true};
+ fx.files.set(key(fx.file),JSON.stringify(initial));
+ await repo.loadSettings();
+ fx.calls.length=0;
+ let release, sampled;
+ const hasSample=new Promise(resolve=>{sampled=resolve;});
+ fx.beforeReadReply=()=>new Promise(resolve=>{release=resolve;sampled();});
+ const older=repo.loadSettings();
+ await hasSample;
+ fx.beforeReadReply=null;
+ fx.files.set(key(fx.file),JSON.stringify({...initial,radialMenu:{...initial.radialMenu,enabled:false}}));
+ const refresh=repo.loadSettings({afterPendingRead:true});
+ assert.equal(fx.calls.filter(call=>call.cmd==='settings.read').length,1);
+ release();
+ assert.equal((await older).radialMenu.enabled,true);
+ assert.equal((await refresh).radialMenu.enabled,false);
+ assert.equal(fx.calls.filter(call=>call.cmd==='settings.read').length,2);
+ assert.equal(fx.writes.length,0);
+});
 await check('coalesced cold readers share discovery but own independent snapshots',async()=>{
  const {fx,repo}=await fixture();
  const [a,b]=await Promise.all([repo.loadSettings(),repo.loadSettings()]);a.tdp.tdpMax=199;assert.equal(b.tdp.tdpMax,37);assert.equal(fx.calls.filter(c=>c.cmd==='settings.location').length,1);

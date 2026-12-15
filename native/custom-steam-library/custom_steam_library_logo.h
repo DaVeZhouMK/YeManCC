@@ -4,6 +4,8 @@
 #include "json.hpp"
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <set>
 
 namespace custom_steam_library::logos {
 using json = nlohmann::json;
@@ -123,71 +125,108 @@ inline json asset(const json& value, const auto& checkPower) {
     }
     return nullptr;
 }
-inline json manifestLogo(const json& manifest, const std::wstring& wanted, const auto& checkPower) {
-    if (!matches(manifest, wanted, checkPower)) return nullptr;
-    const auto it = manifest.find("artwork");
-    if (it == manifest.end() || !it->is_array()) return nullptr;
-    for (const auto& artwork : *it) if (text(artwork, "type") == "logo" && artwork.value("ok", json(false)) == true) {
-        auto result = asset(artwork, checkPower); if (!result.is_null()) return result;
-    }
-    return nullptr;
-}
-inline json resolveAtRoot(const fs::path& root, const std::string& executable, const auto& checkPower) {
+inline json resolveAtRoot(const fs::path& root, const std::string& executable, const auto& checkPower, const std::string& type="logo") {
     const fs::path target(wide(executable));
     if (executable.size() > 32768 || !target.is_absolute() || lower(target.extension().wstring()) != L".exe") return nullptr;
     const auto wanted = pathKey(target, checkPower);
     Reader reader;
+    const bool banner = type == "banner";
+    const std::vector<std::string> slots = banner ? std::vector<std::string>{"long","hero","tall"} : std::vector<std::string>{type};
+    std::map<std::string, std::vector<json>> candidates;
+    std::set<std::string> deleted;
+    std::set<fs::path> manifests;
+    auto collectManifest = [&](const fs::path& path) {
+        if (!manifests.insert(path.lexically_normal()).second) return;
+        const auto manifest = reader.read(path, checkPower);
+        if (!matches(manifest, wanted, checkPower)) return;
+        const auto it = manifest.find("artwork");
+        if (it == manifest.end() || !it->is_array()) return;
+        for (const auto& art : *it) if (art.is_object() && art.value("ok", json(false)) == true) {
+            const auto kind = text(art, "type");
+            candidates[kind=="cover"?"tall":kind=="wallpaper"?"hero":kind].push_back(art);
+        }
+    };
     const auto manual = reader.read(root / L"config" / L"manual-overrides.json", checkPower);
     const auto items = manual.find("items");
     if (items != manual.end() && items->is_object()) for (const auto& [key, value] : items->items()) {
         if (pathKey(fs::path(wide(key)), checkPower) != wanted || !value.is_object()) continue;
-        const auto protection = value.find("artworkProtection");
-        if (protection != value.end() && text(*protection, "logo") == "deleted") return nullptr;
-        const auto logo = value.find("logo");
-        if (logo != value.end()) { auto result = asset(*logo, checkPower); if (!result.is_null()) return result; }
+        for (const auto& name : slots) {
+            const char* slot = name=="tall"?"cover":name=="hero"?"wallpaper":name.c_str();
+            if (value.contains("artworkProtection") && text(value["artworkProtection"], slot)=="deleted") deleted.insert(name);
+            else if (value.contains(slot)) candidates[name].push_back(value[slot]);
+        }
     }
-    // Reuse the library's exact EXE -> artwork index. Never fuzzy-match titles.
+    const auto pick = [&](const std::string& name) -> json {
+        if (deleted.contains(name)) return nullptr;
+        auto& list = candidates[name];
+        for (const auto& value : list) {
+            auto result = asset(value, checkPower);
+            if (!result.is_null()) {
+                if (banner) result["bannerSlot"] = name;
+                return result;
+            }
+        }
+        list.clear();
+        return nullptr;
+    };
+    if (auto result = pick(slots.front()); !result.is_null()) return result;
+    if (!banner && deleted.contains(type)) return nullptr;
     const auto plan = reader.read(root / L"state" / L"steam-add-plan.json", checkPower);
     const auto entries = plan.find("items");
+    std::string nativeId;
     if (entries != plan.end() && entries->is_array()) for (const auto& item : *entries) {
         if (!matches(item, wanted, checkPower)) continue;
-        const auto preview = item.find("artworkPreview");
-        if (preview != item.end() && preview->is_object()) {
-            const auto logo = preview->find("logo");
-            if (logo != preview->end()) { auto result = asset(*logo, checkPower); if (!result.is_null()) return result; }
+        if (type!="logo" && item.value("steamNative",json(false))==true) {
+            const auto id = item.find("nativeSteamAppId");
+            if (id!=item.end() && id->is_number_unsigned() && *id>0) nativeId=id->dump();
         }
+        const auto preview = item.find("artworkPreview");
+        if (preview!=item.end()) for (const auto& name : slots)
+            if (preview->contains(name)) candidates[name].push_back((*preview)[name]);
         const auto manifestPath = text(item, "artworkManifest");
-        if (!manifestPath.empty()) { auto result = manifestLogo(reader.read(fs::path(wide(manifestPath)), checkPower), wanted, checkPower); if (!result.is_null()) return result; }
+        if (!manifestPath.empty()) collectManifest(fs::path(wide(manifestPath)));
         const auto art = item.find("artwork");
-        if (art != item.end() && art->is_object()) {
-            const auto logo = art->find("logo");
-            if (logo != art->end() && logo->is_object()) {
-                const auto files = logo->find("files");
-                if (files != logo->end() && files->is_array()) for (const auto& file : *files) if (file.is_string()) {
-                    const fs::path original(wide(file.get<std::string>()));
-                    const auto stem = original.stem().wstring();
-                    const auto account = original.parent_path().parent_path().parent_path().filename();
-                    if (stem.ends_with(L"_logo") && !account.empty()) {
-                        const auto cached = root / L"cache" / L"existing-steam-artwork" / (account.wstring() + L"_" + stem.substr(0, stem.size() - 5));
-                        for (const auto* ext : {L".png", L".webp", L".jpg", L".jpeg"}) { auto result = raster(cached / (std::wstring(L"logo") + ext), checkPower); if (!result.is_null()) return result; }
-                    }
-                    auto result = raster(original, checkPower); if (!result.is_null()) return result;
+        if (art == item.end() || !art->is_object()) continue;
+        for (const auto& name : slots) {
+            if (!art->contains(name)) continue;
+            const auto& group = (*art)[name];
+            if (!group.contains("files") || !group["files"].is_array()) continue;
+            for (const auto& file : group["files"]) if (file.is_string()) {
+                const fs::path original(wide(file.get<std::string>()));
+                const auto stem = original.stem().wstring();
+                const auto account = original.parent_path().parent_path().parent_path().filename();
+                if (name=="logo" && stem.ends_with(L"_logo") && !account.empty()) {
+                    const auto cached = root / L"cache" / L"existing-steam-artwork" / (account.wstring() + L"_" + stem.substr(0, stem.size() - 5));
+                    for (const auto* ext : {L".png", L".webp", L".jpg", L".jpeg"})
+                        candidates[name].push_back({{"file",utf8((cached / (std::wstring(L"logo")+ext)).wstring())}});
                 }
+                candidates[name].push_back({{"file",file}});
             }
         }
     }
-    // Portable manifests also cover Steam-native and non-Steam games not in the add plan.
+    if (auto result = pick(slots.front()); !result.is_null()) return result;
     for (const auto& directory : directories(root / L"artwork", checkPower)) {
         if (!reader.budget) break;
-        auto result = manifestLogo(reader.read(directory / L"manifest.json", checkPower), wanted, checkPower);
-        if (!result.is_null()) return result;
+        collectManifest(directory / L"manifest.json");
+        if (auto result = pick(slots.front()); !result.is_null()) return result;
     }
+    // Native previews are attached by the library at display time, not persisted in the plan.
+    if (!nativeId.empty()) {
+        const auto cache = reader.read(root / L"cache" / L"native-steam-artwork-cache.json", checkPower);
+        if (cache.contains("items") && cache["items"].contains(nativeId)) {
+            const auto& entry = cache["items"][nativeId];
+            if (entry.contains("appId") && entry["appId"].dump()==nativeId && entry.contains("artworkPreview"))
+                for (const auto& name : slots) if (entry["artworkPreview"].contains(name))
+                    candidates[name].push_back(entry["artworkPreview"][name]);
+        }
+    }
+    for (const auto& name : slots) if (auto result = pick(name); !result.is_null()) return result;
     return nullptr;
 }
-inline json resolve(const fs::path& appRoot, const std::string& executable, const auto& checkPower) {
+inline json resolve(const fs::path& appRoot, const std::string& executable, const auto& checkPower, const std::string& type="logo") {
     checkPower();
     json result = nullptr;
-    try { result = resolveAtRoot(defaultDataRoot(appRoot, checkPower), executable, checkPower); }
+    try { result = resolveAtRoot(defaultDataRoot(appRoot, checkPower), executable, checkPower,type); }
     catch (...) { /* Preserve the existing read failure fallback. */ }
     // A retired permit is sticky. Do not report revocation as a missing asset.
     checkPower();

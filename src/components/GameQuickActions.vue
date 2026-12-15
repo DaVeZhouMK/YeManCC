@@ -9,6 +9,7 @@ import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/
 import { captureTaskBatchPower, executePowerScoped } from '@/bridge/yeman';
 import GameCustomProfilePanel from '@/components/GameCustomProfilePanel.vue';
 import GameRulePanel from '@/components/GameRulePanel.vue';
+import GameMenuLevels from '@/components/GameMenuLevels.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import SwitchControl from '@/components/SwitchControl.vue';
 import {losslessToggleValue,type LosslessProgramState} from '@/bridge/losslessProgramState';
@@ -34,7 +35,7 @@ import {
   OPTISCALER_CLIENT_EXE,
   OPTISCALER_CLIENT_URL,
 } from '@/bridge/quickapp';
-import { SPEED_PRESETS, applyGameSpeed, clearGameSpeed, getGameSpeedState, isMinecraftTarget } from '@/bridge/speedhack';
+import { SPEED_PRESETS, applyGameSpeed, captureSpeedActionAdmission, clearGameSpeed, getGameSpeedState, isMinecraftTarget } from '@/bridge/speedhack';
 import {
   closeGame,
   hasSuspendedState,
@@ -43,6 +44,7 @@ import {
   suspendGame,
   waitForProcessExit,
 } from '@/bridge/gameproc';
+import { observeQuickPauseRead } from '@/robust/frontendDiagnostics';
 import {
   getLockedGameTarget,
   isGameTargetSame,
@@ -50,12 +52,12 @@ import {
   unlockGameTarget,
   type LockedGameTarget,
 } from '@/bridge/gameQuickSession';
-import { dialog, proc, shell, windowApi } from '@/bridge/api';
+import { dialog, powerLifecycle, proc, shell, windowApi } from '@/bridge/api';
 import { subscribePolicyGameStatus, getPolicyGame } from '@/bridge/gamePolicyTarget';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import { readActivationEvidence } from '@/gamepad/activationEvidence';
 import { createTaskViewTouchActivation, readTaskViewSystemTouchEvidence } from '@/gamepad/taskViewTouchActivation';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const props = defineProps<{ game: DetectedGame | null; open: boolean }>();
 const emit = defineEmits<{
@@ -97,7 +99,7 @@ let stopLosslessObservation:(()=>void)|null=null;
 const losslessProgram=ref<LosslessProgramState|null>(null);
 const losslessHint=computed(()=>!losslessProgram.value?.known?'LosslessScaling状态待确认':losslessProgram.value.running?'LosslessScaling已运行':'LosslessScaling未运行');
 const losslessEntry = ref<HTMLButtonElement | null>(null);
-const losslessMenu = ref<{ target: DetectedGame; origin: KeyFeedbackScope | null } | null>(null);
+const losslessMenu = ref<{ target: DetectedGame; origin: KeyFeedbackScope | null; permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>> } | null>(null);
 const losslessNext=computed(()=>losslessToggleValue(losslessState.value));
 
 let taskViewActionSequence = 0;
@@ -164,6 +166,41 @@ let stopPolicyGame: (() => void) | null = null;
 let stopTargetReadiness: (() => void) | null = null;
 // The lock is an operation credential, never a second source of game identity.
 const targetGame = computed(() => policyGame.value);
+import { sharedGameMedia } from '@/bridge/sharedGameMedia';
+import { invoke as readMenuArt } from '@/bridge/ipc';
+import menuPoster from './gameMenuPoster.webp';
+const banner = ref('');
+const artworkRevision=ref(0);
+const refreshMenuArt=()=>{artworkRevision.value++};
+onMounted(()=>window.addEventListener('customSteamLibrary:closed',refreshMenuArt));
+onBeforeUnmount(()=>window.removeEventListener('customSteamLibrary:closed',refreshMenuArt));
+watch([()=>targetGame.value?.path,artworkRevision], async([path],_,cleanup)=>{
+  banner.value='';
+  if(!path)return;
+  let active=true;
+  cleanup(()=>{active=false;});
+  const power=captureSharedPowerPublicationPermit();
+  if(!power)return;
+  const art=await readMenuArt<{bannerSlot:string;image:string}|null>('customSteamLibrary.gameLogo',
+    {executable:path,bannerSlot:'banner',...power.wire},{timeoutMs:10000}).catch(()=>null);
+  for(const slot of ['wide','static','tall']){
+    if(!active||!power.current())return;
+    try{
+      let url:string|undefined;
+      if(slot==='static'){
+        const item=await sharedGameMedia.lookup({executable:path,currentGameWallpaper:true,localWallpaperDelivery:true});
+        url=item?.staticReady?item.staticLocalUrl:undefined;
+        if(!url&&item?.ready&&item.asset?.kind==='image')url=item.localUrl;
+      }else if(art && (slot==='wide' ? ['long','hero'].includes(art.bannerSlot) : art.bannerSlot==='tall'))url=art.image;
+      if(!url||!active||!power.current())continue;
+      const image=new Image();
+      image.src=url;
+      await image.decode();
+      if(active&&power.current())banner.value=url;
+      return;
+    }catch{ /* Missing or unreadable artwork: try the next library slot. */ }
+  }
+},{immediate:true});
 const trainerButtonLabel = computed(() => {
   void trainerStateRevision.value;
   const game = targetGame.value;
@@ -316,7 +353,7 @@ async function refreshControlState(target: DetectedGame | null, targetReady = is
   const read = { abort: new AbortController(), scope: powerScope, readyConfirmed: false };
   controlStateRead = read;
   try {
-    // Resume owns the saved record; only the per-target marker needs recognition.
+    // The menu can recover manual markers even before game recognition is ready.
     const readMarker = () => hasSuspendedState(targetReady ? target?.pid : undefined,
       targetReady ? target?.processCreated : undefined, read.abort.signal, true);
     let state = await readMarker();
@@ -332,10 +369,12 @@ async function refreshControlState(target: DetectedGame | null, targetReady = is
         pauseStateKnown.value = false;
         failedPauseObservationScope = powerScope;
         if (read.readyConfirmed) refreshMenuState();
+        observeQuickPauseRead(targetReady, target, state);
         return;
       }
       paused.value = state.suspended;
       pauseStateKnown.value = true;
+      observeQuickPauseRead(targetReady, target, state);
     }
   } catch { /* A retired observation cannot change this target. */ }
   finally { if (controlStateRead === read) controlStateRead = null; }
@@ -351,25 +390,44 @@ async function togglePause(): Promise<void> {
   if (pauseBusy.value || !pauseStateKnown.value) return;
   const epoch = targetEpoch;
   const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  const requestingPause = !paused.value;
+  const permit = requestingPause ? captureSharedPowerPublicationPermit() : null;
+  const session = taskViewSessionEpoch;
+  const ownsPauseView = () => props.open && !disposed && session === taskViewSessionEpoch && epoch === targetEpoch;
+  const ownsPause = () => permit?.current() === true && ownsPauseView();
+  if (requestingPause && !ownsPause()) return;
   let target: LockedGameTarget | null = null;
   pauseBusy.value = true;
   retireControlStateRead();
   try {
     if (!scope) throw new Error('电源状态尚未就绪，请稍后重试');
-    if (paused.value) {
+    if (!requestingPause) {
       resumePreflight = new AbortController();
       // Resume the saved pause owner, not whichever game is now selected.
       const result = await resumeGame(resumePreflight.signal, undefined, true);
-      if (disposed || !props.open) return;
+      if (!ownsPauseView() || scope !== sharedPowerOperationKey(getSharedPowerLifecycle())) {
+        refreshMenuState();
+        return;
+      }
       retireControlStateRead();
       paused.value = result.failCount > 0;
+      refreshMenuState();
       status(result.okCount > 0 ? '已继续 ' + result.okCount + ' 个被冻结的进程' : (result.ok ? '游戏已继续' : '继续失败：' + (result.msgs.join('；') || '没有待恢复的进程')));
     } else {
+      const power = captureTaskBatchPower(undefined, undefined, { wire: permit!.wire, current: ownsPause });
       target = await ensureTarget();
       assertActionTarget(target);
-      if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope)
-        throw new Error('电源状态已变化，请重新操作');
-      const result = await suspendGame(target.pid, target.name || target.title || '当前游戏', target.processCreated, target, true);
+      if (!ownsPause()) return;
+      const result = await suspendGame(target.pid, target.name || target.title || '当前游戏', target.processCreated, target, true, power);
+      if (!ownsPause()) {
+        // The old reply proves nothing about this view. Native may already
+        // own a pause record; resolve it with a fresh observation.
+        if (ownsPauseView()) {
+          pauseStateKnown.value = false;
+          refreshMenuState();
+        }
+        return;
+      }
       assertActionTarget(target);
       retireControlStateRead();
       paused.value = result.ok;
@@ -377,7 +435,7 @@ async function togglePause(): Promise<void> {
       status(result.ok ? '已暂停 ' + (target.name || target.title || '当前游戏') : '暂停失败：' + (result.msgs.join('；') || '没有可暂停的游戏进程'));
     }
   } catch (error) {
-    if (epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) status('', '暂停/继续失败：' + (error as Error).message);
+    if ((!requestingPause || ownsPause()) && epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) status('', '暂停/继续失败：' + (error as Error).message);
   } finally {
     resumePreflight = null;
     pauseBusy.value = false;
@@ -387,37 +445,38 @@ async function togglePause(): Promise<void> {
 let closeFeedbackTarget: { target: LockedGameTarget; replaced: boolean } | null = null;
 
 async function closeCurrentGame(event: MouseEvent): Promise<void> {
-  if (closeBusy.value) return;
+  if (closeBusy.value || disposed || !props.open) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   const button = event.currentTarget;
   const menuEpoch = menuStateEpoch;
   const epoch = targetEpoch;
-  const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  const ownsReceipt = () => permit.current() && props.open && !disposed && menuEpoch === menuStateEpoch;
   let target: LockedGameTarget | null = null;
   closeBusy.value = true;
   try {
-    if (!scope) throw new Error('电源状态尚未就绪，请稍后重试');
+    const power = captureTaskBatchPower(undefined, undefined, { wire: permit.wire, current: ownsReceipt });
     target = await ensureTarget();
     assertActionTarget(target);
-    if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope)
-      throw new Error('电源状态已变化，请重新操作');
+    if (!ownsReceipt()) return;
     const feedback = origin ? { target, replaced: false } : null;
     closeFeedbackTarget = feedback;
-    const result = await closeGame(target.pid, target.name, target.processCreated, target);
+    const result = await closeGame(target.pid, target.name, target.processCreated, target, power);
     if (!result.ok) throw new Error(result.msgs.join('；') || '关闭失败');
     // The terminal receipt may arrive after recognition published no game.
     // A replacement, unlike that expected exit, retires this button's cue.
-    if (origin && feedback && !feedback.replaced && props.open && !disposed && menuEpoch === menuStateEpoch &&
+    if (origin && feedback && !feedback.replaced && ownsReceipt() &&
         button instanceof HTMLElement && button.getClientRects().length && getComputedStyle(button).visibility === 'visible') {
       const modal = topGamepadModal(document);
       if (!modal || modal.contains(button)) sendKeyFeedback('DefaultOk', button, origin);
     }
-    if (isActionTargetCurrent(target)) status('已关闭 ' + target.name);
+    if (ownsReceipt() && isActionTargetCurrent(target)) status('已关闭 ' + target.name);
     releaseTarget(target);
     // Exit is published by the sole owner; never publish a local null target.
     await refreshGameStatusStrict();
   } catch (error) {
-    if (epoch === targetEpoch && !disposed && (!target || isTargetCurrent(target))) status('', '关闭游戏失败：' + (error as Error).message);
+    if (ownsReceipt() && epoch === targetEpoch && (!target || isTargetCurrent(target))) status('', '关闭游戏失败：' + (error as Error).message);
   } finally {
     closeFeedbackTarget = null;
     closeBusy.value = false;
@@ -430,13 +489,19 @@ async function openTaskView(event?: MouseEvent): Promise<void> {
   if (taskViewBusy.value || disposed || !props.open) return;
   // Menu lifetime is independent of game recognition and menu state refreshes.
   const sessionEpoch = taskViewSessionEpoch;
-  const isSessionCurrent = () => !disposed && props.open && sessionEpoch === taskViewSessionEpoch;
+  const systemTouchEvidence = readTaskViewSystemTouchEvidence(event);
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit?.current()) return;
+  if (systemTouchEvidence && (systemTouchEvidence.powerPublicationRevision !== permit.wire.powerPublicationRevision ||
+      !permit.wire.powerScope.every((value, index) => value === systemTouchEvidence.powerScope[index]))) return;
+  const isSessionCurrent = () => !disposed && props.open && sessionEpoch === taskViewSessionEpoch && permit.current();
   const activationEvidence = readActivationEvidence(event);
   if (activationEvidence.diagnosticActivation === 'gamepad-engine') {
     const target = event?.currentTarget;
     if (!(target instanceof HTMLElement)) return;
     try {
       await taskViewTouch.request(target, {
+        ...permit.wire,
         diagnosticAction: 'game-recognition-switch-program',
         diagnosticActionId: `switch-program:${Date.now().toString(36)}:${(++taskViewActionSequence).toString(36)}`,
         requestedAtUnixMs: Date.now(), ...activationEvidence,
@@ -446,7 +511,6 @@ async function openTaskView(event?: MouseEvent): Promise<void> {
     }
     return;
   }
-  const systemTouchEvidence = readTaskViewSystemTouchEvidence(event);
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const restoreControllerFocus = previousFocus?.matches('[data-gp-game-control="switch-program"]') &&
     previousFocus.classList.contains('focused');
@@ -454,6 +518,7 @@ async function openTaskView(event?: MouseEvent): Promise<void> {
   taskViewBusy.value = true;
   try {
     const evidence = {
+      ...permit.wire,
       diagnosticAction: 'game-recognition-switch-program' as const,
       diagnosticActionId: `switch-program:${Date.now().toString(36)}:${(++taskViewActionSequence).toString(36)}`,
       requestedAtUnixMs: Date.now(),
@@ -461,7 +526,7 @@ async function openTaskView(event?: MouseEvent): Promise<void> {
       ...activationEvidence,
       ...(systemTouchEvidence ? { diagnosticActivation: systemTouchEvidence.diagnosticActivation, diagnosticInputRoute: 'system-touch' as const } : {}),
     };
-    await shell.taskViewWithEvidence(evidence);
+    if (!await shell.taskViewWithEvidence(evidence)) throw new Error('Windows 未接受切换请求');
     if (!isSessionCurrent()) return;
     // 系统只回执请求是否接受；收起窗口的回执失败需要单独提示。
     try {
@@ -494,25 +559,36 @@ async function openTaskView(event?: MouseEvent): Promise<void> {
 
 // 复用 native 的 Win+D 动作；无需游戏目标，也不依赖鼠标后端。
 async function returnDesktop(): Promise<void> {
-  if (disabledForAction.value) return;
+  if (disabledForAction.value || disposed || !props.open) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit?.current()) { status('', '电源尚未就绪，请重试'); return; }
+  const epoch = taskViewSessionEpoch;
+  const current = () => !disposed && props.open && epoch === taskViewSessionEpoch && permit.current();
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const restoreControllerFocus = previousFocus?.matches('[data-gp-game-control="return-desktop"]') &&
     previousFocus.classList.contains('focused');
   let accepted = false;
   desktopBusy.value = true;
   try {
-    accepted = await shell.returnDesktop();
+    accepted = await shell.returnDesktop(permit);
+    if (!current()) return;
     if (!accepted) throw new Error('Windows 未接受 Win+D 输入');
-    if (disposed || !props.open) return;
+    const accept = beginSharedPowerLifecycleReadback();
+    const fact = await powerLifecycle.get();
+    accept(fact);
+    const [generation, serial, sequence] = permit.wire.powerScope;
+    if (!current() || fact.known !== true || !isSharedPowerLifecycleAdmitted(fact) || fact.generation !== generation ||
+        fact.suspendSerial !== serial || fact.observedNotificationSequence !== sequence ||
+        fact.publicationRevision !== permit.wire.powerPublicationRevision) return;
     status('已请求返回桌面');
     emit('close-request');
   } catch (error) {
-    if (!disposed && props.open) status('', `返回桌面失败：${(error as Error).message}`);
+    if (current()) status('', accepted ? '已发送返回桌面指令，界面状态未确认' : `返回桌面失败：${(error as Error).message}`);
   } finally {
     desktopBusy.value = false;
-    if (!accepted && restoreControllerFocus && previousFocus) {
+    if (current() && !accepted && restoreControllerFocus && previousFocus) {
       void nextTick(() => {
-        if (disposed || !props.open || document.visibilityState !== 'visible' || !document.hasFocus() ||
+        if (!current() || document.visibilityState !== 'visible' || !document.hasFocus() ||
           (document.activeElement !== document.body && document.activeElement !== document.documentElement) ||
           !previousFocus.isConnected || !previousFocus.classList.contains('focused')) return;
         focusGamepadElement(previousFocus);
@@ -522,18 +598,21 @@ async function returnDesktop(): Promise<void> {
 }
 
 function refreshMenuState(): void {
-  if (!props.open || disposed) return;
+  if (!props.open || disposed || menuStateRefreshPending) return;
   menuStateRefreshPending = true;
-  // Recognition publishes readiness before notifying a changed target.
+  // A new observation invalidates the cached direction before another click.
+  pauseStateKnown.value = false;
+  retireControlStateRead();
+  // Coalesce notifications while recognition publishes the current target.
   void nextTick(flushMenuStateRefresh);
 }
 
 function flushMenuStateRefresh(): void {
   if (!menuStateRefreshPending || !props.open || disposed || disabledForAction.value) return;
+  menuStateRefreshPending = false;
   const targetReady = isGameStatusCurrent();
   const target = targetReady ? getCurrentGame() : null;
   if (targetReady && !isTargetCurrent(target)) return;
-  menuStateRefreshPending = false;
   if (targetReady) {
     locked.value = getLockedGameTarget();
     void refreshSpeedState(target);
@@ -611,41 +690,49 @@ async function runTrainer(accepted: () => void): Promise<void> {
     trainerCancelRequested.value = true;
     accepted();
     const target = trainerOperationTarget;
+    const session = taskViewSessionEpoch;
     if (target) await cancelGameTrainerPreparation(detectedGameName(target), target.path).catch(() => undefined);
-    if (target && isActionTargetCurrent(target)) status('已取消修改器启动');
+    if (target && props.open && trainerMenuOpen.value && session === taskViewSessionEpoch && isActionTargetCurrent(target)) status('已取消修改器启动');
     return;
   }
+  const powerPermit = captureSharedPowerPublicationPermit();
+  if (!powerPermit || !props.open || !trainerMenuOpen.value || disposed) return;
+  const epoch = targetEpoch, session = taskViewSessionEpoch;
+  const ownsAction = () => !disposed && props.open && trainerMenuOpen.value &&
+    epoch === targetEpoch && session === taskViewSessionEpoch && powerPermit.current() && !trainerCancelRequested.value;
   const release = tryAcquireQuickAction('top-trainer');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
-  const epoch = targetEpoch;
   let target: LockedGameTarget | null = null;
   trainerBusy.value = true;
   trainerCancelRequested.value = false;
   status('正在准备游戏修改器…');
   try {
     target = await ensureTarget();
+    if (!ownsAction() || !isActionTargetCurrent(target)) return;
     trainerOperationTarget = target;
     const captured = target;
+    const ownsTarget = () => ownsAction() && isActionTargetCurrent(captured);
     const name = detectedGameName(target);
     if (!name) throw new Error('未识别到真实游戏名，无法搜索修改器');
     const result = await openOrSearchGameTrainer(name, (progress) => {
-      if (progress.message && !trainerCancelRequested.value && isActionTargetCurrent(captured)) status(progress.message);
+      if (progress.message && ownsTarget()) status(progress.message);
     }, target.path, {
+      powerPermit,
       processTarget: { pid: target.pid, processCreated: target.processCreated },
       interactiveShell: true,
-      isCancelled: () => trainerCancelRequested.value || !isActionTargetCurrent(captured),
+      isCancelled: () => !ownsTarget(),
       isTargetCurrent: async () => {
-        if (!isActionTargetCurrent(captured)) return false;
+        if (!ownsTarget()) return false;
         const current = await validateGameTarget(captured);
-        return !!current && sameTarget(current, captured) && isActionTargetCurrent(captured);
+        return !!current && sameTarget(current, captured) && ownsTarget();
       },
     });
-    if (!trainerCancelRequested.value && isActionTargetCurrent(target)) {
+    if (ownsTarget()) {
       if (result.action === 'opened' && result.launchConfirmed) accepted();
       status(result.notice || (result.action === 'opened' ? '已打开游戏修改器' : '修改器搜索已完成'));
     }
   } catch (error) {
-    if (epoch === targetEpoch && !disposed && !(error instanceof GameTrainerCancelledError) && !trainerCancelRequested.value && (!target || isActionTargetCurrent(target))) {
+    if (ownsAction() && !(error instanceof GameTrainerCancelledError) && (!target || isActionTargetCurrent(target))) {
       status('', '游戏修改器操作失败：' + (error as Error).message);
     }
   } finally {
@@ -679,36 +766,47 @@ function ownsLosslessEntry(): boolean {
 }
 function onLosslessClick(event: MouseEvent): void {
   if (disabledForAction.value || !targetGame.value || losslessReading.value || losslessState.value?.pending || !losslessState.value?.controlAvailable || !ownsLosslessEntry()) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const origin = captureKeyFeedbackPopupActivation(event);
-  if (losslessNext.value === 'off') losslessMenu.value = { target: { ...targetGame.value }, origin };
-  else void runLosslessScaling('on', origin);
+  if (losslessNext.value === 'off') losslessMenu.value = { target: { ...targetGame.value }, origin, permit };
+  else void runLosslessScaling('on', origin, permit);
 }
 function closeLosslessMenu(): void { losslessMenu.value = null; }
 async function onLosslessMenuAction(action: 'off' | 'remove', origin: KeyFeedbackScope | null): Promise<void> {
-  const target = losslessMenu.value?.target;
+  const menu = losslessMenu.value;
   closeLosslessMenu();
   // Menu actions belong to the game for which it was opened, never a new target.
-  if (!target || !isTargetCurrent(target)) return;
-  await runLosslessScaling(action, origin);
+  const session = taskViewSessionEpoch;
+  const ownsMenu = () => !!menu && menu.permit.current() && props.open && session === taskViewSessionEpoch && isTargetCurrent(menu.target);
+  if (!menu || !ownsMenu()) return;
+  await runLosslessScaling(action, origin, menu.permit);
   await nextTick();
-  if (isTargetCurrent(target) && document.activeElement === document.body && ownsLosslessEntry()) {
+  if (ownsMenu() && document.activeElement === document.body && ownsLosslessEntry()) {
     focusGamepadElement(losslessEntry.value);
   }
 }
-async function runLosslessScaling(action: 'on' | 'off' | 'remove', origin: KeyFeedbackScope | null): Promise<void> {
+async function runLosslessScaling(action: 'on' | 'off' | 'remove', origin: KeyFeedbackScope | null,
+  permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>): Promise<void> {
   const remove = action === 'remove';
+  if (!props.open || disposed || !permit.current()) return;
   if (disabledForAction.value || !targetGame.value || losslessReading.value || losslessState.value?.pending || !losslessState.value?.controlAvailable || (remove && !losslessState.value.profile)) return;
   const enabled=action==='on';
   const release = tryAcquireQuickAction('top-lossless');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
   const epoch = targetEpoch;
+  const session = taskViewSessionEpoch;
+  const ownsAction = () => props.open && !disposed && epoch === targetEpoch && session === taskViewSessionEpoch && permit.current();
   let target: LockedGameTarget | null = null;
   busy.value = true;
   status(remove?'正在删除此游戏的小黄鸭配置…':enabled?'正在开启当前游戏的小黄鸭…':'正在关闭当前游戏的小黄鸭…');
   try {
     target = await ensureTarget();
     const captured = target;
-    const checkpoint = () => assertActionTarget(captured);
+    const checkpoint = Object.assign(() => {
+      if (!ownsAction()) throw new Error('快捷操作会话已变化，请重新操作');
+      assertActionTarget(captured);
+    }, { permit });
     checkpoint();
     const result = remove
       ? await removeLosslessGameProfile(target.path, checkpoint, target)
@@ -719,11 +817,11 @@ async function runLosslessScaling(action: 'on' | 'off' | 'remove', origin: KeyFe
     }
     status(result.notice);
   } catch (error) {
-    if (epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) status('', (remove?'删除此游戏配置失败：':'小黄鸭开关操作失败：') + (error as Error).message);
+    if (ownsAction() && (!target || isActionTargetCurrent(target))) status('', (remove?'删除此游戏配置失败：':'小黄鸭开关操作失败：') + (error as Error).message);
   } finally {
     busy.value = false;
     release();
-    if (!disposed) await refreshLosslessState();
+    if (ownsAction()) await refreshLosslessState();
   }
 }
 
@@ -833,6 +931,7 @@ function onOptiPageCommand(event: Event): void {
 
 async function runFsr(event?: MouseEvent): Promise<void> {
   if (busy.value) return;
+  const permit = captureSharedPowerPublicationPermit();
   const origin = event ? captureKeyFeedbackPopupActivation(event) : null;
   const release = tryAcquireQuickAction('top-fsr');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
@@ -843,6 +942,7 @@ async function runFsr(event?: MouseEvent): Promise<void> {
   let selectedGameName = '';
   const epoch = targetEpoch;
   const assertFsrContext = () => {
+    if (!permit?.current()) throw new Error('电源状态已变化，已停止后续步骤');
     if (disposed) throw new Error('快捷菜单已关闭，已停止后续步骤');
     if (!target) {
       if (epoch !== targetEpoch) throw new Error('游戏目标已变化，已停止后续步骤');
@@ -854,7 +954,7 @@ async function runFsr(event?: MouseEvent): Promise<void> {
       throw new Error('游戏目标已变化，已停止后续步骤');
     }
   };
-  const canReportFsr = () => !disposed && (target
+  const canReportFsr = () => permit?.current() === true && !disposed && (target
     ? !!fsrTargetGuard && !fsrTargetGuard.invalidated && (!getCurrentGame() || isCurrentGameTarget(target))
     : epoch === targetEpoch);
   try {
@@ -863,10 +963,12 @@ async function runFsr(event?: MouseEvent): Promise<void> {
     const picked = decision.action;
     if (picked === 'client') { await onOpenOptiConsole(); return; }
     if (picked === 'help') { await openDialog('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, '知道了', '关闭', true, decision.origin); return; }
-    const power = captureTaskBatchPower();
+    if (!permit?.current()) return;
+    const power = captureTaskBatchPower(undefined, undefined, permit);
     if (targetGame.value) {
       target = await ensureTarget();
       fsrTargetGuard = { target, allowExit: false, invalidated: false };
+      assertFsrContext();
       gamePath = target.path;
       selectedGameName = targetName.value;
     } else {
@@ -874,11 +976,12 @@ async function runFsr(event?: MouseEvent): Promise<void> {
       status('未识别到游戏，请手动选择可执行程序…');
       const picked = await dialog.openFile([
         { name: '可执行程序', extensions: ['exe'] },
-      ]).catch((error) => {
+      ], undefined, permit.wire).catch((error) => {
         if (canReportFsr()) status('', `打开程序选择器失败：${(error as Error).message}`);
         return null;
       });
       assertFsrContext();
+      power.check();
       if (!picked) {
         status('已取消 OptiScaler 操作');
         return;
@@ -895,7 +998,9 @@ async function runFsr(event?: MouseEvent): Promise<void> {
     const selectedBackend: OptiBackend | 'auto' = uninstall ? 'auto' : picked as OptiBackend;
     let antiCheatAcknowledged = false;
     if (!uninstall) {
-      const preflight = await optiscalerAnalyze(gamePath);
+      const preflight = await optiscalerAnalyze(gamePath, { wire: permit.wire, current: () => {
+        try { assertFsrContext(); return true; } catch { return false; }
+      } });
       assertFsrContext();
       if (!preflight.ok || !preflight.scanComplete || !preflight.availableBackends?.includes(selectedBackend as OptiBackend)) {
         throw new Error(preflight.missing?.join('；') || '分析未通过或所选模式缺少缓存，请检查文件/控制器版本。');
@@ -962,19 +1067,22 @@ async function runFsr(event?: MouseEvent): Promise<void> {
 async function commitSpeed(value: string | number, accepted: () => void): Promise<void> {
   const factor = Number(value);
   if (!props.open || disabledForAction.value || factor === speedFactor.value) return;
+  const epoch = targetEpoch, session = taskViewSessionEpoch;
+  let target: LockedGameTarget | null = null;
+  const admission = captureSpeedActionAdmission(() => props.open && !disposed && epoch === targetEpoch &&
+    session === taskViewSessionEpoch && (!target || isActionTargetCurrent(target)));
+  if (!admission) return;
   const release = tryAcquireQuickAction('top-speed');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
-  const epoch = targetEpoch;
-  let target: LockedGameTarget | null = null;
   speedBusy.value = true;
   try {
     target = await ensureTarget();
-    assertActionTarget(target);
+    if (!admission.current()) return;
     if (isMinecraftTarget(target)) throw new Error('当前游戏暂不支持安全变速');
     const result = factor === 1
-      ? await clearGameSpeed(target.pid, 'user-reset')
-      : await applyGameSpeed(target.pid, factor, target, 'user-factor');
-    assertActionTarget(target);
+      ? await clearGameSpeed(target.pid, 'user-reset', admission)
+      : await applyGameSpeed(target.pid, factor, target, 'user-factor', admission);
+    if (!admission.current()) return;
     if (!result.ok || result.safeFallback || result.skipped) throw new Error(result.msgs.join('；') || '变速未应用');
     const state = getGameSpeedState();
     if (!state || !sameTarget(state, target) || !state.enabled || state.cleanupPending || state.factor !== factor) {
@@ -984,9 +1092,9 @@ async function commitSpeed(value: string | number, accepted: () => void): Promis
     status(factor === 1 ? '已恢复 1×' : '已应用 ' + factor + '× 游戏变速');
     accepted();
   } catch (error) {
-    if (epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) {
+    if (admission.current()) {
       await refreshSpeedState(targetGame.value);
-      if (epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) {
+      if (admission.current()) {
         status('', '游戏变速失败：' + (error as Error).message);
       }
     }
@@ -1082,8 +1190,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="game-quick-menu integrated-game-menu" data-gp-game-quick-menu>
-    <div class="game-quick-header">
-      <div class="game-quick-target"><AppIcon name="gamepad" /><OverflowGameName :name="targetName" /></div>
+    <div class="game-quick-header illustrated">
+      <img :src="banner||menuPoster" alt="" @error="banner=''"/>
+      <div class="game-quick-target">
+        <slot name="feedback" />
+        <AppIcon name="gamepad" /><OverflowGameName :name="targetName" />
+      </div>
     </div>
 
     <!-- 视觉顺序即手柄横向顺序：data-gp-col 必须与按钮的 DOM 顺序一致（0 切换程序、
@@ -1096,7 +1208,7 @@ onBeforeUnmount(() => {
         <AppIcon name="return-desktop" />返回桌面
       </button>
       <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue :disabled="disabledForAction || !pauseStateKnown || (!paused && !targetGame)" @click="togglePause">
-        <AppIcon :name="paused ? 'play' : 'pause'" />{{ paused ? '继续游戏' : '暂停游戏' }}
+        <AppIcon :name="paused ? 'play' : 'pause'" />{{ !pauseStateKnown ? '暂停状态待确认' : paused ? '继续游戏' : '暂停游戏' }}
       </button>
       <button type="button" class="danger" data-gp-row="0" data-gp-col="3" data-key-feedback-own-cue :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">
         <AppIcon name="close" />关闭游戏
@@ -1110,14 +1222,6 @@ onBeforeUnmount(() => {
       @status="onCustomStatus"
     />
 
-    <GameRulePanel
-      :game="targetGame"
-      :open="rulesOpen"
-      @toggle="rulesOpen = !rulesOpen"
-      @close="rulesOpen = false"
-      @status="onRulesStatus"
-      @changed="onRulesChanged"
-    />
 
     <div class="game-quick-actions" data-gp-group="game-quick-actions">
       <button type="button" class="quick-action quick-fsr" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="0" data-gp-game-control="fsr-import" data-key-feedback-own-cue :disabled="disabledForAction" @click="runFsr">
@@ -1138,6 +1242,15 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <GameMenuLevels/>
+    <GameRulePanel
+      :game="targetGame"
+      :open="rulesOpen"
+      @toggle="rulesOpen = !rulesOpen"
+      @close="rulesOpen = false"
+      @status="onRulesStatus"
+      @changed="onRulesChanged"
+    />
     <div class="game-quick-footer" data-gp-group="game-quick-footer" data-gp-game-row="footer">
       <button ref="refreshButton" type="button" data-key-feedback-own-cue :disabled="disabledForAction" @click="onRefreshClick"><span class="controller-key quick-key-y" data-controller-key="Y">Y</span>刷新游戏获取</button>
       <button type="button" class="cancel" data-key-feedback-own-cue @click="onCloseClick"><span class="controller-key quick-key-b" data-controller-key="B">B</span>关闭页面</button>
@@ -1187,7 +1300,10 @@ onBeforeUnmount(() => {
 <style scoped>
 /* Bound grid tracks so a long title scrolls instead of widening every action row. */
 .game-quick-menu { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 8px; }
-.game-quick-header { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 7px; }
+.game-quick-header { display:grid;grid-template-columns:minmax(0,1fr);min-width:0;position:relative;isolation:isolate;overflow:hidden;border-radius:8px;align-items:end }
+.game-quick-header.illustrated{height:112px;background:#101a24}
+.game-quick-header img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1;mask-image:linear-gradient(black,#0003)}
+.illustrated .game-quick-target{position:relative;padding:0 12px;color:white;text-shadow:0 1px 3px black}
 .game-quick-target { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text); font-size: 12px; font-weight: 700; }
 .game-quick-target :deep(svg) { width: 15px; height: 15px; color: var(--accent); flex: 0 0 auto; }
 .game-quick-target span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

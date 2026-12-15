@@ -1,15 +1,18 @@
 /** Four-mode UI -> real settings repository/native file writer -> next boot.
  * Canonical ID settings.boot-modes-file-ui; complements, never substitutes for,
  * the existing browser navigation, native boundaries and runtime negatives. */
-import fs from 'node:fs';import path from 'node:path';import http from 'node:http';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-import {outputDirectory,createBootFileScratch,launchBootBrowser,reserveBootFixtureReport,captureBootFixturePng,writeBootFixtureFile,repo,fixture,hash,fingerprints,runtimeBundle,listenBootFixture} from './boot_modes_fixture/harness.mjs';
-import {buildBrowser} from './boot_modes_fixture/buildBrowser.mjs';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
+import {createBootFileScratch,reserveBootFixtureReport,captureBootFixturePng,writeBootFixtureFile,repo,fixture,hash,fingerprints,runtimeBundle,listenBootFixture} from './boot_modes_fixture/harness.mjs';
+import {withBootFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {bootPageServer,buildBrowser,launchWorkspaceBootBrowser} from './boot_modes_fixture/buildBrowser.mjs';
+const keepBundles=process.argv.includes('--keep-bundles');
 import {prepareDiskSettings,createDiskRuntime,nativeInputs} from './boot_modes_fixture/diskSettings.mjs';
 import * as touchProfilePreparation from './boot_modes_fixture/touchProfilesNative.mjs';
 import {productionTouchBridge,runTouchProfilesFileCases} from './boot_modes_fixture/touchProfilesFileCases.mjs';
 import {editSoftwareOwner,verifySoftwareOwner} from './boot_modes_fixture/softwareOwnerUi.mjs';
 import {inspectLegacyOrigin,adoptLegacyOrigin} from './boot_modes_fixture/legacyOriginUi.mjs';
-const out=outputDirectory(process.argv.slice(2));
+await withBootFixtureOutput(process.argv.slice(2),runBoot);
+async function runBoot(out){
 const softwareOwnerOnly=process.argv.includes('--software-owner-only'),legacyOriginOnly=process.argv.includes('--legacy-origin-only'),collectFailures=process.argv.includes('--collect-failures');
 const uiOnly=process.argv.includes('--ui-only');
 const nativeFileOnly=process.argv.includes('--native-file-only');
@@ -206,7 +209,7 @@ try{
  progress('native-prepare-end');
  for(const row of JSON.parse(fs.readFileSync(out+'/native/touch-source.json','utf8')).headers)pin(row.path);
  report.touchProfileCoverage=boundedUiOnly||nativeFileOnly?[]:await runTouchProfilesFileCases(native,out,report.assertions);
- const seedRuntime=await runtimeBundle(out),seed=await seedRuntime.boot.captureBootModeSnapshot();collect(seedRuntime);
+ const seedRuntime=await runtimeBundle(out,{inMemory:!keepBundles}),seed=await seedRuntime.boot.captureBootModeSnapshot();collect(seedRuntime);
  if(!boundedUiOnly){
  // Native runs before the renderer on a real launch. Deliberately keep the
  // materialized cache stale; choosing/saving through the new UI first would
@@ -279,11 +282,16 @@ try{
  }
  if(!nativeFileOnly){
  progress('ui-build-start');
- const ui=out+'/ui';fs.mkdirSync(ui,{recursive:true});const built=await buildBrowser(ui,seed,{bootBridgePath:fixture+'/fileBrowserPorts.ts'});for(const p of built.inputs)pin(p);
+ const ui=out+'/ui';
+ if(keepBundles)fs.mkdirSync(ui);
+ const built=await buildBrowser(ui,seed,{bootBridgePath:fixture+'/fileBrowserPorts.ts',inMemory:!keepBundles});
+ for(const p of built.inputs)pin(p);
+ report.generated=built.generated;
  progress('ui-build-end');
- report.timing.buildMs=performance.now()-started;const publicRoot=path.join(repo,'public');
- server=http.createServer((req,res)=>{const relative=decodeURIComponent((req.url||'/').split('?')[0]).replace(/^\//,'')||'index.html';let file;if(['index.html','boot-browser.js','boot-browser.css'].includes(relative))file=path.join(ui,relative);else{const candidate=path.resolve(publicRoot,relative);if(candidate.startsWith(publicRoot+path.sep)&&fs.existsSync(candidate)&&fs.statSync(candidate).isFile()){file=candidate;pin(path.relative(repo,file).replaceAll('\\','/'));}}if(!file){res.writeHead(404);res.end();return;}res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.svg')?'image/svg+xml':file.endsWith('.mp4')?'video/mp4':file.endsWith('.jpg')?'image/jpeg':'text/html');res.end(fs.readFileSync(file));});await listenBootFixture(server);const origin='http://127.0.0.1:'+server.address().port;
- browserRun=await launchBootBrowser(()=>createRequire(import.meta.url)('playwright').chromium);browser=browserRun.browser;
+ report.timing.buildMs=performance.now()-started;
+ server=bootPageServer(built,name=>pin(name));
+ await listenBootFixture(server);const origin='http://127.0.0.1:'+server.address().port;
+ browserRun=await launchWorkspaceBootBrowser();browser=browserRun.browser;
  uiResolutionLoop: for(const height of resolutions){
   const page=await browser.newPage({viewport:{width:1280,height}});page.setDefaultTimeout(2500);page.on('pageerror',e=>report.pageErrors.push({height,error:e.message}));
   const warnings=[];page.on('console',msg=>{if(msg.type()==='warning'&&msg.text().startsWith('[开机模式]'))warnings.push(msg.text());});
@@ -299,7 +307,12 @@ try{
     if(wire!==undefined){assert(wire&&Object.keys(wire).length===1&&Number.isSafeInteger(wire.fixtureInitialSource),'Unknown fixture source token');
      assert(scope.tokens.has(wire.fixtureInitialSource),'Foreign/unissued fixture source token');args[index]=scope.tokens.get(wire.fixtureInitialSource);}
    }
-   const request=Promise.resolve(active.a.boot[operation](...args));backendTasks.add(request);
+   const {a}=active;
+   const request=(async()=>{
+    // The standalone panel omits App.vue, which owns the Ready subscription.
+    const stop=operation==='chooseBootMode'?await a.ports.startAppPowerWatch():undefined;
+    try{return await a.boot[operation](...args);}finally{stop?.();}
+   })();backendTasks.add(request);
    let outcome='rejected';
    try{const value=await request;outcome='resolved';
     if(operation==='loadBootModes'&&value.initialSource){const id=++initialSourceSequence;scope.tokens.set(id,value.initialSource);return {...structuredClone(value),initialSource:{fixtureInitialSource:id}};}
@@ -381,6 +394,16 @@ try{
       // Ordinary controller-page edit after a preset exists. It changes current
       // input only, and must never become mode 1's next-boot intent on editor open.
       await active.a.repository.updateSettings(s=>{s.input.outputTarget={...s.input.outputTarget,persona:'steamdeck',buttonMappingEnabled:true};s.input.revision++;if(legacyOriginOnly)s.gamepad.mouseMode='on';});
+      if(legacyOriginOnly){
+       const persisted=active.read(),input=persisted.extensions.bootModes.global.input;
+       assert.deepEqual([persisted.gamepad.mouseMode,persisted.gamepad.mouseBackend],['on','ymcc']);
+       entry.storedMouseBeforeOpen=[input.mouse,input.mousePolicy,input.mouseBackend];
+       entry.globalMouseBeforeSelection={mouseMode:'on',mouseBackend:'ymcc'};
+       // The global mouse preference belongs to gamepad, not the legacy scene.
+       for(const view of [entry.savedTemplatesBeforeLiveEdit,entry.templatesBeforeSelection]){
+        Object.assign(view.global.input,{mouse:'ymcc',mouseBackend:'ymcc',mousePolicy:'on'});
+       }
+      }
       entry.liveEditedPersona='steamdeck';
      }
      Object.assign(active.a.ports.settings,await active.a.repository.loadSettings());
@@ -397,7 +420,11 @@ try{
      const category=page.locator('[data-boot-category="input"]');await focus(page,category);await command(page,'confirm');
      assert.equal((await page.locator('[data-field="input.persona"] button').innerText()).trim(),'关闭虚拟手柄','mode 1 editor imported the running SteamDeck persona');
      const loadedTemplates=await page.evaluate(()=>{const global=structuredClone(window.__bootFileDocument.global);delete global.controller;return {global,scenes:window.__bootFileDocument.scenes};});assert.deepEqual(loadedTemplates,entry.savedTemplatesBeforeLiveEdit,'opening the editor imported live settings into a saved preset');
-     if(legacyOriginOnly)entry.unresolvedEditor=await inspectLegacyOrigin({page,focus,command,read:active.read});
+     if(legacyOriginOnly){
+      const stored=active.read().extensions.bootModes.global.input;
+      assert.deepEqual([stored.mouse,stored.mousePolicy,stored.mouseBackend],entry.storedMouseBeforeOpen,'Opening the editor rewrote the legacy mouse preset');
+      entry.unresolvedEditor=await inspectLegacyOrigin({page,focus,command,read:active.read});
+     }
      await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});entry.editorPreservedDefaultOff=true;
     }
     if(c.kind==='custom'||c.kind==='field-win5'&&c.custom||c.expectedAutoBackend){
@@ -472,6 +499,17 @@ try{
     }
     await next.boot.restoreSelectedBootMode();const restored=active.read();assert.equal(restored.extensions.bootModes.current,c.target);assert.equal(restored.input.outputTarget.persona,expected);if(c.kind!=='absent')assert.deepEqual(restored.future,{sentinel:'keep'});entry.restoredPersona=restored.input.outputTarget.persona;
     if(c.kind==='custom'){assert.deepEqual(restored.extensions.bootModes.futureMetadata,{provider:'fixture-peer',entries:[null,{keep:false}]},'startup restore discarded mode metadata');entry.opaqueMetadataPreserved=true;}
+    if(c.kind==='custom'){
+     const modes=restored.extensions.bootModes;
+     assert.equal(modes.global.audioOptimization.enabled,false);
+     if(c.target!=='global'){
+      assert.equal(modes.scenes[c.target].overrides.audioOptimization,undefined);
+      assert.equal(modes.scenes[c.target].rememberedOverrides.audioOptimization.enabled,true);
+     }
+     assert.equal(restored.extensions.bootModesStartupResult.modules.audioOptimization.state,'disabled');
+     assert(!next.ports.calls.some(row=>row.op==='ipc.fxsound.setEnabled'));
+     entry.fxSound={global:false,rememberedOn:c.target!=='global',startup:'disabled',requests:0};
+    }
     const sceneMousePreset=restored.extensions.bootModes.scenes[c.target]?.overrides.input?.desktopMousePreset;
     if(sceneMousePreset!==undefined){
      assert.equal(next.ports.state.mouse.desktopMousePreset,sceneMousePreset,'restored mode did not select the saved mouse template');
@@ -533,4 +571,5 @@ finally{
  }else if(report.storageWorkspace)report.storageWorkspaceCleanup='PROVIDER_OWNED';
  report.inputsUnchanged=[...pinned].every(([p,h])=>fs.existsSync(path.join(repo,p))&&hash(path.join(repo,p))===h);report.sourceHashes=Object.fromEntries(pinned);report.pass=report.pass&&report.inputsUnchanged;report.coverage={resolutions:[{width:1280,height:720},{width:1280,height:800}],modes:ids,configuredCasesPerResolution:cases.length,allSourceTargetTransitionsPerResolution:cases.filter(row=>row.kind==='transition').length,editorSaveRequired:false,physicalReboot:false,deviceEnumeration:false};report.expectedUiCases=[720,800].flatMap(height=>cases.map(c=>height+'-'+c.kind+'-'+c.source+'-to-'+c.target+(c.fault?'-'+c.fault:'')+(c.kind==='field-win5'&&c.custom?'-custom-'+c.custom:'')));report.notRunCases=report.expectedUiCases.filter(name=>!report.assertions.some(row=>row.name===name));report.counts={scenarios:report.assertions.length,passed:report.assertions.filter(x=>x.pass).length,failed:report.assertions.filter(x=>!x.pass).length,policyFailures:report.policyFailures.length,navigationFailures:report.navigationFailures.length,storageAndStartupPassed:report.assertions.filter(x=>x.storageAndStartupPass).length};report.timing.totalMs=performance.now()-started;writeBootFixtureFile(out,reportName,JSON.stringify(report,null,2));}
 console.log(JSON.stringify({pass:report.pass,counts:report.counts,totalMs:report.timing.totalMs,failures:report.assertions.filter(x=>!x.pass).map(x=>({name:x.name,error:x.error?.split('\n')[0]})),policyFailures:report.policyFailures,navigationFailures:report.navigationFailures},null,2));if(!report.pass)process.exitCode=1;
+}
 }

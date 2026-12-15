@@ -362,13 +362,14 @@ add('locked QAM only excludes one proven older same-card registration',async()=>
  }
 },'locked-foreground');
 add('locked game QAM cannot dispatch an expired gesture or restore its receiver',async()=>{
- for(const phase of ['queued','native-read','before-create','before-alias','alias-install','before-key','clock-backward','monotonic-expired','valid-boundary','valid-close','missing-edge','invalid-edge']){
+ for(const phase of ['queued','early-clock','native-read','before-create','before-alias','alias-install','before-key','clock-backward','monotonic-backward','monotonic-expired','valid-boundary','valid-close','missing-edge','invalid-edge']){
   const missing=['native-read','before-create'].includes(phase);
   const {f,created}=missing?missingReceiver():{f:identityFixture({healthy:phase==='before-key'}),created:[]};
   const ui=f.window.SteamUIStore,overview=f.window.appStore.m_mapApps.get(f.proof.appid);
   f.overlay.MainRunningAppID=f.proof.appid;f.overlay.MainRunningApp=overview;
   const issuedAt=f.now,edge={issuedAt,deadline:issuedAt+40};
   if(phase==='queued')f.advance(41);
+  if(phase==='early-clock')f.advance(-5,0);
   if(phase==='native-read')f.onRead=()=>f.advance(41);
   if(phase==='before-create'){
    const cache=f.window.overlayStore.m_mapBrowserInfo,values=cache.values.bind(cache);
@@ -388,6 +389,7 @@ add('locked game QAM cannot dispatch an expired gesture or restore its receiver'
    Object.defineProperty(f.overlay,'OnQuickAccessButtonPressed',{get(){if(++reads===3)f.advance(41);return button;}});
   }
   if(phase==='clock-backward')f.onRead=()=>f.advance(-1,0);
+  if(phase==='monotonic-backward')f.onRead=()=>f.advance(0,-1);
   if(phase==='monotonic-expired')f.onRead=()=>f.advance(0,41);
   if(phase==='valid-boundary')f.onRead=()=>f.advance(40);
   if(phase==='valid-close'){f.setOverlayMenu(2);f.onRead=()=>f.advance(39);}
@@ -397,8 +399,18 @@ add('locked game QAM cannot dispatch an expired gesture or restore its receiver'
   check('dispatch-deadline-'+phase,r.ok===valid&&f.keyCalls.length===Number(valid)&&created.length===0&&f.menu===0);
   if(valid)check('dispatch-valid-menu-'+phase,r.keyDelivered&&r.runtimeAccepted&&f.overlayMenu===(phase==='valid-close'?0:2));
   else check('dispatch-expired-no-mutation-'+phase,!r.mutated&&!r.keyDelivered&&f.states.length===0&&
-   !f.window.__ymccMenuGameAlias&&f.nativeReads===Number(!['queued','missing-edge','invalid-edge'].includes(phase))&&
+   !f.window.__ymccMenuGameAlias&&f.nativeReads===Number(!['queued','early-clock','missing-edge','invalid-edge'].includes(phase))&&
    r.reason===(['missing-edge','invalid-edge'].includes(phase)?'steam-qam-game-edge-invalid':'steam-qam-game-edge-expired'));
+  const timing=r.menuTarget?.gestureClock;
+  if(r.reason==='steam-qam-game-edge-expired'){
+   const cause=({'early-clock':'before-issue','clock-backward':'wall-regressed','monotonic-backward':'monotonic-regressed',
+    'monotonic-expired':'monotonic-expired'})[phase]??'wall-expired';
+   check('dispatch-clock-diagnostic-'+phase,timing?.cause===cause&&timing.budgetMs===40&&
+    timing.entryOffsetMs===(phase==='early-clock'?-5:phase==='queued'?41:0)&&
+    timing.wallOffsetMs===f.now-issuedAt&&
+    timing.elapsedMs===(phase==='queued'||phase==='early-clock'||phase==='clock-backward'?0:
+      phase==='monotonic-backward'?-1:phase==='monotonic-expired'?41:f.now-issuedAt));
+  }else check('dispatch-no-clock-diagnostic-'+phase,timing===undefined);
  }
 },'locked-foreground');
 add('locked QAM explicitly selects Steam main and never the stale active overlay',async()=>{
@@ -670,18 +682,21 @@ add('field exact shortcut controls keep one original receiver and no alias work'
  }
  for(const variant of ['ready','missing','role-conflict','stopped','alias-held','invalid-mode','wrong-host',
      'ambiguous-running','override','alias-published','store-replaced','expired','short-id',
-     'foreign-card-kept','same-card-other-host','same-host-other-card']){
-   const f=identityFixture({healthy:variant!=='short-id'}),w=f.overlay,ui=f.window.SteamUIStore,windows=ui.WindowStore;
+     'foreign-card-kept','same-card-other-host','same-host-other-card','native-ready','native-wrong-host','native-stopped']){
+   const native=variant.startsWith('native-');
+   const registration=native?{logical:1245620,full:'1245620',registered:'1245620',app:1245620}:undefined;
+   const f=identityFixture({healthy:variant!=='short-id',registration}),w=f.overlay,ui=f.window.SteamUIStore,windows=ui.WindowStore;
    const owner=f.window.appStore.m_mapApps.get(f.proof.appid);
+   if(native)owner.app_type=0;
    w.MainRunningApp=owner;w.MainRunningAppID=f.proof.appid|0;
    w.OnQuickAccessButtonPressed=f.originalQuickReceiver;
    let created=0;
    windows.OnOverlayBrowserCreated=()=>{++created;};
    if(variant==='missing')windows.GetInstanceForPID=()=>undefined;
    if(variant==='role-conflict')w.MainRunningApp={...owner};
-   if(variant==='stopped')owner.local_per_client_data.display_status=11;
+   if(variant==='stopped'||variant==='native-stopped')owner.local_per_client_data.display_status=11;
    if(variant==='alias-held')f.window.__ymccMenuGameAlias={};
-   if(variant==='wrong-host')++f.rows[0].unPID;
+   if(variant==='wrong-host'||variant==='native-wrong-host')++f.rows[0].unPID;
    if(variant==='ambiguous-running')ui.m_runningAppIDs.push(f.proof.appid|0);
    if(variant==='foreign-card-kept'||variant==='same-card-other-host'||variant==='same-host-other-card'){
      const row=f.rows[0],otherId=3109003312,otherGame=((BigInt(otherId)<<32n)|0x02000000n).toString();
@@ -696,7 +711,7 @@ add('field exact shortcut controls keep one original receiver and no alias work'
    if(lateAlias)f.onRead=()=>{f.window.__ymccMenuGameAlias=lateAlias;};
    const priorAlias=f.window.__ymccMenuGameAlias;
    const r=await strict(f,undefined,{menuGameExistingReceiverOnly:variant==='invalid-mode'?false:true});
-   const ready=variant==='ready'||variant==='foreign-card-kept';
+   const ready=variant==='ready'||variant==='foreign-card-kept'||variant==='native-ready';
    const rejection={'same-card-other-host':'steam-menu-game-registration-ambiguous','same-host-other-card':'steam-menu-game-registration-host-conflict'}[variant];
    check('existing-only-button-'+variant,ready?r.ok&&r.keyDelivered&&r.runtimeAccepted&&r.menu===2&&
      r.menuTarget.routing.identity==='existing-exact-host-confirmed':!r.ok&&!r.keyDelivered&&!r.mutated&&(!rejection||r.reason===rejection));
@@ -733,6 +748,320 @@ add('field exact shortcut controls keep one original receiver and no alias work'
    check('existing-only-unpublished-status-no-mutation-'+variant,created===0&&f.keyCalls.length===Number(ready)&&
      (!ready||f.keyCalls[0][0]==='overlay')&&f.menu===0&&f.states.length===0&&!f.window.__ymccMenuGameAlias);
  }
+},'locked-foreground');
+add('native launcher game reuses the same exact overlay across repeated foreground QAM edges',async()=>{
+ const app=1086940,full=String(app);
+ const f=identityFixture({healthy:true,registration:{logical:app,full,registered:full,app}});
+ const ui=f.window.SteamUIStore,owner=f.window.appStore.m_mapApps.get(app);
+ owner.app_type=0;
+ const w=f.overlay;
+ w.MainRunningApp=owner;w.MainRunningAppID=app;
+ w.OnQuickAccessButtonPressed=f.originalQuickReceiver;
+ let created=0;
+ ui.WindowStore.OnOverlayBrowserCreated=()=>{++created;};
+ Object.freeze(ui.m_runningAppIDs);
+ Object.freeze(owner.local_per_client_data);
+ Object.freeze(owner);
+ for(const [i,state] of [2,0,2].entries()){
+   f.advance(1000);
+   const r=await strict(f,undefined,{menuGameExistingReceiverOnly:true});
+   check('native-launcher-existing-edge-'+i,r.ok&&r.keyDelivered&&r.runtimeAccepted&&r.menu===state&&
+     r.menuTarget.routing.identity==='existing-exact-host-confirmed'&&f.nativeReads===i+1&&
+     f.keyCalls.length===i+1&&f.keyCalls.at(-1)[0]==='overlay');
+ }
+ check('native-launcher-no-card-repair',!created&&!f.states.length&&!f.window.__ymccMenuGameAlias&&
+   f.window.appStore.m_mapApps.get(app)===owner&&ui.m_runningAppIDs.length===1&&ui.m_runningAppIDs[0]===app);
+},'locked-foreground');
+add('native launcher QAM resumes after a temporary receiver gap without replay',async()=>{
+ const app=1086940,full=String(app);
+ const f=identityFixture({healthy:true,registration:{logical:app,full,registered:full,app}});
+ const ui=f.window.SteamUIStore,owner=f.window.appStore.m_mapApps.get(app),windows=ui.WindowStore;
+ owner.app_type=0;
+ f.overlay.MainRunningApp=owner;f.overlay.MainRunningAppID=app;
+ f.overlay.OnQuickAccessButtonPressed=f.originalQuickReceiver;
+ const lookup=windows.GetInstanceForPID;
+ let missing=false,created=0;
+ windows.GetInstanceForPID=function(pid){return missing&&pid===f.proof.hostPid?null:lookup.call(this,pid);};
+ windows.OnOverlayBrowserCreated=()=>{++created;};
+ const press=()=>{f.advance(1000);return strict(f,undefined,{menuGameExistingReceiverOnly:true});};
+ const opened=await press(),closed=await press();
+ check('native-launcher-gap-before',opened.ok&&opened.menu===2&&closed.ok&&closed.menu===0&&f.keyCalls.length===2);
+ missing=true;
+ const lost=await press();
+ check('native-launcher-gap-denied',!lost.ok&&!lost.keyDelivered&&!lost.mutated&&f.keyCalls.length===2);
+ missing=false;
+ f.advance(5000);
+ check('native-launcher-gap-no-replay',f.keyCalls.length===2);
+ const restored=await press();
+ check('native-launcher-gap-restored',restored.ok&&restored.keyDelivered&&restored.menu===2&&
+   f.keyCalls.length===3&&f.keyCalls.every(call=>call[0]==='overlay')&&f.nativeReads===4&&
+   !created&&!f.states.length&&!f.window.__ymccMenuGameAlias);
+},'locked-foreground');
+add('inspection reads the current card after browser projection',async()=>{
+ for(const active of [true,false]){
+  const f=identityFixture({healthy:true}),app=f.proof.appid;
+  const apps=f.window.appStore.m_mapApps,card=apps.get(app),row=f.rows[0];
+  card.local_per_client_data.display_status=active?11:4;
+  let reads=0;
+  f.rows=[{...row,get nBrowserID(){
+   ++reads;
+   apps.set(app,{...card,local_per_client_data:{display_status:active?4:11}});
+   return row.nBrowserID;
+  }}];
+  const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+    menuReadEndMs:f.now+150,menuReadBudgetMs:150,menuGamePublicationHint:{appid:app,gameid64:f.proof.gameid64}});
+  check('inspect-card-after-browser-'+(active?'running':'stopped'),result.ok&&!result.mutated&&
+    result.menuGamePublication?.displayStatus===(active?4:11)&&result.menuGamePublication.pending===!active&&
+    reads===1&&f.nativeReads===1&&!f.keyCalls.length);
+ }
+},'locked-foreground');
+add('shortcut publication uses one browser snapshot even for a shared host',async()=>{
+ for(const shared of [false,true]){
+  const f=identityFixture(),row=f.rows[0],app=f.proof.appid;
+  f.window.appStore.m_mapApps.get(app).gameid=row.gameID;
+  const counts=[];
+  const snapshot=value=>{
+   const observed={};
+   for(const [key,field] of Object.entries(value)){
+    const index=counts.push(0)-1;
+    Object.defineProperty(observed,key,{get(){++counts[index];return field;}});
+   }
+   return observed;
+  };
+  f.rows=[snapshot(row)];
+  if(shared)f.rows.push(snapshot({...row,nBrowserID:902,eBrowserType:1}));
+  const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+    menuGamePublicationHint:{appid:app,gameid64:f.proof.gameid64}});
+  check('inspect-shortcut-snapshot-'+(shared?'shared':'unique'),result.ok&&!result.mutated&&
+    result.menuGameBrowsers.length===f.rows.length&&counts.length===6*f.rows.length&&counts.every(n=>n===1)&&
+    (shared?result.menuGamePublication===undefined:result.menuGamePublication?.overviewState==='partial'&&result.menuGamePublication.pending)&&
+    f.nativeReads===1&&!f.keyCalls.length);
+ }
+},'locked-foreground');
+add('expired inspection skips Steam account and window reads',async()=>{
+ const f=identityFixture({healthy:true});
+ let accounts=0,locks=0;
+ f.window.settingsStore.m_CMInterface.steamid.GetAccountID=()=>{++accounts;return 42;};
+ f.window.SteamUIStore.GetShowingLockScreen=()=>{++locks;return false;};
+ const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+   menuReadEndMs:f.now,menuReadBudgetMs:25});
+ check('inspect-expired-before-account',result.reason==='live-timeout'&&!result.ok&&!result.mutated&&
+   !accounts&&!locks&&!f.nativeReads&&!f.keyCalls.length&&!f.window.__ymccSteamLiveBusy);
+},'locked-foreground');
+add('inspection drops publication from replaced Steam stores without a second browser read',async()=>{
+ for(const edge of ['ui','apps','map','running','unavailable','filled','oversize','stable','copy','other','in-place','final-lock','final-account']){
+  const f=identityFixture({healthy:true}),app=f.proof.appid;
+  const ui=f.window.SteamUIStore,store=f.window.appStore,card=store.m_mapApps.get(app);
+  if(edge==='filled')ui.m_runningAppIDs=[];
+  if(edge==='copy'||edge==='other'||edge==='in-place')ui.m_runningAppIDs=[app];
+  let reads=0;
+  Object.defineProperty(card.local_per_client_data,'display_status',{get(){
+   ++reads;
+   if(edge==='ui')f.window.SteamUIStore={...ui,m_runningAppIDs:[]};
+   if(edge==='apps')f.window.appStore={...store,m_mapApps:new Map()};
+   if(edge==='map')store.m_mapApps=new Map();
+   if(edge==='running')ui.m_runningAppIDs=[];
+   if(edge==='copy'||edge==='other')ui.m_runningAppIDs=[edge==='copy'?app:730];
+   if(edge==='in-place')ui.m_runningAppIDs[0]=730;
+   if(edge==='final-lock')ui.GetShowingLockScreen=()=>{ui.m_runningAppIDs=[];return false;};
+   if(edge==='final-account'){
+    const steamid=f.window.settingsStore.m_CMInterface.steamid,account=steamid.GetAccountID();
+    steamid.GetAccountID=()=>{store.m_mapApps=new Map();return account;};
+   }
+   if(edge==='filled'){ui.m_runningAppIDs.push(730);return null;}
+   if(edge==='oversize')ui.m_runningAppIDs.length=33;
+   if(edge==='unavailable')Object.defineProperty(store,'m_mapApps',{get(){throw Error('retired store');}});
+   return 4;
+  }});
+  const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+   menuReadEndMs:f.now+150,menuReadBudgetMs:150,menuGamePublicationHint:{appid:app,gameid64:f.proof.gameid64}});
+  check('inspect-publication-owner-'+edge,result.ok&&!result.mutated&&reads===1&&f.nativeReads===1&&
+    result.menuGameBrowsers?.length===1&&!f.keyCalls.length&&!f.window.__ymccSteamLiveBusy&&
+    (edge==='stable'||edge==='copy'?result.menuGamePublication?.displayStatus===4&&
+      result.menuGamePublication.runningListed===true:result.menuGamePublication===undefined));
+ }
+},'locked-foreground');
+add('shortcut inspection rejects retired cards in the same map',async()=>{
+ for(const signed of [false,true])for(const edge of ['stable','replace','conflict','removed']){
+  const f=identityFixture({healthy:true}),appid=f.proof.appid,map=f.window.appStore.m_mapApps;
+  const key=signed?appid|0:appid,alternate=signed?appid:appid|0,card=map.get(appid);
+  map.clear();map.set(key,card);
+  let reads=0;
+  Object.defineProperty(card.local_per_client_data,'display_status',{get(){
+   ++reads;
+   if(edge==='removed')map.delete(key);
+   if(edge==='replace'||edge==='conflict')map.set(edge==='replace'?key:alternate,
+    {...card,local_per_client_data:{display_status:11}});
+   return 4;
+  }});
+  const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+   menuReadEndMs:f.now+150,menuReadBudgetMs:150,menuGamePublicationHint:{appid,gameid64:f.proof.gameid64}});
+  check('inspect-shortcut-owner-'+(signed?'signed-':'unsigned-')+edge,
+   result.ok&&!result.mutated&&reads===1&&f.nativeReads===1&&result.menuGameBrowsers?.length===1&&
+   !f.keyCalls.length&&!f.states.length&&!f.window.__ymccSteamLiveBusy&&
+   (edge==='stable'?result.menuGamePublication?.displayStatus===4:result.menuGamePublication===undefined));
+ }
+},'locked-foreground');
+add('expired shortcut inspection skips publication revalidation',async()=>{
+ for(const edge of ['status','lock']){
+  const f=identityFixture({healthy:true}),appid=f.proof.appid,map=f.window.appStore.m_mapApps;
+  const card=map.get(appid),lookup=map.get;
+  let lateReads=0,expired=false;
+  const expire=()=>{expired=true;f.advance(0,150);};
+  map.get=function(id){if(expired)++lateReads;return lookup.call(this,id);};
+  Object.defineProperty(card.local_per_client_data,'display_status',{get(){
+   if(edge==='status')expire();
+   else f.window.SteamUIStore.GetShowingLockScreen=()=>{expire();return false;};
+   return 4;
+  }});
+  const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+   menuReadEndMs:f.now+150,menuReadBudgetMs:150,menuGamePublicationHint:{appid,gameid64:f.proof.gameid64}});
+  check('inspect-shortcut-expired-'+edge,expired&&lateReads===0&&result.reason==='live-timeout'&&
+    !result.ok&&!result.mutated&&!result.menuGameBrowsers&&!result.menuGamePublication&&
+    f.nativeReads===1&&!f.keyCalls.length&&!f.window.__ymccSteamLiveBusy);
+ }
+},'locked-foreground');
+add('inspection discards browser rows after account or lock changes',async()=>{
+ for(const edge of ['account','lock']){
+  const f=identityFixture({healthy:true});
+  f.onRead=()=>{
+   if(edge==='account')f.window.settingsStore.m_CMInterface.steamid.GetAccountID=()=>43;
+   else f.window.SteamUIStore.GetShowingLockScreen=()=>true;
+  };
+  const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+    menuReadEndMs:f.now+150,menuReadBudgetMs:150});
+  check('inspect-revoked-'+edge,!result.ok&&result.reason==='steam-menu-game-read-unavailable'&&
+    !result.menuGameBrowsers&&!result.observedAccount&&!result.mutated&&f.nativeReads===1&&
+    !f.window.__ymccSteamLiveBusy&&!f.keyCalls.length);
+ }
+},'locked-foreground');
+add('native launcher QAM follows a rebuilt browser only after fresh proof',async()=>{
+ const app=1086940,full=String(app);
+ const f=identityFixture({healthy:true,registration:{logical:app,full,registered:full,app}});
+ const owner=f.window.appStore.m_mapApps.get(app),old=f.overlay,receivers=[];
+ owner.app_type=0;
+ old.MainRunningApp=owner;old.MainRunningAppID=app;
+ old.OnQuickAccessButtonPressed=function(){
+   receivers.push(this);
+   return f.originalQuickReceiver.call(this);
+ };
+ const press=()=>{f.advance(1000);return strict(f,undefined,{menuGameExistingReceiverOnly:true});};
+ const first=await press();
+ check('native-launcher-rebuild-before',first.ok&&first.menu===2&&receivers.length===1&&receivers[0]===old);
+ f.setOverlayMenu(0);
+ const read=f.client.Overlay.GetOverlayBrowserInfo;
+ const staleRows=f.rows.map(row=>({...row}));
+ for(const step of ['card','row','valid']){
+   const apps=f.window.appStore.m_mapApps,lookup=apps.get;
+   let cardReads=0,rowReads=0;
+   apps.get=function(id){
+     ++cardReads;
+     if(step==='card')f.advance(0,50);
+     return lookup.call(this,id);
+   };
+   f.client.Overlay.GetOverlayBrowserInfo=async()=>[{
+     ...staleRows[0],get nBrowserID(){++rowReads;f.advance(step==='row'?50:0,step==='valid'?49:0);return 900;}
+   }];
+   const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+     menuReadEndMs:f.now+50,menuReadBudgetMs:50,menuGamePublicationHint:{appid:app,gameid64:full}});
+   apps.get=lookup;
+   check('native-launcher-inspect-final-'+step,cardReads===(step==='row'?0:1)&&rowReads===1&&!result.mutated&&
+     (step==='valid'?result.ok&&result.menuGameBrowsers?.[0]?.browserId===900&&result.menuGamePublication?.displayStatus===4:
+       !result.ok&&result.reason==='live-timeout'&&!result.menuGameBrowsers&&!result.menuGamePublication)&&
+     !f.window.__ymccSteamLiveBusy&&receivers.length===1);
+ }
+ const inspectWaits=[];
+ f.window.fixtureTimeout=(cb,ms)=>{inspectWaits.push(ms);return setTimeout(cb,Math.min(10,ms));};
+ f.client.Overlay.GetOverlayBrowserInfo=()=>{f.advance(20);return new Promise(()=>{});};
+ const inspect=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,menuReadEndMs:f.now+50});
+ const beforeEntry=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,
+   menuReadEndMs:f.now+5050,menuReadBudgetMs:50});
+ const ordinary=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true});
+ delete f.window.fixtureTimeout;
+ check('native-launcher-inspect-entry-clock',inspectWaits[1]===30&&beforeEntry.reason==='live-timeout'&&
+   !beforeEntry.mutated&&!beforeEntry.menuGameBrowsers);
+ check('native-launcher-inspect-budget',inspectWaits.length===3&&inspectWaits[0]===30&&inspectWaits[2]===4000&&
+   inspect.reason==='live-timeout'&&ordinary.reason==='live-timeout'&&!inspect.mutated&&!ordinary.mutated&&
+   !f.window.__ymccSteamLiveBusy&&receivers.length===1);
+ for(const edge of ['regressed','elapsed','partial']){
+   const waits=[];
+   f.window.fixtureTimeout=(cb,ms)=>{waits.push(ms);return setTimeout(cb,Math.min(ms,10));};
+   f.client.Overlay.GetOverlayBrowserInfo=()=>{
+     f.advance(edge==='regressed'?-5000:0,edge==='elapsed'?51:20);
+     return edge==='partial'?new Promise(()=>{}):Promise.resolve(staleRows);
+   };
+   const result=await f.fn({operation:'menu.inspect',menu:'quick-access',menuGameRead:true,menuReadEndMs:f.now+50});
+   delete f.window.fixtureTimeout;
+   check('native-launcher-inspect-'+edge,result.reason==='live-timeout'&&!result.mutated&&
+     (edge==='partial'?waits.length===1&&waits[0]===30:waits.length===0)&&
+     !result.menuGameBrowsers&&!f.window.__ymccSteamLiveBusy&&receivers.length===1);
+ }
+ for(const clock of ['wall','monotonic']){
+   const waits=[];
+   f.window.fixtureTimeout=(cb,ms)=>{waits.push(ms);return setTimeout(()=>{f.advance(ms);cb();},ms);};
+   f.client.Overlay.GetOverlayBrowserInfo=()=>{
+     f.advance(clock==='wall'?30:0,clock==='monotonic'?30:0);
+     return new Promise(()=>{});
+   };
+   const expired=await strict(f,{issuedAt:f.now-2960,deadline:f.now+40},{menuGameExistingReceiverOnly:true});
+   delete f.window.fixtureTimeout;
+   const timing=expired.menuTarget?.gestureClock;
+   check('native-launcher-rebuild-clock-'+clock,waits.length===1&&waits[0]===11&&
+     expired.reason==='steam-qam-game-edge-expired'&&timing?.cause===clock+'-expired'&&
+     timing.elapsedMs===(clock==='wall'?11:41)&&timing.wallOffsetMs===(clock==='wall'?3001:2971)&&
+     !expired.keyDelivered&&!expired.mutated&&receivers.length===1&&!f.window.__ymccSteamLiveBusy);
+ }
+ const slowDelays=[];
+ f.window.fixtureTimeout=(cb,ms)=>{slowDelays.push(ms);return setTimeout(()=>{f.advance(ms);cb();},ms);};
+ f.client.Overlay.GetOverlayBrowserInfo=()=>{f.advance(30);return new Promise(()=>{});};
+ const slow=await strict(f,{issuedAt:f.now-2960,deadline:f.now+40},{menuGameExistingReceiverOnly:true});
+ delete f.window.fixtureTimeout;
+ check('native-launcher-rebuild-sync-cost',slowDelays.length===1&&slowDelays[0]===11&&
+   slow.reason==='steam-qam-game-edge-expired'&&slow.menuTarget?.gestureClock?.elapsedMs===41&&
+   !slow.keyDelivered&&!slow.mutated&&receivers.length===1);
+ f.window.fixtureTimeout=(cb,ms)=>{slowDelays.push(ms);return setTimeout(cb,ms);};
+ f.client.Overlay.GetOverlayBrowserInfo=()=>{f.advance(45);return new Promise(()=>{});};
+ const over=await strict(f,{issuedAt:f.now-2960,deadline:f.now+40},{menuGameExistingReceiverOnly:true});
+ delete f.window.fixtureTimeout;
+ check('native-launcher-rebuild-sync-expired',slowDelays.length===1&&over.reason==='steam-qam-game-edge-expired'&&
+   over.menuTarget?.gestureClock?.elapsedMs===45&&!over.keyDelivered&&!over.mutated&&receivers.length===1);
+ f.client.Overlay.GetOverlayBrowserInfo=async()=>{throw Object.assign(new Error('timeout'),{reason:'live-timeout'});};
+ const early=await press();
+ check('native-launcher-rebuild-transport-timeout',early.reason==='live-timeout'&&!early.menuTarget?.gestureClock&&
+   !early.ok&&!early.keyDelivered&&!early.mutated&&receivers.length===1);
+ let finishRead;
+ f.client.Overlay.GetOverlayBrowserInfo=()=>new Promise(resolve=>{finishRead=()=>resolve(staleRows);});
+ const delays=[];
+ const started=performance.now();
+ f.window.fixtureTimeout=(cb,ms)=>{delays.push(ms);return setTimeout(()=>{f.advance(ms);cb();},ms);};
+ const interrupted=strict(f,{issuedAt:f.now-2960,deadline:f.now+40},{menuGameExistingReceiverOnly:true});
+ await Promise.resolve();
+ check('native-launcher-rebuild-read-pending',typeof finishRead==='function'&&receivers.length===1);
+ delete f.window.fixtureTimeout;
+ const busy=await strict(f,undefined,{menuGameExistingReceiverOnly:true});
+ check('native-launcher-rebuild-busy',busy.reason==='live-busy'&&!busy.keyDelivered&&receivers.length===1);
+ const late=await interrupted;
+ const elapsed=performance.now()-started;
+ check('native-launcher-rebuild-expired',delays.length===1&&delays[0]===41&&elapsed>=35&&
+   late.reason==='steam-qam-game-edge-expired'&&late.menuTarget?.gestureClock?.cause==='wall-expired'&&
+   late.menuTarget.gestureClock.elapsedMs===41&&!late.ok&&!late.keyDelivered&&!late.mutated);
+ f.client.Overlay.GetOverlayBrowserInfo=read;
+ const info={...old.params.browserInfo,m_nBrowserID:902};
+ const fresh=Object.create(Object.getPrototypeOf(old),Object.getOwnPropertyDescriptors(old));
+ fresh.params={...old.params,browserInfo:info};
+ f.overlay=fresh;
+ f.rows=[{...f.rows[0],nBrowserID:902}];
+ f.window.overlayStore.m_mapBrowserInfo.set('host',info);
+ const stale=await press();
+ check('native-launcher-rebuild-stale',!stale.ok&&!stale.keyDelivered&&!stale.mutated&&receivers.length===1);
+ f.proof={...f.proof,browserId:902};
+ const restored=await press();
+ check('native-launcher-rebuild-current',restored.ok&&restored.keyDelivered&&restored.menu===2&&
+   receivers.length===2&&receivers[1]===fresh&&f.keyCalls.length===2&&!f.states.length&&!f.window.__ymccMenuGameAlias);
+ finishRead();
+ await Promise.resolve();
+ check('native-launcher-rebuild-late',!late.ok&&!late.keyDelivered&&!late.mutated&&f.overlayMenu===2&&
+   receivers.length===2&&f.keyCalls.length===2&&!f.states.length&&!f.window.__ymccMenuGameAlias);
 },'locked-foreground');
 add('launcher-only field has no game receiver or main-window fallback',async()=>{
  const p=exactShortcutField.launcherOnly;
@@ -1552,6 +1881,68 @@ add('first foreground read identifies a pending publication without authorizing 
  }
 },'locked-foreground');
 add('same exact game overview republished at button handoff keeps the original overlay only',async()=>{
+ for(const kind of ['ready','row-replaced','still-stopped','no-list','foreign-app','duplicate','wrong-host',
+  'receiver-row','receiver-map','receiver-stopped','receiver-foreign','receiver-detached','receiver-store',
+  'receiver-list','receiver-expired','receiver-alias-conflict','receiver-account',
+  'expired','late-expiry','changed-account','lookup-replaced','missing','stopped-again','list-lost',
+  'list-replaced','list-edited','account-replaced','main-window','receiver-replaced','lock-screen','wrong-id','mismatched-owner']){
+  const f=identityFixture({healthy:true}),{appid,hostPid}=f.proof,ui=f.window.SteamUIStore;
+  const windows=ui.WindowStore,lookup=windows.GetInstanceForPID,map=f.window.appStore.m_mapApps;
+  const original=map.get(appid);
+  original.local_per_client_data.display_status=11;
+  ui.m_runningAppIDs=[];
+  f.overlay.MainRunningAppID=appid;f.overlay.MainRunningApp=original;
+  let lookups=0,creations=0;
+  windows.OnOverlayBrowserCreated=()=>{++creations;};
+  windows.GetInstanceForPID=function(pid){
+   if(pid!==hostPid)return lookup.call(this,pid);
+   if(++lookups===1){
+    const card=kind==='row-replaced'?{...original,local_per_client_data:{}}:original;
+    card.local_per_client_data.display_status=kind==='still-stopped'?11:4;
+    map.set(appid,card);f.overlay.MainRunningApp=card;
+    ui.m_runningAppIDs=kind==='no-list'?[]:kind==='foreign-app'?[730]:kind==='duplicate'?[appid,appid|0]:[appid];
+    if(kind==='expired')f.advance(3001);
+    if(kind==='changed-account')f.window.settingsStore.m_CMInterface.steamid={GetAccountID:()=>42};
+    if(kind==='lookup-replaced')windows.GetInstanceForPID=lookup;
+    return undefined;
+   }
+   if(kind==='late-expiry')f.advance(3001);
+   if(kind==='missing')return undefined;
+   if(lookups===2&&kind.startsWith('receiver-')&&kind!=='receiver-replaced'){
+    const next={...original,local_per_client_data:{display_status:kind==='receiver-stopped'?11:4}};
+    if(kind==='receiver-foreign')next.gameid='730';
+    const newer=new Map([[appid,next]]);
+    if(kind==='receiver-store')f.window.appStore={m_mapApps:newer};
+    else if(kind==='receiver-map')f.window.appStore.m_mapApps=newer;
+    else map.set(appid,next);
+    if(kind==='receiver-alias-conflict')map.set(appid|0,{...next,gameid:'730'});
+    if(kind==='receiver-list')ui.m_runningAppIDs=[appid];
+    if(kind==='receiver-account')f.window.settingsStore.m_CMInterface.steamid={GetAccountID:()=>42};
+    if(kind==='receiver-expired')f.advance(3001);
+    if(kind!=='receiver-detached')f.overlay.MainRunningApp=next;
+   }
+   if(kind==='wrong-host')f.overlay.params.browserInfo.m_unPID++;
+   if(kind==='stopped-again')original.local_per_client_data.display_status=11;
+   if(kind==='list-lost')ui.m_runningAppIDs=[];
+   if(kind==='list-replaced')ui.m_runningAppIDs=[appid];
+   if(kind==='list-edited')ui.m_runningAppIDs.push(730);
+   if(kind==='account-replaced')f.window.settingsStore.m_CMInterface.steamid={GetAccountID:()=>42};
+   if(kind==='main-window')windows.GamepadUIMainWindowInstance=f.overlay;
+   if(kind==='receiver-replaced'&&lookups>2)return {...f.overlay};
+   if(kind==='lock-screen')ui.GetShowingLockScreen=()=>true;
+   if(kind==='wrong-id')original.gameid='730';
+   if(kind==='mismatched-owner')f.overlay.MainRunningApp={...original};
+   return lookup.call(this,pid);
+  };
+  const r=await strict(f),accepted=['ready','row-replaced','receiver-row','receiver-map'].includes(kind);
+  check('late-registered-receiver-after-running-'+kind,r.ok===accepted&&f.nativeReads===1&&
+   !creations&&f.menu===0&&f.overlayMenu===2*Number(accepted)&&f.keyCalls.length===Number(accepted)&&
+   (accepted?r.keyDelivered&&r.runtimeAccepted&&r.menuTarget.routing.receiverPublication==='same-registered-receiver-confirmed'&&
+    !r.menuTarget.routing.overlayRepair:!r.mutated&&!r.keyDelivered&&!f.states.length));
+  if(kind==='missing')check('missing-receiver-stops-after-one-recheck',lookups===2);
+  if(['still-stopped','no-list','foreign-app','duplicate','expired','changed-account','lookup-replaced'].includes(kind))
+   check('no-recheck-without-current-running-'+kind,lookups===1);
+ }
  for(const kind of ['ready','null-ready','still-missing','empty','other-app','malformed','duplicate','accessor','other-account',
   'lookup-changed','no-window','different-host','expired','running-replaced','known-empty','known-other','known-malformed',
   'map-first-ready','map-first-list-still-missing','map-first-wrong-store','map-first-lock-screen',
@@ -3300,6 +3691,46 @@ add('unregistered held QAM popup invokes its original tree activation once',asyn
   const replay=await f.fn({operation:'menu.qam.observe',menu:'quick-access',menuGame:f.proof,menuGamePopupActivation:a.ticket});
   check('popup-native-event-timing-no-replay-'+kind,replay.menuPopupActivation?.callbackSubmitted===false&&
    replay.menuPopupActivation?.activationBeforeCallback===undefined&&f.keyCalls.length===1&&f.popupActivation.calls.length===1);
+ }
+ // A short registration can be visible while the desktop cache is still
+ // selected. Only the existing popup continuation may move this write.
+ for(const kind of ['open','healthy','no-popup','client-ui','foreign-app','expired','closed','window','cache','api','during-focus','uncertain']){
+  const f=popupActivation({nativeFocusData:true,model:{throwSupplement:kind==='uncertain'},
+   afterKey:kind==='no-popup'?g=>g.nav.m_LastActiveFocusNavTree.m_ID='not-QAM':undefined,
+   nativeFocusMutation:kind==='during-focus'?g=>g.composition.overview.shortcut_override_appid=730:undefined});
+  Object.assign(f.window.FocusedAppWindowStore,{m_unFocusedAppID:kind==='healthy'?f.proof.appid:413080,
+   m_nFocusedWindowID:0,GetFocusedOverlayAppID:()=>0,GetFocusedOverlayPID:()=>0});
+  f.ui.m_mainInstanceUIMode=4;
+  const r=await f.fn({operation:'menu.button',menu:'quick-access',qamRoute:'game',menuGame:f.proof,
+   qamEdge:{issuedAt:f.now,deadline:f.now+3000}}),a=r.menuTarget.windowFocus?.menuTreeActivation;
+  const observe=()=>f.fn({operation:'menu.qam.observe',menu:'quick-access',menuGame:f.proof,menuGamePopupActivation:a.ticket});
+  if(kind==='no-popup'){
+   check('desktop-no-ticket-keeps-write',r.ok&&r.keyDelivered&&r.runtimeAccepted&&a?.status!=='pending-browser-task'&&
+    f.keyCalls.length===1&&extra(f).length===1&&r.menuTarget.composition.nativeRequestSubmitted);
+   continue;
+  }
+  check('desktop-ticket-'+kind,r.ok&&r.keyDelivered&&r.runtimeAccepted&&a?.status==='pending-browser-task');
+  check('desktop-order-'+kind,extra(f).length===Number(kind==='healthy'));
+  f.advance(kind==='expired'?3010:75);
+  if(kind==='client-ui'||kind==='foreign-app')f.window.FocusedAppWindowStore.m_unFocusedAppID=kind==='client-ui'?769:730;
+  if(kind==='closed')f.setOverlayMenu(0);
+  if(kind==='window')f.windows.m_mapAppWindows.get(f.proof.appid).focusedWindowID++;
+  if(kind==='cache')f.ensureQueueObject[0]=730;
+  let foreign=0;
+  if(kind==='api')f.composition.api.SetComposition=()=>++foreign;
+  const next=await observe(),leaf=next.menuPopupActivation;
+  const count=Number(['open','healthy','uncertain'].includes(kind));
+  check('desktop-write-count-'+kind,extra(f).length===count&&foreign===0&&f.keyCalls.length===1);
+  if(kind==='open'||kind==='uncertain'){
+   const write=extra(f)[0];
+   check('desktop-same-tuple-'+kind,leaf.callbackSubmitted&&write.self===f.composition.api&&write.mode===2&&
+    write.windowID===0xabc&&JSON.stringify(write.queue)===JSON.stringify([f.proof.appid,769])&&
+    leaf.compositionHandoff===(kind==='open'?'submitted':'uncertain')&&f.popupActivation.calls.length===1);
+   check('desktop-no-input-claim-'+kind,!leaf.physicalInputProven&&!leaf.inputCapabilityGranted&&
+    Object.keys(leaf).length<=16&&Buffer.byteLength(JSON.stringify(leaf))<=4096);
+  }
+  const replay=await observe();
+  check('desktop-once-'+kind,!replay.menuPopupActivation.callbackSubmitted&&extra(f).length===count&&f.keyCalls.length===1);
  }
  const replaced=popupActivation({nativeFollowup:false}),old=await replaced.send(),oldTicket=old.menuTarget.windowFocus.menuTreeActivation?.ticket;
  await replaced.send();const cancelled=await replaced.fn({operation:'menu.qam.observe',menu:'quick-access',menuGame:replaced.proof,menuGamePopupActivation:oldTicket});

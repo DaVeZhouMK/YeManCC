@@ -3,6 +3,7 @@
 #include "log_snapshot_state.h"
 #include "mouse_mode_foreground_rules.h"
 #include "mouse_mode_application_rules.h"
+#include "external_controller_priority_policy.h"
 #include "sleep_power_state.h"
 #include "sleep_power_state.h"
 #include <iostream>
@@ -43,6 +44,7 @@ static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSafety
 static std::atomic<std::uint64_t> g_nativeDesktopMouseVisibilityEpoch{0},g_desktopMouseBootProfileEpoch{0};
 static bool desktopMouseYmccPresentation(){return false;}
 static std::atomic<bool> g_desktopMouseBackendSelected{false};
+static std::atomic<bool> g_desktopMouseFeeding{false};
 static bool applicationPowerReady=true,applicationPhysicalDeck=false;
 static std::string mouseModeSelectedBackend(){return "joyxoff";}
 static bool desktopMousePhysicalDeck(){return applicationPhysicalDeck;}
@@ -53,16 +55,24 @@ static bool desktopMouseFocusCurrent(const ymcc::mousePolicy::Context& c){
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return applicationPowerReady;}
 static bool applicationIsolationSupported=false;
 static bool nativeDesktopMouseSupported(){return applicationIsolationSupported;}
+static bool applicationExternalPriorityOwnsInput=false;
+static std::atomic<std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan>> g_externalPriorityDesktopMouseLoan;
+static unsigned applicationMouseCandidateReads=0;
+static bool externalPriorityOwnsNativeInput(){return applicationExternalPriorityOwnsInput;}
 struct NativeDesktopMouseRequest { std::atomic<int> input{0}; };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
-static int nativeDesktopMouseState(){const auto r=g_nativeDesktopMouseRequest.load();return r?r->input.load():0;}
+static int nativeDesktopMouseState(){const auto r=g_nativeDesktopMouseRequest.load();return r?r->input.load():applicationIsolationSupported?1:0;}
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return false;}
 static auto nativeDesktopMouseStartCandidate(const std::shared_ptr<const NativeDesktopMouseRequest>&,std::uint64_t){
+ ++applicationMouseCandidateReads;
  struct Candidate{std::uint64_t ticket;};return std::shared_ptr<const Candidate>{};
 }
 static auto nativeDesktopMouseCandidate(std::uint64_t power){return nativeDesktopMouseStartCandidate({},power);}
 static std::string inputHostConfiguredPersona(){return "disabled";}
-static struct {auto state(std::uint64_t,std::uint64_t,std::uint64_t*)const{return ymcc::desktopMouse::DeckState::Unknown;}} g_desktopMouseDeckProof;
+static struct {
+ ymcc::desktopMouse::DeckState result=ymcc::desktopMouse::DeckState::Unknown;
+ auto state(std::uint64_t,std::uint64_t,std::uint64_t*)const{return result;}
+} g_desktopMouseDeckProof;
 static std::uint64_t desktopMouseDeckPower(const ymcc::sleeppower::SharedPowerV1& p){return p.generation;}
 static void desktopMouseRefreshDeckProof(const ymcc::sleeppower::SharedPowerV1&){}
 // The fixture models the cached identity without calling the OS observer.
@@ -351,7 +361,42 @@ static void semiStaticOffCases(){
  need(until([&]{return cached.state().value("scene",std::string{})=="blacklist"&&!backendLive.load();}),"new-blacklist-never-retains-old-on");
  cached.stop();
 }
+static void nativeLibraryForegroundCases(){
+ g_desktopMouseBackendSelected=true;
+ applicationIsolationSupported=true;
+ g_desktopMouseDeckProof.result=ymcc::desktopMouse::DeckState::Clear;
+ for(const auto mode:{Mode::Auto,Mode::On}){
+  g_mousePolicyMode=mode==Mode::Auto?1:2;
+  auto observe=[&](std::uintptr_t hwnd,const char* cls,const char* image,bool cached=false){
+   applicationForeground=Context{hwnd,12356,134414507108477904ull,false,false,false};
+   applicationForeground.identityKnown=true;
+   applicationForeground.foregroundClass=cls;
+   applicationForeground.foregroundImage=image;
+   applicationWindow=hwnd;
+   applicationImageIdentity=cached?std::make_shared<const ForegroundImageIdentity>(ForegroundImageIdentity{U2W(image)}):nullptr;
+   const auto reads=applicationForegroundReads;
+   const auto actual=mouseModeObserveForeground();
+   need(applicationForegroundReads==reads+1,"native-library-reuses-the-existing-foreground-observation");
+   return actual;
+  };
+  for(const auto* image:{"c:\\soft\\yeman\\yemancc\\customsteamlibrary\\customsteamlibrary.exe",
+                         "c:\\soft\\yeman\\yemancc\\SteamLibraryWorkspace.EXE"})for(bool cached:{false,true}){
+   const auto library=observe(197394,"YeManSteamLibraryWorkspace",image,cached);
+   need(library.gameLibrary&&library.applicationCategory=="game-library"&&!decide(mode,library).on&&
+        hasConfirmedFocusRelease(mode,library),"native-library-does-not-compete-for-mouse-lease");
+   const auto desktop=observe(197395,"CabinetWClass","c:\\windows\\explorer.exe");
+   need(!desktop.gameLibrary&&decide(mode,desktop).on,"leaving-native-library-allows-desktop-without-mode-toggle");
+  }
+  need(decide(mode,observe(197396,"Notepad","c:\\apps\\customsteamlibrary.exe")).on,
+       "library-image-with-unrelated-class-does-not-block-mouse");
+  need(decide(mode,observe(197397,"YeManSteamLibraryWorkspace","c:\\apps\\editor.exe")).on,
+       "library-class-with-unrelated-image-does-not-block-mouse");
+ }
+ g_mousePolicyMode=1;g_desktopMouseBackendSelected=false;
+ applicationIsolationSupported=false;g_desktopMouseDeckProof.result=ymcc::desktopMouse::DeckState::Unknown;
+}
 static void applicationScopeCases(){
+ nativeLibraryForegroundCases();
  auto observe=[&](const std::string& image,std::uint32_t pid=10,std::uint64_t created=100){
   if(std::unique_lock guard(g_gameRulesMx,std::try_to_lock);guard.owns_lock())
    g_gameRulesSnapshot=std::make_shared<const NativeGameRulesSnapshot>(NativeGameRulesSnapshot{!applicationRulesFail,applicationWhitelist,applicationConfigured});
@@ -872,7 +917,210 @@ namespace requestRegression {
  }
 }
 
+static void desktopOwnershipReturnWithSameContext(){
+ using namespace std::chrono_literals;
+ for(const auto mode:{Mode::Auto,Mode::On}){
+  Runtime runtime;
+  std::promise<void> waiting,enabled;
+  auto waitingSignal=waiting.get_future(),enabledSignal=enabled.get_future();
+  std::atomic<bool> owned=true;
+  std::atomic<unsigned> applies=0,observations=0;
+  runtime.start({[&]{
+    ++observations;
+    Context c;c.desktopOnly=c.exclusiveDesktop=c.desktop=true;c.window=1;c.exclusiveInput=1;
+    return c;
+   },[&](bool on,const auto&){
+    ++applies;
+    if(on&&owned.load())return Json{{"ok",true},{"on",false},{"stateKnown",false},
+        {"desktopInputPending",true},{"desktopMousePendingRequestV1","external-priority-owner"}};
+    return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true}};
+   },[]{return Json{{"ok",true},{"on",false}};},[&](const Json& state){
+    if(state.value("desktopInputPending",false))waiting.set_value();
+    if(state.value("on",false))enabled.set_value();
+   },{}},mode);
+  need(waitingSignal.wait_for(2s)==std::future_status::ready,"external ownership parks desktop enable");
+  owned=false;
+  runtime.desktopInputRetryAvailable();
+  need(enabledSignal.wait_for(2s)==std::future_status::ready,"external ownership return retries even with unchanged desktop context");
+  const auto before=observations.load();
+  runtime.desktopProviderAvailable();
+  const auto deadline=std::chrono::steady_clock::now()+1s;
+  while(observations.load()==before&&std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(1ms);
+  runtime.stop();
+  need(observations.load()>before&&applies.load()==2,"ordinary wake does not repeat ownership return");
+ }
+}
+
+static void desktopObserveExternalOwner(){
+ const auto before=applicationMouseCandidateReads;
+ applicationIsolationSupported=true;
+ g_desktopMouseBackendSelected=true;
+ g_mousePolicyMode=2;
+ applicationExternalPriorityOwnsInput=true;
+ const auto blocked=mouseModeObserveForeground();
+ need(blocked.exclusiveOwnerBlocked&&blocked.exclusiveInput==1&&applicationMouseCandidateReads==before,
+      "production observer skips first candidate lookup under external ownership");
+ applicationExternalPriorityOwnsInput=false;
+ const auto returned=mouseModeObserveForeground();
+ need(!returned.exclusiveOwnerBlocked&&returned.exclusiveInput==1&&applicationMouseCandidateReads==before+1,
+      "production observer resumes candidate lookup on owner return");
+ applicationExternalPriorityOwnsInput=true;
+ g_externalPriorityDesktopMouseLoan.store(std::make_shared<const ymcc::externalpad::DesktopMouseLoan>());
+ const auto loaned=mouseModeObserveForeground();
+ need(!loaned.exclusiveOwnerBlocked&&applicationMouseCandidateReads==before+2,
+      "an audited external loan permits manual candidate lookup");
+ g_externalPriorityDesktopMouseLoan.store({});
+ applicationExternalPriorityOwnsInput=false;
+ applicationIsolationSupported=false;
+ g_desktopMouseBackendSelected=false;
+ g_mousePolicyMode=1;
+}
+
+static void desktopColdForegroundPending(){
+ const auto oldForeground=applicationForeground;
+ const auto oldDeck=g_desktopMouseDeckProof.result;
+ const auto oldWindow=applicationWindow;
+ const auto before=applicationMouseCandidateReads;
+ applicationIsolationSupported=true;
+ g_desktopMouseBackendSelected=true;
+ g_desktopMouseDeckProof.result=ymcc::desktopMouse::DeckState::Clear;
+ g_mousePolicyMode=1;
+ applicationForeground={};
+ applicationForeground.window=applicationWindow=123;
+ applicationForeground.pid=45;
+ applicationForeground.foregroundPending=true;
+ Context pending;
+ for(unsigned i=0;i<10;++i){
+  pending=mouseModeObserveForeground();
+  need(pending.exclusiveOwnerBlocked&&pending.exclusiveInput==1&&!pending.exclusiveSource,
+       "unresolved Auto foreground parks cold source renewals");
+ }
+ need(applicationMouseCandidateReads==before,"no source lookup while cold Auto awaits identity");
+ g_mousePolicyMode=2;
+ const auto manual=mouseModeObserveForeground();
+ need(!manual.exclusiveOwnerBlocked&&applicationMouseCandidateReads==before+1,
+      "manual selection keeps its own admission during identity resolution");
+ g_mousePolicyMode=1;
+ applicationForeground.foregroundPending=false;
+ applicationForeground.identityKnown=true;
+ applicationForeground.foregroundImage="c:\\windows\\explorer.exe";
+ const auto resolved=mouseModeObserveForeground();
+ need(!resolved.exclusiveOwnerBlocked&&applicationMouseCandidateReads==before+2,
+      "first resolved observation immediately looks up the source");
+ applicationForeground=oldForeground;applicationWindow=oldWindow;
+ g_desktopMouseDeckProof.result=oldDeck;
+ applicationIsolationSupported=false;g_desktopMouseBackendSelected=false;
+
+ // Use the observed contexts to drive the real worker. Deliver each source
+ // renewal separately so coalescing alone cannot satisfy the quiet check.
+ Runtime runtime;
+ std::atomic<bool> known=false;
+ std::atomic<unsigned> observations=0,attempts=0,publications=0;
+ Deps deps;
+ deps.observe=[&]{
+  const auto& c=known.load()?resolved:pending;
+  ++observations;
+  return c;
+ };
+ deps.apply=[&](bool on,const auto&){
+  ++attempts;
+  if(!known.load())return Json{{"ok",true},{"on",false},{"stateKnown",false},{"desktopInputPending",true}};
+  return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true}};
+ };
+ deps.release=[]{return Json{{"ok",true},{"on",false}};};
+ deps.publish=[&](const Json& state){
+  if(state.value("desktopInputPending",false)||state.value("on",false))++publications;
+ };
+ runtime.start(std::move(deps),Mode::Auto);
+ const bool initial=until([&]{return publications.load()!=0;});
+ bool delivered=initial;
+ for(unsigned i=0;delivered&&i<10;++i){
+  const auto prior=observations.load();
+  runtime.desktopInputRetryAvailable();
+  delivered=until([&]{return observations.load()>prior;});
+ }
+ const auto parked=attempts.load();
+ known=true;
+ runtime.desktopProviderAvailable();
+ const bool resumed=until([&]{return publications.load()>=2;});
+ runtime.stop();
+ need(delivered&&parked==1,"cold source notifications cannot repeat backend work before identity");
+ need(resumed&&attempts.load()==2&&publications.load()==2,"identity completion reoffers one Auto start");
+}
+
+static void desktopRetryWhileExternalOwnerBlocks(){
+ using namespace std::chrono_literals;
+ for(const auto mode:{Mode::Auto,Mode::On}){
+  Runtime runtime;
+  std::atomic<bool> blocked=true;
+  std::atomic<unsigned> applies=0;
+  std::promise<void> pending,duplicate,enabled;
+  auto pendingSignal=pending.get_future();
+  auto duplicateSignal=duplicate.get_future();
+  auto enabledSignal=enabled.get_future();
+  Deps deps;
+  deps.observe=[&]{
+   Context c;c.desktopOnly=c.exclusiveDesktop=c.desktop=true;c.window=1;c.exclusiveInput=1;
+   c.exclusiveOwnerBlocked=blocked.load();
+   return c;
+  };
+  deps.apply=[&](bool on,const auto&){
+   const auto count=++applies;
+   if(on&&blocked.load()){
+    if(count==2)duplicate.set_value();
+    return Json{{"ok",true},{"on",false},{"stateKnown",false},{"desktopInputPending",true}};
+   }
+   return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true}};
+  };
+  bool pendingPublished=false;
+  deps.publish=[&](const Json& state){
+   if(state.value("desktopInputPending",false)&&!std::exchange(pendingPublished,true))pending.set_value();
+   if(state.value("on",false))enabled.set_value();
+  };
+  runtime.start(std::move(deps),mode);
+  need(pendingSignal.wait_for(2s)==std::future_status::ready,"external owner publishes pending");
+  for(int i=0;i<10;++i)runtime.desktopInputRetryAvailable();
+  need(duplicateSignal.wait_for(200ms)==std::future_status::timeout,"source retry cannot reapply while external owner still blocks");
+  blocked=false;
+  runtime.desktopProviderAvailable();
+  need(enabledSignal.wait_for(2s)==std::future_status::ready&&applies.load()==2,"owner return retries on the same foreground");
+  runtime.stop();
+ }
+}
+
+static void desktopLateRetryAfterSuccessfulStart(){
+ using namespace std::chrono_literals;
+ Runtime runtime;
+ std::promise<void> started,duplicate;
+ auto startSignal=started.get_future(),duplicateSignal=duplicate.get_future();
+ unsigned publications=0;
+ std::atomic<unsigned> applies=0;
+ Deps deps;
+ deps.observe=[] {
+  Context c;c.desktopOnly=c.exclusiveDesktop=c.desktop=true;c.window=1;c.exclusiveInput=2;
+  return c;
+ };
+ deps.apply=[&](bool on,const auto&){
+  if(++applies==1)runtime.desktopInputRetryAvailable();
+  return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"backend","ymcc"}};
+ };
+ deps.retainConfirmedState=[](const Json& state){return state.value("on",false);};
+ deps.publish=[&](const Json& state){
+  if(!state.value("on",false))return;
+  if(++publications==1)started.set_value();
+  else if(publications==2)duplicate.set_value();
+ };
+ runtime.start(std::move(deps),Mode::Auto);
+ const bool ready=startSignal.wait_for(2s)==std::future_status::ready;
+ const bool repeated=duplicateSignal.wait_for(200ms)==std::future_status::ready;
+ runtime.stop();
+ need(ready&&!repeated&&applies==1,"late proof must not republish an already confirmed desktop mouse start");
+}
+
 static void desktopSpeedCases(){
+ desktopOwnershipReturnWithSameContext();
+ desktopRetryWhileExternalOwnerBlocks();
+ desktopLateRetryAfterSuccessfulStart();
  using Clock=std::chrono::steady_clock;
  using namespace std::chrono_literals;
  for(const auto mode:{Mode::Auto,Mode::On}){
@@ -882,21 +1130,29 @@ static void desktopSpeedCases(){
   auto edge=Clock::now();
   auto elapsed=0ms;
   Runtime runtime;
-  runtime.start({[&]{Context c;c.desktopOnly=c.exclusiveDesktop=true;c.desktop=true;c.window=1;
+  bool stageLogged=false;
+  Deps deps{[&]{Context c;c.desktopOnly=c.exclusiveDesktop=true;c.desktop=true;c.window=1;
                    const auto observed=phase.load();c.ymcc=observed==0;c.exclusiveInput=observed==2?2:1;return c;},
     [&](bool on,const auto& stillValid){
      if(!on||!stillValid())return Json{{"ok",true},{"on",false},{"stateKnown",true}};
      elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-edge);
-     if(phase.load()==1)return Json{{"ok",true},{"on",false},{"desktopInputPending",true}};
+     if(phase.load()==1)return Json{{"ok",true},{"on",false},{"desktopInputPending",true},
+         {"desktopMousePendingRequestV1","initial-route-not-ready"}};
      return Json{{"ok",true},{"on",true},{"stateKnown",true},{"controlAllowed",true}};
     },[]{return Json{{"ok",true},{"on",false}};},[&](const Json& state){
      if(state.value("on",false))enabled.set_value();
      else if(state.value("desktopInputPending",false))prepared.set_value();
      else if(state.value("scene",std::string{})=="ymcc")paused.set_value();
-    },{}},mode);
+    },{}};
+  deps.logPublication=[&](const Json& state,const Json& evidence){
+    if(state.value("desktopInputPending",false))
+      stageLogged=evidence=="initial-route-not-ready" && !state.contains("desktopMousePendingRequestV1");
+  };
+  runtime.start(std::move(deps),mode);
   need(pausedSignal.wait_for(2s)==std::future_status::ready,"desktop-speed-policy-pauses-for-ymcc");
   edge=Clock::now();phase=1;runtime.desktopProviderAvailable();
   need(preparedSignal.wait_for(2s)==std::future_status::ready,"desktop-speed-prepares-after-hide");
+  need(stageLogged,"desktop-speed-pending-stage-is-available-only-to-the-log-callback");
   need(elapsed<175ms,"desktop-speed-prepare-must-not-debounce");
   edge=Clock::now();phase=2;runtime.desktopProviderAvailable();
   need(enabledSignal.wait_for(2s)==std::future_status::ready,"desktop-speed-ready-edge-enables");
@@ -994,6 +1250,7 @@ int main(int argc,char** argv){try{
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
   if(selection=="application-copy-boundary"){
+   nativeLibraryForegroundCases();
    g_gameRulesSnapshot=std::make_shared<const NativeGameRulesSnapshot>(NativeGameRulesSnapshot{true,{L"explicit-*"},{}});
    g_gameValveTarget.game={20,200,L"C:\\games\\title.exe"};
    g_gameValveTarget.qualificationObservedAt=1;
@@ -1097,6 +1354,13 @@ int main(int argc,char** argv){try{
   if(selection=="joy-speed"){
    joySpeedCases();
    joyRunningAutoSwitchCases();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
+  }
+  if(selection=="external-owner"){
+   desktopObserveExternalOwner();
+   desktopColdForegroundPending();
+   desktopOwnershipReturnWithSameContext();
+   desktopRetryWhileExternalOwnerBlocks();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
   }
   if(selection=="isolation-stop"){

@@ -1,5 +1,5 @@
 // Actual feedback/Slider and GamepadVisualizer consumers. All IPC/settings stay in memory.
-// Usage: node tools/controller_feedback_preview_responsiveness_browser_selftest.mjs <fresh-evidence-dir> [--baseline]
+// Usage: node tools/controller_feedback_preview_responsiveness_browser_selftest.mjs <fresh-evidence-dir> [--baseline] [--case preview-power|feedback-persistence|settings-key-feedback --receipt-only]
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,6 +13,8 @@ const out = path.resolve(process.argv[2]), baseline = process.argv.includes('--b
 const selectedIndex=process.argv.indexOf('--case'),persistenceSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='feedback-persistence',previewPowerSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='preview-power',keyFeedbackSelected=process.argv[selectedIndex+1]==='settings-key-feedback'&&selectedIndex>=0,ayaVibrationSelected=selectedIndex>=0&&!persistenceSelected&&!previewPowerSelected&&!keyFeedbackSelected;
 const manualVibrationSelected=ayaVibrationSelected&&process.argv[selectedIndex+1]==='manual-vibration';
 if(selectedIndex>=0)assert(['aya-vibration','manual-vibration','feedback-persistence','preview-power','settings-key-feedback'].includes(process.argv[selectedIndex+1])&&!baseline,'Unknown or baseline-only selected feedback case');
+const receiptOnly = process.argv.includes('--receipt-only');
+assert(!receiptOnly || previewPowerSelected || persistenceSelected || keyFeedbackSelected, '--receipt-only requires preview-power, feedback-persistence or settings-key-feedback');
 const sourceOverrides = new Map();
 for (const [option, relative] of [['--card-source', 'src/components/ControllerFeedbackCapabilitiesCard.vue'], ['--artwork-source', 'src/components/ControllerVectorArtwork.ts'], ['--visualizer-source', 'src/components/GamepadVisualizer.vue']]) {
   const index = process.argv.indexOf(option);
@@ -20,7 +22,7 @@ for (const [option, relative] of [['--card-source', 'src/components/ControllerFe
 }
 assert(!fs.existsSync(out), 'Retain prior results; use a fresh directory');
 assert(!out.startsWith(repo + path.sep), 'Keep evidence outside source');
-fs.mkdirSync(out, { recursive: true });
+if (!receiptOnly) fs.mkdirSync(out, { recursive: true });
 const req = createRequire(path.join(repo, 'package.json'));
 const { build, stop } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
@@ -35,7 +37,7 @@ function source(file) {
   return bytes.toString('utf8');
 }
 source(fileURLToPath(import.meta.url));
-const ipc = `const listeners=new Map();
+const ipc = `const listeners=new Map();export const isNativeRuntime=true;
 export function on(name,fn){let set=listeners.get(name);if(!set)listeners.set(name,set=new Set());set.add(fn);return()=>set.delete(fn)};
 window.__power={known:true,phase:'ready',generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:10,hardwareWritesAllowed:true};
 window.__emit=(name,state)=>{if(name==='gamepad.state'&&!Object.hasOwn(state,'inputReceiptPowerScope')){const p=window.__power;state={...state,inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence]}}for(const fn of listeners.get(name)||[])fn(state)};
@@ -44,7 +46,7 @@ export async function invoke(cmd,args={},options={}){window.f.calls.push({cmd,ar
 if(cmd==='power.lifecycle'){window.f.calls.pop();return structuredClone(window.__power)};
 if(cmd==='gamepad.feedbackCapabilities')return structuredClone(window.f.caps);
 if(cmd==='gamepad.vibrate'){window.f.vibrations.push(args.strength);const reply=window.f.vibrationReplies?.shift();if(reply?.deferred)return await new Promise((resolve,reject)=>window.f.pendingVibrations.push({resolve,reject,signal:options.signal}));if(reply?.reject)throw Error('MEMORY_IPC_TIMEOUT');return structuredClone(reply?.result??reply??{ok:true})};
-if(cmd==='gamepad.setLed'){if(!window.f.persistenceTest)throw Error('Unexpected hardware lighting request');window.f.applies.push(structuredClone(args));return {ok:true,ownershipRequestCompleted:args.ownership==='oem',physicalEffectVerified:false}};
+if(cmd==='gamepad.setLed'){if(!window.f.persistenceTest)throw Error('Unexpected hardware lighting request');window.f.applies.push(structuredClone(args));if(window.f.deferLed)return await new Promise(resolve=>{window.f.pendingLed=resolve});return {ok:true,ownershipRequestCompleted:args.ownership==='oem',physicalEffectVerified:false}};
 if(cmd==='clipboard.writeText')return {};throw Error('Unexpected IPC: '+cmd)};
 export function emitNativeEvent(name,args){window.f.calls.push({cmd:name,args})};`;
 const mocks = {
@@ -53,7 +55,7 @@ const mocks = {
   '@/bridge/performanceSchedule': `export async function loadPerformanceSchedule(){return {enabled:false}};`,
   '@/bridge/yeman': `export async function summonGet(){return {enabled:true}};`,
   '@/robust/frontendDiagnostics': `export function reportFrontendTrace(){};export function observeGamepadOverlaySessionEntry(){};`,
-  '@/bridge/settingsRepository': `export function getSettingsRecoveryState(){return {persisted:true}};export async function loadSettings(){return structuredClone(window.f.settings)};
+  '@/bridge/settingsRepository': `export function getSettingsRecoveryState(){return {persisted:true}};export async function loadSettings(){return structuredClone(window.f.settings)};export async function loadScopedSettings(scope){scope?.check();const result=await loadSettings();scope?.check();return result};
 export async function saveControllerLightingTuning(){throw Error('Lighting tuning uses the full-navigation fixture and the real settings repository');}
 export async function saveSettingsSection(section,value){const state=window.f,snapshot=JSON.parse(JSON.stringify(value));state.saved.push({section,value:snapshot});const reply=state.saveReplies?.shift();if(reply?.deferred)await new Promise((resolve,reject)=>state.pendingSaves.push({resolve,reject}));if(reply?.reject)throw Error('MEMORY_SETTINGS_WRITE_UNCONFIRMED');
 const old=state.settings[section].feedback;state.settings[section].feedback={...old,...snapshot.feedback,lighting:{...old.lighting,...snapshot.feedback.lighting}};
@@ -94,7 +96,8 @@ const shown=ref(true),active=ref(true),reference=ref(30),highlight=ref([]),oem=r
 app=createApp({setup(){return()=>{const card=()=>h(mode==='bug'?BugReport:Card);return mode==='card'||mode==='bug'?(keepAlive?h(KeepAlive,null,()=>shown.value?card():null):card()):mode==='preview'?h(Visualizer,{settings:{},persona,presentationActive:active.value,showTestMode:false,minimumPressFeedback:true,matchSteamDeckHeight:true,highlightButtons:highlight.value,oemKeys:oem.value}):h(Slider,{modelValue:reference.value,'onUpdate:modelValue':v=>reference.value=v,min:0,max:100,step:1,label:'TDP reference',accelerate:true,repeatIntervalMs:EDIT_REPEAT_BASE_MS})}}});
 if(mode==='card')stopCardPower=onSharedPowerLifecycle(()=>{});
 app.mount('#app');await nextTick();await nextTick()};
-window.mount('card');`;
+window.previewPowerSnapshot=getSharedPowerLifecycle;
+${previewPowerSelected ? '' : "window.mount('card');"}`;
 const plugin = { name: 'feedback-preview-fixture', setup(b) {
   b.onResolve({ filter: /.*/ }, a => {
     if (a.path === './ipc' && /(?:api|keyFeedback|powerLifecycleState)\.ts$/.test(a.importer)) return { path: '@/bridge/ipc', namespace: 'memory' };
@@ -126,8 +129,10 @@ try {
   const bundle = await build({ stdin: { contents: entry, resolveDir: repo, loader: 'ts' }, bundle: true, write: false, platform: 'browser', format: 'iife', loader: { '.png': 'dataurl', '.svg': 'dataurl' }, alias: { '@': path.join(repo, 'src') }, define: { 'process.env.NODE_ENV': '"production"' }, plugins: [plugin] });
   const tokenCss = source(path.join(repo, 'src/styles/tokens.css'));
   const html = '<!doctype html><meta charset="utf-8"><style>' + tokenCss + styles.join('\n') + 'body{background:#101823;color:#e8edf3;font:14px system-ui;margin:24px}#app{max-width:900px;margin:auto}.card{background:#172333;border:1px solid #435163;padding:20px;border-radius:12px}</style><main id="app"></main><script src="/fixture.js"></script>';
-  fs.writeFileSync(path.join(out, 'fixture.js'), bundle.outputFiles[0].contents);
-  fs.writeFileSync(path.join(out, 'index.html'), html);
+  if (!receiptOnly) {
+    fs.writeFileSync(path.join(out, 'fixture.js'), bundle.outputFiles[0].contents);
+    fs.writeFileSync(path.join(out, 'index.html'), html);
+  }
   server = createServer((request, response) => {
     response.setHeader('Content-Type', request.url === '/fixture.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');
     response.end(request.url === '/fixture.js' ? bundle.outputFiles[0].contents : html);
@@ -242,8 +247,14 @@ try {
       await open(source);await hold();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
       assert.deepEqual(await input('back'),expected('DefaultOk'));
       await open(source);await hold();assert.deepEqual(await input('nav-up'),expected('BasicNav'));
-      assert.deepEqual(await input('confirm'),[]);await pending();await page.evaluate(async()=>{await window.show(false);await window.show(true)});
-      await release(false);await ready(source);assert.match(await source.innerText(),/YMCC 灯效/);assert.deepEqual(await trace(),[]);
+      assert.deepEqual(await input('confirm'),[]);await pending();
+      await page.evaluate(async()=>{await window.show(false);await window.show(true)});
+      const appliesBeforeRetiredSave=await page.evaluate(()=>window.f.applies.length);
+      await release(false);await ready(source);
+      assert.equal(await page.evaluate(()=>window.f.settings.gamepad.feedback.lighting.ownership),'ymcc');
+      assert.match(await source.innerText(),/原厂显示/,'the remounted card keeps the value it read before the retired save settled');
+      assert.equal(await page.evaluate(()=>window.f.applies.length),appliesBeforeRetiredSave,'the retired save cannot trigger a lighting request');
+      assert.deepEqual(await trace(),[]);
       check(true,'Lighting applies accepted fields only, preserves adjacent settings, and suppresses rejected or retired confirmations @'+height);
       await page.evaluate(async()=>{await window.unmount();window.__stopSounds()});
     }
@@ -253,10 +264,14 @@ try {
     const old=[3,2,10],current=[3,3,12];
     const key=page.locator('[data-oem-key="turbo"].live');
     const power=patch=>page.evaluate(async patch=>{Object.assign(window.__power,patch);window.__emit('power.lifecycleChanged',structuredClone(window.__power));await window.__tick()},patch);
-    const frame=(scope,pressed=true)=>page.evaluate(async ({scope,pressed})=>{const buttons=Array(18).fill(false);buttons[1]=pressed;window.__emit('gamepad.state',{connected:true,buttons,axes:[0,0,0,0],oemPressedKeys:pressed?['turbo']:[],inputReceiptPowerScope:scope});await window.__tick()},{scope,pressed});
+    const frame=(scope,pressed=true,revision)=>page.evaluate(async ({scope,pressed,revision})=>{const buttons=Array(18).fill(false);buttons[1]=pressed;window.__emit('gamepad.state',{connected:true,buttons,axes:[0,0,0,0],oemPressedKeys:pressed?['turbo']:[],inputReceiptPowerScope:scope,inputReceiptPowerPublicationRevision:revision});await window.__tick()},{scope,pressed,revision});
     await page.evaluate(()=>window.catalog({supported:true,familyId:'onexplayer',deviceClass:'HandheldCompanion.Devices.OneXPlayerApex',keys:[{keyId:'turbo',label:'Turbo',backIndex:null,captureImplemented:true}]}));
-    await power({});
-    await frame(old);check(await key.count()===1,'initial scoped held key is visible');
+    const initialPower = await page.evaluate(() => window.previewPowerSnapshot());
+    check(initialPower?.phase === 'ready' && initialPower.hardwareWritesAllowed === true &&
+      initialPower.generation === old[0] && initialPower.suspendSerial === old[1] &&
+      initialPower.observedNotificationSequence === old[2] && initialPower.publicationRevision === 10 &&
+      !initialPower.publicationAdmissionReused, 'preview mounts with a fresh Ready publication', initialPower);
+    await frame(old,true,10);await page.clock.runFor(32);check(await key.count()===1,'initial scoped held key is visible');
     await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11});
     check(await key.count()===0,'suspend clears sampled held key and pulse');
     await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:12,publicationRevision:12});
@@ -269,9 +284,15 @@ try {
     await page.clock.fastForward(3100);
     check(await page.evaluate(()=>window.__testExits)===0,'late old B cannot arm the test-mode hold');
     await frame(undefined);check(await key.count()===0,'unscoped frame does not light current preview');
-    await frame(current);check(await key.count()===1,'current held key resumes normally');
+    await frame(current,true,11);check(await key.count()===0,'same-scope old publication cannot light preview');
+    await frame(current,true,13);check(await key.count()===0,'future publication cannot light preview early');
+    await frame(current,true,12);check(await key.count()===1,'current held key resumes normally');
     await page.clock.fastForward(3100);
     check(await page.evaluate(()=>window.__testExits)===1,'current B still exits test mode after the original hold');
+    await frame(current,false,12);await page.clock.runFor(200);
+    check(await key.count()===0,'current neutral frame clears held input');
+    await power({publicationRevision:13});await page.clock.runFor(32);
+    check(await key.count()===1,'matching publication presents the retained future frame');
     await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:4,observedNotificationSequence:13,publicationRevision:13});
     await frame([3,4,14]);check(await key.count()===0,'early frame cannot grant its own admission');
     await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:14,publicationRevision:14});
@@ -329,13 +350,20 @@ try {
     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:gamepad.testmode',{detail:true})));
     await page.clock.fastForward(3100);
     check(await page.evaluate(()=>window.__testExits)===1,'a buffered frame cannot arm the test-mode hold');
+    await frame([3,5,15],true,16);
+    await page.clock.runFor(1000);
+    check(await key.count()===1,'a live frame starts a new B hold under the current publication');
+    await power({publicationRevision:17});
+    await page.clock.fastForward(3100);
+    check(await key.count()===0,'same-scope publication advance clears the old held frame');
+    check(await page.evaluate(()=>window.__testExits)===1,'same-scope publication advance cancels the old B timer');
     await mount('card');
     const vibration=page.locator('.vibrate-button');
     await power({});
     await page.evaluate(()=>{window.f.vibrationReplies=[{deferred:true},{deferred:true},{ok:true}];});
     await vibration.evaluate(button=>button.click());
     check(await page.evaluate(()=>window.f.pendingVibrations.length)===1,'old manual test has one command in flight');
-    await power({suspendSerial:6,observedNotificationSequence:16,publicationRevision:17});
+    await power({suspendSerial:6,observedNotificationSequence:16,publicationRevision:18});
     check(!(await vibration.isDisabled()),'merged Ready unlocks manual vibration before the old reply');
     await vibration.evaluate(button=>button.click());
     check(await page.evaluate(()=>window.f.pendingVibrations.length)===2,'new explicit test starts with the old transport still held');
@@ -347,12 +375,67 @@ try {
     check(!(await vibration.isDisabled())&&await page.evaluate(()=>window.f.vibrations.length)===3,'new manual test alone completes both pulses');
     await page.evaluate(()=>{window.f.vibrationReplies=[{deferred:true}];});
     await vibration.evaluate(button=>button.click());
-    await power({phase:'suspending',hardwareWritesAllowed:false,suspendSerial:7,observedNotificationSequence:17,publicationRevision:18});
+    await power({phase:'suspending',hardwareWritesAllowed:false,suspendSerial:7,observedNotificationSequence:17,publicationRevision:19});
     check(await page.evaluate(()=>window.f.pendingVibrations[0]?.signal?.aborted===true),'Suspend aborts the renderer IPC wait');
-    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:18,publicationRevision:19});
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:18,publicationRevision:20});
     await page.evaluate(()=>window.f.pendingVibrations.shift().resolve({ok:true}));
     await page.clock.fastForward(200);
     check(!(await vibration.isDisabled())&&await page.evaluate(()=>window.f.vibrations.length)===4,'ordinary Ready leaves the control usable and never replays the retired test');
+    await mount('preview','steamdeck');
+    await page.evaluate(()=>window.catalog({supported:true,familyId:'onexplayer',deviceClass:'HandheldCompanion.Devices.OneXPlayerApex',keys:[{keyId:'turbo',label:'Turbo',backIndex:null,captureImplemented:true}]}));
+    await power({});
+    const remountedPower = await page.evaluate(()=>window.previewPowerSnapshot());
+    check(remountedPower?.publicationAdmissionReused===true && remountedPower.publicationRevision===20,
+      'preview remount recognizes a Ready stamp from a retired subscription',remountedPower);
+    await frame([3,7,18],true,20);
+    await page.clock.runFor(32);
+    check(await key.count()===0,'a reused publication cannot admit old held input after remount');
+    await page.evaluate(()=>{window.__power.publicationRevision=21;});
+    await frame([3,7,18],true,21);
+    await page.clock.runFor(32);
+    check(await page.evaluate(()=>window.previewPowerSnapshot()?.publicationRevision)===21,
+      'a future frame requests owner readback when the same-scope publication was missed');
+    check(await key.count()===1,'confirmed readback restores held input after remount');
+    for (const boundary of ['first reply', 'between pulses', 'second reply']) {
+      await mount('card');
+      await power({});
+      const held = boundary === 'first reply' ? 0 : boundary === 'second reply' ? 1 : -1;
+      await page.evaluate(index => {
+        window.f.vibrationReplies = [0, 1].map(i => i === index ? {deferred:true} : {ok:true});
+      }, held);
+      await vibration.evaluate(button => button.click());
+      if (held === 1) await page.clock.runFor(160);
+      else await page.clock.runFor(25);
+      const before = await page.evaluate(() => ({
+        pulses: window.f.vibrations.length,
+        held: window.f.pendingVibrations.length,
+      }));
+      check(before.pulses === (held === 1 ? 2 : 1) && before.held === (held < 0 ? 0 : 1),
+        'Manual missed power notice fixture reaches ' + boundary, before);
+      await page.evaluate(() => {
+        window.__power.publicationRevision++;
+        window.f.pendingVibrations.shift()?.resolve({ok:true});
+      });
+      await page.clock.runFor(250);
+      const testReceipt = await page.locator('.vibration-test-receipt').textContent();
+      check(await page.evaluate(() => window.f.vibrations.length) === before.pulses &&
+        /电源或输入状态已变化/.test(testReceipt) && !(await vibration.isDisabled()),
+        'Manual missed power notice retires ' + boundary, testReceipt);
+    }
+    await mount('card');
+    await power({});
+    await page.evaluate(() => { window.f.vibrationReplies = [{deferred:true}]; });
+    await vibration.evaluate(button => button.click());
+    await page.waitForFunction(() => window.f.pendingVibrations.length === 1);
+    const nextRevision = await page.evaluate(() => window.__power.publicationRevision + 1);
+    await power({publicationRevision:nextRevision});
+    check(await page.evaluate(() => window.f.pendingVibrations[0]?.signal?.aborted === true) &&
+      !(await vibration.isDisabled()), 'Manual Ready publication alone aborts the wait and unlocks the button');
+    await page.evaluate(() => window.f.pendingVibrations.shift().resolve({ok:true}));
+    await page.clock.runFor(250);
+    check(await page.evaluate(() => window.f.vibrations.length) === 1 &&
+      /电源或输入状态已变化/.test(await page.locator('.vibration-test-receipt').textContent()),
+      'Manual late success after Ready publication cannot issue a second pulse or replace the receipt');
   }else if(!ayaVibrationSelected&&!persistenceSelected){
   for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
@@ -639,7 +722,7 @@ try {
         }
       }
       check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'persistence feedback fits the handheld width '+label);
-      if(model[0]==='onexplayer')await page.screenshot({path:path.join(out,model[1]+'-save-unconfirmed-'+height+'.png')});
+      if(!receiptOnly && model[0]==='onexplayer')await page.screenshot({path:path.join(out,model[1]+'-save-unconfirmed-'+height+'.png')});
     }
     await mountSave(models[0]);await page.evaluate(()=>window.f.saveReplies=[{deferred:true}]);await commitStrength(40);
     await commitStrength(60);await page.evaluate(()=>window.f.pendingSaves.shift().reject(Error('RETIRED_SAVE_FAILURE')));await page.waitForTimeout(30);
@@ -656,6 +739,41 @@ try {
     check(/保存失败/.test((await page.locator('.feedback-status').allTextContents()).join(' ')),'strict ownership save rejection stays explicit');
     await page.locator('.ownership-field .dd-trigger').click();await page.getByRole('option',{name:'原厂显示',exact:true}).click();await page.waitForFunction(()=>window.f.applies.length===1);
     check(await page.evaluate(()=>window.f.applies[0].ownership==='oem')&&await saveText()==='','confirmed ownership save clears prior persistence failure and uses original OEM request');
+    await page.getByRole('listbox').waitFor({state:'detached'});
+    const selectOem = async () => {
+      await page.locator('.ownership-field .dd-trigger').click();
+      await page.getByRole('option',{name:'原厂显示',exact:true}).click();
+    };
+    const advanceNativePublication = () => page.evaluate(() => { window.__power.publicationRevision++; });
+    await mountSave(models[4]);
+    await page.evaluate(() => { window.f.saveReplies = [{deferred:true}]; });
+    await selectOem();
+    await page.waitForFunction(() => window.f.pendingSaves.length === 1);
+    await advanceNativePublication();
+    await page.evaluate(() => window.f.pendingSaves.shift().resolve());
+    await page.waitForTimeout(70);
+    check(await page.evaluate(() => window.f.applies.length === 0) &&
+      (await page.locator('.ownership-field .dd-trigger').innerText()).includes('YMCC 灯效'),
+      'late power notice retires the old OEM save continuation and its hardware request');
+
+    await mountSave(models[0]);
+    await page.getByRole('switch',{name:'启用控制',exact:true}).click();
+    await page.waitForFunction(() => document.querySelector('.light-switch [aria-checked=true]'));
+    await advanceNativePublication();
+    await page.waitForTimeout(320);
+    check(await page.evaluate(() => window.f.applies.length === 0),
+      'late power notice retires a queued lighting apply before hardware IPC');
+
+    await mountSave(models[4]);
+    await page.evaluate(() => { window.f.deferLed = true; });
+    await selectOem();
+    await page.waitForFunction(() => typeof window.f.pendingLed === 'function');
+    await advanceNativePublication();
+    await page.evaluate(() => window.f.pendingLed({ok:true,ownershipRequestCompleted:true,physicalEffectVerified:false}));
+    await page.waitForTimeout(70);
+    check(await page.evaluate(() => window.f.applies.length === 1) &&
+      !/归还请求已完成/.test((await page.locator('.feedback-status').allTextContents()).join(' ')),
+      'late power notice discards a retired OEM reply without replaying the hardware request');
     await page.evaluate(()=>window.unmount());check(await page.evaluate(()=>window.__listenerCount())===0,'persistence feedback releases existing subscriptions');
   }else{
     const models=Object.entries(nativeFeedback.models).filter(([,row])=>manualVibrationSelected||row.family==='ayanero');
@@ -725,8 +843,12 @@ finally {
   const inputsUnchanged = bindings.every(item => item.unchanged);
   const pass = !failure && errors.length === 0 && inputsUnchanged && checks.every(item => item.pass);
   const result = { pass, baseline, selectedCases:selectedIndex>=0?process.argv[selectedIndex+1]:"default", nativeFeedbackModels:ayaVibrationSelected?Object.keys(nativeFeedback.models):[], inputsUnchanged, hardwareIo: false, checks, measurements, errors, failure, boundaries: ['Memory IPC/settings only; no installed application or physical controller is operated.', 'Consumer timings measure JavaScript/Vue flushes. Paced frame intervals and DevTools Paint traces cover this browser fixture; neither establishes native packet cadence, installed WebView or physical latency.', 'The TDP reference uses the actual Slider and shared cadence constant; the full page/gamepad engine release gate is separate.'] };
-  fs.writeFileSync(path.join(out, 'source-bindings.json'), JSON.stringify(bindings, null, 2));
-  fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(result, null, 2));
-  console.log(JSON.stringify({ pass, baseline, inputsUnchanged, checks: checks.length, failures: checks.filter(c => !c.pass).map(c => c.name), measurements, failure, out }, null, 2));
+  if (receiptOnly) {
+    console.log(JSON.stringify({ ...result, bindings }, null, 2));
+  } else {
+    fs.writeFileSync(path.join(out, 'source-bindings.json'), JSON.stringify(bindings, null, 2));
+    fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(result, null, 2));
+    console.log(JSON.stringify({ pass, baseline, inputsUnchanged, checks: checks.length, failures: checks.filter(c => !c.pass).map(c => c.name), measurements, failure, out }, null, 2));
+  }
   if (failure || !inputsUnchanged || (!baseline && !pass)) process.exitCode = 1;
 }

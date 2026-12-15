@@ -10,6 +10,7 @@ import { DeckyLosslessObservation, deckyLosslessText, type DeckyLosslessDiagnost
 import { dispatchDeckyMirrorPeer, dispatchDeckyMirrorRequest, observeDeckyMirrorRequestPeer } from './deckyMirrorExtensions';
 import { createMonitorMirrorActions } from './deckyMonitorActions';
 import { readMonitorOutputPreferences, onMonitorOutputPreferencesChanged, monitorOutputCoordinator } from './monitorOutput';
+import { selectableMonitorOutput } from './monitorHudModel';
 // YMCC Decky sidebar snapshot: existing stores/owners only, no new configuration.
 import { compareAndSwapInputSettings, getSettingsGeneration, onInputSettingsChanged, readSettingsSection, saveSettingsSection } from './settingsRepository';
 import { loadGlobalFrameRates, saveGlobalFrameRate, applyIndependentFrameRates, onFrameRatesChanged, dedicatedFrameRatePair, type FrameRatePair } from './frameRateLimits';
@@ -25,12 +26,12 @@ import { VirtualStartProtectionView } from './virtualStartProtectionView';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState, type ExternalPriorityRuntimeState } from './virtualOutputStatus';
 import { invoke, on, getLastGamepadState } from './ipc';
 import { powerLifecycle, type PowerLifecycleState } from './api';
-import { beginSharedPowerLifecycleReadback,captureSharedPowerPublicationPermit,getSharedPowerAdmissionRevision,getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback,captureSharedPowerPublicationPermit,getSharedPowerAdmissionRevision,getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,requestSharedPowerLifecycleReconcile,type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import { powerSourceMode, refreshPowerSourceSnapshot } from './powerSource';
 import { readLosslessScaling, losslessField, setLosslessFromMirror, onLosslessScalingChanged, type LsDocument } from './losslessScaling';
 import {retainLosslessObservation,readLosslessProgram} from './losslessRuntimeState';
 import { getPolicyGame, gamePolicyKey, subscribePolicyGameStatus, refreshPolicyGameStrict } from './gamePolicyTarget';
-import { getGameCustomConfig, gameCustomDisplayMatches, loadGameCustomConfig, saveGameCustomConfig, loadPerformanceSchedule, onGameCustomConfigChanged, onPerformanceScheduleChanged,
+import { allowsGameCustomAutoMemory, getGameCustomConfig, gameCustomDisplayMatches, loadGameCustomConfig, saveGameCustomConfig, loadPerformanceSchedule, onGameCustomConfigChanged, onPerformanceScheduleChanged,
   getContinuousPerformanceSnapshot, updateContinuousPerformanceControls, importGameCustomProfile, removeGameCustomProfile, restorePerformanceScheduleIfConfigured, type PerformanceScheduleConfig } from './performanceSchedule';
 import { fanFeatureEnabled, fanControlActive, getFanSelectedPreset, getFanPresetCurve, saveFanPresetSelection,
   setFanControlActive, setFanNavigationDuty, recordFanHandshake, FAN_IMPORT_ENABLED, FAN_FORCE_PREVIEW } from './fanFeature';
@@ -76,17 +77,71 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   };
   // Read the same native receipt/presentation as the controller page. This is a
   // bounded view of its startup lease, never a new input owner or a retry loop.
-  const controllerProtection=new VirtualStartProtectionView();
+  let controllerProtection = new VirtualStartProtectionView();
   let controllerRuntime:VirtualOutputRuntimeState|null=null;
   let externalPriority:ExternalPriorityRuntimeState|null=null;
-  let controllerFeedback:((raw:unknown)=>void)|null=null;
+  type ControllerFrame = {
+    virtualOutput?: VirtualOutputRuntimeState;
+    externalPriority?: ExternalPriorityRuntimeState | null;
+    inputReceiptPowerScope?: unknown;
+    inputReceiptPowerPublicationRevision?: unknown;
+  };
+  let controllerFeedback: ((view: ReturnType<VirtualStartProtectionView['read']>, rendered?: ReturnType<typeof virtualOutputPresentation>) => void) | null = null;
   let controllerTarget={persona:'disabled',enabled:false};
-  const observeController=(raw:unknown)=>{
-    const state=raw as {virtualOutput?:VirtualOutputRuntimeState;externalPriority?:ExternalPriorityRuntimeState}|null;
-    const view=controllerProtection.observe(state?.virtualOutput?.startProtection,performance.now());
-    controllerRuntime=acceptVirtualOutputRuntime(controllerRuntime,state?.virtualOutput??null,view.requestId);
-    externalPriority=state?.externalPriority??null;
-    return view;
+  let controllerOperation: string | undefined;
+  let controllerPublication: number | undefined;
+  let controllerObserved = false;
+  let pendingController: { frame: ControllerFrame; publication: number; operation: string } | null = null;
+  const controllerView = () => {
+    const view = controllerProtection.read(performance.now());
+    return controllerObserved ? view : { ...view, locked: false, deadline: null };
+  };
+  const applyController = (frame: ControllerFrame, now: number) => {
+    const view = controllerProtection.observe(frame.virtualOutput?.startProtection, now);
+    controllerRuntime = acceptVirtualOutputRuntime(controllerRuntime, frame.virtualOutput ?? null, view.requestId);
+    externalPriority = frame.externalPriority ?? null;
+    const requestId = frame.virtualOutput?.startProtection?.requestId;
+    if (requestId === view.requestId) controllerObserved = true;
+    return controllerObserved ? view : { ...view, locked: false, deadline: null };
+  };
+  const observeController = (raw: unknown) => {
+    const power = getSharedPowerLifecycle();
+    const permit = captureSharedPowerPublicationPermit();
+    const operation = permit?.operationKey;
+    const publication = permit?.wire.powerPublicationRevision;
+    if (operation !== controllerOperation) {
+      controllerProtection = new VirtualStartProtectionView();
+      pendingController = null;
+    }
+    if (operation !== controllerOperation || publication !== controllerPublication || power?.publicationAdmissionReused) {
+      controllerRuntime = null;
+      externalPriority = null;
+      controllerObserved = false;
+      controllerOperation = operation;
+      controllerPublication = publication;
+    }
+    if (!permit || publication === undefined) return controllerView();
+    let applied: ReturnType<typeof controllerView> | undefined;
+    const pending = pendingController;
+    if (pending && pending.publication <= publication) {
+      pendingController = null;
+      if (pending.operation === operation && pending.publication === publication && !power?.publicationAdmissionReused)
+        applied = applyController(pending.frame, performance.now());
+    }
+    const frame = raw as ControllerFrame | null;
+    const scope = frame?.inputReceiptPowerScope;
+    const revision = frame?.inputReceiptPowerPublicationRevision;
+    if (!frame || !Array.isArray(scope) || scope.length !== 3 ||
+        !permit.wire.powerScope.every((value, index) => value === scope[index]) ||
+        typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < publication) return applied ?? controllerView();
+    if (revision === publication) {
+      if (!power?.publicationAdmissionReused) return frame === pending?.frame && applied ? applied : applyController(frame, performance.now());
+    } else if (!pendingController || revision >= pendingController.publication) {
+      const request = revision !== pendingController?.publication;
+      pendingController = { frame, publication: revision, operation: permit.operationKey };
+      if (request) requestSharedPowerLifecycleReconcile('decky-controller-publication');
+    }
+    return applied ?? controllerView();
   };
   const controllerLocked=()=>observeController(getLastGamepadState()).locked;
   const gameTargetReady=()=>hostReady&&!ended&&isGameStatusCurrent();
@@ -103,36 +158,60 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   // This completion is still inside YMCC. Preserve commit truth even when the
   // accepted request has just acquired its own native startup protection. Only
   // the original native shortcut/input owner may apply or refuse the selection.
-  const finishInput=async(saved:boolean,context:RelayMutationContext)=>{
-    let acknowledged=false;
-    try{
-      context.checkpoint();
-      const power=await readMutationPower(context);context.checkpoint();
-      if(hostReady && !ended && power.phase==='ready' && power.hardwareWritesAllowed && power.generation===context.generation && gameMirrorIdentity(getPolicyGame())===(context.gameIdentity??'')){
-        const result=await invoke<{ok?:boolean;startProtection?:NonNullable<VirtualOutputRuntimeState['startProtection']>}|boolean>('input.shortcutRuntime.clear',{observeProtection:true});
-        if(!ended&&typeof result==='object'&&result?.startProtection){
-          const feedback={virtualOutput:{...controllerRuntime,startProtection:result.startProtection},externalPriority};
-          if(controllerFeedback)controllerFeedback(feedback);else observeController(feedback);
+  const finishInput=async(saved:boolean,context:RelayMutationContext,permit?:NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>)=>{
+    let acknowledged = false;
+    try {
+      if (!permit) throw Error('GLOBAL_MIRROR_POWER_NOT_READY');
+      const [generation, serial, sequence] = permit.wire.powerScope;
+      const checkOwner = () => {
+        context.checkpoint();
+        if (!permit.current() || !hostReady || ended || gameMirrorIdentity(getPolicyGame()) !== (context.gameIdentity ?? ''))
+          throw Error('GLOBAL_MIRROR_POWER_NOT_READY');
+      };
+      const confirmPower = async () => {
+        checkOwner();
+        const power = await readMutationPower(context);
+        checkOwner();
+        if (!isSharedPowerLifecycleAdmitted(power) || power.generation !== context.generation ||
+            power.generation !== generation || power.suspendSerial !== serial || power.observedNotificationSequence !== sequence ||
+            power.publicationRevision !== permit.wire.powerPublicationRevision) throw Error('GLOBAL_MIRROR_POWER_NOT_READY');
+      };
+      await confirmPower();
+      checkOwner();
+      const result = await invoke<{ok?:boolean;startProtection?:NonNullable<VirtualOutputRuntimeState['startProtection']>}|boolean>(
+        'input.shortcutRuntime.clear', {observeProtection:true, ...permit.wire});
+      const receipt = typeof result === 'object' ? result : null;
+      if (result === true || receipt?.ok === true || receipt?.startProtection) {
+        await confirmPower();
+        checkOwner();
+        if (receipt?.startProtection) {
+          observeController(null);
+          checkOwner();
+          const view = applyController({virtualOutput:{...controllerRuntime,startProtection:receipt.startProtection},externalPriority}, performance.now());
+          controllerFeedback?.(view);
         }
-        acknowledged=result===true || typeof result==='object'&&result?.ok===true;
+        acknowledged = result === true || receipt?.ok === true;
       }
-    }catch{/* A refused/unknown apply cannot undo a completed original save. */}
+    } catch { /* The original input save is already durable. */ }
     return {saved,applied:false,pending:true,notice:(saved?'已保存输入选择':'已提交当前手柄选择')+(acknowledged?'；等待 YMCC 原输入服务确认':'；运行确认未完成，请查看手柄状态，不自动重试')};
   };
   const gameLabel = (game: NonNullable<ReturnType<typeof getPolicyGame>>) => detectedGameName(game) || game.name || gamePolicyKey(game) || '当前游戏';
   const speedActions = createSpeedMirrorActions({featureAllowed:gameTargetReady,game:getPolicyGame,power:readMutationPower,acquire:tryAcquireQuickAction,presets:SPEED_PRESETS,blocked:isMinecraftTarget,state:getGameSpeedState,nativeState:()=>invoke<SpeedMirrorNativeState>('deckySidebar.mirrorAttach',{}, {timeoutMs:1500}),apply:(game,factor,admission) => applyGameSpeed(game.pid,factor,game,'user-factor',admission),clear:(game,admission) => clearGameSpeed(game.pid,'user-reset',admission)});
   const trainerActions = createTrainerMirrorActions({allowed:gameTargetReady,game:getPolicyGame,label:gameLabel,
     ready:(name,path)=>getReadyGameTrainer(name,path,getPolicyGame()??undefined),power:readMutationPower,busy:isQuickActionBusy,invalidate:()=>relay.invalidate(),
-    launch:(game,isTargetCurrent)=>launchReadyGameTrainer(gameLabel(game),game.path,{isTargetCurrent,processTarget:game,interactiveShell:true})});
+    launch:(game,isTargetCurrent,powerPermit)=>launchReadyGameTrainer(gameLabel(game),game.path,{isTargetCurrent,processTarget:game,interactiveShell:true,powerPermit})});
   const readGlobal=async(cachedSchedule?:PerformanceScheduleConfig,inputRead=()=>readSettingsSection('input'))=>{
     return globalMirrorRead(cachedSchedule??await loadPerformanceSchedule(),await inputRead() as any);
   };
   const globalActions=createGlobalMirrorActions({allowed:gameTargetReady,game:getPolicyGame,locked:controllerLocked,
     contextCurrent:context=>gameMirrorIdentity(getPolicyGame())===(context.gameIdentity??''),
-    side:()=>powerSourceMode.value,read:readGlobal,power:readMutationPower,acquire:tryAcquireQuickAction,cas:compareAndSwapInputSettings,closeJoyxoff:closeJoyxoffIfRunning,finishInput,clearShortcut:()=>invoke('input.shortcutRuntime.clear',{observeProtection:true})});
+    side:()=>powerSourceMode.value,read:readGlobal,power:readMutationPower,acquire:tryAcquireQuickAction,cas:compareAndSwapInputSettings,closeJoyxoff:closeJoyxoffIfRunning,finishInput,clearShortcut:permit=>invoke('input.shortcutRuntime.clear',{observeProtection:true,...permit?.wire})});
   let performanceSource='',performanceRevision=0,profileSource='',profileRevision=0;
   const profileActions=createProfileMirrorActions({allowed:gameTargetReady,game:getPolicyGame,label:gameLabel,settingsGeneration:getSettingsGeneration,power:readMutationPower,acquire:tryAcquireQuickAction,load:loadGameCustomConfig,schedule:loadPerformanceSchedule,currentSchedule:()=>schedule,snapshot:()=>getContinuousPerformanceSnapshot('effective',undefined,undefined,'read-only'),import:importGameCustomProfile,captureProfilePower:captureSharedPowerPublicationPermit,remove:removeGameCustomProfile,restore:ownsPowerRequest=>restorePerformanceScheduleIfConfigured(undefined,{ownsPowerRequest})});
-  const performanceActions=createPerformanceMirrorActions({allowed:gameTargetReady,read:()=>getContinuousPerformanceSnapshot(),update:updateContinuousPerformanceControls,power:readMutationPower,acquire:tryAcquireQuickAction,
+  const performanceActions=createPerformanceMirrorActions({allowed:gameTargetReady,read:()=>getContinuousPerformanceSnapshot('effective',undefined,undefined,'read-only'),
+    update:(identity,patch,admit,permit)=>updateContinuousPerformanceControls(identity,patch,admit,undefined,{
+      scope:permit.wire.powerScope,publication:permit.wire.powerPublicationRevision,key:permit.operationKey,current:permit.current}),
+    power:readMutationPower,acquire:tryAcquireQuickAction,
     reportTdpSettled:detail=>invoke<boolean>('deckySidebar.mirrorDiagnostic',{event:'tdp-owner-settled',...detail},{timeoutMs:1000})});
   // Only this display can supply its captured profile. Ordinary action reads
   // keep fresh=true and ignore display data, including a supplied fourth arg.
@@ -155,15 +234,20 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   };
   const frameActions=createFrameMirrorActions({allowed:gameTargetReady,game:getPolicyGame,side:()=>powerSourceMode.value,power:readMutationPower,
     acquire:tryAcquireQuickAction,read:()=>readFrames(),key:gamePolicyKey,label:gameLabel,gyro:readGameMirrorGyroDefaults,
-    save:saveGameCustomConfig,saveGlobal:(side,value,verify,expected)=>saveGlobalFrameRate(side,value,undefined,verify,expected),apply:applyIndependentFrameRates});
-  const touchpadActions=createTouchpadMirrorActions({allowed:()=>hostReady&&!ended,read:readTouchpads,power:readMutationPower,set:screenTouchpadsSet});
+    capturePower:captureSharedPowerPublicationPermit,
+    save:saveGameCustomConfig,saveGlobal:(side,value,verify,expected,power)=>saveGlobalFrameRate(side,value,power,verify,expected),apply:applyIndependentFrameRates});
+  const touchpadActions=createTouchpadMirrorActions({allowed:()=>hostReady&&!ended,read:readTouchpads,power:readMutationPower,
+    capturePower:captureSharedPowerPublicationPermit,set:screenTouchpadsSet});
   const monitorActions = createMonitorMirrorActions({allowed:()=>hostReady&&!ended,power:readMutationPower,
-    read:readMonitorOutputPreferences,save:enabled=>saveSettingsSection('rtss',{monitorOutput:{enabled}}),
+    capturePower:captureSharedPowerPublicationPermit,read:()=>readMonitorOutputPreferences(),
+    save:(enabled,permit,onCommitted)=>saveSettingsSection('rtss',{monitorOutput:{enabled}},undefined,{},()=>{
+      if(!permit.current())throw Error('MONITOR_MIRROR_POWER_NOT_READY');
+    },{ ...permit.wire, onCommitted: document => onCommitted(selectableMonitorOutput(document.rtss.monitorOutput)) }),
     scope:(snapshot=getSharedPowerLifecycle()??undefined)=>snapshot&&!snapshot.scopeReadbackPending&&isSharedPowerLifecycleAdmitted(snapshot)?JSON.stringify([
       snapshot.generation,snapshot.suspendSerial,snapshot.observedNotificationSequence,snapshot.admissionRevision??0]):null,
-    observePower:listener=>onSharedPowerLifecycle(listener,{observeSuspendSerial:true,observeNotificationSequence:true}),
+    observePower:listener=>onSharedPowerLifecycle(listener,{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true}),
     observePreferences:onMonitorOutputPreferencesChanged,
-    apply:(prefs,current)=>monitorOutputCoordinator.applyExplicit(prefs,current)});
+    apply:(prefs,permit,current)=>monitorOutputCoordinator.applyScoped(prefs,permit,current)});
   const losslessDiagnostic:DeckyLosslessDiagnostic=(event,detail)=>{void invoke<boolean>('deckySidebar.mirrorDiagnostic',{event,...detail},{timeoutMs:1000}).catch(()=>{});};
   // Game LS configuration can change admission; the program lamp cannot.
   type SnapshotReadLease={audioPending:boolean;powerSource:string|null;powerObservation:string|null};
@@ -284,6 +368,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       canToggle:FAN_IMPORT_ENABLED&&!FAN_FORCE_PREVIEW&&!isFanMirrorUiBusy(),choices:structuredClone(fan)};
   };
   const relay = new ReadOnlyMirrorRelay({
+    captureMutationPowerPermit:captureSharedPowerPublicationPermit,
     async readMutationPower(load){
       const receipt=await readObservedPower(load),current=getSharedPowerLifecycle();
       const ordered=current?.observedNotificationSequence!==undefined||receipt.observedNotificationSequence!==undefined;
@@ -338,7 +423,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
         // display values, never their old admissions or a different game's target.
         const previous=(lastReadView?.game?.identity??'')===gameMirrorIdentity(getPolicyGame())?lastReadView:null;
         const currentFan=readFanView();
-        return {...(previous??makeEarly('')),generation:power.generation,ready:false,provenance,steam:structuredClone(steam),
+        return {...(previous??makeEarly('')),generation:power.generation,ready:false,performancePowerRevision:power.publicationRevision,provenance,steam:structuredClone(steam),
           gameAdmission:undefined,controlAdmission:undefined,gameSteam:undefined,
           actions:{fan:currentFan.canToggle===true,game:false,performance:false,frames:false,touchpads:false,global:false,monitor:false,audioOptimization:false},
           fan:currentFan,notice:'已连接 YMCC · 等待唤醒完成，控制暂不可用'};
@@ -404,7 +489,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
         const monitor=monitorRead.status==='fulfilled'?monitorRead.value:null;
         const touchpads=touchpadRead.status==='fulfilled'?touchpadRead.value:null;
         const audioOptimization=audio.ok&&fxSound.observationCurrent(audio.value)?audio.value:unknownFxSound(),fan=readFanView();
-        const view:RelayReadSnapshot={generation:power.generation,ready:true,powerAdmission:mirrorPowerScope(power),provenance,steam:structuredClone(steam),
+        const view:RelayReadSnapshot={generation:power.generation,ready:true,performancePowerRevision:power.publicationRevision,powerAdmission:mirrorPowerScope(power),provenance,steam:structuredClone(steam),
           game:game?{label:gameLabel(game),identity,fields:{}}:null,powerSource:side,
           controlAdmission:{audioOptimization:audioOptimization?JSON.stringify(audioOptimization):undefined,
             monitor:monitor?JSON.stringify(monitor):undefined,touchpads:touchpads?.source},
@@ -490,6 +575,9 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       const targetError=virtualTargetSelectionError(persona,currentVirtualTargetPolicy());
       const controllerPresentation=targetError?{text:'虚拟手柄-本机不可用',detail:targetError,tone:'warning' as const}:virtualOutputPresentation(controllerRuntime,enabled,persona,false,externalPriority);
       const virtualController=inputValue?{...controllerPresentation,locked:controllerView.locked}:undefined;
+      // The initial observer can precede the configured target. Baseline the
+      // view already in this snapshot so the next unchanged frame stays idle.
+      if(inputValue&&!targetError)controllerFeedback?.(controllerView,controllerPresentation);
       if(controllerView.locked){
         for(const key of ['padPersona','gyroEnabled','gyroPreset']){
           fields[key]={...fields[key],supported:false};
@@ -497,8 +585,11 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
         }
       }
       const freshProfileSource=game?gameProfileRevision(profileConfig,gamePolicyKey(game)):'';
-      if(freshProfileSource!==profileSource){profileSource=freshProfileSource;profileRevision++;}
-      fields.profile={value:entry&&entry.enabled!==false?'dedicated':'global',choices:[{data:'global',label:'全局配置'},{data:'dedicated',label:'游戏专属'}],supported:!!entry&&entry.enabled!==false||!!performance&&!!frames,sourceRevision:String(profileRevision),inherited:!entry};
+      const dedicated=!!entry&&entry.enabled!==false;
+      const excludeOnRemove=dedicated&&!!game&&allowsGameCustomAutoMemory(profileConfig,gamePolicyKey(game));
+      const promptSource=excludeOnRemove?'exclude:'+freshProfileSource:freshProfileSource;
+      if(promptSource!==profileSource){profileSource=promptSource;profileRevision++;}
+      fields.profile={value:dedicated?'dedicated':'global',choices:[{data:'global',label:'全局配置'},{data:'dedicated',label:'游戏专属'}],supported:dedicated||!!performance&&!!frames,sourceRevision:String(profileRevision),inherited:!entry,excludeOnRemove};
       const freshPerformanceSource=performance?performanceMirrorSource(performance):'';
       if(freshPerformanceSource!==performanceSource){performanceSource=freshPerformanceSource;performanceRevision++;}
       const performanceView=performance?performanceMirrorView(performance,String(performanceRevision)):undefined;
@@ -508,9 +599,9 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       const fanView=readFanView();
       const audioOptimization=fxSound.observationCurrent(audio.value)?audio.value:unknownFxSound();
       const gameSteam=optionalGameSteam(game,power.generation)?.value;
-      const view:RelayReadSnapshot={ gameAdmission:game ? {...makeGameMirrorAdmission(entry,schedule!,lossless?.xml),speed:JSON.stringify(speedState),profile:freshProfileSource,profileSource:performance?gameProfileImportSource(performance):undefined} : undefined,steam:structuredClone(steam),gameSteam,generation:power.generation,ready:power.phase === 'ready' && power.hardwareWritesAllowed === true,
+      const view:RelayReadSnapshot={ gameAdmission:game ? {...makeGameMirrorAdmission(entry,schedule!,lossless?.xml),speed:JSON.stringify(speedState),profile:freshProfileSource,excludeOnRemove,profileSource:performance?gameProfileImportSource(performance):undefined} : undefined,steam:structuredClone(steam),gameSteam,generation:power.generation,ready:power.phase === 'ready' && power.hardwareWritesAllowed === true,
         powerAdmission:mirrorPowerScope(power),controlAdmission:{audioOptimization:JSON.stringify(audioOptimization),performance:performance?freshPerformanceSource:undefined,trainer:trainerMirrorSource(readyTrainer),frames:frames?.source,touchpads:touchpads?.source,global:global?.source,monitor:monitor?JSON.stringify(monitor):undefined},
-        audioOptimization,losslessProgram,trainer,performance:performanceView,virtualController,
+        audioOptimization,losslessProgram,trainer,performance:performanceView,performancePowerRevision:power.publicationRevision,virtualController,
         monitor:monitor?{enabled:monitor.enabled}:undefined,
         global:global?{fields:global.fields}:undefined,
         frames:frames?{pair:frames.pair,dedicated:frames.dedicated}:undefined,
@@ -533,7 +624,15 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       // observers cannot alter a reopened display, source or recovery budget.
       // Allow every synchronous owner invalidation for the edge to settle
       // before creating one demand. Unsubscribe retires this queued callback.
-      const warmGameSteam=()=>queueMicrotask(()=>{if(observing&&!ended)warmGameSteamDisplay();});
+      let warmQueued=false;
+      const warmGameSteam=()=>{
+        if(warmQueued)return;
+        warmQueued=true;
+        queueMicrotask(()=>{
+          warmQueued=false;
+          if(observing&&!ended)warmGameSteamDisplay();
+        });
+      };
       // Sidebar demand may resume after edits made while its observers were paused.
       // Refresh this display cache once on resume; resident YMCC owners retain their own data.
       schedule = null;
@@ -616,9 +715,9 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
         // without serializing it on every input sample.
         let observedControllerPolicy: boolean|undefined,observedControllerReason:string|undefined;
         let observedControllerView:ReturnType<typeof virtualOutputPresentation>|undefined,observedControllerLocked:boolean|undefined;
-        const syncControllerView=(notify:boolean,observedLock?:boolean)=>{
-          const policy=currentVirtualTargetPolicy(),view=virtualOutputPresentation(controllerRuntime,controllerTarget.enabled,controllerTarget.persona,false,externalPriority);
-          const locked=observedLock??controllerProtection.read(performance.now()).locked;
+        const syncControllerView=(notify:boolean,observedLock?:boolean,rendered?:ReturnType<typeof virtualOutputPresentation>)=>{
+          const policy=currentVirtualTargetPolicy(),view=rendered??virtualOutputPresentation(controllerRuntime,controllerTarget.enabled,controllerTarget.persona,false,externalPriority);
+          const locked=observedLock??controllerView().locked;
           if(policy?.steamDeckSelfOutputBlocked===observedControllerPolicy&&policy?.reason===observedControllerReason&&
             view.text===observedControllerView?.text&&view.detail===observedControllerView?.detail&&view.tone===observedControllerView?.tone&&locked===observedControllerLocked)return;
           observedControllerPolicy=policy?.steamDeckSelfOutputBlocked;observedControllerReason=policy?.reason;
@@ -626,10 +725,10 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
           if(notify)relay.invalidateFresh(false,'controller');
         };
         syncControllerView(false,observeController(getLastGamepadState()).locked);
-        const refreshController=(raw:unknown)=>{
-          if(!observing)return;
-          const view=observeController(raw);
-          syncControllerView(true,view.locked);
+        const refreshController = (view: ReturnType<typeof controllerView>,rendered?:ReturnType<typeof virtualOutputPresentation>) => {
+          if (!observing) return;
+          syncControllerView(!rendered,view.locked,rendered);
+          if(rendered)return;
           if(view.deadline===controllerDeadline)return;
           if(controllerTimer!==null)clearTimeout(controllerTimer);
           controllerDeadline=view.deadline;controllerTimer=null;
@@ -640,9 +739,20 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
           },Math.max(0,Math.ceil(view.deadline-performance.now())));
         };
         controllerFeedback=refreshController;
-        stops.push(()=>{if(controllerFeedback===refreshController)controllerFeedback=null;if(controllerTimer!==null)clearTimeout(controllerTimer);});
-        stops.push(on('gamepad.state',refreshController));
-        refreshController(getLastGamepadState());
+        stops.push(() => {
+          if (controllerFeedback === refreshController) {
+            controllerFeedback = null;
+            pendingController = null;
+          }
+          if (controllerTimer !== null) clearTimeout(controllerTimer);
+        });
+        const refreshControllerFrame = (raw: unknown) => {
+          if (observing && !ended) refreshController(observeController(raw));
+        };
+        stops.push(on('gamepad.state', refreshControllerFrame));
+        stops.push(onSharedPowerLifecycle(() => refreshControllerFrame(getLastGamepadState()),
+          { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true }));
+        refreshControllerFrame(getLastGamepadState());
         stops.push(onLosslessScalingChanged(()=>{if(!observing)return;losslessObservation.refresh();losslessProgramObservation.refresh();invalidate('lossless');}));
         stops.push(onGameSpeedStateChanged(()=>invalidate('speed')));
         const trainerSource = () => {
@@ -728,28 +838,45 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       if(command === 'audioOptimization.setEnabled')return (async()=>{
         if(Object.keys(args).length!==1||typeof args.enabled!=='boolean')throw Error('FXSOUND_INVALID_REQUEST');
         context.checkpoint();if(!hostReady||ended)throw Error('FXSOUND_NOT_READY');
-        const permit=captureSharedPowerPublicationPermit();
-        if(!permit)throw Error('FXSOUND_POWER_NOT_READY');
-        const power=await readMutationPower(context);context.checkpoint();
+        const permit=context.globalControlPowerPermit;
+        if(!permit?.current())throw Error('FXSOUND_POWER_NOT_READY');
         const [generation,serial,sequence]=permit.wire.powerScope;
-        if(!permit.current()||power.generation!==context.generation||power.generation!==generation||
-          power.suspendSerial!==serial||power.observedNotificationSequence!==sequence||
-          power.publicationRevision!==permit.wire.powerPublicationRevision)throw Error('FXSOUND_POWER_NOT_READY');
+        const confirmPower = async () => {
+          const power = await readMutationPower(context);
+          context.checkpoint();
+          if (!permit.current() || !isSharedPowerLifecycleAdmitted(power) ||
+              power.generation !== context.generation || power.generation !== generation ||
+              power.suspendSerial !== serial || power.observedNotificationSequence !== sequence ||
+              power.publicationRevision !== permit.wire.powerPublicationRevision) throw Error('FXSOUND_POWER_NOT_READY');
+        };
+        await confirmPower();
         const current=await fxSound.read();context.checkpoint();
         if(!fxSound.observationCurrent(current)||JSON.stringify(current)!==context.controlAdmission?.audioOptimization)throw Error('FXSOUND_SOURCE_CHANGED');
         // Bind this user intent to its admitted generation inside the original
         // native transaction; a read/IPC wait cannot move it across a wake.
-        const result=await fxSound.setEnabled(args.enabled,context.generation,undefined,permit);context.checkpoint();
+        const result = await fxSound.setEnabled(args.enabled, context.generation, undefined, permit);
+        if (result.ok) {
+          try {
+            context.checkpoint();
+            if (result.applicationPending) throw Error('FXSOUND_POWER_NOT_READY');
+          } catch {
+            return {saved:true, applied:false, pending:true, notice:'音质优化操作已完成，当前应用状态待确认'};
+          }
+        } else context.checkpoint();
         return {saved:result.ok,applied:result.ok,pending:!result.ok,notice:result.reason};
       })();
       if(command === 'monitor.setEnabled')return monitorActions.execute(args,context);
-      if(command === 'global.setField')return globalActions.execute(args,context);
+      if(globalInput){
+        context.checkpoint();
+        const inputPower=context.globalControlPowerPermit;
+        if(!inputPower?.current())throw Error('GLOBAL_MIRROR_POWER_NOT_READY');
+        return globalActions.execute(args,{...context,inputPower});
+      }
       if(command === 'frame.setField')return frameActions.execute(args,context);
       if(command === 'touchpad.setField')return touchpadActions.execute(args,context);
       if(command === 'game.setField' && args.field === 'trainer')return trainerActions.execute(args,context);
       if(command === 'game.setField' && args.field === 'speedFactor') return speedActions.execute(args,context);
       if(command === 'game.setField' && args.field === 'losslessScaling') {losslessObservation.refresh();return setLosslessFromMirror(args,context,losslessDiagnostic).finally(()=>losslessObservation.refresh());}
-      if(command === 'game.setField' && ['padPersona','gyroEnabled','gyroPreset'].includes(String(args.field)))return globalActions.execute(args,context);
       if(command === 'game.setField')throw Error('GAME_MIRROR_INPUT_GLOBAL');
       if(command === 'fan.setPreset' && !fanControlActive.value)return Promise.reject(new Error('FAN_MIRROR_CONTROL_DISABLED'));
       if(command !== 'fan.setEnabled' && command !== 'fan.setPreset' && command !== 'fan.setChoice') return Promise.reject(new Error('MIRROR_UNKNOWN_COMMAND'));

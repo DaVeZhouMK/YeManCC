@@ -200,6 +200,7 @@ sealed class Thr
 {
     public int Tid;
     public required string Key, Origin;
+    public string? ObservedRole;
     public bool PendingFinalOut;
     public Proc? Owner;
     public long? Start, Stop;
@@ -276,17 +277,20 @@ sealed class Model
         p.Stop = time; if (name.Length > 0) p.Name = name;
         foreach (var t in threads.Values.Where(t => t.Owner == p).ToArray()) { t.Stop = time; t.PendingFinalOut = true; threads.Remove(t.Tid); }
     }
-    public void Thread(int tid, int pid, long time, bool start)
+    public void Thread(int tid, int pid, long time, bool start, string? observedRole = null)
     {
         if (tid <= 0) return;
         if (threads.TryGetValue(tid, out var old))
         {
+            if (!start && pid >= 0 && (old.Owner == null || old.Owner.Pid == pid))
+                old.ObservedRole ??= observedRole;
             if (!start && old.Owner == null && pid >= 0) { old.Owner = Observe(pid); old.Origin = "Late rundown owner for uninterrupted observed thread lifetime; creation unknown"; Count("lateRundownOwnerResolved"); return; }
             if (!start && (pid < 0 || old.Owner?.Pid == pid)) { Count("threadDCStartObservationNotCreation"); return; }
             Invalidate(t => t == old); old.Stop = time; threads.Remove(tid); Count("tidReuseOrOwnerChange");
         }
         Invalidate(x => x.Tid == tid);
         var t = new Thr { Tid = tid, Key = $"{tid}#{Next(tgen, tid)}", Origin = start ? "ThreadStart" : "ThreadDCStart observation; creation unknown", Owner = pid >= 0 ? Observe(pid) : null, Start = start ? time : null };
+        t.ObservedRole = observedRole;
         threads[tid] = t;
     }
     public void StopThread(int tid, long time, int pid = -1)

@@ -2,12 +2,26 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import {gzipSync} from 'node:zlib';
 import {createRequire} from 'node:module';
 import {compileSettingsConsumer,createSettingsFixture} from '../fixtures/settings_baseline.mjs';
 
+function observationWriter(out,name){
+ const compressed=!process.argv.includes('--plain-observations');
+ const file=path.join(out,name+(compressed?'.gz':''));
+ fs.closeSync(fs.openSync(file,'wx'));
+ let bytes=0;
+ return line=>{
+  bytes+=Buffer.byteLength(line);
+  if(bytes>16*1024*1024)throw Error('Performance observation limit exceeded: '+name);
+  // Each completed row is independently recoverable after an interrupted run.
+  fs.appendFileSync(file,compressed?gzipSync(line):line);
+ };
+}
+
 /** Run the existing complete performance owner against the real repository.
  * Hardware/power/game owners remain the original fixture's inert ports. */
-export async function runPerformancePreferenceOwners({out,schedule,models,frameModel,repository,evaluate,configure,currentSettings,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,configureFloat,frameService,wakePower}){
+export async function runPerformancePreferenceOwners({out,schedule,models,frameModel,repository,evaluate,configure,currentSettings,source,target,yeman,freshSchedule,configureTdp,publishWakePower,hardwareWrites,configureFloat,frameService,wakePower}){
  fs.mkdirSync(out,{recursive:true});
  const code=await compileSettingsConsumer(process.cwd(),process.argv.includes('--boot-performance-resident-only')?{onCompiled:compiled=>{fs.writeFileSync(path.join(out,'repository.metafile.json'),JSON.stringify(compiled.metafile,null,2),{flag:'wx'});fs.writeFileSync(path.join(out,'repository.cjs'),compiled.outputFiles[0].text,{flag:'wx'});}}:{}),rows=[];
  const controls=structuredClone(models.normalizeContinuousControls(undefined));for(const side of ['ac','dc']){controls[side].tdp=15;controls[side].tdpCeiling=30;}
@@ -18,7 +32,8 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
   const active=structuredClone(base);active.controls.ac.tdpCeiling=49;active.controls.dc.tdpCeiling=40;
   const doc={schema:1,revision:3,current:mode,boot:mode,bootEnabled:true,global:{performance:structuredClone(savedPerformance)},
    scenes:Object.fromEntries(['xbox','steam','xbox-steam'].map(id=>[id,{name:id,overrides:{performance:{...structuredClone(savedPerformance),controls:structuredClone(active.controls)}}}])),presets:{},peer:'keep'};
-  if(missing){doc.global.performance={};doc.unresolvedGlobal=['performance'];}
+  if(missing==='raw')delete doc.global.performance;
+  else if(missing){doc.global.performance={};doc.unresolvedGlobal=['performance'];}
   if(invalid==='schema')doc.schema=99;if(invalid==='revision')doc.revision=Number.MAX_SAFE_INTEGER;
   const f=createSettingsFixture(code,{extensions:{bootModes:doc,peerExtension:{keep:true}},performanceSchedule:empty?{configured:false,enabled:false}:active,
    rtss:{frameRates:frameModel.frameRatePair({},90,35),templateDefaults:false},futureOwner:{keep:true}});
@@ -55,7 +70,19 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  for(const mode of ['global','xbox','steam','xbox-steam']){
   const f=await buildFixture(mode),original=structuredClone(f.document().extensions.bootModes);
   let snapshot=await schedule.getContinuousPerformanceSnapshot('global','dc');
-  await schedule.updateContinuousPerformanceControls(snapshot.identity,{auto:{bias:75}});
+  const maximum=yeman.getTdpHardwareMaximum;
+  try{
+   yeman.getTdpHardwareMaximum=()=>10;
+   const start=hardwareWrites().length;
+   await schedule.updateContinuousPerformanceControls(snapshot.identity,{auto:{bias:75}});
+   assert.equal(hardwareWrites().length,start,'editing the inactive DC bank dispatched hardware');
+   const reopened=createSettingsFixture(code,f.text()),disk=await reopened.repo.loadSettings();
+   const active=disk.performanceSchedule.controls.dc,bank=disk.extensions.bootModes.global.performance;
+   assert.deepEqual([active.tdp,active.tdpCeiling,active.auto.coreSplit],[15,40,15]);
+   for(const copy of [bank.controls.dc,bank.schedule.controls.dc])
+    assert.deepEqual([copy.tdp,copy.tdpCeiling,copy.auto.coreSplit,copy.auto.bias],[15,30,15,75]);
+   assert.deepEqual(disk.extensions.bootModes.scenes,original.scenes);
+  }finally{yeman.getTdpHardwareMaximum=maximum;}
   assert.equal(global(f).controls.dc.auto.bias,75);assert.equal(global(f).schedule.controls.dc.auto.bias,75);
   assert.equal(global(f).controls.ac.tdpCeiling,30);assert.equal(global(f).controls.dc.tdpCeiling,30);
   assert.equal(global(f).schedule.controls.ac.tdpCeiling,30);assert.equal(global(f).schedule.controls.dc.tdpCeiling,30);
@@ -69,6 +96,19 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
   snapshot=await schedule.getContinuousPerformanceSnapshot('global','dc');
   await schedule.updateContinuousPerformanceControls(snapshot.identity,{mode:'manual'});
   snapshot=await schedule.getContinuousPerformanceSnapshot('global','dc');
+  const beforeCore=structuredClone(global(f)),beforeRevision=f.document().extensions.bootModes.revision;
+  const startWrites=hardwareWrites().length;
+  assert.notEqual(snapshot.bank.manual.coreMode,'littleOnly');
+  await schedule.updateContinuousPerformanceControls(snapshot.identity,{manual:{coreMode:'littleOnly'}});
+  const expectedCore=structuredClone(beforeCore);
+  expectedCore.controls.dc.manual.coreMode='littleOnly';
+  expectedCore.schedule.controls.dc.manual.coreMode='littleOnly';
+  assert.deepEqual(global(f),expectedCore,mode+': a DC core edit must change only the two saved core mirrors');
+  assert.equal(f.document().extensions.bootModes.revision,beforeRevision+1);
+  assert.deepEqual(f.document().extensions.bootModes.scenes,original.scenes);
+  assert.equal(hardwareWrites().length,startWrites,'editing the inactive power side must not dispatch hardware');
+  snapshot=await schedule.getContinuousPerformanceSnapshot('global','dc');
+  assert.equal(snapshot.bank.manual.coreMode,'littleOnly');
   await schedule.updateContinuousPerformanceControls(snapshot.identity,{powerScheme:'bal'});
   assert.equal(global(f).powerSchemes.dc,'bal');assert.equal(global(f).schedule.powerSchemes.dc,'bal');
   assert.equal(global(f).powerSchemes.ac,'yeman');assert.equal(global(f).controls.ac.tdpCeiling,30);
@@ -80,6 +120,39 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
   await schedule.savePerformanceSchedule(full);
   assert.equal(global(f).schedule.suspended,true);assert.equal(global(f).schedule.enabled,false);
   assert.equal(global(f).controls.ac.tdpCeiling,beforeSuspend.controls.ac.tdpCeiling);
+  const legacy=structuredClone(full);delete legacy.hyperThreadPolicy;
+  for(const origin of ['ordinary','runtime']){
+   const prior=structuredClone(f.document().extensions.bootModes);
+   await schedule.savePerformanceSchedule(legacy,{origin});
+   assert.equal(f.document().performanceSchedule.hyperThreadPolicy,'off',mode+'/'+origin+': missing SMT field cleared the saved preference');
+   assert.equal((await freshSchedule().loadPerformanceSchedule()).hyperThreadPolicy,'off');
+   assert.deepEqual(f.document().extensions.bootModes,prior);
+   assert(!Object.hasOwn(legacy,'hyperThreadPolicy'),'save mutated the submitted legacy configuration');
+  }
+  const staleDisable=structuredClone(legacy);
+  staleDisable.controls.dc.manual.coreMode='bigFirst';
+  staleDisable.hyperThreadPolicy='default';
+  await schedule.disablePerformanceSchedule(staleDisable);
+  assert.equal(f.document().performanceSchedule.controls.dc.manual.coreMode,'littleOnly',mode+': disabling with an old snapshot reset DC cores');
+  assert.equal(f.document().performanceSchedule.hyperThreadPolicy,'off',mode+': disabling with an old snapshot reset SMT');
+  await schedule.disablePerformanceSchedule(legacy);
+  assert.equal(f.document().performanceSchedule.hyperThreadPolicy,'off',mode+': disabling the legacy schedule cleared SMT');
+  assert.equal(global(f).schedule.hyperThreadPolicy,'off');
+  await schedule.savePerformanceSchedule({...legacy,hyperThreadPolicy:'default'});
+  assert.equal((await freshSchedule().loadPerformanceSchedule()).hyperThreadPolicy,'default');
+  assert.equal(global(f).schedule.hyperThreadPolicy,'default','explicit SMT reset must still take effect');
+  await schedule.savePerformanceSchedule(full);
+  assert.equal(f.document().performanceSchedule.hyperThreadPolicy,'off');
+  const staleAc=structuredClone(full);
+  staleAc.controls.dc.manual.coreMode='bigFirst';
+  staleAc.controls.dc.tdpCeiling=65;
+  staleAc.hyperThreadPolicy='default';
+  await schedule.applyPerformanceSchedule('ac',full.active.ac,staleAc);
+  const reloaded=await freshSchedule().loadPerformanceSchedule();
+  assert.deepEqual(reloaded.controls.dc,full.controls.dc,mode+': applying AC replaced saved DC controls');
+  assert.equal(reloaded.hyperThreadPolicy,'off',mode+': applying AC replaced SMT');
+  await schedule.savePerformanceSchedule(full);
+  assert.deepEqual(f.document().extensions.bootModes.scenes,original.scenes);
   const saved=structuredClone(f.document().extensions.bootModes),runtime=await schedule.loadPerformanceSchedule();runtime.suspended=false;runtime.enabled=true;
   await schedule.savePerformanceSchedule(runtime,{origin:'runtime'});assert.deepEqual(f.document().extensions.bootModes,saved);
   runtime.controls.ac.tdpCeiling=70;
@@ -88,14 +161,38 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
   assert.deepEqual(f.document().extensions.bootModes,saved,'startup restoration contaminated ordinary global intent');
   assert.equal(f.document().performanceSchedule.controls.ac.tdpCeiling,70);
   assert.equal(f.document().futureOwner.keep,true);assert.equal(f.document().extensions.peerExtension.keep,true);
-  rows.push({mode,wholeActualOwner:true,realRepository:true,changedLeavesOnly:true,powerAndSmtConnected:true,
-   ordinaryFrameSiblingPreserved:true,runtimeAndBootOriginsIsolated:true,independentScenesPreserved:true});
+  const update=repository.updateSettings,late={fps:0,ceiling:0,lastFps:53};
+  let changed=false;
+  try{
+   repository.updateSettings=async(...args)=>{
+    if(!changed){
+     changed=true;
+     await f.repo.updateSettings(settings=>{settings.rtss.frameRates.dc=late;},{origin:'runtime'});
+    }
+    return update(...args);
+   };
+   const partial=await schedule.applyPerformanceConfiguration(runtime,frameModel.frameRatePair({},75,60),{withReceipt:true,preserveFrameSides:['dc']});
+   assert(changed);
+   assert.deepEqual(structuredClone(partial.frameRates.dc),late);
+   assert.equal(partial.frameRates.ac.fps,75);
+   assert.deepEqual(f.document().rtss.frameRates,structuredClone(partial.frameRates));
+   const disk=structuredClone(f.document().rtss);
+   const none=await schedule.applyPerformanceConfiguration(runtime,globalFrames,{withReceipt:true,preserveFrameSides:['ac','dc']});
+   assert.deepEqual(structuredClone(none.frameRates),disk.frameRates);
+   assert.deepEqual(f.document().rtss,disk);
+   assert.deepEqual(f.document().extensions.bootModes,saved);
+  }finally{repository.updateSettings=update;}
+  rows.push({mode,partialFrameCommitPreserved:true,wholeActualOwner:true,realRepository:true,changedLeavesOnly:true,powerAndSmtConnected:true,
+   temporaryLimitPreservedAfterReopen:true,manualCoreMirrorsPreserved:true,ordinaryFrameSiblingPreserved:true,legacySmtPreserved:true,explicitSmtReset:true,runtimeAndBootOriginsIsolated:true,independentScenesPreserved:true});
  }
  {
-  const f=await buildFixture('steam',{missing:true}),snapshot=await schedule.getContinuousPerformanceSnapshot('global','dc');
-  await schedule.updateContinuousPerformanceControls(snapshot.identity,{auto:{bias:75}});
-  assert.equal(global(f).controls.dc.auto.bias,75);assert.equal(global(f).controls.ac,undefined);assert.equal(global(f).frames,undefined);
-  assert.equal(global(f).schedule.controls.ac,undefined);assert(f.document().extensions.bootModes.unresolvedGlobal.includes('performance'));
+  for(const missing of [true,'raw']){
+   const f=await buildFixture('steam',{missing}),snapshot=await schedule.getContinuousPerformanceSnapshot('global','dc');
+   await schedule.updateContinuousPerformanceControls(snapshot.identity,{auto:{bias:75}});
+   assert.equal(global(f).controls.dc.auto.bias,75);assert.equal(global(f).controls.ac,undefined);assert.equal(global(f).frames,undefined);
+   assert.equal(global(f).schedule.controls.ac,undefined);
+   assert.deepEqual(f.document().extensions.bootModes.unresolvedGlobal,['performance']);
+  }
   rows.push({case:'unresolved origin',partialOrdinaryLeavesOnly:true,referenceNotAdopted:true});
  }
  for(const invalid of ['schema','revision']){
@@ -111,7 +208,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  }
  for(const mode of ['global','xbox','steam','xbox-steam']){
   const f=await buildFixture(mode),doc=structuredClone(f.document().extensions.bootModes);
-  const limits=evaluate('src/bridge/frameRateLimits.ts',{'./settingsRepository':repository,'./frameRateModel':frameModel,
+  const limits=evaluate('src/bridge/frameRateLimits.ts',{'vue':{},'./settingsRepository':repository,'./frameRateModel':frameModel,
    './gamedetect':{isGameStatusCurrent:()=>true,isCurrentGameTarget:()=>true},'./gamePolicyTarget':target,'./yeman':yeman,
    './powerSource':{powerSourceMode:source},'./api':{},'./powerLifecycleState':{},'./performanceSchedule':{},'./autofloat':{}});
   await limits.saveGlobalFrameRate('dc',{fps:45});assert.equal(global(f).frames.dc.fps,45);assert.equal(global(f).frames.ac.fps,120);
@@ -128,7 +225,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     const snapshot=await schedule.getContinuousPerformanceSnapshot('global','dc');assert.equal(snapshot.frameRates.ac.fps,200);
     await schedule.updateContinuousPerformanceControls(snapshot.identity,{frameRate:{fps:45}});
    }else{
-    const limits=evaluate('src/bridge/frameRateLimits.ts',{'./settingsRepository':repository,'./frameRateModel':frameModel,
+    const limits=evaluate('src/bridge/frameRateLimits.ts',{'vue':{},'./settingsRepository':repository,'./frameRateModel':frameModel,
      './gamedetect':{isGameStatusCurrent:()=>true},'./gamePolicyTarget':target,'./yeman':yeman,'./powerSource':{powerSourceMode:source},'./api':{},'./powerLifecycleState':{},'./performanceSchedule':{},'./autofloat':{}});
     await limits.saveGlobalFrameRate('dc',{fps:45});
    }
@@ -140,7 +237,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  {
   const f=await buildFixture('steam'),doc=structuredClone(f.document().extensions.bootModes);
   await f.repo.updateSettings(settings=>{delete settings.rtss.frameRates;});configure(await f.repo.loadSettings(),f.repo.getSettingsGeneration());
-  const limits=evaluate('src/bridge/frameRateLimits.ts',{'./settingsRepository':repository,'./frameRateModel':frameModel,
+  const limits=evaluate('src/bridge/frameRateLimits.ts',{'vue':{},'./settingsRepository':repository,'./frameRateModel':frameModel,
    './gamedetect':{isGameStatusCurrent:()=>true},'./gamePolicyTarget':target,'./yeman':yeman,'./powerSource':{powerSourceMode:source},'./api':{},'./powerLifecycleState':{},'./performanceSchedule':{},'./autofloat':{}});
   await limits.ensureGlobalFrameRates();assert.deepEqual(f.document().extensions.bootModes,doc,'passive frame materialization became ordinary intent');
   rows.push({case:'passive frame materialization',runtimeOrigin:true});
@@ -149,6 +246,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
   for(const service of ['ordinary-control','schedule-toggle','frame-only','smt-only']){
    const f=await buildFixture(mode,{empty:true,template}),doc=structuredClone(f.document().extensions.bootModes);
    const initial=await schedule.getContinuousPerformanceSnapshot('global','dc'),initialControls=structuredClone(initial.controls);
+   const beforeSchedule=structuredClone(f.document().performanceSchedule);
    assert.equal(initialControls.ac.tdp,template==='desktop'?120:55);
    assert.deepEqual(f.document().extensions.bootModes,doc,'reading a sparse schedule adopted defaults');
    if(service==='ordinary-control')await schedule.updateContinuousPerformanceControls(initial.identity,{auto:{bias:75}});
@@ -164,13 +262,16 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     assert.equal(global(f).controls.dc.auto.bias,75);assert.equal(global(f).schedule.controls.dc.auto.bias,75);
    }else if(service==='schedule-toggle')assert.equal(global(f).schedule.suspended,true);
    else if(service==='frame-only')assert.equal(global(f).frames.dc.fps,45);
-   else assert.equal(global(f).schedule.hyperThreadPolicy,'off');
+   else {
+    assert.equal(global(f).schedule.hyperThreadPolicy,'off');
+    assert.deepEqual(f.document().performanceSchedule,{...beforeSchedule,hyperThreadPolicy:'off'},mode+'/'+template+': SMT-only save wrote unselected performance defaults');
+   }
    const current=await schedule.getContinuousPerformanceSnapshot('global','dc');
    assert.deepEqual(structuredClone(current.controls.ac),initialControls.ac,`${mode}/${template}/${service}: first save changed effective AC bank`);
    assert.equal(current.controls.dc.tdp,initialControls.dc.tdp);
    assert.deepEqual(f.document().extensions.bootModes.scenes,doc.scenes);
    assert.equal(f.document().extensions.bootModes.revision,doc.revision+1);
-   rows.push({mode,template,service,sparseFirstInitialization:true,effectiveDefaultsNotAdopted:true,savedSiblingsPreserved:true});
+   rows.push({mode,template,service,sparseFirstInitialization:true,effectiveDefaultsNotAdopted:true,savedSiblingsPreserved:true,...(service==='smt-only'?{onlySmtWritten:true}:{})});
   }
  }
  for(const mode of ['global','xbox','steam','xbox-steam'])for(const template of ['portable','desktop'])for(const shape of ['absent','partial','legacy']){
@@ -229,7 +330,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  const bootSourceFile=bootSourceArgument<0?path.resolve('src/bridge/bootModes.ts'):process.argv[bootSourceArgument+1];
  assert(typeof bootSourceFile==='string'&&path.isAbsolute(bootSourceFile),'Explicit absolute boot performance source');
  const bootSource=fs.readFileSync(bootSourceFile,'utf8'),tree=ts.createSourceFile('bootModes.ts',bootSource,ts.ScriptTarget.Latest,true);
- const functionNames=['requireBootActionOwner','ownedBootAction','bootPreferenceWrite','recordModule','applyRuntimeModule','observeBootModeRuntimeReceipts','readOnce','optional','syncStartupReceipt','rememberStartupResult','publishReceipt','inputModuleConfirmed','bootPerformanceIntent','bootPerformanceIntentMatches'];
+ const functionNames=['requireBootActionOwner','ownedBootAction','bootPreferenceWrite','recordModule','applyRuntimeModule','observeBootModeRuntimeReceipts','readOnce','readStartupSettings','optional','syncStartupReceipt','rememberStartupResult','publishReceipt','inputModuleConfirmed','bootPerformanceIntent','bootPerformanceIntentMatches'];
  if(bootSource.includes('function startupMarkers('))functionNames.push('startupMarkers');
  const variableNames=['LABELS','MODULE_KEY','PERSONAS','READ_TIMEOUT_MS','pendingReads','readGeneration','queue','serialized','startupOwners','startupReceipt','inputModules','object','same','text','INPUT_PROOF_WAITING','GYRO_PROOF_WAITING','inputProofPending','inputProofLabel'];
  const declarations=tree.statements.filter(node=>ts.isFunctionDeclaration(node)&&functionNames.includes(node.name?.text)||ts.isVariableStatement(node)&&node.declarationList.declarations.some(declaration=>variableNames.includes(declaration.name.getText(tree))));
@@ -240,12 +341,18 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  globalThis.rememberBoot=rememberStartupResult;
  globalThis.bindBoot=(receipt,owner)=>{startupOwners.set(receipt,owner);startupReceipt=receipt;};
  globalThis.publishBoot=(receipt,owner)=>{startupOwners.set(receipt,owner);startupReceipt=receipt;return publishReceipt(receipt);};`, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
- const {runtimeBundle}=await import('./harness.mjs');const modelOut=path.join(out,'boot-model');fs.mkdirSync(modelOut);const bootRuntime=await runtimeBundle(modelOut),bootModel=bootRuntime.model;
+ // Only the model and its isolated event ports are consumed. The actual
+ // settings repository and the per-case observation logs remain separate.
+ const {runtimeBundle}=await import('./harness.mjs');
+ const bootRuntime=await runtimeBundle(out,{inMemory:true}),bootModel=bootRuntime.model;
+ const {bootPerformanceBanks}=evaluate('src/bridge/bootModePerformance.ts',{
+  './performanceControls':models,'./performanceSchedule':schedule,
+ });
  const startupMarkerKeys=['bootModesDeferredBoot','bootModesGlobalClaimBoot','bootModesIdentityMigration'];
  const markers=f=>startupMarkerKeys.map(key=>f.document().extensions[key]);
  if(residentOnly){const {runPerformanceResidentOwners}=await import('./performanceResident.mjs');return await runPerformanceResidentOwners({out,buildFixture,savedPerformance,repository,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,evaluate,frameService,bootCode,bootRuntime,bootModel,models,frameModel,configureFloat,startupMarkerKeys});}
  if(eventsOnly){const {runPerformanceEventOwners}=await import('./performanceEvents.mjs');return await runPerformanceEventOwners({out,buildFixture,base,savedPerformance,repository,source,target,yeman,freshSchedule,configureTdp,hardwareWrites,configureFloat,bootCode,bootRuntime,bootModel,models,frameModel,wakePower,startupMarkerKeys});}
- const applicationObservations=path.join(out,'application-observations.jsonl');fs.closeSync(fs.openSync(applicationObservations,'wx'));
+ const applicationObservations=observationWriter(out,'application-observations.jsonl');
  if(!lifecycleOnly&&!partialOnly){
  for(const mode of ['global','xbox','steam','xbox-steam'])for(const kind of controlsOnly?(controlsCase?[controlsCase.split('/')[1]]:controlKinds):['saved-unapplied','global-auto','global-manual','dedicated']){
   if(controlsCase&&mode+'/'+kind!==controlsCase)continue;
@@ -280,13 +387,15 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
   const gameBefore=policyGame?structuredClone(await service.loadGameCustomConfig()):null;
   let observed;
   const context={exports:{},structuredClone,cloneBootValue:bootModel.cloneBootValue,normalizeBootConfig:bootModel.normalizeBootConfig,normalizeContinuousControls:models.normalizeContinuousControls,normalizeControlPowerSchemes:models.normalizeControlPowerSchemes,frameRatePair:frameModel.frameRatePair,
+   equalSettingsDocuments:f.baseline.equalSettingsDocuments,
    snapshotPerformanceSchedule:service.snapshotPerformanceSchedule,continuousControlsFromSchedule:service.continuousControlsFromSchedule,
    applyPerformanceConfiguration:async(...args)=>{observed=await service.applyPerformanceConfiguration(...args);return observed;}};
+  context.bootPerformanceBanks=bootPerformanceBanks;
   vm.runInNewContext(bootCode,context);
   const receipt={mode,applied:[],skipped:[],pending:[],modules:{}},hardwareCount=hardwareWrites().length;
   await context.bootPerformance('performance',requested,savedPerformance,receipt);
   const state=receipt.modules.performance.state;
-  fs.appendFileSync(applicationObservations,JSON.stringify({mode,kind,observed:structuredClone(observed),receipt:structuredClone(receipt),...(controlsOnly?{controlSource:{requested,expectedControls,persisted:structuredClone(f.document())}}:{})})+'\n');
+  applicationObservations(JSON.stringify({mode,kind,observed:structuredClone(observed),receipt:structuredClone(receipt),...(controlsOnly?{controlSource:{requested,expectedControls,persisted:structuredClone(f.document())}}:{})})+'\n');
   if(controlsOnly&&kind.endsWith('-invalid')){
    assert.equal(state,'waiting','Invalid saved TDP source must not be active');
    assert.equal(observed.applied,false);assert.equal(observed.application.tdp.ok,false);
@@ -312,20 +421,29 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  }
  }
  if(!applicationOnly&&!lifecycleOnly){
-  const kinds=['tdp-none','tdp-false','tdp-throw','tdp-clamped','cpu-invalid','windows-managed','dedicated-tdp-none'];
+  const kinds=['tdp-none','tdp-false','tdp-throw','tdp-clamped','cpu-invalid','windows-managed','dedicated-tdp-none','legacy-smt-tdp-none','stale-smt-tdp-none','inherited-manual-tdp-none','inherited-manual-tdp-none-readmitted'];
   const argument=process.argv.find(value=>value.startsWith('--boot-performance-partial-case=')),selected=argument?.split('=')[1];
   assert(!argument||partialOnly&&kinds.includes(selected),'Unknown or unscoped original partial performance case');
-  const observations=path.join(out,'partial-observations.jsonl');fs.closeSync(fs.openSync(observations,'wx'));
+  const observations=observationWriter(out,'partial-observations.jsonl');
   for(const mode of ['global','xbox','steam','xbox-steam'])for(const kind of selected?[selected]:kinds){
    const dedicated=kind==='dedicated-tdp-none',policyGame=dedicated?{pid:1801,processCreated:'1801',path:'C:\\fixture\\partial.exe',name:'partial.exe'}:null;
    const f=await buildFixture(mode,{policyGame}),service=freshSchedule(),requested=structuredClone(savedPerformance),boot='partial-performance-boot';
+   const preserveSmt=kind==='legacy-smt-tdp-none'||kind==='stale-smt-tdp-none';
+   if(preserveSmt){
+    if(kind==='legacy-smt-tdp-none')delete requested.schedule.hyperThreadPolicy;
+    else requested.schedule.hyperThreadPolicy='default';
+    await f.repo.updateSettings(settings=>{settings.performanceSchedule.hyperThreadPolicy='off';},{origin:'runtime'});
+   }
    requested.controls.ac.tdp=24;requested.controls.ac.tdpCeiling=30;
+   const readmitted=kind==='inherited-manual-tdp-none-readmitted';
+   const inheritedManual=kind==='inherited-manual-tdp-none'||readmitted;
+   if(inheritedManual){requested.schedule.configured=true;requested.schedule.enabled=false;requested.controls.ac.mode='manual';}
    if(kind==='cpu-invalid')requested.controls.ac.cpuValid=false;
    if(kind==='windows-managed'){requested.controls.ac.mode='manual';requested.powerSchemes.ac='bal';}
    if(dedicated){const controls=structuredClone(requested.controls),profile=structuredClone(base.profiles.ac.eco);controls.ac.tdp=18;
     await service.saveGameCustomConfig({version:1,entries:{'partial.exe':{enabled:true,controls,ac:profile,dc:profile,future:{keep:true}}},rtss:{}});}
    await f.repo.updateSettings(settings=>{settings.input.startupObservedBoot=boot;settings.extensions.bootModesAppliedBoot=boot;settings.extensions.bootModesActiveBoot=boot;},{origin:'boot-mode'});
-   configureTdp(kind==='dedicated-tdp-none'?'none':kind.startsWith('tdp-')&&kind!=='tdp-clamped'?kind.slice(4):'ack',kind==='tdp-clamped'?20:150);
+   configureTdp(dedicated||preserveSmt||inheritedManual?'none':kind.startsWith('tdp-')&&kind!=='tdp-clamped'?kind.slice(4):'ack',kind==='tdp-clamped'?20:150);
    let observed,bootCalls=0;const events=[],stopProbe=service.onContinuousPerformanceApplied((signature,proof)=>events.push({signature,proof}));
    const context={exports:{},structuredClone,setTimeout,clearTimeout,console,Map,WeakMap,Promise,...bootRuntime.inputReceipts,...wakePower,
     equalSettingsDocuments:f.baseline.equalSettingsDocuments,startupMarkerKeys,
@@ -333,17 +451,28 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     normalizeBootStartupResult:bootModel.normalizeBootStartupResult,cloneBootValue:bootModel.cloneBootValue,normalizeBootConfig:bootModel.normalizeBootConfig,
     normalizeContinuousControls:models.normalizeContinuousControls,normalizeControlPowerSchemes:models.normalizeControlPowerSchemes,performanceConsumptionSignature:models.performanceConsumptionSignature,frameRatePair:frameModel.frameRatePair,
     snapshotPerformanceSchedule:service.snapshotPerformanceSchedule,continuousControlsFromSchedule:service.continuousControlsFromSchedule,
-    getSettingsGeneration:f.repo.getSettingsGeneration,assertSettingsGeneration:f.repo.assertSettingsGeneration,loadSettings:repository.loadSettings,updateSettings:repository.updateSettings,updateSettingsForInputReceipt:f.repo.updateSettingsForInputReceipt,
+    getSettingsGeneration:f.repo.getSettingsGeneration,assertSettingsGeneration:f.repo.assertSettingsGeneration,loadSettings:repository.loadSettings,loadScopedSettings:f.repo.loadScopedSettings,SettingsPowerSuperseded:f.repo.SettingsPowerSuperseded,updateSettings:repository.updateSettings,updateSettingsForInputReceipt:f.repo.updateSettingsForInputReceipt,
     on:bootRuntime.ports.on,invoke:bootRuntime.ports.invoke,onMonitorOutputApplied:bootRuntime.ports.onMonitorOutputApplied,
     getPolicyGame:target.getPolicyGame,isGameStatusCurrent:()=>true,onContinuousPerformanceApplied:service.onContinuousPerformanceApplied,
     applyPerformanceConfiguration:async(...args)=>{bootCalls++;observed=await service.applyPerformanceConfiguration(...args);return observed;},
-   };vm.runInNewContext(bootCode,context);
+   };
+   context.bootPerformanceBanks=bootPerformanceBanks;
+   vm.runInNewContext(bootCode,context);
    let stop;
    try{
     const writesBefore=hardwareWrites().length,receipt={mode,applied:[],skipped:[],pending:[],modules:{}};
-    await context.bootPerformance('performance',requested,savedPerformance,receipt);
+    const owner={boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:markers(f)};
+    if(inheritedManual)context.bindBoot(receipt,owner);
+    await context.bootPerformance('performance',requested,savedPerformance,receipt,undefined,inheritedManual);
+    if(preserveSmt){
+     assert.equal(f.document().performanceSchedule.hyperThreadPolicy,'off','boot preset reset the globally saved SMT policy');
+     assert.equal(observed.hyperThreadPolicy,'off');
+     assert.equal(receipt.modules.performance.requested.schedule.hyperThreadPolicy,'off');
+     assert(context.bootPerformanceIntentMatches(f.document(),receipt.modules.performance.requested));
+    }
+    if(inheritedManual){assert.equal(observed.ownership,'manual');assert.equal(f.document().performanceSchedule.enabled,false);}
     const complete=['tdp-clamped','windows-managed'].includes(kind),initial=structuredClone(receipt),cpuWrites=hardwareWrites().slice(writesBefore).filter(row=>row.kind==='cpu').length;
-    fs.appendFileSync(observations,JSON.stringify({mode,kind,observed,receipt:initial,events,cpuWrites})+'\n');
+    observations(JSON.stringify({mode,kind,observed,receipt:initial,events,cpuWrites})+'\n');
     assert.equal(receipt.modules.performance.state,dedicated?'saved':complete?'active':'waiting',mode+'/'+kind+': partial performance application must not be reported active');
     assert.equal(observed.applied,complete,'application receipt must require each owned channel');
     assert.equal(observed.application.cpu,kind==='cpu-invalid'?'unconfirmed':kind==='windows-managed'?'windows-managed':'applied');
@@ -351,32 +480,52 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     assert.equal(cpuWrites,kind==='cpu-invalid'||kind==='windows-managed'?0:1,'optional TDP failure must not suppress valid CPU application');
     assert.equal(events.length,complete?1:0,'partial application emitted an all-bank completion');
     if(kind==='tdp-clamped'){assert.equal(observed.application.tdp.accepted,20);assert.equal(f.document().performanceSchedule.controls.ac.tdp,24);}
-    await context.publishBoot(receipt,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:markers(f)});stop=context.startBootObserver();
+    await context.publishBoot(receipt,owner);stop=context.startBootObserver();
     if(!complete){
-     assert.equal(await service.restorePerformanceScheduleIfConfigured(),'auto','legacy caller ownership string changed');await context.drainBootQueue();
+     if(inheritedManual)assert.equal(await service.reconcilePerformanceScheduleTdp(),false);
+     else assert.equal(await service.restorePerformanceScheduleIfConfigured(),'auto','legacy caller ownership string changed');
+     await context.drainBootQueue();
      assert.equal(f.document().extensions.bootModesStartupResult.modules.performance.state,dedicated?'saved':'waiting','late partial service completion promoted the boot receipt');
      assert.equal(events.length,0);
      configureTdp();
+     if(kind==='stale-smt-tdp-none'){
+      await f.repo.updateSettings(settings=>{settings.performanceSchedule.hyperThreadPolicy='default';},{origin:'runtime'});
+     }
      if(dedicated)await f.setPolicyGame(null);
      if(kind==='cpu-invalid'){const repaired=await service.loadPerformanceSchedule();delete repaired.controls.ac.cpuValid;await service.savePerformanceSchedule(repaired,{origin:'runtime'});}
-     await service.restorePerformanceScheduleIfConfigured();await context.drainBootQueue();
-     const expected=kind==='cpu-invalid'?'waiting':'active';
+     if(inheritedManual){
+      const offset=hardwareWrites().length;
+      const originalPower=wakePower.getSharedPowerLifecycle(),originalKey=wakePower.sharedPowerOperationKey(originalPower);
+      if(readmitted)publishWakePower({notificationPending:true});
+      publishWakePower({notificationPending:false});
+      assert.equal(wakePower.sharedPowerOperationKey(wakePower.getSharedPowerLifecycle())!==originalKey,readmitted);
+      assert.deepEqual(structuredClone(wakePower.sharedPowerWriteScope(wakePower.getSharedPowerLifecycle())),structuredClone(wakePower.sharedPowerWriteScope(originalPower)));
+      assert.equal(await service.reconcilePerformanceScheduleTdp(),true);
+      assert.deepEqual(hardwareWrites().slice(offset).map(row=>row.kind),['tdp']);
+     }else await service.restorePerformanceScheduleIfConfigured();
+     await context.drainBootQueue();
+     const expected=kind==='cpu-invalid'||readmitted?'waiting':'active';
      assert.equal(f.document().extensions.bootModesStartupResult.modules.performance.state,expected,'genuine recovery must acknowledge only the immutable original request');
+     if(kind==='stale-smt-tdp-none'){
+      assert.equal(f.document().performanceSchedule.hyperThreadPolicy,'default','late bank receipt overwrote a newer SMT choice');
+      assert.equal(f.document().extensions.bootModesStartupResult.modules.performance.requested.schedule.hyperThreadPolicy,'off','late receipt rewrote the recorded startup request');
+     }
+     if(inheritedManual)assert.equal(events.length,readmitted?0:1,'A retired CPU witness must not be joined to the new TDP ACK');
      assert.equal(bootCalls,1,'late observer replayed the boot application');
     }
-    rows.push({mode,partialKind:kind,initialState:initial.modules.performance.state,finalState:f.document().extensions.bootModesStartupResult.modules.performance.state,application:structuredClone(observed.application),cpuWrites,realLegacyRestore:true,bootCalls});
+    rows.push({mode,partialKind:kind,initialState:initial.modules.performance.state,finalState:f.document().extensions.bootModesStartupResult.modules.performance.state,application:structuredClone(observed.application),cpuWrites,realLegacyRestore:!inheritedManual,tdpOnlyAcrossPublication:inheritedManual,readmitted,bootCalls});
    }finally{stop?.();stopProbe();configureTdp();await context.drainBootQueue();}
   }
  }
  if(!applicationOnly&&!partialOnly){
   const kinds=['game-exit','next-boot-draft','newer-intent','newer-startup','foreign-boot','game-change','stop','disposed','generation','inflight-startup'];
   const selectedArgument=process.argv.find(value=>value.startsWith('--boot-performance-lifecycle-case=')),selected=selectedArgument?.split('=')[1];
-  // Explicit boundary selections keep the original default40/default173 cost.
+  // Explicit boundary selections keep additional lifecycle cases out of the default suite.
   const schemaKinds=['future-schema-service','future-schema-observer','future-schema-publication','future-receipt-service','future-receipt-publication'];
   const claimKinds=['claim-current','claim-observer','claim-inflight','claim-before-write','claim-legacy-observer'];
   const publicationKinds=['publication-current','publication-future-mode','publication-future-receipt','publication-newer-result','publication-mode-change','publication-lost-result','publication-observed-boot','publication-failed-newer-revision','publication-inflight-generation','publication-read-failure','publication-queued-newer-revision'];
   assert(!selectedArgument||[...kinds,...schemaKinds,...publicationKinds,...claimKinds].includes(selected),'Unknown original performance lifecycle case');
-  const lifecycleObservations=path.join(out,'lifecycle-observations.jsonl');fs.closeSync(fs.openSync(lifecycleObservations,'wx'));
+  const lifecycleObservations=observationWriter(out,'lifecycle-observations.jsonl');
   for(const mode of ['global','xbox','steam','xbox-steam'])for(const kind of selected?[selected]:kinds){
    const policyGame={pid:1701,processCreated:'1701',path:'C:\\fixture\\receipt.exe',name:'receipt.exe'};
    const f=await buildFixture(mode,{policyGame}),service=freshSchedule();
@@ -395,7 +544,9 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     ...bootRuntime.inputReceipts,normalizeBootStartupResult:bootModel.normalizeBootStartupResult,cloneBootValue:bootModel.cloneBootValue,normalizeBootConfig:bootModel.normalizeBootConfig,
     normalizeContinuousControls:models.normalizeContinuousControls,normalizeControlPowerSchemes:models.normalizeControlPowerSchemes,performanceConsumptionSignature:models.performanceConsumptionSignature,frameRatePair:frameModel.frameRatePair,snapshotPerformanceSchedule:service.snapshotPerformanceSchedule,continuousControlsFromSchedule:service.continuousControlsFromSchedule,
     getSettingsGeneration:f.repo.getSettingsGeneration,assertSettingsGeneration:f.repo.assertSettingsGeneration,
-    loadSettings:async()=>{if(holdRead){holdRead=false;readEntered();await held;}return repository.loadSettings();},
+    loadSettings:repository.loadSettings,
+    loadScopedSettings:async()=>{if(holdRead){holdRead=false;readEntered();await held;}return f.repo.loadScopedSettings();},
+    SettingsPowerSuperseded:f.repo.SettingsPowerSuperseded,
     updateSettings:async(mutator,options)=>{
      if(kind==='claim-before-write'&&options?.origin==='runtime'&&replacementWritesBefore===undefined){
       await f.repo.updateSettings(settings=>{settings.extensions.bootModesClaimWriteId='claim-replaced-'+mode;},{origin:'boot-mode'});
@@ -408,6 +559,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     applyPerformanceConfiguration:async(...args)=>{applyCalls++;return service.applyPerformanceConfiguration(...args);},
     onContinuousPerformanceApplied:(listener,invalidated)=>{subscriptions++;const stop=service.onContinuousPerformanceApplied(listener,invalidated);let ended=false;return()=>{if(!ended){ended=true;subscriptions--;}stop();};},
    };
+   context.bootPerformanceBanks=bootPerformanceBanks;
    vm.runInNewContext(bootCode,context);
    const claimedMarkers=markers(f);
    if(publicationKinds.includes(kind)){
@@ -438,7 +590,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
      const failed={schema:1,boot,mode,sourceRevision:2,revision:2,status:'failed',applied:[],skipped:[],pending:['old failed attempt'],error:'old failed attempt'};
      accepted=await context.rememberBoot(failed,{...owner,revision:2,committed:false,savedResult:undefined});
     }else await context.publishBoot(initial,owner);
-    await context.drainBootQueue();const after=f.document();fs.appendFileSync(lifecycleObservations,JSON.stringify({mode,kind,before:boundaryDocument??before,after,events,writesBefore:writes,writesAfter:f.state.writes.length,accepted})+'\n');
+    await context.drainBootQueue();const after=f.document();lifecycleObservations(JSON.stringify({mode,kind,before:boundaryDocument??before,after,events,writesBefore:writes,writesAfter:f.state.writes.length,accepted})+'\n');
     assert.deepEqual(after,boundaryDocument??before,'obsolete startup publisher must not overwrite newer durable evidence');
     if(['publication-failed-newer-revision','publication-queued-newer-revision'].includes(kind))assert.equal(accepted,false,'older failed or queued startup revision must be rejected');
     else assert.equal(events.length,['publication-current','publication-read-failure'].includes(kind)?1:0,'obsolete startup no-op must not publish a current completion event');
@@ -458,7 +610,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
      await f.repo.updateSettings(settings=>{if(kind==='future-schema-publication')settings.extensions.bootModes.schema=99;else settings.extensions.bootModesStartupResult.schema=99;settings.extensions.bootModesStartupResult.futureReceipt={keep:true};},{origin:'boot-mode'});
      const before=f.document();stalePublication.pending.push('性能调度：旧发布仍未完成');
      await context.publishBoot(stalePublication,{boot,generation:f.repo.getSettingsGeneration(),mode,sourceRevision:2,revision:3,committed:true,markers:claimedMarkers});await context.drainBootQueue();
-     const after=f.document();fs.appendFileSync(lifecycleObservations,JSON.stringify({mode,kind,before,after,applyCalls})+'\n');
+     const after=f.document();lifecycleObservations(JSON.stringify({mode,kind,before,after,applyCalls})+'\n');
      assert.deepEqual(after,before,'old startup publication must not rewrite a future mode/receipt schema');
      rows.push({mode,lifecycleKind:kind,futureDocumentPreserved:true,bootApplications:applyCalls});continue;
     }
@@ -480,7 +632,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     }else await service.restorePerformanceScheduleIfConfigured();
     assert(completedEvent?.signature);
     if(kind==='future-schema-service'||kind==='future-receipt-service'){
-     fs.appendFileSync(lifecycleObservations,JSON.stringify({mode,kind,phase:'service',event:completedEvent,result:f.document().extensions.bootModesStartupResult,applyCalls})+'\n');
+     lifecycleObservations(JSON.stringify({mode,kind,phase:'service',event:completedEvent,result:f.document().extensions.bootModesStartupResult,applyCalls})+'\n');
      assert.equal(completedEvent.proof,undefined,kind==='future-schema-service'?'future mode schema must not produce a startup ownership proof':'future receipt schema must not produce a startup ownership proof');
     }
     if(observerBoundary){
@@ -499,7 +651,7 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
     }
     await context.drainBootQueue();
     const actual=f.document().extensions.bootModesStartupResult;
-    fs.appendFileSync(lifecycleObservations,JSON.stringify({mode,kind,event:completedEvent,result:actual,applyCalls,...(kind==='game-exit'?{startupBefore,completedDocument:f.document()}: {})})+'\n');
+    lifecycleObservations(JSON.stringify({mode,kind,event:completedEvent,result:actual,applyCalls,...(kind==='game-exit'?{startupBefore,completedDocument:f.document()}: {})})+'\n');
     const expected=['game-exit','next-boot-draft','claim-current'].includes(kind)?'active':'saved';
     assert.equal(actual.modules.performance.state,expected,mode+'/'+kind+': actual performance completion must respect its startup request owner');
     if(kind==='claim-inflight')assert.equal(completedEvent.proof,undefined,'Retired work must not publish a new claim proof');
@@ -518,6 +670,6 @@ export async function runPerformancePreferenceOwners({out,schedule,models,frameM
  }
  assert(controlsReached,'Original performance control-source start was not reached');
  const report={pass:true,...(controlsOnly?{controlsSelection:{only:controlsCase??null,from:controlsFrom??null,invalid:invalidControls}}:{}),selection:controlsOnly?'control-sources-only':partialOnly?'partial-only':lifecycleOnly?'lifecycle-only':applicationOnly?'application-receipts-only':'all',originalPreferenceGroup:applicationOnly||lifecycleOnly||partialOnly?'NOT_RUN_SELECTED_GROUP':'executed',scope:'Complete actual performance/frame service with real settingsRepository; inert hardware/target ports. No installed app or real power/device operation.',rows,bootConsumerSource:bootSourceFile,
-  inputSources:['src/bridge/bootModes.ts','src/bridge/performanceSchedule.ts','src/bridge/frameRateLimits.ts','src/bridge/bootModeGlobalPreferences.ts','src/bridge/settingsRepository.ts']};
+  inputSources:['src/bridge/bootModes.ts','src/bridge/bootModePerformance.ts','src/bridge/performanceSchedule.ts','src/bridge/frameRateLimits.ts','src/bridge/bootModeGlobalPreferences.ts','src/bridge/settingsRepository.ts']};
  fs.writeFileSync(path.join(out,'performance-preferences.json'),JSON.stringify(report,null,2)+'\n',{flag:'wx'});return report;
 }

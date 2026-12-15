@@ -19,7 +19,7 @@ interface Ports {
   apply:(state:{backgroundBlocked:boolean;storageBlocked:boolean;reason:string;playback30Idle:boolean}, current?:()=>boolean)=>void;
   queued:()=>number;
   enabled?:()=>boolean;
-  recheck?:()=>Promise<void>;
+  recheck?:(storageReason:string)=>Promise<void>;
   schedule:typeof setTimeout;
   cancel:typeof clearTimeout;
 }
@@ -126,7 +126,7 @@ export class GameMediaPreparationPolicy {
   private async recover(epoch:number){
     if(!this.current(epoch)||this.recovering!==null||!(this.port.enabled?.()??true)||this.port.queued()<=0)return;
     this.recovering=epoch;
-    try{await this.port.recheck?.();}catch{/* Preserve current admission on an unavailable return. */}
+    try{await this.port.recheck?.(this.known?(this.snapshot.blockedReason||''):'');}catch{/* Preserve current admission on an unavailable return. */}
     finally{if(this.current(epoch)&&this.recovering===epoch){this.recovering=null;this.request();}}
   }
   stop(){if(this.stopped)return;this.stopped=true;this.retirePending();}

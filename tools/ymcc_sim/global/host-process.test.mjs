@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runProcess } from './runner.mjs';
+import {createFixtureCaseScratch,displayOwnerDirectory,fixturePowerShellJobEnvironment} from '../../boot_modes_fixture/harness.mjs';
+import {simulationCorePath} from './release-host-environment.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url));
 const powershell = process.env.YMCC_SIM_TEST_PWSH ?? 'pwsh.exe';
 function alive(pid) {
@@ -13,8 +14,9 @@ function alive(pid) {
 }
 for (const mode of ['normal-exit', 'runner-timeout']) {
  test(`Windows owned job reclaims descendants on ${mode}`, {skip: process.platform !== 'win32'}, async () => {
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'YMCC job fixture 中文 '));
+  const scratch=createFixtureCaseScratch(simulationCorePath('Workspace'));
   try {
+   const dir=path.join(scratch.root,'YMCC job fixture 中文');fs.mkdirSync(dir);
    const script=path.join(dir,'fixture.ps1'), marker=path.join(dir,'created-processes.json'), argFile=path.join(dir,'arguments.json');
    fs.writeFileSync(script,'\uFEFF'+[
     'param([string]$Marker)',
@@ -27,7 +29,7 @@ for (const mode of ['normal-exit', 'runner-timeout']) {
    fs.writeFileSync(argFile,JSON.stringify(['-Marker',marker]));
    const receipt=path.join(dir,'owned-job.json');
    const ownDeadline=mode==='normal-exit'?['-DeadlineEpochMs',String(Date.now()+12000),'-CleanupReserveMs','0','-DeadlineReceiptPath',receipt]:[];
-   const result=await runProcess(powershell,['-NoProfile','-NonInteractive','-File',path.join(root,'host-process.ps1'),'-ScriptPath',script,'-ArgumentsPath',argFile,...ownDeadline],{cwd:dir,env:process.env,timeoutMs:mode==='runner-timeout'?6500:12000});
+   const result=await runProcess(powershell,['-NoProfile','-NonInteractive','-File',path.join(root,'host-process.ps1'),'-ScriptPath',script,'-ArgumentsPath',argFile,...ownDeadline],{cwd:dir,env:fixturePowerShellJobEnvironment(scratch.root),timeoutMs:mode==='runner-timeout'?6500:12000});
    assert.ok(fs.existsSync(marker),JSON.stringify(result));
    const created=JSON.parse(fs.readFileSync(marker,'utf8').replace(/^\uFEFF/,''));
    if(mode==='runner-timeout')assert.equal(result.timedOut,true);
@@ -35,19 +37,21 @@ for (const mode of ['normal-exit', 'runner-timeout']) {
    for(let i=0;i<30&&(alive(created.childPid)||alive(created.grandchildPid));i++)await new Promise(r=>setTimeout(r,100));
    assert.equal(alive(created.childPid),false,'Owned child must have exited');
    assert.equal(alive(created.grandchildPid),false,'Owned descendant must not survive the job');
-  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+  } finally { scratch.remove(); }
  });
 }
 
-test('Windows owned job rejects pre-assign child after owner loss', {skip: process.platform !== 'win32'}, async () => {
- const {simulationCorePath}=await import('./release-host-environment.mjs');
- const evidence=path.resolve(simulationCorePath('Evidence'));
- const base=path.resolve(process.env.YMCC_SIM_PREASSIGN_EVIDENCE_DIR??path.join(evidence,'OwnedGuardAdmission'));
- const relative=path.relative(evidence,base);
- assert.ok(relative!==''&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),'Pre-assign evidence must stay in the core Evidence directory');
- fs.mkdirSync(base,{recursive:true});
- assert.equal(fs.realpathSync.native(base).toLowerCase(),base.toLowerCase(),'No redirected evidence root');
- const dir=fs.mkdtempSync(path.join(base,'preassign-'));
+test('Windows owned job rejects pre-assign child after owner loss', {skip: process.platform !== 'win32'}, async t => {
+ const requested=process.env.YMCC_SIM_PREASSIGN_EVIDENCE_DIR;
+ let base=simulationCorePath('Workspace');
+ if(requested!==undefined){
+  base=displayOwnerDirectory(requested);
+  const relative=path.relative(simulationCorePath('Evidence'),base);
+  assert.ok(relative!==''&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),'Pre-assign evidence must stay in the core Evidence directory');
+  fs.mkdirSync(base,{recursive:true});
+ }
+ const scratch=createFixtureCaseScratch(base),dir=scratch.root;
+ if(requested===undefined)t.after(scratch.remove);
  const original=path.join(root,'host-process.ps1'),observed=path.join(dir,'observed-host-process.ps1');
  const handoff=path.join(dir,'started-before-assign.json'),proofFile=path.join(dir,'proof.json');
  const target=path.join(dir,'inert-target.ps1'),marker=path.join(dir,'target-started.txt');
@@ -113,7 +117,7 @@ if($taskProbeResult.status -eq 'PASS'){exit 0}else{exit 2}
  const driverArgFile=path.join(dir,'driver-arguments.json');fs.writeFileSync(driverArgFile,JSON.stringify(driverArgs));
  // The unchanged safety Job stays alive until the driver records the child's own exit.
  const command=['-NoProfile','-NonInteractive','-File',original,'-ScriptPath',driver,'-ArgumentsPath',driverArgFile,'-DeadlineEpochMs',String(Date.now()+12500),'-CleanupReserveMs','1000','-DeadlineReceiptPath',outerReceipt];
- const result=await runProcess(powershell,command,{cwd:dir,env:process.env,timeoutMs:16000});
+ const result=await runProcess(powershell,command,{cwd:dir,env:fixturePowerShellJobEnvironment(dir),timeoutMs:16000});
  fs.writeFileSync(path.join(dir,'process.json'),JSON.stringify({...result,command:[powershell,...command]},null,2)+'\n');
  fs.writeFileSync(path.join(dir,'scope.json'),JSON.stringify({kind:'ORIGINAL_PARENT_SINGLE_PAUSE_POINT_OBSERVER',original,observed,sourceRestoredByRemovingOnlyDelta:copy.replace(delta,'')===source,childAdmissionInternalPositionObserved:false,originalChildAdmissionTimeoutMs:30000,fullUnmodifiedParentInjection:false},null,2)+'\n');
  assert.equal(result.exitCode,0,JSON.stringify({dir,...result}));assert.equal(result.timedOut,false);

@@ -4,6 +4,8 @@ import { SCREEN_TOUCHPAD_LAYOUTS, screenSummonPositions, LEFT_TOUCHPAD_MODES, RI
 import type { MirrorField } from '../../decky-plugin/src/mirrorClient';
 import type { PowerLifecycleState } from './api';
 import type { RelayMutationContext } from './deckyMirrorRelay';
+import type { captureSharedPowerPublicationPermit } from './powerLifecycleState';
+type TouchpadPermit=NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
 export interface TouchpadMirrorRead {persona:string;virtualEnabled:boolean;state:ScreenTouchpadState;source:string;fields:Record<string,MirrorField>;}
 export function touchpadMirrorFields(persona:string,virtualEnabled:boolean,state:ScreenTouchpadState):Record<string,MirrorField> {
   const profile=screenTouchpadProfile(persona);
@@ -36,14 +38,22 @@ export function touchpadMirrorSource(persona:string,virtualEnabled:boolean,state
     ok:state.ok,available:state.available,deck:state.steamDeckAvailable,ps5:state.ps5Available});
 }
 export function createTouchpadMirrorActions(deps:{allowed:()=>boolean;read:()=>Promise<TouchpadMirrorRead>;power:(context:RelayMutationContext)=>Promise<PowerLifecycleState>;
-  set:(patch:Partial<ScreenTouchpadConfig>,persona:ReturnType<typeof screenTouchpadProfile>)=>Promise<ScreenTouchpadState>}) {
+  capturePower:()=>TouchpadPermit|null;
+  set:(patch:Partial<ScreenTouchpadConfig>,persona:ReturnType<typeof screenTouchpadProfile>,permit:TouchpadPermit)=>Promise<ScreenTouchpadState>}) {
  return {async execute(args:Record<string,unknown>,context:RelayMutationContext){
   if(Object.keys(args).length!==2 || typeof args.field!=='string' || !['layout','singleMode','leftMode','rightMode','summonPosition','specialMask','rearMask','standaloneSpecialMode'].includes(args.field) || typeof args.value!=='string')throw Error('TOUCHPAD_MIRROR_INVALID_REQUEST');
-  const checkpoint=()=>{context.checkpoint();if(!deps.allowed())throw Error('TOUCHPAD_MIRROR_NOT_READY');};checkpoint();
+  const permit=context.globalControlPowerPermit??deps.capturePower();if(!permit)throw Error('TOUCHPAD_MIRROR_POWER_NOT_READY');
+  const checkpoint=()=>{context.checkpoint();if(!deps.allowed()||!permit.current())throw Error('TOUCHPAD_MIRROR_NOT_READY');};checkpoint();
   const source=context.controlAdmission?.touchpads;if(typeof source!=='string')throw Error('TOUCHPAD_MIRROR_SOURCE_REQUIRED');
   // Shared global overlay settings are not dedicated-profile/process quick actions.
   // The mirror relay serializes its own requests; do not take YMCC's cross-view lock.
-  const power=async()=>{checkpoint();const state=await deps.power(context);checkpoint();if(state.phase!=='ready'||!state.hardwareWritesAllowed||state.generation!==context.generation)throw Error('TOUCHPAD_MIRROR_POWER_NOT_READY');};
+  const power=async()=>{
+    checkpoint();const state=await deps.power(context);checkpoint();
+    const [generation,serial,sequence]=permit.wire.powerScope;
+    if(state.known!==true||state.phase!=='ready'||!state.hardwareWritesAllowed||state.generation!==context.generation||
+      state.generation!==generation||state.suspendSerial!==serial||state.observedNotificationSequence!==sequence||
+      state.publicationRevision!==permit.wire.powerPublicationRevision)throw Error('TOUCHPAD_MIRROR_POWER_NOT_READY');
+  };
   await power();const read=await deps.read();checkpoint();if(read.source!==source)throw Error('TOUCHPAD_MIRROR_SOURCE_CHANGED');
   const field=read.fields[args.field],choice=field?.choices.find(o=>o.data===args.value);
   if(!field?.supported||!choice||choice.disabled)throw Error('TOUCHPAD_MIRROR_UNSUPPORTED');
@@ -63,7 +73,15 @@ export function createTouchpadMirrorActions(deps:{allowed:()=>boolean;read:()=>P
   else if(args.field==='rearMask'){patch.rearMask=Number(value);patch.rearEnabled=Number(value)!==0;}
   else Object.assign(patch,{[args.field]:value});
   const final=await deps.read();checkpoint();if(final.source!==source)throw Error('TOUCHPAD_MIRROR_SOURCE_CHANGED');await power();
-  const result=await deps.set(patch,profile);
+  checkpoint();const result=await deps.set(patch,profile,permit);
+  try {
+    if (result.ok && result.available === true) await power();
+    checkpoint();
+  } catch (error) {
+    if (!result.ok && result.settingsSaved !== true) throw error;
+    return {saved:true,applied:false,pending:true,notice:'已保存到原全局触摸板设置；应用状态未确认'};
+  }
+  if(!result.ok&&result.settingsSaved===true)return {saved:true,applied:false,pending:true,notice:'已保存到原全局触摸板设置；应用状态未确认'};
   if(!result.ok)throw Error('TOUCHPAD_MIRROR_SAVE_FAILED');
   return {saved:true,applied:result.available===true,notice:'已保存到原全局触摸板设置；未创建游戏专属'};
 

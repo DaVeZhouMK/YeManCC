@@ -8,7 +8,7 @@ export interface BootPreferenceWrite { origin?: 'ordinary' | 'boot-mode' | 'runt
 export interface BootStartupReceiptOwner { readonly boot:string; readonly writeId:string|null; }
 type RecordValue = Record<string, any>;
 const record = (value: unknown): value is RecordValue => !!value && typeof value === 'object' && !Array.isArray(value);
-const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+const same = equalSettingsDocuments;
 const copy = <T>(value: T): T => structuredClone(value);
 const at = (value: any, path: readonly string[]): any => path.reduce((item, key) => record(item) ? item[key] : undefined, value);
 export const startupMarkerKeys = ['bootModesDeferredBoot', 'bootModesGlobalClaimBoot', 'bootModesIdentityMigration'] as const;
@@ -79,10 +79,25 @@ export function guardFirstBootPreferenceWrite(before: RecordValue, next: RecordV
 function assign(root: RecordValue, path: readonly string[], value: unknown): void {
   let node = root;
   for (const key of path.slice(0, -1)) {
-    if (!record(node[key])) node[key] = {};
+    if (node[key] === undefined) node[key] = {};
+    else if (!record(node[key])) throw new Error('开机全局配置格式无效：' + path.join('.') + '，原配置已保留');
     node = node[key];
   }
   node[path[path.length - 1]] = copy(value);
+}
+
+/** Preserve the missing-module marker even when the first page edit precedes
+ * the legacy document's first normalization. A leaf is not a full preset. */
+function withGlobalEdits(document: RecordValue, global: RecordValue): RecordValue {
+  const updated = { ...document, revision: document.revision + 1, global };
+  // A Decky save owns its only field (enabled); the other writers patch leaves.
+  const added = Object.keys(global).filter(key => key !== 'steamDecky' &&
+    !Object.prototype.hasOwnProperty.call(document.global, key));
+  if (!added.length) return updated;
+  const missing = document.unresolvedGlobal;
+  if (missing !== undefined && !Array.isArray(missing))
+    throw new Error('开机模式待确认栏目无效，原配置已保留');
+  return { ...updated, unresolvedGlobal: [...(missing ?? []), ...added.filter(key => !missing?.includes(key))] };
 }
 
 /** Only explicit theme choices from an acknowledged ordinary owner enter global. */
@@ -98,8 +113,8 @@ export function rememberOrdinaryAppearancePreferences(settings: RecordValue, sta
   if (Object.entries(states).every(([name, enabled]) => previous[name] === enabled)) return false;
   if (!Number.isSafeInteger(document.revision) || document.revision < 0 || !Number.isSafeInteger(document.revision + 1))
     throw new Error('开机模式版本号无效，原全局外观偏好已保留');
-  document.global.steamAppearance = { ...appearance, states: { ...previous, ...states } };
-  document.revision++;
+  const global = { ...document.global, steamAppearance: { ...appearance, states: { ...previous, ...states } } };
+  settings.extensions = { ...settings.extensions, bootModes: withGlobalEdits(document, global) };
   return true;
 }
 
@@ -112,11 +127,14 @@ function delta(target: RecordValue, path: string[], before: unknown, next: unkno
     delete parent[key];
     return true;
   }
-  if (record(before) && record(next)) {
+  // An absent live section may still have a complete global preset. The first
+  // partial write owns only the supplied leaves, not that entire preset.
+  if (record(next) && (record(before) || record(at(target, path)))) {
+    const previous = record(before) ? before : {};
     let changed = false;
-    for (const key of new Set([...Object.keys(before), ...Object.keys(next)])) {
+    for (const key of new Set([...Object.keys(previous), ...Object.keys(next)])) {
       if (['__proto__', 'prototype', 'constructor'].includes(key)) continue;
-      changed = delta(target, [...path, key], before[key], next[key]) || changed;
+      changed = delta(target, [...path, key], previous[key], next[key]) || changed;
     }
     return changed;
   }
@@ -146,7 +164,7 @@ export function rememberOrdinaryPerformancePreferences(
   if (!changed) return false;
   if (!Number.isSafeInteger(document.revision) || document.revision < 0 || !Number.isSafeInteger(document.revision + 1))
     throw new Error('开机模式版本号无效，普通性能变更未保存');
-  settings.extensions = { ...settings.extensions, bootModes: { ...document, revision: document.revision + 1, global } };
+  settings.extensions = { ...settings.extensions, bootModes: withGlobalEdits(document, global) };
   return true;
 }
 
@@ -166,8 +184,26 @@ function rememberExplicitLeaves(target: RecordValue, path: string[], saved: unkn
   return true;
 }
 
+export type MonitorBootEdit = (before: unknown, next: unknown, global: unknown, modes: unknown) => readonly [object, object];
+
+/** Only mutate an owned copy, after the common timing has been established. */
+export function retireBootHudBankTiming(prefs: unknown): boolean {
+  if (!record(prefs) || !['always', 'game-running', 'game-focused'].includes(prefs.ymccVisibility) ||
+      !record(prefs.ymccTemplates)) return false;
+  let changed = false;
+  for (const key of ['A', 'B']) {
+    const bank = prefs.ymccTemplates[key];
+    if (record(bank) && Object.prototype.hasOwnProperty.call(bank, 'visibility')) {
+      delete bank.visibility;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 /** Extend the original durable transaction; no extra document, IO or live capture. */
-export function rememberOrdinaryBootPreferences(before: RecordValue, next: RecordValue, options: BootPreferenceWrite = {}, intent?: { section: string; value: RecordValue }): boolean {
+export function rememberOrdinaryBootPreferences(before: RecordValue, next: RecordValue, options: BootPreferenceWrite = {},
+  intent?: { section: string; value: RecordValue }, monitorEdit?: MonitorBootEdit): boolean {
   if (options.origin && options.origin !== 'ordinary') return false;
   const previous = before.extensions?.bootModes, document = next.extensions?.bootModes;
   // Explicit mode edits and startup receipts already own their revision/transaction.
@@ -177,6 +213,12 @@ export function rememberOrdinaryBootPreferences(before: RecordValue, next: Recor
   for (const path of paths) {
     const value = at(next, path.from);
     if (path.booleanOnly && typeof value !== 'boolean') continue;
+    if (monitorEdit && path.to[0] === 'monitor') {
+      const [prior, saved] = monitorEdit(at(before, path.from), value, at(global, path.to), previous);
+      changed = delta(global, path.to, prior, saved) || changed;
+      changed = retireBootHudBankTiming(at(global, path.to)) || changed;
+      continue;
+    }
     changed = delta(global, path.to, at(before, path.from), value) || changed;
     if (intent?.section === path.from[0]) {
       const explicit = at(intent.value, path.from.slice(1));
@@ -193,6 +235,6 @@ export function rememberOrdinaryBootPreferences(before: RecordValue, next: Recor
   if (!changed) return false;
   if (!Number.isSafeInteger(document.revision) || document.revision < 0 || !Number.isSafeInteger(document.revision + 1))
     throw new Error('开机模式版本号无效，普通全局变更未保存');
-  next.extensions = { ...next.extensions, bootModes: { ...document, revision: document.revision + 1, global } };
+  next.extensions = { ...next.extensions, bootModes: withGlobalEdits(document, global) };
   return true;
 }

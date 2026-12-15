@@ -4,17 +4,18 @@
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include "json.hpp"
 #include "power_source_state.h"
 
 namespace ymcc::radial {
-// Called on the main WebView owner, already initialized for COM. Only the
+// The WebView and gamepad serial owners both initialize COM. Only the
 // default multimedia playback endpoint is eligible; microphone and mute are
 // not written. The source identity is checked again on every Apply.
 template<class Current, class Utf8>
-nlohmann::json playbackLevel(const nlohmann::json& args, bool write, Current current, Utf8 utf8) {
+nlohmann::json playbackLevel(const nlohmann::json& args, bool write, Current current, Utf8 utf8, int delta = 0) {
     using Microsoft::WRL::ComPtr;
     using Json = nlohmann::json;
     ComPtr<IMMDeviceEnumerator> enumerator;
@@ -44,18 +45,27 @@ nlohmann::json playbackLevel(const nlohmann::json& args, bool write, Current cur
         return {{"ok", ok}, {"value", observed}, {"source", source}, {"muted", silence}};
     };
     if (!write) return frame(true);
-    if (args.at("source") != source || args.at("expected") != observed) return frame(false);
-    const int target = args.at("value").get<int>();
+    const int expected = observed;
+    if (!delta && (args.at("source") != source || args.at("expected") != expected)) return frame(false);
+    const int target = delta ? (std::max)(0, (std::min)(100, expected + delta)) : args.at("value").get<int>();
     if (target == observed) return frame(true);
     ComPtr<IMMDevice> stillDefault;
     if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &stillDefault)) || deviceId(stillDefault.Get()) != source)
         return {{"ok", false}};
     observed = read();
     if (observed < 0 || !current()) return {{"ok", false}};
-    if (args.at("expected") != observed || FAILED(volume->SetMasterVolumeLevelScalar(static_cast<float>(target) / 100.f, nullptr))) return frame(false);
+    if (expected != observed || FAILED(volume->SetMasterVolumeLevelScalar(static_cast<float>(target) / 100.f, nullptr))) return frame(false);
     observed = read();
     if (observed < 0 || !current()) return {{"ok", false}};
-    return frame(true);
+    auto result = frame(true);
+    if (delta) {
+        // A device change during the write retires the old endpoint's receipt.
+        ComPtr<IMMDevice> confirmed;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &confirmed)) ||
+            deviceId(confirmed.Get()) != source || !current()) return {{"ok", false}};
+        result["previous"] = expected;
+    }
+    return result;
 }
 
 // Reuse the same fixed power scheme, video setting and AC/DC side as the

@@ -1,6 +1,6 @@
 """Output boundary for the offline sleep fixtures; no implicit global temp."""
 from pathlib import Path,PureWindowsPath
-import hashlib,ntpath,os,re,shutil,stat,subprocess,sys,tempfile
+import hashlib,ntpath,os,re,shutil,stat,subprocess,sys,tempfile,weakref
 
 windows_reserved=getattr(ntpath,'isreserved',lambda part:PureWindowsPath(part).is_reserved())
 def checked_output(parser,workspace,raw,*,new_file=False):
@@ -28,7 +28,35 @@ def checked_output(parser,workspace,raw,*,new_file=False):
         if not stat.S_ISDIR(info.st_mode):parser.error('output path must use directories')
     return target
 
+def simulator_areas(parser, workspace):
+    # Other checkouts have no local Run.ps1 policy or managed directory tree.
+    if os.name != 'nt' or workspace != Path('G:/YeManCC-Work'):
+        return None
+    base = workspace/'Testing/YMCC/Evidence/Build/Sim'
+    managed = os.environ.get('YMCC_SIM_MANAGED_RUN')
+    if managed:
+        run = checked_output(parser, workspace, managed)
+        if not Path(managed).is_absolute() or run.parent != base/'Runs' or not run.is_dir():
+            parser.error('FIXTURE_STORAGE_INVALID_RUN')
+        return (run,)
+    return (base/'Temp', base/'Runs')
+
+
+def simulator_output(parser, workspace, raw):
+    target = checked_output(parser, workspace, raw)
+    areas = simulator_areas(parser, workspace)
+    if areas and not any(parent in target.parents for parent in areas):
+        parser.error('FIXTURE_STORAGE_OUTPUT_ESCAPE')
+    return target
+
+
 def scratch_parent(parser, workspace):
+    areas = simulator_areas(parser, workspace)
+    if areas:
+        parent = checked_output(parser, workspace, areas[0])
+        if len(areas) > 1:
+            parent.mkdir(parents=True, exist_ok=True)
+        return checked_output(parser, workspace, parent)
     preferred = checked_output(parser, workspace, workspace/'Temp')
     # A standalone checkout may not have a Temp directory; don't fall back to system temp.
     return preferred if preferred.is_dir() else workspace
@@ -39,10 +67,59 @@ def project_workspace(project):
             ('yemancc-source', 'mainline') else project)
 
 
+def publish_new_text(output, contents, validate_output):
+    stage = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=output.parent,
+                                         prefix='.ymcc-report-', suffix='.tmp', delete=False) as stream:
+            stage = Path(stream.name)
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        validate_output()
+        # Windows rename refuses an existing target; POSIX rename replaces it.
+        if os.name == 'nt':
+            os.rename(stage, output)
+        else:
+            os.link(stage, output)
+    finally:
+        if stage is not None:
+            stage.unlink(missing_ok=True)
+
+
 def checked_scratch_prefix(prefix):
     if not isinstance(prefix, str) or re.fullmatch(r'[A-Za-z0-9_-]+', prefix) is None:
         raise ValueError('scratch prefix must be a nonempty leaf label')
     return prefix
+
+
+class _FixtureTemporaryDirectory:
+    """Keep the normal context-manager/name/cleanup API, but bind cleanup to the owner."""
+    def __init__(self, boundary, workspace, scratch, prefix):
+        owned = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch))
+        self.name = str(owned)
+        self._cleanup = weakref.finalize(self, self._remove, boundary, workspace, scratch, owned, owned.lstat())
+
+    @staticmethod
+    def _remove(boundary, workspace, scratch, owned, identity):
+        try:
+            if (owned.parent != scratch or checked_output(boundary, workspace, owned).resolve(strict=True) != owned or
+                    not os.path.samestat(identity, owned.lstat())):
+                raise RuntimeError(f'refusing to clean relocated or replaced scratch: {owned}')
+        except FileNotFoundError:
+            return
+        except ValueError as error:
+            raise RuntimeError(f'refusing to clean relocated or replaced scratch: {owned}') from error
+        shutil.rmtree(owned)
+
+    def __enter__(self):
+        return self.name
+
+    def __exit__(self, *exc):
+        self.cleanup()
+
+    def cleanup(self):
+        self._cleanup()
 
 
 def fixture_temporary_directory(project, *, prefix):
@@ -52,7 +129,7 @@ def fixture_temporary_directory(project, *, prefix):
         @staticmethod
         def error(message):
             raise ValueError(message)
-    return tempfile.TemporaryDirectory(prefix=prefix, dir=scratch_parent(Boundary, workspace))
+    return _FixtureTemporaryDirectory(Boundary, workspace, scratch_parent(Boundary, workspace), prefix)
 
 
 def run_ephemeral(parser,workspace,args,script,prefix,*,output_flag='--output-dir'):
@@ -77,6 +154,30 @@ def run_ephemeral(parser,workspace,args,script,prefix,*,output_flag='--output-di
         shutil.rmtree(owned)
 
 
+def standalone_output(parser,workspace,target,script,*,allow_empty=False):
+    """Return True only for the empty directory reserved by our Node parent."""
+    if workspace!=Path('G:/YeManCC-Work') or os.environ.get('YMCC_SIM_MANAGED_RUN'):
+        return False
+    lock=workspace/'Testing/YMCC/Evidence/Build/Sim/.monitor-writer.lock'
+    try:
+        info=lock.lstat()
+        inherited=stat.S_ISREG(info.st_mode) and info.st_nlink==1 and os.path.samestat(info,os.fstat(0))
+    except OSError:
+        inherited=False
+    reserved=os.environ.pop('YMCC_RESIDENCY_RESERVED_OUTPUT',None)
+    if reserved is not None:
+        if not inherited or Path(reserved)!=target or not target.is_dir() or any(target.iterdir()):
+            parser.error('FIXTURE_STORAGE_INVALID_RESERVATION')
+        bind_output_environment(target)
+        return True
+    if inherited:
+        return False
+    node=workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+    launcher=Path(__file__).with_name('standalone.mjs')
+    mode='empty' if allow_empty and target.is_dir() else 'fresh'
+    raise SystemExit(subprocess.call([str(node),str(launcher),script.name,mode,str(target),sys.executable,*sys.argv[1:]]))
+
+
 def reserve_output(parser,workspace,raw,*,parents=False):
     out=checked_output(parser,workspace,raw)
     try:out.mkdir(parents=parents)
@@ -85,9 +186,11 @@ def reserve_output(parser,workspace,raw,*,parents=False):
     return out
 
 
-def retire_native_wake_build(parser, workspace, out, *, retain=False, stem='sleep_non_user_wake_native_selftest'):
+def retire_native_wake_build(parser, workspace, out, *, retain=False, stem='sleep_non_user_wake_native_selftest',
+                             allow_missing=False, linked_record=False, expected_executable=None):
     """Fingerprint and optionally retire the fixed two leaves of a sleep fixture."""
-    if stem not in ('sleep_non_user_wake_native_selftest', 'selftest', 'sleep-device-change'):
+    if stem not in ('sleep_non_user_wake_native_selftest', 'selftest', 'sleep-device-change', 'static_schedule',
+                    'sleep_recovery_api_selftest'):
         raise ValueError('unexpected sleep fixture build stem')
     out = checked_output(parser, workspace, out)
     artifacts = []
@@ -101,9 +204,19 @@ def retire_native_wake_build(parser, workspace, out, *, retain=False, stem='slee
                 before.st_size == current.st_size and before.st_mtime_ns == current.st_mtime_ns and
                 (path_to_handle and os.name == 'nt' or before.st_ctime_ns == current.st_ctime_ns))
 
-    for suffix in ('.exe', '.obj'):
+    suffixes=('.exe', '.obj')
+    if expected_executable is not None:
+        if linked_record or retain or allow_missing:
+            raise ValueError('unexpected executable retirement options')
+        suffixes=('.exe',)
+    for suffix in suffixes:
         path = out / (stem + suffix)
-        before = path.lstat()
+        try:
+            before = path.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise
         if not regular(before) or path.resolve(strict=True) != path:
             raise RuntimeError(f'unexpected native wake build artifact: {path}')
         with path.open('rb') as file:
@@ -114,9 +227,24 @@ def retire_native_wake_build(parser, workspace, out, *, retain=False, stem='slee
             digest = hashlib.file_digest(file, 'sha256').hexdigest()
             if not unchanged(opened, os.fstat(file.fileno())):
                 raise RuntimeError(f'native wake build artifact changed during hashing: {path}')
-        artifacts.append((path, before, dict(name=path.name, bytes=before.st_size, sha256=digest, retired=False)))
+        row=dict(name=path.name, bytes=before.st_size, sha256=digest, retired=False)
+        if suffix=='.exe' and (linked_record or expected_executable is not None):
+            row['identity']=[before.st_dev,before.st_ino,getattr(before,'st_birthtime_ns',before.st_ctime_ns)]
+        artifacts.append((path, before, row))
+    if expected_executable is not None:
+        if artifacts[0][2]!=expected_executable or os.path.lexists(out/(stem+'.obj')):
+            raise RuntimeError('native wake build changed during execution')
+    if linked_record:
+        if retain or allow_missing or len(artifacts)!=2:
+            raise ValueError('linked retirement requires both build artifacts')
+        import json
+        with (out/'linked-artifacts.json').open('x',encoding='utf-8') as record:
+            json.dump({'stage':'linked','files':[{k:v for k,v in row.items() if k!='retired'}
+                       for _,_,row in artifacts]},record)
     if not retain:
         for path, before, receipt in artifacts:
+            if linked_record and path.suffix=='.exe':
+                continue
             checked_output(parser, workspace, out)
             if path.resolve(strict=True) != path or not unchanged(before, path.lstat()):
                 raise RuntimeError(f'native wake build artifact changed before cleanup: {path}')

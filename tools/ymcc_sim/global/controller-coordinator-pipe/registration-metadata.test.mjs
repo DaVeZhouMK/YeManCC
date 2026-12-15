@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
+import {simulationCorePath} from '../release-host-environment.mjs';
 import {getControllerCoordinatorPipeAdapters,CASE_ID} from './adapter.mjs';
 import {validateAdapters,executeAdapter} from '../runner.mjs';
 import {auditRegisteredScope} from '../receipt-audit.mjs';
@@ -40,9 +41,9 @@ test('an artifact metadata failure is also contained and preserves its error',()
  assert.equal(row.id,CASE_ID);
 });
 
-test('unavailable leaf is BLOCKED without execution and an unrelated leaf actually runs',async()=>{
- const ownedParent=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(ownedParent,'ymcc-registration-isolation-'));
- // Keep this small owned regression fixture for inspection; no product process runs.
+test('unavailable leaf is BLOCKED without execution and an unrelated leaf actually runs',async t=>{
+ const {root,remove}=createFixtureCaseScratch(simulationCorePath('Workspace'));
+ t.after(remove);
  fs.writeFileSync(path.join(root,'unrelated.mjs'),"console.log('actual unrelated runner executed');\n");
  const blocked=unavailable(),unrelated={id:'regression.unrelated',domain:'regression',title:'Actual isolated framework child',kind:'node',path:'unrelated.mjs',args:[],timeoutMs:5000,profiles:['desktop','full'],scope:'behavioral-mock',evidenceInputs:[]};
  assert.doesNotThrow(()=>validateAdapters([blocked,unrelated],root));

@@ -1,6 +1,14 @@
 # 正式组件与手柄导航回归
 
-复用既有 Inner-Pages-Import 的真实组件/engine与内存IO夹具，固定在仓库内。`Run-Ui.ps1 -EvidenceDir <新的源码目录外证据目录>` 会将夹具复制到本轮目录，构建当前源码、运行1280×720/800导航、再执行原tools/gamepad_ui_release_gate.mjs，最后归还自建server。全局入口以Windows Job约束整个子进程树。
+复用既有 Inner-Pages-Import 的真实组件/engine与内存IO夹具，固定在仓库内。`Run-Ui.ps1 -EvidenceDir <新的源码目录外证据目录>` 要求输出位于 G:\YeManCC-Work 下的普通目录，拒绝已存在的目录和重定向路径。子进程临时文件定位到本次目录。工具预检通过后才创建站点目录、复制夹具、构建当前源码、运行1280×720/800导航、执行原 tools/gamepad_ui_release_gate.mjs，最后归还自建 server。全局入口以 Windows Job 约束整个子进程树。
+
+只读排查工具版本或文件路径变化时，从主线根目录运行：
+
+```powershell
+node tools/ymcc_sim/global/ui-navigation/tool-inputs.mjs --diagnose
+```
+
+诊断只读默认清单和所列工具，结果写到终端，不启动浏览器，不生成证据目录，不修改工具或哈希。按首个角色对登记路径计数，同一物理文件的多个登记路径分别统计。每组每类只打印一个样例，目录问题最多打印五个样例。退出码 2 表示有差异，退出码 0 仅表示清单文件和目录检查通过，不代替正式预检、后检或 UI 回放。正式运行若停在预检，可查看 `verification.json` 中的 `failure.toolReason` 和原始 `tool-preflight.json`。
 
 夹具只负责明确的内存数据/系统边界。具体业务能力由各领域真实消费者回归；这里验证实际组件、交互与正式导航engine。新产品接口需要同步维护内存夹具的明确合同，缺导出时构建失败。源码或夹具漂移、导航失败、缺回执、清理未确认均不能通过。
 

@@ -26,23 +26,40 @@ export async function setLosslessFromMirror(args:Record<string,unknown>,context:
   if(Object.keys(args).length!==2||args.field!=='losslessScaling'||!['on','off'].includes(String(args.value)))throw new Error('LOSSLESS_INVALID_REQUEST');
   const game=getPolicyGame(),identity=gameMirrorIdentity(game);
   if(!game||!game.path||!game.processCreated||!Number.isSafeInteger(game.pid)||game.pid<=0||identity!==context.gameIdentity||typeof context.gameAdmission?.lossless!=='string')throw new Error('LOSSLESS_GAME_UNCONFIRMED');
-  const release=tryAcquireQuickAction('decky-lossless-mirror');if(!release)throw new Error('LOSSLESS_BUSY');
+  context.checkpoint();
+  const permit=context.gameActionPermit;
+  if(!permit?.current()||permit.wire.powerScope[0]!==context.generation)throw new Error('LOSSLESS_POWER_NOT_READY');
+  const checkPower=()=>{
+    context.checkpoint();
+    if(!permit.current())throw new Error('LOSSLESS_POWER_NOT_READY');
+    if(gameMirrorIdentity(getPolicyGame())!==identity)throw new Error('LOSSLESS_GAME_CHANGED');
+  };
   const readPower=()=>context.readPower?context.readPower(signal=>powerLifecycle.get(undefined,signal)):powerLifecycle.get();
+  const confirmPower=async(checkpoint:()=>void)=>{
+    checkpoint();
+    const power=await readPower();
+    checkpoint();
+    const [generation,suspendSerial,notificationSequence]=permit.wire.powerScope;
+    if(power.known!==true||power.phase!=='ready'||!power.hardwareWritesAllowed||power.notificationPending===true||
+      power.generation!==generation||power.suspendSerial!==suspendSerial||power.observedNotificationSequence!==notificationSequence||
+      power.publicationRevision!==permit.wire.powerPublicationRevision)throw new Error('LOSSLESS_POWER_NOT_READY');
+  };
+  const release=tryAcquireQuickAction('decky-lossless-mirror');if(!release)throw new Error('LOSSLESS_BUSY');
   const outcome=await waitForDeckyLosslessAction(async budgetCheckpoint=>{
-  const checkpoint=()=>{budgetCheckpoint();if(gameMirrorIdentity(getPolicyGame())!==identity)throw new Error('LOSSLESS_GAME_CHANGED');};
-  try {
-    checkpoint();const power=await readPower();checkpoint();
-    if(power.generation!==context.generation||power.phase!=='ready'||!power.hardwareWritesAllowed)throw new Error('LOSSLESS_POWER_NOT_READY');
-    const document=await readLosslessScaling(game.path);checkpoint();
-    if(document.xml!==context.gameAdmission!.lossless)throw new Error('GAME_MIRROR_SOURCE_CHANGED');
-    if(!document.controlAvailable)throw new Error('LOSSLESS_CONTROL_UNAVAILABLE');
-    const currentPower=await readPower();checkpoint();
-    if(currentPower.generation!==context.generation||currentPower.phase!=='ready'||!currentPower.hardwareWritesAllowed)throw new Error('LOSSLESS_POWER_NOT_READY');
-    // Do not build/patch an LS Profile, toggle hotkeys or invoke UI controls here.
-    // The same original entry used by YMCC owns the real action and receipts.
-    const result=await setLosslessScalingEnabled(game.path,args.value==='on',checkpoint,game);checkpoint();
-    return {saved:false,applied:result.confirmed,pending:result.pending??!result.confirmed,notice:deckyLosslessText(result.notice)};
-  }finally{release();}
-  },context.checkpoint,diagnostic,15000);
+    const checkpoint=Object.assign(budgetCheckpoint,{permit});
+    try {
+      await confirmPower(checkpoint);
+      const document=await readLosslessScaling(game.path);checkpoint();
+      if(document.xml!==context.gameAdmission!.lossless)throw new Error('GAME_MIRROR_SOURCE_CHANGED');
+      if(!document.controlAvailable)throw new Error('LOSSLESS_CONTROL_UNAVAILABLE');
+      await confirmPower(checkpoint);
+      // The same entry used by YMCC owns the real action and receipts.
+      const result=await setLosslessScalingEnabled(game.path,args.value==='on',checkpoint,game);
+      await confirmPower(checkpoint);
+      return {saved:false,applied:result.confirmed,pending:result.pending??!result.confirmed,notice:deckyLosslessText(result.notice)};
+    }finally{release();}
+  },checkPower,diagnostic,15000);
+  if(outcome.pending)await confirmPower(checkPower);
+  checkPower();
   return outcome.pending===true?{saved:false,applied:false,pending:true,notice:outcome.expired?'LosslessScaling 自愈操作 40 秒内未获确认；已停止追加重试，可继续使用其他设置':'LosslessScaling 正在后台自愈；最多自动重试 1 次，完成后更新状态'}:outcome.result;
 }

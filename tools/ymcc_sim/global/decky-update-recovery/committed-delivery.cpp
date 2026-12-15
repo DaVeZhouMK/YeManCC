@@ -80,6 +80,7 @@ static void publishSharedPowerLifecycle(const char*){}
 static ULONGLONG g_lastSuspendReceiptTick=0,g_lastSuspendNotifyTick=0,g_sgSleepQueryGeneration=0;
 static bool g_sgModernStandbyActive=false,g_sgSleepQueryOwnsGeneration=false,g_sgSleepQueryGateClosed=false;
 [[maybe_unused]] static std::atomic<unsigned long long> g_sgConfirmedSuspendGeneration{0};
+[[maybe_unused]] static unsigned long long g_sgConfirmedSuspendReceiptSequence = 0;
 static struct {unsigned long long generation=0;} g_sgTask;
 static bool sgSleepRetryActive(){return false;}
 // This fixture begins after Ready is committed. Worker-ready tickets run in the Native fixture.
@@ -146,7 +147,14 @@ static LRESULT fixtureSendMessage(HWND,UINT message,WPARAM w,LPARAM l){
 #define GetTickCount64() (serial)
 static void inputCaptureSensorThreadRetryPowerWake(HWND){} // Sensor owner is exercised by the original sensor-power-only selector.
 static void inputCaptureSensorThreadRecoverReturned(HWND){++sensorReturnDeliveries;} // Actual STA recovery executes in sleep.gyro-power power-wake.
-[[maybe_unused]] static void sgProbeMissingKernelWake() noexcept {} // Event-log readback runs in its source fixture.
+static unsigned displayReadRetryDispatches=0;
+static unsigned resumeReadHints=0;
+static ymcc::sleeppower::Dispatch::Receipt resumeReadReceipt;
+static void sgProbeMissingKernelWake(unsigned long long=0,bool=false,unsigned long long=0,bool retry=false,
+                                     const ymcc::sleeppower::Dispatch::Receipt* resume=nullptr) noexcept {
+ if(resume){++resumeReadHints;resumeReadReceipt=*resume;}
+ if(retry)++displayReadRetryDispatches; // Event-log readback runs in its source fixture.
+}
 @@DELIVERY@@
 @@OWNER_EVENT_REPLAY@@
 @@SUSPEND_ADMISSION@@
@@ -547,6 +555,7 @@ int main(int argc,char** argv){
  for(const bool replaceFailed:{true,false})run(replaceFailed?"resume-ahead-of-replacement-suspend":"resume-ahead-of-posted-suspend",[&]{
   using Receipt=ymcc::sleeppower::Dispatch::Receipt;
   Receipt prior,suspend,resume;powerDeliveries.clear();
+  resumeReadHints=0;
   if(replaceFailed){
    require(!g_sleepPowerDispatch.callback(PBT_APMSUSPEND,++serial,[&](auto r){prior=r;return false;}),"older Suspend post fails");
    sleepPowerArmRedelivery(g_hwnd);
@@ -566,6 +575,9 @@ int main(int argc,char** argv){
   if(prior)deliver(prior);
   deliver(suspend);deliver(resume);productionTimer();
   require(powerDeliveries.size()==2&&!g_sleepPowerRedeliveryArmed,"superseded and late duplicate posts do not replay completed work");
+  require(resumeReadHints==1&&resumeReadReceipt.sequence==resume.sequence&&resumeReadReceipt.type==resume.type&&
+      resumeReadReceipt.tick==resume.tick&&resumeReadReceipt.fileTime100ns==resume.fileTime100ns,
+      "the readback hint keeps the one delivered Resume's original receipt");
  });
  run("deferred-critical-resume-before-query-failure",[]{
   using Receipt=ymcc::sleeppower::Dispatch::Receipt;
@@ -719,6 +731,23 @@ int main(int argc,char** argv){
    g_nativeQuitPosted=false;g_exitRequested=false;
   }
   g_sharedPowerProjectionPending=false;
+  g_sleepPowerDispatch.closeReceiptWake();
+ });
+ run("display-read-repair-uses-owner-when-timer-unavailable",[]{
+  require(g_sleepPowerDispatch.openReceiptWake(),"existing owner event is available");
+  displayReadRetryDispatches=0;
+  sleepPowerArmRedelivery(g_hwnd);
+  sleepPowerReplayWindowDelivery(g_hwnd);
+  require(displayReadRetryDispatches==0,"owner preserves the armed timer delay");
+  productionTimer();
+  require(displayReadRetryDispatches==1,"timer invokes the read repair once");
+  failTimer=true;
+  sleepPowerArmRedelivery(g_hwnd);
+  require(!g_sleepPowerRedeliveryArmed&&g_sleepPowerDispatch.signalOwnerWake(),"failed timer can nudge the owner");
+  const bool signaled=WaitForSingleObject(g_sleepPowerDispatch.receiptWakeHandle(),0)==WAIT_OBJECT_0;
+  require(signaled,"owner event delivers the nudge");
+  if(signaled)sleepPowerReplayWindowDelivery(g_hwnd);
+  require(displayReadRetryDispatches==2,"owner reaches the retained-read repair after timer failure");
   g_sleepPowerDispatch.closeReceiptWake();
  });
  run("timer-replay-stops-at-native-quit",[]{

@@ -251,6 +251,17 @@ int wmain(int argc,wchar_t** argv){
                 dispatched[i]["pid"]==GetCurrentProcessId()&&dispatched[i]["writerProcessCreation100ns"]==expected&&
                 !dispatched[i].contains("rpm")&&!dispatched[i].contains("curve")&&!dispatched[i].contains("leaseId"));
         }
+        const auto gateAck=fanLogWrite({{"event","lifecycle.start-device-gate-refused"},{"details",{
+            {"caller","fanHost-lifecycle"},{"reason","FAN_DEVICE_GATE_DENIED"},{"generation",2},
+            {"error","detail-only"}}}});
+        const auto detailAck=fanLogWrite({{"event","lifecycle.start-device-gate-denied"},{"details",json::object()}});
+        const auto afterGate=readRows();
+        check("detailed-off-device-refusal-persists-fixed-bridge-fields-only",
+            gateAck==true&&detailAck==false&&fixtureDetailedWrites==0&&fixtureCoordinatorWrites==0&&
+            afterGate.size()==evidence.size()+1&&afterGate.back()["event"]=="lifecycle.start-device-gate-refused"&&
+            afterGate.back()["reason"]=="FAN_DEVICE_GATE_DENIED"&&afterGate.back()["generation"]==2&&
+            afterGate.back()["caller"]=="fanHost-lifecycle"&&afterGate.back()["writerProcessCreation100ns"]==expected&&
+            !afterGate.back().contains("error"));
         fixtureRoot=previousRoot;
     }
     unsigned failures=0;for(const auto& row:checks)failures+=!row["pass"].get<bool>();

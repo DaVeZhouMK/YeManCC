@@ -1,7 +1,10 @@
 // Production renderer/geometry tests; browser fixtures are not game acceptance.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
 import {monitorHudVuePlugin} from './monitor_hud_vue_build.mjs';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_CROSSHAIR_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/crosshair-20261013');fs.mkdirSync(out,{recursive:true});
+import {replayLayout} from './fixtures/monitor_layout_replay.mjs';
+const root=process.cwd();
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const entry=`import {nextTick} from 'vue';import {mountMonitorHud} from './src/bridge/monitorHudRenderer.ts';import {normalizeMonitorOutput,HUD_CROSSHAIRS,makeHudFixture,hudDataPresetFields} from './src/bridge/monitorHudModel.ts';import {hudCarrierPlacement,validHudViewport} from './src/bridge/monitorHudViewport.ts';import {hudPlacement} from './src/bridge/monitorHudProtocol.ts';
 let renderer,events=0,current,viewport;const host=document.getElementById('hud');
@@ -11,13 +14,10 @@ window.__test={kinds:HUD_CROSSHAIRS.map(p=>p.value),normalize:v=>normalizeMonito
  async same(){const start=events;for(let i=0;i<50;i++){renderer.update(current,makeHudFixture());await nextTick();}return events-start},dispose(){renderer?.dispose();renderer=null;}};`;
 const result=await build({stdin:{contents:entry,resolveDir:root,loader:'ts'},bundle:true,platform:'browser',format:'iife',write:false,define:{'process.env.NODE_ENV':'"production"'},plugins:[monitorHudVuePlugin(root)]});
 const html='<!doctype html><meta charset="utf-8"><title>Crosshair geometry fixture</title><style>*{box-sizing:border-box}html,body{margin:0;overflow:hidden;background:#142430}#underneath{position:fixed;inset:0;width:100%;height:100%;border:0;background:transparent}#hud{position:relative;pointer-events:none}</style><button id="underneath" aria-label="Underlying game surface"></button><div id="hud"></div><script>'+result.outputFiles[0].text.replaceAll('</script','<\\/script')+'</script>';
-const htmlFile=path.join(out,'crosshair-geometry.html');fs.writeFileSync(htmlFile,html);
-const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_crosshair.cjs')('playwright');
-const cases=[],errors=[];let browser;
-try{
- browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+await replayLayout({variable:'YMCC_CROSSHAIR_OUT',name:'crosshair',receipt:'CROSSHAIR-BROWSER.json',html,fileBacked:true,htmlName:'crosshair-geometry.html'},async ({browser,url,capture})=>{
+ const cases=[],errors=[];
  for(const dpr of [1,1.25,1.5,2]){
-  const context=await browser.newContext({viewport:{width:1920,height:1080},deviceScaleFactor:dpr}),page=await context.newPage();page.on('pageerror',e=>errors.push(String(e)));await page.goto(pathToFileURL(htmlFile).href);await page.waitForFunction(()=>window.__test);
+  const context=await browser.newContext({viewport:{width:1920,height:1080},deviceScaleFactor:dpr}),page=await context.newPage();page.on('pageerror',e=>errors.push(String(e)));await page.goto(url);await page.waitForFunction(()=>window.__test);
   assert.deepEqual(await page.evaluate(()=>window.__test.kinds),['none','dot','cross','gap','ring','ring-dot']);
   for(const kind of ['dot','cross','gap','ring','ring-dot'])assert.equal(await page.evaluate(v=>window.__test.normalize(v),kind),kind);
   for(const invalid of [null,'x',5,{},false])assert.equal(await page.evaluate(v=>window.__test.normalize(v),invalid),'none');
@@ -36,10 +36,11 @@ try{
    cases.push({dpr,...spec,center:[c.x+c.width/2,c.y+c.height/2]});
   }
   await page.setViewportSize({width:1920,height:1080});
-  for(const kind of ['dot','cross','gap','ring','ring-dot','none','ring','none']){await page.evaluate(kind=>window.__test.set({kind,viewport:{width:1920,height:1080},scale:2,position:6}),kind);await page.waitForTimeout(30);const state=await page.evaluate(()=>window.__test.inspect());assert.equal(!!state.crosshair,kind!=='none');assert.equal(!!state.scene,kind!=='none');if(kind==='none'){const placements=await page.evaluate(()=>[window.__test.carrier({width:1920,height:1080},300,200,6,'none'),window.__test.placement(1920,1080,300,200,6)]);assert.deepEqual(...placements);}else if(dpr===1){await page.locator('[data-monitor-crosshair]').screenshot({path:path.join(out,'crosshair-'+kind+'.png')});}}
+  for(const kind of ['dot','cross','gap','ring','ring-dot','none','ring','none']){await page.evaluate(kind=>window.__test.set({kind,viewport:{width:1920,height:1080},scale:2,position:6}),kind);await page.waitForTimeout(30);const state=await page.evaluate(()=>window.__test.inspect());assert.equal(!!state.crosshair,kind!=='none');assert.equal(!!state.scene,kind!=='none');if(kind==='none'){const placements=await page.evaluate(()=>[window.__test.carrier({width:1920,height:1080},300,200,6,'none'),window.__test.placement(1920,1080,300,200,6)]);assert.deepEqual(...placements);}else if(dpr===1){await capture(page.locator('[data-monitor-crosshair]'),'crosshair-'+kind+'.png');}}
   await page.evaluate(()=>window.__test.set({kind:'ring-dot',viewport:{width:1920,height:1080}}));await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>window.__test.same()),0);
-  if(dpr===1)await page.screenshot({path:path.join(out,'full-screen-1920.png')});
+  if(dpr===1)await capture(page,'full-screen-1920.png');
   await page.evaluate(()=>window.__test.dispose());assert.equal(await page.locator('[data-monitor-crosshair]').count(),0);await context.close();
  }
- assert.deepEqual(errors,[]);fs.writeFileSync(path.join(out,'CROSSHAIR-BROWSER.json'),JSON.stringify({ok:true,cases,errors,actualGame:false,installed:false},null,2));console.log('Crosshair browser PASS: '+cases.length+' center/scale/DPR/viewport cases; whitelist, toggles, no hit targets, idle and dispose checked.');
-}finally{await browser?.close();}
+ assert.deepEqual(errors,[]);
+ return {ok:true,cases,errors,actualGame:false,installed:false};
+});

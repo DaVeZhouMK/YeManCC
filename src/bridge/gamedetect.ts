@@ -359,7 +359,7 @@ function publish(observation: Observation, owner: ReadOwner, discoveryWakeRevisi
   provisionalDiscoveryWakeRevision = !observation.game || changed || stillProvisional ? discoveryWakeRevision : null;
   committedPower = owner.power;
   committedPowerRevoked = false;
-  currentGame = observation.game ? { ...observation.game } : null;
+  currentGame = observation.game; // decodeSnapshot creates a private object; readers still get copies.
   currentGeneration = observation.generation;
   currentIdentityGeneration = observation.identityGeneration;
   initialized = true;
@@ -480,7 +480,8 @@ async function observeNative(preferredPid: number, epoch: number, owner: ReadOwn
         (observation.identityGeneration === currentIdentityGeneration &&
           (!!observation.game !== !!currentGame || observation.game && currentGame &&
             (observation.game.pid !== currentGame.pid || observation.game.processCreated !== currentGame.processCreated ||
-             observation.game.path.toLowerCase() !== currentGame.path.toLowerCase() ||
+             (observation.game.path !== currentGame.path &&
+              observation.game.path.toLowerCase() !== currentGame.path.toLowerCase()) ||
              observation.game.source !== currentGame.source || observation.game.whitelistRule !== currentGame.whitelistRule))))) {
       throw new Error('Conflicting game target identity generation');
     }

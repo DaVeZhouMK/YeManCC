@@ -38,6 +38,20 @@ const raw=rulesOnly?'':fn('ymSettingsReadRaw');
 const utf8Functions=fn('W2U')+'\n'+source.match(/^static std::string W2U\(const std::wstring& w\).*$/m)[0];
 const ruleNames=['trim_ascii','sgBaseName','sgNamePatternMatches','sgNameExcludedBy'].map(fn).join('\n\n');
 function ipcBody(name){const start=source.indexOf('    ipc_on("'+name+'",');if(start<0)throw Error('Missing native IPC '+name);const begin=source.indexOf('{',start),end=source.indexOf('\n    });',begin);if(end<0)throw Error('Missing IPC end');return source.slice(begin+1,end)}
+const ruleEditPower=ipcBody('game.rules.set').includes('power.publicationCurrent()');
+const powerClassStart=source.indexOf('class PowerPolicyWriteScope {');
+const rulePowerClass=ruleEditPower?source.slice(powerClassStart,source.indexOf('\n};',powerClassStart)+3):'';
+const rulePowerPorts=ruleEditPower?String.raw`
+using namespace ymcc::sleeppower;
+static SharedPowerV1 fixtureRulePower;
+static RevocationMirrors fixtureRulePowerMirrors;
+static bool fixtureRevokeOnPowerRead=false;
+static int __cdecl fixtureReadRulePower(SharedPowerV1* dst,std::uint32_t size){if(size!=sizeof(*dst))return 0;*dst=fixtureRulePower;if(std::exchange(fixtureRevokeOnPowerRead,false))fixtureRulePowerMirrors.revoke();return 1;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& p) noexcept{return capturePower(fixtureReadRulePower,p);}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& p) noexcept{return powerCurrent(fixtureReadRulePower,p);}
+static RevocationMirrors::Registration observeSharedPowerRevocation(const SharedPowerV1& p) noexcept{return fixtureRulePowerMirrors.observe(fixtureReadRulePower,p);}
+struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};
+`+rulePowerClass:'';
 function ruleEditPublishSource(){
  const sync=source.indexOf('// ── 同步路径（原行为）──');
  const post=source.indexOf('        ipc_post_json(targetChildId, resp);',sync);
@@ -50,6 +64,15 @@ const pathWire=rulesOnly?fn('U2W'):fn('normalizeWindowsPathForCompare')+'\n'+fn(
 
 const ruleOwnerNames=["nativeGameRulesDiskStamp", "nativeGameRulesDiskStampEquals", "nativeCustomExeStem", "nativeConfiguredGameExes", "nativeReadGameRulesSnapshotLocked", "nativeGameRulesUnknownLocked", "nativeReconcileGameRulesLocked", "nativeWriteGameRulesLocked"];
 if(source.includes('static void sgReadRecognitionGameRulesImpl('))rulesFunctions.splice(rulesFunctions.indexOf('sgReadRecognitionGameRules'),0,'sgReadRecognitionGameRulesImpl');
+if(source.includes('static std::vector<std::wstring> sgParseRecognitionWhitelist('))rulesFunctions.splice(rulesFunctions.indexOf('sgGameWhitelist'),0,'sgParseRecognitionWhitelist');
+const ruleTable=(start,end)=>{
+ const first=source.indexOf(start),last=source.indexOf(end,first);
+ if(first<0||last<first)throw Error('Missing rule declaration '+start);
+ return source.slice(first,last);
+};
+const ruleTables=ruleTable('static constexpr std::wstring_view nativeMonitorBlacklist[]','static bool nativeMonitorExcluded(')+
+ ruleTable('static constexpr const wchar_t* SG_BLACKLIST[]','static std::wstring sgNormalizeGameRule(const std::string& raw);')+
+ ruleTable('static void sgReadRecognitionGameRules(','static std::wstring sgMatchingGameWhitelistRule(');
 const ruleStamp=source.slice(source.indexOf("struct NativeGameRulesFileStamp {"),source.indexOf("\n};",source.indexOf("struct NativeGameRulesFileStamp {"))+3);
 const ruleStampType=source.match(/^using NativeGameRulesDiskStamp = [^;]+;/m)?.[0]??'using NativeGameRulesDiskStamp = std::vector<NativeGameRulesFileStamp>;';
 const ruleOwner=ruleStamp+"\n"+ruleStampType+"\nstatic NativeGameRulesDiskStamp g_gameRulesDiskStamp;static bool g_gameRulesDiskStampReady=false;\n"+ruleOwnerNames.map(fn).join("\n\n");
@@ -77,6 +100,9 @@ let cpp=(rulesOnly?'#define YMCC_FIXTURE_RULES_ONLY\n':'')+(ruleEditOnly?'#defin
 #include "json.hpp"
 #include "monitor_identity.h"
 #include "game_rule_literal.h"
+#if defined(YMCC_FIXTURE_RULE_EDIT_POWER)
+#include "sleep_power_revocation.h"
+#endif
 static std::wstring sgNormalizeGameRule(const std::string&);
 #ifdef YMCC_FIXTURE_RULES_ONLY
 #include "game_application_catalog.h"
@@ -167,9 +193,7 @@ static void ipc_emit(const char* name,const json& payload){++ruleEvents;ruleEven
 #else
 static void ipc_emit(const char*,const json&){++ruleEvents;}
 #endif
-static const wchar_t* SG_BLACKLIST[]={
-#include "game_detection_blacklist_entries.h"
-};
+${ruleTables}
 static std::map<std::wstring,std::string> files;
 static bool failWhiteNew=false,failBlackOld=false,failJournalPrepare=false,failJournalCommit=false,failJournalDelete=false,failRulesRead=false;
 static int journalWrites=0;
@@ -189,7 +213,9 @@ static bool ymSettingsFileExceedsLimit(const std::wstring&){return false;}
 static bool ymSettingsArchiveFile(const std::wstring&,const std::wstring&){return false;}
 static bool ymSettingsWriteBoundedRecovery(json,const json*,json*,bool,long long,bool* handled,bool*){*handled=false;return false;}
 static std::string ymSettingsReadRaw(const std::wstring& p){rawReads++;fixtureRuleReadPaths.push_back(p);if(fixtureRuleReadProbe)fixtureRuleReadProbe(p);if((p==SG_GAME_PLAYER_BLACKLIST&&failRulesRead)||(!fixtureRuleReadFailure.empty()&&p==fixtureRuleReadFailure))throw std::runtime_error("rules unreadable");if((p==YM_SETTINGS_FILE&&failRead)||(p==YM_SETTINGS_BACKUP_FILE&&failReadBackup))throw std::runtime_error("fixture unreadable main/backup");return files.count(p)?files[p]:std::string{};}
+static std::function<void(const std::wstring&)> fixtureRuleWriteProbe;
 static bool sgWriteFileAtomic(const std::wstring& p,const std::string& s){
+ if(fixtureRuleWriteProbe)fixtureRuleWriteProbe(p);
  if(p==SG_DIR+L"\\game-rules.transaction.before.json"&&s.find("\"phase\":\"committed\"")!=std::string::npos&&failRuleBackupCommit){failRuleBackupCommit=false;return false;}
  if(p==SG_DIR+L"\\game-rules.transaction.json") {
   journalWrites++;
@@ -226,7 +252,7 @@ static BOOL fixtureGetAttributes(LPCWSTR p,GET_FILEEX_INFO_LEVELS,LPVOID target)
 #define ReleaseMutex fixtureReleaseMutex
 #define CloseHandle fixtureCloseHandle
 #define GetFileAttributesExW fixtureGetAttributes
-`+(rulesOnly?'':guard+'\nstatic json ymSettingsSection(const char* section);\n'+names.map(body).join('\n\n'))+'\n'+pathWire+'\n'+ruleNames+'\n'+rulesPrefix+rulesFunctions.map(fn).join('\n\n')+'\n'+ruleOwner+'\nstatic json fixtureRuleHandler(const json& a){'+ipcBody('game.rules.set')+'\n}'+(ruleEditOnly?`
+`+(rulesOnly?'':guard+'\nstatic json ymSettingsSection(const char* section);\n'+names.map(body).join('\n\n'))+'\n'+pathWire+'\n'+ruleNames+'\n'+rulesPrefix+rulesFunctions.map(fn).join('\n\n')+'\n'+ruleOwner+'\n'+rulePowerPorts+'\nstatic json fixtureRuleHandler(const json& a){'+ipcBody('game.rules.set')+'\n}'+(ruleEditOnly?`
 static json fixtureRuleSet(const json& args){
  const std::string cmd="game.rules.set";
  const int targetChildId=0;
@@ -283,6 +309,50 @@ int main(int argc,char** argv){const bool selected=argc>1&&std::string(argv[1])=
   for(const auto& p:{SG_GAME_PLAYER_BLACKLIST,SG_GAME_WHITELIST})
    require(std::count(fixtureRuleReadPaths.begin(),fixtureRuleReadPaths.end(),p)==2);
  };
+#ifdef YMCC_FIXTURE_RULE_EDIT_POWER
+ const auto scopedEdit=[&]{
+  fixtureRulePower={};fixtureRulePower.generation=7;fixtureRulePower.suspendSerial=2;
+  fixtureRulePower.observedNotificationSequence=9;fixtureRulePower.publicationRevision=10;
+  fixtureRulePower.flags=kKnown|kHardwareAllowed;
+  auto a=editArgs("whitelist","sample",true,false,true);
+  a["powerScope"]=json::array({7u,2u,9u});a["powerPublicationRevision"]=10u;return a;
+ };
+ check("game-rule edit: exact current publication commits and announces",[&]{
+  auto a=scopedEdit();a["edit"]["expected"]["whitelist"]=false;requireChanged(fixtureRuleSet(a));
+ });
+ check("game-rule edit: shared permit rejects revocation during Ready read",[&]{
+  const auto a=scopedEdit();
+  const PowerPolicyWriteScope old(a);
+  require(old.current());
+  ++fixtureRulePower.publicationRevision;
+  require(old.current()&&!old.publicationCurrent());
+  fixtureRevokeOnPowerRead=true;
+  const bool accepted=old.current();
+  require(!fixtureRevokeOnPowerRead&&!accepted&&!old.current());
+  auto freshArgs=a;freshArgs["powerPublicationRevision"]=fixtureRulePower.publicationRevision;
+  const PowerPolicyWriteScope fresh(freshArgs);
+  require(fresh.current()&&fresh.publicationCurrent()&&!old.current());
+ });
+ check("game-rule edit: rejects half permit and stale publication before reading rules",[&]{
+  auto a=scopedEdit();auto partial=a;partial.erase("powerPublicationRevision");
+  require(fixtureRuleHandler(partial).at("ok")==false);
+  partial=a;partial.erase("powerScope");require(fixtureRuleHandler(partial).at("ok")==false);
+  ++fixtureRulePower.publicationRevision;bool rejected=false;
+  try{(void)fixtureRuleSet(a);}catch(const PowerWriteAdmissionRejected&){rejected=true;}
+  require(rejected&&rawReads==0);requireQuiet();
+ });
+ check("game-rule edit: same-tuple republish after replacement restores preimage and emits nothing",[&]{
+  auto a=scopedEdit();a["edit"]["expected"]["blacklist"]=true;a["edit"]["expected"]["whitelist"]=false;
+  files[SG_GAME_PLAYER_BLACKLIST]="sample\n";files[SG_GAME_WHITELIST]="other\n";
+  const auto before=files;unsigned revoked=0;
+  fixtureRuleWriteProbe=[&](const auto& p){if(p==SG_GAME_WHITELIST&&revoked++==0)++fixtureRulePower.publicationRevision;};
+  json result;
+  try{result=fixtureRuleSet(a);}catch(...){fixtureRuleWriteProbe={};throw;}
+  fixtureRuleWriteProbe={};
+  // Rollback writes its own terminal journal after restoring both preimages.
+  require(revoked>0&&result.at("ok")==false&&files==before&&journalWrites==2&&ruleEvents==0&&ruleMouseChanges==0);
+ });
+#endif
  check("game-rule edit: rejects malformed and mixed requests before disk reads",[&]{
   const auto valid=editArgs("whitelist","sample",true,false,false);
   std::vector<json> rejected={{{"edit",nullptr}},{{"edit",json::array()}},{{"edit",json::object()}}};
@@ -538,6 +608,20 @@ int main(int argc,char** argv){const bool selected=argc>1&&std::string(argv[1])=
   require(independentExcludes==expected&&independentWhitelist==std::vector<std::wstring>({L"allow*",L"\u6e38\u620f"}));
   fixtureResetRuleObservation();std::vector<std::wstring> excludes={L"old-excludes"},whitelist={L"old-whitelist"};sgReadRecognitionGameRules(excludes,whitelist);
   batchFresh();require(excludes==independentExcludes&&whitelist==independentWhitelist&&files==before&&fixtureRuleJournalProbes==0);
+  std::shared_ptr<const std::vector<std::wstring>> first,second;
+  for(auto* lease:{&first,&second}){
+   fixtureResetRuleObservation();sgReadRecognitionGameRules(excludes,whitelist,lease);
+   batchFresh();require(*lease&&excludes.empty()&&whitelist==independentWhitelist&&files==before);
+  }
+  require(first==second);
+  auto valveExpected=independentExcludes;
+  valveExpected.erase(valveExpected.begin(),valveExpected.begin()+std::size(SG_BLACKLIST));
+  const auto& [prefix,count]=SG_BLACKLIST_WITHOUT_MONITOR_DUPLICATES;
+  for(auto i=count;i>0;--i)valveExpected.insert(valveExpected.begin(),std::wstring(prefix[i-1]));
+  require(*first==valveExpected);
+  files[SG_GAME_PLAYER_BLACKLIST]="changed.exe";
+  fixtureResetRuleObservation();sgReadRecognitionGameRules(excludes,whitelist,&second);
+  batchFresh();require((second?*second:excludes).back()==L"changed"&&*first==valveExpected);
  });
  check("game-rule batch missing and empty files retain defaults without creating files",[&]{
   for(unsigned mask=0;mask<8;++mask){for(unsigned i=0;i<batchPaths.size();++i){files.erase(batchPaths[i]);if(mask&(1u<<i))files[batchPaths[i]]="";}const auto before=files;fixtureResetRuleObservation();std::vector<std::wstring> excludes={L"stale"},whitelist={L"stale"};sgReadRecognitionGameRules(excludes,whitelist);batchFresh();require(excludes==batchDefaults()&&whitelist.empty()&&files==before);}
@@ -861,10 +945,12 @@ if(summonOnly){
  actual.push(post);
  writeArtifact('summon-closure.json',JSON.stringify({production:actual.map(code=>digest(code)),fixture:digest(testSource),revocation:pin(path.join(root,'native/sleep_power_revocation.h'))},null,2));
 }
+if(ruleEditPower)cpp='#define YMCC_FIXTURE_RULE_EDIT_POWER\n'+cpp;
 const file=path.join(out,'native-settings-current.cpp');writeArtifact('native-settings-current.cpp',cpp);
 const rulesClosure=rulesOnly?[
  ['W2U overloads',utf8Functions],['U2W',pathWire],['name matching helpers',ruleNames],['game-rule globals',rulesPrefix],
- ...rulesFunctions.map(name=>[name,fn(name)]),...ruleOwnerNames.map(name=>[name,fn(name)]),['NativeGameRulesFileStamp',ruleStamp],['NativeGameRulesDiskStamp',ruleStampType],['game.rules.set',ipcBody('game.rules.set')]
+ ['game-rule tables and read declaration',ruleTables],
+ ...rulesFunctions.map(name=>[name,fn(name)]),...ruleOwnerNames.map(name=>[name,fn(name)]),['NativeGameRulesFileStamp',ruleStamp],['NativeGameRulesDiskStamp',ruleStampType],['game.rules.set',ipcBody('game.rules.set')],...(ruleEditPower?[['PowerPolicyWriteScope',rulePowerClass]]:[])
 ].map(([name,text])=>({name,bytes:Buffer.byteLength(text),sha256:digest(text)})):undefined;
 const rulesIdentity=rulesOnly?{
  selectedCase:rulesCase,selectionSpec:rulesCase!==null?pin(rulesSpecPath):null,

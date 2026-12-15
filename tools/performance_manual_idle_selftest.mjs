@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
+import { evidenceParent } from './ymcc_sim/global/runner.mjs';
 import {createPerformanceMemoryFixture,evaluatePerformanceModule,models,frames} from './fixtures/performance_memory_fixture.mjs';
 import {compileSettingsConsumer,createSettingsFixture} from './fixtures/settings_baseline.mjs';
 const require=createRequire(path.resolve('package.json'));
@@ -15,6 +16,193 @@ const fixture=options=>createPerformanceMemoryFixture({...options,source});
 const results=[],notRun=[];
 const filter=arg('--filter');
 async function check(name,run){if(filter&&!name.includes(filter)){notRun.push(name);return;}try{await run();results.push({name,pass:true})}catch(error){results.push({name,pass:false,error:error.message})}}
+await check('wake power source: unknown preparation must not invent AC',async()=>{
+ for(const initial of ['ac','dc',null])for(const side of ['ac','dc',null]){
+  const rows=[];
+  const f=fixture({mode:'auto',ports:{observePerformanceReceipt:(event,data)=>rows.push({event,...data})}});
+  const stop=f.observePower();
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   f.sourceMode.value=side;
+   const outcome=await f.schedule.restorePerformanceScheduleAfterWake(initial,false,()=>true);
+   const receipt=rows.at(-1);
+   assert.equal(receipt.event,'performance.wake-restore');
+   assert.equal(receipt.requestedMode,initial);
+   assert.equal(receipt.observedMode,side);
+   if(!side||(initial&&initial!==side)){
+    assert.equal(outcome,'unconfirmed');
+    assert.equal(f.hardwareWrites.length,0);
+    assert.equal(receipt.reason,side?'power-source-mismatch':'power-source-unconfirmed');
+   }else{
+    assert.equal(outcome,'settled');
+    assert(f.hardwareWrites.length>0);
+    assert.equal(receipt.reason,undefined);
+   }
+  }finally{stop();}
+ }
+});
+await check('wake power source: dedicated and global TDP and FPS follow the confirmed bank',async()=>{
+ const seed=fixture({mode:'auto',dedicated:true});
+ const initialCustom=await seed.schedule.loadGameCustomConfig();
+ const profile=initialCustom.entries['game.exe'];
+ profile.controls.ac.tdp=41;
+ profile.controls.dc.tdp=19;
+ for(const side of ['ac','dc'])for(const enabled of [true,false])for(const frameState of ['active','disabled','invalid']){
+  initialCustom.rtss['game.exe']={enabled:frameState!=='disabled',acFps:frameState==='invalid'?'invalid':80,dcFps:40};
+  profile.enabled=enabled;
+  const targets=[],receipts=[],writes=[];
+  const f=fixture({mode:'auto',gameActive:true,side,ports:{initialCustom,
+   beforeCustomWriteCommit:path=>writes.push(path),
+   observePerformanceReceipt:(event,data)=>receipts.push({event,...data}),
+   onFloatTarget:(bank,fps)=>targets.push([bank,fps])}});
+  f.settings.rtss.frameRates.ac.fps=90;
+  f.settings.rtss.frameRates.dc.fps=45;
+  const stop=f.observePower();
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   const result=await f.schedule.restorePerformanceScheduleAfterWake(null,false,()=>true);
+   const watts=enabled?(side==='ac'?41:19):(side==='ac'?55:30);
+   const fps=enabled&&frameState==='active'?(side==='ac'?80:40):(side==='ac'?90:45);
+   assert.equal(result,'settled');
+   assert.equal(receipts.at(-1).scope,enabled?'dedicated':'global');
+   assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='tdp'),[{kind:'tdp',side,watts}]);
+   assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='cpu').flatMap(w=>w.params.sides),[side]);
+   assert.deepEqual(targets,[[side,fps]]);
+   assert.deepEqual(writes,[],'wake must not replace the saved game profile or frame settings');
+  }finally{stop();}
+ }
+});
+await check('wake power source: unreadable game policy cannot authorize global CPU writes',async()=>{
+ for(const side of ['ac','dc'])for(const version of [2,'2',1]){
+  const writes=[],receipts=[];
+  const initialCustom={version,entries:version===1?null:{'game.exe':{enabled:true}},rtss:{}};
+  const f=fixture({side,mode:'auto',gameActive:true,ports:{initialCustom,
+   beforeCustomWriteCommit:file=>writes.push(file),
+   observePerformanceReceipt:(event,data)=>receipts.push({event,...data})}});
+  const stop=f.observePower();
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(await f.schedule.restorePerformanceScheduleAfterWake(null,false,()=>true),'unconfirmed');
+   assert.equal(f.schedule.getGameCustomRecoveryState().reason,version===1?'corrupt':'unsupported');
+   assert.equal(receipts.at(-1).reason,'game-profile-unconfirmed');
+   assert.equal(receipts.at(-1).beganActions,false);
+   assert.deepEqual(f.hardwareWrites,[]);
+   assert.deepEqual(writes,[]);
+  }finally{stop();}
+ }
+});
+await check('wake power source: late game profile failure stops subsequent writes',async()=>{
+ for(const ordinary of [false,true])for(const dedicated of [true,false])for(const failAt of [2,3,4,5,6,7,8,9,10]){
+  let reads=0,writesBeforeFailure;
+  const receipts=[];
+  const f=fixture({mode:'auto',gameActive:true,dedicated,ports:{
+   beforeCustomRead:()=>{
+    if(++reads!==failAt)return;
+    writesBeforeFailure=clone(f.hardwareWrites);
+    throw Error('profile read interrupted');
+   },
+   observePerformanceReceipt:(event,data)=>receipts.push({event,...data})}});
+  const stop=f.observePower();
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   if(ordinary){
+    await assert.rejects(f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true}),/游戏专属配置尚未完成可靠读取/);
+   }else{
+    assert.equal(await f.schedule.restorePerformanceScheduleAfterWake(null,false,()=>true),'unconfirmed');
+    assert.equal(receipts.at(-1).reason,'game-profile-unconfirmed');
+   }
+   assert.equal(reads,failAt);
+   assert.deepEqual(f.hardwareWrites,writesBeforeFailure);
+   assert.equal(f.floating,false);
+  }finally{stop();}
+ }
+});
+await check('wake power source: resident owner denies failed profile reads and recovers on valid data',async()=>{
+ for(const dedicated of [true,false]){
+  const ports={};
+  const f=fixture({mode:'auto',gameActive:true,dedicated,ports});
+  const stop=f.observePower();
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(await f.schedule.restorePerformanceScheduleAfterWake(null,false,()=>true),'settled');
+   const writes=clone(f.hardwareWrites);
+   ports.customReadFailure=true;
+   await f.schedule.loadGameCustomConfig('read-only');
+   assert.equal(f.ownerLease.isCurrent(),false);
+   assert.equal(await f.ownerLease(),false);
+   ports.customReadFailure=false;
+   assert.equal(await f.ownerLease(),true);
+   assert.deepEqual(f.hardwareWrites,writes);
+  }finally{stop();}
+ }
+});
+await check('wake power source: confirmed desktop restores global TDP without a readable game file',async()=>{
+ for(const side of ['ac','dc'])for(const version of [1,2]){
+  const writes=[],receipts=[];
+  const f=fixture({mode:'auto',side,gameActive:false,ports:{
+   initialCustom:{version,entries:version===1?null:{},rtss:{}},
+   beforeCustomWriteCommit:path=>writes.push(path),
+   observePerformanceReceipt:(event,data)=>receipts.push({event,...data})}});
+  const stop=f.observePower();
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(await f.schedule.restorePerformanceScheduleAfterWake(null,false,()=>true),'settled');
+   assert.equal(receipts.at(-1).scope,'global');
+   const watts=side==='ac'?55:30;
+   assert.equal(receipts.at(-1).acceptedW,watts);
+   assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='tdp'),[{kind:'tdp',side,watts}]);
+   assert.deepEqual(writes,[]);
+  }finally{stop();}
+ }
+});
+await check('resident TDP: unreadable profiles allow only a confirmed desktop',async()=>{
+ for(const side of ['ac','dc'])for(const gameReady of [true,false])for(const gameActive of [true,false]){
+  const f=fixture({mode:'auto',side,gameActive,ports:{gameReady,initialCustom:{version:2,entries:{},rtss:{}}}});
+  const allowed=gameReady&&!gameActive;
+  assert.equal(await f.reconcileResidentTdp(),allowed);
+  assert.deepEqual(f.hardwareWrites,allowed?[{kind:'tdp',side,watts:side==='ac'?55:30}]:[]);
+ }
+});
+await check('resident TDP: a confirmed desktop must remain current until the final write',async()=>{
+ for(const side of ['ac','dc'])for(const change of ['launch','lost-readiness','unchanged']){
+  let dispatches=0;
+  const f=fixture({mode:'auto',side,gameActive:false,ports:{
+   gameReady:true,initialCustom:{version:2,entries:{},rtss:{}},
+   beforeTdpWrite(){
+    dispatches++;
+    if(change==='launch')f.setGame({pid:101,processCreated:'99',path:'C:/game.exe',name:'game.exe'});
+    if(change==='lost-readiness')f.setGameReady(false);
+   },
+  }});
+  const expected=change==='unchanged';
+  assert.equal(await f.reconcileResidentTdp(),expected);
+  assert.equal(dispatches,1,'the test must reach the final write boundary');
+  assert.deepEqual(f.hardwareWrites,expected?[{kind:'tdp',side,watts:side==='ac'?55:30}]:[]);
+ }
+});
+await check('boot performance: committed configuration is not an application receipt after a profile read failure',async()=>{
+ for(const mode of ['global','steam','xbox','xbox-steam'])for(const failAt of [1,2,5,10]){
+  let reads=0,prior;
+  const f=fixture({mode:'auto',gameActive:true,dedicated:true,ports:{beforeCustomRead:()=>{
+   if(++reads===failAt){prior=clone(f.hardwareWrites);throw Error('profile read interrupted');}
+  }}});
+  const stop=f.observePower();
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   const config=await f.schedule.loadPerformanceSchedule();
+   config.controls.ac.tdp=42;
+   const result=await f.schedule.applyPerformanceConfiguration(config,f.settings.rtss.frameRates,{
+    withReceipt:true,startup:{generation:1,boot:'probe',mode,sourceRevision:0,revision:1}});
+   assert.equal(f.settings.performanceSchedule.controls.ac.tdp,42);
+   assert.equal(result.saved,true);
+   assert.equal(result.applied,false);
+   assert.equal(result.scope,'none');
+   assert.equal(result.ownership,'none');
+   assert.equal(reads,failAt);
+   assert.deepEqual(f.hardwareWrites,prior);
+  }finally{stop();}
+ }
+});
 let freshSettingsCode,freshSettingsCompilation;
 async function initialRepositorySettings(initial) {
  freshSettingsCode??=await compileSettingsConsumer(process.cwd(),{onCompiled:result=>{
@@ -91,6 +279,37 @@ for (const dedicated of [false,true]) {
   assert.equal(f.runtimePowerListenerCount(),0);
  });
 }
+for(const dedicated of [false,true])await check((dedicated?'专属':'全局')+' 核心规则被替换后不得覆盖当前浮动规则',async()=>{
+ let replaced=false,replaceFile;
+ const f=fixture({dedicated,mode:'auto',ports:{afterCustomWrite(path,files){
+  if(!path.endsWith('game-custom.json'))return;
+  replaceFile=()=>{
+   const doc=JSON.parse(files.get(path));
+   doc.entries['game.exe'].controls.ac.auto.coreLow='littleOnly';
+   files.set(path,JSON.stringify(doc));replaced=true;
+  };
+ }}});
+ const stop=f.observePower();
+ let unsubscribe;
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true});
+  const snap=await f.schedule.getContinuousPerformanceSnapshot();
+  unsubscribe=dedicated?f.schedule.onGameCustomConfigChanged(()=>replaceFile?.()):
+   f.schedule.onPerformanceScheduleChanged(config=>{
+    if(config.controls.ac.auto.coreLow!=='bigOnly')return;
+    const replacement=structuredClone(f.settings.performanceSchedule);
+    replacement.controls.ac.auto.coreLow='littleOnly';
+    f.settings.performanceSchedule=replacement;replaced=true;
+   });
+  f.effects.length=0;f.hardwareWrites.length=0;
+  await assert.rejects(f.schedule.updateContinuousPerformanceControls(snap.identity,{auto:{coreLow:'bigOnly',coreHigh:'littleFirst'}}),/outdated/);
+  assert(replaced);
+  assert(!f.effects.includes('update-core-rules'));
+  assert.deepEqual(f.hardwareWrites,[]);
+  assert.equal((await f.schedule.getContinuousPerformanceSnapshot()).bank.auto.coreLow,'littleOnly');
+ }finally{unsubscribe?.();stop();}
+});
 for(const [stage,boundary] of [['Native power receipt','new wake'],['active scheme','new wake'],['active scheme','same scope reopens'],['submitted core write','new wake']])await check('core-only edit retires '+stage+' on '+boundary,async()=>{
  const turn=()=>new Promise(resolve=>setImmediate(resolve));
  const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:4,observedNotificationSequence:6,publicationRevision:1};
@@ -334,30 +553,48 @@ await check('resident TDP direct power receipt: reentrant same scope readmission
  }finally{release();await old;stop();}
  assert.equal(f.runtimePowerListenerCount(),0);
 });
-await check('resident TDP direct power receipt: settle dispatched config migration before successor',async()=>{
+for(const cut of ['before-commit','after-commit'])await check('resident TDP direct power receipt: settle dispatched config migration before successor ('+cut+')',async()=>{
  const turn=()=>new Promise(resolve=>setImmediate(resolve));
  const initial={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
  const next={...initial,observedNotificationSequence:3,publicationRevision:3};
  let enter,release,oldResult;
  const entered=new Promise(resolve=>{enter=resolve;});
  const held=new Promise(resolve=>{release=resolve;});
- let migrations=0;
- const ports={lifecycle:initial,customDocuments:[],beforeCustomWriteCommit:()=>{migrations++;enter();return held;}};
+ const attempts=[],commits=[];
+ const ports={lifecycle:initial,customDocuments:[],beforeCustomWriteCommit:(path)=>{
+  attempts.push({path,publication:ports.lifecycle.publicationRevision});
+  if(cut==='before-commit'&&attempts.length===1){enter();return held;}
+ },afterCustomWrite:(path)=>{
+  commits.push({path,publication:ports.lifecycle.publicationRevision});
+  if(cut==='after-commit'&&commits.length===1){enter();return held;}
+ }};
  const f=fixture({mode:'auto',ports}),stopObservation=f.observePower();
+ const legacy={version:1,entries:{'remembered.exe':{displayName:'Remembered',enabled:false}},rtss:{}};
+ f.settings.gameCustom=clone(legacy);
  let old;
  try{
   await turn();assert.equal(f.readRuntimePower()?.observedNotificationSequence,2);
   old=f.schedule.reconcilePerformanceScheduleTdp().then(result=>{oldResult=result;});
   await Promise.race([entered,turn().then(()=>assert.fail('config migration did not dispatch'))]);
+  assert.equal(attempts.length,1);
+  assert.equal(commits.length,cut==='before-commit'?0:1);
   ports.lifecycle=next;f.publishRuntimePower(next);await turn();
   assert.equal(f.readRuntimePower()?.observedNotificationSequence,3);
   assert.equal(oldResult,undefined,'scope retirement cannot drop a dispatched migration');
   assert.equal(await f.schedule.reconcilePerformanceScheduleTdp(),false,'the successor must not pass an issued migration');
   assert.deepEqual(f.hardwareWrites,[]);
+  assert.deepEqual(f.settings.gameCustom,legacy,'do not clear legacy data before the write settles');
   release();await old;
   assert.equal(oldResult,false);assert.deepEqual(f.hardwareWrites,[]);
+  if(cut==='before-commit')assert.deepEqual(f.settings.gameCustom,legacy,'native must refuse the stale atomic replacement');
   assert.equal(await f.schedule.reconcilePerformanceScheduleTdp(),true);
-  assert.equal(migrations,1);assert.deepEqual(f.hardwareWrites.map(row=>row.kind),['tdp']);
+  assert.deepEqual(attempts.map(item=>item.publication),cut==='before-commit'?[2,3]:[2]);
+  assert.deepEqual(commits,[{path:attempts[0].path,publication:cut==='before-commit'?3:2}]);
+  assert.deepEqual(f.settings.gameCustom.entries,{});
+  const standalone=await f.newSchedule().loadGameCustomConfig('read-only',{requireReady:true});
+  assert.equal(standalone.entries['remembered.exe'].displayName,'Remembered');
+  assert.equal(standalone.entries['remembered.exe'].enabled,false);
+  assert.deepEqual(f.hardwareWrites.map(row=>row.kind),['tdp']);
  }finally{release();await old;stopObservation();}
  assert.equal(f.runtimePowerListenerCount(),0);
 });
@@ -476,6 +713,23 @@ for(const boundary of ['timer after wake','new receipt','old receipt','wake duri
   assert.deepEqual(scopes,expected.map(()=>[2,2,2,2]),'both native requests carry the original scope and publication');
  }finally{stop();}
  assert.equal(f.runtimePowerListenerCount(),0);
+});
+await check('delayed core refresh does not confirm a scheme switched away during the write',async()=>{
+ const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ let activations=0;
+ const f=fixture({mode:'auto',ports:{lifecycle:ready,onScopedActivation:()=>activations++}}),stop=f.observePower();
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  const write=f.powerTerminals.setCoreModeAc;
+  f.powerTerminals.setCoreModeAc=async mode=>{
+   await write(mode);
+   await f.powerTerminals.setActiveScheme('test-balanced');
+  };
+  assert.equal(await f.schedule.refreshPerformanceScheduleCoreMode([2,2,2],2),false);
+  assert.equal(f.activeScheme,'test-balanced');
+  assert.equal(activations,0);
+  assert.deepEqual(f.hardwareWrites.map(w=>w.kind),['core','active-scheme']);
+ }finally{stop();}
 });
 for(const [stage,boundary] of [['snapshot core capability','new wake'],['architecture','new wake'],['Native power receipt','new wake'],['active scheme','same scope reopens'],['activation read','new wake']])await check('delayed core refresh queue retires '+stage+' on '+boundary,async()=>{
  const turn=()=>new Promise(resolve=>setImmediate(resolve));
@@ -762,20 +1016,29 @@ for(const boundary of ['notification','coalesced ready','stop'])await check('res
  }finally{release();f.runtime.stopGamePolicyRuntime();await scheduled;await turn();}
  assert.equal(f.tasks.size,0);assert.equal(f.runtimePowerListenerCount(),0);
 });
-await check('SMT manual save crossing sleep hands the saved preference to the resident owner',async()=>{
+for (const sameScope of [false, true]) await check('SMT manual save crossing sleep hands the saved preference to the resident owner' + (sameScope ? ' (same wire scope)' : ''),async()=>{
  const turn=()=>new Promise(resolve=>setImmediate(resolve));
  const ports={smtAvailable:true,lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1}};
  const f=fixture({gameActive:true,configured:false,ports});
  const off=f.observePower();await turn();
  const shown=await f.schedule.getContinuousPerformanceSnapshot('global');
- ports.beforeSettingsCommit=()=>{f.publishRuntimePower({phase:'suspending',hardwareWritesAllowed:false,observedNotificationSequence:2,suspendSerial:2,publicationRevision:2});
-   f.publishRuntimePower({phase:'ready',hardwareWritesAllowed:true,generation:2,observedNotificationSequence:3,publicationRevision:3});};
+ const originalKey=f.sharedPowerOperationKey(f.readRuntimePower());
+ ports.beforeSettingsCommit=()=>{
+  if (sameScope) {
+   f.publishRuntimePower({notificationPending:true,publicationRevision:2});
+   f.publishRuntimePower({notificationPending:false,publicationRevision:3});
+  } else {
+   f.publishRuntimePower({phase:'suspending',hardwareWritesAllowed:false,observedNotificationSequence:2,suspendSerial:2,publicationRevision:2});
+   f.publishRuntimePower({phase:'ready',hardwareWritesAllowed:true,generation:2,observedNotificationSequence:3,publicationRevision:3});
+  }
+  assert.notEqual(f.sharedPowerOperationKey(f.readRuntimePower()),originalKey);
+ };
  try{
   await assert.rejects(f.schedule.updateContinuousPerformanceControls(shown.identity,{hyperThreadMode:'off'}));
   assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');assert.deepEqual(f.corePolicyCalls,[]);
   ports.beforeSettingsCommit=undefined;f.runtime.startGamePolicyRuntime();await flushRuntime(f);
   assert.equal(f.corePolicyCalls.filter(c=>c.kind==='apply').length,1);
-  assert.deepEqual(f.corePolicyCalls.find(c=>c.kind==='apply').args[3],[2,2,3]);
+  assert.deepEqual(f.corePolicyCalls.find(c=>c.kind==='apply').args[3],sameScope ? [1,1,1] : [2,2,3]);
  }finally{f.runtime.stopGamePolicyRuntime();off();}
 });
 await check('SMT manual receipt loss is not replayed by the resident owner',async()=>{
@@ -825,6 +1088,7 @@ for(const outcome of ['accepted','refused','receipt lost'])await check('resident
  let settle,attempt=0;
  const terminal=new Promise(resolve=>{settle=resolve});
  const ports={smtAvailable:true,lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1},
+  onCorePolicyTransport:(_options,body)=>assert.equal(body.powerPublicationRevision,ports.lifecycle.publicationRevision),
   onCorePolicyCall:async()=>{if(++attempt!==1)return true;await terminal;if(outcome==='receipt lost')throw Error('receipt lost');return outcome==='accepted';}};
  const f=fixture({gameActive:true,configured:false,ports});
  f.settings.performanceSchedule.hyperThreadPolicy='off';
@@ -997,6 +1261,190 @@ for (const mode of ['auto','manual']) await check('SMT '+mode+' 同构ROG/无游
  assert(f.corePolicyCalls.some(c=>c.kind==='clear'));assert.deepEqual(f.hardwareWrites,[]);
  f.runtime.stopGamePolicyRuntime();
 });
+await check('cold configuration restores manual core banks and foreground SMT without opening the editor',async()=>{
+ const controls=models.normalizeContinuousControls(undefined);
+ controls.ac.mode=controls.dc.mode='manual';
+ controls.ac.manual.coreMode='bigOnly';controls.dc.manual.coreMode='littleOnly';
+ const saved=await initialRepositorySettings({performanceSchedule:{version:2,configured:true,enabled:false,controls,hyperThreadPolicy:'off'}});
+ const serialized=JSON.stringify(saved);
+ for(const [side,mode] of [['ac','only-big'],['dc','only-small']]){
+  const f=fixture({side,gameActive:false,ports:{initialSettings:JSON.parse(serialized),smtAvailable:true,heterogeneous:true}});
+  try{
+   f.runtime.startGamePolicyRuntime();await flushRuntime(f);
+   assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='core'),[{kind:'core',side,mode}]);
+   assert.equal(f.corePolicyCalls.filter(c=>c.kind==='apply').length,0,'SMT must not restrict a process before game admission');
+   f.setGame({pid:231,processCreated:'born231',name:'cold.exe',path:'C:/cold.exe'});await flushRuntime(f);
+   const applied=f.corePolicyCalls.filter(c=>c.kind==='apply');
+   assert.equal(applied.length,1);assert.equal(applied[0].args[0].pid,231);
+   assert.deepEqual(applied[0].args.slice(1,3),['default','off']);
+   assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');
+   assert.deepEqual(f.settings.performanceSchedule.controls,saved.performanceSchedule.controls);
+  }finally{f.runtime.stopGamePolicyRuntime();}
+ }
+});
+for(const [side,savedMode,wireMode] of [['ac','bigOnly','only-big'],['dc','littleOnly','only-small']])await check('Cold restore retries a rejected core batch: '+side,async()=>{
+ const controls=models.normalizeContinuousControls(undefined);
+ controls[side].mode='manual';controls[side].manual.coreMode=savedMode;
+ const initialSettings=await initialRepositorySettings({performanceSchedule:{version:2,configured:true,enabled:false,controls}});
+ const saved=initialSettings.performanceSchedule;
+ const trace=[];
+ let rejectRefresh=false;
+ const f=fixture({side,ports:{initialSettings,onScopedActivation:(_scope,_revision,refreshCurrentOnly)=>{
+  trace.push(refreshCurrentOnly?'refresh':'activate');
+  if(refreshCurrentOnly&&rejectRefresh)throw Error('active scheme readback failed');
+ }}});
+ const write=f.powerTerminals.setCoreModeForPowerScope;
+ let reject=true;
+ f.powerTerminals.setCoreModeForPowerScope=async(...args)=>{
+  assert.deepEqual(args.slice(0,2),[side,wireMode]);
+  trace.push('core');
+  if(reject)throw Error('大小核调度参数未完整写入');
+  return write(...args);
+ };
+ const restore=()=>f.schedule.restorePerformanceScheduleIfConfigured(side,{restoreRemembered:true,withReceipt:true});
+ await assert.rejects(restore(),/大小核/);
+ assert(trace.includes('core'));
+ assert.deepEqual(trace.slice(trace.indexOf('core')),['core'],'rejected core writes must not activate the scheme again');
+ assert.deepEqual(f.settings.performanceSchedule,saved);
+ reject=false;rejectRefresh=true;trace.length=0;
+ await assert.rejects(restore(),/active scheme readback failed/);
+ assert.deepEqual(trace.slice(trace.indexOf('core')),['core','refresh']);
+ assert.deepEqual(f.settings.performanceSchedule,saved);
+ rejectRefresh=false;trace.length=0;f.hardwareWrites.length=0;
+ const receipt=await restore();
+ assert.equal(receipt.applied,true);assert.notEqual(receipt.reusedCompletedIntent,true);
+ assert(trace.includes('core'));
+ assert.deepEqual(trace.slice(trace.indexOf('core')),['core','refresh']);
+ assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='core'),[{kind:'core',side,mode:wireMode}]);
+ assert.deepEqual(f.settings.performanceSchedule,saved);
+});
+await check('SMT cold restore retries an inconclusive topology without clearing the saved policy',async()=>{
+ const initialSettings=await initialRepositorySettings({performanceSchedule:{version:2,configured:false,hyperThreadPolicy:'off'}});
+ let ready=false,reads=0;
+ const f=fixture({gameActive:true,ports:{initialSettings,runtimeCoreCapabilities:()=>{
+  reads++;
+  return {detected:false,smtAvailable:ready,smtLogical:ready?16:0,smtPhysical:ready?8:0};
+ }}});
+ try{
+  f.runtime.startGamePolicyRuntime();await flushRuntime(f);
+  assert(reads>0);
+  assert.deepEqual(f.corePolicyCalls,[],'missing topology must not clear or confirm the policy');
+  ready=true;await flushRuntime(f);
+  assert.deepEqual(f.corePolicyCalls.map(c=>[c.kind,c.args[2]]),[['apply','off']]);
+  await flushRuntime(f);
+  assert.equal(f.corePolicyCalls.length,1);
+  assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');
+ }finally{f.runtime.stopGamePolicyRuntime();}
+});
+await check('SMT cold restore survives a rejected core batch without replaying the acknowledged SMT policy',async()=>{
+ const controls=models.normalizeContinuousControls(undefined);
+ controls.ac.mode='manual';controls.ac.manual.coreMode='bigOnly';
+ const initialSettings=await initialRepositorySettings({performanceSchedule:{version:2,configured:true,enabled:false,controls,hyperThreadPolicy:'off'}});
+ const f=fixture({gameActive:true,ports:{initialSettings,smtAvailable:true}});
+ const write=f.powerTerminals.setCoreModeAc;
+ let reject=true,attempts=0;
+ f.powerTerminals.setCoreModeAc=async mode=>{
+  attempts++;
+  if(reject)throw Error('core batch incomplete');
+  return write(mode);
+ };
+ const smtWrites=()=>f.corePolicyCalls.filter(c=>c.kind==='apply');
+ try{
+  f.runtime.startGamePolicyRuntime();await flushRuntime(f);
+  assert(attempts>0,'the saved core policy must have attempted recovery');
+  assert.equal(smtWrites().length,1,'independent saved SMT policy must not wait for the failed core batch');
+  assert.equal(smtWrites()[0].args[2],'off');
+  reject=false;await flushRuntime(f);
+  assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='core'),[{kind:'core',side:'ac',mode:'only-big'}]);
+  assert.equal(smtWrites().length,1);
+  assert.deepEqual(f.settings.performanceSchedule,initialSettings.performanceSchedule);
+ }finally{f.runtime.stopGamePolicyRuntime();}
+});
+for(const action of ['删除','替换'])for(const change of ['SMT','TDP'])await check('专属写入后被'+action+'不得再应用旧策略 '+change,async()=>{
+ let changed=false,changeSaved;
+ const f=fixture({mode:'manual',dedicated:true,ports:{smtAvailable:true,heterogeneous:false,
+  afterCustomWrite(path,files){
+   if(!path.endsWith('game-custom.json'))return;
+   changeSaved=()=>{
+    const doc=JSON.parse(files.get(path));
+    const entry=doc.entries['game.exe'];
+    if(action==='删除'){delete doc.entries['game.exe'];delete doc.rtss['game.exe'];}
+    else if(change==='SMT'){entry.hyperThreadPolicyEnabled=false;entry.hyperThreadPolicy='default';}
+    else entry.controls.ac.tdp=12;
+    files.set(path,JSON.stringify(doc));changed=true;
+   };
+  }}});
+ const stop=f.observePower();
+ const unsubscribe=f.schedule.onGameCustomConfigChanged(()=>changeSaved?.());
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  const before=await f.schedule.getContinuousPerformanceSnapshot('dedicated');
+  const patch=change==='SMT'?{hyperThreadMode:'off'}:{tdp:before.bank.tdp===17?16:17};
+  await assert.rejects(f.schedule.updateContinuousPerformanceControls(before.identity,patch),/outdated/);
+  assert(changed);
+  assert.equal(f.corePolicyCalls.length,0,'obsolete preset still changed CPU policy');
+  assert.equal(f.hardwareWrites.length,0,'obsolete preset still changed hardware');
+  assert.equal((await f.schedule.getContinuousPerformanceSnapshot('effective')).identity.scope,action==='删除'?'global':'dedicated');
+  if(action==='替换'){
+   const latest=await f.schedule.getContinuousPerformanceSnapshot('dedicated');
+   if(change==='SMT')assert.equal(latest.hyperThreadMode,'default');
+   else assert.equal(latest.bank.tdp,12);
+  }
+ }finally{unsubscribe();stop();}
+});
+for(const field of ['acFps','acCeiling','dcFps'])await check('专属帧率保存后按供电侧核对新值 '+field,async()=>{
+ let replace,changed=false;
+ const f=fixture({dedicated:true,ports:{afterCustomWrite(path,files){
+  if(!path.endsWith('game-custom.json'))return;
+  replace=()=>{
+   const doc=JSON.parse(files.get(path));
+   doc.rtss['game.exe'][field]=field==='acCeiling'?120:45;
+   files.set(path,JSON.stringify(doc));changed=true;
+  };
+ }}});
+ const stop=f.observePower();
+ const unsubscribe=f.schedule.onGameCustomConfigChanged(()=>replace?.());
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  const before=await f.schedule.getContinuousPerformanceSnapshot('dedicated');
+  f.effects.length=0;
+  const pending=f.schedule.updateContinuousPerformanceControls(before.identity,{frameRate:{fps:60,ceiling:90}});
+  if(field==='dcFps'){
+   assert.equal((await pending).frameRateApplied,true);
+   assert.equal(f.effects.filter(effect=>effect==='fps').length,1);
+  }else{
+   await assert.rejects(pending,/outdated/);
+   assert(!f.effects.includes('fps'));
+  }
+  assert(changed);
+  const {frameRates}=await f.schedule.getContinuousPerformanceSnapshot('dedicated');
+  assert.equal(frameRates.ac.fps,field==='acFps'?45:60);
+  assert.equal(frameRates.ac.ceiling,field==='acCeiling'?120:90);
+  if(field==='dcFps')assert.equal(frameRates.dc.fps,45);
+  else assert.deepEqual(frameRates.dc,before.frameRates.dc);
+ }finally{unsubscribe();stop();}
+});
+for(const requested of ['off','default'])await check('全局SMT保存后被替换不得再应用旧策略 '+requested,async()=>{
+ const f=fixture({mode:'manual',gameActive:true,ports:{smtAvailable:true,heterogeneous:false}});
+ const replacement=requested==='off'?'default':'off';
+ f.settings.performanceSchedule.hyperThreadPolicy=replacement;
+ const stop=f.observePower();
+ let replaced=false;
+ const unsubscribe=f.schedule.onPerformanceScheduleChanged(config=>{
+  if(config.hyperThreadPolicy!==requested)return;
+  f.settings.performanceSchedule.hyperThreadPolicy=replacement;
+  replaced=true;
+ });
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  const before=await f.schedule.getContinuousPerformanceSnapshot('global');
+  assert.equal(before.hyperThreadMode,replacement);
+  await assert.rejects(f.schedule.updateContinuousPerformanceControls(before.identity,{hyperThreadMode:requested}),/outdated/);
+  assert(replaced);
+  assert.equal(f.corePolicyCalls.length,0,'stale global SMT request reached game policy');
+  assert.equal((await f.schedule.getContinuousPerformanceSnapshot('global')).hyperThreadMode,replacement);
+ }finally{unsubscribe();stop();}
+});
 await check('SMT专属独立于全局，开启恢复默认；主性能页只显示全局偏好',async()=>{
  const f=fixture({mode:'manual',dedicated:true,ports:{smtAvailable:true,heterogeneous:false}});
  const off=f.observePower();await new Promise(resolve=>setImmediate(resolve));
@@ -1061,8 +1509,10 @@ await check('当前游戏专属文件读取失败不会自动升到全局TDP；�
  for(const dedicated of [false,true]){
   const ports={},f=fixture({mode:'auto',gameActive:true,dedicated,ports});const initial=await f.schedule.getContinuousPerformanceSnapshot('effective');
   await f.schedule.updateContinuousPerformanceControls(initial.identity,{tdp:15});let invalidated=0;const off=f.schedule.onContinuousPerformanceApplied(()=>{},()=>{invalidated++});
-  ports.customReadFailure=true;const begin=f.hardwareWrites.length;await f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true});
-  assert.deepEqual(f.hardwareWrites.slice(begin).filter(w=>w.kind==='tdp'),[]);assert.equal(f.floating,false);
+  ports.customReadFailure=true;const begin=f.hardwareWrites.length;
+  const result=await f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true,withReceipt:true});
+  assert.deepEqual(structuredClone(result),{ownership:'none',scope:'none',applied:false});
+  assert.deepEqual(f.hardwareWrites.slice(begin),[]);assert.equal(f.floating,false);
   const count=invalidated;ports.customReadFailure=false;await f.schedule.loadGameCustomConfig();assert.ok(invalidated>count);
   const recovery=f.hardwareWrites.length;await f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true});
   assert.equal(f.hardwareWrites.slice(recovery).filter(w=>w.kind==='tdp').at(-1).watts,15);assert.equal(f.floating,true);off();
@@ -1158,6 +1608,11 @@ await check('hardware minimum cannot silently increase chosen TDP; CPU-only edit
  const ports={tdpMinimum:2},f=fixture({mode:'manual',ports});let snap=await f.schedule.getContinuousPerformanceSnapshot();await f.schedule.updateContinuousPerformanceControls(snap.identity,{tdp:5});ports.tdpMinimum=8;snap=await f.schedule.getContinuousPerformanceSnapshot();
  const before=f.hardwareWrites.length;await assert.rejects(f.schedule.setContinuousPerformanceTdp(5));await assert.rejects(f.schedule.updateContinuousPerformanceControls(snap.identity,{tdp:5}));assert.equal(f.hardwareWrites.length,before);
  const next=await f.schedule.updateContinuousPerformanceControls(snap.identity,{manual:{frequencyMHz:1800}});assert.equal(next.bank.tdp,5);assert.equal(next.bank.tdpValid,false);assert(!f.hardwareWrites.slice(before).some(w=>w.kind==='tdp'));assert(f.hardwareWrites.slice(before).some(w=>w.kind==='cpu'&&w.params.acFreq===1800));
+ assert.equal(f.settings.performanceSchedule.controls.ac.tdp,5);
+ assert.notEqual(f.settings.performanceSchedule.controls.ac.tdpValid,false);
+ ports.tdpMinimum=2;
+ const restored=await f.schedule.getContinuousPerformanceSnapshot();
+ assert.equal(restored.bank.tdp,5);assert.notEqual(restored.bank.tdpValid,false);
 });
 await check('TDP safety: saved invalid CPU cannot suppress 55W startup or replay the whole bank on retries',async()=>{
  const ports={now:100000},f=fixture({mode:'auto',ports});f.settings.performanceSchedule.controls.ac.cpuValid=false;
@@ -1243,6 +1698,54 @@ await check('TDP hidden consumer: registered live lease without progress yields 
  assert.deepEqual(f.hardwareWrites,[{kind:'tdp',side:'ac',watts:30}]);assert.equal(f.ownerLease,owner,'no restart or second owner');
  f.runtime.stopGamePolicyRuntime();assert.equal(f.monitorControlListenerCount(),0);
 });
+await check('TDP control proof cannot span a notification scope change',async()=>{
+ const ports={now:100000},f=fixture({mode:'auto',ports});
+ const settings=await f.schedule.getContinuousPerformanceSnapshot();
+ await f.schedule.updateContinuousPerformanceControls(settings.identity,{tdp:30});
+ f.runtime.startGamePolicyRuntime();
+ try {
+  await flushRuntime(f);ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);
+  f.hardwareWrites.length=0;
+  ports.floatObservedAt = ports.now - 7000;
+  const high=async()=>{
+   ports.now+=3000;
+   f.publishMonitor({hwDown:false,top:{tdpW:44,cpuPowerValid:true,ts:ports.now}});
+   await flushRuntime(f);
+  };
+  await high();await high();
+  f.publishRuntimePower({observedNotificationSequence:1,publicationRevision:2,notificationPending:false});
+  assert.equal(f.readRuntimePower().observedNotificationSequence,1,'fixture must advance the shared notification scope');
+  await high();
+  assert.equal(f.hardwareWrites.length,0,'first sample after a new power scope cannot complete the old streak');
+  f.publishRuntimePower({publicationRevision:3});
+  await high();await high();
+  assert.deepEqual(f.hardwareWrites,[{kind:'tdp',side:'ac',watts:30}]);
+ } finally {f.runtime.stopGamePolicyRuntime();}
+});
+await check('TDP control proof retires a queued correction across notification scopes',async()=>{
+ const ports={now:100000},f=fixture({mode:'auto',ports});
+ const settings=await f.schedule.getContinuousPerformanceSnapshot();
+ await f.schedule.updateContinuousPerformanceControls(settings.identity,{tdp:30});
+ f.runtime.startGamePolicyRuntime();
+ try {
+  await flushRuntime(f);ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);
+  f.hardwareWrites.length=0;
+  ports.floatObservedAt = ports.now - 7000;
+  ports.isQuickActionBusy = () => true;
+  for(let n=0;n<3;++n){
+   ports.now+=3000;
+   f.publishMonitor({hwDown:false,top:{tdpW:44,cpuPowerValid:true,ts:ports.now}});
+   await flushRuntime(f);
+  }
+  assert.equal(f.hardwareWrites.length,0);
+  assert.equal(f.tasks.size,1,'old scope must have queued a correction');
+  f.publishRuntimePower({observedNotificationSequence:1,publicationRevision:2,notificationPending:false});
+  assert.equal(f.readRuntimePower().observedNotificationSequence,1);
+  ports.isQuickActionBusy = () => false;
+  await flushRuntime(f);
+  assert.equal(f.hardwareWrites.length,0,'queued correction borrowed the successor scope');
+ } finally {f.runtime.stopGamePolicyRuntime();}
+});
 await check('TDP hidden consumer: actively progressing float suppresses duplicate resident corrections',async()=>{
  const ports={now:100000},f=fixture({mode:'auto',ports});const s=await f.schedule.getContinuousPerformanceSnapshot();await f.schedule.updateContinuousPerformanceControls(s.identity,{tdp:30});
  f.runtime.startGamePolicyRuntime();await flushRuntime(f);ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);f.hardwareWrites.length=0;
@@ -1320,7 +1823,15 @@ assert(results.length>0,'No selected performance ownership case');
 const report={pass:results.every(x=>x.pass),count:results.length,failed:results.filter(x=>!x.pass).length,cases:results,selection:filter??'all',notRun,hardwareCalls:0,scope:'Actual performanceSchedule.ts, gamePolicyRuntime.ts, gameCorePolicy.ts and powerLifecycleState.ts with in-memory external boundaries; frame template cases also execute frameRateLimits.ts. AST checks passive callsite wiring. No YMCC process, OS power, service or device execution.',sources:Object.fromEntries(['src/bridge/performanceSchedule.ts','src/bridge/performanceControls.ts','src/bridge/gamePolicyRuntime.ts','src/bridge/gameCorePolicy.ts','src/bridge/powerLifecycleState.ts','src/bridge/frameRateLimits.ts','src/App.vue','src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json','tools/fixtures/performance_memory_fixture.mjs','tools/performance_manual_idle_selftest.mjs'].map(file=>[file,crypto.createHash('sha256').update(source(file)).digest('hex')]))};
 if(freshSettingsCompilation)report.repositoryCompilation=freshSettingsCompilation;
 const out=process.argv[2]&&!process.argv[2].startsWith('--')?process.argv[2]:null;
-if(out)fs.mkdirSync(out,{recursive:true});
 const reportPath=arg('--report')||(out?path.join(out,'performance-ownership.json'):null);
-if(reportPath)fs.writeFileSync(reportPath,JSON.stringify(report,null,2)+'\n',{flag:'wx'});
+if(reportPath){
+  const { dir, base } = path.parse(reportPath);
+  if (!base || /[<>:"|?*%\x00-\x1f]|[. ]$|^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$) *(?:\.|$)/i.test(base)) {
+    throw new Error('Invalid performance ownership report filename');
+  }
+  const directory = evidenceParent(dir || '.');
+  fs.mkdirSync(directory, { recursive: true });
+  evidenceParent(directory);
+  fs.writeFileSync(path.join(directory, base), JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
+}
 console.log(JSON.stringify(report,null,2));if(!report.pass)process.exitCode=1;

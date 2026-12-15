@@ -2,14 +2,16 @@ import {BUNDLED_AUTHORITY_SOURCES,lockBundledNodeTools,verifyBundledImplementati
 import {normalizeCompletionContract,verifyExecutionCompletion} from './execution-completion/index.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { StringDecoder } from 'node:string_decoder';
+import { createFixtureCaseScratch, displayOwnerDirectory, fixturePowerShellJobEnvironment } from '../../boot_modes_fixture/harness.mjs';
+import { hostedReleaseProfile, simulationCorePath } from './release-host-environment.mjs';
 
 export const SCHEMA_VERSION = 1;
 const MAX_OUTPUT = 2 * 1024 * 1024;
+const MIN_RUN_FREE_BYTES = 768n * 1024n * 1024n;
 // The reviewed InputHost compiler/runtime closure has 572 members; keep a finite bound.
 export const MAX_ARTIFACT_INPUTS = 3072;
 // Only the two registered real monitor runtime roles have a larger combined closure.
@@ -198,11 +200,17 @@ export function runProcess(executable, args, { cwd, env, timeoutMs, outputLimit 
   });
 }
 
-function cleanEnvironment(env, caseDir, payloadRoot) {
+function cleanEnvironment(env, caseDir, payloadRoot, scratch) {
   const result = { ...env, YMCC_SIM_GLOBAL_RUN: '1', YMCC_SIM_EVIDENCE_DIR: caseDir };
   // No legacy fixture switch or payload override may silently change this run.
   for (const key of Object.keys(result)) if (/^YMCC_AC\d|^YEMAN_SIM_PAYLOAD_ROOT$|^YEMAN_SIM_|^YMCC_SIM_CASE_DEADLINE_EPOCH_MS$|^YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS$/i.test(key)) delete result[key];
   if (payloadRoot) result.YEMAN_SIM_PAYLOAD_ROOT = payloadRoot;
+  if (scratch) {
+    const overridden = new Set(['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR','NODE_OPTIONS','NODE_V8_COVERAGE','NODE_COMPILE_CACHE','NODE_DISABLE_COMPILE_CACHE']);
+    for (const key of Object.keys(result)) if (overridden.has(key.toUpperCase())) delete result[key];
+    if (process.env.NODE_V8_COVERAGE) result.NODE_V8_COVERAGE = '';
+    Object.assign(result, {TEMP:scratch,TMP:scratch,TMPDIR:scratch,ESBUILD_TEMP_DIR:scratch,NODE_DISABLE_COMPILE_CACHE:'1'});
+  }
   return result;
 }
 
@@ -252,28 +260,62 @@ export function checkStructuredEvidence(caseDir, adapter, repoRoot) {
   return { paths, missing: problems.length > 0, missingPaths: problems, failed: paths.some(item => item.failed) };
 }
 const budgetReason=value=>!Number.isFinite(value)?'PARENT_WALL_BUDGET_INVALID':value<=0?'PARENT_WALL_BUDGET_EXHAUSTED':null;
+function isLocalWorkspaceRun(runDir) {
+  const relative = path.relative('G:/YeManCC-Work', path.resolve(runDir));
+  return process.platform === 'win32' && relative !== '..' && !path.isAbsolute(relative) && !relative.startsWith('..' + path.sep);
+}
+function validateRunDirectory(runDir) {
+  if (typeof runDir !== 'string' || !runDir) throw Error('RUN_DIRECTORY_REQUIRED');
+  return evidenceParent(runDir);
+}
+function createCaseDirectory(runDir, id) {
+  if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9.-]{0,99}$/.test(id)) throw new Error('ADAPTER_ID_INVALID_OR_DUPLICATE');
+  runDir = validateRunDirectory(runDir);
+  const caseDir = path.join(runDir, 'cases', id);
+  const localWorkspace = isLocalWorkspaceRun(runDir);
+  evidenceParent(caseDir);
+  requireEvidenceFreeSpace(caseDir);
+  fs.mkdirSync(path.dirname(caseDir), { recursive: true });
+  fs.mkdirSync(caseDir);
+  return {caseDir, localWorkspace};
+}
 export async function executeAdapter(adapter, { repoRoot, runDir, powershell = 'pwsh.exe', payloadRoot, env = process.env, remainingMs } = {}) {
   const artifactLimit=artifactInputLimit(adapter);
   let baselineLaunch = null;
   let bundledScopeClosed=false,bundledClosingError=null;
-  const caseDir = path.join(runDir, 'cases', adapter.id);
-  fs.mkdirSync(caseDir, { recursive: true });
+  const {caseDir, localWorkspace} = createCaseDirectory(runDir, adapter.id);
   const result = {
     id: adapter.id, domain: adapter.domain, kind: adapter.kind, title: adapter.title, scope: adapter.scope, status: 'BLOCKED',
     startedAt: new Date().toISOString(), source: adapter.path, evidenceDir: caseDir,
     claims: { physicalHardwareValidated: false, operatingSystemSleepPerformed: false, installedApplicationExercised: false },
   };
   const remainingBudget=()=>remainingMs?remainingMs():adapter.timeoutMs;
+  let scratch, retainScratch = false;
+  const finishScratch=()=>{
+    if (!scratch) return;
+    const owned = scratch;
+    scratch = undefined;
+    if (retainScratch) {
+      result.childScratch = {status:'RETAINED_PROCESS_TERMINATION',path:owned.root};
+      return;
+    }
+    try { owned.remove(); }
+    catch (error) {
+      result.status = 'FAIL';
+      result.childScratch = {status:'CLEANUP_FAILED',path:owned.root,error:String(error.message ?? error).slice(0,500)};
+    }
+  };
   const notRunBudget=(reason)=>{
     Object.assign(result,{status:'NOT_RUN_BUDGET',reason,executedThisRun:false,actualPassedThisRun:false});
-    fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result,null,2));
+    finishScratch();
+    fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result),{flag:'wx'});
     return result;
   };
   const initialBudgetReason=budgetReason(remainingBudget());
   if(initialBudgetReason)return notRunBudget(initialBudgetReason);
   if (adapter.blockedReason) {
     result.reason = adapter.blockedReason;
-    fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
+    fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result), {flag:'wx'});
     return result;
   }
   let sourceBudgetReason;
@@ -289,7 +331,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
   }
   if (inputs.some(item => item.status !== 'OK')) {
     result.reason = 'REQUIRED_INPUT_MISSING'; result.missingInputs = true;
-    fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
+    fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result), {flag:'wx'});
     return result;
   }
   const inputBudgetReason=budgetReason(remainingBudget());
@@ -303,12 +345,12 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     }
     if(result.candidateArtifacts.some(row=>row.status!=='OK')){
       result.reason='EXPLICIT_CANDIDATE_ARTIFACT_MISSING';result.missingInputs=true;
-      fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result,null,2));return result;
+      fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result),{flag:'wx'});return result;
     }
   }
   if (adapter.kind === 'powershell' && adapter.scope === 'host-mock' && !payloadRoot) {
     result.reason = 'EXPLICIT_CURRENT_HOST_PAYLOAD_REQUIRED';
-    fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
+    fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result), {flag:'wx'});
     return result;
   }
   if(adapter.artifactInputs?.length){
@@ -352,7 +394,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
       executable = powershell;
       const helper = sourcePath(repoRoot, 'tools/ymcc_sim/global/host-process.ps1');
       const argumentsPath = path.join(caseDir, 'arguments.json');
-      fs.writeFileSync(argumentsPath, JSON.stringify(args.map(arg => arg.replaceAll('{outDir}', caseDir))));
+      fs.writeFileSync(argumentsPath, JSON.stringify(args.map(arg => arg.replaceAll('{outDir}', caseDir))), {flag:'wx'});
       result.processGuard = { strategy: 'windows-job-kill-on-close-gated-child', helper, sha256: sha256File(helper) };
       args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', helper, '-ScriptPath', entry, '-ArgumentsPath', argumentsPath];
     }
@@ -361,7 +403,9 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     const remaining=remainingBudget(), reason=budgetReason(remaining);
     if(reason)return notRunBudget(reason);
     let timeoutMs=Math.min(adapter.timeoutMs,remaining);result.executionBudget={originalTimeoutMs:adapter.timeoutMs,effectiveTimeoutMs:timeoutMs};
-    const childEnv = cleanEnvironment(env, caseDir, payloadRoot);
+    if (localWorkspace) scratch = createFixtureCaseScratch(caseDir);
+    const caseEnv = cleanEnvironment(env, caseDir, payloadRoot, scratch?.root);
+    const childEnv = scratch && adapter.kind === 'powershell' ? fixturePowerShellJobEnvironment(scratch.root, caseEnv) : caseEnv;
     if(adapter.inheritExecutionDeadline===true){
       const deadlineEpochMs=allocationEpochMs+timeoutMs;
       result.executionBudget.deadlineEpochMs=deadlineEpochMs;
@@ -390,14 +434,17 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
       result.executionBudget.effectiveTimeoutMs=timeoutMs;
     }
     const processObservationStarted = performance.now();
+    retainScratch = true;
     const processResult = await runProcess(executable, args, {cwd:repoRoot,env:childEnv,timeoutMs,boundTimedOutOutput:true,
       ...(baselineLaunch ? {baselineLaunch} : {})});
+    retainScratch = processResult.timedOut === true || Boolean(processResult.signal) ||
+      (processResult.pid != null && !Number.isInteger(processResult.exitCode));
     const { stdout, stderr, ...safeResult } = processResult;
     const phases = result.postLaunchPhaseMs = { processObservation: performance.now()-processObservationStarted };
     let phaseStarted = performance.now();
     Object.assign(result, safeResult);
-    fs.writeFileSync(path.join(caseDir, 'stdout.log'), stdout);
-    fs.writeFileSync(path.join(caseDir, 'stderr.log'), stderr);
+    fs.writeFileSync(path.join(caseDir, 'stdout.log'), stdout, {flag:'wx'});
+    fs.writeFileSync(path.join(caseDir, 'stderr.log'), stderr, {flag:'wx'});
     phases.outputWrite = performance.now()-phaseStarted;
     phaseStarted = performance.now();
     if(result.referenceInputs) {
@@ -440,6 +487,8 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
   } catch (error) {
     result.status = 'FAIL'; result.buildError = true;
     result.reason = String(error.message ?? error).slice(0, 1600);
+  } finally {
+    finishScratch();
   }
   if(result.bundledToolAuthority) {
     try {
@@ -481,7 +530,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     }
   }
   result.finishedAt = new Date().toISOString();
-  fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
+  fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result), {flag:'wx'});
   return result;
 }
 
@@ -495,8 +544,7 @@ function exactParentBaselinePair(adapters){
   ? {baseline,parent}:null;
 }
 async function referenceParentBaseline(adapter,parentExecution,options,runStartedAt){
- const started=Date.now(),caseDir=path.join(options.runDir,'cases',adapter.id),file=path.join(caseDir,'result.json');
- fs.mkdirSync(caseDir,{recursive:true});
+ const started=Date.now(),{caseDir}=createCaseDirectory(options.runDir,adapter.id),file=path.join(caseDir,'result.json');
  if(fs.existsSync(file))throw Error('BASELINE_REFERENCE_FRESH_CASE_REQUIRED');
  const result={id:adapter.id,domain:adapter.domain,title:adapter.title,scope:adapter.scope,source:adapter.path,
   evidenceDir:caseDir,startedAt:new Date(started).toISOString(),status:'BLOCKED',executionKind:'SHARED_REFERENCE',
@@ -537,7 +585,7 @@ async function referenceParentBaseline(adapter,parentExecution,options,runStarte
   }catch(error){result.status='FAIL';result.reason='BASELINE_PARENT_REFERENCE_REJECTED:'+String(error.message??error);}
  }
  result.finishedAt=new Date().toISOString();result.durationMs=Date.now()-started;
- fs.writeFileSync(file,JSON.stringify(result,null,2)+'\n',{flag:'wx'});return result;
+ fs.writeFileSync(file,JSON.stringify(result)+'\n',{flag:'wx'});return result;
 }
 function deckyOwnedPair(adapters) {
  const parent=adapters.find(row=>row.id===PERSISTENT_PARENT_ID&&row.kind==='node'&&slash(row.path)===PERSISTENT_PARENT_ENTRY&&
@@ -571,27 +619,46 @@ export function deckyOwnedParentNotRun(adapter,adapters,rows){
 export async function runAdapters(adapters, options = {}) {
  const runStartedAt=new Date().toISOString();validateAdapters(adapters, options.repoRoot);
  if(adapters.length===0)return [];
+ options={...options,runDir:validateRunDirectory(options.runDir)};
+ const casesDir=path.join(options.runDir,'cases'),progressFile=path.join(options.runDir,'progress.json');
+ evidenceParent(casesDir);
+ if(fs.lstatSync(progressFile,{throwIfNoEntry:false}))throw Error('RUN_PROGRESS_ALREADY_EXISTS');
+ try{requireEvidenceFreeSpace(casesDir);}
+ catch(error){
+  if(!isEvidenceSpaceError(error))throw error;
+  return adapters.map(adapter=>diskSpaceNotRun(adapter,error));
+ }
  fs.mkdirSync(options.runDir,{recursive:true});
- const pair=exactParentBaselinePair(adapters),ownedPair=deckyOwnedPair(adapters),byId=new Map();
- const checkpoint=()=>fs.writeFileSync(path.join(options.runDir,'progress.json'),JSON.stringify({completed:byId.size,total:adapters.length,
-  deferredToParent:pair&&!byId.has(BASELINE_ID)?[BASELINE_ID]:[],results:adapters.filter(a=>byId.has(a.id)).map(a=>byId.get(a.id))},null,2));
- let budgetCheckpointPending=false;
+ // Claim this run with its existing case container, before dispatch or progress writes.
+ fs.mkdirSync(casesDir);
+ const pair=exactParentBaselinePair(adapters),ownedPair=deckyOwnedPair(adapters),byId=new Map(),progressById=new Map();
+ let progressWritten=false;
+ const checkpoint=()=>{
+  fs.writeFileSync(progressFile,JSON.stringify({schemaVersion:2,completed:byId.size,total:adapters.length,
+   deferredToParent:pair&&!byId.has(BASELINE_ID)?[BASELINE_ID]:[],results:adapters.filter(a=>progressById.has(a.id)).map(a=>progressById.get(a.id))}),
+   {flag:progressWritten?'w':'wx'});
+  progressWritten=true;
+ };
+ let budgetCheckpointPending=false,diskStop=null;
  const complete=result=>{
   byId.set(result.id,result);
+  const {id,status,durationMs,executedThisRun,actualPassedThisRun}=result;
+  progressById.set(id,{id,status,durationMs,executedThisRun,actualPassedThisRun,...(status==='NOT_RUN_DISK_SPACE'?{reason:result.reason}:{receiptPath:`cases/${id}/result.json`})});
   options.onProgress?.({id:result.id,phase:'complete',status:result.status,durationMs:result.durationMs??0});
-  if(result.status==='NOT_RUN_BUDGET')budgetCheckpointPending=true;
+  if(result.status==='NOT_RUN_BUDGET'||result.status==='NOT_RUN_DISK_SPACE')budgetCheckpointPending=true;
   else{checkpoint();budgetCheckpointPending=false;}
  };
  // The original parent owns its baseline. Preserve other order and return original selection order.
  for(const adapter of orderDeckyOwnedAfterParent(adapters,ownedPair)){
+  if(diskStop){if(!byId.has(adapter.id))complete(diskSpaceNotRun(adapter,diskStop));continue;}
   if(pair&&adapter.id===BASELINE_ID){checkpoint();continue;}
+  try{
   if(adapter===ownedPair?.owned&&(!options.remainingMs||!budgetReason(options.remainingMs()))){
    const skipped=deckyOwnedParentNotRun(adapter,adapters,[byId.get(ownedPair.parent.id)].filter(Boolean));
    if(skipped){
-    const evidenceDir=path.join(options.runDir,'cases',adapter.id);
-    fs.mkdirSync(evidenceDir,{recursive:true});
+    const {caseDir:evidenceDir}=createCaseDirectory(options.runDir,adapter.id);
     const result={...skipped,domain:adapter.domain,scope:adapter.scope,source:adapter.path,evidenceDir};
-    fs.writeFileSync(path.join(evidenceDir,'result.json'),JSON.stringify(result,null,2));
+    fs.writeFileSync(path.join(evidenceDir,'result.json'),JSON.stringify(result),{flag:'wx'});
     complete(result);continue;
    }
   }
@@ -599,6 +666,12 @@ export async function runAdapters(adapters, options = {}) {
   const executionOptions=deckyOwnedExecutionOptions(adapter,adapters,options);
   const result=await executeAdapter(adapter,executionOptions);complete(result);
   if(pair&&adapter.id===PERSISTENT_PARENT_ID)complete(await referenceParentBaseline(pair.baseline,result,options,runStartedAt));
+  }catch(error){
+   if(!isEvidenceSpaceError(error))throw error;
+   diskStop=error;
+   if(!byId.has(adapter.id))complete(diskSpaceNotRun(adapter,error));
+   if(pair&&!byId.has(BASELINE_ID))complete(diskSpaceNotRun(pair.baseline,error));
+  }
  }
  if(budgetCheckpointPending)checkpoint();
  return adapters.map(adapter=>byId.get(adapter.id));
@@ -608,7 +681,7 @@ export async function runAdapters(adapters, options = {}) {
 export function compareRuns(before, after) {
   if (!Array.isArray(before.results) || !Array.isArray(after.results) || before.results.length === 0 || after.results.length === 0) throw new Error('COMPARISON_RUN_EVIDENCE_REQUIRED');
   const comparableStatuses = ['PASS','FAIL','TIMEOUT'];
-  const nonExecutionStatuses = ['BLOCKED','NOT_RUN','NOT_RUN_BUDGET','NOT_RUN_PARENT','SHARED_REFERENCE'];
+  const nonExecutionStatuses = ['BLOCKED','NOT_RUN','NOT_RUN_BUDGET','NOT_RUN_DISK_SPACE','NOT_RUN_PARENT','SHARED_REFERENCE'];
   for (const run of [before, after]) {
     const ids = new Set();
     for (const item of run.results) {
@@ -639,15 +712,66 @@ export function compareRuns(before, after) {
   return { schemaVersion: 1, kind: 'test-result-diff', baselineRunId: before.runId ?? null, candidateRunId: after.runId ?? null, differences, regressions: differences.filter(item => item.regressed).length, scopeGaps: differences.filter(item => item.scopeGap).length, comparisonComplete: differences.every(item => item.comparableCase), performanceImprovementProven: false };
 }
 
+export function evidenceParent(requested) {
+  if (process.env.GITHUB_ACTIONS === 'true' && process.env.YMCC_RELEASE_HOSTED_ENVIRONMENT === '1') {
+    hostedReleaseProfile();
+    const core = simulationCorePath();
+    const parent = path.resolve(requested ?? path.join(core, 'Evidence', 'GlobalSimulator'));
+    const relative = path.relative(core, parent);
+    if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
+      throw Error('Hosted simulator evidence must be inside the declared core');
+    }
+    for (let dir = parent;; dir = path.dirname(dir)) {
+      const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (stat && (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(dir, fs.realpathSync.native(dir)))) {
+        throw Error('Hosted simulator evidence must use ordinary directories');
+      }
+      if (!path.relative(core, dir)) break;
+    }
+    return parent;
+  }
+  const managed=process.env.YMCC_SIM_MANAGED_RUN;
+  const parent=displayOwnerDirectory(requested ?? managed ?? defaultEvidenceRoot());
+  if(managed){
+    const relative=path.relative(managed,parent);
+    if(path.isAbsolute(relative)||relative==='..'||relative.startsWith('..'+path.sep))throw Error('FIXTURE_STORAGE_OUTPUT_ESCAPE');
+  }
+  return parent;
+}
+
+export function requireEvidenceFreeSpace(output) {
+  let existing = output;
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) throw Object.assign(Error('BUDGET_EVIDENCE_VOLUME_UNAVAILABLE'), {code:'BUDGET_EVIDENCE_VOLUME_UNAVAILABLE'});
+    existing = parent;
+  }
+  let volume;
+  try { volume = fs.statfsSync(existing, { bigint: true }); }
+  catch (cause) { throw Object.assign(Error(`BUDGET_EVIDENCE_VOLUME_UNAVAILABLE: ${cause.message}`, {cause}), {code:'BUDGET_EVIDENCE_VOLUME_UNAVAILABLE'}); }
+  const { bavail, bsize } = volume;
+  const available = bavail * bsize;
+  if (bsize <= 0n || available < MIN_RUN_FREE_BYTES) {
+    throw Object.assign(Error(`BUDGET_INSUFFICIENT_DISK_SPACE: availableBytes=${available}, minimumBytes=${MIN_RUN_FREE_BYTES}`), {code:'BUDGET_INSUFFICIENT_DISK_SPACE'});
+  }
+}
+
+export const isEvidenceSpaceError = error => ['BUDGET_INSUFFICIENT_DISK_SPACE','BUDGET_EVIDENCE_VOLUME_UNAVAILABLE'].includes(error?.code);
+export const diskSpaceNotRun = (adapter,error) => ({id:adapter.id,domain:adapter.domain,scope:adapter.scope,source:adapter.path,
+  status:'NOT_RUN_DISK_SPACE',reason:error.code,detail:error.message,attemptedThisRun:false,executedThisRun:false,actualPassedThisRun:false,durationMs:0});
+
 export function makeRunDirectory(parent) {
+  parent = evidenceParent(parent);
+  requireEvidenceFreeSpace(parent);
   fs.mkdirSync(parent, { recursive: true });
+  evidenceParent(parent);
   const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomUUID().slice(0, 8)}`;
   const runDir = path.join(parent, runId);
   fs.mkdirSync(runDir);
   return { runId, runDir };
 }
 export function defaultEvidenceRoot() {
-  return path.join(process.env.LOCALAPPDATA ?? os.tmpdir(), 'YeManCC', 'sim-evidence', 'global');
+  return path.resolve('G:/YeManCC-Work/Testing/YMCC/Evidence/GlobalSimulator');
 }
 /** A review queue is not a coverage receipt. Whole-file associations cannot close behavioral gaps. */
 export function makeCoverageWorkItems(catalog, results = []) {

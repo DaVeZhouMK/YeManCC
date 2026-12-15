@@ -286,6 +286,8 @@ export function createUsbipUpgradeStatusController(ports: UsbipUpgradeStatusPort
   function powerObservationChanged(newScope: boolean, admitted: boolean): void {
     if (!active) return;
     const visible = admitted && ports.isVisible();
+    // A foreground request queued behind the retired read has not used its permit yet.
+    const needsRefresh = visible && (newScope || reread);
     reread = false;
     // A queued read has not captured a publication yet.
     if (newScope || !visible) { refreshQueued = false; ++refreshTicket; }
@@ -295,7 +297,7 @@ export function createUsbipUpgradeStatusController(ports: UsbipUpgradeStatusPort
     }
     // External installation progress remains an authority even while inventory IO is retired.
     if (status.observationOnly) publish(unverifiedUsbipUpgradeStatus('电源状态已变化，USBIP 当前版本待确认。'));
-    if (newScope && visible) refresh();
+    if (needsRefresh) refresh();
   }
   return { start, stop, refresh, powerObservationChanged, getSnapshot: () => status };
 }

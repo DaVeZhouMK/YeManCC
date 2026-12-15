@@ -250,7 +250,7 @@ export function getExtraFactories(_repoRoot,{selectedIds}={}) {
 
   resultFiles:['parent-exit/verification.json','parent-exit/engine/verification.json','parent-exit/process/verification.json'],
 
-  evidenceInputs:['tools/FanFinalizeContractSelfTest/MutationFixture.cs','tools/FanFinalizeContractSelfTest/Program.cs','tools/FanFinalizeContractSelfTest/FanFinalizeContractSelfTest.csproj','tools/FanFinalizeContractSelfTest/Run-SelfTest.ps1','tools/fan_host_parent_watchdog_selftest.ps1','tools/ymcc_sim/tests/invariants.ps1','tools/ymcc_sim/lib/sim_core.ps1','FanLab/real-host/Program.cs','FanLab/real-host/HostProcessLifetime.cs'],
+  evidenceInputs:['tools/FanFinalizeContractSelfTest/MutationFixture.cs','tools/FanFinalizeContractSelfTest/Program.cs','tools/FanFinalizeContractSelfTest/FanFinalizeContractSelfTest.csproj','tools/FanFinalizeContractSelfTest/Run-SelfTest.ps1','tools/SharpDxCallbackSelfTest/NuGet.Config','tools/fan_host_parent_watchdog_selftest.ps1','tools/ymcc_sim/tests/invariants.ps1','tools/ymcc_sim/lib/sim_core.ps1','FanLab/real-host/Program.cs','FanLab/real-host/HostProcessLifetime.cs'],
 
  }],
 ()=>[{
@@ -311,7 +311,7 @@ export function getExtraFactories(_repoRoot,{selectedIds}={}) {
 
 const extraIndexBytes=fs.readFileSync(new URL('./extra-adapter-index.json',import.meta.url));
 // Refresh this raw-byte pin with the source pins; registration-only plans do not load this module.
-if(createHash('sha256').update(extraIndexBytes).digest('hex')!=='2bbf4b173048bfc4adee9c667226db3419bb81cf432fa7d74814b3d7ab1e7f74')throw Error('EXTRA_REGISTRATION_INDEX_IDENTITY_CHANGED');
+if(createHash('sha256').update(extraIndexBytes).digest('hex')!=='753ab0f258aa33cba2b0fd4e12e3148cfa676743784d89f2df447810e55103b0')throw Error('EXTRA_REGISTRATION_INDEX_IDENTITY_CHANGED');
 const extraIndex=JSON.parse(extraIndexBytes);
 export function getExtraAdapters(repoRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../..'),{selectedIds,auditReceiptIds}={}){
  // Explicit selections check the selected factory rows live, without using cache or scanning unrelated sources.

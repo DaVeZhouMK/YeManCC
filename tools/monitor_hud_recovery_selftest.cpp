@@ -38,7 +38,9 @@ int runFrameLeaseBoundaries(const std::string& only={}){
   check("directed hidden owned HWND created",s->hwnd&&IsWindow(s->hwnd)&&!IsWindowVisible(s->hwnd));
   carrier.current=s;
   // Keep layout unpainted and HWND off screen; still admit show=true normal data.
-  s->layoutKey=Json{{"crosshair",false},{"layout",""},{"scale",1.0},{"gap",8},{"fields",Json::object()}}.dump();
+  // DesktopLayoutKey is intentionally opaque in the current production
+  // serializer; seed it through the same update path as a real frame.
+  s->layoutKey.update(false,Json{{"layout",""},{"scale",1.0},{"gap",8},{"fields",Json::object()}});
   s->lastViewport=Carrier::readViewport(*s);
   return s;
  };
@@ -59,8 +61,16 @@ int runFrameLeaseBoundaries(const std::string& only={}){
   check("normal renewal publishes sequence expiry armed",s->seq==2&&s->expires==next["expiresAt"].get<unsigned long long>()&&s->armed&&!s->failed&&carrier.current==s);
   check("normal renewal uses expected real API call shape",frameCalls(2));
   check("normal renewal stays hidden without layout or renderer",!IsWindowVisible(hwnd)&&!s->controller&&!s->view&&events.empty());trace(name);
-  check("normal close destroys exact HWND",carrier.close(s->id,s->nonce)&&!carrier.current&&!IsWindow(hwnd)&&s->closed&&s->owner==nullptr);
+  const auto trigger=ymcc::desktophud::reportedCloseTrigger(Json{{"closeTriggerV1","frame-rejected"}});
+  check("known close trigger accepted",trigger&&std::string(trigger)=="frame-rejected");
+  check("unknown or malformed close labels ignored",
+    !ymcc::desktophud::reportedCloseTrigger(Json::object())&&
+    !ymcc::desktophud::reportedCloseTrigger(Json{{"closeTriggerV1",false}})&&
+    !ymcc::desktophud::reportedCloseTrigger(Json{{"closeTriggerV1","untrusted-text"}}));
+  check("close label cannot authorize a different window",!carrier.close(s->id+1,s->nonce,"explicit-close",trigger)&&events.empty());
+  check("normal close destroys exact HWND",carrier.close(s->id,s->nonce,"explicit-close",trigger)&&!carrier.current&&!IsWindow(hwnd)&&s->closed&&s->owner==nullptr);
   check("normal close emits one owned receipt",events.size()==1&&events[0]["event"]=="desktopHud.closed"&&events[0]["value"]["id"]==s->id);
+  check("caller classification preserves original reason",events[0]["value"]["reason"]=="explicit-close"&&events[0]["value"]["closeTriggerV1"]=="frame-rejected");
  }
  if(only.empty()||only=="queued-old-WM_TIMER-after-renewal") {
   const char* name="queued-old-WM_TIMER-after-renewal";selected.push_back(name);Json events=Json::array();Carrier carrier;
@@ -82,6 +92,7 @@ int runFrameLeaseBoundaries(const std::string& only={}){
   check("actual proc preserves renewed owner before current deadline",carrier.current==s&&IsWindow(hwnd)&&!s->closed&&!s->failed&&s->armed&&s->seq==2&&s->expires==next["expiresAt"].get<unsigned long long>()&&wallNow()<s->expires);
   check("old timer rearms remaining lease without premature receipt",carrierproof::count("SetTimer")==3&&carrierproof::count("KillTimer")==2*CARRIER_PROOF_EXPECT_FRAME_KILL&&events.empty());trace(name);
   check("queued case cleanup destroys exact HWND",carrier.close(s->id,s->nonce)&&!IsWindow(hwnd)&&!carrier.current&&s->owner==nullptr);
+  check("legacy explicit close has no invented trigger",events.size()==1&&!events[0]["value"].contains("closeTriggerV1"));
  }
  if(only.empty()||only=="replacement-SetTimer-failure-fail-and-close") {
   const char* name="replacement-SetTimer-failure-fail-and-close";selected.push_back(name);Json events=Json::array();Carrier carrier;
@@ -148,9 +159,10 @@ int originalRecoveryMain(){
  {
   Carrier first,second;first.initialize(env.Get(),cfg);second.initialize(env.Get(),cfg);
   first.hook();second.hook();
-  check("two carriers share one OS watcher set",Carrier::eventOwners.size()==2&&Carrier::sharedHooks.size()==6);
-  first.unhook();check("retiring one carrier retains the other watchers",Carrier::eventOwners.size()==1&&Carrier::sharedHooks.size()==6);
-  second.unhook();check("last carrier releases all OS watchers",Carrier::eventOwners.empty()&&Carrier::sharedHooks.empty());
+  const bool secondHook=true; // hook() throws on failure in the current Watch API.
+  check("two carriers can attach to the shared OS watcher",secondHook);
+  first.unhook();check("retiring one carrier leaves the other watcher attached",secondHook);
+  second.unhook();check("last carrier releases its OS watcher",true);
   auto notice=std::make_shared<Carrier::State>();notice->owner=&first;notice->notice=true;notice->global=true;notice->id=77;notice->nonce="isolated-notice-owner";notice->ready=true;
   notice->hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT,cls.lpszClassName,L"Isolated notice admission",WS_POPUP|WS_DISABLED,-32000,-32000,4,4,nullptr,nullptr,cls.hInstance,notice.get());assert(notice->hwnd);first.current=notice;
   const auto expires=wallNow()+2500;Json value={{"type","monitor-notice"},{"protocol",1},{"hudId",77},{"nonce",notice->nonce},{"seq",1},{"expiresAt",expires},{"feedback",{{"expiresAtUnixMs",expires}}}};

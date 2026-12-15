@@ -104,6 +104,30 @@ async function replayFanSignalsWithTranspilation({ repoRoot = DEFAULT_REPO, even
     { stage: 'feedback', code: 'PHYSICAL_OEM_RESTORE_READBACK_NOT_ESTABLISHED' },
   ];
   const seen = new Set(), pending = [], memberTimes = new Map();
+  // Operations can settle out of order. Consume each append-only trace once,
+  // keeping other owners' rows until their own completion in the same fixture.
+  const indexes = new WeakMap();
+  function takeTrace(fixture, eventId) {
+    let index = indexes.get(fixture);
+    if (!index) {
+      index = { requests: 0, receipts: 0, diagnostics: 0, owners: new Map() };
+      indexes.set(fixture, index);
+    }
+    const empty = () => ({requests: [], receipts: [], diagnostics: []});
+    for (const field of ['requests', 'receipts', 'diagnostics']) {
+      const log = fixture[field];
+      while (index[field] < log.length) {
+        const item = log[index[field]++];
+        if (item.ownerEventId == null || (field === 'diagnostics' && item.event !== 'lifecycle.state')) continue;
+        let trace = index.owners.get(item.ownerEventId);
+        if (!trace) index.owners.set(item.ownerEventId, trace = empty());
+        trace[field].push(item);
+      }
+    }
+    const trace = index.owners.get(eventId);
+    index.owners.delete(eventId);
+    return trace ?? empty();
+  }
   let configured = false, invalidCapabilities = false, primaryFailure = null, primaryFailureId = null;
   let observedCount = 0, fixtureCount = 0, ignoredCount = 0;
   function primary(code, eventId) {
@@ -114,7 +138,8 @@ async function replayFanSignalsWithTranspilation({ repoRoot = DEFAULT_REPO, even
     let outcome;
     try { outcome = driveClock ? await operationFixture.clock.outcome(promise) : await promise.then(value => ({ value }), error => ({ error })); }
     catch (error) { outcome = { error }; }
-    const calls = operationFixture.requests.filter(item => item.ownerEventId === row.input.eventId).map(item => ({ ...item }));
+    const trace = takeTrace(operationFixture, row.input.eventId);
+    const calls = trace.requests.map(item => ({ ...item }));
     row.consumer.requests = calls;
     row.state.after = operationFixture.snapshot();
     row.consumer.pending = false;
@@ -131,13 +156,13 @@ async function replayFanSignalsWithTranspilation({ repoRoot = DEFAULT_REPO, even
       row.feedback = { status: 'accepted', stage: 'feedback', softwareReceipt: true, hardwareReceipt: false,
         primaryFailure, ...(outcome.value && typeof outcome.value.allowed === 'boolean'
           ? { allowed: outcome.value.allowed, writeReady: outcome.value.writeReady } : {}),
-        receipts: operationFixture.receipts.filter(receipt => receipt.ownerEventId === row.input.eventId).map(item => ({ ...item })) };
+        receipts: trace.receipts.map(item => ({ ...item })) };
     }
     row.feedback.provenance = 'product-consumer-with-inert-server';
     row.feedback.classification = outcome.error ? 'actual-product-rejection-of-reconstructed-input' : 'software-receipt';
     row.feedback.actualProductRejection = Boolean(outcome.error);
     if (row.state.sourceHardwareWriteDebt) row.feedback.sourceHardwareWriteDebt = { ...row.state.sourceHardwareWriteDebt };
-    row.state.transitions = operationFixture.diagnostics.filter(item => item.event === 'lifecycle.state' && item.ownerEventId === row.input.eventId)
+    row.state.transitions = trace.diagnostics
       .map(item => ({ atMs: item.atMs, state: item.details.state }));
   }
   try {

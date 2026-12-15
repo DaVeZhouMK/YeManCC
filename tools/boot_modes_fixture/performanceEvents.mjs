@@ -13,14 +13,14 @@ export async function runPerformanceEventOwners({out,buildFixture,savedPerforman
   yeman.setTdp=async(side,watts,options={})=>{const row={source:options.source,side,watts};trace.push(row);if(hold&&options.source==='autofloat'){entered();await held;}const result=await originalTdp(side,watts,{...options,onAccepted:value=>{row.accepted=value;options.onAccepted?.(value);}});row.result=result;return result;};
   let scheme='test-yeman';yeman.PW.WIN_BAL='test-bal';yeman.getActiveScheme=async()=>scheme;yeman.switchScheme=async value=>{assert.equal(value,'bal');scheme='test-bal';};
   floatFixture.bind({yeman,repository:{getSettingsGeneration:f.repo.getSettingsGeneration,assertSettingsGeneration:f.repo.assertSettingsGeneration,readSettingsSection:repository.readSettingsSection,saveSettingsSection:repository.saveSettingsSection},game:target.getPolicyGame});
-  const events=[],stopProbe=service.onContinuousPerformanceApplied((signature,context)=>events.push({signature,context}));let observed,bootCalls=0,stop,pending;
+  const events=[],stopProbe=service.onContinuousPerformanceApplied((signature,context,power)=>events.push({signature,context,wire:power?.wire}));let observed,bootCalls=0,stop,pending;
   const context={exports:{},structuredClone,setTimeout,clearTimeout,console,Map,WeakMap,Promise,window:new EventTarget(),CustomEvent,...bootRuntime.inputReceipts,...wakePower,
    onInputShortcutRuntime:listener=>bootRuntime.ports.on('input.shortcutRuntime.changed',listener),
    equalSettingsDocuments:f.baseline.equalSettingsDocuments,startupMarkerKeys,
    normalizeBootStartupResult:bootModel.normalizeBootStartupResult,cloneBootValue:bootModel.cloneBootValue,normalizeBootConfig:bootModel.normalizeBootConfig,
    normalizeContinuousControls:models.normalizeContinuousControls,normalizeControlPowerSchemes:models.normalizeControlPowerSchemes,performanceConsumptionSignature:models.performanceConsumptionSignature,frameRatePair:frameModel.frameRatePair,
    snapshotPerformanceSchedule:service.snapshotPerformanceSchedule,continuousControlsFromSchedule:service.continuousControlsFromSchedule,
-   getSettingsGeneration:f.repo.getSettingsGeneration,assertSettingsGeneration:f.repo.assertSettingsGeneration,loadSettings:repository.loadSettings,updateSettings:repository.updateSettings,updateSettingsForInputReceipt:f.repo.updateSettingsForInputReceipt,
+   getSettingsGeneration:f.repo.getSettingsGeneration,assertSettingsGeneration:f.repo.assertSettingsGeneration,loadSettings:repository.loadSettings,loadScopedSettings:f.repo.loadScopedSettings,SettingsPowerSuperseded:f.repo.SettingsPowerSuperseded,updateSettings:repository.updateSettings,updateSettingsForInputReceipt:f.repo.updateSettingsForInputReceipt,
    on:bootRuntime.ports.on,invoke:bootRuntime.ports.invoke,onMonitorOutputApplied:bootRuntime.ports.onMonitorOutputApplied,getPolicyGame:target.getPolicyGame,isGameStatusCurrent:()=>true,onContinuousPerformanceApplied:service.onContinuousPerformanceApplied,
    applyPerformanceConfiguration:async(...args)=>{bootCalls++;observed=await service.applyPerformanceConfiguration(...args);return observed;},
   };vm.runInNewContext(bootCode,context);
@@ -50,6 +50,12 @@ export async function runPerformanceEventOwners({out,buildFixture,savedPerforman
    await context.drainBootQueue();const actual=f.document().extensions.bootModesStartupResult;
    fs.appendFileSync(observations,JSON.stringify({mode,kind,observed,events:earlyEvents,beforePublication,actual,trace,bootCalls,cpuBefore,cpuAfter:hardwareWrites().filter(row=>row.kind==='cpu').length,float:floatFixture.runtime.getFloatInfo()})+'\n');
    const active=['late-float','early-valid','early-republish'].includes(kind);
+   if(active){
+    const writes=f.state.writes.filter(args=>JSON.parse(args.content).extensions.bootModesStartupResult?.modules?.performance?.state==='active');
+    assert.equal(writes.length,1);assert(events[0].wire);assert.equal(writes[0].guardBootMode,true);
+    assert.deepEqual(Array.from(writes[0].powerScope),Array.from(events[0].wire.powerScope));
+    assert.equal(writes[0].powerPublicationRevision,events[0].wire.powerPublicationRevision);
+   }
    assert.equal(actual?.modules.performance.state,active?'active':'waiting',mode+'/'+kind+': actual float completion must reconcile only its exact startup request');
    assert.equal(bootCalls,1,'event observer replayed boot performance application');assert.equal(observed.applied,false,'late completion mutated the original partial return');
    assert.equal(hardwareWrites().filter(row=>row.kind==='cpu').length,cpuBefore,'receipt reconciliation replayed the CPU bank');

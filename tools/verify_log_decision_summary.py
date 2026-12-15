@@ -157,6 +157,47 @@ def verify_report_lane_counts(report):
     if not rows_match(lane.get('inputs'), inputs):
         mismatches.append('laneAuditDecisionSummary.inputs')
     else:
+        from log_lane_audit import periodic_sample_summary
+        declared = 'periodicSampleProjectionVersion' in report
+        version = report.get('periodicSampleProjectionVersion')
+        if declared and (type(version) is not int or version not in (1,2,3,4)):
+            mismatches.append('periodicSampleProjectionVersion')
+        if declared:
+            # Even absent log files have explicit slots. Check all archives,
+            # including those beyond the first 16 displayed in the summary.
+            required_slots = {'gyro-motion-samples.log', 'virtual-gamepad-samples.log'}
+            required_fields = {'state', 'memberOccurrences', 'uniqueMembersRead', 'incompleteRead',
+                               'retainedExportWriterRows', 'observedExportWriterRows', 'unresolvedWriterRows'}
+            for index, archive in enumerate(archives):
+                common = archive.get('commonEvidence')
+                activity = common.get('sampleSinkActivityV1') if isinstance(common, dict) else None
+                sinks = activity.get('sinks') if isinstance(activity, dict) else None
+                if (not isinstance(sinks, dict) or sinks.keys() != required_slots or
+                        any(not isinstance(slot, dict) or not required_fields <= slot.keys()
+                            for slot in sinks.values())):
+                    return dict(state='invalid-report-structure',
+                                field=f'archives[{index}].commonEvidence.sampleSinkActivityV1.sinks', scope=scope)
+                if version in (3,4) and any('appendActivity' not in slot for slot in sinks.values()):
+                    return dict(state='invalid-report-structure',
+                                field=f'archives[{index}].appendActivity', scope=scope)
+                if version == 4 and not isinstance(sinks['gyro-motion-samples.log'].get('openDeltaV1'),dict):
+                    return dict(state='invalid-report-structure',
+                                field=f'archives[{index}].gyroSampleOpenDelta', scope=scope)
+                if version in (2,3,4) and not isinstance(sinks['virtual-gamepad-samples.log'].get('openDeltaV1'),dict):
+                    return dict(state='invalid-report-structure',
+                                field=f'archives[{index}].virtualSampleOpenDelta', scope=scope)
+        for index, entry in enumerate(lane['inputs']):
+            if not declared and 'periodicSamplesV1' not in entry:
+                continue
+            field = f'laneAuditDecisionSummary.inputs[{index}].periodicSamplesV1'
+            try:
+                expected = periodic_sample_summary(archives[index], include_activity=version in (3,4),
+                                                   include_gyro_delta=version == 4)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return dict(state='invalid-report-structure', field=field, scope=scope)
+            if (('periodicSamplesV1' in entry) != (expected is not None)
+                    or not same(entry.get('periodicSamplesV1'), expected)):
+                mismatches.append(field)
         from log_lane_audit import (_cross_archive_export_receipt_index, _mouse_shortcut_decision_evidence,
                                     _ordinary_export_decision_evidence,
                                     key_feedback_asset_decision_evidence, key_feedback_output_decision_evidence,
@@ -992,9 +1033,18 @@ def verify_lane_finding_locations(report, zip_paths):
     group_index = 0
     displayed_results = {}
     for input_index, archive in enumerate(report['archives']):
+        require_relation = 'virtualSampleWriterRelationVersion' in archive
+        version = archive.get('virtualSampleWriterRelationVersion')
+        if require_relation and (type(version) is not int or version != 1):
+            counts['unsupported-virtual-writer-version'] += 1
         for item_index, finding in enumerate(archive['violations']):
             displayed = group_index < 8
             group_index += 1
+            if require_relation and finding.get('kind') == 'virtual-event-in-periodic-samples':
+                if 'reportedWriterRelation' not in finding:
+                    counts['missing-virtual-writer-relation'] += 1
+                if 'rawLineWitnesses' not in finding:
+                    counts['missing-virtual-writer-witnesses'] += 1
             if 'rawLineWitnesses' not in finding:
                 groups['without-byte-witnesses'] += 1
                 continue
@@ -1034,11 +1084,22 @@ def verify_lane_finding_locations(report, zip_paths):
                     locator = dict(inputIndex=input_index, itemIndex=item_index, archiveSha256=sha,
                                    file=name[:160], archiveEntryOccurrence=occurrence,
                                    **{key: row.get(key) for key in ('line', 'byteOffset', 'byteLength', 'rawLineSha256')})
-                checks[sha].append((name, occurrence, ((row, rule, finding.get('event')), locator)))
+                reference = (row, rule, finding.get('event'))
+                if kind == 'virtual-event-in-periodic-samples' and 'reportedWriterRelation' in finding:
+                    reference += (finding['reportedWriterRelation'],)
+                checks[sha].append((name, occurrence, (reference, locator)))
 
+    last_archive = None
+    writer = None
     def verify(archive, member, check):
+        nonlocal last_archive, writer
         reference, locator = check
-        state = _verify_lane_finding_line(archive, member, reference)
+        if len(reference) == 4 and archive is not last_archive:
+            candidate, error = _read_mouse_manifest_writer(archive)
+            if error:
+                return 'lane-manifest-read-failed'
+            last_archive, writer = archive, candidate
+        state = _verify_lane_finding_line(archive, member, reference, writer)
         if locator is not None:
             displayed_results[locator['inputIndex'], locator['itemIndex'], locator['line']] = dict(locator, state=state)
         return state
@@ -1048,15 +1109,15 @@ def verify_lane_finding_locations(report, zip_paths):
         'Original-member rows listed in full-report violation groups. Reapplies current HidHide writer, mouse receipt '
         'supported Native resident event, UI admission repeat, XInput button trajectory, Win5 menu source, '
         'sleep device-change, virtual sampling, FanHost boundary repeat and TDP OEM adjustment rules; other kinds are byte-only. '
-        'Does not check omitted rows or completeness.',
+        'Checks reported virtual sample writer relations when present. Does not check omitted rows or completeness.',
         verified_states=('verified-rule-and-bytes', 'verified-byte-only'))
     if result['state'] == 'verified':
         result['displayedRowChecksV2'] = [row for _, row in sorted(displayed_results.items())]
     return dict(result, findingGroupsByWitnessCoverage=dict(groups), reportedRowsOmitted=omitted)
 
 
-def _verify_lane_finding_line(archive, member, reference):
-    row, rule, reported_event = reference
+def _verify_lane_finding_line(archive, member, reference, writer=None):
+    row, rule, reported_event, *relation = reference
     start, length, line, expected = (row.get(key) for key in ('byteOffset', 'byteLength', 'line', 'rawLineSha256'))
     if (type(start) is not int or type(length) is not int or start < 0 or length < 1 or
             start + length > member.file_size or not isinstance(expected, str) or
@@ -1109,7 +1170,13 @@ def _verify_lane_finding_line(archive, member, reference):
     if not isinstance(parsed, dict) or parsed.get(event_key[0] if event_key else 'event') != reported_event:
         return 'lane-rule-mismatch'
     projection = project(parsed) if project is not None else True
-    return 'verified-rule-and-bytes' if projection is not None and usable(projection) else 'lane-rule-mismatch'
+    if projection is None or not usable(projection):
+        return 'lane-rule-mismatch'
+    if relation:
+        from log_lane_audit import periodic_writer_relation
+        if periodic_writer_relation(parsed, writer) != relation[0]:
+            return 'lane-writer-relation-mismatch'
+    return 'verified-rule-and-bytes'
 
 
 def verify_overlay_probe_locations(report, zip_paths):
@@ -1188,7 +1255,7 @@ def verify_virtual_switch_requests(report, zip_paths):
 
     checks, counts = defaultdict(list), Counter()
     version = report.get('virtualSwitchRequestProjectionVersion')
-    declared = type(version) is int and 1 <= version <= 48
+    declared = type(version) is int and 1 <= version <= 49
     verify_coverage = declared and version >= 2
     verify_writer_rows = declared and version >= 3
     if 'virtualSwitchRequestProjectionVersion' in report and not declared:
@@ -1310,7 +1377,8 @@ def verify_virtual_switch_requests(report, zip_paths):
                                                  include_cold_target_gate=declared and version >= 43,
                                                  include_unjoined_cold_target_gate=declared and version >= 44,
                                                  include_unjoined_gate_witnesses=declared and version >= 45,
-                                                 include_target_gate_extents=declared and version >= 48)
+                                                 include_target_gate_extents=declared and version >= 48,
+                                                 include_cold_family_match=declared and version >= 49)
         if declared and version >= 5:
             bind_virtual_switch_request_bytes(archive, actual,
                 unkeyed_deadlines=unkeyed_deadlines if version >= 18 else None,
@@ -2055,11 +2123,12 @@ def _verify_renderer_delivery_member(archive, member, expected):
 
 
 def verify_fan_keepalive_lease_boundaries(report, zip_paths):
-    from log_lane_audit import (FAN_RESUME_LANE_ROOT_MEMBER, _native_low_reported_writer,
+    from log_lane_audit import (FAN_ACL_REFUSAL_ROOT_MEMBER, _native_low_reported_writer,
                                 _native_low_writer_bucket)
 
     boundaries = ('native-lease-keepalive-armed', 'native-lease-keepalive-refreshed', 'native-lease-keepalive-stopped')
     miss = 'native-lease-keepalive-miss'
+    success = 'native-lease-keepalive-success'
     checks, counts, by_archive = defaultdict(list), Counter(), {}
     for item in report['archives']:
         sha = item.get('zipSha256')
@@ -2073,7 +2142,8 @@ def verify_fan_keepalive_lease_boundaries(report, zip_paths):
         nonlocal pending
         pending = None
         occurrences, event_counts, unresolved = Counter(), Counter(), Counter()
-        groups, examples = {}, {}
+        groups, examples, request_scopes = {}, {}, {}
+        unresolved_power = Counter()
         rows_by_writer = defaultdict(Counter)
         try:
             export_writer, _, _, _, manifest_error, _ = _read_mouse_manifest_context(archive)
@@ -2084,8 +2154,7 @@ def verify_fan_keepalive_lease_boundaries(report, zip_paths):
             name = member.filename
             occurrence = occurrences[name]
             occurrences[name] += 1
-            if member.is_dir() or not (name.startswith('fan-lifecycle') and
-                                       FAN_RESUME_LANE_ROOT_MEMBER.fullmatch(name)):
+            if member.is_dir() or not FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(name):
                 continue
             scanned += member.file_size
             if member.file_size > 64 * 1024**2 or scanned > 128 * 1024**2:
@@ -2103,14 +2172,14 @@ def verify_fan_keepalive_lease_boundaries(report, zip_paths):
                         invalid_rows += 1
                         continue
                     event = row.get('event')
-                    if event not in (*boundaries, miss):
+                    if event not in (*boundaries, miss, success):
                         continue
                     event_counts[event] += 1
                     rows_by_writer[_native_low_writer_bucket(row, export_writer)][event] += 1
                     locator = dict(member=name, archiveEntryOccurrence=occurrence, line=line,
                                    byteOffset=start, byteLength=len(raw), rawLineSha256=hashlib.sha256(raw).hexdigest())
                     pid, birth = row.get('pid'), row.get('writerProcessCreation100ns')
-                    seq_field = 'requestLeaseSequence' if event == miss else 'leaseSequence'
+                    seq_field = 'requestLeaseSequence' if event in (miss, success) else 'leaseSequence'
                     seq = row.get(seq_field)
                     if seq_field not in row:
                         state = 'sequence-not-reported'
@@ -2126,6 +2195,17 @@ def verify_fan_keepalive_lease_boundaries(report, zip_paths):
                         group = groups.setdefault(key, {})
                         entry = group.setdefault(event, dict(rows=0, example=locator))
                         entry['rows'] += 1
+                        if event in (miss, success):
+                            power = row.get('requestFanPowerGeneration')
+                            if type(power) is int and 0 < power < 1 << 64:
+                                scope_key = (*key, power)
+                                if scope_key not in request_scopes and len(request_scopes) >= 4096:
+                                    return 'fan-request-scope-budget-exceeded'
+                                scoped = request_scopes.setdefault(scope_key, {})
+                                scoped_entry = scoped.setdefault(event, dict(rows=0, example=locator))
+                                scoped_entry['rows'] += 1
+                            else:
+                                unresolved_power[event] += 1
                         continue
                     unresolved[state] += 1
                     examples.setdefault(state, dict(event=event, locator=locator))
@@ -2139,11 +2219,21 @@ def verify_fan_keepalive_lease_boundaries(report, zip_paths):
             stop = events.get(boundaries[2], {}).get('rows', 0)
             state = ('ambiguous-boundary' if start > 1 or stop > 1 else
                      'start-and-stop-retained' if start and stop else 'start-only' if start else
-                     'stop-only' if stop else 'miss-only')
+                     'stop-only' if stop else 'miss-only' if miss in events else 'success-only')
             group_states[state] += 1
             if len(group_examples[state]) < 4:
                 group_examples[state].append(dict(pid=pid, writerProcessCreation100ns=birth, leaseSequence=str(seq), events=events))
-        pending = dict(retainedRowsByEvent=dict(event_counts), unparseableFanLifecycleRows=invalid_rows,
+        scope_counts, scope_examples = Counter(), defaultdict(list)
+        for (pid, birth, seq, power), events in sorted(request_scopes.items()):
+            state = ('miss-and-success-retained' if miss in events and success in events else
+                     'miss-only' if miss in events else 'success-only')
+            scope_counts[state] += 1
+            if len(scope_examples[state]) < 4:
+                scope_examples[state].append(dict(pid=pid, writerProcessCreation100ns=birth,
+                    leaseSequence=str(seq), requestFanPowerGeneration=str(power), events=events))
+        pending = dict(requestScopesV1=dict(groupsByState=dict(scope_counts),
+                       groupExamplesByState=dict(scope_examples), rowsWithoutUsablePowerByEvent=dict(unresolved_power)),
+                       retainedRowsByEvent=dict(event_counts), unparseableFanLifecycleRows=invalid_rows,
                        unresolvedRowsByState=dict(unresolved), unresolvedExamples=examples,
                        groupsByState=dict(group_states), groupExamplesByState=dict(group_examples),
                        exportWriterAttributionV1=dict(
@@ -2162,6 +2252,7 @@ def verify_fan_keepalive_lease_boundaries(report, zip_paths):
         'Root fan-lifecycle members only. Per archive, correlate by reported Native PID, birth, and positive lease sequence. '
         'Writer attribution compares the row PID and birth with the reported manifest export writer, not event time. '
         'Rotated copies are retained rows, not independent events. Multiple starts or stops stay ambiguous. '
+        'Renewal success and miss request scopes also require the same positive Fan power generation. '
         'No chronological, remote cleanup, or hardware proof.',
         verified_states=('verified', 'verified-no-retained-fan-lease-rows'), on_archive_verified=accept)
     result['byArchiveSha256'] = by_archive
@@ -2175,6 +2266,7 @@ def verify_fan_acl_refusals(report, zip_paths):
     field = 'fanAclRefusalEvidence'
     checks, counts, by_archive = {}, Counter(), {}
     scope = ('Replays retained root fan-lifecycle receipt rows, including rotations and duplicate member occurrences. '
+             'No retained receipt is not evidence that no refusal occurred. '
              'Writer relation uses reported PID and birth from the original ZIP manifest. Exposes up to eight members '
              'with matching writer witnesses per ZIP, in ZIP member order, not a timeline. '
              'A known ownerClass is the recorded object owner category, not the refused ACE principal. '
@@ -2185,7 +2277,7 @@ def verify_fan_acl_refusals(report, zip_paths):
             counts['invalid-fan-acl-archive-identity'] += 1
             continue
         declared = {}
-        for row in item['files']:
+        for row in item.get('files', ()):
             if field not in row:
                 continue
             name, occurrence = row.get('file'), row.get('archiveEntryOccurrence')
@@ -2251,8 +2343,14 @@ def verify_fan_acl_refusals(report, zip_paths):
         if seen != declared.keys():
             return 'fan-acl-receipt-member-not-replayed'
         if not seen:
-            return 'verified-no-retained-fan-acl-receipts'
+            state = ('verified-no-retained-fan-acl-receipts' if occurrences else
+                     'verified-no-root-fan-lifecycle-member')
+            pending = dict(carrierState='read-no-retained-receipts' if occurrences else 'not-retained',
+                           rootMembersRead=sum(occurrences.values()), receiptMembers=0, writerRelations={},
+                           members=[], matchingMembersOmitted=0)
+            return state
         pending = dict(receiptMembers=len(seen), writerRelations=dict(writer_counts), members=matched_members,
+                       carrierState='read-with-retained-receipts', rootMembersRead=sum(occurrences.values()),
                        matchingMembersOmitted=matching-len(matched_members))
         return 'verified'
 
@@ -2261,9 +2359,692 @@ def verify_fan_acl_refusals(report, zip_paths):
             by_archive[sha] = pending
 
     result = _verify_zip_checks(checks, counts, zip_paths, verify, 'no-fan-acl-inputs', scope,
-                                verified_states=('verified', 'verified-no-retained-fan-acl-receipts'),
+                                verified_states=('verified', 'verified-no-retained-fan-acl-receipts',
+                                                 'verified-no-root-fan-lifecycle-member'),
                                 on_archive_verified=accept)
     result['byArchiveSha256'] = by_archive if result['state'] == 'verified' else {}
+    return result
+
+
+def verify_fan_heartbeat_failure_windows(report, zip_paths):
+    from log_lane_audit import (FAN_ACL_REFUSAL_ROOT_MEMBER, FAN_HEARTBEAT_FAILURE_WINDOW_EVENT,
+                                _quality_unknown_lines, event_name, fan_heartbeat_failure_window_evidence,
+                                fan_heartbeat_failure_window_summary, load_rows)
+    field = 'fanHeartbeatFailureWindowEvidenceV1'
+    version_field = 'fanHeartbeatFailureWindowReplayVersion'
+    scope = ('Replays retained root Fan heartbeat window projections and raw witnesses, including rotations. '
+             'Not verification of a live writer, an unretained row, or physical recovery.')
+    summaries = defaultdict(list)
+    for entry in report.get('laneAuditDecisionSummary', {}).get('inputs', ()):
+        summaries[entry.get('archiveSha256')].append(entry)
+    checks, counts = {}, Counter()
+    for item in report['archives']:
+        sha = item.get('zipSha256')
+        projected = [entry for entry in item.get('files', ()) if field in entry]
+        replay = version_field in item
+        if replay and (type(item[version_field]) is not int or item[version_field] != 1):
+            counts['unsupported-fan-window-replay-version'] += 1
+            continue
+        listed = [entry for entry in summaries[sha] if replay or field in entry]
+        if not replay and not projected and not listed:
+            continue
+        if listed:
+            expected = json.dumps(fan_heartbeat_failure_window_summary(item), sort_keys=True)
+            if any(json.dumps(entry.get(field), sort_keys=True) != expected for entry in listed):
+                counts['window-summary-projection-mismatch'] += 1
+        if not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{64}', sha) is None:
+            counts['invalid-archive-identity'] += 1
+            continue
+        declared = {}
+        for entry in projected:
+            name, occurrence = entry.get('file'), entry.get('archiveEntryOccurrence')
+            if (not isinstance(name, str) or not FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(name) or
+                    type(occurrence) is not int or occurrence < 0 or entry.get('containerOnly') is not False or
+                    (name, occurrence) in declared):
+                counts['invalid-window-member-reference'] += 1
+                continue
+            declared[name, occurrence] = json.dumps(entry[field], sort_keys=True)
+        pending = [(None, None, (sha, declared))]
+        if sha in checks and checks[sha] != pending:
+            counts['conflicting-window-archive-projections'] += 1
+        checks[sha] = pending
+
+    retained_by_archive = {}
+    pending_evidence = None
+
+    def verify(archive, _member, reference):
+        nonlocal pending_evidence
+        pending_evidence = None
+        sha, declared = reference
+        writer, _, _, _, error, _ = _read_mouse_manifest_context(archive)
+        if error:
+            return 'manifest-context-unavailable'
+        occurrences, seen, bytes_read = Counter(), set(), 0
+        groups = {}
+        overflow = 0
+        parse_incomplete = False
+        members = [member for member in archive.infolist() if not member.is_dir() and
+                   FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(member.filename)]
+        duplicate_names = len({member.filename for member in members}) != len(members)
+
+        def observe(key, action):
+            nonlocal overflow
+            if key not in groups:
+                if len(groups) >= 256:
+                    overflow += 1
+                    return
+                groups[key] = Counter()
+            groups[key][action] += 1
+
+        for member in members:
+            name = member.filename
+            occurrence = occurrences[name]
+            occurrences[name] += 1
+            bytes_read += member.file_size
+            if member.file_size > 64 * 1024**2 or bytes_read > 128 * 1024**2:
+                return 'window-member-byte-budget-exceeded'
+            data = archive.read(member)
+            if len(data) != member.file_size:
+                return 'window-member-size-mismatch'
+            rows, quality = load_rows(data, compact_quality=True)
+            parse_incomplete |= bool(_quality_unknown_lines(quality))
+            observations = [(line, row) for line, row in rows if event_name(row) == FAN_HEARTBEAT_FAILURE_WINDOW_EVENT]
+            if not observations:
+                continue
+            projection = fan_heartbeat_failure_window_evidence(data, observations, writer, name, occurrence, sha,
+                                                               observe=None if duplicate_names else observe)
+            key = name, occurrence
+            if declared.get(key) != json.dumps(projection, sort_keys=True):
+                return 'window-member-projection-mismatch'
+            if any('rawLineLocationV1' not in row for row in projection['witnesses']):
+                return 'window-witness-location-unavailable'
+            seen.add(key)
+        if seen != declared.keys():
+            return 'window-member-not-replayed'
+        outcomes = Counter()
+        terminal_actions = ('renewed', 'scope-changed', 'stopped')
+        for actions in groups.values():
+            terminals = [action for action in terminal_actions if actions[action]]
+            terminal_count = sum(actions[action] for action in terminals)
+            if actions['first'] > 1 or terminal_count > 1:
+                outcome = 'ambiguous-window'
+            elif not terminals:
+                outcome = 'terminal-unobserved'
+            elif not actions['first']:
+                outcome = 'first-unobserved'
+            else:
+                outcome = terminals[0] + '-reported-with-first'
+            outcomes[outcome] += 1
+        state = 'inspected'
+        if writer is None or writer[1] is None:
+            state = 'writer-unresolved'
+        elif duplicate_names:
+            state = 'duplicate-root-members'
+        elif parse_incomplete or overflow:
+            state = 'partial-index'
+        pending_evidence = dict(state=state, indexedWindows=len(groups),
+            outcomeCounts=dict(outcomes), rowsOutsideGroupBudget=overflow,
+            scope='Retained export-writer windows grouped by reported identity. Outcomes describe receipts; ordering and physical recovery are unverified.')
+        if seen:
+            return 'verified'
+        return 'verified-no-window-rows-observed' if occurrences else 'verified-no-root-fan-lifecycle-member'
+
+    def accept(sha):
+        if pending_evidence is not None:
+            retained_by_archive[sha] = pending_evidence
+
+    result = _verify_zip_checks(checks, counts, zip_paths, verify, 'no-listed-window-inspection', scope,
+                                verified_states=('verified', 'verified-no-window-rows-observed',
+                                                 'verified-no-root-fan-lifecycle-member'),
+                                on_archive_verified=accept)
+    result['exportWriterWindowOutcomesByArchiveSha256'] = retained_by_archive
+    return result
+
+
+def verify_fan_keepalive_success_scope(report, zip_paths):
+    from log_lane_audit import (FAN_ACL_REFUSAL_ROOT_MEMBER, fan_keepalive_success_scope_evidence,
+                                fan_keepalive_success_scope_summary, load_rows, root_lane_parse_coverage)
+
+    field = 'fanKeepaliveSuccessScopeV1'
+    version = 'fanKeepaliveSuccessScopeReplayVersion'
+    counts, checks, listed = Counter(), {}, defaultdict(list)
+    summary = report.get('laneAuditDecisionSummary')
+    for entry in (summary or {}).get('inputs', ()):
+        listed[entry['inputIndex']].append(entry)
+    for index, item in enumerate(report['archives']):
+        if version not in item:
+            continue
+        if type(item[version]) is not int or item[version] != 1:
+            counts['unsupported-fan-keepalive-replay-version'] += 1
+            continue
+        sha = item.get('zipSha256')
+        if not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{64}', sha) is None:
+            counts['invalid-archive-identity'] += 1
+            continue
+        expected = fan_keepalive_success_scope_summary(item)
+        entries = listed.get(index, ())
+        if entries:
+            if (len(entries) != 1 or entries[0].get('archiveSha256') != sha or
+                    _fan_scope_projection(entries[0].get(field)) != _fan_scope_projection(expected)):
+                counts['fan-keepalive-summary-projection-mismatch'] += 1
+        elif summary is not None and index < 16 and expected is not None:
+            counts['fan-keepalive-summary-projection-mismatch'] += 1
+        if item.get('memberReadCoverageComplete') is not True or item.get('crcFirstBadEntry') is not None:
+            counts['fan-keepalive-archive-read-incomplete'] += 1
+            continue
+        declared = {}
+        for member in item.get('files', ()):
+            if field not in member:
+                continue
+            name, occurrence = member.get('file'), member.get('archiveEntryOccurrence')
+            if (not isinstance(name, str) or not FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(name) or
+                    type(occurrence) is not int or occurrence < 0 or member.get('containerOnly') is not False or
+                    (name, occurrence) in declared):
+                counts['invalid-fan-keepalive-member-reference'] += 1
+                continue
+            declared[name, occurrence] = _fan_scope_projection(member[field])
+        pending = [(None, None, (sha, declared, _fan_scope_projection(expected)))]
+        if sha in checks and checks[sha] != pending:
+            counts['conflicting-fan-keepalive-projections'] += 1
+        checks[sha] = pending
+
+    def verify(archive, _member, reference):
+        sha, declared, expected = reference
+        writer, _, _, _, error, _ = _read_mouse_manifest_context(archive)
+        if error:
+            return 'manifest-context-unavailable'
+        members = [member for member in archive.infolist() if not member.is_dir() and
+                   FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch(member.filename)]
+        names = [member.filename for member in members]
+        if len(set(names)) != len(names):
+            return 'ambiguous-fan-lifecycle-members'
+        if (any(member.file_size > 64 * 1024**2 for member in members) or
+                sum(member.file_size for member in members) > 128 * 1024**2):
+            return 'fan-keepalive-member-byte-budget-exceeded'
+        files, actual = [], {}
+        for member in members:
+            name = member.filename
+            data = archive.read(member)
+            if len(data) != member.file_size:
+                return 'fan-keepalive-member-size-mismatch'
+            rows, quality = load_rows(data, compact_quality=True)
+            entry = dict(file=name, format='json-lines', containerOnly=False, quality=quality)
+            files.append(entry)
+            projection = fan_keepalive_success_scope_evidence(data, rows, writer, name, 0, sha)
+            if projection is None:
+                continue
+            if any('rawLineLocationV1' not in row for row in projection['firstExportWriterExampleByState'].values()):
+                return 'fan-keepalive-witness-location-unavailable'
+            entry[field] = projection
+            actual[name, 0] = _fan_scope_projection(projection)
+        if declared != actual:
+            return 'fan-keepalive-member-projection-mismatch'
+        coverage = root_lane_parse_coverage(names, files, FAN_ACL_REFUSAL_ROOT_MEMBER.fullmatch,
+                                            'no-root-fan-lifecycle-member')
+        recomputed = fan_keepalive_success_scope_summary(dict(files=files, memberReadCoverageComplete=True,
+            commonEvidence=dict(fanDeviceGateRefusalParseCoverageV1=coverage)))
+        if _fan_scope_projection(recomputed) != expected:
+            return 'fan-keepalive-summary-replay-mismatch'
+        if coverage['state'] not in ('retained-members-parsed', 'no-root-fan-lifecycle-member'):
+            return 'fan-keepalive-parse-coverage-incomplete'
+        if members and writer is None:
+            return 'verified-writer-unresolved'
+        return 'verified' if actual else 'verified-no-keepalive-success-rows'
+
+    return _verify_zip_checks(checks, counts, zip_paths, verify, 'no-listed-fan-keepalive-replay-version',
+                              'Original ZIP replay of retained Native keepalive success rows and request scope.',
+                              verified_states=('verified', 'verified-writer-unresolved', 'verified-no-keepalive-success-rows'))
+
+
+def _fan_scope_projection(value):
+    # JSON comparison keeps booleans distinct from numeric request scope values.
+    return json.dumps(value, sort_keys=True)
+
+
+def verify_native_source_discovery(report, zip_paths):
+    from log_lane_audit import (AdmissionEvidence, NATIVE_LOW_ROOT_MEMBER, load_rows,
+                                observe_admission_member)
+
+    field = 'nativeSourceDiscoveryIntakeV1'
+    version = 'nativeSourceDiscoveryReplayVersion'
+    counts, checks = Counter(), {}
+    summary = report.get('laneAuditDecisionSummary')
+    listed = defaultdict(list)
+    for entry in (summary or {}).get('inputs', ()):
+        listed[entry['inputIndex']].append(entry)
+    for index, item in enumerate(report['archives']):
+        if version not in item:
+            continue
+        if type(item[version]) is not int or item[version] != 1:
+            counts['unsupported-native-source-replay-version'] += 1
+            continue
+        sha = item.get('zipSha256')
+        if not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{64}', sha) is None:
+            counts['invalid-archive-identity'] += 1
+            continue
+        admission = item.get('commonEvidence', {}).get('nativeForegroundAdmission') or {}
+        discovery = admission.get(field)
+        entries = listed.get(index, ())
+        if entries:
+            expected = None if discovery is None else dict(discovery,
+                            memberReadCoverageComplete=item.get('memberReadCoverageComplete'))
+            if (len(entries) != 1 or entries[0].get('archiveSha256') != sha or
+                    entries[0].get(field) != expected):
+                counts['native-source-summary-projection-mismatch'] += 1
+        elif summary is not None and index < 16 and discovery is not None:
+            counts['native-source-summary-projection-mismatch'] += 1
+        if item.get('memberReadCoverageComplete') is not True or item.get('crcFirstBadEntry') is not None:
+            counts['native-source-archive-read-incomplete'] += 1
+            continue
+        pending = [(None, None, (sha, discovery))]
+        if sha in checks and checks[sha] != pending:
+            counts['conflicting-native-source-projections'] += 1
+        checks[sha] = pending
+
+    def verify(archive, _member, reference):
+        sha, declared = reference
+        writer, _, _, _, error, _ = _read_mouse_manifest_context(archive)
+        if error:
+            return 'manifest-context-unavailable'
+        members = [member for member in archive.infolist() if not member.is_dir() and
+                   NATIVE_LOW_ROOT_MEMBER.fullmatch(member.filename)]
+        names = Counter(member.filename for member in members)
+        if any(count > 1 for count in names.values()):
+            return 'ambiguous-native-low-members'
+        if (any(member.file_size > 64 * 1024**2 for member in members) or
+                sum(member.file_size for member in members) > 256 * 1024**2):
+            return 'native-source-member-byte-budget-exceeded'
+        index = AdmissionEvidence()
+        for member in members:
+            data = archive.read(member)
+            if len(data) != member.file_size:
+                return 'native-source-member-size-mismatch'
+            rows, _ = load_rows(data, compact_quality=True)
+            observe_admission_member(index, data, rows, True, writer, member.filename, 0, sha)
+        evidence = index.summarize(export_writer_known=writer is not None) or {}
+        actual = evidence.get(field)
+        if actual != declared:
+            return 'native-source-projection-mismatch'
+        if evidence.get('state') == 'join-budget-exceeded' or evidence.get('leaseStageRowsOverLimit') or evidence.get('leaseStageRowsWithoutByteLocator'):
+            return 'native-source-index-incomplete'
+        if writer is None:
+            return 'verified-writer-unresolved'
+        return 'verified' if actual else 'verified-no-source-refusal-projection'
+
+    return _verify_zip_checks(checks, counts, zip_paths, verify, 'no-listed-native-source-replay-version',
+                              'Original ZIP replay of the retained Native lifecycle source refusal projection.',
+                              verified_states=('verified', 'verified-no-source-refusal-projection',
+                                               'verified-writer-unresolved'))
+
+
+def verify_steam_shortcut_qam_refusals(report, zip_paths):
+    from log_lane_audit import (NATIVE_LOW_ROOT_MEMBER, STEAM_SHORTCUT_QAM_REFUSAL_FIELDS,
+                                _quality_unknown_lines, event_name, load_rows, steam_shortcut_qam_association_evidence,
+                                steam_shortcut_qam_refusal_summary)
+
+    summary_field = 'steamShortcutQamRefusalEvidenceV1'
+    version_field = 'steamShortcutQamRefusalReplayVersion'
+    scope = 'Replays retained root Native resident QAM refusal rows and parser witnesses from the original ZIP.'
+    fields = {field for _, field in STEAM_SHORTCUT_QAM_REFUSAL_FIELDS}
+    checks, counts = {}, Counter()
+    listed = defaultdict(list)
+    summary = report.get('laneAuditDecisionSummary')
+    for entry in (summary or {}).get('inputs', ()):
+        listed[entry['inputIndex']].append(entry)
+    for index, item in enumerate(report['archives']):
+        if version_field not in item:
+            continue
+        if type(item[version_field]) is not int or item[version_field] != 1:
+            counts['unsupported-qam-replay-version'] += 1
+            continue
+        sha = item.get('zipSha256')
+        if not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{64}', sha) is None:
+            counts['invalid-archive-identity'] += 1
+            continue
+        expected_summary = steam_shortcut_qam_refusal_summary(item)
+        entries = listed.get(index, ())
+        if entries:
+            if (len(entries) != 1 or entries[0].get('archiveSha256') != sha or
+                    json.dumps(entries[0].get(summary_field), sort_keys=True) !=
+                    json.dumps(expected_summary, sort_keys=True)):
+                counts['qam-summary-projection-mismatch'] += 1
+        elif summary is not None and index < 16 and expected_summary is not None:
+            counts['qam-summary-projection-mismatch'] += 1
+        declared = {}
+        for entry in item.get('files', ()):
+            projections = {field: entry[field] for field in fields.intersection(entry)}
+            if not projections:
+                continue
+            name, occurrence = entry.get('file'), entry.get('archiveEntryOccurrence')
+            if (not isinstance(name, str) or not NATIVE_LOW_ROOT_MEMBER.fullmatch(name) or
+                    type(occurrence) is not int or occurrence < 0 or entry.get('containerOnly') is not False or
+                    (name, occurrence) in declared):
+                counts['invalid-qam-member-reference'] += 1
+                continue
+            declared[name, occurrence] = json.dumps(projections, sort_keys=True)
+        pending = [(None, None, (sha, declared))]
+        if sha in checks and checks[sha] != pending:
+            counts['conflicting-qam-archive-projections'] += 1
+        checks[sha] = pending
+
+    overlaps = {}
+    pending_overlap = None
+
+    def verify(archive, _member, reference):
+        nonlocal pending_overlap
+        pending_overlap = None
+        sha, declared = reference
+        writer, _, _, _, error, _ = _read_mouse_manifest_context(archive)
+        if error:
+            return 'manifest-context-unavailable'
+        occurrences, seen, bytes_read = Counter(), set(), 0
+        members = [member for member in archive.infolist() if not member.is_dir() and
+                   NATIVE_LOW_ROOT_MEMBER.fullmatch(member.filename)]
+        duplicate_members = len({member.filename for member in members}) != len(members)
+        parse_incomplete = False
+        stages_by_request = {}
+        rows_over_limit = 0
+
+        def observe_request(key, stage):
+            nonlocal rows_over_limit
+            if key not in stages_by_request:
+                if len(stages_by_request) >= 4096:
+                    rows_over_limit += 1
+                    return
+                stages_by_request[key] = set()
+            stages_by_request[key].add(stage)
+
+        for member in members:
+            name = member.filename
+            occurrence = occurrences[name]
+            occurrences[name] += 1
+            bytes_read += member.file_size
+            if member.file_size > 64 * 1024**2 or bytes_read > 256 * 1024**2:
+                return 'qam-member-byte-budget-exceeded'
+            data = archive.read(member)
+            if len(data) != member.file_size:
+                return 'qam-member-size-mismatch'
+            rows, quality = load_rows(data, compact_quality=True)
+            parse_incomplete |= bool(_quality_unknown_lines(quality))
+            observations = [(line, row) for line, row in rows if event_name(row) == 'shortcut-frontend-button']
+            projections = {}
+            for stage, field in STEAM_SHORTCUT_QAM_REFUSAL_FIELDS:
+                view = steam_shortcut_qam_association_evidence(data, observations, writer, name, occurrence,
+                                                               sha, stage=stage,
+                                                               observe_request=None if duplicate_members else observe_request)
+                if view is None:
+                    continue
+                if any('rawLineLocationV1' not in row for row in view.get('parserOutcomeWitnessesV1', {}).values()):
+                    return 'qam-parser-witness-location-unavailable'
+                projections[field] = view
+            key = name, occurrence
+            if projections:
+                if declared.get(key) != json.dumps(projections, sort_keys=True):
+                    return 'qam-member-projection-mismatch'
+                seen.add(key)
+        if seen != declared.keys():
+            return 'qam-member-not-replayed'
+        state = 'inspected'
+        if writer is None or writer[1] is None:
+            state = 'writer-unresolved'
+        elif duplicate_members:
+            state = 'duplicate-root-members'
+        elif parse_incomplete or rows_over_limit:
+            state = 'partial-index'
+        key_counts = Counter(stage for stages in stages_by_request.values() for stage in stages)
+        pending_overlap = dict(state=state, indexedRequestKeysByStage=dict(key_counts),
+            keysObservedAtBothStages=sum(len(stages) == 2 for stages in stages_by_request.values()),
+            rowsOutsideKeyBudget=rows_over_limit,
+            scope='Qualified retained refusal rows with the same export writer, power generation, game PID and birth, and reported request ID. Stage order and physical presses are unverified.')
+        if seen:
+            return 'verified'
+        return 'verified-no-qam-refusals-observed' if occurrences else 'verified-no-root-native-lifecycle-member'
+
+    def accept(sha):
+        if pending_overlap is not None:
+            overlaps[sha] = pending_overlap
+
+    result = _verify_zip_checks(checks, counts, zip_paths, verify, 'no-listed-qam-replay-version', scope,
+                                verified_states=('verified', 'verified-no-qam-refusals-observed',
+                                                 'verified-no-root-native-lifecycle-member'),
+                                on_archive_verified=accept)
+    result['requestStageOverlapByArchiveSha256'] = overlaps
+    return result
+
+
+def verify_input_capture_sample_writers(report, zip_paths):
+    from log_lane_audit import canonical_log_name, input_capture_sample_writer_projection, load_rows
+
+    field = 'inputCaptureSampleWriterEvidenceV1'
+    checks, counts = {}, Counter()
+
+    def is_capture(name):
+        return '/' not in name and chr(92) not in name and canonical_log_name(name) == 'input-capture.jsonl'
+
+    for item in report['archives']:
+        declared = {}
+        for member in item.get('files', ()):
+            if field not in member:
+                continue
+            name, occurrence = member.get('file'), member.get('archiveEntryOccurrence')
+            if (not isinstance(name, str) or not is_capture(name) or member.get('containerOnly') is not False or
+                    type(occurrence) is not int or occurrence < 0 or (name, occurrence) in declared):
+                counts['invalid-input-capture-member-reference'] += 1
+                continue
+            declared[name, occurrence] = json.dumps(member[field], sort_keys=True)
+        if not declared:
+            continue
+        sha = item.get('zipSha256')
+        if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
+            counts['invalid-archive-identity'] += 1
+            continue
+        pending = [(None, None, declared)]
+        if sha in checks and checks[sha] != pending:
+            counts['conflicting-input-capture-projections'] += 1
+        checks[sha] = pending
+
+    def verify(archive, _member, declared):
+        writer, _, _, _, error, _ = _read_mouse_manifest_context(archive)
+        if error:
+            return 'manifest-context-unavailable'
+        occurrences, actual, bytes_read = Counter(), {}, 0
+        for member in archive.infolist():
+            name = member.filename
+            if member.is_dir() or not is_capture(name):
+                continue
+            occurrence = occurrences[name]
+            occurrences[name] += 1
+            bytes_read += member.file_size
+            if member.file_size > 64 * 1024**2 or bytes_read > 128 * 1024**2:
+                return 'input-capture-byte-budget-exceeded'
+            data = archive.read(member)
+            if len(data) != member.file_size:
+                return 'input-capture-size-mismatch'
+            rows, quality = load_rows(data, compact_quality=True)
+            projection = input_capture_sample_writer_projection(data, rows, writer, quality)
+            actual[name, occurrence] = json.dumps(projection, sort_keys=True)
+        return 'verified' if actual == declared else 'input-capture-projection-mismatch'
+
+    return _verify_zip_checks(checks, counts, zip_paths, verify, 'no-listed-input-capture-inspection',
+                              'Recompute retained root input sample writer counts and parse coverage.')
+
+
+def verify_mouse_pending_requests(report, zip_paths):
+    from log_lane_audit import (NATIVE_LOW_ROOT_MEMBER, _selected_physical_row_locations, _quality_unknown_lines, load_rows, mouse_pending_request_evidence,
+                                mouse_pending_request_summary)
+
+    field = 'mousePendingRequestEvidenceV1'
+    group_field = 'exportWriterRequestGroupsV1'
+    totals_field = 'exportWriterRequestGroupTotalsV1'
+    summaries = defaultdict(list)
+    for entry in report.get('laneAuditDecisionSummary', {}).get('inputs', ()):
+        view = entry.get(field, {})
+        if totals_field in view:
+            summaries[entry.get('archiveSha256')].append(view)
+    checks, counts = {}, Counter()
+    seen_summary_archives = set()
+    for item in report['archives']:
+        sha = item.get('zipSha256')
+        projections = [entry for entry in item.get('files', ()) if field in entry]
+        if sha not in summaries and not any(group_field in entry[field] for entry in projections):
+            continue
+        expected = json.dumps(mouse_pending_request_summary(item), sort_keys=True)
+        if sha in summaries:
+            seen_summary_archives.add(sha)
+        if any(json.dumps(view, sort_keys=True) != expected for view in summaries.get(sha, ())):
+            counts['request-summary-projection-mismatch'] += 1
+        if not isinstance(sha, str) or re.fullmatch(r'[0-9a-f]{64}', sha) is None:
+            counts['invalid-archive-identity'] += 1
+            continue
+        declared = {}
+        for entry in projections:
+            name, occurrence = entry.get('file'), entry.get('archiveEntryOccurrence')
+            if (not isinstance(name, str) or not NATIVE_LOW_ROOT_MEMBER.fullmatch(name) or
+                    type(occurrence) is not int or occurrence < 0 or entry.get('containerOnly') is not False or
+                    (name, occurrence) in declared):
+                counts['invalid-request-member-reference'] += 1
+                continue
+            declared[name, occurrence] = json.dumps(entry[field], sort_keys=True)
+        pending = [(None, None, (sha, declared))]
+        if sha in checks and checks[sha] != pending:
+            counts['conflicting-request-archive-projections'] += 1
+        checks[sha] = pending
+    if missing_summaries := summaries.keys() - seen_summary_archives:
+        counts['request-summary-archive-missing'] += len(missing_summaries)
+
+    retained_by_archive = {}
+    pending_evidence = None
+
+    def verify(archive, _member, reference):
+        nonlocal pending_evidence
+        pending_evidence = None
+        sha, declared = reference
+        writer, _, _, _, error, _ = _read_mouse_manifest_context(archive)
+        if error:
+            return 'manifest-context-unavailable'
+        occurrences, seen, bytes_read = Counter(), set(), 0
+        groups = {}
+        writer_rows = Counter()
+        waiting_comparisons = Counter()
+        ignored_publication_fields = ('backendObservedAt', 'observedAt', 'sequence', 'time')
+        overflow = 0
+        root_names = Counter(member.filename for member in archive.infolist() if not member.is_dir() and
+                             NATIVE_LOW_ROOT_MEMBER.fullmatch(member.filename))
+        ambiguous = any(count > 1 for count in root_names.values())
+        parse_incomplete = False
+        for member in archive.infolist():
+            name = member.filename
+            if member.is_dir() or not NATIVE_LOW_ROOT_MEMBER.fullmatch(name):
+                continue
+            occurrence = occurrences[name]
+            occurrences[name] += 1
+            bytes_read += member.file_size
+            if member.file_size > 64 * 1024**2 or bytes_read > 128 * 1024**2:
+                return 'request-member-byte-budget-exceeded'
+            data = archive.read(member)
+            if len(data) != member.file_size:
+                return 'request-member-size-mismatch'
+            rows, quality = load_rows(data, compact_quality=True)
+            parse_incomplete |= bool(_quality_unknown_lines(quality))
+            witnesses = []
+
+            previous_waiting = None
+
+            def observe(key, stage, line, row):
+                nonlocal overflow, previous_waiting
+                sequence = row.get('sequence')
+                if stage == 'waiting' and type(sequence) is int and 0 < sequence < 1 << 64:
+                    payload = {field: value for field, value in row.items() if field not in ignored_publication_fields}
+                    if previous_waiting and previous_waiting[:2] == (key, sequence - 1):
+                        identical = json.dumps(payload, sort_keys=True) == json.dumps(previous_waiting[2], sort_keys=True)
+                        waiting_comparisons['same' if identical else 'changed'] += 1
+                    previous_waiting = (key, sequence, payload)
+                else:
+                    previous_waiting = None
+                group = groups.get(key)
+                if group is None:
+                    if len(groups) >= 256:
+                        overflow += 1
+                        return
+                    group = dict(rowsByStage=Counter(), firstByStage={}, firstMember=name, acrossRotation=False)
+                    groups[key] = group
+                group['acrossRotation'] |= group['firstMember'] != name
+                group['rowsByStage'][stage] += 1
+                if stage not in group['firstByStage']:
+                    witness = dict(line=line)
+                    group['firstByStage'][stage] = witness
+                    witnesses.append(witness)
+
+            projection = mouse_pending_request_evidence(data, rows, writer, name, occurrence, sha,
+                                                        observe=None if ambiguous else observe)
+            locations = _selected_physical_row_locations(data, witnesses, name, occurrence, sha)
+            for witness in witnesses:
+                if location := locations.get(witness['line']):
+                    witness.update(location)
+                else:
+                    parse_incomplete = True
+            if projection is None:
+                continue
+            key = name, occurrence
+            if declared.get(key) != json.dumps(projection, sort_keys=True):
+                return 'request-member-projection-mismatch'
+            member_groups = projection[group_field]['examples']
+            if (any('rawLineLocationV1' not in row for row in projection['witnesses']) or
+                    any('firstRawLineLocationV1' not in group or 'lastRawLineLocationV1' not in group
+                        for group in member_groups)):
+                return 'request-witness-location-unavailable'
+            writer_rows.update(projection['countsByWriterRelation'].get('export-writer', {}))
+            seen.add(key)
+        if seen != declared.keys():
+            return 'request-member-not-replayed'
+        across = [(key, group) for key, group in groups.items() if group['acrossRotation']]
+        stages = ('submitted', 'waiting', 'topology-proof')
+        identified = sum(writer_rows[stage] for stage in stages)
+        detached = writer_rows['no-request-attached']
+        missing = writer_rows['request-identity-unreported']
+        invalid = writer_rows['invalid-request-identity']
+        waiting_counts = [group['rowsByStage']['waiting'] for group in groups.values()]
+        coverage_state = ('writer-unresolved' if writer is None else 'duplicate-root-members' if ambiguous else
+                          'partial-index' if parse_incomplete or overflow else
+                          'partial-request-identity' if identified and (missing or invalid) else
+                          'request-identity-unavailable' if missing or invalid else
+                          'identified-and-no-request-attached' if identified and detached else
+                          'no-request-attached' if detached else
+                          'identified' if identified else 'no-export-writer-pending-rows')
+        pending_evidence = dict(
+            state=('duplicate-root-members' if ambiguous else 'writer-unresolved' if writer is None else
+                   'partial-index' if parse_incomplete or overflow else 'inspected'),
+            exportWriterRequestIdentityCoverageV1=dict(state=coverage_state,
+                retainedRows=None if writer is None else sum(writer_rows.values()),
+                identifiedRows=None if writer is None else identified,
+                **({'noRequestAttachedRows': detached} if detached else {}),
+                unreportedRows=None if writer is None else missing,
+                invalidRows=None if writer is None else invalid),
+            indexedWaitingMultiplicityV1=dict(requestsWithWaiting=sum(count > 0 for count in waiting_counts),
+                requestsWithMultipleWaitingRows=sum(count > 1 for count in waiting_counts),
+                waitingRowsBeyondOnePerRequest=sum(max(0, count - 1) for count in waiting_counts)),
+            sameRequestWaitingPublicationComparisonsV1=dict(
+                consecutivePairs=waiting_comparisons.total(), sameOtherFieldsPairs=waiting_comparisons['same'],
+                changedOtherFieldsPairs=waiting_comparisons['changed'],
+                ignoredComparisonFields=ignored_publication_fields,
+                scope='Consecutive publication sequences for the same identified request within one root member. Counts describe retained rows.'),
+            requestsAcrossRotation=len(across), rowsOutsideGroupBudget=overflow,
+            requestsWithAllThreeStages=sum(len(group['rowsByStage']) == 3 for _, group in across),
+            examples=[dict(pid=key[0], writerProcessCreation100ns=key[1], requestPowerGeneration=key[2],
+                           requestSequence=key[3], rowsByStage=dict(group['rowsByStage']),
+                           firstObservedByStage=group['firstByStage']) for key, group in across[:8]],
+            examplesOmitted=max(0, len(across) - 8),
+            scope='Retained ordinary-lane stages grouped by one writer and request. Stage order and physical input remain unverified.')
+        return 'verified'
+
+    def accept(sha):
+        if pending_evidence is not None:
+            retained_by_archive[sha] = pending_evidence
+
+    result = _verify_zip_checks(checks, counts, zip_paths, verify, 'no-listed-request-inspection',
+                                'Recompute pending mouse request counts, groups and raw endpoints from root ZIP members.',
+                                on_archive_verified=accept)
+    result['crossRotationByArchiveSha256'] = retained_by_archive
     return result
 
 
@@ -2970,7 +3751,7 @@ def _read_mouse_manifest_writer(archive):
     return writer, error
 
 
-def _read_mouse_manifest_context(archive, *, native_identity=None):
+def _read_mouse_manifest_context(archive, *, native_identity=None, selected_fields=None):
     from log_lane_audit import (AUDIT_MANIFEST_FIELDS, AUDIT_MANIFEST_NAME, MAX_AUDIT_RECEIPT_BYTES,
                                 manifest_export_operation, manifest_operation_writer, mouse_shortcut_manifest_capability)
 
@@ -2989,6 +3770,8 @@ def _read_mouse_manifest_context(archive, *, native_identity=None):
     counts = Counter(key for key, _ in pairs if key in AUDIT_MANIFEST_FIELDS)
     ambiguous = {key: count for key, count in counts.items() if count > 1}
     fields = {key: value.strip() for key, value in pairs if key not in ambiguous}
+    if selected_fields is not None:
+        selected_fields.update(fields)
     if native_identity is not None:
         digest = fields.get('nativeSha256')
         if 'nativeSha256' in ambiguous:
@@ -3515,7 +4298,8 @@ def verify_mouse_stages(summary, zip_paths, *, check_unlisted_route=False, check
         if not isinstance(mouse, dict):
             counts['invalid-mouse-stage-reference'] += 1
             continue
-        if 'stageCoverage' not in mouse and not (check_unlisted_route or check_unlisted_stages):
+        if not any(key in mouse for key in ('stageCoverage', 'desktopInputPendingV1')) and not (
+                check_unlisted_route or check_unlisted_stages):
             continue
         sha = entry.get('archiveSha256')
         if (not isinstance(sha, str) or not sha or
@@ -3541,7 +4325,8 @@ def _verify_mouse_stage_archive(archive, _member, expected, *, check_unlisted_ro
                                 carrier_policy, link_mouse_cycle_sample_timing, load_rows, mouse_default_chord_samples,
                                 mouse_legacy_hold_reset_evidence, mouse_legacy_route_blocked_evidence,
                                 mouse_legacy_route_blocked_summary, mouse_mode_context_freshness, mouse_reset_sample_timing,
-                                mouse_mode_context_projection, mouse_mode_cycle_evidence,
+                                mouse_desktop_input_pending_summary, mouse_mode_context_projection,
+                                mouse_mode_context_witness, mouse_mode_cycle_evidence,
                                 mouse_mode_receipt_coverage, mouse_shortcut_receipt_row_coverage,
                                 native_parse_coverage)
 
@@ -3555,6 +4340,7 @@ def _verify_mouse_stage_archive(archive, _member, expected, *, check_unlisted_ro
     links = MouseShortcutSubmitLinks() if any(key in expected for key in (
         'indexedAttempts', 'offCycleReturns', 'offCycleContext')) else None
     return_links = MouseModeReturnLinks() if 'offCycleContext' in expected else None
+    check_pending = 'desktopInputPendingV1' in expected
     try:
         writer, pid, capability, route_capability, error, _operation = _read_mouse_manifest_context(archive)
         if error:
@@ -3591,11 +4377,27 @@ def _verify_mouse_stage_archive(archive, _member, expected, *, check_unlisted_ro
                 links.observe(raw, events[stages[0]], member, writer)
                 links.observe_cancellations(raw, events[stages[1]], member, writer)
                 links.observe_cycles(raw, events[stages[2]], member, writer)
-            if return_links is not None:
+            if return_links is not None or check_pending:
+                pending_first = pending_last = None
+                pending_rows = pending_bytes = 0
                 for line, row, start, end in _native_low_row_spans(raw, events['mouse-mode-context']):
-                    if _native_low_writer_bucket(row, writer) == 'export-writer':
-                        sample = mouse_mode_context_projection(row, mouse_mode_context_freshness(row))
+                    if _native_low_writer_bucket(row, writer) != 'export-writer':
+                        continue
+                    sample = mouse_mode_context_projection(row, mouse_mode_context_freshness(row))
+                    if return_links is not None:
                         return_links.observe(row, sample, member, raw, line, start, end)
+                    if check_pending and sample['readback'] == 'fresh-policy-receipt-desktop-input-pending':
+                        located = line, start, end, sample
+                        if pending_first is None:
+                            pending_first = located
+                        pending_last = located
+                        pending_rows += 1
+                        pending_bytes += end - start
+                if pending_first is not None:
+                    member['mouseModeContextEvidence'] = dict(exportWriterDesktopInputPendingV1=dict(
+                        rows=pending_rows, bytes=pending_bytes,
+                        first=mouse_mode_context_witness(raw, pending_first),
+                        last=mouse_mode_context_witness(raw, pending_last)))
             member['mouseShortcutReceiptRowCoverage'] = mouse_shortcut_receipt_row_coverage(raw, events, writer)
             if cycles := mouse_mode_cycle_evidence(raw, events[stages[2]], writer):
                 member['mouseModeCycleEvidence'] = cycles
@@ -3614,8 +4416,11 @@ def _verify_mouse_stage_archive(archive, _member, expected, *, check_unlisted_ro
                 return 'mouse-legacy-route-blocked-mismatch'
         elif route is not None:
             return 'retained-mouse-legacy-route-evidence-not-projected'
+    if check_pending and json.dumps(mouse_desktop_input_pending_summary(files), sort_keys=True) != json.dumps(
+            expected['desktopInputPendingV1'], sort_keys=True):
+        return 'mouse-desktop-input-pending-mismatch'
     if 'stageCoverage' not in expected:
-        return ('verified' if 'legacyRouteBlocked' in expected or 'legacyRouteBlockedManifestCapabilityState' in expected
+        return ('verified' if check_pending or 'legacyRouteBlocked' in expected or 'legacyRouteBlockedManifestCapabilityState' in expected
                 else 'verified-no-retained-mouse-route-evidence')
     names = [info.filename for info in infos]
     receipts = mouse_mode_receipt_coverage(files, writer, native_parse_coverage(names, files),
@@ -3670,6 +4475,276 @@ def _verify_mouse_stage_archive(archive, _member, expected, *, check_unlisted_ro
                 json.dumps(expected['indexedAttempts'], sort_keys=True)):
             return 'mouse-attempt-index-mismatch'
     return 'verified'
+
+
+def verify_controller_veto_copies(report, zip_paths):
+    """Rebuild XML signatures even for events beyond the example budget."""
+    from ai_log_reader import MAX_MEMBERS
+    from log_lane_audit import (PNP_VETO_EXPORT, GAME_TARGET_EXPORT, MAX_AUDIT_RECEIPT_BYTES, controller_veto_context,
+                                controller_veto_copy_cohort, veto_game_target, NATIVE_LOW_ROOT_MEMBER,
+                                SLEEP_FACTS_ROOT_MEMBER, load_rows)
+    version = report.get('controllerVetoProjectionVersion')
+    full = type(version) is int and version in (1,2,3,4,5)
+    scope = ('Retained Kernel-PnP 225 XML, writer, clock and candidate terminal projections; not event causality.'
+             if full else 'Listed Kernel-PnP 225 XML signatures only; no terminal verification.')
+    counts, checks = Counter(), defaultdict(list)
+    if 'controllerVetoProjectionVersion' in report and not full:
+        return dict(state='incomplete-or-mismatch',countsByState={'unsupported-controller-veto-version':1},scope=scope)
+    cohort = report['laneAuditDecisionSummary'].get('controllerVetoCopiesV1')
+    archives = report['archives']
+    expected = controller_veto_copy_cohort(archives)
+    if json.dumps(expected,sort_keys=True) != json.dumps(cohort,sort_keys=True):
+        counts['controller-veto-copy-summary-mismatch'] += 1
+    if (not full and expected is None and cohort is None and not any(
+            'retainedXmlIndexV1' in a.get('commonEvidence',{}).get('controllerVetoContextV1',{}) for a in archives)):
+        return dict(state='no-listed-veto-copy-cohort', countsByState={}, scope=scope)
+    for item in archives:
+        if item.get('memberReadCoverageComplete') is not True or item.get('crcFirstBadEntry') is not None:
+            if full:
+                counts['controller-veto-incomplete-archive'] += 1
+            continue
+        sha = item.get('zipSha256')
+        if not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha):
+            counts['invalid-controller-veto-archive-sha'] += 1
+            continue
+        context = item.get('commonEvidence',{}).get('controllerVetoContextV1')
+        index = context if full else (context or {}).get('retainedXmlIndexV1')
+        if checks[sha]:
+            if json.dumps(index,sort_keys=True) != json.dumps(checks[sha][0][2],sort_keys=True):
+                counts['controller-veto-same-archive-conflict'] += 1
+        else:
+            checks[sha].append((None,None,index))
+
+    def verify(archive, _member, index):
+        infos = archive.infolist()
+        if len(infos) > MAX_MEMBERS:
+            return 'controller-veto-member-limit'
+        def metadata(name):
+            entries = [m for m in infos if m.filename == name]
+            if not entries:
+                return None,'missing'
+            if len(entries) != 1:
+                return None,'ambiguous-repeated-entry'
+            if entries[0].file_size > MAX_AUDIT_RECEIPT_BYTES:
+                return None,'parse-byte-budget-exceeded'
+            try:
+                document = evidence_json_loads(archive.read(entries[0]))
+            except (ValueError, RecursionError):
+                return None,'parse-failed'
+            return (document,'selected') if isinstance(document,dict) else (None,'parse-failed')
+        document, status = metadata(PNP_VETO_EXPORT)
+        actual = None
+        if status != 'missing':
+            fields = {}
+            writer,_,_,_,error,operation = _read_mouse_manifest_context(archive,selected_fields=fields)
+            if error:
+                return 'controller-veto-manifest-read-failed'
+            members, target, image, target_snapshot = [], None, None, None
+            if full and document is not None:
+                target_snapshot = metadata(GAME_TARGET_EXPORT)[0]
+                target, image = veto_game_target(target_snapshot)
+                occurrences = Counter()
+                budget = 64 * 1024 * 1024
+                for info in infos:
+                    name = info.filename
+                    if not (NATIVE_LOW_ROOT_MEMBER.fullmatch(name) or SLEEP_FACTS_ROOT_MEMBER.fullmatch(name)):
+                        continue
+                    budget -= info.file_size
+                    if budget < 0:
+                        return 'controller-veto-replay-byte-limit'
+                    rows,_ = load_rows(archive.read(info),compact_quality=True)
+                    members.append((name,rows,dict(archiveEntryOccurrence=occurrences[name])))
+                    occurrences[name] += 1
+            projection = controller_veto_context(document,dict(status=status),members,writer,
+                                                 fields.get('timeZoneBiasMinutes'),target,image,export_operation=operation,
+                                                 include_window_relation=version in (2,3,4,5),include_stop=version in (3,4,5),
+                                                 include_pid_groups=version in (4,5),
+                                                 target_snapshot=target_snapshot if version==5 else None)
+            actual = projection if full else projection.get('retainedXmlIndexV1')
+        if json.dumps(index,sort_keys=True) != json.dumps(actual,sort_keys=True):
+            if full:
+                return 'controller-veto-context-mismatch'
+            return 'controller-veto-xml-index-mismatch'
+        if actual is None or (full and 'retainedXmlIndexV1' not in actual):
+            return 'no-qualified-index'
+        return 'verified'
+
+    return _verify_zip_checks(checks,counts,zip_paths,verify,'no-listed-veto-copy-cohort',scope,
+                              verified_states=('verified','no-qualified-index'))
+
+
+def verify_periodic_sample_counts(report, zip_paths):
+    from ai_log_reader import MAX_MEMBER, MAX_MEMBERS, MAX_TOTAL, checked_zip_member_bytes
+    from log_lane_audit import (_ROOT_LOG_ROTATION, load_rows, canonical_log_name,
+                                domain_writer_envelope_record, _quality_error_counts, buffered_native_sink_evidence,
+                                sample_sink_activity, sample_open_delta, MAX_AUDIT_RECEIPT_BYTES)
+    scope = 'Recount unique root sample files and separately replay append activity at receipt time; not durability.'
+    if 'periodicSampleProjectionVersion' not in report:
+        return dict(state='not-versioned', countsByState={}, scope=scope)
+    version = report['periodicSampleProjectionVersion']
+    if type(version) is not int or version not in (1,2,3,4):
+        return dict(state='incomplete-or-mismatch', countsByState={'unsupported-sample-version':1}, scope=scope)
+    carriers = ('gyro-motion-samples.log', 'virtual-gamepad-samples.log')
+    pattern = re.compile(r'(?:gyro-motion|virtual-gamepad)-samples' + _ROOT_LOG_ROTATION)
+    fields = ('memberOccurrences','uniqueMembersRead','incompleteRead','observedExportWriterRows',
+              'unresolvedWriterRows','retainedExportWriterRows')
+    checks, counts = defaultdict(list), Counter()
+    for item in report['archives']:
+        sha = item.get('zipSha256')
+        if (not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha) or
+                item.get('memberReadCoverageComplete') is not True or item.get('crcFirstBadEntry') is not None):
+            counts['sample-unqualified-input'] += 1
+            continue
+        slots = item['commonEvidence']['sampleSinkActivityV1']['sinks']
+        virtual = slots['virtual-gamepad-samples.log']
+        if version == 4 and 'openDeltaV1' not in slots['gyro-motion-samples.log']:
+            counts['gyro-open-delta-missing'] += 1
+            continue
+        if version in (2,3,4) and 'openDeltaV1' not in virtual:
+            counts['sample-open-delta-missing'] += 1
+            continue
+        expected = (json.dumps([[slots[name][key] for key in fields] for name in carriers]),
+                    json.dumps([[slots[name]['state'],slots[name]['appendActivity']] for name in carriers],
+                               sort_keys=True),
+                    json.dumps(virtual['openDeltaV1'],sort_keys=True) if 'openDeltaV1' in virtual else None,
+                    json.dumps(slots['gyro-motion-samples.log']['openDeltaV1'],sort_keys=True) if version == 4 else None)
+        if not checks[sha]:
+            checks[sha].append((None,None,expected))
+        elif checks[sha][0][2] != expected:
+            counts['sample-same-archive-conflict'] += 1
+
+    def verify(archive, _member, expected):
+        if len(archive.infolist()) > MAX_MEMBERS:
+            return 'sample-member-limit'
+        writer, pid, _, _, error, operation = _read_mouse_manifest_context(archive)
+        if error:
+            return 'sample-manifest-read-failed'
+        def receipt(name):
+            matches = [i for i in archive.infolist() if i.filename == name]
+            if len(matches) != 1 or matches[0].file_size > MAX_AUDIT_RECEIPT_BYTES:
+                return None
+            info = matches[0]
+            try:
+                value = evidence_json_loads(checked_zip_member_bytes(info,archive.read(info)))
+            except (ValueError, RecursionError):
+                return None
+            return value if isinstance(value,dict) else None
+        availability = receipt('log-export-availability.json')
+        selection = dict(status='unavailable', selectedOccurrence=None)
+        if availability is not None:
+            selection.update(status='selected',selectedOccurrence=0)
+        else:
+            availability = {}
+        buffered = buffered_native_sink_evidence(availability,selection,pid)
+        replay = sample_sink_activity(buffered,operation,availability,[(name,{}, {}) for name in carriers])['sinks']
+        if json.dumps([[replay[name]['state'],replay[name]['appendActivity']] for name in carriers],
+                      sort_keys=True) != expected[1]:
+            return 'sample-append-receipt-mismatch'
+        infos = [info for info in archive.infolist() if pattern.fullmatch(info.filename)]
+        occurrences = Counter(info.filename for info in infos)
+        if expected[2] is not None:
+            snapshot = receipt('log-export-snapshot.json')
+            for gyro, name, wanted in ((False,carriers[1],expected[2]),(True,carriers[0],expected[3])):
+                if wanted is None:
+                    continue
+                delta = sample_open_delta(snapshot,operation,availability,replay[name],gyro=gyro)
+                if json.dumps(delta,sort_keys=True) != wanted:
+                    return 'gyro-open-delta-mismatch' if gyro else 'sample-open-delta-mismatch'
+                # A source-open receipt is for the active file, never its retained rotations.
+                if delta['state'] == 'reported' and occurrences[name] != 1:
+                    return 'sample-open-member-ambiguous' if occurrences[name] else 'sample-open-member-missing'
+        remaining, actual = MAX_TOTAL, []
+        for name in carriers:
+            total = read = matched = unknown = 0
+            incomplete = False
+            for info in infos:
+                if canonical_log_name(info.filename) != name:
+                    continue
+                total += 1
+                if occurrences[info.filename] != 1:
+                    incomplete = True
+                    continue
+                remaining -= info.file_size
+                if info.file_size > MAX_MEMBER or remaining < 0:
+                    return 'sample-byte-limit'
+                rows, quality = load_rows(checked_zip_member_bytes(info,archive.read(info)),compact_quality=True)
+                read += 1
+                incomplete |= _quality_error_counts(quality) != (0,0)
+                for _, row in rows:
+                    identity = domain_writer_envelope_record(row)
+                    if not identity['reportedWriterTupleComplete']:
+                        unknown += 1
+                    elif (identity['writerPid'],identity['writerProcessCreation100ns']) == writer:
+                        matched += 1
+                del rows, quality
+            observed = matched if read and writer else None
+            actual.append([total,read,incomplete,observed,unknown if read else None,
+                           observed if not incomplete and not unknown else None])
+        return 'verified' if json.dumps(actual) == expected[0] else 'sample-zip-count-mismatch'
+
+    return _verify_zip_checks(checks, counts, zip_paths, verify, 'no-audited-zip-inputs', scope)
+
+
+def verify_stream_birth(report, zip_paths):
+    from ai_log_reader import MAX_MEMBER, MAX_MEMBERS, MAX_TOTAL, checked_zip_member_bytes
+    from log_lane_audit import _BIRTH_STREAM, load_rows, stream_birth_evidence, stream_birth_summary
+    scope = 'Retained root member bytes and reported clocks relative to Native writer birth only.'
+    if 'streamBirthProjectionVersion' not in report:
+        if (any('streamBirthV1' in entry for item in report['archives'] for entry in item.get('files',())) or
+                any('streamBirthV1' in item for item in report['laneAuditDecisionSummary'].get('inputs',()))):
+            return dict(state='incomplete-or-mismatch',countsByState={'missing-stream-birth-version':1},scope=scope)
+        return dict(state='not-versioned',countsByState={},scope=scope)
+    version = report['streamBirthProjectionVersion']
+    if type(version) is not int or version not in (1, 2, 3):
+        return dict(state='incomplete-or-mismatch',countsByState={'unsupported-stream-birth-version':1},scope=scope)
+    checks, counts = defaultdict(list), Counter()
+    def encode(value):
+        return json.dumps(value,sort_keys=True)
+
+    inputs = report['laneAuditDecisionSummary']['inputs']
+    for i, item in enumerate(report['archives']):
+        sha = item.get('zipSha256')
+        if (not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha) or
+                item.get('memberReadCoverageComplete') is not True or item.get('crcFirstBadEntry') is not None):
+            counts['stream-birth-unqualified-input'] += 1
+            continue
+        members = [{k: entry[k] for k in ('file','archiveEntryOccurrence','bytes','streamBirthV1')}
+                   for entry in item['files'] if 'streamBirthV1' in entry]
+        if i < 16 and (i >= len(inputs) or inputs[i].get('archiveSha256') != sha or
+                       encode(inputs[i].get('streamBirthV1')) != encode(stream_birth_summary(members))):
+            counts['stream-birth-summary-mismatch'] += 1
+        expected = encode(members)
+        if not checks[sha]:
+            checks[sha].append((None,None,expected))
+        elif checks[sha][0][2] != expected:
+            counts['stream-birth-same-archive-conflict'] += 1
+
+    def verify(archive, _member, expected):
+        if len(archive.infolist()) > MAX_MEMBERS:
+            return 'stream-birth-member-limit'
+        writer, error = _read_mouse_manifest_writer(archive)
+        if error:
+            return 'stream-birth-manifest-read-failed'
+        remaining, occurrences, actual = MAX_TOTAL, Counter(), []
+        for info in archive.infolist():
+            name = info.filename
+            if not _BIRTH_STREAM.fullmatch(name):
+                continue
+            remaining -= info.file_size
+            if info.file_size > MAX_MEMBER or remaining < 0:
+                return 'stream-birth-byte-limit'
+            data = checked_zip_member_bytes(info,archive.read(info))
+            rows, quality = load_rows(data,compact_quality=True)
+            view = stream_birth_evidence(name,data,rows,quality,writer,projection_version=version)
+            if version == 1:
+                del view['physicalLinesByTime']
+            actual.append(dict(file=name,archiveEntryOccurrence=occurrences[name],bytes=len(data),
+                               streamBirthV1=view))
+            occurrences[name] += 1
+            del rows, data
+        return 'verified' if encode(actual) == expected else 'stream-birth-member-mismatch'
+
+    return _verify_zip_checks(checks,counts,zip_paths,verify,'no-audited-zip-inputs',scope)
 
 
 def verify_audited_zip_inputs(report, zip_paths):
@@ -4572,6 +5647,48 @@ def main():
             except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
                 fan_acl = dict(state='incomplete-or-mismatch', countsByState={'invalid-fan-acl-structure': 1})
             result['fanAclRefusalWitnesses'] = fan_acl
+            try:
+                fan_windows = verify_fan_heartbeat_failure_windows(report, args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                fan_windows = dict(state='incomplete-or-mismatch', countsByState={'invalid-fan-window-structure': 1})
+            try:
+                steam_qam = verify_steam_shortcut_qam_refusals(report, args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                steam_qam = dict(state='incomplete-or-mismatch', countsByState={'invalid-steam-qam-structure': 1})
+            if result['state'] == 'verified' and steam_qam['state'] == 'incomplete-or-mismatch':
+                result['state'] = 'steam-shortcut-qam-incomplete-or-mismatch'
+            result['steamShortcutQamRefusalWitnesses'] = steam_qam
+            try:
+                native_source = verify_native_source_discovery(report, args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                native_source = dict(state='incomplete-or-mismatch', countsByState={'invalid-native-source-structure': 1})
+            if result['state'] == 'verified' and native_source['state'] == 'incomplete-or-mismatch':
+                result['state'] = 'native-source-discovery-incomplete-or-mismatch'
+            result['nativeSourceDiscoveryWitnesses'] = native_source
+            result['fanHeartbeatFailureWindowWitnesses'] = fan_windows
+            try:
+                fan_keepalive = verify_fan_keepalive_success_scope(report, args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                fan_keepalive = dict(state='incomplete-or-mismatch', countsByState={'invalid-fan-keepalive-structure': 1})
+            if result['state'] == 'verified' and fan_keepalive['state'] == 'incomplete-or-mismatch':
+                result['state'] = 'fan-keepalive-success-scope-incomplete-or-mismatch'
+            result['fanKeepaliveSuccessScopeWitnesses'] = fan_keepalive
+            try:
+                mouse_requests = verify_mouse_pending_requests(report, args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                mouse_requests = dict(state='incomplete-or-mismatch', countsByState={'invalid-mouse-request-structure': 1})
+            if result['state'] == 'verified' and mouse_requests['state'] == 'incomplete-or-mismatch':
+                result['state'] = 'mouse-pending-request-incomplete-or-mismatch'
+            result['mousePendingRequestWitnesses'] = mouse_requests
+            try:
+                capture_writers = verify_input_capture_sample_writers(report, args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                capture_writers = dict(state='incomplete-or-mismatch', countsByState={'invalid-input-capture-structure': 1})
+            if result['state'] == 'verified' and capture_writers['state'] == 'incomplete-or-mismatch':
+                result['state'] = 'input-capture-writer-incomplete-or-mismatch'
+            result['inputCaptureSampleWriterWitnesses'] = capture_writers
+            if result['state'] == 'verified' and fan_windows['state'] == 'incomplete-or-mismatch':
+                result['state'] = 'fan-heartbeat-failure-window-incomplete-or-mismatch'
             if result['state'] == 'verified' and fan_acl['state'] == 'incomplete-or-mismatch':
                 result['state'] = 'fan-acl-refusal-incomplete-or-mismatch'
             if result['state'] == 'verified' and monitor['state'] == 'incomplete-or-mismatch':
@@ -4615,6 +5732,29 @@ def main():
             result['virtualSwitchRequestWitnesses'] = switches
             if result['state'] == 'verified' and switches['state'] == 'incomplete-or-mismatch':
                 result['state'] = 'virtual-switch-requests-incomplete-or-mismatch'
+            try:
+                veto_copies = verify_controller_veto_copies(report, args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                veto_copies = dict(state='incomplete-or-mismatch', countsByState={'invalid-controller-veto-structure': 1})
+            result['controllerVetoCopyWitnesses'] = veto_copies
+            if result['state'] == 'verified' and veto_copies['state'] == 'incomplete-or-mismatch':
+                result['state'] = 'controller-veto-copies-incomplete-or-mismatch'
+            try:
+                samples = verify_periodic_sample_counts(report,args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                samples = dict(state='incomplete-or-mismatch',countsByState={'invalid-sample-structure':1})
+            if samples['state'] != 'not-versioned':
+                result['periodicSampleCounts'] = samples
+                if result['state'] == 'verified' and samples['state'] == 'incomplete-or-mismatch':
+                    result['state'] = 'periodic-sample-incomplete-or-mismatch'
+            try:
+                birth = verify_stream_birth(report,args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                birth = dict(state='incomplete-or-mismatch',countsByState={'invalid-stream-birth-structure':1})
+            if birth['state'] != 'not-versioned':
+                result['streamBirthWitnesses'] = birth
+                if result['state'] == 'verified' and birth['state'] == 'incomplete-or-mismatch':
+                    result['state'] = 'stream-birth-incomplete-or-mismatch'
             try:
                 overlap = verify_tdp_malformed_overlap(summary, args.zip)
             except (AttributeError, KeyError, TypeError):

@@ -2,6 +2,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <Xinput.h>
+#include "controller_hid_source_lane.h"
+#include "controller_axis_calibration.h"
 #include <wincrypt.h>
 #include <charconv>
 #include <cmath>
@@ -13,6 +15,7 @@ static ULONGLONG fixtureGetTickCount64();
 #include "controller_persona.h"
 #include "canonical_frame_fingerprint_memo.h"
 #include "input_frame_submission.h"
+#include "input_host_recovery_health.h"
 #include "touch_haptic_dispatch.h"
 #include "game_feedback_receipt.h"
 #include "windows_motion_submission.h"
@@ -77,6 +80,10 @@ static sp::SharedPowerV1 fixtureReadPublicPower(){sp::SharedPowerV1 result;
  if(!sp::capturePowerObservation(&readSharedSystemPower,result))throw std::runtime_error("public Reader UNKNOWN");return result;}
 @@POWER_WRITER@@
 
+static struct { unsigned accessoryDemand() const { return 0; } } g_gamepadStatusOverlay;
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&) {
+    throw std::logic_error("unexpected accessory power capture");
+}
 @@SNAPSHOT_TYPE@@
 static InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot;
 static ymcc::input::frameSubmission::ReadProgress g_inputHostReadProgress;
@@ -124,7 +131,31 @@ static std::atomic<ULONGLONG> g_inputHostHealthySinceTick{0};
 namespace inputHostSelfTestRules{struct ReceiptObservation;}
 static unsigned pipeWrites=0,commandSequence=0,failuresFromHost=0;static bool connectFails=false;
 static bool freshNeutralReady=true;static unsigned freshNeutralCalls=0;
-static bool inputHostFreshNeutralReady(bool,const XINPUT_GAMEPAD&,unsigned){++freshNeutralCalls;return freshNeutralReady;}
+namespace openingFixture {
+using InputHostMutex=std::mutex;
+static InputHostMutex g_inputHostMx;
+static bool enabled=false,g_inputHostFreshNeutralAdmitted=false;
+static DWORD g_inputHostFreshNeutralMask=0;
+static int g_inputHostFreshNeutralFrames=0;
+static std::string g_inputHostLifecycle;
+static bool msiControllerRepairScope(){return false;}
+static json inputHostFreshNeutralAdmissionReceipt(DWORD){return json::object();}
+@@OPENING_CHECK@@
+}
+static XINPUT_GAMEPAD openingSample{};
+static bool inputHostFreshNeutralReady(bool live,const XINPUT_GAMEPAD& value,unsigned mask){
+ ++freshNeutralCalls;openingSample=value;
+ return openingFixture::enabled?openingFixture::inputHostFreshNeutralReady(live,value,mask):freshNeutralReady;
+}
+namespace axisCalibrationRuntime {
+enum class PowerLifecycle {Ready};
+static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+static std::atomic<bool> g_exitRequested{false};
+#pragma warning(push)
+#pragma warning(disable:4996) // Actual profile publication still uses C++20's deprecated shared_ptr atomic overload.
+@@AXIS_RUNTIME@@
+#pragma warning(pop)
+}
 static unsigned g_xinputAdmittedMask=1;
 static std::function<void()> connectHook,afterAssemblyHook;
 static json wire=json::object(),pendingFrame,controlObservation;
@@ -191,13 +222,15 @@ static Result submit(const InputCaptureGamepadSnapshot* sample,bool semanticNeut
  const XINPUT_GAMEPAD defaultPad{0x1001,127,255,1234,-4321,5678,-2345};
  const XINPUT_GAMEPAD pad=sampleControls&&sample?sample->pad:defaultPad;
 @@GUIDE_ASSEMBLY@@
+ const auto rawPad=pad;
+ float ltRaw=pad.bLeftTrigger/255.0f,rtRaw=pad.bRightTrigger/255.0f;
+@@TRIGGER_FALLBACK@@
 @@FRESH_WAIT@@
   t_commonFrameSource=nullptr;return {};
  }
- // Blend/calibration/motion outputs are fixture inputs; standard assignments are real.
+@@AXIS_EFFECTIVE@@
  const int buttons=outputPad.wButtons;const short lxShort=outputPad.sThumbLX,lyShort=outputPad.sThumbLY,rx=outputPad.sThumbRX,ry=outputPad.sThumbRY;
- const auto axisOutputLt=pad.bLeftTrigger,axisOutputRt=pad.bRightTrigger;
- const float lt=static_cast<float>(axisOutputLt/255.0),rt=static_cast<float>(axisOutputRt/255.0),ltRaw=lt,rtRaw=rt;
+@@TRIGGER_SELECTION@@
  const bool imuAdmitted=!sampleControls,useMotion=!sampleControls;
  const double imuRawGx=12,imuRawGy=3,imuRawGz=0,maxa=0,may=0,maz=1,orientationW=1,orientationX=1,orientationY=0,orientationZ=0;
 @@FRAME_CONTENT@@
@@ -240,7 +273,9 @@ template<class F>static void run(const std::string& name,F fn){
 #ifdef YMCC_COMMON_HID_DIRECTED
  if(name.rfind("legacy/xinput-hid/",0)!=0&&name.rfind("prepared/xinput-hid/",0)!=0&&name.rfind("common-hid/",0)!=0)return;
 #endif
- reset();caseName=name;const auto before=failures.size();const auto checks=assertions;fn();require(t_inputFrameSubmission==nullptr&&t_commonFrameSource==nullptr,"thread-local scopes unwind after every path");cases.push_back({{"name",name},{"passed",before==failures.size()},{"assertions",assertions-checks},{"pipeWrites",pipeWrites},{"commandSequence",commandSequence}});}
+ reset();openingFixture::enabled=false;openingSample={};
+ axisCalibrationRuntime::virtualProfileHint=nullptr;axisCalibrationRuntime::published.reset();
+ caseName=name;const auto before=failures.size();const auto checks=assertions;fn();require(t_inputFrameSubmission==nullptr&&t_commonFrameSource==nullptr,"thread-local scopes unwind after every path");cases.push_back({{"name",name},{"passed",before==failures.size()},{"assertions",assertions-checks},{"pipeWrites",pipeWrites},{"commandSequence",commandSequence}});}
 @@UNIFIED_CONTROLLER_INPUT@@
 int main(){
  for(const std::string kind:{"accepted","connect-rejected","unwind","compact-unbound"})run("prepared-envelope/"+kind,[&]{
@@ -430,6 +465,85 @@ int main(){
  run("common-hid/unproven-report-rejected",[]{sample.commonHidReportSequence=0;require(!inputCaptureBindStandardInput(&sample).known(),"HID alias requires actual report sequence");});
  run("common-hid/missing-slot-rejected",[]{sample.connectedMask=0;require(!inputCaptureBindStandardInput(&sample).known(),"HID alias requires original physical slot mask");});
  run("common-hid/persona-preserved",[]{sample.pad.wButtons=XINPUT_GAMEPAD_A;auto r=submit(&sample,false,false);require(r.accepted&&inputHostConfiguredPersona()=="steamdeck","source data does not change requested persona");});
+ for(const bool fast:{false,true})for(const std::string persona:{"steamdeck","dualsense-edge","elite"})
+ for(const std::string route:{"xinput","xinput-hid"}){
+  caseSource=route;
+  const auto prefix=std::string("common-hid/trigger-wire/")+(fast?"prepared/":"legacy/")+persona+"/"+route+"/";
+  for(const std::string kind:{"lt","rt","release","native-pair","opening","opening-rt","shield","old-host","calibrated","other-key","unknown-axis","profile-revoked","opposite-release"}){
+   run(prefix+kind,[&]{
+    g_realStickTest.virtualTargetPersona=g_inputHostBoundPersona=persona;
+    sample.specialXbox=false;sample.pad={0x1001,0,0,1234,-4321,5678,-2345};
+    ymcc::commonhid::Lane lane;
+    const ymcc::commonhid::Epoch epoch{1,2,3,4,0};
+    const bool profileCase=kind=="calibrated"||kind=="other-key"||kind=="unknown-axis"||kind=="profile-revoked";
+    const bool opening=kind=="opening"||kind=="opening-rt";
+    const bool right=kind=="rt"||kind=="opening-rt"||profileCase;
+    const auto z=right?15360u:36224u;
+    lane.observe(epoch,{{},1,100,false,true,z,false,kind=="old-host"?6ULL:7ULL});
+    if(kind=="release")lane.observe(epoch,{{},2,101,false,true,32768,false,7});
+    if(kind=="native-pair"){sample.pad.bLeftTrigger=89;sample.pad.bRightTrigger=177;}
+    if(kind=="opposite-release"){
+     auto other=sample.pad;other.bRightTrigger=171;
+     require(!lane.readCombinedTrigger(epoch,7,other).host,"independent RT wins over prior LT");
+    }
+    sample.commonHidCombinedTriggerFallback=lane.readCombinedTrigger(epoch,7,sample.pad);
+    if(profileCase){
+     using namespace axisCalibrationRuntime;
+     auto p=std::make_shared<Profile>();p->deviceKey="selected";
+     p->config.enabled=true;p->config.rt.fullScalePct=80;
+     p->plan=ymcc::axisCalibration::prepareRaw(p->config);
+     auto state=std::make_shared<Published>();state->profile=p;
+     published=state;virtualProfileHint=p.get();
+     sample.axisCalibrationDeviceKey=std::make_shared<const std::string>(kind=="other-key"?"foreign":"selected");
+     sample.feedbackSource.backend=ymcc::touchhaptic::Backend::XInput;
+     sample.feedbackSource.generation=sample.readContinuityGeneration=1;
+     sample.axisCalibrationRtAnalog=kind!="unknown-axis";
+     if(kind=="profile-revoked")connectHook=[]{axisCalibrationRuntime::virtualProfileHint=nullptr;};
+    }
+    if(opening){
+     sample.pad={};openingFixture::enabled=true;openingFixture::g_inputHostFreshNeutralAdmitted=false;
+     openingFixture::g_inputHostFreshNeutralFrames=0;openingFixture::g_inputHostFreshNeutralMask=0;
+    }
+    exportIssued=true;
+    const auto r=submit(&sample,kind=="shield",fast,{},true);
+    if(opening){
+     require(!r.accepted&&!pipeWrites&&openingSample.bLeftTrigger==(right?0:27)&&openingSample.bRightTrigger==(right?135:0)&&
+         !openingFixture::g_inputHostFreshNeutralFrames,
+         "recovered trigger reaches opening guard before any frame issue");
+     sample.commonHidCombinedTriggerFallback={};
+     for(int n=1;n<=openingFixture::kInputHostFreshNeutralFramesRequired;++n){
+      ++sample.readAttemptSequence;
+      const auto next=submit(&sample,false,fast,{},true);
+      const bool ready=n==openingFixture::kInputHostFreshNeutralFramesRequired;
+      require(next.accepted==ready&&pipeWrites==unsigned(ready),"release admits only after the original fresh-neutral count");
+     }
+     require(wire==focusIsolationAssembleFrame(focusIsolationNeutralContent()),"first public opening frame has no old press");
+     return;
+    }
+    if(kind=="profile-revoked"){
+     require(!r.accepted&&!pipeWrites&&!r.fault,"retired calibration cannot reach pipe issue or fault the Host");
+     return;
+    }
+    require(r.accepted&&pipeWrites==1,"one admitted trigger frame");
+    if(!r.accepted)return;
+    require(issuedCommands.back()["command"]["persona"]==persona,"wire carries the bound persona");
+    if(kind=="shield"){
+     require(r.neutral&&wire==focusIsolationAssembleFrame(focusIsolationNeutralContent()),"shield wins over trigger projection");
+     return;
+    }
+    const int expectedLt=kind=="native-pair"?89:kind=="lt"?27:0;
+    const int expectedRt=kind=="native-pair"?177:kind=="calibrated"?169:right?135:0;
+    require(wire["raw"]["bLeftTrigger"]==expectedLt&&wire["raw"]["bRightTrigger"]==expectedRt,
+        "trigger raw bytes preserve selected native or recovered signal");
+    require(wire["lt"]==static_cast<float>(expectedLt/255.0)&&wire["rt"]==static_cast<float>(expectedRt/255.0),
+        "normalized triggers agree with raw bytes");
+    require(wire["raw"]["buttons"]==0x1001&&wire["raw"]["sThumbLX"]==1234&&wire["raw"]["sThumbLY"]==-4321&&
+        wire["raw"]["sThumbRX"]==5678&&wire["raw"]["sThumbRY"]==-2345,"projection keeps buttons and all four stick components");
+    require(sample.pad.bLeftTrigger==(kind=="native-pair"?89:0)&&sample.pad.bRightTrigger==(kind=="native-pair"?177:0),
+        "submission leaves the physical snapshot unchanged");
+   });
+  }
+ }
 #endif
  caseSource="xinput";
  run("diagnostic/read-repeat-bounded-counters-and-quiet-recurrence",[]{

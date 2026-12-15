@@ -1,5 +1,5 @@
 import {invoke,isNativeRuntime} from './ipc';
-import {captureSharedPowerPublicationPermit} from './powerLifecycleState';
+import {captureSharedPowerPublicationPermit,confirmSharedPowerPublication} from './powerLifecycleState';
 export type MouseRuleKind='blacklist'|'whitelist';
 export interface MouseAutoRules {blacklist:string[];whitelist:string[]}
 type RulesReply=Partial<MouseAutoRules>&{ok?:boolean;error?:string;reason?:string};
@@ -13,16 +13,18 @@ export async function getMouseAutoRules(signal?:AbortSignal):Promise<MouseAutoRu
   const expired=()=>Error('电源状态已变化，鼠标名单读取已取消。');
   if(isNativeRuntime&&!permit)throw expired();
   const raw=await invoke<RulesReply>('mouseMode.rules.get',permit?.wire??{},{signal});
-  if(permit&&!permit.current())throw expired();
+  if(permit&&(!permit.current()||!await confirmSharedPowerPublication(permit,signal)))throw expired();
   const rules=decode(raw);
   if(raw?.ok!==true||!rules)throw Error(raw?.error||'鼠标名单读取失败');
   return rules;
 }
-export async function setMouseAutoRuleList(kind:MouseRuleKind,values:string[],expected:MouseAutoRules,signal?:AbortSignal){
-  const permit=captureSharedPowerPublicationPermit();
-  if(!permit)throw Error('电源状态已变化，请在唤醒后重新保存鼠标名单。');
+export async function setMouseAutoRuleList(kind:MouseRuleKind,values:string[],expected:MouseAutoRules,signal?:AbortSignal,
+  permit=captureSharedPowerPublicationPermit()){
+  const expired=()=>Error('电源状态已变化，请在唤醒后重新保存鼠标名单。');
+  if(signal?.aborted||!permit?.current())throw expired();
   const base={blacklist:[...expected.blacklist],whitelist:[...expected.whitelist]};
   const raw=await invoke<RulesReply>('mouseMode.rules.set',{...permit.wire,[kind]:values,expected:base},{signal});
+  if(signal?.aborted||!permit.current()||!await confirmSharedPowerPublication(permit,signal))throw expired();
   const rules=decode(raw);
   if(raw?.ok===true&&rules)return {ok:true as const,rules};
   if(raw?.ok===false&&raw.reason==='mouse-rules-conflict'&&rules&&

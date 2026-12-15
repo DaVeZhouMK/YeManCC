@@ -10,9 +10,10 @@ import type {ContinuousSideControls,ContinuousPerformanceSnapshot} from '@/bridg
 import {calibration,estimate,baselineValue,changePercent,sweep,checkpoints} from '@/performance/ts/model';
 import {coreModel} from '@/performance/ts/calibration';
 import {windowApi} from '@/bridge/api';
+import {createSimulationEditorWidth} from '@/bridge/simulationEditorWidth';
 import {isNativeRuntime} from '@/bridge/ipc';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
-import {onSharedPowerLifecycle} from '@/bridge/powerLifecycleState';
+import {captureSharedPowerPublicationPermit,onSharedPowerLifecycle} from '@/bridge/powerLifecycleState';
 import {focusGamepadElement} from '@/gamepad/focus';
 import {gamepadTargetInCurrentLayer,isControlAvailable,openGamepadDropdown,topGamepadModal} from '@/gamepad/controlScope';
 import {captureKeyFeedbackActivationPower,captureKeyFeedbackControlChange,captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,createPopupKeyFeedback,feedbackOnChange,type KeyFeedbackScope} from '@/bridge/keyFeedback';
@@ -44,12 +45,14 @@ function ticks(part:'gpu'|'cpu'){return [0,.5,1].map(r=>({y:y(maxScore(part)*r,p
 const xTicks=computed(()=>[entry.value.minWatts,Math.round((entry.value.minWatts+maxWatts.value)/2),maxWatts.value]);
 const wattTicks=computed(()=>[...new Set([entry.value.minWatts,...(maxWatts.value<=20?[5,10,15]:maxWatts.value>45?[20,40,60]:[10,20,30]),maxWatts.value])].filter(w=>w>=entry.value.minWatts&&w<=maxWatts.value));
 const wattPosition=(w:number)=>(w-entry.value.minWatts)/Math.max(1,maxWatts.value-entry.value.minWatts)*100;
-let timer:ReturnType<typeof setInterval>|undefined,alive=true,widthOwned=false,viewEditStart=20,sourceTicket=0;
+let timer:ReturnType<typeof setInterval>|undefined,alive=true,mounted=false,viewEditStart=20,sourceTicket=0;
 const viewport=ref({width:innerWidth,height:innerHeight,scale:Number(getComputedStyle(document.documentElement).getPropertyValue('--ui-scale'))||1});
 const nativeStyle=computed(()=>({width:viewport.value.width/viewport.value.scale+'px',height:viewport.value.height/viewport.value.scale+'px'}));
 function resize(){viewport.value={width:innerWidth,height:innerHeight,scale:Number(getComputedStyle(document.documentElement).getPropertyValue('--ui-scale'))||1};}
 const scaleObserver=new MutationObserver(resize);
 const opener=document.activeElement as HTMLElement|null,widthOwner=`ts-preview-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const reconcileWidth=createSimulationEditorWidth(()=>mounted&&isNativeRuntime&&isUiVisible()&&!/[?&]__ymccChild=\d+/.test(location.hash)
+ ?captureSharedPowerPublicationPermit():null,permit=>windowApi.controllerEditorWidth(widthOwner,true,2,permit),()=>windowApi.controllerEditorWidth(widthOwner,false));
 function stopSweep(){if(timer!==undefined)clearInterval(timer);timer=undefined;playing.value=false;}
 function selectWatts(value:number){stopSweep();if(Number.isFinite(value))viewWatts.value=Math.max(entry.value.minWatts,Math.min(entry.value.maxWatts,Math.round(value)));}
 function toggleSweep(){
@@ -89,6 +92,7 @@ function selectBaseline(event:MouseEvent,stock:boolean){
  confirm('DefaultOk');
 }
 function selectProfile(id:string){profile.value=id;selectWatts(viewWatts.value);original();}
+let initialReadCurrent:(()=>boolean)|undefined;
 function acceptSource(value:ContinuousPerformanceSnapshot){source.value=copy(value);draftBank.value=null;}
 const panelSource:PerformancePanelSource={sideLocked:true,nativeLayout:true,sharedNavigation:true,
  async read(side){const value=await session.read(side);if(alive)acceptSource(value);return value;},
@@ -104,11 +108,12 @@ async function restore(event:MouseEvent){
  const confirm=captureKeyFeedbackControlChange(event);
  if(!confirm)return;
  busy.value=true;error.value='';
+ ++sourceTicket;initialReadCurrent=undefined;
  try{
   const value=await session.restore();if(!alive)return;
   acceptSource(value);saved.value=false;
   confirm('DefaultOk');
- }catch(e){if(alive)error.value=(e as Error).message;}finally{busy.value=false;}
+ }catch(e){if(alive)error.value=(e as Error).message;}finally{busy.value=false;void loadInitialSource();}
 }
 async function confirmAction(event:MouseEvent){
  const action=confirmation.value,panel=confirmationPanel.value;
@@ -167,14 +172,28 @@ function pageCommand(event:Event){
  if((event as CustomEvent<{action:string}>).detail?.action!=='back'||event.defaultPrevented||!canBack())return;
  event.preventDefault();dismiss(captureKeyFeedbackGamepadPower());
 }
-function visibility(){if(document.hidden||!isUiVisible())stopSweep();}
+function visibility(){if(document.hidden||!isUiVisible())stopSweep();void reconcileWidth();}
 function key(event:KeyboardEvent){if(event.key==='Escape'&&!event.defaultPrevented&&canBack()){event.preventDefault();dismiss(event.repeat?null:captureKeyFeedbackActivationPower(event));}}
-onMounted(async()=>{
+async function loadInitialSource(){
+ if(!alive||!mounted||source.value||busy.value)return;
+ const permit=isNativeRuntime?captureSharedPowerPublicationPermit():null;
+ if(isNativeRuntime&&!permit){initialReadCurrent=undefined;return;}
+ if(initialReadCurrent?.())return;
+ initialReadCurrent=permit?.current??(()=>true);
+ const ticket=++sourceTicket;
+ const current=()=>alive&&mounted&&ticket===sourceTicket&&(!permit||permit.current());
+ error.value='';
+ try{
+  await session.read(undefined,{current,accept:acceptSource});
+  await nextTick();
+  if(current())focusFirstEditor();
+ }catch(e){if(current())error.value=(e as Error).message;}
+}
+onMounted(()=>{
  window.addEventListener('resize',resize);scaleObserver.observe(document.documentElement,{attributes:true,attributeFilter:['style']});resize();window.addEventListener('gp:page-command',pageCommand);window.addEventListener('keydown',key);document.addEventListener('visibilitychange',visibility);
  workbenchFeedback.show(root.value,props.feedbackOrigin);
- if(isNativeRuntime&&!/[?&]__ymccChild=\d+/.test(location.hash))try{const result=await windowApi.controllerEditorWidth(widthOwner,true,2);if(!alive){if(result.ok)void windowApi.controllerEditorWidth(widthOwner,false);}else widthOwned=result.ok;}catch{}
- const ticket=++sourceTicket;
- try{const value=await session.read();if(alive&&ticket===sourceTicket){acceptSource(value);await nextTick();if(alive&&ticket===sourceTicket)focusFirstEditor();}}catch(e){if(alive&&ticket===sourceTicket)error.value=(e as Error).message;}
+ mounted=true;void reconcileWidth();
+ void loadInitialSource();
 });
 const focusObserver=new MutationObserver(()=>{if(editor.value?.querySelector('[data-gp-initial-focus="true"]')){focusFirstEditor();focusObserver.disconnect();}});
 watch(editor,value=>{if(value){if(value.querySelector('[data-gp-initial-focus="true"]'))focusFirstEditor();else focusObserver.observe(value,{childList:true,subtree:true});}},{flush:'post'});
@@ -182,14 +201,17 @@ function sourceChanged(){if(alive&&!busy.value&&source.value){saved.value=false;
 const contextStops=[watch(powerSourceMode,sourceChanged),subscribePolicyGameStatus(sourceChanged),onPerformanceScheduleChanged(sourceChanged),onGameCustomConfigChanged(sourceChanged),onFrameRatesChanged(sourceChanged)];
 let observedPowerKey=session.powerKey();
 if(isNativeRuntime)contextStops.push(onSharedPowerLifecycle(()=>{
- const key=session.powerKey();if(key===observedPowerKey)return;
+ void reconcileWidth();
+ const key=session.powerKey();
+ if(key===observedPowerKey){void loadInitialSource();return;}
  observedPowerKey=key;++sourceTicket;stopSweep();
  saved.value=false;
  if(confirmation.value){nestedFeedback.close(false);confirmation.value=null;}
  if(source.value)error.value='电源状态已变化，请恢复当前正式设置后再保存';
-},{observeNotificationSequence:true,observeSuspendSerial:true}));
+ else void loadInitialSource();
+},{observeNotificationSequence:true,observeSuspendSerial:true,observePublicationRevision:true}));
 const stopVisibility=onUiVisibilityChange(visibility);
-onBeforeUnmount(()=>{focusObserver.disconnect();scaleObserver.disconnect();window.removeEventListener('resize',resize);alive=false;sourceTicket++;stopSweep();session.dispose();stopVisibility();for(const stop of contextStops)stop();window.removeEventListener('gp:page-command',pageCommand);window.removeEventListener('keydown',key);document.removeEventListener('visibilitychange',visibility);if(widthOwned)void windowApi.controllerEditorWidth(widthOwner,false).catch(()=>undefined);});
+onBeforeUnmount(()=>{focusObserver.disconnect();scaleObserver.disconnect();window.removeEventListener('resize',resize);alive=false;mounted=false;sourceTicket++;stopSweep();session.dispose();stopVisibility();for(const stop of contextStops)stop();window.removeEventListener('gp:page-command',pageCommand);window.removeEventListener('keydown',key);document.removeEventListener('visibilitychange',visibility);void reconcileWidth();});
 </script>
 <template>
 <Teleport to="body"><div class="performance-simulation-window app-root" ref="root" role="dialog" aria-modal="true" aria-label="模拟测试/重置" data-gp-modal="performance-simulation" data-gp-page-lock>

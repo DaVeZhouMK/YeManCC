@@ -45,7 +45,7 @@ export async function load(url,context,next){
   text=text.replace(before,()=>after);edits.push([before,after]);
  };
  patch("const gpdExpiredFirstOnFullCycleSelected=selectedCase==='gpd-expired-first-on-full-cycle'||gpdSettledFirstOnFullCycleSelected;",[
-  'import {selector as gpdEliteQuarantineSelector,win5QuarantineScope,projectWin5QuarantineFixture,win5QuarantineSelectionReceipt,bindWin5BusDiscovery} from '+JSON.stringify(data.helper)+';',
+  'import {selector as gpdEliteQuarantineSelector,win5QuarantineScope,projectWin5QuarantineFixture,win5QuarantineSelectionReceipt} from '+JSON.stringify(data.helper)+';',
   'const gpdEliteQuarantineSelected=selectedCase===gpdEliteQuarantineSelector;',
   'const gpdEliteQuarantineSource='+JSON.stringify(data.scenario)+';',
   'const gpdEliteQuarantineText=fs.readFileSync(gpdEliteQuarantineSource,"utf8");',
@@ -54,19 +54,8 @@ export async function load(url,context,next){
  patch('function readGpdExpiredFirstOnFullCycleSelection(source){','function readGpdExpiredFirstOnFullCycleSelection(source){\n if(gpdEliteQuarantineSelected)return win5QuarantineScope(selectedCase,gpdEliteQuarantineText);');
  patch('if(gpdSettledFirstOnFullCycleSelected){\n const {extractGpdFirstOnBusAdmission}',
        'if(gpdSettledFirstOnFullCycleSelected||gpdEliteQuarantineSelected){\n const {extractGpdFirstOnBusAdmission}');
- patch('if(prepareRejectionSelected){\n const capture=extract(source,\'inputCaptureOnGamepad\').code;',[
-  'if(gpdEliteQuarantineSelected){',
-  ' const capture=extract(source,"inputCaptureOnGamepad").code;',
-  ' const begin="    // Explicit user intent: a fresh virtual-target ON edge lifts the backend",end="    preambleFrameSetupCost.finish();";',
-  ' if(capture.split(begin).length!==2||capture.split(end).length!==2||capture.indexOf(begin)>=capture.indexOf(end))throw Error("WIN5_ON_EDGE_SOURCE_CHANGED");',
-  ' const edge=capture.slice(capture.indexOf(begin),capture.indexOf(end));',
-  ' if(!edge.includes("lastVirtualTargetWanted = wanted;")||inert.split(edge).length!==2)throw Error("WIN5_ON_EDGE_NOT_EXACT");',
-  ' inert+="\\nstatic void fixtureWin5OriginalOnEdge(){\\n"+edge+"}\\n";',
-  ' substitutions.push({symbol:"inputCaptureOnGamepad/Win5 explicit ON edge",sha256:sha(edge),copiedUnchanged:true});',
-  '}',
-  'if(prepareRejectionSelected){',
-  ' const capture=extract(source,\'inputCaptureOnGamepad\').code;',
- ].join('\n'));
+ patch('if(prepareRejectionSelected){\n const settings=extract(source,\'inputCaptureRefreshRealStickSettings\').code;',
+       'if(prepareRejectionSelected||gpdEliteQuarantineSelected){\n const settings=extract(source,\'inputCaptureRefreshRealStickSettings\').code;');
  patch('...(gpdSettledFirstOnFullCycleSelected?[\'tools/gpd-idle-wake.mjs\']:[])',
        '...((gpdSettledFirstOnFullCycleSelected||gpdEliteQuarantineSelected)?[\'tools/gpd-idle-wake.mjs\']:[])');
  patch('const mutatedHeaderFiles=[],mutatedHeaderInputs=[];',[
@@ -76,11 +65,8 @@ export async function load(url,context,next){
   ' if(projected.receipt.scenarioSha256!=='+JSON.stringify(data.scenarioSha)+'||sha(fs.readFileSync(fileURLToPath('+JSON.stringify(data.helper)+'))) !== '+JSON.stringify(data.helperSha)+')throw Error("WIN5_QUARANTINE_INPUT_CHANGED");',
   ' substitutions.push({symbol:"win5-elite-quarantine-directed-fixture",...projected.receipt,adapterSource:'+JSON.stringify(data.helper)+',adapterSourceSha256:'+JSON.stringify(data.helperSha)+',producerBeforeSha256:'+JSON.stringify(sha(original))+',scenario:gpdEliteQuarantineSource});',
   ' fs.writeFileSync(file,projected.text);',
-  ' const busDiscovery=bindWin5BusDiscovery(fs.readFileSync(discoveryFile,"utf8"));',
-  ' if(busDiscovery.receipt){',
-  '  fs.writeFileSync(discoveryFile,busDiscovery.text);',
-  '  substitutions.push({symbol:"gamepadReadStateUnlocked/Win5 BUS discovery parameter",...busDiscovery.receipt});',
-  ' }',
+  // The shared producer already binds the BUS arguments and records their hashes.
+  ' if(busDiscovery.receipt?.publishUi!==false||busDiscovery.receipt.probeSource!=="kGpReadBus"||sha(fs.readFileSync(discoveryFile))!==busDiscovery.receipt.afterSha256)throw Error("WIN5_BUS_DISCOVERY_BINDING_REQUIRED");',
   '}',
   'const mutatedHeaderFiles=[],mutatedHeaderInputs=[];',
  ].join('\n'));

@@ -77,7 +77,7 @@ inline Json describeShortcut(const Json& item,const fs::path& file={},const fs::
         if (primary.empty()) throw std::runtime_error("media-shortcut-lifetime-binding-unconfirmed");
         exe=utf8(primary.native());
     }
-    return {{"executable",exe},{"name",stringField(item,"appname")},{"shortcutAppId",std::to_string(id)},{"lastPlayed",(std::min)(uint64_t(now()/1000),item.value("lastplaytime",uint64_t{0}))*1000}};
+    return {{"executable",exe},{"name",mediaDisplayTitle(stringField(item,"appname"))},{"shortcutAppId",std::to_string(id)},{"lastPlayed",(std::min)(uint64_t(now()/1000),item.value("lastplaytime",uint64_t{0}))*1000}};
 }
 inline Json shortcutIdentity(const fs::path& file,const std::string& gameId,const fs::path& dataRoot={},const std::string& account={},const std::function<void()>& check={}){
     if(check)check();const auto wanted=shortcutAppId(gameId);const auto items=readShortcutItems(file,check);Json found=Json::object();

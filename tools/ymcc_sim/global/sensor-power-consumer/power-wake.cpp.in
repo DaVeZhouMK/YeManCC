@@ -271,6 +271,7 @@ static void fixtureActualInitPower(){
 @@ARM@@
 static void sleepPowerRedeliverCommitted(HWND,unsigned long long=0,uint64_t=0){++independentProjection;}
 [[maybe_unused]] static void redeliverPowerResumeReady(HWND){} // No committed Ready ticket in the sensor-only fixture.
+[[maybe_unused]] static void sgProbeMissingKernelWake(unsigned long long,bool,unsigned long long,bool) noexcept {} // Kernel readback runs in the sleep-game fixture.
 @@OWNER_EVENT_REPLAY@@
 static LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l){
  @@WINDOW_INGRESS@@

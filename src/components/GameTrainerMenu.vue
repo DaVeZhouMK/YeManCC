@@ -32,6 +32,7 @@ const autoPreferenceReady = ref(false);
 let trainerReady = false, autoPreferenceEpoch = 0, stopAutoPreference: (() => void) | undefined;
 const opening = ref(false);
 const ceScanAvailable = ref(false);
+let ceProbeEpoch = -1;
 const launchLabel = computed(() => props.busy ? '取消等待启动' : props.hasGame ? `启动 ${props.gameName} 游戏修改器` : '未识别到游戏');
 let closed = false;
 let anchor: HTMLElement | null = null;
@@ -202,6 +203,37 @@ function closeScanner(): void {
     focusGamepadElement(panel.value?.querySelector<HTMLElement>('[data-trainer-value-scan]') ?? null);
   });
 }
+function readCeAvailability(): void {
+  if (closed || !trainerReady || ceProbeEpoch === autoPreferenceEpoch) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
+  const epoch = autoPreferenceEpoch;
+  ceProbeEpoch = epoch;
+  void isGameValueScanAvailable().then(value => {
+    if (closed || !trainerReady || epoch !== autoPreferenceEpoch || !permit.current()) return;
+    ceScanAvailable.value = value;
+    void nextTick(position);
+  }).catch(() => {}).finally(() => {
+    if (!closed && trainerReady && epoch === autoPreferenceEpoch && !permit.current()) {
+      ceProbeEpoch = -1;
+      readCeAvailability();
+    }
+  });
+}
+function retireTrainerReadiness(): void {
+  ++autoPreferenceEpoch;
+  trainerReady = false;
+  autoPreferenceReady.value = false;
+  ceScanAvailable.value = false;
+}
+function recheckTrainerReadiness(): void {
+  readAutoPreference();
+  readCeAvailability();
+}
+function admitTrainerReadiness(): void {
+  trainerReady = true;
+  recheckTrainerReadiness();
+}
 onMounted(() => {
   anchor = document.querySelector<HTMLElement>('[data-gp-game-control="trainer-menu"]');
   position();
@@ -221,12 +253,7 @@ onMounted(() => {
   window.addEventListener('resize', position);
   window.addEventListener('ui-settings:changed', onAutoPreferenceChanged);
   window.addEventListener('ui-settings:loaded', onAutoPreferenceChanged);
-  stopAutoPreference = subscribeTrainerLifecycle(() => {
-    ++autoPreferenceEpoch;
-    trainerReady = false;
-    autoPreferenceReady.value = false;
-  }, () => { trainerReady = true; readAutoPreference(); }, readAutoPreference);
-  void isGameValueScanAvailable().then(value => { if (!closed) { ceScanAvailable.value = value; void nextTick(position); } }).catch(() => {});
+  stopAutoPreference = subscribeTrainerLifecycle(retireTrainerReadiness, admitTrainerReadiness, recheckTrainerReadiness);
 });
 onBeforeUnmount(() => {
   closed = true;

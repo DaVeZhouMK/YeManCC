@@ -19,6 +19,7 @@ struct ResumeFocusRequest {
     std::optional<std::uint64_t> wakeSleepBoundary;
     std::uint64_t quickMenuPresentation = 0;
     std::shared_ptr<const std::function<bool()>> admission;
+    ULONGLONG wakeKernelCutoff = 0;
 };
 enum class ResumeFocusGate { Ready, Deferred, Invalid, Superseded, StalePower, Exiting, Expired };
 // Only the confirmed thaw handoff may follow a later notice, and only while

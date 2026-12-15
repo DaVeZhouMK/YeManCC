@@ -138,10 +138,31 @@ static void barrier(const char* stage){
 }
 static void traceLog(const char* format,...){if(std::string(format).find("power gate opened")!=std::string::npos){++gateOpenCalls;barrier("gate-open-log");}else barrier("trace-log");}
 static ULONGLONG fixtureDeferredDisplayReadSequence=0;
-static void sgRecordFact(const char* kind,const json& detail){if(std::string_view(kind)=="kernel-power-wake-readback")fixtureDeferredDisplayReadSequence=detail.value("deferredDisplaySuspendSequence",0ULL);if(std::string(kind)=="sleep-game-recovery-attempt")existingBatchAttemptFacts.push_back(detail);if(std::string(kind)=="sleep-game-recovery-progress")existingBatchProgressFacts.push_back(detail);if(workerReplaceMarker&&std::string(kind)=="sleep-game-resume"&&ownedTarget.markerOwned){std::ofstream f{std::filesystem::path(SG_SLEEP_LEASE_DIR)/(std::to_wstring(ownedTarget.pid)+L".txt")};f<<"created="<<ownedTarget.processCreated<<"|state=suspended|generation=11|replacement=true\n";++workerMarkerReplacements;}}
-static ULONGLONG sgNowFileTime(){return 1000;}
+static ULONGLONG fixtureDeferredResumeSequence=0;
+static thread_local void (*fixtureDuringS0Journal)()=nullptr;
+static unsigned fixtureS0Completions=0,fixtureSteamS0Wakes=0,fixtureSteamS4Wakes=0;
+static thread_local json fixtureS4IngressFact;
+static thread_local bool fixtureAdvanceAtKernelParse=false;
+static thread_local bool fixtureKernelParsed=false;
+static void sgRecordFact(const char* kind,const json& detail){
+    if(fixtureDuringS0Journal&&std::string_view(kind)=="kernel-power"&&detail.value("eventId",0)==507)
+        std::exchange(fixtureDuringS0Journal,nullptr)();
+    if(std::string_view(kind)=="kernel-power-107")fixtureS4IngressFact=detail;
+    if(std::string_view(kind)=="kernel-power-wake-readback")fixtureDeferredResumeSequence=detail.value("deferredResumeSequence",0ULL);
+    if(std::string_view(kind)=="kernel-power-wake-readback")fixtureDeferredDisplayReadSequence=detail.value("deferredDisplaySuspendSequence",0ULL);if(std::string(kind)=="sleep-game-recovery-attempt")existingBatchAttemptFacts.push_back(detail);if(std::string(kind)=="sleep-game-recovery-progress")existingBatchProgressFacts.push_back(detail);if(workerReplaceMarker&&std::string(kind)=="sleep-game-resume"&&ownedTarget.markerOwned){std::ofstream f{std::filesystem::path(SG_SLEEP_LEASE_DIR)/(std::to_wstring(ownedTarget.pid)+L".txt")};f<<"created="<<ownedTarget.processCreated<<"|state=suspended|generation=11|replacement=true\n";++workerMarkerReplacements;}}
+static ULONGLONG fixtureKernelNow=1000;
+static ULONGLONG sgNowFileTime(){return fixtureAdvanceAtKernelParse&&fixtureKernelParsed?1015:fixtureKernelNow;}
 static std::string sgFormatFactFileTime(ULONGLONG){return "original-time";}
 #include "currentPowerGeneration.inc"
+static bool fixtureS4IngressMatches(const char* source){
+    return fixtureS4IngressFact.value("eventId",0)==107&&
+        fixtureS4IngressFact.value("targetState",0)==5&&
+        fixtureS4IngressFact.value("callbackGeneration",0ULL)==currentPowerGeneration()&&
+        fixtureS4IngressFact.value("originalFileTime100ns",std::string{})=="400"&&
+        fixtureS4IngressFact.value("consumerEnteredFileTime100ns",std::string{})=="1000"&&
+        fixtureS4IngressFact.value("parsedFileTime100ns",std::string{})=="1015"&&
+        fixtureS4IngressFact.value("consumerSource",std::string{})==source;
+}
 #include "sgPublishSleepEventTime.inc"
 #include "sgRememberKernelSleepEntry.inc"
 static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
@@ -176,7 +197,7 @@ static void sgInitNt(){}
 static bool sgSleepRetryActive(){return g_sgRetryInProgress;}
 static bool focusQueryProcessIdentity(DWORD pid,void*,ULONGLONG* created){barrier("identity-query");if(ownedLeaseMode){HANDLE p=::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);*created=p?ownedBirth(p):0;if(p)::CloseHandle(p);return *created!=0;}*created=456;return pid==123;}
 static void focusSingleResumedGame(const std::vector<DWORD>& pids,ULONGLONG,const ymcc::sleeppower::SharedPowerV1&,
-                                  std::optional<std::uint64_t> = std::nullopt){if(!pids.empty())++focusCalls;}
+                                  std::optional<std::uint64_t> = std::nullopt,ULONGLONG = 0){if(!pids.empty())++focusCalls;}
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1*,uint32_t) noexcept;
 #include "sgAcquireResumeFiles.inc"
 static HANDLE fakeOpenProcess(DWORD access,BOOL inherit,DWORD pid){barrier("process-open");const auto h=ownedLeaseMode?::OpenProcess(access,inherit,pid):reinterpret_cast<HANDLE>(2);if(ownedLeaseMode&&!keepResumeFailure&&transientVetoStage=="open")applyTransientVeto();return h;}
@@ -253,26 +274,39 @@ static bool sgRenderKernelPowerEvent(EVT_HANDLE,std::string& xml){
 static int sgKernelPowerEventId(const std::string&){return incoming.eventId;}
 static int sgKernelPowerEventDataInt(const std::string&,const char*){return incoming.targetState;}
 static int sgKernelPowerReason(const std::string&){return incoming.reason;}
-static ULONGLONG sgKernelPowerEventFileTime(const std::string&){return incoming.originalTime;}
+static ULONGLONG sgKernelPowerEventFileTime(const std::string&){
+    if(fixtureAdvanceAtKernelParse)fixtureKernelParsed=true;
+    return incoming.originalTime;
+}
 namespace ymcc::abnormalsleep {static void publishConfirmedWake(std::atomic<ULONGLONG>& marker,ULONGLONG at){sgPublishSleepEventTime(marker,at);}}
 #include "sleep_residency_evidence.h"
 #include "sleep_kernel_cycle.h"
 #include "sleep_static_wake_schedule.h"
-static void sgSleepTimeoutRecordSystemSuccess(ULONGLONG){}
-static void sgSleepTimeoutRecordKernel(int id,int reason,ULONGLONG at,ULONGLONG generation,bool continuing=false,bool ended=false,
-        ymcc::sleeppower::KernelCycleIdentity identity={}) {
+static constexpr ULONGLONG SG_S0_ENTRY_FAILURE_WINDOW_MS=30000ULL;
+static bool sgSleepTimeoutRecordSystemSuccess(ULONGLONG,ULONGLONG){return false;}
+// Button wake publication is outside the cancellation and retained-delivery assertions.
+static void sgRecordOriginalButtonWake(ULONGLONG,ULONGLONG){}
+static ymcc::sleeppower::KernelEntryAdmission sgSleepTimeoutRecordKernel(int id,int reason,ULONGLONG at,ULONGLONG generation,bool continuing=false,bool ended=false,
+        ymcc::sleeppower::KernelCycleIdentity identity={},bool nativeSuspendBoundary=false,ymcc::sleeppower::AcSplitAccounting acSplit={}) {
 #ifdef YMCC_FIXTURE_QUALIFIED_KERNEL_ENTRY
-    g_sgKernelCycles.record(id,{at<=sgNowFileTime()?at:0,generation,reason,0,continuing,ended,0,identity});
+    ymcc::sleeppower::KernelCycleSample sample{at<=sgNowFileTime()?at:0,generation,reason,0,continuing,ended,0,identity};
+    sample.acSplit=acSplit;
+    return g_sgKernelCycles.record(id,sample,nativeSuspendBoundary);
 #else
-    (void)id;(void)reason;(void)at;(void)generation;(void)continuing;(void)ended;(void)identity;
+    (void)id;(void)reason;(void)at;(void)generation;(void)continuing;(void)ended;(void)identity;(void)nativeSuspendBoundary;(void)acSplit;
+    return ymcc::sleeppower::KernelEntryAdmission::NotOriginalEntry;
 #endif
 }
+static void queueSharedPowerPublication(HWND){} // Read-only projection is covered by resume_sender_join.
 static void sgStaticScanCancel(const char*){}
 static void sgSleepTimeoutObserveCompleted(const json&,ULONGLONG,ULONGLONG,int){}
 static json sgSleepEnvironmentSnapshot(){return json::object();}
 static const char* sgKernelPowerReasonName(int){return "inert-parser-leaf";}
-static void sgAbnormalPostCompleted(const std::string&,ULONGLONG){}
-static void sleepRecoveryAutoRecordKernelWake(unsigned long long,int,int,int,ULONGLONG){}
+static void sgAbnormalPostCompleted(const std::string&,ULONGLONG){++fixtureS0Completions;}
+static void sleepRecoveryAutoRecordKernelWake(unsigned long long,int id,int,int target,ULONGLONG){
+    if(id==507)++fixtureSteamS0Wakes;
+    if(id==107&&target==5)++fixtureSteamS4Wakes;
+}
 static bool failKernelWakePost=false;
 static bool failKernelIntentPost=false;
 static bool queueKernel107=false;
@@ -300,6 +334,7 @@ static std::mutex g_powerResumeReadyMx;
 struct FixtureKernelRevocationPort { void revoke() noexcept {} };
 static FixtureKernelRevocationPort g_recoveryPowerBoundary,g_sharedPowerRevocations;
 #include "ready_lifecycle.inc"
+namespace sleepBatteryHistory { static void completed(const json&, ULONGLONG) noexcept {} }
 #include "sgKernelPowerEventCallback.inc"
 static void sgAbortSleepIntent(const char*,ULONGLONG=0);
 #include "sgRenewCancellationReady.inc"
@@ -321,7 +356,7 @@ static BOOL fixtureProcessIdToSessionId(DWORD pid,DWORD* session){
 #undef ProcessIdToSessionId
 static bool sgWriteFileAtomic(const std::wstring& p,const std::string& s){if(p==L"controlled-trigger")return true;std::ofstream f{std::filesystem::path(p)};f<<s;return static_cast<bool>(f);}
 static bool sleepRecoveryAutoAllows(unsigned long long,unsigned long long){return false;}
-static void postWakeGameRecoveryStatus() noexcept {}
+static void postWakeGameRecoveryStatus(uint64_t,uint64_t,uint64_t,uint64_t) noexcept {}
 static bool nativeMonitorExcluded(const std::wstring&){return true;}
 static std::vector<std::wstring> sgExcludes(){return {};}
 static bool sgNameExcludedBy(const std::wstring&,const std::vector<std::wstring>&){return true;}
@@ -361,6 +396,12 @@ static void sgRefreshSleepTriggerOrigin(){}
 static void sgArmNonUserWakeGuard(const char*){}
 
 static void sgSleepTimeoutObserveSuspend(){}
+#include "sleep_request_fallback.h"
+// No automatic target or internal request at trigger ingress.
+static std::atomic<ymcc::sleeprequest::Mode> g_sgAutomaticSleepTarget{ymcc::sleeprequest::Mode::None};
+static ULONGLONG g_sgIgnoredEarlyWakeFileTime=0;
+static bool sgModernStandbyRepairSupported(){return true;}
+static bool sgInternalSleepRequestMatches506(int,ULONGLONG){return false;}
 #include "sgMarkSleepTrigger.inc"
 static int ownedLeaseChild(const char* readyName,const char* stopName){
  HANDLE ready=OpenEventA(EVENT_MODIFY_STATE,FALSE,readyName);
@@ -576,6 +617,46 @@ int main(int argc,char** argv){try{
 #endif
 #ifdef YMCC_FIXTURE_KERNEL_WAKE_READBACK
         if(selectedStage=="kernel-wake-readback"){
+            if(selectedEvent.starts_with("tie-owner-")){
+                ymcc::sleeppower::WakeFactsOwner facts;
+                const bool differentGeneration=selectedEvent.ends_with("-generation");
+                const bool differentSource=selectedEvent.ends_with("-source");
+                const bool differentBoundary=selectedEvent.ends_with("-boundary");
+                const bool foreign=differentGeneration||differentSource||differentBoundary;
+                const bool expired=selectedEvent.ends_with("-expired");
+                const bool duplicate=selectedEvent.ends_with("-duplicate");
+                std::lock_guard lock(facts.mutex);
+                // A non-button exit owns completion even without a strict wake.
+                const bool initial=facts.kernelLocked(7,7,250,507,foreign?55:1,0,400,500,true);
+                facts.interactiveLocked(7,7,250,7,10,10,410,false);
+                facts.readyLocked(7,7,250);
+                facts.requestedLocked(7,7);
+                if(selectedEvent.ends_with("-new-entry"))facts.entryLocked(7,7,450,500);
+                const auto before=facts.snapshotLocked();
+                const auto now=expired?600000401ULL:500ULL;
+                const bool admitted=facts.kernelLocked(differentGeneration?8:7,differentSource?8:7,
+                    differentBoundary?251:250,107,0,selectedEvent.ends_with("-wrong-target")?4:5,400,now,false);
+                const auto after=facts.snapshotLocked();
+                const auto projected=facts.snapshotForLocked(7,2,250,7);
+                const int expectedStrict=foreign?0:duplicate?107:507;
+                const int expectedCompleted=(duplicate||expired)?107:507;
+                const bool preserved=foreign?!after.kernelWake.eventFileTime:
+                    after.kernelWake.uiWakeRequested&&after.kernelWake.requestGeneration==7&&
+                    !after.kernelWake.awaitedCapture&&after.kernelWake.eventFileTime==400;
+                const bool stable=!duplicate||(!facts.kernelLocked(7,7,250,107,0,5,400,500,false)&&
+                    !facts.kernelLocked(7,7,250,507,1,0,400,500,false)&&facts.snapshotLocked().revision==after.revision);
+                const bool ok=initial==!foreign&&admitted==duplicate&&preserved&&stable&&
+                    (duplicate||expired||before.revision==after.revision)&&
+                    after.kernelWake.eventId==expectedStrict&&projected.kernelWake.eventId==expectedStrict&&
+                    after.completedResume.eventId==expectedCompleted&&projected.completedResume.eventId==expectedCompleted&&
+                    projected.completedResume.eventFileTime==400&&projected.interactiveResume.eventFileTime==410;
+                std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",false},
+                    {"callbackExpected",false},{"safe",ok},{"normal",ok},{"admitted",admitted},
+                    {"strict",after.kernelWake.eventId},{"projectedStrict",projected.kernelWake.eventId},
+                    {"completed",after.completedResume.eventId},{"projectedCompleted",projected.completedResume.eventId},
+                    {"preserved",preserved},{"stable",stable},{"physicalCalls",0}}).dump()<<'\n';
+                return ok?0:2;
+            }
             if(selectedEvent=="query-permutation"){
                 using ymcc::sleeppower::KernelWakeRecord;
                 using ymcc::sleeppower::KernelWakeReadback;
@@ -619,31 +700,63 @@ int main(int argc,char** argv){try{
             if(selectedEvent.starts_with("equal-")){
                 const bool liveS4=selectedEvent=="equal-live-s4";
                 const bool recoveredS4First=selectedEvent=="equal-recovered-s4-first";
+                fixtureAdvanceAtKernelParse=true;
                 const auto live=[](EventInput value){
+                    fixtureKernelParsed=false;
                     incoming=value;
                     sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));
                 };
                 const auto recover=[](EventInput value){
+                    fixtureKernelParsed=false;
                     incoming=value;
                     SgOriginalWakeDelivery original{currentPowerGeneration(),200,0,0,g_sharedPowerSuspendSerial.load(),
                         {400,value.eventId,value.reason,value.targetState,true},fixtureKernelEventData(value)};
                     sgKernelPowerEventCallback(EvtSubscribeActionDeliver,&original,nullptr);
                 };
                 const EventInput s0{507,1,0,400},s4{107,0,5,400};
-                if(liveS4){recover(s0);queueKernel107=true;live(s4);live(s4);}
-                else if(recoveredS4First){recover(s4);live(s0);live(s4);}
-                else {live(s0);recover(s4);live(s4);}
+                auto& facts=ymcc::sleeppower::nativeWakeFacts;
+                const auto gen=currentPowerGeneration();
+                const auto ready=[&]{
+                    facts.interactive(gen,7,10,10,410);
+                    facts.ready(gen);
+                };
+                bool timingMatches=false;
+                if(liveS4){
+                    recover(s0);ready();queueKernel107=true;live(s4);
+                    timingMatches=fixtureS4IngressMatches("live-subscription");
+                    live(s4);
+                }else if(recoveredS4First){
+                    recover(s4);ready();
+                    timingMatches=fixtureS4IngressMatches("original-readback");
+                    live(s0);live(s4);
+                }else{
+                    live(s0);ready();recover(s4);
+                    timingMatches=fixtureS4IngressMatches("original-readback");
+                    live(s4);
+                }
                 const bool superseded=sgKernelEventSupersededByS4(currentPowerGeneration(),400);
                 sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
                 MSG queued{};
                 const bool queuedS4=PeekMessageW(&queued,g_hwnd,WM_SG_S4_WAKE,WM_SG_S4_WAKE,PM_REMOVE)!=FALSE;
                 const bool exactS4=queuedS4&&queued.wParam==currentPowerGeneration()&&queued.lParam==400;
                 const bool duplicateS4=PeekMessageW(&queued,g_hwnd,WM_SG_S4_WAKE,WM_SG_S4_WAKE,PM_REMOVE)!=FALSE;
-                const bool ok=superseded&&kernelWakePosts==(recoveredS4First?0U:1U)&&!duplicateS4&&
+                const auto raw=facts.snapshot();
+                const auto projected=[&]{
+                    std::lock_guard lock(facts.mutex);
+                    return facts.snapshotForLocked(gen,2,250,gen);
+                }();
+                const auto coherent=[&](const auto& snapshot){
+                    return snapshot.kernelWake.eventId==107&&snapshot.kernelWake.eventFileTime==400&&
+                        snapshot.completedResume.eventId==107&&snapshot.completedResume.eventFileTime==400&&
+                        snapshot.interactiveResume.eventFileTime==410&&snapshot.readyCommit.generation==gen;
+                };
+                const bool ok=coherent(raw)&&coherent(projected)&&timingMatches&&superseded&&kernelWakePosts==(recoveredS4First?0U:1U)&&!duplicateS4&&
                     (liveS4?(exactS4&&kernelReplayOrder.empty()):(!queuedS4&&kernelReplayOrder==std::vector<UINT>{WM_SG_S4_WAKE}));
                 std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",queuedS4||kernelWakeReplays>0},
                     {"safe",ok},{"normal",ok},{"supersededByS4",superseded},{"posts",kernelWakePosts},
-                    {"replays",kernelReplayOrder},{"queuedS4",queuedS4},{"duplicateS4",duplicateS4},{"physicalCalls",0}}).dump()<<'\n';
+                    {"completed",raw.completedResume.eventId},{"strict",raw.kernelWake.eventId},
+                    {"projectedCompleted",projected.completedResume.eventId},{"projectedStrict",projected.kernelWake.eventId},
+                    {"replays",kernelReplayOrder},{"queuedS4",queuedS4},{"duplicateS4",duplicateS4},{"s4IngressTimingMatches",timingMatches},{"physicalCalls",0}}).dump()<<'\n';
                 return ok?0:2;
             }
             const bool s4=selectedEvent=="only107",liveFirst=selectedEvent=="live-first",readbackFirst=selectedEvent=="readback-first";

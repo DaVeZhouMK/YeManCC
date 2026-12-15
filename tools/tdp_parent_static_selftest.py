@@ -25,6 +25,7 @@ PRELUDE=r"""
 #include <cwctype>
 #include "json.hpp"
 #include "tdp_static_observation.h"
+#include "sleep_fact_log_record.h"
 #include "steam_log_export.h"
 #include "log_export_evidence.h"
 #include "log_ai_index.h"
@@ -605,8 +606,66 @@ static std::vector<json> readRows(const wchar_t* file=L"tdp.log") {
 static json checks=json::array();static unsigned failures=0;
 static void check(const char* name,bool pass){checks.push_back({{"name",name},{"pass",pass}});if(!pass)++failures;}
 '''+FAILURE_WITNESS_TESTS+r'''
+// Win5 023055: five observed LF-inclusive lengths followed by a synthetic sixth
+// record. Observe file visibility before flush, without killing a process.
+static void checkDetailBlocks(const fspath::path& root) {
+ const unsigned lengths[][5]={{682,1089,697,793,780},{673,1084,690,783,769},
+    {668,1075,687,779,766},{671,1080,689,782,769},{673,1081,691,784,771},{670,1079,689,781,768}};
+ fspath::create_directories(root);
+ unsigned index=0;
+ for(const auto& sizes:lengths){
+    const auto path=root/(std::to_wstring(++index)+L".log");
+    ymcc::logging::BufferedDomainLog log;
+    auto read=[&](){std::ifstream in(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+    std::string expected;
+    auto write=[&](unsigned bytes){
+       const auto row=json({{"pad",std::string(bytes-11,'x')}}).dump();
+       expected+=row+'\n';
+       return row.size()+1==bytes && log.append(path.wstring(),row,100,false,1024*1024,rotateOneLogFile,4096);
+    };
+    bool ok=true;
+    for(unsigned size:sizes)ok=write(size)&&ok;
+    const auto prefix=expected.size();
+    ok=write(800)&&ok;
+    const auto visible=read();
+    log.close();
+    const bool complete=read()==expected;
+    const bool aligned=visible.size()>=prefix && visible.back()=='\n' && expected.starts_with(visible);
+    checks.push_back({{"name","tdp-detail-live-prefix"},{"case",index},{"prefix",prefix},
+        {"visible",visible.size()},{"aligned",aligned},{"completeOnClose",complete},{"pass",ok&&aligned&&complete}});
+    if(!ok||!aligned||!complete)++failures;
+ }
+ const auto path=root/L"bounds.log";
+ ymcc::logging::BufferedDomainLog log;
+ auto put=[&](unsigned bytes,unsigned tick=100,bool urgent=false){
+    return log.append(path.wstring(),std::string(bytes-1,'a'),tick,urgent,1024*1024,rotateOneLogFile,4096);
+ };
+ check("detail-below-limit-stays-pending",put(4095)&&log.pendingRows()==1&&fspath::file_size(path)==0);
+ check("detail-exact-block-with-lf",put(1)&&!log.pendingRows()&&fspath::file_size(path)==4096);
+ check("detail-large-single-row",put(64)&&put(6000)&&!log.pendingRows()&&fspath::file_size(path)==10160);
+ bool batched=true;for(unsigned i=0;i<16;++i)batched=put(10)&&batched;
+ check("detail-sixteen-row-flush",batched&&!log.pendingRows()&&fspath::file_size(path)==10320);
+ check("detail-age-and-urgent-flush",put(10)&&put(10,1100)&&!log.pendingRows()&&put(10,1101,true)&&
+       !log.pendingRows()&&fspath::file_size(path)==10350);
+ log.close();
+ const auto other=root/L"plain.log";
+ for(unsigned i=0;i<6;++i)check("default-unchanged",log.append(other.wstring(),std::string(799,'b'),1200,false,1024*1024,rotateOneLogFile));
+ check("default-still-uses-original-batch",log.pendingRows()==6);
+ log.close();
+}
 int wmain(int argc,wchar_t** argv) {
  if(argc!=2)return 2;g_testRoot=argv[1];
+ // Optional stdin replay of resident rows. Only exercise the pure compacting leaf.
+ if(g_testRoot==L"--schedule-preparation-stdin"){
+    for(std::string line;std::getline(std::cin,line);){
+        auto row=json::parse(line);
+        const auto event=row.at("event").get<std::string>();
+        ymcc::tdpdiag::compactSchedulePreparation(event.c_str(),row);
+        std::cout<<row.dump()<<'\n';
+    }
+    return 0;
+ }
+ checkDetailBlocks(fspath::path(g_testRoot)/L"detail-blocks");
  for(int i=0;i<64;++i)appendTdpObservation("tdp.completed",{{"source","autofloat"}});
  check("detail-off-normal-success-retains-two-summaries",readRows().size()==2&&timestampCalls==2);
 '''+cases+r'''
@@ -635,6 +694,18 @@ int wmain(int argc,wchar_t** argv) {
  const auto first=readRows();
  check("normal failure yields one resident receipt and one summary",first.size()==base.size()+2&&
      first[base.size()]["failureWitness"]=="first-observation"&&first.back()["firstRetainedObservation"]==1);
+ const auto& birth=ymcc::sleepfactlog::writerCreation100nsJson();
+ const auto currentWriter=[&](const json& row){
+    return row.at("pid")==GetCurrentProcessId() && row.at("writerProcessCreation100ns")==birth;
+ };
+ check("resident rows and both summary types carry the same cached Native birth",
+    birth.is_string() && !first.empty() && std::all_of(first.begin(),first.end(),currentWriter));
+ check("enabled detail has the actual Native writer",!detail.empty() && std::all_of(detail.begin(),detail.end(),currentWriter));
+ appendTdpObservation("tdp.completed",{{"source","schedule"},{"pid",1},{"writerProcessCreation100ns","1"},
+    {"operationId","tdp:1:71"},{"effectiveW",32},{"hardwareCommandReturned",true},{"readbackMatched","not-observed"}});
+ const auto scheduled=readRows();
+ check("schedule payload cannot supply the writer or turn a missing readback into success",
+    scheduled.size()==first.size()+1 && currentWriter(scheduled.back()) && scheduled.back().at("readbackMatched")=="not-observed");
  checkFailureWitnessReoffer();
  for(auto& stream:g_tdpObservationStreams)stream.close();
  g_testRoot=(fspath::path(argv[1])/L"oem-acceptance").wstring();
@@ -677,6 +748,81 @@ int wmain(int argc,wchar_t** argv) {
     operations(readRows(L"tdp-detail.log"))==std::vector<std::string>{"tdp:1:8","tdp:1:9"}&&
     operations(readRows())==std::vector<std::string>{"tdp:1:3","tdp:1:4","tdp:1:5","tdp:1:6","tdp:1:7","tdp:1:10","tdp:1:11","tdp:1:12"}&&
     g_tdpObservationFailures==beforeOem);
+ for(auto& stream:g_tdpObservationStreams)stream.close();
+ g_testRoot=(fspath::path(argv[1])/L"no-probe").wstring();
+ const json noProbe={{"source","autofloat"},{"processStarted",false},
+    {"hardwareCommandReturned","not-observed"},{"readbackMatched","not-observed"}};
+ for(const auto* event:{"tdp.lifecycle","tdp.request","tdp.target-resolved","tdp.route-selected","tdp.helper-result","tdp.completed"})
+    appendTdpObservation(event,noProbe);
+ const auto compact=readRows(L"tdp-detail.log");
+ check("six routine detail receipts carry only the reversible no-probe marker",compact.size()==6 &&
+    std::all_of(compact.begin(),compact.end(),[&](const auto& row){
+        return currentWriter(row) && row.value("noProbeV1",0)==1 && !row.contains("processStarted") &&
+            !row.contains("hardwareCommandReturned") && !row.contains("readbackMatched");
+    }));
+ for(const auto& change:json::array({json{{"readbackMatched",true}},json{{"readbackMatched",false}},
+    json{{"processStarted",0}},json{{"processStarted",true}},json{{"hardwareCommandReturned",true}},
+    json{{"hardwareCommandReturned",nullptr}},json{{"noProbeV1",2}}})){
+    auto row=noProbe;row.update(change);
+    const auto original=row;
+    ymcc::tdpdiag::compactFloatingNoProbe("tdp.completed",row);
+    check("inline outcomes, non-booleans and marker collisions stay exact",row==original);
+ }
+ auto failed=noProbe;failed["error"]="failed";appendTdpObservation("tdp.failed",failed);
+ auto ordinary=noProbe;ordinary["source"]="schedule";appendTdpObservation("tdp.completed",ordinary);
+ const auto retained=readRows();
+ check("resident failures and schedule observations stay explicit",retained.size()==2 &&
+    std::all_of(retained.begin(),retained.end(),[](const auto& row){
+        return !row.contains("noProbeV1") && row.at("readbackMatched")=="not-observed" &&
+            row.at("hardwareCommandReturned")=="not-observed" && row.at("processStarted")==false &&
+            !row.contains("schedulePrepV1");
+    }));
+ g_domainLogEnabled[1]=false;
+ ordinary["apply"]=true;
+ ordinary["requestedW"]=32;
+ ordinary["configSaved"]=false;
+ appendTdpObservation("tdp.request",ordinary);
+ ordinary["policy"]="existing-target-in-device-range";
+ ordinary["rangeLimited"]=false;
+ appendTdpObservation("tdp.target-resolved",ordinary);
+ appendTdpObservation("tdp.route-selected",ordinary);
+ for(const auto* step:{"config-saved","power-write-gate"}){
+    ordinary["lifecycleStep"]=step;
+    ordinary["configSaved"]=true;
+    appendTdpObservation("tdp.lifecycle",ordinary);
+ }
+ const auto prepared=readRows();
+ check("ordinary preparation compacts only known defaults and retains identity, watts and save result",
+    prepared.size()==7 && prepared.at(2).at("configSaved")==false && prepared.back().at("configSaved")==true &&
+    std::all_of(prepared.begin()+2,prepared.end(),[&](const auto& row){
+        return currentWriter(row) && row.value("schedulePrepV1",0)==1 && row.at("requestedW")==32 &&
+            !row.contains("policy") && !row.contains("hardwareCommandReturned") &&
+            !row.contains("processStarted") && !row.contains("readbackMatched");
+    }));
+ for(const auto* event:{"tdp.failed","tdp.completed","tdp.helper-result","tdp.skipped","tdp.request"}){
+    auto copy=ordinary;
+    ymcc::tdpdiag::compactSchedulePreparation(event,copy);
+    check("non-preparation or request with existing policy is not compacted",copy==ordinary);
+ }
+ for(const auto& change:json::array({json{{"error","backoff"}},json{{"stale",true}},json{{"ignored",true}},
+    json{{"apply",1}},json{{"source","resume"}},json{{"rangeLimited",true}},json{{"policy","other"}},
+    json{{"processStarted",0}},json{{"hardwareCommandReturned",true}},json{{"readbackMatched",false}},
+    json{{"readbackMatched",true}},json{{"lifecycleStep","other"}},json{{"schedulePrepV1",2}}})){
+    auto row=ordinary;row.update(change);const auto original=row;
+    ymcc::tdpdiag::compactSchedulePreparation("tdp.lifecycle",row);
+    check("conflicts, actual results and unknown states stay explicit",row==original);
+ }
+ for(auto& stream:g_tdpObservationStreams)stream.close();
+ g_testRoot=(fspath::path(argv[1])/L"writer-block-probe").wstring();
+ g_domainLogEnabled[1]=true;
+ for(int i=0;i<10;++i)appendTdpObservation("tdp.lifecycle",{{"source","autofloat"},{"reason",std::string(720,'a')}},true);
+ const auto probe=fspath::path(yemancc_data_dir())/L"tdp-detail.log";
+ std::ifstream before(probe,std::ios::binary);
+ const std::string visible(std::istreambuf_iterator<char>(before),{});
+ check("actual-detail-writer-batches-whole-lines",!visible.empty()&&visible.back()=='\n'&&g_tdpObservationStreams[1].pendingRows()>0);
+ before.close();
+ check("actual-detail-writer-all-rows-retained",readRows(L"tdp-detail.log").size()==10);
+ g_tdpObservationStreams[1].close();
  std::cout<<json({{"checks",checks},{"failures",failures}}).dump(2)<<'\n';return failures?1:0;
 }
 '''

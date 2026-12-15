@@ -3,7 +3,22 @@
 // Shared Windows evidence owner. These observations never admit power actions.
 static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;
 static bool sgKnownIdleDisplayExit(ULONGLONG at) noexcept {
-    return g_sgKernelCycles.knownIdleDisplayExit(at);
+    // Only the next accepted button intent can bridge the observation epoch.
+    // A bare generation change does not transfer the old negative receipt.
+    const auto generation=currentPowerGeneration();
+    const auto button=g_sgLatestUserSleepEntryFileTime.load(std::memory_order_acquire);
+    return g_sgKernelCycles.knownIdleDisplayExit(at,generation,button)&&generation==currentPowerGeneration();
+}
+static bool sgNonUserWakeAccountingDenied(ULONGLONG at) noexcept {
+    if(!at)return false;
+    const auto generation=currentPowerGeneration();
+    const auto noSleepUs=g_sgKernelCycles.finalNoSleepDuration(at,generation);
+    if(!noSleepUs)return false;
+    std::uint64_t actualSuspendAt=0;
+    const auto boundary=g_sleepPowerDispatch.latestSleepBoundary(&actualSuspendAt);
+    return generation!=currentPowerGeneration()||
+        boundary.sequence!=g_sleepPowerDispatch.observedSleepBoundarySequence()||
+        !ymcc::sleeppower::s0WakeAccountingAllowsPublication(at,noSleepUs,actualSuspendAt);
 }
 static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG origin,ULONGLONG classifiedAt) noexcept {
     return g_sgKernelCycles.unclassifiedExitSupersedes(origin,classifiedAt,currentPowerGeneration());
@@ -61,7 +76,11 @@ static ymcc::sleeppower::KernelCycleSample sgKernelSleepExit(const json& evidenc
         const auto slept=sleep.get<ULONGLONG>(),span=total.get<ULONGLONG>();
         if(!slept||span<slept)return {};
         // A continuing phase can prove entry without authorizing interactive recovery.
-        return {at,generation,reason,span,inProgress!=values.end()&&inProgress->get<bool>(),false,slept};
+        const bool continuing=inProgress!=values.end()&&inProgress->get<bool>();
+        ymcc::sleeppower::KernelCycleSample sample{at,generation,reason,span,continuing,
+            inProgress!=values.end()&&!continuing,slept};
+        if(reason==7||reason==8)sample.identity=sgKernelExitIdentity(evidence);
+        return sample;
     }catch(...){return {};}
 }
 template<class Current,class Visit>
@@ -154,6 +173,7 @@ static SgOriginalKernelWakeReadback sgReadOriginalKernelWake(ULONGLONG entry,ULO
 struct SgOriginalKernelCycleReadback {
     ymcc::sleeppower::OriginalKernelCycle fact;
     DWORD error=ERROR_SUCCESS;
+    ymcc::sleeppower::ReverseKernelCycle history;
 };
 template<class OwnerCurrent>
 static SgOriginalKernelCycleReadback sgReadOriginalKernelCycle(const ymcc::sleeppower::SharedPowerV1& power,
@@ -163,41 +183,22 @@ static SgOriginalKernelCycleReadback sgReadOriginalKernelCycle(const ymcc::sleep
     SgOriginalKernelCycleReadback out;
     const auto current=[&]{return ownerCurrent()&&!g_exitRequested.load(std::memory_order_acquire)&&
         powerObservationCurrent(&readSharedSystemPower,power)&&ownerCurrent();};
-    ReverseKernelCycle evidence;
-    KernelCycleSample latestEntry;
-    ULONGLONG latestClassicWake=0;
-    KernelCycleResult classicResult=KernelCycleResult::ClassicResumeUnclassified;
     out.error=sgVisitOriginalKernelCycle(current,[&](const std::string& xml,ULONGLONG at,int id,int reason){
         if(id==107){
-            if(at>=latestClassicWake){
-                using ymcc::sleep_residency::ClassicResume107;
-                const auto mode=ymcc::sleep_residency::reportedClassicResume107(xml);
-                const auto result=mode==ClassicResume107::S3 ? KernelCycleResult::S3Resume :
-                    mode==ClassicResume107::S4 ? KernelCycleResult::S4Resume : KernelCycleResult::ClassicResumeUnclassified;
-                // Tied records of different types are not a mode witness.
-                classicResult=at==latestClassicWake&&result!=classicResult ? KernelCycleResult::ClassicResumeUnclassified : result;
-                latestClassicWake=at;
-            }
+            using ymcc::sleep_residency::ClassicResume107;
+            const auto mode=ymcc::sleep_residency::reportedClassicResume107(xml);
+            out.history.classic(at,mode==ClassicResume107::S3 ? KernelCycleResult::S3Resume :
+                mode==ClassicResume107::S4 ? KernelCycleResult::S4Resume : KernelCycleResult::ClassicResumeUnclassified);
             return true;
         }
         if(id==507){
             auto exit=sgKernelSleepExit(ymcc::sleep_residency::makeEvidence(xml),at,power.generation,reason);
-            evidence.exit(exit.sessionUs ? exit : KernelCycleSample{at,power.generation,reason});
+            out.history.exit(exit.sessionUs ? exit : KernelCycleSample{at,power.generation,reason});
             return true;
         }
-        // Record order need not match event time. A newer or tied non-button
-        // entry must not let an older button entry authorize the timeout.
-        if(at>latestEntry.at||(at==latestEntry.at&&reason!=1))
-            latestEntry={at,power.generation,reason};
+        out.history.entry({at,power.generation,reason,0,false,false,0,sgKernelEntryIdentity(xml)});
         return true;
     });
-    if(!out.error){
-        out.fact=evidence.original(latestEntry,observed,closed,SG_S0_ENTRY_FAILURE_WINDOW_MS);
-        // The original conservative veto is unchanged. A classic boundary
-        // isn't S0 success and must not hide an original manual exit.
-        if(out.fact.entry&&latestClassicWake>=out.fact.entry&&
-           (out.fact.result==KernelCycleResult::Unknown||out.fact.result==KernelCycleResult::UnclassifiedExit))
-            out.fact.result=classicResult;
-    }
+    if(!out.error)out.fact=out.history.original(observed,closed,SG_S0_ENTRY_FAILURE_WINDOW_MS);
     return out;
 }

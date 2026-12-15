@@ -1,7 +1,7 @@
 // Measurement freshness, separate from transport/HWND leases. Pure consumption.
 import type { HudData, HudScalarId } from './monitorHudModel';
 import { hudFpsDisplayFresh } from './monitorFrameTime';
-import { monitorFpsLimitFresh } from './monitorSnapshotSignals';
+import { monitorFpsLimitFresh, monitorHardwareFresh } from './monitorSnapshotSignals';
 export const HUD_FRESH_FAMILIES = ['hardware','cpuUsage','fps','fps1','cores','batteryStatus','batteryPower','batteryTime','fpsLimit','fan','fileSystem','gpu','frametime'] as const;
 export type HudFreshFamily = typeof HUD_FRESH_FAMILIES[number];
 export type HudFreshUntil = Partial<Record<HudFreshFamily, number>>;
@@ -24,33 +24,34 @@ export function ageHudData(data: HudData, now: number): HudData {
   // Most admitted frames are already fresh or already cleared. Copy only on
   // the first actual field change; never mutate the publisher's values.
   let values = data.values;
-  const clear = (keys: HudScalarId[]) => { for (const key of keys) if (values[key] !== null) {
+  const clear = (key: HudScalarId) => { if (values[key] !== null) {
     if (values === data.values) values = { ...data.values };
     values[key] = null;
   } };
-  if (!alive('hardware')) clear(hardware);
-  if (!(Object.prototype.hasOwnProperty.call(data.freshUntil, 'cpuUsage') ? alive('cpuUsage') : alive('hardware'))) clear(['cpuUsage']);
-  if (!alive('fps')) clear(['fps','fps1','frametime']);
-  if (data.freshUntil.fps1 !== undefined && !alive('fps1')) clear(['fps1']);
-  const frameAlive = alive('fps') && (data.freshUntil.frametime === undefined || alive('frametime'));
-  if (!frameAlive) clear(['frametime']);
-  if (Object.prototype.hasOwnProperty.call(data.freshUntil, 'gpu') ? !alive('gpu') : !alive('fps')) clear(['gpuUsage']);
-  if (!alive('fpsLimit')) clear(['fpsLimit']);
-  if (!alive('fan')) clear(['fanSpeed']);
-  if (!alive('fileSystem')) clear(['diskRead','diskWrite']);
-  if (!alive('batteryStatus')) clear(['batteryPercent']);
+  const hardwareAlive = alive('hardware'), fpsAlive = alive('fps'), coresAlive = alive('cores');
+  if (!hardwareAlive) for (const key of hardware) clear(key);
+  if (!(Object.prototype.hasOwnProperty.call(data.freshUntil, 'cpuUsage') ? alive('cpuUsage') : hardwareAlive)) clear('cpuUsage');
+  if (!fpsAlive) clear('fps');
+  if (!fpsAlive || (data.freshUntil.fps1 !== undefined && !alive('fps1'))) clear('fps1');
+  const frameAlive = fpsAlive && (data.freshUntil.frametime === undefined || alive('frametime'));
+  if (!frameAlive) clear('frametime');
+  if (Object.prototype.hasOwnProperty.call(data.freshUntil, 'gpu') ? !alive('gpu') : !fpsAlive) clear('gpuUsage');
+  if (!alive('fpsLimit')) clear('fpsLimit');
+  if (!alive('fan')) clear('fanSpeed');
+  if (!alive('fileSystem')) { clear('diskRead'); clear('diskWrite'); }
+  if (!alive('batteryStatus')) clear('batteryPercent');
   const powerAlive = alive('batteryPower');
   const watts = values.batteryPower, minutes = values.batteryTime;
   const timeAlive = powerAlive && alive('batteryTime') && typeof watts === 'number' && Number.isFinite(watts) && watts < -.05
     && typeof minutes === 'number' && Number.isFinite(minutes) && minutes >= 0 && minutes <= 10080;
-  if (!powerAlive) clear(['batteryPower']);
-  if (!timeAlive) clear(['batteryTime']);
-  const stale = data.stale || !HUD_FRESH_FAMILIES.some(alive);
+  if (!powerAlive) clear('batteryPower');
+  if (!timeAlive) clear('batteryTime');
+  const stale = data.stale || !(hardwareAlive || fpsAlive || coresAlive || powerAlive || HUD_FRESH_FAMILIES.some(alive));
   const batteryPowerEstimated = powerAlive && data.batteryPowerEstimated === true;
   const batteryTimeEstimated = timeAlive && data.batteryTimeEstimated === true;
-  const coreUsage = alive('cores') || data.coreUsage?.length === 0 ? data.coreUsage : [];
-  const coreLabels = alive('cores') || data.coreLabels?.length === 0 ? data.coreLabels : [];
-  const coreClocks = alive('hardware') || data.coreClocks?.length === 0 ? data.coreClocks : [];
+  const coreUsage = coresAlive || data.coreUsage?.length === 0 ? data.coreUsage : [];
+  const coreLabels = coresAlive || data.coreLabels?.length === 0 ? data.coreLabels : [];
+  const coreClocks = hardwareAlive || data.coreClocks?.length === 0 ? data.coreClocks : [];
   const frameTimes = frameAlive || data.frameTimes?.length === 0 ? data.frameTimes : [];
   if (values === data.values && stale === data.stale && batteryPowerEstimated === data.batteryPowerEstimated &&
     batteryTimeEstimated === data.batteryTimeEstimated && coreUsage === data.coreUsage && coreLabels === data.coreLabels &&
@@ -110,7 +111,7 @@ function computeMonitorSnapshotHasFreshData(view: import('./monitorData').Monito
   if (!view) return false;
   const fresh = (ts: unknown) => typeof ts === 'number' && Number.isFinite(ts) && ts > 0 && ts <= now && now - ts < 6000;
   const top = view.top;
-  if ((!view.hwDown && !top?.hwDown && fresh(top?.ts)) || hudFpsDisplayFresh(view.fps, now, view.hwDown)) return true;
+  if (monitorHardwareFresh(top, now, view.hwDown) || hudFpsDisplayFresh(view.fps, now, view.hwDown)) return true;
   if (top?.cpuUsageValid === true && typeof top.cpuUsage === 'number' && Number.isFinite(top.cpuUsage) && top.cpuUsage >= 0 && top.cpuUsage <= 100 && fresh(top.cpuUsageTs)) return true;
   if (fresh(top?.coreUsageTs) && Array.isArray(top?.coreUsage)) {
     for (let i=0; i<Math.min(16,top.coreUsage.length); ++i) if (typeof top.coreUsage[i] === 'number' && Number.isFinite(top.coreUsage[i]) && top.coreUsage[i]! >= 0 && top.coreUsage[i]! <= 100) return true;

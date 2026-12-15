@@ -65,17 +65,30 @@ async function reset(){await page.goto('http://127.0.0.1:13139/library/');await 
   result.steamPlan={...plan,mode:'steam-library-add-commit-all-accounts',allSteamAccounts:true,accountResults:[plan]};
   result.steamPlanSource='verified-steam-add-completion';return result;
  };
- const base=invoke;window.reverseIO={calls:[],finishPick:null};invoke=async(command,args={},timeoutMs=0)=>{
+ const base=invokeWithActionPower;
+ // Keep legacy probe hooks on the bound media path; model the Native search receipt at the transport boundary.
+ const searchPower='fixture-search-power';
+ const boundMediaCommands=new Set(['mediaCreate','mediaEdit','mediaImport','mediaSearchConsoleVideos','mediaSearchVideos','mediaSelectVideo','mediaState']);
+ const dispatch=async(power,command,args,timeoutMs)=>{
+  if(command==='checkArtworkSearchPower'){
+   if(power!==searchPower)throw Error('media-power-superseded');
+   return {artworkSearchPower:power};
+  }
+  const result=await base(power,command,args,timeoutMs);
+  return command==='mediaSearchVideos'?{...result,artworkSearchPower:searchPower}:result;
+ };
+ invokeWithActionPower=(power,command,args,timeoutMs)=>boundMediaCommands.has(command)?invoke(command,args,timeoutMs,power):dispatch(power,command,args,timeoutMs);
+ window.reverseIO={calls:[],finishPick:null};invoke=async(command,args={},timeoutMs=0,power=workspaceActionPower)=>{
 
   reverseIO.calls.push({command,args:structuredClone(args)});
 
-  if(command==='pickVideo'||command==='pickArtwork')return new Promise((resolve,reject)=>{reverseIO.finishPick=resolve;reverseIO.failPick=reject;});
+  if(command==='pickVideo'||command==='pickArtwork')return new Promise((resolve,reject)=>{reverseIO.finishPick=result=>resolve({pickerPower:'fixture-picker-power',...result});reverseIO.failPick=reject;});
 
   if(command==='mediaEdit'){const entry=__LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries[args.key];if(entry&&args.bindingRevision!==entry.bindingRevision)throw Error('media-conflict');}
 
   if(command==='mediaImport'){const entry=__LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries[args.key];if(!entry)throw Error('missing-target');if(args.bindingRevision!==entry.bindingRevision)throw Error('media-conflict');const slot=args.slot;if(!['static','dynamic'].includes(slot))throw Error('invalid-import-slot');entry.bindingRevision++;const asset={...entry.assets?.[slot],id:'imported-'+entry.bindingRevision,revision:String(entry.bindingRevision),kind:slot==='dynamic'?'video':'image'};entry.assets={...entry.assets,[slot]:asset};entry.manualSlots={...entry.manualSlots,[slot]:true};entry.deletedSlots={...entry.deletedSlots,[slot]:false};entry[slot+'Ready']=true;entry[slot+'PreviewUrl']=(slot==='dynamic'?'/sample.mp4':'/wallpaper.jpg')+'?imported='+entry.bindingRevision;entry.asset=entry.assets[entry.wallpaperMode];entry.previewUrl=entry[entry.wallpaperMode+'PreviewUrl'];return structuredClone(entry);}
 
-  return base(command,args,timeoutMs);
+  return dispatch(power,command,args,timeoutMs);
 
  };
 
@@ -531,16 +544,35 @@ try{
   // The media-change snapshot may arrive before the selection IPC receipt.
   // It advances the target revision while the editor still previews its old ID.
   await reset();await beginDraftVideoProbe();
-  await page.evaluate(async()=>{const actual=invoke;invoke=async(command,args={},timeout=0)=>{const result=await actual(command,args,timeout);if(command==='mediaSelectVideo'){const next=structuredClone(snapshot);next.gameMedia.entries[result.key]=structuredClone(result);applyLibrarySnapshot(next);}return result;};await searchSharedWallpaperVideos(captureSharedWallpaperWrite());document.querySelector('[data-video-candidate]').click();});
+  await page.evaluate(async()=>{const actual=invoke;invoke=async(command,args={},timeout=0)=>{const result=await actual(command,args,timeout);if(command==='mediaSelectVideo'){const next=structuredClone(snapshot);next.gameMedia.entries[result.key]=structuredClone(result);applyLibrarySnapshot(next);}return result;};await searchSharedWallpaperVideos(captureSharedWallpaperWrite());});
+  await page.locator('[data-video-candidate]').first().waitFor();
+  await page.evaluate(()=>document.querySelector('[data-video-candidate]').click());
   await page.waitForFunction(()=>!sharedWallpaperBusy);
   check(await page.evaluate(()=>selectedActionGame.gameMedia?.appId===620&&selectedActionGame.gameMedia.selectedVideo?.id==='0'&&document.getElementById('artwork-search-modal').classList.contains('hidden')&&draftVideoProbe.calls.filter(c=>c.command==='mediaSelectVideo').length===1),'an accepted draft selection snapshot stranded the previous-ID preview');
  });
- await run('draft wallpaper rejects empty and invalid IDs without falling back to saved media',async()=>{
-  const rows=[];for(const id of ['', '0','abc','2147483648']){
+ await run('draft wallpaper rejects invalid IDs without falling back to saved media',async()=>{
+  const rows=[];for(const id of ['0','abc','2147483648']){
    if(rows.length)await reset();await beginDraftVideoProbe(id);
    const row=await page.evaluate(async()=>{await searchSharedWallpaperVideos(captureSharedWallpaperWrite());return {calls:draftVideoProbe.calls,gallery:!document.getElementById('artwork-search-modal').classList.contains('hidden'),focus:document.activeElement.id};});rows.push({id,...row});
    check(!row.calls.some(c=>['mediaSearchVideos','mediaCreate','mediaSelectVideo','saveEditor','identifyOne'].includes(c.command))&&!row.gallery&&row.focus==='identity-steam-id','invalid draft ID searched the persisted ID or saved the game');
   }progressMetrics.push({case:'draft-video-invalid',rows});
+ });
+ await run('draft wallpaper clearing an AppID searches the local EXE without borrowing the saved Steam video',async()=>{
+  await beginDraftVideoProbe('');
+  const row=await page.evaluate(async()=>{
+   const actual=invoke;
+   invoke=async(command,args,...rest)=>{
+    if(command!=='mediaSearchConsoleVideos')return actual(command,args,...rest);
+    draftVideoProbe.calls.push({command,args:structuredClone(args)});
+    return {appId:0,artworkSearchPower:'fixture-search-power',candidates:[]};
+   };
+   await searchSharedWallpaperVideos(captureSharedWallpaperWrite());
+   return {calls:draftVideoProbe.calls,executable:selectedActionGame.primaryExecutable};
+  });
+  check(row.calls.filter(c=>c.command==='mediaSearchConsoleVideos').length===1&&
+   normalizedForTest(row.calls.find(c=>c.command==='mediaSearchConsoleVideos')?.args.executable)===normalizedForTest(row.executable)&&
+   !row.calls.some(c=>['mediaSearchVideos','mediaCreate','mediaSelectVideo','saveEditor'].includes(c.command)),
+   'clearing the AppID borrowed the previous Steam identity or saved a new one');
  });
  await run('draft wallpaper late results and old candidates cannot select after the draft ID changes',async()=>{
   await beginDraftVideoProbe();await page.evaluate(()=>{const actual=invoke;invoke=async(command,args={},timeout=0)=>{if(command==='mediaSearchVideos'&&!draftVideoProbe.held){draftVideoProbe.held=true;return new Promise(resolve=>draftVideoProbe.reply=async()=>resolve(await actual(command,args,timeout)));}return actual(command,args,timeout);};draftVideoProbe.task=searchSharedWallpaperVideos(captureSharedWallpaperWrite());});
@@ -1318,8 +1350,9 @@ try{
     if(command==='mediaState')p.states++;
     return actual(command,args,timeout);
    };
-   await searchSharedWallpaperVideos(owner);const card=document.querySelector('[data-video-candidate]');if(!card)throw Error('owned video candidate missing');
+   await searchSharedWallpaperVideos(owner);
   });
+  await page.locator('[data-video-candidate]').first().waitFor();
   await page.evaluate(()=>document.querySelector('[data-video-candidate]').click());
   if(waitForSelection)await page.waitForFunction(()=>manualVideoReceiptProbe.selects.length===1&&sharedWallpaperBusy);
  }
@@ -1651,6 +1684,44 @@ try{
  await run('background video import defers removal of superseded error until normal focus',async()=>{
   await beginFailedVideoFeedbackProbe();await page.evaluate(()=>{const p=videoFeedbackProbe,panel=document.getElementById('shared-wallpaper-download-status');p.beforeText=panel.textContent;p.mutations=0;p.observer=new MutationObserver(records=>p.mutations+=records.length);p.observer.observe(panel,{attributes:true,childList:true,subtree:true,characterData:true});document.hasFocus=()=>false;window.dispatchEvent(new Event('blur'));p.mutations=0;p.observer.takeRecords();});const ok=await importFeedbackVideo();const hidden=await page.evaluate(()=>{const p=videoFeedbackProbe;p.mutations+=p.observer.takeRecords().length;p.observer.disconnect();return {mutations:p.mutations,pending:editorArtworkRenderPending,kept:document.getElementById('shared-wallpaper-download-status').textContent===p.beforeText};});await page.evaluate(()=>{document.hasFocus=()=>true;window.dispatchEvent(new Event('focus'));});const r=await videoFeedbackPanel();progressMetrics.push({case:'feedback-background-import',hidden,r,ok});
   check(ok&&hidden.mutations===0&&hidden.pending&&hidden.kept&&!r.visible&&r.imports===1&&r.selects===1,'background replacement painted its feedback or failed to retire the error on focus');
+ });
+ await run('feedback distinguishes a selected video storage failure from unavailable Steam facts',async()=>{
+  const rows=await page.evaluate(()=>{
+   const key='steam-3259780',entry={key,bindingRevision:6,refreshRequested:true,refreshSlot:'dynamic',error:'media-cache-budget-full',selectedVideo:{selectionToken:'fixture-choice'},assets:{dynamic:{id:'previous-video'}}};
+   const request={phase:'queued',revision:6,selectionToken:'fixture-choice',assetId:'previous-video'};
+   const item={state:'pending',requestBindingRevision:6,lastError:'media-steam-facts-unavailable',retryAt:Date.now()+60000};
+   const withItem=(row,state={})=>sharedWallpaperDownloadFeedback(entry,{manualItems:{[key]:row},...state},request);
+   const owned={manualUntil:Date.now()+60000,manualTargets:[key],manualSelectedCacheOverride:true,pauseReason:'media-cache-budget-full',active:{[key]:{requestBindingRevision:6,phase:'downloading',bytes:1,totalBytes:4}}};
+   return {
+    quotaAllowed:withItem({...item,state:'running',lastError:''},owned),
+    quotaDiskBlocked:withItem({...item,state:'running',lastError:''},{...owned,resourcePauseReason:'media-disk-space-low'}),
+    retry:withItem(item,{resourcePauseReason:'media-cache-budget-full'}),
+    paused:withItem(item,{resourcePauseReason:'on-battery'}),
+    storage:withItem({...item,lastError:'media-disk-space-low'}),
+    legacy:sharedWallpaperDownloadFeedback(entry,{},request),
+    stopped:withItem({...item,state:'unavailable',stopReason:'media-steam-facts-unavailable'}),
+    stale:withItem({...item,requestBindingRevision:5}),
+    ahead:withItem({...item,requestBindingRevision:7},{resourcePauseReason:'media-cache-budget-full'}),
+    withoutChoice:sharedWallpaperDownloadFeedback({...entry,selectedVideo:undefined},{resourcePauseReason:'media-cache-budget-full'}),
+    unknown:withItem(item,{pauseReason:'media-cache-budget-unknown'}),
+    diskPause:withItem(item,{pauseReason:'media-disk-space-low'})
+   };
+  });
+  progressMetrics.push({case:'feedback-selected-video-failure-reasons',rows});
+  check(rows.quotaAllowed.status==='downloading'&&rows.quotaAllowed.text.includes('25%'),'scoped quota exception shows the owned transfer');
+  check(rows.quotaDiskBlocked.status==='waiting'&&rows.quotaDiskBlocked.text.includes('磁盘余量不足'),'scoped quota exception never hides the disk guard');
+  check(rows.retry.status==='retrying'&&rows.retry.text.includes('Steam 游戏资料暂不可用')&&rows.retry.canSearch,'automatic cache pause hid the current selected video failure');
+  check(rows.paused.status==='waiting'&&rows.paused.text.includes('接通电源'),'selected video masked a real power pause');
+  check(rows.storage.status==='retrying'&&rows.storage.text.includes('磁盘余量不足'),'disk reserve failure did not explain the retry');
+  check(rows.legacy.status==='error'&&rows.legacy.text.includes('自动壁纸缓存已满')&&rows.legacy.canSearch,'legacy cache limit lost its actionable error');
+  check(rows.stopped.status==='error'&&rows.stopped.text.includes('Steam 游戏资料暂不可用')&&rows.stopped.canSearch,'terminal failure exposed only an internal code');
+  check(rows.stale.status==='error'&&!rows.stale.text.includes('Steam 游戏资料'),'older retry overrode the current selection');
+  check(rows.ahead.status==='waiting'&&rows.ahead.text.includes('缓存已满'),'another revision borrowed the selected retry exception');
+  check(rows.withoutChoice.status==='waiting'&&rows.withoutChoice.text.includes('缓存已满'),'automatic cache pause was removed for automatic work');
+  check(!rows.withoutChoice.text.includes('清理后继续')&&rows.withoutChoice.text.includes('自动壁纸缓存'),'quota does not instruct the user to clear cached wallpapers');
+  check(rows.unknown.status==='waiting'&&rows.unknown.text.includes('无法检查壁纸缓存用量'),'unknown usage does not look like a full cache or a retry in progress');
+  check(rows.diskPause.status==='waiting'&&rows.diskPause.text.includes('磁盘余量不足'),'disk reserve remains a distinct pause');
+  check(Object.values(rows).filter(row=>row.status!=='downloading').every(row=>row.text.includes('当前壁纸保留')),'a failure or pause no longer says the previous wallpaper is retained');
  });
  await run('feedback preserves current terminal retry cancellation and power meanings',async()=>{
   const rows=await page.evaluate(()=>{const entry={key:'steam-owned-feedback',bindingRevision:10,wallpaperMode:'dynamic',refreshRequested:true,refreshSlot:'dynamic',assets:{dynamic:{id:'owned-old'}}},request={phase:'queued',revision:10,assetId:'owned-old',mediaKey:entry.key},item={requestBindingRevision:10},rows=[];for(const [label,state]of [
@@ -4505,6 +4576,15 @@ try{
    check([catalog,inventory].every(row=>row.label.includes('正在准备')&&!row.label.includes('已处理')),'outstanding catalog or inventory work was described as a drained queue');
    check(paused.label.includes('CPU')&&retry.label.includes('等待重试'),'real resource or retry state was hidden behind the waiting label');
    check([drained,idle].every(row=>row.label.includes('本轮已处理')&&row.label.includes('3 个已跳过'))&&disabled.label.includes('已关闭')&&!empty.label.includes('已处理'),'settled, disabled or empty queue labels regressed');
+   for(const [reason,detail] of [['media-cache-budget-full','自动壁纸缓存已满'],['media-cache-budget-unknown','无法检查壁纸缓存用量'],['media-disk-space-low','磁盘余量不足']]){
+    for(const field of ['pauseReason','resourcePauseReason','pendingReason']){
+     await page.evaluate(({reason,field})=>downloadPaintProbe.emit({enabled:true,remaining:1,phase:'deferred',workerPid:0,activeCount:0,
+       nextDueAt:field==='pendingReason'?Date.now()+20000:0,[field]:reason}),{reason,field});
+     await page.clock.runFor(33);
+     const {label}=await page.evaluate(()=>downloadPaintProbe.take());
+     check(label.includes(detail)&&!label.includes('清理后继续'),field+' did not explain '+reason+': '+label);
+    }
+   }
 
 
   }finally{await page.clock.resume();}

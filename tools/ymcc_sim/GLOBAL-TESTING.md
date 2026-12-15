@@ -62,7 +62,7 @@ pwsh -NoProfile -File tools/ymcc_sim/ymcc_sim.ps1 -Domain global -Mode compare -
 
 
 
-结果默认写入 `%LOCALAPPDATA%/YeManCC/sim-evidence/global/<运行标识>`。可通过 `-EvidenceDir` 指定已有工作目录。每轮包含功能清单、执行计划、逐项结果、标准输出、源码与测试哈希、总结果和中文报告。不同轮次不覆盖；失败回执继续保留。
+本地默认留档目录为 `G:\YeManCC-Work\Testing\YMCC\Evidence\GlobalSimulator\<运行标识>`，不随检出位置改变。`-EvidenceDir` 可指定工作区内的普通目录，不允许跨盘或经过目录联接。已验证身份的 GitHub 发布作业只使用其声明的测试核心目录。每次留档使用独立目录，不覆盖过去的结果。全局 `corpus`、`replay-plan`、`audit`、`compare` 和 `replay` 默认只向标准输出写 JSON；需要留档时显式传 `-EvidenceDir`（Node 的 `--out-dir`）。
 
 
 
@@ -152,6 +152,38 @@ pwsh -NoProfile -File tools/ymcc_sim/ymcc_sim.ps1 -Domain global -Mode replay-pl
 
 `corpus` 盘点现有 ZIP，`replay-plan` 读取白名单信号，`log-check` 根据日志证据执行已登记回归。使用 `-LogRoot`、`-Archive` 和 `-Python` 指定来源与现有Python环境。日志计划保留每个成员的行序，不推断跨文件因果；`log-check` 仍是选取回归，不能据此宣称逐事件信号注入已经完成。
 
+有监控补充证据且 `log-check` 生成 `result.json` 时，`logDriven.monitorFieldLogFeedback` 只保留 `status` 和 `reference`。按 `reference.path` 打开同轮 `log-replay-plan.json`，核对整文件的 `bytes` 和 `sha256` 后，再读 `jsonPointer` 指向的完整分析。单独的状态不替代原报告；历史结果不改写。
+
+全局 `inventory`、`plan`、`run` 和 `log-check` 留档时，源码覆盖和能力归属目录完整保存在同轮 `catalog.json`。`result.json` 的 `catalogReference` 指向整份目录，`plan.json` 的 `ownershipCatalogReference` 指向其中的 `/ownershipCatalog`；两者都以整份文件的字节数和 SHA-256 校验。没有生成目录的单项运行和仅标准输出模式保持原格式；执行结果、覆盖缺口数和生命周期结论仍保留在结果中。
+
+`run` 和 `log-check` 的完整生命周期判定保存在 `lifecycle-acceptance.json`。`result.json` 的 `lifecycleAcceptance` 保留状态、计数摘要和指向该文件的可校验引用。覆盖待办 `coverage-work-items.json` 使用紧凑 JSON，字段不变。最终结果文件写完后才发布，不覆盖同名文件。
+
+直接调用仓内 `tools/ymcc_sim/ymcc_sim.ps1` 或 Node CLI 时，`corpus` 和 `replay-plan` 默认只输出 JSON，不创建证据目录；拒收仍返回退出码 2。需要留存报告时，显式传入 `-EvidenceDir <目录>`（Node 的 `--out-dir`）。
+
+日志模式的主报告使用紧凑 JSON；不删减字段，引用的字节数和 SHA-256 以实际文件为准。适配器自身的原始产物不改写。
+
+`signal-result.json` 中的 `planReference` 指向同轮 `log-replay-plan.json`。核对计划文件字节数和 SHA-256 后再读取，不需要复制或重生成计划。
+
+全局执行器的 `progress.json`（`schemaVersion: 2`）是运行进度索引。`results` 按原选择顺序提供已完成分项的 ID、状态、可用耗时、执行标志与 `receiptPath`。从同轮目录按该相对路径读取完整分项回执；最终 `result.json` 仍包含完整分项结果。进度索引不是验收证据。
+
+显式 `--capability` 留档时，完整选择与拒绝诊断保存在 `capability-selection.json`。成功生成的 `plan.json` 和 `result.json` 用 `capabilitySelectionReference` 绑定同轮原件的字节数和 SHA-256；仅标准输出模式仍内嵌 `capabilitySelection`。
+
+工作区外层 `Testing/YMCC/Run.ps1` 对显式选择的 `corpus` 和 `replay-plan` 也默认只输出 JSON，避免反复盘点产生证据目录。需要留档时，在外层明确传入 `-EvidenceDir <目录>`（以下从 `G:\YeManCC-Work` 执行）：
+
+```powershell
+& .\Testing\YMCC\Run.ps1 -Domain global -Mode replay-plan -ExtraArgs @('-Archive', $archive)
+```
+
+日常只盘点最近几份回传时，可用 `corpus` 加 `-MaxArchives`（Node 的 `--max-archives`，范围 1–64）：
+
+```powershell
+& .\Testing\YMCC\Run.ps1 -Domain global -Mode corpus -ExtraArgs @('-LogRoot', $logRoot, '-MaxArchives', '3')
+```
+
+目录按层扫描，先看浅层再深入子目录。在原扫描上限内按文件修改时间选择已发现的最新包，只打开选中的 ZIP。发现更多包时保留 `ARCHIVE_COUNT_LIMIT` 诊断，不代表全量盘点；仅限量时为 `INCOMPLETE`（退出 10），选中的包若被拒收，`FAIL`（退出 2）优先。目录扫描阶段重复的同类诊断合为一条，`count` 记录总次数；单次诊断省略 `count`。`-StdoutOnly`（Node 的 `--stdout-only`）不用于执行模式，也不能和证据目录参数同用。
+
+索引摘要中，`discoveredArchiveCount` 是扫描范围内发现的归档数，`selectedArchiveCount` 是限额内选中的数量，`budgetExcludedArchiveCount` 是已发现但未入选的数量。`archiveCount` 仍是报告行数（包括变动包和 `BLOCKED`）；`unprocessedSelectedArchiveCount` 是因阻断提前停止而未处理的已选数量。`readerInvocationCount` 只统计调用读取器的次数，包括运行时缺失等未启动子进程的尝试，不代表打开 ZIP 或成功读取。扫描范围之外的文件不计入这些数字。
+
 
 
 OEM逐producer白名单保留原始bool/int及已知枚举，包括动作接受、默认动作屏蔽是否已验证、硬件是否写入、1500ms后观察、配置返回的未验证状态及DirectInput实际退避时长。字段类型不合法不作强制转换。只读诊断明确为 `diagnostic-observation-only`，不会自动生成控制命令。
@@ -178,7 +210,7 @@ HC候选升级复用方案及“正式源码+模拟环境”共同验收合同�
 
 
 
-`-Mode audit -Receipts <旧轮result.json>,<后续定向轮result.json>` 按给定先后顺序合并分项，再核对当前源码、消费者报告的真实源及明确Host二进制；输出 `receipt-audit.json` 与 `needsRerun`。它仅读既有回执并计算hash，不执行测试，也不替代HC候选的实际CLR/ABI连接门。后来BLOCKED的同名分项覆盖历史PASS，不能借用旧通过；未执行来源引用保持UNVERIFIED。
+`-Mode audit -Receipts <旧轮result.json>,<后续定向轮result.json>` 按给定先后顺序合并分项，再核对当前源码、消费者报告的真实源及明确Host二进制；JSON 包含 `needsRerun`，显式指定证据目录时写入 `receipt-audit.json`。它仅读既有回执并计算hash，不执行测试，也不替代HC候选的实际CLR/ABI连接门。后来BLOCKED的同名分项覆盖历史PASS，不能借用旧通过；未执行来源引用保持UNVERIFIED。
 
 
 
@@ -325,7 +357,7 @@ pwsh -NoProfile -File tools/ymcc_sim/ymcc_sim.ps1 -Domain global -Mode audit `
 
 
 
-复用普通导出 ZIP，优先执行 `python -B tools/log_simulation_feedback.py --zip <archive.zip> --stdout-only`，直接读取一份完整 JSON，不落盘。需要保留报告时，以 `--output <feedback.json>` 替换 `--stdout-only`；只允许在现有工作区目录新建文件，不创建父目录、不覆盖旧报告。
+复用普通导出 ZIP，执行 `python -B tools/log_simulation_feedback.py --zip <archive.zip>`，默认输出一份完整 JSON，不落盘。仍可显式使用 `--stdout-only`；需要保留报告时改用 `--output <feedback.json>`，只允许在现有工作区目录新建文件，不创建父目录、不覆盖旧报告。新报告使用紧凑 UTF-8 JSON，证据字段与终端输出一致。
 
 它输出LOG-SIM-01..05的有界字段反馈，不执行模拟器、ZIP命令或硬件操作，也不替代已有现场差异报告。
 
@@ -520,6 +552,10 @@ pwsh -NoProfile -File tools/ymcc_sim/ymcc_sim.ps1 -Domain global -Mode run -Test
 `gyro.xyz-fixed-layout` 编译正式陀螺仪页面和子组件，在1280×720/800检查符号、一位小数、固定数位与圆圈/总高几何。`gyro.presentation` 同时回归正式格式函数与原显示门。
 
 `controller.virtual-output-status` 执行正式TS状态映射；`controller.virtual-output-observed-ui` 默认执行真实状态组件及实际ButtonMapping页面setup/状态标签，输入与无关子视图为明确内存边界。关闭虚拟输出不能推断物理陀螺仪/背键不支持；当前source/帧缺证为等待，检查候选不是终局，显式host/transport/fallback故障与隔离异常仍告警，同persona旧requestId回执不能覆盖新请求。可用 `node tools/virtual_output_status_selftest.mjs <新产物目录> --logs <日志目录>` 回放实测原始字段；未导出的完整gamepad.state不能被自行补成成功，现场回放与无外部日志的自包含正反例分开记录。
+
+日常复核可用 `node tools/virtual_output_status_selftest.mjs --node-only`（可加 `--logs <日志目录>`）。两份 Node bundle 在内存执行，完整 JSON 只走标准输出，浏览器明确标记 `NOT_RUN`，不能替代正式 UI 场景。正式 UI 场景要求 `G:\YeManCC-Work` 内尚无本夹具产物的输出目录；不会覆盖旧回执，也不会自动去系统临时目录留包。
+
+`--logs` 默认逐条回放 `virtual-gamepad.log` 或轮转段 `.1` 中的状态记录，不跨进程或 Host epoch 拼接回执。没有可回放的状态记录时标记 `INSUFFICIENT_EVIDENCE`，不算通过。仅重验原历史案例时加 `--historical-replay`，要求两段日志及原来的四项特定回执；回执各自记录来源，不证明属于同一次启动或完成了真机输出。
 
 `controller.task-view-foreground` 编译正式窗口线程授权Broker，外部User32/COM均为FakeOps且真实导入被链接阻断；覆盖指定worker、标量token、250ms界限、超时取消/迟到/重复消息及失去前台/真实拒绝。`controller.task-view-actions` 执行正式Y菜单动作、engine激活、bridge和来源标记；只在原生请求成功后收起，失败保持YMCC及原有焦点恢复边界。原dispatcher与same-exe worker契约仍沿tools/task_view_dispatch_selftest.py、tools/task_view_api_wiring_selftest.py和tools/task_view_self_worker_contract_selftest.ps1验证。
 

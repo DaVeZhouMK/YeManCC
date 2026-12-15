@@ -162,6 +162,8 @@ function bridgeFixture(exeDir: string, existing: string[] = [], files: Record<st
     summary: () => vm.runInContext('readCustomSteamLibrarySummary()', context, { timeout: 1000 }) as Promise<any>,
     launch: () => vm.runInContext('launchCustomSteamLibrary()', context, { timeout: 1000 }) as Promise<any>,
     stop: () => vm.runInContext('stopCustomSteamLibrarySession()', context, { timeout: 1000 }) as Promise<void>,
+    launchOwned: vm.compileFunction('return launchCustomSteamLibrary(undefined, owner)', ['owner'], { parsingContext: context }) as (owner: symbol) => Promise<any>,
+    stopOwned: vm.compileFunction('return stopCustomSteamLibrarySession(owner)', ['owner'], { parsingContext: context }) as (owner: symbol) => Promise<void>,
     hasStatusTimer: () => vm.runInContext('sessionWatch?.timer != null', context, { timeout: 1000 }) as boolean,
   };
 }
@@ -398,6 +400,17 @@ async function checkSessionContracts(): Promise<void> {
   await check('unknown-ipc-rejected', async () => {
     await rejects(() => f.unexpected(), 'session transport rejects an unknown IPC instead of inventing success');
     assert(f.pending() === 0, 'unknown IPC refusal leaves the actual pending Map empty');
+  });
+  await check('stale staging owner cannot stop the current library session', async () => {
+    const staging = Symbol('staging');
+    const unrelated = Symbol('unrelated');
+    const launch = await f.bridge.launchOwned(staging);
+    assert(launch.ok && f.snapshot().nativeEnabled, 'staging launch owns the enabled session');
+    const before = f.snapshot().disables;
+    await f.bridge.stopOwned(unrelated);
+    assert(f.snapshot().disables === before && f.snapshot().nativeEnabled, 'wrong owner cannot dispatch session disable');
+    await f.bridge.stopOwned(staging);
+    assert(f.snapshot().disables === before + 1 && !f.snapshot().nativeEnabled, 'matching owner can return its session');
   });
   await check('launch-handoff-requires-the-new-foreground-window', async () => {
     f.status({ present: false, foreground: false });
@@ -1037,6 +1050,30 @@ async function checkSessionContracts(): Promise<void> {
       f.snapshot().closed === 0 && f.snapshot().disables === 0 && f.snapshot().launches === 1,
       'same-scope readmission replaces the pending audit and ignores late absence');
   }, true);
+  await check('publication-only change retires launch preparation without blocking cleanup', async () => {
+    f.hold.add('pid');
+    const launch = f.bridge.launch(); await f.flush();
+    const pid = f.outstanding('pid')[0];
+    f.power({}); await f.flush();
+    f.reply(pid, 12); await f.flush();
+    assert(!(await launch).ok && f.snapshot().launches === 0 && f.snapshot().disables === 1,
+      'revision-only Ready cannot authorize an older library launch');
+    f.hold.delete('pid');
+    assert((await f.bridge.launch()).ok && f.snapshot().launches === 1,
+      'an explicit fresh launch remains available');
+  });
+  await check('a created child with a retired publication keeps its watch but cannot hand off the window', async () => {
+    f.hold.add('launch');
+    const launching = f.bridge.launch(); await f.flush();
+    const enable = f.requests('enable').at(-1);
+    const launch = f.outstanding('launch')[0];
+    assert(enable?.args.powerPublicationRevision === 10 && launch?.args.powerPublicationRevision === 10,
+      'enable and launch are bound to the same original publication');
+    f.power({}); await f.flush();
+    f.reply(launch, { ok: true, pid: 77 }); await f.flush();
+    assert((await launching).ok && f.snapshot().launches === 1 && f.snapshot().disables === 0 && f.snapshot().minimizes === 0,
+      'a late confirmed creation is retained without replay, disable or a window handoff');
+  });
   await check('same-scope-readmission-retires-launch-preparation', async () => {
     f.hold.add('pid');
     const launch = f.bridge.launch(); await f.flush();

@@ -23,6 +23,7 @@ type Retirement={leaseRetired:boolean;resourcesDestroyed:boolean;ownedOnly:boole
 export function startMonitorNoticeHost(){
  let ended=false,ready=false,preferences:MonitorOutputPreferences|null=null,epoch=0,opening=false,prepareAgain=false;
  let own:NoticeOwner|null=null,earlyReady:{id:number;nonce:string}|null=null,sequence=0,pendingFeedbackId:string|null=null;
+ let localFeedback:{id:string;key:string}|null=null;
  let attempts=0,retryTimer:ReturnType<typeof setTimeout>|null=null,retryRevision=0;
  let lastStatusFailed=false,statusRecheckUsed=false,wakeStatusConfirmationAvailable=false;
  let readyTimer:ReturnType<typeof setTimeout>|null=null,readyRevision=0,readyDeadline=0;
@@ -55,12 +56,13 @@ export function startMonitorNoticeHost(){
    const live=getSharedPowerLifecycle();
    return sharedPowerOperationKey(live)===key&&(!exact||live?.publicationRevision===powerPublicationRevision);
   };
-  return {wire:{powerScope,powerPublicationRevision},current};
+  return {wire:{powerScope,powerPublicationRevision},key,current,reused:power?.publicationAdmissionReused===true};
  };
  // Do not re-authorize a delayed native receipt using a newer Ready snapshot.
  function feedbackPowerCurrent(value:ShortcutActionFeedback,power:ReturnType<typeof capturePower>):boolean{
-  if(value.origin!=='controller-shortcut')return true;
-  if(!power||!value.powerScope||!power.wire.powerScope.every((part,index)=>part===value.powerScope?.[index]))return false;
+  if(value.origin!=='controller-shortcut')return !!power&&localFeedback?.id===value.id&&localFeedback.key===power.key;
+  // A native broadcast cannot prove it belongs to the new local admission of the same stamp.
+  if(!power||power.reused||!value.powerScope||!power.wire.powerScope.every((part,index)=>part===value.powerScope?.[index]))return false;
   const revision=value.powerPublicationRevision;
   return revision===undefined?value.actionId!=='power.tdpAdjust':revision===power.wire.powerPublicationRevision;
  }
@@ -81,7 +83,16 @@ export function startMonitorNoticeHost(){
  }
  const errorKind=(error:unknown)=>error instanceof IpcRemoteError?'remote-error':error instanceof Error&&error.message.startsWith('IPC command timed out:')?'timeout':'transport-error';
  const elapsed=(start:number)=>Math.max(0,Math.round(diagnosticNow()-start));
- const state=createMonitorNoticeState({now:Date.now,setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:id=>clearTimeout(id as ReturnType<typeof setTimeout>),changed:value=>{if(!value){pendingFeedbackId=null;hide();}}});
+ const state=createMonitorNoticeState({now:Date.now,setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:id=>clearTimeout(id as ReturnType<typeof setTimeout>),changed:value=>{if(!value){localFeedback=null;pendingFeedbackId=null;hide();}}});
+ // Local notices, like Native receipts, retain the operation that produced them.
+ // Appearance redraws can use new publication metadata, never a new operation.
+ function acceptLocalFeedback(value:Omit<ShortcutActionFeedback,'powerGeneration'>):ShortcutActionFeedback|null{
+  if(!currentPowerAdmitted())return null;
+  const power=capturePower();if(!power)return null;
+  const feedback={...value,powerGeneration:power.wire.powerScope[0]};
+  if(!state.accept(feedback))return null;
+  localFeedback={id:value.id,key:power.key};return feedback;
+ }
  function hide(){if(own)void invoke('monitorNotice.hide',{hudId:own.id,nonce:own.nonce,seq:sequence},{timeoutMs:2000}).catch(()=>{});}
  function cancelRecovery(){++retryRevision;queuedStatusConfirmation=false;if(retryTimer!==null){clearTimeout(retryTimer);note('retry-cancelled');}retryTimer=null;}
  function cancelReadyWait(keepDeadline=false){++readyRevision;if(readyTimer!==null){clearTimeout(readyTimer);note('ready-wait-cancelled');}readyTimer=null;if(!keepDeadline)readyDeadline=0;}
@@ -316,10 +327,10 @@ export function startMonitorNoticeHost(){
   // This ambient hint must not displace a confirmed shortcut/update result.
   if(state.inspect().current)return;
   const now=Date.now(), label=mouseModeText(mode);
-  const value:ShortcutActionFeedback={schemaVersion:1,id:'mouse-mode-'+crypto.randomUUID(),actionId:'monitor.mouseMode',origin:'monitor',state:'applied',
+  const value:Omit<ShortcutActionFeedback,'powerGeneration'>={schemaVersion:1,id:'mouse-mode-'+crypto.randomUUID(),actionId:'monitor.mouseMode',origin:'monitor',state:'applied',
    title:label.title,message:label.title,occurredAtUnixMs:now,expiresAtUnixMs:now+MOUSE_STATUS_HINT_MS,
-   powerGeneration:powerGeneration??0,value:{text:label.icon==='mouse'?'mouse':'gamepad'},presentation:{fullscreen:true,leftMonitor:true}};
-  if(state.accept(value)){mouseNoticeId=value.id;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);}
+   value:{text:label.icon==='mouse'?'mouse':'gamepad'},presentation:{fullscreen:true,leftMonitor:true}};
+  if(acceptLocalFeedback(value)){mouseNoticeId=value.id;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);}
  }});
  let mouseHintPower:string|undefined;
  const observeMouseMode=()=>{
@@ -340,13 +351,13 @@ export function startMonitorNoticeHost(){
  });
  const offUpdateReady=registerUpdateReadyPresenter(async version=>{
   if(!desired()||!own?.ready||own.id<1){void prepare(true);return false;}
-  const inspected=state.inspect();if(inspected.current)return false; // Don't replace a shortcut receipt.
+  if(state.inspect().current)return false; // Don't replace a shortcut receipt.
   const now=Date.now();
-  const value:ShortcutActionFeedback={schemaVersion:1,id:'update-ready-'+crypto.randomUUID(),actionId:'app.updateReady',origin:'updater',state:'saved',
+  const value:Omit<ShortcutActionFeedback,'powerGeneration'>={schemaVersion:1,id:'update-ready-'+crypto.randomUUID(),actionId:'app.updateReady',origin:'updater',state:'saved',
    title:'YMCC 更新已就绪',message:'v'+version+' 已下载并校验，可前往设置 → 更新安装并重启',occurredAtUnixMs:now,expiresAtUnixMs:now+8000,
-   powerGeneration:Math.max(0,inspected.generation),value:{text:'v'+version},presentation:{fullscreen:true,leftMonitor:true}};
-  if(!state.accept(value))return false;
-  const recipient=own;const delivered=await send(value);const accepted=delivered&&!ended&&preferences?.popupEnabled===true&&own===recipient&&state.inspect().current?.id===value.id;
+   value:{text:'v'+version},presentation:{fullscreen:true,leftMonitor:true}};
+  const feedback=acceptLocalFeedback(value);if(!feedback)return false;
+  const recipient=own;const delivered=await send(feedback);const accepted=delivered&&!ended&&preferences?.popupEnabled===true&&own===recipient&&state.inspect().current?.id===value.id;
   if(!accepted&&state.inspect().current?.id===value.id)state.clear();return accepted;
  });
  function holdPower(generation:number){
@@ -393,7 +404,11 @@ export function startMonitorNoticeHost(){
   if(!current())return;
   if(!isSharedPowerLifecycleAdmitted(snapshot)){holdPower(snapshot.generation);return;}
   // A new notification makes an in-flight read stale even if admission stayed Ready.
-  if(notificationChanged)queuedStatusConfirmation=false;
+  if(notificationChanged){
+   queuedStatusConfirmation=false;
+   if(localFeedback&&localFeedback.id===state.inspect().current?.id&&
+      localFeedback.key!==sharedPowerOperationKey(snapshot))state.clear();
+  }
   const replaceStatus=notificationChanged&&statusRequest!==null;
   if(replaceStatus)retireStatus();
   // Aborting the status read can synchronously deliver a newer power state.
@@ -437,8 +452,8 @@ export function startMonitorNoticeHost(){
     const now=Date.now(),locked=prefs.ymcc.dragLocked===true;
     const title=lockChanged?(locked?'监控拖动已锁定':'监控拖动已解锁'):'已切换到监控模板 '+(prefs.ymccTemplate??'A');
     const message=lockChanged?(locked?'鼠标和触摸均穿透。请在 YMCC → 监控 → 输出预览中解锁。':'现在可以拖动、双击切换模板。'):title;
-    const value:ShortcutActionFeedback={schemaVersion:1,id:'monitor-'+crypto.randomUUID(),actionId:lockChanged?'monitor.dragLock':'monitor.template',origin:'monitor',state:'applied',title,message,occurredAtUnixMs:now,expiresAtUnixMs:now+4000,powerGeneration:Math.max(0,state.inspect().generation),presentation:{fullscreen:true,leftMonitor:true}};
-    state.accept(value);
+    const value:Omit<ShortcutActionFeedback,'powerGeneration'>={schemaVersion:1,id:'monitor-'+crypto.randomUUID(),actionId:lockChanged?'monitor.dragLock':'monitor.template',origin:'monitor',state:'applied',title,message,occurredAtUnixMs:now,expiresAtUnixMs:now+4000,presentation:{fullscreen:true,leftMonitor:true}};
+    acceptLocalFeedback(value);
    }
    if(!prefs.popupEnabled)close();else {if(opening)prepareAgain=true;else void prepare();const value=state.inspect().current;if(value)void send(value);}
   },

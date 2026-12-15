@@ -4,7 +4,13 @@ import fs from 'node:fs';import path from 'node:path';import assert from 'node:a
 import {ROOT,loadLock,verifyLocal,verifyExecutable,verifyLatest,validateLock,releaseAsset,identityHeader,compareVersions,sha256} from './decky-loader-contract.mjs';
 import {deckyApiPlugins} from './decky_sidebar_decky_api_build.mjs';import {monitorHudVuePlugin} from './monitor_hud_vue_build.mjs';
 import {verifyPublicationWorkflow} from './decky-loader-workflow-check.mjs';
-const out=path.resolve(process.argv[2]||process.env.YMCC_DECKY_ARTIFACT_ROOT||'work/decky-official');fs.mkdirSync(out,{recursive:true});
+const artifactRoot=process.argv[2]??process.env.YMCC_DECKY_ARTIFACT_ROOT;
+let receiptPath;
+if(artifactRoot!==undefined){
+ assert(artifactRoot.trim(),'Decky Loader artifact root must not be blank');
+ receiptPath=path.resolve(artifactRoot,'OFFICIAL-LOADER-CONSUMER.json');
+ assert(!fs.lstatSync(receiptPath,{throwIfNoEntry:false}),'Decky Loader receipt already exists');
+}
 const rows=[],check=async(name,fn)=>{try{await fn();rows.push({name,passed:true});}catch(e){rows.push({name,passed:false,error:e.stack});}};
 const lock=loadLock(),bytes=fs.readFileSync(path.join(ROOT,'PowerControl/decky',lock.installedName)),clone=()=>structuredClone(lock);
 const release={tag_name:lock.version,draft:false,prerelease:false,published_at:lock.publishedAt,html_url:`https://github.com/${lock.repository}/releases/tag/${lock.version}`,assets:[{...lock.asset,digest:'sha256:'+lock.asset.sha256,browser_download_url:lock.asset.url,url:lock.asset.apiUrl}]};
@@ -82,4 +88,12 @@ for(const denied of [true,false])await check('actual version-bump source '+(deni
  if(denied){assert.equal(stopped?.exitCode,1);assert.deepEqual(trace,['gate']);assert(!logs.some(v=>v.includes('git tag')));}else{assert.equal(stopped,null);assert.deepEqual(trace,['gate','write:version.json','write:package.json','generate']);}
 });
 const report={status:rows.every(r=>r.passed)?'passed':'failed',cases:rows.length,results:rows,officialVersion:lock.version,officialSha256:lock.asset.sha256,archiveEntries:entries.length,consumerBytes:result.outputFiles[0].contents.length,loaderExecuted:false,steamActions:0,installations:0,newRuntimeExecutables:0};
-fs.writeFileSync(path.join(out,'OFFICIAL-LOADER-CONSUMER.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify({status:report.status,cases:rows.length,failed:rows.filter(r=>!r.passed)}));if(report.status!=='passed')process.exitCode=1;
+const text=JSON.stringify(report,null,2);
+if(receiptPath){
+ fs.mkdirSync(path.dirname(receiptPath),{recursive:true});
+ fs.writeFileSync(receiptPath,text+'\n',{flag:'wx'});
+ console.log(JSON.stringify({status:report.status,cases:rows.length,failed:rows.filter(r=>!r.passed)}));
+}else{
+ console.log(text);
+}
+if(report.status!=='passed')process.exitCode=1;

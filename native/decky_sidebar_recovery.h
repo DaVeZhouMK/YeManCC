@@ -140,6 +140,10 @@ public:
         }
         if(waiting_==Action::exhausted){if(now>=check_)check_=now+intervalMs;return Action::none;}
         if(!check_||now>=check_||check_>now+evidenceIntervalMs)check_=now+evidenceIntervalMs;
+        // Consume the elapsed command backoff even when a live replacement
+        // Loader or a retained handshake still defers the next page action.
+        // Otherwise timeout() keeps returning zero throughout that wait.
+        if(commandRetryAt_&&now>=commandRetryAt_)commandRetryAt_=0;
         // Win5 2026-11-18: page rebuild consumed 10.467s before our new
         // Loader ran, so the 12s frontend fallback never got its first probe.
         // Align only once on the Runtime's live owned child, not a page or
@@ -271,6 +275,13 @@ public:
         return openingReadDue_;
     }
     void finishInitialConnectingRead(){openingReadDue_=0;}
+    ULONGLONG pendingCloseReadDue(ULONGLONG now,ULONGLONG lastRead)const{
+        // An earlier follow-up cannot prove a persistent close. Keep the
+        // original read floor if another shared refresh was just requested.
+        if(!outagePublication_||now<outageAt_||now-outageAt_>=ConnectionRecoveryWindow::transportGraceMs)return 0;
+        return (std::max)(outageAt_+ConnectionRecoveryWindow::transportGraceMs,
+                          lastRead+ConnectionRecoveryWindow::evidenceIntervalMs);
+    }
     Observation observe(const std::string& scope,const std::string& document,ULONGLONG now,
             bool known,bool connected,bool socketClosed,std::uint64_t publication,ULONGLONG observedAt,std::uint64_t retainedConnectingPeer=0){
         if(scope.empty()){discardRetainedOpening();return outagePublication_?Observation::unconfirmed:Observation::none;}

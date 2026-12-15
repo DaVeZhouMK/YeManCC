@@ -87,6 +87,7 @@ static std::atomic<ULONGLONG> g_updateGameObservationTick{1000};
 static fspath::path fixtureRoot, dataRoot;
 static std::vector<json> progressEvents;
 static int metadataWrites = 0, failMetadataWrite = 0;
+static std::atomic<int> failInitialProbes{0};
 static HANDLE fixtureHeadersEvent=nullptr;
 static HANDLE fixtureSyncManifestRelease=nullptr;
 static int fixtureClosedHandles=0;
@@ -97,6 +98,10 @@ static WINHTTP_STATUS_CALLBACK fakeWinHttpSetStatusCallback(HINTERNET,WINHTTP_ST
     const auto previous=fixtureCallback;fixtureCallback=callback;return previous;
 }
 static HINTERNET fakeWinHttpOpen(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD) {
+    if(failInitialProbes.load()>0 && failInitialProbes.fetch_sub(1)>0) {
+        SetLastError(ERROR_WINHTTP_CANNOT_CONNECT);
+        return nullptr;
+    }
     fixtureCallback=nullptr;fixtureCallbackContext=0;
     if (requestCount >= scenarios.size()) throw std::runtime_error("FIXTURE_FORBIDS_UNPLANNED_NETWORK_REQUEST");
     current = scenarios[requestCount++]; cursor = 0; requestHeaders.emplace_back();
@@ -375,19 +380,28 @@ static IpcFn fixturePolicyWriteHandler(const std::string& cmd) {
     return [cmd](const json& args){return queuePolicyWrite(cmd,args)(args);};
 }
 static IpcFn queueCacheClear(const json& args){return ipc_withIsolationGuard("app.clearUpdateCache",bindUpdateCacheClear(args));}
-static IpcFn queueUpdateState(){return ipc_withIsolationGuard("app.updateState",bindUpdateStateRead());}
+static IpcFn queueUpdateState(const json& args=fixturePolicyWrite(json::object())){
+    return ipc_withIsolationGuard("app.updateState",bindUpdateStateRead(args));
+}
 static json fixtureClearCache(const json& args){return queueCacheClear(args)(args);}
 //__PRODUCTION_MANIFEST_TRANSPORT__
 //__PRODUCTION_MANIFEST_BINDER__
-static IpcFn queueManifest(){return ipc_withIsolationGuard("app.checkUpdate",bindUpdateManifestCheck());}
-static json runManifest(const json& args){return queueManifest()(args);}
+static IpcFn queueManifest(const json& args){return ipc_withIsolationGuard("app.checkUpdate",bindUpdateManifestCheck(args));}
+static json runManifest(const json& args){const auto stamped=fixturePolicyWrite(args);return queueManifest(stamped)(stamped);}
 static void fixtureRegisterPredownload() {
 //__PRODUCTION_PREDOWNLOAD_REGISTRATION__
 //__PRODUCTION_MANIFEST_REGISTRATION__
 //__PRODUCTION_CACHE_REGISTRATION__
 }
 #define sgWriteFileAtomicFlags fixtureDownloadAtomicFlags
+static thread_local std::vector<uint64_t>* observedDownloadHashes = nullptr;
+static std::string fixtureDownloadHash(const std::wstring& path, const std::function<bool()>& stop) {
+    if (observedDownloadHashes) observedDownloadHashes->push_back(fspath::file_size(path));
+    return sha256FileCancellable(path, stop);
+}
+#define sha256FileCancellable fixtureDownloadHash
 //__PRODUCTION_UPDATE_HANDLER__
+#undef sha256FileCancellable
 #undef sgWriteFileAtomicFlags
 static auto queueDownload(const json& args) {
     return [fn=ipc_withIsolationGuard("app.downloadUpdate",bindUpdateDownload(args)),args]{return fn(args);};
@@ -458,6 +472,59 @@ static int updaterConfigStorm(const std::string& selected = {}) {
     });
     test("future disposable policy cannot block replacement",[&]{reset("storm-policy-future",{});auto document=valid;document["schemaVersion"]=99;putPolicy(document.dump());auto policy=updatePredownloadPolicyRead();policy["enabled"]=true;updatePredownloadPolicyWrite(policy);check(updatePredownloadPolicyRead().at("enabled")==true&&json::parse(policyFile()).at("schemaVersion")==1,"future old policy blocked a valid replacement");});
     test("source read sharing fault returns inactive then retry",[&]{reset("storm-policy-lock",{});putPolicy(valid.dump());HANDLE held=CreateFileW(updatePredownloadPolicyPath().c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);check(held!=INVALID_HANDLE_VALUE,"fixture lock setup");bool safe=false;try{const auto policy=updatePredownloadPolicyRead();safe=policy.at("enabled")==false;}catch(...){safe=false;}CloseHandle(held);check(safe,"read fault throws or opens background");check(updatePredownloadPolicyRead().at("failureCount")==2,"released fault does not reload current policy");});
+    test("background activity across late notification",[&]{
+        const std::string payload="background-package";
+        reset("storm-background-notice",{full(payload)});
+        fixtureRegisterPredownload();
+        const auto& activity=policyHandlers.at("app.updatePredownloadActivity");
+        const auto idle=fixtureIdleActivity();
+        check(activity(idle)==true,"current idle observation was rejected");
+        const auto version=std::to_string(APP_VER_MAJOR+1)+".0.0";
+        const auto expected=fixtureRoot/"background-notice-expected.bin";
+        writeText(expected,payload);
+        const json args={{"version",version},{"sha256",sha256File(expected.wstring())},
+            {"url",ymcc::update_download::packageUrl(version)},{"background",true},{"operationId","background-notice"}};
+        const auto beforeNotice=queueDownload(fixturePolicyWrite(args));
+        ++fixturePower.observedNotificationSequence;
+        ++fixturePower.publicationRevision;
+        bool retired=false;
+        try{beforeNotice();}catch(const std::runtime_error& e){retired=std::string_view(e.what())=="Background download paused for power transition";}
+        check(retired&&requestCount==0,"queued download used an obsolete notification stamp");
+        check(activity(idle)==false&&updateBackgroundAdmitted(fixturePower),"late activity changed the settled idle observation in the same suspend serial");
+        fixtureCoalescedReady();
+        bool blocked=false;
+        try{fixtureDownloadUpdate(args);}catch(const std::runtime_error& e){blocked=std::string_view(e.what())=="Background update paused for game activity";}
+        check(blocked&&requestCount==0,"new suspend serial inherited the old idle observation");
+        const auto nextIdle = fixtureIdleActivity();
+        check(activity(nextIdle)==true,"current idle could not reopen background admission");
+        {
+            ymcc::update_download::Control::Lease lease(g_updateDownloadControl,"successor-transfer",true);
+            auto oldPause = idle;
+            oldPause["idle"] = false;
+            activity(oldPause);
+            check(updateBackgroundAdmitted(fixturePower)&&!g_updateDownloadControl.cancelled("successor-transfer"),
+                "late pause revoked the successor background transfer");
+            activity({{"known",false},{"idle",false}});
+            check(updateBackgroundAdmitted(fixturePower)&&!g_updateDownloadControl.cancelled("successor-transfer"),
+                "unbound pause revoked the successor background transfer");
+            auto currentPause = nextIdle;
+            currentPause["idle"] = false;
+            check(activity(currentPause)==true&&!updateBackgroundAdmitted(fixturePower)&&g_updateDownloadControl.cancelled("successor-transfer"),
+                "matching pause did not retire the background transfer");
+        }
+        check(activity(nextIdle)==true,"fresh idle could not reopen admission after matching pause");
+        auto rejectedIdle = nextIdle;
+        ++fixturePower.observedNotificationSequence;
+        rejectedIdle["power"][2] = fixturePower.observedNotificationSequence;
+        ++fixturePower.observedNotificationSequence;
+        check(activity(rejectedIdle)==false,"late successor idle should be rejected");
+        rejectedIdle["idle"] = false;
+        check(activity(rejectedIdle)==true&&!updateBackgroundAdmitted(fixturePower),
+            "retiring a rejected submission must retire the older idle scope still being used");
+        check(activity(fixtureIdleActivity())==true,"fresh idle should recover from retirement of older admission");
+        fixtureDownloadUpdate(args);
+        check(requestCount==1&&readText(dataRoot/"update/package.zip")==payload,"fresh idle failed to recover the background transfer");
+    });
     test("successor power scope before atomic publication",[&]{
         reset("storm-successor-power",{});fixtureRegisterPredownload();
         auto policy=valid;policy["enabled"]=true;putPolicy(policy.dump());const auto before=policyFile();
@@ -539,6 +606,15 @@ static int updaterConfigStorm(const std::string& selected = {}) {
             try{(void)run(args);}catch(const PowerWriteAdmissionRejected& e){return std::string_view(e.what())=="UPDATE_STATE_POWER_EXPIRED";}
             return false;
         };
+        const auto oldIngress=fixturePolicyWrite(args);
+        ++fixturePower.publicationRevision;
+        const auto ingressExpired=[&](const json& input){
+            try{(void)queueUpdateState(input);}
+            catch(const PowerWriteAdmissionRejected& e){return std::string_view(e.what())=="UPDATE_STATE_POWER_EXPIRED";}
+            return false;
+        };
+        check(ingressExpired(args)&&ingressExpired(oldIngress)&&stateFileReads==0&&stateJournalReads==0,
+              "missing or stale original renderer state cannot start a Native read");
         const auto queued=queueUpdateState();
         fixturePowerRevocations.revoke();
         check(expired(queued)&&stateFileReads==0&&stateJournalReads==0,"same-stamp revocation allowed queued update state read");
@@ -839,7 +915,15 @@ static int updaterManifestSerialization(){
         try{(void)run(args);}catch(const std::exception& e){return std::string_view(e.what())=="Update manifest check retired by power transition";}
         return false;
     };
-    const auto queuedSameStamp=queueManifest();
+    const auto stale=fixturePolicyWrite(background);
+    ++fixturePower.publicationRevision;
+    const auto rejectIngress=[&](const json& args){
+        try{(void)queueManifest(args);}catch(const std::exception& e){return std::string_view(e.what())=="Update manifest check retired by power transition";}
+        return false;
+    };
+    check(rejectIngress(stale)&&rejectIngress(background)&&requestCount==0&&policyReads==0,
+          "stale or missing renderer publication rejects manifest at ingress");
+    const auto queuedSameStamp=queueManifest(fixturePolicyWrite(background));
     fixturePowerRevocations.revoke();
     check(retired(queuedSameStamp,background)&&requestCount==0&&policyReads==0,"same-stamp revocation allowed queued manifest work");
     check(retired(policyHandlers.at("app.checkUpdate"),foreground)&&requestCount==0,"unbound manifest reached transport");
@@ -872,11 +956,11 @@ static int updaterManifestSerialization(){
     for(const bool stallBody:{false,true}) {
         auto stalled=full(payload);stalled.stallHeaders=!stallBody;stalled.stallBody=stallBody;
         reset(stallBody?"manifest-stalled-body":"manifest-stalled-headers",{stalled,full(payload)});
-        openFixtureWait();const auto args=stallBody?foreground:background;const auto queued=queueManifest();
+        openFixtureWait();const auto args=fixturePolicyWrite(stallBody?foreground:background);const auto queued=queueManifest(args);
         std::promise<std::string> completion;auto completed=completion.get_future();
         std::jthread worker([&]{try{queued(args);completion.set_value("success");}catch(const std::exception& e){completion.set_value(e.what());}});
         const bool pending=WaitForSingleObject(fixtureHeadersEvent,2000)==WAIT_OBJECT_0;
-        const auto queuedBeforeSleep=queueManifest();
+        const auto queuedBeforeSleep=queueManifest(fixturePolicyWrite(background));
         {std::lock_guard lock(fixturePowerMutex);++fixturePower.suspendSerial;++fixturePower.publicationRevision;}
         fixturePowerRevocations.revoke();
         const bool settled=completed.wait_for(std::chrono::milliseconds(650))==std::future_status::ready;
@@ -890,7 +974,7 @@ static int updaterManifestSerialization(){
         check(runManifest(background)==json::parse(payload)&&requestCount==2&&fixtureClosedHandles==6&&!fixtureCallbackContext,
               "new Ready reuses manifest slot and closes its own transport");
     }
-    const auto expired=queueManifest();fixtureTick+=40001;
+    const auto expired=queueManifest(fixturePolicyWrite(foreground));fixtureTick+=40001;
     bool deadline=false;try{expired(foreground);}catch(const std::exception& e){deadline=std::string(e.what()).find("deadline exceeded (phase=queue)")!=std::string::npos;}
     check(deadline&&requestCount==2,"manifest uses one native deadline including queue wait");
     const json report={{"status","PASS"},{"checks",checks},{"realNetwork",false},{"actualCheckUpdateHandler",true},{"actualManifestTransport",true}};
@@ -1055,6 +1139,30 @@ static void updaterRouteCases() {
     fixtureDownloadUpdate(args);
     check(packageReady()&&picked({L"cdn.gh-proxy.org"})&&requestHeaders[0].find(L"Range: bytes=4-")!=std::wstring::npos,
           "matching official offer resumes the same mirror without another probe or official download");
+    unsigned sizeCase=0;
+    for (const auto& size : std::vector<json>{nullptr,0u,-1,"20",1.5,(2ULL<<30)+1,payload.size()}) {
+        auto withSize=offer;
+        withSize["packageBytes"]=size;
+        prepareMirror("route-sized-"+std::to_string(++sizeCase),{partial(4,payload)});
+        rememberOfficialUpdateOffer(withSize);
+        std::vector<uint64_t> sizes;
+        observedDownloadHashes=&sizes;
+        fixtureDownloadUpdate(args);
+        observedDownloadHashes=nullptr;
+        const bool trusted=size==payload.size();
+        const auto expected=trusted ? std::vector<uint64_t>{payload.size()} : std::vector<uint64_t>{4,payload.size()};
+        check(packageReady()&&sizes==expected&&requestCount==1&&requestHeaders[0].find(L"Range: bytes=4-")!=std::wstring::npos,
+              "only a matching official size skips a short partial prehash; always hash completed bytes");
+    }
+    prepareMirror("route-size-offline",{});
+    writeText(dataRoot/"update/package.zip.part",payload);
+    auto staleSize=offer;
+    staleSize["packageBytes"]=payload.size()+1;
+    rememberOfficialUpdateOffer(staleSize);
+    auto localArgs=args;
+    localArgs["cacheOnly"]=true;
+    fixtureDownloadUpdate(localArgs);
+    check(packageReady()&&requestCount==0,"cache-only verifies actual bytes even when an offer overstates size");
     Scenario unavailable;unavailable.status=429;
     prepareMirror("route-429-official",{unavailable,full(payload)});
     fixtureDownloadUpdate(args);
@@ -1336,6 +1444,77 @@ int wmain(int argc, wchar_t** argv) {
             check(rejected&&requestCount==0,"actual version admission rejects same/old/malformed versions without authority or network");
         }
         const json metadata={{"url",args["url"]},{"sha256",sha},{"version",targetVersion},{"etag","\"A\""},{"totalBytes",payload.size()}};
+        for(const std::string mode:{"locked","interrupted","shared-read","both-match"}){
+            const bool interrupt=mode=="interrupted"||mode=="both-match";
+            auto body=full(payload);
+            if(interrupt){body.failAfter=9;body.cancelAtFailure=true;}
+            reset("locked-side-"+mode,{body});
+            auto prior=metadata;if(mode!="both-match")prior["version"]=APP_VER_STR;
+            seed(4,prior);
+            const auto side=dataRoot/"update/package.zip.part.json";
+            const auto reserve=dataRoot/"update/package.zip.recovery.part";
+            const auto lock=CreateFileW(side.c_str(),GENERIC_READ,mode=="shared-read"?FILE_SHARE_READ:0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            check(lock!=INVALID_HANDLE_VALUE,"exclusive legacy sidecar lock");
+            rememberOfficialUpdateOffer({{"version",targetVersion},{"sha256",sha},{"packageBytes",payload.size()}});
+            failInitialProbes=2;
+            bool failed=false;
+            try{fixtureDownloadUpdate(args);}catch(...){failed=true;}
+            CloseHandle(lock);
+            failInitialProbes=0;
+            check(requestCount==1&&requestHeaders[0].find(L"Range:")==std::wstring::npos&&failed==interrupt,
+                  ("fresh official target must bypass locked stale annotations without appending old bytes: "+mode).c_str());
+            if(interrupt){
+                check(readText(reserve)==payload.substr(0,9),"recovery lane must preserve its interrupted transfer");
+                g_poolCancel=false;
+                scenarios.push_back(partial(9,payload));
+                fixtureDownloadUpdate(args);
+                check(requestCount==2&&requestHeaders[1].find(L"Range: bytes=9-")!=std::wstring::npos,
+                      "after old lock release, resume only the matching recovery transfer");
+            }
+            check(readText(side)==prior.dump()&&readText(dataRoot/"update/package.zip.part")==payload.substr(0,4)&&
+                  readText(dataRoot/"update/package.zip")==payload&&!fspath::exists(reserve),
+                  "recovery lane finalized only the verified target and did not touch the old pair");
+        }
+        reset("offline-orphan-recovery",{});
+        writeText(dataRoot/"update/package.zip.recovery.part",payload);
+        auto recoveryOnly=args;recoveryOnly["cacheOnly"]=true;
+        fixtureDownloadUpdate(recoveryOnly);
+        check(requestCount==0&&readText(dataRoot/"update/package.zip")==payload,"complete recovery bytes are usable offline without metadata");
+        reset("wrong-offer-side-lock",{});
+        seed(4,metadata);
+        rememberOfficialUpdateOffer({{"version",targetVersion},{"sha256",std::string(64,'a')}});
+        const auto mismatchLock=CreateFileW((dataRoot/"update/package.zip.part.json").c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        check(mismatchLock!=INVALID_HANDLE_VALUE,"wrong offer lock setup");
+        bool refusedLock=false;
+        try{fixtureDownloadUpdate(args);}catch(...){refusedLock=true;}
+        CloseHandle(mismatchLock);
+        check(refusedLock&&requestCount==0&&!fspath::exists(dataRoot/"update/package.zip.recovery.part.json"),
+              "an unrelated official offer cannot take the recovery lane");
+        reset("bad-recovery-with-valid-length",{});
+        auto corrupted=payload;corrupted[0]^=1;
+        writeText(dataRoot/"update/package.zip.recovery.part",corrupted);
+        bool rejectedRecovery=false;
+        try{fixtureDownloadUpdate(recoveryOnly);}catch(...){rejectedRecovery=true;}
+        check(rejectedRecovery&&requestCount==0&&!fspath::exists(dataRoot/"update/package.zip")&&
+              readText(dataRoot/"update/package.zip.recovery.part")==corrupted,
+              "correct length is not a hash proof for a recovery partial");
+        reset("both-metadata-files-held",{});
+        seed(4,metadata);
+        const auto heldReserve=dataRoot/"update/package.zip.recovery.part";
+        const auto heldReserveMeta=dataRoot/"update/package.zip.recovery.part.json";
+        writeText(heldReserve,"prior");writeText(heldReserveMeta,"{}");
+        const auto busyPrimary=CreateFileW((dataRoot/"update/package.zip.part.json").c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        const auto busyReserve=CreateFileW(heldReserveMeta.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        check(busyPrimary!=INVALID_HANDLE_VALUE && busyReserve!=INVALID_HANDLE_VALUE,"both metadata locks acquired");
+        rememberOfficialUpdateOffer({{"version",targetVersion},{"sha256",sha}});
+        bool bothBlocked=false;
+        failInitialProbes=2;
+        try{fixtureDownloadUpdate(args);}catch(...){bothBlocked=true;}
+        CloseHandle(busyReserve);CloseHandle(busyPrimary);
+        const int probesLeft=failInitialProbes.exchange(0);
+        check(bothBlocked&&requestCount==0&&probesLeft==2&&readText(heldReserve)=="prior"&&
+              readText(heldReserveMeta)=="{}"&&readText(dataRoot/"update/package.zip.part")==payload.substr(0,4),
+              "when both pairs are locked, stop before network and leave both intact");
         reset("old-file-in-update-directory",{full(payload)});fspath::remove(dataRoot/"update");writeText(dataRoot/"update","old-file-in-directory-slot");
         fixtureDownloadUpdate(args);check(requestCount==1&&readText(dataRoot/"update/package.zip")==payload,"old file in cache directory slot blocked new download");
         reset("completed-cache-offline",{}); writeText(dataRoot/"update/package.zip",payload); fixtureDownloadUpdate(args);
@@ -1344,6 +1523,35 @@ int wmain(int argc, wchar_t** argv) {
         check(requestCount==0 && readText(dataRoot/"update/package.zip")==payload,"complete partial finalized offline");
         reset("complete-part-without-total",{}); auto unknown=metadata; unknown.erase("totalBytes"); seed(payload.size(),unknown); fixtureDownloadUpdate(args);
         check(requestCount==0 && readText(dataRoot/"update/package.zip")==payload,"legacy complete partial without saved headers finalized offline");
+        for (const auto& kind : std::vector<std::string>{"missing","damaged","wrong-target","wrong-size","locked"}) {
+            reset("offline-complete-part-"+kind,{full(payload)});
+            const auto side=dataRoot/"update/package.zip.part.json";
+            writeText(dataRoot/"update/package.zip.part",payload);
+            if(kind=="damaged") writeText(side,"{broken");
+            if(kind=="wrong-target") { auto old=metadata; old["version"]=successorVersion; seed(payload.size(),old); }
+            if(kind=="wrong-size") { auto old=metadata; old["totalBytes"]=payload.size()+1; seed(payload.size(),old); }
+            HANDLE lock=INVALID_HANDLE_VALUE;
+            if(kind=="locked"){
+                seed(payload.size(),metadata);
+                lock=CreateFileW(side.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                check(lock!=INVALID_HANDLE_VALUE,"failed to lock obsolete resume metadata");
+            }
+            try { fixtureDownloadUpdate(args); } catch (...) { if(lock!=INVALID_HANDLE_VALUE)CloseHandle(lock); throw; }
+            if(lock!=INVALID_HANDLE_VALUE) CloseHandle(lock);
+            check(requestCount==0 && readText(dataRoot/"update/package.zip")==payload &&
+                progressEvents.back()["phase"]=="downloaded" && !fspath::exists(dataRoot/"update/package.zip.part"),
+                "verified partial must finalize before reading obsolete resume metadata");
+        }
+        reset("locked-complete-part",{});seed(payload.size(),metadata);
+        const auto lockedPart=dataRoot/"update/package.zip.part";
+        HANDLE partLock=CreateFileW(lockedPart.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        check(partLock!=INVALID_HANDLE_VALUE,"could not hold a test lock on the partial");
+        bool unreadable=false;
+        try{fixtureDownloadUpdate(args);}catch(const std::exception& error){unreadable=std::string(error.what())=="Cannot hash the cached partial package";}
+        CloseHandle(partLock);
+        check(unreadable&&requestCount==0&&readText(lockedPart)==payload,"read failure cannot invalidate the partial");
+        fixtureDownloadUpdate(args);
+        check(requestCount==0&&readText(dataRoot/"update/package.zip")==payload,"unlocked complete partial did not recover offline");
         auto broken=full(payload); broken.failAfter=4; broken.cancelAtFailure=true;
         // Old resume annotations cannot veto a fresh hash-bound package. This
         // uses the actual handler, transport, file operations and SHA consumer.
@@ -1509,7 +1717,9 @@ int wmain(int argc, wchar_t** argv) {
         check(readPolicy()["targetVersion"]==args["version"] && readPolicy()["nextCheckAt"]==0 && readPolicy()["lastNotifiedBoot"]=="fixture-boot-A","successor identity is durable before cancellation and preserves boot receipt");
         bool disabledBlocked=false;try{fixtureDownloadUpdate(backgroundArgs);}catch(const std::exception&){disabledBlocked=true;}
         check(disabledBlocked&&requestCount==0,"persisted disabled policy rejects late queued background work");
-        policyHandlers.at("app.updatePredownloadActivity")({{"known",true},{"idle",false}});
+        auto pause = fixtureIdleActivity();
+        pause["idle"] = false;
+        policyHandlers.at("app.updatePredownloadActivity")(pause);
         check(!updateBackgroundAdmitted(fixturePower),"game activity gate revokes native background admission");
         {
             const auto& activity=policyHandlers.at("app.updatePredownloadActivity");
@@ -1577,6 +1787,18 @@ int wmain(int argc, wchar_t** argv) {
         check(savedClear["enabled"]==false&&!savedClear.contains("targetVersion")&&!savedClear.contains("targetSha256")&&savedClear["nextCheckAt"].get<int64_t>()>static_cast<int64_t>(time(nullptr))*1000+590000,"cleanup preserves enabled preference and starts ten minute quiet window");
         check(fixturePolicyWriteHandler("app.updatePredownloadTarget")(fixtureTarget(args))==false&&!readPolicy().contains("targetVersion"),"late successor hint cannot revive cleared cache within quiet window");
         check(fixtureClearCache(clearArgs)["bytesFreed"]==0,"empty cache clear is idempotent");
+        const auto recoveryCache=cacheRoot/"package.zip.recovery.part";
+        const auto recoverySide=cacheRoot/"package.zip.recovery.part.json";
+        writeText(recoveryCache,"reserve");writeText(recoverySide,"meta");
+        const auto heldSide=CreateFileW(recoverySide.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        check(heldSide!=INVALID_HANDLE_VALUE,"exclusive recovery annotation fixture");
+        const auto clearedReserve=fixtureClearCache(clearArgs);
+        CloseHandle(heldSide);
+        check(clearedReserve["ok"]==false&&clearedReserve["bytesFreed"]==7&&!fspath::exists(recoveryCache)&&readText(recoverySide)=="meta",
+              "report the locked recovery annotation while removing only the unlocked partial");
+        const auto released=fixtureClearCache(clearArgs);
+        check(released["ok"]==true&&released["bytesFreed"]==4&&!fspath::exists(recoverySide)&&
+              readText(cacheRoot/"rollback/keep")=="rollback","clear the released recovery annotation without touching rollback");
         fixturePolicyWriteHandler("app.updatePredownloadSet")(fixturePolicyWrite({{"enabled",true}}));
         check(policyHandlers.at("app.updatePredownloadActivity")(fixtureIdleActivity())==true,"fresh idle proof isolates the quiet-policy check after the injected boundary");
         auto unknownQueued=backgroundArgs;unknownQueued["operationId"]="queued-before-renderer-loss";

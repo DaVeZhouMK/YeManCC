@@ -1,4 +1,4 @@
-// Compile complete production emit/post helpers with inert WebView targets.
+// Compare the current HUD pulse sender with its original main-view-only envelope.
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
@@ -37,15 +37,25 @@ struct Child {std::shared_ptr<View> view;};
 struct UiCostIpcScope {explicit UiCostIpcScope(const char*name){++scopeCalls;if(std::string_view(name)!="monitor.hudPulse"){std::cerr<<"unexpected diagnostic scope\n";std::exit(1);}}};
 static std::string countedDump(const json&value){++dumpCalls;return value.dump();}
 __UTF8__
-static unsigned long long currentPowerGeneration(){return 99;}
 #define SIDE_GLOBALS \
  static std::shared_ptr<View> g_view; \
  static std::map<int,std::shared_ptr<Child>> g_children; \
  static std::size_t lookupCalls=0; \
  static std::shared_ptr<View> ipc_view_for_child(int childId){++lookupCalls;if(!childId)return g_view;auto i=g_children.find(childId);return i==g_children.end()||!i->second?nullptr:i->second->view;}
 namespace before {SIDE_GLOBALS
-__BEFORE__
-static void emit(json value){ipc_emit("monitor.hudPulse",value);}
+// Main-view-only sender before replacing the temporary JSON envelope.
+static void emit(json data){
+ UiCostIpcScope ipcCost("monitor.hudPulse");
+ if(!g_view)return;
+ if(!data.is_object())data=json::object();
+ json message=json::object();
+ message["event"]="monitor.hudPulse";
+ message["data"]=std::move(data);
+ const auto target=ipc_view_for_child(0);
+ if(!target)return;
+ const auto wire=U2W(countedDump(message));
+ target->PostWebMessageAsJson(wire.c_str());
+}
 }
 namespace after {SIDE_GLOBALS
 __AFTER__
@@ -55,7 +65,10 @@ static HWND g_hwnd=nullptr;
 static constexpr UINT_PTR MONITOR_HUD_PULSE_TIMER_ID=10;
 static BOOL fakeKillTimer(HWND,UINT_PTR){return TRUE;}
 static ULONGLONG fakeGetTickCount64(){return fakeTick;}
-static json monitorSnapshotServeFn(){return {{"available",true},{"seq",7}};}
+static json monitorSnapshotServeFn(bool compactIdle){
+    if(!compactIdle) throw std::runtime_error("HUD pulse did not request compact idle snapshots");
+    return {{"available",true},{"seq",7}};
+}
 #define KillTimer fakeKillTimer
 #define GetTickCount64 fakeGetTickCount64
 __PULSE__
@@ -93,8 +106,8 @@ static void compare(const json& value,const Topology&t){
  check(baseline.messages==current.messages,"all renderer IDs, order and UTF-16 message bytes match");
  check(baseline.scopes==current.scopes&&baseline.scopes==1,"cost scope retained for all topology paths");
  check(baseline.posts==current.posts&&baseline.lookups==current.lookups,"recipient lookups and delivery attempts unchanged");
- const auto recipients=t.children+(t.main?1:0);
- if(!baseline.threw){check(baseline.posts==recipients,"live renderer count matches topology");check(baseline.dumps==recipients&&current.dumps==(recipients?1:0),"one serialization instead of one per live renderer");check(baseline.conversions==recipients&&current.conversions==(recipients?1:0),"one UTF8 to UTF16 conversion per broadcast");}
+ const auto recipients=t.main?1u:0u;
+ if(!baseline.threw){check(baseline.posts==recipients,"live renderer count matches topology");check(baseline.dumps==recipients&&current.dumps==recipients,"one serialization for the main recipient");check(baseline.conversions==recipients&&current.conversions==recipients,"one UTF8 to UTF16 conversion for the main recipient");}
  else check(baseline.posts==0&&current.posts==0&&baseline.conversions==0&&current.conversions==0,"invalid document never delivers partial output");
  for(const auto&m:current.messages){const auto exact=(json{{"data",value.is_object()?value:json::object()},{"event","monitor.hudPulse"}}).dump();const auto wire=U2W(exact);check(wire==m.text,"emitted message matches independently formed canonical envelope");}
  ++comparisons;
@@ -111,17 +124,16 @@ static json measure(bool modern,const json&value,const Topology&t){
 }
 int main(int argc,char**argv){
  check(argc==2,"result path provided");
- std::vector<json> inputs={nullptr,true,17,"not-object",json::array({1,2}),json::object(),event(),event(16384),event(24576)};
+ std::vector<json> inputs={nullptr,true,17,"not-object",json::array({1,2}),json::object(),event(),event(16384),event(24576),event(66000)};
  auto absent=event();absent["snapshot"]={{"schema",1},{"available",false},{"hwDown",true}};inputs.push_back(absent);
  auto controls=event();controls["nonce"]=std::string("null\0byte",9);inputs.push_back(controls);
  auto invalid=event();invalid["nonce"]=std::string(1,char(0xff));inputs.push_back(invalid);
  auto numbers=event();numbers["values"]=json::array({std::numeric_limits<std::uint64_t>::max(),std::numeric_limits<double>::max(),std::numeric_limits<double>::infinity(),-0.0});inputs.push_back(numbers);
  for(const auto&v:inputs)for(bool main:{false,true})for(unsigned children:{0U,1U,2U,5U})for(bool dead:{false,true})for(bool fail:{false,true})compare(v,{main,children,dead,fail});
- // One earlier renderer can close another target before its lookup. The
- // callback remains inert apart from changing a retained child view.
+ // A main-view callback can close a child while the pulse is posted.
  configure({true,2,false,false});postHook=[](int id){if(id==0)before::g_children[3]->view.reset();};auto a=observe(false,event());
  postHook=[](int id){if(id==0)after::g_children[3]->view.reset();};auto b=observe(true,event());
- check(a.messages==b.messages&&a.posts==2&&b.posts==2,"later closed child is skipped in the same original broadcast order");postHook={};
+ check(a.messages==b.messages&&a.posts==1&&b.posts==1,"the pulse only posts to the main view during child closure");postHook={};
  // Compile and call the actual producer, including timeout receipts.
  {
   const auto run=[&](auto hook,auto afterPost,bool expired){
@@ -139,23 +151,23 @@ int main(int argc,char**argv){
   const auto revoke=[](const auto& permit){permit->permitted=false;};
   check(run(revoke,noPost,false).empty(),"HUD source revoked after UTF16 conversion cannot post to any target");
   const auto delivered=run(noConversion,[](const auto& permit,int id){if(id==0)permit->permitted=false;},false);
-  check(delivered.size()==1&&delivered.front().id==0,"HUD source revoked in main post cannot reach later children");
+  check(delivered.size()==1&&delivered.front().id==0,"revocation in the main post leaves a single main-view delivery");
   check(run([](const auto&){after::g_monitorHudPulsePower=std::make_shared<after::PowerPolicyWriteScope>();after::g_monitorHudPulseNonce="replacement";},noPost,false).empty(),"New lease with equal scope does not inherit old HUD event");
   check(run(revoke,noPost,true).empty(),"Power retirement during timeout receipt must not masquerade as lease failure");
   const auto expired=run(noConversion,noPost,true);
-  check(expired.size()==3&&expired.front().text.find(L"\"expired\":true")!=std::wstring::npos,"Current-scope real expiry still reports to ordinary recipients");
+  check(expired.size()==1&&expired.front().id==0&&expired.front().text.find(L"\"expired\":true")!=std::wstring::npos,"current-scope expiry reports to the main view");
  }
  // Ensure the caller's source cache did not move into a returned event or get modified.
  auto original=event(),keep=original;configure({true,2,false,false});after::emit(json(original));check(original==keep,"independent publisher/cache data is untouched by owned local event transfer");
  json work=json::array();
- for(std::size_t bytes:{0U,16000U})for(unsigned recipients:{0U,1U,2U,4U}){
-  const Topology t{recipients>0,recipients>0?recipients-1:0,false,false};const auto value=event(bytes);
+ for(std::size_t bytes:{0U,16000U})for(unsigned views:{0U,1U,2U,4U}){
+  const Topology t{views>0,views>0?views-1:0,false,false};const auto value=event(bytes);
   const auto old=measure(false,value,t),next=measure(true,value,t);
   check(old["posts"]==next["posts"],"measured delivery count unchanged");
-  if(recipients){check(next["allocations"]<old["allocations"]&&next["bytes"]<old["bytes"],"actual monitor broadcast allocates less");check(old["dumps"]==2500*recipients&&next["dumps"]==2500,"measured complete envelopes serialize once");}
+  if(t.main){check(next["allocations"]<old["allocations"]&&next["bytes"]<old["bytes"],"fixed envelope allocates less");check(old["dumps"]==2500&&next["dumps"]==2500,"both arms serialize once per pulse");}
   else check(next["allocations"]<=old["allocations"]&&next["bytes"]<=old["bytes"]&&old["dumps"]==0&&next["dumps"]==0,"empty broadcast creates no extra work");
-  work.push_back({{"payloadTopBytes",bytes},{"renderers",recipients},{"before",old},{"after",next}});
+  work.push_back({{"payloadTopBytes",bytes},{"views",views},{"recipients",t.main?1u:0u},{"before",old},{"after",next}});
  }
- json result={{"ok",true},{"checks",checks},{"eventComparisons",comparisons},{"work",work},{"scope","Complete production old ipc_emit/ipc_post_json and actual new HUD-only sender; real UTF8 conversion and JSON serializer with inert WebView targets. Output UTF16 bytes/order/recipients/errors checked. Allocation counts exclude input preparation, real COM/renderer work and whole-process CPU timing."}};
+ json result={{"ok",true},{"checks",checks},{"eventComparisons",comparisons},{"work",work},{"scope","Main-view-only baseline and production HUD pulse sender; real UTF8 conversion and JSON serializer with inert WebView targets. Output UTF16 bytes, recipients and errors checked. Allocation counts exclude input preparation, real COM/renderer work and whole-process CPU timing."}};
  std::ofstream(argv[1])<<result.dump(2);std::cout<<"PASS "<<checks<<" checks / "<<comparisons<<" broadcasts\n";
 }

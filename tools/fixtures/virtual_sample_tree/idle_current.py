@@ -33,8 +33,9 @@ def run_current(repo, output, before_path, helpers):
     override=old_fn[inactive_start:inactive_end]
     transfer='        rec["imu"] = std::move(imuObj);'
     if old_fn.count(transfer)!=1 or new_fn.count(override)!=1: raise ValueError('Original final transfer/override required')
-    protected=['static void inputCaptureAppendRecord(', 'static void inputCaptureAppend(const json& rec)',
-      'static void inputCaptureAppendOwned(', 'static void inputCaptureQueueSample(', 'static void inputCaptureDrainQueuedSamples(',
+    writer_type='auto' if 'static auto inputCaptureAppendRecord(' in old else 'void'
+    protected=[f'static {writer_type} inputCaptureAppendRecord(', 'static void inputCaptureAppend(const json& rec)',
+      f'static {writer_type} inputCaptureAppendOwned(', 'static void inputCaptureQueueSample(', 'static void inputCaptureDrainQueuedSamples(',
       'static void CALLBACK inputCaptureTimerEventProc(', 'static void inputCaptureBusTick(', 'static DWORD WINAPI inputCaptureThreadProc(']
     protected_rows=[]
     for name in protected:

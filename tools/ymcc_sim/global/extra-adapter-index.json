@@ -14031,7 +14031,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/gpu-memory-signals/adapter.mjs",
-      "sha256": "b04b1938ed8b2227b809a5994812f9b53be29025f857e4b5104ffd0f1f4ddecc",
+      "sha256": "bc3efceeae1c429e3c3d14a1cc16835f4ca3c9ef286150aa38722fe7ac82b919",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -14061,12 +14061,12 @@
     },
     {
       "path": "tools/ymcc_sim/global/gpu-memory-signals/log-consumer.mjs",
-      "sha256": "e9812ac44e35096fdcbd4fbc4ab0d1f9fe3b0da316c697771453a49cf045c806",
+      "sha256": "b8be1bcbecfcd0be9c56fe85a77216fa95a17194350bb7dfa9fa1c7a8e31b1bc",
       "contentNormalization": "utf8-lf"
     },
     {
       "path": "tools/ymcc_sim/global/gpu-memory-signals/log-fixture.ts",
-      "sha256": "b412fedc3ca30fa18e139761959e56d47ffa151559c60f859145a37657fe0813",
+      "sha256": "d1fe440211cd6b4a2fb21f7bf3c6636d530c30f44ad3b2c43f8255e1bdd93ada",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -14657,7 +14657,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/monitor-input/adapter.mjs",
-      "sha256": "dabe78ab5ffc8f5e280ff63396aad7fa51f659aa8d2772b78e3e10dfec9be3a4",
+      "sha256": "be8937eb9caac8f41c3f8cae6ebaa4bd5102cf820f0310800b76558fdf5ded88",
       "contentNormalization": "utf8-lf"
     },
     {
@@ -16004,7 +16004,7 @@
     },
     {
       "path": "tools/ymcc_sim/global/signal-regressions.mjs",
-      "sha256": "e71b14a63734db275d540d727b2a330f43e076de7cb8095a452a9c8fc6acdb9a",
+      "sha256": "8707ff8c36ca9bfdddeec196ed9f2985854c247162cee794c797159394d01107",
       "contentNormalization": "utf8-lf"
     },
     {

@@ -18,6 +18,14 @@
 .app-root .integrated-page-body .toggle-row{padding:10px 0;gap:12px}.app-root .integrated-page-body .toggle-row+.toggle-row{border-top:1px solid color-mix(in srgb,var(--text) 7%,transparent)}.app-root .integrated-page-body .toggle-label{font-size:14px}.app-root .integrated-page-body .switch{min-width:40px;flex-shrink:0}
 .app-root .integrated-page-body :is(.card-head,.card-header-row,.row,.control-line){gap:10px;min-width:0}.app-root .integrated-page-body :is(input[type=text],input[type=number],select,textarea){color:var(--text);background:var(--bg-input);border-color:var(--console-line);font-size:14px;min-height:33px;max-width:100%}
 body .app-root .continuous-performance{font-size:14px}body .app-root .continuous-performance :is(.control-bubble,.performance-tabs){background:var(--console-surface);border:1px solid var(--console-line);box-shadow:0 3px 12px #00000016;backdrop-filter:blur(12px)}body .app-root .continuous-performance .parameter-summary{background:var(--console-faint)}body .app-root .continuous-performance :is(.manual-bubble,.auto-bubble){background:var(--console-surface)}body .app-root .continuous-performance :is(.saving-section,.core-section){border-color:var(--console-line)}
+body .app-root.game-pinned{grid-template-columns:minmax(0,1fr) min(100%,var(--game-base));grid-template-rows:100%}
+body .app-root.game-pinned[data-dock=left]{grid-template-columns:min(100%,var(--game-base)) minmax(0,1fr)}
+body .game-pinned .app-stage,body .game-pinned[data-dock=left] #ymcc-game-dock{grid-area:1 / 2}
+body .game-pinned[data-dock=left] .app-stage,body .game-pinned #ymcc-game-dock{grid-area:1 / 1}
+#ymcc-game-dock:not(:has(.game-recognition-popover)){display:none}
+#ymcc-game-dock{position:relative;z-index:5;align-self:stretch;justify-self:end;width:min(100%,var(--game-content));min-width:0}
+body .game-pinned[data-dock=left] #ymcc-game-dock{justify-self:start}
+body .app-root #ymcc-game-dock .game-recognition-popover{position:absolute;inset:0;zoom:var(--drawer-scale,1);height:100%;width:100%;max-width:none;max-height:100%!important;scrollbar-gutter:auto;border-radius:0;box-sizing:border-box}
 
 .app-root .integrated-page-body> :is(.page,.fan-page){gap:10px}.app-root .integrated-page-body :is(.card,.fan-card){border-radius:10px}.app-root .integrated-page-body .card-title{padding-bottom:10px;border-bottom:1px solid var(--console-line)}
 
@@ -31,6 +39,11 @@ body .editor-dialog :is(.field-label,.field-hint,.status-bubble){font-size:12px;
 /* The full Y menu uses the same console surfaces, text sizes and controls. */
 body .app-root .game-recognition-popover{width:451px;max-width:calc(100vw - 24px);padding:12px;border:1px solid var(--console-line);border-radius:12px;background:color-mix(in srgb,var(--bg-panel) 98%,transparent);backdrop-filter:blur(16px);box-shadow:0 16px 44px #0006;scroll-padding-block:16px;overscroll-behavior:contain}
 body .game-quick-menu.integrated-game-menu{gap:10px;font-size:14px;line-height:1.4;background:transparent;backdrop-filter:none}
+#ymcc-game-dock .game-quick-panel{height:100%;grid-template-rows:minmax(0,1fr)}
+#ymcc-game-dock .game-quick-menu.integrated-game-menu{gap:9px;min-height:0;grid-template-rows:minmax(64px,1fr);grid-auto-rows:max-content}
+#ymcc-game-dock .game-quick-header.illustrated{height:auto;padding:0 0 12px}
+#ymcc-game-dock .game-quick-target .overflow-game-name{font-size:22px;font-weight:700}
+#ymcc-game-dock .game-quick-target svg{display:none}
 body .integrated-game-menu .game-quick-header{gap:9px;padding:0 0 10px;border-bottom:1px solid var(--console-line)}
 body .integrated-game-menu .game-quick-target{font-size:14px;font-weight:600;gap:7px;min-width:0}
 body .integrated-game-menu .quick-game-controls{gap:8px;grid-template-columns:repeat(4,minmax(0,1fr))}

@@ -97,7 +97,13 @@ static class Probe
    var nodes=new[]{new{tempC=0,dutyPercent=65},new{tempC=40,dutyPercent=65},new{tempC=70,dutyPercent=65},new{tempC=100,dutyPercent=65}};
    var enabled=await Request(http,"/api/enable",new{leaseId=lease,nodes});Check(enabled.GetProperty("ok").GetBoolean()&&enabled.GetProperty("state").GetProperty("state").GetString()=="Ready","manual Open Events Acquire Enable reachable while other body hangs");
    var preset=await Request(http,"/api/preset",new{name="game",leaseId=lease,nodes});Check(preset.GetProperty("state").GetProperty("activeCurve").GetArrayLength()==4,"preset keeps the explicit curve response");
-   var named=await Request(http,"/api/preset",new{name="balanced",leaseId=lease});Check(named.GetProperty("state").GetProperty("activeCurve").EnumerateArray().Select(n=>n.GetProperty("dutyPercent").GetDouble()).SequenceEqual(new[]{0d,20d,45d,90d}),"named preset retains its original fallback nodes and current lease");
+   var named=await Request(http,"/api/preset",new{name="balanced",leaseId=lease});
+   var namedState=named.GetProperty("state");
+   Check(namedState.GetProperty("activeCurve").EnumerateArray()
+       .Select(n=>(n.GetProperty("tempC").GetDouble(),n.GetProperty("dutyPercent").GetDouble()))
+       .SequenceEqual(new[]{(0d,0d),(40d,30d),(70d,65d),(90d,100d)}) &&
+       namedState.GetProperty("leaseGeneration").GetInt64()==enabled.GetProperty("state").GetProperty("leaseGeneration").GetInt64(),
+       "named balanced preset retains all four fallback nodes and current lease generation");
    var customNodes=new[]{new{tempC=0d,dutyPercent=37.5},new{tempC=40d,dutyPercent=45.25},new{tempC=70d,dutyPercent=68.75},new{tempC=100d,dutyPercent=93.5}};
    var custom=await Request(http,"/api/preset",new{name="caller-custom",leaseId=lease,nodes=customNodes});Check(custom.GetProperty("state").GetProperty("activeCurve").EnumerateArray().Select(n=>n.GetProperty("dutyPercent").GetDouble()).SequenceEqual(customNodes.Select(n=>n.dutyPercent)),"custom preset forwards exact fractional nodes even with no named fallback");
    foreach(var invalidLease in new string?[]{null,lease+"-foreign"})

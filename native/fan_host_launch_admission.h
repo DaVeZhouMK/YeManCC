@@ -2,6 +2,14 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <string>
+#include <vector>
+#include <cwchar>
+
+#include "managed_host_launch_environment.h"
+
+inline std::vector<wchar_t> fanHostLaunchEnvironment() {
+    return ymccManagedHostLaunchEnvironment();
+}
 
 // FAN-951: every native FanHost launch, including concurrent renderers, uses
 // this machine gate and checks all paths/versions before CreateProcessW.

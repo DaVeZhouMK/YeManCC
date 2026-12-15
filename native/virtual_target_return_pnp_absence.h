@@ -47,6 +47,7 @@ struct Result {
     std::vector<unsigned> hardwareIdsHead,hardwareIdsTail;
     // Set only on an observed exact match. An instance ID is not an owner identity.
     std::string matchedHistoricalInstanceId;
+    const char* familyMatch=nullptr; // First accepted rule, never an identity or ownership proof.
     bool absent()const noexcept{return state==State::Absent;}
 };
 inline const char* stateName(State s)noexcept{
@@ -97,12 +98,15 @@ inline std::wstring_view trim(std::wstring_view text)noexcept{
     return text;
 }
 inline std::wstring fold(std::wstring_view text){std::wstring out(text);for(auto& c:out)if(c>=L'a'&&c<=L'z')c=wchar_t(c-L'a'+L'A');return out;}
-inline bool supported(std::wstring_view text){
+inline const char* supportedRule(std::wstring_view text){
     const auto exact=fold(text);
-    if(exact==L"ROOT\\HIDMAESTRO"||exact==L"ROOT\\HIDMAESTROXUSB")return true;
+    if(exact==L"ROOT\\HIDMAESTRO")return "hidmaestro-root";
+    if(exact==L"ROOT\\HIDMAESTROXUSB")return "hidmaestro-xusb";
     const auto normalized=fold(trim(text));
-    return normalized==L"USB\\VID_28DE&PID_1205"||
-        (normalized.rfind(L"USB\\VID_28DE&PID_1205&",0)==0&&normalized.find(L"&MI_")==std::wstring::npos);
+    if(normalized==L"USB\\VID_28DE&PID_1205"||
+        (normalized.rfind(L"USB\\VID_28DE&PID_1205&",0)==0&&normalized.find(L"&MI_")==std::wstring::npos))
+        return "steam-deck-composite";
+    return nullptr;
 }
 inline bool psHardware(std::wstring_view text){
     const auto value=fold(trim(text));const std::wstring_view prefix=L"ROOT\\VID_054C&PID_0DF2";
@@ -130,8 +134,11 @@ inline bool utf16(std::wstring_view text)noexcept{
 }
 // Parse the entire returned byte range before admitting a family match. A valid
 // first entry cannot conceal an unterminated tail, empty middle or junk suffix.
-inline bool multiSz(const wchar_t* data,ULONG bytes,bool& family,FamilyPolicy policy=FamilyPolicy::AllSupported,bool* unclassified=nullptr){
+inline bool multiSz(const wchar_t* data,ULONG bytes,bool& family,FamilyPolicy policy=FamilyPolicy::AllSupported,
+                    bool* unclassified=nullptr,const char** matchedRule=nullptr){
     family=false;if(unclassified)*unclassified=false;
+    if(matchedRule)*matchedRule=nullptr;
+    const char* firstRule=nullptr;
     // CM can return a valid empty DEVPROP_TYPE_STRING_LIST as a single UTF-16
     // terminator (observed on Windows LampArray nodes). Nonempty lists still
     // require their member terminator plus the final empty-list terminator.
@@ -146,11 +153,17 @@ inline bool multiSz(const wchar_t* data,ULONG bytes,bool& family,FamilyPolicy po
         if(index==count||index==begin)return false;
         const std::wstring_view member(data+begin,index-begin);
         if(!utf16(member)||trim(member).empty())return false;
-        family=family||(policy==FamilyPolicy::AllSupported?supported(member):psHardware(member));
+        if(!family){
+            firstRule=policy==FamilyPolicy::AllSupported?supportedRule(member):
+                (psHardware(member)?"ps-hardware":nullptr);
+            family=firstRule!=nullptr;
+        }
         if(policy==FamilyPolicy::PsProfile && unclassified && fold(trim(member))==L"ROOT\\HIDMAESTRO")*unclassified=true;
         ++index;
     }
-    return index==count-1;
+    if(index!=count-1)return false;
+    if(matchedRule)*matchedRule=firstRule;
+    return true;
 }
 // OS-observed IDs are opaque Unicode identifiers, not persisted write targets.
 // Keep the record/path authority validator strict; only this read-only census
@@ -200,7 +213,13 @@ inline Result verifyWithPolicy(const std::vector<std::string>& knownExactIds,Rea
         const auto handle=reader.getClassDevs(nullptr,nullptr,nullptr,DIGCF_PRESENT|DIGCF_ALLCLASSES);
         if(handle==INVALID_HANDLE_VALUE||!handle)return {State::Unknown,Reason::OpenFailed,0,reader.error()};
         leafDetail::Set<Reader> owner{reader,handle};
-        const auto finish=[&](Result result){if(!owner.close())return Result{State::Unknown,Reason::CleanupFailed,scanned,owner.closeError};return result;};
+        const char* hardwareRule=nullptr;
+        const auto finish=[&](Result result){
+            if(!owner.close())return Result{State::Unknown,Reason::CleanupFailed,scanned,owner.closeError};
+            if(result.state==State::Present&&result.reason==Reason::SupportedFamilyPresent)
+                result.familyMatch=hardwareRule?hardwareRule:(policy==FamilyPolicy::PsProfile?"ps-instance":nullptr);
+            return result;
+        };
         std::set<DEVINST> nodes;std::set<std::wstring,leafDetail::OrdinalLess> identities;
         for(unsigned index=0;index<=maxNodes;++index){
             SP_DEVINFO_DATA info{};info.cbSize=sizeof(info);
@@ -258,7 +277,7 @@ inline Result verifyWithPolicy(const std::vector<std::string>& knownExactIds,Rea
             };
             if(type!=DEVPROP_TYPE_STRING_LIST)return invalidProperty(Reason::HardwareIdsType);
             bool family=false,unclassified=false;
-            if(!leafDetail::multiSz(hardware.data(),bytes,family,policy,&unclassified))return invalidProperty(Reason::HardwareIdsShape);
+            if(!leafDetail::multiSz(hardware.data(),bytes,family,policy,&unclassified,&hardwareRule))return invalidProperty(Reason::HardwareIdsShape);
             if(family)return finish({State::Present,Reason::SupportedFamilyPresent,scanned});
             if(policy==FamilyPolicy::PsProfile && leafDetail::psInstance(observed))return finish({State::Present,Reason::SupportedFamilyPresent,scanned});
             if(policy==FamilyPolicy::PsProfile && (unclassified||leafDetail::psCandidate(observed)))profileUnknown=true;

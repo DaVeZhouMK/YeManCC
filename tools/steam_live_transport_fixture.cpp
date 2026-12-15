@@ -993,6 +993,71 @@ static void mainSharedIdentityFixture(bool nativeOwnerOnly=false,const std::stri
      const bool passed=!result.value("ok",true)&&result.value("reason",std::string{})=="steam-session-changed"&&result.value("mutated",false)==!remoteLike&&dispatchSends==sends+1&&admits==1&&busyReadAcquisitions==reads+1&&busyReadReleases==releases+1&&busyReleaseHooks==hooks+1&&!busyReadReleaseHook;
      rows.push_back({{"control",remoteLike?"forwarded-remote-busy-lookalike":"late-sent-mutation"},{"receipt",result},{"sendDelta",dispatchSends-sends},{"admits",admits},{"passed",passed}});all=all&&passed;
    }
+   // Win5: an exact game QAM edge landed while recovery still owned the command slot.
+   Json gestures=Json::array();
+   for(const std::string_view name:{"released","revoked","steam-changed","short-edge","held","remote-busy","no-edge","ordinary-menu","existing-waiter","existing-receiver","late-release","upgrade-revoked"}){
+     setup();g_exitRequested=false;source.resumeReads();
+     FILETIME wall{};GetSystemTimePreciseAsFileTime(&wall);
+     const auto issued=(((std::uint64_t(wall.dwHighDateTime)<<32)|wall.dwLowDateTime)-116444736000000000ULL)/10000;
+     Json request={{"operation","menu.button"},{"menu","quick-access"},{"qamRoute","game"},
+        {"qamEdge",{{"issuedAt",issued},{"deadline",issued+(name=="short-edge"?300:2800)}}},
+        {"menuGame",{{"version",1},{"appid",3601847924u},{"gameid64","15469819038779047936"},{"account",42u},
+          {"gamePid",10076u},{"gameCreated","134416502070549595"},{"steamPid",processIdentityPid},{"steamCreated",std::to_string(processIdentityBirth)},
+          {"hostPid",2652u},{"hostCreated","134416502205556771"},{"browserId",1310726u},{"registeredAppid",3601847924u},{"registeredGameid64","15469819038779047936"}}}};
+     if(name=="no-edge")request.erase("qamEdge");
+     if(name=="ordinary-menu")request["menu"]="main";
+     if(name=="existing-receiver")request["menuGameExistingReceiverOnly"]=true;
+     if(name=="late-release")request["qamEdge"]["deadline"]=issued+430;
+     const bool remote=name=="remote-busy";
+     if(remote)dispatchReplyValue=R"({"ok":false,"reason":"steam-command-busy","mutated":false,"requestDispatched":false})";
+     auto holder=remote?ymcc::steamcommand::Ticket{}:coordinator->reserve(target,ymcc::steamcommand::Plan::Single);
+     expect(remote||bool(holder),"fixture command is occupied");
+     struct OtherWaiter final:ymcc::steamcommand::AvailabilitySignal {
+       unsigned notifications=0;
+       void notify()noexcept override {++notifications;}
+     };
+     auto other=std::make_shared<OtherWaiter>();
+     std::shared_ptr<ymcc::steamcommand::Intent> first;
+     if(name=="existing-waiter"){
+       first=coordinator->prepareIntent(target,other);
+       expect(first&&first->promote()==ymcc::steamcommand::IntentStatus::Waiting,"original advisory owns the waiting slot");
+     }
+     std::atomic<bool> alive{true};
+     if(name=="upgrade-revoked")dispatchUpgradeHook=[&]{alive=false;};
+     std::future<void> retire;
+     if(!remote&&name!="held")busyReadReleaseHook=[&]{
+       retire=std::async(std::launch::async,[&]{
+         Sleep(name=="released"?565:name=="late-release"?175:35);
+         if(name=="revoked")alive=false;
+         if(name=="steam-changed"){auto changed=fresh();++changed.processEpoch;++changed.session.created;g_steamSettingsObserver.publish(changed);}
+         holder.parentReturned();
+       });
+     };
+     const auto sends=dispatchSends,reads=busyReadAcquisitions,releases=busyReadReleases;
+     const auto start=GetTickCount64();
+     auto disposition=ymcc::steamcommand::Disposition::Unavailable;
+     const auto result=steamLiveRequest(42,request,[&]{++admits;return true;},[&]{return alive.load();},&disposition);
+     const auto elapsed=GetTickCount64()-start;
+     if(retire.valid())retire.get();else if(holder)holder.parentReturned();
+     dispatchUpgradeHook={};
+     if(first){
+       expect(other->notifications==1&&first->ticket().current(),"QAM never displaces an existing waiter");
+       first->cancel();
+     }
+     const auto sent=dispatchSends-sends;
+     const bool expectedSend=remote||name=="released";
+     const bool same=!sent||Json::parse(dispatchLastMessage).at("params").at("expression").get<std::string>().ends_with("("+request.dump()+")");
+     auto next=coordinator->reserve(target,ymcc::steamcommand::Plan::Single);
+     const bool passed=sent==unsigned(expectedSend)&&admits==unsigned(expectedSend)&&same&&next&&
+       (name!="upgrade-revoked"||(!alive&&busyReadAcquisitions-reads==2))&&
+       (busyReadAcquisitions-reads)==(busyReadReleases-releases)&&!busyReadReleaseHook&&
+       (remote?disposition!=ymcc::steamcommand::Disposition::Busy&&!result.value("ok",true):
+        expectedSend?result.value("ok",false):denied(result));
+     if(next)next.parentReturned();
+     gestures.push_back({{"case",name},{"passed",passed},{"elapsedMs",elapsed},{"sends",sent},{"sameRequest",same},
+       {"sourceReads",busyReadAcquisitions-reads},{"admits",admits},{"receipt",result}});all=all&&passed;
+   }
+   std::cout<<"QAM_COMMAND_HANDOFF_RESULT "<<gestures.dump()<<"\n";
    expect(processIdentityOpens==processIdentityCloses&&processIdentityUnexpected==0&&dispatchHttpOpen==dispatchHttpClose,"busy return control process and network resources returned");
    source.drain();expect(source.close(),"busy return actual source close");g_steamSettingsObserver.realSourceReads=false;
    std::cout<<"COMMAND_BUSY_RETURN_RESULT "<<Json{{"ok",all},{"rows",rows},{"caseCount",rows.size()},{"busyCases",8},{"controls",2},{"defaultGroupExecuted",false},{"realSteamOperations",0},{"sourceReadBalanced",busyReadAcquisitions==busyReadReleases}}.dump()<<"\n";

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { parseArgs, prepareFreshEvidence, resolveInputs, baselineRelativeRoot, baselinePins, writeBaselineRelativeRoot, writeBaselinePins, resolveWriteBaseline, BlockedInputError } from './inputs.mjs';
+import { parseArgs, resolveInputs, baselineRelativeRoot, baselinePins, writeBaselineRelativeRoot, writeBaselinePins, resolveWriteBaseline, BlockedInputError } from './inputs.mjs';
 import { execute } from './run.mjs';
 import {toolSourceInputs,fileHash} from './tool-policy-runtime.mjs';
 import { getOneXFanCoexistenceAdapters } from './adapter.mjs';
@@ -12,6 +12,7 @@ import {createHash} from 'node:crypto';
 import {verifyDeclaredHostPayload} from './payload-staging.mjs';
 import {sourceContractInputs} from './source-contracts.mjs';
 import {simulationCorePath} from '../release-host-environment.mjs';
+import {createFixtureCaseScratch,displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 
 // MODEL_ONLY metadata files, never executable payload approval. The production
 // verifier requires every Host member, so this exercises disappearance after its
@@ -49,32 +50,16 @@ function missingCandidateAfterAdmission() {
 }
 
 const here=path.dirname(fileURLToPath(import.meta.url)),repo=path.resolve(here,'../../../..');
-const prefix='onex-entry-',retainedParent=process.env.YMCC_ONEX_TEST_ROOT;
+const retainedParent=process.env.YMCC_ONEX_TEST_ROOT;
 const explicitInputs={...(process.env.YMCC_ONEX_TEST_HC_ASSEMBLY?{hcAssembly:process.env.YMCC_ONEX_TEST_HC_ASSEMBLY}:{}),
  ...(process.env.YMCC_ONEX_TEST_CECIL_PATH?{cecilPath:process.env.YMCC_ONEX_TEST_CECIL_PATH}:{})};
 let owned,actual,planSequence=0;
 const exactInputs=()=>actual??=resolveInputs({repoRoot:repo,...explicitInputs});
-function directoryIdentity(dir){
- const stat=fs.lstatSync(dir,{bigint:true});
- assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(dir,fs.realpathSync.native(dir))==='','Redirected OneX entry test directory: '+dir);
- return stat;
-}
 function scratchRoot(){
- if(!owned){
-  const parent=retainedParent?path.resolve(retainedParent):simulationCorePath('Workspace'),parentIdentity=directoryIdentity(parent);
-  const root=fs.mkdtempSync(path.join(parent,prefix));owned={parent,parentIdentity,root,rootIdentity:directoryIdentity(root)};
- }
+ owned??=createFixtureCaseScratch(retainedParent??simulationCorePath('Workspace'));
  return owned.root;
 }
-test.after(()=>{
- if(!owned||retainedParent)return;
- const {parent,parentIdentity,root,rootIdentity}=owned;
- assert.equal(path.relative(parent,path.dirname(root)),'');assert(path.basename(root).startsWith(prefix));
- for(const [dir,expected] of [[parent,parentIdentity],[root,rootIdentity]]){
-  const actual=directoryIdentity(dir);assert(actual.dev===expected.dev&&actual.ino===expected.ino,'OneX entry test directory identity changed: '+dir);
- }
- fs.rmSync(root,{recursive:true});
-});
+test.after(()=>{if(!retainedParent)owned?.remove();});
 const blocked=code=>error=>error instanceof BlockedInputError&&error.code===code;
 const baselineRepos=new Map();
 function relocated(relative,pins,name){
@@ -120,8 +105,41 @@ test('unknown and positional arguments fail before evidence creation',()=>{
  }
 });
 test('fresh evidence cannot overwrite an existing result',()=>{
- const out=prepareFreshEvidence(path.join(scratchRoot(),'existing'));fs.writeFileSync(path.join(out,'result.json'),'sentinel');
+ const out=path.join(scratchRoot(),'existing');fs.mkdirSync(out);fs.writeFileSync(path.join(out,'result.json'),'sentinel');
  assert.throws(()=>execute({evidenceDir:out}),/already exists/);assert.equal(fs.readFileSync(path.join(out,'result.json'),'utf8'),'sentinel');
+});
+test('fresh evidence accepts a nested G workspace output and records a preflight refusal',()=>{
+ const out=path.join(scratchRoot(),'new-parent','new-evidence'),result=execute({evidenceDir:out});
+ assert.equal(result.status,'BLOCKED');assert.equal(result.code,'ONEX_TOOL_LOAD_PLAN_REQUIRED');
+ assert.equal(result.producerEntryExecuted,false);
+ assert.deepEqual(fs.readdirSync(out),['result.json']);
+ assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out,'result.json'),'utf8')),result);
+});
+test('fresh evidence rejects foreign volumes and source trees before mkdir in both entry modes',t=>{
+ const root=scratchRoot(),modelRepo=path.join(root,'model-source'),binding=path.join(root,'prepare-roots.json');
+ fs.writeFileSync(binding,JSON.stringify({sourceRoot:repo,snapshotRoot:path.join(root,'snapshot')}),{flag:'wx'});
+ const prepare={prepareOnly:true,fixedRunBindings:binding,fixedRunBindingsSha256:fileHash(binding)};
+ const mkdir=t.mock.method(fs,'mkdirSync',()=>{throw Error('Unexpected mkdir');});
+ for(const options of [{},prepare]){
+  assert.throws(()=>execute({...options,evidenceDir:`C:/never-create-${path.basename(root)}`}),/inside G:/);
+  assert.throws(()=>execute({...options,repoRoot:modelRepo,evidenceDir:path.join(modelRepo,'output')}),/separate from the source tree/);
+ }
+ assert.throws(()=>execute({repoRoot:modelRepo,evidenceDir:path.join(repo,'never-create')}),/separate from the source tree/);
+ assert.equal(mkdir.mock.callCount(),0);
+});
+test('fresh evidence rejects a junction without writing through it',()=>{
+ const root=scratchRoot(),target=path.join(root,'target'),alias=path.join(root,'alias');
+ fs.mkdirSync(target);fs.symlinkSync(target,alias,'junction');
+ const id=fs.lstatSync(alias,{bigint:true});
+ try{
+  assert.throws(()=>execute({evidenceDir:path.join(alias,'output')}),/ordinary directories/);
+  assert.deepEqual(fs.readdirSync(target),[]);
+ }finally{
+  displayOwnerDirectory(path.dirname(alias));
+  const current=fs.lstatSync(alias,{bigint:true});
+  assert(current.isSymbolicLink()&&current.dev===id.dev&&current.ino===id.ino&&current.birthtimeNs===id.birthtimeNs);
+  assert.equal(path.relative(target,fs.realpathSync.native(alias)),'');fs.unlinkSync(alias);
+ }
 });
 test('baseline and exact HC/Cecil remain usable after relocation',()=>{
  const actual=exactInputs(),target=oldRepo();const d=resolveInputs({repoRoot:target,hcAssembly:actual.hc.path,cecilPath:actual.cecil.path});
@@ -159,7 +177,7 @@ for(const [name,key,code]of [
 test('explicit candidate without binding is BLOCKED before verification, compilation or target launch',()=>{
  const root=scratchRoot();
  const out=path.join(root,'candidate-without-binding'),d=execute({...inputFailurePlan(),...explicitInputs,evidenceDir:out,candidateHostRoot:path.join(root,'absent-unbound-candidate')});
- assert.equal(d.status,'BLOCKED');assert.equal(d.code,'ONEX_CANDIDATE_BINDING_MISSING');
+ assert.equal(d.status,'BLOCKED',`${d.code}: ${d.error}`);assert.equal(d.code,'ONEX_CANDIDATE_BINDING_MISSING');
  assert.equal(fs.existsSync(path.join(out,'test-build')),false);assert.equal(fs.existsSync(path.join(out,'generated')),false);
  assert.equal(d.hostMainStarted,false);assert.equal(d.installedApplicationMutated,false);assert.equal(d.hardwareIo,false);
  assert.equal(d.inputEvidence.declaredCandidatePayload,undefined);assert.deepEqual(fs.readdirSync(out),['result.json']);

@@ -1,11 +1,13 @@
 import { on, invoke } from './ipc';
 import { launchSteamAddon } from './yeman';
 import { powerLifecycle, shell, windowApi, type PowerLifecycleState } from './api';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
-import { readSettingsSection } from './settingsRepository';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
+import { loadScopedSettings, readPersistedMonitorOutput, readSettingsSection } from './settingsRepository';
 import { createControllerShortcutActions, readShortcutActionRequest, SHORTCUT_ACTION_CAPACITY, type ShortcutActionOutcome, type ShortcutActionRequest, type ShortcutExecutionContext } from './controllerShortcutActions';
 import { tryAcquireQuickAction } from './quickActionLock';
-import { updateMonitorOutputEnabled, monitorOutputCoordinator } from './monitorOutput';
+import { updateMonitorOutputEnabled, monitorOutputCoordinator, onMonitorOutputPreferencesChanged } from './monitorOutput';
+import { createSavedMonitorOutputRecovery } from './deckyMonitorActions';
+import { selectableMonitorOutput, type MonitorOutputPreferences } from './monitorHudModel';
 import { getContinuousPerformanceSnapshot, updateContinuousPerformanceControls } from './performanceSchedule';
 import { frameRateSetting } from './frameRateModel';
 import { effectiveFrameRates } from './frameRateLimits';
@@ -22,6 +24,24 @@ const fanLabels:Record<FanPreset,string>={soft:'轻柔转速',balanced:'均衡�
 /** Main renderer only. Mounting registers listeners; it never changes a saved setting. */
 export function startControllerShortcutRuntime() {
   let ended=false;
+  const monitorRecovery = createSavedMonitorOutputRecovery({
+    allowed: () => !ended,
+    read: permit => {
+      if (!permit) throw Error('SHORTCUT_POWER_CHANGED');
+      const check = () => { if (!permit.current()) throw Error('SHORTCUT_POWER_CHANGED'); };
+      return readPersistedMonitorOutput({ ...permit.wire, check }).then(selectableMonitorOutput);
+    },
+    capturePower: captureSharedPowerPublicationPermit,
+    scope: (snapshot = getSharedPowerLifecycle() ?? undefined) => {
+      if (snapshot?.scopeReadbackPending) return null;
+      return captureSharedPowerPublicationPermit(() => snapshot ?? null)?.operationKey ?? null;
+    },
+    observePower: listener => onSharedPowerLifecycle(listener, {
+      observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true,
+    }),
+    observePreferences: onMonitorOutputPreferencesChanged,
+    apply: monitorOutputCoordinator.applyScoped,
+  });
   let fanSource:Record<string,unknown>={};
   const fanActions=createFanMirrorActions({
     owner:fanHostLifecycle,enabled:()=>fanControlActive.value,currentPreset:getFanSelectedPreset,
@@ -76,6 +96,40 @@ export function startControllerShortcutRuntime() {
   const ready=async(context:ShortcutExecutionContext)=>{
     await context.verify();return readActionPower(context,signal=>powerLifecycle.get(undefined,signal));
   };
+  const exactPublication=(power:PowerLifecycleState,context:ShortcutExecutionContext)=>{
+    const permit=captureSharedPowerPublicationPermit();
+    if(!permit||permit.wire.powerPublicationRevision!==power.publicationRevision||
+        !matchesScope(power,permit.wire.powerScope))throw Error('SHORTCUT_POWER_CHANGED');
+    const check=()=>{context.checkpoint();if(!permit.current())throw Error('SHORTCUT_POWER_CHANGED');};
+    const confirm=async()=>{
+      check();const live=await ready(context);
+      if(live.publicationRevision!==permit.wire.powerPublicationRevision)throw Error('SHORTCUT_POWER_CHANGED');
+      check();
+    };
+    const read = <T>(load: (signal: AbortSignal) => Promise<T>) => context.read(async ticketSignal => {
+      check();
+      const controller = new AbortController();
+      const signal = AbortSignal.any([ticketSignal, controller.signal]);
+      const stop = onSharedPowerLifecycle(() => {
+        if (!permit.current()) controller.abort(Error('SHORTCUT_POWER_CHANGED'));
+      }, { observePublicationRevision: true, observeNotificationSequence: true, observeSuspendSerial: true });
+      let abort: (() => void) | undefined;
+      try {
+        signal.throwIfAborted();
+        const expired = new Promise<never>((_, reject) => {
+          abort = () => reject(signal.reason);
+          signal.addEventListener('abort', abort, { once: true });
+        });
+        const value = await Promise.race([expired, Promise.resolve().then(() => { check(); return load(signal); })]);
+        check();
+        return value;
+      } finally {
+        if (abort) signal.removeEventListener('abort', abort);
+        stop();
+      }
+    });
+    return {permit,check,confirm,read};
+  };
   const locked=async(context:ShortcutExecutionContext,run:(power:PowerLifecycleState)=>Promise<ShortcutActionOutcome>)=>{
     const release=tryAcquireQuickAction('controller-shortcut:'+context.request.actionId);
     if(!release)throw Error('SHORTCUT_BUSY');
@@ -87,38 +141,64 @@ export function startControllerShortcutRuntime() {
     complete:async(request,outcome,signal)=>{await invoke('input.shortcutAction.complete',{id:request.id,outcome},{signal,timeoutMs:SHORTCUT_RECEIPT_TIMEOUT_MS});},
     execute:{
       'os.switchProgram':(_params,context)=>locked(context,async power=>{
-        const scope=context.request.powerScope??sharedPowerWriteScope(power);
-        if(!scope)throw Error('SHORTCUT_POWER_CHANGED');
+        const {permit,check,confirm}=exactPublication(power,context);
         const handover={diagnosticAction:'controller-shortcut-switch-program' as const,
-          diagnosticActionId:context.request.id,requestedAtUnixMs:Date.now(),powerScope:scope};
+          diagnosticActionId:context.request.id,requestedAtUnixMs:Date.now(),...permit.wire};
+        check();
         if(!await context.read(signal=>shell.taskViewWithEvidence(handover,signal)))throw Error('SHORTCUT_TASK_VIEW_FAILED');
+        await confirm();
         const state=await context.read(signal=>windowApi.getState(signal));
-        if(state.visible&&!state.minimized&&!await context.read(signal=>windowApi.minimizeWithEvidence(handover,signal)))return {state:'failed',title:'切换程序',message:'已请求切换程序，但 YMCC 未能隐藏。'};
+        check();
+        if(state.visible&&!state.minimized){
+          const posted=await context.read(signal=>windowApi.minimizeWithEvidence(handover,signal));
+          await confirm();
+          if(!posted)return {state:'failed',title:'切换程序',message:'已请求切换程序，但 YMCC 未能隐藏。'};
+        }
         return {state:'applied',title:'切换程序',message:'已请求打开任务视图。'};
       }),
-      'monitor.toggle':(params,context)=>locked(context,async()=>{
-        await context.verify();
-        const selected=await updateMonitorOutputEnabled(params.operation as 'toggle'|'show'|'hide');context.checkpoint();
-        await ready(context);const result=await monitorOutputCoordinator.apply(selected);context.checkpoint();
-        return {state:result.ok?'applied':'saved',title:'监控显示',
-          message:result.ok?(selected.enabled?'已显示监控。':'已隐藏监控。'):'监控显示选择已保存，输出尚未确认。',
-          value:{text:selected.enabled?'显示':'隐藏'}};
+      'monitor.toggle':(params,context)=>locked(context,async power=>{
+        const {permit,check,confirm}=exactPublication(power,context);
+        let committed: MonitorOutputPreferences | undefined;
+        let commit: ReturnType<typeof monitorRecovery.acceptCommit> | undefined;
+        try {
+          const selected = await updateMonitorOutputEnabled(params.operation as 'toggle' | 'show' | 'hide',
+            { ...permit.wire, check, confirm }, value => {
+              if (!ended) commit = monitorRecovery.acceptCommit();
+              committed = value;
+            });
+          const result = await monitorOutputCoordinator.applyScoped(selected, permit, () => {
+            check();
+            return commit?.current() === true;
+          });
+          await confirm();
+          if (!commit?.current()) throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+          return {state:result.ok?'applied':'saved',title:'监控显示',
+            message:result.ok?(selected.enabled?'已显示监控。':'已隐藏监控。'):'监控显示选择已保存，输出尚未确认。',
+            value:{text:selected.enabled?'显示':'隐藏'}};
+        } catch (error) {
+          if (committed && !permit.current()) commit?.continueSaved(committed);
+          throw error;
+        }
       }),
-      'display.frameRateControl':(params,context)=>locked(context,async()=>{
-        const isCurrent=()=>{try{context.checkpoint();return true;}catch{return false;}};
-        const effective=await context.read(()=>effectiveFrameRates(isCurrent,'read-only'));
-        const current=await context.read(()=>getContinuousPerformanceSnapshot(effective.dedicated?'dedicated':'global',undefined,undefined,'read-only'));
+      'display.frameRateControl':(params,context)=>locked(context,async power=>{
+        const {permit,check,confirm,read}=exactPublication(power,context);
+        const isCurrent=()=>{try{check();return true;}catch{return false;}};
+        const effective=await read(()=>effectiveFrameRates(isCurrent,'read-only'));
+        const current=await read(()=>getContinuousPerformanceSnapshot(effective.dedicated?'dedicated':'global',undefined,undefined,'read-only'));
         if (effective.identity !== (current.identity.pid ? `${current.identity.pid}:${current.identity.processCreated}` : '')) throw Error('SHORTCUT_SOURCE_CHANGED');
         if(!current.side||current.actualSide!==current.side)throw Error('SHORTCUT_POWER_CHANGED');
         const previous=current.frameRates[current.side],target=Number(params.fps);
         const next=frameRateSetting({...previous,fps:params.operation==='toggle'&&previous.fps>0?0:target,lastFps:previous.fps>0?previous.fps:previous.lastFps},previous);
-        await ready(context);const result=await updateContinuousPerformanceControls(current.identity,{frameRate:next},isCurrent);context.checkpoint();
+        const result=await updateContinuousPerformanceControls(current.identity,{frameRate:next},isCurrent,
+          {admit:isCurrent,read,confirm,powerScope:permit.wire.powerScope},
+          {scope:permit.wire.powerScope,publication:permit.wire.powerPublicationRevision,key:permit.operationKey,current:isCurrent});
+        await confirm();
         const fps=result.frameRates[current.side].fps,applied=result.frameRateApplied===true;
         if(fps!==next.fps)return {state:'failed',title:'锁帧控制',message:'锁帧设置已变化，本次请求未确认。'};
         const saved=result.frameRateSaved===true;
         return {state:applied?'applied':saved?'saved':'pending',title:'锁帧控制',
-          message:applied?(fps?'已设置 '+fps+' FPS 锁帧。':'已关闭锁帧。'):
-            saved?'锁帧选择已保存，应用尚未确认。':'锁帧选择未变，应用尚未确认。',
+          message:applied?(fps?'已向 RTSS 下发 '+fps+' FPS 锁帧请求。':'已向 RTSS 下发取消锁帧请求。'):
+            `${saved?'锁帧选择已保存':'锁帧选择未变'}，${result.frameRateDispatchError!==undefined?'RTSS 下发失败。':'应用尚未确认。'}`,
           value:{text:fps?fps+' FPS':'关闭',number:fps,unit:'FPS'}};
       }),
       'fan.switchPreset':(params,context)=>locked(context,async()=>{
@@ -133,14 +213,15 @@ export function startControllerShortcutRuntime() {
           message:result.applied?'已切换为'+fanLabels[preset]+'。':result.pending?'已选择'+fanLabels[preset]+'，等待风扇确认。':'已保存'+fanLabels[preset]+'；风扇控制状态保留。',
           value:{text:fanLabels[preset]}};
       }),
-      'app.launchQuickApp':(params,context)=>locked(context,async()=>{
-        const saved=await context.read(()=>readSettingsSection('quickApps'));context.checkpoint();
+      'app.launchQuickApp':(params,context)=>locked(context,async power=>{
+        const {permit,check,confirm,read}=exactPublication(power,context);
+        const { quickApps: saved } = await read(signal => loadScopedSettings({ ...permit.wire, check, signal }));
         const apps=Array.isArray(saved.apps)?saved.apps:[];
         const app=apps.find(item=>item&&typeof item==='object'&&item.path===params.appPath);
         if(!app)throw Error(apps.length?'SHORTCUT_APP_REMOVED':'SHORTCUT_NO_APPS');
-        const power=await ready(context), scope=context.request.powerScope??sharedPowerWriteScope(power);
-        if(!scope)throw Error('SHORTCUT_POWER_CHANGED');
-        if(!await launchSteamAddon(params.appPath,{userInitiated:true,powerScope:scope,isCurrent:()=>{context.checkpoint();return true}}))throw Error('SHORTCUT_APP_START_FAILED');context.checkpoint();
+        await confirm();
+        const launchPower={powerScope:permit.wire.powerScope,publicationRevision:permit.wire.powerPublicationRevision,check,confirm};
+        if(!await launchSteamAddon(params.appPath,{userInitiated:true,power:launchPower}))throw Error('SHORTCUT_APP_START_FAILED');check();
         const name=typeof app.name==='string'&&app.name?app.name.slice(0,64):'快捷应用';
         return {state:'applied',title:'快捷应用',message:'已请求启动 '+name+'。',value:{text:name}};
       }),
@@ -224,5 +305,5 @@ export function startControllerShortcutRuntime() {
     clearDeferred();
     if(inputAdmitted(snapshot))for(const {request,canRun} of batch.tickets.values())actions.enqueue(request,canRun);
   },{observeSuspendSerial:true,observeNotificationSequence:true})];
-  return {stop(){ended=true;clearDeferred();actions.stop();fanActions.stop();for(const stop of stops)stop()},idle:actions.idle};
+  return {stop(){ended=true;monitorRecovery.stop();clearDeferred();actions.stop();fanActions.stop();for(const stop of stops)stop()},idle:actions.idle};
 }

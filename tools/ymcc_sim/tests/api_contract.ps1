@@ -14,11 +14,25 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 $testsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $simRoot = Split-Path -Parent $testsDir
 . (Join-Path $simRoot 'lib\sim_core.ps1')
+foreach ($name in 'YMCC_AC15C_JSON', 'YMCC_AC15D_JSON', 'YMCC_AC15E_JSON') {
+  if ([Environment]::GetEnvironmentVariable($name, 'Process')) {
+    throw "API_CONTRACT_DUPLICATE_EXPORT_RETIRED: clear $name and read ac15c-*.json, ac15d-*.json, or ac15e-*.json under -OutDir"
+  }
+}
 $D = Get-SimDefaults
 $testPowerShell = Join-Path $PSHOME 'pwsh.exe'
 if(-not (Test-Path -LiteralPath $testPowerShell -PathType Leaf)){throw 'This test suite requires the current PowerShell 7 runtime'}
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'api-contract' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = Resolve-SimEvidenceDirectory $OutDir
+if (Test-Path -LiteralPath $OutDir) { throw "API_CONTRACT_REQUIRES_FRESH_OUTPUT: $OutDir; select a fresh -OutDir" }
+$null = New-Item -ItemType Directory -Path $OutDir -ErrorAction Stop
+function Write-ApiContractEvidence([string]$Name, [string]$Json) {
+  $ErrorActionPreference = 'Stop'
+  $path = Join-Path (Resolve-SimEvidenceDirectory $OutDir) $Name
+  $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Json)
+  $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+}
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $script:Cases = New-Object System.Collections.ArrayList
 # 注意：函数名不得用短别名（D-204-17：R 命中 Invoke-History 曾静默空转）
@@ -402,7 +416,7 @@ function Invoke-Ac15cFixture {
   # 裁决 ⑦ 的竞争夹具：真 gate 竞争（Open 持锁 ≥10 s）下并发读路径必须可判定。
   # 返回 [pscustomobject]@{ ok; name; detail }（Check-C 由调用方执行）。
   param([string]$Mode)
-  $cOk = $false; $cName = "AC15c-$Mode"; $cDetail = 'not-run'
+  $cOk = $false; $cName = "AC15c-$Mode"; $cDetail = 'not-run'; $jObj = $null
   $pC = 8894
   $sandC = Join-Path $OutDir 'sandbox-ac15c'; New-Item -ItemType Directory -Force -Path $sandC | Out-Null
   $tfC = Join-Path $sandC 'ac15c.session'; New-SimFanSessionToken $tfC | Out-Null
@@ -472,8 +486,6 @@ function Invoke-Ac15cFixture {
       $Mode, $accMsC, $accDecidableC, $probesC.Count, $undC, $c500C, $badC, $maxProbeMsC, $firstFastMsC, $resumingProbesC, $readyDuringHoldC, $open409C, $windowSecC, $readySeenC, $allDecidableC, $reproducesC)
     # 证据：每个模式各自一份 JSON（便于人工复核竞争窗口的逐探针明细）。
     $jObj = [ordered]@{ mode = $Mode; ok = $cOk; name = $cName; detail = $cDetail; acceptMs = $accMsC; acceptDecidable = $accDecidableC; probes = @($probesC); undecidable = $undC; c500 = $c500C; badStatus = $badC; maxProbeMs = $maxProbeMsC; windowSec = $windowSecC; ready = $readySeenC; reproduces = $reproducesC; noLie = $noLieC; allDecidable = $allDecidableC }
-    [IO.File]::WriteAllText((Join-Path $OutDir ("ac15c-{0}.json" -f $Mode)), ($jObj | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
-    if ($env:YMCC_AC15C_JSON) { [IO.File]::WriteAllText($env:YMCC_AC15C_JSON, ($jObj | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false))) }
   } else {
     $cDetail = ("gate-hold sandbox host not ready (exited={0})" -f $prC.HasExited)
   }
@@ -481,6 +493,7 @@ function Invoke-Ac15cFixture {
     $null = Send-SimFanApi -Method POST -Path '/api/shutdown' -Base $baseC -Token $tokC -Body '{}' -TimeoutMs 5000
     Stop-Process -Id $prC.Id -Force -ErrorAction SilentlyContinue
   }
+  if ($null -ne $jObj) { Write-ApiContractEvidence ("ac15c-{0}.json" -f $Mode) ($jObj | ConvertTo-Json -Depth 6) }
   Start-Sleep -Milliseconds 800
   return [pscustomobject]@{ ok = $cOk; name = $cName; detail = $cDetail }
 }
@@ -634,8 +647,7 @@ function Invoke-Ac15dFixture {
   if ($null -ne $jObjD) {
     $jObjD.ok = $dOk; $jObjD.detail = $dDetail
     $jObjD.naturalExit = $naturalExitD; $jObjD.exitCode = $exitCodeD
-    [IO.File]::WriteAllText((Join-Path $OutDir ("ac15d-{0}.json" -f $Mode)), ($jObjD | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
-    if ($env:YMCC_AC15D_JSON) { [IO.File]::WriteAllText($env:YMCC_AC15D_JSON, ($jObjD | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false))) }
+    Write-ApiContractEvidence ("ac15d-{0}.json" -f $Mode) ($jObjD | ConvertTo-Json -Depth 6)
   }
   Start-Sleep -Milliseconds 800
   return [pscustomobject]@{ ok = $dOk; name = $dName; detail = $dDetail }
@@ -663,7 +675,7 @@ Check-C 'AC15d-renew' $fx5.name $fx5.ok $fx5.detail
 # 源码合同要求它们始终可达，不得为"统一"而阻断 OEM 交还（审计表见 HC-FAN-LIFECYCLE §17.5）。
 function Invoke-Ac15eFixture {
   param([string]$Mode)
-  $eOk = $false; $eName = "AC15e-$Mode"; $eDetail = 'not-run'
+  $eOk = $false; $eName = "AC15e-$Mode"; $eDetail = 'not-run'; $jObjE = $null
   $pE = if ($Mode -eq 'legacy') { 8902 } else { 8901 }
   $tWaitE = Get-Date
   while ((Test-SimPort $pE) -and ((Get-Date) - $tWaitE).TotalSeconds -lt 20) { Start-Sleep -Milliseconds 400 }
@@ -749,8 +761,6 @@ function Invoke-Ac15eFixture {
     $eDetail = ("mode={0} acceptMs={1} | probes={2} inWindow={3} endpoints={4} undecidable={5} badStatus={6} slow={7} | structOk={8} | windowSec={9:F1} ready={10} readyDuringHold={11} | fastOk={12} converges={13}" -f
       $Mode, $accMsE, $probesE.Count, $inWinE.Count, $epsE, $undE, $badStE, $slowE, $structE, $windowSecE, $readySeenE, $readyDuringHoldE, $fastOkE, $convergesE)
     $jObjE = [ordered]@{ mode = $Mode; ok = $eOk; name = $eName; detail = $eDetail; acceptMs = $accMsE; probes = @($probesE); inWindow = $inWinE.Count; endpoints = $epsE; undecidable = $undE; badStatus = $badStE; slow = $slowE; structOk = $structE; windowSec = $windowSecE; ready = $readySeenE; readyDuringHold = $readyDuringHoldE; fastOk = $fastOkE; converges = $convergesE }
-    [IO.File]::WriteAllText((Join-Path $OutDir ("ac15e-{0}.json" -f $Mode)), ($jObjE | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
-    if ($env:YMCC_AC15E_JSON) { [IO.File]::WriteAllText($env:YMCC_AC15E_JSON, ($jObjE | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false))) }
   } else {
     $eDetail = ("user-control fast-reject sandbox host not ready (exited={0})" -f $prE.HasExited)
   }
@@ -758,6 +768,7 @@ function Invoke-Ac15eFixture {
     $null = Send-SimFanApi -Method POST -Path '/api/shutdown' -Base $baseE -Token $tokE -Body '{}' -TimeoutMs 5000
     Stop-Process -Id $prE.Id -Force -ErrorAction SilentlyContinue
   }
+  if ($null -ne $jObjE) { Write-ApiContractEvidence ("ac15e-{0}.json" -f $Mode) ($jObjE | ConvertTo-Json -Depth 6) }
   Start-Sleep -Milliseconds 800
   return [pscustomobject]@{ ok = $eOk; name = $eName; detail = $eDetail }
 }
@@ -832,12 +843,12 @@ $expectedCases = 24   # 2026-09-24 R4 阶段 2：AC15e + AC15e-legacy（用户�
 $fakeGreen = (@($script:Cases).Count -ne $expectedCases)
 $verdict = if ($failed.Count -eq 0 -and -not $fakeGreen) { 'PASS' } else { 'FAIL' }
 $jf = Join-Path $OutDir ("api-contract-$stamp.json")
-[IO.File]::WriteAllText($jf, ([ordered]@{
+Write-ApiContractEvidence (Split-Path -Leaf $jf) ([ordered]@{
   at = (Get-Date).ToString('o'); cases = @($script:Cases); failed = $failed.Count; expectedCases = $expectedCases
   hostStartAttempts = $hostAttempts; fakeGreen = [bool]$fakeGreen; verdict = $verdict
   contractSource = 'FanLab/real-host/Program.cs:11329-11337(auth) /11286(404) /11310-11314(INVALID_JSON) /11347(413) /11193-11204(generation) /11210-11217(authority)'
   note = '契约负例；沙箱宿主自启自清；realSleepPerformed=false；产品零改动'
-} | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+} | ConvertTo-Json -Depth 8)
 if ($fakeGreen) { Write-Host ("api-contract: FAKE-GREEN cases={0} expected={1}（套件自身空转，判 FAIL）" -f @($script:Cases).Count, $expectedCases) -ForegroundColor Red }
 Write-Host ("api-contract: cases={0}/{1} failed={2} -> {3}" -f @($script:Cases).Count, $expectedCases, $failed.Count, $verdict) -ForegroundColor $(if ($verdict -eq 'PASS') { 'Green' } else { 'Red' })
 Write-Host ("report=" + $jf)

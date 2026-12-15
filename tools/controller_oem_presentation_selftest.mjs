@@ -17,7 +17,12 @@ function freeze(value){if(value&&typeof value==='object'){Object.freeze(value);f
 const numberedRearSlots={
  kRogKeys:{m1:4,m2:3},kRogXbox2025Keys:{m1:4,m2:3},
  kZotacKeys:{m1:3,m2:4},kMsiClawKeys:{m1:4,m2:3},kMsiClawG3EKeys:{m1:4,m2:3},
- kAyaneoNext2Keys:{m1:1,l4:3,m2:2,r4:4},
+ kAyaneoNext2Keys:{m1:3,l4:1,m2:4,r4:2},
+ kLegionGoKeys:{legionr:3,legionm3:4,legiony2:1,legiony3:2},
+ kLegionSKeys:{legionl:3,legionr:4},
+ kGpdLegacyKeys:{l4:3,r4:4},kGpdWin5Keys:{l4:3,r4:4},
+ kOneXApexKeys:{l4:3,r4:4},kOneXKeys:{l4:3,r4:4},kOneXX3Keys:{l4:3,r4:4},
+ kOneXX2Keys:{l4:3,r4:4},kOneXX2MiniProKeys:{l4:3,r4:4},
 };
 let catalogs=0,renamed=0;
 for(const match of native.matchAll(/static const OemKeyDef (\w+)\[\] = \{([\s\S]*?)\n\};/g)){

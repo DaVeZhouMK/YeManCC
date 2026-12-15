@@ -51,6 +51,161 @@ $script:SimExitCodes = [ordered]@{
 $script:SimExitPrecedence = @('ARG_OR_PREFLIGHT', 'PRODUCT_ALREADY_RUNNING', 'NEEDS_ELEVATION',
   'HOST_START_FAILED', 'TIMEOUT', 'BLOCKED_REQUIRED', 'EVIDENCE_INCOMPLETE_STALE', 'CHECK_FAIL', 'REHEARSAL')
 
+function Resolve-SimEvidenceDirectory([string]$Value) {
+  $root = 'G:\YeManCC-Work'
+  $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Value)
+  if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'SIM_EVIDENCE_OUTSIDE_WORKSPACE' }
+  $cursor = $root
+  foreach ($part in (@('') + ($full.Substring($root.Length + 1) -split '[\\/]'))) {
+    if ($part -match '[<>:"|?*\x00-\x1f]|[. ]$|^(?:CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$) *(?:\.|$)') { throw 'SIM_EVIDENCE_INVALID_PATH' }
+    if ($part) { $cursor = Join-Path $cursor $part }
+    try { $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { continue }
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'SIM_EVIDENCE_REDIRECTED' }
+  }
+  return $full
+}
+
+function New-SimSuiteOutputDirectory([string]$Value) {
+  $path = Resolve-SimEvidenceDirectory $Value
+  if (Test-Path -LiteralPath $path) { throw "SIM_SUITE_REQUIRES_FRESH_OUTPUT: $path; select a fresh -OutDir" }
+  $null = New-Item -ItemType Directory -Path $path -ErrorAction Stop
+  return $path
+}
+
+function Write-SimNewEvidenceText([string]$Path, [string]$Text) {
+  $ErrorActionPreference = 'Stop'
+  $parent = Resolve-SimEvidenceDirectory (Split-Path -Parent $Path)
+  $path = Join-Path $parent (Split-Path -Leaf $Path)
+  $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
+  $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+}
+
+function Resolve-SimReviewedCecil([string]$Value) {
+  if (-not $Value) { $Value = $env:YMCC_FAN_FIXTURE_CECIL_PATH }
+  if (-not $Value) {
+    $Value = 'G:\YeManCC-Work\Environment\Toolchains\microsoft.net.illink.tasks\10.0.11\tools\net\Mono.Cecil.dll'
+  }
+  $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Value)
+  $parent = Resolve-SimEvidenceDirectory (Split-Path -Parent $full)
+  if ((Split-Path -Leaf $full) -ine 'Mono.Cecil.dll') { throw 'SIM_CECIL_INVALID_NAME' }
+  $path = Join-Path $parent 'Mono.Cecil.dll'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "SIM_CECIL_MISSING: $path; provide a reviewed G workspace DLL via -CecilPath or YMCC_FAN_FIXTURE_CECIL_PATH" }
+  $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'SIM_CECIL_REDIRECTED' }
+  $expected = '6346621d998fe428b4b97bb365e5090537be5074861d726cead5767d3b2a7cf2'
+  if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $expected) { throw 'SIM_CECIL_HASH_MISMATCH' }
+  return $path
+}
+
+function Get-SimComInspectorInventory([string]$BuildRoot, [string]$ReviewedCecil) {
+  $release = Resolve-SimEvidenceDirectory (Join-Path $BuildRoot 'bin\ApplicationTrim\release')
+  $items = @(Get-ChildItem -LiteralPath $release -Force -ErrorAction Stop | Sort-Object Name)
+  foreach ($required in @('ApplicationTrim.dll','ApplicationTrim.deps.json','ApplicationTrim.runtimeconfig.json','Mono.Cecil.dll')) {
+    if ($required -notin $items.Name) { throw "COM_FIXTURE_INSPECTOR_FILE_MISSING: $required" }
+  }
+  foreach ($item in $items) {
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "COM_FIXTURE_INSPECTOR_UNEXPECTED_ENTRY: $($item.Name)"
+    }
+  }
+  $cecilHash = (Get-FileHash -LiteralPath $ReviewedCecil -Algorithm SHA256 -ErrorAction Stop).Hash
+  foreach ($item in $items) {
+    $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($item.Name -ieq 'Mono.Cecil.dll' -and $hash -cne $cecilHash) { throw 'COM_FIXTURE_INSPECTOR_CECIL_CHANGED' }
+    "$($item.Name)|$hash"
+  }
+}
+
+function Resolve-SimFixtureDotnet {
+  $directory = Resolve-SimEvidenceDirectory 'G:\YeManCC-Work\Environment\Toolchains\dotnet-sdk\10.0.400'
+  $path = Join-Path $directory 'dotnet.exe'
+  $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'SIM_FIXTURE_DOTNET_INVALID' }
+  return $path
+}
+
+function Enter-SimDotnetCacheEnvironment([switch]$CapabilityCatalog) {
+  $cache = if($env:YMCC_SIM_MANAGED_RUN){Join-Path $env:TEMP 'HcManagerDotnet'}else{'G:\YeManCC-Work\Testing\YMCC\Temp\HcManagerDotnet'}
+  $environment = [ordered]@{
+    TEMP=(Join-Path $cache 'temp'); TMP=(Join-Path $cache 'temp'); TMPDIR=(Join-Path $cache 'temp')
+    DOTNET_CLI_HOME=(Join-Path $cache 'home'); NUGET_PACKAGES=(Join-Path $cache 'packages')
+    NUGET_HTTP_CACHE_PATH=(Join-Path $cache 'http'); NUGET_PLUGINS_CACHE_PATH=(Join-Path $cache 'plugins')
+    NUGET_SCRATCH=(Join-Path $cache 'scratch'); DOTNET_CLI_TELEMETRY_OPTOUT='1'
+    DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE='true'; DOTNET_CLI_USE_MSBUILD_SERVER='0'; MSBUILDDISABLENODEREUSE='1'
+    DOTNET_GENERATE_ASPNET_CERTIFICATE='false'; DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false'; DOTNET_NOLOGO='1'
+  }
+  if ($CapabilityCatalog) {
+    $dotnet = Resolve-SimFixtureDotnet
+    $sdkRoot = Split-Path -Parent $dotnet
+    $environment.DOTNET_ROOT = $sdkRoot
+    $environment.DOTNET_ROOT_X64 = $sdkRoot
+    $environment.DOTNET_HOST_PATH = $dotnet
+    $environment.PATH = $sdkRoot + ';' + $env:PATH
+    $environment.NUGET_PACKAGES = 'G:\YeManCC-Work\Environment\Dependency-Caches\nuget-hc-candidate-global-packages'
+    foreach ($key in @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME')) { $environment[$key] = $environment.DOTNET_CLI_HOME }
+    $environment.ESBUILD_TEMP_DIR = $environment.TEMP
+    $environment.NODE_DISABLE_COMPILE_CACHE = '1'
+    foreach ($key in @('NODE_OPTIONS','NODE_V8_COVERAGE','NODE_COMPILE_CACHE','MSBuildSDKsPath','MSBUILD_EXE_PATH','RestorePackagesPath','RestoreFallbackFolders','NUGET_FALLBACK_PACKAGES')) { $environment[$key] = [NullString]::Value }
+    $environment.UseSharedCompilation = 'false'
+  }
+  $directories = foreach ($key in @('TEMP','DOTNET_CLI_HOME','NUGET_PACKAGES','NUGET_HTTP_CACHE_PATH','NUGET_PLUGINS_CACHE_PATH','NUGET_SCRATCH')) {
+    Resolve-SimEvidenceDirectory $environment[$key]
+  }
+  foreach ($path in $directories) { $null = [IO.Directory]::CreateDirectory($path) }
+  $saved = @{}
+  try {
+    foreach ($key in $environment.Keys) {
+      $saved[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
+      [Environment]::SetEnvironmentVariable($key,$environment[$key],'Process')
+    }
+  } catch {
+    Exit-SimDotnetCacheEnvironment $saved
+    throw
+  }
+  return $saved
+}
+
+function Restore-SimProcessEnvironment([hashtable]$Saved) {
+  foreach ($key in $Saved.Keys) {
+    if ($null -eq $Saved[$key]) { [Environment]::SetEnvironmentVariable($key,[NullString]::Value,'Process') }
+    else { [Environment]::SetEnvironmentVariable($key,$Saved[$key],'Process') }
+  }
+}
+
+function Exit-SimDotnetCacheEnvironment([hashtable]$Saved) {
+  Restore-SimProcessEnvironment $Saved
+}
+
+function Invoke-SimPowerShellFixture([string]$Engine, [string]$Script, [string[]]$Arguments, [string]$TempDirectory) {
+  $commandArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $Script) + $Arguments
+  Invoke-SimPowerShellFixtureCommand $Engine $commandArguments -TempDirectory $TempDirectory
+}
+
+function Invoke-SimPowerShellFixtureCommand([string]$Engine, [string[]]$CommandArguments, [string]$TempDirectory) {
+  $sharedTemp = Resolve-SimEvidenceDirectory $(if($env:YMCC_SIM_MANAGED_RUN){$env:TEMP}else{'G:\YeManCC-Work\Testing\YMCC\Temp'})
+  $temp = if ($TempDirectory) { Resolve-SimEvidenceDirectory $TempDirectory } else { $sharedTemp }
+  if (-not (Test-Path -LiteralPath $temp -PathType Container) -or -not (Test-Path -LiteralPath $sharedTemp -PathType Container)) { throw 'SIM_FIXTURE_TEMP_MISSING' }
+  $cache = Join-Path $sharedTemp 'ps-module-analysis-cache'
+  $item = Get-Item -LiteralPath $cache -Force -ErrorAction SilentlyContinue
+  if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { throw 'SIM_FIXTURE_MODULE_CACHE_REDIRECTED' }
+  $environment = [ordered]@{
+    TEMP=$temp; TMP=$temp; TMPDIR=$temp; PSModuleAnalysisCachePath=$cache; POWERSHELL_TELEMETRY_OPTOUT='1'
+  }
+  $saved = @{}
+  try {
+    foreach ($key in $environment.Keys) {
+      $saved[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
+      [Environment]::SetEnvironmentVariable($key,$environment[$key],'Process')
+    }
+    $output = & $Engine @CommandArguments 2>&1 | Out-String
+    return [pscustomobject]@{Output=$output; ExitCode=$LASTEXITCODE}
+  } finally {
+    Restore-SimProcessEnvironment $saved
+  }
+}
+
 function Get-SimDefaults {
   $selfDir = Split-Path -Parent $PSCommandPath
   if (-not $selfDir) { $selfDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -90,7 +245,7 @@ function Get-SimDefaults {
     fanApiLog          = (Join-Path $localApp 'fan-api.log')
     nativeLifecycleLog = (Join-Path $localApp 'native-lifecycle.log')
     virtualGamepadLog  = (Join-Path $localApp 'virtual-gamepad.log')
-    evidenceDir        = (Join-Path $localApp 'sim-evidence')
+    evidenceDir        = 'G:\YeManCC-Work\Testing\YMCC\Evidence\LegacySimulator'
     simRoot            = $simRoot
     toolsDir           = $toolsDir
     selfloopTool       = (Join-Path $toolsDir 'virtual_gamepad_selfloop.ps1')
@@ -103,11 +258,16 @@ function Get-SimDefaults {
     appExitMessage     = 0x0406
     appExitMessageAlt  = 0x0806
   }
+  if($env:YMCC_SIM_MANAGED_RUN){
+    $managed=Resolve-SimEvidenceDirectory $env:YMCC_SIM_MANAGED_RUN
+    if([IO.Path]::GetDirectoryName($managed) -ine 'G:\YeManCC-Work\Testing\YMCC\Evidence\Build\Sim\Runs'){throw 'FIXTURE_STORAGE_INVALID_RUN'}
+    $defaults.evidenceDir=$managed
+  }
   # Explicit test-only path isolation. No default path or normal application behavior changes.
   $isolation = "$env:YEMAN_SIM_ISOLATION_ROOT"
   if($isolation){
-    if(-not [IO.Path]::IsPathFullyQualified($isolation)){throw 'SIM_ISOLATION_ABSOLUTE_PATH_REQUIRED'}
-    $isolatedRoot=[IO.Path]::GetFullPath($isolation).TrimEnd('\')
+    if($isolation -notmatch '^[A-Za-z]:[\\/]'){throw 'SIM_ISOLATION_ABSOLUTE_PATH_REQUIRED'}
+    $isolatedRoot=(Resolve-SimEvidenceDirectory $isolation).TrimEnd('\')
     $driveRoot=[IO.Path]::GetPathRoot($isolatedRoot).TrimEnd('\')
     $repoRoot=[IO.Path]::GetFullPath((Join-Path $simRoot '..\..')).TrimEnd('\')
     if($isolatedRoot.Length -le $driveRoot.Length+1 -or $isolatedRoot.StartsWith('\\') -or
@@ -796,6 +956,7 @@ function Complete-SimRun {
   param($Run, [string]$EvidenceDir, [string]$Prefix)
   $d = Get-SimDefaults
   if (-not $EvidenceDir) { $EvidenceDir = $d.evidenceDir }
+  $EvidenceDir = Resolve-SimEvidenceDirectory $EvidenceDir
   if (-not (Test-Path -LiteralPath $EvidenceDir)) { New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null }
   if (-not $Prefix) { $Prefix = ("sim-{0}" -f $Run.domain) }
   $Run.finishedAt = (Get-SimNowStamp)
@@ -806,7 +967,9 @@ function Complete-SimRun {
   $Run.counts = $v.counts
   $path = Join-Path $EvidenceDir ("{0}-{1}-{2}.json" -f $Prefix, $Run.runStamp, $Run.runId.Substring(0, 8))
   $json = $Run | ConvertTo-Json -Depth 10
-  [IO.File]::WriteAllText($path, $json, [Text.UTF8Encoding]::new($false))
+  $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json)
+  $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
   # read-back guard: the JSON on disk must carry the same verdict/exit code we are about to return
   $check = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
   if ("$($check.verdict)" -ne "$($Run.verdict)" -or [int]$check.exitCode -ne [int]$Run.exitCode) {

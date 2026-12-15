@@ -63,9 +63,13 @@ class Admission {
   // Read only the original append-only consumption entries. Called under the
   // same host lock; this neither reserves an event nor changes preview/admit.
   bool observedPair(const Scope& scope, Trigger trigger) const {
+    return observedPair(scope.game, scope.steam, trigger);
+  }
+
+  bool observedPair(const Identity& game, const Identity& steam, Trigger trigger) const {
     for (std::size_t i = 0; i < consumed_; ++i) {
       const auto& entry = ledger_[i];
-      if (entry.trigger == trigger && entry.steam == scope.steam && entry.game == scope.game)
+      if (entry.trigger == trigger && entry.steam == steam && entry.game == game)
         return true;
     }
     return false;

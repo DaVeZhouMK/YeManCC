@@ -4,6 +4,12 @@
 #include <vector>
 #include <algorithm>
 namespace ymcc::externalpad {
+// A visibility loan remains bound to the physical route across its own leaf refresh.
+struct DesktopMouseLoan {
+    std::string root, location;
+    std::wstring route;
+    std::uint64_t power=0, suspend=0;
+};
 struct Candidate {
     std::string root, location;
     unsigned slot = 4;

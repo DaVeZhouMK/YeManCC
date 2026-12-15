@@ -22,7 +22,13 @@ bool focusQueryProcessIdentity(DWORD,std::wstring*p,ULONGLONG*b){++identityReads
 HANDLE OpenProcess(DWORD,bool,DWORD){return s.openOk?reinterpret_cast<HANDLE>(1):nullptr;}void CloseHandle(HANDLE){}
 bool GetProcessMemoryInfo(HANDLE,PROCESS_MEMORY_COUNTERS*p,size_t){p->WorkingSetSize=s.ws;return s.memoryOk;}
 void nativeRefreshGameRulesEpochFromDiskLocked(){++stamps;if(s.refreshEpoch)++g_gameRulesEpoch;}
-std::vector<std::wstring> sgExcludes(){++excludesReads;return s.excluded;}
+#include <memory>
+std::vector<std::wstring> sgExcludes(std::shared_ptr<const std::vector<std::wstring>>* lease=nullptr){
+    ++excludesReads;
+    if(!lease)return s.excluded;
+    *lease=std::make_shared<const std::vector<std::wstring>>(s.excluded);
+    return {};
+}
 std::vector<std::wstring> sgGameWhitelist(){++whiteReads;return s.white;}
 std::vector<std::wstring> nativeConfiguredGameExes(){++customReads;return s.custom;}
 bool nativeMonitorExcluded(const std::wstring&){return s.monitorExcluded;}

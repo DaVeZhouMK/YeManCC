@@ -7,16 +7,17 @@ import InlineIcon from '@/components/InlineIcon.vue';
 import {computed,ref,reactive,onMounted,onUnmounted,onActivated,onDeactivated,inject,watch,type Ref} from 'vue';
 import {bindScheduledTaskPower,captureTaskBatchPower,taskExists,toggleTask,searchState,openSearchFolder,openStartupTaskTool,readBootMirrorState,setBootMirrorPreference,BOOT_MIRROR_CHANGED_EVENT,readHardwareGpuSchedule,writeHardwareGpuSchedule,readBootRtssState,toggleBootRtss,deleteAllYemanTasks,restoreAllYemanTasks} from '@/bridge/yeman';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
-import {getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
+import {captureSharedPowerPublicationPermit,getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey} from '@/bridge/powerLifecycleState';
 import {DESKTOP_MODE_BOOT_TASK,DESKTOP_MODE_BOOT_CHANGED_EVENT,setDesktopModeStartup} from '@/bridge/desktopModeStartup';
 import {NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,readNetworkAccelerationStartup,setNetworkAccelerationStartup,maintainNetworkAccelerationStartup,type NetworkMaintenanceOperation,type NetworkMaintenanceSlot} from '@/bridge/networkAccelerationStartup';
-import {readSettingsSection,saveSettingsSection,saveFanBootPreference} from '@/bridge/settingsRepository';
+import {readSettingsSection,saveSettingsSection,saveFanBootPreference,readPersistedSteamOverlayBoot} from '@/bridge/settingsRepository';
 import {readGameBarControllerEnabled,setGameBarControllerEnabled,GAME_BAR_CONTROLLER_CHANGED_EVENT} from '@/bridge/gameBarControllerStartup';
 import {captureKeyFeedbackControlChange,type KeyFeedbackSwitchCommit} from '@/bridge/keyFeedback';
 const desktopBootOn=ref(false),bootOn=ref(false),fanControlOnBoot=ref(false),rtssBootOn=ref(false),steamCommunityBoot=ref(false);
 const desktopBootKnown=ref(false),networkBootKnown=ref(false),rtssBootKnown=ref(false),bootMirrorKnown=ref(false);
 const logonTaskKnown=reactive({energyStar:false,cleanMem:false});
 const steamOverlayOnBoot=ref(true);
+let steamOverlayReadbackPending=false,steamOverlayReading=false;
 const gameBarControllerOn=ref(false),gameBarControllerKnown=ref(false);
 const hardwareGpuSchedule=ref(false),gpuScheduleKnown=ref(false),gpuScheduleReadFailed=ref(false);
 
@@ -62,15 +63,12 @@ const networkMaintenanceNames=['Steamcommunity302 V15','Steamcommunity_302'] as 
 let startupFeedbackEpoch=0;
 let fanBootSettingRevision=0,desktopBootSettingRevision=0,networkBootSettingRevision=0,steamOverlayBootRevision=0,gameBarControllerRevision=0,refreshRevision=0;
 let gameBarPresentationCurrent:(()=>boolean)|undefined;
-let gameBarSubmitting=false;
+let gameBarSubmission: { current: () => boolean } | undefined;
 function scheduledTaskPresentationPower(){
- const origin=getSharedPowerLifecycle(), key=sharedPowerOperationKey(origin), powerScope=sharedPowerWriteScope(origin);
- const publicationRevision=origin?.publicationRevision;
- if(!key||!powerScope||origin?.known!==true||origin.scopeReadbackPending||publicationRevision===undefined)return;
- const current=()=>{
-  const live=getSharedPowerLifecycle();
-  return live?.known===true&&!live.scopeReadbackPending&&sharedPowerOperationKey(live)===key&&live.publicationRevision===publicationRevision;
- };
+ const origin=getSharedPowerLifecycle();
+ const permit=captureSharedPowerPublicationPermit();
+ if(!origin||!permit)return;
+ const {current,wire:{powerScope,powerPublicationRevision:publicationRevision}}=permit;
  return {origin,powerScope,publicationRevision,current,check(){if(!current())throw Error('开机任务状态未确认');}};
 }
 function invalidateScheduledTaskPresentation(){
@@ -146,7 +144,7 @@ async function readRefresh(){
  taskSwitchState('boot',taskCurrent&&boot.status==='fulfilled',power);if(taskCurrent&&boot.status==='fulfilled')bootOn.value=boot.value;
  taskSwitchState('rtss',taskCurrent&&rtss.status==='fulfilled',power);if(taskCurrent&&rtss.status==='fulfilled')rtssBootOn.value=rtss.value;
  if(fanRevision===fanBootSettingRevision&&fan.status==='fulfilled')fanControlOnBoot.value=fan.value.fanControl===true;
- if(overlayRevision===steamOverlayBootRevision&&fan.status==='fulfilled')steamOverlayOnBoot.value=fan.value.steamOverlayOnBoot===undefined||fan.value.steamOverlayOnBoot===true;
+ if(taskCurrent&&!steamOverlayReadbackPending&&overlayRevision===steamOverlayBootRevision&&fan.status==='fulfilled')steamOverlayOnBoot.value=fan.value.steamOverlayOnBoot===undefined||fan.value.steamOverlayOnBoot===true;
  taskSwitchState('gpu',taskCurrent&&gpu.status==='fulfilled',power);
  gpuScheduleReadFailed.value=taskCurrent&&gpu.status==='rejected';
  if(taskCurrent&&gpu.status==='fulfilled')hardwareGpuSchedule.value=gpu.value;
@@ -156,7 +154,7 @@ async function readRefresh(){
   gameBarPresentationCurrent=gameBarControllerKnown.value?power?.current:undefined;
   if(taskCurrent&&gameBar.status==='fulfilled')gameBarControllerOn.value=gameBar.value;
  }
- refreshReadFailed.value=results.some(result=>result.status==='rejected');
+ refreshReadFailed.value=fan.status==='rejected'||(taskCurrent&&results.some(result=>result.status==='rejected'));
 }
 async function onDesktopBootToggle(v:boolean,accepted:()=>void) {
  if(!desktopBootKnown.value)return;
@@ -202,21 +200,57 @@ function retryBootToggle(event: MouseEvent) {
   });
 }
 
+function reconcileSteamOverlayBoot(){
+ if(!steamOverlayReadbackPending||steamOverlayReading||busy.value||!canRefresh())return;
+ const permit=captureSharedPowerPublicationPermit();
+ if(!permit)return;
+ const epoch=startupFeedbackEpoch;
+ const check=()=>{if(!permit.current())throw Error('STEAM_OVERLAY_BOOT_POWER_SUPERSEDED');};
+ steamOverlayReading=true;
+ void readPersistedSteamOverlayBoot(check, permit.wire).then(saved=>{
+  if(!permit.current()||!ownsStartupFeedback(epoch))return;
+  ++steamOverlayBootRevision;
+  steamOverlayOnBoot.value=saved;
+  steamOverlayReadbackPending=false;
+ }).catch(()=>{/* Wait for another Ready or presentation edge; never replay a write. */}).finally(()=>{
+  steamOverlayReading=false;
+  if(!permit.current()||epoch!==startupFeedbackEpoch)reconcileSteamOverlayBoot();
+ });
+}
 async function onSteamOverlayBootToggle(v:boolean,accepted:()=>void):Promise<void>{
- if(busy.value)return;
+ if(busy.value||!canRefresh())return;
+ if(steamOverlayReadbackPending){reconcileSteamOverlayBoot();return;}
+ const permit=captureSharedPowerPublicationPermit();
+ if(!permit)return;
+ const epoch=startupFeedbackEpoch;
+ const ownsFeedback=()=>permit.current()&&ownsStartupFeedback(epoch);
+ const check=()=>{if(!permit.current())throw Error('STEAM_OVERLAY_BOOT_POWER_SUPERSEDED');};
  ++steamOverlayBootRevision;errMsg.value='';busy.value=true;
- const previous=steamOverlayOnBoot.value;steamOverlayOnBoot.value=v;
- try{await saveSettingsSection('startupDesired',{steamOverlayOnBoot:v});accepted();}
- catch(error){steamOverlayOnBoot.value=previous;errMsg.value='Steam 游戏中界面开机设置失败：'+(error as Error).message;}
- finally{busy.value=false;}
+ steamOverlayReadbackPending=true;
+ try{
+  await saveSettingsSection('startupDesired',{steamOverlayOnBoot:v},undefined,undefined,check,permit.wire);
+  check();
+  const saved=await readPersistedSteamOverlayBoot(check, permit.wire);
+  if(!ownsFeedback())return;
+  steamOverlayOnBoot.value=saved;
+  steamOverlayReadbackPending=false;
+  if(saved===v)accepted();
+  else errMsg.value='Steam 游戏中界面开机设置回读不一致';
+ }catch(error){if(ownsFeedback())errMsg.value='Steam 游戏中界面开机设置失败：'+(error as Error).message;}
+ finally{busy.value=false;reconcileSteamOverlayBoot();}
 }
 async function onGameBarControllerToggle(v:boolean,accepted:()=>void):Promise<void>{
  if(busy.value||!gameBarControllerKnown.value)return;
  const current=gameBarPresentationCurrent;
  if(current?.()!==true){gameBarControllerKnown.value=false;void refresh();return;}
- ++gameBarControllerRevision;errMsg.value='';gameBarSubmitting=true;busy.value=true;
+ const submission={current};
+ gameBarSubmission=submission;
+ ++gameBarControllerRevision;
+ errMsg.value='';
+ busy.value=true;
  try{
   await setGameBarControllerEnabled(v); // The owner already verified the Windows value using the original publication.
+  if(gameBarSubmission!==submission)return;
   if(!current()){gameBarControllerKnown.value=false;void refresh();return;}
   gameBarControllerOn.value=v;
   gameBarControllerKnown.value=true;
@@ -224,15 +258,24 @@ async function onGameBarControllerToggle(v:boolean,accepted:()=>void):Promise<vo
   accepted();
  }
  catch(error){
-  errMsg.value='Game Bar 手柄入口设置失败：'+(error as Error).message;
+  if(gameBarSubmission!==submission)return;
+  if(!current()){gameBarControllerKnown.value=false;void refresh();return;}
+  errMsg.value='Game Bar 手柄入口：'+(error as Error).message;
   gameBarControllerKnown.value=false;
   void refresh(); // Independent presentation read, never completion of this attempt.
- }finally{gameBarSubmitting=false;busy.value=false;}
+ }finally{
+  if(gameBarSubmission===submission)retireGameBarSubmission();
+ }
+}
+function retireGameBarSubmission(){
+ if(!gameBarSubmission)return;
+ gameBarSubmission=undefined;
+ busy.value=false;
 }
 function onGameBarControllerChanged(event:Event):void{
  const enabled=(event as CustomEvent<{enabled?:unknown}>).detail?.enabled;
  if(typeof enabled!=='boolean')return;
- if(gameBarSubmitting)return;
+ if(gameBarSubmission)return;
  ++gameBarControllerRevision;
  gameBarPresentationCurrent=undefined;
  gameBarControllerKnown.value=false;
@@ -436,18 +479,20 @@ onMounted(()=>{
   if(next===observedScope&&publication===observedPublication)return;
   observedScope=next;observedPublication=publication;
   invalidateScheduledTaskPresentation();
-  if(next)void refresh();
- },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true});
+  if(gameBarSubmission?.current()===false)retireGameBarSubmission();
+  if(next){reconcileSteamOverlayBoot();void refresh();}
+ },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true,onReadyRecheck:reconcileSteamOverlayBoot});
  stopRefreshVisibility=onUiVisibilityChange(state=>{
   if(refreshVisible===state.visible)return;
   refreshVisible=state.visible;
-  if(!state.visible){startupFeedbackEpoch++;retireNetworkMaintenanceIntent();}
+  if(!state.visible){startupFeedbackEpoch++;retireNetworkMaintenanceIntent();retireGameBarSubmission();}
+  else reconcileSteamOverlayBoot();
   void refresh();
  });
  window.addEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.addEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.addEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.addEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
-onUnmounted(()=>{retireNetworkMaintenanceIntent();refreshStopped=true;refreshActive=false;refreshDirty=false;refreshRevision++;stopRefreshVisibility?.();stopScheduledTaskPower?.();window.removeEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.removeEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.removeEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.removeEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
-onActivated(()=>{if(refreshStopped||refreshActive)return;refreshActive=true;void refresh();});
-onDeactivated(()=>{retireNetworkMaintenanceIntent();startupFeedbackEpoch++;refreshActive=false;refreshRevision++;refreshDirty=true;});
+onUnmounted(()=>{retireNetworkMaintenanceIntent();retireGameBarSubmission();refreshStopped=true;refreshActive=false;refreshDirty=false;refreshRevision++;stopRefreshVisibility?.();stopScheduledTaskPower?.();window.removeEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.removeEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.removeEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.removeEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
+onActivated(()=>{if(refreshStopped||refreshActive)return;refreshActive=true;reconcileSteamOverlayBoot();void refresh();});
+onDeactivated(()=>{retireNetworkMaintenanceIntent();retireGameBarSubmission();startupFeedbackEpoch++;refreshActive=false;refreshRevision++;refreshDirty=true;});
 </script>
 
 <template>

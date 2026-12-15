@@ -1,6 +1,7 @@
 import { admitGamepadStatusPosition, admitHudDragPlacement, matchesHudDragPlacement, sameHudDragCoordinates, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
-import { readSettingsSection, saveSettingsSection, updateSettings, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
+import { effectiveMonitorOutput, legacySwitchedHudTiming, withMonitorVisibilityFallback, withSharedHudTiming } from './monitorHudVisibility';
+import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, loadScopedSettings, SettingsPowerSuperseded, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
@@ -8,8 +9,9 @@ import { steamSettings, type SteamMonitorState } from './steamSettings';
 import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, readRtssMonitorState } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { captureRtssOsdIntent } from './rtssOsdIntent';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication } from './powerLifecycleState';
 import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
-import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorEditorContext, monitorHudChoiceContext, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
+import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorEditorContext, monitorHudChoiceContext, readMonitorHudVisibility, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
   readonly global?:boolean;
   globalFor?(preferences:MonitorOutputPreferences):Promise<boolean>;
@@ -31,8 +33,15 @@ export function onMonitorOutputApplying(listener:(applying:boolean,intent?:Monit
   applyingListeners.add(listener);listener(outputApplyCount>0);return()=>{applyingListeners.delete(listener);};
 }
 function publishApplying(intent?:MonitorOutputIntent){for(const listener of applyingListeners){try{listener(outputApplyCount>0,intent?copyMonitorIntent(intent):undefined);}catch{}}}
-const applyListeners=new Set<(prefs:MonitorOutputPreferences,result:{ok:boolean;applied:AppliedMonitorOutput},intent?:MonitorOutputIntent)=>void>();
-export function onMonitorOutputApplied(listener:(prefs:MonitorOutputPreferences,result:{ok:boolean;applied:AppliedMonitorOutput},intent?:MonitorOutputIntent)=>void):()=>void {
+export class MonitorOutputPublicationUnconfirmed extends Error {
+  constructor() { super('MONITOR_OUTPUT_REQUEST_EXPIRED'); }
+}
+
+type MonitorStartupPower=Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>;
+type MonitorOutputAppliedListener=(prefs:MonitorOutputPreferences,result:{ok:boolean;applied:AppliedMonitorOutput},intent?:MonitorOutputIntent,
+  receiptPower?:MonitorStartupPower|null)=>void;
+const applyListeners=new Set<MonitorOutputAppliedListener>();
+export function onMonitorOutputApplied(listener:MonitorOutputAppliedListener):()=>void {
   applyListeners.add(listener);return()=>{applyListeners.delete(listener);};
 }
 let hudAvailable=false;
@@ -65,6 +74,43 @@ function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences)
   delete merged.mouseStatusEnabled;
   return merged;
 }
+// The editor materializes both banks on every write. Compare equivalent views
+// so missing legacy fields do not turn into global edits.
+function monitorBootEdit(before: unknown, next: unknown, global: unknown, modes: unknown): readonly [object, object] {
+  const recovered = legacySwitchedHudTiming(before, modes);
+  const [prior, saved] = monitorBootDelta(before, next, global);
+  if (!recovered) return [prior, saved];
+  // Even an explicit return to "always" looks unchanged in the old flat mirror.
+  const timing = readMonitorHudVisibility(next) ?? recovered;
+  return [{ ...prior, ymccVisibility: undefined }, withSharedHudTiming(saved, timing)];
+}
+function monitorBootDelta(before: unknown, next: unknown, global: unknown): readonly [object, object] {
+  const prior = normalizeMonitorOutput(withMonitorVisibilityFallback(before, global)), saved = normalizeMonitorOutput(next);
+  const target = global as Partial<MonitorOutputPreferences> | undefined;
+  const bank = saved.ymccTemplate!;
+  if (prior.ymccTemplate !== bank) {
+    const timingChanged = prior.ymccVisibility !== saved.ymccVisibility;
+    // A selection is not a copy of the running scene's appearance.
+    if (!target?.ymcc) {
+      const selection = (p: MonitorOutputPreferences) => ({ ymccTemplate: p.ymccTemplate, ymccTemplateRevision: p.ymccTemplateRevision });
+      const timing = timingChanged ? saved.ymccVisibility : readMonitorHudVisibility(target);
+      return [selection(prior), { ...selection(saved), ...(timing ? { ymccVisibility: timing } : {}) }];
+    }
+    const base = normalizeMonitorOutput(target);
+    const switched = switchMonitorHudTemplate(base, bank, saved.ymccTemplateRevision);
+    // A batched timing edit belongs to the shared HUD, not the selected bank.
+    return [base, timingChanged && saved.ymccVisibility ? withSharedHudTiming(switched, saved.ymccVisibility) : switched];
+  }
+  const globalBank = target?.ymccTemplate ?? prior.ymccTemplate!;
+  const view = (p: MonitorOutputPreferences) => {
+    const {ymcc,...rest} = p;
+    // Creating a partial flat mirror would hide an existing legacy bank.
+    if (target?.ymcc === undefined && target?.ymccTemplates?.[globalBank]) return rest;
+    if (bank !== globalBank) return { ...rest, ymcc: { visibility: ymcc.visibility, dragLocked: ymcc.dragLocked } };
+    return p;
+  };
+  return [view(prior), view(saved)];
+}
 export interface MonitorEditorChange {
   readonly context: string;
   update(value: MonitorOutputPreferences): void;
@@ -85,7 +131,7 @@ export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, Mo
   let saved: MonitorOutputPreferences;
   try {
     saved = await updateMonitorEditorWithReceipt(settings => {
-      const raw = settings.rtss.monitorOutput;
+      const raw = effectiveMonitorOutput(settings);
       const current = selectableMonitorOutput(raw);
       const wasRtss = current.output === 'rtss' && current.enabled;
       const initial = monitorEditorContext(current);
@@ -103,26 +149,32 @@ export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, Mo
       retireRtss = wasRtss && requested.output === 'ymcc';
       context = monitorEditorContext(requested);
       settings.rtss.monitorOutput = mergeMonitorPreferences(raw, requested);
-    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms, power);
+    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms, power, monitorBootEdit);
   } catch (error) {
-    if (error instanceof Unchanged) return { saved: error.saved, changed };
+    if (error instanceof Unchanged) {
+      if (power) await confirmMonitorSettingsPublication(power);
+      power?.check();
+      return { saved: error.saved, changed };
+    }
     throw error;
   }
+  if (power) await confirmMonitorSettingsPublication(power);
   power?.check();
   if (retireRtss && rtssIntent()) outputCoordinator.rememberRtssOutput();
   for (const listener of preferenceListeners) { try { listener(saved, { origin: 'ordinary' }); } catch {} }
   return { saved, changed };
 }
 
-export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferences, options: BootPreferenceWrite = {}): Promise<MonitorOutputPreferences> {
+export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferences, options: BootPreferenceWrite = {}, power?: MonitorStartupPower): Promise<MonitorOutputPreferences> {
   const rtssIntent = captureRtssOsdIntent();
   const submitted=captureBootPreferenceWrite(options);
+  const check=()=>{if(power&&!power.current())throw new SettingsPowerSuperseded('开机监控的电源许可已失效');};
   // Existing repository merges this nested display-only section. Frame limits,
   // startup choices, RTSS files and Steam account settings are not overwritten.
   let normalized=normalizeMonitorOutput(prefs);
   let retireRtss=false;
   await updateSettings(settings=>{
-    const saved=normalizeMonitorOutput(settings.rtss.monitorOutput);
+    const saved=normalizeMonitorOutput(effectiveMonitorOutput(settings));
     retireRtss=saved.output==='rtss'&&saved.enabled&&normalized.output==='ymcc';
     // Save only the edited bank; queued work must not restore an old active
     // template or overwrite edits to the other bank.
@@ -145,18 +197,33 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
       normalized={...normalized,gamepadStatusPosition:saved.gamepadStatusPosition};
     normalized=normalizeMonitorOutput(normalized);
     settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
-  }, submitted);
-  if(submitted.bootContext)assertBootPreferenceOwner(await loadSettings(),submitted);
+  }, submitted, power?{...power.wire,check,confirm:async()=>check()}:undefined);
+  check();
+  if (submitted.bootContext) {
+    const settings = await (power ? loadScopedSettings({ ...power.wire, check }) : loadSettings());
+    check();
+    assertBootPreferenceOwner(settings, submitted);
+    if (!equalSettingsDocuments(normalizeMonitorOutput(effectiveMonitorOutput(settings)), normalized))
+      throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+  }
+  check();
   if(retireRtss&&rtssIntent())outputCoordinator.rememberRtssOutput();
   for(const listener of preferenceListeners){try{listener(normalized,captureBootPreferenceWrite(submitted));}catch{}}
   return normalized;
 }
+async function confirmMonitorSettingsPublication(power: MonitorTemplatePower) {
+  const current = () => { power.check(); return true; };
+  if (!await confirmSharedPowerPublication({ wire: power, current })) {
+    throw new SettingsPowerSuperseded('电源状态已变化，监控设置回执已失效');
+  }
+}
+
 export async function saveMonitorHudPlacement(raw:HudDragPlacement, prior:HudDragPlacement,
   admit:(saved:MonitorOutputPreferences)=>boolean, power?:MonitorTemplatePower):Promise<void>{
   const p=admitHudDragPlacement(raw);
   if(!p||p.dragLocked||p.dragX===undefined||p.dragRevision<=prior.dragRevision||sameHudDragCoordinates(p,prior))return;
   let context:string|undefined, anchor:number|undefined;
-  const select=(settings:UnifiedSettings)=>normalizeMonitorOutput(settings.rtss.monitorOutput);
+  const select=(settings:UnifiedSettings)=>normalizeMonitorOutput(effectiveMonitorOutput(settings));
   const committed=await updateMonitorEditorWithReceipt(settings=>{
     const saved=select(settings);
     if(!saved.enabled||saved.output!=='ymcc'||!admit(saved)||!matchesHudDragPlacement(saved.ymcc,prior))
@@ -164,14 +231,15 @@ export async function saveMonitorHudPlacement(raw:HudDragPlacement, prior:HudDra
     context=monitorEditorContext(saved);anchor=saved.ymcc.position;
     const updated=normalizeMonitorOutput({...saved,ymcc:{...saved.ymcc,...p}});
     settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,updated);
-  },select,saved=>saved.enabled&&monitorEditorContext(saved)===context&&saved.ymcc.position===anchor&&matchesHudDragPlacement(saved.ymcc,p),power);
+  },select,saved=>saved.enabled&&monitorEditorContext(saved)===context&&saved.ymcc.position===anchor&&matchesHudDragPlacement(saved.ymcc,p),power,monitorBootEdit);
+  if (power) await confirmMonitorSettingsPublication(power);
   power?.check();
   for(const listener of preferenceListeners){try{listener(committed,{origin:'ordinary'});}catch{}}
 }
 export async function saveMonitorGamepadStatusPlacement(raw:unknown,priorRevision:number,admit:()=>boolean,power:{powerScope:import("./powerLifecycleState").SharedPowerWriteScope;powerPublicationRevision:number}):Promise<void>{
   const position=admitGamepadStatusPosition(raw);
   if(!position||!Number.isSafeInteger(priorRevision)||priorRevision<0||position.revision<=priorRevision)return;
-  const select=(settings:UnifiedSettings)=>normalizeMonitorOutput(settings.rtss.monitorOutput);
+  const select=(settings:UnifiedSettings)=>normalizeMonitorOutput(effectiveMonitorOutput(settings));
   const committed=await updateMonitorEditorWithReceipt(settings=>{
     const saved=select(settings);
     if(!admit()||!saved.gamepadStatusEnabled||saved.ymcc.dragLocked||(saved.gamepadStatusPosition?.revision??0)!==priorRevision)
@@ -180,9 +248,11 @@ export async function saveMonitorGamepadStatusPlacement(raw:unknown,priorRevisio
   },select,saved=>{
     const persisted=saved.gamepadStatusPosition;
     return saved.gamepadStatusEnabled&&persisted?.revision===position.revision&&persisted.x===position.x&&persisted.y===position.y;
-  },{...power,check:()=>{if(!admit())throw Error('MONITOR_GAMEPAD_PLACEMENT_CONTEXT_CHANGED');}});
-  // The write can commit before retirement; do not replay its receipt into another owner.
-  if(!admit())return;
+  },{...power,check:()=>{if(!admit())throw Error('MONITOR_GAMEPAD_PLACEMENT_CONTEXT_CHANGED');}},monitorBootEdit);
+  // The write can commit before a suspend notification reaches the renderer.
+  if (!await confirmSharedPowerPublication({ wire: power, current: admit }) || !admit()) {
+    throw Error('MONITOR_GAMEPAD_PLACEMENT_CONTEXT_CHANGED');
+  }
   for(const listener of preferenceListeners){try{listener(committed,{origin:'ordinary'});}catch{}}
 }
 // A discrete edit may only update its own fields in the current template.
@@ -193,7 +263,7 @@ export async function saveMonitorHudChoice(context: string, submitted: MonitorHu
   let committed: MonitorOutputPreferences;
   const mutate = (settings: UnifiedSettings) => {
     if (admit && !admit()) throw Error('监控编辑已失效，请重新选择');
-    const current = settings.rtss.monitorOutput;
+    const current = effectiveMonitorOutput(settings);
     requested = applyMonitorHudChoice(selectableMonitorOutput(current), context, choice);
     settings.rtss.monitorOutput = mergeMonitorPreferences(current, requested);
   };
@@ -201,9 +271,19 @@ export async function saveMonitorHudChoice(context: string, submitted: MonitorHu
   const confirms = (preferences: MonitorOutputPreferences) => matchesMonitorHudChoice(preferences, context, choice, requested);
   try {
     committed = choice.key === 'underlayImage' ? await updateMonitorUnderlayWithReceipt(mutate, selected, confirms, power)
-      : await updateMonitorEditorWithReceipt(mutate, selected, confirms, power);
+      : await updateMonitorEditorWithReceipt(mutate, selected, confirms, power,
+          choice.key === 'visibility' ? (_before, _next, global) => {
+            // Reconfirming the live choice also repairs a stale startup snapshot.
+            const prior = global as Partial<MonitorOutputPreferences> | undefined;
+            const timing = choice.value;
+            return prior?.ymcc
+              ? [prior, withSharedHudTiming(prior, timing)]
+              : [{ ymccVisibility: prior?.ymccVisibility }, { ymccVisibility: timing }];
+          } : monitorBootEdit);
   } catch (error) {
     if (error instanceof MonitorUnderlayWriteConflict) {
+      if (power) await confirmMonitorSettingsPublication(power);
+      power?.check();
       const current = selectableMonitorOutput(error.monitorOutput);
       if (monitorHudChoiceContext(current) === context && current.ymcc.underlayPreset === 'custom')
         throw new MonitorUnderlayChanged(current.ymcc.underlayImage ?? '');
@@ -211,6 +291,7 @@ export async function saveMonitorHudChoice(context: string, submitted: MonitorHu
     throw error;
   }
   if (!confirms(committed)) throw Error('监控设置保存回读不一致');
+  if (power) await confirmMonitorSettingsPublication(power);
   power?.check();
   for (const listener of preferenceListeners) { try { listener(committed, { origin: 'ordinary' }); } catch {} }
   return committed;
@@ -220,10 +301,10 @@ export async function saveMonitorHudTemplate(template: HudTemplateId, revision: 
   admit?: (current: MonitorOutputPreferences) => boolean, power?: MonitorTemplatePower): Promise<MonitorOutputPreferences | undefined> {
   if ((template !== 'A' && template !== 'B') || !Number.isSafeInteger(revision) || revision < 1) return;
   let requested: MonitorOutputPreferences | undefined;
-  const select = (settings: UnifiedSettings) => normalizeMonitorOutput(settings.rtss.monitorOutput);
+  const select = (settings: UnifiedSettings) => normalizeMonitorOutput(effectiveMonitorOutput(settings));
   class Unchanged extends Error {}
   const mutate = (settings: UnifiedSettings) => {
-    const saved = normalizeMonitorOutput(settings.rtss.monitorOutput);
+    const saved = select(settings);
     if (admit && !admit(saved)) throw Error('MONITOR_TEMPLATE_CONTEXT_CHANGED');
     if (revision <= (saved.ymccTemplateRevision ?? 0) || (admit && template === saved.ymccTemplate)) {
       if (admit) throw new Unchanged();
@@ -237,12 +318,14 @@ export async function saveMonitorHudTemplate(template: HudTemplateId, revision: 
   if (admit) {
     try {
       receipt = await updateMonitorEditorWithReceipt(mutate, select,
-        (saved) => !!requested && equalSettingsDocuments(saved, requested), power);
+        (saved) => !!requested && equalSettingsDocuments(saved, requested), power, monitorBootEdit);
     } catch (error) {
       if (error instanceof Unchanged) return;
       throw error;
     }
   } else await updateSettings(mutate);
+  if (power) await confirmMonitorSettingsPublication(power);
+  power?.check();
   const published = receipt ?? requested;
   if (published) for (const listener of preferenceListeners) { try { listener(published, { origin: 'ordinary' }); } catch {} }
   return receipt ? selectableMonitorOutput(receipt) : undefined;
@@ -253,7 +336,7 @@ async function usesGlobalDesktop(prefs:MonitorOutputPreferences,owner:YmccHudOut
   if(prefs.ymccCarrier==='desktop')return true;
   return owner?.globalFor?await owner.globalFor(prefs):owner?.global===true;
 }
-export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean | null; ymccAvailable: boolean; rtssScale: number | null; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
+export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences, power: MonitorStartupPower | null = captureSharedPowerPublicationPermit()): Promise<{ applied: AppliedMonitorOutput; backend: boolean | null; ymccAvailable: boolean; rtssScale: number | null; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
   const prefs=preferences ? normalizeMonitorOutput(preferences) : await readMonitorOutputPreferences();
   const owner=adapter;
   const readVisibility=async()=>owner?.state?await owner.state():owner&&await owner.visible()?'shown':'hidden';
@@ -269,10 +352,11 @@ export async function readMonitorOutputRuntime(preferences?: MonitorOutputPrefer
       backend:null,ymccAvailable:current&&available,rtssScale:null,rtssTemplate:null,steam:unavailableSteam('ymcc-output-scope')};
   }
   const usesSteam=prefs.output!=='rtss';
+  if (usesSteam && !power?.current()) throw new MonitorOutputPublicationUnconfirmed();
   const templateFor = (layout: string): RtssMonitorTemplate | null => layout === 'YeManOBS-W-1.ovl' ? 'W' : layout === 'YeManOBS-L-1.ovl' ? 'L' : layout === 'YeManOBS-JJ-1.ovl' ? 'J' : null;
   const processSample = rtssRunning();
   const [steam, {layout, visible: rtssVisible}, backend, zoom, ymccAvailable] = await Promise.all([
-    usesSteam?steamSettings.get<SteamMonitorState>('monitor'):Promise.resolve(unavailableSteam('rtss-output-scope')),
+    usesSteam?steamSettings.get<SteamMonitorState>('monitor', undefined, power?.wire):Promise.resolve(unavailableSteam('rtss-output-scope')),
     processSample.then(running => readRtssMonitorState(layout => running && templateFor(layout) !== null)),
     processSample, readRtssZoom(), prefs.output==='rtss'?false:owner?.available(prefs) ?? false,
   ]);
@@ -281,6 +365,8 @@ export async function readMonitorOutputRuntime(preferences?: MonitorOutputPrefer
   const rtssTemplate = templateFor(layout);
   const outputs: AppliedMonitorOutput[] = [];
   const session=usesSteam?await deckySidebar.get().catch(()=>null):null;
+  if (usesSteam && (!power?.current() || !await confirmSharedPowerPublication(power) || !power.current() || steam.reason === 'steam-monitor-power-expired'))
+    throw new MonitorOutputPublicationUnconfirmed();
   const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
   if (usesSteam&&(owner!==adapter||visibility==='unknown'||!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true))) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
   if (usesSteam&&!steamAbsent&&steam.position !== 0) outputs.push('steam');
@@ -302,16 +388,24 @@ async function requireMonitorCurrent(current?:MonitorOutputCurrent){if(current&&
 const outputCoordinator = createMonitorOutputCoordinator({
   ownsYmcc:()=>adapter!==null,
   reportRtssRetirementFailure(reason){ console.warn('旧 RTSS 监控 OSD 关闭未确认：'+reason); },
-  async capabilities(prefs) {
+  async capabilities(prefs, current) {
     const owner=adapter;
+    const power = current?.startupPower ?? captureSharedPowerPublicationPermit();
     if(prefs.output==='rtss')return {steam:false,ymcc:false,ymccOwned:owner!==null};
     if(await usesGlobalDesktop(prefs,owner)){
       const available=prefs.enabled&&owner ? await Promise.resolve().then(()=>owner.available(prefs)).catch(()=>false) : false;
       return {steam:false,ymccGlobal:true,ymccOwned:owner!==null,ymcc:adapter===owner&&available};
     }
-    const [state,session]=await Promise.all([steamSettings.get<SteamMonitorState>('monitor').catch(()=>null),deckySidebar.get().catch(()=>null)]);
+    if (!power?.current()) throw new MonitorOutputPublicationUnconfirmed();
+    const [state, session] = await Promise.all([
+      steamSettings.get<SteamMonitorState>('monitor', undefined, power.wire).catch(() => null),
+      deckySidebar.get().catch(() => null),
+    ]);
+    const ymcc = await (adapter?.available(prefs) ?? false);
+    if (!power.current() || !await confirmSharedPowerPublication(power) || !power.current() || state?.reason === 'steam-monitor-power-expired')
+      throw new MonitorOutputPublicationUnconfirmed();
     const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
-    return { steamAbsent,ymccOwned:!!adapter,steam: state?.ok === true && state.available === true && state.via === 'live' && state.liveConfirmed === true, ymcc: await (adapter?.available(prefs) ?? false) };
+    return { steamAbsent,ymccOwned:!!adapter,steam: state?.ok === true && state.available === true && state.via === 'live' && state.liveConfirmed === true, ymcc };
   },
   async ensureRtss(current) {
     const running=await rtssRunning();if(current)await requireMonitorCurrent(current);
@@ -321,7 +415,8 @@ const outputCoordinator = createMonitorOutputCoordinator({
   },
   async setSteam(position,current) {
     if(current)await requireMonitorCurrent(current);
-    const state = await steamSettings.applyMonitor<SteamMonitorState>({ position },current?.bootContext?{origin:'boot-mode',bootContext:current.bootContext}:{});
+    const state = await steamSettings.applyMonitor<SteamMonitorState>({ position },
+      current?.bootContext?{origin:'boot-mode',bootContext:current.bootContext}:{},current?.startupPower?.wire);
     if(current)await requireMonitorCurrent(current);
     return { confirmed: state.ok === true && state.available === true && !state.pending && state.applicationConfirmed === true && state.via === 'live' && state.liveConfirmed === true && state.position === position,
       reason: state.pending ? 'Steam 设置仍排队，需先确认实时应用；未启用另一路。' : 'Steam 未回执实时目标位置。' };
@@ -348,17 +443,25 @@ const outputCoordinator = createMonitorOutputCoordinator({
     if(current)await requireMonitorCurrent(current);return result;
   },
 });
-async function applyMonitorOutput(prefs:MonitorOutputPreferences,options:BootPreferenceWrite,requestCurrent?:()=>boolean|Promise<boolean>,recovering=false){
+async function applyMonitorOutput(prefs:MonitorOutputPreferences,options:BootPreferenceWrite,requestCurrent?:()=>boolean|Promise<boolean>,recovering=false,startupPower?:MonitorStartupPower){
   let submitted=captureBootPreferenceWrite(options);
   const originalBoot=submitted.bootContext;
   const startupReceiptOwner=originalBoot?bootStartupReceiptOwner(originalBoot):cachedBootStartupReceiptOwner();
+  const receiptPower=startupReceiptOwner?(startupPower??captureSharedPowerPublicationPermit()):null;
   const value=normalizeMonitorOutput(prefs);
   const bootHudRecovery=!!(originalBoot&&recovering&&requestCurrent&&value.enabled&&value.output==='ymcc');
-  const savedMonitorMatches=(settings:UnifiedSettings)=>equalSettingsDocuments(normalizeMonitorOutput(settings.rtss.monitorOutput),value);
+  const savedMonitorMatches=(settings:UnifiedSettings)=>equalSettingsDocuments(normalizeMonitorOutput(effectiveMonitorOutput(settings)),value);
+  const checkPower = () => {
+    if (startupPower && !startupPower.current()) throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+  };
+  const readBootSettings = () => startupPower
+    ? loadScopedSettings({ ...startupPower.wire, check: checkPower })
+    : loadSettings();
   if(originalBoot&&requestCurrent&&bootHudRecovery){
-    if(!await requestCurrent())throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
-    const settings=await loadSettings();
-    if(!savedMonitorMatches(settings))throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+    if(!await requestCurrent() || (startupPower && !startupPower.current()))throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+    const settings = await readBootSettings();
+    if (!await requestCurrent() || !savedMonitorMatches(settings)) throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+    checkPower();
     try{assertBootPreferenceOwner(settings,submitted);}
     catch(error){
       // The same startup publishes its completed snapshot and provisional
@@ -377,44 +480,77 @@ async function applyMonitorOutput(prefs:MonitorOutputPreferences,options:BootPre
       submitted=captureBootPreferenceWrite({origin:'boot-mode',bootContext:{input:settings.input,extensions:projectBootPreferenceExtensions(settings.extensions)}});
     }
   }
-  const current:MonitorOutputCurrent|undefined=submitted.bootContext||requestCurrent?async()=>{
+  const current:MonitorOutputCurrent|undefined=submitted.bootContext||requestCurrent||startupPower?async()=>{
+    if(startupPower&&!startupPower.current())return false;
     if(requestCurrent&&!await requestCurrent())return false;
     if(submitted.bootContext){
-      const settings=await loadSettings();
+      const settings = await readBootSettings();
+      if (startupPower && !startupPower.current()) return false;
       assertBootPreferenceOwner(settings,submitted);
-      if(bootHudRecovery&&!savedMonitorMatches(settings))return false;
+      // A peer can change the effective output without editing the boot bank.
+      if ((!recovering || bootHudRecovery) && !savedMonitorMatches(settings)) return false;
     }
-    return !requestCurrent||await requestCurrent();
+    if(requestCurrent&&!await requestCurrent())return false;
+    return !startupPower||startupPower.current();
   }:undefined;
   if(current&&submitted.bootContext)Object.defineProperty(current,'bootContext',{value:submitted.bootContext,enumerable:false});
+  if(current&&startupPower)Object.defineProperty(current,'startupPower',{value:startupPower,enumerable:false});
   if(current)await requireMonitorCurrent(current);
+  checkPower();
   const intent:MonitorOutputIntent={id:++nextIntentId,preferences:structuredClone(value),write:captureBootPreferenceWrite(submitted),...(recovering?{recovery:true}:{}),...(startupReceiptOwner?{startupReceiptOwner}:{})};++outputApplyCount;publishApplying(intent);
   try{
     const result=await outputCoordinator.apply(value,current);
     if(current)await requireMonitorCurrent(current);
-    for(const listener of applyListeners){try{listener(value,result,copyMonitorIntent(intent));}catch{}}
+    // A carrier can acknowledge before the Native suspend notification reaches this view.
+    if (startupPower && !await confirmSharedPowerPublication(startupPower)) throw new MonitorOutputPublicationUnconfirmed();
+    checkPower();
+    for(const listener of applyListeners){try{listener(value,result,copyMonitorIntent(intent),receiptPower);}catch{}}
     return result;
   }finally{--outputApplyCount;publishApplying();}
 }
 export const monitorOutputCoordinator={
-  apply:(prefs:MonitorOutputPreferences,options:BootPreferenceWrite={},recoveryCurrent?:()=>boolean|Promise<boolean>)=>
-    applyMonitorOutput(prefs,options,recoveryCurrent,!!recoveryCurrent),
+  resumeRtssRetirement(prefs: MonitorOutputPreferences, options: BootPreferenceWrite, power: MonitorStartupPower, isCurrent: () => boolean, readyAfterBoundary: boolean) {
+    const submitted = captureBootPreferenceWrite(options);
+    const check = () => {
+      if (!power.current() || !isCurrent()) throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+    };
+    const current: MonitorOutputCurrent = Object.assign(async () => {
+      check();
+      if (submitted.bootContext) {
+        const settings = await loadScopedSettings({ ...power.wire, check });
+        check();
+        assertBootPreferenceOwner(settings, submitted);
+      }
+      return true;
+    }, { bootContext: submitted.bootContext, startupPower: power });
+    outputCoordinator.resumeRtssRetirement(prefs, current, readyAfterBoundary);
+  },
+  apply:(prefs:MonitorOutputPreferences,options:BootPreferenceWrite={},recoveryCurrent?:()=>boolean|Promise<boolean>,power?:MonitorStartupPower)=>
+    applyMonitorOutput(prefs,options,recoveryCurrent,!!recoveryCurrent,power),
   applyExplicit:(prefs:MonitorOutputPreferences,current:()=>boolean)=>applyMonitorOutput(prefs,{},current),
+  applyScoped:(prefs:MonitorOutputPreferences,power:MonitorStartupPower,current:()=>boolean)=>
+    applyMonitorOutput(prefs,{},current,false,power),
+  applyStartup:(prefs:MonitorOutputPreferences,options:BootPreferenceWrite,power:MonitorStartupPower)=>
+    applyMonitorOutput(prefs,options,undefined,false,power),
 };
 
 /** Atomic enabled-only shortcut edit; retain the current output, appearance and unknown fields. */
-export async function updateMonitorOutputEnabled(operation: 'toggle' | 'show' | 'hide'): Promise<MonitorOutputPreferences> {
-  let selected: MonitorOutputPreferences | null = null;
-  await updateSettings(document => {
-    const raw = document.rtss.monitorOutput;
+export async function updateMonitorOutputEnabled(operation: 'toggle' | 'show' | 'hide',
+  power?: NonNullable<Parameters<typeof updateSettingsWithReceipt>[2]>,
+  acceptedCommit?: (preferences: MonitorOutputPreferences) => void): Promise<MonitorOutputPreferences> {
+  const value = await updateSettingsWithReceipt(document => {
+    const raw = effectiveMonitorOutput(document);
     const previous = selectableMonitorOutput(raw);
     const enabled = operation === 'toggle' ? !previous.enabled : operation === 'show';
     const retained = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     document.rtss = { ...document.rtss, monitorOutput: { ...retained, enabled } };
-    selected = selectableMonitorOutput(document.rtss.monitorOutput);
-  });
-  const value = selected as MonitorOutputPreferences | null;
-  if (!value) throw new Error('SHORTCUT_SOURCE_CHANGED');
+  }, committed => selectableMonitorOutput(committed.rtss.monitorOutput), power && acceptedCommit ? {
+    ...power, onCommitted: document => acceptedCommit(selectableMonitorOutput(document.rtss.monitorOutput)),
+  } : power);
+  if (!power) acceptedCommit?.(structuredClone(value));
+  // A committed preference survives sleep, but its old request must not
+  // publish a new output intent after the receipt arrives.
+  if (power) { await power.confirm(); power.check(); }
   for (const listener of preferenceListeners) { try { listener(structuredClone(value),{origin:'ordinary'}); } catch { /* observer isolation */ } }
   return value;
 }

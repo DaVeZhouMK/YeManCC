@@ -1,7 +1,7 @@
 import { invoke, isNativeRuntime } from './ipc';
 import { screenTouchpadDefaults } from './screenTouchpadDefaults';
 import { captureBootPreferenceWrite, type BootPreferenceContext } from './bootModeGlobalPreferences';
-import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type captureSharedPowerPublicationPermit } from './powerLifecycleState';
 export { screenTouchpadDefaults, SCREEN_TOUCHPAD_DEFAULT, normalizeScreenTouchpadSummon } from './screenTouchpadDefaults';
 
 export type ScreenTouchpadLayout = 'off' | 'dual' | 'single';
@@ -157,14 +157,18 @@ async function touchpadWrite<T>(command: string, args: object, expectedKey?: str
   if (screenTouchpadWriteKey() !== key) throw Error('电源状态已变化，未确认本次触摸板修改');
   return value;
 }
-export async function screenTouchpadsSet(patch: Partial<ScreenTouchpadConfig>, persona: ScreenTouchpadPersona = 'steamdeck'): Promise<ScreenTouchpadState> {
+export async function screenTouchpadsSet(patch: Partial<ScreenTouchpadConfig>, persona: ScreenTouchpadPersona = 'steamdeck',
+  permit?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>): Promise<ScreenTouchpadState> {
   if (!allowedProfilePatch(patch, persona))
     return Promise.reject(new Error('触摸板设置超出允许范围'));
   if (!isNativeRuntime) { const next = { ...previewState(persona), ...patch };
     if (patch.layout !== undefined) next.enabled = patch.layout !== 'off';
     else if (patch.enabled !== undefined) next.layout = patch.enabled ? 'dual' : 'off';
     preview[persona] = next; return Promise.resolve({ ...preview[persona]! }); }
-  return touchpadWrite<ScreenTouchpadState>('screenTouchpads.set', { persona, config: patch.summonPosition !== undefined ? { ...patch, summonPlacementVersion: 1 } : patch });
+  const args={ persona, config: patch.summonPosition !== undefined ? { ...patch, summonPlacementVersion: 1 } : patch };
+  if(!permit)return touchpadWrite<ScreenTouchpadState>('screenTouchpads.set', args);
+  if(!permit.current())throw Error('电源状态已变化，旧触摸板修改已取消');
+  return invoke<ScreenTouchpadState>('screenTouchpads.set', {...args,...permit.wire});
 }
 
 /** Save the scene's changed personas in one native settings transaction. */

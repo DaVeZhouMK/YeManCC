@@ -1,13 +1,326 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "shared_game_media_download_supervisor.h"
+#include <winioctl.h>
 #include "custom-steam-library/custom_steam_library_video_catalog.h"
 #include "shared_game_media_video_request.h"
 #include "custom-steam-library/custom_steam_library_network_policy.h"
+#include "custom-steam-library/custom_steam_library_title_text.h"
 #include <iostream>
 using namespace ymcc::media;using namespace ymcc::media::downloads;
 static int checks=0;static void check(bool result,const char* label){++checks;if(!result)throw std::runtime_error(label);}
 static bool rejected(const std::function<void()>& fn){try{fn();return false;}catch(const std::exception&){return true;}}
+static int selectedTimeoutRetry(const fs::path& base){
+ if(fs::exists(base))throw std::runtime_error("fresh timeout retry root required");
+ for(const auto* mode:{"timeout","deadline","exhausted","replaced","unsupported"}){
+   const auto root=base/wide(mode);const auto timeLimited=std::string_view(mode)=="deadline";
+   const auto exhausted=std::string_view(mode)=="exhausted", replaced=std::string_view(mode)=="replaced", unsupported=std::string_view(mode)=="unsupported";
+   Store store(root);Queue queue(root);
+   const Json target={{"appId",3259780},{"verified",true}},other={{"appId",570},{"verified",true}};
+   const auto entry=store.registerEntry(target);
+   atomicWrite(root/L"cache"/L"jobs"/L"media-video-search"/L"steam-3259780.json",{{"entryKey",entry["key"]},{"appId",3259780},
+     {"bindingRevision",entry["bindingRevision"]},{"searchToken","fixture-catalog"},{"nativePowerPublication","fixture-ready"},
+     {"createdAt",now()},{"candidates",Json::array({{{"id","0"},{"url","https://video.steamstatic.com/store_trailers/3259780/test/master.m3u8"}}})}});
+   queue.configure(false,"");queue.enqueue(Json::array({other}));
+   selectVideoForDownload(root,{{"key",entry["key"]},{"appId",3259780},{"bindingRevision",entry["bindingRevision"]},
+     {"searchToken","fixture-catalog"},{"candidateId","0"}},{},[]{return true;},"fixture-ready");
+   const auto token=queue.start();const auto claim=queue.claim(token);
+   check(stringField(claim,"key")=="steam-3259780","only the explicit selection claimed with automatic mode off");
+   if(timeLimited||exhausted)queue.update(token,[&](Json& j){
+     if(timeLimited)j["manualUntil"]=now()+retryMs/2;
+     if(exhausted)j["jobs"]["steam-3259780"]["attempts"]=automaticAttemptLimit-1;
+   });
+   queue.result(token,"steam-3259780",false,unsupported?"media-video-invalid":"media-task-time-budget");
+   if(replaced){auto newer=store.resolve(target);newer["action"]="select-video";newer["slot"]="dynamic";newer["selectedVideo"]={{"appId",3259780},{"url","https://video.steamstatic.com/store_trailers/3259780/replaced.mp4"}};store.edit(newer);}
+   const auto before=queue.document();
+   queue.end(token,"deferred");
+   const auto after=Queue(root).document();
+   check(after["jobs"]==before["jobs"],"session end does not reset the original retry accounting");
+   if(std::string_view(mode)=="timeout"){
+     check(manualRun(after)&&after["manualUntil"]==before["manualUntil"]&&after["manualRequestId"]==before["manualRequestId"]&&after["manualTargetRevisions"]==before["manualTargetRevisions"],"current manual timeout retains its original request, binding and deadline for retry");
+     auto retry=after;retry["jobs"]["steam-3259780"]["retryAt"]=now()-1;
+     atomicWrite(root/L"config"/L"game-media-downloads.json",retry);
+     const auto retryToken=queue.start();const auto next=queue.claim(retryToken);
+     check(!retryToken.empty()&&stringField(next,"key")=="steam-3259780"&&next["selectedVideo"]==claim["selectedVideo"]&&next["attempts"]==1,"due retry reclaims the exact selected video without widening to other work");
+   }else check(!manualRun(after)&&queue.start().empty(),"expired, exhausted, replaced or non-retryable selection does not continue with automatic mode off");
+ }
+ std::cout<<Json({{"ok",true},{"checks",checks},{"selection","selected-timeout-retry"}}).dump()<<'\n';return 0;
+}
+static int cacheExpansion(const fs::path& base){
+ if(fs::exists(base))throw std::runtime_error("fresh cache expansion root required");
+ fs::create_directories(base);
+ Store store(base);Queue queue(base);
+ const auto video=base/L"fixture.mp4";
+ {std::ofstream out(video,std::ios::binary);out.write("\0\0\0\x18" "ftypisom",12);}
+ const Json current={{"appId",570},{"verified",true}},pending={{"appId",3259780},{"verified",true}};
+ auto old=store.registerEntry(current);old=store.publish(old,video,true);store.finish(old);
+ const auto saved=store.resolve(current);
+ const auto existing=store.assetPath(saved.at("assets").at("dynamic"));
+ const auto marker=store.assetPath({{"id",std::string(32,'a')},{"extension","mp4"}});
+ constexpr uint64_t legacyQuota=4ull*1024*1024*1024;
+ {
+   HANDLE file=CreateFileW(marker.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+   check(file!=INVALID_HANDLE_VALUE,"sparse fixture opened");
+   DWORD ignored=0;LARGE_INTEGER size{};size.QuadPart=legacyQuota;
+   const bool ok=DeviceIoControl(file,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&ignored,nullptr)&&
+         SetFilePointerEx(file,size,nullptr,FILE_BEGIN)&&SetEndOfFile(file);
+   CloseHandle(file);check(ok,"sparse cache fills the previous 4 GiB budget");
+ }
+ queue.configure(true,"media-cache-budget-full");queue.enqueue(Json::array({pending}));
+ check(queue.start().empty(),"old pause prevents automatic launch");
+ const auto before=queue.document().at("jobs").at("steam-3259780");
+ auto space=capacity::inspect(base);
+ check(space.diskKnown&&space.cacheKnown&&space.owned>=legacyQuota,"capacity inspection counts retained files");
+ queue.configure(true,capacity::reason(space,1,true,capacity::admissionBytes));
+ check(queue.document().at("jobs").at("steam-3259780")==before,"capacity refresh preserves the original job and retry state");
+ const auto token=queue.start();check(!token.empty(),"automatic queue restarts without pruning the cache");
+ const auto claim=queue.claim(token);check(stringField(claim,"key")=="steam-3259780","same pending job is claimed");
+ auto lease=store.begin(claim);check(lease.value("acquired",false),"ordinary automatic lease acquired");
+ const auto result=store.publish(lease,video,false);store.finish(result);
+ queue.result(token,"steam-3259780",true);queue.end(token,"completed");
+ check(store.resolve(pending).value("dynamicReady",false)&&queue.document().at("jobs").at("steam-3259780").at("state")=="done","normal publication completes the retained job");
+ const auto after=store.resolve(current);
+ check(after.at("assets")==saved.at("assets")&&after.at("bindingRevision")==saved.at("bindingRevision")&&fs::file_size(existing)==12&&fs::file_size(marker)==legacyQuota,"existing wallpaper binding and cache files are retained");
+ fs::last_write_time(marker,fs::file_time_type::clock::now()-std::chrono::hours(48));
+ const HANDLE held=CreateFileW(marker.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+ check(held!=INVALID_HANDLE_VALUE,"orphan deletion fixture holds a real file without delete sharing");
+ Json blocked;
+ try{blocked=store.collectOrphans([]{return true;});}catch(...){CloseHandle(held);throw;}
+ CloseHandle(held);
+ check(!blocked.value("complete",true)&&blocked.value("removed",-1)==0&&fs::exists(marker),"locked orphan does not report completed cleanup");
+ const auto recovered=store.collectOrphans([]{return true;});
+ check(recovered.value("complete",false)&&recovered.value("removed",-1)==1&&!fs::exists(marker),"next sweep can reclaim the unlocked orphan");
+ check(store.resolve(current).at("assets")==saved.at("assets")&&fs::file_size(existing)==12,"retry preserves the referenced wallpaper");
+ check(Store(base/L"empty-media-root").collectOrphans([]{return true;}).value("complete",false),"missing cache is not a storage failure");
+ space.owned=capacity::automaticCacheBytes-12;
+ check(!*capacity::reason(space,12,true)&&std::string_view(capacity::reason(space,13,true))=="media-cache-budget-full","new automatic limit has an exact boundary");
+ space.available=capacity::diskReserveBytes+capacity::admissionBytes-1;
+ check(std::string_view(capacity::reason(space,1,true,capacity::admissionBytes))=="media-disk-space-low","available space must cover peak plus disk reserve");
+ space.diskKnown=false;
+ check(std::string_view(capacity::reason(space,1,true))=="media-storage-unavailable","unknown storage still blocks");
+ space.available=capacity::diskReserveBytes+capacity::admissionBytes;space.diskKnown=true;space.cacheKnown=false;
+ check(std::string_view(capacity::reason(space,1,true))=="media-cache-budget-unknown","unknown cache usage still blocks");
+ const auto index=base/L"config"/L"game-media.json";
+ const auto expire=[&]{auto data=read(index);data["entries"]["steam-570"]["retryAt"]=0;atomicWrite(index,data);};
+ for(const auto* reason:{"media-network-read-failed","media-cache-budget-full","media-cache-budget-unknown","media-disk-space-low","media-storage-unavailable","media-network-read-failed"}){
+   // Request a refresh of the published video so each error settles a real lease.
+   auto request=store.resolve(current);request["slot"]="dynamic";request["action"]="redownload";store.edit(request);
+   expire();const auto prior=store.resolve(current);auto claim=store.begin(current);
+   check(claim.value("acquired",false),"storage retry fixture obtains a current media lease");
+   claim["reason"]=reason;const auto issued=now();const auto failed=store.fail(claim);
+   const bool network=std::string_view(reason)=="media-network-read-failed";
+   check(failed.value("attempts",-1)==prior.value("attempts",0)+int(network)&&failed.at("error")==reason&&failed.at("leaseUntil")==0,
+     "capacity pauses preserve media attempts while network failures charge their original retry");
+   if(!network)check(failed.value("retryAt",int64_t{0})>=issued+20000&&failed.value("retryAt",int64_t{0})<=now()+20000,
+     "capacity pause keeps a bounded retry rather than increasing foreground backoff");
+   check(failed.at("assets")==saved.at("assets")&&fs::file_size(existing)==12,"settling failures keeps the currently published video");
+ }
+ std::cout<<Json({{"ok",true},{"checks",checks},{"selection","cache-expansion"}}).dump()<<'\n';return 0;
+}
+static int wallpaperIncidents(const fs::path& base){
+ if(fs::exists(base))throw std::runtime_error("fresh wallpaper incident root required");
+ fs::create_directories(base);
+ using custom_steam_library::repairLegacyTitleText;
+ check(repairLegacyTitleText(L"Pok\u00C3\u00A9mon Pokopia PC&#x20;")==L"Pok\u00E9mon Pokopia PC","legacy PE title and trailing entity repaired");
+ check(repairLegacyTitleText(L"Pok\u00E9mon & \u6700\u7D42\u5E7B\u60F3")==L"Pok\u00E9mon & \u6700\u7D42\u5E7B\u60F3","valid accents and CJK preserved");
+ check(repairLegacyTitleText(L"Literal &lt; &#x20; title")==L"Literal &lt; &#x20; title","non-padding entities not interpreted");
+ Store store(base);const auto index=base/L"config"/L"game-media.json",overrides=base/L"config"/L"manual-overrides.json";
+ const auto staticImage=base/L"artwork"/L"pokopia.jpg",otherImage=base/L"artwork"/L"racing.jpg",video=base/L"racing.mp4";
+ fs::create_directories(staticImage.parent_path());
+ for(const auto& path:{staticImage,otherImage}){std::ofstream out(path,std::ios::binary);out.write("\xff\xd8\xff\xe0",4);}
+ {std::ofstream out(video,std::ios::binary);out.write("\0\0\0\x18" "ftypisom",12);}
+ const auto exe=utf8(L"D:\\GAME\\Pok\u00E9mon Pokopia\\runtime\\pkp.exe");const std::string racingExe="D:\\GAME\\Racing\\game.exe";
+ const auto localKey="exe-"+digestKey(normalized(exe));
+ const Json racing={{"appId",4455590},{"verified",true},{"executable",racingExe}},local={{"executable",exe},{"currentGameWallpaper",true}};
+ auto race=store.registerEntry(racing);race=store.publish(race,otherImage,true);race=store.publish(race,video,true);
+ auto source=read(index);source["aliases"][localKey]="steam-4455590";atomicWrite(index,source);
+ check(store.resolve(local)["asset"]["kind"]=="video","pre-clear alias reproduces wrong video");
+ auto selected=source;selected["entries"]["steam-4455590"]["wallpaperMode"]="static";selected["entries"]["steam-4455590"]["modeExplicit"]=true;atomicWrite(index,selected);
+ check(store.resolve(local)["asset"]["kind"]=="image","same alias also reproduces wrong static background");
+ atomicWrite(index,source);
+ const auto manifest=base/L"fixture-manifest.json";atomicWrite(manifest,{{"exe",exe},{"match",{{"appId",4455590},{"primaryProvider","steam"},{"identityStatus","verified"},{"steamVerificationStatus","steam-verified"},{"resolverVersion","steam-official-fuzzy-global-v4"}}}});
+ check(store.rememberIdentity(exe,manifest,now()).value("verified",false),"pre-clear exact identity fixture admitted");
+ {
+   const auto absent=utf8((base/L"artwork"/L"unavailable-pokopia.jpg").wstring());
+   atomicWrite(overrides,{{"items",{{normalized(exe),{{"idCleared",true},{"artworkProtection",{{"wallpaper","manual"}}},
+     {"wallpaper",{{"portableFile",absent},{"file",absent}}}}}}}});
+   const Json shortcut={{"appId",0},{"executable",exe},{"catalogSource","steam-shortcut"}},oldShortcut={{"appId",4455590},{"executable",exe},{"catalogSource","steam-shortcut"}};
+   const auto direct=store.resolve(shortcut),current=store.resolve(local),batch=store.resolveMany(Json::array({shortcut,oldShortcut,racing}));
+   const auto noArt=[](const Json& item){return !item.value("ready",false)&&!item.value("staticReady",false)&&!item.value("dynamicReady",false)&&!item.contains("asset");};
+   check(direct.at("key")==localKey&&noArt(direct)&&noArt(current),"cleared shortcut with unavailable manual image cannot borrow the retained GT alias");
+   check(batch.size()==3&&noArt(batch.at(0))&&noArt(batch.at(1))&&batch.at(2).at("assets")==race.at("assets"),"prewarm rejects both cleared and stale positive shortcuts while retaining GT's own media");
+   check(read(index)==source,"missing artwork resolution does not rewrite the retained index");
+ }
+ atomicWrite(overrides,{{"items",{{normalized(exe),{{"idCleared",true},{"wallpaper",{{"portableFile",utf8(staticImage.wstring())}}}}}}}});
+ check(store.shortcutWallpaperIdentity(exe).empty(),"shortcut ignores pre-clear exact cache");
+ auto resolved=store.resolve(local);
+ check(resolved["key"]==localKey&&resolved.value("staticReady",false)&&!resolved.value("dynamicReady",false)&&resolved["asset"]["storage"]=="artwork/pokopia.jpg","cleared shortcut gets only its saved static image");
+ check(!store.resolve({{"key",localKey}}).value("ready",false),"explicit legacy key cannot bypass the clear");
+ auto stale=racing;stale["executable"]=exe;
+ check(!store.resolve(stale).value("ready",false)&&rejected([&]{store.registerEntry(stale);}),"stale AppID read and write rejected");
+ check(read(index)==source,"reads and rejected writes do not modify the shared index");
+ check(store.registerEntry(local)["key"]==localKey&&store.resolve(local)["asset"]["storage"]=="artwork/pokopia.jpg","local registration remains isolated");
+ check(store.resolve(racing)["assets"]==race["assets"],"racing keeps both original assets");
+ {
+   const auto saved=read(overrides),isolated=read(index);
+   atomicWrite(overrides,{{"items",Json::object()}});
+   const auto restored=store.resolve(local);
+   check(stringField(restored,"key")==localKey&&!restored.value("dynamicReady",false)&&
+         restored.at("asset").at("storage")=="artwork/pokopia.jpg",
+         "removing overrides must not replace a saved local wallpaper with a stale foreign alias");
+   check(store.resolve({{"key",localKey}}).at("key")==localKey&&store.resolve(racing).at("assets")==race.at("assets")&&
+         read(index)==isolated,"explicit local key stays local and both retained entries are untouched");
+   const Json old={{"appId",4455590},{"executable",exe},{"catalogSource","steam-shortcut"},{"verified",true}};
+   check(!store.resolve(old).value("ready",false)&&rejected([&]{store.registerEntry(old);})&&read(index)==isolated,
+         "a stale shortcut cannot adopt the other game's video after overrides are removed");
+   atomicWrite(base/L"state"/L"library-scan.json",{{"games",Json::array({{{"primaryExecutable",exe},{"contentType","game"},{"directoryName","Pokopia"}}})}});
+   const auto inventory=store.inventory();
+   check(inventory.size()==1&&stringField(inventory.at(0),"catalogSource")=="ymcc-confirmed"&&
+         inventory.at(0).value("appId",0)==4455590,"local rescan reproduces the old cached AppID without a shortcut");
+   const auto& scanned=inventory.at(0);
+   const auto preview=store.resolve(scanned);
+   const bool denied=rejected([&]{store.registerEntry(scanned);});
+   atomicWrite(base/L"rescan-observation.json",{{"preview",preview},{"registrationDenied",denied},{"unchanged",read(index)==isolated}});
+   check(!preview.value("ready",false)&&denied&&read(index)==isolated,
+         "a stale local rescan must not display or merge a different game's assets");
+   const auto pendingRoot=base/L"missing-poster";
+   auto missing=isolated;
+   auto& owner=missing["entries"]["steam-4455590"];
+   owner["assets"].erase("static");owner["manualSlots"]["static"]=false;
+   atomicWrite(pendingRoot/L"config"/L"game-media.json",missing);
+   Store pendingStore(pendingRoot);Queue pending(pendingRoot);
+   check(pendingStore.rememberIdentity(exe,manifest,now()).value("verified",false),"seed stale local cache");
+   pending.enqueue(inventory);
+   const auto attempted=pending.document();
+   atomicWrite(pendingRoot/L"after-rescan.json",attempted);
+   check(!attempted.at("jobs").contains("steam-4455590"),"a foreign EXE queued the missing racing poster");
+   auto proof=read(manifest);proof["exe"]=racingExe;
+   const auto ownerProof=pendingRoot/L"owner.json";atomicWrite(ownerProof,proof);
+   check(pendingStore.rememberIdentity(racingExe,ownerProof,now()).value("verified",false),"seed real owner cache");
+   auto proper=racing;proper["catalogSource"]="ymcc-confirmed";
+   pending.enqueue(Json::array({proper}));
+   const auto accepted=pending.document();
+   check(stringField(accepted["jobs"].at("steam-4455590"),"executable")==racingExe,
+         "the matching game can still repair its missing poster");
+   pending.enqueue(inventory);
+   check(pending.document()["jobs"]==accepted["jobs"],"a later stale scan must not replace the real queue owner");
+   auto legacy=accepted;
+   auto& wrong=legacy["jobs"]["steam-4455590"];
+   wrong["executable"]=exe;wrong["name"]="Pokopia";wrong["gameDirectory"]="D:/GAME/Pokopia";
+   wrong["attempts"]=1;wrong["lastError"]="media-network-read-failed";
+   wrong["retryAt"]=now()+20000;wrong["automaticElapsedMs"]=1500;
+   const auto queueFile=pendingRoot/L"config"/L"game-media-downloads.json";
+   atomicWrite(queueFile,legacy);
+   proper["sourceTier"]=2;proper["name"]="Racing";proper["gameDirectory"]="D:/GAME/Racing";
+   pending.enqueue(Json::array({proper}));
+   const auto repaired=pending.document();
+   atomicWrite(pendingRoot/L"legacy-repair.json",{{"before",legacy},{"after",repaired}});
+   const auto& fixed=repaired.at("jobs").at("steam-4455590");
+   check(fixed.at("executable")==racingExe&&fixed.at("gameDirectory")==proper.at("gameDirectory")&&
+         fixed.at("name")==proper.at("name"),"confirmed owner did not reclaim the old foreign job");
+   check(fixed.at("retryAt")==wrong.at("retryAt")&&fixed.at("attempts")==1&&fixed.at("automaticElapsedMs")==1500&&
+         fixed.at("provenanceRevision")==wrong.value("provenanceRevision",uint64_t{})+1,
+         "owner correction lost retry debt or retained the old claim generation");
+   pending.enqueue(Json::array({proper}));
+   check(pending.document()["jobs"]==repaired["jobs"],"owner correction repeated on the next inventory");
+   for(const auto* condition:{"manual","sleep","selected","running"}){
+     auto held=legacy;auto& row=held["jobs"]["steam-4455590"];
+     const std::string_view mode=condition;
+     if(mode=="manual"){held["manualUntil"]=now()+60000;held["manualRequestId"]="in-progress";}
+     if(mode=="sleep")row["sharedSleepWindow"]={{"version",1}};
+     if(mode=="selected")row["selectedVideo"]={{"appId",4455590},{"selectionToken","held"}};
+     if(mode=="running")row["retryAt"]=0;
+     atomicWrite(queueFile,held);
+     if(mode=="running"){
+       const auto session=pending.start();
+       check(!session.empty()&&stringField(pending.claim(session),"key")=="steam-4455590","claim protected queue fixture");
+     }
+     const auto before=pending.document();
+     check(before["jobs"]["steam-4455590"]["executable"]==exe&&
+           (mode!="running"||before["active"].contains("steam-4455590")),"missing protected queue fixture");
+     pending.enqueue(Json::array({proper}));
+     const auto after=pending.document();
+     check(after["jobs"]["steam-4455590"]["executable"]==exe&&after["active"]==before["active"],
+           "inventory correction replaced a protected owner");
+   }
+   atomicWrite(queueFile,repaired);
+   atomicWrite(overrides,saved);
+ }
+ auto choice=read(overrides);auto& manual=choice["items"][normalized(exe)];manual.erase("idCleared");manual["steamId"]="570";atomicWrite(overrides,choice);
+ check(store.shortcutWallpaperIdentity(exe).empty()&&store.resolve(local)["key"]==localKey,"changing the selected AppID cannot resurrect the old alias or exact cache");
+ check(!store.resolve(stale).value("dynamicReady",false)&&rejected([&]{store.registerEntry(stale);}),"explicit old AppID is also fenced after switching ID");
+ const Json newTarget={{"appId",570},{"verified",true},{"executable",exe}};
+ check(rejected([&]{store.registerEntry(newTarget);}),"caller assertion cannot repoint an existing alias without exact proof");
+ auto newProof=read(manifest);newProof["match"]["appId"]=570;atomicWrite(manifest,newProof);
+ check(store.rememberIdentity(exe,manifest,now()).value("appId",0)==570,"fresh proof matches the new user choice");
+ const auto beforeRebind=read(index);
+ atomicWrite(overrides,{{"items",Json::object()}});
+ const auto refreshed=store.resolve(local);
+ check(refreshed["key"]==localKey&&!refreshed.value("dynamicReady",false),"verified exact EXE identity fences a contradictory saved alias even without a manual override");
+ auto staleShortcut=stale;staleShortcut["catalogSource"]="steam-shortcut";
+ check(!store.resolve(staleShortcut).value("ready",false),"stale positive shortcut AppID cannot display the other title");
+ check(rejected([&]{store.registerEntry(staleShortcut);}),"stale positive shortcut AppID cannot register the other title");
+ auto correctShortcut=racing;correctShortcut["catalogSource"]="steam-shortcut";
+ check(store.resolve(correctShortcut).value("dynamicReady",false),"normal shortcut binding still displays its video");
+ auto lateFailure=local;
+ lateFailure["action"]="playback-failed";lateFailure["slot"]="dynamic";
+ lateFailure["bindingRevision"]=race.at("bindingRevision");lateFailure["assetId"]=race.at("assets").at("dynamic").at("id");
+ check(rejected([&]{store.edit(lateFailure);}),"late EXE playback failure cannot invalidate the other title through a contradicted alias");
+ auto deliveredFailure=lateFailure;deliveredFailure.erase("executable");deliveredFailure["key"]=race.at("key");
+ deliveredFailure["shortcutTarget"]={{"appId",0},{"executable",exe}};
+ check(rejected([&]{store.edit(deliveredFailure);}),"Steam failure with resolved key must recheck the original shortcut binding");
+ deliveredFailure["shortcutTarget"]["appId"]=4455590;
+ check(rejected([&]{store.edit(deliveredFailure);}),"Steam failure with an old positive shortcut ID cannot defeat fresh exact EXE proof");
+ check(read(index)==beforeRebind,"fenced read and rejected late edit leave the index unchanged");
+ check(store.registerEntry(local)["key"]==localKey,"registration uses the same exact EXE fence as reads");
+ const auto afterRegister=read(index);
+ check(afterRegister.at("aliases")==beforeRebind.at("aliases")&&afterRegister.at("entries").at("steam-4455590")==beforeRebind.at("entries").at("steam-4455590"),"local registration preserves the old alias and the other title's complete record");
+ atomicWrite(overrides,choice);
+ check(store.registerEntry(newTarget)["key"]=="steam-570"&&store.resolve(local)["asset"]["storage"]=="artwork/pokopia.jpg","verified rebind carries the local image, not the old AppID assets");
+ check(store.resolve(racing)["assets"]==race["assets"],"verified rebind leaves other game's artwork and video intact");
+ deliveredFailure["shortcutTarget"]={{"appId",4455590},{"executable",racingExe}};
+ check(!store.edit(deliveredFailure).value("dynamicReady",true),"a real playback failure on the matching shortcut still invalidates its exact video");
+ capacity::Snapshot full{true,true,2*capacity::diskReserveBytes,capacity::automaticCacheBytes};
+ check(std::string(capacity::reason(full,12,true))=="media-cache-budget-full"&&!*capacity::selectedDownloadReason(full,12),"only selected download can exceed the automatic quota");
+ full.available=capacity::diskReserveBytes;
+ check(std::string(capacity::selectedDownloadReason(full,12))=="media-disk-space-low","selected download still requires disk reserve");
+ full.diskKnown=false;
+ check(std::string(capacity::selectedDownloadReason(full,12))=="media-storage-unavailable","selected download still requires known storage");
+ bool called=false;
+ check(rejected([&]{store.publish(race,video,false,{},[&]{called=true;});})&&!called,"ordinary lease cannot claim selected capacity");
+ const auto cappedFile=store.assetPath({{"id",std::string(32,'a')},{"extension","mp4"}});
+ struct SparseHandle { HANDLE value; ~SparseHandle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);} };
+ {
+   SparseHandle file{CreateFileW(cappedFile.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
+   DWORD ignored=0;LARGE_INTEGER logicalSize{};logicalSize.QuadPart=capacity::automaticCacheBytes;
+   check(file.value!=INVALID_HANDLE_VALUE&&DeviceIoControl(file.value,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&ignored,nullptr)&&
+         SetFilePointerEx(file.value,logicalSize,nullptr,FILE_BEGIN)&&SetEndOfFile(file.value),"owned sparse file fills automatic quota without allocating its logical size");
+ }
+ const Json ff={{"appId",3259780},{"verified",true}};
+ auto ffEntry=store.registerEntry(ff);
+ const auto request=Json{{"key",ffEntry["key"]},{"appId",3259780},{"bindingRevision",ffEntry["bindingRevision"]},{"searchToken","fixture-catalog"},{"candidateId","0"}};
+ atomicWrite(base/L"cache"/L"jobs"/L"media-video-search"/L"steam-3259780.json",{
+    {"entryKey",ffEntry["key"]},{"appId",3259780},{"bindingRevision",ffEntry["bindingRevision"]},{"createdAt",now()},
+    {"searchToken","fixture-catalog"},{"nativePowerPublication","fixture-ready"},{"candidates",Json::array({
+    {{"id","0"},{"url","https://video.steamstatic.com/store_trailers/3259780/test/master.m3u8"},{"title","Launch trailer"}}})}});
+ Queue queue(base);queue.configure(false,"");
+ selectVideoForDownload(base,request,{},[]{return true;},"fixture-ready");
+ const auto token=queue.start();auto claim=queue.claim(token);
+ check(!claim.is_null()&&queue.update(token,[](Json& j){j["workerPid"]=GetCurrentProcessId();j["workerBirth"]=processBirthToken(GetCurrentProcessId());}),"owned foreground selection claims the original queue");
+ auto lease=store.begin(claim,queue.workerManualRequest(token,"steam-3259780"));
+ const auto permit=[&]{if(!queue.currentManualVideoSelection(token,claim))throw std::runtime_error("media-stale-video-selection");};
+ check(lease.value("acquired",false)&&queue.currentManualVideoSelection(token,claim),"permit binds original selection to live worker and revision");
+ auto forged=claim;forged["requestBindingRevision"]=claim["requestBindingRevision"].get<uint64_t>()+1;
+ check(!queue.currentManualVideoSelection(token,forged),"different revision cannot claim the exception");
+ bool automaticQuota=false;try{store.publish(lease,video,false);}catch(const std::exception& e){automaticQuota=std::string_view(e.what())=="media-cache-budget-full";}
+ check(automaticQuota&&!store.resolve(ff).value("dynamicReady",false),"normal publication at quota does not replace the wallpaper");
+ const auto published=store.publish(lease,video,false,{},permit);
+ check(published.value("dynamicReady",false)&&!published["manualSlots"].value("dynamic",false),"selected video publishes at quota without taking local-file ownership");
+ check(!queue.currentManualVideoSelection(token,claim)&&rejected([&]{store.publish(lease,video,false,{},permit);}),"a retired claim cannot use the exception again");
+ store.finish(published);queue.result(token,"steam-3259780",true);queue.end(token,"completed");
+ fs::remove(cappedFile);
+ std::cout<<Json({{"ok",true},{"checks",checks},{"selection","wallpaper-incidents"}}).dump()<<'\n';return 0;
+}
 static int refreshIntentProbe(const fs::path& base){
  if(fs::exists(base))throw std::runtime_error("fresh refresh-intent root required");fs::create_directories(base);
  const auto video=base/L"sample.mp4",poster=base/L"sample.jpg";
@@ -61,6 +374,9 @@ static int refreshIntentProbe(const fs::path& base){
  std::cout<<Json({{"ok",true},{"checks",checks},{"selection","refresh-intent"},{"scope","original Store and Queue, real owned media files and cold reads; no HTTP, target/helper/installed process or Steam mutation"}}).dump()<<std::endl;return 0;
 }
 int wmain(int argc,wchar_t** argv){try{
+ if(argc==3&&std::wstring_view(argv[1])==L"--selected-timeout-retry")return selectedTimeoutRetry(fs::absolute(argv[2]));
+ if(argc==3&&std::wstring_view(argv[1])==L"--cache-expansion")return cacheExpansion(fs::absolute(argv[2]));
+ if(argc==3&&std::wstring_view(argv[1])==L"--wallpaper-incidents")return wallpaperIncidents(fs::absolute(argv[2]));
  if(argc==3&&std::wstring_view(argv[1])==L"--refresh-intent")return refreshIntentProbe(fs::absolute(argv[2]));
  if(argc!=2)throw std::runtime_error("fresh evidence root required");const auto base=fs::absolute(argv[1]);if(fs::exists(base))throw std::runtime_error("fresh root required");fs::create_directories(base);
  const std::string url="https://video.steamstatic.com/store_trailers/570/a/master.m3u8";

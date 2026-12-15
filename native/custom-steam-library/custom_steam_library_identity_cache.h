@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include "custom_steam_library_exclusions.h"
 #include <string>
+#include <string_view>
 #include <cstdint>
 #include <windows.h>
 #include <winternl.h>
@@ -19,14 +20,22 @@ namespace custom_steam_library {
 inline bool verifiedSteamIdentityMatch(const nlohmann::json& match) {
     if (!match.is_object() || builtinExcludedSteamTool(match)) return false;
     // Known authority fields cannot turn malformed values into missing hints.
-    for (const auto key : {"source", "query", "formalName", "name", "displayName", "identityKind", "contentRelation"})
-        if (match.contains(key) && !match[key].is_string()) return false;
-    for (const auto key : {"matchedContentAppId", "baseGameAppId"}) if (match.contains(key) && !match[key].is_null()) {
-        const auto& value = match[key];
+    for (const auto key : {"source", "query", "formalName", "name", "displayName", "identityKind", "contentRelation"}) {
+        const auto value = match.find(key);
+        if (value != match.end() && !value->is_string()) return false;
+    }
+    for (const auto key : {"matchedContentAppId", "baseGameAppId"}) {
+        const auto field = match.find(key);
+        if (field == match.end() || field->is_null()) continue;
+        const auto& value = *field;
         if (!value.is_number_integer() || (value.is_number_unsigned() ? value.get<uint64_t>() > 2147483647ULL :
             value.get<int64_t>() < 0 || value.get<int64_t>() > 2147483647LL)) return false;
     }
-    auto text = [&](const char* key) { const auto it=match.find(key); return it!=match.end()&&it->is_string()?it->get<std::string>():std::string{}; };
+    const auto text = [&](const char* key) -> std::string_view {
+        const auto value = match.find(key);
+        if (value == match.end() || !value->is_string()) return {};
+        return value->get_ref<const std::string&>();
+    };
     auto number = [&](const char* key) -> int64_t {
         const auto it=match.find(key); if(it==match.end()||!it->is_number_integer())return 0;
         try { const auto value=it->get<int64_t>(); return value>0&&value<=2147483647?value:0; } catch(...) { return 0; }
@@ -34,10 +43,11 @@ inline bool verifiedSteamIdentityMatch(const nlohmann::json& match) {
     // Historical builds labeled local INI title comments as official offline
     // verification. Preserve their images, but require a real official lookup
     // before these candidate IDs can promote a new Steam import.
-    if (text("source") == "local-install-metadata-offline") return false;
-    const auto source = text("source"), query = text("query");
+    const auto source = text("source");
+    if (source == "local-install-metadata-offline") return false;
     if (source.starts_with("parent-") || source.starts_with("exe-")) {
-        auto asciiKey = [](const std::string& value) {
+        const auto query = text("query");
+        const auto asciiKey = [](std::string_view value) {
             std::string result;
             for (unsigned char c : value) {
                 if (c >= 128) return std::string(8, 'x');
@@ -58,7 +68,9 @@ inline bool verifiedSteamIdentityMatch(const nlohmann::json& match) {
     if(appId<=0||text("primaryProvider")!="steam"||text("identityStatus")!="verified"||text("steamVerificationStatus")!="steam-verified")return false;
     const auto version=text("resolverVersion");
     if(version!="steam-official-fuzzy-global-v4"&&version!="steam-official-fuzzy-global-v2")return false;
-    if(match.contains("storefrontAppId")&&!match["storefrontAppId"].is_null()&&number("storefrontAppId")!=appId)return false;
+    const auto storefront = match.find("storefrontAppId");
+    if (storefront != match.end() && !storefront->is_null() &&
+        (!storefront->is_number_integer() || storefront->get<int64_t>() != appId)) return false;
     return number("matchedContentAppId")<=0 || (number("baseGameAppId")>0&&!text("contentRelation").empty()&&text("identityKind").find("with-explicit-content")!=std::string::npos);
 }
 
@@ -134,7 +146,7 @@ inline std::string executableKey(const std::string& text) {
     need(drive || unc, "identity-path-not-absolute");
     size_t begin = drive ? 3 : 2; unsigned parts = 0;
     while (begin < path.size()) {
-        const auto end = path.find(L'\\', begin); const auto part = path.substr(begin, end == std::wstring::npos ? end : end - begin);
+        const auto end = path.find(L'\\', begin); const auto part = std::wstring_view(path).substr(begin, end == std::wstring::npos ? end : end - begin);
         need(!part.empty() && part != L"." && part != L".." && part.back() != L'.' && part.back() != L' ', "identity-path-segment");
         need(part.find_first_of(L":*?\"<>|") == std::wstring::npos, "identity-path-stream");
         for (const auto c : part) need(c >= 32, "identity-path-control");
@@ -151,10 +163,14 @@ inline std::wstring wide(const std::string& text) {
     need(count > 0, "identity-path-encoding"); std::wstring value(count, 0);
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), value.data(), count); return value;
 }
-inline fs::path cachePath(const fs::path& root, const std::string& executable) {
-    auto key = executableKey(executable);
+namespace detail {
+inline fs::path cachePathForKey(const fs::path& root, std::string key) {
     for (auto& c : key) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') c = '_';
     need(key.size() <= 230, "identity-cache-key-too-long"); return root / L"cache" / L"identity" / wide(key + ".json");
+}
+}
+inline fs::path cachePath(const fs::path& root, const std::string& executable) {
+    return detail::cachePathForKey(root, executableKey(executable));
 }
 #ifdef YMCC_IPC_PEAK_DIAGNOSTICS
 namespace ipcPeak {
@@ -220,16 +236,76 @@ inline bool sameFile(const BY_HANDLE_FILE_INFORMATION& a, const BY_HANDLE_FILE_I
         a.nFileIndexLow == b.nFileIndexLow && a.nFileSizeHigh == b.nFileSizeHigh && a.nFileSizeLow == b.nFileSizeLow &&
         a.ftLastWriteTime.dwHighDateTime == b.ftLastWriteTime.dwHighDateTime && a.ftLastWriteTime.dwLowDateTime == b.ftLastWriteTime.dwLowDateTime;
 }
-inline Json strictJson(const std::string& bytes) {
-    std::vector<std::set<std::string>> objects; size_t events = 0;
-    auto callback = [&](int depth, Json::parse_event_t event, Json& value) {
-        need(depth <= 64 && ++events <= 200000, "identity-json-complexity");
-        if (event == Json::parse_event_t::object_start) objects.emplace_back();
-        else if (event == Json::parse_event_t::key) need(!objects.empty() && objects.back().insert(value.get<std::string>()).second, "identity-json-duplicate");
-        else if (event == Json::parse_event_t::object_end) objects.pop_back();
+namespace detail {
+class StrictIdentityDom {
+    Json document_;
+    std::vector<Json*> containers_;
+    Json* member_ = nullptr;
+    size_t events_ = 0;
+
+    void count(size_t depth) {
+        need(depth <= 64 && ++events_ <= 200000, "identity-json-complexity");
+    }
+    template<class Value>
+    Json& append(Value&& value) {
+        if (containers_.empty()) {
+            document_ = std::forward<Value>(value);
+            return document_;
+        }
+        auto& parent = *containers_.back();
+        if (parent.is_array()) return parent.emplace_back(std::forward<Value>(value));
+        *member_ = std::forward<Value>(value);
+        return *member_;
+    }
+    bool start(Json::value_t kind) {
+        count(containers_.size());
+        auto& child = append(Json(kind));
+        containers_.push_back(&child);
         return true;
-    };
-    auto value = Json::parse(bytes, callback); need(value.is_object(), "identity-json-root"); return value;
+    }
+    bool end() {
+        count(containers_.size() - 1);
+        containers_.pop_back();
+        return true;
+    }
+    template<class Value>
+    bool scalar(Value&& value) {
+        count(containers_.size());
+        append(std::forward<Value>(value));
+        return true;
+    }
+public:
+    bool null() { return scalar(nullptr); }
+    bool boolean(bool value) { return scalar(value); }
+    bool number_integer(Json::number_integer_t value) { return scalar(value); }
+    bool number_unsigned(Json::number_unsigned_t value) { return scalar(value); }
+    bool number_float(Json::number_float_t value, const Json::string_t&) { return scalar(value); }
+    bool string(Json::string_t& value) { return scalar(std::move(value)); }
+    bool binary(Json::binary_t& value) { return scalar(std::move(value)); }
+    bool start_object(size_t) { return start(Json::value_t::object); }
+    bool start_array(size_t) { return start(Json::value_t::array); }
+    bool end_object() { return end(); }
+    bool end_array() { return end(); }
+    bool key(Json::string_t& value) {
+        count(containers_.size());
+        // The DOM object already owns the keys. Reject a duplicate at insertion.
+        auto& object = containers_.back()->get_ref<Json::object_t&>();
+        const auto [entry, inserted] = object.try_emplace(std::move(value));
+        need(inserted, "identity-json-duplicate");
+        member_ = &entry->second;
+        return true;
+    }
+    template<class Error>
+    bool parse_error(size_t, const std::string&, const Error& error) { throw error; }
+    Json take() { return std::move(document_); }
+};
+}
+inline Json strictJson(const std::string& bytes) {
+    detail::StrictIdentityDom sax;
+    need(Json::sax_parse(bytes, &sax), "identity-json-invalid");
+    auto value = sax.take();
+    need(value.is_object(), "identity-json-root");
+    return value;
 }
 inline Handle openSnapshot(const fs::path& file) {
     ancestry(file);
@@ -367,15 +443,22 @@ inline int64_t integer(const Json& object, const char* key, int64_t fallback = 0
     if (it->is_number_unsigned()) need(it->get<uint64_t>() <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()), "identity-integer-overflow");
     return it->get<int64_t>();
 }
-inline bool recordValidValue(const Json& value, const std::string& executable, int64_t time) {
+namespace detail {
+inline bool recordValidValue(const Json& value, int64_t time, const auto& expectedKey) {
     if (!knownSchema(value)) return false;
-    if (!value.contains("executable") || !value["executable"].is_string() || executableKey(value["executable"].get<std::string>()) != executableKey(executable)) return false;
+    const auto stored = value.find("executable");
+    if (stored == value.end() || !stored->is_string() ||
+        executableKey(stored->get_ref<const std::string&>()) != expectedKey()) return false;
     if (!value.contains("match") || !verifiedSteamIdentityMatch(value["match"])) return false;
     for (const auto key : {"formalName", "manifestPath"}) if (value.contains(key) && !value[key].is_string()) return false;
     if (value.contains("metadata") && !value["metadata"].is_object()) return false;
     const auto updated = integer(value, "updatedAt"); if (updated < 0 || updated > time + 300000) return false;
     if (value.contains("steamAppId") && integer(value, "steamAppId") != integer(value["match"], "appId")) return false;
     return true;
+}
+}
+inline bool recordValidValue(const Json& value, const std::string& executable, int64_t time) {
+    return detail::recordValidValue(value, time, [&] { return executableKey(executable); });
 }
 inline bool recordValid(const Snapshot& snapshot, const std::string& executable, int64_t time) {
     return snapshot.exists && snapshot.parsed && recordValidValue(snapshot.value, executable, time);

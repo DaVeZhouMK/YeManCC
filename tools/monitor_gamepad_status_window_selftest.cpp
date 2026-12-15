@@ -6,10 +6,17 @@
 #include <string_view>
 #include <utility>
 static HWND simulatedForeground=nullptr;
-static HWND testForeground() noexcept {return simulatedForeground;}
+static void (*onFirstPlacementCheck)() noexcept=nullptr;
+static bool firstPlacementCheckPending=false;
+static HWND testForeground() noexcept {
+    if(std::exchange(firstPlacementCheckPending,false)&&onFirstPlacementCheck)
+        std::exchange(onFirstPlacementCheck,nullptr)();
+    return simulatedForeground;
+}
 static unsigned rejectLayeredSubmissions=0;
 static HWND rejectStackRaise=nullptr;
 static HWND overtakeStackRaise=nullptr;
+static HWND hideMonitorDuringStackRaise=nullptr;
 static bool stackRaiseOvertaken=false;
 static bool overtakeFirstShow=false;
 static bool firstShowOvertaken=false;
@@ -24,11 +31,16 @@ static void promoteDuringFirstSubmission(HWND display) noexcept {
     firstShowPeerPromoted=GetWindow(display,GW_HWNDPREV)==peer;
 }
 static BOOL testSetWindowPos(HWND window,HWND after,int x,int y,int w,int h,UINT flags){
-    if(window==rejectStackRaise&&after==HWND_TOPMOST&&flags==(SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)){
+    if(window==rejectStackRaise&&after==HWND_TOPMOST&&(flags&~SWP_SHOWWINDOW)==(SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)){
         rejectStackRaise=nullptr;
+        SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
     const auto moved=SetWindowPos(window,after,x,y,w,h,flags);
+    if(moved&&onFirstPlacementCheck&&after==HWND_TOPMOST&&flags==(SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)){
+        wchar_t name[40]{};
+        if(GetClassNameW(window,name,40)&&std::wstring_view(name)==L"YeManGamepadStatus")firstPlacementCheckPending=true;
+    }
     if(moved&&overtakeFirstShow&&after==HWND_TOPMOST&&flags==(SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)){
         wchar_t name[40]{};
         if(GetClassNameW(window,name,40)&&std::wstring_view(name)==L"YeManGamepadStatus"){
@@ -37,8 +49,9 @@ static BOOL testSetWindowPos(HWND window,HWND after,int x,int y,int w,int h,UINT
                 firstShowOvertaken=GetWindow(window,GW_HWNDPREV)==simulatedForeground;
         }
     }
-    if(moved&&window==overtakeStackRaise&&after==HWND_TOPMOST&&flags==(SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)){
+    if(moved&&window==overtakeStackRaise&&after==HWND_TOPMOST&&(flags&~SWP_SHOWWINDOW)==(SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)){
         overtakeStackRaise=nullptr;
+        if(const auto monitor=std::exchange(hideMonitorDuringStackRaise,nullptr))ShowWindow(monitor,SW_HIDE);
         if(simulatedForeground&&SetWindowPos(simulatedForeground,HWND_TOPMOST,0,0,0,0,flags))
             stackRaiseOvertaken=GetWindow(window,GW_HWNDPREV)==simulatedForeground;
     }
@@ -74,6 +87,7 @@ struct Receipt {DisplayReceipt stage;PowerScope scope;DisplayPath path;};
 std::array<Receipt,128> receipts{};
 size_t receiptCount=0;
 PowerScope admitted{3,4,5};
+std::uint64_t dragPublicationRevision=0;
 bool revokeOnShowFailure=false;
 void recordDisplay(DisplayReceipt stage,const PowerScope& scope,DisplayPath path) noexcept {
     if(receiptCount<receipts.size())receipts[receiptCount++]={stage,scope,path};
@@ -92,6 +106,7 @@ ymcc::sleeppower::RevocationMirrors dragRevocations;
 int readDragPower(ymcc::sleeppower::SharedPowerV1* power,std::uint32_t bytes){
     if(bytes!=sizeof(*power)||!admitted[0])return 0;
     *power={};power->generation=admitted[0];power->suspendSerial=admitted[1];power->observedNotificationSequence=admitted[2];
+    power->publicationRevision=dragPublicationRevision;
     power->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return 1;
 }
 DragPowerPermit observeDrag(const PowerScope& scope) noexcept {
@@ -101,6 +116,9 @@ DragPowerPermit observeDrag(const PowerScope& scope) noexcept {
 }
 bool commit(const Position& p,std::uint64_t from,const PowerScope& scope,const DragPowerPermit& permit){
     check(scope==admitted&&!permit.cancelled(),"real HWND drag lost its admitted scope");saved=p;prior=from;++commits;return true;
+}
+bool dragCurrent(const PowerScope& scope,const DragPowerPermit& permit) noexcept {
+    return current(scope)&&permit.currentFor(dragPublicationRevision);
 }
 LRESULT CALLBACK ownerProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
     if(msg==kPaintMessage){++posts;if(active)active->present(hwnd,[](auto,Appearance){return std::uint8_t{};});return 0;}
@@ -128,7 +146,7 @@ struct App {
     ULONG_PTR gdiplus=0;
     Overlay overlay;
     const bool expectComposition;
-    App(DisplayPath path,bool expect):overlay(observeDrag,path,recordDisplay),expectComposition(expect){}
+    App(DisplayPath path,bool expect):overlay(observeDrag,path,recordDisplay,dragCurrent),expectComposition(expect){}
     ~App(){overlay.setEnabled(false);active=nullptr;if(owner)DestroyWindow(owner);if(gdiplus)Gdiplus::GdiplusShutdown(gdiplus);}
     void open(){
         Gdiplus::GdiplusStartupInput input;
@@ -262,6 +280,14 @@ void runStack(App& app){
     overlay.configure(app.owner,true,{.18,.22,true,false,40},commit,current);
     LateGame game;
     const HWND previousFocus=GetForegroundWindow();
+    const auto retiredScope=admitted;
+    const auto beforePlacement=receiptCount;
+    onFirstPlacementCheck=[]() noexcept {++admitted[1];};
+    projectOverlayPower(overlay,app.owner,retiredScope);pump();
+    check(!onFirstPlacementCheck&&admitted!=retiredScope,"the suspend serial changed during first placement confirmation");
+    check(!visual()&&!input(),"first placement must retire both windows when its power scope expires");
+    for(auto i=beforePlacement;i<receiptCount;++i)
+        check(receipts[i].stage!=DisplayReceipt::FirstFrame,"revoked placement must not report a first frame");
     firstShowPeer=simulatedForeground=game.window;
     firstShowPeerPromoted=false;
     projectOverlayPower(overlay,app.owner,admitted);pump();
@@ -406,16 +432,27 @@ void run(App& app){
         struct Sink {
             unsigned frames=0;
             bool enabled() const noexcept{return true;}
-            void offer(HWND,const Frame& value,const PowerScope&){check(value.pressed==(1u<<A),"qualified frame must retain original buttons");++frames;}
+            Frame last{};
+            InputEpoch epoch{};
+            void offer(HWND,const Frame& value,const PowerScope&,InputEpoch source){last=value;epoch=source;++frames;}
         } sink;
         using namespace ymcc::sleeppower;
         SharedPowerV1 original;
         original.generation=11;original.suspendSerial=4;original.observedNotificationSequence=8;
         original.publicationRevision=19;original.flags=kKnown|kHardwareAllowed;
         auto live=original;
-        const auto project=[&](bool known=true){return projectReadReceipt(sink,nullptr,known,original,[&](const auto& p){return samePowerRevocation(p,live);});};
+        std::array<XINPUT_GAMEPAD,4> pads{};
+        std::array<bool,4> guides{};
+        pads[0].wButtons=XINPUT_GAMEPAD_A;
+        const auto project=[&](bool known=true,DWORD mask=1,DWORD primary=0,bool priority=false,bool stable=true){
+            const auto [scope, publication] = projectReadReceipt(sink,nullptr,known,original,
+                [&](const auto& p){return samePowerRevocation(p,live);},pads,guides,mask,primary,priority,stable);
+            check(publication==(scope[0]?original.publicationRevision:0),
+                "sample receipt must carry its originating publication or zero when retired");
+            return scope;
+        };
         ++live.publicationRevision;
-        check(project()==PowerScope{11,4,8}&&sink.frames==1,"publication metadata must not retire a current sample");
+        check(project()==PowerScope{11,4,8}&&sink.frames==1&&sink.last.pressed==(1u<<A),"publication metadata must not retire a current sample");
         ++live.suspendSerial;
         check(project()==PowerScope{}&&sink.frames==1,"old read must not publish across Ready-to-Ready suspend serial change");
         live=original;++live.observedNotificationSequence;
@@ -424,6 +461,33 @@ void run(App& app){
         check(project()==PowerScope{}&&sink.frames==1,"pending power must reject the completed read");
         live=original;
         check(project(false)==PowerScope{}&&sink.frames==1,"unknown start must not borrow current Ready");
+
+        pads[0]={};pads[1].wButtons=XINPUT_GAMEPAD_B;
+        pads[1].bLeftTrigger=127;pads[1].sThumbRX=32767;guides[1]=true;
+        project(true,3);
+        const auto external=Frame{true,true,(1u<<B)|(1u<<LT),{0,0,9,0},0};
+        const auto idle=Frame{true,false,0,{},0};
+        check(sink.last==external,"dual-controller mode must display the active second slot as one complete frame");
+        check(sink.epoch==InputEpoch{9,4},"queued frame must carry the actual controller topology and slot identity from the read");
+        project(true,3,0,true);
+        check(sink.last==idle,"external priority must preserve the existing selected route");
+        project(true,2,1,true);
+        check(sink.last==external,"an already selected external-priority route must still show its own input");
+        pads[0].wButtons=XINPUT_GAMEPAD_A;
+        project(true,3);
+        check(sink.last.pressed==(1u<<A)&&!sink.last.guide&&sink.last.sticks==std::array<int,4>{},"simultaneous activity must retain the primary frame without mixing sources");
+        pads[0]={};pads[1].wButtons=0;guides[1]=false;
+        project(true,3);
+        check(sink.last.pressed==(1u<<LT)&&sink.last.sticks[2]==9,"an external axis or trigger must select the secondary slot without a digital button");
+        pads[1].bLeftTrigger=0;pads[1].sThumbRX=0;guides[1]=true;
+        project(true,3);
+        check(sink.last.guide&&sink.last.pressed==0,"Guide alone must select its originating slot");
+        project(true,1);
+        check(sink.last==idle,"disconnect or exclusion must clear the secondary slot even if its old state is still held");
+        project(true,3,0,false,false);
+        check(sink.last==Frame{}&&sink.epoch==InputEpoch{},"topology changing during a read must clear the retired frame");
+        project(true,0);
+        check(sink.last==Frame{},"neither controller available must leave a neutral frame");
     }
 #endif
     auto& overlay=app.overlay;
@@ -668,6 +732,38 @@ void run(App& app){
     SendMessageW(nextDrag,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(40,29));
     SendMessageW(nextDrag,WM_LBUTTONUP,0,MAKELPARAM(20,20));
     check(commits==beforeLateDrag+2&&prior==confirmedRevision,"next drag must use the confirmed revision after publication changes");
+    overlay.configure(app.owner,true,saved,commit,current,0,50);pump();
+    const auto beforeDelayedPublication=rectangle(visual());
+    const auto delayed=input();
+    const auto beforeDelayedCommit=commits;
+    SendMessageW(delayed,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(20,20));
+    SendMessageW(delayed,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(40,29));
+    const auto preview=rectangle(visual());
+    check(overlay.hasPointerContact()&&!EqualRect(&preview,&beforeDelayedPublication),"control must preview the active drag");
+    ++dragPublicationRevision; // Do not deliver the coordinator's window notification yet.
+    SendMessageW(delayed,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(50,28));
+    const auto cancelled=rectangle(visual());
+    check(!overlay.hasPointerContact()&&EqualRect(&cancelled,&beforeDelayedPublication),"retired drag moved before window power delivery");
+    SendMessageW(delayed,WM_LBUTTONUP,0,MAKELPARAM(20,20));
+    check(commits==beforeDelayedCommit,"late UP must not commit the retired drag");
+    projectOverlayPower(overlay,app.owner,admitted,dragPublicationRevision);pump();
+    const auto anchorRevision=saved.revision;
+    SendMessageW(input(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(20,20));
+    SendMessageW(input(),WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(40,29));
+    SendMessageW(input(),WM_LBUTTONUP,0,MAKELPARAM(20,20));
+    const auto pending=rectangle(visual());
+    check(commits==beforeDelayedCommit+1&&!EqualRect(&pending,&beforeDelayedPublication),"control must post an unconfirmed placement");
+    ++dragPublicationRevision; // The next press arrives before the window notification.
+    SendMessageW(input(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(20,20));
+    const auto restoredAnchor=rectangle(visual());
+    check(!overlay.hasPointerContact()&&EqualRect(&restoredAnchor,&beforeDelayedPublication),"new press reused a retired unconfirmed placement");
+    SendMessageW(input(),WM_LBUTTONUP,0,MAKELPARAM(20,20));
+    check(commits==beforeDelayedCommit+1,"UP on the retired hit target must not commit");
+    SendMessageW(input(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(20,20));
+    SendMessageW(input(),WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(40,29));
+    SendMessageW(input(),WM_LBUTTONUP,0,MAKELPARAM(20,20));
+    check(commits==beforeDelayedCommit+2&&prior==anchorRevision,"fresh drag must start from the confirmed placement before notification");
+    projectOverlayPower(overlay,app.owner,admitted,dragPublicationRevision);pump();
     overlay.setEnabled(false);pump();
     check(!visual()&&!input(),"closing cold idle mapping did not release the display");
     check(!timerMessages,"native gamepad status owns no timer messages");

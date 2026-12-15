@@ -34,7 +34,7 @@ const cpuFixture={
  },
  async write(args:any){
   const before=args.baseline,next=JSON.parse(args.content);
-  this.writes.push({before,next});
+  this.writes.push({before,next,powerScope:args.powerScope,powerPublicationRevision:args.powerPublicationRevision});
   await new Promise<void>(resolve=>{this.releaseWrite=()=>{this.releaseWrite=null;resolve();};});
   const disk=this.read();
   // Mirror the lock-time boot-owner rejection for this single changed owner.
@@ -64,15 +64,15 @@ const cpuFixture={
    disk.ui.steamWallpaperBackgroundDownload=false;
    this.install(disk);
   }
-  if(this.mode==='readback-failed')return {stamp:'inert-read-fault',unchanged:false,content:'',readFault:'content-read-failed'};
-  return {stamp:stamp+':1:1',unchanged:false,content:JSON.stringify(disk)};
+  if(this.mode==='readback-failed')throw Error('content-read-failed');
+  return JSON.stringify(disk);
  },
 };
 (window as any).__steamCpuThresholdFixture=cpuFixture;
 `;
 fs.writeFileSync(ipcPath,ipc.replace(ipcEntry,ipcHook+ipcEntry+`
  if(args.path===shortcutSettingsPath&&cpuFixture.mode){
-  if(cmd==='settings.read'&&cpuFixture.nextRead)return cpuFixture.readAfterWrite();
+  if(cmd==='fs.readTextFile'&&cpuFixture.nextRead)return cpuFixture.readAfterWrite();
   if(cmd==='settings.write')return cpuFixture.write(args);
  }
 `));
@@ -184,12 +184,14 @@ try{
     assert.match(await alert.innerText(),/CPU/);
     assert.deepEqual(await playing(),[],'Conflict or unverified readback is silent');
    }
-   assert.equal(await label(),mode==='readback-conflict'?'20%':readback?'30%':'15%');
+   assert.equal(await label(),mode==='readback-conflict'?'20%':readback&&mode!=='readback-failed'?'30%':'15%');
    const {disk,writes,reads}=await page.evaluate(()=>{
     const f=window.__steamCpuThresholdFixture;return {disk:f.read(),writes:f.writes,reads:f.postReads};
    });
    assert.equal(reads,Number(readback));
    assert.equal(writes.length,1,'Never retry a failed selection automatically');
+   assert.deepEqual(writes[0].powerScope,power);
+   assert(Number.isSafeInteger(writes[0].powerPublicationRevision));
    assert.deepEqual(writes[0].before,seeded);
    const attempted=structuredClone(seeded);
    attempted.ui[key]=30;

@@ -62,14 +62,15 @@ stale-revision33, both configurations, native guard fault, exact managed
 Compile/runtime/loaded-assembly identities and all tools retain their old
 checks. The global900-second budget is unchanged.
 
-The fresh outer evidence directory can be on D or below the configured Build
-root. Nonce ownership, ancestry, no-reparse and freshness checks bind it to the
+The fresh outer evidence directory must be below core `Testing/YMCC/Evidence`
+or the configured `Build`, within `G:\YeManCC-Work`. Ownership, ancestry,
+no-reparse and freshness checks bind it to the
 actual new Build root. The outer `result.json` keeps original business fields
 and adds `executionBridge`; `producer-files/result.json` is an exact raw copy.
 `bridge.json` records actual Build paths, archived evidence paths, sizes and
 hashes. Payloads and all source/assembly path fields in original reports remain
-unchanged. Copies under D support the existing generic receipt audit, and are
-never presented as the files that were loaded from G. G execution originals
+unchanged. Copies support the existing generic receipt audit and are
+never presented as the files that were loaded. Execution originals
 remain retained.
 
 Only this pure bridge helper is added to source membership (63 to64). The24

@@ -2,9 +2,9 @@
 // It grants no power or retry action. A later wake cannot be borrowed by this
 // older queue item, even while the GUI has not consumed the callback yet.
 static bool sgOrdinaryPauseCurrent(const SgWorkItem& item) {
+    const auto now=sgNowFileTime();
     const auto phase=g_powerLifecycle.load(std::memory_order_acquire);
     const auto resume=g_sleepPowerDispatch.latestResumeBoundary();
-    const auto now=sgNowFileTime();
     return item.kind==SgWork::Suspend && item.pauseOrdinaryWitness && item.generation &&
         item.generation==currentPowerGeneration() && !g_exitRequested.load(std::memory_order_acquire) &&
         (phase==PowerLifecycle::Suspending || phase==PowerLifecycle::Suspended) &&
@@ -18,6 +18,8 @@ static bool sgOrdinaryPauseCurrent(const SgWorkItem& item) {
 // An exact resource continuation in the existing SleepWork owner. It cannot
 // replay Steam capture, change power generation, or request system sleep.
 static bool sgReturnedPauseCurrent(const SgWorkItem& item) {
+    // Sample the clock before reading the live resume and lifecycle fences.
+    const auto now=sgNowFileTime();
     const auto phase=g_powerLifecycle.load(std::memory_order_acquire);
     const auto entry=g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire);
     const auto resume=g_sleepPowerDispatch.latestResumeBoundary();
@@ -26,7 +28,7 @@ static bool sgReturnedPauseCurrent(const SgWorkItem& item) {
         item.generation==currentPowerGeneration() &&
         g_guardEnabled && g_sgPauseResume && g_sgRepairEligible &&
         (phase==PowerLifecycle::Suspending || phase==PowerLifecycle::Suspended) &&
-        entry>=item.pauseEntryFileTime && entry<=sgNowFileTime() &&
+        entry>=item.pauseEntryFileTime && entry<=now &&
         item.pauseWakeFileTime<item.pauseEntryFileTime &&
         g_sgOriginalPowerButtonWakeFileTime.load(std::memory_order_acquire)==item.pauseWakeFileTime &&
         resume.sequence==item.pauseResumeSequence &&
@@ -83,7 +85,7 @@ static bool sgWorkDeliveryCovers(const SgWorkItem& pending,const SgWorkItem& ite
     if(pending.pauseCanceledDelivery||pending.kind!=item.kind||pending.generation!=item.generation)return false;
     if(!pending.wakeBoundaryMatches(item.wakeSleepSequence,item.wakeSuspendSerial))return false;
     // A later S4 witness can survive an entry that supersedes this queued wake.
-    if(pending.wakeOriginal107<item.wakeOriginal107||!pending.gameWakeCanCover(item))return false;
+    if(pending.wakeOriginal107<item.wakeOriginal107||!pending.gameWakeCanCover(item)||!pending.automaticWakeCanCover(item))return false;
     // Keep the incoming resource/Ready delivery. An older wake can cover it
     // only if it also covers the incoming game's current kernel boundary.
     if(item.gameWakeKernelCurrent(item.wakeGameKnownEntry)&&
@@ -112,13 +114,13 @@ static bool sgRetainWorkDeliveryLocked(const SgWorkItem& item,bool returned) {
            !lease.processCreated||lease.powerGeneration!=item.generation)return false;
         slot=4;
     }
-    if((item.kind==SgWork::WakeSuspend||item.kind==SgWork::WakeHibernate)&&slot<g_sgRetainedWorkDelivery.size()) {
+    if((item.kind==SgWork::WakeSuspend||item.kind==SgWork::WakeHibernate||item.kind==SgWork::WakeAutomatic)&&slot<g_sgRetainedWorkDelivery.size()) {
         const auto sequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
         const auto serial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
         if(!item.wakeBoundaryMatches(sequence,serial))return false;
         auto& retained=g_sgRetainedWorkDelivery[slot];
         if(retained.order&&(!retained.item.wakeBoundaryMatches(sequence,serial)||
-            retained.item.wakeOriginal107<item.wakeOriginal107||!retained.item.gameWakeCanCover(item)||
+            retained.item.wakeOriginal107<item.wakeOriginal107||!retained.item.gameWakeCanCover(item)||!retained.item.automaticWakeCanCover(item)||
             (item.gameWakeKernelCurrent(item.wakeGameKnownEntry)&&
              !retained.item.gameWakeKernelCurrent(item.wakeGameKnownEntry))))retained={};
     }

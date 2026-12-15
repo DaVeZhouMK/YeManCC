@@ -83,7 +83,8 @@ struct Startup {
             return read(latest)&&latest==text&&(!current||current());
         });
     }
-    bool set(bool on,bool repairCommand=false)const{
+    bool set(bool on,bool repairCommand=false,const std::function<bool()>& current={})const{
+        if(current&&!current())return false;
         std::wstring text;if(command.empty()||file.empty())return false;
         const bool readable=read(text);
         if(!readable){
@@ -98,7 +99,7 @@ struct Startup {
             if(!repairCommand)return false;
             static volatile LONG backupSequence=0;
             const auto backup=file.wstring()+L".ymcc-before-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(InterlockedIncrement(&backupSequence));
-            if(!CopyFileW(file.c_str(),backup.c_str(),TRUE))return false;
+            if((current&&!current())||!CopyFileW(file.c_str(),backup.c_str(),TRUE))return false;
         }
         if(!on){
             // Absence is the inverse of creating the advanced logon entry. Do
@@ -106,13 +107,13 @@ struct Startup {
             const auto attr=GetFileAttributesW(file.c_str());
             if(attr==INVALID_FILE_ATTRIBUTES){const auto error=GetLastError();return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND;}
             if(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return false;
-            if(!DeleteFileW(file.c_str()))return false;
+            if((current&&!current())||!DeleteFileW(file.c_str()))return false;
             const auto observed=GetFileAttributesW(file.c_str());
             const auto error=GetLastError();
             return observed==INVALID_FILE_ATTRIBUTES&&(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND);
         }
         const auto expected=command+L"\r\n";
-        if(!writeText(file,expected))return false;
+        if(!writeText(file,expected,current))return false;
         std::wstring observed;return read(observed)&&observed==expected;
     }
 };

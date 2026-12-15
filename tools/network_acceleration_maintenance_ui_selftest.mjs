@@ -24,7 +24,7 @@ assert.match(descriptor.template.content,/@click="confirmNetworkMaintenance"/);
 assert.match(descriptor.template.content,/@click="requestNetworkMaintenance\('rollback'\)"/);
 assert.match(descriptor.template.content,/唤醒后和 GamingHome 自动启动网络加速时，只使用已迁移的启用任务/);
 assert.equal((descriptor.scriptSetup.content.match(/await maintainNetworkAccelerationStartup\(/g)||[]).length,1);
-const defer=()=>{let resolve;const promise=new Promise(r=>{resolve=r});return {promise,resolve};};
+const defer=()=>{let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j;});return {promise,resolve,reject};};
 const ready=(generation=4,publicationRevision=11)=>({phase:'ready',generation,suspendSerial:generation+3,
     observedNotificationSequence:generation+4,publicationRevision,known:true,hardwareWritesAllowed:true,notificationPending:false});
 const cases=[];
@@ -300,6 +300,36 @@ await scenario('startup page keeps Game Bar presentation and completion in their
         page.onGameBarControllerChanged({detail:{enabled:true}});
         assert.equal(page.gameBarControllerKnown.value,false);assert.equal(page.gameBarControllerOn.value,false);
         await page.refresh();assert.equal(page.gameBarControllerKnown.value,true);
+        change=async()=>{throw Error('开机偏好已保存，Windows 当前状态未确认：电源状态已变化');};
+        await toggle();assert.equal(writes,3);assert.equal(accepted,1);
+        assert.equal(page.errMsg.value,'Game Bar 手柄入口：开机偏好已保存，Windows 当前状态未确认：电源状态已变化');
+    }finally{unmount();}
+});
+await scenario('Game Bar successor Ready refreshes while the old write is pending',async({bridge,power,publish})=>{
+    const old=defer(),successor=defer();let accepted=0,writes=0;
+    const {page,unmount}=createPage(bridge,power,{mount:true,gameBar:{
+        readGameBarControllerEnabled:async origin=>origin.publicationRevision===13,
+        setGameBarControllerEnabled:()=>++writes===1?old.promise:successor.promise,
+    }});
+    try{
+        await page.refresh();
+        const first=page.startupSwitch.gameBar(true,()=>++accepted,null);
+        assert.equal(writes,1);
+        publish({...ready(5,12),phase:'suspended',hardwareWritesAllowed:false});
+        publish(ready(5,13));
+        await page.refresh();
+        assert.equal(page.gameBarControllerKnown.value,true,'successor Ready must read before the old promise settles');
+        assert.equal(page.gameBarControllerOn.value,true);
+        const second=page.startupSwitch.gameBar(false,()=>++accepted,null);
+        assert.equal(writes,2);
+        old.reject(Error('retired write'));await first;
+        assert.equal(page.busy.value,true,'retired write must leave the successor busy');
+        assert.equal(page.errMsg.value,'');
+        assert.equal(page.gameBarControllerOn.value,true);
+        assert.equal(accepted,0);
+        successor.resolve();await second;
+        assert.equal(page.gameBarControllerOn.value,false);
+        assert.equal(accepted,1);
     }finally{unmount();}
 });
 await scenario('startup tool cannot confirm an old launch on a successor publication',async({bridge,power,publish})=>{

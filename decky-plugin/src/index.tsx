@@ -68,13 +68,14 @@ let disposeHudProbe:ReturnType<typeof installSteamHudProbe>|undefined;
 // queues survive QAM unmount and are reused on reentry, then release all demand.
 type ContentIntents={performance:PerformanceIntentQueue<MirrorPerformanceIntentView>;fan:FanChoiceDebounce;attached:boolean;hide:()=>void;detach:()=>void;dispose:()=>void};
 const activeContentIntents=new Set<ContentIntents>();
+const samePerformanceSource=(a:MirrorPerformanceIntentView,b:MirrorPerformanceIntentView)=>a.runId===b.runId&&a.generation===b.generation&&a.performancePowerRevision===b.performancePowerRevision&&a.game?.identity===b.game?.identity&&a.performance?.sourceRevision===b.performance?.sourceRevision&&a.performance?.side===b.performance?.side&&a.performance?.scope===b.performance?.scope&&a.performance?.mode===b.performance?.mode;
 function createContentIntents():ContentIntents {
   const detached=[...activeContentIntents].find(intents=>!intents.attached);
   if(detached){detached.attached=true;return detached;}
 
-const fanChoice = new FanChoiceDebounce({state:()=>client.snapshot(),send:choice=>client.mutate('fan.setChoice',{choice:choice.value},choice.snapshot),schedule:(action,delay)=>setTimeout(action,delay),cancel:handle=>clearTimeout(handle)});
-const performanceChoice=new PerformanceIntentQueue<MirrorPerformanceIntentView>({confirmOnSnapshot:true,current:()=>client.performanceIntentSnapshot(),
-  sameSource:(a,b)=>a.runId===b.runId&&a.generation===b.generation&&a.game?.identity===b.game?.identity&&a.performance?.sourceRevision===b.performance?.sourceRevision&&a.performance?.side===b.performance?.side&&a.performance?.scope===b.performance?.scope&&a.performance?.mode===b.performance?.mode,
+const fanChoice = new FanChoiceDebounce({state:()=>client.fanIntentState(),send:choice=>client.mutate('fan.setChoice',{choice:choice.value},choice.snapshot),schedule:(action,delay)=>setTimeout(action,delay),cancel:handle=>clearTimeout(handle)});
+const performanceChoice=new PerformanceIntentQueue<MirrorPerformanceIntentView>({confirmOnSnapshot:true,detachedViews:client.detachedPerformanceViews,current:client.createPerformanceQueueReader?.()??(()=>client.performanceIntentSnapshot()),
+  sameSource:samePerformanceSource,
   allowed:(patch,s)=>!client.isBusy()&&!!s.performance&&s.actions?.performance===true&&performancePatchAllowed(patch,s.performance),value:(key,s)=>s.performance?.controls.find(c=>c.key===key)?.value,
   send:intent=>client.mutate('performance.setControls',{patch:intent.patch},intent.view),schedule:(action,delay)=>setTimeout(action,delay),cancel:handle=>clearTimeout(handle)});
   const owner={};let disposed=false;
@@ -91,7 +92,7 @@ const performanceChoice=new PerformanceIntentQueue<MirrorPerformanceIntentView>(
   };
   const stopPerformance=performanceChoice.subscribe(sync),stopFan=fanChoice.subscribe(sync);
   const stopPerformanceState=client.subscribePerformanceIntent(view=>performanceChoice.observe(view),()=>performanceChoice.hasWork());
-  const stopFanState=client.subscribe(next=>fanChoice.observe(next),{when:()=>fanChoice.hasWork(),skipDisplayRefresh:true});
+  const stopFanState=client.subscribeFanIntent(next=>fanChoice.observe(next),()=>fanChoice.hasWork());
   activeContentIntents.add(intents);
   return intents;
 }
@@ -156,7 +157,7 @@ function sameMenuSource(a:MirrorSnapshot,b:MirrorSnapshot,key:string):boolean {
   if(key==='padPersona'||key==='gyroPreset')return sameInputMenuSource(a,b,key);
   if(key.startsWith('touchpad.'))return JSON.stringify(a.touchpads)===JSON.stringify(b.touchpads);
   if(a.game?.fields.profile?.sourceRevision!==b.game?.fields.profile?.sourceRevision)return false;
-  if(key.startsWith('performance.'))return a.performance?.side===b.performance?.side&&a.performance?.scope===b.performance?.scope&&a.performance?.mode===b.performance?.mode&&
+  if(key.startsWith('performance.'))return a.performancePowerRevision===b.performancePowerRevision&&a.performance?.side===b.performance?.side&&a.performance?.scope===b.performance?.scope&&a.performance?.mode===b.performance?.mode&&
     JSON.stringify(a.performance?.controls.find(c=>c.key===key.slice(12)))===JSON.stringify(b.performance?.controls.find(c=>c.key===key.slice(12)))&&
     JSON.stringify(a.performance?.controls.find(c=>c.key==='powerScheme'))===JSON.stringify(b.performance?.controls.find(c=>c.key==='powerScheme'));
   return JSON.stringify(menuField(a,key))===JSON.stringify(menuField(b,key));
@@ -167,7 +168,7 @@ function Content() {
   const intents=intentsRef.current;
   const performanceChoice=intents.performance,fanChoice=intents.fan;
   const visible = useQuickAccessVisible();
-  const [state, setState] = React.useState(():ClientState => visible ? client.snapshot() : {connected:false,snapshot:null,notice:'',busy:false});
+  const [state, setState] = React.useState(():ClientState => visible ? client.snapshot('panel-mount') : {connected:false,snapshot:null,notice:'',busy:false});
   const [performancePending, setPerformancePending] = React.useState(() => performanceChoice.snapshot());
   const [frameDraft, setFrameDraft] = React.useState(null as number|null);
   const frameStart=React.useRef(null) as {current:MirrorSnapshot|null};
@@ -211,15 +212,19 @@ function Content() {
     return client.subscribe((next: ClientState) => {
       const owned=menu.current, current=next.snapshot;
       if(owned && !owned.selecting){
+        // Keep the detached opening snapshot as the comparison baseline.
+        // selectMenu rechecks the live state and submits its current revision.
         if(!next.connected||next.busy||!current?.ready||!sameMenuSource(owned.snapshot,current,owned.field)){
           if(owned.timer)clearTimeout(owned.timer); menu.current=null; setMenuActive(false);
-        }else if(current.revision!==owned.snapshot.revision){
-          // Keep the original deadline; submit the same target against fresh facts.
-          owned.snapshot=structuredClone(current);
         }
       }
       setState(next);
-    });
+    },{initialPanelState:state,skipProbeStatus:true,onProgramRepaint:patch=>setState((current:ClientState)=>{
+      const view=current.snapshot;
+      if(!current.connected||!view?.ready||view.runId!==patch.runId||view.generation!==patch.generation||
+         view.revision!==patch.revision||current.qamReadyReceipt!==patch.qamReadyReceipt)return current;
+      return {...current,snapshot:{...view,losslessProgram:patch.program}};
+    })});
   }, [sessionVisible]);
   React.useEffect(() => performanceChoice.subscribe(() => setPerformancePending(performanceChoice.snapshot())), []);
   React.useEffect(() => fanChoice.subscribe(() => setFanPending(fanChoice.snapshot())), []);
@@ -229,6 +234,18 @@ function Content() {
   React.useEffect(() => { client.setVisible(sessionVisible,visibilityOwner.current); return () => client.setVisible(false,visibilityOwner.current); }, [sessionVisible]);
   React.useEffect(() => () => { performancePage.current.visible=false; performancePage.current={visible:false,focusClaimed:true}; if (menu.current?.timer) clearTimeout(menu.current.timer); menu.current = null; intents.detach(); }, []);
   const snapshot = (state as ClientState).snapshot;
+  // SliderField can deliver a release from an old power view after a new
+  // drag has started on the same mounted page. Ignore ordinary repaints.
+  const committedSlider=React.useRef(state) as {current:ClientState};
+  const ownsSliderSource=()=>{
+    const current=committedSlider.current;
+    return !!snapshot&&!!current.snapshot&&state.qamReadyReceipt===current.qamReadyReceipt&&
+      samePerformanceSource(snapshot,current.snapshot);
+  };
+  React.useLayoutEffect(()=>{
+    if(!ownsSliderSource()&&!performanceChoice.hasWork())performanceChoice.end();
+    committedSlider.current=state;
+  },[state]);
   const panelRun=window.__YMCC_DECKY_MIRROR__?.runId;
   const panelNativeReady=state.connected===true&&snapshot?.ready===true&&snapshot.runId===panelRun&&snapshot.provenance?.kind==='ymcc-native';
   const panelReadyReceipt=panelNativeReady?state.qamReadyReceipt:undefined;
@@ -414,7 +431,7 @@ function Content() {
       <GameProfileControls snapshot={snapshot} disabled={disabled} pending={!!performancePending||!!fanPending||frameDraft!==null} change={(value,owned)=>{if(ownsPerformanceInteraction()&&!disabled&&!performancePending&&!fanPending&&frameDraft===null)void client.mutate('game.setField',{field:'profile',value},owned).catch(()=>{});}}/>
       {heading('性能调度')}
       {/* YMCC requires a standalone power-scheme transaction; do not batch it with delayed slider edits. */}
-      {snapshot?.performance ? <PerformanceControls menus={performanceMenus} entryElementRef={tdpEntryElement} entryNavRef={tdpEntryNav} begin={()=>{if(ownsPerformanceInteraction())performanceChoice.begin();}} end={()=>{if(ownsPerformanceInteraction())performanceChoice.end();}} view={snapshot.performance} disabled={disabled||!snapshot.actions?.performance} draft={performancePending?.patch??{}} status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''} change={(field,value)=>{if(ownsPerformanceInteraction()&&!disabled&&snapshot){fanChoice.cancel();if(field==='powerScheme'){if(performanceChoice.hasWork())return;void client.mutate('performance.setControls',{patch:{powerScheme:value}},snapshot).catch(()=>{});}else performanceChoice.choose(field,value,snapshot);}}}/> : unavailable('性能调度待读取')}
+      {snapshot?.performance ? <PerformanceControls menus={performanceMenus} entryElementRef={tdpEntryElement} entryNavRef={tdpEntryNav} begin={()=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.begin();}} end={()=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.end();}} view={snapshot.performance} disabled={disabled||!snapshot.actions?.performance} draft={performancePending?.patch??{}} status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''} change={(field,value)=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction()&&!disabled&&snapshot){fanChoice.cancel();if(field==='powerScheme'){if(performanceChoice.hasWork())return;void client.mutate('performance.setControls',{patch:{powerScheme:value}},snapshot).catch(()=>{});}else performanceChoice.choose(field,value,snapshot);}}}/> : unavailable('性能调度待读取')}
       
       {heading('画面与散热')}
       {frameSetting && side && <PanelSectionRow><SliderField className="ymcc-decky-slider" label={<span className="ymcc-performance-label"><span>{frameLabel}</span><span>{frameSetting.fps===0?'不锁帧':`${frameDraft??frameSetting.fps} FPS`}</span></span>}

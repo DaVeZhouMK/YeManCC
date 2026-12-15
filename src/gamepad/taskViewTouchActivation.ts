@@ -1,8 +1,8 @@
-import { windowApi, type WindowActionEvidence } from '@/bridge/api';
+import { windowApi, type ScopedWindowActionEvidence } from '@/bridge/api';
 
 // Set only by an incoming OS event, never by HTMLElement.click/dispatchEvent.
-const deliveredEvents = new WeakMap<Event, WindowActionEvidence>();
-export const readTaskViewSystemTouchEvidence = (event?: Event): WindowActionEvidence | undefined =>
+const deliveredEvents = new WeakMap<Event, ScopedWindowActionEvidence>();
+export const readTaskViewSystemTouchEvidence = (event?: Event): ScopedWindowActionEvidence | undefined =>
   event ? deliveredEvents.get(event) : undefined;
 
 type TouchReceipt = { downAccepted: boolean; upAccepted: boolean; reason: string; win32Error?: number };
@@ -50,7 +50,7 @@ export function createTaskViewTouchActivation(options: Options = {}) {
 
   function cancel(): void { active?.cancel(); }
 
-  async function request(target: HTMLElement, evidence: WindowActionEvidence, isCurrent: () => boolean): Promise<void> {
+  async function request(target: HTMLElement, evidence: ScopedWindowActionEvidence, isCurrent: () => boolean): Promise<void> {
     if (active) return;
     const startedAt = performance.now();
     const doc = target.ownerDocument;

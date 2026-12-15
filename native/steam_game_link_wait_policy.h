@@ -15,6 +15,8 @@ constexpr std::uint32_t timeout(Tick now, Tick due, bool scheduled) noexcept {
 class Policy {
     bool directoryPending_ = false, readPending_ = false, readSeen_ = false;
     Tick directoryDue_ = 0, readDue_ = 0, lastRead_ = 0;
+    std::uint32_t windowPid_ = 0;
+    Tick windowBirth_ = 0, windowDue_ = 0;
     void scheduleRead(Tick due) noexcept {
         readDue_=readPending_ ? (std::min)(readDue_,due) : due;
         readPending_=true;
@@ -33,6 +35,17 @@ public:
     // keep the healthy cadence. A background event cannot postpone urgency.
     void backgroundChanged(Tick now) noexcept {
         scheduleRead(readSeen_ ? (std::max)(now,add(lastRead_,10000)) : now);
+    }
+    // Selection can arrive before the first game window. A read prompted by
+    // other events must neither postpone this deadline nor start a poll loop.
+    void windowMissing(std::uint32_t pid, Tick birth) noexcept {
+        if (!pid || !birth || !readSeen_) return;
+        if (pid != windowPid_ || birth != windowBirth_) {
+            windowPid_ = pid;
+            windowBirth_ = birth;
+            windowDue_ = add(lastRead_,3000);
+        }
+        if (lastRead_ < windowDue_) scheduleRead(windowDue_);
     }
     bool readReady(Tick now) const noexcept { return readPending_ && now>=readDue_; }
     void observed(Tick now) noexcept { readPending_=false; readSeen_=true; lastRead_=now; }

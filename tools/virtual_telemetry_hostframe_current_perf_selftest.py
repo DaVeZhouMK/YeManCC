@@ -74,7 +74,8 @@ def function_body(text: str, marker: str) -> tuple[int, int, str]:
     for match in re.finditer(re.escape(marker), text):
         start = match.start()
         if marker in ("static void gamepadSerialPostEvent(", "static void gamepadSerialPostOwnedEvent("):
-            parameters = (r"const std::string& event, const json& data = \{\}" if marker.endswith("PostEvent(") else r"std::string event, json data")
+            parameters = (r"const std::string& event, const json& data = \{\}" if marker.endswith("PostEvent(")
+                          else r"std::string event, json data(?:,\s*std::function<bool\(\)> calibrationCenterCurrent = \{\})?")
             signature = re.match(re.escape(marker) + parameters + r"\)\s*\{", text[start:])
             if signature is None:
                 continue  # Declaration, not the complete current definition.

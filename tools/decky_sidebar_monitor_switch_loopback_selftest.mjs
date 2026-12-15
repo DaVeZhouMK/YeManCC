@@ -13,7 +13,7 @@ const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
 async function waitObserverGone(){const until=Date.now()+1500;while(Date.now()<until){if(host.observerStats().watchers===0)return;await new Promise(resolve=>setTimeout(resolve,15));}throw new Error('Host observer detach deadline');}
 try{
  const bootstrap=await bounded(boot.promise,'native bootstrap');
- host=await createMirrorHostFixture({invoke:async(command,args)=>{if(command==='deckySidebar.mirrorReply'){child.stdin.write(JSON.stringify(args)+'\n');return true;}if(command==='deckySidebar.mirrorAttach'){attachWait=deferred();child.stdin.write('attach\n');const task=attachWait;return bounded(task.promise,'native host attach').finally(()=>{if(attachWait===task)attachWait=null;});}throw new Error('Unexpected native operation '+command);}});
+ host=await createMirrorHostFixture({scopedAudioPower:true,invoke:async(command,args)=>{if(command==='deckySidebar.mirrorReply'){child.stdin.write(JSON.stringify(args)+'\n');return true;}if(command==='deckySidebar.mirrorAttach'){attachWait=deferred();child.stdin.write('attach\n');const task=attachWait;return bounded(task.promise,'native host attach').finally(()=>{if(attachWait===task)attachWait=null;});}throw new Error('Unexpected native operation '+command);}});
  host.ready();await flush();
  client=new MirrorClient({bootstrap:()=>bootstrap,socket:url=>{const socket=new SocketAdapter(url);sockets.push(socket);return socket;},schedule:(fn,delay)=>setTimeout(fn,delay),cancel:clearTimeout,clientId:'actual-host-pipeline',steam:()=>({availability:'observed',appId:'480',runningCount:1})});
  client.setVisible(true);const first=await awaitState(client,state=>state.connected&&state.snapshot?.ready);

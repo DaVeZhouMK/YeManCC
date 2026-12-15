@@ -128,7 +128,7 @@ export async function maintainNetworkAccelerationStartup(operation: NetworkMaint
         }
     });
 }
-async function commit(enabled: boolean, generation: number, power: TaskPower): Promise<void> {
+async function commit(enabled: boolean, generation: number, power: TaskPower, beforeMutation?: () => void): Promise<void> {
     const { powerScope, publicationRevision } = power;
     if (publicationRevision === undefined) throw retired();
     const admission = { powerScope, powerPublicationRevision: publicationRevision };
@@ -147,11 +147,13 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
     try {
         if (enabled && !before.present) {
             await confirm();
+            beforeMutation?.();
             if (!await createTask(NETWORK_ACCELERATION_BOOT_TASK, powerScope, { check, publicationRevision }))
                 throw new Error('创建网络加速开机任务失败。');
             created = true;
             check();
         }
+        beforeMutation?.();
         applied = await bootTasks(power, { enabled });
         check();
         if ((applied.enabled !== 0) !== enabled)
@@ -185,47 +187,80 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
     if (typeof window !== 'undefined')
         window.dispatchEvent(new CustomEvent(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT, { detail: { enabled } }));
 }
+async function waitForBootTaskPower(signal: AbortSignal): Promise<BootPower | null> {
+    let release: (() => void) | undefined;
+    try {
+        return await new Promise<BootPower | null>(resolve => {
+            let settled = false;
+            const finish = (value: BootPower | null) => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', abort);
+                resolve(value);
+            };
+            const abort = () => finish(null);
+            const observe = (state: SharedPowerLifecycleSnapshot) => {
+                const admitted = captureBootTaskPower(state, signal);
+                if (admitted) finish(admitted);
+            };
+            if (signal.aborted) return finish(null);
+            signal.addEventListener('abort', abort, { once: true });
+            release = onSharedPowerLifecycle(observe, {
+                observeNotificationSequence: true,
+                observeSuspendSerial: true,
+                observePublicationRevision: true,
+                onReadyRecheck: observe,
+            });
+        });
+    } finally { release?.(); }
+}
+
 /** Prepare next logon once; task execution remains with the existing startup/wake owners. */
 export async function ensureNetworkAccelerationStartupDefault(signal: AbortSignal): Promise<void> {
     const generation = getSettingsGeneration();
-    let release: (() => void) | undefined;
-    const power = await new Promise<BootPower | null>(resolve => {
-        let settled = false;
-        const finish = (value: BootPower | null) => {
-            if (settled) return;
-            settled = true; signal.removeEventListener('abort', abort); resolve(value);
-        };
-        const abort = () => finish(null);
-        const observe = (state: SharedPowerLifecycleSnapshot) => {
-            const admitted = captureBootTaskPower(state, signal);
-            if (admitted) finish(admitted);
-        };
-        if (signal.aborted) return finish(null);
-        signal.addEventListener('abort', abort, { once: true });
-        release = onSharedPowerLifecycle(observe, { observeNotificationSequence: true, observeSuspendSerial: true, onReadyRecheck: observe });
-    });
-    try {
+    while (!signal.aborted) {
+        const power = await waitForBootTaskPower(signal);
         if (!power) return;
-        await serialized(async () => {
-            power.check();
-            const settings = await loadSettings();
-            assertSettingsGeneration(generation);
-            power.check();
-            // The legacy mirror cannot distinguish an explicit saved choice.
-            if (getSettingsRecoveryState().status !== 'ready') return;
-            const saved = settings.startupDesired.networkAccelerationOnBoot;
-            if (typeof saved === 'boolean') {
-                const current = await bootTasks(power);
+        let mutationStarted = false;
+        const beforeMutation = () => { mutationStarted = true; };
+        try {
+            await serialized(async () => {
                 assertSettingsGeneration(generation);
                 power.check();
-                // An upgrade can register V15 after opt-out or enable both tasks.
-                if ((!saved && current.enabled) || (saved && current.enabled === 3))
-                    await commit(saved, generation, power);
-                return;
+                const settings = await loadSettings();
+                assertSettingsGeneration(generation);
+                power.check();
+                // The legacy mirror cannot distinguish an explicit saved choice.
+                if (getSettingsRecoveryState().status !== 'ready') return;
+                const saved = settings.startupDesired.networkAccelerationOnBoot;
+                if (typeof saved === 'boolean') {
+                    const current = await bootTasks(power);
+                    assertSettingsGeneration(generation);
+                    power.check();
+                    // Repair unavailable saved tasks and reconcile the two known slots.
+                    const mustEnable = saved && (current.enabled === 0 || current.enabled === 3);
+                    const mustDisable = !saved && current.enabled !== 0;
+                    if (mustEnable || mustDisable) await commit(saved, generation, power, beforeMutation);
+                    return;
+                }
+                await commit(true, generation, power, beforeMutation);
+            });
+            return;
+        } catch (error) {
+            if (mutationStarted) throw error;
+            if (signal.aborted) return;
+            assertSettingsGeneration(generation);
+            if (!(error instanceof BootTaskPowerRetired)) throw error;
+            // An unchanged publication can still fail Native confirmation.
+            // Wait for a successor only when the shared owner retired this one.
+            try { power.check(); }
+            catch (retirement) {
+                if (retirement instanceof BootTaskPowerRetired) continue;
+                throw retirement;
             }
-            await commit(true, generation, power);
-        });
-    } finally { release?.(); }
+            throw error;
+        }
+    }
 }
 export async function setNetworkAccelerationStartup(enabled: boolean, originalPower?: TaskPower): Promise<void> {
     const generation = getSettingsGeneration();

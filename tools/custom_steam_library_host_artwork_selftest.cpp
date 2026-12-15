@@ -1325,6 +1325,43 @@ int wmain(int argc,wchar_t** argv){
                     require(entry.at("executable")==exeText&&entry.at("key")==result.at("entryKey"),"Candidate belongs to another primary");
                 }else require(result.at("candidates").empty()&&result.at("query")==query&&!result.contains("searchToken"),"Unproven local title replaced the query");
             });
+            if(consoleLocalTitle)for(const auto* raw:{"pokopia-dirty","origami-exact","pokopia-foreign","origami-foreign","pokopia-draft","pokopia-shared","pokopia-changed-owner"})test(raw,[&]{
+                const std::string_view mode(raw);
+                const bool mario=mode.starts_with("origami"),foreign=mode.ends_with("-foreign");
+                const auto fixture=root/toWide(raw);
+                g_dataRoot=fixture/L"data";
+                const auto games=fixture/L"Games";
+                const auto directory=games/(foreign?L"Gran Turismo 7":mario?L"Paper Mario The Origami King":L"Pok\u00e9mon Pokopia");
+                const auto exe=mario?directory/L"origamirecomp.exe":directory/L"runtime"/(mode=="pokopia-shared"?L"eden.exe":L"pkp.exe");
+                fixtureFile(exe);
+                const auto executable=toUtf8(exe.wstring());
+                const auto scan=g_dataRoot/L"state"/L"library-scan.json";
+                json row={{"gameDirectory",toUtf8(directory.wstring())},{"primaryExecutable",executable},{"contentType","game"}};
+                writeFixtureJson(scan,{{"games",mode=="pokopia-draft"?json::array():json::array({row})}});
+                const auto query=toUtf8(mario?L"Paper Mario The Origami King":mode=="pokopia-dirty"?L"Pok\u00c3\u00a9mon Pokopia PC&#x20;":L"Pokemon Pokopia PC");
+                const json args={{"executable",executable},{"query",query},{"useLocalTitleFallback",mode=="pokopia-dirty"}};
+                if(foreign||mode=="pokopia-draft"||mode=="pokopia-shared"){
+                    try{consoleCommand("mediaSearchConsoleVideos",args);}
+                    catch(const std::exception& e){require(std::string_view(e.what()).find("独立启动程序")!=std::string_view::npos,"unexpected rejection");return;}
+                    throw std::runtime_error("unrelated console directory or launcher admitted");
+                }
+                const auto result=consoleCommand("mediaSearchConsoleVideos",args);
+                const auto& candidates=result.at("candidates");
+                const auto id=mario?"paper-mario-origami-king-nintendo-gallery-1":"pokemon-pokopia-nintendo-gallery-1";
+                require(result.at("appId")==0&&candidates.size()==1&&candidates[0].at("provider")=="nintendo"&&
+                        candidates[0].at("id")==id&&result.at("entry").at("executable")==executable,"wrong Nintendo candidate");
+                const auto* automatic=ymcc::media::localConsoleOffer({{"executable",executable},{"gameDirectory",toUtf8(directory.wstring())}});
+                require(automatic&&automatic->id==id,"automatic and manual offers differ");
+                if(mode=="pokopia-changed-owner"){
+                    row["gameDirectory"]=toUtf8(games.wstring());
+                    writeFixtureJson(scan,{{"games",json::array({row})}});
+                    const json request={{"executable",executable},{"searchToken",result.at("searchToken")},
+                        {"bindingRevision",result.at("bindingRevision")},{"candidateId",id}};
+                    try{consoleCommand("mediaDownloadConsoleVideo",request);}
+                    catch(const std::exception& e){require(std::string_view(e.what()).find("独立启动程序")!=std::string_view::npos,"owner not checked before download");return;}
+                    throw std::runtime_error("changed saved directory allowed a stale transfer");
+                }
+            });
             if(nativeCoverTargets)for(const auto* name:{"current","wrong-appid","wrong-directory","manifest-changed","unconfirmed","duplicate","wallpaper-rejected"})
                 test(name,[&]{verifyNativeCoverTarget(root/toWide(name),name);});
             if(manualRecoveryConsumers)for(const auto* name:{"local-current","local-clear","local-reselect","cached-clear","cached-plan-only","cached-long-only",

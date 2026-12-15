@@ -1,0 +1,70 @@
+#include <windows.h>
+#include <cassert>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include "json.hpp"
+#include "sleep_power_revocation.h"
+
+using json = nlohmann::json;
+using namespace ymcc::sleeppower;
+using IpcFn = std::function<json(const json&)>;
+static SharedPowerV1 live;
+static RevocationMirrors mirrors;
+static bool retireInside = false;
+static int writes = 0;
+
+static int __cdecl readPower(SharedPowerV1* out, std::uint32_t) { *out = live; return 1; }
+static bool captureSharedPowerLifecycle(SharedPowerV1& out) { return capturePower(readPower, out); }
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value) { return powerCurrent(readPower, value); }
+static RevocationMirrors::Registration observeSharedPowerRevocation(const SharedPowerV1& value) { return mirrors.observe(readPower, value); }
+static bool captureTdpPowerScope(const json& stamp, SharedPowerV1& out) {
+    return captureSharedPowerLifecycle(out) && stamp == json::array({out.generation, out.suspendSerial, out.observedNotificationSequence});
+}
+static json steamMonitorUnknown(const char* reason) { return {{"ok", false}, {"reason", reason}}; }
+static std::function<bool()> monitorHudBootOwnerCheck(const json&) { return []{return true;}; }
+static json steamDeckMouseSet(const json&, const std::function<bool()>& current) { return {{"ok", current && current()}}; }
+static json steamSettingsSet(const json& args, const std::function<bool()>& owner, const std::function<bool()>& current) {
+    assert(!args.contains("powerScope") && !args.contains("powerPublicationRevision"));
+    if (retireInside) ++live.publicationRevision;
+    if (!owner() || !current()) return steamMonitorUnknown("expired-before-write");
+    ++writes;
+    return {{"ok", true}};
+}
+
+/* EXACT_MAIN_DEFINITIONS */
+
+int main() {
+    live.generation = 2;
+    live.flags = kKnown | kHardwareAllowed;
+    live.suspendSerial = 1;
+    live.observedNotificationSequence = 3;
+    live.publicationRevision = 42;
+    json request = {{"powerScope", {2, 1, 3}}, {"powerPublicationRevision", std::uint64_t{42}}, {"monitor", {{"position", 1}}}};
+    assert(bindSteamSettingsWrite(request, false)(request).at("ok") == true);
+    assert(writes == 1);
+    const auto queued = bindSteamSettingsWrite(request, false);
+    ++live.publicationRevision;
+    assert(queued(request).at("reason") == "steam-monitor-power-expired");
+    assert(bindSteamSettingsWrite(request, false)(request).at("reason") == "steam-monitor-power-expired");
+    assert(writes == 1);
+    request["powerPublicationRevision"] = live.publicationRevision;
+    retireInside = true;
+    assert(bindSteamSettingsWrite(request, false)(request).at("reason") == "expired-before-write");
+    assert(writes == 1);
+    retireInside = false;
+    request["powerPublicationRevision"] = live.publicationRevision;
+    const auto legacy = bindSteamSettingsWrite(request, true);
+    ++live.publicationRevision;
+    assert(legacy(request).at("ok") == true);
+    request.erase("powerPublicationRevision");
+    const auto ordinary = bindSteamSettingsWrite(request, false);
+    ++live.publicationRevision;
+    assert(ordinary(request).at("ok") == true);
+    const auto retired = bindSteamSettingsWrite(request, false);
+    mirrors.revoke();
+    assert(retired(request).at("reason") == "steam-monitor-power-expired");
+    assert(writes == 2);
+    std::cout << "PASS: 7 Steam binding cases\n";
+}

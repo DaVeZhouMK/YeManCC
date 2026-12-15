@@ -19,6 +19,7 @@
 #include "input_startup_policy.h"
 #include "boot_mode_shortcuts.h"
 #include "boot_mode_preferences.h"
+#include "desktop_mouse_deck_proof.h"
 using json=nlohmann::json;
 static void need(bool v,const std::string& why){if(!v)throw std::runtime_error(why);}
 struct ObservedEntryLock {std::unique_lock<std::mutex> lock;explicit ObservedEntryLock(std::mutex& mx):lock(mx){}};
@@ -43,7 +44,9 @@ static std::wstring fixtureSettingsMutexName(){return L"Local\\YMCC.CssOwner.Set
 // ORIGINAL_SERIAL_FENCE
 // ORIGINAL_FILE_IO
 // ORIGINAL_SETTINGS_GUARD
-struct InputHostTargetWriteGuard {bool admit(const json&,const json&){return true;}void commit(){}};
+struct InputHostTargetWriteGuard {bool admit(const json&,const json&,bool = false){return true;}void commit(){}};
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 // ORIGINAL_SETTINGS_WRITERS
 // ORIGINAL_OWNER
 static struct {bool isolated=false;} g_aiFanMockSession;
@@ -51,6 +54,7 @@ static std::atomic<bool> g_exitRequested{false};
 static struct {steamsession::Session value;steamsession::Session sessionSnapshot(){return value;}} g_steamSettingsObserver;
 static std::map<std::string,std::function<json(const json&)>> handlers;
 static void ipc_on(const std::string& n,std::function<json(const json&)> cb){handlers[n]=std::move(cb);}
+// ORIGINAL_CSS_POWER
 // ORIGINAL_REGISTRATIONS
 struct Fence {
  uint64_t generation;HANDLE entered=CreateEventW(nullptr,TRUE,FALSE,nullptr),release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
@@ -102,7 +106,7 @@ static bool commit(const std::string& writer,const json& before,json next){
  if(writer=="section")return ymSettingsWriteSection("input",next["input"]);
  if(writer=="section-prepare")return ymSettingsWriteSection("ui",before["ui"],std::function<bool(json&,json&)>{[&](json&,json& all){all["input"]=next["input"];return true;}});
  if(writer=="patch")return ymSettingsPatchSection("input",{{"revision",next["input"]["revision"]}});
- if(writer=="input-cas")return ymSettingsSetInputBooleanCas("msiShieldEnabled",true);
+ if(writer=="input-cas")return ymSettingsSetInputBooleanCas("msiShieldEnabled",true,nullptr,[]{return true;});
  if(writer=="bounded-recovery"){need(sgWriteFileAtomic(YM_SETTINGS_FILE,std::string(4*1024*1024+1,'!')),"Oversize setup failed");return ymSettingsWriteDocument(next.dump(),nullptr,&before);}
  throw std::runtime_error("Unknown writer");
 }
@@ -113,7 +117,7 @@ int main(int argc,char** argv){
  try{
   if(argc>1&&std::string(argv[1])=="--owned-idle"){Sleep(INFINITE);return 0;}
   need(argc==6,"defaults, wire, root, boundary, raw required");json defaults,wire;std::ifstream(argv[1])>>defaults;std::ifstream(argv[2])>>wire;const auto root=fspath::absolute(argv[3]);const std::string boundary=argv[4];fspath::create_directories(root/L"steam-appearance");raw.open(argv[5],std::ios::app);YM_SETTINGS_FILE=(root/L"yeman-settings.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
-  const auto steamImage=root/L"steam.exe",backend=root/L"CssLoader-Standalone-Headless.exe",entry=root/L"steam-appearance.ps1",link=root/L"backend.path";fspath::copy_file(self(),steamImage);fspath::copy_file(self(),backend);std::ofstream(entry)<<"# SharedProcessQueryProtocol=1 ResidentBackendPolicy=3 AutomaticResultProtocol=2 ManualObservationProtocol=1\nStart-Sleep -Seconds 10\n";std::ofstream(root/L"steam-appearance/resident.ps1")<<"# AppearanceProcessQueryProtocol=2 function Start-ResidentAppearanceBackend\n";std::ofstream(root/L"steam-appearance/idle.ps1")<<"# AppearanceRenderProtocol=4 function Get-AppearanceVariableDefaults\n";std::ofstream(link)<<backend.string();
+  const auto steamImage=root/L"steam.exe",backend=root/L"CssLoader-Standalone-Headless.exe",entry=root/L"steam-appearance.ps1",link=root/L"backend.path";fspath::copy_file(self(),steamImage);fspath::copy_file(self(),backend);std::ofstream(entry)<<"# SharedProcessQueryProtocol=1 SharedSteamReadProtocol=1 ResidentBackendPolicy=3 AutomaticResultProtocol=2 ManualObservationProtocol=1\nStart-Sleep -Seconds 10\n";std::ofstream(root/L"steam-appearance/resident.ps1")<<"# AppearanceProcessQueryProtocol=3 function Start-ResidentAppearanceBackend\n";std::ofstream(root/L"steam-appearance/idle.ps1")<<"# AppearanceRenderProtocol=4 AppearanceSharedSteamProtocol=1 function Get-AppearanceVariableDefaults\n";std::ofstream(link)<<backend.string();
   OwnedProcess steam,css;steam.h=launchOwned(steamImage.wstring());css.h=launchOwned(backend.wstring());FILETIME b{},e{},k{},u{};need(GetProcessTimes(steam.h,&b,&e,&k,&u)!=FALSE,"Steam birth unavailable");g_steamSettingsObserver.value={root.wstring(),GetProcessId(steam.h),123,(ULONGLONG(b.dwHighDateTime)<<32)|b.dwLowDateTime};releasedEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);need(releasedEvent!=nullptr,"Release observation unavailable");
   need(g_steamCssUse.initialize(entry.wstring(),link.wstring(),180000,4000,[](const std::string& stage,const auto&,const auto&,const auto&){if(stage=="resident-backend-retained")SetEvent(releasedEvent);},0,[]{return true;},[]{return ULONGLONG(4);}),"Runtime initialize failed");g_steamCssUse.observeSteam(g_steamSettingsObserver.value);registerCssNativeOwner();
   const auto record=[&](json row,bool control=false){raw<<row.dump()<<'\n';raw.flush();(control?controls:rows).push_back(std::move(row));};
@@ -157,7 +161,7 @@ int main(int argc,char** argv){
    setup(defaults,mode);const auto old=fixtureBegin(mode);ensure(old,mode);auto f=park(old);const auto before=readDocument();need(commit("document",before,before),"Handoff commit failed");auto successor=mode;successor["beginRequest"]["bootContext"]["input"]=readDocument()["input"];successor["ensureRequest"]["bootContext"]["input"]=readDocument()["input"];const auto next=fixtureBegin(successor);ensure(next,successor);const auto oldChildren=children.size()-1;auto stale=handlers.at("steamAppearance.endUse")({{"token",std::to_string(old)}});need(currentToken()==next,"Old native endUse cleared successor");auto nextFence=arm(next);f->resume();nextFence->wait();need(currentToken()==next&&next!=old,"Old worker wake cleared successor");for(size_t i=0;i<oldChildren;++i)need(WaitForSingleObject(children[i]->h,1000)==WAIT_OBJECT_0,"Old helper not returned at handoff");need(live(children.back()->h),"Successor helper was stopped");record({{"mode",mode["mode"]},{"boundary","old-release-new-lease"},{"oldToken",old},{"successorToken",next},{"staleReply",stale},{"successorRetained",true},{"oldHelpersSignaled",oldChildren}},true);nextFence->resume();retire();
   }
   if(boundary=="all"){
-   const auto& mode=wire["modes"][0];setup(defaults,mode);const auto token=fixtureBegin(mode,false);ensure(token,mode,false);auto f=park(token);const auto startSignals=signalCount();const auto before=readDocument();need(commit("document",before,before),"Ordinary settings commit failed");need(currentToken()==token&&signalCount()==startSignals,"Ordinary lease gained scoped wake");f->resume();g_steamCssUse.shutdown();childRows(true);record({{"control","ordinary-lease-no-scoped-signal"},{"notificationCount",signalCount()-startSignals},{"runtimeWorkerJoined",!g_steamCssUse.worker_.joinable()}},true);
+   const auto& mode=wire["modes"][0];setup(defaults,mode);const auto token=std::stoull(handlers.at("steamAppearance.beginUse")(wire.at("ordinaryPowerBegin")).at("token").get<std::string>());auto ordinaryArgs=wire.at("ordinaryPowerEnsure");ordinaryArgs["token"]=std::to_string(token);need(handlers.at("steamAppearance.ensureUse")(ordinaryArgs).value("ok",false),"Ordinary Ensure failed");auto f=park(token);const auto startSignals=signalCount();const auto before=readDocument();need(commit("document",before,before),"Ordinary settings commit failed");need(currentToken()==token&&signalCount()==startSignals,"Ordinary lease gained scoped wake");f->resume();g_steamCssUse.shutdown();childRows(true);record({{"control","ordinary-lease-no-scoped-signal"},{"notificationCount",signalCount()-startSignals},{"runtimeWorkerJoined",!g_steamCssUse.worker_.joinable()}},true);
   }
  completed:
   g_steamCssUse.shutdown();need(!g_steamCssUse.worker_.joinable()&&!g_steamCssUse.wake_&&!g_steamCssUse.stop_&&!g_steamCssUse.token_&&!g_steamCssUse.ensure_&&!g_steamCssUse.helper_,"Runtime shutdown retained resource");need(live(steam.h)&&live(css.h),"Shutdown killed independent resident or Steam");for(const auto& signal:signals)need(signal["localLockReleased"]==true&&signal["namedLockReleased"]==true&&signal["signaled"]==true,"Notification ran under settings lock or used invalid handle");CloseHandle(releasedEvent);releasedEvent=nullptr;

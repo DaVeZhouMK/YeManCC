@@ -27,6 +27,17 @@ constexpr Model modelForClass(std::string_view cls) noexcept {
     return Model::Unsupported;
 }
 
+constexpr const char* specialCaptureRoute(std::string_view cls,std::string_view key) noexcept {
+    const auto model=modelForClass(cls);
+    if (!supported(model)) return nullptr;
+    if (key=="turbo" || (key=="keyboard" && model!=Model::OneXPlayer3)) return "keyboard-vk-or-vendor-click";
+    if (key=="keyboard") return "keyboard-vk";
+    if (key=="home" && model!=Model::OneXPlayer3) return "onex-x2-vendor-click";
+    if (key=="l4" || key=="r4") return model==Model::X2MiniPro?"onex-mini-keyboard-or-vendor":"onex-x2-vendor-held";
+    if (model==Model::OneXPlayer3 && (key=="home" || key=="gkey")) return "onex-x2-vendor-held";
+    return nullptr;
+}
+
 constexpr bool matchesCollection(Model model, std::uint16_t vid, std::uint16_t pid,
                                  std::uint16_t usagePage, std::uint16_t usage) noexcept {
     if (!supported(model) || vid != 0x1A86 || usagePage != 0xFF00 || usage != 0x0001)

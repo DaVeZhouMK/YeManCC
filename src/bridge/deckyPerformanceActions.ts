@@ -47,25 +47,42 @@ export function performanceMirrorPatch(patch:Record<string,PerformanceScalar>,vi
   }
   return out;
 }
-import type {RelayMutationContext} from './deckyMirrorRelay';
+import type {MirrorGameActionPermit,RelayMutationContext} from './deckyMirrorRelay';
 import type {ContinuousPerformanceIdentity} from './performanceControls';
+import type {PowerLifecycleState} from './api';
 type TdpOwnerSettlement={generation:number;requestedW:number;outcome:'write-ack'|'saved-unconfirmed'};
-export function createPerformanceMirrorActions(deps:{allowed:()=>boolean;read:()=>Promise<ContinuousPerformanceSnapshot>;update:(identity:ContinuousPerformanceIdentity,patch:ContinuousSidePatch,admit?:()=>boolean)=>Promise<ContinuousPerformanceSnapshot>;power:(context:RelayMutationContext)=>Promise<{phase:string;hardwareWritesAllowed:boolean;generation:number}>;acquire:(label:string)=>(()=>void)|null;reportTdpSettled?:(detail:TdpOwnerSettlement)=>Promise<unknown>}) {
+export function createPerformanceMirrorActions(deps:{allowed:()=>boolean;read:()=>Promise<ContinuousPerformanceSnapshot>;update:(identity:ContinuousPerformanceIdentity,patch:ContinuousSidePatch,admit:()=>boolean,permit:MirrorGameActionPermit)=>Promise<ContinuousPerformanceSnapshot>;power:(context:RelayMutationContext)=>Promise<PowerLifecycleState>;acquire:(label:string)=>(()=>void)|null;reportTdpSettled?:(detail:TdpOwnerSettlement)=>Promise<unknown>}) {
  return {async execute(args:Record<string,unknown>,context:RelayMutationContext){
   if(Object.keys(args).length!==1||!args.patch||typeof args.patch!=='object'||Array.isArray(args.patch))throw Error('PERFORMANCE_MIRROR_INVALID_REQUEST');
   const checkpoint=()=>{context.checkpoint();if(!deps.allowed())throw Error('PERFORMANCE_MIRROR_NOT_READY');};
-  const gate=async()=>{checkpoint();const p=await deps.power(context);checkpoint();if(p.phase!=='ready'||!p.hardwareWritesAllowed||p.generation!==context.generation)throw Error('PERFORMANCE_MIRROR_POWER_NOT_READY');};
+  checkpoint();
+  const permit=context.performancePowerPermit;
+  if(!permit)throw Error('PERFORMANCE_MIRROR_POWER_NOT_READY');
+  const [generation,serial,sequence]=permit.wire.powerScope;
+  const admit=()=>{checkpoint();if(!permit.current())throw Error('PERFORMANCE_MIRROR_POWER_NOT_READY');return true;};
+  const gate=async()=>{
+   admit();const p=await deps.power(context);admit();
+   if(p.phase!=='ready'||!p.hardwareWritesAllowed||p.generation!==context.generation||p.generation!==generation||
+    p.suspendSerial!==serial||p.observedNotificationSequence!==sequence||p.publicationRevision!==permit.wire.powerPublicationRevision)throw Error('PERFORMANCE_MIRROR_POWER_NOT_READY');
+  };
   await gate();const release=deps.acquire('Decky 性能调度');if(!release)throw Error('PERFORMANCE_MIRROR_BUSY');
   let tdpSettlement:TdpOwnerSettlement|undefined;
   try{const current=await deps.read();checkpoint();
    if(typeof context.controlAdmission?.performance!=='string'||performanceMirrorSource(current)!==context.controlAdmission.performance)throw Error('PERFORMANCE_MIRROR_SOURCE_CHANGED');
    const patch=performanceMirrorPatch(args.patch as Record<string,PerformanceScalar>,performanceMirrorView(current,'admitted'));
-   await gate();const updated=await deps.update(current.identity,patch,()=>{checkpoint();return true;});
-   if(patch.tdp!==undefined){
-    const proof=updated.tdpWriteReceipt;
-    const confirmed=proof?.ok===true&&proof.proof==='write-ack'&&proof.requested===patch.tdp&&proof.accepted===patch.tdp;
-    const acknowledged=proof?.ok===true&&proof.proof==='write-ack'&&proof.requested===patch.tdp&&typeof proof.accepted==='number'&&Number.isFinite(proof.accepted);
-    tdpSettlement={generation:context.generation,requestedW:patch.tdp,outcome:confirmed?'write-ack':'saved-unconfirmed'};
+   await gate();const updated=await deps.update(current.identity,patch,admit,permit);
+   const proof=updated.tdpWriteReceipt;
+   const requested=patch.tdp;
+   const confirmed=requested!==undefined&&proof?.ok===true&&proof.proof==='write-ack'&&proof.requested===requested&&proof.accepted===requested;
+   if(requested!==undefined)tdpSettlement={generation:context.generation,requestedW:requested,outcome:confirmed?'write-ack':'saved-unconfirmed'};
+   try {
+    await gate();
+    admit();
+   } catch {
+    return {saved:true,applied:false,pending:true,notice:'性能设置已保存，当前应用状态待确认'};
+   }
+   if(requested!==undefined){
+    const acknowledged=proof?.ok===true&&proof.proof==='write-ack'&&proof.requested===requested&&typeof proof.accepted==='number'&&Number.isFinite(proof.accepted);
     return {saved:true,applied:confirmed,pending:!confirmed,notice:confirmed?`TDP 已确认写入 ${patch.tdp} W`:acknowledged?`TDP 目标 ${patch.tdp} W 已保存；本次写入回执为 ${proof!.accepted} W`:proof?.noWriteReason ? `TDP 目标已保存；${proof.noWriteReason}` : 'TDP 目标已保存；本次硬件写入尚未确认'};
    }
    return {saved:true,applied:true,notice:'性能调度已记忆并提交 YMCC'};

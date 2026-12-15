@@ -53,8 +53,9 @@ def main():
 #include <vector>
 #include "json.hpp"
 #include "TdpCapabilityCatalog.generated.h"
+#include "SteamDeckCapability.h"
 using json=nlohmann::json;
-struct Machine {bool attempted=true;std::string processor,product,deviceClass;} g_machineIdentity;
+struct Machine {bool attempted=true;std::string processor,product,deviceClass;bool resolved=false;std::string manufacturer,systemProduct;} g_machineIdentity;
 static std::string vendor="AuthenticAMD";
 static constexpr int HKEY_LOCAL_MACHINE=0;
 static std::string sgRegSZ(int,const wchar_t*,const wchar_t*){return vendor;}
@@ -76,6 +77,18 @@ static constexpr int tdpIntelDefaultPl2Offset=ymcc::capabilities::tdp::intelPl2O
   vendor="GenuineIntel";g_machineIdentity.product="OTHER-BRAND";cap=tdpExecutionCapability();check("same-CPU-other-board-keeps-default-transport",cap["selected"]==false&&cap["provider"]=="default"&&cap["minPL1"]==2&&cap["cpuFamily"]=="intel-arc-g3-extreme");
   check("registration-does-not-activate-other-capabilities-or-claim-hardware",!ymcc::capabilities::tdp::coreSwitchActive&&!ymcc::capabilities::tdp::voltageSchedulingActive&&!ymcc::capabilities::tdp::applyHcDeclaredLimits&&cap["capabilityCatalog"]["sourceLimitsApplied"]==false&&cap["capabilityCatalog"]["hardwareAcceptance"]==false);
   check("native-and-generated-library-version-match",cap["capabilityCatalog"]["libraryId"]=="ymcc.uxtu.tdp"&&cap["capabilityCatalog"]["version"]=="26.3.2"&&cap["capabilityCatalog"]["policySha256"]==std::string(ymcc::capabilities::tdp::policySha256));
+  vendor="AuthenticAMD";
+  for (const auto& variant : {"Jupiter","Galileo"}) {
+    g_machineIdentity={true,"AMD","Board","HandheldCompanion.Devices.SteamDeck",true,"Valve",variant};
+    auto d=tdpExecutionCapability();
+    check("deck-system-product-range",d["ready"]==true&&d["selected"]==false&&d["provider"]=="default"&&d["minPL1"]==4&&d["maxPL1"]==15&&d["machineMaximumKnown"]==false&&d["capabilityCatalog"]["hardwareAcceptance"]==false&&d["capabilityCatalog"]["sourceLimitsApplied"]==true);
+    g_machineIdentity.product=variant;g_machineIdentity.systemProduct="Steam Deck";
+    check("deck-board-variant",tdpExecutionCapability()["model"]==(std::string_view(variant)=="Jupiter"?"Steam Deck LCD":"Steam Deck OLED"));
+  }
+  g_machineIdentity.systemProduct="Jupiter";
+  check("deck-conflicting-models-denied",tdpExecutionCapability()["ready"]==false);
+  g_machineIdentity.systemProduct="Galileo";vendor="GenuineIntel";
+  check("deck-non-amd-denied",tdpExecutionCapability()["ready"]==false);
   g_machineIdentity.attempted=false;bool blocked=false;try{tdpExecutionCapability();}catch(const std::runtime_error&){blocked=true;}check("original-uninitialized-identity-gate-retained",blocked);
   g_machineIdentity={true,"Intel(R) Arc(TM) G3 Extreme","OTHER-BRAND","unknown-device"};vendor="GenuineIntel";const json unknownModelCap=tdpExecutionCapability();
   g_machineIdentity.deviceClass=first.name;const json knownModelCap=tdpExecutionCapability();

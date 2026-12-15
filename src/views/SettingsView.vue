@@ -23,9 +23,10 @@ import {useRoute} from 'vue-router';
 const settingsRoute=useRoute();
 import { tdpDiagnosticDeliveryFailures, tdpDiagnosticDeliveryEvidence } from '@/bridge/tdpStaticDiagnostics';
 import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence } from '@/robust/frontendDiagnostics';
+import { getBootModeStartupEvidence } from '@/bridge/bootModes';
 import { captureSharedPowerPublicationPermit, getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
-import { ref, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey, sharedPowerPublicationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { ref, inject, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import { radialTestingEnabled } from '@/radial/testingState';
 import { setRadialTestingPreference } from '@/radial/testing';
@@ -241,8 +242,10 @@ const dynamicEnabled = ref(getDynamicBackgroundConfig().enabled);
 // The fallback motion also previews visibility and blur without a video asset.
 const backgroundControlEnabled = true;
 const dynamicStatus = ref('等待识别当前游戏');
+const readDynamicStatus = inject<() => string>('dynamicBackgroundSnapshot');
 const onDynamicProgress = (event: Event) => {
-  dynamicStatus.value = (event as CustomEvent<string>).detail || '正在处理动态背景';
+  // A completed transition without media invalidates the previous player's text.
+  dynamicStatus.value = (event as CustomEvent<string>).detail || readDynamicStatus?.() || '正在处理动态背景';
 };
 
 function createBackgroundTuning(channel: 'opacity' | 'blur', read: () => number, publish: (value: number) => void, label: string) {
@@ -395,7 +398,7 @@ async function changeBackground(event: MouseEvent, clearing = false) {
     } else {
       const picked = await dialog.openFile([
         { name: '背景文件', extensions: ['jpg', 'jpeg', 'png', 'mp4'] },
-      ]);
+      ], undefined, permit.wire);
       if (!picked || !ownsPresentation()) return;
       submitted = true;
       state = await backgroundInstall(picked, expected, permit.wire);
@@ -442,7 +445,7 @@ async function reconcileDynamicSetting(): Promise<void> {
   if (!permit) return;
   dynamicReconcileBusy = true;
   try {
-    const result = await refreshUiDynamicBackgroundEnabled(permit.current);
+    const result = await refreshUiDynamicBackgroundEnabled(permit.current, permit.wire);
     if (!result || !permit.current()) return;
     dynamicNeedsReconcile = false;
     dynamicEnabled.value = result.enabled;
@@ -668,9 +671,14 @@ function reconcileScopedUiPreferences() {
   reconcileScopedUiSwitches();
   reconcileWindowPlacementPreference();
 }
-watch([settingsActive, settingsSection], () => {
+watch([settingsActive, settingsSection], (_, __, onCleanup) => {
   ++settingsFeedbackEpoch;
   cancelBackgroundTuning();
+  if (settingsActive.value && settingsSection.value === 'appearance') {
+    window.addEventListener('dynamic-background:progress', onDynamicProgress);
+    onCleanup(() => window.removeEventListener('dynamic-background:progress', onDynamicProgress));
+    if (readDynamicStatus && getDynamicBackgroundConfig().enabled) dynamicStatus.value = readDynamicStatus();
+  }
   if (settingsActive.value && settingsSection.value === 'device') reconcileMsiShieldPower();
   reconcileScopedUiPreferences();
 }, { flush: 'sync' });
@@ -691,6 +699,7 @@ watch(settingsActive, (active, _, onCleanup) => {
     } else if (source !== 'initial' && state.visible) {
       reconcileMsiShieldPower();
       reconcileScopedUiPreferences();
+      void loadDetailLogging();
     }
   }));
 }, { flush: 'sync' });
@@ -698,12 +707,14 @@ watch(settingsActive, (active, _, onCleanup) => {
 watch(settingsActive, (active, _, onCleanup) => {
   if (!active) return;
   let observing = true;
-  let scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  const initialPower = getSharedPowerLifecycle();
+  let operationScope = sharedPowerOperationKey(initialPower);
+  let scope = sharedPowerPublicationKey(initialPower);
   let cancelConfirmation: (() => void) | undefined;
   type WakeRead = { scope: NonNullable<typeof scope>; phase: 'initial' | 'waiting' | 'retry' | 'exhausted' | 'done'; rechecked: boolean };
   let pending: WakeRead | undefined;
   const current = (read: WakeRead) => observing && settingsActive.value && pending === read &&
-    read.scope === sharedPowerOperationKey(getSharedPowerLifecycle());
+    read.scope === sharedPowerPublicationKey(getSharedPowerLifecycle());
   const readOnceMore = (read: WakeRead) => {
     if (!current(read) || read.phase !== 'exhausted') return;
     read.phase = 'done';
@@ -735,23 +746,27 @@ watch(settingsActive, (active, _, onCleanup) => {
       if (read.rechecked) { retry(); return; }
       cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(confirmed => {
         cancelConfirmation = undefined;
-        if (sharedPowerOperationKey(confirmed) === next) retry();
+        if (sharedPowerPublicationKey(confirmed) === next) retry();
       });
     });
   };
   const initialScope = scope;
   const stop = onSharedPowerLifecycle(state => {
-    const next = sharedPowerOperationKey(state);
+    const nextOperationScope = sharedPowerOperationKey(state);
+    if (nextOperationScope !== operationScope) {
+      operationScope = nextOperationScope;
+      cancelBackgroundTuning();
+    }
+    const next = sharedPowerPublicationKey(state);
     if (next === scope) return;
-    cancelBackgroundTuning();
     scope = next;
     pending = undefined;
     cancelConfirmation?.();
     cancelConfirmation = undefined;
     resume(next);
-  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck(confirmed) {
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true, onReadyRecheck(confirmed) {
     const read = pending;
-    if (!read || !current(read) || sharedPowerOperationKey(confirmed) !== read.scope) return;
+    if (!read || !current(read) || sharedPowerPublicationKey(confirmed) !== read.scope) return;
     if (read.phase === 'initial' || read.phase === 'retry') read.rechecked = true;
     else readOnceMore(read);
   } });
@@ -830,14 +845,44 @@ const detailLogBusy = ref(false);
 const detailMaintenanceBusy = ref(false);
 // Export feedback belongs below the diagnostic card's buttons, not in a popup.
 const detailLogStatus = ref('');
+let detailLogReadRevision = 0;
+function detailLoggingVisible(): boolean {
+  return settingsActive.value && settingsSection.value === 'diagnostics' && isUiVisible();
+}
 async function loadDetailLogging(): Promise<void> {
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit || !detailLoggingVisible() || detailMaintenanceBusy.value) return;
+  const revision = ++detailLogReadRevision;
+  const epoch = settingsFeedbackEpoch;
   try {
-    const r = await invoke<{ gyro?: boolean; virtual?: boolean }>('logs.domainGetEnabled');
-    detailLoggingEnabled.value = r.virtual === true;
+    const reply = await invoke<{ virtual?: boolean }>('logs.domainGetEnabled');
+    if (revision === detailLogReadRevision && epoch === settingsFeedbackEpoch && permit.current() &&
+        detailLoggingVisible() && !detailMaintenanceBusy.value && typeof reply.virtual === 'boolean') {
+      detailLoggingEnabled.value = reply.virtual;
+    }
   } catch {
-    /* 保持默认 */
+    // Keep the last confirmed setting until the next read.
   }
 }
+watch([settingsActive, settingsSection], ([active, section], _, onCleanup) => {
+  if (!active || section !== 'diagnostics') return;
+  let observed: string | undefined;
+  const refresh = () => {
+    const permit = captureSharedPowerPublicationPermit();
+    const publication = permit ? `${permit.operationKey}:${permit.wire.powerPublicationRevision}` : undefined;
+    if (publication === observed) return;
+    observed = publication;
+    if (permit) void loadDetailLogging();
+  };
+  onCleanup(onSharedPowerLifecycle(refresh, {
+    observePublicationRevision: true, observeNotificationSequence: true, observeSuspendSerial: true,
+  }));
+  refresh();
+}, { flush: 'sync' });
+watch(detailMaintenanceBusy, busy => {
+  ++detailLogReadRevision;
+  if (!busy) void loadDetailLogging();
+}, { flush: 'sync' });
 function onDetailLoggingClick(event: MouseEvent): void {
   const epoch = settingsFeedbackEpoch;
   void feedbackOnSwitch(event, !detailLoggingEnabled.value, () => detailLoggingEnabled.value,
@@ -847,6 +892,8 @@ async function toggleDetailLogging(next: boolean, accepted: () => void): Promise
   if (detailLogBusy.value || detailMaintenanceBusy.value) return;
   detailLogBusy.value = true;
   errMsg.value = '';
+  const epoch = settingsFeedbackEpoch;
+  ++detailLogReadRevision;
   try {
     const permit = captureSharedPowerPublicationPermit();
     const expired = '电源状态已变化，请在唤醒后重试';
@@ -858,11 +905,16 @@ async function toggleDetailLogging(next: boolean, accepted: () => void): Promise
     });
     if (r.reason === 'power-transition') throw new Error(expired);
     if (r.ok !== true || typeof r.virtual !== 'boolean') throw new Error(r.reason || '日志设置未能确认保存');
+    if (epoch !== settingsFeedbackEpoch || !permit.current()) {
+      void loadDetailLogging();
+      return;
+    }
+    ++detailLogReadRevision;
     detailLoggingEnabled.value = r.virtual;
     if (r.virtual === next) accepted();
   } catch (e) {
     // Keep failures visible without acknowledging the requested switch change.
-    errMsg.value = '日志设置失败：' + (e instanceof Error ? e.message : String(e));
+    if (epoch === settingsFeedbackEpoch) errMsg.value = '日志设置失败：' + (e instanceof Error ? e.message : String(e));
   } finally {
     detailLogBusy.value = false;
   }
@@ -880,7 +932,8 @@ async function exportAllLogs(event: MouseEvent): Promise<void> {
       detailLogStatus.value = '电源状态已变化，请在唤醒后重新导出日志';
       return;
     }
-    const args = { ...permit.wire, tdpDiagnosticDeliveryFailures: tdpDiagnosticDeliveryFailures(), tdpDiagnosticDeliveryEvidence: tdpDiagnosticDeliveryEvidence(), frontendDiagnosticDeliveryFailures: frontendDiagnosticDeliveryFailures(), frontendDiagnosticDeliveryEvidence: frontendDiagnosticDeliveryEvidence(), sharedPowerLifecycleDiagnostics: getSharedPowerLifecycleDiagnostics(), priorOrdinaryExportReply: takeOrdinaryExportReplyEvidence() };
+    const args = { ...permit.wire, tdpDiagnosticDeliveryFailures: tdpDiagnosticDeliveryFailures(), tdpDiagnosticDeliveryEvidence: tdpDiagnosticDeliveryEvidence(), frontendDiagnosticDeliveryFailures: frontendDiagnosticDeliveryFailures(), frontendDiagnosticDeliveryEvidence: frontendDiagnosticDeliveryEvidence(), sharedPowerLifecycleDiagnostics: getSharedPowerLifecycleDiagnostics(), priorOrdinaryExportReply: takeOrdinaryExportReplyEvidence(),
+      bootModeStartup: getBootModeStartupEvidence() };
     const started = performance.now();
     const r = await invoke<{
       ok?: boolean; path?: string; count?: number; reason?: string;
@@ -1019,7 +1072,6 @@ function formatEta(value: number | undefined): string {
 
 async function load() {
   errMsg.value = '';
-  void loadDetailLogging();
   await refreshMsiControllerShield();
 }
 
@@ -1405,7 +1457,6 @@ onMounted(async () => {
   load();
   void refreshSleepFacts();
   void loadBackgroundState();
-  window.addEventListener('dynamic-background:progress', onDynamicProgress);
   window.addEventListener('ui-settings:changed',syncAppearanceSettings);
 });
 // KeepAlive 缓存下切回本页时主动刷新，避免「手柄设置/背景状态在其它页面变更后不刷新」
@@ -1429,7 +1480,6 @@ onBeforeUnmount(() => {
   stopMsiShieldPower?.();
   stopInputCaptureFiles();
   cancelBackgroundTuning();
-  window.removeEventListener('dynamic-background:progress', onDynamicProgress);
   window.removeEventListener('ui-settings:changed',syncAppearanceSettings);
 });
 const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => import('@/components/BugReportSettings.vue')) : null;
@@ -1496,7 +1546,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
       <h3 class="card-title">诊断日志</h3>
       <div class="fan-log-actions">
         <button class="fan-log-action" :class="{ enabled: detailLoggingEnabled }" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLoggingEnabled" data-key-feedback-own-cue @click="onDetailLoggingClick">{{ detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
-        <DiagnosticLogPauseClearButton :active="active && settingsActive" :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @changed="loadDetailLogging" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
+        <DiagnosticLogPauseClearButton :active="active && settingsActive" :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
         <button class="fan-log-action" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" title="包含 Windows 电源报告查询" data-key-feedback-own-cue @click="exportAllLogs">导出日志</button>
       </div>
       <p v-if="detailLogStatus" class="muted body fan-log-status" role="status">{{ detailLogStatus }}</p>

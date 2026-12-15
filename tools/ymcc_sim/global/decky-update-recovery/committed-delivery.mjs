@@ -42,8 +42,12 @@ export function compactCommittedEvidence(out,timeout){
  assert.deepEqual(targets.map(fingerprint),before,'COMMITTED_DELIVERY_COMPACT_BYTES_CHANGED');
  return {status:compact.status===0&&!compact.error?'COMPRESSED':'COMPRESSION_FAILED',files:before,exitCode:compact.status,error:compact.error?.message??null,signal:compact.signal,elapsedMs:performance.now()-at,stdoutBase64:compact.stdout?.toString('base64')??null,stderrBase64:compact.stderr?.toString('base64')??null};
 }
-export function finishCommittedEvidence({enabled,out,deadline,now=Date.now,compact=compactCommittedEvidence}){
- if(!enabled)return {};
+export function finishCommittedEvidence({enabled,out,deadline,ephemeral=false,now=Date.now,compact=compactCommittedEvidence}){
+ // Scratch successes are removed and failures are archived by packFailedRun.
+ if(ephemeral)return {};
+ const sim=path.resolve(root,'../../../Testing/YMCC/Evidence/Build/Sim');
+ const relative=path.relative(sim,out);
+ if(!enabled&&(path.isAbsolute(relative)||! /^(Runs|Temp)[\\/].+/i.test(relative)))return {};
  // Leave time for the hash readback and result receipt after the optional child.
  const timeout=Math.min(20000,deadline-now()-2000);
  return {evidenceStorage:timeout>0?compact(out,timeout):{status:'SKIPPED_DEADLINE'}};
@@ -68,7 +72,7 @@ export function executeReadyPair(readyPair,execute,processes,allocateTimeout=()=
  }
  return {passed:results.length===readyPair.length&&results.every(row=>row.exitCode===0&&!row.error),results,notRun:readyPair.slice(results.length)};
 }
-export function runCommittedDelivery({repo=root,out,selectedCase=null,sharedPowerRevocation=false,sharedPowerProjection=false,compactEvidence=false}){
+export function runCommittedDelivery({repo=root,out,selectedCase=null,sharedPowerRevocation=false,sharedPowerProjection=false,compactEvidence=false,ephemeral=false}){
  const inherited=process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS,deadline=inherited===undefined?Infinity:Number(inherited);
  assert(inherited===undefined||(/^[1-9]\d*$/.test(inherited)&&Number.isSafeInteger(deadline)),'COMMITTED_DELIVERY_INVALID_DEADLINE');
  const stageTimeout=cap=>{const remaining=deadline-Date.now();assert(remaining>0,'COMMITTED_DELIVERY_DEADLINE_EXHAUSTED');return Math.min(cap,remaining);};
@@ -95,6 +99,7 @@ export function runCommittedDelivery({repo=root,out,selectedCase=null,sharedPowe
  const recoveryObservationHeaders=['steam_game_tracker_observation.h','sleep_steam_tracking.h','sleep_steam_capture.h'];
  if(sharedPowerProjection)files.push(...recoveryObservationHeaders.map(name=>'native/'+name));
  if(sharedPowerProjection)files.push('native/power_source_state.h','native/steam_wallpaper_foreground.h','native/cpu_undervolt_trial_native.h','native/startup_resume_delivery.h');
+ if(ephemeral)files.push(...scratchInputs);
  const source=new Map(files.map(relative=>{stageTimeout(1);return [relative,fs.readFileSync(path.join(repo,relative))];}));
  const templateFile='tools/ymcc_sim/global/decky-update-recovery/'+(sharedPowerProjection?'shared-power-projection.cpp':sharedPowerRevocation?'shared-power-revocation.cpp':'committed-delivery.cpp');
  const prepared=(sharedPowerProjection?prepareSharedPowerProjectionSource:sharedPowerRevocation?prepareSharedPowerRevocationSource:prepareCommittedDeliverySource)({main:source.get('native/main.cpp').toString('utf8'),template:source.get(templateFile).toString('utf8'),remoteProvider,...(sharedPowerProjection?{msiHeader:source.get('native/msi_native_foreground_isolation_runtime.h').toString('utf8'),recoveryRuntime:source.get('native/steam_original_recovery_runtime.h').toString('utf8'),recoveryAuto:source.get('native/sleep_recovery_auto.h').toString('utf8'),classificationSource:source.get('native/sleep_resume_classification_native.inc').toString('utf8')}:{})});
@@ -123,7 +128,7 @@ export function runCommittedDelivery({repo=root,out,selectedCase=null,sharedPowe
  const childEnv=committedDeliveryChildEnvironment(out);
  const processes=[],call=(name,program,args,timeout)=>{const at=performance.now(),r=spawnSync(program,args,{cwd:out,env:childEnv,encoding:'utf8',windowsHide:true,timeout,maxBuffer:8*1024*1024}),row={name,program,args,pid:r.pid,exitCode:r.status,error:r.error?.message,signal:r.signal,timeoutMs:timeout,elapsedMs:performance.now()-at};save(name+'-PROCESS.json',row);save(name+'.stdout.log',r.stdout??'');save(name+'.stderr.log',r.stderr??'');processes.push(row);assert(!r.error&&!r.signal,'COMMITTED_DELIVERY_PROCESS_INTERRUPTED');return r;};
  const compile=call('compile',process.env.ComSpec??'C:/Windows/System32/cmd.exe',['/d','/c',path.join(out,'build.cmd')],stageTimeout(60000));assert.equal(compile.status,0,'COMMITTED_DELIVERY_COMPILE_FAILED');
- const finishStorage=()=>finishCommittedEvidence({enabled:compactEvidence,out,deadline});
+ const finishStorage=()=>finishCommittedEvidence({enabled:compactEvidence,out,deadline,ephemeral});
  if(readyPair){
   const {passed,results,notRun}=executeReadyPair(readyPair,(name,timeout)=>call('execute-'+name,exe,[name],timeout),processes,()=>Math.min(15000,deadline-Date.now()));
   const result={schemaVersion:1,status:passed?'PASS_SCOPED_COMMITTED_CONTINUATION':'FAIL_SCOPED_COMMITTED_CONTINUATION',passed,selectedCase,results,notRun,processes,...finishStorage(),elapsedMs:performance.now()-started,defaultDeckyParentExecuted:false,realSteamOrDevices:false};
@@ -137,7 +142,106 @@ export function runCommittedDelivery({repo=root,out,selectedCase=null,sharedPowe
  const result={schemaVersion:1,status:execution.status===0?'PASS_SCOPED_COMMITTED_CONTINUATION':'FAIL_SCOPED_COMMITTED_CONTINUATION',passed:execution.status===0,selectedCase,behavior,processes,...finishStorage(),elapsedMs:performance.now()-started,defaultDeckyParentExecuted:false,realSteamOrDevices:false};
  save('RESULT.json',result);console.log(JSON.stringify({status:result.status,cases:behavior?.cases.length,assertions:behavior?.assertions,failures:behavior?.failures}));if(execution.status!==0)process.exitCode=execution.status;return result;
 }
+export function completedCompileFailure(error,record,target){
+ return error?.code==='ERR_ASSERTION'&&
+  ['COMMITTED_DELIVERY_COMPILE_FAILED','RECOVERY_POWER_COMPILE_FAILED'].includes(error.message.split('\n')[0])&&
+  record?.name==='compile'&&Number.isInteger(record.pid)&&record.pid>0&&
+  Number.isInteger(record.exitCode)&&record.exitCode>0&&record.exitCode===error.actual&&
+  record.signal===null&&record.error===undefined&&
+  record.args?.at(-1)===path.join(target,'build.cmd');
+}
+import {archivePowerShell,archiveEnvironment,checkScratchBudget,writeFailureArchive} from '../../../fixtures/fixture_failure_budget.mjs';
+const scratchInputs=['tools/fixtures/fixture_failure_budget.mjs','tools/fixtures/hwinfo_fixture_output.mjs',
+ 'tools/ymcc_sim/global/decky-update-recovery/pack-failure.ps1'];
+export function checkFailureBudget(current,io=fs){
+ return checkScratchBudget(current,'committed-delivery',io);
+}
+function packFailedRun(target,compileError){
+ const remaining=Number(process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS??Infinity)-Date.now();
+ if(!(remaining>3000))return;
+ const fingerprint=file=>{
+  const stat=fs.lstatSync(file,{bigint:true});
+  assert(stat.isFile()&&stat.nlink===1n&&stat.size<=64n*1024n*1024n);
+  return [stat.dev,stat.ino,stat.birthtimeNs,stat.ctimeNs,stat.mtimeNs,stat.size].join(':');
+ };
+ const inspect=()=>{
+  assertWorkspaceOutput(target);
+  const names=fs.readdirSync(target).sort();
+  assert(names.length<=128);
+  if(compileError){
+   assert(!names.includes('RESULT.json')&&!names.some(name=>name.startsWith('execute')));
+   assert(['compile-PROCESS.json','compile.stdout.log','compile.stderr.log','build.cmd'].every(name=>names.includes(name)));
+   const receipt=path.join(target,'compile-PROCESS.json');
+   fingerprint(receipt);
+   assert(fs.statSync(receipt).size<=65536);
+   assert(completedCompileFailure(compileError,JSON.parse(fs.readFileSync(receipt,'utf8')),target));
+  }else assert(names.includes('RESULT.json'));
+  return names.map(name=>[name,fingerprint(path.join(target,name))]);
+ };
+ const original=inspect();
+ const child=spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-File',path.join(here,'pack-failure.ps1'),'-Run',target],
+  {cwd:path.dirname(target),env:archiveEnvironment(path.dirname(target)),encoding:'utf8',windowsHide:true,
+   timeout:Math.min(15000,remaining-2000),maxBuffer:24*1024*1024});
+ assert(child.status===0&&!child.error,'FAILURE_PACKER_UNAVAILABLE');
+ const {archive,files,sha256}=JSON.parse(child.stdout);
+ const data=Buffer.from(archive,'base64');
+ const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
+ assert(data.length<=16*1024*1024&&hash(data)===sha256);
+ assert.deepEqual(Object.keys(files).sort(),original.map(([name])=>name));
+ assert.deepEqual(inspect(),original);
+ for(const [name] of original)assert.equal(hash(fs.readFileSync(path.join(target,name))),files[name]);
+ const dest=path.join(path.dirname(target),'failure.zip');
+ writeFailureArchive(dest,data);
+ const saved=fingerprint(dest);
+ assert.equal(hash(fs.readFileSync(dest)),sha256);
+ assert.deepEqual(inspect(),original);
+ for(const [name,id] of original){
+  const file=path.join(target,name);
+  assertWorkspaceOutput(target);
+  assert.equal(fingerprint(dest),saved);
+  assert.equal(fingerprint(file),id);
+  fs.unlinkSync(file);
+ }
+ fs.rmdirSync(target);
+ console.error('YMCC_FAILURE_ARCHIVE:',dest,sha256);
+}
+async function main(){
+ let ephemeral=false;
+ let out=null,selectedCase=null,sharedPowerRevocation=false,sharedPowerProjection=false,recoverySharedPower=false,compactEvidence=false;for(let i=2;i<process.argv.length;i++){const arg=process.argv[i];if(arg==='--ephemeral'){assert(!ephemeral);ephemeral=true;continue;}if(arg==='--compact-evidence'){assert(!compactEvidence);compactEvidence=true;continue;}if(arg==='--recovery-shared-power-only'){assert(!recoverySharedPower);recoverySharedPower=true;continue;}if(arg==='--shared-power-revocation-only'){assert(!sharedPowerRevocation);sharedPowerRevocation=true;continue;}if(arg==='--shared-power-projection-only'){assert(!sharedPowerProjection);sharedPowerProjection=true;continue;}assert(['--evidence-dir','--case'].includes(arg)&&process.argv[i+1]&&!process.argv[i+1].startsWith('--'),'COMMITTED_DELIVERY_INVALID_ARGUMENT');if(arg==='--evidence-dir'){assert(!out);out=path.resolve(process.argv[++i]);}else{assert(!selectedCase);selectedCase=process.argv[++i];}}
+ if(ephemeral)assert(!out&&!compactEvidence,'CONFLICTING_EPHEMERAL_OUTPUT');
+ else assert(out,'COMMITTED_DELIVERY_OUTPUT_REQUIRED');
+ if(recoverySharedPower)assert(!sharedPowerRevocation&&!sharedPowerProjection&&!compactEvidence,'CONFLICTING_SHARED_POWER_SELECTION');
+ const recovery=recoverySharedPower?await import('../../../fixtures/recovery_shared_power.mjs'):null;
+ const execute=target=>recovery
+  ?recovery.runRecoverySharedPower({repo:root,out:target,selectedCase,storageInputs:ephemeral?scratchInputs:[]})
+  :runCommittedDelivery({out:target,selectedCase,sharedPowerRevocation,sharedPowerProjection,compactEvidence,ephemeral});
+ if(ephemeral){
+  const {withHwinfoFixtureOutput}=await import('../../../fixtures/hwinfo_fixture_output.mjs');
+  let retain=false;
+  withHwinfoFixtureOutput(null,'committed-delivery',dir=>{
+   checkFailureBudget(dir);
+   const target=path.join(dir,'run');
+   try{
+    const result=execute(target);
+    retain=result.passed!==true;
+    if(retain){
+     try{packFailedRun(target);}
+     catch(error){console.error('YMCC_FAILURE_ARCHIVE_INCOMPLETE:',error.message);}
+    }
+   }catch(error){
+    retain=fs.existsSync(target);
+    if(retain&&error.code==='ERR_ASSERTION'&&/^(COMMITTED_DELIVERY|RECOVERY_POWER)_COMPILE_FAILED\b/.test(error.message)){
+     try{packFailedRun(target,error);}
+     catch(packError){console.error('YMCC_FAILURE_ARCHIVE_INCOMPLETE:',packError.message);}
+    }
+    throw error;
+   }
+  },{retainScratch:()=>retain});
+ }else{
+  execute(out);
+ }
+}
+// Let this module finish evaluating before the recovery helper imports its exports.
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- let out=null,selectedCase=null,sharedPowerRevocation=false,sharedPowerProjection=false,recoverySharedPower=false,compactEvidence=false;for(let i=2;i<process.argv.length;i++){const arg=process.argv[i];if(arg==='--compact-evidence'){assert(!compactEvidence);compactEvidence=true;continue;}if(arg==='--recovery-shared-power-only'){assert(!recoverySharedPower);recoverySharedPower=true;continue;}if(arg==='--shared-power-revocation-only'){assert(!sharedPowerRevocation);sharedPowerRevocation=true;continue;}if(arg==='--shared-power-projection-only'){assert(!sharedPowerProjection);sharedPowerProjection=true;continue;}assert(['--evidence-dir','--case'].includes(arg)&&process.argv[i+1]&&!process.argv[i+1].startsWith('--'),'COMMITTED_DELIVERY_INVALID_ARGUMENT');if(arg==='--evidence-dir'){assert(!out);out=path.resolve(process.argv[++i]);}else{assert(!selectedCase);selectedCase=process.argv[++i];}}
- assert(out,'COMMITTED_DELIVERY_OUTPUT_REQUIRED');if(recoverySharedPower){assert(!sharedPowerRevocation&&!sharedPowerProjection&&!compactEvidence,'CONFLICTING_SHARED_POWER_SELECTION');const {runRecoverySharedPower}=await import('../../../fixtures/recovery_shared_power.mjs');runRecoverySharedPower({repo:root,out,selectedCase});}else runCommittedDelivery({out,selectedCase,sharedPowerRevocation,sharedPowerProjection,compactEvidence});
+ main().catch(error=>{console.error(error);process.exitCode=1;});
 }

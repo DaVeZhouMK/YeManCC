@@ -2,9 +2,9 @@ import { ref } from 'vue';
 import { app, fs, paths } from './api';
 import { InputDiagnosticsBus } from './inputDiagnostics';
 import type { InputDiagnosticRecordV1 } from './inputContracts';
-import { compareAndSwapInputSettings, loadSettings } from './settingsRepository';
+import { compareAndSwapInputSettings, loadScopedSettings, loadSettings } from './settingsRepository';
 import { gyroVirtualCaptureEnabled } from './gyroVirtualFeature';
-import { captureSharedPowerPublicationPermit, isUiPowerReady, onSharedPowerLifecycle } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, isUiPowerReady, onSharedPowerLifecycle } from './powerLifecycleState';
 import { isNativeRuntime } from './ipc';
 
 const inputDiagnosticsBus = new InputDiagnosticsBus();
@@ -33,6 +33,7 @@ async function checkInputCaptureFileExists(current: () => boolean, signal: Abort
 
 export function observeInputDiagnosticsUi() {
   let scope: string | undefined;
+  let publicationRevision: number | undefined;
   let request: AbortController | undefined;
   let preference: AbortController | undefined;
   let disposed = false;
@@ -48,8 +49,7 @@ export function observeInputDiagnosticsUi() {
       if (request === controller) request = undefined;
     }
   };
-  const refreshReady = () => {
-    void refresh();
+  const refreshPreference = () => {
     const controller = preference = new AbortController();
     void initializeInputDiagnosticsUi(() => !controller.signal.aborted, controller.signal).finally(() => {
       if (preference === controller) preference = undefined;
@@ -58,13 +58,22 @@ export function observeInputDiagnosticsUi() {
   const stop = isNativeRuntime === true ? onSharedPowerLifecycle(power => {
     const next = isUiPowerReady(power) ? [power.generation, power.suspendSerial,
       power.observedNotificationSequence, power.admissionRevision].join(':') : undefined;
-    if (next === scope) return;
+    const nextPublication = next === undefined ? undefined : power.publicationRevision;
+    const scopeChanged = next !== scope;
+    if (!scopeChanged && nextPublication === publicationRevision) return;
     scope = next;
-    request?.abort();
+    publicationRevision = nextPublication;
+    if (scopeChanged) {
+      request?.abort();
+      if (next !== undefined) void refresh();
+    }
     preference?.abort();
-    if (scope !== undefined) refreshReady();
-  }, { observeNotificationSequence: true, observeSuspendSerial: true }) : undefined;
-  if (!stop) refreshReady();
+    if (next !== undefined) refreshPreference();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true }) : undefined;
+  if (!stop) {
+    void refresh();
+    refreshPreference();
+  }
   return { refresh, stop: () => { disposed = true; request?.abort(); preference?.abort(); stop?.(); } };
 }
 
@@ -73,7 +82,12 @@ async function initializeInputDiagnosticsUi(scopeCurrent: () => boolean, signal?
   // sidecar 独立门控（诊断管道），UI 开关只反映并控制用户可见的输入诊断总线。
   // 仅在用户显式开启（持久化 inputLoggingEnabled=true）时打开，首次启动不强制开启。
   const read = ++preferenceRead, revision = preferenceRevision;
-  const current = () => scopeCurrent() && read === preferenceRead && revision === preferenceRevision;
+  const permit = isNativeRuntime === true ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime === true && !permit) return;
+  const current = () => scopeCurrent() && read === preferenceRead && revision === preferenceRevision && (permit?.current() ?? true);
+  const check = () => {
+    if (!current()) throw Error('输入诊断偏好读取已失效');
+  };
   try {
     const capture = await gyroVirtualCaptureEnabled({ current, signal });
     if (!current()) return;
@@ -81,17 +95,22 @@ async function initializeInputDiagnosticsUi(scopeCurrent: () => boolean, signal?
       inputDiagnosticsLoggingEnabled.value = false;
       return;
     }
-    const settings = await loadSettings({ requireReady: isNativeRuntime === true });
+    const settings = await (permit
+      ? loadScopedSettings({ ...permit.wire, check, signal })
+      : loadSettings());
     if (current()) inputDiagnosticsLoggingEnabled.value = settings.input.diagnostics?.inputLoggingEnabled === true;
   } catch { /* Preserve the last confirmed preference. */ }
 }
 async function saveLoggingEnabled(enabled: boolean, permit: ReturnType<typeof captureSharedPowerPublicationPermit>): Promise<void> {
   const expired = () => new Error('电源状态已变化，请在唤醒后重新设置输入诊断');
   const current = () => isNativeRuntime !== true || permit?.current() === true;
+  const check = () => { if (!current()) throw expired(); };
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (!current()) throw expired();
-    const settings = await loadSettings({ requireReady: isNativeRuntime === true });
-    if (!current()) throw expired();
+    check();
+    const settings = await (isNativeRuntime === true && permit
+      ? loadScopedSettings({ ...permit.wire, check })
+      : loadSettings());
+    check();
     const result = await compareAndSwapInputSettings(settings.input.revision, { diagnostics: { inputLoggingEnabled: enabled } },
       current, { powerPublication: isNativeRuntime === true ? permit ?? undefined : undefined });
     if (result.ok === true) return;
@@ -104,6 +123,10 @@ export async function setInputDiagnosticsLoggingEnabled(enabled: boolean): Promi
   const permit = captureSharedPowerPublicationPermit();
   ++preferenceRevision;
   await saveLoggingEnabled(enabled, permit);
+  if (isNativeRuntime === true && (!permit || !permit.current() ||
+      !await confirmSharedPowerPublication(permit).catch(() => false) || !permit.current())) {
+    throw new Error('设置已保存，电源状态尚未确认，请在唤醒后查看当前设置');
+  }
   ++preferenceRevision;
   inputDiagnosticsLoggingEnabled.value = enabled;
   if (enabled) writeInputDiagnostic(makeUiInputDiagnostic('input-diagnostic-logging-changed', 'set-enabled', 'ok'), permit);
@@ -123,6 +146,8 @@ export async function clearInputDiagnosticLogs(): Promise<boolean> {
   }
   // A confirmed disk cleanup must not clear the UI records of the next publication.
   if (!permit.current()) return false;
+  const confirmed = await confirmSharedPowerPublication(permit).catch(() => false);
+  if (!confirmed || !permit.current()) return false;
   inputDiagnosticsBus.clear();
   syncSnapshot();
   return true;

@@ -88,6 +88,7 @@ foreach ($kind in @('host','worker')) {
   $fixture = Join-Path $root ('source-' + $kind)
   $steamDependencies = @('native/steam_startup_window_facts.h','native/steam_home_client_identity.h')
   if ($kind -eq 'host') {
+    $steamDependencies += 'native/shared_game_media_video_hosts.h'
     $steamDependencies += @('native/worker_thread_name.h','native/steam_listener_executor.h','native/steam_source_owner.h','native/steam_startup_capture_diagnostic.h','native/steam_session_registry_watch.h')
   } else {
     $steamDependencies += 'native/steamdeck_mouse_vdf.h'

@@ -55,7 +55,7 @@ try{
    check('200 same-field preview updates add no sensor command, cache read or child-window creation',()=>{assert.equal(f.calls.length,before.calls);assert.equal(f.creates,before.creates)});
    async function update(...ids){prefs=m.normalizeMonitorOutput({...prefs,ymcc:{...prefs.ymcc,fields:fields(...ids)}});owner.update(prefs);await drain()}
    await update('fps');check('live preview CPU-to-FPS selection reaches the actual shared hub',()=>{assert.deepEqual(f.actual,{top:false,fps:true});assert.equal(f.creates,1);assert.equal(count('monitor.snapshot'),1)});
-   await update('fpsLimit');check('preview frame limit preserves hardware value and FPS-family dependencies',()=>assert.deepEqual(f.actual,{top:true,fps:true}));
+   await update('fpsLimit');check('preview frame limit needs top without starting frame sampling',()=>assert.deepEqual(f.actual,{top:true,fps:false}));
    await update('clock','tdpLimit');check('clock and applied YMCC TDP preview do not demand any native sensor channel',()=>{assert.deepEqual(f.actual,{top:false,fps:false});assert(owner.isOpen());const data=f.packets.filter(v=>v.kind==='ymcc-hud-preview').at(-1)?.data;assert.equal(data.values.tdpLimit,30);assert.equal(typeof data.values.clock,'string')});
    const auto=m.acquireMonitorDemand('autofloat-preview-test',{fps:true});await drain();await update('cpuTemp');check('preview shares rather than overrides the independent autofloat demand',()=>assert.deepEqual(f.actual,{top:true,fps:true}));
    await update('clock','tdpLimit');check('software-only preview leaves another owner FPS request intact',()=>assert.deepEqual(f.actual,{top:false,fps:true}));auto();await drain();
@@ -126,6 +126,18 @@ try{
    const unrelated=m.createNativeHudPreviewOwner();await unrelated.open(cpu);
    check('unrelated close before the ID reply does not revoke the new preview',()=>{assert.equal(unrelated.isOpen(),true)});
    unrelated.dispose();f.createChild=realCreate;await drain();
+
+   let resolveCreate, sentOptions;
+   f.createChild=options=>{sentOptions=options;return new Promise(resolve=>{resolveCreate=resolve})};
+   const suspended=m.createNativeHudPreviewOwner(), openingAcrossSuspend=suspended.open(cpu);
+   assert.deepEqual(sentOptions.powerScope,[1,0,0]);assert.equal(sentOptions.powerPublicationRevision,1);
+   for(const listener of [...f.events.get('power.suspending')])listener({generation:2});
+   await assert.rejects(openingAcrossSuspend);
+   const lateId=++f.creates;f.native.add(lateId);resolveCreate(lateId);await drain();
+   check('Production power notification retires the opening before a child reply; the original wire scope is not renewed',()=>{
+    assert(!suspended.isOpen());assert(!f.native.has(lateId));assert.equal(f.channels.size,0);assert(onlyAppSubscriptions());
+   });
+   suspended.dispose();f.createChild=realCreate;
 
   }
   owner.dispose();await drain();assert(onlyAppSubscriptions());offAppPower();check(side+': final disposer leaves no channels, native mock windows, listeners or owned timers',()=>{assert.equal(f.native.size,0);assert.equal(f.channels.size,0);assert.equal(f.timers.size,0);assert([...f.events.values()].every(s=>s.size===0));assert.deepEqual(f.actual,{top:false,fps:false})});

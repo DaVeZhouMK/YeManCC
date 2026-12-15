@@ -14,19 +14,199 @@ def main():
     pair_cases=['pair-page-fails','cached-pair-page-fails']
     demo_cases=['demo-static','demo-pair','demo-mismatched-id','demo-music','demo-dlc','demo-manual-retry','demo-region-fallback']
     poster_cases=['poster-empty-raw','poster-unused-malformed-background','poster-raw-priority','poster-raw-absent','poster-both-empty']
-    directed=poster_cases+demo_cases+['cached-static-fail','cached-static-ok','cached-static-missing','cached-pair-fail','publication-guards']+slot_cases+unavailable_cases+pair_cases+partial_missing_cases+['pair-no-poster']
+    overlap_cases=['route-hls-overlap','route-hls-last','route-hls-overlap-fallback','route-hls-overlap-interrupted','route-hls-unconfirmed-peer']
+    return_cases=['route-hls-direct-unavailable','route-hls-direct-503','route-hls-direct-429']
+    playlist_cases=['route-hls-playlist-dual','route-hls-playlist-single','route-hls-playlist-segment','route-hls-playlist-unknown']
+    hls_route_cases=['route-hls','route-hls-invalid-manifest','route-hls-slow','route-hls-slow-sequence','route-hls-slow-final','route-hls-slow-both-passes',*overlap_cases,*return_cases,*playlist_cases]
+    mp4_hold_cases=['route-mp4-keep-local','route-mp4-switch-fast','route-mp4-keep-limit',
+                    'route-mp4-keep-mismatch','route-mp4-keep-native']
+    mp4_slow_cases=['route-mp4-slow-final','route-mp4-near-end','route-mp4-slow-both','route-mp4-wrong-content',
+                    'route-mp4-late-302','route-mp4-removed-302',*mp4_hold_cases]
+    wake_cases=['route-wake-absent','route-wake-mapped','route-wake-unknown']
+    route_cases=['route-local','route-local-original','route-peer-unavailable','route-truncated-canonical','route-truncated-alternate','route-reconnect-alternate',*hls_route_cases,*mp4_slow_cases,*wake_cases]
+    artwork_cases=["artwork-route-local", "artwork-route-truncated"]
+    store_wake=['store-route-wake-absent','store-route-wake-mapped','store-route-wake-unknown']
+    store_bad_body=['store-route-html','store-route-json-broken','store-route-json-empty','store-route-json-exhausted']
+    store_cases=[*store_bad_body,*store_wake,'store-route-truncated','store-route-native','store-route-timeout','store-route-page','store-route-mapped',
+                 'store-route-exhausted','store-route-rejected','store-route-wrong-id','store-route-empty']
+    directed=artwork_cases+route_cases+poster_cases+demo_cases+['cached-static-fail','cached-static-ok','cached-static-missing','cached-pair-fail','publication-guards']+slot_cases+unavailable_cases+pair_cases+partial_missing_cases+['pair-no-poster']
+    hero_cases=['hero-missing','hero-replaced','hero-foreign','hero-redirect','hero-gone','hero-denied',
+                'cached-static-hero-gone','cached-static-hero-ok','hero-410','hero-legacy-redirect',
+                'hero-foreign-background','hero-302-ok','hero-302-recover','hero-302-foreign']
+    directed+=store_cases+['route-claim-refresh']+hero_cases
+    replace_cases=['route-replace-auto','route-replace-manual','route-replace-hls','route-replace-other','route-replace-blocked']
+    directed+=replace_cases
     if args.captured_page:cases.append('captured-anvil')
     if args.case:
         if len(set(args.case))!=len(args.case) or set(args.case)-set(cases+directed):raise ValueError('unknown or duplicate explicit case selection')
         cases=[case for case in cases+directed if case in args.case]
     for mode in cases:
         if args.case and mode not in args.case:continue
-        fixture=Fixture(mode);base=fixture.server.RequestHandlerClass;requests=[];countries=[]
+        fixture=Fixture(mode);base=fixture.server.RequestHandlerClass;requests=[];countries=[];video_routes=[]
         body=INIT+box(b'mdat',payload(570)[:128*1024])
+        if mode in mp4_slow_cases:
+            body=INIT+box(b'mdat',payload(570)*(1 if mode=='route-mp4-near-end' else 2))
+        hls_bytes={'init.mp4':INIT,'part-a.m4s':payload(570,fragment=0),'part-b.m4s':payload(570,fragment=1)}
+        if mode=='route-hls-slow':hls_bytes['part-a.m4s']*=2
+        manifest=b'#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\npart-a.m4s\n#EXTINF:1,\npart-b.m4s\n#EXT-X-ENDLIST\n'
+        if mode in overlap_cases+return_cases or mode in ('route-hls-slow-sequence','route-hls-slow-final','route-hls-slow-both-passes'):
+            hls_bytes={
+                'init.mp4': INIT,
+                **{f'part-{index}.m4s': payload(570,fragment=index) for index in range(10 if mode=='route-hls-slow-both-passes' else 7)},
+            }
+            manifest=(b'#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI="init.mp4"\n'+
+                      b''.join(f'#EXTINF:1,\n{name}\n'.encode() for name in list(hls_bytes)[1:])+
+                      b'#EXT-X-ENDLIST\n')
+        route_observations=[]
+        response_limits=[]
+        header_starts=[]
+        segment_intervals=[]
+        loopback_transfers=[]
+        artwork_path="/store_item_assets/steam/apps/570/hash/poster.jpg"
+        old_background='/images/storepagebackground/app/570'
+        hero_path='/store_item_assets/steam/apps/570/library_hero.jpg'
+        foreign_path={'hero-legacy-redirect':'/steam/apps/730/library_hero.jpg',
+                      'hero-foreign-background':'/images/storepagebackground/app/730',
+                      'hero-302-foreign':'/store_item_assets/steam/apps/%37%33%30/library_hero.jpg'}.get(
+                          mode,'/store_item_assets/steam/apps/730/library_hero.jpg')
+        artwork_body=b"\xff\xd8\xff\xe0"+bytes(range(64))
+        artwork_requests=[]
+        store_requests=[]
+        claim_progress=[]
         class Handler(base):
             def dispatch(self):
                 parsed=urlparse(self.path);path=parsed.path;requests.append(path)
+                if mode=='route-claim-refresh':
+                    if path=='/api/appdetails':
+                        app=parse_qs(parsed.query)['appids'][0]
+                        if video_routes:
+                            if not claim_progress:
+                                claim_progress.append('retry')
+                                return self.send_body(b'busy',status=503,kind='metadata')
+                            snapshot=json.loads((args.out/mode/'config/game-media-download-progress.json').read_text(encoding='utf-8-sig'))
+                            claim_progress.append(snapshot['active']['steam-'+app]['bytes'])
+                        data={'steam_appid':int(app),'type':'game','name':'fixture','movies':[{'mp4':{
+                            'max':f'https://video.akamai.steamstatic.com/store_trailers/{app}/preview.mp4'}}]}
+                        return self.send_body(json.dumps({app:{'success':True,'data':data}}).encode(),kind='metadata')
+                    if path.endswith('/preview.mp4'):
+                        app=path.split('/')[2]
+                        video_routes.append([app,self.headers.get('X-Fixture-Route')])
+                        (args.out/mode/'fixture-system/drivers/etc/hosts').write_text('',encoding='ascii')
+                        return self.send_body(payload(int(app)),kind='video')
                 formal=HOST+'/store_trailers/570/preview.mp4'
+                if mode in replace_cases:
+                    if path=='/api/appdetails':
+                        app=parse_qs(parsed.query)['appids'][0]
+                        prefix='https://video.akamai.steamstatic.com/store_trailers/'+app+'/'
+                        movies=[{'mp4':{'720':prefix+clip+'.mp4'}} for clip in ('old-selection','new-selection')]
+                        if mode=='route-replace-hls':movies[0]={'hls_h264':prefix+'old.m3u8'}
+                        data={'steam_appid':int(app),'type':'game','name':'Switch test','movies':movies}
+                        return self.send_body(json.dumps({app:{'success':True,'data':data}}).encode(),kind='metadata')
+                    if path.endswith('/old.m3u8'):
+                        return self.send_body(manifest.replace(b'part-a.m4s',b'old-part.m4s'),kind='playlist')
+                    if path.endswith('/init.mp4'):return self.send_body(INIT,kind='video')
+                    if path.endswith('/part-b.m4s'):return self.send_body(hls_bytes['part-b.m4s'],kind='video')
+                    if path.endswith(('/old-selection.mp4','/old-part.m4s')):
+                        if mode=='route-replace-blocked':
+                            data=payload(570)
+                            self.send_response(200)
+                            self.send_header('Content-Length',str(len(data)))
+                            self.send_header('Connection','close')
+                            self.end_headers()
+                            self.wfile.flush()
+                            fixture.second_sent_first=fixture.gate.wait(3)
+                            self.wfile.write(data)
+                            self.close_connection=True
+                            return
+                        return self.send_body(payload(570),delay=.065,extra={'ETag':'"old-choice"'},kind='video')
+                    if path.endswith('/new-selection.mp4'):
+                        if mode=='route-replace-blocked':
+                            self.send_body(body,extra={'ETag':'"new-choice"'},kind='video')
+                            fixture.gate.set()
+                            return
+                        return self.send_body(body,extra={'ETag':'"new-choice"'},kind='video')
+                if mode in store_cases and (path=='/api/appdetails' or path.startswith('/app/')):
+                    route='bypass' if self.headers.get('X-Fixture-Bypass')=='1' else self.headers.get('X-Fixture-Loopback')
+                    store_requests.append([self.path,self.headers.get('X-Fixture-Route'),route])
+                    if mode=='store-route-page' and path.startswith('/app/'):
+                        page=('<video src="'+formal+'"></video>').encode()
+                        return self.send_body(page,cut=9 if requests.count(path)==1 else None,kind='page')
+                    if mode=='store-route-rejected':
+                        return self.send_body(b'denied',status=400,kind='metadata')
+                    if mode in store_bad_body and (len(store_requests)==1 or mode=='store-route-json-exhausted'):
+                        bad={'store-route-json-broken':b'{"570":{"success":','store-route-json-empty':b'{}'}
+                        return self.send_body(bad.get(mode,b'<html>upstream error</html>'),kind='metadata')
+                    if mode in store_wake or mode=='store-route-exhausted' or (len(store_requests)==1 and mode in
+                            ('store-route-truncated','store-route-native','store-route-timeout','store-route-empty')):
+                        if mode=='store-route-empty':
+                            return self.send_body(b'',kind='metadata')
+                        return self.send_body(b'{"570":{"success":true}}',cut=8,
+                                              delay=1.6 if mode=='store-route-timeout' else 0,kind='metadata')
+                if mode in route_cases:
+                    formal='https://video.akamai.steamstatic.com/store_trailers/570/preview.mp4?fixture=route'
+                if mode in hls_route_cases:
+                    formal='https://video.akamai.steamstatic.com/store_trailers/570/preview.m3u8'
+                    prefix='/store_trailers/570/'
+                    if path.startswith(prefix):
+                        host=self.headers.get('X-Fixture-Route');name=path[len(prefix):]
+                        route_observations.append([host,name])
+                        if mode in playlist_cases:
+                            header_starts.append(time.monotonic())
+                            response_limits.append(self.headers.get('X-Fixture-Response-Ms'))
+                            stall='part-a.m4s' if mode=='route-hls-playlist-segment' else 'preview.m3u8'
+                            if name==stall and host=='video.st.dl.eccdnx.com':
+                                time.sleep(8)
+                        if name=='preview.m3u8':
+                            if mode=='route-hls-invalid-manifest':
+                                if host=='video.st.dl.eccdnx.com':
+                                    return self.send_body(b'<html>temporary routing error</html>',kind='playlist')
+                                if host=='video.akamai.steamstatic.com':
+                                    return self.send_body(manifest.replace(b'#EXT-X-ENDLIST\n',b''),kind='playlist')
+                            return self.send_body(manifest,kind='playlist')
+                        if name in hls_bytes:
+                            if mode in overlap_cases and name.startswith('part-'):
+                                interval=[time.monotonic(),None]
+                                segment_intervals.append(interval)
+                                if mode=='route-hls-overlap-fallback' and name=='part-4.m4s' and host=='video.st.dl.eccdnx.com':
+                                    interval[1]=time.monotonic()
+                                    return self.send_body(b'busy',status=503,kind='video')
+                                data=hls_bytes[name]
+                                interrupted=mode=='route-hls-overlap-interrupted' and host=='video.st.dl.eccdnx.com'
+                                if interrupted and name=='part-4.m4s':
+                                    interval[1]=time.monotonic()
+                                    return self.send_body(b'X'*len(data),kind='abandoned')
+                                time.sleep(.15)
+                                self.send_response(200)
+                                self.send_header('Content-Length',str(len(data)))
+                                self.send_header('Connection','close')
+                                self.end_headers()
+                                self.wfile.write(data[:131072])
+                                self.wfile.flush()
+                                time.sleep(.28)
+                                interval[1]=time.monotonic()
+                                if interrupted and name=='part-3.m4s':
+                                    self.close_connection=True
+                                    return
+                                self.wfile.write(data[131072:])
+                                self.close_connection=True
+                                return
+                            local_segment=host=='video.st.dl.eccdnx.com' and name=='part-a.m4s'
+                            cut=16384 if local_segment and mode=='route-hls' else None
+                            delay=.75 if local_segment and mode=='route-hls-slow' else 0
+                            if mode=='route-hls-slow-sequence' and host=='video.st.dl.eccdnx.com' and name!='init.mp4':
+                                delay=.15
+                            if mode in return_cases and name.startswith('part-'):
+                                if host!='video.st.dl.eccdnx.com':
+                                    return self.send_body(b'unavailable',status=429 if mode.endswith('-429') else 503,kind='video')
+                                if mode=='route-hls-direct-unavailable' and name in ('part-0.m4s','part-1.m4s'):
+                                    delay=.15
+                                if mode!='route-hls-direct-unavailable' and name=='part-2.m4s' and route_observations.count([host,name])==1:
+                                    return self.send_body(b'unavailable',status=503,kind='video')
+                            if (mode=='route-hls-slow-final' and name=='part-0.m4s' or mode=='route-hls-slow-both-passes' and name.startswith('part-')) and host!='video.fastly.steamstatic.com':
+                                return self.send_body(b'temporary failure',status=503,kind='video')
+                            if mode in ('route-hls-slow-final','route-hls-slow-both-passes') and host=='video.fastly.steamstatic.com':
+                                delay=.15
+                            return self.send_body(hls_bytes[name],extra={'ETag':'"hls-fixture"'},cut=cut,delay=delay,kind='video')
                 if path=='/api/appdetails':
                     country=parse_qs(parsed.query).get('cc',[''])[0];countries.append(country)
                     if mode.endswith('-store-unavailable') or (mode=='demo-region-fallback' and country!='jp'):
@@ -34,8 +214,11 @@ def main():
                     if mode=='slow-metadata':time.sleep(.8)
                     movies=[{'mp4':{'max':HOST+'/steam/apps/256972298/movie_max.mp4'}}] if mode=='legacy-metadata' else [{'mp4':{'max':formal}}] if mode in ['slow-bytes','slow-metadata','session'] or mode in directed else []
                     if mode.startswith('slot-static-') or mode in pair_cases:movies=[]
+                    if mode=='store-route-page':movies=[]
                     if mode=='pair-no-video-poster-fails':movies=[]
                     data={'steam_appid':570,'type':'game','name':'verified fixture','background_raw':'' if mode in ['cached-static-missing','slot-dynamic-no-poster','pair-no-poster','pair-no-poster-video-fails'] else HOST+'/assets/570/poster.jpg','movies':movies}
+                    if mode in artwork_cases:
+                        data["background_raw"]="https://shared.akamai.steamstatic.com"+artwork_path+"?fixture=artwork"
                     if mode in poster_cases:
                         data['background']=HOST+'/assets/570/poster.jpg'
                         if mode=='poster-empty-raw':data['background_raw']=''
@@ -44,15 +227,38 @@ def main():
                         elif mode=='poster-raw-absent':data.pop('background_raw')
                         else:data['background_raw']='';data['background']=''
                     if mode=='slot-dynamic-bad-poster':data['background_raw']={'unrelated':'malformed static metadata'}
+                    if mode in hero_cases:
+                        data['background_raw']=data['background']='https://store.akamai.steamstatic.com'+old_background+'?t=1234'
+                        if mode.startswith('hero-foreign'):data['background_raw']='https://shared.steamstatic.com'+foreign_path
                     if mode.startswith('demo-'):
                         data['type']='music' if mode=='demo-music' else 'dlc' if mode=='demo-dlc' else 'demo'
                         data['fullgame']={'appid':'730','name':'unrelated full game'}
                         if mode=='demo-static':data['movies']=[]
                         if mode=='demo-mismatched-id':data['steam_appid']=730
                     if mode.endswith('-not-game'):data['type']='music'
+                    if mode=='store-route-wrong-id':data['steam_appid']=730
                     return self.send_body(json.dumps({'570':{'success':True,'data':data}}).encode(),kind='metadata')
+                if mode in hero_cases:
+                    if path==old_background:
+                        if mode=='hero-replaced':return self.send_body(artwork_body,kind='static')
+                        return self.send_body(b'missing',status={'hero-denied':403,'hero-410':410}.get(mode,404),kind='static')
+                    if path==hero_path:
+                        host=self.headers.get('X-Fixture-Route')
+                        artwork_requests.append(host)
+                        if mode=='hero-302-recover' and host=='shared.st.dl.eccdnx.com':
+                            return self.send_body(b'alias missing',status=404,kind='static')
+                        if mode in ('hero-redirect','hero-legacy-redirect','hero-302-foreign'):
+                            return self.send_body(b'',status=302,extra={'Location':'https://shared.steamstatic.com'+foreign_path},kind='static')
+                        if mode.endswith('-gone'):return self.send_body(b'missing',status=404,kind='static')
+                        return self.send_body(artwork_body,kind='static')
+                    if path==foreign_path:return self.send_body(artwork_body+b'foreign',kind='static')
                 if path=='/assets/570/poster.jpg' and mode in ['cached-static-fail','cached-pair-fail','pair-no-video-poster-fails']:
                     return self.send_body(b'owned unavailable poster',status=404,kind='poster-failure')
+                if mode in artwork_cases and path==artwork_path:
+                    host=self.headers.get('X-Fixture-Route')
+                    artwork_requests.append([host,parsed.query,self.headers.get('X-Fixture-Loopback')])
+                    cut=8 if mode=='artwork-route-truncated' and host=='shared.st.dl.eccdnx.com' else None
+                    return self.send_body(artwork_body,cut=cut,extra={'ETag':'"poster-fixture"'},kind='static')
                 if path.startswith('/app/'):
                     if mode=='slot-static-page-fails' or mode in pair_cases:return self.send_body(b'video page unavailable',status=404,kind='page-failure')
                     if mode=='demo-static':return self.send_body(b'<html>no demo trailers</html>',kind='page')
@@ -62,17 +268,403 @@ def main():
                     html=args.captured_page.read_text(encoding='utf-8-sig') if mode=='captured-anvil' else ('{&quot;hlsManifest&quot;:&quot;'+url+'&quot;}') if mode=='quoted-formal' else '<video src="'+url+'"></video>'
                     return self.send_body(html.encode(),kind='page')
                 if path.endswith('preview.mp4') or path.endswith('movie_max.mp4') or path.endswith('loop.mp4'):
+                    if mode in route_cases:
+                        host=self.headers.get('X-Fixture-Route');video_routes.append([host, parsed.query])
+                        if mode in wake_cases:
+                            return self.send_body(b'unavailable',status=503,kind='video-unavailable')
+                        if self.headers.get('X-Fixture-Loopback')=='1':loopback_transfers.append(host)
+                        if mode=='route-local' and self.headers.get('X-Fixture-Pinned-Loopback')!='1':
+                            return self.send_body(b'expected explicit loopback address',status=400,kind='video-route-mismatch')
+                        if mode in mp4_hold_cases:
+                            slow='video.akamai.steamstatic.com' if mode=='route-mp4-keep-native' else 'video.st.dl.eccdnx.com'
+                            if host==slow:
+                                return self.send_body(body,delay=.15,extra={'ETag':'"steady"'},kind='video')
+                            if mode=='route-mp4-switch-fast' and host=='video.fastly.steamstatic.com':
+                                return self.send_body(body,extra={'ETag':'"fast"'},kind='video')
+                            if mode=='route-mp4-keep-mismatch':
+                                return self.send_body(body[:256]+b'X'+body[257:],kind='video')
+                            return self.send_body(b'unavailable',status=429 if mode.endswith('-limit') else 503,kind='video')
+                        if mode in mp4_slow_cases:
+                            if host=='video.fastly.steamstatic.com':
+                                if mode in ('route-mp4-late-302','route-mp4-removed-302'):
+                                    hosts=args.out/mode/'fixture-system/drivers/etc/hosts'
+                                    hosts.write_text('127.0.0.1 video.st.dl.eccdnx.com\n' if mode=='route-mp4-late-302' else '',encoding='ascii')
+                                return self.send_body(body,delay=.15,extra={'ETag':'"slow-alternate"'},kind='video')
+                            if len(video_routes)<=2 or mode=='route-mp4-slow-both':
+                                return self.send_body(b'unavailable',status=503,kind='video-unavailable')
+                            if mode=='route-mp4-wrong-content':
+                                return self.send_body(body[:256]+b'X'+body[257:],kind='video')
+                            return self.send_body(body,extra={'ETag':'"recovered-local"'},kind='video')
+                        if host=='video.st.dl.eccdnx.com' and mode!='route-local':
+                            return self.send_body(body,extra={'ETag':'"bound-video"'},cut=16384,kind='video-truncated')
+                        direct_failure=host=='video.akamai.steamstatic.com' and mode in ('route-truncated-alternate','route-reconnect-alternate')
+                        first_alternate_failure=host=='video.fastly.steamstatic.com' and mode=='route-reconnect-alternate' and len(video_routes)==3
+                        if direct_failure or first_alternate_failure:
+                            return self.send_body(b'unavailable',status=503,kind='video-unavailable')
                     if mode=='pair-no-poster-video-fails':return self.send_body(b'video unavailable',status=404,kind='video-failure')
                     return self.send_body(body,extra={'ETag':'"bound-video"'},delay=.15 if mode=='slow-bytes' else .3 if mode=='session' else 0,kind='video')
                 return super().dispatch()
         fixture.server.RequestHandlerClass=Handler;fixture.start();started=time.monotonic()
         try:
-            p=subprocess.run([str(args.exe.resolve()),str((args.out/mode).resolve()),str(fixture.server.server_port),mode],capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=20)
+            timeout=75 if mode=='route-hls-slow-both-passes' else 45 if mode in hls_route_cases+mp4_slow_cases else 20
+            p=subprocess.run([str(args.exe.resolve()),str((args.out/mode).resolve()),str(fixture.server.server_port),mode],capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=timeout)
             if p.returncode:raise RuntimeError(p.stderr.decode(errors='replace'))
             value=json.loads(p.stdout)
         finally:fixture.close()
         checks=[]
         def check(ok,label):checks.append({'ok':bool(ok),'label':label})
+        if mode in replace_cases:
+            other=mode in ('route-replace-other','route-replace-blocked')
+            if mode=='route-replace-blocked':
+                check(fixture.second_sent_first,'second video fully sent before first body released')
+            job=value['jobs']['steam-570']
+            entry=value['other' if other else 'entry']
+            asset=entry.get('assets',{}).get('dynamic',{})
+            video=args.out/mode/'artwork/video'/(asset.get('id','missing')+'.mp4')
+            old=['old.m3u8','init.mp4','old-part.m4s'] if mode=='route-replace-hls' else ['old-selection.mp4']
+            expected=['/api/appdetails']+['/store_trailers/570/'+name for name in old]
+            expected+=['/api/appdetails','/store_trailers/'+('730' if other else '570')+'/new-selection.mp4']
+            check(requests==expected,'no extra fetch or retry of old segments')
+            if other:
+                first=value['entry']['assets']['dynamic']
+                original=args.out/mode/'artwork/video'/(first['id']+'.mp4')
+                check(original.read_bytes()==payload(570) and value['jobs']['steam-730']['state']=='done',
+                      'selection in another game preserves both jobs')
+                first_transfer=job['lastNetworkObservation']
+                added=value['jobs']['steam-730']
+                second_start=added['lastNetworkObservation']['taskStartedAt']
+                check(0<=second_start-added['addedAt']<2500 and
+                      second_start<first_transfer['taskStartedAt']+first_transfer['elapsedMs'],
+                      'an appended video starts while the original slow transfer is still active')
+            else:
+                check(0<value['oldBytes']<len(payload(570))//2 and 0<value['replacementMs']<2500,
+                      'superseded video stops before consuming half of the throttled response')
+            check(not list((args.out/mode/'cache/jobs/game-media').glob('*.part*')),'no superseded partial video left in staging')
+            check(job['state']=='done' and job['attempts']==0 and not job['lastError'] and
+                  value['state']['manualUntil']==0 and value['state']['activeCount']==0,'no retry debt or manual owner left')
+            check(video.is_file() and video.read_bytes()==body and entry['selectedVideo']['selectionToken']=='new-selection',
+                  'only the newly chosen video owns the published bytes')
+            report={'case':mode,'ok':all(c['ok'] for c in checks),'checks':checks,'requests':requests,
+                    'oldBytes':value['oldBytes'],'replacementMs':value['replacementMs']}
+            reports.append(report)
+            print(json.dumps(report),flush=True)
+            continue
+        if mode in hero_cases:
+            cached=mode.startswith('cached-static-')
+            entry=value['entry'];job=value['jobs']['steam-570']
+            success=mode in ('hero-missing','hero-replaced','cached-static-hero-ok','hero-410','hero-302-ok','hero-302-recover')
+            if mode.startswith('hero-foreign') or mode in ('hero-redirect','hero-legacy-redirect','hero-302-foreign'):
+                check(job.get('lastError')=='media-source-identity-mismatch' and foreign_path not in requests,
+                      'foreign AppID refused before request, including redirected art')
+            check(requests.count(old_background)==(0 if mode.startswith('hero-foreign') else 1),'no duplicate request for identical background fields')
+            expected=[] if mode.startswith('hero-foreign') or mode in ('hero-denied','hero-replaced') else ['shared.steamstatic.com']
+            if mode.startswith('hero-302-'):
+                expected=['shared.st.dl.eccdnx.com']+(['shared.steamstatic.com'] if mode=='hero-302-recover' else [])
+            check(artwork_requests==expected,'one same-game hero per route, 302 first, only after an absent background')
+            check(entry.get('dynamicReady') and requests.count('/store_trailers/570/preview.mp4')==(0 if cached else 1),
+                  'static recovery does not suppress or repeat video work')
+            if success:
+                asset=entry.get('assets',{}).get('static',{})
+                file=args.out/mode/'artwork/video'/(asset.get('id','missing')+'.'+asset.get('extension','missing'))
+                check(file.is_file() and file.read_bytes()==artwork_body and job['state']=='done' and not job.get('lastError'),
+                      'recovered exact static bytes settle in one job')
+            else:
+                check(job['state']!='done' and job.get('lastError'),'failed or foreign image cannot be reported as success')
+                check(entry.get('assets',{}).get('static')==value['originalEntry'].get('assets',{}).get('static'),
+                      'never replace an existing image on failure')
+            report={'case':mode,'ok':all(c['ok'] for c in checks),'checks':checks,'requests':requests,'artworkRequests':artwork_requests,'error':job.get('lastError')}
+            reports.append(report)
+            print(json.dumps({'case':mode,'ok':report['ok'],'requests':requests,'failed':[c['label'] for c in checks if not c['ok']]}),flush=True)
+            continue
+        if mode=='route-claim-refresh':
+            check(value['afterRepeatedInventory']['parallelSlots']==1,'one worker lane handles both jobs')
+            check([r[1] for r in video_routes]==['video.st.dl.eccdnx.com','video.akamai.steamstatic.com'],
+                  'second claim drops removed 302 video alias')
+            check(sorted(r[0] for r in video_routes)==['570','730'],'two distinct game IDs served once each')
+            first,last=[value['jobs']['steam-'+r[0]] for r in video_routes]
+            a,b=[job['lastNetworkObservation'] for job in (first,last)]
+            check(a['taskStartedAt']<b['taskStartedAt'] and first['state']==last['state']=='done','claims are ordered and complete')
+            check(a['routes']['storeLocal']['lastWin32']==12002 and a['routes']['videoLocal']['requests']==1,
+                  'first job records its local timeout and video route')
+            check(set(b['routes'])=={'storeNative','videoNative'} and all(
+                  r['requests']==(2 if k=='storeNative' else 1) and 'lastWin32' not in r for k,r in b['routes'].items()),
+                  'second job has only its own requests and errors')
+            check(claim_progress==['retry',0],'metadata retry starts with zero bytes for the new claim')
+            report={'case':mode,'ok':all(c['ok'] for c in checks),'checks':checks,'videoRoutes':video_routes,'progress':claim_progress}
+            reports.append(report)
+            print(json.dumps(report),flush=True)
+            continue
+        if mode in store_cases+artwork_cases+route_cases:
+            stored=json.loads((args.out/mode/'config/game-media-downloads.json').read_text(encoding='utf-8-sig'))
+            metrics=stored['jobs']['steam-570'].get('lastNetworkObservation',{})
+            routes=metrics.get('routes',{})
+            unopened=3 if mode=='route-hls-direct-unavailable' else 0
+            check(routes and sum(r['requests'] for r in routes.values())==len(requests)+unopened,
+                  'one observation per request including failed direct DNS attempts')
+            def expected_peers(name,requests):
+                if unopened and name in ('videoNative','videoAlternate'):return 0
+                if mode in ('route-peer-unavailable','route-hls-unconfirmed-peer','route-wake-absent','route-wake-unknown',
+                            'store-route-wake-absent','store-route-wake-unknown','route-hls-playlist-unknown'):return 0
+                if mode in ('route-hls-overlap-interrupted','route-hls-playlist-dual','route-hls-playlist-segment') and name=='videoLocal':return requests-1
+                return requests
+            check(routes and all(r['loopbackPeers']==expected_peers(name,r['requests'])
+                                 and r['otherPeers']==0 for name,r in routes.items()),
+                  'observed loopback is independent of planned route; missing connection info stays unknown')
+            stages=metrics.get('videoStageAtMs',{})
+            order=('start','transfer','assembly','validation','publication','committed')
+            offsets=[stages[k] for k in order if k in stages]
+            check(set(metrics)-{'videoStageAtMs'}=={'taskStartedAt','elapsedMs','routes'} and
+                  ('videoStageAtMs' not in metrics or ('start' in stages and set(stages)<=set(order) and
+                   all(type(v) is int and 0<=v<=metrics['elapsedMs'] for v in offsets) and offsets==sorted(offsets))) and
+                  set(routes)<={'storeLocal','storeNative','artLocal','artNative','videoLocal','videoNative','videoAlternate','probe'}
+                  and all(type(v) in (int,bool) for r in routes.values() for v in r.values()),
+                  'bounded numeric observation with no raw request data')
+            if mode=='route-local' or (mode in hls_route_cases and value['entry'].get('dynamicReady')):
+                expected_stages=set(order)
+                if mode=='route-local':expected_stages.remove('assembly')
+                check(set(stages)==expected_stages,'completed video reports only the stages actually reached')
+            if mode in store_wake+wake_cases:
+                stopped=stored['jobs']['steam-570']
+                cache=json.loads((args.out/mode/'config/game-media.json').read_text(encoding='utf-8-sig'))['entries']['steam-570']
+                check(stopped['retryAt']==0 and cache['retryAt']>0 and
+                      (('loopbackCacheDueAt' not in stopped) if mode.endswith('-mapped') else
+                       stopped.get('loopbackCacheDueAt')==cache['retryAt']),
+                      'only a stopped recovery candidate carries the exact cache deadline without scheduling a retry')
+            if mode=='store-route-mapped':
+                check(routes['storeLocal']['lastWin32']==12002 and routes['storeNative']['readBytes']>0,
+                      'read timeout and successful recovery belong to separate routes')
+            if mode=='route-local':
+                check(routes['videoLocal']['readBytes']==len(body) and routes['artNative']['readBytes']==68,
+                      'poster and video bytes accounted separately')
+            if mode in mp4_hold_cases:
+                probe=routes.get('probe',{})
+                switched=mode=='route-mp4-switch-fast'
+                slow='videoNative' if mode=='route-mp4-keep-native' else 'videoLocal'
+                check(probe.get('accepted')==switched and probe.get('firstAtMs',0)>=8000,
+                      'only a faster verified MP4 can displace the live response')
+                check(probe.get('readBytes')==len(body) and routes[slow]['readBytes']<len(body)//2
+                      if switched else routes.get(slow,{}).get('readBytes')==len(body),
+                      'keep original bytes unless a matching fast replacement was accepted')
+            elif mode in mp4_slow_cases:
+                if mode in ('route-mp4-near-end','route-mp4-removed-302'):
+                    check('probe' not in routes,'no probe after accelerator removal or near completion')
+                else:
+                    accepted=mode in ('route-mp4-slow-final','route-mp4-late-302')
+                    check(routes['probe']['accepted']==accepted and routes['probe']['firstAtMs']>=8000
+                          and (routes['probe']['readBytes']==len(body) if accepted else routes['videoAlternate']['readBytes']==len(body)),
+                          'slow route and 302 recovery reflect the actual accepted body')
+        if mode in store_cases:
+            api='/api/appdetails?appids=570&l=english&cc=us'
+            page='/app/570/?l=english'
+            local=lambda path:[path,'steamstore-a.akamaihd.net','1']
+            native=lambda path:[path,'store.steampowered.com',None]
+            expected=[local(api),native(api)]
+            if mode in ('store-route-native','store-route-wake-absent','store-route-wake-unknown'):expected=[native(api),native(api)]
+            if mode=='store-route-mapped':expected=[[api,'store.steampowered.com','1'],[api,'store.steampowered.com','bypass']]
+            if mode=='store-route-page':expected=[local(api),local(page),native(page)]
+            if mode in ('store-route-wrong-id','store-route-rejected'):expected=[local(api)]
+            failed=mode in store_wake or mode in ('store-route-exhausted','store-route-rejected','store-route-wrong-id','store-route-json-exhausted')
+            check(store_requests==expected,'bounded retry on a fresh route; AppID, query and storefront unchanged')
+            entry=value['entry'];job=value['jobs']['steam-570']
+            if failed:
+                check(not entry.get('dynamicReady') and not entry.get('staticReady') and requests==[r[0].split('?')[0] for r in store_requests],
+                      'no publication or download after terminal or exhausted metadata failure')
+                check(job.get('lastError') and job['state']!='done','failure stays visible to the queue')
+                if mode=='store-route-json-exhausted':
+                    check(job.get('lastError')=='media-network-store-metadata-invalid',
+                          'invalid documents remain retryable without exposing provider content')
+                if mode in store_wake:
+                    wait=mode=='store-route-wake-absent'
+                    check(job['state']=='unavailable' and job['attempts']==3 and not job.get('waitForVideoAlias'),
+                          'store-only failure does not wait for video access')
+                    check(bool(job.get('waitForStoreAlias'))==wait and bool(value['state'].get('waitingStoreAlias'))==wait,
+                          'only confirmed absence permits a store mapping retry')
+                    check(bool(job.get('storeLoopbackRetry'))==bool(job.get('loopbackRetryAfter'))==(mode!='store-route-wake-mapped'),
+                          'a matching store recovery receipt is needed without evidence of a previous local transfer')
+            else:
+                check(job.get('state')=='done' and not job.get('attempts') and not job.get('lastError'),'no queue debt on recovery')
+                asset=entry.get('assets',{}).get('dynamic',{})
+                video=args.out/mode/'artwork/video'/(asset.get('id','missing')+'.'+asset.get('extension','missing'))
+                check(entry.get('staticReady') and video.is_file() and video.read_bytes()==body,'complete poster and exact expected video')
+            report={'case':mode,'ok':all(c['ok'] for c in checks),'checks':checks,'storeRequests':store_requests,
+                    'lastError':job.get('lastError'),'elapsedMs':value['elapsedMs']}
+            reports.append(report)
+            print(json.dumps(report),flush=True)
+            continue
+        if mode in wake_cases:
+            job=stored['jobs']['steam-570']
+            watch=mode=='route-wake-absent'
+            endpoints=(['video.st.dl.eccdnx.com'] if mode=='route-wake-mapped' else [])+[
+                'video.akamai.steamstatic.com','video.fastly.steamstatic.com','video.fastly.steamstatic.com']
+            check(video_routes==[[host,'fixture=route'] for host in endpoints],'all configured routes exhausted in order')
+            check(job['state']=='unavailable' and job['lastError']=='media-http-503' and job['attempts']==3,
+                  'transfer failure exhausted the original automatic recovery window')
+            check(bool(job.get('waitForVideoAlias'))==watch and bool(value['state'].get('waitingVideoAlias'))==watch,
+                  'only a known absent local alias can authorize a mapping-change retry')
+            check(bool(job.get('loopbackRetryAfter'))==(mode!='route-wake-mapped'),
+                  'a confirmed loopback failure is not a missing-route receipt')
+            report={'case':mode,'ok':all(c['ok'] for c in checks),'checks':checks,'videoRoutes':video_routes}
+            reports.append(report)
+            print(json.dumps(report),flush=True)
+            continue
+        if mode in route_cases:
+            expected=['video.st.dl.eccdnx.com']
+            if mode!='route-local':expected.append('video.akamai.steamstatic.com')
+            if mode in ('route-truncated-alternate','route-reconnect-alternate'):expected.append('video.fastly.steamstatic.com')
+            if mode=='route-reconnect-alternate':expected.append('video.fastly.steamstatic.com')
+            if mode in overlap_cases:
+                local='video.st.dl.eccdnx.com';direct='video.akamai.steamstatic.com'
+                expected_parts=[[local,'preview.m3u8'],[local,'init.mp4']]
+                for i in range(7):
+                    if i==3 and mode=='route-hls-overlap-interrupted':
+                        expected_parts.extend([[local,'part-3.m4s'],[local,'part-4.m4s']])
+                    if i>=3 and mode=='route-hls-overlap-interrupted':
+                        expected_parts.append([direct,f'part-{i}.m4s'])
+                        continue
+                    if i==4 and mode=='route-hls-overlap-fallback':expected_parts.append([local,'part-4.m4s'])
+                    expected_parts.append([local if i<4 or mode in ('route-hls-overlap','route-hls-last','route-hls-unconfirmed-peer') else direct,f'part-{i}.m4s'])
+                check(route_observations==expected_parts,'only a failed segment can be reissued, preserving route order')
+                check(all(end is not None for _,end in segment_intervals),'all segment responses settled')
+                events=sorted((t,d) for start,end in segment_intervals for t,d in [(start,1),(end,-1)] if t is not None)
+                peak=live=0
+                for _,delta in events:
+                    live+=delta;peak=max(peak,live)
+                stats=routes['videoLocal']
+                if mode=='route-hls-unconfirmed-peer':
+                    check(peak==1 and live==0 and 'aheadSent' not in stats,'unconfirmed peer stays serial')
+                else:
+                    check(peak==2 and live==0,'two concurrent responses at most, with real overlap')
+                    if mode=='route-hls-last':
+                        check(value['state']['parallelSlots']==2 and value['jobs']['steam-730']['state']=='done',
+                              'last video still belongs to a two-slot batch')
+                    check(stats.get('aheadSent')==(5 if mode in ('route-hls-overlap','route-hls-last') else 3) and
+                          stats['aheadReceived']==stats['aheadSent']-(mode=='route-hls-overlap-interrupted'),
+                          'only one outstanding GET, none after public fallback')
+            elif mode in mp4_hold_cases:
+                expected=['video.st.dl.eccdnx.com','video.akamai.steamstatic.com']
+                if mode!='route-mp4-keep-limit':expected.append('video.fastly.steamstatic.com')
+                check(video_routes==[[host,'fixture=route'] for host in expected],
+                      'one attempt per route, with no restart or hop after 429')
+                if mode=='route-mp4-switch-fast':
+                    check(value['elapsedMs']<16000,'fast alternate beats the original slow link')
+            elif mode in mp4_slow_cases:
+                first=['video.st.dl.eccdnx.com','video.akamai.steamstatic.com','video.fastly.steamstatic.com']
+                second=[] if mode=='route-mp4-near-end' else first[:1]
+                if mode=='route-mp4-late-302':first=first[1:]
+                if mode=='route-mp4-removed-302':second=[]
+                check(video_routes==[[host,'fixture=route'] for host in first+second],
+                      'one bounded second pass for slow MP4, no restart near completion')
+                if mode in ('route-mp4-slow-final','route-mp4-late-302'):
+                    check(8000<=value['elapsedMs']<16000,'recover before the slow final route could finish')
+                elif mode!='route-mp4-near-end':
+                    check(value['elapsedMs']<25000,'failed 302 probe preserves the live response without restarting')
+            elif mode in return_cases:
+                local='video.st.dl.eccdnx.com';direct='video.akamai.steamstatic.com';alternate='video.fastly.steamstatic.com'
+                expected_parts=[[local,name] for name in ('preview.m3u8','init.mp4','part-0.m4s','part-1.m4s')]
+                if mode=='route-hls-direct-unavailable':
+                    check(routes.get('videoNative',{}).get('requests')==1 and routes.get('videoAlternate',{}).get('requests')==2,
+                          'only one direct pass and one bounded reconnect')
+                else:
+                    expected_parts+=[[local,'part-2.m4s'],[direct,'part-2.m4s']]
+                    if mode.endswith('-503'):expected_parts+=[[alternate,'part-2.m4s']]*2
+                if not mode.endswith('-429'):
+                    expected_parts+=[[local,f'part-{index}.m4s'] for index in range(2,7)]
+                check(route_observations==expected_parts,'restore a confirmed local route without restarting completed segments or bypassing limits')
+            elif mode in ('route-hls','route-hls-slow'):
+                local='video.st.dl.eccdnx.com';direct='video.akamai.steamstatic.com'
+                check(route_observations==[[local,'preview.m3u8'],[local,'init.mp4'],[local,'part-a.m4s'],
+                                           [direct,'part-a.m4s'],[direct,'part-b.m4s']],
+                      'only the failed segment is retried and subsequent segments stay on the working route')
+                if mode=='route-hls-slow':
+                    check(8000<=value['elapsedMs']<20000,'slow large response switches after the new observation floor and before the old 20-second floor')
+            elif mode=='route-hls-slow-sequence':
+                local='video.st.dl.eccdnx.com';direct='video.akamai.steamstatic.com'
+                check(route_observations==[[local,'preview.m3u8'],[local,'init.mp4']]+
+                      [[local if index<2 else direct,f'part-{index}.m4s'] for index in range(7)],
+                      'multiple slow responses switch the next segment without refetching completed fragments')
+            elif mode=='route-hls-slow-final':
+                local='video.st.dl.eccdnx.com';direct='video.akamai.steamstatic.com';alternate='video.fastly.steamstatic.com'
+                check(route_observations==[[local,'preview.m3u8'],[local,'init.mp4'],[local,'part-0.m4s'],[direct,'part-0.m4s']]+
+                      [[alternate if index<2 else local,f'part-{index}.m4s'] for index in range(7)],
+                      'slow final CDN rechecks the recovered 302 route once and keeps completed fragments')
+            elif mode=='route-hls-slow-both-passes':
+                local='video.st.dl.eccdnx.com';direct='video.akamai.steamstatic.com';alternate='video.fastly.steamstatic.com'
+                expected_parts=[]
+                for index in range(10):
+                    name=f'part-{index}.m4s'
+                    if index in (0,2):
+                        expected_parts.extend([[local,name],[direct,name]])
+                    expected_parts.append([alternate,name])
+                check(route_observations==[[local,'preview.m3u8'],[local,'init.mp4']]+expected_parts,
+                      'when both passes are slow, completed segments stay on disk and the route order is not restarted again')
+            elif mode in playlist_cases:
+                dual=not mode.endswith('-single')
+                segment=mode.endswith('-segment')
+                alias='video.st.dl.eccdnx.com'
+                working='video.akamai.steamstatic.com' if dual else alias
+                expected_parts=([[alias,'preview.m3u8']] if dual else [])+[
+                    [working,name] for name in ('preview.m3u8','init.mp4','part-a.m4s','part-b.m4s')]
+                if segment:
+                    expected_parts=[[alias,'preview.m3u8'],[alias,'init.mp4'],[alias,'part-a.m4s'],
+                                    [working,'part-a.m4s'],[working,'part-b.m4s']]
+                check(route_observations==expected_parts and set(routes)-{'storeNative','artNative'}=={'videoLocal'},
+                      'keep the request on 302 and switch only when a second mapping exists')
+                limits=['1800']*3+['15000']*2 if segment else (['1800'] if dual else [])+['15000']*4
+                check(response_limits==limits,'short header deadline only on the first of two local HLS routes')
+                check((value['elapsedMs']<7900 and routes['videoLocal'].get('lastWin32')==12002)
+                      if dual else value['elapsedMs']>=8000,
+                      'actual WinHTTP header stall fails over early or waits on sole local mapping')
+                old=stored['jobs']['steam-730']
+                confirmed=mode!='route-hls-playlist-unknown'
+                check(stored.get('manualTargets')==['steam-570'] and stored['manualUntil']==0 and
+                      not any('/730/' in path for path in requests),'original manual scope is retired without widening')
+                if confirmed:
+                    check(old['state']=='pending' and old['attempts']==2 and old.get('loopbackRetryAfter')==0 and
+                          value['state']['nextDueAt']==0,'successful local download wakes the stopped game')
+                else:
+                    check(old['state']=='unavailable' and old['attempts']==3 and old.get('loopbackRetryAfter',0)>0 and
+                          value['state']['nextDueAt']==-1,'unconfirmed replay cannot wake a stopped game')
+                check(routes['videoLocal'].get('recoveredAliasTimeouts',0)==int(dual and confirmed),
+                      'only the matching local response accounts for the missing header, exactly once')
+            elif mode=='route-hls-invalid-manifest':
+                local='video.st.dl.eccdnx.com';direct='video.akamai.steamstatic.com';alternate='video.fastly.steamstatic.com'
+                check(route_observations==[[local,'preview.m3u8'],[direct,'preview.m3u8'],[alternate,'preview.m3u8'],
+                                           [alternate,'init.mp4'],[alternate,'part-a.m4s'],[alternate,'part-b.m4s']],
+                      'HTTP 200 with an error page or incomplete HLS switches route before fetching any segments')
+            else:
+                check(video_routes==[[host,'fixture=route'] for host in expected],'route order and exact URL query')
+            if mode=='route-local-original':
+                check(loopback_transfers==expected,'truncated dedicated 302 alias falls back to the mapped original before public DNS')
+            entry=value['entry'];job=value['jobs']['steam-570'];asset=entry.get('assets',{}).get('dynamic',{})
+            file=args.out/mode/'artwork/video'/(asset.get('id','missing')+'.'+asset.get('extension','missing'))
+            if mode=='route-hls-direct-429':
+                check(job.get('lastError')=='media-http-429' and not entry.get('dynamicReady'),'rate limit stays with the queue')
+            else:
+                check(value['workerCode']==0 and job.get('state')=='done' and not job.get('lastError'),'one worker completes the original job')
+                expected_body=b''.join(hls_bytes.values()) if mode in hls_route_cases else body
+                check(file.is_file() and file.read_bytes()==expected_body,'only exact complete video bytes are published')
+            report={'case':mode,'ok':all(c['ok'] for c in checks),'checks':checks,'requests':requests,'elapsedMs':value['elapsedMs'],'videoRoutes':route_observations if mode in hls_route_cases else video_routes}
+            if mode in playlist_cases:
+                report['arrivalMs']=[round((stamp-header_starts[0])*1000) for stamp in header_starts]
+                report['headerTimeoutMs']=response_limits
+            reports.append(report)
+            print(json.dumps(report),flush=True)
+            if not report['ok']:break
+            continue
+        if mode in artwork_cases:
+            expected=[['shared.st.dl.eccdnx.com','fixture=artwork','1']]
+            if mode=='artwork-route-truncated':
+                expected.append(['shared.akamai.steamstatic.com','fixture=artwork','1'])
+            check(artwork_requests==expected,'dedicated 302 artwork alias wins, with canonical loopback recovery on truncation')
+            entry=value['entry'];job=value['jobs']['steam-570'];asset=entry.get('assets',{}).get('static',{})
+            file=args.out/mode/'artwork/video'/(asset.get('id','missing')+'.'+asset.get('extension','missing'))
+            check(file.is_file() and file.read_bytes()==artwork_body,'only the complete poster is published')
+            check(entry.get('staticReady') and entry.get('dynamicReady') and job.get('state')=='done','both slots finish in the same job')
+            report={'case':mode,'ok':all(c['ok'] for c in checks),'checks':checks,'artworkRequests':artwork_requests}
+            reports.append(report)
+            print(json.dumps(report),flush=True)
+            if not report['ok']:break
+            continue
         if mode in poster_cases:
             entry=value['entry'];job=value['jobs']['steam-570'];missing=mode=='poster-both-empty'
             check(value['workerCode']==0,'poster metadata fallback stays in the original Worker')

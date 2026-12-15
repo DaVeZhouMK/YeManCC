@@ -1,7 +1,14 @@
 // New HUD-only demand over exact production MirrorClient. All IO/owners inert.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-const root=process.cwd(),req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),out=path.resolve(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/product-output-20261010');
-const b=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './decky-plugin/src/mirrorClient.ts';export * from './src/bridge/deckyMirrorRelay.ts'`},bundle:true,platform:'node',format:'esm',write:false});const file=path.join(out,'hud-client-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);const {MirrorClient,ReadOnlyMirrorRelay}=await import('file:///'+file.replaceAll('\\','/')+'?'+Date.now());
+import {importMonitorBundle,monitorMemoryTemp,monitorReportJson,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+monitorMemoryTemp();
+const root=process.cwd();
+const {build}=createRequire(path.join(root,'package.json'))('esbuild');
+const bundle=await build({
+  stdin:{resolveDir:root,loader:'ts',contents:`export * from './decky-plugin/src/mirrorClient.ts';export * from './src/bridge/deckyMirrorRelay.ts'`},
+  bundle:true,platform:'node',format:'esm',write:false,
+});
+const {MirrorClient,ReadOnlyMirrorRelay}=await importMonitorBundle(bundle,'monitor-hud-client');
 const cases=[],check=async(name,fn)=>{await fn();cases.push(name)},runId='b'.repeat(32);
 function fixture(protocol=1){const timers=new Map(),sockets=[];let next=0;const boot={endpoint:'ws://127.0.0.1:23456/mirror',token:'TEST-ONLY',runId,hudProtocol:protocol};class Socket{listeners=new Map();sent=[];closed=false;addEventListener(e,f){this.listeners.set(e,f)}send(s){this.sent.push(JSON.parse(s))}close(){this.closed=true;this.listeners.get('close')?.()}emit(e,value){this.listeners.get(e)?.({data:typeof value==='string'?value:JSON.stringify(value)})}}const client=new MirrorClient({bootstrap:()=>boot,socket:()=>{const s=new Socket;sockets.push(s);return s},schedule:(fn,ms)=>{timers.set(++next,{fn,ms});return next},cancel:id=>timers.delete(id),clientId:'client-fixture'});const snapshot={runId,generation:1,revision:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'balanced',choices:[]}};return {client,boot,timers,sockets,snapshot,open(){sockets.at(-1).emit('open')},snap(){sockets.at(-1).emit('message',{type:'snapshot',runId,snapshot})}};}
 await check('HUD-only authenticated connection does not request sidebar snapshot or start idle timers',()=>{const f=fixture();f.client.setPassiveVisible(true);f.open();assert.equal(f.sockets[0].sent.length,0);assert.equal(f.client.snapshot().connected,true);assert.equal(f.client.snapshot().snapshot,null);assert.equal(f.timers.size,0);f.client.dispose()});
@@ -15,4 +22,12 @@ await check('Passive consumer stop keeps visible console connected; last consume
 await check('New host protocol on the same credential triggers one bounded reconnect, not duplicate sockets',()=>{const f=fixture();f.client.setPassiveVisible(true);f.open();f.boot.hudProtocol=0;f.client.bootstrapChanged();assert(f.sockets[0].closed);assert.equal(f.sockets.length,2);f.client.dispose()});
 await check('Foreign run frame disconnects rather than retargeting a game HUD',()=>{const f=fixture();f.client.setPassiveVisible(true);f.open();f.sockets[0].emit('message',{type:'hud',runId:'x'.repeat(32)});assert(!f.client.snapshot().connected);assert(f.sockets[0].closed);f.client.dispose()});
 await check('Pause command prevents further hidden business-source reads after previous QAM usage',async()=>{let reads=0;const peer={connection:'1',runId,connected:true},relay=new ReadOnlyMirrorRelay({read:async()=>{reads++;return {generation:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'balanced',choices:[]}}},observe:()=>()=>{},reply:async()=>true});relay.connected(peer);await relay.request({...peer,request:{command:'snapshot',runId}});assert.equal(reads,1);await relay.request({...peer,request:{command:'snapshot',runId,subscribe:false}});for(let i=0;i<20;i++)relay.invalidate();await new Promise(r=>setTimeout(r,0));assert.equal(reads,1);await relay.request({...peer,request:{command:'snapshot',runId}});assert.equal(reads,2);relay.dispose()});
-const report={passed:cases.length,cases,scope:'Actual production client/relay with inert sockets, business owners and clock; no CPU benchmark, hardware, Steam or native windows.'};fs.writeFileSync(path.join(out,'HUD-CLIENT-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+const report={passed:cases.length,cases,scope:'Actual production client/relay with inert sockets, business owners and clock; no CPU benchmark, hardware, Steam or native windows.'};
+const requestedOutput=process.env.YMCC_HUD_CLIENT_OUT;
+const receipt=monitorReportJson(report);
+if(requestedOutput){
+  withHwinfoFixtureOutput(requestedOutput,'hud-client',out=>{
+    fs.writeFileSync(path.join(out,'HUD-CLIENT-SELFTEST.json'),receipt,{flag:'wx'});
+  });
+}
+console.log(receipt);

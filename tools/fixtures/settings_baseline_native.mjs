@@ -5,10 +5,11 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createSettingsFixture} from './settings_baseline.mjs';
 import {prepareLockedSettings} from '../boot_modes_fixture/lockedSettings.mjs';
+import {fixtureOutputDirectory} from '../boot_modes_fixture/harness.mjs';
 
 const hash=raw=>createHash('sha256').update(raw).digest('hex');
 export function prepareBaselineNative(root,out){
- const directory=path.resolve(out);fs.mkdirSync(directory);const fixtures=[];
+ const directory=fixtureOutputDirectory(out);fs.mkdirSync(directory);const fixtures=[];
  const write=(name,value)=>fs.writeFileSync(path.join(directory,name),JSON.stringify(value,null,2)+'\n',{flag:'wx'});
  const native=prepareLockedSettings(path.join(directory,'native'),{root,storageRoot:directory});
  let closed=false,closing;

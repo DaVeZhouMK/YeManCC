@@ -14,17 +14,36 @@ function admitManualSources(root,io){
  assert(!handler.includes('setEnabled(true)')&&!handler.includes('startOwned')&&!handler.includes('steam.uiMode'));
  const ready=block(main,'static bool deckySidebarResumeAfterIntent(','shared committed Ready');
  const delivery=extractDeckyReady(main);
+ const scopedReady=delivery.publicReady&&delivery.delivery.includes('const auto previous=delivered;');
  if(delivery.publicReady){
   need(ready,['g_exitRequested.load()','g_aiFanMockSession.isolated','g_deckySidebarRuntime.exitFenced()','!g_deckySidebarRuntime.snapshot().enabled'],'shared Ready refusal');
-  ordered(ready,['snapshot().enabled','if(!sharedPowerLifecycleCurrent(power))return false;','delivered.compare_exchange_weak'],'public power proof before generation admission');
+  if(scopedReady){
+   ordered(delivery.delivery,['if(!sharedPowerLifecycleCurrent(power))return false;','const auto previous=delivered;',
+    'power.generation<previous.generation||power.suspendSerial<previous.suspendSerial',
+    'sameScope&&power.observedNotificationSequence<previous.sequence',
+    'delivered={power.generation,power.suspendSerial,power.observedNotificationSequence}',
+    'delivered=previous;return false;','if(power.generation!=previous.generation){',
+    'return deckySidebarResumeAfterIntent(power,"public-ready")||deferUnaccepted();',
+    'if(sameScope)return g_steamModeObserver.refreshQueuedDeckyResume(session,power)||deferUnaccepted();',
+    'requestDeckyResumeRefresh(session,power,&reusedEpoch)'],'public Ready generation owner');
+   ordered(ready,['snapshot().enabled','if(!sharedPowerLifecycleCurrent(power))return false;',
+    'requestPreparationRefresh(generation,&power)','requestBindingRefresh(generation,&power)',
+    'requestLaunchAdmissionRefresh(false,nullptr,&power)','requestDeckyResumeRefresh(session,power,&reusedEpoch)',
+    '(!mode||!reusedEpoch.empty())&&g_deckySidebarRuntime.requestConnectionCheck(false,&power)',
+    '"wake-connection-check"','{"connectionRequested",check}','{"suspendSerial",power.suspendSerial}',
+    '{"sharedReadAccepted",mode}','{"sharedReadReused",!reusedEpoch.empty()}',
+    'return sharedPowerLifecycleCurrent(power);'],'scoped Ready consumer');
+  }else ordered(ready,['snapshot().enabled','if(!sharedPowerLifecycleCurrent(power))return false;','delivered.compare_exchange_weak'],'public power proof before generation admission');
  }else{
  const firstReturn=ready.indexOf('return false;');assert(firstReturn>=0,'shared Ready refusal missing');
  const leading=ready.slice(0,firstReturn).replace(/\s+/g,'');assert(leading.startsWith('if(')&&leading.endsWith(')'),'shared Ready leading refusal');
  const guards=leading.slice(3,-1).split('||');for(const guard of ['!generation','generation!=currentPowerGeneration()','g_exitRequested.load()','g_aiFanMockSession.isolated','g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready','!g_deckySidebarRuntime.snapshot().enabled'])assert(guards.includes(guard),'shared Ready refusal: '+guard);
  }
+ if(!scopedReady){
  need(ready,['generation<=prior'],'Ready generation duplicate refusal');
  const delivered=uniqueAnchor(ready,'delivered.compare_exchange_weak','Ready once per generation');
  for(const call of ['requestPreparationRefresh(generation)','requestBindingRefresh(generation)','requestLaunchAdmissionRefresh()','requestConnectionCheck()','g_steamModeObserver.requestRefresh(session)','"wake-connection-check"'])assert(uniqueAnchor(ready,call,'Ready recovery')>delivered,'Ready demand preceded generation admission');
+ }
  const begin=uniqueAnchor(main,'case WM_POWER_RESUME_COMMIT:','committed wake'),end=uniqueAnchor(main,'case WM_POWER_INPUT_RECOVER:','input wake');assert(end>begin);
  const wake=main.slice(begin,end),readyGate=uniqueAnchor(wake,'if (g_powerLifecycle.load(std::memory_order_acquire) == PowerLifecycle::Ready)','committed Ready gate');
  const readyFanout=cppBlock(wake,wake.indexOf('{',readyGate),'committed Ready branch').body;
@@ -36,7 +55,7 @@ function admitManualSources(root,io){
  }else need(readyFanout,['dispatch(3,"decky",[&]{deckySidebarResumeAfterIntent(generation,"committed-ready");})'],'wake shared consumer');
  for(const signature of ['bool requestLaunchAdmissionRefresh(','bool requestConnectionCheck(','bool requestPreparationRefresh(','bool requestBindingRefresh('])need(block(runtime,signature,signature),['pendingSafetyStop_.active(intent_)','stopping_','!state_.enabled'],'Runtime current owner');
  for(const [signature,counter] of [['bool requestPreparationRefresh(','lastPreparationGeneration_'],['bool requestBindingRefresh(','lastBindingGeneration_']])need(block(runtime,signature,signature),['!generation','generation<='+counter], 'Runtime generation fence');
- assert(ready.indexOf('requestBindingRefresh(generation)')<ready.indexOf('requestConnectionCheck()'),'binding invalidation must precede new connection observation');
+ if(!scopedReady)assert(ready.indexOf('requestBindingRefresh(generation)')<ready.indexOf('requestConnectionCheck()'),'binding invalidation must precede new connection observation');
  const automatic=block(main,'static void deckySidebarObserveAutomaticRepair(','automatic observation');
  need(automatic,['PowerLifecycle::Ready','deckySidebarServiceManagedLifecycle()'],'automatic Ready service');
  assert(automatic.indexOf('PowerLifecycle::Ready')<automatic.indexOf('deckySidebarServiceManagedLifecycle()'));
@@ -46,11 +65,13 @@ function admitManualSources(root,io){
  const step=block(initialize,'config.connectionStepReserved=[]','Runtime page-action callback');
  ordered(step,['if(!operation)return json','ymcc::steamcommand::Use operationUse(operation->ticket())','deckySidebarRepairDependencies(beforeEffect?','return beforeEffect();','session=deps.session()','deps.reserveOperation=[operation]','operation->ticket().target({target.pid,target.created,target.root})','operation->ticket().held()','mode=deps.mode(session)','state=deps.runtime()','g_deckyConnectionRepair.request(args,deps,reopen?ymcc::deckyrepair::Origin::ReopenBigPicture:ymcc::deckyrepair::Origin::FinalCleanup)','return result;'],'same reserved UI action owner');
  const selection=block(runtime,'const auto action=connectionFallback.observe(healthNow,health,[&](auto requested)','Runtime action selection');
- ordered(selection,['if(!launchAllowed(intent))return false;','refusedCommand=requested;','commandOperation=config_.reserveConnectionStep(requested);','if(commandOperation)refusedCommand=Action::none;','return bool(commandOperation);'],'current Runtime reservation');
+ const veto=scopedReady?'!launchAllowed(intent)||!healthPowerCurrent(healthPower)':'!launchAllowed(intent)';
+ const allowed=scopedReady?'ownedBindingCleanupError_.load()==ERROR_SUCCESS&&launchAllowed(intent)&&healthPowerCurrent(healthPower)':'ownedBindingCleanupError_.load()==ERROR_SUCCESS&&launchAllowed(intent)';
+ ordered(selection,[`if(${veto})return false;`,'refusedCommand=requested;','commandOperation=config_.reserveConnectionStep(requested);','if(commandOperation)refusedCommand=Action::none;','return bool(commandOperation);'],'current Runtime reservation');
  const action=block(runtime,'if((action==Action::rebuild||action==Action::reopen)&&(config_.connectionStep||config_.connectionStepReserved))','Runtime UI action branch');
- ordered(action,['const bool defer=config_.connectionStepReserved&&!process&&retainedFrontend&&context&&','const auto retire=[&]{teardownEntered=true;closeOwned(cause);};','if(!defer)retire();','if(ownedBindingCleanupError_.load()==ERROR_SUCCESS&&launchAllowed(intent))'],'owned service retirement and admission');
- const admitted=block(action,'if(ownedBindingCleanupError_.load()==ERROR_SUCCESS&&launchAllowed(intent))','admitted Runtime action');
- ordered(admitted,['const std::function<bool()> beforeEffect=defer?','if(!launchAllowed(intent)||teardownEntered)return false;','retire();return ownedBindingCleanupError_.load()==ERROR_SUCCESS&&launchAllowed(intent);','config_.connectionStepReserved(action,commandOperation,beforeEffect):config_.connectionStep(action)'],'Runtime action before effect');
+ ordered(action,['const bool defer=config_.connectionStepReserved&&!process&&retainedFrontend&&context&&','const auto retire=[&]{teardownEntered=true;closeOwned(cause);};','if(!defer)retire();',`if(${allowed})`],'owned service retirement and admission');
+ const admitted=block(action,`if(${allowed})`,'admitted Runtime action');
+ ordered(admitted,['const std::function<bool()> beforeEffect=defer?',`if(${veto}||teardownEntered)return false;`,`retire();return ${allowed};`,'config_.connectionStepReserved(action,commandOperation,beforeEffect):config_.connectionStep(action)'],'Runtime action before effect');
  const receipt=admitted.replace(/\s+/g,'');
  ordered(receipt,[
   'constboolnoEffect=receipt.contains("ok")&&receipt["ok"]==false&&receipt.contains("mutated")&&receipt["mutated"]==false&&(!receipt.contains("uncertain")||receipt["uncertain"]==false);',
@@ -109,7 +130,7 @@ export async function manualRepairTests(root,out,{upgradeActionsFile=process.env
   const window={DeckyPluginLoader:loader,__YMCC_DECKY_FRONTEND__:{active:!options.inactive,buildId:options.build??old},deckyHasLoaded:true};window.top=options.frame?{}:window;
   if(options.emptyFrontend){window.__YMCC_DECKY_FRONTEND__=undefined;loader.plugins=[];request.expectedFrontendBuild=null;window.__YMCC_DECKY_MIRROR__={frontendBuildId:fresh,runId:'d'.repeat(32),token:'e'.repeat(64),endpoint:'ws://127.0.0.1:12345/mirror'};if(options.noBridge)delete window.__YMCC_DECKY_MIRROR__;if(options.wrongBridge)window.__YMCC_DECKY_MIRROR__.frontendBuildId=old;if(options.bridgeBuild)window.__YMCC_DECKY_MIRROR__.frontendBuildId=options.bridgeBuild;}
   let actualAccount=options.account??9;const differentAccount=actualAccount===9?10:9;window.__YMCC_DECKY_ACCOUNT_WATCH__={read:account=>account===actualAccount};
-  if(options.cleanup){request.expectedAccount=options.request?.expectedAccount??9;delete request.userInitiated;request.operation='decky.cleanupConnection';request.cleanupAuthorized=options.request?.cleanupAuthorized??true;request.expectedModeEpoch=options.epoch??options.request?.expectedModeEpoch??'current-document:1';window.__ymccSteamUiModeWatch={id:'current-document',entries:1,mode:'bigpicture',...options.modeWitness};}
+  if(options.cleanup){request.expectedAccount=options.request?.expectedAccount??9;delete request.userInitiated;request.operation='decky.cleanupConnection';request.cleanupAuthorized=options.request?.cleanupAuthorized??true;request.expectedModeEpoch=options.epoch??options.request?.expectedModeEpoch??'current-document:1';window.__ymccSteamUiModeWatch={id:'current-document',entries:1,mode:'bigpicture',lastRaw:4,...options.modeWitness};}
   if(options.automatic){request.operation='decky.recoverConnection';delete request.userInitiated;request.automatic=options.noAutomatic?false:true;}if(options.noPlugin)loader.plugins=[];if(options.pending)window.__ymccDeckyManualRepair=true;
    if(options.registry)loader.plugins=options.registry(loader.plugins);
    let refreshes=0,modeReads=0,restartAttempts=0,timerErrors=0;const timers=[];const SteamClient={UI:{GetUIMode:async()=>{modeReads++;if(options.accountModeRace)actualAccount=differentAccount;if(options.race)window.__YMCC_DECKY_FRONTEND__={active:true,buildId:fresh};if(options.registryModeRace)loader.plugins=options.registryModeRace(loader.plugins);return options.desktop?7:4}},Browser:{RestartJSContext(){restartAttempts++;refreshes++;if(options.restartThrows)throw Error("fixture-restart-result-uncertain");}}};
@@ -144,6 +165,9 @@ export async function manualRepairTests(root,out,{upgradeActionsFile=process.env
    for(const [kind,script]of Object.entries({source,embedded}))for(const [label,options,want]of [
     ['manual healthy',{},'restart'],
     ['cleanup healthy',{cleanup:true},'restart'],
+    ['cleanup retained unknown mode',{cleanup:true,modeWitness:{lastRaw:99}},'refuse'],
+    ['cleanup missing raw mode',{cleanup:true,modeWitness:{lastRaw:undefined}},'refuse'],
+    ['cleanup tenfoot mode',{cleanup:true,modeWitness:{lastRaw:1}},'restart'],
     ['cleanup owned empty',{cleanup:true,emptyFrontend:true},'restart'],
     ['manual leading null',{registry:front},'refuse'],
     ['cleanup trailing null',{cleanup:true,registry:back},'refuse'],
@@ -248,4 +272,20 @@ export async function manualRepairTests(root,out,{upgradeActionsFile=process.env
  if(!caseFilter)cases.push('Actual native handler uses shared orchestrator with resource/port/consent checks and no retry','Actual Vue consumer requests repair only from explicit click with current identity');
  io.writeFileSync(path.join(out,'manual-repair.json'),JSON.stringify({passed:true,caseFilter:caseFilter??null,emptyBridgeSerializedReference:emptyBridgeActionsFile?{path:emptyBridgeActionsFile,sha256:hash(emptyBridgeActionsFile),producerExecutedThisRun:false}:null,cases:cases.length,results:cases,scope:'Production full/embedded script in VM only; native orchestrator and actual Vue execution are separate. Prior serialized native actions are references, not current native execution.',realSteamActions:0,settingsWrites:0,nativeExecutedThisRun:false,serializedNativeActionsReference:upgradeFile?{path:upgradeFile,sha256:nativeActionSha,producerExecutedThisRun:false}:null},null,2));return cases.length;
 }
-if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]);fs.mkdirSync(out,{recursive:true});console.log('PASS manual repair cases='+await manualRepairTests(root,out));}
+if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]);
+ fs.mkdirSync(out,{recursive:true});
+ const wake=process.argv.includes('--wake-delivery');
+ console.log('PASS manual repair cases='+await manualRepairTests(root,out,wake?
+  {caseFilter:null,upgradeActionsFile:null,emptyBridgeActionsFile:null}:{}));
+ if(wake){
+  const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
+  const ready=extractDeckyReady(main);
+  const post=uniqueAnchor(main,'static bool deckySidebarPost(','Decky event queue');
+  const block=cppBlock(main,main.indexOf('{',post),'Decky event queue');
+  fs.writeFileSync(path.join(out,'post_event.inc'),main.slice(post,block.end)+'\n',{flag:'wx'});
+  assert(ready.publicReady);
+  fs.writeFileSync(path.join(out,'first_ready.inc'),ready.code+'\n',{flag:'wx'});
+  fs.writeFileSync(path.join(out,'public_ready.inc'),ready.delivery+'\n',{flag:'wx'});
+ }
+}

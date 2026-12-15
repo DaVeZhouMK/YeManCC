@@ -32,6 +32,14 @@ withDesktopMouseFixtureOutput(root,process.argv[2],'mouse-ordinary-window-',out=
   assert.ok(show.indexOf(confirm)>show.indexOf('ShowWindow(hwnd, showCmd);') && show.includes('ShowWindow(hwnd, showCmd);'),
     'Confirmation must run after showing the actual window');
   assert.match(body('bringToFront'),/focusPrepareSummonSession\(&mouseSummonTicket, outsideSteamFse\)[\s\S]*?showWindowAnimated\([^;]*?committed, mouseSummonTicket\);/);
+  assert.match(show,/g_desktopMouseDeferredSummon\s*=\s*\{hwnd,mouseSummonTicket,mouseSuspend\}/,
+    'A deferred ordinary show must retain the original summon ticket and suspend serial');
+  assert.match(body('reconcileRuntimeWebViewReveal'),/showWindowAnimated\([^;]*?work->mouseSummon.ticket, work->mouseSummon.suspend\);/);
+  assert.match(body('finalizeWebViewRenderReady'),/showWindowAnimated\([^;]*?mouseSummon.ticket, mouseSummon.suspend\);/);
+  assert.match(body('hideWindowAnimated'),/g_desktopMouseDeferredSummon = \{\};/);
+  const defer = show.match(/        if \(mouseSummonTicket && mouseSummonTicket == g_desktopMouseSummonTicket\)\n            g_desktopMouseDeferredSummon = \{hwnd,mouseSummonTicket,mouseSuspend\};/)?.[0];
+  assert.ok(defer,'A stale deferred show cannot overwrite a newer summon');
+  write('show-defer',defer);
   write('show-confirm',confirm);
 
   const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');

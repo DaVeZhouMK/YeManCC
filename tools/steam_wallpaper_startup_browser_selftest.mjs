@@ -49,9 +49,15 @@ const wakeScenario='win5-wake-no-dom-focus';
 if(onlyScenario&&!scenarios.includes(onlyScenario)&&onlyScenario!==wakeScenario)throw Error('Unknown wallpaper scenario: '+onlyScenario);
 const wakeFlags=selectedArgs.filter(arg=>arg==='--wake-variant'||arg.startsWith('--wake-variant='));
 const wakeVariant=wakeFlags[0]?.slice('--wake-variant='.length);
-if(wakeFlags.length&&(wakeFlags.length!==1||onlyScenario!==wakeScenario||!['slow-focus','late-blur','late-trusted-focus','late-menu-open','hidden-notice','hint-before-freeze','hint-before-freeze-host-off','hint-before-persisted-pagehide','parked-frozen-blur','parked-hidden-blur','trace-budget','context-reissued','composition-reissued','route-left','selection-replaced','fallback-receipt','fallback-range-stall','renewed-hint','isolated-context-timeout','context-timeout-older-probe','context-timeout-withdrawn','context-timeout-superseded','shortcut-empty'].includes(wakeVariant)))throw Error('WALLPAPER_WAKE_VARIANT_UNKNOWN_OR_OUT_OF_SCOPE');
+if(wakeFlags.length&&(wakeFlags.length!==1||onlyScenario!==wakeScenario||!['power-ready-first-frame','power-ready-held-play','slow-focus','late-blur','late-trusted-focus','late-menu-open','parked-menu-open','hidden-notice','hint-before-freeze','hint-before-freeze-host-off','hint-before-persisted-pagehide','parked-frozen-blur','parked-hidden-blur','trace-budget','context-reissued','composition-reissued','route-left','selection-replaced','fallback-receipt','fallback-range-stall','renewed-hint','isolated-context-timeout','context-timeout-reordered-probe','context-timeout-older-probe','context-timeout-withdrawn','context-timeout-superseded','shortcut-empty'].includes(wakeVariant)))throw Error('WALLPAPER_WAKE_VARIANT_UNKNOWN_OR_OUT_OF_SCOPE');
 if(wakeVariant==='fallback-range-stall'&&!selectedArgs.includes('--single-viewport'))throw Error('WALLPAPER_RANGE_STALL_VIEWPORT_SCOPE');
-const wakeFixture=onlyScenario===wakeScenario?fs.readFileSync(path.join(out,'wake-fixture.mp4')):null;
+const focusVideo=selectedArgs.includes('--focused-card-video');
+if(focusVideo&&(onlyScenario!=='normal-home-delayed-holder'||selectedArgs.filter(arg=>arg==='--focused-card-video').length!==1))
+ throw Error('WALLPAPER_FOCUSED_VIDEO_SCOPE');
+const saverVideo=selectedArgs.includes('--saver-video');
+if(saverVideo&&(onlyScenario!=='screensaver-keeps-main-focus'||selectedArgs.filter(arg=>arg==='--saver-video').length!==1))
+ throw Error('WALLPAPER_SAVER_VIDEO_SCOPE');
+const wakeFixture=onlyScenario===wakeScenario||focusVideo||saverVideo?fs.readFileSync(path.join(out,'wake-fixture.mp4')):null;
 fs.mkdirSync(out,{recursive:true});
 const {build}=createRequire(root+'/package.json')('esbuild');
 const testedSources=[];
@@ -223,7 +229,11 @@ try{
      let placementsDisposed=0;const dismount=bootstrapConsumers?WallpaperStartup.actualDismountFactory({client,...reconcile,bootstrapListener:bootstrapHandler,disposeMonitorHud:disposeHud,disposeWallpaper:dispose,disposeLoaderUpdate:()=>updater.close(),placement:{dispose(){placementsDisposed++;}}}):null;
     // The host announces readiness once per connection. A late Surface missed it.
     if(!['cold-connected-later','legacy-cold-no-ready','pending-ready-dedupe'].includes(scenario))socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:bootstrap.runId,enabled:true})});
-    if(scenario==='hidden-then-visible')Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});
+    if(scenario==='hidden-then-visible'){
+     Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});
+     const send=client.sendWallpaper;client.hiddenAttempts=0;
+     client.sendWallpaper=function(command,...args){if(command==='wallpaper.context')client.hiddenAttempts++;return send.call(this,command,...args);};
+    }
     const mount=(appId='730')=>{const props=homePage||appId===null?{}:{match:{params:{appid:appId}}};const route=patches.get(homePage?'/library/home':'/library/app/:appid')({children:React.createElement(Original,props)});reactRoot.render(route.children);};
     if(!globalCarrier&&!hudOnlyVariant)mount(detailScope?null:'730');window.startup={hudControl:{host,installHud,disposeHud,get diagnostic(){return host.__YMCC_STEAM_MONITOR_HUD__}},remountGlobals(){ReactDOM.flushSync(()=>globalRoot.render(null));renderedGlobals=[];ReactDOM.flushSync(renderGlobals);},client,scheduled,scheduleTrace,updater,socketHistory,dismount,stopReconcile,hudStatus(){return host.__YMCC_STEAM_MONITOR_HUD__?.inspect()??null},get bootstrapEvents(){return bootstrapEvents},get placementsDisposed(){return placementsDisposed},provideBinding(kind='normal'){window.__YMCC_DECKY_MIRROR__=kind==='off'?{...bootstrap,wallpaperProtocol:undefined,...(hudOnlyVariant?{hudProtocol:undefined}:{})}:kind==='invalid'?{...bootstrap,endpoint:'ws://example.com:18181/mirror'}:kind==='revoked'?{...bootstrap,revoked:true}:bootstrap;},get socket(){return socket},logs,timers,patches,resources,globalComponents,navigate(path){nativeWindow.m_locationPathname=path;for(const listener of historyListeners)listener({pathname:path},'PUSH')},mountNative(){reactRoot.render(React.createElement(Original))},changeNativeSelection(appId,replace){nativeAppId=appId;if(replace)nativeGeneration++;rerenderNative()},showNativeHolder(){nativeHolderReady=true;rerenderNative()},disposeGlobals(){if(bootstrapConsumers)window.removeEventListener('ymcc-decky-bootstrap',countBootstrap);if(bootstrapHandler)window.removeEventListener('ymcc-decky-bootstrap',bootstrapHandler);globalRoot.unmount();globalElement.remove()},get sockets(){return sockets},mount,dispose,unmount(){reactRoot.unmount();reactRoot=ReactDOM.createRoot(document.getElementById('root'))}};
     if(silentRouter)startup.publishRouteSilently=path=>{nativeWindow.m_locationPathname=path;nativeWindow.m_history=nativeHistory;};
@@ -317,10 +327,79 @@ try{
     await page.waitForFunction(selector=>document.querySelector(selector)?.naturalWidth>0,id,{timeout:3000});
     const restored=await sample();
     check(restored.focus&&restored.media===1&&restored.contexts.at(-1)?.appId==='730'&&restored.contexts.at(-1)?.visible===true&&restored.timers===0,'removing the screensaver restores the same selection without a focus event or polling');
+    await cover('ScreensaverPopup','#MainNavMenu-Rest');await settle();
+    await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+    const blurred=await sample();
+    check(blurred.focus&&blurred.media===0&&blurred.contexts.length===restored.contexts.length+1,'covered window blur withdraws only once');
+    await remove('ScreensaverPopup');await settle();
+    const returned=await sample();
+    check(returned.contexts.length===blurred.contexts.length+1&&returned.contexts.at(-1)?.visible===true,'saver dismissal observes silent document refocus and sends one visible context');
+    await page.waitForFunction(selector=>document.querySelector(selector)?.naturalWidth>0,id,{timeout:3000});
+    check((await sample()).timers===0,'silent refocus leaves no timer');
+    let videoProof;
+    if(saverVideo){
+     const offer=seq=>page.evaluate(seq=>{
+      const socket=startup.socket;
+      socket.holdReplies=true;
+      const last=socket.sent.filter(m=>m.command==='wallpaper.context').at(-1);
+      if(!last.visible||last.appId!=='730')throw Error('missing visible game selection');
+      socket.emit('message',{data:JSON.stringify({
+       type:'wallpaper',runId:'startup-proof',enabled:true,foreground:true,stateRevision:socket.stateRevision,
+       contextSeq:seq??last.contextSeq,appId:last.appId,entry:{assetId:'wake-fixture',revision:'1',bindingRevision:1,kind:'video',
+        url:'http://127.0.0.1:13140/asset/wake-fixture.mp4?token='+window.__YMCC_DECKY_MIRROR__.token}
+      })});
+      return last.contextSeq;
+     },seq);
+     const playing=async()=>{
+      const node=await page.waitForFunction(()=>{
+       const active=[...document.querySelectorAll('[data-ymcc-wallpaper-surface] video')].filter(v=>!v.paused);
+       const v=active[0];
+       return active.length===1&&v.videoWidth&&v.closest('[data-ymcc-wallpaper-ready]')&&getComputedStyle(v).visibility!=='hidden'&&v;
+      },null,{timeout:6000});
+      const frames=await node.evaluate(v=>new Promise((resolve,reject)=>{
+       const timer=setTimeout(()=>reject(Error('no advancing wallpaper frames')),4000);
+       const read=(_,f)=>{
+        if(!first)first=f;
+        if(f.presentedFrames>first.presentedFrames&&f.mediaTime>first.mediaTime){
+         clearTimeout(timer);resolve([first.mediaTime,f.mediaTime]);
+        }else v.requestVideoFrameCallback(read);
+       };
+       let first;v.requestVideoFrameCallback(read);
+      }));
+      return {node,frames};
+     };
+     const seq=await offer(),initial=await playing();
+     const rejectForeign=async(type,appId)=>{
+      await page.evaluate(({type,appId,seq})=>startup.socket.emit('message',{data:JSON.stringify({
+       type,appId,contextSeq:seq,runId:'startup-proof',enabled:false,foreground:false,
+       stateRevision:startup.socket.stateRevision+1,entry:null
+      })}),{type,appId,seq});
+      await settle();
+      check(await initial.node.evaluate(v=>v.isConnected&&!v.paused&&!!v.getAttribute('src')),
+       'foreign '+type+' cannot withdraw the playing selection: '+String(appId));
+     };
+     await rejectForeign('wallpaper-ready','945360');
+     await rejectForeign('wallpaper','945360');
+     await rejectForeign('wallpaper','');
+     await rejectForeign('wallpaper-ready',null);
+     await cover('ScreensaverBrowser','#MainNavMenu-Rest');await settle();
+     await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+     const released=v=>v.paused&&!v.getAttribute('src');
+     check(await initial.node.evaluate(released),'saver releases the previous video source');
+     const hidden=await sample();
+     await remove('ScreensaverBrowser');await settle();
+     check((await sample()).contexts.length===hidden.contexts.length+1,'video return requests one fresh context');
+     await offer(seq);await settle();
+     check(await page.evaluate(()=>![...document.querySelectorAll('[data-ymcc-wallpaper-surface] video')].some(v=>!v.paused||v.getAttribute('src'))),'stale pre-saver reply cannot reload media');
+     const next=await offer(),resumed=await playing();
+     check(next>seq&&await initial.node.evaluate(released),'fresh video frames leave the old player stopped');
+     videoProof={seq,next,initialFrames:initial.frames,resumedFrames:resumed.frames};
+     await initial.node.dispose();await resumed.node.dispose();
+    }
     const observerCount=await page.evaluate(()=>startup.resources().mutationObservers);
     await page.evaluate(()=>startup.dispose());await settle();
     check(await page.evaluate(before=>startup.resources().mutationObservers<before,observerCount),'plugin retirement releases its screensaver observer');
-    results.push({viewport,scenario,before,covered,restored});
+    results.push({viewport,scenario,before,covered,restored,blurred,returned,videoProof});
     await page.evaluate(()=>{startup.unmount();startup.disposeGlobals();startup.client.dispose()});await page.close();continue;
    }
    if(scenario==='screensaver-obscures-visible-main'){
@@ -657,6 +736,13 @@ try{
    if(scenario==='cold-connected-later'){await page.evaluate(()=>startup.socket.emit('open'));await page.waitForTimeout(80);check(await page.locator('[data-ymcc-wallpaper-surface]').count()===0,'versioned cold frames wait for current native ready');await page.evaluate(()=>{startup.socket.allowReady=true;startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:true})});});}
    if(scenario==='send-once-fails')await page.locator('button').focus();
    if(scenario==='hidden-then-visible'){
+    await page.waitForFunction(()=>startup.logs.some(line=>line.includes('"stage":"route-mounted"')),null,{timeout:3000});
+    const hiddenAttempts=await page.evaluate(()=>{
+     for(let i=0;i<32;i++)document.dispatchEvent(new Event('visibilitychange'));
+     return startup.client.hiddenAttempts;
+    });
+    check(hiddenAttempts===0,'withdrawn wallpaper skips duplicate hidden contexts, attempts='+hiddenAttempts);
+    check(await page.evaluate(()=>startup.logs.filter(line=>line.includes('"reason":"no-visible-demand"')).length===1),'initially hidden route records one local pause');
     check(await page.locator('[data-ymcc-wallpaper-surface]').count()===0,'hidden document does not paint');
     await page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});document.dispatchEvent(new Event('visibilitychange'))});
    }
@@ -694,6 +780,31 @@ try{
      check(current.listeners===baseline.listeners&&current.mutationObservers===baseline.mutationObservers&&current.intersectionObservers===baseline.intersectionObservers,'repeated route mount retains one listener/observer owner set');
     }
     if(documentRetirement){
+     const gap=await page.evaluate(()=>{
+      ReactDOM.flushSync(()=>startup.unmount());
+      const descriptor=Object.getOwnPropertyDescriptor(document,'hasFocus');
+      const start=startup.socket.sent.length,schedule=window.setTimeout,delays=[];
+      try{
+       window.setTimeout=function(fn,delay,...args){
+        if([250,500,1250].includes(delay))delays.push(delay);
+        return schedule.call(this,fn,delay,...args);
+       };
+       Object.defineProperty(document,'hasFocus',{configurable:true,value:()=>false});
+       window.dispatchEvent(new Event('blur'));
+       startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-foreground-hint',runId:'startup-proof',hintRevision:5399})});
+       return {start,delays};
+      }finally{
+       window.setTimeout=schedule;
+       if(descriptor)Object.defineProperty(document,'hasFocus',descriptor);else delete document.hasFocus;
+       ReactDOM.flushSync(()=>startup.mount('570'));
+      }
+     });
+     await page.waitForFunction(()=>document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
+     const restored=await page.evaluate(start=>startup.socket.sent.slice(start).filter(m=>m.command==='wallpaper.context'&&m.visible).map(m=>m.appId),gap.start);
+     check(JSON.stringify(restored)==='["570"]','mount after route gap requests only the current game');
+     check(!gap.delays.length,'detached route scheduled focus delays before remount: '+JSON.stringify(gap.delays));
+     await page.evaluate(()=>{ReactDOM.flushSync(()=>startup.unmount());ReactDOM.flushSync(()=>startup.mount());});
+     await page.waitForFunction(()=>document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
      await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})));
      await page.waitForFunction(()=>!document.querySelector('[data-ymcc-wallpaper-surface] img'),null,{timeout:3000});
      await page.evaluate(()=>{startup.unmount();startup.mount();});
@@ -768,6 +879,19 @@ try{
          const beforeHint=requests().length,logs=startup.logs.length;
          startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-foreground-hint',runId:'startup-proof',hintRevision:5400})});
          foregroundRecovery={timers,requests:requests().slice(beforeHint),receipts:startup.logs.slice(logs).filter(row=>row.includes('foreground-recovery-recheck')&&row.includes('"hintRevision":5400')).map(row=>JSON.parse(row.slice(row.indexOf('{')))),sockets:startup.sockets};
+         foregroundRecovery.timers=timers.slice();
+         const focused=Object.getOwnPropertyDescriptor(document,'hasFocus');
+         try{
+          Object.defineProperty(document,'hasFocus',{configurable:true,value:()=>false});
+          window.dispatchEvent(new Event('blur'));
+          const start=startup.logs.length,prior=timers.length;
+          startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-foreground-hint',runId:'startup-proof',hintRevision:5401})});
+          foregroundRecovery.backgroundTimers=timers.slice(prior);
+          foregroundRecovery.unfocused=startup.logs.slice(start).filter(row=>row.includes('foreground-recovery-recheck')&&row.includes('"hintRevision":5401')&&row.includes('document-unfocused')).length;
+         }finally{
+          if(focused)Object.defineProperty(document,'hasFocus',focused);else delete document.hasFocus;
+          window.dispatchEvent(new Event('focus'));
+         }
         }finally{view.setTimeout=schedule;}
        }
        const beforeRetirement=requests().length;
@@ -784,6 +908,8 @@ try{
       const recovery=routes[0]?.foregroundRecovery;
       check(recovery?.sockets===1&&JSON.stringify(recovery.requests)===JSON.stringify([{appId:'730',visible:true}])&&recovery.receipts.some(row=>row.veto===null),'current mounted document sends exactly one foreground recovery request');
       check(recovery.timers.length===0&&recovery.receipts.length===1,'A handled hint must not schedule focus settlement in a document with no mounted wallpaper');
+      check(recovery.unfocused===1&&recovery.backgroundTimers.length===0,'only the mounted document should settle focus when both documents are blurred');
+      check(recovery.receipts[0].hintDocuments===2&&recovery.receipts[0].hintMountedDocuments===1,'foreground trace separates live documents from mounted surfaces');
       check(routes.length===3&&routes.every(row=>row.mounted===8&&row.beforeReplace===(row.earlyUnmount?7:8)&&row.mountedObservers===0&&row.replaced&&row.hide.length===1&&row.hide[0].trusted&&!row.hide[0].persisted),'browser replaces three unfocused route documents with no selection observers, two before React cleanup');
       check(routes.every(row=>row.afterReplace===0&&row.afterReplaceObservers===0&&row.afterLateUnmount===0),'terminal pagehide retires route listeners and observations even before React unmount');
       check(routes.every(row=>row.mainFocused&&!row.backgroundFocused&&row.previousRequest?.appId==='730'&&row.previousRequest.visible===true&&row.mountRequests.length===0&&row.retirementRequests.length===0),'a background route cannot replace the visible main selection or send context at retirement');
@@ -912,6 +1038,203 @@ try{
       return{source,moved};
      });
      check(identityChanges.source.join(',')==='570'&&identityChanges.moved.join(',')==='730','source changes still reread selection; class replacement rebinds and selects once: '+JSON.stringify(identityChanges));
+     const reusedCard=await page.evaluate(async()=>{
+      const route=document.querySelector('[data-ymcc-wallpaper-route] .native-home-root');
+      const card=document.createElement('button');
+      card.dataset.appid='4455590';card.textContent='Gran Turismo 7';route.append(card);
+      const socket=startup.socket,contexts=()=>socket.sent.filter(m=>m.command==='wallpaper.context'&&m.visible);
+      const rendered=()=>!!document.querySelector('[data-ymcc-wallpaper-surface] img');
+      const settle=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+      try{
+       card.focus();await settle();
+       const original=contexts().at(-1),before=contexts().length,hadImage=rendered();
+       socket.holdReplies=true;
+       card.dataset.appid='2149811888';card.textContent='PokÃ©mon Pokopia PC';
+       await settle();
+       const sent=contexts().slice(before).map(m=>m.appId),cleared=!rendered();
+       socket.emit('message',{data:JSON.stringify({type:'wallpaper',runId:'startup-proof',enabled:true,stateRevision:1,
+        contextSeq:original.contextSeq,appId:original.appId,entry:{assetId:'fixture',revision:'1',bindingRevision:1,
+        kind:'image',url:'http://127.0.0.1:13140/asset/fixture.png?token='+window.__YMCC_DECKY_MIRROR__.token}})});
+       await settle();
+       return {original:original.appId,hadImage,focusHeld:document.activeElement===card,sent,cleared,lateRejected:!rendered()};
+      }finally{socket.holdReplies=false;card.remove();}
+     });
+     fs.writeFileSync(path.join(out,'REUSED-FOCUS-'+viewport.width+'x'+viewport.height+'.json'),JSON.stringify(reusedCard,null,2),{flag:'wx'});
+     check(reusedCard.original==='4455590'&&reusedCard.hadImage&&reusedCard.focusHeld&&
+      reusedCard.sent.join(',')==='2149811888'&&reusedCard.cleared&&reusedCard.lateRejected,
+      'reused focused game card must retire the old wallpaper before a delayed reply: '+JSON.stringify(reusedCard));
+     const splitChange=await page.evaluate(async()=>{
+      const route=document.querySelector('[data-ymcc-wallpaper-route] .native-home-root');
+      const card=document.createElement('button'),other=document.createElement('button');
+      card.dataset.appid='4455590';other.dataset.appid='570';route.append(card,other);
+      const rows=()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context');
+      const shown=()=>!!document.querySelector('[data-ymcc-wallpaper-surface] img');
+      const settle=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+      try{
+       card.focus();await settle();
+       const before=rows().length,hadImage=shown();
+       card.removeAttribute('data-appid');await settle();
+       const blank=!shown(),withdrawn=rows().slice(before).map(({appId,visible})=>[appId,visible]);
+       const holder=route.querySelector('.native-home-images');
+       holder.classList.toggle('fixture-recycle');await settle();
+       const stillBlank=!shown(),after=rows().length;
+       card.dataset.appid='2149811888';await settle();
+       const restored=rows().slice(after).map(({appId,visible})=>[appId,visible]),visibleAgain=shown();
+       other.focus();await settle();const moved=rows().length;
+       card.dataset.appid='730';await settle();
+       return {hadImage,blank,withdrawn,stillBlank,restored,visibleAgain,ignoredOld:rows().length===moved&&rows().at(-1)?.appId==='570'};
+      }finally{card.remove();other.remove();}
+     });
+     fs.writeFileSync(path.join(out,'FOCUS-GAP-'+viewport.width+'x'+viewport.height+'.json'),JSON.stringify(splitChange,null,2),{flag:'wx'});
+     check(splitChange.hadImage&&splitChange.blank&&splitChange.stillBlank&&
+      JSON.stringify(splitChange.withdrawn)==='[["4455590",false]]'&&JSON.stringify(splitChange.restored)==='[["2149811888",true]]'&&
+      splitChange.visibleAgain&&splitChange.ignoredOld,'split focused card replacement must withdraw until identity is known: '+JSON.stringify(splitChange));
+     const nested=await page.evaluate(async()=>{
+      const route=document.querySelector('[data-ymcc-wallpaper-route] .native-home-root');
+      const card=document.createElement('div'),action=document.createElement('button');
+      card.dataset.appid='4455590';card.append(action);route.append(card);
+      // A reused child may still carry the previous React commit.
+      action.__reactFiber$fixture={memoizedProps:{overview:{appid:4455590,display_name:'Gran Turismo 7'}}};
+      const rows=()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context'&&m.visible);
+      try{
+       action.focus();await Promise.resolve();
+       const from=rows().at(-1)?.appId,before=rows().length;
+       card.dataset.appid='2149811888';await Promise.resolve();
+       action.dispatchEvent(new FocusEvent('focusin',{bubbles:true}));await Promise.resolve();
+       return {from,focusHeld:document.activeElement===action,requests:rows().slice(before).map(m=>[m.appId,m.name])};
+      }finally{card.remove();}
+     });
+     fs.writeFileSync(path.join(out,'NESTED-CARD-'+viewport.width+'x'+viewport.height+'.json'),JSON.stringify(nested,null,2),{flag:'wx'});
+     check(nested.focusHeld&&nested.from==='4455590'&&nested.requests.length===1&&nested.requests[0][0]==='2149811888'&&
+       nested.requests[0][1]!=='Gran Turismo 7','focused child must not restore an old React selection: '+JSON.stringify(nested));
+     if(focusVideo){
+      const result=await page.evaluate(async()=>{
+       const card=document.createElement('button'),socket=startup.socket;
+       const proto=HTMLVideoElement.prototype,request=proto.requestVideoFrameCallback;
+       const attempts=new Map();
+       let hold=false,releaseFrame;
+       const focusDescriptor=Object.getOwnPropertyDescriptor(document,'hasFocus');
+       const restoreFocus=()=>{
+        if(focusDescriptor)Object.defineProperty(document,'hasFocus',focusDescriptor);
+        else delete document.hasFocus;
+       };
+       proto.requestVideoFrameCallback=function(callback){
+        const n=(attempts.get(this)||0)+1;
+        attempts.set(this,n);
+        return request.call(this,(now,meta)=>{
+         if(hold){releaseFrame=()=>callback(now,meta);return;}
+         callback(now,n===1?{...meta,presentationTime:-1}:meta);
+        });
+       };
+       const rows=()=>socket.sent.filter(m=>m.command==='wallpaper.context'&&m.visible);
+       const video=()=>document.querySelector('[data-ymcc-wallpaper-surface] video');
+       const offer=({appId,contextSeq},bindingRevision=1)=>socket.emit('message',{data:JSON.stringify({
+        type:'wallpaper',runId:'startup-proof',enabled:true,foreground:true,stateRevision:socket.stateRevision,contextSeq,appId,
+        entry:{assetId:'wake-fixture',revision:'1',bindingRevision,kind:'video',
+          url:'http://127.0.0.1:13140/asset/wake-fixture.mp4?token='+window.__YMCC_DECKY_MIRROR__.token}
+       })});
+       const playing=async()=>{
+        const until=performance.now()+6000;
+        while(performance.now()<until){
+         const node=video();
+         if(node&&!node.paused&&!node.seeking&&node.videoWidth>0&&node.closest('[data-ymcc-wallpaper-ready]')&&
+            getComputedStyle(node).visibility!=='hidden'&&node.getVideoPlaybackQuality().totalVideoFrames>1)return node;
+         await new Promise(resolve=>setTimeout(resolve,30));
+        }
+        throw Error('no playing focused video: '+JSON.stringify({appId:rows().at(-1)?.appId,ready:video()?.readyState,paused:video()?.paused}));
+       };
+       card.dataset.appid='4455590';document.querySelector('[data-ymcc-wallpaper-route] .native-home-root').append(card);
+       socket.holdReplies=true;
+       try{
+        card.focus();
+        const first=rows().at(-1);offer(first);
+        const prior=await playing(),frames=prior.getVideoPlaybackQuality().totalVideoFrames;
+        const submissions=()=>startup.logs.filter(line=>line.includes('video-compositor-submit')&&line.includes(first.appId));
+        const deadline=performance.now()+2000;
+        while(!submissions().length&&performance.now()<deadline)await new Promise(resolve=>setTimeout(resolve,30));
+        const beforeSwitch=attempts.get(prior);
+        const count=rows().length;
+        card.dataset.appid='2149811888';
+        await Promise.resolve();
+        const next=rows().at(-1),released=prior.paused&&!prior.isConnected&&!prior.hasAttribute('src');
+        offer(first);
+        await new Promise(resolve=>setTimeout(resolve,500));
+        const stayedEmpty=!video();
+        hold=true;
+        offer(next);
+        const active=await playing();
+        const activeFrames=active.getVideoPlaybackQuality().totalVideoFrames,requests=rows().length-count;
+        const until=performance.now()+2000;
+        while(!releaseFrame&&performance.now()<until)await new Promise(resolve=>setTimeout(resolve,30));
+        if(!releaseFrame)throw Error('second video did not produce a frame');
+        Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true});
+        window.dispatchEvent(new Event('blur'));
+        await Promise.resolve();
+        releaseFrame();
+        await new Promise(resolve=>setTimeout(resolve,150));
+        const blur={paused:active.paused,attempts:attempts.get(active),
+         reports:startup.logs.filter(line=>line.includes('video-compositor-submit')&&line.includes(next.appId)).length};
+        hold=false;
+        const priorCount=rows().length;
+        restoreFocus();window.dispatchEvent(new Event('focus'));
+        const resumedDeadline=performance.now()+2000;
+        while(rows().length===priorCount&&performance.now()<resumedDeadline)await new Promise(resolve=>setTimeout(resolve,30));
+        const resumed=rows().at(-1);
+        offer(next);
+        await new Promise(resolve=>setTimeout(resolve,120));
+        const stalePaused=!video()||video().paused;
+        offer(resumed);
+        const current=await playing(),start=current.getVideoPlaybackQuality().totalVideoFrames;
+        await new Promise(resolve=>setTimeout(resolve,350));
+        const refocus={stalePaused,requests:rows().length-priorCount,appId:resumed.appId,
+         newer:resumed.contextSeq>next.contextSeq,start,end:current.getVideoPlaybackQuality().totalVideoFrames,
+         playing:[...document.querySelectorAll('[data-ymcc-wallpaper-surface] video')].filter(v=>!v.paused).length,
+         oldPaused:active===current||active.paused};
+        const media=HTMLMediaElement.prototype,nativePlay=media.play;
+        let rebound,rejectPlay,binding,playCalls=0;
+        media.play=function(){
+         if(this===current||!(this instanceof HTMLVideoElement))return nativePlay.call(this);
+         if(++playCalls>1)return nativePlay.call(this);
+         return nativePlay.call(this).then(()=>new Promise((_,reject)=>{rejectPlay=reject;}));
+        };
+        try{
+         offer(resumed,2);
+         const changedUntil=performance.now()+2000;
+         while(video()===current&&performance.now()<changedUntil)await new Promise(resolve=>setTimeout(resolve,30));
+         rebound=await playing();
+         if(!rejectPlay)throw Error('new binding did not start native playback');
+         rejectPlay(new DOMException('late playback interruption','AbortError'));
+         await Promise.resolve();
+         const before=rebound.getVideoPlaybackQuality().totalVideoFrames;
+         for(let i=0;i<8;i++)offer(resumed,2);
+         await new Promise(resolve=>setTimeout(resolve,750));
+         binding={replaced:rebound!==current,released:current.paused&&!current.isConnected&&!current.hasAttribute('src'),
+          stable:video()===rebound,playCalls,before,after:rebound.getVideoPlaybackQuality().totalVideoFrames,
+          players:document.querySelectorAll('[data-ymcc-wallpaper-surface] video').length};
+        }finally{media.play=nativePlay;}
+        return {from:first.appId,to:next.appId,advanced:next.contextSeq>first.contextSeq,requests,blur,refocus,binding,
+          beforeSwitch,afterSwitch:attempts.get(prior),submissions:submissions().length,
+          frames,released,stayedEmpty,fresh:active!==prior,activeFrames};
+       }finally{restoreFocus();proto.requestVideoFrameCallback=request;socket.holdReplies=false;card.remove();}
+      });
+      fs.writeFileSync(path.join(out,'FOCUS-VIDEO-'+viewport.width+'x'+viewport.height+'.json'),JSON.stringify(result,null,2),{flag:'wx'});
+      check(result.from==='4455590'&&result.to==='2149811888'&&result.requests===1&&result.advanced,
+        'focused video changes owner exactly once');
+      check(result.released&&result.stayedEmpty&&result.fresh,'late video cannot reclaim the reused card: '+JSON.stringify(result));
+      check(result.beforeSwitch===2&&result.afterSwitch===2&&result.submissions===1,
+        'one stale callback renews once, only a fresh submission counts: '+JSON.stringify(result));
+      check(result.blur.paused&&result.blur.attempts===1&&!result.blur.reports,
+        'late compositor callback cannot renew or report after blur: '+JSON.stringify(result));
+      const refocus=result.refocus;
+      check(refocus.newer&&refocus.appId===result.to&&refocus.requests===1&&refocus.stalePaused,
+        'only one new foreground context can resume the current card: '+JSON.stringify(refocus));
+      check(refocus.playing===1&&refocus.oldPaused&&refocus.end>refocus.start,
+        'one foreground video continues to advance: '+JSON.stringify(refocus));
+      const binding=result.binding;
+      check(binding.replaced&&binding.released&&binding.players===1,'only the current binding owns a player: '+JSON.stringify(binding));
+      check(binding.stable&&binding.after>binding.before,'duplicate bindings keep playback advancing: '+JSON.stringify(binding));
+      check(binding.playCalls===1,'no replay across the late rejection and retry interval');
+     }
     }
     // Churn an inactive Home holder, replace it, then require the first
     // visible request to carry the replacement's current (not previous) AppID.
@@ -1023,6 +1346,21 @@ try{
     const startupRequests=await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').map(({appId,contextSeq,visible,requestReady})=>({appId,contextSeq,visible,requestReady})));
     fs.writeFileSync(path.join(out,`CORRELATED-READY-${viewport.width}x${viewport.height}.json`),JSON.stringify(startupRequests,null,2),{flag:'wx'});
     check(startupRequests.length===1&&startupRequests[0].visible&&startupRequests[0].requestReady,'correlated ON gets the current wallpaper without asking again');
+    const stable=await page.evaluate(()=>{
+     const socket=startup.socket,rows=()=>socket.sent.filter(m=>m.command==='wallpaper.context');
+     const before=rows().length,{contextSeq}=rows().at(-1),original=React.createElement;
+     const image=document.querySelector('[data-ymcc-wallpaper-surface] img');
+     let renders=0;
+     React.createElement=function(type,props,...args){if(type==='span'&&props?.ref&&props.style?.display==='none')renders++;return original.call(this,type,props,...args);};
+     try{
+      for(let i=0;i<6;i++)ReactDOM.flushSync(()=>socket.emit('message',{data:JSON.stringify({
+       type:'wallpaper-ready',runId:'startup-proof',enabled:true,stateRevision:1,contextSeq
+      })}));
+     }finally{React.createElement=original;}
+     return {renders,extraContexts:rows().length-before,sameImage:!!image&&image===document.querySelector('[data-ymcc-wallpaper-surface] img')};
+    });
+    fs.writeFileSync(path.join(out,`ON-RECEIPTS-${viewport.width}x${viewport.height}.json`),JSON.stringify(stable),{flag:'wx'});
+    check(stable.sameImage&&stable.renders===0&&stable.extraContexts===0,'unchanged ON confirmations preserve the current surface without rerenders or new contexts');
     const explicit=await page.evaluate(()=>{
      const socket=startup.socket,rows=()=>socket.sent.filter(m=>m.command==='wallpaper.context');const before=rows().length,{contextSeq,appId}=rows().at(-1);
      socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:true,stateRevision:1,contextSeq,requestContext:true})});
@@ -1032,22 +1370,25 @@ try{
     const off=await page.evaluate(()=>{
      const socket=startup.socket,emit=packet=>socket.emit('message',{data:JSON.stringify({runId:'startup-proof',enabled:false,foreground:false,stateRevision:2,...packet})});
      socket.wallpaperEnabled=false;socket.nativeForeground=false;socket.stateRevision=2;socket.holdReplies=true;
-     ReactDOM.flushSync(()=>emit({type:'wallpaper-ready'}));
-     const cleared=!document.querySelector('[data-ymcc-wallpaper-surface] img');
      const count=()=>socket.sent.filter(m=>m.command==='wallpaper.context').length;
-     const contexts=count(),original=React.createElement;let renders=0;
-     React.createElement=function(type,props,...children){if(type==='div'&&props?.['data-ymcc-wallpaper-surface'])renders++;return original.call(this,type,props,...children);};
+     const original=React.createElement;let renders=0;
+     React.createElement=function(type,props,...args){if(type==='span'&&props?.ref&&props.style?.display==='none')renders++;return original.call(this,type,props,...args);};
      try{
+      ReactDOM.flushSync(()=>emit({type:'wallpaper-ready'}));
+      const cleared=!document.querySelector('[data-ymcc-wallpaper-surface] img');
+      const contexts=count(),transitionRenders=renders;
+      renders=0;
       for(let i=0;i<6;i++){
        const {contextSeq,appId}=socket.sent.filter(m=>m.command==='wallpaper.context').at(-1);
        ReactDOM.flushSync(()=>emit({type:'wallpaper-ready',contextSeq}));
        ReactDOM.flushSync(()=>emit({type:'wallpaper',contextSeq,appId,entry:null}));
       }
+      return{cleared,transitionRenders,renders,extraContexts:count()-contexts,stillOff:!document.querySelector('[data-ymcc-wallpaper-surface] img')};
      }finally{React.createElement=original;}
-     return{cleared,renders,extraContexts:count()-contexts,stillOff:!document.querySelector('[data-ymcc-wallpaper-surface] img')};
     });
     fs.writeFileSync(path.join(out,`OFF-RECEIPTS-${viewport.width}x${viewport.height}.json`),JSON.stringify(off,null,2),{flag:'wx'});
     check(off.cleared&&off.stillOff,'authoritative OFF removes wallpaper and repeated confirmations keep it off');
+    check(off.transitionRenders>0,'surface counter observes the actual ON to OFF transition');
     check(off.renders===0&&off.extraContexts===0,'duplicate OFF confirmations or empty frames do not rerender or resend context');
     await page.evaluate(()=>{
      const socket=startup.socket;socket.holdReplies=false;socket.wallpaperEnabled=true;socket.nativeForeground=true;socket.stateRevision=3;
@@ -1102,11 +1443,45 @@ try{
    const sent=state.contexts.length;await page.locator('button').focus();await page.waitForTimeout(80);check(await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').length)===sent,'same selected game does not resend after success');
    await page.evaluate(()=>startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:true,resumeGeneration:2})}));
    await page.waitForFunction(sent=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').length>sent&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,sent,{timeout:3000});
-   const resumedCount=await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').length);
+   let resumedCount=await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').length);
    check(resumedCount===sent+1,'authenticated committed wake requests current selection once through real shared transport');
    await page.evaluate(()=>{for(const generation of [2,1])startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:true,resumeGeneration:generation})});});
    await page.waitForTimeout(30);check(await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').length)===resumedCount,'old and duplicate resume does not replay context');
    check(await page.evaluate(expected=>startup.sockets===expected&&startup.timers.size===0,expectedSockets),'wake reuses the recovered socket and leaves zero retry timers');
+   if(scenario==='hidden-then-visible'){
+    const handoff=await page.evaluate(async()=>{
+     const {socket,client}=startup,rows=()=>socket.sent.filter(m=>m.command==='wallpaper.context');
+     const hello=(owner,stateRevision)=>socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:true,stateOwner:owner,stateRevision,foreground:false})});
+     const visibility=value=>{Object.defineProperty(document,'visibilityState',{value,configurable:true});document.dispatchEvent(new Event('visibilitychange'));};
+     const start=rows().length;
+     socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:true,stateOwner:'first-host',foreground:true})});
+     visibility('hidden');await Promise.resolve();
+     hello('missing-revision');
+     const prior=rows().length-start;
+     for(let i=0;i<32;i++){hello('replacement-host',1);visibility('hidden');}
+     const hidden=rows().slice(start).map(m=>[m.visible,m.requestReady]);
+     const demand=client.passiveConsumers.has('wallpaper');
+     visibility('visible');
+     return {hidden,demand,prior};
+    });
+    check(!handoff.demand&&handoff.hidden.every(([visible])=>!visible),'replacement hello keeps wallpaper withdrawn');
+    check(handoff.prior===1,'missing revision cannot prompt a hidden request');
+    check(handoff.hidden.length===2&&handoff.hidden[1][1]===true,'one withdrawal and one host check '+JSON.stringify(handoff));
+    await page.waitForFunction(()=>document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
+    const returned=await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context'));
+    check(returned.at(-1).visible&&returned.at(-1).appId==='730','re-entry restores the selected card');
+    await page.evaluate(()=>{
+     Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});
+     document.dispatchEvent(new Event('visibilitychange'));
+     for(const id of ['570','1091500'])ReactDOM.flushSync(()=>startup.mount(id));
+     Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});
+     document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForFunction(()=>document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
+    const switched=await page.evaluate(start=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').slice(start).map(m=>[m.visible,m.appId]),returned.length);
+    check(JSON.stringify(switched)==='[[false,"730"],[true,"1091500"]]','hidden selection changes request only the final game '+JSON.stringify(switched));
+    resumedCount=returned.length+switched.length;
+   }
    if(scenario==='dispose-while-mounted'||scenario.startsWith('late-home-')){
     const before=await page.evaluate(()=>({resources:startup.resources(),contexts:startup.socket.sent.filter(m=>m.command==='wallpaper.context').length}));
     check(before.resources.listeners>0&&before.resources.mutationObservers>0&&before.resources.intersectionObservers>0,'dispose starts with a live instrumented wallpaper route');

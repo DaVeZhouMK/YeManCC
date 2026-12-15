@@ -8,8 +8,15 @@
     <Nullable>enable</Nullable>
     <AssemblyName>YeManFanHost</AssemblyName>
     <RootNamespace>YeManFanHost</RootNamespace>
+    <!-- 常驻控扇优先降低续约期间的后台重编译峰值，接受首次启动稍慢。 -->
+    <TieredCompilation>false</TieredCompilation>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+  <Target Name="CheckFanHostCompilationPolicy" BeforeTargets="CoreCompile"
+          Condition="'$(Configuration)' == 'Release'">
+    <Error Condition="'$(TieredCompilation)' != 'false' Or '$(GenerateRuntimeConfigurationFiles)' != 'true'"
+           Text="YeManFanHost Release requires a runtimeconfig with TieredCompilation=false." />
+  </Target>
   <!--
     920-v1.5 §17.1-5：故意崩溃的探针只存在于测试专用构建。
     正式构建（不带 -p:YemanAsyncBoundaryTest=true）**不含**该入口，因此

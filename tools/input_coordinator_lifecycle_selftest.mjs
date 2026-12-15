@@ -1013,7 +1013,7 @@ for(const [symbol,leaves]of [
  ['inputHostXboxConfirmStartupLocked',[['CM_Locate_DevNodeW','fixtureXboxLocate'],['CM_Get_DevNode_Status','fixtureXboxStatus']]]]){
  const original=extract(inert,symbol).code;let adapted=original;for(const[from,to]of leaves)adapted=adapted.replaceAll(from+'(',to+'(');if(adapted===original||inert.split(original).length!==2)throw Error('Elite identity leaf adapter anchor:'+symbol);inert=inert.replace(original,adapted);substitutions.push({symbol,beforeSha256:sha(original),afterSha256:sha(adapted),scope:'Only exact read-only SetupAPI/ConfigManager leaf calls rebound to owned identity fixture; Xbox native parsing, matching, poll/state/path/index/readback and decision flow unchanged.'});
 }
-if(mutation==='bypass-admission'){const anchor='if (!targetRequest.admit(oldValid ? old : json::object(), parsed))';if(inert.split(anchor).length!==2)throw Error('Admission mutation anchor changed');inert=inert.replace(anchor,'if (false && !targetRequest.admit(oldValid ? old : json::object(), parsed))');substitutions.push({symbol:'ymSettingsWriteDocumentUnlocked',scope:'Explicit semantic negative: remove request admission; assertions unchanged',negativeControl:true});}
+if(mutation==='bypass-admission'){const anchor='if (!targetRequest.admit(previous, parsed))';if(inert.split(anchor).length!==2)throw Error('Admission mutation anchor changed');inert=inert.replace(anchor,'if (false && !targetRequest.admit(previous, parsed))');substitutions.push({symbol:'ymSettingsWriteDocumentUnlocked',scope:'Explicit semantic negative: remove request admission; assertions unchanged',negativeControl:true});}
 if(mutation==='rollback-recovery-inheritance'){
  const replace=(a,b)=>{inert=replaceUniqueSourceText(inert,a,b,'Recovery mutation anchor changed');};
  replace('        const auto inherited = g_virtualStartProtection.existingTicket(configuredPersona,inputHostStartProtectionNow());\n        const auto admitted = inherited ? ymcc::VirtualStartProtection::Admission{true,inherited,false}\n            : inputHostStartProtectionConsume(configuredPersona);','        const auto admitted = inputHostStartProtectionConsume(configuredPersona);');
@@ -1023,7 +1023,7 @@ if(mutation==='rollback-recovery-inheritance'){
 }
 if(mutation==='rollback-cancellation-guards'){
  const removeRange=(symbol,from,to)=>{const original=extract(inert,symbol).code;const a=original.indexOf(from),b=original.indexOf(to,a);if(a<0||b<=a)throw Error('Cancellation negative anchor drift:'+symbol);const altered=original.slice(0,a)+original.slice(b);if(inert.split(original).length!==2)throw Error('Cancellation symbol not unique');inert=inert.replace(original,altered);};
- removeRange('inputHostPerformPsWakeRearm','    // A complete read is still only an observation.','    const bool rebuiltAlready =');
+ removeRange('inputHostPerformPsWakeRearm','    if (!probeOwnerCurrent()) {','    // A replacement of the same intended target retires this observation.');
  const original=extract(inert,'inputHostRecreatePreparedTarget').code,a=original.indexOf('        // The intent/power/exit may change'),b=original.indexOf('            earlyOut = true;',a);if(a<0||b<=a)throw Error('Cancellation recreate anchor');const altered=original.slice(0,a)+'        if (!g_inputHostProcess || !g_inputHostHello || g_inputHostTransportFault) {'+(original.includes('\r\n')?'\r\n':'\n')+original.slice(b);inert=inert.replace(original,altered);
  removeRange('inputHostSubmitPad','    // OFF revokes normal BUS publication immediately,','    const bool powerAdmitted =');
  const actual=extract(inert,'inputHostFrameSubmissionCurrent').code;const newline=actual.includes('\r\n')?'\r\n':'\n';const old='    const bool ready=g_realStickTest.enabled && g_realStickTest.virtualTargetEnabled &&'+newline+'        g_inputHostRequestedPersonaMatchesBound.load(std::memory_order_acquire) &&'+newline+'        g_inputReady.load';if(actual.split(old).length!==2)throw Error('Cancellation frame-ready anchor');inert=inert.replace(actual,actual.replace(old,'    const bool ready=g_inputReady.load'));
@@ -1035,7 +1035,7 @@ if(mutation==='rollback-request-ownership'){
  replace('inputHostFrameSubmissionCurrent','        g_inputHostRequestedPersonaMatchesBound.load(std::memory_order_acquire) &&'+newline,'');
  replace('inputHostRecreatePreparedTarget','        else if (!g_inputHostRequestedPersonaMatchesBound.load(std::memory_order_acquire))'+newline+'            admissionRefusal = "requested-persona-not-bound";'+newline,'');
  const old=extract(inert,'inputHostSubmitPad').code;const a=old.indexOf('    // A fresh frame for the new request must not be relabeled'),b=old.indexOf('    const bool powerAdmitted =',a);if(a<0||b<=a)throw Error('Request-ownership frame-entry anchor');inert=inert.replace(old,old.slice(0,a)+old.slice(b));
- replace('inputHostPerformPsWakeRearm','            g_virtualStartProtection.view(inputHostStartProtectionNow()).requestId != queryRequestId ||'+newline+'            inputHostEpochToken() != queryHostEpoch ||'+newline,'');
+ replace('inputHostPerformPsWakeRearm','            queryRequestId == queuedCycle && inputHostEpochToken() == queryHostEpoch &&'+newline,'');
  substitutions.push({symbol:'inputHostPerformPsWakeRearm/inputHostRecreatePreparedTarget/inputHostSubmitPad/inputHostFrameSubmissionCurrent',negativeControl:true,scope:'Only bypass new requested-vs-bound target and query request/Host ownership checks. Prior OFF/exit/power fences remain active; actual settings, queue, native pipe and managed child execute.'});
 }
 
@@ -1069,9 +1069,9 @@ if(mutation==='rollback-switch-fault-owner'){
 }
 if(mutation==='rollback-pipe-stage-budget'){
  const original=extract(inert,'inputHostRequestPreparedLocked').code;
- const anchor='const auto executionDeadline=inputHostRequestHasExecutionDeadline(command)';
+ const anchor='auto executionDeadline=inputHostRequestHasExecutionDeadline(command)';
  if(original.split(anchor).length!==2)throw Error('Pipe deadline rollback anchor');
- const altered=original.replace(anchor,'const auto executionDeadline=false&&inputHostRequestHasExecutionDeadline(command)');
+ const altered=original.replace(anchor,'auto executionDeadline=false&&inputHostRequestHasExecutionDeadline(command)');
  inert=inert.replace(original,altered);substitutions.push({symbol:'inputHostRequestPreparedLocked',negativeControl:true,scope:'Only remove per-stage original-period budget; existing entry clamp, actual native pipe/Host, ownership, parser and all cases unchanged.'});
 }
 if(mutation==='rollback-initial-start-budget'){
@@ -1333,16 +1333,18 @@ if(deniedTouchpadInputSelected){
  inert=denied.source;substitutions.push(...denied.substitutions);
 }
 if(prepareRejectionSelected){
- const capture=extract(source,'inputCaptureOnGamepad').code;
- const begin='    // Explicit user intent: a fresh virtual-target ON edge lifts the backend';
- const end='    preambleFrameSetupCost.finish();';
- if(capture.split(begin).length!==2||capture.split(end).length!==2||capture.indexOf(begin)>=capture.indexOf(end))throw Error('PREPARE_REJECTION_ON_EDGE_SOURCE_CHANGED');
- const edge=capture.slice(capture.indexOf(begin),capture.indexOf(end));
- if(!edge.includes('lastVirtualTargetWanted = wanted;')||inert.split(edge).length!==2)throw Error('PREPARE_REJECTION_ON_EDGE_NOT_EXACT');
- fs.writeFileSync(path.join(out,'prepare_rejection_on_edge.inc'),'static void fixturePrepareOriginalOnEdge(){\n'+edge+'}\n',{flag:'wx'});
+ const settings=extract(source,'inputCaptureRefreshRealStickSettings').code;
+ const rearm=extract(source,'inputHostRearmOnEnable').code;
+ if(!settings.includes('inputHostRearmOnEnable();')||!rearm.includes('g_inputHostFaultHoldsStart.store(false,')||
+    inert.split(settings).length!==2||inert.split(rearm).length!==2)throw Error('SETTINGS_ON_EDGE_NOT_EXACT');
+ for(const [symbol,code] of [['inputCaptureRefreshRealStickSettings',settings],['inputHostRearmOnEnable',rearm]])
+  fragments.push({symbol,source:'native/main.cpp',sha256:sha(code),exact:true,scope:'original effective settings ON edge'});
+}
+if(prepareRejectionSelected){
+ fs.writeFileSync(path.join(out,'prepare_rejection_on_edge.inc'),
+  'static void fixturePrepareRefreshTarget(bool expected){\n inputCaptureRefreshRealStickSettings(true);\n if(g_realStickTest.virtualTargetEnabled!=expected)throw std::logic_error("effective target setting not applied");\n}\n',{flag:'wx'});
  const scenario=path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/prepare_rejection_cases.inc');
  fs.copyFileSync(scenario,path.join(out,'prepare_rejection_cases.inc'),fs.constants.COPYFILE_EXCL);
- substitutions.push({symbol:'inputCaptureOnGamepad/explicit OFF-ON callback',sha256:sha(edge),copiedUnchanged:true});
 }
 if(gpdSettledFirstOnFullCycleSelected){
  const {extractGpdFirstOnBusAdmission}=await import(pathToFileURL(path.join(snapshot,'tools/gpd-idle-wake.mjs')).href);

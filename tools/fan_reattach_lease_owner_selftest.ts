@@ -31,6 +31,47 @@ async function setup(family='ClawCG3EM',heartbeatIntervalMs=0,wake?:{ready:boole
 const cases:{name:string,ok:boolean,error?:string,evidence?:unknown}[]=[];
 async function check(name:string,run:()=>Promise<unknown>){try{const evidence=await run();cases.push({name,ok:true,evidence});}catch(e){cases.push({name,ok:false,error:String(e)});}}
 async function main(){
+ for (const stale of [true,false]) for (const denied of [true,false]) await check('ready renderer: OEM return, stale='+stale+', denied='+denied,async()=>{
+  const {h,life}=await setup('ROGAlly',60_000);
+  try {
+   await life.apply(curve);
+   h.restored=true;
+   h.deny=denied;
+   h.calls.length=0;
+   if (stale) h.generation--;
+   assert.equal(await life.reattachExistingControlSession(),false);
+   const renewed=await life.heartbeat().then(()=>true,()=>false);
+   assert.equal(renewed,stale);
+   assert.deepEqual(h.calls,stale?['state','heartbeat']:['state']);
+   assert.equal(life.hasControlIntent,true);
+   h.deny=false;
+   h.generation=3;
+   await life.apply(newer);
+   assert.equal(life.state,'ready');
+   assert.deepEqual(h.written.at(-1),newer);
+  } finally { h.deny=false;h.generation=3;await life.close(); }
+ });
+ for (const prior of ['no-lease','prior-lease'] as const) await check('GPDWin5: confirmed OEM handoff blocks reattach and renewal ('+prior+')', async () => {
+  const h = new StrictLeaseHost('GPDWin5');
+  const life = new FanHostLifecycle({enabled:true,adapter:h,heartbeatIntervalMs:60_000,
+   readNativeActivity:async()=>({active:true,recoverable:false,revision:1,curve}),
+   readNativePowerState:async()=>({generation:3,phase:'ready',hardwareWritesAllowed:true,inputReady:true,resumeReady:false,hibernateAvailable:false})});
+  life.setPowerGeneration(3);
+  try {
+   if (prior==='prior-lease') {
+    h.lease={leaseId:'fixture-resident',generation:1};
+    assert.equal(await life.reattachAfterRendererRestart(), true);
+    await life.heartbeat();
+   }
+   h.calls.length=0;
+   h.restored=true;
+   const attached=await life.reattachAfterRendererRestart();
+   const renewed=await life.heartbeat().then(()=>true,()=>false);
+   assert.deepEqual({attached,renewed,calls:h.calls}, {attached:false,renewed:false,calls:['state']});
+   assert.equal((life as any).heartbeatTimer,null);
+   return {prior,attached,renewed,calls:[...h.calls]};
+  } finally { (life as any).stopHeartbeat(); }
+ });
  for(const family of ['ROGAlly','ClawCG3EM','GPDWin5'])for(const action of ['apply','preset','off','close'])await check(family+': held reattach acquire -> newer '+action,async()=>{
   const {h,life,displays,counts}=await setup(family);h.holdAcquire=true;const old=life.reattachExistingControlSession();
   for(let i=0;i<80&&!h.acquireEntered;i++)await Promise.resolve();assert(h.acquireEntered,'must hold an actually committed acquisition');

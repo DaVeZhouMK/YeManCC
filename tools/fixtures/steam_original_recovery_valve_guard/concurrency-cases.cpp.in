@@ -57,9 +57,23 @@ void CloseHandle(HANDLE){ports::step();}
 bool GetProcessMemoryInfo(HANDLE,PROCESS_MEMORY_COUNTERS*p,std::size_t){ports::step();p->WorkingSetSize=ports::s.memory;return ports::s.memoryOk;}
 void nativeRefreshGameRulesEpochFromDiskLocked(){++ports::s.ruleReads;ports::hit(ports::Point::Rules);if(ports::s.rulesError==1&&ports::s.ruleReads>=ports::s.failAtSnapshot)throw std::runtime_error("fixture rules metadata/read failure");}
 void nativeReconcileGameRulesLocked(bool){nativeRefreshGameRulesEpochFromDiskLocked();}
-std::vector<std::wstring> sgExcludes(){ports::step();if(ports::s.rulesError==2&&ports::s.ruleReads>=ports::s.failAtSnapshot)throw std::runtime_error("fixture rules configuration unavailable");return ports::s.black;}
+using RuleLease = std::shared_ptr<const std::vector<std::wstring>>;
+std::vector<std::wstring> sgExcludes(RuleLease* lease=nullptr){
+  ports::step();
+  if(ports::s.rulesError==2&&ports::s.ruleReads>=ports::s.failAtSnapshot)throw std::runtime_error("fixture rules configuration unavailable");
+  if(!lease)return ports::s.black;
+  *lease=std::make_shared<const std::vector<std::wstring>>(ports::s.black);
+  return {};
+}
 std::vector<std::wstring> sgGameWhitelist(){ports::step();if(ports::s.rulesError==3&&ports::s.ruleReads>=ports::s.failAtSnapshot)throw std::runtime_error("fixture rules configuration unavailable");return ports::s.white;}
-void sgReadRecognitionGameRules(std::vector<std::wstring>& excludes,std::vector<std::wstring>& whitelist){auto a=sgExcludes();auto b=sgGameWhitelist();excludes.swap(a);whitelist.swap(b);}
+void sgReadRecognitionGameRules(std::vector<std::wstring>& excludes,std::vector<std::wstring>& whitelist,RuleLease* lease=nullptr){
+  RuleLease next;
+  auto a=sgExcludes(lease ? &next : nullptr);
+  auto b=sgGameWhitelist();
+  excludes.swap(a);
+  whitelist.swap(b);
+  if(lease)lease->swap(next);
+}
 std::vector<std::wstring> nativeConfiguredGameExes(){ports::step();if(ports::s.rulesError==4&&ports::s.ruleReads>=ports::s.failAtSnapshot)throw std::runtime_error("fixture rules configuration unavailable");return ports::s.custom;}
 bool nativeMonitorExcluded(const std::wstring&){ports::step();return ports::s.excluded;}
 bool nativeIsConfiguredGameExe(const std::wstring& name,const std::vector<std::wstring>& list){ports::step();return std::find(list.begin(),list.end(),name)!=list.end();}
@@ -98,6 +112,7 @@ static void steamOriginalRecoveryTargetChanged(DWORD,ULONGLONG,const std::wstrin
 static void gamepadSerialPostEvent(const char*,const json&){}
 static void steamGameLinkNotify(){}
 static std::atomic<bool> g_focusIsolationGameOpen{false};
+static std::atomic<bool> g_focusIsolationNonSteamFse{false};
 static void appendNativeLifecycleLog(const char*,const json&){}
 static void mousePolicyGameContextChanged(){}
 static bool focusLightVirtualIdle(){return true;}
@@ -441,6 +456,8 @@ static unsigned long long g_gameValvePublishedGeneration=0;
 }
 namespace production {
 @@CURRENT_STRUCT@@
+// Mouse Auto is disabled in this valve-only harness.
+static bool desktopMouseGameProofRenewed(const NativeGameValveSnapshot&,const NativeGameValveSnapshot*) noexcept{return false;}
 static NativeGameValveSnapshot g_gameValveTarget;
 static unsigned long long g_gameValveGeneration=0;
 static unsigned long long g_gameNoGameEpoch=1;
@@ -526,6 +543,15 @@ void readers(){
  reset<New>();ports::s.sameSession=false;round<New>(ports::Point::None,{},false,"foreign session refuses");
  reset<New>();ports::s.identityOk=false;round<New>(ports::Point::None,{},false,"identity I/O failure refuses");
  reset<New>();ports::s.white.clear();ports::s.black.push_back(L"bluey");round<New>(ports::Point::None,{},false,"removed whitelist honors exclusions");
+ reset<New>();
+ ports::s.point=ports::Point::Rules;
+ ports::s.hook=[]{
+   ports::s.point=ports::Point::Rules;
+   ports::s.hook=[]{ports::s.white.clear();ports::s.black.push_back(L"bluey");};
+ };
+ NativeDetectedGame blocked;blocked.pid=999;
+ check(!production::nativeValveValidateCurrentTarget(original().pid,original().processCreated,&blocked)
+       &&ports::s.hooks==2&&blocked.pid==999,"control ignored exclusion added at second snapshot");
  reset<New>();ports::s.white.clear();ports::s.memory=499;round<New>(ports::Point::None,{},false,"removed whitelist enforces memory gate");
  reset<New>();ports::s.custom.clear();round<New>(ports::Point::None,{},false,"removed custom admission refuses");
 }

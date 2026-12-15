@@ -15,6 +15,7 @@ let lifetime = 0;
 let nativeEnabledAt: string | undefined;
 let nativeDisableConfirmed = false;
 let writing = false, readbackOwed = false;
+let preferenceRead: { current: () => boolean; controller: AbortController } | undefined;
 
 /** Serialize runtime admission; captured work cannot inherit the next Ready. */
 export function syncRadialTestingPreference(original?: Permit): Promise<void> {
@@ -25,7 +26,16 @@ export function syncRadialTestingPreference(original?: Permit): Promise<void> {
   const next = pending.catch(() => {}).then(async () => {
     if (!current() || writing) return;
     if (readbackOwed && permit) {
-      await refreshUiScopedSwitch('radialTestingEnabled', permit);
+      const read = { current, controller: new AbortController() };
+      preferenceRead = read;
+      try {
+        await refreshUiScopedSwitch('radialTestingEnabled', permit, read.controller.signal);
+      } catch (error) {
+        if (read.controller.signal.aborted || !current()) return;
+        throw error;
+      } finally {
+        if (preferenceRead === read) preferenceRead = undefined;
+      }
       if (!current() || writing) return;
       readbackOwed = false;
     }
@@ -83,6 +93,7 @@ export async function setRadialTestingPreference(enabled: boolean, original?: Pe
   if (owner !== lifetime || permit?.current() === false) throw retired();
 }
 function refreshRadialTesting() {
+  if (preferenceRead && !preferenceRead.current()) preferenceRead.controller.abort();
   if (!writing && uiSettingsLoaded()) void syncRadialTestingPreference().catch(error => console.warn('[radial-testing]', error));
 }
 export function startRadialTestingHost(router: Router): {stop(): void} {
@@ -104,6 +115,7 @@ export function startRadialTestingHost(router: Router): {stop(): void} {
   refreshRadialTesting();
   return {stop() {
     const owner = ++lifetime;
+    preferenceRead?.controller.abort();
     nativeDisableConfirmed = false;
     nativeEnabledAt = undefined;
     stopPower?.();

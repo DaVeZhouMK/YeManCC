@@ -17,6 +17,34 @@ check('none requires a confirmed empty running list',()=>assert.deepEqual(plain(
 check('missing running API does not prove no game',()=>assert.equal(observeSteamRunning({MainRunningApp:undefined}).availability,'unavailable'));
 check('multiple running apps remain ambiguous, not a proven PID match',()=>assert.equal(observeSteamRunning({MainRunningApp:{appid:'480'},RunningApps:[{},{}]}).availability,'ambiguous'));
 check('contradictory empty list and MainRunningApp remain ambiguous',()=>assert.equal(observeSteamRunning({MainRunningApp:{appid:'480'},RunningApps:[]}).availability,'ambiguous'));
+check('a different sole running card cannot confirm the old main app during handoff',()=>{
+ const main={appid:480,gameid:'18446744073709551615'};
+ const router={MainRunningApp:main,RunningApps:[{appid:'481'}]};
+ const first=observeSteamRunning(router);
+ assert.deepEqual(plain(first),{availability:'ambiguous',appId:'480',gameId:main.gameid,runningCount:1});
+ assert.equal(validSteamObservation(first),true);
+ router.RunningApps[0]={appid:'000480'};
+ assert.equal(observeSteamRunning(router).availability,'observed');
+});
+check('an exact 64-bit shortcut mismatch is ambiguous even for the same AppID',()=>{
+ const router={MainRunningApp:{appid:480,gameid:'18446744073709551615'},RunningApps:[{appid:'480',gameid:'18446744073709551614'}]};
+ assert.equal(observeSteamRunning(router).availability,'ambiguous');
+ router.RunningApps[0].gameid=router.MainRunningApp.gameid;
+ assert.equal(observeSteamRunning(router).availability,'observed');
+});
+check('oversized running list cannot be mistaken for a single app and is never scanned',()=>{
+ const apps=new Array(257);
+ Object.defineProperty(apps,0,{get(){throw Error('list must not be scanned');}});
+ const result=observeSteamRunning({MainRunningApp:{appid:480},RunningApps:apps});
+ assert.deepEqual(plain(result),{availability:'ambiguous',appId:'480'});
+ assert.equal(validSteamObservation(result),true);
+});
+check('a shared card reads each Steam getter once and never re-reads identity fields',()=>{
+ const calls={main:0,list:0,app:0,game:0};
+ const card={get appid(){calls.app++;return 480;},get gameid(){calls.game++;return '480';}};
+ const result=observeSteamRunning({get MainRunningApp(){calls.main++;return card;},get RunningApps(){calls.list++;return [card];}});
+ assert.equal(result.availability,'observed');assert.deepEqual(calls,{main:1,list:1,app:1,game:1});
+});
 check('throwing Steam getter fails closed',()=>{const router={get MainRunningApp(){throw new Error('changed API');}};assert.equal(observeSteamRunning(router).availability,'unavailable');});
 check('negative/zero/nondecimal/out-of-range AppID fail closed',()=>{for(const appid of [-1,0,4294967296,'480a',' 480','9007199254740993'])assert.equal(observeSteamRunning({MainRunningApp:{appid},RunningApps:[{}]}).availability,'unavailable');});
 check('leading zero observation canonicalized at local source',()=>assert.equal(observeSteamRunning({MainRunningApp:{appid:'000480'},RunningApps:[{}]}).appId,'480'));

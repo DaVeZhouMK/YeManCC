@@ -4,7 +4,7 @@ import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs'
 const runId='a'.repeat(32),peer={connection:'1',runId},cases=[];let sequence=0;const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();};
 const selected=new Set();
 for(let i=2;i<process.argv.length;i+=2){const name=process.argv[i+1];assert(process.argv[i]==='--case'&&name&&!selected.has(name),'Use --case with a unique exact name');selected.add(name);}
-async function fixture(options={}){const f=await createMirrorHostFixture(options);f.state.game=null;f.ready();f.read=async()=>{f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return f.replies.at(-1).message.snapshot;};f.edit=async(field,value,expected)=>{const s=expected??await f.read(),n=++sequence;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'global.setField',runId,clientId:'global',id:'global:'+n,sequence:n,generation:s.generation,revision:s.revision,identity:'',args:{field,value}}});await flush();return f.replies.findLast(r=>r.message.id==='global:'+n)?.message;};return f;}
+async function fixture(options={}){const f=await createMirrorHostFixture({scopedAudioPower:true,...options});f.state.game=null;f.ready();f.read=async()=>{f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return f.replies.at(-1).message.snapshot;};f.edit=async(field,value,expected)=>{const s=expected??await f.read(),n=++sequence;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'global.setField',runId,clientId:'global',id:'global:'+n,sequence:n,generation:s.generation,revision:s.revision,identity:'',args:{field,value}}});await flush();return f.replies.findLast(r=>r.message.id==='global:'+n)?.message;};return f;}
 async function check(name,fn){if(selected.size&&!selected.has(name))return;await fn();cases.push(name);}
 await check('no-game real global schedule and persona publish without fake EXE or admission leak',async()=>{const f=await fixture(),s=await f.read();assert.equal(s.game,null);assert.equal(s.actions.global,true);assert.equal(s.global.fields.padPersona.value,'steamdeck');assert.deepEqual(Object.keys(s.global.fields).sort(),['gyroEnabled','gyroPreset','padPersona']);assert.ok(s.performance&&s.performance.scope==='global');assert.ok(!s.performance.controls.some(o=>o.key==='tdpCeiling'));assert.ok(!JSON.stringify(s).includes('controlAdmission'));assert.equal(f.counts.saves,0);f.stop();});
 await check('legacy global AC mode is rejected; continuous performance uses its own owner',async()=>{const f=await fixture();const r=await f.edit('acMode','performance');assert.equal(r.ok,false);assert.equal(f.counts.globalPowerApplies,0);assert.equal(f.counts.saves,0);f.stop();});
@@ -27,6 +27,18 @@ await check('unknown game context cannot authorize a fresh global persona write'
  }finally{f.stop();}
 });
 await check('power transition refuses all global input entry points',async()=>{for(const [field,value] of [['padPersona','elite'],['gyroEnabled','on'],['gyroPreset','racing']]){const f=await fixture();f.state.power.phase='pending';f.state.power.hardwareWritesAllowed=false;assert.equal((await f.edit(field,value)).ok,false);assert.equal(f.counts.inputSaves,0);f.stop();}});
+await check('a new Ready publication during settings read retires the old persona click',async()=>{
+ let f,armed=false;
+ f=await fixture({scopedAudioPower:true,readHooks:{input:()=>{if(armed){armed=false;f.state.power.publicationRevision++;}}}});
+ try{const s=await f.read();armed=true;const r=await f.edit('padPersona','elite',s);assert.equal(r.ok,false);assert.equal(f.counts.inputSaves,0);assert.equal(f.counts.shortcutClears??0,0);}
+ finally{f.stop();}
+});
+await check('a new Ready publication after input commit preserves the save but does not clear runtime',async()=>{
+ let f;
+ f=await fixture({scopedAudioPower:true,readHooks:{inputCommit:()=>{f.state.power.publicationRevision++;}}});
+ try{const r=await f.edit('padPersona','elite');assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.result.saved,true);assert.equal(r.result.pending,true);assert.equal(f.counts.inputSaves,1);assert.equal(f.counts.shortcutClears??0,0);}
+ finally{f.stop();}
+});
 await check('malformed and legacy values never reach original owners',async()=>{for(const [field,value] of [['padPersona','follow'],['tdpHack','999'],['acMode','follow'],['gyroPreset','invented']]){const f=await fixture();assert.equal((await f.edit(field,value)).ok,false);assert.equal(f.counts.inputSaves,0);assert.equal(f.counts.globalPowerApplies,0);f.stop();}});
 
 await check('global virtual-controller dropdown matches exactly the four reachable primary YMCC choices',async()=>{const f=await fixture(),s=await f.read();assert.deepEqual(s.global.fields.padPersona.choices.map(o=>o.data),['disabled','steamdeck','dualsense-edge','elite']);assert.deepEqual(s.global.fields.padPersona.choices.map(o=>o.label),['关闭虚拟手柄','SteamDeck','PS5','Xbox']);for(const value of ['dualsense','dualshock4','xbox360'])assert.equal((await f.edit('padPersona',value)).ok,false);assert.equal(f.counts.inputSaves,0);f.stop();});
@@ -38,30 +50,65 @@ await check('disabled virtual target and stale global gyro source are not bypass
 
 const activeController=()=>({startProtection:{locked:false,requestId:0,phase:'idle',persona:'steamdeck',remainingMs:0,elapsedMs:0,maxMs:30000,settleMs:10000},state:'active',requestedPersona:'steamdeck',boundPersona:'steamdeck',hostAlive:true,hostEpoch:1,prepared:true,neutralized:true,frameAccepted:true,sourceLive:true,sourceCurrent:true,steamRunning:true});
 const protection=(requestId,phase='pending',remainingMs=30000)=>({locked:true,requestId,phase,persona:'steamdeck',remainingMs,elapsedMs:0,maxMs:30000,settleMs:10000,expiresAtUnixMs:Date.now()+remainingMs});
+await check('controller cache and live receipts follow the Ready publication',async()=>{
+ const f=await fixture();
+ const stamp=(publication,output=activeController())=>({virtualOutput:output,
+  inputReceiptPowerScope:[f.state.power.generation,f.state.power.suspendSerial,f.state.power.observedNotificationSequence],
+  inputReceiptPowerPublicationRevision:publication});
+ const push=raw=>{f.state.gamepadState=raw;f.emit('gamepad.state',raw);};
+ const publish=async revision=>{f.state.power.publicationRevision=revision;f.emit('power.lifecycleChanged',structuredClone(f.state.power));await flush();};
+ try{
+  await f.read();
+  const initial=f.state.power.publicationRevision;
+  push(stamp(initial,{...activeController(),state:'starting',startProtection:protection(3)}));await flush();
+  assert.equal((await f.read()).virtualController.locked,true);
+  await publish(initial+1);
+  assert.equal((await f.read()).virtualController.locked,false,'old cached frame must not lock the sidebar after publication changes');
+  assert.equal(f.controllerTimerCount(),0);
+  push(stamp(initial,{...activeController(),state:'starting',startProtection:protection(99)}));await flush();
+  assert.equal((await f.read()).virtualController.locked,false,'late live frame cannot acquire a new lock');
+  push(stamp(initial+2,{...activeController(),startProtection:protection(4,'success')}));await flush();
+  assert.equal((await f.read()).virtualController.tone,'pending','future frame waits for the owner');
+  f.state.power.publicationRevision=initial+2;
+  f.emit('power.lifecycleChanged',structuredClone(f.state.power));await flush();
+  assert.equal((await f.read()).virtualController.tone,'on');
+  const retired=stamp(initial+2,{...activeController(),state:'starting',startProtection:protection(100)});
+  f.state.power.suspendSerial++;
+  await publish(initial+3);
+  push(retired);await flush();
+  assert.equal((await f.read()).virtualController.locked,false,'prior suspend serial cannot lock the sidebar');
+  assert.equal((await f.read()).virtualController.tone,'pending');
+  f.state.power.publicationRevision=initial+4;
+  const reads=f.counts.sharedPowerReads;
+  push(stamp(initial+4));await flush();
+  assert(f.counts.sharedPowerReads>reads,'a newer frame requests owner readback when the notification is missed');
+  assert.equal((await f.read()).virtualController.tone,'on');
+ }finally{f.stop();}
+});
 await check('saved controller intent alone stays unconfirmed; real native ready evidence produces the same success status as YMCC',async()=>{
  const f=await fixture(),pending=await f.read();assert.equal(pending.virtualController.tone,'pending');assert.equal(pending.virtualController.locked,false);
- f.state.gamepadState={virtualOutput:activeController()};f.emit('gamepad.state',f.state.gamepadState);await flush();
+ f.setControllerFrame({virtualOutput:activeController()});f.emit('gamepad.state',f.state.gamepadState);await flush();
  const ready=await f.read();assert.equal(ready.virtualController.text,'虚拟手柄-成功开启');assert.equal(ready.virtualController.tone,'on');assert.equal(f.counts.inputSaves,0);f.stop();
 });
 await check('native startup protection disables controller selection and denies a forged input command with zero saves',async()=>{
- const f=await fixture();f.state.gamepadState={virtualOutput:{...activeController(),state:'starting',startProtection:protection(4)}};
+ const f=await fixture();f.setControllerFrame({virtualOutput:{...activeController(),state:'starting',startProtection:protection(4)}});
  const s=await f.read();assert.equal(s.virtualController.locked,true);assert.equal(s.global.fields.padPersona.supported,false);assert.equal(s.virtualController.tone,'pending');
  assert.equal((await f.edit('padPersona','elite',s)).ok,false);assert.equal(f.counts.inputSaves,0);assert.equal(f.controllerTimerCount(),1);f.stop();assert.equal(f.controllerTimerCount(),0);
 });
 await check('startup view expires at its bounded deadline, does not revive on duplicate telemetry and never reports a saved intent as success',async()=>{
- const f=await fixture();f.state.gamepadState={virtualOutput:{state:'starting',requestedPersona:'steamdeck',startProtection:protection(7)}};
+ const f=await fixture();f.setControllerFrame({virtualOutput:{state:'starting',requestedPersona:'steamdeck',startProtection:protection(7)}});
  assert.equal((await f.read()).virtualController.locked,true);f.advanceController(29000);assert.equal((await f.read()).virtualController.locked,true);
  f.advanceController(1000);await flush();const expired=await f.read();assert.equal(expired.virtualController.locked,false);assert.notEqual(expired.virtualController.tone,'on');assert.equal(expired.global.fields.padPersona.supported,true);
  f.emit('gamepad.state',f.state.gamepadState);assert.equal((await f.read()).virtualController.locked,false);assert.equal(f.controllerTimerCount(),0);assert.equal(f.counts.inputSaves,0);f.stop();
 });
 await check('terminal native success retains the same ten-second settling protection then releases without any automatic input write',async()=>{
- const f=await fixture();f.state.gamepadState={virtualOutput:{...activeController(),startProtection:protection(8,'success')}};
+ const f=await fixture();f.setControllerFrame({virtualOutput:{...activeController(),startProtection:protection(8,'success')}});
  const s=await f.read();assert.equal(s.virtualController.text,'虚拟手柄-成功开启');assert.equal(s.virtualController.locked,true);
  f.advanceController(10000);assert.equal((await f.read()).virtualController.locked,false);assert.equal(f.counts.inputSaves,0);f.stop();
 });
 await check('older native request cannot replace a newer startup generation or release its UI lock',async()=>{
- const f=await fixture();f.state.gamepadState={virtualOutput:{state:'starting',requestedPersona:'steamdeck',startProtection:protection(10)}};await f.read();
- f.state.gamepadState={virtualOutput:{...activeController(),startProtection:{...protection(9,'success'),locked:false}}};f.emit('gamepad.state',f.state.gamepadState);
+ const f=await fixture();f.setControllerFrame({virtualOutput:{state:'starting',requestedPersona:'steamdeck',startProtection:protection(10)}});await f.read();
+ f.setControllerFrame({virtualOutput:{...activeController(),startProtection:{...protection(9,'success'),locked:false}}});f.emit('gamepad.state',f.state.gamepadState);
  const s=await f.read();assert.equal(s.virtualController.locked,true);assert.notEqual(s.virtualController.tone,'on');f.stop();assert.equal(f.controllerTimerCount(),0);
 });
 await check('identical controller telemetry does not invalidate snapshots at input sample rate',async()=>{
@@ -71,7 +118,7 @@ await check('identical controller telemetry does not invalidate snapshots at inp
  const views=()=>f.replies.filter(r=>r.message.type==='snapshot');
  const push=()=>f.emit('gamepad.state',f.state.gamepadState);
  try{
-  f.state.gamepadState={virtualOutput:activeController()};await f.read();push();await flush();
+  f.setControllerFrame({virtualOutput:activeController()});await f.read();push();await flush();
   const before=views().length;
   measuring=true;
   for(let i=0;i<120;i++){f.state.gamepadState.virtualOutput.sampledAt=i;push();}
@@ -89,12 +136,12 @@ await check('identical controller telemetry does not invalidate snapshots at inp
  }finally{f.stop();assert.equal(f.controllerTimerCount(),0);}
 });
 await check('closing sidebar releases its request-scoped controller deadline timer and never issues a retry',async()=>{
- const f=await fixture();f.state.gamepadState={virtualOutput:{state:'starting',requestedPersona:'steamdeck',startProtection:protection(11)}};await f.read();assert.equal(f.controllerTimerCount(),1);
+ const f=await fixture();f.setControllerFrame({virtualOutput:{state:'starting',requestedPersona:'steamdeck',startProtection:protection(11)}});await f.read();assert.equal(f.controllerTimerCount(),1);
  f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId,subscribe:false}});await flush();assert.equal(f.controllerTimerCount(),0);assert.equal(f.counts.inputSaves,0);f.stop();
 });
 
 await check('own native startup lease acquired by a successful input commit cannot turn the saved intent into a failed command',async()=>{
- let owner;const f=await fixture({readHooks:{inputCommit:async()=>{owner.state.gamepadState={virtualOutput:{state:'starting',requestedPersona:'elite',startProtection:{...protection(51),persona:'elite'}}};owner.emit('gamepad.state',owner.state.gamepadState);}}});owner=f;
+ let owner;const f=await fixture({readHooks:{inputCommit:async()=>{owner.setControllerFrame({virtualOutput:{state:'starting',requestedPersona:'elite',startProtection:{...protection(51),persona:'elite'}}});owner.emit('gamepad.state',owner.state.gamepadState);}}});owner=f;
  const r=await f.edit('padPersona','elite');assert.equal(f.counts.inputSaves,1);assert.equal(f.state.input.outputTarget.persona,'elite');assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.result.saved,true);assert.equal(r.result.applied,false);assert.equal(r.result.pending,true);assert.equal((await f.read()).virtualController.locked,true);f.stop();assert.equal(f.controllerTimerCount(),0);
 });
 for(const mode of ['refused','throws'])await check('a '+mode+' original shortcut-clear keeps durable input truth but never reports active output or automatically retries',async()=>{
@@ -104,9 +151,35 @@ for(const mode of ['refused','throws'])await check('a '+mode+' original shortcut
 
 
 await check('native clear ACK alone arms the same bounded startup timer when the gamepad event feed is delayed',async()=>{
- const f=await fixture();f.state.shortcutClearResult={ok:true,startProtection:{...protection(61),persona:'elite'}};
+ const observed=[];
+ const f=await fixture({readHooks:{controllerProtectionObserved:id=>observed.push(id)}});
+ f.state.shortcutClearResult={ok:true,startProtection:{...protection(61),persona:'elite'}};
  const r=await f.edit('padPersona','elite');assert.equal(r.ok,true);assert.equal(r.result.saved,true);assert.equal(f.controllerTimerCount(),1);assert.equal((await f.read()).virtualController.locked,true);
+ assert.deepEqual(observed.filter(id=>id===61),[61]);
  f.advanceController(30000);await flush();assert.equal((await f.read()).virtualController.locked,false);assert.equal(f.counts.shortcutClears,1);assert.equal(f.counts.inputSaves,1);f.stop();assert.equal(f.controllerTimerCount(),0);
+});
+
+await check('late shortcut clear across unseen sleep preserves the save and drops the runtime receipt',async()=>{
+ let f;
+ const observed=[];
+ f=await fixture({readHooks:{controllerProtectionObserved:id=>observed.push(id),shortcutClear:()=>Object.assign(f.state.power,{
+  phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,suspendSerial:4,
+  observedNotificationSequence:22,publicationRevision:11,
+ })}});
+ try{
+  Object.assign(f.state.power,{known:true,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10});
+  f.state.shortcutClearResult={ok:true,startProtection:{...protection(61),persona:'elite'}};
+  const r=await f.edit('padPersona','elite');
+  assert.equal(r?.ok,true);
+  assert.equal(r.result.saved,true);
+  assert.equal(r.result.applied,false);
+  assert.equal(r.result.pending,true);
+  assert.match(r.result.notice,/运行确认未完成/);
+  assert.equal(f.counts.inputSaves,1);
+  assert.equal(f.counts.shortcutClears,1);
+  assert.equal(f.sharedPowerDiagnostics().snapshot?.observedNotificationSequence,22);
+  assert.equal(observed.includes(61),false,'A retired shortcut receipt must not reach controller protection');
+ }finally{f.stop();}
 });
 
 assert(cases.length>0&&[...selected].every(name=>cases.includes(name)),'Unknown global controls case');

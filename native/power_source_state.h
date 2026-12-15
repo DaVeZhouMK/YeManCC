@@ -105,7 +105,15 @@ public:
     }
     Snapshot monitorSample(Sampler sampler,ULONGLONG now,ULONGLONG maxAge=250,Clock clock=nullptr){
         std::uint64_t boundary=0;
-        {std::lock_guard lock(mutex_);if(clock)now=clock();if(activeSampling_&&now<activeUntil_)return state_;boundary=monitorBoundary_;}
+        {
+            std::lock_guard lock(mutex_);
+            // A confirmed desktop already skips periodic OS reads. Keep the
+            // active window on the handoff path so it can close normally.
+            if(!activeSampling_&&state_.batteryKnown&&!state_.hasBattery)return state_;
+            if(clock)now=clock();
+            if(activeSampling_&&now<activeUntil_)return state_;
+            boundary=monitorBoundary_;
+        }
         // Promote only a still-fresh, complete cached monitor proof at handoff,
         // before a lagging aggregate status can momentarily flip the source.
         (void)finishActiveWindow(now);
@@ -164,6 +172,12 @@ inline int ac(){const auto state=snapshot();return state.known?state.ac:-1;}
 inline bool monitorNeeded(const Snapshot& state,bool ready){return ready&&!(state.batteryKnown&&!state.hasBattery);}
 inline ULONGLONG monitorDelay(ULONGLONG sampledAt,ULONGLONG now){
     return now>=sampledAt&&now-sampledAt<30000?30000-(now-sampledAt):0;
+}
+// FPS alone has no battery display. Keep fast source recovery, but do not
+// couple steady-state battery I/O to the game/frame polling interval.
+inline bool frameOnlyMonitorDue(const Snapshot& state,ULONGLONG sampledAt,ULONGLONG now){
+    return monitorNeeded(state,true)&&
+        (!state.readable||!state.known||!state.batteryKnown||!monitorDelay(sampledAt,now)||owner().activeSampling());
 }
 // Startup, committed wake and real source edges each reserve30s at2s cadence.
 // Afterward a live monitor takes over; without usable monitor data, probes continue.

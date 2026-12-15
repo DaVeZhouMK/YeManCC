@@ -185,16 +185,18 @@ auto writeEarlyStart(const std::wstring& file,const std::string& command,bool en
     return writeTracked("steam-earlystart",tokenSid(),expected,[&]{return observeEarlyStart(file);},write);
 }
 
-template<class N> Json repairEarlyStartService(N utf8) {
+template<class N> Json repairEarlyStartService(N utf8,const std::function<bool()>& current={}) {
     struct Ports : earlystart::WindowsPorts {
         N encode;
-        explicit Ports(N encoding):encode(encoding){}
+        const std::function<bool()>& admitted;
+        Ports(N encoding,const std::function<bool()>& current):encode(encoding),admitted(current){}
         Json fact(const earlystart::State& state,DWORD startType) {
             if(!state.known || !state.installed || state.binaryPath.empty() || startType < SERVICE_AUTO_START || startType > SERVICE_DISABLED)
                 return nullptr;
             return {{"type","string"},{"text",std::to_string(startType)+"\n"+std::to_string(state.serviceType)+"\n"+encode(state.binaryPath)}};
         }
         bool enableAutomatic() {
+            if(admitted&&!admitted())return false;
             const auto previous=this->read();
             return writeTracked("earlystart-service",L"machine",fact(previous,SERVICE_AUTO_START),[this,&previous]{
                 const auto current=this->read();
@@ -204,10 +206,11 @@ template<class N> Json repairEarlyStartService(N utf8) {
                 const auto current=this->read();
                 if(!current.known || !current.installed || current.binaryPath!=previous.binaryPath || current.serviceType!=previous.serviceType || current.startType!=previous.startType)
                     return false;
-                return earlystart::WindowsPorts::enableAutomatic();
+                return earlystart::WindowsPorts::enableAutomatic(admitted);
             });
         }
-    } ports(utf8);
-    return earlystart::repairWith(ports);
+        bool start(){return earlystart::WindowsPorts::start(admitted);}
+    } ports(utf8,current);
+    return earlystart::repairWith(ports,current);
 }
 }

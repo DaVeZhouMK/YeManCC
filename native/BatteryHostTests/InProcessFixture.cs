@@ -297,6 +297,29 @@ internal static class InProcessFixture
                 Check(h.Battery.Store.Data.ContainsKey(Controller.RecoveryFile)==(edge=="provider-before-write"),"incorrect recovery journal boundary");
             }
         });
+        Test("matching hardware limit still requires admission at preference commit",()=>
+        {
+            using var h=new Harness(route:"oxp-x1-amd-ec");
+            h.Battery.Device.Raw=80;
+            var baseline=h.Call("get");
+            Check(Ok(baseline));
+            bool admitted=true;
+            int commits=0,opens=h.Battery.Opens;
+            h.Battery.Store.BeforeCommit=name=>
+            {
+                Check(name==Controller.SettingsFile);
+                commits++;
+                admitted=false;
+            };
+            var rejected=InvokeAdmission(h,"set",Fence(baseline),_=>admitted?1:0);
+            h.Battery.Store.BeforeCommit=null;
+            Check(commits==1&&!Ok(rejected),"expired preference-only set was reported as committed: "+rejected);
+            Check(h.Battery.Store.Data.Count==0&&h.Battery.Device.Writes==0,"expired preference-only set changed ownership");
+            Check(h.Battery.Opens==opens+1,"denied commit reopened the hardware provider");
+            var fresh=InvokeAdmission(h,"get",null,_=>1);
+            Check(Ok(fresh)&&Fence(fresh)==Fence(baseline)&&Ok(InvokeAdmission(h,"set",Fence(fresh),_=>1)),"fresh preference-only set failed");
+            Check(h.Battery.Store.Load<Preference>(Controller.SettingsFile)?.Managed==true&&h.Battery.Device.Writes==0,"fresh request did not save the verified setting");
+        });
         Test("release denied at final admission does not mark the existing policy unconfirmed",()=>
         {
             using var h=new Harness();h.Battery.Percent=90;
@@ -369,6 +392,26 @@ internal static class InProcessFixture
                     runtime.NotifySystemPower();while(pending.Count!=0)pending.Dequeue()();
                     Check(display.Writes==writes+2,"late publication replayed a display action");
                 }
+                var beforeCommit=DisplayCall("secondaryDisplay.get");
+                Check(Ok(beforeCommit));
+                var saved=battery.Store.Data[SecondaryDisplayController.SettingsFile];
+                var writesBeforeCommit=display.Writes;
+                int commitAttempts=0;
+                battery.Store.BeforeCommit=name=>
+                {
+                    Check(name==SecondaryDisplayController.SettingsFile);
+                    commitAttempts++;
+                    snapshot.PublicationRevision++;
+                    snapshot.ObservedNotificationSequence++;
+                };
+                var rejected=DisplayCall("secondaryDisplay.set",Fence(beforeCommit),80);
+                battery.Store.BeforeCommit=null;
+                Check(!Ok(rejected)&&commitAttempts==1,"revoked request published a display result");
+                Check(battery.Store.Data[SecondaryDisplayController.SettingsFile]==saved,"revoked request replaced display preference");
+                Check(display.Writes==writesBeforeCommit+2&&display.Raw==204,"submitted display operation did not finish exactly once");
+                var successor=DisplayCall("secondaryDisplay.get");
+                Check(Ok(successor)&&successor.GetProperty("raw").GetByte()==204,"successor did not read the actual device value: "+successor);
+                Check(display.Writes==writesBeforeCommit+2,"successor read replayed an old write");
             }
             finally
             {

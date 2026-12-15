@@ -1,5 +1,13 @@
 # Monitor input regression
 
+Both native entries use fresh evidence directories. Direct invocations require
+an explicit --evidence-dir outside the managed runner. Inside a managed run,
+the output must remain under that run. The link object and compiler temporary
+files use a private scratch directory. After a successful link, verification.json
+records the object's byte count and SHA-256 instead of keeping the object.
+The executable, source snapshots, compiler log and native receipts remain.
+Failed builds and unexpected scratch contents are retained for review.
+
 ## Unexpected activation and lease admission failure (2026-11-11)
 
 The panel input HWND must never retain active-window/keyboard ownership, even

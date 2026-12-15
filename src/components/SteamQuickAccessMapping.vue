@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { isNativeRuntime, on } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { getSettingsRecoveryState, onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { CONTROLLER_TRIGGER_OPTIONS, formatControllerShortcutInputs, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
@@ -15,6 +15,7 @@ const rules = ref<ReturnType<typeof readControllerShortcutRules>>([]);
 const state = ref<'loading' | 'ready' | 'failed'>('loading');
 const reading = ref(false);
 const receipt = ref('');
+let receiptPublicationRevision: number | undefined;
 const editorOpen = ref(false);
 let editorOrigin: KeyFeedbackScope | null = null;
 let editorEntry: HTMLButtonElement | null = null;
@@ -86,10 +87,15 @@ async function readMapping(confirm?: () => void) {
 }
 function acceptReceipt(raw: unknown) {
   if (!mappingReady() || !raw || typeof raw !== 'object') return;
-  const value = raw as { button?: unknown; ok?: unknown; reason?: unknown; powerScope?: unknown };
+  const value = raw as { button?: unknown; ok?: unknown; reason?: unknown; powerScope?: unknown; powerPublicationRevision?: unknown };
   if (value.button !== 5 || typeof value.ok !== 'boolean') return;
-  const scope = sharedPowerWriteScope(getSharedPowerLifecycle());
-  if (!scope || !Array.isArray(value.powerScope) || value.powerScope.length !== scope.length ||
+  const power = getSharedPowerLifecycle();
+  // A broadcast has no local operation identity when the exact Native stamp is readmitted.
+  if (power?.publicationAdmissionReused) return;
+  const permit = captureSharedPowerPublicationPermit(() => power);
+  if (!permit || value.powerPublicationRevision !== permit.wire.powerPublicationRevision) return;
+  const scope = permit.wire.powerScope;
+  if (!Array.isArray(value.powerScope) || value.powerScope.length !== scope.length ||
       !scope.every((part, index) => part === (value.powerScope as unknown[])[index])) return;
   const reasons: Record<string, string> = {
     'input-power-gate': '输入尚未就绪，请稍后重试',
@@ -122,6 +128,10 @@ function start() {
   window.addEventListener('ipc:controller-shortcuts.updated', refreshMapping);
   window.addEventListener('global:refresh', refreshMapping);
   const updatePower = (power: SharedPowerLifecycleSnapshot | null) => {
+    if (receiptPublicationRevision !== power?.publicationRevision || power?.publicationAdmissionReused) {
+      receiptPublicationRevision = power?.publicationRevision;
+      receipt.value = '';
+    }
     const next = mappingScope(power);
     if (next === powerScope.value) return;
     powerScope.value = next;
@@ -130,7 +140,7 @@ function start() {
     state.value = 'loading';
     refreshMapping();
   };
-  if (isNativeRuntime) unsubscribePower = onSharedPowerLifecycle(updatePower, { observeSuspendSerial: true, observeNotificationSequence: true });
+  if (isNativeRuntime) unsubscribePower = onSharedPowerLifecycle(updatePower, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
   else updatePower(null);
 }
 function stop() {
@@ -140,6 +150,7 @@ function stop() {
   editorOpen.value = false;
   editorEntry = editorOrigin = null;
   receipt.value = '';
+  receiptPublicationRevision = undefined;
   powerScope.value = undefined;
   unsubscribePower?.(); unsubscribePower = undefined;
   unsubscribeInput?.(); unsubscribeInput = null;

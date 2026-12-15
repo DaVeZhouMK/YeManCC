@@ -29,18 +29,22 @@ def verify_behavior_completion(text, choices, selected):
         raise RuntimeError('joined behavior completion receipt does not match the requested selection')
     return summary
 
-def retire_joined_build(out, retain, result):
+def retire_joined_build(out, retain, result, names=('joined.exe', 'joined.obj'), *, allow_missing=False):
     # A fresh run owns only these two build leaves. Preserve source, dependency
     # graph, raw terminal evidence and the exact image/object identities.
-    names = ('joined.exe', 'joined.obj')
     artifacts = []
     for name in names:
         file = out/name
-        info = file.lstat()
+        try:
+            info = file.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
                 getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or
                 file.resolve(strict=True) != file):
-            raise RuntimeError('unexpected joined build artifact: '+str(file))
+            raise RuntimeError('unexpected fixture build artifact: '+str(file))
         with file.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         fingerprint = {'name':name, 'bytes':info.st_size, 'sha256':digest, 'retired':False}
@@ -51,7 +55,7 @@ def retire_joined_build(out, retain, result):
             current = file.lstat()
             if (file.resolve(strict=True) != file or not os.path.samestat(info, current) or
                     current.st_nlink != 1 or current.st_mtime_ns != info.st_mtime_ns or current.st_size != info.st_size):
-                raise RuntimeError('joined build artifact changed before cleanup: '+str(file))
+                raise RuntimeError('fixture build artifact changed before cleanup: '+str(file))
             file.unlink()
             fingerprint['retired'] = True
 
@@ -62,7 +66,7 @@ def run(c, prepared):
     args, source, function = c['args'], c['source'], c['function']
     selected = args.resume_sender_case
     choices = re.findall(r'^\s*run\("([a-z0-9-]+)",', Path(__file__).with_suffix('.inc').read_text(encoding='utf-8'), re.M)
-    if len(choices)!=167 or len(set(choices))!=167:raise RuntimeError('joined case catalog changed')
+    if len(choices)!=168 or len(set(choices))!=168:raise RuntimeError('joined case catalog changed')
     archives=[('archived-amd-usb4-order','amd_usb4_failure.json',50,2,'joinArchivedAmdOrder'),
               ('archived-amd-button-order','amd_power_button_wake.json',24,0,'joinArchivedButtonOrder'),
               ('archived-g3e-delayed-entry','g3e_usb4_delayed_entry.json',7,1,'joinArchivedG3E'),
@@ -158,8 +162,12 @@ void sgRecordFact(const char* e,const json& d=json::object()){
         'bool sgBeginWakeGameRecovery(ULONGLONG g,const SgWorkItem* =nullptr){(void)sgResumeSleepTarget(g,true);joinRunHook(joinRecoveryHook);return true;}')
     p = replace_once(p, 'void stopPowerResumeWatchdog(){++suspendLeafCalls;}', 'void stopPowerResumeWatchdog(){++suspendLeafCalls;joinRunHook(joinStartPublishedHook);}')
     p = replace_once(p, 'void closeHardwareWriteGate(const char*){++suspendLeafCalls;}',
+        'static JoinEndpointHook joinDirectWakeGateHook=nullptr;\n'
         'void closeHardwareWriteGate(const char* reason){++suspendLeafCalls;'
-        'const std::string_view name(reason);if(name=="entry-failure-retry"||name=="unexpected-wake-retry")joinRunHook(joinInitialArmHook);}')
+        'const std::string_view name(reason);if(name=="entry-failure-retry"||name=="unexpected-wake-retry")joinRunHook(joinInitialArmHook);'
+        'if(name=="s0-resume-auto"||name=="s0-resume-user"){g_sharedPowerSuspendSerial.fetch_add(1);joinRunHook(joinDirectWakeGateHook);}}')
+    p = replace_once(p, 'static void sleepRecoveryAutoArm(unsigned long long){}',
+        'static unsigned joinAutoArmCalls=0;\nstatic void sleepRecoveryAutoArm(unsigned long long){++joinAutoArmCalls;}')
     sender = function('sgRequestSystemSleep')
     wake_age = re.findall(r'^static bool sgExternalDeviceWakeIntentAge\([^;{}]*\);$', source, re.M)
     assert len(wake_age)==1, 'actual wake intent age declaration not unique'
@@ -171,10 +179,11 @@ void sgRecordFact(const char* e,const json& d=json::object()){
 namespace ymcc::powerSource {
 struct Snapshot { bool readable=true, known=true; int ac=1; std::uint64_t revision=1; };
 static unsigned joinSourceSnapshotsUntilHook=0;
+static Snapshot joinSourceSnapshot;
 static JoinEndpointHook joinFinalSourceSnapshotHook=nullptr;
 static Snapshot snapshot(){
  if(joinSourceSnapshotsUntilHook && --joinSourceSnapshotsUntilHook==0)joinRunHook(joinFinalSourceSnapshotHook);
- return {};
+ return joinSourceSnapshot;
 }
 }
 std::atomic<uint64_t> g_sharedPowerPublicationRevision{1};
@@ -185,8 +194,10 @@ static bool sgAbnormalPermitted(){return false;}
 static bool sgAbnormalDispatchReady(){return false;}
 static bool sgPrepareSleepPrivilege(SgSystemSleepRequestResult& result){result.privilegeRequired=true;result.shutdownPrivilegeEnabled=true;joinRunHook(joinPrivilegeHook);return true;}
 static int joinSenderCapsOverride=-1;
+static unsigned joinCapsUntilButtonChange=0;
 static DWORD joinSuspendError=ERROR_ACCESS_DENIED;
 static BOOLEAN WINAPI joinCapabilities(PSYSTEM_POWER_CAPABILITIES value){
+ if(joinCapsUntilButtonChange && !--joinCapsUntilButtonChange)suspendConfiguredMode=SgSleepMode::S4;
  *value={};
  if(joinSenderCapsOverride>=0){value->AoAc=joinSenderCapsOverride==0;value->SystemS3=true;return joinSenderCapsOverride!=2;}
  value->AoAc=platformAoAc;value->SystemS3=!platformAoAc;return platformCapsKnown;
@@ -232,7 +243,11 @@ void publishSharedPowerLifecycle(const char* source){
     const auto wakeSuspendSerial = g_sharedPowerSuspendSerial\.load\(std::memory_order_acquire\);\s*
     const std::pair<uint64_t,uint64_t> wakeBoundary\{wakeSleepSequence,wakeSuspendSerial\};\s*
     const auto queuedAt=delivery\?delivery->wakeGameQueuedFileTime:0ULL;\s*
-    const auto kernelCurrent=\[&\]\{return !queuedAt\|\|sgLatestKernelControlSuspendEntryFileTime\(\)<=queuedAt;\};\s*
+    const auto original507=delivery\?delivery->wakeGameOriginal507:0ULL;\s*
+    const auto classifiedAt = delivery \? delivery->wakeGameClassifiedAt : 0ULL;\s*
+    const auto originalWake = original507 \? original507 : classifiedAt;\s*
+    const SgZeroDispatchWakeBoundary zeroDispatchBoundary\{wakeBoundary, originalWake \? originalWake : queuedAt\};\s*
+    const auto kernelCurrent=\[&\]\{return !delivery\|\|delivery->gameWakeKernelCurrent\(sgLatestKernelControlSuspendEntryFileTime\(\)\);\};\s*
     if\(\(delivery&&!delivery->wakeBoundaryMatches\(wakeSleepSequence,wakeSuspendSerial\)\)\|\|!kernelCurrent\(\)\)return false;\s*
     const auto stillAdmitted = \[&\] \{\s*
     const auto phase = g_powerLifecycle\.load\(std::memory_order_acquire\);\s*
@@ -242,12 +257,14 @@ void publishSharedPowerLifecycle(const char* source){
     wakeSleepSequence == g_sleepPowerDispatch\.observedSleepBoundarySequence\(\) &&\s*
     wakeSuspendSerial == g_sharedPowerSuspendSerial\.load\(std::memory_order_acquire\) && kernelCurrent\(\);\s*\};\s*
     '''+focus_reader+r'''\s*
-    const bool crossedKernelBoundary=!g_sgWakeRecovery\.gameWakeKernelCurrent\(sgLatestKernelControlSuspendEntryFileTime\(\)\);\s*
+    const auto latestEntry=sgLatestKernelControlSuspendEntryFileTime\(\);\s*
+    const bool crossedKernelBoundary=!g_sgWakeRecovery\.gameWakeKernelCurrent\(latestEntry\);\s*
     const bool crossedSleepBoundary = crossedKernelBoundary \|\|\s*
     g_sgWakeRecovery\.crossedSleepBoundary\(wakeSleepSequence, wakeSuspendSerial\);\s*
     const bool duplicateGeneration = g_sgLastGameWakeGeneration == generation;\s*
     const bool rebuild = duplicateGeneration && g_sgZeroDispatchWakeBoundary &&\s*
-        \(\*g_sgZeroDispatchWakeBoundary != wakeBoundary\|\|crossedKernelBoundary\) &&\s*
+        \(g_sgZeroDispatchWakeBoundary->notification != wakeBoundary \|\|\s*
+         \(g_sgZeroDispatchWakeBoundary->kernelCutoff && latestEntry > g_sgZeroDispatchWakeBoundary->kernelCutoff\)\) &&\s*
         \(!sgWakeGameRecoveryCanWaitForNextWakeUnlocked\(\) \|\|\s*
          std::none_of\(g_sgWakeRecovery\.entries\.begin\(\), g_sgWakeRecovery\.entries\.end\(\),\s*
             \[\]\(const auto& e\) \{ return !e\.done; \}\)\);\s*'''
@@ -269,7 +286,7 @@ void publishSharedPowerLifecycle(const char* source){
             if name+'(' in masked_prefix:
                 p+='\n'+function(name,header)+'\n'
     last_wake=[line for line in header.splitlines() if re.fullmatch(r'static unsigned long long g_sgLastGameWakeGeneration = 0;',line)]
-    zero_dispatch=re.findall(r'^static std::optional<std::pair<uint64_t,uint64_t>> g_sgZeroDispatchWakeBoundary;$',header,re.M)
+    zero_dispatch=re.findall(r'^struct SgZeroDispatchWakeBoundary \{[^{}]*^\};\s*^static std::optional<SgZeroDispatchWakeBoundary> g_sgZeroDispatchWakeBoundary;$',header,re.M)
     if len(last_wake)!=1 or len(zero_dispatch)!=1:raise RuntimeError('wake recovery last boundary declarations changed')
     if not re.search(r'^static std::mutex g_sgOpMtx;',p,re.M):
         operation=[line for line in source.splitlines() if re.fullmatch(r'static std::mutex g_sgOpMtx;[ \t]*(?://[^\r\n]*)?',line)]
@@ -338,15 +355,20 @@ void publishSharedPowerLifecycle(const char* source){
 #include "sleep_abnormal_resleep.h"
 
 static std::function<void()> joinKernelAfterOriginalWake,joinKernelAfterConfirmedWake;
-static std::function<void()> joinKernelAfterTimeoutRecord;
-static void joinKernelRecordTimeout(int id,int reason,ULONGLONG at,ULONGLONG generation,bool continuing=false,bool sessionEnded=false,
-        ymcc::sleeppower::KernelCycleIdentity identity={}){
- sgSleepTimeoutRecordKernel(id,reason,at,generation,continuing,sessionEnded,identity);
+static std::function<void()> joinKernelAfterTimeoutRecord,joinKernelAfterEntryHighwater;
+static void joinKernelPublishEntryHighwater(std::atomic<ULONGLONG>& marker,ULONGLONG at){
+ sgPublishSleepEventTime(marker,at);
+ auto hook=std::exchange(joinKernelAfterEntryHighwater,{});if(hook)hook();
+}
+static ymcc::sleeppower::KernelEntryAdmission joinKernelRecordTimeout(int id,int reason,ULONGLONG at,ULONGLONG generation,bool continuing=false,bool sessionEnded=false,
+        ymcc::sleeppower::KernelCycleIdentity identity={},bool nativeSuspendBoundary=false,ymcc::sleeppower::AcSplitAccounting acSplit={}){
+ const auto admission=sgSleepTimeoutRecordKernel(id,reason,at,generation,continuing,sessionEnded,identity,nativeSuspendBoundary,acSplit);
  auto hook=std::move(joinKernelAfterTimeoutRecord);joinKernelAfterTimeoutRecord=nullptr;if(hook)hook();
+ return admission;
 }
 
-static void joinKernelPublishOriginalWake(std::atomic<ULONGLONG>& marker,ULONGLONG at){
- sgPublishSleepEventTime(marker,at);
+static void joinKernelPublishOriginalWake(ULONGLONG at,ULONGLONG generation){
+ sgRecordOriginalButtonWake(at,generation);
  auto hook=std::move(joinKernelAfterOriginalWake);joinKernelAfterOriginalWake=nullptr;if(hook)hook();
 }
 namespace ymcc::abnormalsleep {
@@ -357,6 +379,11 @@ static void joinKernelPublishConfirmedWake(std::atomic<ULONGLONG>& marker,ULONGL
 }
 
 static std::atomic<int> g_sgLastKernel507Reason{-1};
+static unsigned joinKernelProjectionPosts=0;
+static void queueSharedPowerPublication(HWND window){
+ if(window!=g_hwnd)throw std::runtime_error("foreign projection target");
+ ++joinKernelProjectionPosts;
+}
 static unsigned joinKernelEvidenceBuilds=0;
 static bool joinKernelEvidenceThrows=false;
 static std::function<void()> joinKernelDuringEvidence;
@@ -418,13 +445,25 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
     if 'sgRenderKernelPowerIngress(' in kernel_callback:
         a=source.index('struct SgOriginalWakeDelivery {');b=source.index('static DWORD WINAPI sgKernelPowerEventCallback(',a)
         ingress=source[a:b]
-    kernel = s4_window_lib+'\n'.join(kernel_constants)+'\n'+kernel_ports+ingress+'''
+    projection = function('sgOfferLateRetryWakeProjection') if 'sgOfferLateRetryWakeProjection(' in kernel_callback else ''
+    if 'sgReofferRetainedLateRetryWakeProjection(' in kernel_callback:
+        projection += '\n' + function('sgReofferRetainedLateRetryWakeProjection', noexcept=True)
+    kernel = s4_window_lib+'\n'.join(kernel_constants)+'\n'+kernel_ports+projection+'\n'+ingress+'''
+static std::function<void()> joinKernelAfterIngress;
+static bool joinKernelAcceptIngress(PVOID replay, unsigned long long generation, int id, ULONGLONG at, SgKernelExitKind kind) {
+ const bool accepted=sgAcceptKernelPowerIngress(replay,generation,id,at,kind);
+ if(accepted){auto hook=std::exchange(joinKernelAfterIngress,{});if(hook)hook();}
+ return accepted;
+}
+#define sgAcceptKernelPowerIngress joinKernelAcceptIngress
 #pragma push_macro("sgSleepTimeoutRecordKernel")
 #define sgSleepTimeoutRecordKernel joinKernelRecordTimeout
 #pragma push_macro("publishConfirmedWake")
+#pragma push_macro("sgRecordOriginalButtonWake")
 #pragma push_macro("sgPublishSleepEventTime")
+#define sgPublishSleepEventTime joinKernelPublishEntryHighwater
 #define publishConfirmedWake joinKernelPublishConfirmedWake
-#define sgPublishSleepEventTime joinKernelPublishOriginalWake
+#define sgRecordOriginalButtonWake joinKernelPublishOriginalWake
 #pragma push_macro("makeEvidence")
 #pragma push_macro("sgRecordFact")
 #pragma push_macro("PostMessageW")
@@ -436,17 +475,21 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
 #define GetWindowThreadProcessId joinKernelOwnerLookup
 '''+s4_post+'\n'+kernel_callback+'''
 #undef GetWindowThreadProcessId
+#undef sgAcceptKernelPowerIngress
 #pragma pop_macro("PostMessageW")
 #pragma pop_macro("sgRecordFact")
 #pragma pop_macro("makeEvidence")
 #pragma pop_macro("sgPublishSleepEventTime")
+#pragma pop_macro("sgRecordOriginalButtonWake")
 #pragma pop_macro("publishConfirmedWake")
 #pragma pop_macro("sgSleepTimeoutRecordKernel")
 '''
     binding['kernelPowerCallback']={'actualBody':kernel_callback,'actualBodySha256':hashlib.sha256(kernel_callback.encode()).hexdigest(),
-        'bodyAdaptations':0,'manualPublicationPorts':'both wrappers execute real original atomic publisher before one-shot interleave; no marker semantics replaced','eventRender':'exact XML fixture port','journal':'existing collected facts; synchronous controlled interleave before first journal',
+        'bodyAdaptations':0,'manualPublicationPorts':'wrappers execute the original generation-bound and monotonic publishers before one-shot interleave','eventRender':'exact XML fixture port','journal':'existing collected facts; synchronous controlled interleave before first journal',
         'posts':'counted only; fan payload allocated by real callback is deleted at the fake transport',
         'otherConsumers':'static inventory, abnormal followup and Steam witness are counted leaves','realWinEvtSubscription':False,'timeoutRecordPort':'actual record helper runs first, one-shot GUI interleave before original latest-entry atomic; callback body bytes unchanged, callee macro only'}
+    if projection:
+        binding['kernelPowerCallback']['actualLateRetryProjectionSha256']=hashlib.sha256(projection.encode()).hexdigest()
     if s4_post:
         binding['kernelPowerCallback']['actualS4PostSha256']=hashlib.sha256(s4_post.encode()).hexdigest()
     prefix_signature='static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {'
@@ -468,7 +511,10 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
     binding['deferredOriginalWndProcPrefix']={'signature':prefix_signature,'actualFirstStatement':leading_guard or first_statement,'actualDeferredCall':deferred,'supported':supported,'onlyAddedWrapperName':not leading_guard,'priorGuardExcludedForMessage':'WM_TIMER' if leading_guard else None,'remainingWndProcExecuted':False}
     checks=prefix_port+checks
     cpp = p+'\n'+f+'\n'+h+'\n'+kernel+'\n'+checks
-    write_owned('joined.cpp',cpp.encode('utf-8'))
+    encoded=cpp.encode('utf-8')
+    if len(encoded)>16*1024*1024:
+        raise RuntimeError('FIXTURE_STORAGE_FILE_BYTES: joined.cpp')
+    write_owned('joined.cpp',encoded)
     binding.update({'selection':'resume-classification-sender-only','actualSender':sender,'actualReader':reader,
                     'actualSenderSha256':hashlib.sha256(sender.encode()).hexdigest(),
                     'actualReaderSha256':hashlib.sha256(reader.encode()).hexdigest(),
@@ -513,13 +559,23 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
             write_owned(name+'.stdout.log',error.stdout or b'');write_owned(name+'.stderr.log',error.stderr or b'')
             result['processes'].append({'name':name,'exitCode':None,'elapsedMs':(time.perf_counter()-t)*1000,'timeoutMs':timeout*1000,'timedOut':True,'error':'TimeoutExpired','command':command})
             raise
-        write_owned(name+'.stdout.log',child.stdout);write_owned(name+'.stderr.log',child.stderr)
-        result['processes'].append({'name':name,'exitCode':child.returncode,'elapsedMs':(time.perf_counter()-t)*1000,'timeoutMs':timeout*1000,'timedOut':False,'command':command})
+        write_owned(name+'.stdout.log',child.stdout)
+        if child.stderr:
+            write_owned(name+'.stderr.log',child.stderr)
+        result['processes'].append({'name':name,'exitCode':child.returncode,'elapsedMs':(time.perf_counter()-t)*1000,
+                                    'timeoutMs':timeout*1000,'timedOut':False,'command':command,
+                                    'stderrBytes':len(child.stderr)})
         return child
     try:
         if reuse is None:
             compile=execute('compile',[os.environ.get('ComSpec',r'C:\Windows\System32\cmd.exe'),'/d','/c',str(out/'build.cmd')],60)
-            if compile.returncode:raise RuntimeError('joined actual source compile failed')
+            if compile.returncode:
+                # A linker failure may have produced an object without an image.
+                try:
+                    retire_joined_build(out, args.retain_joined_build, result, allow_missing=True)
+                except (OSError, RuntimeError) as error:
+                    result['buildArtifactCleanupError'] = str(error)
+                raise RuntimeError('joined actual source compile failed')
         else:
             if reuse.get('status')!='BUILD_REFERENCE':raise RuntimeError('joined build reference status invalid')
             for name,expected in [('joined.cpp',reuse['cppSha256']),('joined.exe',reuse['exeSha256']),('joined.obj',reuse['objectSha256'])]:
@@ -549,17 +605,23 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
             if reuse is None:
                 retire_joined_build(out, args.retain_joined_build, result)
             result['pass']=True
-        elif archived and reuse is None and native.returncode == 2 and any(
-                native.stderr.startswith(prefix) or b'\n'+prefix in native.stderr
-                for prefix in (f'ARCHIVE_ASSERTION {label}: '.encode('ascii') for label in archive_names)):
-            # The generated archive runner caught a field assertion. Its raw terminal
-            # streams are already on disk. Keep the failure and build identities, not
-            # redundant build bytes, unless this invocation explicitly retains them.
+        elif reuse is None and native.returncode == 2 and (
+                native.stderr.startswith(b'ASSERTION: ') or (archived and any(
+                    native.stderr.startswith(prefix) or b'\n'+prefix in native.stderr
+                    for prefix in (f'ARCHIVE_ASSERTION {label}: '.encode('ascii') for label in archive_names)))):
+            # The fixture reported a caught assertion and saved its terminal logs.
+            # Retain build identities and honor requests to keep the binaries.
             try:
                 retire_joined_build(out, args.retain_joined_build, result)
             except (OSError, RuntimeError) as error:
                 result['buildArtifactCleanupError']=str(error)
     except Exception as error:result['error']=str(error)
+    for process in result['processes']:
+        if process.get('stderrBytes')==0:
+            if result['pass']:
+                process['emptyStderrOmitted']=True
+            else:
+                write_owned(process['name']+'.stderr.log',b'')
     result['elapsedMs']=(time.perf_counter()-started)*1000
     write_owned('JOIN-RESULT.json',(json.dumps(result,indent=2)+'\n').encode('utf-8'))
     if archived:

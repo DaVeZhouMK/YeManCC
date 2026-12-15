@@ -2604,13 +2604,17 @@ if($Case -eq 'BackupStatusCost'){
   # Alter the restore bytes after the post-write status read.
   if($script:RenderSamples -eq 3 -and $scenario -ceq 'corrupt-backup'){[IO.File]::WriteAllBytes($blob,$bad)}
   if($script:RenderSamples -eq 4 -and $scenario -ceq 'desktop'){$script:Editing=$true}
-  $readyAt=if($scenario -ceq 'later-style'){5}else{4}
-  $ready=$script:Applied -gt 0 -and $script:RenderSamples -ge $readyAt -and $scenario -cne 'never-ready'
+  # An unreadable overdue observation cancels the one early style check.
+  if($script:RenderSamples -eq 4 -and $scenario -cin @('unreadable-later','unreadable-never')){
+   return [pscustomobject]@{checked=$false;confirmed=$false;reason='render-shared-steam-document-replaced';mismatched=@()}
+  }
+  $readyAt=if($scenario -cin @('later-style','unreadable-later')){5}else{4}
+  $ready=$script:Applied -gt 0 -and $script:RenderSamples -ge $readyAt -and $scenario -cnotin @('never-ready','unreadable-never')
   [pscustomobject]@{checked=$true;confirmed=$ready;reason='fixture-receipts';mismatched=@(if(!$ready){'Round'})}
  }
  $costProcess=[Diagnostics.Process]::GetCurrentProcess()
  try{
-  $observations=@(foreach($scenario in 'immediate-style','later-style','never-ready','corrupt-backup','desktop'){
+  $observations=@(foreach($scenario in 'immediate-style','later-style','never-ready','corrupt-backup','desktop','unreadable-later','unreadable-never'){
    $script:CorrectionCostBackups=0;$script:CorrectionCostBackupTrace=[Collections.Generic.List[int]]::new()
    $script:CorrectionCostTimeline=[Collections.Generic.List[int]]::new()
    $script:CorrectionCostClock=[pscustomobject]@{Elapsed=[pscustomobject]@{TotalMilliseconds=0}}
@@ -2633,11 +2637,13 @@ if($Case -eq 'BackupStatusCost'){
   })
  }finally{$costProcess.Dispose();[IO.File]::WriteAllBytes($blob,$bytes);$script:Editing=$false}
  ConvertTo-Json -InputObject $observations -Depth 6 | Set-Content -LiteralPath (Join-Path $Out 'post-correction-backup-cost.json') -Encoding UTF8
- $instant,$later,$never,$corrupt,$editor=$observations
+ $instant,$later,$never,$corrupt,$editor,$unreadableLater,$unreadableNever=$observations
  Assert (@($observations|Where-Object {$_.writes -ne 1 -or $_.resets -or $_.starts}).Count -eq 0) 'No correction retry can write twice, reset the backend or start a process'
  Assert ($instant.final -and ($instant.reads -join ',') -ceq '0,1940,2260,2260,2260' -and !$instant.waits.Count) 'When styles arrive just after the write, the overdue check and independent final Idle confirm without waiting'
- Assert ($later.final -and ($later.reads -join ',') -ceq '0,1940,2260,2260,7000,7000' -and ($later.waits -join ',') -ceq '4740') 'When styles arrive later, original retry offsets and independent final Idle are retained'
- Assert (!$never.final -and $never.code -eq 6 -and ($never.reads -join ',') -ceq '0,1940,2260,2260,7000,15000,24000') 'Persistent DOM mismatch retains the last scheduled page read'
+ Assert ($later.final -and ($later.reads -join ',') -ceq '0,1940,2260,2260,2760,2760' -and ($later.waits -join ',') -ceq '500') 'A verified mismatch advances one style read and retains independent final Idle'
+ Assert (!$never.final -and $never.code -eq 6 -and ($never.reads -join ',') -ceq '0,1940,2260,2260,2760,15000,24000' -and ($never.waits -join ',') -ceq '500,12240,9000') 'Persistent mismatch after early confirmation retains the final two reads'
+ Assert ($unreadableLater.final -and ($unreadableLater.reads -join ',') -ceq '0,1940,2260,2260,7000,7000' -and ($unreadableLater.waits -join ',') -ceq '4740') 'An unreadable overdue document retains original retry offsets and independent final Idle'
+ Assert (!$unreadableNever.final -and $unreadableNever.code -eq 6 -and ($unreadableNever.reads -join ',') -ceq '0,1940,2260,2260,7000,15000,24000') 'Persistent mismatch after an unreadable document retains the last scheduled page read'
  Assert ($instant.backupTrace[2] -gt 0 -and $instant.backupTrace[3] -eq $instant.backupTrace[2] -and $instant.backupTrace[4] -eq ($instant.backupTrace[3]+1)) 'Backup is checked at correction and final Idle, not at the immediate read-only retry'
  Assert ($later.backupTrace[4] -eq $later.backupTrace[2] -and $later.backupTrace[5] -eq ($later.backupTrace[4]+1) -and $never.backupTrace[-1] -eq ($never.backupTrace[-2]+1)) 'Additional intermediate retries defer the backup, but the last slot still checks it'
  Assert ($corrupt.render -and !$corrupt.final -and $corrupt.code -eq 3 -and $corrupt.reads.Count -eq 4 -and $corrupt.backupChecks -eq ($corrupt.backupTrace[-1]+1)) 'Final Idle rejects corrupted restore bytes even after an intermediate page match'

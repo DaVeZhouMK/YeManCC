@@ -4,7 +4,7 @@ import {validPerformanceMirror,performancePatchAllowed,type PerformanceMirrorVie
 import { validSteamObservation, type SteamRunningObservation } from './steamRunningContext';
 import {validGameSteamContext,type GameSteamContext} from '../../src/bridge/gameSteamContextModel';
 export interface Choice { data: string; label: string; disabled?: boolean; }
-export interface MirrorField { displayLabel?: string; value: string; choices: Choice[]; supported: boolean; inherited?: boolean; sourceRevision?:string; nextValue?:'on'|'off'; }
+export interface MirrorField { displayLabel?: string; value: string; choices: Choice[]; supported: boolean; inherited?: boolean; excludeOnRemove?:boolean; sourceRevision?:string; nextValue?:'on'|'off'; }
 export type MirrorCommand = 'audioOptimization.setEnabled' | 'game.setField' | 'fan.setEnabled' | 'fan.setPreset' | 'fan.setChoice' | 'frame.setField' | 'touchpad.setField' | 'global.setField' | 'monitor.setEnabled' | 'performance.setControls';
 import type {LosslessProgramState} from '../../src/bridge/losslessProgramState';
 export interface MirrorFrameSetting {fps:number;ceiling:number;lastFps:number;}
@@ -13,6 +13,7 @@ export interface MirrorSnapshot {
   virtualController?: {text:string;detail:string;tone:'on'|'off'|'pending'|'warning';locked:boolean};
   losslessProgram?:LosslessProgramState;
   performance?:PerformanceMirrorView;
+  performancePowerRevision?: number;
   trainer?: {available:boolean;pending:boolean;notice:string};
   monitor?: {enabled:boolean};
   global?: {fields:Record<string,MirrorField>};
@@ -31,8 +32,52 @@ export interface MirrorSnapshot {
   steam?:SteamRunningObservation;
   gameSteam?:GameSteamContext;
 }
+type PerformancePowerView = Pick<MirrorSnapshot, 'generation' | 'performancePowerRevision'>;
+type WallpaperProof = false | { generation:number; pid:number; identity?:string };
+function sameReadyTarget(current:MirrorSnapshot,previous:MirrorSnapshot|null):boolean {
+  return current.runId===previous?.runId && current.generation===previous.generation &&
+    current.provenance?.pid===previous.provenance?.pid && current.game?.identity===previous.game?.identity;
+}
+// Only compare copies of the displayed revision during a probe. Revision
+// alone cannot establish equality of the controls or optional display fields.
+function sameProbePayload(a:unknown,b:unknown,depth=0):boolean {
+  if(Object.is(a,b))return true;
+  if(depth>=12||!a||!b||typeof a!=='object'||typeof b!=='object')return false;
+  if(Array.isArray(a)){
+    if(!Array.isArray(b)||a.length!==b.length)return false;
+    for(let i=0;i<a.length;i++)if(!sameProbePayload(a[i],b[i],depth+1))return false;
+    return true;
+  }
+  if(Array.isArray(b))return false;
+  const keys=Object.keys(a),other=Object.keys(b);
+  if(keys.length!==other.length)return false;
+  for(let i=0;i<keys.length;i++){
+    const k=keys[i];
+    if(k!==other[i]||!sameProbePayload(a[k],b[k],depth+1))return false;
+  }
+  return true;
+}
+function samePerformancePower(origin: PerformancePowerView, current: MirrorSnapshot | null): boolean {
+  return current !== null && origin.generation === current.generation &&
+    origin.performancePowerRevision === current.performancePowerRevision;
+}
+type WriteScope = {
+  performancePower?:PerformancePowerView;
+  gameTarget?:{generation:number;identity:string|undefined;frame:boolean};
+};
+function sameWriteView(scope:WriteScope,current:MirrorSnapshot|null):boolean {
+  const target=scope.gameTarget;
+  return (!target||target.generation===current?.generation&&target.identity===current.game?.identity) &&
+    (!scope.performancePower||samePerformancePower(scope.performancePower,current));
+}
 type MirrorCommandExpectation = Pick<MirrorSnapshot,'runId'|'generation'|'revision'> & {game:Pick<NonNullable<MirrorSnapshot['game']>,'identity'>|null};
-export type MirrorPerformanceIntentView = MirrorCommandExpectation & Pick<MirrorSnapshot,'performance'> & {actions?:{performance?:boolean}};
+export type MirrorPerformanceIntentView = MirrorCommandExpectation & Pick<MirrorSnapshot,'performance'|'performancePowerRevision'> & {actions?:{performance?:boolean}};
+export type MirrorFanIntentState = Pick<ClientState,'connected'|'busy'> & {
+  snapshot: null | (MirrorCommandExpectation & {
+    actions?:{fan?:boolean};
+    fan:Pick<MirrorSnapshot['fan'],'enabled'|'preset'|'canToggle'> & {choices:Pick<Choice,'data'|'disabled'>[]};
+  });
+};
 export interface Bootstrap { revoked?: boolean; endpoint: string; token: string; runId: string; hudProtocol?: number; wallpaperProtocol?: number; wallpaperPrefetchProtocol?: number; updaterProtocol?:number; frontendBuildId?: string; }
 function validBootstrap(value: Bootstrap | undefined): value is Bootstrap {
   const port=typeof value?.endpoint==='string'?/^ws:\/\/127\.0\.0\.1:(\d{1,5})\/mirror$/.exec(value.endpoint)?.[1]:undefined;
@@ -49,6 +94,10 @@ function sameBootstrap(current:Bootstrap|undefined,previous:Bootstrap|null):bool
 }
 export interface ConnectionTestResult { pid:number;revision:number;elapsedMs:number; }
 export interface ClientState { connected: boolean; snapshot: MirrorSnapshot | null; notice: string; busy: boolean; qamReadyReceipt?: number; connectionTest?:{pending:boolean;notice:string;elapsedMs?:number}; }
+type ProgramRepaint = (view: Pick<MirrorSnapshot,'runId'|'generation'|'revision'> & {
+  qamReadyReceipt?:number; program:LosslessProgramState;
+}) => void;
+type SnapshotOptions = {when?:()=>boolean; skipDisplayRefresh?:boolean; skipProbeStatus?:boolean; onProgramRepaint?:ProgramRepaint};
 // Optional log metadata only; it does not participate in read or recovery decisions.
 type SnapshotRequestSource = 'socket-open' | 'socket-open-probe' | 'demand-start' | 'demand-stop' |
   'connection-probe' | 'hud-peer-ready' | 'hidden-snapshot' | 'operation-timeout';
@@ -94,9 +143,11 @@ function validSnapshot(value: any, runId: string): value is MirrorSnapshot {
   if (value.game !== null) {
     if (!value.game || typeof value.game.label !== 'string' || typeof value.game.identity !== 'string' || !value.game.fields || typeof value.game.fields !== 'object' || Array.isArray(value.game.fields)) return false;
     const fields = Object.values(value.game.fields) as any[];
-    if (fields.length > 16 || !fields.every(field => field && typeof field.value === 'string' && typeof field.supported === 'boolean' && (field.nextValue===undefined||field.nextValue==='on'||field.nextValue==='off') && (field.inherited === undefined || typeof field.inherited === 'boolean') && (field.sourceRevision===undefined||typeof field.sourceRevision==='string'&&field.sourceRevision.length>0&&field.sourceRevision.length<=128) && validChoices(field.choices))) return false;
+    if (fields.length > 16 || !fields.every(field => field && typeof field.value === 'string' && typeof field.supported === 'boolean' && (field.nextValue===undefined||field.nextValue==='on'||field.nextValue==='off') && (field.inherited === undefined || typeof field.inherited === 'boolean') && (field.excludeOnRemove === undefined || typeof field.excludeOnRemove === 'boolean') && (field.sourceRevision===undefined||typeof field.sourceRevision==='string'&&field.sourceRevision.length>0&&field.sourceRevision.length<=128) && validChoices(field.choices))) return false;
   }
   if(value.global!==undefined&&(!value.global||!value.global.fields||typeof value.global.fields!=='object'||Array.isArray(value.global.fields)||Object.keys(value.global.fields).length>8||!Object.values(value.global.fields).every((f:any)=>f&&typeof f.value==='string'&&typeof f.supported==='boolean'&&validChoices(f.choices))))return false;
+  if (value.performancePowerRevision !== undefined &&
+      (!Number.isSafeInteger(value.performancePowerRevision) || value.performancePowerRevision < 0)) return false;
   if(value.powerSource !== undefined && value.powerSource !== null && !['ac', 'dc'].includes(value.powerSource)) return false;
   if(value.provenance!==undefined && (!value.provenance || !['ymcc-native','unconfirmed'].includes(value.provenance.kind) || (value.provenance.kind==='ymcc-native' && (!Number.isSafeInteger(value.provenance.pid) || value.provenance.pid<=0))))return false;
   if(value.steam!==undefined&&!validSteamObservation(value.steam))return false;
@@ -178,19 +229,25 @@ export class MirrorClient {
   private bootstrapWaiters = new Map<object,{active:boolean;queued:boolean;notify:()=>void;stop:()=>void}>();
   private connectDeadline: {timer:ReturnType<typeof setTimeout>; expiresAt:number} | null = null;
   private snapshotDeadline: {timer:ReturnType<typeof setTimeout>; expiresAt:number} | null = null;
-  private wallpaperDeadline: null | {socket:WebSocket;runId:string;seq:number;appId?:string;timer:ReturnType<typeof setTimeout>;expiresAt:number;expire:()=>void;probeAtSend?:string;proven:boolean;retried:boolean} = null;
+  private wallpaperDeadline: null | {socket:WebSocket;runId:string;seq:number;appId?:string;timer:ReturnType<typeof setTimeout>;expiresAt:number;expire:()=>void;probeAtSend?:string;proven:WallpaperProof;retried:boolean} = null;
   private wallpaperRetry: ((seq:number)=>void)|null=null;
-  private retryingWallpaper=false;
-  private pending: null | { id: string; dispatched?:boolean; timer: ReturnType<typeof setTimeout>; expiresAt:number; expire:()=>void; resolve: (value: unknown) => void; reject: (error: Error) => void; performanceGeneration?:number; frameEdit?:{generation:number;identity:string}; tdp?:PendingTdp } = null;
-  private probe: null | {id:string;started:number;awaitingNative?:boolean;timer:ReturnType<typeof setTimeout>;resolve:(value:ConnectionTestResult)=>void;reject:(error:Error)=>void} = null;
-  private operationError: null | { notice:string;runId:string;generation:number;identity:string } = null;
-  private listeners = new Map<(state: ClientState) => void, {when?: () => boolean; skipDisplayRefresh?: boolean}>();
+  private retryingWallpaper:{socket:WebSocket;acknowledged:boolean}|null=null;
+  private pending: null | (WriteScope & { id: string; dispatched?:boolean; timer: ReturnType<typeof setTimeout>; expiresAt:number; expire:()=>void; resolve: (value: unknown) => void; reject: (error: Error) => void; tdp?:PendingTdp }) = null;
+  private probe: null | {
+    id:string;started:number;dispatched?:boolean;awaitingNative?:boolean;firstNative?:boolean;
+    deferredCopy?:{revision:number;generation:number;identity?:string;ready:boolean};
+    timer:ReturnType<typeof setTimeout>;resolve:(value:ConnectionTestResult)=>void;reject:(error:Error)=>void;
+  } = null;
+  private operationError: null | { notice:string;runId:string;generation:number;identity:string;performancePower?:PerformancePowerView } = null;
+  private listeners = new Map<(state: ClientState) => void, SnapshotOptions>();
   private performanceIntentListeners = new Map<(view: MirrorPerformanceIntentView | null) => void, () => boolean>();
+  private fanIntentListeners = new Set<() => void>();
   private connectionListeners = new Set<(state: ClientState) => void>();
+  private readonly panelMounts = new WeakMap<ClientState, ClientState>();
   private state: ClientState = { connected: false, snapshot: null, notice: '等待 YMCC 镜像连接', busy: false };
   constructor(private deps: ClientDeps) {}
   // HUD consumers only need link transitions; keep complete snapshots private to control subscribers.
-  subscribe(listener: (state: ClientState) => void, options: { connectionOnly: true } | { connectionOnly?: false; when?: () => boolean; skipDisplayRefresh?: boolean } = {}) {
+  subscribe(listener: (state: ClientState) => void, options: { connectionOnly: true } | (SnapshotOptions & { connectionOnly?: false; initialPanelState?: ClientState }) = {}) {
     // Initial display notification has the same fault isolation as later updates.
     // Always return ownership so a failed renderer can still unsubscribe.
     if(options.connectionOnly){
@@ -200,8 +257,15 @@ export class MirrorClient {
     }
     const when='when' in options ? options.when : undefined;
     const skipDisplayRefresh='skipDisplayRefresh' in options && options.skipDisplayRefresh;
-    this.listeners.set(listener,{when,skipDisplayRefresh});
-    this.notifySnapshot(listener,when);
+    const skipProbeStatus='skipProbeStatus' in options && options.skipProbeStatus;
+    const onProgramRepaint='onProgramRepaint' in options?options.onProgramRepaint:undefined;
+    this.listeners.set(listener,{when,skipDisplayRefresh,skipProbeStatus,onProgramRepaint});
+    // publish replaces the entire state even for notice-only changes. Consume
+    // the render read once; a publication before layout still needs delivery.
+    const initial='initialPanelState' in options && options.initialPanelState;
+    const unchanged=initial && this.panelMounts.get(initial)===this.state;
+    if(initial)this.panelMounts.delete(initial);
+    if(!unchanged)this.notifySnapshot(listener,when);
     return ()=>{this.listeners.delete(listener);};
   }
   private notifySnapshot(listener: (state: ClientState) => void, when?: () => boolean) {
@@ -216,18 +280,54 @@ export class MirrorClient {
     try{if(when())listener(this.performanceIntentSnapshot());}catch{}
   }
   private connectionState(): ClientState { return { connected: this.state.connected, snapshot: null, notice: '', busy: false }; }
-  snapshot(): ClientState { return structuredClone(this.state); }
+  subscribeFanIntent(listener:(state:MirrorFanIntentState)=>void,when:()=>boolean){
+    const notify=()=>{try{if(when())listener(this.fanIntentState());}catch{}};
+    this.fanIntentListeners.add(notify);
+    notify();
+    return ()=>{this.fanIntentListeners.delete(notify);};
+  }
+  // Fan has independent admission even while other controls wait for Ready.
+  fanIntentState():MirrorFanIntentState {
+    const {connected,busy,snapshot}=this.state;
+    if(!connected||!snapshot)return {connected,busy,snapshot:null};
+    const {runId,generation,revision,game,actions,fan}=snapshot;
+    return {connected,busy,snapshot:{runId,generation,revision,game:game?{identity:game.identity}:null,
+      actions:{fan:actions?.fan===true},fan:{enabled:fan.enabled,preset:fan.preset,canToggle:fan.canToggle===true,
+        choices:fan.choices.map(({data,disabled})=>({data,disabled}))}}};
+  }
+  snapshot(source?: 'panel-mount'): ClientState {
+    const state=this.state;
+    const copy=structuredClone(state);
+    if(source==='panel-mount')this.panelMounts.set(copy,state);
+    return copy;
+  }
   isCurrentQamReadyReceipt(binding: Bootstrap, receipt: number | undefined): boolean {
     return receipt!==undefined && !this.disposed && this.socket?.readyState===1 &&
       sameBootstrap(binding,this.binding) && this.state.qamReadyReceipt===receipt;
+  }
+  // Each direct read and each subscriber gets its own detached projection.
+  readonly detachedPerformanceViews=true;
+  // A queue owns its projection. Share it only within that queue, for the
+  // exact published object, and never keep a retired sidebar snapshot alive.
+  createPerformanceQueueReader(): () => MirrorPerformanceIntentView | null {
+    const views=new WeakMap<MirrorSnapshot,MirrorPerformanceIntentView>();
+    return ()=>{
+      const {connected,snapshot}=this.state;
+      if(!connected||!snapshot?.ready)return null;
+      const retained=views.get(snapshot);
+      if(retained)return retained;
+      const view=this.performanceIntentSnapshot();
+      if(view)views.set(snapshot,view);
+      return view;
+    };
   }
   // Slider previews recheck live state on every step. Copy only the controls
   // and identity needed by the performance queue, never the whole sidebar.
   performanceIntentSnapshot(): MirrorPerformanceIntentView | null {
     const {connected,snapshot}=this.state;
     if(!connected||!snapshot?.ready)return null;
-    const {runId,generation,revision,game,performance,actions}=snapshot;
-    return {runId,generation,revision,game:game?{identity:game.identity}:null,
+    const {runId,generation,revision,game,performance,performancePowerRevision,actions}=snapshot;
+    return {runId,generation,revision,performancePowerRevision,game:game?{identity:game.identity}:null,
       performance:performance?structuredClone(performance):undefined,actions:{performance:actions?.performance}};
   }
   isBusy(): boolean { return this.state.busy; }
@@ -275,13 +375,26 @@ export class MirrorClient {
   // retained page whose visibility provider stopped delivering opens. Reuse the
   // original fresh snapshot probe; it never sends/replays a settings operation.
   async checkConnectionOnOpen(): Promise<boolean> {
-    if(this.disposed||this.probe||this.openingProbe)return false;
+    if(this.disposed)return false;
+    if(this.probe||this.openingProbe){
+      // Coalesce on the current binding only. A missed publication event
+      // must not let a retired read block the next real opening until timeout.
+      // Do not retire a write just to replace an opening probe.
+      if(this.pending||!this.socket||!this.reconcilePublishedBinding())return false;
+      if(this.disposed||!this.socket||this.probe||this.openingProbe)return false;
+    }
     const retry=this.retryLease;
     if(this.keepQueuedTransportRetry()){
       if(retry&&this.retryLease===retry)retry.openingRequested=true;
       return false;
     }
     if(this.pending){this.openingDeferred=true;return false;}
+    // Retire a missed binding change before borrowing the opening's visibility.
+    // Otherwise demand-start teardown can retire the probe lease it just created.
+    if(this.socket&&this.reconcilePublishedBinding()){
+      if(this.disposed||!this.socket||this.probe||this.openingProbe)return false;
+      if(this.pending){this.openingDeferred=true;return false;}
+    }
     const runId=this.deps.bootstrap()?.runId,opening={runId,acknowledged:false,preparing:true,started:null as number|null};
     this.openingProbe=opening;
     try { this.setVisible(true,opening);opening.preparing=false;await this.testConnection(); } catch {} finally {
@@ -301,6 +414,13 @@ export class MirrorClient {
   private notifyConnectionCheckCompleted():void {
     if(!this.disposed){try{this.deps.connectionCheckCompleted?.();}catch{}}
   }
+  private reportSnapshotReceipt(epoch:number,socket:WebSocket,view:MirrorSnapshot,notify:boolean):void {
+    // Opening checks notify in finally. A direct probe can finish behind a
+    // newer view; report the recovered link without republishing its old data.
+    if(notify&&!this.disposed&&epoch===this.epoch&&this.socket===socket&&
+       !this.openingProbe&&!this.probe&&this.connectionVerified(view.runId))this.notifyConnectionCheckCompleted();
+    if(!this.disposed&&epoch===this.epoch&&this.socket===socket&&this.state.snapshot===view)this.noteNativeSnapshot(view);
+  }
   private resumeDeferredOpening(epoch:number):void {
     if(this.epoch!==epoch||!this.openingDeferred||this.pending)return;
     this.openingDeferred=false;
@@ -311,17 +431,46 @@ export class MirrorClient {
     const connected = this.state.connected;
     const next = { ...this.state, ...patch };
     const snapshot = next.snapshot, previous = this.state.snapshot;
-    // A commit can outlive the socket or a readiness gap until React renders again.
+    // A later native handoff or denial revokes the probe before any listener
+    // can reuse it. Hiding the sidebar alone only withdraws the panel view.
+    const wallpaper=this.wallpaperDeadline,proof=wallpaper?.proven;
+    if(wallpaper&&proof&&snapshot&&snapshot!==previous&&
+       (!snapshot.ready||snapshot.provenance?.kind!=='ymcc-native'||snapshot.runId!==wallpaper.runId||
+        snapshot.generation!==proof.generation||snapshot.provenance.pid!==proof.pid||snapshot.game?.identity!==proof.identity))
+      wallpaper.proven=false;
+    // AC/DC changes and renewed power admission can keep the same game and
+    // generation. The panel must commit the new controls even on a round trip.
     if(next.connected && snapshot?.ready===true && snapshot.provenance?.kind==='ymcc-native'){
-      next.qamReadyReceipt=(snapshot.runId===previous?.runId && snapshot.generation===previous.generation
-        ? this.state.qamReadyReceipt : undefined) ?? ++this.qamReadySequence;
+      const samePanel=previous && sameReadyTarget(snapshot,previous) &&
+        snapshot.powerSource===previous.powerSource && snapshot.performancePowerRevision===previous.performancePowerRevision;
+      next.qamReadyReceipt=(samePanel?this.state.qamReadyReceipt:undefined) ?? ++this.qamReadySequence;
     }else if(next.qamReadyReceipt!==undefined)delete next.qamReadyReceipt;
+    // Only opt-in panels ignore test progress. A teardown that also clears
+    // business state must still reach every control and pending intent.
+    const probeOnly=patch.connectionTest!==undefined&&snapshot===previous&&connected===next.connected&&
+      this.state.busy===next.busy&&this.state.notice===next.notice&&this.state.qamReadyReceipt===next.qamReadyReceipt;
     this.state = next;
     // Repaints keep the same control data and receipt. Intent subscribers
     // only need ordinary state publication, including disconnect/revocation.
-    if(!displayOnly)for (const [listener,when] of this.performanceIntentListeners) this.notifyPerformanceIntent(listener,when);
-    for (const [listener,{when,skipDisplayRefresh}] of this.listeners)
-      if(!displayOnly||!skipDisplayRefresh)this.notifySnapshot(listener,when);
+    if(!displayOnly&&!probeOnly){
+      for (const [listener,when] of this.performanceIntentListeners) this.notifyPerformanceIntent(listener,when);
+      for(const notify of this.fanIntentListeners)notify();
+    }
+    for (const [listener,{when,skipDisplayRefresh,skipProbeStatus,onProgramRepaint}] of this.listeners){
+      if((displayOnly&&skipDisplayRefresh)||(probeOnly&&skipProbeStatus))continue;
+      if(!displayOnly||!onProgramRepaint){this.notifySnapshot(listener,when);continue;}
+      // QAM renders only the program lamp. Steam metadata remains available
+      // to full-state subscribers without cloning every control for each panel.
+      if(snapshot?.losslessProgram===previous?.losslessProgram)continue;
+      try{
+        if(when&&!when())continue;
+        const current=this.state.snapshot;
+        if(current?.ready&&current.losslessProgram)onProgramRepaint({
+          runId:current.runId,generation:current.generation,revision:current.revision,
+          qamReadyReceipt:this.state.qamReadyReceipt,program:{...current.losslessProgram}
+        });
+      }catch{}
+    }
     if (connected !== this.state.connected) for (const listener of this.connectionListeners) { try { listener(this.connectionState()); } catch {} }
   }
   subscribeExtra(listener:(message:unknown)=>void){this.extraListeners.add(listener);return()=>{this.extraListeners.delete(listener);};}
@@ -377,10 +526,13 @@ export class MirrorClient {
   // All passive consumers share the original connection owner/backoff. A send
   // failure invalidates that socket, but never queues/replays the uncertain
   // payload. The consumer reports its CURRENT context after a fresh connection.
-  private sendPassive(message:Record<string,unknown>,beforeSend?:(socket:WebSocket)=>void):boolean {
+  private sendPassive(message:Record<string,unknown>,beforeSend?:(socket:WebSocket)=>boolean|void):boolean {
     const socket=this.socket;if(!socket)return false;
     let payload:string;try{payload=JSON.stringify(message);}catch{return false;}
-    try{if(!this.bindingStillPublished()||!this.canSend(socket))return false;beforeSend?.(socket);socket.send(payload);return true;}catch{
+    try{
+      if(!this.bindingStillPublished()||!this.canSend(socket)||beforeSend?.(socket)===false)return false;
+      socket.send(payload);return true;
+    }catch{
       if(this.socket===socket){this.disconnect('镜像发送失败；正在重新连接',undefined,undefined,'send-failed');this.recoverConnection();}
       return false;
     }
@@ -389,14 +541,23 @@ export class MirrorClient {
     const pending=this.wallpaperDeadline;this.wallpaperDeadline=null;
     if(pending)this.deps.cancel(pending.timer);
   }
-  private waitForWallpaperResponse(socket:WebSocket,runId:string,seq:number,appId?:string):void {
-    if(this.socket!==socket||this.binding?.runId!==runId||!this.passiveConsumers.has('wallpaper'))return;
+  private canRetryWallpaper(pending:{proven:WallpaperProof;retried:boolean}):boolean {
+    return !!pending.proven&&!pending.retried&&!this.probe&&!this.snapshotDeadline;
+  }
+  private waitForWallpaperResponse(socket:WebSocket,runId:string,seq:number,appId?:string):boolean {
+    if(this.socket!==socket||this.binding?.runId!==runId||!this.passiveConsumers.has('wallpaper'))return false;
     const prior=this.wallpaperDeadline;
+    let retried=this.retryingWallpaper?.socket===socket;
     if(prior?.socket===socket&&prior.runId===runId){
-      // Keep the original unanswered budget even as focus/events supersede the
-      // selection. Only the latest sent sequence may acknowledge this request.
-      if(seq>prior.seq){prior.seq=seq;prior.appId=appId;prior.probeAtSend=this.probe?.id;prior.proven=false;}
-      return;
+      if(this.now()<prior.expiresAt){
+        // Only the latest selection may acknowledge the original deadline.
+        if(seq>prior.seq){prior.seq=seq;prior.appId=appId;prior.probeAtSend=this.probe?.id;prior.proven=false;}
+        return true;
+      }
+      // The page already advanced past the expired card. Spend the one
+      // proven retry on this fresh request instead of asking for the old one.
+      if(seq<=prior.seq||!this.wallpaperRetry||!this.canRetryWallpaper(prior)){prior.expire();return false;}
+      retried=true;
     }
     this.clearWallpaperDeadline();
     const epoch=this.epoch,timeoutMs=10000;
@@ -406,20 +567,23 @@ export class MirrorClient {
       if(this.reconcilePublishedBinding())return;
       // Only a correlated native probe issued after this selection proves a
       // wallpaper-only outage. Renew one read, never a setting or old payload.
-      if(pending.proven&&!pending.retried&&!this.probe&&!this.snapshotDeadline&&this.wallpaperRetry){
-        this.retryingWallpaper=true;
-        try{this.wallpaperRetry(pending.seq);}catch{}finally{this.retryingWallpaper=false;}
+      if(this.canRetryWallpaper(pending)&&this.wallpaperRetry){
+        const retry={socket,acknowledged:false};
+        this.retryingWallpaper=retry;
+        try{this.wallpaperRetry(pending.seq);}catch{}finally{this.retryingWallpaper=null;}
         if(this.epoch!==epoch||this.socket!==socket||!this.passiveConsumers.has('wallpaper'))return;
-        if(this.wallpaperDeadline)return;
+        // A correlated response can already have cleared the retry timer.
+        if(this.wallpaperDeadline||retry.acknowledged)return;
       }
       this.disconnect('壁纸状态响应超时；正在重新连接，不重放未确认操作',undefined,undefined,'wallpaper-deadline',
         {wallpaperDeadline:{firstContextSeq:seq,contextSeq:pending.seq}});
       this.recoverConnection();
     };
     const pending={socket,runId,seq,appId,timer:null as unknown as ReturnType<typeof setTimeout>,expiresAt:this.now()+timeoutMs,expire,
-      probeAtSend:this.probe?.id,proven:false,retried:this.retryingWallpaper};
+      probeAtSend:this.probe?.id,proven:false as WallpaperProof,retried};
     this.wallpaperDeadline=pending;
     pending.timer=this.deps.schedule(expire,timeoutMs);
+    return true;
   }
   sendWallpaper(command:'wallpaper.context'|'wallpaper.status'|'wallpaper.neighbors',data:Record<string,unknown>,hostReplaced=false):boolean {
     const withdrawnReady=hostReplaced&&command==='wallpaper.context'&&data.visible===false&&data.requestReady===true;
@@ -435,7 +599,7 @@ export class MirrorClient {
     // and an immediate correlated reply can cancel without leaving a timer.
     return this.sendPassive({...data,command,runId},socket=>{
       if(command!=='wallpaper.context'||typeof seq!=='number')return;
-      if(visible===true)this.waitForWallpaperResponse(socket,runId,seq,appId);
+      if(visible===true)return this.waitForWallpaperResponse(socket,runId,seq,appId);
       else if(visible===false&&this.wallpaperDeadline&&seq>=this.wallpaperDeadline.seq)this.clearWallpaperDeadline();
     });
   }
@@ -468,15 +632,23 @@ export class MirrorClient {
   private syncSnapshotDemand(wasWanted:boolean) {
     const wanted=this.snapshotWanted();
     if(wanted===wasWanted)return;
-    ++this.snapshotDemandEpoch;
+    const demandEpoch=++this.snapshotDemandEpoch;
     if(wanted){
+      // A quiet passive socket has no deadline to notice a missed binding
+      // event. Reconcile at demand start rather than stranding the opening.
+      if(this.socket&&this.reconcilePublishedBinding())return;
+      if(this.snapshotDemandEpoch!==demandEpoch||!this.snapshotWanted())return;
       if(this.socket&&this.state.connected&&this.binding)this.requestSnapshot(this.socket,this.binding.runId,'demand-start');
       else if(!this.keepQueuedTransportRetry()){
         if(!this.socket)this.attempt=0;
         this.connect();
       }
     }else if(!this.passive){this.disconnect('侧栏已隐藏',undefined,undefined,'demand-ended');if(this.bootstrapWaiters.size)this.recoverConnection();}
-    else {this.pauseSnapshotDemand('demand-stop');this.publish({snapshot:null});}
+    else {
+      this.pauseSnapshotDemand('demand-stop');
+      // Sending the pause may synchronously deliver a reopened panel's view.
+      if(this.snapshotDemandEpoch===demandEpoch)this.publish({snapshot:null});
+    }
   }
   private keepQueuedTransportRetry():boolean {
     if(!this.passive||this.socket||this.retry===null)return false;
@@ -515,10 +687,21 @@ export class MirrorClient {
     this.disconnect('YMCC 会话连接已更新，正在重新读取状态',undefined,undefined,'bootstrap-changed',detail);
     this.attempt = 0; this.connect();
   }
-  private rejectPending(reason: string) {
-    this.openingDeferred=false;
-    if (this.pending) { const pending = this.pending; this.pending = null; this.deps.cancel(pending.timer); pending.reject(new Error(reason)); }
-    this.publish({ busy: false });
+  private rejectUnsentBinding(reason: string) {
+    if(this.visible||this.intentOwners.size){
+      // Active readers still own the view until the binding event arrives.
+      this.openingDeferred=false;
+      const pending=this.pending;
+      this.pending=null;
+      if(pending){this.deps.cancel(pending.timer);pending.reject(new Error(reason));}
+      this.publish({busy:false});
+      return;
+    }
+    // A hidden panel may have kept snapshot demand solely for this write.
+    // The retired binding cannot carry a pause. Release it before notifying
+    // subscribers, then let only surviving consumers request a new transport.
+    this.disconnect(reason,reason,undefined,'bootstrap-changed');
+    if(this.wanted()&&!this.socket&&this.retry===null&&!this.disposed)this.connect();
   }
   private noteTdp(pending:PendingTdp, outcome:TdpOutcome):void {
     try{
@@ -625,7 +808,7 @@ export class MirrorClient {
     },delay);
     this.publish({notice:!this.transportWanted()?'等待 YMCC 提供镜像连接':background?'HUD 后台连接中断，正在自动重连':'侧栏连接中断，正在自动重连'});
   }
-  private finishProbe(snapshot?:MirrorSnapshot,error?:string,receiptElapsedMs?:number):void {
+  private finishProbe(snapshot?:MirrorSnapshot,error?:string,receiptElapsedMs?:number,exactAt?:number):void {
     const probe=this.probe;if(!probe)return;
     const elapsedMs=receiptElapsedMs??Math.max(0,this.now()-probe.started);
     if(!error&&elapsedMs>=connectionProbeTimeoutMs)error=connectionProbeTimeoutNotice;
@@ -636,12 +819,25 @@ export class MirrorClient {
       if(this.openingProbe?.runId===snapshot.runId)this.openingProbe.acknowledged=true;
     }
     this.probe=null;this.deps.cancel(probe.timer);
-    if(!error&&snapshot?.ready&&snapshot.provenance?.kind==='ymcc-native') {
+    // A newer view may have arrived before this reply or inside a subscriber.
+    const current=this.state.snapshot;
+    if(!error&&snapshot?.ready&&snapshot.provenance?.kind==='ymcc-native'&&
+      current?.ready&&current.provenance?.kind==='ymcc-native'&&sameReadyTarget(current,snapshot)) {
+      // Only the exact reply can qualify one wallpaper retry. A newer push
+      // can supersede its revision without invalidating the shared link.
+      const wallpaper=this.wallpaperDeadline;
+      if(wallpaper&&wallpaper.socket===this.socket&&wallpaper.runId===snapshot.runId&&
+        exactAt!==undefined&&exactAt<wallpaper.expiresAt&&probe.id!==wallpaper.probeAtSend)
+        wallpaper.proven={generation:snapshot.generation,pid:snapshot.provenance.pid!,identity:snapshot.game?.identity};
       const result={pid:snapshot.provenance.pid!,revision:snapshot.revision,elapsedMs};
       this.publish({connectionTest:{pending:false,elapsedMs,notice:`连接实测通过 · YMCC ${result.pid} · ${elapsedMs} ms`}});probe.resolve(result);
     }else {
       const notice=error??'YMCC 已回复，但实际状态尚未就绪';
-      this.publish({connectionTest:{pending:false,elapsedMs,notice}});probe.reject(new Error(notice));
+      // A close notification can synchronously reopen the panel. Retire the
+      // last reader's deadline and view first, but never renew an active intent.
+      const withdrawn=!this.snapshotWanted();
+      if(withdrawn)this.clearSnapshotDeadline();
+      this.publish({...(withdrawn?{snapshot:null}:{}),connectionTest:{pending:false,elapsedMs,notice}});probe.reject(new Error(notice));
     }
   }
   // A fresh authenticated snapshot round trip; no settings write or device action.
@@ -698,7 +894,30 @@ export class MirrorClient {
     if(!socket||socket.readyState===0||!this.binding)return;
     // A failed pause also invalidates the shared passive transport.
     // Use its existing owner/backoff; never replay a business operation.
-    this.sendPassive({command:'snapshot',runId:this.binding.runId,subscribe:false,requestSource});
+    const epoch=this.epoch,demand=this.snapshotDemandEpoch;
+    // Reading the binding can synchronously reopen the panel or start a
+    // newer hide. Check again at the actual send, including on the same socket.
+    const stillHidden=()=>!this.disposed&&this.socket===socket&&this.epoch===epoch&&
+      this.snapshotDemandEpoch===demand&&!this.snapshotWanted();
+    if(this.sendPassive({command:'snapshot',runId:this.binding.runId,subscribe:false,requestSource},stillHidden))return;
+    // A missing or changed binding can reject the pause before sendPassive
+    // reaches the socket. Retire only the still-hidden transport we observed.
+    if(!stillHidden())return;
+    this.disconnect('镜像连接已变化，正在重新确认',undefined,undefined,'bootstrap-changed');
+    if(this.wanted()&&!this.socket&&this.retry===null&&!this.disposed)this.connect();
+  }
+  private snapshotSendExpired():boolean {
+    if(!this.snapshotDeadline&&!this.probe)return false;
+    const now=this.now();
+    if(this.snapshotDeadline&&now>=this.snapshotDeadline.expiresAt){
+      this.expireSnapshotDeadline();
+      return true;
+    }
+    if(this.probe&&now-this.probe.started>=connectionProbeTimeoutMs){
+      this.finishProbe(undefined,connectionProbeTimeoutNotice);
+      return true;
+    }
+    return false;
   }
   private openingSnapshotSocket: WebSocket | null = null;
   private requestSnapshot(socket:WebSocket,runId:string,source:SnapshotRequestSource) {
@@ -709,22 +928,33 @@ export class MirrorClient {
     // visibility must not send an ordinary read that this same probe discards.
     // Only this synchronous handoff is coalesced; all later requests stay fresh.
     if(this.openingProbe?.preparing)return;
-    if(this.binding?.runId!==runId||!this.bindingStillPublished()||!this.canSend(socket))return;
     const demandEpoch=this.snapshotDemandEpoch;
     const probe=this.probe;
+    if(this.binding?.runId!==runId||!this.bindingStillPublished()||!this.canSend(socket))return;
+    // A binding provider can reenter visibility handling. Skip Steam entirely
+    // if the panel closed or a newer opening already requested its own view.
+    if(demandEpoch!==this.snapshotDemandEpoch||this.probe!==probe||!this.snapshotWanted())return;
+    if(this.snapshotSendExpired())return;
 
     let observation:SteamRunningObservation|undefined;
     if(this.deps.steam){try{const value=this.deps.steam();observation=validSteamObservation(value)?value:{availability:'unavailable'};}catch{observation={availability:'unavailable'};}}
     const startup=this.startupRecord();
-    const requestSource=source==='socket-open'&&this.probe?'socket-open-probe':source;
+    const requestSource=source==='socket-open'&&probe?'socket-open-probe':source;
     try {
-      const payload=JSON.stringify({command:'snapshot',runId,requestSource,clientId:this.deps.clientId,...(typeof this.deps.buildId==='string'&&/^[a-f0-9]{64}$/.test(this.deps.buildId)?{buildId:this.deps.buildId}:{}),...(this.probe?{probeId:this.probe.id}:{}),...(observation?{steam:observation}:{}),...(startup?{clientStartup:startup}:{})});
-      // Reading Steam context can synchronously pause or reopen demand.
-      if(demandEpoch!==this.snapshotDemandEpoch||!this.snapshotWanted()||this.binding?.runId!==runId||!this.canSend(socket))return;
+      const payload=JSON.stringify({command:'snapshot',runId,requestSource,clientId:this.deps.clientId,...(typeof this.deps.buildId==='string'&&/^[a-f0-9]{64}$/.test(this.deps.buildId)?{buildId:this.deps.buildId}:{}),...(probe?{probeId:probe.id}:{}),...(observation?{steam:observation}:{}),...(startup?{clientStartup:startup}:{})});
+      // Reading Steam context can synchronously change demand or start a
+      // separate probe. The outer read must not borrow that probe's nonce.
+      if(demandEpoch!==this.snapshotDemandEpoch||this.probe!==probe||!this.snapshotWanted()||this.binding?.runId!==runId||!this.canSend(socket))return;
       if(!this.bindingStillPublished()){
         if(probe&&this.probe===probe)this.finishProbe(undefined,'连接已变化，本次实测未发送');
         return;
       }
+      // Steam observation can outlast either deadline while its timer is queued.
+      if(this.snapshotSendExpired())return;
+      // The final binding read can hide the panel or replace the probe.
+      // A retired opening must neither arm a deadline nor undo the pause.
+      if(this.socket!==socket||this.snapshotDemandEpoch!==demandEpoch||
+         this.probe!==probe||!this.snapshotWanted())return;
       // Arm only for an admitted request, but before send so a synchronous
       // reply can cancel it. Repeated demand does not extend an existing lease.
       if(this.connectDeadline===null&&this.snapshotDeadline===null){
@@ -736,6 +966,7 @@ export class MirrorClient {
           this.expireSnapshotDeadline();
         },timeoutMs);
       }
+      if(probe)probe.dispatched=true;
       socket.send(payload);
       if(startup){this.startupReported=true;this.startup=null;}
     }
@@ -826,6 +1057,8 @@ export class MirrorClient {
       }finally{this.openingSnapshotSocket=previousOpening;}
       if(epoch===this.epoch&&this.snapshotWanted())this.requestSnapshot(socket,boot.runId,'socket-open');
     });
+    // Hiding QAM drops the controls, not the ordering of this socket's replies.
+    let acceptedRevision = -1;
     socket.addEventListener('message', (event: MessageEvent) => {
       if (epoch !== this.epoch || !this.wanted() || typeof event.data !== 'string') return;
       if (connectExpired()) return;
@@ -843,6 +1076,19 @@ export class MirrorClient {
       const operationReply=message.type==='reply'&&this.pending?.dispatched&&message.id===this.pending.id;
       if(!published&&!(operationReply&&message.runId===boot.runId))return;
       if (message.runId !== boot.runId) { this.disconnect('YMCC 会话已变更，请重新打开侧栏',undefined,undefined,'run-changed'); this.recoverConnection(); return; }
+      // Queued state cannot prove a closing link. Keep the existing reply
+      // window for dispatched writes and still deliver explicit wallpaper OFF.
+      const readyState=socket.readyState;
+      const closing=readyState===2||readyState===3;
+      if(closing){
+        const wallpaperUpdate=message.type==='wallpaper-ready'||message.type==='wallpaper';
+        const wallpaperProof=boot.wallpaperProtocol===1&&(message.type==='wallpaper-foreground-hint'||
+          message.type==='wallpaper-context-accepted'||(wallpaperUpdate&&message.enabled!==false));
+        if(message.type==='snapshot'||wallpaperProof){
+          if(!this.pending?.dispatched)this.canSend(socket);
+          return;
+        }
+      }
       if (message.type === 'snapshot') {
         if(message.displayOnly===true){
           // Update only the two display fields on the accepted view. No ready
@@ -880,55 +1126,81 @@ export class MirrorClient {
         }
         let snap = message.snapshot as MirrorSnapshot;
         if (!validSnapshot(snap, boot.runId)) { this.disconnect('镜像身份无效',undefined,undefined,'message-invalid'); this.recoverConnection(); return; }
+        const provenance=snap.provenance?.kind;
+        const awaitingNative=provenance==='unconfirmed'||(!snap.ready&&provenance!=='ymcc-native');
         // Capture the correlated receipt before publishing to synchronous subscribers.
         // A delayed timeout callback must not extend the probe lease.
-        const nativeFollowup=!!probe?.awaitingNative&&message.probeId===undefined&&snap.provenance?.kind==='ymcc-native';
+        const nativeFollowup=!!probe?.awaitingNative&&message.probeId===undefined&&provenance==='ymcc-native';
         const probeElapsed=exactElapsed??(probe&&nativeFollowup?Math.max(0,this.now()-probe.started):undefined);
-        if (this.state.snapshot && snap.revision < this.state.snapshot.revision) {
-          // An exact current probe can arrive behind a newer push. Prove the
-          // connection without replacing controls or satisfying another read.
-          if(exactProbe&&snap.provenance?.kind==='ymcc-native')this.finishProbe(snap,undefined,probeElapsed);
+        const currentSnapshot=this.state.snapshot;
+        const firstNativeReply=provenance==='ymcc-native'&&this.verifiedRun!==snap.runId;
+        const hadFailedOpening=this.failedOpeningRun===snap.runId;
+        // Register the deferred receipt before publishing it. A synchronous
+        // observer can deliver the native follow-up on this same call stack.
+        if(probe&&exactProbe&&awaitingNative)probe.awaitingNative=true;
+        // Reopening drops the view, not the current probe's deferred reply.
+        if(!currentSnapshot&&snap.revision<acceptedRevision)return;
+        if (currentSnapshot && snap.revision < currentSnapshot.revision) {
+          // The exact reply can establish transport proof. Report readiness
+          // only for the same native producer, generation and game.
+          if(probe&&exactProbe){
+            if(provenance==='ymcc-native'){
+              this.finishProbe(snap,undefined,probeElapsed,exactAt);
+              this.reportSnapshotReceipt(epoch,socket,currentSnapshot,firstNativeReply||hadFailedOpening||!!probe.firstNative);
+            }else if(provenance==='unconfirmed'&&probe.deferredCopy?.revision===snap.revision&&probe.deferredCopy.ready===snap.ready&&
+                probe.deferredCopy.generation===snap.generation&&probe.deferredCopy.identity===snap.game?.identity&&
+                currentSnapshot.provenance?.kind==='ymcc-native'&&currentSnapshot.generation===snap.generation&&
+                currentSnapshot.game?.identity===snap.game?.identity){
+              // The ordinary copy arrived before this nonce and was followed
+              // by native state. It isn't a tagged native reply for wallpaper.
+              this.finishProbe(currentSnapshot,undefined,probeElapsed);
+              this.reportSnapshotReceipt(epoch,socket,currentSnapshot,hadFailedOpening||!!probe.firstNative);
+            }
+          }
           return;
         }
+        // Hiding the view does not make a cached deferred copy fresh.
+        // Settings may already be ready while the renderer awaits native ownership.
+        if(probe?.dispatched&&message.probeId===undefined&&provenance==='unconfirmed'&&
+           snap.revision>acceptedRevision)
+          probe.deferredCopy={revision:snap.revision,generation:snap.generation,identity:snap.game?.identity,ready:snap.ready};
+        acceptedRevision=snap.revision;
         if(!validSnapshotGameSteam(snap,snap.gameSteam)){snap={...snap};delete snap.gameSteam;}
+        if((exactProbe||probe?.dispatched)&&this.listeners.size&&provenance==='ymcc-native'&&currentSnapshot?.revision===snap.revision&&
+           sameReadyTarget(snap,currentSnapshot)&&sameProbePayload(snap,currentSnapshot))snap=currentSnapshot;
         // Connection proof and business readiness have different owners. A
         // native ready:false reply still proves this authenticated connection;
         // controls keep using snapshot.ready and never gain write authority here.
-        const firstNativeReply=snap.provenance?.kind==='ymcc-native'&&this.verifiedRun!==snap.runId;
+        if(firstNativeReply&&probe)probe.firstNative=true;
         if(snap.provenance?.kind==='ymcc-native')this.verifiedRun=snap.runId;
         if (this.connectDeadline !== null) { this.deps.cancel(this.connectDeadline.timer); this.connectDeadline = null; }
         this.clearSnapshotDeadline();
-        if(this.operationError && (this.operationError.runId!==snap.runId || this.operationError.generation!==snap.generation || this.operationError.identity!==(snap.game?.identity??'')))this.operationError=null;
+        if(this.operationError && (this.operationError.runId!==snap.runId || this.operationError.generation!==snap.generation || this.operationError.identity!==(snap.game?.identity??'') ||
+            (this.operationError.performancePower && !samePerformancePower(this.operationError.performancePower,snap))))this.operationError=null;
         if(this.connectedAt===null)this.connectedAt=this.now();
 
         // Render notifications can synchronously replace the binding or start
         // another read on this same socket. Only the probe present when this
         // message arrived may consume it; an old stack cannot certify new work.
-        const pendingGeneration=this.pending?.performanceGeneration;
-        this.publish({ connected: true, snapshot: snap, notice: this.pending && this.state.busy && (pendingGeneration===undefined||pendingGeneration===snap.generation) ? this.state.notice : this.operationError?.notice ?? snap.notice ?? '' });
+        const keepPendingNotice = this.pending && this.state.busy && sameWriteView(this.pending,snap);
+        this.publish({ connected: true, snapshot: snap, notice: keepPendingNotice ? this.state.notice : this.operationError?.notice ?? snap.notice ?? '' });
         if(this.disposed||epoch!==this.epoch||this.socket!==socket||!this.bindingStillPublished())return;
-        const hadFailedOpening=this.failedOpeningRun===snap.runId;
         // Deferred replies can be followed by an untagged native push. An
         // explicit different nonce still belongs to a different request.
+        let notify=firstNativeReply&&!probe;
         if(probe&&this.probe===probe&&probeElapsed!==undefined){
           // The renderer may finish reading settings before native attach
           // confirms their origin. Hold the same lease and deadline so the
           // confirmation can still reach us, even when those settings are ready.
-          const provenance=snap.provenance?.kind;
           if(probeElapsed>=connectionProbeTimeoutMs)this.finishProbe(undefined,connectionProbeTimeoutNotice,probeElapsed);
-          else if(provenance==='unconfirmed'||(!snap.ready&&provenance!=='ymcc-native'))probe.awaitingNative=true;
-          else {
-            const wallpaper=this.wallpaperDeadline;
-            if(wallpaper?.socket===socket&&exactAt!==undefined&&exactAt<wallpaper.expiresAt&&
-               probe.id!==wallpaper.probeAtSend&&snap.ready&&provenance==='ymcc-native')wallpaper.proven=true;
-            this.finishProbe(snap,undefined,probeElapsed);
+          else if(!awaitingNative){
+            // A nested response can already have settled this probe during
+            // publish. Only the response that actually finishes it may notify.
+            notify=provenance==='ymcc-native'&&(hadFailedOpening||!!probe.firstNative);
+            this.finishProbe(snap,undefined,probeElapsed,exactAt);
           }
         }
-        // A live opening notifies in finally. Outside it, only a new or
-        // recovered proof wakes the existing native observer, not a late push.
-        if(!this.disposed&&epoch===this.epoch&&this.socket===socket&&(firstNativeReply||hadFailedOpening)&&
-           !this.openingProbe&&!this.probe&&this.connectionVerified(snap.runId))this.notifyConnectionCheckCompleted();
-        if(!this.disposed&&epoch===this.epoch&&this.socket===socket&&this.state.snapshot===snap)this.noteNativeSnapshot(snap);
+        this.reportSnapshotReceipt(epoch,socket,snap,notify);
       } else if((message.type==='hud'||message.type==='hud-ready')&&this.passiveConsumers.has('hud')&&boot.hudProtocol===1){
         // A HUD-only preference notification still rehydrates HUD status, but
         // only peer attachment (including older unmarked hellos) refreshes demand.
@@ -941,16 +1213,23 @@ export class MirrorClient {
         // while wallpaper has no demand. This is not Ready or a context ACK.
         for(const listener of this.extraListeners){try{listener(message);}catch{}}
       } else if((message.type==='wallpaper-context-accepted'||message.type==='wallpaper'||message.type==='wallpaper-ready')&&boot.wallpaperProtocol===1){
+        // Reject malformed ordering before acknowledging the request or switching
+        // renderer owners. Legacy hosts can omit these fields.
+        if(message.type!=='wallpaper-context-accepted'&&message.stateRevision!==undefined&&
+           (!Number.isSafeInteger(message.stateRevision)||message.stateRevision<=0))return;
+        if(message.type==='wallpaper-ready'&&message.resumeGeneration!==undefined&&
+           (!Number.isSafeInteger(message.resumeGeneration)||message.resumeGeneration<=0))return;
         // A dormant page may see revocation or an unscoped host announcement.
         // The latter is only an owner signal; the page must not apply Ready yet.
         if(!this.passiveConsumers.has('wallpaper')&&!(message.type==='wallpaper-ready'&&message.foreground!==true&&
-           Number.isSafeInteger(message.stateRevision)&&message.stateRevision>0&&
+           message.stateRevision!==undefined&&
            (message.enabled===false||message.enabled===true&&message.contextSeq===undefined&&typeof message.stateOwner==='string'&&message.stateOwner.length>0)))return;
         const pending=this.wallpaperDeadline;
         const transportReceipt=message.type==='wallpaper-context-accepted';
-        if(pending?.socket===socket&&pending.runId===boot.runId&&message.contextSeq===pending.seq&&
+        if(!closing&&pending?.socket===socket&&pending.runId===boot.runId&&message.contextSeq===pending.seq&&
            (transportReceipt?message.appId===pending.appId:typeof message.enabled==='boolean'&&(message.appId===undefined||message.appId===pending.appId))){
           if(this.now()>=pending.expiresAt){pending.expire();return;}
+          if(pending.retried&&this.retryingWallpaper?.socket===socket)this.retryingWallpaper.acknowledged=true;
           this.clearWallpaperDeadline();
         }
         // A transport receipt is neither a readiness update nor a frame.
@@ -967,12 +1246,10 @@ export class MirrorClient {
         const pending = this.pending; this.pending = null; this.deps.cancel(pending.timer);
         const error=message.ok?null:(message.error??'操作失败');
         const snapshot=this.state.snapshot;
-        // The same socket can already show a new power generation. Retain the
-        // actual outcome for the caller, but do not apply its feedback to that view.
-        const current=(pending.performanceGeneration===undefined||pending.performanceGeneration===snapshot?.generation) &&
-          (!pending.frameEdit || pending.frameEdit.generation===snapshot?.generation && pending.frameEdit.identity===(snapshot.game?.identity??''));
-        const unconfirmed=error??(pending.frameEdit && message.result?.pending===true ? message.notice : null);
-        this.operationError=current&&unconfirmed&&snapshot?{notice:unconfirmed,runId:boot.runId,generation:snapshot.generation,identity:snapshot.game?.identity??''}:null;
+        // Settle the original caller, but do not publish its notice on a different game.
+        const current=sameWriteView(pending,snapshot);
+        const unconfirmed=error??(pending.gameTarget?.frame && message.result?.pending===true ? message.notice : null);
+        this.operationError=current&&unconfirmed&&snapshot?{notice:unconfirmed,runId:boot.runId,generation:snapshot.generation,identity:snapshot.game?.identity??'',performancePower:pending.performancePower}:null;
         this.publish(current?{busy:false,notice:message.ok?(message.notice??''):error}:{busy:false});
         if (message.ok) pending.resolve(message.result); else pending.reject(new Error(message.error ?? '操作失败'));
         if(pending.tdp){
@@ -1013,7 +1290,11 @@ export class MirrorClient {
     }
     if (command === 'game.setField' && !snap.game) return Promise.reject(new Error('尚未确认当前游戏'));
     if (snap.actions && (command === 'audioOptimization.setEnabled' ? !snap.actions.audioOptimization : command === 'performance.setControls' ? !snap.actions.performance : command === 'game.setField' ? !snap.actions.game : command === 'frame.setField' ? !snap.actions.frames : command === 'touchpad.setField' ? !snap.actions.touchpads : command === 'global.setField' ? !snap.actions.global : command === 'monitor.setEnabled' ? !snap.actions.monitor : !snap.actions.fan)) return Promise.reject(new Error('该镜像操作尚不可用'));
-    if(command==='game.setField'&&args.field==='profile'&&(Object.keys(args).length!==2||!['dedicated','global'].includes(args.value as string)||!snap.game?.fields.profile?.supported||!snap.game.fields.profile.sourceRevision))return Promise.reject(new Error('当前游戏专属配置暂不可修改'));
+    if(command==='game.setField'&&args.field==='profile'){
+      const profile=snap.game?.fields.profile;
+      if(Object.keys(args).length!==2||!['dedicated','global','restore'].includes(args.value as string)||!profile?.supported||!profile.sourceRevision||
+        (args.value==='restore'&&(profile.value!=='global'||profile.inherited!==false)))return Promise.reject(new Error('当前游戏专属配置暂不可修改'));
+    }
     if(command === 'game.setField' && args.field === 'trainer' && (Object.keys(args).length!==2 || args.value!=='open' || !snap.trainer?.available || snap.trainer.pending))return Promise.reject(new Error('未找到修改器'));
     if(command === 'audioOptimization.setEnabled'&&(!snap.actions?.audioOptimization||!snap.audioOptimization?.known||Object.keys(args).length!==1||typeof args.enabled!=='boolean'))return Promise.reject(new Error('音质优化状态待确认'));
     if(command === 'monitor.setEnabled' && (!snap.monitor || !snap.actions?.monitor || Object.keys(args).length!==1 || typeof args.enabled!=='boolean'))return Promise.reject(new Error('监控总开关当前不可用'));
@@ -1041,7 +1322,13 @@ export class MirrorClient {
         this.deps.cancel(expired.timer);
         // A newer native Ready view does not settle this old write. Keep the
         // view, though: the host already refreshes current demand on owner settlement.
-        if(expired.performanceGeneration!==undefined&&current?.ready&&current.generation>expired.performanceGeneration&&current.provenance?.kind==='ymcc-native'){
+        const origin = expired.performancePower;
+        const newerPower = origin && current && (current.generation > origin.generation ||
+          (current.generation === origin.generation && origin.performancePowerRevision !== undefined &&
+            current.performancePowerRevision !== undefined && current.performancePowerRevision > origin.performancePowerRevision));
+        const newerGame=expired.gameTarget && current && current.revision>snap.revision &&
+          current.generation>=snap.generation && current.game?.identity!==expired.gameTarget.identity;
+        if ((newerPower||newerGame) && current?.ready && current.provenance?.kind === 'ymcc-native') {
           this.publish({busy:false});
         }else{
           const retained=command==='game.setField'&&args.field==='losslessScaling'?structuredClone(current):null;
@@ -1057,11 +1344,17 @@ export class MirrorClient {
         }
       };
       const timer=this.deps.schedule(expire,timeoutMs);
-      const ownedPending:NonNullable<MirrorClient['pending']>={id,timer,expiresAt,expire,resolve,reject,performanceGeneration:command==='performance.setControls'?snap.generation:undefined,frameEdit:command==='frame.setField'?{generation:snap.generation,identity:snap.game?.identity??''}:undefined}; this.pending=ownedPending; this.publish({ busy: true, notice:speedRequest?'游戏变速正在处理，等待执行结果（最多 2 秒）':command==='game.setField'&&args.field==='losslessScaling'?'LosslessScaling 正在处理；等待配置与程序状态确认，最长 15 秒，不自动重复操作':this.state.notice });
+      const ownedPending:NonNullable<MirrorClient['pending']>={
+        id,timer,expiresAt,expire,resolve,reject,
+        performancePower:command==='performance.setControls'?{generation:snap.generation,performancePowerRevision:snap.performancePowerRevision}:undefined,
+        gameTarget:command==='game.setField'||command==='frame.setField'||command==='performance.setControls'
+          ?{generation:snap.generation,identity:snap.game?.identity,frame:command==='frame.setField'}:undefined
+      };
+      this.pending=ownedPending; this.publish({ busy: true, notice:speedRequest?'游戏变速正在处理，等待执行结果（最多 2 秒）':command==='game.setField'&&args.field==='losslessScaling'?'LosslessScaling 正在处理；等待配置与程序状态确认，最长 15 秒，不自动重复操作':this.state.notice });
       // Busy listeners may synchronously hide Content or replace the broker.
       // Fence both the first send and later failure/timeout work to this lease.
       if(this.pending!==ownedPending||!ownsTransport()||!this.bindingStillPublished()){
-        if(this.pending===ownedPending)this.rejectPending('连接已变化，本次操作未发送');
+        if(this.pending===ownedPending&&ownsTransport())this.rejectUnsentBinding('连接已变化，本次操作未发送');
         return;
       }
       let tdp:PendingTdp|undefined;
@@ -1076,8 +1369,23 @@ export class MirrorClient {
       try {
         const payload=JSON.stringify(request);
         if(this.pending!==ownedPending||!ownsTransport())return;
-        if(!this.bindingStillPublished()){this.rejectPending(unsent);return;}
+        if(!this.bindingStillPublished()){
+          if(this.pending===ownedPending&&ownsTransport())this.rejectUnsentBinding(unsent);
+          return;
+        }
         if(!this.canSend(transport,unsent))return;
+        // Busy subscribers can synchronously switch games on the same socket.
+        // A cancelled unsent write must release an opening deferred behind it.
+        if(this.pending!==ownedPending||!ownsTransport())return;
+        if(!sameWriteView(ownedPending,this.state.snapshot)){
+          this.pending=null;
+          this.deps.cancel(timer);
+          reject(new Error('游戏或电源状态已变化，本次操作未发送'));
+          this.publish({busy:false});
+          this.resumeDeferredOpening(transportEpoch);
+          if(ownsTransport())this.syncSnapshotDemand(true);
+          return;
+        }
         if(tdp)ownedPending.tdp=tdp;
         ownedPending.dispatched=true;
         transport.send(payload);
@@ -1088,5 +1396,5 @@ export class MirrorClient {
       }
     });
   }
-  dispose(source:'plugin-disposed'|'plugin-pagehide'|'plugin-initialization-failed'='plugin-disposed') { this.disposed = true; for(const waiter of this.bootstrapWaiters.values())waiter.active=false;this.bootstrapWaiters.clear(); this.visibleOwners.clear(); this.intentOwners.clear(); this.visible = false; this.passive = false; this.passiveConsumers.clear(); this.disconnect('插件已卸载',undefined,undefined,source); this.listeners.clear(); this.performanceIntentListeners.clear(); this.connectionListeners.clear(); this.extraListeners.clear(); }
+  dispose(source:'plugin-disposed'|'plugin-pagehide'|'plugin-initialization-failed'='plugin-disposed') { this.disposed = true; for(const waiter of this.bootstrapWaiters.values())waiter.active=false;this.bootstrapWaiters.clear(); this.visibleOwners.clear(); this.intentOwners.clear(); this.visible = false; this.passive = false; this.passiveConsumers.clear(); this.disconnect('插件已卸载',undefined,undefined,source); this.listeners.clear(); this.performanceIntentListeners.clear(); this.fanIntentListeners.clear(); this.connectionListeners.clear(); this.extraListeners.clear(); }
 }

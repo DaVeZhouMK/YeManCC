@@ -10,6 +10,16 @@ int wmain(int argc, wchar_t** argv) {
     namespace fs = std::filesystem;
     using namespace ymcc::logexport;
     try {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--boot-evidence-stdin") {
+            std::string input;
+            while (std::getline(std::cin, input)) {
+                if (input.size() > 2048) throw std::runtime_error("oversized boot observation");
+                EvidenceJson report = EvidenceJson::object();
+                addBootModeStartupEvidence(report, EvidenceJson::parse(input));
+                std::cout << report.dump() << '\n';
+            }
+            return 0;
+        }
         if (argc != 2 || !fs::create_directory(argv[1])) throw std::runtime_error("expected a fresh fixture directory");
         const auto root = fs::path(argv[1]);
         const auto source = root / L"source.log", dest = root / L"copy.log";
@@ -17,6 +27,29 @@ int wmain(int argc, wchar_t** argv) {
         { std::ofstream file(source, std::ios::binary); file << payload; }
         unsigned checks = 0;
         const auto need = [&](bool ok, const char* message) { ++checks; if (!ok) throw std::runtime_error(message); };
+        const EvidenceJson startup={{"schema",1},{"attempt",1},{"publication",27},{"mode","xbox-steam"},
+            {"sourceRevision",859},{"claim","confirmed"},{"outcome","power-retired"},
+            {"stage","module:monitor:apply"},{"elapsedMs",1200},{"stageMs",200}};
+        const auto project=[](const EvidenceJson& observation) {
+            EvidenceJson report={{"existing",true}};
+            addBootModeStartupEvidence(report,{{"bootModeStartup",observation}});
+            return report;
+        };
+        auto projected=project(startup).at("bootModeStartup");
+        need(projected.erase("scope")==1 && projected==startup,"renderer startup evidence changed");
+        auto early=startup;
+        early.update({{"stage","identity"},{"mode",nullptr},{"sourceRevision",nullptr},{"claim","none"},{"outcome","running"}});
+        need(project(early).contains("bootModeStartup"),"pre-claim startup evidence missing");
+        const EvidenceJson original={{"existing",true}};
+        for(const auto& patch:std::vector<EvidenceJson>{
+            {{"schema",2}},{{"stage","module:path:apply"}},{{"outcome","unknown"}},{{"mode","custom-title"}},
+            {{"elapsedMs",86400001}},{{"stageMs",1201}},{{"attempt",0}},{{"claim","untrusted"}},
+            {{"sourceRevision",1.5}},{{"publication",-1}},{{"path","private"}}
+        }){
+            auto bad=startup;bad.update(patch);
+            need(project(bad)==original,"malformed boot evidence affected the archive");
+        }
+        need(project(nullptr)==original,"empty startup evidence affected the archive");
         DWORD error = 0;
         SnapshotCopyEvidence evidence;
         const auto copy = [&](const std::function<bool()>& cancel, const SnapshotSourceSync* sync = nullptr) {

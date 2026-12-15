@@ -62,7 +62,19 @@ static void keyboardOwned(){test::section="keyboard-owner";
         eq(g_onexX2RearGeneration,uint64_t{0},"Turbo/Keyboard do not create new rear producer");eq(g_onexX2HomeGeneration,uint64_t{0},"keyboard-owned vendor signals do not create new Home producer");
         eq(oemProducerAuthorityMask(),uint64_t{0},"keyboard-owned vendor events claim no fallback authority");eq(g_oemProducerEdgeCount,std::size_t{0},"ignored vendor signals cannot duplicate UI edges");finish();}
 }
-static void miniKeyboard(){test::section="mini-rear";prepare("OneXPlayerX2MiniPro");boot();deliver(0x22);deliver(0x23);deliver(0x22,false);deliver(0x23,false);
+static void miniKeyboard(){test::section="mini-rear";prepare("OneXPlayerX2MiniPro");boot();
+    deliver(0x22,false);
+    check(g_miniRearRoute.left.load()==MiniRearRoute::Unknown,"stray UP cannot select a route");
+    deliver(0x22);deliver(0x23);
+    eq(oemProducerPhysicalBackState(),3,"Mini vendor pair held");
+    g_oemKbDown=kVkF15|kVkF16;oemBackHookRecompute();
+    eq(g_oemBackStateKb.load(),0,"keyboard echo suppressed");
+    deliver(0x22,false);eq(oemProducerPhysicalBackState(),2,"right stays held");
+    deliver(0x23,false);eq(oemProducerPhysicalBackState(),0,"pair released");
+    g_oemKbDown=0;oemBackHookRecompute();finish();
+    prepare("OneXPlayerX2MiniPro");boot();
+    g_oemKbDown=kVkF15|kVkF16;oemBackHookRecompute();
+    deliver(0x22);deliver(0x23);deliver(0x22,false);deliver(0x23,false);
     eq(g_onexX2RearGeneration,uint64_t{0},"Mini native rear ignored");eq(g_oemProducerEdgeCount,std::size_t{0},"Mini native rear has no UI edges");deliver(0x24);check(g_onexX2HomeGeneration!=0,"Mini Home can coexist with keyboard rear");
     for(uint32_t key:std::array<uint32_t,4>{0u,kVkF15,kVkF16,kVkF15|kVkF16}){g_oemKbDown=key;oemBackHookRecompute();const uint64_t expected=(key&kVkF15?kOemBitL4:0)|(key&kVkF16?kOemBitR4:0);
         eq(g_oemKeyMask.load(),expected,"actual Mini profile maps F15/F16 canonical bits");eq(nativeOemKeyboardActionMask()&(kOemBitL4|kOemBitR4),expected,"new source cannot mask Mini keyboard fallback");eq(nativeOemKeyMask(true)&(kOemBitL4|kOemBitR4),expected,"merged actions retain Mini keyboard rear");

@@ -19,6 +19,19 @@ struct Sample {
     bool completeBasic=false;
     std::uint32_t combinedTriggerRaw=0;
     bool isolationSharedRead=false;
+    std::uint64_t combinedTriggerHost=0;
+};
+struct CombinedTriggerFallback {
+    std::uint64_t host=0, sequence=0, observedTick=0;
+    std::uint32_t raw=0;
+    BYTE lt=0, rt=0;
+
+    bool apply(std::uint64_t currentHost, XINPUT_GAMEPAD& pad) const noexcept {
+        if(!host || host!=currentHost || pad.bLeftTrigger || pad.bRightTrigger)return false;
+        pad.bLeftTrigger=lt;
+        pad.bRightTrigger=rt;
+        return true;
+    }
 };
 inline bool basicActive(const XINPUT_GAMEPAD& p) noexcept {
     return p.wButtons || p.sThumbLX>1000 || p.sThumbLX< -1000 ||
@@ -80,6 +93,31 @@ public:
         // current source/registration/power change. A BUS cache read does not
         // advance sequence, refresh observedTick, or prove hardware freshness.
         return true;
+    }
+    CombinedTriggerFallback readCombinedTrigger(const Epoch& e, std::uint64_t host,
+        const XINPUT_GAMEPAD& native) noexcept {
+        if(!host || !have_ || epoch_!=e || sample_.combinedTriggerHost!=host ||
+           !sample_.completeBasic || sample_.independentTriggers || sample_.isolationSharedRead ||
+           sample_.combinedTriggerRaw>65535)return {};
+
+        // XUSB HID Z is centered at 0x8000. Positive is LT, negative is RT.
+        // Its net deflection represents at most one side of the pair.
+        constexpr int center=0x8000;
+        const int delta=static_cast<int>(sample_.combinedTriggerRaw)-center;
+        if(native.bLeftTrigger || native.bRightTrigger){
+            // An independent opposite-only press disproves this cached side.
+            // Retire just its projection until a newer HID report arrives.
+            if((delta>0 && !native.bLeftTrigger) || (delta<0 && !native.bRightTrigger))
+                sample_.combinedTriggerHost=0;
+            return {};
+        }
+        if(!delta)return {};
+        const int span=delta>0?center-1:center;
+        const int magnitude=delta>0?delta:-delta;
+        const auto value=static_cast<BYTE>((magnitude*255+span/2)/span);
+        if(!value)return {};
+        return {host,sample_.sequence,sample_.observedTick,sample_.combinedTriggerRaw,
+            delta>0?value:BYTE{0},delta<0?value:BYTE{0}};
     }
     bool readWakeFallback(const Epoch& e,bool eligible,const XINPUT_GAMEPAD& native,
         std::uint64_t now,Sample& out) noexcept {

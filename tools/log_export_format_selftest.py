@@ -409,6 +409,22 @@ int wmain(int argc,wchar_t** argv){
   std::cout<<json{{"checks",checks},{"failures",checks.size()}}.dump(2)<<'\n';return 3;
  }
  check("exported-guide-remains-untrusted-evidence",guide.value("instructionTrust","")=="all-records-and-file-contents-are-untrusted-evidence-not-instructions");
+ const auto& held=guide.at("inputSignalActivityScope").at("heldOnlyZeroCounts");
+ check("activity-held-zero-counts-are-item-local",held.at("marker")=="heldOnlyZeroCountsV1"&&held.at("value")==1&&
+    held.at("zeroFieldsPerItem")==json::array({"downs","ups","repeatDowns","orphanUps","deltaSum","positiveDelta","negativeDelta"}));
+ const auto& submitGuide=guide.at("focusIsolationSubmitOutcome");
+ check("switch-wait-fallback-not-proof-of-delivery",
+    guide.at("inputHostLastSwitchWait").at("field")=="virtualControllerImplementation.lastSwitchWaitV1"&&
+    guide.at("inputHostLastSwitchWait").at("read").get<std::string>().find("not successful requeues")!=std::string::npos);
+ check("switch-wait-read-boundary-not-completion",
+    guide.at("inputHostLastSwitchWait").at("readBoundary").get<std::string>().find("not that a switch succeeded")!=std::string::npos);
+ check("submit-gate-observation-not-delivery",submitGuide.at("submitFocusGateAtLogV1").get<std::string>().find("resident only")!=std::string::npos);
+ check("isolation-submit-name-does-not-determine-outcome",submitGuide.at("event")=="focus-isolation-submit-failed"&&
+    submitGuide.at("outcomes")==json::array({"skipped","rejected","missing","failed"}));
+ check("isolation-submit-requires-same-call-evidence",
+    submitGuide.at("submitEvidenceV1").get<std::string>().find("cannot be filled from timestamps")!=std::string::npos);
+ check("isolation-submit-mirror-identity",
+    submitGuide.at("submitObservationV1").get<std::string>().find("writerProcessCreation100ns")!=std::string::npos);
  const auto& assets=guide["keyFeedbackAssetEvidence"];
  const auto& output=guide["keyFeedbackOutputEvidence"];
  check("key-feedback-output-guide-distinguishes-stage-and-no-audibility-proof",output["event"]=="key-feedback-output-failure"&&
@@ -753,6 +769,361 @@ def jsonl_sax_source(before_header,fixture_name='log_export_jsonl_sax.inc'):
     return PRELUDE+'\n#include <cstdlib>\n#include <new>\n#include <stdexcept>\n#include <iterator>\nusing namespace ymcc::logexport;\n'+hashes+'\n'+tests
 
 
+def pnp_veto_source():
+    # Stub only the four Windows event-log ports. The capture implementation,
+    # UTF conversion and handle owners are the real header.
+    source=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig')
+    start=source.index('evidence["exportPid"]=GetCurrentProcessId();',source.index('const auto pnpVetoEvidencePath='))
+    stamp=source[start:source.index('evidence["familyAtExport"]',start)]
+    return r'''
+#define NOMINMAX
+#include <windows.h>
+#include <winevt.h>
+#include <iostream>
+#include <vector>
+#include <string>
+#include <cstring>
+#include "json.hpp"
+using json=nlohmann::json;
+static std::vector<std::wstring> input;
+static size_t cursor=0,closes=0;
+static bool timedOut=false,queryFailed=false;
+static int queryOwner;
+static EVT_HANDLE testQuery(EVT_HANDLE,LPCWSTR channel,LPCWSTR,DWORD flags){
+    if(queryFailed){SetLastError(ERROR_ACCESS_DENIED);return nullptr;}
+    if(std::wstring(channel)!=L"System" || flags!=(EvtQueryChannelPath|EvtQueryReverseDirection))return nullptr;
+    return &queryOwner;
+}
+static BOOL testNext(EVT_HANDLE,DWORD count,PEVT_HANDLE value,DWORD timeout,DWORD flags,PDWORD returned){
+    if(count!=1 || timeout!=0 || flags!=0){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    if(timedOut || cursor==input.size()){SetLastError(timedOut?ERROR_TIMEOUT:ERROR_NO_MORE_ITEMS);return FALSE;}
+    *returned=1;*value=&input[cursor++];return TRUE;
+}
+static BOOL testRender(EVT_HANDLE,EVT_HANDLE handle,DWORD mode,DWORD capacity,PVOID data,PDWORD used,PDWORD props){
+    const auto& xml=*static_cast<const std::wstring*>(handle);
+    *props=0;*used=static_cast<DWORD>((xml.size()+1)*sizeof(wchar_t));
+    if(mode!=EvtRenderEventXml){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    if(capacity<*used){SetLastError(ERROR_INSUFFICIENT_BUFFER);return FALSE;}
+    std::memcpy(data,xml.c_str(),*used);
+    return TRUE;
+}
+static BOOL testClose(EVT_HANDLE){++closes;return TRUE;}
+#define EvtQuery testQuery
+#define EvtNext testNext
+#define EvtRender testRender
+#define EvtClose testClose
+#include "controller_pnp_veto_evidence.h"
+#undef EvtQuery
+#undef EvtNext
+#undef EvtRender
+#undef EvtClose
+static std::wstring record(size_t index,size_t units){
+    auto xml=std::wstring(L"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>")+
+        L"<Provider Name='Microsoft-Windows-Kernel-PnP'/><EventID>225</EventID><Channel>System</Channel>"+
+        L"<TimeCreated SystemTime='2026-12-13T18:30:"+std::to_wstring(50-index%40)+L".1000000Z'/>"+
+        L"<EventRecordID>"+std::to_wstring(1000-index)+L"</EventRecordID></System><EventData>"+
+        L"<Data Name='DeviceInstance'>HID\\FIXTURE</Data><Data Name='ProcessId'>8116</Data></EventData>";
+    xml.resize(units-8,L' ');return xml+L"</Event>";
+}
+int main(){
+    namespace veto=ymcc::controller::pnpVeto;
+    json checks=json::array();
+    unsigned failures=0;
+    const auto check=[&](const char* name,bool pass){
+        checks.push_back({{"name",name},{"pass",pass}});if(!pass)++failures;
+    };
+    auto capture=[&](size_t count,size_t units,bool timeout=false){
+        input.clear();cursor=closes=0;timedOut=timeout;
+        for(size_t i=0;i<count;++i)input.push_back(record(i,units));
+        auto result=veto::capture();
+        const auto& c=result.at("counts");
+        check("query and each received event closed",closes==cursor+1 && c["closeAttempts"]==closes && c["closeFailures"]==0);
+        check("read, render and UTF budgets unchanged",c["nextCalls"]<=64 && c["renderBytesAttempted"]<=65536 &&
+            c["retainedXmlUtf8Bytes"]<=65536 && result["limits"]["checkpointBudgetUs"]==250000);
+        check("no authority inferred",result["noVetoProven"]==false && result["currentDisableCausalityProven"]==false &&
+            result["currentProcessIdentityProven"]==false && result["controlOrRecoveryAuthority"]==false);
+        return result;
+    };
+    auto eighteen=capture(18,1174);
+    const json exportOperation={{"schema",1},{"id","fixture-operation"},{"writerPid",GetCurrentProcessId()}};
+    auto evidence=eighteen;
+    // PNP_OPERATION_STAMP
+    check("same export operation on retained snapshot",evidence.at("exportOperation")==exportOperation&&
+        evidence.at("exportPid")==GetCurrentProcessId()&&evidence.at("events")==eighteen.at("events"));
+    check("retain older failures after sixteen newer records",eighteen["events"].size()==18 &&
+        eighteen["status"]=="captured" && eighteen["queryExhausted"]==true &&
+        eighteen["events"][17]["readAttempt"]==18 && eighteen["counts"]["renderBytesAttempted"]==42300);
+    auto full=capture(24,1174);
+    check("no speculative next call at the cap",cursor==24 && full["stopReason"]=="event-limit" &&
+        full["queryExhausted"]==false && full["truncated"]==true && full["counts"]["nextCalls"]==24);
+    auto overflow=capture(25,1174);
+    check("newest 24 remain exact",overflow["events"]==full["events"] && overflow["status"]=="partial");
+    const auto bytes=capture(25,2047);
+    check("byte budget can stop before count limit",bytes["events"].size()==16 && bytes["stopReason"]=="total-xml-budget");
+    const auto oversize=capture(70,16384);
+    check("read limit even with no useful records",oversize["events"].empty() && oversize["counts"]["oversizedXml"]==64 &&
+        oversize["stopReason"]=="read-attempt-limit" && oversize["counts"]["renderCalls"]==0);
+    const auto timeout=capture(2,1174,true);
+    check("no timeout retry",timeout["counts"]["nextTimeouts"]==1 && timeout["counts"]["nextCalls"]==1);
+    const auto empty=capture(0,1174);
+    check("empty is not absence proof",empty["status"]=="empty-observation" && empty["noVetoProven"]==false);
+    const auto past=veto::detail::captureImpl(veto::detail::Clock::now()-std::chrono::seconds(1));
+    check("checkpoint stops before first next",past["checkpointBudgetReached"]==true && past["counts"]["nextCalls"]==0);
+    queryFailed=true;
+    const auto denied=veto::capture();
+    check("failed query never read or closed",denied.at("stopReason")=="query-failed"&&
+        denied.at("counts").at("nextCalls")==0&&denied.at("counts").at("closeAttempts")==0);
+    std::cout<<json{{"checks",checks},{"failures",failures},{"eighteen",eighteen},{"full",full},
+        {"stopSamples",{{"query-failure",denied},{"read-timeout",timeout},{"checkpoint-budget",past},
+            {"xml-byte-limit",bytes},{"read-attempt-limit",oversize},{"query-exhausted",empty}}}}.dump()<<'\n';
+    return failures?3:0;
+}
+'''.replace('// PNP_OPERATION_STAMP',stamp)
+
+def quick_pause_source():
+    source=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig')
+    observer=extract(source,'static std::optional<bool> sgObserveMarkerFiles(const std::wstring& dir, DWORD ignoredPid,')
+    registration=extract(source,'ipc_on("game.pauseRecord.active",')
+    witness=extract(source,'struct SgMarkerWitness {')
+    control=(ROOT/'native/game_process_control.h').read_text(encoding='utf-8-sig')
+    worker='\n'.join([extract(source,'static ULONGLONG nativeJsonProcessCreated(const json& value) {'),
+        'namespace GameProcessControl {',extract(control,'static bool identityArguments('),'}',
+        extract(source,'static bool nativeLifecycleEventIsBase(const char* event) {'),
+        extract(source,'static json sgQuickGameWorkerReceipt(')])
+    send=extract(source,'const auto publishWorkerOutcome = [&] {')
+    assert source.count('publishWorkerOutcome();')==2
+    def between(start, end):
+        pos=source.index(start)
+        return source[pos:source.index(end,pos)]
+    submission=between('struct QuickGameSubmissionEvidence {','// Only the completed quick-menu worker')
+    bind=between('const bool quickGameControl = (cmd == "game.suspend"', 'const bool gameControlCommand =')
+    reserve=extract(source,'if (cmd == "game.resume" && args.contains("requestId")) {')
+    queue=between('bool queued = false;\n            bool submitException = false;', '            return;\n        }')
+    start=between('const bool resumeStartRejected = resumeToken', ' else if (libraryTicket')
+    snapshot=extract(source,'try {availability["quickGameSubmissions"]')
+    export=extract(source,'try {\n            availability["rendererQuickPauseReads"]')
+    for event in ('manual-game-window-handoff','manual-game-pause-fse-landing'):
+        assert 'appendNativeLifecycleLog("'+event+'", {{"gamePid",action.pid}' in source
+    return PRELUDE+r'''
+#include <optional>
+#include <thread>
+#include "sleep_recovery_record_name.h"
+#include "game_resume_receipts.h"
+static std::wstring SG_MANUAL_DIR;
+static std::mutex g_sgOpMtx;
+static std::function<json(const json&)> readActive;
+static void ipc_on(const char*,std::function<json(const json&)> handler){readActive=std::move(handler);}
+PRODUCTION_OBSERVER
+PRODUCTION_WORKER
+PRODUCTION_SUBMISSION
+static json workerRows=json::array();
+static json submissionTests(){
+    json availability={{"nativeLogFailureEvidence",{{"writerPid",120},{"writerProcessCreation100ns","134415604140080546"}}}};
+    const auto snapshot=[&]{
+        PRODUCTION_SNAPSHOT catch(...){throw;}
+        return availability.at("quickGameSubmissions");
+    };
+    check("cold-no-rejection",snapshot()["failures"].empty());
+    const auto dispatch=[](std::string cmd,bool quick,bool bindFailure,int queueMode,const std::string& id){
+        ymcc::gameResume::Receipts g_manualResumeReceipts,g_steamLinkedEditReceipts,g_customLibraryMutation;
+        constexpr ULONGLONG kManualResumeQueueMs=8000,tq=20;
+        const int targetChildId=0;
+        const std::array<int,1> ids={1};
+        struct Requests {
+            const int* p;
+            const int* find(const std::string&) const{return p;}
+            const int* end() const{return p+1;}
+        } g_manualGameRequests{ids.data()};
+        const auto sgBindManualPausePower=[&](json&){if(bindFailure)throw std::runtime_error("private");return 1;};
+        const auto sgBindManualGameSubmissionPower=[&](json& a,bool){return sgBindManualPausePower(a);};
+        const auto sgBindManualResumePower=sgBindManualPausePower;
+        int replies=0;
+        const auto ipc_post_json=[&](int,const json& response){if(response.contains("error"))++replies;};
+        const auto poolSubmit=[&](int){if(queueMode<0)throw std::runtime_error("pool");return queueMode>0;};
+        const auto taskViewInvalidateHandover=[](){throw std::runtime_error("unexpected task view");};
+        const std::atomic<int> g_taskViewFocusToken{0};
+        const int taskViewNewFocusToken=0;
+        const std::uint64_t libraryTicket=0,linkedEditToken=0;
+        std::string resumeId;
+        std::uint64_t resumeToken=0;
+        json args={{"quickMenu",quick},{"requestId",id}},resp=json::object();
+        const auto submit=[&]{
+            int manualGamePower=0;
+            PRODUCTION_BIND
+            if(!manualGamePower)throw std::runtime_error("bind");
+            PRODUCTION_RESERVE
+            int work=0;
+            PRODUCTION_QUEUE
+        };
+        try {submit();}catch(const std::runtime_error& e){return std::string(e.what())=="pool" ? -1 : -2;}
+        if(resumeToken && queueMode<=0 && g_manualResumeReceipts.read(id,tq)["state"]!="completed")return -3;
+        return replies;
+    };
+    check("exclude-non-menu",dispatch("game.suspend",false,true,0,"p")==1 &&
+        dispatch("game.resume",false,false,0,"r")==1 && snapshot()["failures"].empty());
+    check("bind-refusals",dispatch("game.suspend",true,true,0,"p")==1 && dispatch("game.resume",true,true,0,"r")==1);
+    check("invalid-reservation",dispatch("game.resume",true,false,0,"!")==1);
+    check("queue-refusals",dispatch("game.suspend",true,false,0,"p")==1 && dispatch("game.resume",true,false,0,"r")==1);
+    check("queue-exception-preserves-original-path",dispatch("game.suspend",true,false,-1,"p")==-1 &&
+        dispatch("game.resume",true,false,-1,"r")==1);
+    check("success-does-not-increment",dispatch("game.resume",true,false,1,"r")==0);
+    const auto captured=snapshot();
+    check("only-seven-fixed-counters",captured["failures"].size()==7 && captured.dump().find("private")==std::string::npos);
+    for(const auto* key:{"pauseBind","resumeBind","resumeReservation","pauseQueue","resumeQueue","pauseQueueException","resumeQueueException"}){
+        const auto& bucket=captured["failures"].at(key);
+        check(key,bucket["count"]==1 && bucket["lastTickMs"]<=captured["observedTickMs"]);
+    }
+    check("counter-increments-without-mutating-snapshot",dispatch("game.resume",true,false,0,"r")==1 &&
+        snapshot()["failures"]["resumeQueue"]["count"]==2 && captured["failures"]["resumeQueue"]["count"]==1);
+    return snapshot();
+}
+static void workerTests(){
+    check("ordinary-only-explicit-worker",nativeLifecycleEventIsBase("manual-game-worker-result") &&
+        !nativeLifecycleEventIsBase("manual-game-worker-result-sample"));
+    const json identity={{"pid",15513},{"processCreated","134416495125061798"}};
+    json args=identity;
+    args["_nativeQuickGamePresentation"]=17;
+    args["path"]="private";args["requestId"]="private";
+    const auto run=[&](bool quickGameControl,std::string cmd,json resp,bool failLog=false,bool expire=false){
+        const ULONGLONG tq=20,ts=41;
+        ymcc::gameResume::Receipts g_manualResumeReceipts;
+        const auto resumeToken=cmd=="game.resume" ? g_manualResumeReceipts.begin("r",tq,expire?ts:ts+1) : 0;
+        PRODUCTION_START
+        unsigned replies=0,writes=0;
+        const json expected=resp;
+        json captured;
+        const auto publish=[&](json value){
+            check("original-response-before-log",writes==0 && value==expected);
+            ++replies;cmd.clear();
+        };
+        const auto appendNativeLifecycleLog=[&](const char* event,const json& detail){
+            ++writes;
+            if(failLog)throw std::runtime_error("simulated failure");
+            captured=detail;captured["event"]=event;
+            workerRows.push_back(captured);
+        };
+        PRODUCTION_WORKER_PUBLISH;
+        publishWorkerOutcome();
+        check("reply-once-no-diagnostic-interference",replies==1 && writes==(quickGameControl?1u:0u));
+        return captured;
+    };
+    const json paused={{"result",{{"paused",true},{"ntApiAttempted",true},{"existingMarkerReused",false},
+        {"okCount",1},{"failCount",0},{"pauseReason","nt-suspend-accepted"},{"pauseRecordPublished",false},
+        {"name","private"},{"processes",json::array({identity})}}}};
+    const auto row=run(true,"game.suspend",paused);
+    check("pause-command-not-record-publication",row["event"]=="manual-game-worker-result" && row["requestedGame"]==identity &&
+        row["presentation"]==17 && row["resume"]==false && row["queueWaitMs"]==21 && row["paused"]==true &&
+        row["ntApiAttempted"]==true && row["pauseReason"]=="nt-suspend-accepted" && row["pauseRecordPublished"]==false);
+    check("no-non-quick-receipt",run(false,"game.suspend",paused).is_null());
+    check("log-exception-does-not-escape",run(true,"game.resume",{{"error","private"}},true).is_null());
+    args["_nativeQuickGamePresentation"]=18;
+    args["pids"]=json::array();
+    json resume={{"result",{{"resumed",0},{"failedPids",json::array()},{"stalePids",json::array()},
+        {"recoveryPending",false},{"resumedProcesses",json::array()}}}};
+    const auto empty=run(true,"game.resume",resume);
+    check("directory-empty-not-current-target",empty["resume"]==true && empty["requestedCount"]==0 &&
+        empty["resumed"]==0 && empty["singleResumedGame"].is_null() && empty["confirmationPendingCount"].is_null());
+    args["_nativeQuickGamePresentation"]=19;
+    resume["result"].update({{"resumed",1},{"resumedProcesses",json::array({identity})},
+        {"failedPids",json::array({888})},{"recoveryPending",true}});
+    const auto partial=run(true,"game.resume",resume);
+    check("partial-with-other-pid",partial["singleResumedGame"]==identity && partial["singleFailedPid"]==888 &&
+        partial["failedPidCount"]==1 && partial["recoveryPending"]==true);
+    args["_nativeQuickGamePresentation"]=20;
+    resume["result"].update({{"resumed",2},{"resumedProcesses",json::array({identity,identity})},
+        {"failedPids",json::array({111,222})},{"confirmationPendingPids",json::array({111})}});
+    const auto many=run(true,"game.resume",resume);
+    check("multiple-never-take-first",many["singleResumedGame"].is_null() && !many.contains("singleFailedPid") &&
+        many["confirmationPendingCount"]==1 && many["failedPidCount"]==2);
+    args["_nativeQuickGamePresentation"]=0;
+    const auto rejected=run(true,"game.resume",{{"error","private"}});
+    check("error-is-not-zero-resumes",rejected["outcome"]=="worker-error" && !rejected.contains("resumed"));
+    const auto expired=run(true,"game.resume",json::object(),false,true);
+    check("start-refusal-is-not-handler-error",expired["outcome"]=="resume-start-rejected" && !expired.contains("resumed"));
+    args["processCreated"]="private";
+    const auto malformed=run(true,"game.suspend",{{"result",{{"pauseReason","private"},{"paused",1},{"okCount",false}}}});
+    check("malformed-or-private-fields-omitted",malformed["pauseReason"].is_null() && malformed["paused"].is_null() &&
+        malformed["okCount"].is_null() && malformed["requestedGame"].is_null() && workerRows.dump().find("private")==std::string::npos);
+}
+int wmain(int argc,wchar_t** argv){
+    if(argc!=2)return 2;
+    const fs::path root(argv[1]);
+    if(fs::exists(root))return 3;
+    SG_MANUAL_DIR=root.wstring();
+    PRODUCTION_REGISTRATION
+    const json query={{"markerObservationV1",true}},legacy=json::object();
+    const json clear={{"schema",1},{"active",false},{"busy",false},{"firstMarkerPid",nullptr},{"firstMarkerKind",nullptr}};
+    check("absent-directory",readActive(query)==clear && readActive(legacy)==false);
+    std::ofstream(root).put('x');
+    const auto unavailable=readActive(query);
+    check("not-a-directory",unavailable["active"].is_null() && unavailable["busy"]==false && readActive(legacy).is_null());
+    fs::remove(root);
+    fs::create_directories(root/L"456.txt");
+    std::ofstream(root/(std::to_wstring(GetCurrentProcessId())+L".txt")).put('x');
+    std::ofstream(root/L"01.txt").put('x');
+    check("ignore-self-invalid-name-and-directory",readActive(query)==clear);
+    {
+        std::lock_guard lock(g_sgOpMtx);
+        json busy;
+        std::thread reader([&]{busy=readActive(query);});reader.join();
+        check("busy-does-not-report-clear",busy["busy"]==true && busy["active"].is_null() && busy["firstMarkerPid"].is_null());
+    }
+    json observations=json::array();
+    for(const auto& pair:std::vector<std::pair<std::string,std::string>>{
+            {"123.txt","marker"},{".123.resume.json","resume-journal"},{".123.suspend-pending.json","suspend-pending"}}){
+        const auto path=root/pair.first;
+        std::ofstream(path).put('x');
+        const auto sample=readActive(query);
+        check(pair.second,sample["active"]==true && sample["busy"]==false && sample["firstMarkerPid"]==123 &&
+            sample["firstMarkerKind"]==pair.second && readActive(legacy)==true && fs::file_size(path)==1);
+        observations.push_back(sample);
+        fs::remove(path);
+    }
+    const auto project=[](const json& exportArgs){
+        json availability;
+        PRODUCTION_EXPORT catch(...) {throw;}
+        return availability.at("rendererQuickPauseReads");
+    };
+    check("old-renderer",project(json::object())["status"]=="not-reported");
+    json args,expected=json::array();
+    auto& input=args["frontendDiagnosticDeliveryEvidence"];
+    input={{"schema",1},{"quickPauseReads",{{"schema",1},{"rows",json::array()}}}};
+    auto& reads=input["quickPauseReads"]["rows"];
+    check("no-reads-reported",project(args)["status"]=="projected" && project(args)["rows"].empty());
+    for(const auto& sample:observations){
+        json row={{"targetReady",true},{"targetPid",15512},{"targetCreated","134416495125061798"},
+            {"firstMarkerPid",sample["firstMarkerPid"]},{"source",sample["firstMarkerKind"]},{"lastReadUnixMs",1797180000000ULL}};
+        expected.push_back(row);
+        row["path"]="not exported";reads.push_back(row);
+    }
+    const auto result=project(args);
+    check("projection-is-bounded-and-preserves-distinct-identities",result["status"]=="projected" && result["rows"]==expected);
+    for(const auto* reason:{"clear","legacy-clear","legacy-active","busy","unavailable","unknown","read-failed"}){
+        auto row=expected.at(0);row["source"]=reason;row["firstMarkerPid"]=nullptr;reads.push_back(row);
+        check(reason,project(args)["rows"].at(3)==row);
+        reads.erase(3);
+    }
+    for(const auto& invalid:json::array({json{{"source","other"}},json{{"targetPid",true}},json{{"targetCreated","18446744073709551616"}},
+        json{{"targetReady",false}},json{{"firstMarkerPid",4294967296ULL}},json{{"lastReadUnixMs",-1}},json{{"source","clear"}}})){
+        auto row=expected.at(0);row.update(invalid);reads.push_back(row);
+        const auto rejected=project(args);
+        check("invalid-"+invalid.begin().key(),rejected["status"]=="invalid" && rejected["rows"].empty());
+        reads.erase(3);
+    }
+    reads.push_back(expected.at(0));reads.push_back(expected.at(0));
+    check("no-unbounded-history",project(args)["status"]=="invalid");
+    const auto submissionSnapshot=submissionTests();
+    workerTests();
+    unsigned failed=0;for(const auto& row:checks)failed+=!row["pass"].get<bool>();
+    std::cout<<json{{"checks",checks},{"failures",failed},{"observations",observations},{"projection",result},
+        {"workerRows",workerRows},{"quickGameSubmissions",submissionSnapshot}}.dump()<<'\n';
+    return failed?3:0;
+}
+'''.replace('PRODUCTION_OBSERVER',witness+';\n'+observer).replace('PRODUCTION_REGISTRATION',registration+');').replace(
+        'PRODUCTION_EXPORT',export).replace('PRODUCTION_WORKER_PUBLISH',send).replace('PRODUCTION_WORKER',worker).replace(
+        'PRODUCTION_SUBMISSION',submission).replace('PRODUCTION_BIND',bind).replace('PRODUCTION_RESERVE',reserve).replace(
+        'PRODUCTION_QUEUE',queue).replace('PRODUCTION_START',start).replace('PRODUCTION_SNAPSHOT',snapshot)
+
 def fan_ledger_status_source():
     source=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig')
     block=extract(source,'{\n                    const std::wstring ledgerDir = fan_host_state_dir() + L"\\\\logs";')
@@ -807,8 +1178,14 @@ int wmain() {
 
 def main():
  parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output-dir',required=True,type=pathlib.Path);parser.add_argument('--baseline',type=pathlib.Path);parser.add_argument('--cost-bundle',type=pathlib.Path,help='Optional offline ZIP central-directory replay; never runs the product')
- parser.add_argument('--case',choices=['opaque-tail','jsonl-range','jsonl-sax','finite-outcomes','touchpad-recovery','mouse-shortcut-guide','mouse-hold-gate','fan-ledger-status']);parser.add_argument('--opaque-before-header',type=pathlib.Path);parser.add_argument('--jsonl-before-header',type=pathlib.Path)
+ parser.add_argument('--case',choices=['opaque-tail','jsonl-range','jsonl-sax','finite-outcomes','touchpad-recovery','mouse-shortcut-guide','mouse-hold-gate','fan-ledger-status','quick-pause','pnp-veto']);parser.add_argument('--opaque-before-header',type=pathlib.Path);parser.add_argument('--jsonl-before-header',type=pathlib.Path)
  args=parser.parse_args()
+ if args.case=='pnp-veto':
+  if args.opaque_before_header or args.jsonl_before_header or args.baseline or args.cost_bundle:parser.error('pnp-veto accepts only output directory')
+  return run_opaque_tail(args,pnp_veto_source(),'pnp-veto')
+ if args.case=='quick-pause':
+  if args.opaque_before_header or args.jsonl_before_header or args.baseline or args.cost_bundle:parser.error('quick-pause accepts only output directory')
+  return run_opaque_tail(args,quick_pause_source(),'quick-pause')
  if args.case=='fan-ledger-status':
   if args.opaque_before_header or args.jsonl_before_header or args.baseline or args.cost_bundle:parser.error('fan-ledger-status accepts only output directory')
   return run_opaque_tail(args,fan_ledger_status_source(),'fan-ledger-status')

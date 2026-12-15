@@ -60,6 +60,7 @@ function fixture() {
     setVisible(value) { visible = value; visibility({ visible }); },
     setPower(value) { admitted = value; ++revision; powerListener?.(); },
     emit: state => events.get('gamepad.driverSetup')(state),
+    emitPad: state => events.get('gamepad.state')?.(state),
     tick: () => ticks.splice(0).forEach(fn => fn()),
   };
 }
@@ -106,4 +107,18 @@ function fixture() {
   f.reads[1].resolve(failure); await flush();
   assert.equal(f.prompt.value, null, 'unmount retires the fallback');
 }
-console.log('PASS: HidHide power-bound prompt, late IPC and focus (3 scenarios); Vue SFC compiled');
+{
+  const f = fixture(); f.mounted(); await flush();
+  f.setPower(false);
+  f.setPower(true);
+  assert.equal(f.reads.length, 2);
+  f.emitPad(failure);
+  assert.equal(f.prompt.value, null, 'a late generic pad frame cannot open the setup prompt');
+  assert.equal(f.reads[1].signal.aborted, false, 'the setup owner keeps its current read');
+  f.reads[1].resolve(healthy); await flush();
+  assert.equal(f.prompt.value, null);
+  f.emit(failure);
+  assert.ok(f.prompt.value, 'the dedicated setup owner can still present a real failure');
+  f.unmounted();
+}
+console.log('PASS: HidHide power-bound prompt, late IPC and focus (4 scenarios); Vue SFC compiled');

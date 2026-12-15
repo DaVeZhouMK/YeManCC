@@ -17,6 +17,8 @@ static std::atomic<bool> g_exitRequested{false},g_inputReady{false};
 static std::atomic<uint64_t> g_sharedPowerPublicationRevision{1},g_sharedPowerSuspendSerial{1};
 // The watchdog fixture does not start the separate remote Host transport.
 static struct { void requestStop() noexcept {} } g_sharedNativeRemotePowerRuntimeGate;
+// No logon listeners are started by this isolated publisher.
+static struct { void requestStop() noexcept {} } g_systemLogonEndpoint,g_networkLogonEndpoint;
 // The desktop mouse worker is outside the watchdog fixture.
 static void desktopMouseBoundary() noexcept {}
 #include "recovery-boundary-wiring.generated.h"
@@ -24,6 +26,17 @@ static std::atomic<bool> g_hardwareWriteGate{true};
 static auto& nativeGate=g_hardwareWriteGate;
 static bool moveNativeAuthority=false,revokeDuringCapture=false;
 static std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
+// This fixture controls the entry clock and has no external S4 event stream.
+static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept {
+    return g_sgLatestSleepEntryFileTime.load();
+}
+static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG at,ULONGLONG* laterEntry){
+    const auto entry=sgLatestKernelControlSuspendEntryFileTime();
+    if(laterEntry)*laterEntry=entry;
+    return at && at<entry;
+}
+static bool sgKernelEventSupersededByS4(ULONGLONG,ULONGLONG,bool){return false;}
+static void sgRecordFact(const char*,const nlohmann::json&){}
 static unsigned terminalPosts=0;
 static bool hardwareWriteAllowed(){if(revokeDuringCapture){revokeDuringCapture=false;revokeSharedPowerMirrors();}if(moveNativeAuthority)g_powerGeneration.fetch_add(1);return nativeGate;}
 static unsigned long long currentPowerGeneration(){return g_powerGeneration.load();}

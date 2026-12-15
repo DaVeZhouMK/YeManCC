@@ -125,11 +125,13 @@ internal sealed class SecondaryDisplayController
             return true;
         }
         if(ConfirmArchive())return;
+        RequireReady();
         string temporary=archive+"."+Guid.NewGuid().ToString("N")+".tmp";
         try
         {
             original.Position=0;
             using(var output=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None)){original.CopyTo(output);output.Flush(true);}
+            RequireReady();
             try{File.Move(temporary,archive);}catch(IOException){if(!ConfirmArchive())throw;}
             if(!ConfirmArchive())throw new IOException("副屏偏好原件保全未确认");
         }
@@ -192,7 +194,7 @@ internal sealed class SecondaryDisplayController
                 // cannot be overwritten merely because readback succeeded.
                 RequirePreference();if(invalidPreference)PreserveInvalidPreference();
                 var saved=new SecondaryDisplayPreference(1,identity.Key,CapabilityId,remember){Extra=preference?.Extra};
-                store.Save(SettingsFile,saved);
+                store.Save(SettingsFile,saved,RequireReady);
                 lastNonzero=remember;invalidPreference=false;RequireReady();stage="complete";
                 return State(true,verified,"ec-register-readback","",stage);
             }

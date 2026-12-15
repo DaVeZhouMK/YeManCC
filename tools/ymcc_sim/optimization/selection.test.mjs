@@ -74,6 +74,7 @@ test('input resume explicit plan routes only the original consumer and its tools
  assert.equal(selected.inputResumeSelection.entry,adapter.path);assert.deepEqual(selected.inputResumeSelection.arguments,adapter.args);
  for(const source of ['tools/fixtures/input_power_gate_r122/resume.cpp','native/sleep_power_dispatch.h','native/sleep_power_state.h','tools/ymcc_sim/global/decky-persistent-lifecycle/raw-owned-producer.mjs'])assert(adapter.evidenceInputs.includes(source));
  assert(adapter.artifactInputs.some(file=>path.basename(file).toLowerCase()==='cl.exe'));assert(adapter.artifactInputs.some(file=>path.basename(file).toLowerCase()==='vctip.exe'));
+ assert(!adapter.artifactInputs.some(file=>/[\\/]release-check-host[\\/]node_modules[\\/]/i.test(file)));
  assert(!reads.some(file=>/\/Testing\/YMCC\/Evidence\//i.test(file)||/\/deps\/handheldcompanion-runtime\//i.test(file)));
 });
 test('input resume reference-only selection keeps the same explicit scope without full parent fallback',async()=>{
@@ -108,11 +109,12 @@ test('input resume candidate identity includes observation and rejects missing o
  const adapter=selected.adapters[0];assert.equal(adapter.args[adapter.args.indexOf('--main')+1],main);assert.equal(adapter.args[adapter.args.indexOf('--expected-main-sha256')+1],sha);
  assert.equal(adapter.args[adapter.args.indexOf('--header-root')+1],headerRoot);assert(!adapter.evidenceInputs.includes('native/main.cpp'));
  assert.deepEqual(adapter.evidenceInputs.filter(file=>file.startsWith('native/')).sort(),[
+  'native/recovery_power_boundary.h','native/recovery_resume_commit.h',
   'native/sleep_power_dispatch.h','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_wake_admission.h',
  ]);
  await assert.rejects(()=>selectCases(parseOptions([...resumeChoice,'--MainFile',main,'--expected-main-sha256','0'.repeat(64)])),/INPUT_RESUME_MAIN_IDENTITY_MISMATCH/);
  const stat=fs.statSync;
- for(const name of ['sleep_power_observation.h','sleep_wake_admission.h']){
+ for(const name of ['sleep_power_observation.h','sleep_wake_admission.h','recovery_resume_commit.h','recovery_power_boundary.h']){
   const header=path.join(headerRoot,name);
   const missing=t.mock.method(fs,'statSync',(file,...options)=>{
    if(file===header)throw Object.assign(new Error('Missing fixture header'),{code:'ENOENT',path:file});
@@ -311,14 +313,34 @@ test('optimized receipt writer preserves existing bytes and flushes fresh JSON b
  const fresh=path.join(root,'fresh-result.json'),value={status:'SCOPED_CONTROL',executedThisRun:false,rows:[{name:'original'}]};
  writeFreshJson(fresh,value);
  assert.deepEqual(order.map(row=>row[0]),['sync','close']);assert.equal(order[0][1],order[1][1]);
- assert.equal(fs.readFileSync(fresh,'utf8'),JSON.stringify(value,null,2)+'\n');
+ assert.equal(fs.readFileSync(fresh,'utf8'),JSON.stringify(value)+'\n');
  const completed=fs.readFileSync(fresh);assert.throws(()=>writeFreshJson(fresh,{status:'PASS'}),{code:'EEXIST'});assert.deepEqual(fs.readFileSync(fresh),completed);
  // A flush error must propagate, close its descriptor and preserve the created evidence.
  const failure=path.join(root,'flush-error.json');order.length=0;
- t.mock.method(fs,'fsyncSync',fd=>{order.push(['failed-sync',fd]);throw Object.assign(Error('fixture flush failure'),{code:'EIO'});});
+ const failedSync=t.mock.method(fs,'fsyncSync',fd=>{order.push(['failed-sync',fd]);throw Object.assign(Error('fixture flush failure'),{code:'EIO'});});
  assert.throws(()=>writeFreshJson(failure,{status:'UNKNOWN'}),{code:'EIO'});
  assert.deepEqual(order.map(row=>row[0]),['failed-sync','close']);assert.equal(order[0][1],order[1][1]);
  const partial=fs.readFileSync(failure);assert.throws(()=>writeFreshJson(failure,{status:'PASS'}),{code:'EEXIST'});assert.deepEqual(fs.readFileSync(failure),partial);
+ failedSync.mock.restore();
+
+ const cache=path.join(root,'cache.json'),stage=path.join(root,'cache.tmp'),moved=stage+'-moved';
+ writeFreshJson(stage,value,cache);
+ assert.deepEqual(JSON.parse(fs.readFileSync(cache,'utf8')),value);
+ assert.equal(fs.existsSync(stage),false);
+ const originalCache=fs.readFileSync(cache),rename=fs.renameSync;
+ for(const replace of [false,true]){
+  const publish=t.mock.method(fs,'renameSync',(from,to)=>{
+   assert.deepEqual([from,to],[stage,cache]);
+   if(replace){rename(stage,moved);fs.writeFileSync(stage,'replacement',{flag:'wx'});}
+   throw Object.assign(Error('fixture publish failure'),{code:'EIO'});
+  });
+  try{
+   assert.throws(()=>writeFreshJson(stage,{status:'NEW'},cache),{code:'EIO'});
+   assert.deepEqual(fs.readFileSync(cache),originalCache);
+   if(replace)assert.equal(fs.readFileSync(stage,'utf8'),'replacement');
+   else assert.equal(fs.existsSync(stage),false);
+  }finally{publish.mock.restore();}
+ }
 });
 
 // Existing coordinator cases must stay selectable without the full prerequisite factory.

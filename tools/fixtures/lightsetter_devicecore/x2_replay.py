@@ -17,7 +17,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from extract_pinned import FILES as ORIGINAL_PINNED_FILES
-from x2_source import generate_oracle, generate_private_owner, verify_sources, X2_SOURCE
+from x2_source import generate_oracle, generate_private_owner, verify_sources, X2_SOURCE, pinned_source
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -109,7 +109,7 @@ def input_closure(selector):
     for name in ('global.json', 'Directory.Build.props', 'Directory.Build.targets', 'NuGet.Config', 'nuget.config'):
         if (ROOT / name).is_file():
             files.add(ROOT / name)
-    files.update(pathlib.Path(X2_SOURCE['sourceRoot']) / f for f in X2_SOURCE['files'])
+    files.update(pinned_source(f) for f in X2_SOURCE['files'])
     files.update(ROOT / 'deps/handheldcompanion-runtime/source' / f for f in ORIGINAL_PINNED_FILES)
     files.add(ROOT / 'FanLab/LightSetter/DeviceCore/PinnedOneXHidV1.g.cs')
     return {str(p.resolve()): sha(p) for p in sorted(files)}

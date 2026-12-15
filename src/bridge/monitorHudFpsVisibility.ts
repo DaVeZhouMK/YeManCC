@@ -1,6 +1,6 @@
 // Display admission only. Consume genuine YMCC proofs; never sample or renew them.
 import type { HudData } from './monitorHudModel';
-import { isHwinfoFpsSource } from './monitorFrameTime';
+import { isHwinfoFpsSource, isLosslessFpsSource } from './monitorFrameTime';
 export const HUD_FPS_ENTRY_MS = 3000;
 export const HUD_FPS_FAMILY = ['fps', 'fps1', 'frametime', 'frametimeGraph'] as const;
 export function createHudFpsVisibilityGate(deps: {
@@ -9,11 +9,12 @@ export function createHudFpsVisibilityGate(deps: {
 }) {
   let latest: HudData | null = null, ready = false, qualified = false, target = '', startedAt = 0, revision = 0;
   let firstObservation = 0, lastObservation = 0, lastDeadline = 0;
+  let recoveryUntil = 0;
   let hardwareObservation = 0, displayedObservation = 0, losslessObservation = 0;
   let timer: unknown = null, timerAt = 0, token = 0, disposed = false;
   const cancel = () => { ++token; if (timer !== null) deps.clearTimer(timer); timer = null; timerAt = 0; };
   const publish = (next: boolean) => { if (next !== ready) { ready = next; deps.emit(next); } };
-  const clearTracking = () => { cancel(); qualified = false; target = ''; startedAt = firstObservation = lastObservation = lastDeadline = hardwareObservation = displayedObservation = losslessObservation = 0; };
+  const clearTracking = () => { cancel(); qualified = false; target = ''; recoveryUntil = startedAt = firstObservation = lastObservation = lastDeadline = hardwareObservation = displayedObservation = losslessObservation = 0; };
   const reset = () => { clearTracking(); publish(false); };
   const withdraw = () => { cancel(); publish(false); };
   function refresh() {
@@ -21,14 +22,24 @@ export function createHudFpsVisibilityGate(deps: {
     const ownRevision = revision;
     const now = deps.now(), fps = latest.values.fps;
     const valid = !latest.stale && typeof fps === 'number' && Number.isFinite(fps) && fps >= 1 && fps <= 1000000;
-    const retainLineage = () => qualified && Number.isFinite(now) && now >= startedAt && now < lastDeadline + 6000;
+    // PresentMon can briefly select another app before the second game poll.
+    // Retain entry progress only; the next game proof must still overlap.
+    const retainLineage = () => firstObservation > 0 &&
+      Number.isFinite(now) && now >= startedAt && now < lastDeadline + 6000;
     if (!valid || !Number.isFinite(now)) {
       // A missing/aged projection is not evidence of a producer gap. Keep only
       // the qualification history, never an expired value. A later fresh proof
       // must still match the target, source order and preceding deadline.
       // An explicit zero/sub-one/invalid reading still restarts entrance.
       const missing = fps == null || (latest.stale && typeof fps === 'number' && Number.isFinite(fps) && fps >= 1 && fps <= 1000000);
-      if (missing && retainLineage()) withdraw(); else reset();
+      if (missing && (!latest.fpsTarget || latest.fpsTarget === target) && retainLineage()) {
+        // A live hardware-only update can preserve admission, never the FPS value.
+        const until = latest.freshUntil?.hardware ?? 0;
+        recoveryUntil = qualified && !latest.stale && now >= lastDeadline && until > now &&
+          until <= now + 6000 && target.startsWith(latest.hardwareSession + '|') &&
+          /^[1-9]\d*\|[1-9]\d*\|[1-9]\d*$/.test(target) ? Math.min(until,lastDeadline+6000) : 0;
+        withdraw();
+      } else reset();
       return;
     }
     // Offline style fixtures have no game lifetime and keep immediate previews.
@@ -41,7 +52,7 @@ export function createHudFpsVisibilityGate(deps: {
         typeof nextTarget !== 'string' || !nextTarget.length) { reset(); return; }
     if (end <= now) {
       // A background renderer may run this timer before its queued fresh frame.
-      // Withdraw the old pixels, but do not erase an already qualified lineage.
+      // A timer firing first must not reset a continuous observation sequence.
       if (retainLineage() && nextTarget === target && at === lastObservation && end === lastDeadline) withdraw();
       else reset();
       return;
@@ -49,26 +60,32 @@ export function createHudFpsVisibilityGate(deps: {
     // Delivery time is not a producer gap. A newer genuine observation whose
     // interval overlaps the previous proof keeps qualification, even if a
     // background renderer delivers it after the earlier deadline.
-    const previousObservation = provider === 'hwinfo-presented' ? hardwareObservation : provider === 'hwinfo-lossless-presented' ? losslessObservation : displayedObservation;
+    const lossless = isLosslessFpsSource(provider);
+    const previousObservation = lossless ? losslessObservation : provider === 'hwinfo-presented' ? hardwareObservation : displayedObservation;
     if (target !== nextTarget || at < previousObservation || now < startedAt ||
-        (lastDeadline > 0 && now >= lastDeadline && at > lastDeadline)) {
+        (lastDeadline > 0 && at > lastDeadline && now >= recoveryUntil)) {
       reset();
       // Notifications may synchronously release/reset the gate or accept a
       // newer game. The interrupted refresh must not overwrite that state.
       if (disposed || revision !== ownRevision) return;
       target = nextTarget; startedAt = now; firstObservation = at;
     }
+    recoveryUntil = 0;
     lastObservation = at; lastDeadline = end;
     if (provider === 'hwinfo-presented') hardwareObservation = at;
-    else if (provider === 'hwinfo-lossless-presented') losslessObservation = at;
+    else if (lossless) losslessObservation = at;
     else displayedObservation = at;
     // A timer/transport repeat of one cached success cannot satisfy entrance.
-    qualified = qualified || (now - startedAt >= HUD_FPS_ENTRY_MS && at - firstObservation >= HUD_FPS_ENTRY_MS);
+    const entryAt = startedAt + HUD_FPS_ENTRY_MS;
+    const observed = at - firstObservation >= HUD_FPS_ENTRY_MS;
+    qualified = qualified || (now >= entryAt && observed);
     publish(qualified);
     if (disposed || revision !== ownRevision) return;
-    if (timer !== null && timerAt > now && timerAt <= end) return;
-    cancel(); timerAt = end; const own = ++token;
-    timer = deps.setTimer(() => { if (disposed || own !== token) return; timer = null; timerAt = 0; refresh(); }, Math.max(1, Math.ceil(end - now)));
+    // Two slow HW polls can already span 3s before the local wait finishes.
+    const wakeAt = !qualified && observed ? Math.min(entryAt, end) : end;
+    if (timer !== null && timerAt > now && timerAt <= wakeAt) return;
+    cancel(); timerAt = wakeAt; const own = ++token;
+    timer = deps.setTimer(() => { if (disposed || own !== token) return; timer = null; timerAt = 0; refresh(); }, Math.max(1, Math.ceil(wakeAt - now)));
   }
   return {
     accept(data: HudData) { if (!disposed) { ++revision; latest = data; refresh(); } },

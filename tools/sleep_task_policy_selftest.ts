@@ -57,7 +57,7 @@ assert.equal([...classifier.matchAll(originalWakeRefill)].length, 1,
   'only the admitted original wake receipt may refill the shared budget in the classifier');
 const finishClassification = section('static void sgFinishResumeClassification(', 'static bool sgDeferModernResume(', classifier);
 assert.match(finishClassification, /const auto receiptOrigin=g_sgResumeClassification\.origin;\s*const auto originalButtonWake=g_sgOriginalPowerButtonWakeFileTime\.load\(std::memory_order_acquire\);/);
-assert.match(finishClassification, /acceptedButtonMessage \? \(acceptedButtonWake==originalButtonWake \? acceptedButtonWake : 0\) :\s*\(manual && originalButtonWake==buttonWake \? originalButtonWake : 0\);/);
+assert.match(finishClassification, /const auto receiptWake=acceptedButtonMessage\s*\? \(g_sgKernelCycles\.originalButtonWakeCurrent\(acceptedButtonWake,generation\) \? acceptedButtonWake : 0\)\s*:\s*\(manual && originalButtonWake==buttonWake \? originalButtonWake : 0\);/);
 assert.match(finishClassification, /const bool confirmedUserWake=receiptWake && receiptWake<=sgNowFileTime\(\) &&\s*\(!origin \|\| manual\) && sgUserWakeCancelsSleepIntent\(receiptOrigin,receiptWake\);/);
 assert.match(finishClassification, /if\(manual\)sgAbortSleepIntent\(reason, receiptWake\);\s*return;\s*\}\s*if\(manual\)\{\s*if\(confirmedUserWake\)g_sgAutomaticSleepBudget\.confirmedOriginalUserWake\(receiptWake\);\s*sgSleepTimeoutStop\("classified-user-wake"\);/);
 const capability = section('static std::optional<bool> sgModernStandbyRepairCapability(', 'static bool sgNonUserWakeGuardEnabled()');
@@ -88,13 +88,15 @@ assert.match(resumeSleepTarget, /target\.powerGeneration != expectedGeneration\)
 // The resume path reads one checked marker snapshot and compares that snapshot's generation.
 // Require its actual worker and refusal before NT resume; a similarly named token elsewhere is insufficient.
 const markerRead = resumeSleepTarget.indexOf('if (!sgReadResumeMarkerChecked(marker, markerText)) return rr;');
-const markerGenerationCheck = resumeSleepTarget.indexOf('const bool generationMismatch = markerGeneration != expectedGeneration;');
-const markerOwnerGuard = resumeSleepTarget.indexOf('if (generationMismatch || !nativeValveValidateOwnedSuspendedTarget(');
+const markerGenerationCheck = resumeSleepTarget.indexOf('if (markerGeneration != expectedGeneration) {');
+const markerOwnerGuard = resumeSleepTarget.indexOf('if (!nativeValveValidateOwnedSuspendedTarget(');
 const nativeResumeStart = resumeSleepTarget.indexOf('sgInitNt();');
 assert.ok(markerRead >= 0 && markerGenerationCheck > markerRead && markerOwnerGuard > markerGenerationCheck && nativeResumeStart > markerOwnerGuard,
   'checked marker generation and process ownership must refuse inside the actual resume worker before NT resume');
-assert.match(resumeSleepTarget.slice(markerOwnerGuard, nativeResumeStart), /SG_SLEEP_LEASE_DIR, target\.pid, target\.processCreated\)\)[\s\S]*return rr;/,
-  'generation and exact PID birth guard must return before the native resume loop');
+assert.match(resumeSleepTarget.slice(markerGenerationCheck, markerOwnerGuard), /return rr;/,
+  'marker generation mismatch must return before owner validation and native resume');
+assert.match(resumeSleepTarget.slice(markerOwnerGuard, nativeResumeStart), /SG_SLEEP_LEASE_DIR, target\.pid, target\.processCreated\)\)\s*\{[\s\S]*?return rr;/,
+  'exact PID birth guard must return before the native resume loop');
 const lockedResumeWrapper = native.match(/static SgResumeResult sgResumeSleepTarget\(\s*unsigned long long expectedGeneration,\s*bool focusResumedGame\)\s*\{([\s\S]*?)\n\}/)?.[1];
 assert.ok(lockedResumeWrapper?.includes('std::lock_guard<std::mutex> opLock(g_sgOpMtx);') &&
   lockedResumeWrapper.includes('return sgResumeSleepTargetUnlocked(expectedGeneration, focusResumedGame);'),
@@ -118,13 +120,13 @@ const retryDispatch = section(
   'static void sgStartSleepRetry(',
 );
 assert.match(retryDispatch,
-  /if \(g_sgTask\.retryKind == SgRetryKind::EntryFailure &&\s*g_sgPauseWorkCompletedGeneration\.load[\s\S]*?sgArmSleepRetryTimer\(SG_PAUSE_READY_POLL_MS,"pause-ready"\)[\s\S]*?return;[\s\S]*?if \(!g_sgAutomaticSleepBudget\.consume\(\)\)[\s\S]*?sgFinishSleepRetryFailure\("automatic-sleep-chain-limit"\);\s*return;[\s\S]*?sgMarkInternalSleepRequest\(kind\);[\s\S]*?sgRequestSystemSleep\(\s*ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode::Sleep,false,\s*&preparationObservation,retryGeneration,retryNotificationAtDispatch,retryHumanIntent,priorWakeCycleCurrent\)/,
-  'pause wait and shared budget must precede the sender bound to the generation, notification, intent and prior wake cycle');
+  /if \(g_sgTask\.retryKind == SgRetryKind::EntryFailure &&\s*g_sgPauseWorkCompletedGeneration\.load[\s\S]*?sgArmSleepRetryTimer\(SG_PAUSE_READY_POLL_MS,"pause-ready"\)[\s\S]*?return;[\s\S]*?if \(!g_sgAutomaticSleepBudget\.consume\(\)\)[\s\S]*?sgFinishSleepRetryFailure\("automatic-sleep-chain-limit"\);\s*return;[\s\S]*?sgMarkInternalSleepRequest\(kind\);[\s\S]*?constexpr auto retryRoute=ymcc::sleeprequest::Mode::ModernStandby;[\s\S]*?sgRequestSystemSleep\(\s*retryRoute,retryRoute,false,\s*&preparationObservation,retryGeneration,retryNotificationAtDispatch,retryHumanIntent,\s*priorWakeCycleCurrent,commitUnexpectedWakeRetry,restoreUnexpectedWakePreparation\)/,
+  'pause wait and shared budget precede the single S0 retry route bound to its original observations');
 assert.ok(retryDispatch.includes('if (request.accepted) return;'),
   'accepted SetSuspendState must wait for real Windows evidence');
 const retryStart = section('static void sgStartSleepRetry(SgRetryKind kind, const char* reason,const ymcc::sleeprequest::CompletionWitness* originalSuccess,ULONGLONG originalLatestEntry,ULONGLONG originalEntryCutoff) {', 'static void sgObserveUnattributedSleepRetryFailure(');
 const timerSchedule = section('static void sgScheduleNextSleepRetry(const char* reason) {', 'static void sgCancelEntryFailureRetry(');
-assert.match(retryStart, /const auto entryCutoff=originalSuccess \? originalEntryCutoff : \(std::max\)\([\s\S]*?g_sgTask\.retryEntryFileTime=entryCutoff;[\s\S]*?stopPowerResumeWatchdog\(\);\s*closeHardwareWriteGate\(/,
+assert.match(retryStart, /const auto entryCutoff=\(originalSuccess\|\|originalEntryCutoff\) \? originalEntryCutoff : \(std::max\)\(\{[\s\S]*?\}\);[\s\S]*?g_sgTask\.retryEntryFileTime=entryCutoff;[\s\S]*?stopPowerResumeWatchdog\(\);\s*closeHardwareWriteGate\(/,
   'bind the original Windows entry cutoff before admission effects can overlap a successor');
 assert.match(retryStart, /const auto latestEntry=originalSuccess \? originalLatestEntry :[\s\S]*?sgDeferRetryAdmission\(kind,origin,success,latestEntry,entryCutoff\)/,
   'operation contention must preserve the first observed entry and cutoff');
@@ -145,7 +147,7 @@ assert.match(entryWindow, /!ownedRetry &&[\s\S]*?g_sgLatestUserSleepEntryFileTim
   'unowned entry-failure repair must match the current physical 506, not a provisional or superseded origin');
 assert.match(entryWindow, /\(now-request\)\/10000ULL <= SG_S0_ENTRY_FAILURE_WINDOW_MS/);
 assert.match(entryWindow, /wakeReason >= 0 && wakeReason != 1 && wakeReason != 20 &&\s*sgEntryFailureWindowEligible\(nowTick\)/);
-requireNative('sgStartSleepRetry(SgRetryKind::EntryFailure, "s0-kernel-entry-failure")');
+requireNative('sgStartSleepRetry(SgRetryKind::EntryFailure, "s0-kernel-entry-failure", nullptr, 0, wakeAt)');
 requireNative('sgObserveUnattributedSleepRetryFailure("s0-retry-entry-failure",wakeReason,wakeAt)');
 const s0Wake = section('case WM_SG_S0_WAKE:', 'case WM_SG_S4_WAKE:');
 const kernelCompletion = section('static DWORD WINAPI sgKernelPowerEventCallback(', 'const auto observe = [&](const char* stage');
@@ -171,7 +173,8 @@ assert.match(kernelCompletion, /if \(leaving && originalTimeValid\) \{\s*try \{\
   'a future-at-ingress 507 must not become a completed session after parsing');
 assert.match(kernelCompletion, /if\(leaving\)sgSleepTimeoutRecordKernel\(eventId,reason,originalTimeValid\?eventFileTime:0,callbackGeneration,continuingTransition,/,
   'invalid originals must not establish a kernel exit time');
-assert.match(s0Wake, /const auto originalWakeForReceipt=eventFileTime && eventFileTime<=sgNowFileTime\(\) &&\s*eventFileTime==g_sgOriginalPowerButtonWakeFileTime\.load\(std::memory_order_acquire\) \? eventFileTime : 0ULL;\s*g_sgAutomaticSleepBudget\.confirmedOriginalUserWake\(originalWakeForReceipt\);/);
+assert.match(s0Wake, /const auto hasOriginalButtonWake=\[&\] \{\s*return g_sgKernelCycles\.originalButtonWakeCurrent\(eventFileTime,fanDeliveryGeneration\);\s*\};/);
+assert.match(s0Wake, /const auto originalWakeForReceipt=eventFileTime && eventFileTime<=sgNowFileTime\(\) &&\s*hasOriginalButtonWake\(\) \? eventFileTime : 0ULL;\s*g_sgAutomaticSleepBudget\.confirmedOriginalUserWake\(originalWakeForReceipt\);/);
 assert.match(s0Wake, /sgRecordFact\("s0-user-wake-accepted", \{\{"eventFileTime100ns",originalWakeForReceipt\}/);
 assert.ok(
   s0Wake.indexOf('if (entryFailure) {') >= 0 &&

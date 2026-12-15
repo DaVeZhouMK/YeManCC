@@ -68,7 +68,8 @@ struct DragPowerPermit {
     std::uint64_t publicationRevision=0;
     bool cancelled() const noexcept{return revocation.cancelled();}
     bool currentFor(std::uint64_t revision) const noexcept{return revision==publicationRevision&&!cancelled();}
-    void reset() noexcept{revocation.reset();publicationRevision=0;}
+    std::uint64_t placementOwner=0;
+    void reset() noexcept{revocation.reset();publicationRevision=0;placementOwner=0;}
 };
 class Overlay {
     static constexpr int nominalWidth=260;
@@ -76,6 +77,8 @@ class Overlay {
     using Commit=bool (*)(const huddrag::Position&,std::uint64_t,const PowerScope&,const DragPermit&);
     using PowerCurrent=bool (*)(const PowerScope&) noexcept;
     using ObserveDragPower=DragPermit (*)(const PowerScope&) noexcept;
+    using ReadInputEpoch=InputEpoch (*)() noexcept;
+    using DragPowerCurrent=bool (*)(const PowerScope&,const DragPermit&) noexcept;
     using Report=void (*)(DisplayReceipt,const PowerScope&,DisplayPath) noexcept;
     struct StreamRelease {void operator()(IStream* s) const noexcept {s->Release();}};
     std::unique_ptr<IStream,StreamRelease> stream_;
@@ -113,18 +116,23 @@ class Overlay {
     RECT area_{};
     POINT destination_{};
     Frame latest_{},shown_{};
+    InputEpoch inputEpoch_{};
+    const ReadInputEpoch readInputEpoch_;
     PowerScope power_{},shownPower_{},dragPower_{};
     PowerScope pendingPlacementPower_{};
     DragPermit pendingPlacementPermit_;
     huddrag::Position confirmedPlacement_{};
     ObserveDragPower observeDragPower_=nullptr;
+    DragPowerCurrent dragPowerCurrent_=nullptr;
     DragPermit dragPermit_;
+    std::uint64_t placementOwner_=0;
     Commit commit_=nullptr;
     PowerCurrent current_=nullptr;
     UINT pointer_=0;
     bool mouse_=false;
     bool enabled_=false,posted_=false,geometry_=true,paintFailed_=false;
     std::uint8_t oemSlots_=0;
+    Appearance oemSlotAppearance_=Appearance::Xbox;
     int scalePercent_=kDefaultScale;
     Appearance appearance_=Appearance::Follow,drawnAppearance_=Appearance::Xbox;
     Appearance accessoryAppearance_=Appearance::Follow;
@@ -222,8 +230,14 @@ class Overlay {
     static bool monitorInFront(HWND monitor,HWND focused) noexcept {
         return IsWindowVisible(monitor)&&!hudstack::foregroundOccludes(monitor,focused);
     }
-    bool confirmDesktopPlacement(HWND display) noexcept {
-        if(IsWindowVisible(display)&&!hudstack::foregroundOccludes(display,GetForegroundWindow()))return true;
+    bool confirmDesktopPlacement(HWND display,const PowerScope& scope,HWND monitor=nullptr) noexcept {
+        const auto focusedAfterRaise=GetForegroundWindow();
+        const bool placed=IsWindowVisible(display)&&!hudstack::foregroundOccludes(display,focusedAfterRaise);
+        if(display!=window_||scope!=power_)return false;
+        if(!current_(scope)){revoke();return false;}
+        if(placed)return true;
+        // A window callback during the raise can withdraw the monitor's placement.
+        if(monitor&&!monitorInFront(monitor,focusedAfterRaise))return false;
         if(!IsWindow(display))window_=nullptr;
         failPaint(DisplayReceipt::ShowFailed);
         return false;
@@ -237,12 +251,14 @@ class Overlay {
             !raise&&hudstack::foregroundOccludes(display,focused)))return;
         const bool monitorPlaced=monitor&&monitorInFront(monitor,focused);
         if(!independentlyQueued&&!monitorPlaced)return;
+        if(display!=window_||scope!=shownPower_||scope!=power_)return;
+        if(!current_(scope)){revoke();return;}
         const bool raised=hudstack::raise(display,false);
         if(display!=window_||scope!=shownPower_||scope!=power_)return;
         if(!current_(scope)){revoke();return;}
         // A successful raise can be overtaken before it returns. The next
         // monitor placement may recover once if this display is still covered.
-        if(monitorPlaced&&!confirmDesktopPlacement(display))return;
+        if(monitorPlaced&&!confirmDesktopPlacement(display,scope,monitor))return;
         if(!input||input!=inputWindow_)return;
         const bool inputRaised=raised&&input_.ensureMousePass()&&input==inputWindow_&&display==window_&&
             scope==shownPower_&&scope==power_&&current_(scope)&&hudstack::raise(input,false);
@@ -282,13 +298,26 @@ class Overlay {
             }
         }
         if(down&&!mouse){POINTER_INPUT_TYPE type{};if(!GetPointerType(id,&type)||(type!=PT_TOUCH&&type!=PT_PEN))return false;}
-        if(!power_[0]||!current_||!current_(power_)||
-           (drag_.contact()&&(dragPower_!=power_||dragPermit_.cancelled()))){cancelContact();return true;}
+        const bool contact=drag_.contact();
+        const bool powerCurrent=power_[0]&&current_&&(contact&&dragPowerCurrent_
+            ? dragPower_==power_&&dragPowerCurrent_(dragPower_,dragPermit_)
+            : current_(power_)&&(!contact||(dragPower_==power_&&!dragPermit_.cancelled())));
+        if(!powerCurrent){cancelContact();return true;}
         if(down){
             if(same)cancelContact(); // a fresh matching press retires an UP that never arrived
             if(h!=inputWindow_||!hitsInput(h,point))return true;
             auto permit=observeDragPower_?observeDragPower_(power_):DragPermit{};
             if(permit.cancelled())return true;
+            permit.placementOwner=placementOwner_;
+            if(pendingPlacementPower_[0]&&(pendingPlacementPower_!=power_||
+                !pendingPlacementPermit_.currentFor(permit.publicationRevision))){
+                // This press targeted the old hit area. Restore the confirmed
+                // placement without turning the press into a new gesture.
+                retirePendingPlacement();
+                if(!moveWindows())closeInput();
+                request(owner_);
+                return true;
+            }
             if(drag_.begin(id,!mouse,point.x,point.y,destination_.x,destination_.y,GetTickCount64())){
                 pointer_=id;mouse_=mouse;dragPower_=power_;dragPermit_=std::move(permit);
                 if(mouse){
@@ -506,18 +535,21 @@ class Overlay {
     void failPaint(DisplayReceipt receipt) noexcept {
         paintFailed_=true;closeSurface();report(receipt,power_);
     }
-    bool submitComposition() noexcept {
+    template<class BeforeCommit>
+    bool submitComposition(BeforeCommit&& beforeCommit) noexcept {
         if(!compositionAttached_){
             if(!hudinput::ensure(window_)||!composition_.attach(window_))return false;
             compositionAttached_=true;
         }
         if(geometry_&&!SetWindowPos(window_,nullptr,destination_.x,destination_.y,frame_.width,frame_.height,
             SWP_NOZORDER|SWP_NOACTIVATE))return false;
+        if(!beforeCommit())return false;
         return composition_.submit(frame_.pixels,static_cast<UINT>(frame_.width),static_cast<UINT>(frame_.height));
     }
 public:
-    explicit Overlay(ObserveDragPower observe=nullptr,DisplayPath path=DisplayPath::Layered,Report report=nullptr) noexcept
-        :displayPath_(path),report_(report),observeDragPower_(observe){}
+    explicit Overlay(ObserveDragPower observe=nullptr,DisplayPath path=DisplayPath::Layered,Report report=nullptr,
+                     DragPowerCurrent dragCurrent=nullptr,ReadInputEpoch readInputEpoch=nullptr) noexcept
+        :displayPath_(path),report_(report),readInputEpoch_(readInputEpoch),observeDragPower_(observe),dragPowerCurrent_(dragCurrent){}
     void useDesktopStack() noexcept {useDesktopStack_=true;}
     bool ownsPresentationWindow(HWND window) const noexcept {return window&&(window==window_||window==inputWindow_);}
     bool needsDesktopRecovery() const noexcept {return paintFailed_&&!desktopRetryUsed_;}
@@ -559,7 +591,7 @@ public:
         accessoryDemand_.store(next,std::memory_order_release);return next;
     }
     void offerAccessories(HWND owner,Accessories value,const PowerScope& scope,Appearance appearance) noexcept {
-        if(!enabled_||!power_[0]||power_!=scope)return;
+        if(!enabled_||!scope[0]||power_!=scope||!current_||!current_(scope))return;
         if(!accessoryArtwork(appearance))value={};
         const bool changed=value!=accessories_;
         accessories_=value;accessoryAppearance_=appearance;
@@ -569,9 +601,11 @@ public:
     bool ownsInputWindow(HWND root) const noexcept{return inputWindow_&&root==inputWindow_;}
     void setEnabled(bool value) noexcept {if(enabled_!=value){enabled_=value;revoke();}}
     void configure(HWND owner,bool enabled,huddrag::Position position,Commit commit,PowerCurrent current,
-        std::uint64_t rejectedRevision=0,int scalePercent=kDefaultScale,Appearance appearance=Appearance::Follow){
+        std::uint64_t rejectedRevision=0,int scalePercent=kDefaultScale,Appearance appearance=Appearance::Follow,
+        std::uint64_t placementOwner=0){
         if(rejectedRevision){
             if(!enabled_||!pendingPlacementPower_[0]||!current_||!current_(pendingPlacementPower_)||
+               pendingPlacementPermit_.placementOwner!=placementOwner||
                drag_.source().revision!=rejectedRevision||position.revision>=rejectedRevision)return;
             pendingPlacementPower_={};pendingPlacementPermit_.reset();confirmedPlacement_=position;
             cancelContact();drag_=huddrag::Gesture{};drag_.adopt(position);
@@ -585,7 +619,10 @@ public:
         else confirmedPlacement_.locked=position.locked;
         if(position.revision>=drag_.source().revision){pendingPlacementPower_={};pendingPlacementPermit_.reset();}
         const bool resized=scalePercent_!=scalePercent;
-        const bool moved=!wasEnabled||position.locked!=drag_.position.locked||drag_.changedBy(position);
+        const bool ownerChanged=placementOwner_!=placementOwner;
+        placementOwner_=placementOwner;
+        if(ownerChanged)retirePendingPlacement();
+        const bool moved=ownerChanged||!wasEnabled||position.locked!=drag_.position.locked||drag_.changedBy(position);
         if(resized||moved)cancelContact();
         if(moved){
             if(!wasEnabled||position.revision>=drag_.source().revision)drag_=huddrag::Gesture{};
@@ -605,7 +642,7 @@ public:
     void revoke() noexcept {
         const auto prior=power_[0]?power_:shownPower_;
         power_={};accessories_={};shownAccessories_={};setAccessoryDemand(0);
-        latest_={};shown_={};oemSlots_=0;geometry_=true;paintFailed_=false;desktopRetryUsed_=false;closeSurface();
+        latest_={};inputEpoch_={};shown_={};oemSlots_=0;geometry_=true;paintFailed_=false;desktopRetryUsed_=false;closeSurface();
         retirePendingPlacement();
         report(DisplayReceipt::Withdrawn,prior);layeredFallback_=false;
     }
@@ -613,7 +650,13 @@ public:
     // already been painted. Do not discard it (or a current drag) on delivery.
     void sharedPowerChanged(const PowerScope& scope) noexcept {
         if(!enabled_)return;
-        if(!scope[0]||scope!=power_||!current_||!current_(scope)){revoke();return;}
+        if(!scope[0]||!current_){revoke();return;}
+        if(!current_(scope)){
+            // A late projection must not withdraw an already-current frame.
+            if(scope==power_||!power_[0]||!current_(power_))revoke();
+            return;
+        }
+        if(scope!=power_){revoke();return;}
         // offer() can have queued fresh data while the HWND still shows the
         // old scope. Retire only those pixels; the queued current frame stays.
         if(window_&&shownPower_!=scope)retireShownFrame();
@@ -638,12 +681,13 @@ public:
     void displayChanged(HWND owner) noexcept {
         if(enabled_){geometry_=true;paintFailed_=false;stackQueued_=stackRaise_=useDesktopStack_;if(power_[0])request(owner);}
     }
-    void offer(HWND owner,const Frame& frame,const PowerScope& scope) noexcept {
+    void offer(HWND owner,const Frame& frame,const PowerScope& scope,InputEpoch inputEpoch={}) noexcept {
         if(!enabled_)return;
+        if(scope[0]&&(!current_||!current_(scope)))return;
         if(pendingPlacementPower_!=scope)retirePendingPlacement();
         const bool newScope=scope!=power_;
         if(newScope){paintFailed_=false;desktopRetryUsed_=false;stackMonitor_=retryMonitor_=nullptr;accessories_={};shownAccessories_={};}
-        latest_=frame;power_=scope;
+        latest_=frame;inputEpoch_=inputEpoch;power_=scope;
         if(newScope)report(DisplayReceipt::Admitted,scope);
         if(!posted_&&!paintFailed_&&(scope[0] ? geometry_||scope!=shownPower_||changesPaint(frame)||(drag_.contact()&&dragPower_!=scope)
                                    : window_!=nullptr))request(owner);
@@ -652,6 +696,7 @@ public:
     void present(HWND owner,OemSlots&& slots,Appearance automatic=Appearance::Xbox){
         posted_=false;
         if(!enabled_||!power_[0]||!current_||!current_(power_)){revoke();return;}
+        const auto scope=power_;
         if(window_&&shownPower_!=power_)retireShownFrame();
         if(drag_.contact()&&(dragPower_!=power_||dragPermit_.cancelled()))cancelContact();
         const bool refreshStack=std::exchange(stackQueued_,false),raiseStack=std::exchange(stackRaise_,false);
@@ -672,40 +717,77 @@ public:
             desktopRetryUsed_=true;paintFailed_=false;geometry_=true;
             report(DisplayReceipt::DesktopRetry,power_);
         }
+        const auto offeredFrame=latest_;
+        const auto offeredEpoch=inputEpoch_;
+        const bool stamped=readInputEpoch_&&offeredEpoch.topology;
+        const bool inputCurrent=!stamped||readInputEpoch_()==offeredEpoch;
+        const auto frame=inputCurrent?offeredFrame:Frame{};
         const bool accessoryChanged=accessories_!=shownAccessories_;
-        if(!geometry_&&!accessoryChanged&&!changesPaint(latest_)){repair();return;}
-        const auto frame=latest_;
+        if(!geometry_&&!accessoryChanged&&!changesPaint(frame)){repair();return;}
+        const auto deferSupersededInput=[&](bool submitted=false){
+            if(!readInputEpoch_)return false;
+            const bool expired=stamped&&inputCurrent&&readInputEpoch_()!=offeredEpoch;
+            if(!expired&&inputEpoch_==offeredEpoch&&latest_==offeredFrame)return false;
+            // The carrier can accept a frame while a window callback retires its source.
+            // Withdraw those pixels before yielding to the coalesced follow-up.
+            if(submitted&&expired&&window_&&IsWindowVisible(window_)){
+                const auto retired=window_;
+                ShowWindow(retired,SW_HIDE);
+                if(retired!=window_||scope!=power_)return true;
+                if(!current_(scope)){revoke();return true;}
+                closeInput();
+                if(retired!=window_||scope!=power_)return true;
+                if(!current_(scope)){revoke();return true;}
+            }
+            // Keep window work for the coalesced follow-up and invalidate any uncommitted pixels.
+            geometry_=true;
+            stackQueued_|=refreshStack;stackRaise_|=raiseStack;
+            if(!stackMonitor_)stackMonitor_=stackMonitor;
+            request(owner);
+            return true;
+        };
         if(geometry_){
             resetPaintCache();
-            if(!layout(owner)){failPaint(DisplayReceipt::LayoutFailed);return;}
+            const bool laidOut=layout(owner);
+            if(scope!=power_)return;
+            if(!laidOut){failPaint(DisplayReceipt::LayoutFailed);return;}
         }
-        const auto oldSlots=oemSlots_;
-        if(switched||frame.oem!=shown_.oem){
-            oemSlots_=frame.oem?slots(frame.oem,drawnAppearance_):0;
-            for(int i=0;i<4;++i)if(art_.extra[i]<0)oemSlots_&=std::uint8_t(~(1u<<(4+i)));
+        const auto display=window_;
+        auto frameSlots=oemSlots_;
+        if(appearance!=oemSlotAppearance_||frame.oem!=shown_.oem){
+            frameSlots=frame.oem?slots(frame.oem,drawnAppearance_):std::uint8_t{};
+            if(display!=window_||scope!=power_)return;
+            for(int i=0;i<4;++i)if(art_.extra[i]<0)frameSlots&=std::uint8_t(~(1u<<(4+i)));
         }
+        if(deferSupersededInput())return;
         constexpr std::uint16_t stickButtons=(1u<<LS)|(1u<<RS);
         const auto pressed=artworkButtons(frame.pressed),changed=std::uint16_t(pressed^artworkButtons(shown_.pressed));
         const bool guide=artworkGuide(frame.guide);
-        if(!geometry_&&!accessoryChanged&&!changed&&guide==artworkGuide(shown_.guide)&&oemSlots_==oldSlots&&frame.sticks==shown_.sticks){
+        if(!geometry_&&!accessoryChanged&&!changed&&guide==artworkGuide(shown_.guide)&&frameSlots==oemSlots_&&frame.sticks==shown_.sticks){
             shown_=frame;repair();return;
         }
         const auto special=drawnAppearance_==Appearance::SteamDeck?1u<<5:drawnAppearance_==Appearance::Ps5?1u<<7:0u;
         const DigitalKey key{std::uint16_t(pressed&~stickButtons),guide||bool(accessories_.keys&1),
-            std::uint8_t(oemSlots_|((accessories_.keys&2)?special:0u)),
+            std::uint8_t(frameSlots|((accessories_.keys&2)?special:0u)),
             std::uint8_t((accessories_.pads[0].click?1:0)|(accessories_.pads[1].click?2:0))};
-        compose(frame,key,!pressed&&!guide&&!oemSlots_&&accessories_==Accessories{}&&frame.sticks==std::array<int,4>{});
-        const auto scope=power_;
-        if(!current_(scope)){revoke();return;}
-        const auto display=window_;
+        compose(frame,key,!pressed&&!guide&&!frameSlots&&accessories_==Accessories{}&&frame.sticks==std::array<int,4>{});
         const bool comp=composing();
+        bool deferred=false;
+        const auto beforeCommit=[&]{
+            if(display!=window_||scope!=power_)return false;
+            if(!current_(scope)){revoke();return false;}
+            deferred=deferSupersededInput();
+            return !deferred;
+        };
         const bool submitted=[&]{
-            if(comp)return submitComposition();
+            if(comp)return submitComposition(beforeCommit);
+            if(!beforeCommit())return false;
             POINT source{};SIZE size{frame_.width,frame_.height};BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
             return UpdateLayeredWindow(display,nullptr,&destination_,&size,frame_.dc,&source,0,&blend,ULW_ALPHA)!=FALSE;
         }();
-        if(display!=window_||scope!=power_)return;
+        if(deferred||display!=window_||scope!=power_)return;
         if(!current_(scope)){revoke();return;}
+        if(deferSupersededInput(submitted))return;
         if(!submitted){
             if(comp){
                 // A constant-alpha HWND cannot be reused for UpdateLayeredWindow.
@@ -729,10 +811,13 @@ public:
             if(display!=window_||scope!=power_)return;
             if(!current_(scope)){revoke();return;}
         }
+        if(geometry_&&deferSupersededInput(true))return;
         const bool first=shownPower_!=scope;
         // The game may have raised itself during the show or drag HWND setup.
         // A covered first frame must use the same monitor-backed recovery as a late raise.
-        if(first&&useDesktopStack_&&!confirmDesktopPlacement(display))return;
+        if(first&&useDesktopStack_&&!confirmDesktopPlacement(display,scope))return;
+        if(display!=window_||scope!=power_)return;
+        oemSlots_=frameSlots;oemSlotAppearance_=appearance;
         shown_=frame;shownAccessories_=accessories_;shownPower_=power_;geometry_=false;
         if(first)report(DisplayReceipt::FirstFrame,scope);
         if(useDesktopStack_){

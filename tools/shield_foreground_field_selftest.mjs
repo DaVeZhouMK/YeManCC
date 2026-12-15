@@ -4,12 +4,13 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {calibrationToolchainPreamble,makeFreshCalibrationFixtureOutput,reclaimWin5ForegroundFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {calibrationToolchainPreamble,makeFreshCalibrationFixtureOutput,reclaimOwnedFixtureScratch,reclaimWin5ForegroundFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {extract} from './fixtures/msi_owned_return_retired_io/source-binding.mjs';
 import {runNativeVisibilityCold,validateColdEmptyTailSelection} from './fixtures/native_visibility_cold/run.mjs';
 import {resolvePreHostToolchain,preHostChildEnvironment} from './ymcc_sim/global/controller-foreground-latency/prehost-toolchain.mjs';
 import {assertPreHostBatchSelection,collectPreHostOutputProvenance} from './ymcc_sim/global/controller-foreground-latency/prehost-output-provenance.mjs';
 import {snapshotPreHostInputs,verifyPreHostInputs} from './ymcc_sim/global/controller-foreground-latency/prehost-input-provenance.mjs';
+import {bootFixtureChildEnvironment,displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const scratchWin5=process.argv[2]==='--scratch';
@@ -22,6 +23,10 @@ const win5Selection=win5Flag?.slice(2);
 const preHostOnly=args.includes('--prehost-writer')||win5Only;
 const coldIndex=args.indexOf('--cold-visibility');
 const coldOnly=coldIndex>=0;
+const outputIndex=args.indexOf('--output');
+if(coldOnly)assert(args.length===4&&((coldIndex===0&&outputIndex===2)||(coldIndex===2&&outputIndex===0))&&
+    args[outputIndex+1]&&!args[outputIndex+1].startsWith('--'),
+    'Cold visibility requires exactly one selection and one explicit output');
 const coldSelection=coldOnly?validateColdEmptyTailSelection(args[coldIndex+1]):null;
 assert(Number(directed)+Number(handoffOnly)+Number(preHostOnly)+Number(coldOnly)<=1,'Choose one directed foreground-shield scope');
 if(scratchWin5)assert(win5Only&&args.length===1,'Win5 scratch requires exactly one directed Win5 selection');
@@ -31,7 +36,6 @@ assert(preHostOnly||process.env.YMCC_GPD_PREHOST_WRITER_CASE===undefined,
     'Inherited YMCC_GPD_PREHOST_WRITER_CASE requires an explicit pre-Host scope');
 const preHostToolchain=preHostOnly?resolvePreHostToolchain(repo):null;
 if(preHostToolchain)assert.equal(path.resolve(process.execPath).toLowerCase(),path.resolve(preHostToolchain.node).toLowerCase(),'Explicit pre-Host scope requires its declared Node engine');
-const outputIndex=args.indexOf('--output');
 const diskWorkspace=path.resolve(repo,'../../..');
 // Same location contract as the evidence-producing run, with one exclusive
 // slot so an interrupted run cannot leave an unbounded trail of build trees.
@@ -94,18 +98,44 @@ function bindPreHostCompiledSources(repoRoot,snapshotRoot,compilerInputs,snapsho
 // END_PREHOST_COMPILED_SOURCE_BINDING
 
 if(coldOnly){
-    fs.mkdirSync(output,{recursive:true});
-    const parent=path.resolve(repo,'../../../Testing/YMCC/Workspace');fs.mkdirSync(parent,{recursive:true});
-    const work=fs.mkdtempSync(path.join(parent,'W5Empty-'));
+    const coldOutput=displayOwnerDirectory(args[outputIndex+1]);
+    const parent=displayOwnerDirectory(path.join(diskWorkspace,'Testing/YMCC/Workspace'));
+    const env=bootFixtureChildEnvironment(path.join(diskWorkspace,'Testing/YMCC/Temp'));
+    env.VSCMD_SKIP_SENDTELEMETRY='1';
+    makeFreshCalibrationFixtureOutput(diskWorkspace,coldOutput);
+    const outputIdentity=fs.lstatSync(coldOutput,{bigint:true});
+    let work,workIdentity,childAttempted=false;
     const executeCold=(label,command,argumentsList,cwd,timeout)=>{
         const started=Date.now();
-        const run=spawnSync(command,argumentsList,{cwd,encoding:'utf8',windowsHide:true,timeout});
-        fs.writeFileSync(path.join(output,label+'.log'),(run.stdout??'')+(run.stderr??''),{flag:'wx'});
-        fs.writeFileSync(path.join(output,label+'-process.json'),JSON.stringify({command,arguments:argumentsList,cwd,timeoutMs:timeout,elapsedMs:Date.now()-started,exitCode:run.status,signal:run.signal,spawnError:run.error?String(run.error):null},null,2)+'\n',{flag:'wx'});
+        childAttempted=true;
+        const run=spawnSync(command,argumentsList,{cwd,env,encoding:'utf8',windowsHide:true,timeout});
+        fs.writeFileSync(path.join(coldOutput,label+'.log'),(run.stdout??'')+(run.stderr??''),{flag:'wx'});
+        fs.writeFileSync(path.join(coldOutput,label+'-process.json'),JSON.stringify({command,arguments:argumentsList,cwd,timeoutMs:timeout,elapsedMs:Date.now()-started,exitCode:run.status,signal:run.signal,spawnError:run.error?String(run.error):null},null,2)+'\n',{flag:'wx'});
         return run;
     };
-    const cold=runNativeVisibilityCold({repo,workspace:work,output,execute:executeCold,selection:coldSelection});
-    fs.writeFileSync(path.join(output,'result.json'),JSON.stringify({schema:1,passed:true,status:'PASS',selection:coldSelection,cold,cases:cold.cases.map(id=>({id,passed:true})),hardwareAccess:false,productMainExecuted:false,realSteamOrSleep:false,fullPersistentAcceptance:false,workspace:work},null,2)+'\n',{flag:'wx'});
+    try{
+        fs.mkdirSync(parent,{recursive:true});
+        work=fs.mkdtempSync(path.join(parent,'W5Empty-'));
+        workIdentity=fs.lstatSync(work,{bigint:true});
+        const cold=runNativeVisibilityCold({repo,workspace:work,output:coldOutput,execute:executeCold,selection:coldSelection});
+        fs.writeFileSync(path.join(coldOutput,'result.json'),JSON.stringify({schema:1,passed:true,status:'PASS',selection:coldSelection,cold,cases:cold.cases.map(id=>({id,passed:true})),hardwareAccess:false,productMainExecuted:false,realSteamOrSleep:false,fullPersistentAcceptance:false,workspace:work},null,2)+'\n',{flag:'wx'});
+    }catch(error){
+        if(!childAttempted){
+            const failures=[];
+            if(workIdentity){
+                try{reclaimOwnedFixtureScratch(diskWorkspace,work,workIdentity,'cold build copy');}
+                catch(cleanup){failures.push(cleanup);}
+            }
+            try{
+                const current=fs.lstatSync(displayOwnerDirectory(coldOutput),{bigint:true});
+                assert(outputIdentity.ino>0n&&['dev','ino','birthtimeNs'].every(key=>current[key]===outputIdentity[key]),
+                    'Refusing to reclaim a replaced cold output');
+                fs.rmdirSync(coldOutput);
+            }catch(cleanup){failures.push(cleanup);}
+            if(failures.length)throw new AggregateError([error,...failures],'Cold preparation and cleanup failed');
+        }
+        throw error;
+    }
     console.log('cold visibility '+coldSelection+': selected software cases only');process.exit(0);
 }
 

@@ -26,8 +26,9 @@ def blocks(src,owned=False):
             'queue':source_function(src,'static void inputCaptureQueueSample(json rec)'),
             'drain':source_function(src,'static void inputCaptureDrainQueuedSamples()')}
     if owned:
-        result['impl']='template<class Record>\n'+source_function(src,'static void inputCaptureAppendRecord(Record&& rec)')
-        result['owned']=source_function(src,'static void inputCaptureAppendOwned(json&& rec)')
+        writer_type='auto' if 'static auto inputCaptureAppendRecord(' in src else 'void'
+        result['impl']='template<class Record>\n'+source_function(src,f'static {writer_type} inputCaptureAppendRecord(Record&& rec')
+        result['owned']=source_function(src,f'static {writer_type} inputCaptureAppendOwned(json&& rec')
     return result
 
 def transform(src):

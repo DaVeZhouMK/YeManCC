@@ -160,7 +160,7 @@ int wmain(int argc,wchar_t** argv){
     if(!capturePower(&readPower,captured))return 5;
     // These cases stop before exportCancellation, so real loopback transport
     // exercises the denial without requiring an elevated watcher or CLI.
-    for(unsigned scenario=0;scenario<2;++scenario){
+    for(unsigned scenario=0;scenario<3;++scenario){
         Pair pipe;if(!pipe.ready)return 7;
         WorkerInvocations invocations;RevocationMirrors mirrors;
         const auto submitted=rtsslogon::sample();
@@ -169,24 +169,35 @@ int wmain(int argc,wchar_t** argv){
         };
         networklogon::DemandHandoffs offers;
         auto original=mirrors.observe(&readPower,captured);
+        const auto issuedAt=scenario==1?submitted.tickMs+1:submitted.tickMs-2;
         const auto ticket=scenario==0?networklogon::DemandKey{1}:
-            offers.issue(0,&readPower,mirrors,captured,original,{submitted.tickMs+1,submitted.awake100ns});
+            offers.issue(0,&readPower,mirrors,captured,original,{issuedAt,submitted.awake100ns});
         if(!networklogon::keyed(ticket))return 8;
         if(scenario==1)while(GetTickCount64()<=submitted.tickMs+1)Sleep(1);
         unsigned takes=0,checksOfAction=0,workerRuns=0;
         bool served=true;
         std::thread owner([&]{served=serveWorkerInvocation(pipe.owner.value,stop.value,Action::NetworkV15,invocations,&readPower,mirrors,
-            submitted.tickMs-1,[]() noexcept{return 0ull;},verify,[&](Action){++checksOfAction;return true;},
+            submitted.tickMs-3,[&]() noexcept{return scenario==2?submitted.tickMs-1:0;},verify,[&](Action){++checksOfAction;return true;},
             [&](Action selected,const networklogon::DemandKey& key){
                 ++takes;
-                return offers.take(networklogon::actionSlot(selected),key,&readPower,rtsslogon::sample());
+                auto demand=offers.take(networklogon::actionSlot(selected),key,&readPower,rtsslogon::sample());
+                if(scenario==2){
+                    const wire::Request begin{wire::version,wire::Command::Begin,wire::actionCode(Action::NetworkV15),0,submitted};
+                    const auto now=rtsslogon::sample();
+                    check(demand&&workerSubmissionCurrent(begin,GetCurrentProcessId(),submitted.tickMs-3,0,now,demand.get())&&
+                          !workerSubmissionCurrent(begin,GetCurrentProcessId(),submitted.tickMs-3,submitted.tickMs-1,now,demand.get())&&
+                          !workerSubmissionCurrent(begin,GetCurrentProcessId(),submitted.tickMs-3,issuedAt,now,demand.get()),
+                          "original ticket must be strictly newer than the Native boundary even with fresh worker clocks");
+                }
+                return demand;
             });DisconnectNamedPipe(pipe.owner.value);});
         const auto finished=useWorkerInvocation(pipe.worker.value,stop.value,Action::NetworkV15,submitted,verify,
             [&](BorrowedWorkerAction&,auto&&){++workerRuns;},ticket);
         owner.join();
         check(!finished&&!served&&takes==1&&checksOfAction==0&&workerRuns==0,scenario==0?
             "unknown network key rejected on pipe without fallback to keyless login":
-            "authenticated worker submitted before the ticket was issued cannot take a fresh grant");
+            scenario==1?"authenticated worker submitted before the ticket was issued cannot take a fresh grant":
+            "worker born into the new Ready cannot redeem a ticket issued before the Native boundary");
     }
     using networklogon::keylessWorkerInColdStart;
     check(!keylessWorkerInColdStart(99,100,400,0,false,false)&&

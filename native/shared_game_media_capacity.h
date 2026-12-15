@@ -11,7 +11,8 @@ namespace ymcc::media::capacity {
 inline constexpr uint64_t maxAssetBytes = 300ull * 1024 * 1024;
 inline constexpr uint64_t admissionBytes = 64ull * 1024 * 1024;
 inline constexpr uint64_t diskReserveBytes = 1024ull * 1024 * 1024;
-inline constexpr uint64_t automaticCacheBytes = 4ull * 1024 * 1024 * 1024;
+// Raising the quota neither reserves disk space nor evicts published assets.
+inline constexpr uint64_t automaticCacheBytes = 16ull * 1024 * 1024 * 1024;
 struct Snapshot {
     bool diskKnown = false;
     bool cacheKnown = true;
@@ -65,35 +66,51 @@ inline void require(const std::filesystem::path& root, uint64_t incoming, bool a
     const auto blocked = reason(inspect(root), incoming, automatic, diskPeak);
     if(*blocked) throw std::runtime_error(blocked);
 }
+inline const char* selectedDownloadReason(const Snapshot& value, uint64_t incoming, uint64_t diskPeak = 0) {
+    return value.diskKnown ? reason(value, incoming, false, diskPeak) : "media-storage-unavailable";
+}
+inline void requireSelectedDownload(const std::filesystem::path& root, uint64_t incoming, uint64_t diskPeak = 0) {
+    const auto blocked = selectedDownloadReason(inspect(root), incoming, diskPeak);
+    if (*blocked) throw std::runtime_error(blocked);
+}
 // Only abandoned files in the media owner's own nonrecursive job directory.
 // A live request is bounded to two minutes; use a full day before reclamation.
+struct TemporaryCollection { size_t removed=0; bool complete=false; };
 template<class Allow>
-inline size_t collectTemporary(const std::filesystem::path& root, const Allow& allow, size_t maxEntries = 8192) {
-    if(!allow())return 0;
-    namespace fs = std::filesystem; std::error_code ec; size_t visited = 0, removed = 0;
+inline TemporaryCollection collectTemporary(const std::filesystem::path& root, const Allow& allow, size_t maxEntries = 8192) {
+    if(!allow())return {};
+    namespace fs = std::filesystem; std::error_code ec; size_t visited = 0, removed = 0; bool fileError=false;
     // A queue ownership record delegates this directory to its original
     // PID/birth-aware cleanup. This generic legacy collector cannot validate
     // that record or infer that an unreadable/future one has no active owner.
     const auto ownership = custom_steam_library::ioPath(root / L"config" / L"game-media-download-temporary.json");
     const auto queued = fs::symlink_status(ownership, ec);
-    if(ec && ec != std::errc::no_such_file_or_directory) return 0;
-    if(!ec && queued.type() != fs::file_type::not_found) return 0; ec.clear();
-    for(fs::directory_iterator it(custom_steam_library::ioPath(root / L"cache" / L"jobs" / L"game-media"), ec), end; !ec && it != end && visited < maxEntries; it.increment(ec), ++visited) {
-        if(it->is_symlink(ec) || !it->is_regular_file(ec)) continue;
+    if(ec && ec != std::errc::no_such_file_or_directory) return {};
+    if(!ec && queued.type() != fs::file_type::not_found) return {0,true};
+    std::error_code enumerationError;
+    fs::directory_iterator it(custom_steam_library::ioPath(root / L"cache" / L"jobs" / L"game-media"), enumerationError), end;
+    if(enumerationError==std::errc::no_such_file_or_directory) enumerationError.clear();
+    for(; !enumerationError && it != end && visited < maxEntries; it.increment(enumerationError), ++visited) {
         const auto name = it->path().filename().wstring();
         if(name.size() <= 32 || name.substr(0, 32).find_first_not_of(L"0123456789abcdef") != std::wstring::npos) continue;
         const auto suffix = name.substr(32); if(suffix != L".part" && suffix != L".part.segment") continue;
-        const auto stamp = it->last_write_time(ec); if(ec || fs::file_time_type::clock::now() - stamp < std::chrono::hours(24)) continue;
+        const auto status=it->symlink_status(ec);
+        if(ec){fileError=true;continue;}
+        if(!fs::is_regular_file(status))continue;
+        const auto stamp=it->last_write_time(ec);
+        if(ec){fileError=true;continue;}
+        if(fs::file_time_type::clock::now()-stamp<std::chrono::hours(24))continue;
         // The download consumer owns protocol and identity validation. Even
         // malformed or future checkpoints must keep their original bytes.
         const auto metadata = it->path().parent_path() / (name.substr(0, 32) + L".resume.json");
         const auto checkpoint = fs::symlink_status(custom_steam_library::ioPath(metadata), ec);
-        if((ec && ec != std::errc::no_such_file_or_directory) || (!ec && checkpoint.type() != fs::file_type::not_found)) { ec.clear(); continue; }
-        ec.clear();
-        if(!allow())break;
-        if(fs::remove(it->path(), ec)) ++removed; ec.clear();
+        if(ec && ec != std::errc::no_such_file_or_directory){fileError=true;continue;}
+        if(!ec && checkpoint.type()!=fs::file_type::not_found)continue;
+        if(!allow())return {removed,false};
+        if(fs::remove(it->path(),ec))++removed;
+        if(ec)fileError=true;
     }
-    return removed;
+    return {removed,!enumerationError&&!fileError&&it==end&&allow()};
 }
 // Zero keeps existing downloader callers unchanged; subtraction cannot wrap.
 inline bool downloadFits(uint64_t received, uint64_t next, uint64_t maximum) {

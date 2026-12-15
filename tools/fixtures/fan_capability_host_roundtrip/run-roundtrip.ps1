@@ -31,20 +31,31 @@ if ($directed) {
 # is rejected there before any case runs, without a second permanent case table.
 $runBinary = -not $SourceOnly -and (-not $directed -or @($CaseFilter | Where-Object { ($_ -split '/',2)[0] -ceq 'hc-binary' }).Count -gt 0)
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
+. (Join-Path $projectRoot 'tools/ymcc_sim/lib/sim_core.ps1')
 if ([string]::IsNullOrWhiteSpace($HcDllPath)) {
   $HcDllPath = Join-Path $projectRoot 'deps\hc-runtime-upstream\HC-CANDIDATE-0.32.4.0-06c0b954-20260902\HandheldCompanion.dll'
 }
-$evidenceRoot = [IO.Path]::GetFullPath($EvidenceDirectory)
+$evidenceRoot = Resolve-SimEvidenceDirectory $EvidenceDirectory
 if ([string]::IsNullOrWhiteSpace($ArtifactsPath)) {
   $ArtifactsPath = Join-Path $evidenceRoot $(if ($directed) { 'build-selected' } elseif ($SourceOnly) { 'build-source-only' } else { 'build' })
 }
-New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
+$ArtifactsPath = Resolve-SimEvidenceDirectory $ArtifactsPath
+foreach ($output in @($evidenceRoot,$ArtifactsPath)) {
+ if ($output -eq $projectRoot -or $output.StartsWith($projectRoot.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Use evidence and build output outside the source repository' }
+}
 $result = Join-Path $evidenceRoot $(if ($directed) { 'selected-roundtrip-results.json' } elseif ($SourceOnly) { 'source-only-roundtrip-results.json' } else { 'actual-roundtrip-results.json' })
+$log = Join-Path $evidenceRoot $(if ($directed) { 'selected-roundtrip-output.log' } else { 'roundtrip-output.log' })
 $captureGlobalEvidence = $env:YMCC_SIM_GLOBAL_RUN -eq '1'
 $evidenceHelper = Join-Path $projectRoot 'tools/ymcc_sim/global/capability-catalog/output-evidence.mjs'
 if (($SourceOnly -or $directed) -and $captureGlobalEvidence) { throw 'Selected/source-only diagnostics cannot satisfy the registered full HC binary roundtrip case' }
+if ($captureGlobalEvidence -and $ArtifactsPath -ine (Join-Path $evidenceRoot 'build')) { throw 'Global roundtrip requires owned build output' }
+foreach ($output in @($ArtifactsPath,$result,$log)) {
+ if (Get-Item -LiteralPath $output -Force -ErrorAction SilentlyContinue) { throw "ROUNDTRIP_OUTPUT_ALREADY_EXISTS: $output" }
+}
+New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
+$savedEnvironment = Enter-SimDotnetCacheEnvironment -CapabilityCatalog
+try {
 if ($captureGlobalEvidence) {
- if ([IO.Path]::GetFullPath($ArtifactsPath) -cne [IO.Path]::GetFullPath((Join-Path $evidenceRoot 'build'))) { throw 'Global roundtrip requires owned build output' }
  & node $evidenceHelper capture --case fan.unified-capability-roundtrip --evidence-dir $evidenceRoot
  if ($LASTEXITCODE -ne 0) { throw 'Roundtrip input capture failed' }
 }
@@ -60,8 +71,11 @@ if ($directed) { $runnerArguments += '--case-filter'; $runnerArguments += $CaseF
 $dotnetArguments = @('run','--project',(Join-Path $PSScriptRoot 'FanCapabilityRoundtrip.csproj'),'-c','Release',
   '--artifacts-path',$ArtifactsPath,"-p:HcBinaryAdapterEnabled=$binaryAdapter",'--') + $runnerArguments
 $clock = [Diagnostics.Stopwatch]::StartNew()
-& dotnet @dotnetArguments 2>&1 | Tee-Object -FilePath (Join-Path $evidenceRoot $(if ($directed) { 'selected-roundtrip-output.log' } else { 'roundtrip-output.log' }))
-$runExit = $LASTEXITCODE
+Push-Location -LiteralPath $projectRoot
+try {
+ & dotnet @dotnetArguments 2>&1 | Tee-Object -FilePath $log
+ $runExit = $LASTEXITCODE
+} finally { Pop-Location }
 $clock.Stop()
 if ($runExit -ne 0) { throw "Fan capability roundtrip failed: $runExit; elapsed $($clock.Elapsed.TotalMilliseconds) ms; raw output retained" }
 $record = Get-Content -LiteralPath $result -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -119,3 +133,4 @@ if ($directed) {
 } else {
   Write-Output "FAN_CAPABILITY_ROUNDTRIP_OK: $($record.checks) checks; actual locked HC DLL; no hardware transport"
 }
+} finally { Exit-SimDotnetCacheEnvironment $savedEnvironment }

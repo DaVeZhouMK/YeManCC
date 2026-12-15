@@ -4,7 +4,8 @@ static void fullPipePrepareRejectionColdCase(){
  const auto from=targetDocument("disabled",0),requested=targetDocument("elite",1);
  require(sgWriteFileAtomic(YM_SETTINGS_FILE,from.dump())&&writeTarget(from,requested).value("ok",false),
   "explicit player ON uses original private settings admission");
- inputCaptureRefreshRealStickSettings(true);fixturePrepareOriginalOnEdge();observeSource(1,"elite");
+ fixturePrepareRefreshTarget(true);observeSource(1,"elite");
+ confirmFirstMouseHandoff();
  const auto initial=g_virtualStartProtection.view(startProtectionClock);
  const auto beforeSpawns=fullPipeSpawnCount;const auto originalDeadline=startProtectionClock+initial.remainingMs;
  require(initial.requestId!=0&&initial.locked,"actual player start has a protected request");
@@ -90,7 +91,7 @@ static void fullPipePrepareRejectionColdCase(){
  const auto current=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
  const auto off=targetDocument("disabled",current["input"]["revision"].get<int>()+1);
  require(writeTarget(current,off).value("ok",false),"explicit OFF is admitted after the old request ends");
- inputCaptureRefreshRealStickSettings(true);fixturePrepareOriginalOnEdge();inputHostStop("virtual-target-disabled");fullPipeDrainQueuedLifecycle();
+ fixturePrepareRefreshTarget(false);inputHostStop("virtual-target-disabled");fullPipeDrainQueuedLifecycle();
  const auto offTicket=g_virtualStartProtection.view(startProtectionClock).requestId;
  fullPipeRogObserveReturnedSource(offTicket,true);
  const auto offResult=g_virtualStartProtection.view(startProtectionClock);
@@ -100,10 +101,13 @@ static void fullPipePrepareRejectionColdCase(){
     !g_virtualStartProtection.view(startProtectionClock).locked&&fullPipeSpawnCount==beforeSpawns+1,
   "the OFF observation retires without a hidden restart");
  const auto next=targetDocument("elite",off["input"]["revision"].get<int>()+1);
+ require(g_inputHostFaultHoldsStart.load()&&!g_realStickTest.virtualTargetEnabled,"the fault stays held through OFF until a new intent");
  require(writeTarget(off,next).value("ok",false),"second ON uses the real settings consumer, not forced rearm");
- const bool faultHeldBeforeOn=g_inputHostFaultHoldsStart.load();
- inputCaptureRefreshRealStickSettings(true);fixturePrepareOriginalOnEdge();observeSource(1,"elite");
- require(faultHeldBeforeOn&&!g_inputHostFaultHoldsStart.load(),"the original gamepad callback ON-edge admits the new intent but not the retired one");
+ require(!g_inputHostFaultHoldsStart.load()&&g_realStickTest.virtualTargetEnabled,"settings commit rearms before a gamepad callback");
+ fixturePrepareRefreshTarget(true);
+ require(!g_inputHostFaultHoldsStart.load(),"repeated settings refresh preserves the accepted ON");
+ fullPipeConfirmInactiveDesktopMouse();
+ observeSource(1,"elite");
  const auto nextTicket=g_virtualStartProtection.view(startProtectionClock).requestId;
  require(nextTicket!=initial.requestId&&nextTicket!=offTicket&&inputHostStart()&&fullPipeSpawnCount==beforeSpawns+2&&
     g_inputHostRunId!=oldRun&&g_inputHostEpoch!=oldEpoch,

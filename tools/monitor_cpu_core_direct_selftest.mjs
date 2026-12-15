@@ -1,15 +1,34 @@
 // Actual Windows sampler and delta helper, deterministic API inputs and allocation
 // counts. No live sensors, game/application control or CPU percentage/timing test.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),out=path.resolve(process.env.YMCC_CPU_CORE_DIRECT_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/cpu-core-direct-output-20261017').replaceAll('\\','/');fs.mkdirSync(out,{recursive:true});
-const cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i,a);return s.slice(i,j)};
-const baselineSource=fs.existsSync(out+'/before/native/main.cpp')?out+'/before/native/main.cpp':root+'/tools/fixtures/monitor_cpu_core_direct_before_20261017.inc';
-const baselineHeader=fs.existsSync(out+'/before/native/monitor_cpu_deltas.h')?out+'/before/native/monitor_cpu_deltas.h':root+'/tools/fixtures/monitor_cpu_core_direct_deltas_before_20261017.h';
-const source=fs.readFileSync('native/main.cpp','utf8'),before=fs.readFileSync(baselineSource,'utf8'),header=fs.readFileSync('native/monitor_cpu_deltas.h');
-const sampler=s=>cut(s,'static double nativeCpuUsagePct(','static bool nativeBatteryStatus('),lane=s=>cut(s,'        json coreUsage = json::array(); bool cpuUsageValid = false;','        const auto fpsLimit =');
-const beforeSampler=sampler(before),afterSampler=sampler(source),beforeLane=lane(before),afterLane=lane(source);
-assert.equal(afterLane,beforeLane,'Windows collection remains in the existing top-demand lane');
-const code=String.raw`
+import { resolveHwinfoInput, withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+import { calibrationFixtureChildEnvironment, calibrationToolchainPreamble } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+const root = process.cwd().replaceAll('\\','/');
+const explicit = process.env.YMCC_CPU_CORE_DIRECT_OUT;
+const receiptName = 'COUNTER-SOURCE-RESULT.json';
+function runFixture(receiptDir) {
+ const baselineRoot = explicit || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/cpu-core-direct-output-20261017';
+ const baselineInput = (relative, fallback) => {
+  const historical = path.resolve(baselineRoot, 'before/native', relative);
+  return resolveHwinfoInput(fs.existsSync(historical) ? historical : path.resolve(fallback)).replaceAll('\\','/');
+ };
+ const cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i,a);return s.slice(i,j)};
+ const baselineSource = baselineInput('main.cpp', 'tools/fixtures/monitor_cpu_core_direct_before_20261017.inc');
+ const baselineHeader = baselineInput('monitor_cpu_deltas.h', 'tools/fixtures/monitor_cpu_core_direct_deltas_before_20261017.h');
+ const source=fs.readFileSync('native/main.cpp','utf8'),before=fs.readFileSync(baselineSource,'utf8'),header=fs.readFileSync('native/monitor_cpu_deltas.h');
+ const sampler=s=>cut(s,'static double nativeCpuUsagePct(','static bool nativeBatteryStatus(');
+ const lane=(s,begin)=>cut(s,begin,'        const double cpuUsage = top ? nativeCpuUsagePct(&coreUsage, &cpuUsageValid) : 0.0;')+'        const double cpuUsage = top ? nativeCpuUsagePct(&coreUsage, &cpuUsageValid) : 0.0;';
+ const beforeSampler=sampler(before),afterSampler=sampler(source),beforeLane=lane(before,'        json coreUsage = json::array(); bool cpuUsageValid = false;'),afterLane=lane(source,'        json coreUsage; bool cpuUsageValid = false;');
+ assert.equal(afterLane.replace('json coreUsage;', 'json coreUsage = json::array();').replaceAll('\r\n','\n'),beforeLane.replaceAll('\r\n','\n'),'Windows collection remains in the existing top-demand lane');
+ const publicationAfter = (text, lane) => {
+  const offset = text.indexOf(lane);
+  assert(offset >= 0 && offset === text.lastIndexOf(lane), 'Expected one CPU worker lane');
+  const line = text.slice(offset + lane.length).trimStart().split(/\r?\n/, 1)[0];
+  assert(line.includes('ymcc::media::downloads::publishCpu('), 'Missing CPU worker publication');
+  return line;
+ };
+ const publication = publicationAfter(source, afterLane);
+ const code=String.raw`
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
@@ -28,6 +47,8 @@ const code=String.raw`
 #include <vector>
 #include "__ROOT__/deps/json/json.hpp"
 using json=nlohmann::json;
+#include "__ROOT__/native/shared_game_media_download_resources.h"
+struct DemandSample { double total; bool valid; json cores; };
 static bool tracking=false;static std::size_t allocations=0,allocationBytes=0;
 void* operator new(std::size_t n){if(tracking){++allocations;allocationBytes+=n;}auto p=std::malloc(n?n:1);if(!p)throw std::bad_alloc();return p;}
 void* operator new[](std::size_t n){return ::operator new(n);}
@@ -53,12 +74,14 @@ static ULONGLONG WINAPI fakeGetTickCount64(){++clockCalls;return tick;}
 namespace baseline{
 #include "__BASELINE_HEADER__"
 __BEFORE__
-static json demand(bool top){__BEFORE_LANE__return {{"total",cpuUsage},{"valid",cpuUsageValid},{"cores",coreUsage}};}
+static DemandSample demand(bool top){__BEFORE_LANE__return {cpuUsage,cpuUsageValid,std::move(coreUsage)};}
 }
 namespace candidate{
 #include "__ROOT__/native/monitor_cpu_deltas.h"
 __AFTER__
-static json demand(bool top){__AFTER_LANE__return {{"total",cpuUsage},{"valid",cpuUsageValid},{"cores",coreUsage}};}
+static DemandSample demand(bool top){__AFTER_LANE__
+__AFTER_PUBLICATION__
+return {cpuUsage,cpuUsageValid,std::move(coreUsage)};}
 }
 #undef GetProcAddress
 #define GetProcAddress fakeMissingProc
@@ -105,7 +128,32 @@ int main(int argc,char**argv){
   systemOK=true;aggregate={100,100,100};tick+=1000;compare("first aggregate fallback is unknown");aggregate={150,200,100};tick+=1000;p=compare("fresh aggregate fallback");check(p["total"]==50&&p["valid"]==true&&p["cores"].empty(),"fallback aggregate value and empty core list preserved");
   aggregate.kernel+=100;tick+=1000;compare("null core destination",false);aggregate.kernel+=100;tick+=1000;compare("null validity destination",true,false);
   tick+=1000;compare("missing NtQuery entrypoint",true,true,true);aggregate.kernel+=100;tick+=1000;compare("missing NtQuery steady aggregate",true,true,true);
-  const auto n0=ntCalls,s0=systemCalls,c0=clockCalls;const auto a=baseline::demand(false),b=candidate::demand(false);check(a==b&&ntCalls==n0&&systemCalls==s0&&clockCalls==c0,"FPS-only demand performs zero CPU sampling APIs");
+  namespace downloads = ::ymcc::media::downloads;
+  downloads::publishCpu(37, true, 123);
+  const auto n0=ntCalls,s0=systemCalls,c0=clockCalls;
+  allocations=0;tracking=true;
+  const auto a=baseline::demand(false);
+  tracking=false;
+  const auto beforeFpsAllocations=allocations;
+  allocations=0;tracking=true;
+  const auto b=candidate::demand(false);
+  tracking=false;
+  const auto afterFpsAllocations=allocations;
+  check(a.total==b.total&&!a.valid&&!b.valid&&a.cores.empty()&&b.cores.is_null(),
+        "FPS-only demand skips core storage initialization");
+  check(beforeFpsAllocations>0&&afterFpsAllocations==0,"FPS-only demand eliminates the empty array allocation");
+  check(ntCalls==n0&&systemCalls==s0&&clockCalls==c0,"FPS-only demand performs no CPU sampling or publication clock read");
+  check(downloads::sharedCpuValue.load()==37&&downloads::sharedCpuAt.load()==123,
+        "FPS-only demand leaves the previous download CPU sample untouched");
+  ntOK=true;reportedBytes=-1;ntRows.assign(2,{100000,100000,100000});
+  tick+=1000;
+  const auto warmup=candidate::demand(true);
+  check(!warmup.valid&&downloads::sharedCpuAt.load()==123,"invalid top sample does not refresh the previous CPU publication");
+  for(auto& row:ntRows){row.idle+=10;row.kernel+=100;row.user+=20;}
+  tick+=1000;
+  const auto validTop=candidate::demand(true);
+  check(validTop.valid&&validTop.cores.size()==2&&downloads::sharedCpuValue.load()==validTop.total&&downloads::sharedCpuAt.load()==tick,
+        "valid top sample publishes the measured total with its current tick");
   baseline::ymcc::cpusample::Deltas old;candidate::ymcc::cpusample::Deltas current,indexed,aggregateOnly,emitted;std::mt19937_64 rng(20261016);std::uint64_t stamp=0;unsigned pureCases=0;std::size_t readerCalls=0;
   for(unsigned step=0;step<2000;++step){
    const std::size_t counts[]={0,1,2,16,32,64,128,129};const auto count=counts[(step/8)%8];
@@ -126,12 +174,54 @@ int main(int argc,char**argv){
   auto workload=[&](const char*name,std::size_t count,bool fallback,bool output,bool missing){ntOK=!fallback;systemOK=true;reportedBytes=-1;ntRows.assign(count,{100000,100000,100000});aggregate={100000,100000,100000};for(unsigned i=0;i<3;++i){tick+=1000;compare("allocation workload warmup",output,true,missing);}std::size_t oldAlloc=0,newAlloc=0,oldBytes=0,newBytes=0;unsigned nq=0,sq=0;for(unsigned i=0;i<300;++i){for(auto&v:ntRows){v.idle+=10;v.kernel+=100;v.user+=20;}aggregate.idle+=10;aggregate.kernel+=100;aggregate.user+=20;tick+=1000;const auto x=observe(missing?baselineMissing::nativeCpuUsagePct:baseline::nativeCpuUsagePct,output),y=observe(missing?candidateMissing::nativeCpuUsagePct:candidate::nativeCpuUsagePct,output);check(x.packet.dump()==y.packet.dump(),"every workload packet and OS call count remains identical");oldAlloc+=x.allocs;newAlloc+=y.allocs;oldBytes+=x.bytes;newBytes+=y.bytes;nq+=y.packet["ntCalls"].get<unsigned>();sq+=y.packet["systemCalls"].get<unsigned>();++comparedPackets;}check((!fallback&&output&&!missing)?newAlloc+300==oldAlloc:newAlloc==oldAlloc,"direct core output removes exactly one allocation per sample; other lanes remain unchanged");check((!fallback&&output&&!missing)?newBytes+300*count*sizeof(std::optional<double>)==oldBytes:newBytes==oldBytes,"temporary core vector bytes are eliminated without shifting cost to other lanes");work.push_back({{"name",name},{"samples",300},{"processorCount",count},{"coreOutput",output},{"beforeAllocations",oldAlloc},{"afterAllocations",newAlloc},{"beforeAllocationBytes",oldBytes},{"afterAllocationBytes",newBytes},{"queryCalls",nq},{"fallbackCalls",sq}});};
   for(std::size_t n:{1,16,32,64,128})workload("native-with-core-output",n,false,true,false);
   workload("native-aggregate-only",32,false,false,false);workload("fallback-with-core-destination",1,true,true,false);workload("fallback-without-core-destination",1,true,false,false);workload("unavailable-entrypoint-fallback",1,true,true,true);
-  json result={{"ok",true},{"checks",checks},{"nativePacketComparisons",comparedPackets},{"pureCounterComparisons",pureCases},{"indexedReaderCalls",readerCalls},{"cases",cases},{"workloads",work},{"cpuPercentageOrTimingMeasured",false},{"liveHardwareRead",false}};std::ofstream(argv[1])<<result.dump(2);std::cout<<"CPU core direct output equivalence PASS "<<checks<<" checks\n";
+  json result={{"ok",true},{"checks",checks},{"nativePacketComparisons",comparedPackets},{"pureCounterComparisons",pureCases},{"indexedReaderCalls",readerCalls},{"cases",cases},{"workloads",work},{"fpsDemandAllocations",{{"before",beforeFpsAllocations},{"after",afterFpsAllocations}}},{"cpuPercentageOrTimingMeasured",false},{"liveHardwareRead",false}};std::ofstream(argv[1])<<result.dump(2);std::cout<<"CPU core direct output equivalence PASS "<<checks<<" checks\n";
  }catch(const std::exception&e){tracking=false;std::cerr<<e.what()<<"\n";return 1;}
 }
-`.replaceAll('__ROOT__',root).replaceAll('__OUT__',out).replace('__BASELINE_HEADER__',baselineHeader).replaceAll('__BEFORE__',beforeSampler).replaceAll('__AFTER__',afterSampler).replace('__BEFORE_LANE__',beforeLane).replace('__AFTER_LANE__',afterLane);
-fs.writeFileSync(out+'/cpu-counter-source.cpp',code);const bat=out+'/compile-counter-source.bat';fs.writeFileSync(bat,`@echo off\r\ncall "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\ncl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 "${out}/cpu-counter-source.cpp" /Fo"${out}/cpu-counter-source.obj" /Fe"${out}/cpu-counter-source.exe"\r\nexit /b %ERRORLEVEL%\r\n`.replaceAll('\\r\\n','\r\n'));
-const build=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c','""'+bat+'""'],{windowsVerbatimArguments:true,windowsHide:true,encoding:'utf8',timeout:45000,maxBuffer:4e6});fs.writeFileSync(out+'/COMPILE.log',(build.stdout||'')+(build.stderr||''));assert.equal(build.status,0,build.stdout+build.stderr);
-const run=spawnSync(out+'/cpu-counter-source.exe',[out+'/COUNTER-SOURCE-RESULT.json'],{windowsHide:true,encoding:'utf8',timeout:20000});fs.writeFileSync(out+'/RUN.log',(run.stdout||'')+(run.stderr||''));assert.equal(run.status,0,run.stdout+run.stderr);
-const sha=b=>crypto.createHash('sha256').update(b).digest('hex');assert.equal(sampler(fs.readFileSync('native/main.cpp','utf8')),afterSampler);assert.equal(sha(fs.readFileSync('native/monitor_cpu_deltas.h')),sha(header));
-const result=JSON.parse(fs.readFileSync(out+'/COUNTER-SOURCE-RESULT.json','utf8'));result.sourcePins={beforeSampler:sha(beforeSampler),afterSampler:sha(afterSampler),beforeHeader:sha(fs.readFileSync(baselineHeader)),afterHeader:sha(header),demandLane:sha(afterLane)};result.actualProductionSamplerAndHelper=true;result.baselineFiles={source:baselineSource,header:baselineHeader};fs.writeFileSync(out+'/COUNTER-SOURCE-RESULT.json',JSON.stringify(result,null,2));console.log(JSON.stringify({ok:result.ok,checks:result.checks,nativePacketComparisons:result.nativePacketComparisons,pureCounterComparisons:result.pureCounterComparisons,workloads:result.workloads},null,2));
+`.replaceAll('__ROOT__',root).replace('__BASELINE_HEADER__',baselineHeader)
+ .replaceAll('__BEFORE__',beforeSampler).replaceAll('__AFTER__',afterSampler)
+ .replace('__BEFORE_LANE__',beforeLane).replace('__AFTER_LANE__',afterLane)
+ .replace('__AFTER_PUBLICATION__',publication.replace('ymcc::media::','::ymcc::media::'));
+return withHwinfoFixtureOutput(undefined, 'cpu-core-direct', (out, inherited) => {
+ const env = calibrationFixtureChildEnvironment(out, inherited);
+ for (const key of Object.keys(env)) {
+  if (/^(CL|_CL_|LINK|_LINK_|NODE_OPTIONS|NODE_V8_COVERAGE|NODE_COMPILE_CACHE|VSCMD_DEBUG)$/i.test(key)) delete env[key];
+ }
+ const options = {cwd:out, env, windowsHide:true, encoding:'utf8', timeout:45000, maxBuffer:4e6};
+ fs.writeFileSync(path.join(out,'cpu-counter-source.cpp'),code,{flag:'wx'});
+ const vcvars = 'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
+ const command = calibrationToolchainPreamble(vcvars, {boundInheritedPath:true}) +
+  'cl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 cpu-counter-source.cpp /Focpu-counter-source.obj /Fecpu-counter-source.exe\r\nexit /b %errorlevel%\r\n';
+ fs.writeFileSync(path.join(out,'compile.cmd'),command,{flag:'wx'});
+ const run = (file,args) => {
+  const result = spawnSync(file,args,options);
+  if (result.error) throw result.error;
+  assert.equal(result.status,0,(result.stdout ?? '')+(result.stderr ?? ''));
+ };
+ run('cmd.exe',['/d','/c','compile.cmd']);
+ const scratchReceipt = path.join(out,receiptName);
+ run(path.join(out,'cpu-counter-source.exe'),[scratchReceipt]);
+ const sha = value => crypto.createHash('sha256').update(value).digest('hex');
+ const latest = fs.readFileSync('native/main.cpp','utf8');
+ assert.equal(sampler(latest),afterSampler);
+ assert.equal(publicationAfter(latest,afterLane),publication);
+ assert.equal(sha(fs.readFileSync('native/monitor_cpu_deltas.h')),sha(header));
+ const result = JSON.parse(fs.readFileSync(scratchReceipt,'utf8'));
+ assert.equal(result.ok,true);
+ result.sourcePins = {beforeSampler:sha(beforeSampler),afterSampler:sha(afterSampler),
+  beforeHeader:sha(fs.readFileSync(baselineHeader)),afterHeader:sha(header),demandLane:sha(afterLane),publication:sha(publication)};
+ result.actualProductionSamplerAndHelper = true;
+ result.baselineFiles = {source:baselineSource,header:baselineHeader};
+ if (receiptDir) fs.writeFileSync(path.join(receiptDir,receiptName),JSON.stringify(result,null,2),{flag:'wx'});
+ const {ok,checks,nativePacketComparisons,pureCounterComparisons,workloads,fpsDemandAllocations} = result;
+ console.log(JSON.stringify({ok,checks,nativePacketComparisons,pureCounterComparisons,workloads,fpsDemandAllocations},null,2));
+});
+}
+
+if (explicit) {
+ withHwinfoFixtureOutput(explicit, 'cpu-core-direct-receipt', out => {
+  assert(!fs.existsSync(path.join(out,receiptName)), 'Refusing to overwrite an existing CPU fixture receipt');
+  runFixture(out);
+ });
+} else {
+ runFixture(null);
+}

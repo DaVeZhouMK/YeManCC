@@ -2,14 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import {motionContractScratch as fixture} from './test-fixtures.mjs';
 import {spawn} from 'node:child_process';
 import {runMatrixChild,runMatrixChecker} from '../../../hc_motion_matrix_binding_selftest.mjs';
 import {finalizeMatrixSupplement} from './matrix-runner.mjs';
 import {validateMatrixReport,verifyMatrixChildReceipt} from './matrix-evidence.mjs';
 import {REPO_ROOT,motionConsumerInputs} from './inputs.mjs';
-const base=fs.realpathSync(os.tmpdir()),prefix='ymcc-matrix-failure-contract-';
-function fixture(t){const root=fs.mkdtempSync(path.join(base,prefix));t.after(()=>{const resolved=fs.realpathSync(root);assert(path.relative(fs.realpathSync(base),resolved).startsWith(prefix));fs.rmSync(resolved,{recursive:true,force:true});});return root;}
 test('actual owned child timeout leaves its actual terminal PID/signal/streams and is never a positive report',async t=>{
  const root=fixture(t),result=await runMatrixChild({out:root,label:'Timeout',exe:process.execPath,argv:['-e','process.stdout.write("started");setInterval(()=>{},1000)'],timeoutMs:120});
  assert.equal(result.timedOut,true);assert.notEqual(result.status,0);assert(result.pid>0);const recorded=JSON.parse(fs.readFileSync(result.processFile));assert.equal(recorded.state,'TERMINAL');assert.equal(recorded.pid,result.pid);assert.equal(recorded.timedOut,true);assert.equal(recorded.timeoutMs,120);assert(fs.existsSync(root+'/Timeout.stdout.log'));assert.equal(validateMatrixReport({status:'RUNNING'},{}).status,'FAIL');

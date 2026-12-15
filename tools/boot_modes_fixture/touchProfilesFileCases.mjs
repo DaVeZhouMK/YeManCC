@@ -88,6 +88,33 @@ export async function runTouchProfilesFileCases(native,out,assertions,selection=
   await one('invalid final persona leaves every earlier persona and actual main file untouched',mode,({args})=>{args.profiles.steamdeck.transparency=-1;},rejected);
   await one('conflicting expected field rejects the entire bank',mode,({value})=>{value.screenTouchpads.profiles.elite.transparency=77;},context=>{rejected(context);assert.equal(context.receipt.result.reason,'profile-settings-conflict');});
   await one('unrelated profile edit survives a batch built from an older baseline',mode,({value})=>{value.screenTouchpads.profiles.disabled.scale=175;},context=>{committed(context);assert.equal(context.saved.screenTouchpads.profiles.disabled.scale,175);});
+  for(const [where,broken] of [['touch',null],['profiles',{profiles:null}],['persona',{profiles:{elite:null}}]]){
+   await one('ordinary touch save rejects a malformed '+where+' branch',mode,({value,args})=>{
+    delete args.origin;delete args.bootContext;
+    value.extensions.bootModes.global.touch=broken;
+   },rejected);
+  }
+  await one('first ordinary touch edit keeps a missing global profile partial after reopen',mode,({value,args})=>{
+   delete args.origin;delete args.bootContext;
+   args.profiles={elite:{transparency:61}};
+   const doc=value.extensions.bootModes;
+   delete doc.global.touch;
+   doc.unresolvedGlobal=['monitor'];
+   Object.assign(value.screenTouchpads.profiles.elite,{summonPosition:'off',summonEnabled:false,summonPlacementVersion:1});
+  },context=>{
+   committed(context);
+   const {saved,value,args}=context,doc=saved.extensions.bootModes;
+   assert.equal(doc.revision,value.extensions.bootModes.revision+1);
+   assert.deepEqual(doc.unresolvedGlobal,['monitor','touch']);
+   assert.deepEqual(doc.global.touch,{profiles:args.profiles});
+   assert.deepEqual(doc.scenes,value.extensions.bootModes.scenes);
+   assert.equal(saved.screenTouchpads.profiles.elite.summonPosition,'off');
+   const reference={...seed,touch:{profiles:saved.screenTouchpads.profiles}};
+   const reopened=runtime.boot.readStoredBootMode(saved,reference);
+   assert.deepEqual(reopened.global.touch,doc.global.touch);
+   const preview=model.previewBootMode(reopened,mode,reference).touch.profiles.elite;
+   assert.equal(preview.transparency,61);assert.equal(preview.summonPosition,'off');assert.equal(preview.summonEnabled,false);
+  });
  }
  for(const field of ['boot','mode','revision'])await one('changed boot context '+field+' refuses every profile', 'global',({args})=>{args.bootContext[field]=field==='revision'?8:'wrong';},context=>{rejected(context);assert.equal(context.receipt.result.reason,'boot-mode-context-changed');});
  for(const field of ['origin','bootContext'])await one('incomplete runtime origin '+field+' cannot bypass its ownership check','steam',({args})=>{delete args[field];},context=>{rejected(context);assert.equal(context.receipt.result.reason,'invalid-profile-batch');});

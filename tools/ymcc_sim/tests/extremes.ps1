@@ -20,17 +20,18 @@ $D = Get-SimDefaults
 $testPowerShell = Join-Path $PSHOME 'pwsh.exe'
 if(-not (Test-Path -LiteralPath $testPowerShell -PathType Leaf)){throw 'This test suite requires the current PowerShell 7 runtime'}
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'extremes' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = New-SimSuiteOutputDirectory $OutDir
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $script:Cases = New-Object System.Collections.ArrayList
 function Add-Case([string]$id, [string]$name, [bool]$ok, [string]$expected, [string]$actual) {
   $script:Cases.Add([ordered]@{ id = $id; name = $name; pass = [bool]$ok; expected = $expected; actual = $actual }) | Out-Null
   Write-Host ("  [{0}] {1} :: {2} (expected {3} / actual {4})" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $id, $name, $expected, $actual) -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' })
 }
+$script:stubSequence = 0
 function Start-Stub([int]$Port, [string]$State) {
-  $log = Join-Path $OutDir "stub-$State-$stamp.jsonl"
-  if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
-  $p = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', (Join-Path $testsDir 'stub_host.ps1'), '-Port', "$Port", '-State', $State, '-LogPath', $log) -PassThru -WindowStyle Hidden
+  $script:stubSequence++
+  $log = Join-Path $OutDir "stub-$State-$script:stubSequence-$stamp.jsonl"
+  $p = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', ('"{0}"' -f (Join-Path $testsDir 'stub_host.ps1')), '-Port', "$Port", '-State', $State, '-LogPath', ('"{0}"' -f $log)) -PassThru -WindowStyle Hidden
   for ($i = 0; $i -lt 40; $i++) { if (Test-SimPort $Port) { break }; Start-Sleep -Milliseconds 250 }
   return [ordered]@{ proc = $p; log = $log; port = $Port }
 }
@@ -142,7 +143,7 @@ $verdict = if ($failed.Count -eq 0) { 'PASS' } else { 'FAIL' }
 $report.cases = @($script:Cases); $report.failed = $failed.Count; $report.verdict = $verdict
 $report.note = '桩件级极端场景（工具侧断言）；EC/HC 真机"无数据返回"仍需设备（DEVICE_PENDING）'
 $jf = Join-Path $OutDir ("extremes-$stamp.json")
-[IO.File]::WriteAllText($jf, ($report | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $jf ($report | ConvertTo-Json -Depth 8)
 Write-Host ''
 Write-Host ("cases={0} failed={1}" -f @($script:Cases).Count, $failed.Count) -ForegroundColor $(if ($failed.Count) { 'Red' } else { 'Green' })
 Write-Host ("EXTREMES={0}  report={1}" -f $verdict, $jf) -ForegroundColor $(if ($verdict -eq 'PASS') { 'Green' } else { 'Red' })

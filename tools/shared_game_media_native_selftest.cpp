@@ -607,6 +607,24 @@ int main(int argc,char** argv){try{
  atomicWrite(fixtureRoot/L"state"/L"library-scan.json",{{"games",Json::array({{{"primaryExecutable",aliasExe},{"directoryName","confirmed file"}},{{"primaryExecutable","G:\\Games\\A.exe"},{"directoryName","unknown A"}},{{"primaryExecutable","G:\\Games\\B.exe"},{"directoryName","unknown B"}},{{"primaryExecutable","G:\\Games\\Tool.exe"},{"contentType","non-game"}},{{"primaryExecutable","G:\\Games\\Excluded.exe"}}})}});
  atomicWrite(fixtureRoot/L"config"/L"library-config.json",{{"manualBuckets",{{"G:\\Games\\Excluded.exe",{{"bucket","non-game"}}}}}});auto nullableState=read(fixtureRoot/L"state"/L"library-scan.json");nullableState["games"].push_back({{"primaryExecutable","G:/Games/Nullable.exe"},{"directoryName","nullable product"},{"primaryProductName",nullptr},{"contentType",nullptr},{"status",nullptr},{"gameDirectory",nullptr}});atomicWrite(fixtureRoot/L"state"/L"library-scan.json",nullableState);const auto inventory=store.inventory();check(inventory.size()==4,"inventory includes unidentified games while respecting excluded entries");check(inventory[0].value("verified",false)&&inventory[0].value("appId",0)==555,"inventory uses verified identity cache first");check(inventory[1].value("appId",-1)==0&&!inventory[1].value("executable",std::string{}).empty(),"unidentified file remains eligible for file resolver");
  check(inventory.back().value("name",std::string{})=="nullable product","nullable library product metadata falls back to directory name");
+ {
+  const auto overrides=fixtureRoot/L"config"/L"manual-overrides.json";
+  const auto saved=read(overrides);
+  auto changed=saved;
+  changed["items"][normalized(aliasExe)]["steamId"]="555";
+  atomicWrite(overrides,changed);
+  const auto stamp=fs::last_write_time(overrides);
+  const auto size=fs::file_size(overrides);
+  check(store.inventory()==inventory&&store.inventory()==inventory,"identical override bytes retain inventory identity across repeated reads");
+  changed["items"][normalized(aliasExe)]["steamId"]="556";
+  atomicWrite(overrides,changed);
+  fs::last_write_time(overrides,stamp);
+  check(fs::file_size(overrides)==size&&!store.inventory().front().value("verified",true),"same-size same-time override replacement takes effect");
+  {std::ofstream invalid(overrides,std::ios::binary|std::ios::trunc);invalid<<"{";}
+  check(!store.inventory().front().value("verified",true),"malformed replacement cannot reuse the earlier parsed override");
+  atomicWrite(overrides,saved);
+  check(store.inventory()==inventory,"restoring overrides restores inventory identity");
+ }
  // Enumerate all shortcuts in one bounded VDF read. Bad rows do not hide valid EXEs.
  const auto bulkShortcuts=fixtureRoot/L"shortcuts-inventory.vdf";
  const auto writeShortcuts=[&](const Json& rows){std::string data;const auto word=[&](const std::string& value){data+=value;data.push_back(0);};data.push_back(0);word("shortcuts");size_t ordinal=0;for(const auto& row:rows){data.push_back(0);word(std::to_string(ordinal++));data.push_back(2);word("appid");const auto id=row[0].get<uint32_t>();for(int i=0;i<4;i++)data.push_back(static_cast<char>(id>>(8*i)));data.push_back(1);word("appname");word("candidate only");data.push_back(1);word("exe");word(row[1].get<std::string>());data.push_back(8);}data.push_back(8);data.push_back(8);std::ofstream out(bulkShortcuts,std::ios::binary);out.write(data.data(),data.size());};
@@ -666,9 +684,9 @@ int main(int argc,char** argv){try{
  const auto oldPart=jobs/L"0123456789abcdef0123456789abcdef.part",oldFragment=jobs/L"1123456789abcdef0123456789abcdef.part.segment",recentPart=jobs/L"2123456789abcdef0123456789abcdef.part",foreignPart=jobs/L"user-video.part";
  for(const auto& file:{oldPart,oldFragment,recentPart,foreignPart}){std::ofstream(file)<<"fixture";}
  for(const auto& file:{oldPart,oldFragment,foreignPart})fs::last_write_time(file,fs::file_time_type::clock::now()-std::chrono::hours(25));
- const auto tempRemoved=capacity::collectTemporary(fixtureRoot,[]{return true;});check(tempRemoved==2&&!fs::exists(oldPart)&&!fs::exists(oldFragment),"abandoned own download fragments are reclaimed after a day");
+ const auto tempRemoved=capacity::collectTemporary(fixtureRoot,[]{return true;});check(tempRemoved.complete&&tempRemoved.removed==2&&!fs::exists(oldPart)&&!fs::exists(oldFragment),"abandoned own download fragments are reclaimed after a day");
  check(fs::exists(recentPart)&&fs::exists(foreignPart),"active download and foreign file are preserved");
- check(capacity::collectTemporary(fixtureRoot,[]{return true;})==0,"temporary cleanup is idempotent");
+ const auto repeated=capacity::collectTemporary(fixtureRoot,[]{return true;});check(repeated.complete&&repeated.removed==0,"temporary cleanup is idempotent");
 
  const auto identityArgs=identityWorkerArguments("G:\\Fixture Game\\game.exe",fs::absolute(fixtureRoot/L"identity worker output"));
  check(identityArgs.size()==3&&identityArgs[0]=="G:\\Fixture Game\\game.exe"&&identityArgs[1]=="--steam-identity-only"&&identityArgs[2]==utf8(fs::absolute(fixtureRoot/L"identity worker output").wstring()),"identity worker uses positional output exactly as its real CLI parser expects");

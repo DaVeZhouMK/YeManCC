@@ -454,7 +454,7 @@ internal static partial class Program
     private sealed class MessageCodec
     {
         private readonly byte[] _readBuffer = new byte[MaxMessageBytes];
-        private readonly MemoryStream _readBody = new MemoryStream(MaxMessageBytes);
+        private MemoryStream? _readBody;
         private byte[] _writeBuffer = new byte[4096];
 
         public async Task<string?> ReadAsync(PipeStream pipe, CancellationToken cancellationToken)
@@ -464,26 +464,36 @@ internal static partial class Program
         }
 
         // The caller must finish synchronous parsing before the next read.
-        // Borrow only the existing body buffer; retain message fragments and limits.
+        // A single read owns the whole buffer until the next call. Only fragments need staging.
         public async Task<ReadOnlyMemory<byte>?> ReadUtf8Async(PipeStream pipe, CancellationToken cancellationToken)
         {
-            _readBody.SetLength(0);
+            var count = await pipe.ReadAsync(_readBuffer, cancellationToken).ConfigureAwait(false);
+            if (count == 0) return null;
+            if (pipe.IsMessageComplete) return _readBuffer.AsMemory(0, count);
+
+            var body = _readBody ??= new MemoryStream(MaxMessageBytes);
+            body.SetLength(0);
+            body.Write(_readBuffer, 0, count);
             do
             {
-                var count = await pipe.ReadAsync(_readBuffer, cancellationToken).ConfigureAwait(false);
+                count = await pipe.ReadAsync(_readBuffer, cancellationToken).ConfigureAwait(false);
                 if (count == 0) return null;
-                _readBody.Write(_readBuffer, 0, count);
-                if (_readBody.Length > MaxMessageBytes) throw new InvalidDataException("message-too-large");
+                if (count > MaxMessageBytes - body.Length) throw new InvalidDataException("message-too-large");
+                body.Write(_readBuffer, 0, count);
             } while (!pipe.IsMessageComplete);
-            return _readBody.GetBuffer().AsMemory(0, checked((int)_readBody.Length));
+            return body.GetBuffer().AsMemory(0, checked((int)body.Length));
         }
 
         public async Task WriteAsync(PipeStream pipe, string message, CancellationToken cancellationToken)
         {
-            var required = Encoding.UTF8.GetByteCount(message);
-            if (required > MaxMessageBytes) throw new InvalidDataException("response-too-large");
-            if (_writeBuffer.Length < required) _writeBuffer = new byte[required];
-            Encoding.UTF8.GetBytes(message, 0, message.Length, _writeBuffer, 0);
+            ArgumentNullException.ThrowIfNull(message);
+            if (!Encoding.UTF8.TryGetBytes(message, _writeBuffer, out var required))
+            {
+                required = Encoding.UTF8.GetByteCount(message);
+                if (required > MaxMessageBytes) throw new InvalidDataException("response-too-large");
+                _writeBuffer = new byte[required];
+                Encoding.UTF8.GetBytes(message, 0, message.Length, _writeBuffer, 0);
+            }
             // NamedPipe message mode preserves this write as one message. The
             // native Coordinator reads the response immediately; an explicit
             // FlushAsync adds a second synchronous wait to every HC-style tick
@@ -688,6 +698,22 @@ internal static partial class Program
         var frameHash = CanonicalFrameHash(0, 0, 0, 0, 0, 0, 0);
         // F3-B：keepAliveBeforePrepare 定义已删除（KEEPALIVE 全线移除）。
         var frameBeforePrepare = $$"""{"protocolVersion":1,"command":"SUBMIT_FRAME","requestId":"r2","sequence":2,"runId":"run-1","epoch":1,"powerGeneration":1,"targetId":"target-1","ownerIdentity":"coordinator","persona":"dualsense-edge","profileIdentity":"dualsense-edge","startupNonce":"{{nonce}}","configRevision":1,"configHash":"{{hash}}","buttons":0,"lx":0,"ly":0,"rx":0,"ry":0,"lt":0,"rt":0,"sampleSequence":1,"monotonicTick":1,"normalizedInputHash":"{{frameHash}}","motionPairProofId":"pair-unproven-safe-zero"}""";
+        // Check both the direct-name path and the decoded-key fallback.
+        foreach (var key in HidHideFields.Concat(FrameFields).Append("unrecognized"))
+        {
+            using var doc = JsonDocument.Parse("{\"" + key + "\":0}");
+            bool needsCheck = false;
+            if (ReuseEnvelopeFieldName(doc.RootElement.EnumerateObject().First(), ref needsCheck) != key ||
+                (!needsCheck && !FrameFields.Contains(key))) return false;
+        }
+        foreach (var key in new[] { "on", "path", "cloak", "unknown", "\\u006fn" })
+        {
+            var badFrame = frameBeforePrepare[..^1] + ",\"" + key + "\":null}";
+            if (TryParseEnvelope(badFrame, out _, out var rejection) || rejection != "unknown-field") return false;
+            if (TryParseEnvelope(badFrame[..^1] + ",\"command\":0}", out _, out rejection) ||
+                rejection != "duplicate-field:command") return false;
+        }
+        if (!TryParseEnvelope(frameBeforePrepare.Replace("\"lx\":", "\"\\u006cx\":"), out _, out _)) return false;
         var unknownField = hello[..^1] + ",\"unknown\":1}";
         var nonceMismatch = hello.Replace(nonce, nonce + "-mismatch", StringComparison.Ordinal);
         var negativeZero = frameBeforePrepare.Replace("\"lx\":0", "\"lx\":-0", StringComparison.Ordinal);
@@ -932,6 +958,17 @@ internal static partial class Program
             (e1[9] & 0x40) == 0 || (e1[9] & 0x80) != 0 ||
             (e2[9] & 0x80) == 0 || (e2[9] & 0x40) != 0 ||
             (e3[9] & 0xC0) != 0xC0) return false;
+        for (int bits = 0; bits < 16; ++bits)
+        {
+            var state = edgeEnv with { BackButtons = bits };
+            var report = BuildDualSenseDataOnlyReport(dsEdgeProfile, state, 5, MapDsEdgePaddles(bits));
+            var expected = (byte[])e0.Clone();
+            if ((bits & 1) != 0) expected[9] |= 0x40;
+            if ((bits & 2) != 0) expected[9] |= 0x80;
+            if ((bits & 4) != 0) expected[9] |= 0x10;
+            if ((bits & 8) != 0) expected[9] |= 0x20;
+            if (!expected.AsSpan().SequenceEqual(report)) return false;
+        }
         return true;
     }
 
@@ -3311,13 +3348,14 @@ internal static partial class Program
             catch { }
         }
 
-        private void EnsureSonyRawReportOwnership(HMController controller)
+        private void EnsureSonyRawReportOwnership(HMController controller, bool live)
         {
             // Called under the existing lifecycle gate. A new controller needs a new
             // stop proof; a failed stop must never reach either live or neutral submit.
             if (!ReferenceEquals(_controller, controller))
                 throw new InvalidOperationException("sony-idle-handoff:controller-changed");
             if (ReferenceEquals(_sonyRawReportOwner, controller)) return;
+            if (live) RequireFramePowerBeforeEffect();
             if (!HostControllerIdleCtsRelease.TryStopInputClock(controller, out var detail))
                 throw new InvalidOperationException("sony-idle-handoff:" + detail);
             _sonyRawReportOwner = controller;
@@ -3326,7 +3364,8 @@ internal static partial class Program
         private void SubmitSonyReportChain1410(HMController controller, CommandEnvelope? cause, byte[] report,
             long encoderIndex, string reason, CommandEnvelope? canonical = null)
         {
-            EnsureSonyRawReportOwnership(controller);
+            var live = canonical is null && cause?.Command == "SUBMIT_FRAME";
+            EnsureSonyRawReportOwnership(controller, live);
             var attempt = BeginVirtualSignalEvidenceSafely(controller, cause, canonical ?? cause, reason, encoderIndex, report, null);
             MsiPersonaReportChain20261012? tracker = null; MsiReportChainFrame20261012? frame = null;
             try { PrepareReportChainInvocation1410(cause, encoderIndex, reason, out tracker, out frame); }
@@ -3339,7 +3378,6 @@ internal static partial class Program
             {
                 try
                 {
-                    var live=canonical is null&&cause?.Command=="SUBMIT_FRAME";
                     if (tracker is not null && frame is not null) Tracked(tracker, frame, controller, report, this, live);
                     else {if(live)RequireFramePowerBeforeEffect();controller.SubmitRawReport(report);}
                 }
@@ -4093,8 +4131,8 @@ internal static partial class Program
 
     // Reuse known ASCII names without decoding a new string on each frame.
     // Escaped, unknown and future names retain JsonProperty.Name semantics;
-    // this is not an allowlist and does not change duplicate/error ordering.
-    private static string ReuseEnvelopeFieldName(JsonProperty property)
+    // only exact frame field matches can skip the second whitelist pass.
+    private static string ReuseEnvelopeFieldName(JsonProperty property, ref bool needsFieldCheck)
     {
         var name = System.Runtime.InteropServices.JsonMarshal.GetRawUtf8PropertyName(property);
         switch (name.Length)
@@ -4103,7 +4141,7 @@ internal static partial class Program
                 if (name.SequenceEqual("lt"u8)) return "lt";
                 if (name.SequenceEqual("lx"u8)) return "lx";
                 if (name.SequenceEqual("ly"u8)) return "ly";
-                if (name.SequenceEqual("on"u8)) return "on";
+                if (name.SequenceEqual("on"u8)) { needsFieldCheck = true; return "on"; }
                 if (name.SequenceEqual("rt"u8)) return "rt";
                 if (name.SequenceEqual("rx"u8)) return "rx";
                 if (name.SequenceEqual("ry"u8)) return "ry";
@@ -4113,10 +4151,10 @@ internal static partial class Program
                 if (name.SequenceEqual("raw"u8)) return "raw";
                 break;
             case 4:
-                if (name.SequenceEqual("path"u8)) return "path";
+                if (name.SequenceEqual("path"u8)) { needsFieldCheck = true; return "path"; }
                 break;
             case 5:
-                if (name.SequenceEqual("cloak"u8)) return "cloak";
+                if (name.SequenceEqual("cloak"u8)) { needsFieldCheck = true; return "cloak"; }
                 if (name.SequenceEqual("epoch"u8)) return "epoch";
                 if (name.SequenceEqual("ltRaw"u8)) return "ltRaw";
                 if (name.SequenceEqual("rtRaw"u8)) return "rtRaw";
@@ -4166,11 +4204,11 @@ internal static partial class Program
                 if (name.SequenceEqual("normalizedInputHash"u8)) return "normalizedInputHash";
                 break;
             case 20:
-                if (name.SequenceEqual("msiReportChainSource"u8)) return "msiReportChainSource";
+                if (name.SequenceEqual("msiReportChainSource"u8)) { needsFieldCheck = true; return "msiReportChainSource"; }
                 break;
             case 24:
-                if (name.SequenceEqual("msiReportChainDiagnostic"u8)) return "msiReportChainDiagnostic";
-                if (name.SequenceEqual("msiSteamDeckReleaseFence"u8)) return "msiSteamDeckReleaseFence";
+                if (name.SequenceEqual("msiReportChainDiagnostic"u8)) { needsFieldCheck = true; return "msiReportChainDiagnostic"; }
+                if (name.SequenceEqual("msiSteamDeckReleaseFence"u8)) { needsFieldCheck = true; return "msiSteamDeckReleaseFence"; }
                 if (name.SequenceEqual("physicalDeviceInstanceId"u8)) return "physicalDeviceInstanceId";
                 break;
             case 26:
@@ -4180,6 +4218,7 @@ internal static partial class Program
                 if (name.SequenceEqual("physicalBaseContainerInstanceId"u8)) return "physicalBaseContainerInstanceId";
                 break;
         }
+        needsFieldCheck = true;
         return property.Name;
     }
 
@@ -4214,11 +4253,12 @@ internal static partial class Program
             //   （裁决方实跑确认：提前拒绝会改变反例的判定优先级）。
             var properties = t_fieldCache ??= new Dictionary<string, JsonElement>(StringComparer.Ordinal);
             properties.Clear();
+            var needsFieldCheck = false;
             var prepareMetadataDuplicate1410 = false;
             var sourceMetadataDuplicate1410 = false;
             foreach (var property in root.EnumerateObject())
             {
-                var name = ReuseEnvelopeFieldName(property);
+                var name = ReuseEnvelopeFieldName(property, ref needsFieldCheck);
                 if (!properties.TryAdd(name, property.Value))
                 {
                     if (name == MsiReportChainProtocol1410.PrepareField) { prepareMetadataDuplicate1410 = true; continue; }
@@ -4239,14 +4279,19 @@ internal static partial class Program
                 error = "unknown-command";
                 return false;
             }
-            var allowed = command == "SUBMIT_FRAME" ? FrameFields :
-                (command.StartsWith("HIDHIDE_", StringComparison.Ordinal) ? HidHideFields : BaseFields);
-            var unknownFieldSeen = false;
-            foreach (var key in properties.Keys)
+            // Directly recognized frame names were already matched byte-for-byte.
+            // Escaped keys, extensions and other commands retain the original whitelist.
+            if (needsFieldCheck || command != "SUBMIT_FRAME")
             {
-                if (!allowed.Contains(key) && !MsiReportChainProtocol1410.IsMetadataField(key) && key != MsiSteamDeckReleaseFence1726.PrepareField) { unknownFieldSeen = true; break; }
+                var allowed = command == "SUBMIT_FRAME" ? FrameFields :
+                    (command.StartsWith("HIDHIDE_", StringComparison.Ordinal) ? HidHideFields : BaseFields);
+                var unknownFieldSeen = false;
+                foreach (var key in properties.Keys)
+                {
+                    if (!allowed.Contains(key) && !MsiReportChainProtocol1410.IsMetadataField(key) && key != MsiSteamDeckReleaseFence1726.PrepareField) { unknownFieldSeen = true; break; }
+                }
+                if (unknownFieldSeen) { error = "unknown-field"; return false; }
             }
-            if (unknownFieldSeen) { error = "unknown-field"; return false; }
             if (!TryReadUInt64(properties, "protocolVersion", out var version) || version != ProtocolVersion) { error = "protocol-version"; return false; }
             string requestId, runId, targetId, ownerIdentity, persona, profileIdentity, startupNonce, configHash;
             ulong sequence, epoch, powerGeneration, configRevision;
@@ -4290,7 +4335,7 @@ internal static partial class Program
                 !TryReadString(properties, "profileIdentity", 96, out profileIdentity) ||
                 !TryReadString(properties, "startupNonce", 160, out startupNonce) ||
                 !TryReadUInt64(properties, "configRevision", out configRevision) || configRevision == 0 ||
-                !TryReadString(properties, "configHash", 64, out configHash) || !IsSha256(configHash))
+                !TryReadSha256(properties, "configHash", out configHash))
             {
                 error = "invalid-base-field";
                 return false;
@@ -4302,17 +4347,17 @@ internal static partial class Program
                 return false;
             }
 
-            var parsed = new CommandEnvelope(command, requestId, sequence, runId, epoch, powerGeneration, targetId, ownerIdentity, persona, profileIdentity, startupNonce, configRevision, configHash);
-            if (properties.ContainsKey("sharedPowerBinding"))
+            string? sharedPowerBinding = null;
+            if (properties.TryGetValue("sharedPowerBinding", out var element))
             {
                 // The public header has its own 319..419 ASCII grammar. The
                 // ordinary tuple string helper intentionally keeps its 160 cap.
-                var element = properties["sharedPowerBinding"];
                 var binding = element.ValueKind == JsonValueKind.String ? element.GetString() : null;
                 if (!RemotePowerOfferHeaderV1.TryParse(binding, out _))
                 { error = "invalid-shared-power-binding"; return false; }
-                parsed = parsed with { SharedPowerBinding = binding };
+                sharedPowerBinding = binding;
             }
+            bool releaseFenceEnabled = false;
             if (properties.TryGetValue(MsiSteamDeckReleaseFence1726.PrepareField, out var releaseFence))
             {
                 if (command != "PREPARE_TARGET" || persona != "steamdeck" || profileIdentity != "steam-deck-composite" ||
@@ -4321,7 +4366,7 @@ internal static partial class Program
                     error = "invalid-msi-steamdeck-release-fence";
                     return false;
                 }
-                parsed = parsed with { MsiSteamDeckReleaseFence = releaseFence.GetBoolean() };
+                releaseFenceEnabled = releaseFence.GetBoolean();
             }
             var physicalBaseContainerInstanceId = "";
             var physicalDeviceInstanceId = "";
@@ -4337,27 +4382,35 @@ internal static partial class Program
                 error = "invalid-physical-device-instance-id";
                 return false;
             }
-            // Optional physical/HidHide fields keep their validated values.
-            // With no such values the fresh base record already has these defaults.
-            if (physicalBaseContainerInstanceId.Length != 0 || physicalDeviceInstanceId.Length != 0 ||
-                command.StartsWith("HIDHIDE_", StringComparison.Ordinal))
+            CommandEnvelope parsed;
+            if (command != "SUBMIT_FRAME")
             {
-                parsed = parsed with
+                parsed = new CommandEnvelope(command, requestId, sequence, runId, epoch, powerGeneration, targetId, ownerIdentity, persona, profileIdentity, startupNonce, configRevision, configHash)
                 {
-                    PhysicalBaseContainerInstanceId = properties.TryGetValue("physicalBaseContainerInstanceId", out _)
-                        ? physicalBaseContainerInstanceId : "",
-                    PhysicalDeviceInstanceId = properties.TryGetValue("physicalDeviceInstanceId", out _)
-                        ? physicalDeviceInstanceId : "",
-                    HidHidePath = properties.TryGetValue("path", out _)
-                        ? (properties["path"].ValueKind == JsonValueKind.String ? properties["path"].GetString() ?? "" : "")
-                        : "",
-                    HidHideOn = properties.TryGetValue("on", out _)
-                        ? properties["on"].ValueKind == JsonValueKind.True : false,
-                    HidHideCloak = properties.TryGetValue("cloak", out _)
-                        ? properties["cloak"].ValueKind == JsonValueKind.True : false
+                    SharedPowerBinding = sharedPowerBinding,
+                    MsiSteamDeckReleaseFence = releaseFenceEnabled
                 };
+                // Keep optional physical and HidHide values on non-frame commands.
+                if (physicalBaseContainerInstanceId.Length != 0 || physicalDeviceInstanceId.Length != 0 ||
+                    command.StartsWith("HIDHIDE_", StringComparison.Ordinal))
+                {
+                    parsed = parsed with
+                    {
+                        PhysicalBaseContainerInstanceId = properties.TryGetValue("physicalBaseContainerInstanceId", out _)
+                            ? physicalBaseContainerInstanceId : "",
+                        PhysicalDeviceInstanceId = properties.TryGetValue("physicalDeviceInstanceId", out _)
+                            ? physicalDeviceInstanceId : "",
+                        HidHidePath = properties.TryGetValue("path", out _)
+                            ? (properties["path"].ValueKind == JsonValueKind.String ? properties["path"].GetString() ?? "" : "")
+                            : "",
+                        HidHideOn = properties.TryGetValue("on", out _)
+                            ? properties["on"].ValueKind == JsonValueKind.True : false,
+                        HidHideCloak = properties.TryGetValue("cloak", out _)
+                            ? properties["cloak"].ValueKind == JsonValueKind.True : false
+                    };
+                }
             }
-            if (command == "SUBMIT_FRAME")
+            else
             {
                 if (!TryReadInt32(properties, "buttons", out var buttons) || buttons < 0 || buttons > 0xffff ||
                     !TryReadAxis(properties, "lx", out var lx) || !TryReadAxis(properties, "ly", out var ly) ||
@@ -4365,7 +4418,7 @@ internal static partial class Program
                     !TryReadTrigger(properties, "lt", out var lt) || !TryReadTrigger(properties, "rt", out var rt) ||
                     !TryReadUInt64(properties, "sampleSequence", out var sampleSequence) || sampleSequence == 0 ||
                     !TryReadUInt64(properties, "monotonicTick", out var monotonicTick) || monotonicTick == 0 ||
-                    !TryReadString(properties, "normalizedInputHash", 64, out var normalizedInputHash) || !IsSha256(normalizedInputHash) ||
+                    !TryReadSha256(properties, "normalizedInputHash", out var normalizedInputHash) ||
                     !TryReadString(properties, "motionPairProofId", 160, out var motionPairProofId))
                 {
                     error = "invalid-frame";
@@ -4396,15 +4449,15 @@ internal static partial class Program
                 byte rawLt = 0; byte rawRt = 0;
                 if (hasRaw)
                 {
-                    if (rawElement.TryGetProperty("buttons", out var rawButtonsEl) &&
+                    if (rawElement.TryGetProperty("buttons"u8, out var rawButtonsEl) &&
                         rawButtonsEl.ValueKind == JsonValueKind.Number)
                         rawButtons = rawButtonsEl.GetInt32();
-                    TryReadShort(rawElement, "sThumbLX", out rawLx);
-                    TryReadShort(rawElement, "sThumbLY", out rawLy);
-                    TryReadShort(rawElement, "sThumbRX", out rawRx);
-                    TryReadShort(rawElement, "sThumbRY", out rawRy);
-                    TryReadByte(rawElement, "bLeftTrigger", out rawLt);
-                    TryReadByte(rawElement, "bRightTrigger", out rawRt);
+                    TryReadShort(rawElement, "sThumbLX"u8, out rawLx);
+                    TryReadShort(rawElement, "sThumbLY"u8, out rawLy);
+                    TryReadShort(rawElement, "sThumbRX"u8, out rawRx);
+                    TryReadShort(rawElement, "sThumbRY"u8, out rawRy);
+                    TryReadByte(rawElement, "bLeftTrigger"u8, out rawLt);
+                    TryReadByte(rawElement, "bRightTrigger"u8, out rawRt);
                 }
                 // SteamDeck IMU（G1/G3）：可选解析，缺省 fail-zero。
                 var imuAdmitted = false;
@@ -4414,18 +4467,18 @@ internal static partial class Program
                 var imuQuaternionPresent = false;
                 if (properties.TryGetValue("imu", out var imuElement) && imuElement.ValueKind == JsonValueKind.Object)
                 {
-                    if (imuElement.TryGetProperty("admitted", out var admittedEl) && admittedEl.ValueKind == JsonValueKind.True)
+                    if (imuElement.TryGetProperty("admitted"u8, out var admittedEl) && admittedEl.ValueKind == JsonValueKind.True)
                         imuAdmitted = true;
-                    TryReadImuAxis(imuElement, "gyroDps", ref imuGyroX, ref imuGyroY, ref imuGyroZ);
-                    TryReadImuAxis(imuElement, "accelG", ref imuAccelX, ref imuAccelY, ref imuAccelZ);
+                    TryReadImuAxis(imuElement, "gyroDps"u8, ref imuGyroX, ref imuGyroY, ref imuGyroZ);
+                    TryReadImuAxis(imuElement, "accelG"u8, ref imuAccelX, ref imuAccelY, ref imuAccelZ);
                     imuQuaternionPresent = TryReadImuQuaternion(imuElement, out imuQuatW, out imuQuatX, out imuQuatY, out imuQuatZ);
                 }
                 // 背键映射 Phase A（背键映射A任务书 2026-09-14 S4）：可选字段，
-                // 缺省 0（老 native 不发→零污染）；clamp 0..15（bit0=M1、bit1=M2）。
+                // Invalid bitsets must not saturate to all four paddles pressed.
                 var backButtons = 0;
                 if (properties.TryGetValue("backButtons", out var backEl) &&
                     backEl.ValueKind == JsonValueKind.Number && backEl.TryGetInt32(out var backRaw))
-                    backButtons = Math.Clamp(backRaw, 0, 15);
+                    backButtons = backRaw is >= 0 and <= 15 ? backRaw : 0;
                 var screenButtons=0;
                 if(properties.TryGetValue("screenButtons",out var screenButtonsElement) &&
                     !TryReadScreenButtons(screenButtonsElement,persona,out screenButtons))
@@ -4446,12 +4499,16 @@ internal static partial class Program
                 }
                 else if (properties.ContainsKey("frameReplyBinding"))
                 {
-                    if (!TryReadString(properties, "frameReplyBinding", 64, out var token) || !IsSha256(token))
+                    if (!TryReadSha256(properties, "frameReplyBinding", out var token))
                     { error = "invalid-frame-reply-binding"; return false; }
                     frameReplyBinding = token;
                 }
-                parsed = parsed with
+                // Populate the validated frame directly instead of cloning a base envelope.
+                parsed = new CommandEnvelope(command, requestId, sequence, runId, epoch, powerGeneration, targetId, ownerIdentity, persona, profileIdentity, startupNonce, configRevision, configHash)
                 {
+                    SharedPowerBinding = sharedPowerBinding,
+                    PhysicalBaseContainerInstanceId = physicalBaseContainerInstanceId,
+                    PhysicalDeviceInstanceId = physicalDeviceInstanceId,
                     FrameReplyBinding = frameReplyBinding,
                     ScreenButtons=screenButtons,
                     ScreenPadsPresent = padsPresent, ScreenPadLeft = padLeft, ScreenPadRight = padRight,
@@ -4503,6 +4560,21 @@ internal static partial class Program
     {
         value = "";
         if (!properties.TryGetValue(name, out var element) || element.ValueKind != JsonValueKind.String) return false;
+        // Reuse fixed command and proof strings; never retain the input buffer.
+        if (name == "command" && maxLength >= 12 && element.ValueEquals("SUBMIT_FRAME"u8))
+        {
+            value = "SUBMIT_FRAME";
+            return true;
+        }
+        if (name == "motionPairProofId" && maxLength == 160)
+        {
+            var raw = System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(element);
+            if (raw.SequenceEqual("\"pair-unproven-safe-zero\""u8)) { value = "pair-unproven-safe-zero"; return true; }
+            if (raw.SequenceEqual("\"hc-same-provider-selector-v2\""u8)) { value = "hc-same-provider-selector-v2"; return true; }
+            if (raw.SequenceEqual("\"hc-controller-legion-selected-generation-v1\""u8)) { value = "hc-controller-legion-selected-generation-v1"; return true; }
+            if (raw.SequenceEqual("\"hc-test-same-provider-rc73ya-v1\""u8)) { value = "hc-test-same-provider-rc73ya-v1"; return true; }
+            if (raw.SequenceEqual("\"hc-test-same-provider-rc73xa-v1\""u8)) { value = "hc-test-same-provider-rc73xa-v1"; return true; }
+        }
         value = element.GetString() ?? "";
         if (value.Length is not (> 0 and <= 160) || value.Length > maxLength) return false;
         for (var i = 0; i < value.Length; i++)
@@ -4524,7 +4596,7 @@ internal static partial class Program
 
     // 7.52 P1-T1（raw 域）：原生 SHORT 轴值（-32768..32767，HC raw 透传域）。
     // 从 frame.raw 对象（JsonElement）读取；缺字段失败。
-    private static bool TryReadShort(JsonElement source, string name, out short value)
+    private static bool TryReadShort(JsonElement source, ReadOnlySpan<byte> name, out short value)
     {
         value = 0;
         if (!source.TryGetProperty(name, out var element) || element.ValueKind != JsonValueKind.Number ||
@@ -4535,7 +4607,7 @@ internal static partial class Program
     }
 
     // 7.52 P1-T1（raw 域）：原生 BYTE 扳机值（0..255，HC raw 透传域）。
-    private static bool TryReadByte(JsonElement source, string name, out byte value)
+    private static bool TryReadByte(JsonElement source, ReadOnlySpan<byte> name, out byte value)
     {
         value = 0;
         if (!source.TryGetProperty(name, out var element) || element.ValueKind != JsonValueKind.Number ||
@@ -4550,7 +4622,7 @@ internal static partial class Program
         value = 0;
         return properties.TryGetValue(name, out var element) && element.ValueKind == JsonValueKind.Number &&
                element.TryGetSingle(out value) && float.IsFinite(value) &&
-               !(value == 0f && element.GetRawText().StartsWith("-", StringComparison.Ordinal)) &&
+               !(value == 0f && System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(element)[0] == (byte)'-') &&
                value is >= -1f and <= 1f;
     }
 
@@ -4559,48 +4631,51 @@ internal static partial class Program
         value = 0;
         return properties.TryGetValue(name, out var element) && element.ValueKind == JsonValueKind.Number &&
                element.TryGetSingle(out value) && float.IsFinite(value) &&
-               !(value == 0f && element.GetRawText().StartsWith("-", StringComparison.Ordinal)) &&
+               !(value == 0f && System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(element)[0] == (byte)'-') &&
                value is >= 0f and <= 1f;
     }
 
     // SteamDeck IMU（G1/G3）：解析 frame 内 imu.{axis}.{x,y,z} 三元组。
-    private static void TryReadImuAxis(JsonElement imu, string axisName,
+    private static void TryReadImuAxis(JsonElement imu, ReadOnlySpan<byte> axisName,
         ref double x, ref double y, ref double z)
     {
         if (!imu.TryGetProperty(axisName, out var axis) || axis.ValueKind != JsonValueKind.Object)
             return;
-        if (axis.TryGetProperty("x", out var ex) && ex.ValueKind == JsonValueKind.Number) x = ex.GetDouble();
-        if (axis.TryGetProperty("y", out var ey) && ey.ValueKind == JsonValueKind.Number) y = ey.GetDouble();
-        if (axis.TryGetProperty("z", out var ez) && ez.ValueKind == JsonValueKind.Number) z = ez.GetDouble();
+        if (axis.TryGetProperty("x"u8, out var ex) && ex.ValueKind == JsonValueKind.Number) x = ex.GetDouble();
+        if (axis.TryGetProperty("y"u8, out var ey) && ey.ValueKind == JsonValueKind.Number) y = ey.GetDouble();
+        if (axis.TryGetProperty("z"u8, out var ez) && ez.ValueKind == JsonValueKind.Number) z = ez.GetDouble();
     }
 
     private static bool TryReadImuQuaternion(JsonElement imu, out double w, out double x, out double y, out double z)
     {
         w=1.0; x=y=z=0.0;
-        if (!imu.TryGetProperty("quaternion", out var q) || q.ValueKind != JsonValueKind.Object) return false;
-        static bool Component(JsonElement q, string key, out double value)
+        if (!imu.TryGetProperty("quaternion"u8, out var q) || q.ValueKind != JsonValueKind.Object) return false;
+        static bool Component(JsonElement q, ReadOnlySpan<byte> key, out double value)
         {
             value=0;
             return q.TryGetProperty(key,out var e) && e.ValueKind==JsonValueKind.Number &&
                 e.TryGetDouble(out value) && double.IsFinite(value);
         }
-        if (!Component(q,"w",out var qw) || !Component(q,"x",out var qx) ||
-            !Component(q,"y",out var qy) || !Component(q,"z",out var qz)) return false;
+        if (!Component(q,"w"u8,out var qw) || !Component(q,"x"u8,out var qx) ||
+            !Component(q,"y"u8,out var qy) || !Component(q,"z"u8,out var qz)) return false;
         w=qw; x=qx; y=qy; z=qz;
         return true;
     }
 
-    private static bool IsSha256(string value)
+    private static readonly System.Buffers.SearchValues<char> HexDigits =
+        System.Buffers.SearchValues.Create("0123456789abcdefABCDEF");
+
+    private static bool TryReadSha256(IReadOnlyDictionary<string, JsonElement> properties, string name, out string value)
     {
-        // Keep the length/null gate and the runtime hex predicate unchanged.
-        // Scan in order without allocating a LINQ string enumerator.
-        if (value.Length != 64) return false;
-        for (var i = 0; i < value.Length; i++)
-        {
-            if (!Uri.IsHexDigit(value[i])) return false;
-        }
-        return true;
+        value = "";
+        if (!properties.TryGetValue(name, out var element) || element.ValueKind != JsonValueKind.String) return false;
+        value = element.GetString() ?? "";
+        // Exactly 64 ASCII hex characters also excludes control characters.
+        return IsSha256(value);
     }
+
+    private static bool IsSha256(string value) =>
+        value.Length == 64 && !value.AsSpan().ContainsAnyExcept(HexDigits);
 
     private static string CanonicalFrameHash(int buttons, float lx, float ly, float rx, float ry, float lt, float rt)
     {
@@ -4625,6 +4700,13 @@ internal static partial class Program
         const string hex = "0123456789ABCDEF";
         destination[count++] = (byte)'|';
         var bits = unchecked((uint)BitConverter.SingleToInt32Bits(value));
+        // Only positive zero has all bits clear. Preserve the sign bit of negative zero.
+        if (bits == 0)
+        {
+            "00000000"u8.CopyTo(destination[count..]);
+            count += 8;
+            return;
+        }
         for (var shift = 28; shift >= 0; shift -= 4)
             destination[count++] = (byte)hex[(int)((bits >> shift) & 0xf)];
     }
@@ -4826,7 +4908,9 @@ internal static partial class Program
         // Keep the existing M1 -> L5 and M2 -> R5 wire behavior.
         if ((envelope.BackButtons & 0x1) != 0) buttons |= HMButton.LeftPaddle2;
         if ((envelope.BackButtons & 0x2) != 0) buttons |= HMButton.RightPaddle2;
-        // L4/R4 screen buttons remain on their existing explicit raw-report bits.
+        // The secondary physical pair shares the L4/R4 report bits with screen input.
+        if ((envelope.BackButtons & 0x4) != 0) buttons |= HMButton.LeftPaddle;
+        if ((envelope.BackButtons & 0x8) != 0) buttons |= HMButton.RightPaddle;
         var hat = HMHat.None;
         var dpadUp = (envelope.Buttons & 0x0001) != 0;
         var dpadDown = (envelope.Buttons & 0x0002) != 0;
@@ -4934,13 +5018,14 @@ internal static partial class Program
     // **63 B data-only**（report ID 单独给）⇒ profile 的 byte 10 就是 data[9]，
     // 故这 4 位直接落在 data[9] bit4..7（唯一置位点 = 上方那一行）。
     // 映射：M1(左,bit0)→LeftPaddle(bit6)、M2(右,bit1)→RightPaddle(bit7)，与 SteamDeck
-    // 的 L5/R5 同"主对"语义；bit4/5（Paddle2 对）留空。
+    // 的 L5/R5 同"主对"语义；第二对与屏幕 LFn/RFn 共用 bit4/5。
     // ⚠ 真机需确认物理 M1/M2 ↔ Edge 四个背键的对应序；本表是唯一真源，改一处即可。
     private const int DsEdgePaddleLeft = 0x40;   // bit6 = LeftPaddle
     private const int DsEdgePaddleRight = 0x80;  // bit7 = RightPaddle
     private static int MapDsEdgePaddles(int backButtons) =>
         ((backButtons & 0x1) != 0 ? DsEdgePaddleLeft : 0) |
-        ((backButtons & 0x2) != 0 ? DsEdgePaddleRight : 0);
+        ((backButtons & 0x2) != 0 ? DsEdgePaddleRight : 0) |
+        ((backButtons & 0xC) << 2);
 
     private enum Phase { AwaitHello, Hello, Prepared, Neutralized, Active, Quiesced, Released }
     private sealed record IdempotentReply(string Fingerprint, string Command, string Response);

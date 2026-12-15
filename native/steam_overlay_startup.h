@@ -28,6 +28,8 @@ static bool steamOverlayStartupEnabled(const json& startup) {
 }
 static bool steamOverlayStartupAttempt(bool beforeSteamStart,const SteamSettingsIdentity& expectedIdentity={}) {
     if(g_aiFanMockSession.isolated || g_exitRequested.load())return true;
+    const auto power=steamMonitorCapturePower();
+    if(!power||!power())return false;
     const auto boot=bootModeStartupIdentity();
     if(boot.empty())return true;
     if(beforeSteamStart && sofSteamRunning())return true;
@@ -41,6 +43,7 @@ static bool steamOverlayStartupAttempt(bool beforeSteamStart,const SteamSettings
     bool claimed=false,fileFallback=false;
     json retryTarget;
     const bool saved=ymSettingsWriteSection("startupDesired",json::object(),[&](json& next,json& all){
+        if(!power())return false;
         if(!beforeSteamStart&&!identityCurrent()){identityLostBeforeClaim=true;return false;}
         const auto current=all.find("startupDesired");
         const auto prefs=current==all.end()?json::object():*current;
@@ -57,10 +60,12 @@ static bool steamOverlayStartupAttempt(bool beforeSteamStart,const SteamSettings
         next=prefs;next["steamOverlayAppliedBoot"]=boot;
         if(fileFallback)next["steamOverlayFileFallbackBoot"]=boot;
         claimed=true;return true;
-    });
-    if(!saved || !claimed)return !identityLostBeforeClaim; // Unknown ownership preserves the initial opportunity; claimed work never replays.
+    },power);
+    // The prepare callback can select a claim that never reaches disk. Only
+    // a durable claim spends the opportunity across a retired power epoch.
+    if(!saved || !claimed)return power()&&!identityLostBeforeClaim;
     const auto current=[&]{
-        if(g_exitRequested.load() || g_aiFanMockSession.isolated || (!beforeSteamStart&&!identityCurrent()))return false;
+        if(!power() || g_exitRequested.load() || g_aiFanMockSession.isolated || (!beforeSteamStart&&!identityCurrent()))return false;
         const auto prefs=ymSettingsSection("startupDesired");
         return steamOverlayStartupEnabled(prefs) && prefs.value("steamOverlayAppliedBoot",json())==boot &&
             (prefs.value("steamOverlayFileFallbackBoot",json())==boot)==fileFallback;
@@ -89,7 +94,7 @@ static bool steamOverlayStartupAttempt(bool beforeSteamStart,const SteamSettings
                 if(!identityCurrent()||!steamOverlayStartupIdentityReady(identity)||std::to_string(activeUser)!=account)result["reason"]="steam-account-unconfirmed";
                 else {
                     const auto admit=[&]{return sameTarget()&&identityCurrent();};
-                    const auto pureOwner=[&]{return !g_exitRequested.load()&&!g_aiFanMockSession.isolated&&identityCurrent();};
+                    const auto pureOwner=[&]{return power()&&!g_exitRequested.load()&&!g_aiFanMockSession.isolated&&identityCurrent();};
                     const json values={{"enable_overlay",true}};
                     const auto reply=steamLiveRequest(activeUser,{{"operation","settings.set"},{"values",values}},admit,pureOwner);
                     const bool valid=steamMonitorSetReceiptValid(reply,values);
@@ -121,7 +126,7 @@ static bool steamOverlayStartupAttempt(bool beforeSteamStart,const SteamSettings
                     if(!writable())result["reason"]="startup-context-changed";
                     else if(output!=text && !CopyFileW(path.c_str(),(path+L".ymcc-bak").c_str(),FALSE))result["reason"]="backup-failed";
                     else if(!writable())result["reason"]="startup-context-changed";
-                    else if(output!=text && !sgWriteFileAtomic(path,output))result["reason"]="write-failed";
+                    else if(output!=text && !steamMonitorWriteFile(path,output,power))result["reason"]="write-failed";
                     else {
                         const auto readback=sgReadFile(path);
                         const bool stable=sameTarget() && !sofSteamRunning();
@@ -133,14 +138,17 @@ static bool steamOverlayStartupAttempt(bool beforeSteamStart,const SteamSettings
             }
         }
     } catch(const std::exception&){result.update({{"ok",false},{"reason","startup-application-unconfirmed"}});}
-    (void)ymSettingsWriteSection("startupDesired",json::object(),[&](json& next,json& all){
+    if(!power())return true; // Keep the durable claim, never publish a stale receipt or replay it.
+    const bool receiptSaved=ymSettingsWriteSection("startupDesired",json::object(),[&](json& next,json& all){
         const auto prefs=all.find("startupDesired");
         if(prefs==all.end() || !prefs->is_object() || prefs->value("steamOverlayAppliedBoot",json())!=boot ||
            (prefs->value("steamOverlayFileFallbackBoot",json())==boot)!=fileFallback)return false;
         next=*prefs;next["steamOverlayStartupResult"]=result;return true;
-    });
-    auto diagnostic=result;diagnostic.erase("targetPath");diagnostic.erase("targetAccount");
-    appendNativeLifecycleLog("steam-overlay-startup",diagnostic);
+    },power);
+    if(receiptSaved&&power()){
+        auto diagnostic=result;diagnostic.erase("targetPath");diagnostic.erase("targetAccount");
+        appendNativeLifecycleLog("steam-overlay-startup",diagnostic);
+    }
     return true;
 }
 [[maybe_unused]] static void steamOverlayStartupBeforeSteam() {
@@ -160,8 +168,10 @@ static void steamOverlayStartupConsumeQueued() noexcept {
 }
 static void steamOverlayStartupIdentityPublished() {
     if(!g_steamOverlayStartupPending.load(std::memory_order_acquire)||g_exitRequested.load()||g_aiFanMockSession.isolated)return;
+    const auto power=steamMonitorCapturePower();
+    if(!power||!power())return;
     const auto identity=g_steamSettingsObserver.identitySnapshot();
-    if(steamOverlayStartupIdentityReady(identity)&&steamOverlayStartupIdentityCurrent(identity))steamSettingsQueue("overlay-startup-source");
+    if(steamOverlayStartupIdentityReady(identity)&&steamOverlayStartupIdentityCurrent(identity)&&power())steamSettingsQueue("overlay-startup-source");
 }
 static void steamOverlayStartupInitialize() {
     if(g_aiFanMockSession.isolated || g_exitRequested.load())return;

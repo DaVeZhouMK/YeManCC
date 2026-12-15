@@ -19,7 +19,7 @@ function select(text,wanted){
  for(const name of wanted)assert(found.has(name),'Actual declaration missing: '+name);
  return [...found.values()].join('\n')+'\nexport {'+wanted.join(',')+'};';
 }
-function evaluate(text,globals){const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console,...globals},{timeout:1000});return module.exports;}
+function evaluate(text,globals){const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console,AbortController,hibReadbackController:undefined,...globals},{timeout:1000});return module.exports;}
 const publicPowerBodies=['captureStaticWakeAdmission','captureSleepPowerWrite','requireSleepPowerAdmission','runSleepPowerCommand'];
 const declaresFunction=(source,name)=>new RegExp('\\b(?:async\\s+)?function\\s+'+name+'\\s*(?:<|\\()').test(source);
 const powerBodies=source=>declaresFunction(source,'currentSleepPowerAdmission')?[...publicPowerBodies,'currentSleepPowerAdmission']:publicPowerBodies;
@@ -107,16 +107,17 @@ function fixture(source,preferences={updateSettings:async mutator=>mutator({exte
 }
 function ui(f){
  const script=fs.readFileSync(viewFile,'utf8').match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
- const busy={value:false},timeoutLoading={value:false},timeoutApplyUnconfirmed={value:false},msg={value:''},sleepTimeouts={acScreen:60,dcScreen:60,acSleep:60,dcSleep:60,acHibernate:60,dcHibernate:60};
- const wanted=['refreshSleepTimeouts','reconcileSleepTimeouts','observeSleepTimeoutScope','staticWakeReadbackKey','onSleepTimeout','timeoutOptions','bindFixtureReadback','sleepPowerReceiptOwner','retrySleepTimeoutActivation'];if(script.includes('function showSleepPreferenceResult('))wanted.push('showSleepPreferenceResult');
+ const busy={value:false},timeoutLoading={value:false},timeoutApplyUnconfirmed={value:false},timeoutReadbackPending={value:null},msg={value:''},sleepTimeouts={acScreen:60,dcScreen:60,acSleep:60,dcSleep:60,acHibernate:60,dcHibernate:60};
+ const activeSchemeGuid={value:f.api.PW.YEMAN},powerButtonReadbackPending={value:false};
+ const wanted=['refreshSleepTimeouts','reconcileSleepTimeouts','retireSleepTimeoutReadback','observeSleepTimeoutScope','staticWakeReadbackKey','onSleepTimeout','timeoutOptions','bindFixtureReadback','sleepPowerReceiptOwner','retrySleepTimeoutActivation','retrySleepTimeoutReadback','timeoutHasUnreadValues'];if(script.includes('function showSleepPreferenceResult('))wanted.push('showSleepPreferenceResult');
  const ports={setSleepTimeout:f.api.setSleepTimeout,readSleepTimeouts:f.api.readSleepTimeouts,getActiveScheme:async()=>f.state.active,refreshHibernateState:async()=>true,reactivateCurrentScheme:async()=>{throw Error('Unexpected activation');}};
- const bind='\nfunction bindFixtureReadback(){observeSleepTimeoutScope(staticWakeReadbackKey(getSharedPowerLifecycle())); void reconcileSleepTimeouts();}';
- const functions=evaluate(select(script+bind,wanted),{busy,timeoutLoading,timeoutApplyUnconfirmed,msg,sleepTimeouts,sleepPreferenceWarnings:{},isYemanScheme:{value:true},hibernateOn:{value:true},canUseHibernate:{value:true},refreshHibernateState:(...args)=>ports.refreshHibernateState(...args),timeoutWriting:false,timeoutReadRevision:0,timeoutReadbackPending:{value:false},timeoutReadbackInFlight:false,readSleepTimeouts:(...args)=>ports.readSleepTimeouts(...args),setSleepTimeout:(...args)=>ports.setSleepTimeout(...args),staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,getSharedPowerLifecycle:()=>f.state.power,
+ const bind='\nfunction bindFixtureReadback(){const power=getSharedPowerLifecycle(); observeSleepTimeoutScope(staticWakeReadbackKey(power),power?.publicationRevision); return reconcileSleepTimeouts();}';
+ const functions=evaluate(select(script+bind,wanted),{computed:read=>({get value(){return read();}}),busy,timeoutLoading,timeoutApplyUnconfirmed,msg,sleepTimeouts,sleepPreferenceWarnings:{},isYemanScheme:{value:true},hibernateOn:{value:true},canUseHibernate:{value:true},refreshHibernateState:(...args)=>ports.refreshHibernateState(...args),timeoutWriting:false,timeoutReadRevision:0,timeoutReadbackPending,timeoutReadbackInFlight:false,readSleepTimeouts:(...args)=>ports.readSleepTimeouts(...args),setSleepTimeout:(...args)=>ports.setSleepTimeout(...args),staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,getSharedPowerLifecycle:()=>f.state.power,
   PW:f.api.PW,captureSleepPowerWrite:f.api.captureSleepPowerWrite,getActiveScheme:()=>ports.getActiveScheme(),invalidatePowerButtonReadback:()=>{},reconcilePowerButtons:async()=>{},
-  powerButtonReadbackPending:{value:false},reactivateCurrentScheme:(...args)=>ports.reactivateCurrentScheme(...args),
-  readSleepTimeoutPolicyConflict:f.api.readSleepTimeoutPolicyConflict,
-  timeoutReadPowerKey:{value:evaluate(select(script,['staticWakeReadbackKey']),powerHelpers).staticWakeReadbackKey(f.state.power)},sleepTimeoutMenus:{value:[]},...powerHelpers});
- return {functions,busy,timeoutLoading,timeoutApplyUnconfirmed,msg,sleepTimeouts,ports};
+  activeSchemeGuid,powerButtonReadbackPending,retryPowerButtonReadback:()=>ports.retryPowerButtonReadback(),reactivateCurrentScheme:(...args)=>ports.reactivateCurrentScheme(...args),
+  readSleepTimeoutPolicyConflict:f.api.readSleepTimeoutPolicyConflict,timeoutUnconfirmedWrite:undefined,
+  timeoutReadPublication:f.state.power?.publicationRevision,timeoutReadPowerKey:{value:evaluate(select(script,['staticWakeReadbackKey']),powerHelpers).staticWakeReadbackKey(f.state.power)},sleepTimeoutMenus:{value:[]},...powerHelpers});
+ return {functions,busy,timeoutLoading,timeoutApplyUnconfirmed,timeoutReadbackPending,msg,sleepTimeouts,ports,activeSchemeGuid,powerButtonReadbackPending};
 }
 export {fixture as createSleepTimeoutOwnerFixture,ui as createSleepTimeoutUiFixture};
 export function createSleepPowerOwnerFixture(source,preferences={}){
@@ -221,53 +222,118 @@ export async function runHibernateSizeBridge(){
  });
  const view=fs.readFileSync(viewFile,'utf8'),script=view.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
  const uiCases=[];
- for(const mode of ['retired-write','lost-write-ack']){
+ for(const mode of ['retired-write','lost-write-ack','lost-write-ack-without-switch']){
   const f=createSleepPowerOwnerFixture(source),ref=value=>({value}),size=ref(40),pending=ref(false),draft=ref(null);
-  let writes=0,read=async()=>null,finish;
+  const statePending=ref(false),noSwitch=mode==='lost-write-ack-without-switch';
+  let writes=0,stateReads=0,stateInvalidations=0,stateReconciles=0,read=async()=>noSwitch?60:null,finish;
   const functions=evaluate(select(script+'\nfunction seedFixtureEdit(value){hibSizeDraft.value=value;hibSizeEdit={powerKey:staticWakeReadbackKey(getSharedPowerLifecycle()),submitted:captureSleepPowerWrite({},true)};}',
    ['seedFixtureEdit','staticWakeReadbackKey','cancelHibernateSizeDraft','onHibSize','reconcileHibernateSize','rememberHibernateSize']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
-   captureSleepPowerWrite:f.api.captureSleepPowerWrite,hibSize:size,hibSizePowerKey:undefined,hibStateWriting:false,hibSizeReadbackPending:pending,hibSizeReadbackInFlight:ref(false),hibSizeDraft:draft,hibSizePending:ref(null),hibSizeEdit:undefined,hibSizeRevision:0,
-   canUseHibernate:ref(true),busy:ref(false),confirmOff:ref(false),msg:ref(''),refreshHibernateState:async()=>true,readHibernateSize:()=>read(),
+   captureSleepPowerWrite:f.api.captureSleepPowerWrite,hibSize:size,hibSizePowerKey:undefined,hibStateWriting:false,hibSizeReadbackPending:pending,hibSizeReadbackInFlight:ref(null),hibSizeDraft:draft,hibSizePending:ref(null),hibSizeEdit:undefined,hibSizeRevision:0,
+   canUseHibernate:ref(true),busy:ref(false),confirmOff:ref(false),msg:ref(''),
+   hibReadbackPending:statePending,hibernateSupported:ref(true),
+   refreshHibernateState:async()=>++stateReads===2&&noSwitch?null:true,readHibernateSize:()=>read(),
+   invalidateHibernateState:()=>{++stateInvalidations;},reconcileHibernateState:()=>{++stateReconciles;},
    setHibernateSize:()=>{writes++;return mode==='retired-write'?new Promise(resolve=>{finish=resolve;}):Promise.reject(Error('result lost'));},
   });
   functions.seedFixtureEdit(60);const first=functions.onHibSize(60);await new Promise(setImmediate);
   if(mode==='retired-write'){retire(f);finish({saved:true});}
   await first;await new Promise(setImmediate);assert.equal(writes,1);
+  assert.equal(stateInvalidations,Number(mode==='retired-write'));
+  assert.equal(stateReconciles,stateInvalidations);
+  assert.equal(statePending.value,noSwitch,'a size read cannot settle an unknown S4 switch after a lost write receipt');
+  if(noSwitch){
+   assert.equal(size.value,60);assert.equal(pending.value,false);assert.equal(stateReads,2);
+   uiCases.push(mode);continue;
+  }
   assert.equal(pending.value,true,'null read does not settle size');assert.equal(size.value,null);
   functions.seedFixtureEdit(65);await functions.onHibSize(65);assert.equal(writes,1);
   read=async()=>{throw Error('read failed');};await functions.reconcileHibernateSize();assert.equal(pending.value,true);
   read=async()=>60;await functions.reconcileHibernateSize();assert.equal(pending.value,false);assert.equal(size.value,60);
   uiCases.push(mode);
  }
- {
+ for(const mode of ['missing-size','late-publication','stale-start','changed-size','same-size']){
   const f=createSleepPowerOwnerFixture(source),ref=value=>({value}),size=ref(40),pending=ref(false),draft=ref(55);
+  const deferredSizeRead = mode === 'changed-size' || mode === 'same-size';
+  let finishSizeRead;
   let observed=null,reads=0,writes=0,invalidations=0;
   const noOp=()=>{};
   const readKey=evaluate(select(script,['staticWakeReadbackKey']),powerHelpers).staticWakeReadbackKey(f.state.power);
   const functions=evaluate(select(script,['refresh','staticWakeReadbackKey','rememberHibernateSize','reconcileHibernateSize',
-   'retireHibernateSizeDraft','beginHibernateSizeDraft','cancelHibernateSizeDraft','updateHibernateSizeDraft','onHibSize']),{
+   'retireHibernateSizeDraft','beginHibernateSizeDraft','cancelHibernateSizeDraft','updateHibernateSizeDraft','onHibSize','cachedHibernateSize']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
    observeHibernateScope:noOp,hibStateWriting:false,hibReadbackPending:ref(false),reconcileHibernateState:noOp,refreshHibernateState:async()=>true,
    refreshStaticWakeStatus:noOp,refreshStaticWakePreference:noOp,refreshSleepPlanPreference:noOp,refreshSleepGuardConfig:noOp,sleepGuardReadbackPending:ref(false),
    observePowerButtonScope:noOp,powerButtonWriting:false,powerButtonReadbackPending:ref(false),reconcilePowerButtons:noOp,
-   observeSleepTimeoutScope:noOp,timeoutWriting:false,timeoutReadbackPending:ref(null),reconcileSleepTimeouts:noOp,readTotalMemoryGB:async()=>16,memGB:ref(null),
-   hibSize:size,hibSizePowerKey:readKey,hibSizeReadbackPending:pending,hibSizeReadbackInFlight:ref(false),hibSizeDraft:draft,hibSizePending:ref(null),
-   hibSizeEdit:{powerKey:readKey,submitted:{}},hibSizeRevision:0,hibernateSizePanel:ref({dispatchEvent(){++invalidations;}}),CustomEvent:class {},
+   observeSleepTimeoutScope:noOp,timeoutWriting:false,timeoutReadbackPending:ref(null),reconcileSleepTimeouts:noOp,readTotalMemoryGB:async()=>16,memGB:ref(null),memoryReadRevision:0,
+   hibSize:size,hibSizePowerKey:readKey,hibSizeReadbackPending:pending,hibSizeReadbackInFlight:ref(null),hibSizeDraft:draft,hibSizePending:ref(null),
+   hibSizeReadPublication:f.state.power.publicationRevision,hibSizeEdit:mode==='stale-start'||deferredSizeRead?undefined:{powerKey:readKey,submitted:{}},hibSizeRevision:0,hibernateSizePanel:ref({dispatchEvent(){++invalidations;}}),CustomEvent:class {},
    canUseHibernate:ref(true),busy:ref(false),confirmOff:ref(false),msg:ref(''),captureSleepPowerWrite:f.api.captureSleepPowerWrite,
-   readHibernateSize:async()=>{++reads;return observed;},setHibernateSize:async()=>{++writes;return {saved:true};},
+   readHibernateSize:async()=>{
+    ++reads;
+    if (deferredSizeRead) return new Promise(resolve => { finishSizeRead = resolve; });
+    if(mode==='late-publication' && reads<=3){
+     f.state.power={...f.state.power,publicationRevision:f.state.power.publicationRevision+1};
+     return 80;
+    }
+    return observed;
+   },setHibernateSize:async()=>{++writes;return {saved:true};},
   });
+  if (deferredSizeRead) {
+   const changed = mode === 'changed-size';
+   draft.value = null;
+   const refresh = functions.refresh();
+   functions.beginHibernateSizeDraft();
+   functions.updateHibernateSizeDraft(55);
+   assert.equal(draft.value, 55);
+   finishSizeRead(changed ? 45 : 40);
+   await refresh;
+   assert.equal(size.value, changed ? 45 : 40);
+   assert.equal(pending.value, false);
+   await functions.onHibSize(55);
+   assert.equal(writes, changed ? 0 : 1, `${mode}: release must respect the latest saved size`);
+   assert.equal(invalidations, changed ? 1 : 0);
+   if (changed) {
+    functions.beginHibernateSizeDraft();
+    functions.updateHibernateSizeDraft(60);
+    await functions.onHibSize(60);
+    assert.equal(writes, 1);
+    assert.equal(size.value, 60);
+   }
+   uiCases.push('ordinary-refresh-' + mode);
+   continue;
+  }
+  if(mode==='stale-start'){
+   f.state.power={...f.state.power,publicationRevision:18};
+   functions.beginHibernateSizeDraft();
+   functions.updateHibernateSizeDraft(60);
+   await functions.onHibSize(60);
+   await new Promise(setImmediate);
+   assert.equal(writes,0,'the slider must not write from an old size read');
+   assert.equal(pending.value,true);
+   observed=45;
+   await functions.reconcileHibernateSize();
+   assert.equal(size.value,45);
+   assert.equal(pending.value,false);
+   functions.beginHibernateSizeDraft();functions.updateHibernateSizeDraft(60);await functions.onHibSize(60);
+   assert.equal(writes,1);
+   assert.equal(size.value,60);
+   uiCases.push(mode);
+   continue;
+  }
   await functions.refresh();
-  assert.equal(pending.value,true,'a normal refresh without a size must require readback');
+  await new Promise(setImmediate);
+  assert.equal(pending.value,true,`${mode}: a refresh without a current size must require readback`);
   assert.equal(size.value,null);assert.equal(draft.value,null);assert.equal(invalidations,1);
   await functions.onHibSize(55);assert.equal(writes,0);
-  await functions.reconcileHibernateSize();assert.equal(pending.value,true);assert.equal(reads,2);
+  if(mode==='missing-size') await functions.reconcileHibernateSize();
+  assert.equal(pending.value,true);assert.equal(reads,mode==='missing-size'?2:3);
   observed=45;
   await functions.reconcileHibernateSize();assert.equal(pending.value,false);assert.equal(size.value,45);
   assert.equal(writes,0);
   functions.beginHibernateSizeDraft();functions.updateHibernateSizeDraft(60);await functions.onHibSize(60);
   assert.equal(writes,1);assert.equal(size.value,60);
-  uiCases.push('ordinary-refresh-missing-size');
+  uiCases.push('ordinary-refresh-'+mode);
  }
  for(const mode of ['same-ready','full-s4-unavailable','retired-ready']){
   const f=createSleepPowerOwnerFixture(source),ref=value=>({value}),size=ref(40),available=ref(true),enabled=ref(true),supported=ref(true),msg=ref('');
@@ -278,12 +344,12 @@ export async function runHibernateSizeBridge(){
    'retireHibernateSizeDraft','cancelHibernateSizeDraft','onHibSize','refreshHibernateState',
    'observeHibernateScope','invalidateHibernateState','reconcileHibernateState']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
-   hibStatePowerKey:key,hibStateWriting:false,hibReadbackPending:ref(false),hibReadbackInFlight:ref(false),retireHibernateConfirmation:noOp,
+   hibStatePowerKey:key,hibStateWriting:false,hibReadbackPending:ref(false),hibReadbackInFlight:ref(null),retireHibernateConfirmation:noOp,
    hibernateOn:enabled,hibernateSupported:supported,fullS4Available:available,hibLoading:ref(false),hibStateRevision:0,sleepCapabilities:ref(null),
    refreshStaticWakeStatus:noOp,refreshStaticWakePreference:noOp,refreshSleepPlanPreference:noOp,refreshSleepGuardConfig:noOp,sleepGuardReadbackPending:ref(false),
    observePowerButtonScope:noOp,powerButtonWriting:false,powerButtonReadbackPending:ref(false),reconcilePowerButtons:noOp,
-   observeSleepTimeoutScope:noOp,timeoutWriting:false,timeoutReadbackPending:ref(null),reconcileSleepTimeouts:noOp,readTotalMemoryGB:async()=>16,memGB:ref(null),
-   hibSize:size,hibSizePowerKey:key,hibSizeReadbackPending:ref(false),hibSizeReadbackInFlight:ref(false),hibSizeDraft:ref(60),hibSizePending:ref(null),
+   observeSleepTimeoutScope:noOp,timeoutWriting:false,timeoutReadbackPending:ref(null),reconcileSleepTimeouts:noOp,readTotalMemoryGB:async()=>16,memGB:ref(null),memoryReadRevision:0,
+   hibSize:size,hibSizePowerKey:key,hibSizeReadbackPending:ref(false),hibSizeReadbackInFlight:ref(null),hibSizeDraft:ref(60),hibSizePending:ref(null),
    hibSizeEdit:{powerKey:key,submitted:f.api.captureSleepPowerWrite({},true)},hibSizeRevision:0,
    canUseHibernate:{get value(){return available.value===true&&enabled.value===true&&supported.value===true;}},busy:ref(false),confirmOff:ref(false),msg,
    readHibernateState:()=>++reads===1?new Promise(resolve=>{completePreflight=resolve;}):f.api.readHibernateState(),
@@ -309,7 +375,7 @@ export async function runHibernateSizeBridge(){
   }
   uiCases.push('refresh-during-size-preflight-'+mode);
  }
- assert.match(view,/@click="reconcileHibernateSize"/);
+ assert.match(view,/@click="reconcileHibernateSize\(\)"/);
  for(const stage of ['after-size-write','during-size-read']){
   const f=createSleepPowerOwnerFixture(source),ref=value=>({value}),available=ref(null),enabled=ref(null),supported=ref(null),size=ref(40),msg=ref('');
   const loseFullS4=()=>{f.state.hibernateState=state=>({...state,fullS4Available:false});};
@@ -327,7 +393,7 @@ export async function runHibernateSizeBridge(){
   functions.seedFixtureEdit(60);await functions.onHibSize(60);
   assert.equal(available.value,false,'failed size write must not leave old full S4 status visible');
   assert.equal(enabled.value,true,'feature switch and full file are separate');
-  assert.equal(size.value,60);assert.match(msg.value,/回读不一致/);
+  assert.equal(size.value,60);assert.match(msg.value,/已读回所选休眠文件大小，但完整 S4 休眠未确认/);
   assert.equal(trace(f).filter(call=>call==='/hibernate /size 60').length,1);
   uiCases.push('full-s4-lost-'+stage);
  }
@@ -342,14 +408,15 @@ export async function runSleepButtonApplyStatus(){
   let id=0,power=readyPower(),calls=0,invalidations=0,reads=0,finish,fail;
   const functions=evaluate(select(script,['staticWakeReadbackKey','markPowerButtonApplyUnconfirmed','schedulePwrActivate']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>power,staticWakeViewActive:true,pwrActivateRevision:0,pwrActivateTimer:null,
-   acBtnIdx:{value:null},dcBtnIdx:{value:null},
+   acBtnIdx:{value:2},dcBtnIdx:{value:2},retiredPowerButtonWrites:new Map(),
+   getPowerBtnIdx:async()=>2,getActiveScheme:async()=>'fixture-plan',assertPowerButtonPolicy:async()=>{},
    powerButtonApplyUnconfirmed:status,powerButtonActivationPending:{value:false},PW:{YEMAN:'fixture-plan'},window:{setTimeout(fn){timers.set(++id,fn);return id;},clearTimeout(timer){timers.delete(timer);}},
    reactivateCurrentScheme:(_,scheme)=>{assert.equal(scheme,'fixture-plan');calls++;return new Promise((resolve,reject)=>{finish=resolve;fail=reject;});},
    invalidatePowerButtonReadback:()=>{invalidations++;},reconcilePowerButtons:async()=>{reads++;},
   });
   const run=()=>{const [timer,fn]=timers.entries().next().value;timers.delete(timer);fn();};
   const revoke=()=>{power={...power,admissionRevision:1};};
-  const schedule=()=>functions.schedulePwrActivate({},functions.staticWakeReadbackKey(power));
+  const schedule=()=>functions.schedulePwrActivate({publicationBinding:{revision:power.publicationRevision}},functions.staticWakeReadbackKey(power));
   schedule();
   assert.equal(status.value,true,'saving a button action must not imply application');
   if(mode==='revoked-before')revoke();
@@ -361,15 +428,34 @@ export async function runSleepButtonApplyStatus(){
    if(mode==='superseded')schedule();
    finish();
   }
-  await Promise.resolve();
-  await Promise.resolve();
+  await new Promise(setImmediate);
   assert.equal(status.value,mode!=='success',mode+' activation status');
   assert.equal(invalidations,mode==='failure'?1:0);assert.equal(reads,invalidations);
   if(mode==='superseded'){
-   run();finish();await Promise.resolve();await Promise.resolve();
+   run();finish();await new Promise(setImmediate);
    assert.equal(status.value,false,'only the newest activation may clear the warning');
   }
   cases.push(mode);
+ }
+ {
+  const ref=value=>({value}),power=readyPower(),slot=ref(2),msg=ref('');
+  let indexReads=0,writes=0;
+  const {onPwrBtn}=evaluate(select(script,['powerButtonOptions','staticWakeReadbackKey','onPwrBtn']),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>power,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
+   staticWakeViewActive:true,acBtnIdx:slot,dcBtnIdx:ref(2),busy:ref(false),powerButtonReadbackPending:ref(false),
+   powerButtonReadKey:ref(evaluate(select(script,['staticWakeReadbackKey']),powerHelpers).staticWakeReadbackKey(power)),
+   powerButtonReadPublication:power.publicationRevision,
+   isYemanScheme:ref(true),msg,powerButtonReadRevision:0,powerButtonWriting:false,powerButtonActivationPending:ref(false),
+   canAssignPowerButtonHibernate:ref(true),hibernateSupported:ref(true),refreshHibernateState:async()=>null,
+   captureSleepPowerWrite:()=>({}),getPowerBtnIdx:async()=>{indexReads++;return null;},
+   setPowerBtnIdx:async()=>{writes++;},
+  });
+  await onPwrBtn(true,1);
+  assert.equal(writes,0);
+  assert.equal(indexReads,0,'an unavailable S4 preflight must not start a post-write index read');
+  assert.equal(slot.value,2,'a failed S4 preflight must retain the confirmed button action');
+  assert.equal(msg.value,'电源按钮设置失败：休眠状态未确认，未修改电源按钮');
+  cases.push('unavailable S4 state keeps confirmed button action');
  }
  for(const observed of [3,2,null]){
   const ref=value=>({value}),power=readyPower(),status=ref(false),msg=ref(''),slot=ref(2);
@@ -377,6 +463,8 @@ export async function runSleepButtonApplyStatus(){
   const {onPwrBtn}=evaluate(select(script,['powerButtonOptions','staticWakeReadbackKey','markPowerButtonApplyUnconfirmed','onPwrBtn']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>power,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
    staticWakeViewActive:true,acBtnIdx:slot,dcBtnIdx:ref(2),busy:ref(false),powerButtonReadbackPending:ref(false),
+   powerButtonReadKey:ref(evaluate(select(script,['staticWakeReadbackKey']),powerHelpers).staticWakeReadbackKey(power)),
+   powerButtonReadPublication:power.publicationRevision,
    isYemanScheme:ref(true),msg,powerButtonReadRevision:0,powerButtonWriting:false,powerButtonApplyUnconfirmed:status,powerButtonActivationPending:ref(false),pwrActivateRevision:0,pwrActivateTimer:null,
    getActiveScheme:async()=>'fixture-plan',PW:{YEMAN:'fixture-plan'},retiredPowerButtonWrites:new Map(),
    captureSleepPowerWrite:()=>({}),setPowerBtnIdx:async()=>{explicitWrites++;throw Error('lost acknowledgement');},
@@ -412,11 +500,12 @@ export async function runSleepButtonApplyStatus(){
    ...powerHelpers,getSharedPowerLifecycle:()=>state.power,pwrActivateRevision:0,pwrActivateTimer:null,
    acBtnIdx:{value:null},dcBtnIdx:{value:null},
    staticWakeViewActive:true,powerButtonApplyUnconfirmed:status,powerButtonActivationPending:{value:false},PW:api.PW,
-   getPowerBtnIdx:async()=>0,assertPowerButtonPolicy:async()=>{},
+   getPowerBtnIdx:async()=>0,assertPowerButtonPolicy:async()=>{},getActiveScheme:api.getActiveScheme,
+   retiredPowerButtonWrites:new Map(),
    window:{setTimeout(fn){timers.set(++id,fn);return id;},clearTimeout(timer){timers.delete(timer);}},
    reactivateCurrentScheme:(...args)=>{const flight=api.reactivateCurrentScheme(...args);flights.push(flight);return flight;},
   });
-  const schedule=()=>functions.schedulePwrActivate({},functions.staticWakeReadbackKey(state.power));
+  const schedule=()=>functions.schedulePwrActivate(api.captureSleepPowerWrite({},true),functions.staticWakeReadbackKey(state.power));
   const run=()=>{const [timer,fn]=timers.entries().next().value;timers.delete(timer);fn();};
   schedule();
   const schemeEntered=new Promise(resolve=>{state.onBoundary=stage=>{if(stage==='scheme-read')resolve();};});
@@ -428,8 +517,26 @@ export async function runSleepButtonApplyStatus(){
   await assert.rejects(flights[0],/请求已失效/,mode);
   const writes=()=>state.calls.filter(call=>call.args?.[0]==='/setactive').length;
   assert.equal(writes(),0);assert.equal(status.value,true);
-  if(mode==='superseded-during-query'){run();await flights[1];assert.equal(writes(),1);assert.equal(status.value,false);}
+  if(mode==='superseded-during-query'){run();await flights[1];await new Promise(setImmediate);assert.equal(writes(),1);assert.equal(status.value,false);}
   bridgeCases.push(mode);
+ }
+ for(const change of [{publicationRevision:18},{generation:42,publicationRevision:18}]){
+  const {api,state}=fixture(bridgeSource),timers=[],reads=[];
+  const key='[41,2,8,0]';
+  const functions=evaluate(select(script,['staticWakeReadbackKey','sleepPowerReceiptOwner','markPowerButtonApplyUnconfirmed','schedulePwrActivate','retryPowerButtonActivation']),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>state.power,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
+   staticWakeViewActive:true,busy:{value:false},powerButtonReadbackPending:{value:false},isYemanScheme:{value:true},
+   powerButtonReadbackIncomplete:{value:false},powerButtonReadKey:{value:key},powerButtonReadPublication:17,
+   powerButtonApplyUnconfirmed:{value:true},powerButtonActivationPending:{value:false},pwrActivateRevision:0,pwrActivateTimer:null,
+   acBtnIdx:{value:0},dcBtnIdx:{value:0},captureSleepPowerWrite:api.captureSleepPowerWrite,
+   observePowerButtonScope:scope=>reads.push(scope),invalidatePowerButtonReadback:()=>reads.push('invalidate'),
+   reconcilePowerButtons:async()=>{reads.push('read');},window:{setTimeout(fn){timers.push(fn);return timers.length;}},
+  });
+  state.power={...state.power,...change};
+  functions.retryPowerButtonActivation();
+  assert.equal(timers.length,0,'an old retry control cannot schedule power scheme activation');
+  assert.deepEqual(reads,[change.generation===undefined?'invalidate':functions.staticWakeReadbackKey(state.power),'read']);
+  bridgeCases.push(change.generation===undefined?'explicit refresh rejects a stale publication':'explicit refresh rejects a stale generation');
  }
  // Explicit retry refreshes the active scheme, not the saved button index, and does not duplicate an in-flight retry.
  {
@@ -438,14 +545,16 @@ export async function runSleepButtonApplyStatus(){
    ...powerHelpers,getSharedPowerLifecycle:()=>state.power,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
    staticWakeViewActive:true,busy:{value:false},powerButtonReadbackPending:{value:false},isYemanScheme:{value:true},PW:api.PW,
    pwrActivateRevision:0,pwrActivateTimer:null,powerButtonApplyUnconfirmed:status,powerButtonActivationPending:pending,
-   acBtnIdx:{value:null},dcBtnIdx:{value:null},
+   acBtnIdx:{value:0},dcBtnIdx:{value:0},powerButtonReadbackIncomplete:{value:false},
+   powerButtonReadKey:{value:'[41,2,8,0]'},powerButtonReadPublication:17,
    captureSleepPowerWrite:api.captureSleepPowerWrite,
-   getPowerBtnIdx:async()=>0,assertPowerButtonPolicy:async()=>{},
+   getPowerBtnIdx:async()=>0,assertPowerButtonPolicy:async()=>{},getActiveScheme:api.getActiveScheme,
+   retiredPowerButtonWrites:new Map(),
    reactivateCurrentScheme:(...args)=>flight=api.reactivateCurrentScheme(...args),
    window:{setTimeout(fn,delay){assert.equal(delay,0);timers.push(fn);return timers.length;},clearTimeout(){assert.fail('unexpected retry replacement');}},
   });
   functions.retryPowerButtonActivation();functions.retryPowerButtonActivation();assert.equal(timers.length,1);
-  timers.shift()();await flight;await Promise.resolve();
+  timers.shift()();await flight;await new Promise(setImmediate);
   assert.deepEqual(state.calls.filter(c=>c.kind==='shell').map(c=>c.args),[['/setactive','SCHEME_CURRENT']]);
   assert.equal(status.value,false);assert.equal(pending.value,false);
   functions.retryPowerButtonActivation();assert.equal(timers.length,0);
@@ -460,7 +569,9 @@ export async function runSleepButtonApplyStatus(){
    ...powerHelpers,getSharedPowerLifecycle:()=>state.power,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
    staticWakeViewActive:true,busy:{value:false},powerButtonReadbackPending:{value:false},isYemanScheme:{value:true},PW:api.PW,
    pwrActivateRevision:0,pwrActivateTimer:null,powerButtonApplyUnconfirmed:status,powerButtonActivationPending:pending,msg,
-   acBtnIdx:{value:3},dcBtnIdx:{value:mode.includes('missing')?null:0},
+   acBtnIdx:{value:3},dcBtnIdx:{value:mode.includes('missing')?null:0},powerButtonReadbackIncomplete:{value:false},
+   powerButtonReadKey:{value:'[41,2,8,0]'},powerButtonReadPublication:17,
+   getActiveScheme:api.getActiveScheme,retiredPowerButtonWrites:new Map(),
    getPowerBtnIdx:async ac=>!ac&&(mode==='missing-before'||(mode==='missing-after'&&state.calls.some(c=>c.args?.[0]==='/setactive')))?null:api.getPowerBtnIdx(ac),
    assertPowerButtonPolicy:api.assertPowerButtonPolicy,
    captureSleepPowerWrite:api.captureSleepPowerWrite,reactivateCurrentScheme:(...args)=>flight=api.reactivateCurrentScheme(...args),
@@ -504,10 +615,10 @@ export async function runSleepButtonApplyStatus(){
   if(mode.includes('policy'))assert.match(msg.value,/Windows 策略/);
   bridgeCases.push('button refresh '+mode);
  }
- for(const mode of ['S4-conflict-after-plan-probe','S4-lost-after-refresh','S4-unknown-before-refresh','S4-healthy','no-S4-configured']){
+ for(const mode of ['S4-conflict-after-plan-probe','S4-lost-after-refresh','S4-unknown-before-refresh','S4-lost-at-final-plan-read','S4-healthy','no-S4-configured']){
   const {api,state}=createSleepPowerOwnerFixture(bridgeSource),status={value:true},pending={value:false},msg={value:''},timers=[];
   const hibernateSupported={value:true},fullS4Available={value:true};
-  let flight,reads=0;
+  let flight,reads=0,feedback=0;
   state.buttons={ac:4,dc:mode==='no-S4-configured'?1:2};
   if(mode==='S4-conflict-after-plan-probe')state.onBoundary=stage=>{
    if(stage==='scheme-read')state.hibernateState=state=>({...state,fullS4Available:false});
@@ -523,19 +634,24 @@ export async function runSleepButtonApplyStatus(){
     hibernateSupported.value=receipt.supportedKnown?receipt.supported:null;fullS4Available.value=receipt.fullS4Available;
     return receipt.enabledKnown?receipt.enabled:null;
    },
-   getPowerBtnIdx:api.getPowerBtnIdx,assertPowerButtonPolicy:api.assertPowerButtonPolicy,
+   getPowerBtnIdx:api.getPowerBtnIdx,assertPowerButtonPolicy:api.assertPowerButtonPolicy, getActiveScheme:async()=>{
+    const scheme=await api.getActiveScheme();
+    if(mode==='S4-lost-at-final-plan-read')state.enabled=false;
+    return scheme;
+   }, retiredPowerButtonWrites:new Map(),
    reactivateCurrentScheme:(...args)=>flight=api.reactivateCurrentScheme(...args),
    invalidatePowerButtonReadback:()=>{},reconcilePowerButtons:async()=>{},
    window:{setTimeout(fn){timers.push(fn);return timers.length;},clearTimeout(){assert.fail('unexpected replacement');}},
   });
-  functions.schedulePwrActivate(api.captureSleepPowerWrite({},true),functions.staticWakeReadbackKey(state.power));
+  functions.schedulePwrActivate(api.captureSleepPowerWrite({},true),functions.staticWakeReadbackKey(state.power),0,()=>feedback++);
   timers.shift()();
   const success=mode==='S4-healthy'||mode==='no-S4-configured';
-  if(success)await flight;else await assert.rejects(flight,/完整 S4 休眠未确认/,mode);
+  if(success||mode==='S4-lost-at-final-plan-read')await flight;else await assert.rejects(flight,/完整 S4 休眠未确认/,mode);
   await new Promise(setImmediate);
   const writes=state.calls.filter(c=>c.kind==='shell').map(c=>c.args);
-  assert.deepEqual(writes,success||mode==='S4-lost-after-refresh'?[['/setactive','SCHEME_CURRENT']]:[]);
-  assert.equal(reads,mode==='no-S4-configured'?0:success||mode==='S4-lost-after-refresh'?2:1);
+  assert.deepEqual(writes,success||['S4-lost-after-refresh','S4-lost-at-final-plan-read'].includes(mode)?[['/setactive','SCHEME_CURRENT']]:[]);
+  assert.equal(reads,mode==='no-S4-configured'?0:mode==='S4-healthy'||mode==='S4-lost-at-final-plan-read'?5:mode==='S4-lost-after-refresh'?3:1,mode);
+  assert.equal(feedback,success?1:0,mode);
   assert.equal(status.value,!success);assert.equal(pending.value,false);
   if(!success)assert.match(msg.value,/完整 S4 休眠未确认/);
   bridgeCases.push('button refresh '+mode);
@@ -548,26 +664,27 @@ export function createSleepPowerUiFixture(owner){
  const script=fs.readFileSync(viewFile,'utf8').match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
  const ref=value=>({value}),busy=ref(false),msg=ref(''),acBtnIdx=ref(2),dcBtnIdx=ref(2),hibSize=ref(null),hibernateOn=ref(owner.state.enabled),hibernateSupported=ref(true),confirmOff=ref(false),sleepPreferenceWarnings={};
  const fullS4Available=ref(owner.state.enabled);
- const powerButtonApplyUnconfirmed=ref(false);
+ const powerButtonApplyUnconfirmed=ref(false),powerButtonActivationPending=ref(false),powerButtonReadbackPending=ref(false);
  const hibLoading=ref(false),hibReadbackPending=ref(false);
  const wanted=['onPwrBtn','onHibernate','confirmHibernateOff','onHibSize','powerButtonOptions','staticWakeReadbackKey','markPowerButtonApplyUnconfirmed','reconcilePowerButtons','bindFixtureButtonReadback',
   'retryPowerButtonReadback','observePowerButtonScope','invalidatePowerButtonReadback',
-  'beginHibernateStateWrite','finishHibernateStateWrite','invalidateHibernateState','refreshHibernateState','reconcileHibernateState','retryHibernateStateRead','rememberHibernateSize','cachedHibernateSize','reconcileHibernateSize'];
+  'beginHibernateStateWrite','finishHibernateStateWrite','invalidateHibernateState','observeHibernateScope','refreshHibernateState','reconcileHibernateState','retryHibernateStateRead','rememberHibernateSize','cachedHibernateSize','retireHibernateSizeRead','reconcileHibernateSize'];
  if(script.includes('function sleepPowerReceiptOwner('))wanted.push('sleepPowerReceiptOwner');
  if(script.includes('function showSleepPreferenceResult('))wanted.push('showSleepPreferenceResult');
- const bind='\nfunction bindFixtureButtonReadback(){powerButtonReadKey.value=staticWakeReadbackKey(getSharedPowerLifecycle());}';
+ if(owner.buttonActivationPorts)wanted.push('schedulePwrActivate');
+ const bind='\nfunction bindFixtureButtonReadback(){const power=getSharedPowerLifecycle();powerButtonReadKey.value=staticWakeReadbackKey(power);powerButtonReadPublication=power?.publicationRevision;hibStatePowerKey=powerButtonReadKey.value;hibStateReadPublication=power?.publicationRevision;}';
  const functions=evaluate(select(script+bind,wanted),{busy,msg,acBtnIdx,dcBtnIdx,hibSize,hibernateOn,hibernateSupported,confirmOff,sleepPreferenceWarnings,readHibernateState:owner.readPageHibernateState??owner.api.readHibernateState,isYemanScheme:ref(true),powerButtonReadRevision:0,powerButtonWriting:false,
   setPowerBtnIdx:owner.api.setPowerBtnIdx,getPowerBtnIdx:owner.api.getPowerBtnIdx,assertPowerButtonPolicy:owner.api.assertPowerButtonPolicy,assertPowerButtonBattery:owner.api.assertPowerButtonBattery,setHibernate:owner.api.setHibernate,setHibernateSize:owner.api.setHibernateSize,readHibernateSize:owner.api.readHibernateSize,
-  staticWakeViewActive:true,hibReadbackPending,powerButtonReadbackPending:ref(false),powerButtonApplyUnconfirmed,powerButtonActivationPending:ref(false),pwrActivateRevision:0,pwrActivateTimer:null,
-  hibStateRevision:0,hibStateWriting:false,hibLoading,hibReadbackInFlight:ref(false),hibSizePowerKey:undefined,retiredPowerButtonWrites:new Map(),
-  hibSizeRevision:0,hibSizeReadbackPending:ref(false),hibSizeReadbackInFlight:ref(false),hibSizePending:ref(null),
+  staticWakeViewActive:true,hibReadbackPending,powerButtonReadbackPending,powerButtonApplyUnconfirmed,powerButtonActivationPending,pwrActivateRevision:0,pwrActivateTimer:null,
+  hibStateRevision:0,hibStatePowerKey:undefined,hibStateReadPublication:undefined,hibStateWriting:false,hibLoading,hibReadbackInFlight:ref(null),hibSizePowerKey:undefined,retireHibernateConfirmation:()=>{confirmOff.value=false;},hibernateConfirmation:undefined,hibernateConfirmPanel:ref(null),ownsHibernateConfirm:()=>false,retireHibernateSizeDraft:()=>{},retiredPowerButtonWrites:new Map(),
+  hibSizeRevision:0,hibSizeReadbackPending:ref(false),hibSizeReadbackInFlight:ref(null),hibSizePending:ref(null),
   fullS4Available,sleepCapabilities:ref(null),canUseHibernate:{get value(){return hibernateOn.value===true&&fullS4Available.value===true;}},
   canAssignPowerButtonHibernate:{get value(){return !hibLoading.value&&!hibReadbackPending.value&&hibernateSupported.value===true&&(hibernateOn.value===false||(hibernateOn.value===true&&fullS4Available.value===true));}},
   activeSchemeGuid:ref(owner.api.PW.YEMAN),getActiveScheme:owner.readActiveScheme??(async()=>owner.state.active??owner.api.PW.YEMAN),
-  PW:owner.api.PW,acPowerButtonMenu:ref(null),dcPowerButtonMenu:ref(null),powerButtonReadKey:ref(undefined),powerButtonReadbackInFlight:ref(false),
-  captureSleepPowerWrite:owner.api.captureSleepPowerWrite,schedulePwrActivate:submitted=>owner.state.delayedRefresh=submitted,nextTick:async()=>{},document:{querySelector:()=>null},focusGamepadElement:()=>{},staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,getSharedPowerLifecycle:()=>owner.state.power,...powerHelpers});
+  PW:owner.api.PW,acPowerButtonMenu:ref(null),dcPowerButtonMenu:ref(null),powerButtonReadKey:ref(undefined),powerButtonReadPublication:undefined,powerButtonReadbackInFlight:ref(owner.buttonReadbackIdle ? null : false),
+  captureSleepPowerWrite:owner.api.captureSleepPowerWrite,...(owner.buttonActivationPorts??{schedulePwrActivate:submitted=>owner.state.delayedRefresh=submitted}),nextTick:async()=>{},document:{querySelector:()=>null},focusGamepadElement:()=>{},staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,getSharedPowerLifecycle:()=>owner.state.power,...powerHelpers});
  functions.bindFixtureButtonReadback();
- return {functions,busy,msg,acBtnIdx,dcBtnIdx,hibSize,hibernateOn,hibReadbackPending,sleepPreferenceWarnings,powerButtonApplyUnconfirmed};
+ return {functions,busy,msg,acBtnIdx,dcBtnIdx,hibSize,hibernateOn,confirmOff,hibReadbackPending,sleepPreferenceWarnings,powerButtonApplyUnconfirmed,powerButtonActivationPending,powerButtonReadbackPending};
 }
 
 export async function runSleepButtonHibernatePublication(out){
@@ -575,6 +692,73 @@ export async function runSleepButtonHibernatePublication(out){
  const renew=f=>{f.state.power={...f.state.power,publicationRevision:19,admissionRevision:1};};
  const writes=f=>f.state.calls.filter(call=>call.kind==='shell');
  const test=async(name,run)=>{await run();cases.push(name);};
+ for(const boundary of ['first plan probe','AC index','last plan probe'])await test('Button readback rejects a newer publication during '+boundary,async()=>{
+  const f=createSleepPowerOwnerFixture(source);
+  let planReads=0,indexReads=0,change=true;
+  const publish=()=>{if(change)f.state.power={...f.state.power,publicationRevision:18};};
+  const ui=createSleepPowerUiFixture({...f,
+   readActiveScheme:async()=>{
+    planReads++;
+    if(boundary===(planReads===1?'first plan probe':'last plan probe'))publish();
+    return f.api.PW.YEMAN;
+   },
+   api:{...f.api,getPowerBtnIdx:async ac=>{
+    indexReads++;
+    if(ac&&boundary==='AC index')publish();
+    return change?3:0;
+   }},
+  });
+  ui.functions.invalidatePowerButtonReadback();
+  await ui.functions.reconcilePowerButtons();
+  assert.equal(f.state.power.publicationRevision,18);
+  assert.equal(ui.powerButtonReadbackPending.value,true,'stale readback must not enable editing');
+  assert.equal(ui.acBtnIdx.value,2);assert.equal(ui.dcBtnIdx.value,2);
+  assert.equal(planReads,boundary==='last plan probe'?2:1);
+  assert.equal(indexReads,boundary==='first plan probe'?0:2);
+  change=false;
+  await ui.functions.reconcilePowerButtons();
+  assert.equal(ui.powerButtonReadbackPending.value,false);
+  assert.equal(ui.acBtnIdx.value,0);assert.equal(ui.dcBtnIdx.value,0);
+  assert.equal(writes(f).length,0);
+ });
+ for(const mode of ['queued','in-flight','second-plan-lost'])await test('New button edit retires previous activation: '+mode,async()=>{
+  const f=createSleepPowerOwnerFixture(source),timers=new Map(),edits=[],cues=[],dispatches=[];
+  let nextTimer=0,nextPlan,oldApply;
+  const ui=createSleepPowerUiFixture({...f,
+   readActiveScheme:()=>nextPlan??Promise.resolve(f.api.PW.YEMAN),
+   api:{...f.api,setPowerBtnIdx:async(ac,index)=>{edits.push([ac,index]);return {saved:true};}},
+   buttonActivationPorts:{
+    window:{setTimeout(fn,delay){assert.equal(delay,2000);timers.set(++nextTimer,fn);return nextTimer;},clearTimeout(id){timers.delete(id);}},
+    reactivateCurrentScheme:(_submitted,_plan,current)=>new Promise(resolve=>{
+     oldApply=()=>{if(current())dispatches.push('apply');resolve();};
+    }),
+   },
+  });
+  const fire=()=>{const [id,fn]=timers.entries().next().value;timers.delete(id);fn();};
+  await ui.functions.onPwrBtn(true,3,()=>cues.push('AC'));
+  assert.equal(timers.size,1);
+  if(mode==='in-flight')fire();
+  let release;
+  nextPlan=new Promise(resolve=>{release=resolve;});
+  const second=ui.functions.onPwrBtn(false,0,()=>cues.push('DC'));
+  assert.equal(ui.busy.value,true);
+  assert.equal(timers.size,0,'the first edit still has a live timer at the second edit boundary');
+  if(mode==='in-flight'){
+   oldApply();await new Promise(setImmediate);
+   assert.deepEqual(dispatches,[],'the first edit can still apply while the second edit owns the page');
+  }
+  assert.equal(ui.powerButtonApplyUnconfirmed.value,true);
+  assert.equal(ui.powerButtonActivationPending.value,false);
+  assert.deepEqual(cues,[]);
+  const failed=mode==='second-plan-lost';
+  release(failed?f.api.PW.WIN_BAL:f.api.PW.YEMAN);await second;
+  assert.deepEqual(edits,failed?[[true,3]]:[[true,3],[false,0]]);
+  assert.equal(timers.size,failed?0:1);
+  if(!failed){fire();oldApply();await new Promise(setImmediate);}
+  assert.deepEqual(dispatches,failed?[]:['apply']);
+  assert.deepEqual(cues,failed?[]:['DC']);
+  assert.equal(ui.powerButtonApplyUnconfirmed.value,failed);
+ });
  for(const side of ['ac','dc'])await test('Conflicting button policy blocks the write on '+side,async()=>{
   const f=createSleepPowerOwnerFixture(source);
   f.state.buttonPolicy={[side]:0};
@@ -626,7 +810,8 @@ export async function runSleepButtonHibernatePublication(out){
   await ui.functions.onPwrBtn(false,1,()=>accepted++);
   if(mode==='confirmed'){
    assert.deepEqual(writes(f).map(call=>call.args.slice(0,2).join(' ')),['/hibernate on','/hibernate /type','/setdcvalueindex '+f.api.PW.YEMAN]);
-   assert.equal(accepted,1);assert.equal(f.state.enabled,true);
+   assert.equal(accepted,0,'a saved index is not an activation receipt');
+   assert(f.state.delayedRefresh);assert.equal(f.state.enabled,true);
   }else{
    assert.equal(f.state.enabled,false,mode+' battery must not enable S4');
    assert.deepEqual(writes(f),[]);assert.equal(accepted,0);assert.equal(f.state.delayedRefresh,undefined);
@@ -650,7 +835,8 @@ export async function runSleepButtonHibernatePublication(out){
   const f=createSleepPowerOwnerFixture(source);f.state.enabled=false;
   const ui=createSleepPowerUiFixture(f);ui.functions.rememberHibernateSize(60,ui.functions.staticWakeReadbackKey(f.state.power));
   let feedback=0;await ui.functions.onPwrBtn(true,1,()=>feedback++);
-  assert.equal(feedback,1);assert.equal(f.state.enabled,true);assert.equal(f.state.size,60);
+  assert.equal(feedback,0,'a saved index is not an activation receipt');
+  assert(f.state.delayedRefresh);assert.equal(f.state.enabled,true);assert.equal(f.state.size,60);
   await f.api.reactivateCurrentScheme(f.state.delayedRefresh);
   assert.deepEqual(writes(f).map(c=>c.args[0]==='/setacvalueindex'?'button':c.args.join(' ')),['/hibernate on','/hibernate /type full','/hibernate /size 60','button','/setactive SCHEME_CURRENT']);
   for(const c of writes(f))assert.equal(c.admission.expectedPowerPublicationRevision,17);
@@ -823,7 +1009,11 @@ export async function runSleepPowerBootOwner(out,args=[]){
   :[...writes,'native-dispatch-2','shell-return-2','hibernate-read-1','registry-read-1'];
  for(const field of ['screen','sleep','hibernate'])for(const ac of [true,false])operations.push({name:'timeout-'+field+'-'+(ac?'ac':'dc'),stages:[...writes,'registry-read-1','scheme-read-1','native-dispatch-2','shell-return-2','scheme-read-2'],timeout:true,run:(api,options)=>api.setSleepTimeout(field,ac,1,options)});
  for(const ac of [true,false])operations.push({name:'button-'+(ac?'ac':'dc'),stages:[...(ac?[]:['battery-read-1']),...writes,'registry-read-1'],run:(api,options)=>api.setPowerBtnIdx(ac,3,options)});
- operations.push({name:'hibernate-on',stages:[...writes,'native-dispatch-2','shell-return-2','hibernate-read-1'],run:(api,options)=>api.setHibernate(true,options)},
+ const hibernateEnablePreflight=select(source,['setHibernate']).includes('before.supportedKnown');
+ const hibernateOnStages=hibernateEnablePreflight
+  ?['hibernate-read-1',...writes,'native-dispatch-2','shell-return-2','hibernate-read-2']
+  :[...writes,'native-dispatch-2','shell-return-2','hibernate-read-1'];
+ operations.push({name:'hibernate-on',stages:hibernateOnStages,run:(api,options)=>api.setHibernate(true,options)},
   {name:'hibernate-off',stages:[...writes,'hibernate-read-1'],run:(api,options)=>api.setHibernate(false,options)},
   {name:'hibernate-size',stages:sizeStages,run:(api,options)=>api.setHibernateSize(60,options)},
   {name:'refresh',stages:writes,run:(api,options)=>api.reactivateCurrentScheme(options)});
@@ -879,6 +1069,7 @@ export async function checkSleepTimeoutGesturePublication(source=fs.readFileSync
  release(f.state.active);await first;
  assert.equal(f.state.calls.filter(c=>c.kind==='shell').length,0);
  assert.equal(v.sleepTimeouts.acSleep,60);assert.match(v.msg.value,/电源状态已变化/);assert.equal(feedback,0);
+ await v.functions.bindFixtureReadback();
  await v.functions.onSleepTimeout('sleep',true,1,()=>{feedback++;});
  assert.equal(f.stored('sleep',true),60);assert.equal(f.live('sleep',true),60);assert.equal(feedback,1);
  assert.deepEqual(f.state.calls.filter(c=>c.kind==='shell').map(c=>c.admission.expectedPowerPublicationRevision),[18,18]);
@@ -907,6 +1098,36 @@ export async function runSleepTimeouts(out,args=[]){
   const f=fixture(source);f.setPolicy('sleep',true,60);
   assert.deepEqual(clone(await f.api.setSleepTimeout('sleep',true,1)),{saved:true,applied:true});
   assert.equal(applied(f).length,1);
+ });
+ for(const field of ['sleep','hibernate'])for(const phase of ['save','refresh'])
+  await check(`Interactive ${field} timeout stops on a policy change during ${phase} admission`,async()=>{
+   for(const ac of [true,false]){
+    const f=fixture(source);let probes=0,changed=false;
+    const saved=phase==='refresh';
+    f.state.onBoundary=stage=>{
+     const s4=field==='hibernate';
+     if(stage!==(s4?'hibernate-read':'scheme-read')||++probes!==(saved?(s4?4:2):(s4?2:1)))return;
+     changed=true;f.setPolicy(field,ac,120);
+    };
+    await assert.rejects(f.api.setSleepTimeout(field,ac,1,{requireActiveYemanPlan:true}),error=>
+     /系统策略.*120 秒/.test(error.message)&&error.sleepTimeoutApplyUnconfirmed===(saved?true:undefined));
+    assert.equal(changed,true);
+    assert.equal(shellCalls(f).length,saved?1:0);
+    assert.equal(applied(f).length,0);
+    assert.equal(f.stored(field,ac),saved?60:3600);
+   }
+  });
+ await check('Interactive timeout refuses index writes when the plan changes during the last pre-save policy read',async()=>{
+  for(const field of Object.keys(expectedFields))for(const ac of [true,false]){
+   const f=fixture(source);let policyReads=0;
+   f.state.onBoundary=stage=>{
+    if(stage==='policy-read'&&++policyReads===2)f.state.active=f.other;
+   };
+   await assert.rejects(f.api.setSleepTimeout(field,ac,1,{requireActiveYemanPlan:true}),error=>
+    /活动电源方案/.test(error.message)&&error.sleepTimeoutApplyUnconfirmed===undefined);
+   assert.equal(policyReads,2);assert.equal(shellCalls(f).length,0);
+   assert.equal(f.stored(field,ac),3600);assert.equal(f.stored(field,ac,f.other),3600);
+  }
  });
  for(const phase of ['before-write','after-write','after-activation'])for(const failure of ['unreadable','malformed'])
   await check(`Interactive timeout ${phase} rejects ${failure} policy`,async()=>{
@@ -939,14 +1160,31 @@ export async function runSleepTimeouts(out,args=[]){
    assert.equal(shellCalls(f).length,2);
   }
  });
+ await check('An intervening edit to any saved timeout blocks interactive refresh',async()=>{
+  for(const field of Object.keys(expectedFields))for(const ac of [true,false]){
+   const f=fixture(source),spec=expectedFields[field];let firstRead=false,changed=false;
+   f.state.onBoundary=stage=>{
+    if(stage==='registry-read')firstRead=true;
+    if(stage==='policy-read'&&firstRead&&!changed){
+     changed=true;f.state.values.set(key(f.api.PW.YEMAN,spec.subGroup,spec.setting,ac),120);
+    }
+   };
+   await assert.rejects(f.api.setSleepTimeout(field,ac,1,{requireActiveYemanPlan:true}),error=>
+    error.sleepTimeoutApplyUnconfirmed===true&&/期望 60 秒.*120 秒/.test(error.message));
+   assert.equal(changed,true);assert.equal(f.stored(field,ac),120);
+   assert.equal(f.live(field,ac),3600);assert.equal(shellCalls(f).length,1);
+  }
+ });
  await check('Publication revoked on refreshed timeout read prevents success',async()=>{
-  const f=fixture(source);let reads=0;
+  const f=fixture(source);let revoked=false;
   f.state.onBoundary=stage=>{
-   if(stage==='registry-read'&&++reads===2)f.state.power={...f.state.power,publicationRevision:18};
+   if(stage==='registry-read'&&shellCalls(f).some(c=>c.args[0]==='/setactive')){
+    revoked=true;f.state.power={...f.state.power,publicationRevision:18};
+   }
   };
   await assert.rejects(f.api.setSleepTimeout('sleep',false,1,{requireActiveYemanPlan:true}),error=>
    error.sleepTimeoutApplyUnconfirmed===true);
-  assert.equal(reads,2);assert.equal(shellCalls(f).length,2);
+  assert.equal(revoked,true);assert.equal(shellCalls(f).length,2);
  });
  for(const [hook,refreshes] of [['afterWrite',0],['beforeActivate',1]])await check(`Policy appearing at ${hook} prevents an applied receipt`,async()=>{
   const f=fixture(source);f.state[hook]=()=>f.setPolicy('sleep',true,120);
@@ -994,11 +1232,34 @@ export async function runSleepTimeouts(out,args=[]){
   await assert.rejects(f.api.setSleepTimeout('sleep',true,1,{requireActiveYemanPlan:true}),/活动电源方案已变更或未确认/);
   assert.equal(shellCalls(f).length,0);assert.equal(f.stored('sleep',true),3600);assert.equal(f.stored('sleep',true,f.other),3600);
  });
+ for(const ac of [true,false])await check(`Interactive ${ac?'AC':'DC'} timeout skips refresh when the plan changes during final index readback`,async()=>{
+  const f=fixture(source);let reads=0;
+  f.state.onBoundary=stage=>{
+   if(stage==='registry-read'&&++reads===2)f.state.active=f.other;
+  };
+  await assert.rejects(f.api.setSleepTimeout('sleep',ac,1,{requireActiveYemanPlan:true}),error=>
+   /活动电源方案已变更或未确认/.test(error.message)&&error.sleepTimeoutApplyUnconfirmed===true);
+  assert.equal(reads,2);assert.equal(f.stored('sleep',ac),60);
+  assert.equal(f.stored('sleep',ac,f.other),3600);assert.equal(f.state.active,f.other);
+  assert.equal(applied(f).length,0);
+ });
  await check('Interactive S4 timeout probes active plan after the bridge S4 read',async()=>{
   const f=fixture(source);f.state.onBoundary=stage=>{if(stage==='hibernate-read')f.state.active=f.other;};
   await assert.rejects(f.api.setSleepTimeout('hibernate',false,1,{requireActiveYemanPlan:true}),/活动电源方案已变更或未确认/);
   assert.deepEqual(f.state.calls.map(call=>call.kind),['hibernate-read','active']);
   assert.equal(f.stored('hibernate',false),3600);
+ });
+ for(const [probe,writes] of [[1,0],[3,1]])await check(`Interactive S4 timeout stops if full S4 is lost during scheme probe ${probe}`,async()=>{
+  for(const ac of [true,false]){
+   const f=fixture(source);let probes=0;
+   f.state.onBoundary=stage=>{
+    if(stage==='scheme-read'&&++probes===probe)f.state.hibernateState=s=>({...s,fullS4Available:ac?false:null});
+   };
+   await assert.rejects(f.api.setSleepTimeout('hibernate',ac,1,{requireActiveYemanPlan:true}),error=>
+    /完整 S4/.test(error.message)&&error.sleepTimeoutApplyUnconfirmed===(writes?true:undefined));
+   assert.equal(shellCalls(f).length,writes);assert.equal(applied(f).length,0);
+   assert.equal(f.stored('hibernate',ac),writes?60:3600);
+  }
  });
  for(const [stage,refreshes] of [['afterWrite',0],['beforeActivate',1]])await check(`Interactive positive S4 timeout does not claim application on S4 loss at ${stage}`,async()=>{
   for(const ac of [true,false]){
@@ -1014,22 +1275,40 @@ export async function runSleepTimeouts(out,args=[]){
   }
  });
  await check('Interactive timeout does not refresh a different plan selected during the S4 recheck',async()=>{
-  const f=fixture(source);let reads=0;
-  f.state.onBoundary=stage=>{if(stage==='hibernate-read'&&++reads===2)f.state.active=f.other;};
+  const f=fixture(source);let switched=false;
+  f.state.onBoundary=stage=>{
+   if(stage==='hibernate-read'&&!switched&&f.stored('hibernate',true)===60){switched=true;f.state.active=f.other;}
+  };
   await assert.rejects(f.api.setSleepTimeout('hibernate',true,1,{requireActiveYemanPlan:true}),error=>
    error.sleepTimeoutApplyUnconfirmed===true&&/活动电源方案已变更/.test(error.message));
-  assert.equal(reads,2);assert.equal(f.stored('hibernate',true),60);assert.equal(applied(f).length,0);
+  assert.equal(switched,true);assert.equal(f.stored('hibernate',true),60);assert.equal(applied(f).length,0);
  });
- for(const [mode,expected] of [['missing-before',0],['lost-after',1],['confirmed',1]])await check(`Retry of all timeout values verifies positive S4 capability: ${mode}`,async()=>{
+ for(const [mode,expected] of [['missing-before',0],['lost-at-final-plan-read',0],['retired-during-final-s4-read',0],['lost-after',1],['lost-during-final-page-plan-read',1],['confirmed',1]])await check(`Retry of all timeout values verifies positive S4 capability: ${mode}`,async()=>{
   const f=fixture(source),v=ui(f);v.timeoutApplyUnconfirmed.value=true;
-  let full=mode!=='missing-before',reads=0;
-  v.ports.refreshHibernateState=async()=>{reads++;return full ? true : null;};
+  let full=mode!=='missing-before',reads=0,schemeReads=0;
+  f.state.onBoundary=stage=>{
+   if(stage==='scheme-read'&&++schemeReads===2&&mode==='lost-at-final-plan-read')full=false;
+  };
+  v.ports.refreshHibernateState=async()=>{
+   reads++;
+   if(mode==='retired-during-final-s4-read'&&reads===2){
+    assert.equal(schemeReads,2,'retire during the pre-dispatch S4 read');
+    f.state.power={...f.state.power,publicationRevision:18};
+   }
+   return full ? true : null;
+  };
   v.ports.reactivateCurrentScheme=f.api.reactivateCurrentScheme;
   if(mode==='lost-after')f.state.beforeActivate=()=>{full=false;};
+  if(mode==='lost-during-final-page-plan-read')v.ports.getActiveScheme=async()=>{
+   full=false;
+   return f.state.active;
+  };
   await v.functions.retrySleepTimeoutActivation();
   assert.deepEqual(shellCalls(f).map(c=>c.args[0]),Array(expected).fill('/setactive'));
-  assert.equal(reads,expected===0?1:2);assert.equal(v.timeoutApplyUnconfirmed.value,mode!=='confirmed');
-  if(mode!=='confirmed')assert.match(v.msg.value,/完整 S4 休眠未确认/);
+  assert.equal(v.timeoutApplyUnconfirmed.value,mode!=='confirmed');
+  assert.equal(reads,mode==='missing-before'?1:expected===0?2:mode==='lost-after'?3:4);
+  assert.equal(v.busy.value,false);
+  if(mode!=='confirmed'&&mode!=='retired-during-final-s4-read')assert.match(v.msg.value,/完整 S4 休眠未确认/);
  });
  await check('Retry with neither S4 timeout configured does not read S4 capability',async()=>{
   const f=fixture(source),v=ui(f);v.timeoutApplyUnconfirmed.value=true;
@@ -1058,11 +1337,64 @@ export async function runSleepTimeouts(out,args=[]){
   await assert.rejects(run(f.api),/电源状态已变化/);
   assert.deepEqual(shellCalls(f).map(call=>call.args.join(' ')),verbs);
  });
+ for(const miss of [1,2])await check('Unreadable active plan keeps button readback pending at probe '+miss,async()=>{
+  const f=createSleepPowerOwnerFixture(source);let plans=0,indices=0,unreadable=true;
+  const ui=createSleepPowerUiFixture({...f,buttonReadbackIdle:true,readActiveScheme:async()=>++plans===miss&&unreadable?'':f.api.PW.YEMAN,
+   api:{...f.api,getPowerBtnIdx:async()=>{++indices;return 0;}}});
+  ui.functions.invalidatePowerButtonReadback();
+  await ui.functions.reconcilePowerButtons();
+  assert.equal(ui.powerButtonReadbackPending.value,true);assert.equal(ui.acBtnIdx.value,null);assert.equal(ui.dcBtnIdx.value,null);
+  assert.equal(indices,miss===1?0:2);
+  unreadable=false;
+  ui.functions.retryPowerButtonReadback();await new Promise(setImmediate);
+  assert.equal(ui.powerButtonReadbackPending.value,false);assert.equal(ui.acBtnIdx.value,0);assert.equal(ui.dcBtnIdx.value,0);
+  assert.deepEqual(shellCalls(f),[]);
+ });
  for(const [ac,idx,stage] of [[false,3,'battery-read'],[true,1,'hibernate-read']])await check(`Interactive button rejects a plan switch during ${stage}`,async()=>{
   const f=createSleepPowerOwnerFixture(source);
   f.state.onBoundary=boundary=>{if(boundary===stage)f.state.active=f.api.PW.WIN_BAL;};
   await assert.rejects(f.api.setPowerBtnIdx(ac,idx,{requireActiveYemanPlan:true}),/活动电源方案已变更或未确认/);
   assert.equal(shellCalls(f).length,0);assert.deepEqual(f.state.buttons,{ac:0,dc:0});
+ });
+ await check('Power button readback follows two successive Ready publications and commits both fresh indexes',async()=>{
+  const f=createSleepPowerOwnerFixture(source);
+  const planReads=[],indexReads=[];
+  const ui=createSleepPowerUiFixture({...f,buttonReadbackIdle:true,
+   readActiveScheme:()=>new Promise(resolve=>planReads.push(resolve)),
+   api:{...f.api,getPowerBtnIdx:async ac=>{indexReads.push(ac);return ac?3:0;}},
+  });
+  const publish=revision=>{
+   f.state.power={...f.state.power,publicationRevision:revision};
+   return ui.functions.reconcilePowerButtons();
+  };
+  ui.functions.invalidatePowerButtonReadback();
+  const first=ui.functions.reconcilePowerButtons();
+  await publish(18);
+  assert.equal(planReads.length,1);
+  planReads[0](f.api.PW.YEMAN);
+  await first;
+  assert.equal(planReads.length,2);
+  await publish(19);
+  assert.equal(planReads.length,2);
+  planReads[1](f.api.PW.YEMAN);
+  await new Promise(setImmediate);
+  assert.equal(ui.powerButtonReadbackPending.value,true);
+  assert.equal(ui.acBtnIdx.value,2);
+  assert.equal(ui.dcBtnIdx.value,2);
+  assert.deepEqual(indexReads,[]);
+  assert.equal(planReads.length,3);
+  planReads[2](f.api.PW.YEMAN);
+  await new Promise(setImmediate);
+  assert.deepEqual(indexReads,[true,false]);
+  assert.equal(planReads.length,4);
+  assert.equal(ui.powerButtonReadbackPending.value,true);
+  planReads[3](f.api.PW.YEMAN);
+  await new Promise(setImmediate);
+  assert.equal(ui.powerButtonReadbackPending.value,false);
+  assert.equal(ui.acBtnIdx.value,3);
+  assert.equal(ui.dcBtnIdx.value,0);
+  assert.equal(ui.powerButtonApplyUnconfirmed.value,false);
+  assert.equal(shellCalls(f).length,0);
  });
  await check('Interactive button rejects a retired publication during the final scheme read',async()=>{
   const f=createSleepPowerOwnerFixture(source);
@@ -1077,6 +1409,20 @@ export async function runSleepTimeouts(out,args=[]){
   assert.equal(f.state.buttons.dc,2);assert.equal(f.state.buttons.ac,0);
   assert.deepEqual(shellCalls(f).map(c=>c.args[0]),['/setdcvalueindex']);
  });
+ await check('Interactive button rejects new policy during the final scheme read on AC and DC',async()=>{
+  for(const ac of [true,false])for(const invalid of [false,true]){
+   const f=createSleepPowerOwnerFixture(source);
+   const side=ac?'ac':'dc';
+   f.state.onBoundary=stage=>{
+    if(stage!=='scheme-read')return;
+    if(invalid)f.state.buttonPolicyFault='missing-envelope';
+    else f.state.buttonPolicy={[side]:0};
+   };
+   await assert.rejects(f.api.setPowerBtnIdx(ac,3,{requireActiveYemanPlan:true}),/Windows 策略/);
+   assert.equal(shellCalls(f).length,0);
+   assert.deepEqual(f.state.buttons,{ac:0,dc:0});
+  }
+ });
  for(const stage of ['shell-return','registry-read'])await check(`Interactive button does not report a retired save at ${stage}`,async()=>{
   const f=createSleepPowerOwnerFixture(source),v=createSleepPowerUiFixture(f);
   let feedback=0;
@@ -1086,6 +1432,28 @@ export async function runSleepTimeouts(out,args=[]){
   assert.equal(f.state.delayedRefresh,undefined);
   assert.equal(feedback,0);
   assert.deepEqual(shellCalls(f).map(c=>c.args[0]),['/setacvalueindex']);
+ });
+ for(const ac of [true,false])for(const fullS4Available of [false,null])
+  await check(`Interactive ${ac?'AC':'DC'} hibernate button preserves its action on late S4 loss (${fullS4Available})`,async()=>{
+   const f=createSleepPowerOwnerFixture(source),side=ac?'ac':'dc';
+   f.state.buttons[side]=1; // Existing Sleep action.
+   let changed=false;
+   f.state.onBoundary=stage=>{
+    if(stage!=='scheme-read')return;
+    changed=true;f.state.hibernateState=state=>({...state,fullS4Available});
+   };
+   await assert.rejects(f.api.setPowerBtnIdx(ac,1,{requireActiveYemanPlan:true}),/完整 S4 休眠未确认/);
+   assert.equal(changed,true);assert.equal(f.state.buttons[side],1);assert.equal(shellCalls(f).length,0);
+  });
+ for(const mode of ['unsupported','unknown','renewed'])await check('Hibernate enable rejects stale capability before its first command: '+mode,async()=>{
+  const f=createSleepPowerOwnerFixture(source);f.state.enabled=false;
+  f.state.hibernateState=state=>{
+   if(mode==='renewed')f.state.power={...f.state.power,publicationRevision:18};
+   return {...state,supported:mode!=='unsupported',supportedKnown:mode!=='unknown'};
+  };
+  await assert.rejects(f.api.setHibernate(true),mode==='renewed'?/电源状态/:/S4 休眠/);
+  assert.equal(f.state.enabled,false);
+  assert.deepEqual(shellCalls(f),[]);
  });
  for(const fullS4Available of [false,null,undefined,true])await check(`hibernate enable requires final full S4 readback (${fullS4Available})`,async()=>{
   const f=createSleepPowerOwnerFixture(source);f.state.enabled=false;
@@ -1103,9 +1471,73 @@ export async function runSleepTimeouts(out,args=[]){
   assert.deepEqual(shellCalls(f).map(call=>call.args.join(' ')),['/hibernate off']);
  });
  const hibernateView=fs.readFileSync(viewFile,'utf8').match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
- for(const mode of ['enabled','already-off','unknown','unsupported','republication','suspend','late-republication'])
+ for (const transition of ['new-ready','temporarily-not-ready','late-publication','click-before-publication-delivery']) await check('Sleep plan repair scopes preference reads: '+transition,async()=>{
+  const f=createSleepPowerOwnerFixture(source),ref=value=>({value}),noOp=()=>{};
+  const enabled=ref(null),next=Promise.withResolvers(),initial=f.state.power;
+  let reads=0,writes=0;
+  const api=evaluate(select(hibernateView,['staticWakeReadbackKey','staticWakePreferenceScope','reconcileSleepPowerReceipts','refreshSleepPlanPreference','onSleepPowerPlanOptimization']),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,
+   sleepPlanWriting:false,sleepPlanRevision:0,sleepPlanLastReadKey:undefined,sleepPlanReadPublication:undefined,sleepPlanReadInFlight:ref(null),
+   sleepPowerPlanOptimizationEnabled:enabled,wakePasswordMixed:ref(null),sleepCapabilities:ref(null),sleepGuardReady:ref(false),sleepGuardReadbackInFlight:ref(null),
+   staticWakePreferenceObservedScope:undefined,staticWakePreferenceWriting:false,refreshStaticWakePreference:noOp,
+   powerButtonActivationScope:undefined,powerButtonReadbackPending:ref(true),hibReadbackPending:ref(true),hibernateConfirmation:undefined,hibSize:ref(null),
+   hibSizeReadbackInFlight:ref(null),retireHibernateSizeRead:noOp,
+   staticWakePendingRequest:ref(null),busy:ref(false),msg:ref(''),ownsSleepProtectionFeedback:()=>true,
+   reconcileStaticWakeReadScope:noOp,observeSleepTimeoutScope:noOp,reconcileSleepTimeouts:noOp,observePowerButtonScope:noOp,
+   reconcilePowerButtons:noOp,observeHibernateScope:noOp,reconcileHibernateState:noOp,reconcileHibernateSize:noOp,reconcileSleepGuardConfig:noOp,
+   getSleepPowerPlanOptimizationEnabled:async()=>{
+    ++reads;
+    if(transition==='late-publication'){
+     if(reads>2)return next.promise;
+     f.state.power={...initial,publicationRevision:initial.publicationRevision+reads};
+     return true;
+    }
+    return reads===1?true:next.promise;
+   },
+   setSleepPowerPlanOptimizationEnabled:async()=>{++writes;},
+  });
+  await api.refreshSleepPlanPreference();
+  if(transition==='late-publication'){
+   await new Promise(setImmediate);
+   assert.equal(enabled.value,null,'retired replies must not settle this switch');
+   assert.equal(reads,3,'the latest Ready needs a read after the earlier followup retires');
+   await api.onSleepPowerPlanOptimization(false,()=>assert.fail('Outdated preference accepted a gesture'));
+   assert.equal(writes,0);
+   next.resolve(false);
+   await new Promise(setImmediate);
+   assert.equal(enabled.value,false);assert.equal(reads,3);
+   return;
+  }
+  assert.equal(enabled.value,true);
+  if (transition === 'click-before-publication-delivery') {
+   f.state.power = {...initial, publicationRevision: 18};
+   await api.onSleepPowerPlanOptimization(false, () => assert.fail('A stale gesture was accepted'));
+   assert.equal(writes, 0);
+   assert.equal(enabled.value, null, 'the stale switch must be cleared immediately');
+   assert.equal(reads, 2, 'the gesture must start a current readback');
+   api.reconcileSleepPowerReceipts(f.state.power);
+   assert.equal(reads, 2, 'publication delivery must share the pending read');
+   next.resolve(true);
+   await new Promise(setImmediate);
+   assert.equal(enabled.value, true);
+   await api.onSleepPowerPlanOptimization(false, () => {});
+   assert.equal(writes, 1, 'only a fresh gesture may save');
+   return;
+  }
+  f.state.power={...initial,...(transition==='new-ready'?{publicationRevision:18,admissionRevision:1}:{scopeReadbackPending:true})};
+  api.reconcileSleepPowerReceipts(f.state.power);
+  if(transition==='temporarily-not-ready'){
+   assert.equal(reads,1);assert.equal(enabled.value,null);
+   f.state.power=initial;api.reconcileSleepPowerReceipts(f.state.power);
+  }
+  await api.onSleepPowerPlanOptimization(false,()=>assert.fail('Old preference accepted a new gesture'));
+  assert.equal(writes,0);assert.equal(enabled.value,null);assert.equal(reads,2);
+  next.resolve(false);await new Promise(setImmediate);
+  assert.equal(enabled.value,false);assert.equal(reads,2);
+ });
+ for(const mode of ['enabled','already-off','unknown','unsupported','republication','suspend','late-republication','before-click-republication','before-click-suspend'])
   await check(`Hibernate confirmation rechecks Windows before disabling (${mode})`,async()=>{
-   const f=createSleepPowerOwnerFixture(source),ref=value=>({value}),panel={},msg=ref(''),pending=ref(false),enabled=ref(true);
+   const f=createSleepPowerOwnerFixture(source),ref=value=>({value}),panel={},msg=ref(''),pending=ref(false),enabled=ref(true),confirmOff=ref(true);
    if(mode==='already-off')f.state.enabled=false;
    let reads=0,pageReads=0,feedback=0,reconciles=0;
    f.state.hibernateState=state=>{
@@ -1118,13 +1550,13 @@ export async function runSleepTimeouts(out,args=[]){
     return state;
    };
    const functions=evaluate(select(hibernateView,['confirmHibernateOff','refreshHibernateState','sleepPowerReceiptOwner','staticWakeReadbackKey',
-    'beginHibernateStateWrite','finishHibernateStateWrite','invalidateHibernateState']),{
+    'beginHibernateStateWrite','finishHibernateStateWrite','invalidateHibernateState','hibernateClosedNotice','dismissHibernateOff']),{
     ...powerHelpers,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,getSharedPowerLifecycle:()=>f.state.power,
-    hibernateConfirmPanel:ref(panel),confirmOff:ref(true),canConfirmHibernateOff:ref(true),ownsHibernateConfirm:value=>value===panel,
-    hibernateConfirmPowerKey:evaluate(select(hibernateView,['staticWakeReadbackKey']),powerHelpers).staticWakeReadbackKey(f.state.power),
+    hibernateConfirmPanel:ref(panel),confirmOff,canConfirmHibernateOff:ref(true),ownsHibernateConfirm:value=>value===panel,
+    hibernateConfirmation:{powerKey:evaluate(select(hibernateView,['staticWakeReadbackKey']),powerHelpers).staticWakeReadbackKey(f.state.power),publication:f.state.power.publicationRevision},
     captureKeyFeedbackPopupActivation:()=>({}),hibernateConfirmFeedback:{close:()=>{}},sendKeyFeedback:()=>feedback++,restoreHibernateFocus:()=>{},
     msg,busy:ref(false),hibernateSupported:ref(true),hibernateOn:enabled,hibReadbackPending:pending,
-    hibStateWriting:false,hibSizeRevision:0,hibSizeReadbackPending:ref(false),rememberHibernateSize:()=>{},
+    hibStateWriting:false,hibSizeRevision:0,hibSizeReadbackPending:ref(false),rememberHibernateSize:()=>{},retireHibernateSizeRead:()=>{},
     reconcileHibernateState:()=>{reconciles++;},reconcileHibernateSize:()=>{},
     fullS4Available:ref(true),sleepCapabilities:ref(null),hibLoading:ref(false),hibStateRevision:0,
     captureSleepPowerWrite:f.api.captureSleepPowerWrite,setHibernate:f.api.setHibernate,
@@ -1134,7 +1566,11 @@ export async function runSleepTimeouts(out,args=[]){
      return result;
     },
    });
+   if(mode==='before-click-republication')f.state.power={...f.state.power,publicationRevision:18};
+   if(mode==='before-click-suspend')f.state.power={...f.state.power,phase:'suspending',hardwareWritesAllowed:false};
    await functions.confirmHibernateOff({});
+   assert.equal(confirmOff.value,false,'the submitted confirmation must close');
+   if(mode.startsWith('before-click-'))assert.equal(pageReads,0,'a retired confirmation cannot begin readback or a Windows write');
    assert.deepEqual(shellCalls(f).map(call=>call.args.join(' ')),['enabled','late-republication'].includes(mode)?['/hibernate off']:[]);
    assert.equal(feedback,mode==='enabled'?1:0);
    assert.equal(pending.value,['unknown','suspend','republication','late-republication'].includes(mode));
@@ -1144,6 +1580,20 @@ export async function runSleepTimeouts(out,args=[]){
    if(mode==='unknown'||mode==='unsupported')assert.match(msg.value,/未确认/);
    if(mode==='republication')assert.match(msg.value,/电源状态已变化/);
   });
+ for(const change of ['publication','generation'])await check('Button edit requires readback after '+change+' advances before the click',async()=>{
+  const f=createSleepPowerOwnerFixture(source);
+  const writes=[];
+  const ui=createSleepPowerUiFixture({...f,buttonReadbackIdle:true,
+   api:{...f.api,setPowerBtnIdx:async(ac,index)=>{writes.push([ac,index]);return {saved:true};}},
+  });
+  f.state.power={...f.state.power,publicationRevision:18,generation:change==='generation'?42:41};
+  await ui.functions.onPwrBtn(true,3,()=>assert.fail('stale click feedback'));
+  assert.deepEqual(writes,[],'a click based on retired button values cannot dispatch a write');
+  await new Promise(setImmediate);
+  assert.equal(ui.powerButtonReadbackPending.value,false);
+  await ui.functions.onPwrBtn(true,3);
+  assert.deepEqual(writes,[[true,3]],'a fresh gesture works after current readback');
+ });
  const page=fs.readFileSync(viewFile,'utf8');
  await check('Initial protection read rejects legacy defaults and recovers only from an explicit receipt',async()=>{
   const f=fixture(source),ref=value=>({value}),ready=ref(false),pending=ref(false),cfg={};
@@ -1156,7 +1606,7 @@ export async function runSleepTimeouts(out,args=[]){
    ...api,...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,
    cfg,sleepGuardReady:ready,sleepGuardReadbackPending:pending,sleepGuardReadbackInFlight:ref(false),
    sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,
-   wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,wakePasswordOn:ref(null),
+   wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,wakePasswordOn:ref(null),wakePasswordUnconfirmed:ref(null),
   });
   await view.refreshSleepGuardConfig();
   assert.equal(ready.value,false);assert.equal(pending.value,true);assert.deepEqual(cfg,{});assert.equal(reads,1);
@@ -1166,7 +1616,77 @@ export async function runSleepTimeouts(out,args=[]){
   reply={enabled:true};await view.refreshSleepGuardConfig();
   assert.equal(ready.value,false);assert.equal(pending.value,true);assert.equal(cfg.retryOnSleepTimeout,true);assert.equal(reads,3);
  });
- const passwordSuccess={ok:true,known:true,enabled:true,mixed:false,ac:1,dc:1,win32Error:0};
+ await check('Sleep protection readback cannot settle after its publication retires at completion',async()=>{
+  const f=fixture(source),ref=value=>({value}),ready=ref(false),pending=ref(true);
+  const successor=Promise.withResolvers();
+  let reads=0;
+  const cfg=new Proxy({}, {set(target,key,value){
+   if(key==='retryOnNonUserWake'&&reads===1)queueMicrotask(()=>{
+    f.state.power={...f.state.power,publicationRevision:18};
+   });
+   return Reflect.set(target,key,value);
+  }});
+  const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
+  const view=evaluate(select(script,['staticWakeReadbackKey','refreshSleepGuardConfig','reconcileSleepGuardConfig']),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,
+   cfg,sleepGuardReady:ready,sleepGuardReadbackPending:pending,sleepGuardReadbackInFlight:ref(null),
+   sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,
+   wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,wakePasswordOn:ref(null),wakePasswordUnconfirmed:ref(null),
+   sleepGuardGet:async strict=>{
+    assert.equal(strict,true);
+    if(++reads===2)await successor.promise;
+    return {pauseGameOnSleep:false,retryOnEntryFailure:false,retryOnSleepTimeout:reads===1,retryOnNonUserWake:false};
+   },
+  });
+  await view.reconcileSleepGuardConfig();
+  try{assert.equal(pending.value,true);assert.equal(ready.value,false);assert.equal(reads,2);}
+  finally{successor.resolve();}
+  await new Promise(setImmediate);
+  assert.equal(pending.value,false);assert.equal(ready.value,true);assert.equal(cfg.retryOnSleepTimeout,false);assert.equal(reads,2);
+ });
+ await check('Sleep protection reconciles two successive Ready publications with no preference writes',async()=>{
+  const f=fixture(source),ref=value=>({value}),ready=ref(false),pending=ref(true),cfg={};
+  const reads=[];
+  const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
+  const view=evaluate(select(script,['staticWakeReadbackKey','refreshSleepGuardConfig','reconcileSleepGuardConfig']),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,
+   cfg,sleepGuardReady:ready,sleepGuardReadbackPending:pending,sleepGuardReadbackInFlight:ref(null),
+   sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,sleepGuardConfigPublication:undefined,
+   wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,wakePasswordOn:ref(null),wakePasswordUnconfirmed:ref(null),
+   sleepGuardGet:strict=>{
+    assert.equal(strict,true);
+    return new Promise(resolve=>reads.push(resolve));
+   },
+  });
+  const publish=publicationRevision=>{
+   f.state.power={...f.state.power,publicationRevision};
+   return view.reconcileSleepGuardConfig();
+  };
+  const first=view.reconcileSleepGuardConfig();
+  const retired={pauseGameOnSleep:false,retryOnEntryFailure:false,retryOnSleepTimeout:false,retryOnNonUserWake:false};
+  await publish(18);
+  assert.equal(reads.length,1);
+  reads[0](retired);
+  await first;
+  assert.equal(reads.length,2);
+  await publish(19);
+  assert.equal(reads.length,2);
+  reads[1](retired);
+  await new Promise(setImmediate);
+  assert.deepEqual(cfg,{});
+  assert.equal(ready.value,false);
+  assert.equal(pending.value,true);
+  assert.equal(reads.length,3);
+  const current={...retired,pauseGameOnSleep:true,retryOnSleepTimeout:true};
+  reads[2](current);
+  await new Promise(setImmediate);
+  assert.deepEqual(cfg,current);
+  assert.equal(pending.value,false);
+  assert.equal(ready.value,true);
+  assert.equal(reads.length,3);
+  assert.equal(shellCalls(f).length,0);
+ });
+ const passwordSuccess={ok:true,known:true,enabled:true,mixed:false,ac:1,dc:1,win32Error:0,reactivated:true,reactivationError:0};
  for(const [mode,receipt,expected,success,requested=true] of [
   ['known true pair',passwordSuccess,true,true],
   ['known false pair',{...passwordSuccess,enabled:false,ac:0,dc:0},false,true,false],
@@ -1183,34 +1703,68 @@ export async function runSleepTimeouts(out,args=[]){
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const {onWakePassword}=evaluate(select(script,['onWakePassword','staticWakeReadbackKey']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
-   busy:ref(false),msg,wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordMixed:ref(null),wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
+   busy:ref(false),msg,wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordApplyPending:ref(null),wakePasswordMixed:ref(null),wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
    wakePassword:{set:async(enabled,options)=>{++calls;assert.equal(enabled,requested);assert.equal(options.powerAdmission.powerPublicationRevision,17);return receipt;}},
   });
   await onWakePassword(requested,()=>{feedback++;});
   assert.equal(calls,1);assert.equal(on.value,expected);assert.equal(feedback,Number(success));
   if(success)assert.equal(msg.value,'');else assert.match(msg.value,mode==='failure with mixed observed pair'?/错误 5/:/回执未确认/);
  });
- for(const retired of [false,true])await check('A mixed password pair can be unified only in its original power scope: '+retired,async()=>{
+ for(const [mode,application] of [
+  ['inactive scheme',{reactivated:false,reactivationError:0}],
+  ['missing application fields',{reactivated:undefined,reactivationError:undefined}],
+  ['missing application error',{reactivated:true,reactivationError:undefined}],
+  ['malformed application fields',{reactivated:1,reactivationError:'0'}],
+  ['contradictory application fields',{reactivated:true,reactivationError:5}],
+ ])await check('Wake password saved with '+mode+' waits for explicit apply',async()=>{
+  const f=fixture(source),ref=value=>({value}),on=ref(false),pending=ref(null),msg=ref('');let writes=0,feedback=0;
+  const {onWakePassword}=evaluate(select(hibernateView,['onWakePassword','staticWakeReadbackKey']),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
+   busy:ref(false),msg,wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordApplyPending:pending,wakePasswordMixed:ref(null),
+   wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
+   wakePassword:{set:async enabled=>{assert.equal(enabled,true);return ++writes===1?{...passwordSuccess,...application}:passwordSuccess;}},
+  });
+  await onWakePassword(true,()=>feedback++);
+  assert.equal(on.value,true);assert.equal(feedback,0);assert.equal(pending.value,true);assert.match(msg.value,/未应用|未确认应用/);
+  await onWakePassword(true,()=>feedback++);
+  assert.equal(writes,2);assert.equal(feedback,1);assert.equal(pending.value,null);
+ });
+ for(const retired of [false,true])await check('Explicit mixed password unification uses the current admitted scope: '+retired,async()=>{
   const f=fixture(source),ref=value=>({value}),on=ref(false),mixed=ref(null),calls=[];
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const {onWakePassword}=evaluate(select(script,['onWakePassword','staticWakeReadbackKey']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
-   busy:ref(false),msg:ref(''),wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordMixed:mixed,wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
-   wakePassword:{set:async enabled=>{calls.push(enabled);return calls.length===1?{...passwordSuccess,ok:false,mixed:true,ac:0,win32Error:5}:passwordSuccess;}},
+   busy:ref(false),msg:ref(''),wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordApplyPending:ref(null),wakePasswordMixed:mixed,wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
+   wakePassword:{set:async (enabled,options)=>{calls.push({enabled,...options.powerAdmission});return calls.length===1?{...passwordSuccess,ok:false,mixed:true,ac:0,win32Error:5}:passwordSuccess;}},
   });
   await onWakePassword(true,()=>assert.fail('partial write is not an accepted toggle'));
   assert.equal(on.value,true);assert.equal(mixed.value.ac,false);
-  if(retired)f.state.power={...f.state.power,suspendSerial:3};
-  await onWakePassword(true,()=>{});
-  assert.deepEqual(calls,retired?[true]:[true,true]);
-  if(!retired){assert.equal(mixed.value,null);await onWakePassword(true,()=>assert.fail('same confirmed value'));assert.equal(calls.length,2);}
+  if(retired){
+   f.state.power={...f.state.power,phase:'suspended',hardwareWritesAllowed:false,generation:42,suspendSerial:3,observedNotificationSequence:9,publicationRevision:18};
+   await onWakePassword(true,()=>assert.fail('suspended scope has no write authority'));
+   assert.equal(calls.length,1);
+   assert.equal(mixed.value.ac,false);
+   f.state.power={...f.state.power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:19};
+   assert.equal(calls.length,1);
+  }
+  let accepted=0;
+  await onWakePassword(true,()=>accepted++);
+  assert.equal(accepted,1);
+  assert.deepEqual(clone(calls),[
+   {enabled:true,expectedPowerGeneration:41,expectedPowerSuspendSerial:2,expectedPowerNotificationSequence:8,powerPublicationRevision:17},
+   {enabled:true,expectedPowerGeneration:retired?42:41,expectedPowerSuspendSerial:retired?3:2,
+    expectedPowerNotificationSequence:retired?9:8,powerPublicationRevision:retired?19:17},
+  ]);
+  assert.equal(mixed.value,null);
+  await onWakePassword(true,()=>assert.fail('same confirmed value'));
+  assert.equal(calls.length,2);
  });
  for(const failure of ['unknown','malformed','transport']) await check('Ambiguous password unification stays explicitly retryable: '+failure,async()=>{
   const f=fixture(source),ref=value=>({value}),on=ref(false),mixed=ref(null),msg=ref('');let writes=0,feedback=0;
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const {onWakePassword}=evaluate(select(script,['onWakePassword','staticWakeReadbackKey']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
-   busy:ref(false),msg,wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordMixed:mixed,wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
+   busy:ref(false),msg,wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordApplyPending:ref(null),wakePasswordMixed:mixed,wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
    wakePassword:{set:async()=>{switch(++writes){
     case 1:return {...passwordSuccess,ok:false,mixed:true,ac:0,win32Error:5};
     case 2:if(failure==='transport')throw Error('transport');return failure==='malformed'?null:{ok:false,known:false,enabled:false,mixed:false,win32Error:2};
@@ -1230,7 +1784,7 @@ export async function runSleepTimeouts(out,args=[]){
    const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
    const view=evaluate(select(script,['onWakePassword','refreshSleepGuardConfig','staticWakeReadbackKey']),{
     ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
-    busy:ref(false),msg:ref(''),wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordMixed:ref(null),wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
+    busy:ref(false),msg:ref(''),wakePasswordOn:on,wakePasswordUnconfirmed:ref(null),wakePasswordApplyPending:ref(null),wakePasswordMixed:ref(null),wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,
     sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardReady:ref(false),sleepGuardConfigPowerKey:undefined,cfg:{},sleepGuardGet:async()=>({wakePasswordEnabled:false}),
     wakePassword:{set:async()=>{++writes;return receipt;}},
    });
@@ -1240,39 +1794,54 @@ export async function runSleepTimeouts(out,args=[]){
    assert.equal(writes,1);assert.equal(feedback,Number(receipt.ok));
   });
  await check('Missing remembered wake-password value does not arm the switch',async()=>{
+  let storedPassword = 'false';
   const api=evaluate(select(source,['sleepGuardGet']),{invoke:async()=>({enabled:true,pauseGameOnSleep:true,
-   retryOnEntryFailure:true,retryOnSleepTimeout:true,retryOnNonUserWake:false,wakePasswordEnabled:'false'})});
+   retryOnEntryFailure:true,retryOnSleepTimeout:true,retryOnNonUserWake:false,wakePasswordEnabled:storedPassword})});
   const on={value:null},script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const f=fixture(source);
   const view=evaluate(select(script,['refreshSleepGuardConfig','staticWakeReadbackKey']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,sleepGuardConfigPowerKey:undefined,
    sleepGuardGet:api.sleepGuardGet,staticWakeViewActive:true,sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardReady:{value:false},cfg:{},
+   sleepGuardReadbackPending:{value:false},wakePasswordUnconfirmed:{value:null},
    wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,wakePasswordOn:on,
   });
   await view.refreshSleepGuardConfig();assert.equal(on.value,null);
+  storedPassword = true;
+  await view.refreshSleepGuardConfig();assert.equal(on.value,true);
+  storedPassword = undefined;
+  f.state.power = {...f.state.power, publicationRevision: f.state.power.publicationRevision + 1};
+  await view.refreshSleepGuardConfig();
+  assert.equal(on.value,null,'a missing preference must not keep a previously remembered switch armed');
+  storedPassword = false;
+  await view.refreshSleepGuardConfig();assert.equal(on.value,false);
  });
  await check('S0-only preferences refuse new enables without a confirmed capability but allow turning off',async()=>{
   const f=fixture(source),ref=value=>({value}),cfg={pauseGameOnSleep:false,retryOnEntryFailure:false,retryOnSleepTimeout:false,retryOnNonUserWake:false};
-  const canEnableS0Repairs=ref(false),writes=[];
-  let accepted=0;
+  const hibReadbackPending=ref(true), sleepCapabilities=ref(null),writes=[];
+  let accepted=0, capabilityReads=0;
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
-  const bind='\nfunction bindGuardFixtureScope(){sleepGuardConfigPowerKey=staticWakeReadbackKey(getSharedPowerLifecycle());}';
-  const view=evaluate(select(script+bind,['staticWakeReadbackKey','setSleepGuardOption','bindGuardFixtureScope']),{
+  const bind='\nfunction bindGuardFixtureScope(){sleepGuardConfigPowerKey=staticWakeReadbackKey(getSharedPowerLifecycle());sleepGuardConfigPublication=getSharedPowerLifecycle().publicationRevision;}\nfunction bindFixtureCapability(){const power=getSharedPowerLifecycle();sleepCapabilities.value={key:staticWakeReadbackKey(power),publication:power.publicationRevision,modern:true,classic:false};}';
+  const view=evaluate(select(script+bind,['staticWakeReadbackKey','setSleepGuardOption','bindGuardFixtureScope','bindFixtureCapability','sleepCapabilityPending','canEnableS0Repairs']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
    busy:ref(false),msg:ref(''),cfg,sleepGuardReady:ref(true),sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,
-   sleepGuardReadbackPending:ref(false),canEnableS0Repairs,reconcileSleepGuardConfig:async()=>{},sleepGuardSetConfig:async value=>writes.push({...value}),
+   sleepGuardConfigPublication:undefined,hibLoading:ref(false),hibReadbackPending,sleepCapabilities,
+   observeHibernateScope:()=>{},
+   reconcileHibernateState:async refresh=>{assert.equal(refresh,true);capabilityReads++;hibReadbackPending.value=true;},
+   computed:get=>({get value(){return get();}}),sleepGuardReadbackPending:ref(false),reconcileSleepGuardConfig:async()=>{},sleepGuardSetConfig:async value=>writes.push({...value}),
   });
   view.bindGuardFixtureScope();
   for(const option of ['retryOnEntryFailure','retryOnSleepTimeout','retryOnNonUserWake']){
    const accept=()=>accepted++;
    const previous=writes.length;
+   sleepCapabilities.value=null;
    await view.setSleepGuardOption(option,true,accept);
-   assert.equal(writes.length,previous,option+' must not write before S0 capability is confirmed');
+   assert.equal(writes.length,previous,option+' must not use a cached S0 capability while its current readback is pending');
    assert.equal(cfg[option],false);
-   canEnableS0Repairs.value=true;
+   view.bindFixtureCapability();
+   hibReadbackPending.value=false;
    await view.setSleepGuardOption(option,true,accept);
    assert.equal(cfg[option],true);
-   canEnableS0Repairs.value=false;
+   hibReadbackPending.value=true;
    await view.setSleepGuardOption(option,false,accept);
    assert.equal(cfg[option],false);
    assert.deepEqual(writes.slice(previous),[{mode:'custom',[option]:true},{mode:'custom',[option]:false}]);
@@ -1280,6 +1849,18 @@ export async function runSleepTimeouts(out,args=[]){
   await view.setSleepGuardOption('pauseGameOnSleep',true,()=>accepted++);
   assert.deepEqual(writes.at(-1),{mode:'custom',pauseGameOnSleep:true});
   assert.equal(accepted,7);
+  hibReadbackPending.value=false;
+  f.state.power={...f.state.power,publicationRevision:18};
+  view.bindGuardFixtureScope(); // Preference recovery finished before the capability read.
+  const count=writes.length;
+  await view.setSleepGuardOption('retryOnNonUserWake',true,()=>accepted++);
+  assert.equal(writes.length,count,'the old S0 capability must not allow re-sleep');
+  assert.equal(capabilityReads,1);
+  view.bindFixtureCapability();
+  hibReadbackPending.value=false;
+  await view.setSleepGuardOption('retryOnNonUserWake',true,()=>accepted++);
+  assert.deepEqual(writes.slice(count),[{mode:'custom',retryOnNonUserWake:true}]);
+  assert.equal(accepted,8);
  });
  for(const mode of ['lost-ack','retired-ack','metadata-after-bridge','game-metadata-after-bridge'])await check('Sleep protection recovery rejects a compatibility-only snapshot: '+mode,async()=>{
   const option=mode==='game-metadata-after-bridge'?'pauseGameOnSleep':'retryOnSleepTimeout';
@@ -1305,11 +1886,11 @@ export async function runSleepTimeouts(out,args=[]){
   });
   assert.equal((await api.sleepGuardGet()).retryOnSleepTimeout,true,'ordinary legacy read still uses its default');calls=[];
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1],readState=name=>script.includes(name+'.value')?ref(false):false;
-  const bind='\nfunction bindGuardFixtureScope(){sleepGuardConfigPowerKey=staticWakeReadbackKey(getSharedPowerLifecycle());}';
+  const bind='\nfunction bindGuardFixtureScope(){sleepGuardConfigPowerKey=staticWakeReadbackKey(getSharedPowerLifecycle());sleepGuardConfigPublication=getSharedPowerLifecycle().publicationRevision;}';
   const view=evaluate(select(script+bind,['staticWakeReadbackKey','refreshSleepGuardConfig','reconcileSleepGuardConfig','setSleepGuardOption','bindGuardFixtureScope']),{
    ...api,...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
-   busy:ref(false),msg:ref(''),cfg,canEnableS0Repairs:ref(true),sleepGuardReady:ready,sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,
-   wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,wakePasswordOn:ref(true),sleepGuardReadbackPending:readState('sleepGuardReadbackPending'),sleepGuardReadbackInFlight:readState('sleepGuardReadbackInFlight'),
+   busy:ref(false),msg:ref(''),cfg,canEnableS0Repairs:ref(true),sleepCapabilities:ref({key:JSON.stringify([41,2,8,0]),publication:17}),sleepGuardReady:ready,sleepGuardWriting:false,sleepGuardReadRevision:0,sleepGuardConfigPowerKey:undefined,sleepGuardConfigPublication:undefined,
+   wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,wakePasswordOn:ref(true),wakePasswordUnconfirmed:ref(null),sleepGuardReadbackPending:readState('sleepGuardReadbackPending'),sleepGuardReadbackInFlight:readState('sleepGuardReadbackInFlight'),
   });
   view.bindGuardFixtureScope();
   const write=view.setSleepGuardOption(option,true,()=>{feedback++;});
@@ -1322,26 +1903,59 @@ export async function runSleepTimeouts(out,args=[]){
   reply={enabled:true,...cfg,[option]:true};await view.reconcileSleepGuardConfig();
   assert.equal(ready.value,true);assert.equal(cfg[option],true);
   assert.deepEqual(calls,['sleepGuard.setConfig','sleepGuard.get','sleepGuard.get','sleepGuard.get']);
-  assert.match(page,/@click="reconcileSleepGuardConfig"/);
+  assert.match(page,/@click="reconcileSleepGuardConfig\(\)"/);
  });
  for(const stage of ['current','before-write','write-return'])await check('S4 size keeps the slider publication: '+stage,async()=>{
-  let power=readyPower(),writes=0,reads=0;
-  const ref=value=>({value}),size=ref(40),pending=ref(false),msg=ref('');
+  let power=readyPower(),writes=0,reads=0,stateReads=0;
+  const ref=value=>({value}),size=ref(40),pending=ref(false),msg=ref(''),fullS4=ref(true),statePending=ref(false);
   const key=evaluate(select(hibernateView,['staticWakeReadbackKey']),powerHelpers).staticWakeReadbackKey(power);
-  const functions=evaluate(select(hibernateView,['staticWakeReadbackKey','cancelHibernateSizeDraft','onHibSize','reconcileHibernateSize','rememberHibernateSize']),{
+  const functions=evaluate(select(hibernateView,['staticWakeReadbackKey','cancelHibernateSizeDraft','onHibSize','reconcileHibernateSize','rememberHibernateSize',
+   'invalidateHibernateState','reconcileHibernateState','refreshHibernateState']),{
    ...powerHelpers,getSharedPowerLifecycle:()=>power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,ownsSleepProtectionFeedback:()=>true,
-   hibSize:size,hibSizePowerKey:key,hibStateWriting:false,hibSizeReadbackPending:pending,hibSizeReadbackInFlight:ref(false),hibSizeDraft:ref(60),hibSizePending:ref(null),hibSizeRevision:0,
+   hibSize:size,hibSizePowerKey:key,hibStateWriting:false,hibSizeReadbackPending:pending,hibSizeReadbackInFlight:ref(null),hibSizeDraft:ref(60),hibSizePending:ref(null),hibSizeRevision:0,
    hibSizeEdit:{powerKey:key,submitted:{publicationBinding:{revision:17}}},canUseHibernate:ref(true),busy:ref(false),confirmOff:ref(false),msg,
-   refreshHibernateState:async()=>{if(stage==='before-write')power={...power,publicationRevision:18};return true;},
+   hibStateRevision:0,hibLoading:ref(false),hibernateSupported:ref(true),hibernateOn:ref(true),fullS4Available:fullS4,
+   sleepCapabilities:ref(null),hibReadbackPending:statePending,hibReadbackInFlight:ref(null),
+   readHibernateState:async()=>{
+    if(++stateReads===1&&stage==='before-write')power={...power,publicationRevision:18};
+    return {supportedKnown:true,supported:true,enabledKnown:true,enabled:true,fullS4Available:stateReads===1};
+   },
    setHibernateSize:async()=>{writes++;if(stage==='write-return')power={...power,publicationRevision:18};return {saved:true};},
    readHibernateSize:async()=>{reads++;return 55;},
   });
   await functions.onHibSize(60);await new Promise(setImmediate);
   assert.equal(writes,stage==='before-write'?0:1);
+  assert.equal(stateReads,stage==='write-return'?2:1,'an uncertain dispatched write invalidates the pre-write S4 state');
+  assert.equal(fullS4.value,stage!=='write-return');
+  assert.equal(statePending.value,false);
   assert.equal(reads,stage==='write-return'?1:0);
   assert.equal(size.value,stage==='current'?60:stage==='write-return'?55:40);
   assert.equal(pending.value,false);
   assert.equal(msg.value,'');
+ });
+ for(const [label,patch,enable] of [
+  ['new publication before enable',{publicationRevision:18},true],
+  ['new generation before disable',{generation:42,publicationRevision:18},false],
+ ])await check('S4 switch rereads before a fresh gesture: '+label,async()=>{
+  const f=createSleepPowerOwnerFixture(source);f.state.enabled=!enable;
+  const release=Promise.withResolvers(),read=f.api.readHibernateState;
+  let reads=0,feedback=0;
+  f.readPageHibernateState=async()=>{if(++reads===1)await release.promise;return read();};
+  const v=createSleepPowerUiFixture(f);
+  f.state.power={...f.state.power,...patch};
+  const click=v.functions.onHibernate(enable,()=>feedback++);
+  await new Promise(setImmediate);
+  const duringRead={writes:shellCalls(f).length,feedback,confirmOff:v.confirmOff.value,reads,pending:v.hibReadbackPending.value};
+  release.resolve();
+  await click;
+  await new Promise(setImmediate);
+  assert.deepEqual(duringRead,{writes:0,feedback:0,confirmOff:false,reads:1,pending:true});
+  assert.equal(v.hibReadbackPending.value,false);
+  if(enable){
+   await v.functions.onHibernate(true,()=>feedback++);
+   assert.deepEqual(shellCalls(f).map(call=>call.args.join(' ')),['/hibernate on','/hibernate /type full']);
+   assert.equal(feedback,1);
+  }
  });
  for(const late of [false,true])await check('S4 enable delivers only its own publication: '+(late?'late-read':'current'),async()=>{
   const f=createSleepPowerOwnerFixture(source);f.state.enabled=false;
@@ -1378,31 +1992,97 @@ export async function runSleepTimeouts(out,args=[]){
   assert.equal(v.hibReadbackPending.value,false);
   assert.deepEqual(writes(),['/hibernate on','/hibernate /type full']);
  });
- for(const mode of ['failed-read','unknown-switch','unsupported','known-off','post-scope-successor'])await check('Hibernate state recovery requires a definitive switch receipt: '+mode,async()=>{
-  const f=fixture(source),ref=value=>({value}),pending=ref(true),enabled=ref(null),supported=ref(null);
+ for(const mode of ['failed-read','unknown-switch','unsupported','known-off','post-scope-successor','invalidated-same-scope','new-publication-same-scope','ordinary-page-refresh'])await check('Hibernate state recovery requires a definitive switch receipt: '+mode,async()=>{
+  const routine=mode==='ordinary-page-refresh',noOp=()=>{};
+  const followsPublication=routine||mode==='new-publication-same-scope';
+  const successor=Promise.withResolvers();
+  const f=fixture(source),ref=value=>({value}),pending=ref(!routine),enabled=ref(null),supported=ref(null);
   const script=page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
   const base={supportedKnown:true,supported:true,enabledKnown:true,enabled:false,fullS4Available:false};
   let count=0;
-  const {reconcileHibernateState}=evaluate(select(script,['staticWakeReadbackKey','refreshHibernateState','reconcileHibernateState']),{
-   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,hibReadbackPending:pending,
-   hibReadbackInFlight:script.includes('hibReadbackInFlight.value')?ref(false):false,hibStateWriting:false,hibStateRevision:0,
+  const {reconcileHibernateState,invalidateHibernateState,refresh,canEnableS0Repairs}=evaluate(select(script,['staticWakeReadbackKey','refreshHibernateState','reconcileHibernateState','invalidateHibernateState','sleepCapabilityPending','canEnableS0Repairs',...(routine?['refresh']:[])]),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,hibReadbackPending:pending,computed:get=>({get value(){return get();}}),
+   hibReadbackInFlight:ref(null),hibStateWriting:false,hibStateRevision:0,
    hibLoading:ref(false),hibernateOn:enabled,hibernateSupported:supported,fullS4Available:ref(null),sleepCapabilities:ref(null),
+   observeHibernateScope:noOp,hibSizePending:ref(null),refreshStaticWakeStatus:noOp,refreshStaticWakePreference:noOp,refreshSleepPlanPreference:noOp,
+   refreshSleepGuardConfig:noOp,sleepGuardReadbackPending:ref(false),observePowerButtonScope:noOp,powerButtonWriting:false,
+   powerButtonReadbackPending:ref(false),reconcilePowerButtons:noOp,observeSleepTimeoutScope:noOp,timeoutWriting:false,
+   timeoutReadbackPending:ref(null),reconcileSleepTimeouts:noOp,readTotalMemoryGB:async()=>16,memGB:ref(null),memoryReadRevision:0,
+   hibSizeReadbackPending:ref(true),hibSizeRevision:0,reconcileHibernateSize:noOp,
    readHibernateState:async()=>{
-    if(++count>1)return base;
+    if(++count>1){if(followsPublication)await successor.promise;return base;}
+    if(mode==='invalidated-same-scope'){
+     invalidateHibernateState();
+     return {...base,enabled:true,fullS4Available:true};
+    }
     if(mode==='failed-read')throw Error('unavailable');
-    if(mode==='unknown-switch')return {...base,enabledKnown:false};
+    if(mode==='unknown-switch')return {...base,enabledKnown:false,modernStandbySupported:true,traditionalS3Supported:false};
     if(mode==='unsupported')return {...base,supported:false,enabledKnown:false};
     if(mode==='post-scope-successor')f.state.power={...f.state.power,publicationRevision:19,admissionRevision:1};
+    if(mode==='new-publication-same-scope'||routine){
+     f.state.power={...f.state.power,publicationRevision:19};
+     return {...base,enabled:true,fullS4Available:true};
+    }
     return base;
    },
   });
-  await reconcileHibernateState();await new Promise(setImmediate);
+  await (routine?refresh():reconcileHibernateState());await new Promise(setImmediate);
+  if(followsPublication){
+   try{assert.equal(count,2);assert.equal(pending.value,true);assert.equal(enabled.value,null);}
+   finally{successor.resolve();}
+   await new Promise(setImmediate);
+  }
   const unknown=['failed-read','unknown-switch'].includes(mode);
-  assert.equal(pending.value,unknown);assert.equal(count,mode==='post-scope-successor'?2:1);
+  assert.equal(pending.value,unknown);assert.equal(count,followsPublication||['post-scope-successor','invalidated-same-scope'].includes(mode)?2:1);
+  assert.equal(canEnableS0Repairs.value,mode==='unknown-switch','current S0 capability is independent of the S4 switch');
   if(unknown){assert.equal(enabled.value,null);await reconcileHibernateState();assert.equal(count,2);assert.equal(pending.value,false);}
   if(mode==='unsupported')assert.equal(supported.value,false);
   else assert.equal(enabled.value,false);
   assert.match(page,/@click="retryHibernateStateRead"/);
+ });
+ for(const kind of ['state','size'])await check('Hibernate '+kind+' readback follows two successive Ready publications',async()=>{
+  const f=fixture(source),ref=value=>({value}),pending=ref(true),enabled=ref(null),size=ref(null),caps=ref(null);
+  const reads=[];
+  const hold=()=>new Promise(resolve=>reads.push(resolve));
+  const script=fs.readFileSync(viewFile,'utf8').split('<script setup lang="ts">')[1].split('</script>')[0];
+  const api=evaluate(select(script,['staticWakeReadbackKey','refreshHibernateState','reconcileHibernateState','invalidateHibernateState','reconcileHibernateSize','rememberHibernateSize']),{
+   ...powerHelpers,getSharedPowerLifecycle:()=>f.state.power,staticWakeViewActive:true,
+   hibReadbackPending:pending,hibReadbackInFlight:ref(null),hibStateWriting:false,hibStateRevision:0,hibStateReadPublication:undefined,
+   hibLoading:ref(false),hibernateOn:enabled,hibernateSupported:ref(null),fullS4Available:ref(null),sleepCapabilities:caps,
+   hibSizeReadbackPending:pending,hibSizeReadbackInFlight:ref(null),hibSizePending:ref(null),hibSizeRevision:0,
+   hibSize:size,hibSizePowerKey:undefined,hibSizeReadPublication:undefined,readHibernateState:hold,readHibernateSize:hold,
+  });
+  const reconcile=kind==='state'?api.reconcileHibernateState:api.reconcileHibernateSize;
+  const stale=kind==='state'?{supportedKnown:true,supported:true,enabledKnown:true,enabled:true,fullS4Available:true,modernStandbySupported:true}:70;
+  const current=kind==='state'?{supportedKnown:true,supported:true,enabledKnown:true,enabled:false,fullS4Available:false,modernStandbySupported:false,traditionalS3Supported:true}:45;
+  const publish=revision=>{
+   f.state.power={...f.state.power,publicationRevision:revision};
+   return reconcile();
+  };
+  const first=reconcile();
+  await publish(18);
+  assert.equal(reads.length,1);
+  reads[0](stale);
+  await first;
+  assert.equal(reads.length,2);
+  await publish(19);
+  assert.equal(reads.length,2);
+  reads[1](stale);
+  await new Promise(setImmediate);
+  assert.equal(pending.value,true);
+  assert.equal(enabled.value,null);
+  assert.equal(size.value,null);
+  assert.equal(caps.value,null);
+  assert.equal(reads.length,3);
+  reads[2](current);
+  await new Promise(setImmediate);
+  assert.equal(pending.value,false);
+  if(kind==='state'){
+   assert.equal(enabled.value,false);
+   assert.deepEqual(clone(caps.value),{key:api.staticWakeReadbackKey(f.state.power),publication:19,modern:false,classic:true});
+  }else assert.equal(size.value,45);
+  assert.equal(reads.length,3);
+  assert.equal(shellCalls(f).length,0);
  });
  await check('Partial S4 readback exposes a read-only retry and retires it when the missing fact arrives',async()=>{
   const f=fixture(source),ref=value=>({value});
@@ -1413,7 +2093,7 @@ export async function runSleepTimeouts(out,args=[]){
    'hibernateStateNeedsRead','retryHibernateStateRead','reconcileHibernateState','refreshHibernateState','staticWakeReadbackKey',
   ]),{
    ...powerHelpers,computed:get=>({get value(){return get();}}),getSharedPowerLifecycle:()=>f.state.power,
-   staticWakeViewActive:true,hibReadbackPending:pending,hibReadbackInFlight:ref(false),hibStateWriting:false,hibStateRevision:0,
+   staticWakeViewActive:true,hibReadbackPending:pending,hibReadbackInFlight:ref(null),hibStateWriting:false,hibStateRevision:0,
    busy:ref(false),hibLoading:loading,hibernateOn:enabled,hibernateSupported:supported,fullS4Available:full,sleepCapabilities:ref(null),
    readHibernateState:async()=>({supportedKnown:true,supported:true,enabledKnown:true,enabled:true,fullS4Available:++reads===1?null:true}),
   });
@@ -1439,6 +2119,8 @@ export async function runSleepTimeouts(out,args=[]){
    captureSleepPowerWrite:f.api.captureSleepPowerWrite,setHibernate:f.api.setHibernate,setHibernateSize:f.api.setHibernateSize,readHibernateSize:f.api.readHibernateSize,
    refreshHibernateState:async owns=>{const state=await f.api.readHibernateState();if(owns()){hibernateOn.value=state.enabled;fullS4Available.value=state.fullS4Available;}return hibernateOn.value;},
    beginHibernateStateWrite:()=>{},finishHibernateStateWrite:()=>{},
+   staticWakeViewActive:true,hibStateReadPublication:f.state.power.publicationRevision,
+   hibStatePowerKey:JSON.stringify([f.state.power.generation,f.state.power.suspendSerial,f.state.power.observedNotificationSequence,f.state.power.admissionRevision]),
   };
   const {restoreFullHibernate,hibernateNeedsFullRepair,canRepairFullHibernate}=evaluate(select(page.match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1],
    ['staticWakeReadbackKey','sleepPowerReceiptOwner','hibernateNeedsFullRepair','canRepairFullHibernate','restoreFullHibernate','onHibernate','cachedHibernateSize']),scope);
@@ -1488,6 +2170,22 @@ export async function runSleepTimeouts(out,args=[]){
   });
  }
  if(!s4Only){
+ for(const patch of [{publicationRevision:18},{generation:42,publicationRevision:18}]){
+  await check('Old manual timeout reapply control must read the current settings first: '+JSON.stringify(patch),async()=>{
+   const f=fixture(source),v=ui(f);
+   v.timeoutApplyUnconfirmed.value=true;
+   v.ports.reactivateCurrentScheme=f.api.reactivateCurrentScheme;
+   f.state.power={...f.state.power,...patch};
+   await v.functions.retrySleepTimeoutActivation();
+   assert.deepEqual(shellCalls(f),[]);
+   await new Promise(setImmediate);
+   assert.equal(v.timeoutReadbackPending.value,null);
+   assert.equal(v.timeoutApplyUnconfirmed.value,true);
+   await v.functions.retrySleepTimeoutActivation();
+   assert.deepEqual(shellCalls(f).map(call=>call.args),[['/setactive','SCHEME_CURRENT']]);
+   assert.equal(v.timeoutApplyUnconfirmed.value,false);
+  });
+ }
  await check('Manual timeout activation reads the saved values again without rewriting indexes',async()=>{
   const f=fixture(source),v=ui(f);v.timeoutApplyUnconfirmed.value=true;
   const spec=expectedFields.sleep;
@@ -1497,6 +2195,25 @@ export async function runSleepTimeouts(out,args=[]){
   await v.functions.retrySleepTimeoutActivation();
   assert.equal(activations,1);assert.equal(v.sleepTimeouts.acSleep,2);assert.equal(v.sleepTimeouts.dcSleep,60);
   assert.equal(v.timeoutApplyUnconfirmed.value,false);assert.equal(v.msg.value,'');assert.equal(shellCalls(f).length,0);
+ });
+ await check('Timeout readback can recover an unreadable active scheme from the same section',async()=>{
+  const f=fixture(source),v=ui(f);
+  v.activeSchemeGuid.value='';
+  v.powerButtonReadbackPending.value=true;
+  let schemeRetries=0,timeoutReads=0;
+  v.ports.retryPowerButtonReadback=()=>{schemeRetries++;v.activeSchemeGuid.value=f.api.PW.YEMAN;v.powerButtonReadbackPending.value=false;};
+  v.ports.readSleepTimeouts=async()=>{timeoutReads++;return {...v.sleepTimeouts,acSleep:2};};
+  v.functions.retrySleepTimeoutReadback();
+  await new Promise(setImmediate);
+  assert.equal(schemeRetries,1);
+  assert.equal(timeoutReads,1);
+  assert.equal(v.timeoutReadbackPending.value,null);
+  assert.equal(v.sleepTimeouts.acSleep,2);
+  v.functions.retrySleepTimeoutReadback();
+  await new Promise(setImmediate);
+  assert.equal(schemeRetries,1,'known active scheme does not need a repeat probe');
+  assert.equal(timeoutReads,2);
+  assert.deepEqual(shellCalls(f),[]);
  });
  await check('Manual timeout activation preserves unknown indexes when readback fails',async()=>{
   const f=fixture(source),v=ui(f);v.timeoutApplyUnconfirmed.value=true;let activations=0;
@@ -1521,11 +2238,12 @@ export async function runSleepTimeouts(out,args=[]){
   }
  });
  await check('Manual timeout activation rechecks policy and saved values after the plan probe',async()=>{
-  for(const lateChange of ['policy','value','unreadable-policy','plan-during-validation']){
+  for(const lateChange of ['policy','value','unreadable-policy','plan-during-validation','plan-during-final-validation']){
    const f=fixture(source),v=ui(f);v.timeoutApplyUnconfirmed.value=true;
    v.ports.reactivateCurrentScheme=f.api.reactivateCurrentScheme;
-   let reachedProbe=false,challengeApplied=false;
+   let reachedProbe=false,challengeApplied=false,schemeProbes=0;
    f.state.onBoundary=stage=>{
+    if(stage==='scheme-read')++schemeProbes;
     if(stage==='scheme-read'&&!reachedProbe){
      reachedProbe=true;
      if(lateChange==='policy'){f.setPolicy('sleep',false,120);challengeApplied=true;}
@@ -1533,6 +2251,7 @@ export async function runSleepTimeouts(out,args=[]){
     }
     if(reachedProbe&&stage==='policy-read'&&lateChange==='unreadable-policy'){challengeApplied=true;throw Error('late policy read failed');}
     if(reachedProbe&&stage==='policy-read'&&lateChange==='plan-during-validation'){f.state.active=f.other;challengeApplied=true;}
+    if(schemeProbes===2&&stage==='policy-read'&&lateChange==='plan-during-final-validation'){f.state.active=f.other;challengeApplied=true;}
    };
    await v.functions.retrySleepTimeoutActivation();
    assert.equal(reachedProbe,true,lateChange);
@@ -1579,6 +2298,7 @@ export async function runSleepTimeouts(out,args=[]){
   assert.equal(v.busy.value,false);
   assert.deepEqual(applied(f).map(c=>c.admission.expectedPowerPublicationRevision),boundary==='shell-return'?[17]:[]);
   f.state.onBoundary=null;
+  await v.functions.bindFixtureReadback();
   await v.functions.retrySleepTimeoutActivation();
   assert.deepEqual(applied(f).map(c=>c.admission.expectedPowerPublicationRevision),boundary==='shell-return'?[17,18]:[18]);
   assert(shellCalls(f).every(c=>c.args[0]==='/setactive'),'manual reapply never rewrites timeout indices');
@@ -1606,6 +2326,57 @@ export async function runSleepTimeouts(out,args=[]){
   await v.functions.retrySleepTimeoutActivation();
   assert.equal(v.sleepTimeouts.acSleep,60);assert.equal(v.timeoutApplyUnconfirmed.value,true);
   assert.equal(v.busy.value,false);assert.equal(v.timeoutLoading.value,false);
+ });
+ for(const field of ['all','acSleep'])await check(`Ordinary timeout readback keeps ${field} pending across a same-scope publication`,async()=>{
+  const f=fixture(source),v=ui(f);let reads=0,finishFollowup;
+  v.timeoutReadbackPending.value=field;
+  v.ports.readSleepTimeouts=async()=>{
+   if(++reads===1){
+    f.state.power={...f.state.power,publicationRevision:18};
+    v.functions.bindFixtureReadback();
+    return {...v.sleepTimeouts,acSleep:2,dcSleep:3};
+   }
+   return new Promise(resolve=>{finishFollowup=resolve;});
+  };
+  await v.functions.reconcileSleepTimeouts();
+  assert.equal(v.timeoutReadbackPending.value,field,'the retired read cannot settle pending values');
+  assert.equal(v.sleepTimeouts.acSleep,60);assert.equal(v.sleepTimeouts.dcSleep,60);
+  assert.equal(v.timeoutLoading.value,true);assert.equal(reads,2);
+  finishFollowup({...v.sleepTimeouts,acSleep:4,dcSleep:5});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(v.timeoutReadbackPending.value,null);
+  assert.equal(v.sleepTimeouts.acSleep,4);assert.equal(v.sleepTimeouts.dcSleep,5);
+  assert.equal(v.timeoutLoading.value,false);
+  assert.equal(reads,2);assert.equal(shellCalls(f).length,0);
+ });
+ await check('Timeout readback replaces stalled reads on successive Ready publications',async()=>{
+  const f=fixture(source),v=ui(f),reads=[];
+  v.timeoutReadbackPending.value='all';
+  v.ports.readSleepTimeouts=signal=>new Promise(resolve=>reads.push({signal,resolve}));
+  const first=v.functions.reconcileSleepTimeouts();
+  const publish=revision=>{
+   f.state.power={...f.state.power,publicationRevision:revision};
+   return v.functions.bindFixtureReadback();
+  };
+  const second=publish(18);
+  assert.equal(reads.length,2,'the newer Ready must start without the old response');
+  assert.equal(reads[0].signal.aborted,true);
+  const third=publish(19);
+  assert.equal(reads.length,3);
+  assert.equal(reads[1].signal.aborted,true);
+  reads[0].resolve({...v.sleepTimeouts,acSleep:2});
+  reads[1].resolve({...v.sleepTimeouts,acSleep:4});
+  await Promise.all([first,second]);
+  assert.equal(v.sleepTimeouts.acSleep,60);
+  assert.equal(v.timeoutReadbackPending.value,'all');
+  assert.equal(v.timeoutLoading.value,true);
+  reads[2].resolve({...v.sleepTimeouts,acSleep:6});
+  await third;
+  assert.equal(v.sleepTimeouts.acSleep,6);
+  assert.equal(v.timeoutReadbackPending.value,null);
+  assert.equal(v.timeoutLoading.value,false);
+  assert.equal(reads.length,3);
+  assert.equal(shellCalls(f).length,0);
  });
  await check('Screen/sleep/hibernate addresses match independent Windows GUIDs',async()=>{assert.deepEqual(clone(fixture(source).api.SLEEP_TIMEOUT_FIELDS),expectedFields);});
  if(beforeDir){
@@ -1669,6 +2440,28 @@ export async function runSleepTimeouts(out,args=[]){
   assert.equal(f.stored('screen',true),60);assert.equal(f.live('screen',true),3600);
  });
  await check('An idle-timeout gesture cannot borrow a newer publication after the page plan read',()=>checkSleepTimeoutGesturePublication(source));
+ for(const [field,patch] of [['screen',{publicationRevision:18}],['sleep',{generation:42,publicationRevision:18}]]){
+  await check('An old timeout menu requires a new read before changing '+field,async()=>{
+   const f=fixture(source),v=ui(f);
+   const read=Promise.withResolvers();
+   let reads=0,feedback=0;
+   v.ports.readSleepTimeouts=()=>{reads++;return read.promise;};
+   f.state.power={...f.state.power,...patch};
+   await v.functions.onSleepTimeout(field,true,1,()=>{feedback++;});
+   assert.equal(shellCalls(f).length,0);
+   assert.equal(feedback,0);
+   assert.equal(reads,1);
+   assert.equal(v.timeoutReadbackPending.value,'all');
+   await v.functions.onSleepTimeout(field,true,1,()=>{feedback++;});
+   assert.equal(shellCalls(f).length,0);
+   read.resolve({...v.sleepTimeouts});
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(v.timeoutReadbackPending.value,null);
+   await v.functions.onSleepTimeout(field,true,1,()=>{feedback++;});
+   assert.deepEqual(shellCalls(f).map(c=>c.admission.expectedPowerPublicationRevision),[18,18]);
+   assert.equal(feedback,1);
+  });
+ }
  for(const boundary of ['before-write','write-return','final-plan-return'])await check('Idle timeout keeps original publication through '+boundary,async()=>{
   const f=fixture(source),v=ui(f);let plans=0,writes=0,reads=0,cues=0;
   const republish=()=>{f.state.power={...f.state.power,publicationRevision:18};};
@@ -1759,13 +2552,15 @@ export async function runStaticWakeReceiptValidation(){
   const flag=value=>({value});
   const state={staticWakeAutoScanEnabled:flag(true),staticWakePreferenceLoading:flag(false),staticWakePendingRequest:flag(null),
    staticWakeError:flag(''),staticWakeStatusReadFailed:flag(false),staticWakeAction:flag(null),staticWakeStatus:flag(null),staticWakeLoading:flag(false),busy:flag(false),msg:flag('')};
-  const selected=['staticWakeReadbackKey','captureStaticWakeGesture','staticWakeScopeAdvanced','applyStaticWake','onStaticWakeAutoScan','refreshStaticWakePreference','refreshStaticWakeStatus','reconcileStaticWakeReadScope','setStaticWakeActionError','staticWakeJournalBlock','staticWakeRestoreDeviceBlock','staticWakeFailure','staticWakeSummary','staticWakeRestorePending','staticWakeNeedsRestore'];
+  const selected=['staticWakeReadbackKey','staticWakePreferenceScope','captureStaticWakeGesture','staticWakeScopeAdvanced','applyStaticWake','onStaticWakeRestore','onStaticWakeAutoScan','refreshStaticWakePreference','refreshStaticWakeStatus','reconcileStaticWakeReadScope','onStaticWakeUpdated','setStaticWakeActionError','staticWakeJournalBlock','staticWakeRestoreDeviceBlock','staticWakeFailure','staticWakeSummary','staticWakeRestorePending','staticWakeNeedsRestore'];
+  if(declaresFunction(script,'retryStaticWakeStatus'))selected.push('retryStaticWakeStatus');
+  if(declaresFunction(script,'retryStaticWakePreference'))selected.push('retryStaticWakePreference');
   const functions=evaluate(select(script,selected),{
    ...api,...powerHelpers,...state,computed:get=>({get value(){return get();}}),getSharedPowerLifecycle:()=>power,staticWakeViewActive:true,staticWakeFeedbackEpoch:0,staticWakePreferenceRevision:0,
-   getStaticWakeStatus:(...args)=>statusReply ? statusReply(...args) : api.getStaticWakeStatus(...args),staticWakeStatusReadKey:undefined,staticWakeLastObservedScanEpoch:undefined,staticWakeWarningScanEpoch:undefined,
-   staticWakeRevision:0,staticWakeRefreshPending:false,staticWakeReceiptRead:undefined,ownsSleepProtectionFeedback:()=>true,
+   getStaticWakeStatus:(...args)=>statusReply ? statusReply(...args) : api.getStaticWakeStatus(...args),staticWakeStatusReadKey:undefined,staticWakeStatusReadPublication:undefined,staticWakeLastObservedScanEpoch:undefined,staticWakeWarning:undefined,
+   staticWakeRevision:0,staticWakeRefreshPending:false,staticWakeInFlight:undefined,staticWakePreferenceWriting:false,staticWakePreferenceReadyReadPending:false,staticWakePreferenceConfirmedScope:JSON.stringify([JSON.stringify([41,2,8,0]),17]),ownsSleepProtectionFeedback:()=>true,
    setStaticWakeAutoScanEnabled:save,getStaticWakeAutoScanEnabled:readPreference,
-   crypto:{randomUUID:()=>id},AbortController});
+   captureKeyFeedbackPopupActivation:()=>null,crypto:{randomUUID:()=>id},AbortController});
   return {...state,...functions};
  };
  await check('Current restore prerequisite takes precedence over the previous action error',async()=>{
@@ -1777,6 +2572,16 @@ export async function runStaticWakeReceiptValidation(){
   assert.match(v.staticWakeSummary.value,/自动扫描受阻.*无法读取恢复记录权限/);
   v.staticWakeAutoScanEnabled.value=false;
   assert.equal(v.staticWakeSummary.value,'操作受阻 · 无法读取恢复记录权限');
+ });
+ await check('Restore read failures explain ambiguous wake aliases and invalid state',async()=>{
+  const v=view();
+  for(const [phase,label] of [['restore-read','恢复前读取'],['restore-prewrite-read','写入前复核'],['restore-readback','恢复后读回']]){
+   v.staticWakeStatus.value={...base,phase:'restore-pending',restorePending:2,lastError:`${phase}: invalid-state`};
+   assert.equal(v.staticWakeSummary.value,`自动扫描受阻 · 恢复受阻：${label}返回无效状态 · 待恢复 2`);
+  }
+  v.staticWakeStatus.value={...base,phase:'restore-pending',restorePending:1,lastError:'restore-readback: wake-armed-target-alias-ambiguous'};
+  assert.equal(v.staticWakeSummary.value,'自动扫描受阻 · 恢复受阻：恢复后读回无法确认唤醒名称对应的设备 · 待恢复 1');
+  assert.equal(v.staticWakeFailure('restore',v.staticWakeStatus.value),'恢复受阻：恢复后读回无法确认唤醒名称对应的设备 · 待恢复 1');
  });
  await check('Same-scope read failure stops presenting the previous automatic blocker as current',async()=>{
   power=readyPower();const v=view();calls.length=0;
@@ -1792,7 +2597,7 @@ export async function runStaticWakeReceiptValidation(){
   assert.match(v.staticWakeError.value,/上次操作结果未确认/);
   reply={...base,enabled:true,phase:'applied',lastScanEpoch:prior.lastScanEpoch+1};
   await v.refreshStaticWakeStatus();
-  assert.match(v.staticWakeSummary.value,/已应用支持项/);
+  assert.match(v.staticWakeSummary.value,/扫描完成 · 无已屏蔽项/);
   assert.deepEqual(calls.map(call=>call.command),Array(3).fill('sleep.staticWake.get'));
  });
  for(const epoch of [100,101])await check('Ready scope keeps only the comparison baseline for a clean scan '+epoch,async()=>{
@@ -1806,7 +2611,45 @@ export async function runStaticWakeReceiptValidation(){
   reply={...base,enabled:true,phase:'applied',lastScanEpoch:epoch,devices:2};
   v.reconcileStaticWakeReadScope(v.staticWakeReadbackKey(power));await new Promise(setImmediate);
   assert.equal(v.staticWakeError.value,epoch===101?'':oldError);
-  assert.equal(v.staticWakeSummary.value,epoch===101?'已应用支持项 · 设备 2 · 软件 0 · 定时器 0':oldError);
+  assert.equal(v.staticWakeSummary.value,epoch===101?'已应用支持项 · 保留的屏蔽记录：设备 2、软件 0、定时器 0':oldError);
+  assert.deepEqual(calls.map(x=>x.command),['sleep.staticWake.get','sleep.staticWake.get']);
+ });
+ await check('A completed restore failure with debt retires only on a current clean journal',async()=>{
+  power=readyPower();const v=view();calls.length=0;
+  v.staticWakePendingRequest.value={requestId:id,action,scope:api.captureStaticWakeActionAdmission(power)};
+  reply={...base,lastScanEpoch:100,phase:'restore-pending',restorePending:1,failed:1,
+   lastError:'restore-read: device-label-not-found',operation:done};
+  await v.refreshStaticWakeStatus();
+  assert.equal(v.staticWakePendingRequest.value,null);
+  const warning=v.staticWakeError.value;
+  assert.match(warning,/找不到原名称/);
+  for(const partial of [{lastScanEpoch:99},{failed:1},{lastError:'read-error'},{phase:'partial'},{restorePending:1}]){
+   reply={...base,lastScanEpoch:100,...partial};
+   await v.refreshStaticWakeStatus();
+   assert.equal(v.staticWakeError.value,warning);
+  }
+  reply={...base,lastScanEpoch:100};
+  await v.refreshStaticWakeStatus();
+  assert.equal(v.staticWakeError.value,'');
+  assert.equal(v.staticWakeNeedsRestore.value,false);
+  assert.deepEqual(calls.map(x=>x.command),Array(7).fill('sleep.staticWake.get'));
+ });
+ await check('A failed restore from a newer publication keeps its own scan epoch as a floor',async()=>{
+  power=readyPower();const v=view();calls.length=0;
+  reply={...base,lastScanEpoch:100};await v.refreshStaticWakeStatus();
+  v.setStaticWakeActionError('恢复未完成',{...base,lastScanEpoch:101,phase:'restore-pending',restorePending:1,failed:1});
+  await v.refreshStaticWakeStatus();
+  assert.equal(v.staticWakeError.value,'恢复未完成');
+  reply={...base,lastScanEpoch:101};await v.refreshStaticWakeStatus();
+  assert.equal(v.staticWakeError.value,'');
+  assert.deepEqual(calls.map(x=>x.command),Array(3).fill('sleep.staticWake.get'));
+ });
+ await check('An idle read without known debt cannot acknowledge an uncertain restore',async()=>{
+  power=readyPower();const v=view();calls.length=0;
+  reply={...base,lastScanEpoch:100};await v.refreshStaticWakeStatus();
+  v.setStaticWakeActionError('恢复结果未确认，请查看普通日志');
+  await v.refreshStaticWakeStatus();
+  assert.match(v.staticWakeSummary.value,/恢复结果未确认/);
   assert.deepEqual(calls.map(x=>x.command),['sleep.staticWake.get','sleep.staticWake.get']);
  });
  await check('A later partial scan cannot clear a previously unconfirmed recovery',async()=>{
@@ -1849,6 +2692,28 @@ export async function runStaticWakeReceiptValidation(){
   await v.refreshStaticWakeStatus();assert.equal(v.staticWakePendingRequest.value,null);assert.equal(v.staticWakeError.value,'');
   assert.deepEqual(calls.map(x=>[x.command,x.args?.requestId]),[['sleep.staticWake.get',undefined],['sleep.staticWake.get',id],['sleep.staticWake.get',id]]);
  });
+ await check('A completion event queued during the final keyed read refreshes current coverage once',async()=>{
+  power=readyPower();const v=view(),reads=[];
+  v.staticWakePendingRequest.value={requestId:id,action,scope:api.captureStaticWakeActionAdmission()};
+  let complete;
+  try{
+   statusReply=(requestId)=>{
+    reads.push(requestId);
+    if(requestId===id)return new Promise(resolve=>{complete=resolve;});
+    return Promise.resolve({...base,lastScanEpoch:101,phase:'applied',enabled:true,devices:2});
+   };
+   const previous=v.refreshStaticWakeStatus();
+   v.onStaticWakeUpdated();v.onStaticWakeUpdated();
+   assert.deepEqual(reads,[id]);
+   complete({...base,lastScanEpoch:100,operation:{...done,ok:true}});
+   await previous;await new Promise(setImmediate);
+   assert.equal(v.staticWakePendingRequest.value,null);
+   assert.deepEqual(reads,[id,undefined]);
+   assert.equal(v.staticWakeStatus.value.lastScanEpoch,101);
+   assert.equal(v.staticWakeStatus.value.devices,2);
+   assert.equal(v.staticWakeLoading.value,false);
+  }finally{statusReply=undefined;}
+ });
  await check('A failed keyed read preserves the original request and reports an unconfirmed result',async()=>{
   power=readyPower();const v=view(),reads=[];
   const pending={requestId:id,action,scope:api.captureStaticWakeActionAdmission()};
@@ -1858,12 +2723,52 @@ export async function runStaticWakeReceiptValidation(){
    await v.refreshStaticWakeStatus();
    assert.equal(v.staticWakePendingRequest.value,pending);
    assert.equal(v.staticWakeSummary.value,'上次恢复结果未确认，屏蔽状态读取失败');
-   statusReply=async (requestId)=>{reads.push(requestId);return {...base,operation:{...done,ok:true}};};
-   await v.refreshStaticWakeStatus();
+   assert.match(fs.readFileSync(viewFile,'utf8'),/<div v-if="staticWakeStatusReadFailed\|\|staticWakePendingRequest"[^>]*>\s*<button[^>]+@click="retryStaticWakeStatus"[^>]*>重新读取屏蔽状态<\/button>/);
+   let complete;
+   statusReply=(requestId)=>{reads.push(requestId);return new Promise(resolve=>{complete=resolve;});};
+   v.busy.value=true;
+   await v.retryStaticWakeStatus();
+   assert.deepEqual(reads,[id]);
+   v.busy.value=false;
+   power={...power,scopeReadbackPending:true};
+   await v.retryStaticWakeStatus();
+   assert.deepEqual(reads,[id]);
+   power=readyPower();
+   const retry=v.retryStaticWakeStatus();
+   await v.retryStaticWakeStatus();
+   assert.equal(v.staticWakePendingRequest.value,pending);
+   assert.deepEqual(reads,[id,id]);
+   complete({...base,operation:{...done,ok:true}});
+   await retry;
    assert.equal(v.staticWakePendingRequest.value,null);
+   await v.retryStaticWakeStatus();
    assert.deepEqual(reads,[id,id]);
    assert.equal(v.staticWakeStatusReadFailed.value,false);
   }finally{statusReply=undefined;}
+ });
+ await check('Unknown automatic scan preference can be read again without a write',async()=>{
+  power=readyPower();calls.length=0;
+  let reads=0,finish;
+  const v=view(()=>assert.fail('read must not save'),()=>{
+   if(++reads===1)throw new Error('unavailable');
+   return new Promise(resolve=>{finish=resolve;});
+  });
+  await v.refreshStaticWakePreference();
+  assert.equal(v.staticWakeAutoScanEnabled.value,null);
+  assert.match(fs.readFileSync(viewFile,'utf8'),/<div v-if="staticWakeAutoScanEnabled === null && !staticWakePreferenceLoading"[^>]*>[\s\S]*?@click="retryStaticWakePreference"/);
+  power={...power,scopeReadbackPending:true};
+  await v.retryStaticWakePreference();
+  assert.equal(reads,1);
+  power=readyPower();
+  const retry=v.retryStaticWakePreference();
+  assert.equal(v.staticWakePreferenceLoading.value,true);
+  assert.equal(v.retryStaticWakePreference(),undefined);
+  assert.equal(reads,2);
+  finish(false);await retry;
+  assert.equal(v.staticWakeAutoScanEnabled.value,false);
+  assert.equal(v.staticWakePreferenceLoading.value,false);
+  assert.equal(v.retryStaticWakePreference(),undefined);
+  assert.equal(calls.length,0);
  });
  await check('Read failure preserves explicit restore eligibility only with preference OFF or a known recovery hint',async()=>{
   power=readyPower();const v=view();reply=base;await v.refreshStaticWakeStatus();
@@ -1875,12 +2780,14 @@ export async function runStaticWakeReceiptValidation(){
   assert.equal(v.staticWakeNeedsRestore.value,false);
  });
  await check('An older failed read cannot invalidate a newer successful status',async()=>{
-  power=readyPower();const v=view();let rejectOld;
+  power=readyPower();const v=view();let rejectOld,oldSignal;
   try{
-   statusReply=()=>new Promise((_,reject)=>{rejectOld=reject;});
+   statusReply=(_requestId,signal)=>new Promise((_,reject)=>{rejectOld=reject;oldSignal=signal;});
    const first=v.refreshStaticWakeStatus();
-   statusReply=async()=>({...base,enabled:true,phase:'applied'});
+   power={...power,publicationRevision:power.publicationRevision+1};
+   statusReply=async()=>({...base,enabled:true,phase:'applied',lastScanEpoch:1,devices:1});
    await v.refreshStaticWakeStatus();
+   assert.equal(oldSignal.aborted,true);
    rejectOld(new Error('old failure'));await first;
    assert.match(v.staticWakeSummary.value,/已应用支持项/);
    assert.equal(v.staticWakeStatusReadFailed.value,false);
@@ -1893,11 +2800,23 @@ export async function runStaticWakeReceiptValidation(){
    assert.equal(v.staticWakeSummary.value,'自动扫描已开启 · 当前未屏蔽');
   }
  });
- await check('Outstanding restore receipt hides an obsolete applied summary',async()=>{
-  const v=view();
+ await check('Outstanding restore hides stale coverage and reports activity only during its read',async()=>{
+  power=readyPower();const v=view(),gate=Promise.withResolvers();calls.length=0;
   v.staticWakeStatus.value={...base,enabled:true,phase:'applied'};
-  v.staticWakePendingRequest.value={requestId:id,action:'restore'};
-  assert.equal(v.staticWakeSummary.value,'正在确认上次恢复结果…');
+  const pending={requestId:id,action:'restore',scope:api.captureStaticWakeActionAdmission()};
+  v.staticWakePendingRequest.value=pending;
+  assert.equal(v.staticWakeSummary.value,'上次恢复结果尚未确认');
+  let reads=0;
+  try{
+   statusReply=async requestId=>{assert.equal(requestId,id);++reads;await gate.promise;return {...base,operation:running};};
+   const read=v.retryStaticWakeStatus();
+   assert.equal(v.staticWakeSummary.value,'正在确认上次恢复结果…');
+   await v.retryStaticWakeStatus();
+   gate.resolve();await read;
+   assert.equal(v.staticWakeSummary.value,'上次恢复结果尚未确认');
+   assert.equal(v.staticWakePendingRequest.value,pending);
+   assert.equal(reads,1);assert.equal(calls.length,0);
+  }finally{gate.resolve();statusReply=undefined;}
  });
  await check('journal permission failures distinguish unreadable from rejected without reporting success',async()=>{
   const v=view();
@@ -1921,6 +2840,68 @@ export async function runStaticWakeReceiptValidation(){
   assert.equal(v.staticWakeRestoreDeviceBlock({...status,restorePending:0}),'');
   assert.equal(calls.length,before);
  });
+ for(const [label,patch,enabled] of [
+  ['new publication before OFF',{publicationRevision:18},false],
+  ['new generation before ON',{generation:42,publicationRevision:18},true],
+ ])await check('Stale automatic scan toggle waits for current preference: '+label,async()=>{
+  power=readyPower();calls.length=0;let saves=0,accepted=0,reads=0;
+  const read=Promise.withResolvers();
+  const v=view(async(value)=>{assert.equal(value,enabled);saves++;},()=>{reads++;return read.promise;});
+  v.staticWakeAutoScanEnabled.value=!enabled;
+  power={...power,...patch}; // Shared snapshot changes before the page subscriber refreshes.
+  await v.onStaticWakeAutoScan(enabled,()=>accepted++);
+  assert.equal(saves,0);assert.equal(accepted,0);assert.deepEqual(calls,[]);
+  assert.equal(reads,1);assert.equal(v.staticWakePreferenceLoading.value,true);
+  read.resolve(!enabled);
+  await new Promise(setImmediate);
+  reply={ok:true,status:{...base,operation:{...done,ok:true}}};
+  await v.onStaticWakeAutoScan(enabled,()=>accepted++);
+  assert.equal(saves,1);assert.equal(accepted,1);assert.equal(v.staticWakeAutoScanEnabled.value,enabled);
+  assert.deepEqual(calls.map(call=>call.command),enabled?[]:[command]);
+ });
+ for(const [label,patch] of [['same-generation publication',{publicationRevision:18}],['new generation',{generation:42,publicationRevision:18}]]){
+  await check('Old manual restore control requires a current status read: '+label,async()=>{
+   power=readyPower();calls.length=0;
+   const v=view();
+   const restorePending={...base,phase:'restore-pending',restorePending:1};
+   reply=restorePending;
+   await v.refreshStaticWakeStatus();
+   assert.equal(v.staticWakeNeedsRestore.value,true);
+   power={...power,...patch};
+   // The view still has a valid-looking restore button from the old publication.
+   // A write here would be a fresh restore request based on that old status.
+   const event={currentTarget:null};
+   reply={...restorePending,ok:true,status:{...base,operation:{...done,ok:true}}};
+   await v.onStaticWakeRestore(event);
+   assert.deepEqual(calls.map(call=>call.command),['sleep.staticWake.get','sleep.staticWake.get']);
+   await new Promise(setImmediate);
+   assert.equal(v.staticWakeLoading.value,false);
+   assert.equal(v.staticWakeNeedsRestore.value,true);
+   await v.onStaticWakeRestore(event);
+   assert.deepEqual(calls.map(call=>call.command),['sleep.staticWake.get','sleep.staticWake.get',command]);
+  });
+ }
+ for(const hasDebt of [true,false])await check('Failed status read cannot authorize a restore; current debt='+hasDebt,async()=>{
+  power=readyPower();calls.length=0;
+  const v=view();
+  v.staticWakeAutoScanEnabled.value=false;
+  reply={...base,phase:'restore-pending',restorePending:1};
+  await v.refreshStaticWakeStatus();
+  power={...power,publicationRevision:18};
+  reply=null;
+  await v.refreshStaticWakeStatus();
+  assert.equal(v.staticWakeStatusReadFailed.value,true);
+  assert.equal(v.staticWakeNeedsRestore.value,true);
+  const event={currentTarget:null};
+  reply={...(hasDebt?{...base,phase:'restore-pending',restorePending:1}:base),ok:true,status:{...base,operation:{...done,ok:true}}};
+  await v.onStaticWakeRestore(event);
+  assert.deepEqual(calls.map(call=>call.command),Array(3).fill('sleep.staticWake.get'));
+  await new Promise(setImmediate);
+  assert.equal(v.staticWakeStatusReadFailed.value,false);
+  assert.equal(v.staticWakeNeedsRestore.value,hasDebt);
+  await v.onStaticWakeRestore(event);
+  assert.deepEqual(calls.map(call=>call.command),[...Array(3).fill('sleep.staticWake.get'),...(hasDebt?[command]:[])]);
+ });
  await check('Current OFF confirms preference and submits a single admitted restore',async()=>{
   power=readyPower();calls.length=0;let accepted=0,saves=0;
   const v=view(async (enabled,options)=>{
@@ -1933,15 +2914,25 @@ export async function runStaticWakeReceiptValidation(){
   assert.equal(calls.length,1);assert.equal(calls[0].command,command);assert.deepEqual({...calls[0].args},
    {requestId:id,expectedPowerGeneration:41,expectedPowerSuspendSerial:2,expectedPowerNotificationSequence:8});
  });
- await check('Explicit restore already dispatched retains its request ID across a metadata-only publication',async()=>{
-  power=readyPower();calls.length=0;let accepted=0;
+ await check('Explicit restore keeps its receipt across publication and reads fresh coverage',async()=>{
+  power=readyPower();calls.length=0;let accepted=0,finishRead;
   const v=view();reply={ok:true,status:{...base,operation:{...done,ok:true}}};
   const pending=v.applyStaticWake('restore',v.captureStaticWakeGesture(),()=>accepted++);
   assert.equal(v.staticWakePendingRequest.value.requestId,id);
   assert.equal(calls.length,1);assert.equal(calls[0].args.requestId,id);
-  power={...power,publicationRevision:18};await pending;
-  assert.equal(accepted,1);assert.equal(v.staticWakePendingRequest.value,null);
-  assert.deepEqual(calls.map(call=>call.command),[command]);
+  try {
+   statusReply=requestId=>{assert.equal(requestId,undefined);return new Promise(resolve=>{finishRead=resolve;});};
+   power={...power,publicationRevision:18};await pending;
+   assert.equal(accepted,1);assert.equal(v.staticWakePendingRequest.value,null);
+   assert.deepEqual(calls.map(call=>call.command),[command]);
+   assert.equal(v.staticWakeStatus.value,null);
+   assert.equal(v.staticWakeLoading.value,true);
+   assert.equal(typeof finishRead,'function');
+   finishRead({...base,phase:'restore-pending',restorePending:1});
+   await new Promise(setImmediate);
+   assert.equal(v.staticWakeStatus.value.restorePending,1);
+   assert.equal(v.staticWakeLoading.value,false);
+  } finally {statusReply=undefined;}
  });
  for(const [name,patch,enabled,persisted] of [
   ['new suspend serial',{suspendSerial:3},false,false],
@@ -1961,22 +2952,61 @@ export async function runStaticWakeReceiptValidation(){
   assert.equal(typeof acknowledge,'function');assert.equal(calls.length,0);
   assert.deepEqual(power,readyPower());acknowledge(); // Valid bridge acknowledgement in the original publication.
   power={...power,...patch}; // Publication changes before the already queued page continuation.
-  reply={ok:true,status:{...base,operation:{...done,ok:true}}};await pending;
-  assert.equal(saves,1);assert.equal(accepted,0);assert.equal(reads,1);assert.equal(calls.length,0);
-  assert.equal(v.staticWakeAutoScanEnabled.value,persisted);
-  if(!enabled&&!persisted)assert.match(v.msg.value,/如有待恢复项，请手动恢复/);
+  reply={...base};await pending;
+  assert.equal(saves,1);assert.equal(accepted,0);assert.equal(reads,patch.scopeReadbackPending?0:1);
+  const expectStatusRead=!enabled&&!persisted&&!patch.scopeReadbackPending;
+  assert.deepEqual(calls.map(call=>[call.command,call.args?.requestId]),expectStatusRead?[['sleep.staticWake.get',undefined]]:[]);
+  assert.equal(v.staticWakeAutoScanEnabled.value,patch.scopeReadbackPending?null:persisted);
+  if(expectStatusRead)assert.match(v.msg.value,/如有待恢复项，请手动恢复/);
+  if(patch.scopeReadbackPending)assert.match(v.msg.value,/保存结果未确认/);
   assert.equal(v.busy.value,false);assert.equal(v.staticWakePendingRequest.value,null);
  });
- for(const status of ['applied','idle']) await check('Retired OFF confirms only preference, and keeps actual restore state: '+status,async()=>{
+ await check('OFF recovery drops a preference read superseded before completion',async()=>{
+  power=readyPower();calls.length=0;
+  const entered=Promise.withResolvers(),finish=Promise.withResolvers();let accepted=0,saves=0;
+  const v=view(async()=>{++saves;throw Error('save acknowledgement lost');},()=>{
+   entered.resolve();return finish.promise;
+  });
+  const pending=v.onStaticWakeAutoScan(false,()=>accepted++);
+  await entered.promise;
+  power={...power,publicationRevision:18};
+  finish.resolve(false);await pending;
+  assert.equal(v.staticWakeAutoScanEnabled.value,null);
+  assert.match(v.msg.value,/保存结果未确认/);
+  assert.equal(v.staticWakePreferenceLoading.value,false);
+  assert.equal(v.busy.value,false);
+  assert.equal(saves,1);assert.equal(accepted,0);assert.deepEqual(calls,[]);
+ });
+ await check('Lost OFF acknowledgement cannot settle the switch while power scope is pending',async()=>{
+  power=readyPower();calls.length=0;
+  let saves=0,reads=0;
+  const v=view(async()=>{
+   ++saves;power={...power,scopeReadbackPending:true};throw Error('save acknowledgement lost');
+  },async()=>{++reads;return false;});
+  await v.onStaticWakeAutoScan(false,()=>assert.fail('unconfirmed action'));
+  assert.equal(v.staticWakeAutoScanEnabled.value,null);
+  assert.equal(v.staticWakePreferenceLoading.value,false);
+  assert.equal(v.busy.value,false);
+  assert.equal(reads,0);assert.deepEqual(calls,[]);
+  power=readyPower();
+  await v.retryStaticWakePreference();
+  assert.equal(v.staticWakeAutoScanEnabled.value,false);
+  assert.equal(saves,1);assert.equal(reads,1);assert.deepEqual(calls,[]);
+ });
+ for(const status of ['applied','idle']) await check('Retired OFF reads back current restore eligibility without submitting a restore: '+status,async()=>{
   power=readyPower();calls.length=0;let submits=0,reads=0,accepted=0;
   const v=view(async (enabled,options)=>{
    assert.equal(enabled,false);assert.equal(options?.requireReadyPublication,true);submits++;
    power={...power,suspendSerial:3,publicationRevision:18};
    throw Error('电源状态已变化，睡眠设置保存结果未确认');
   },async()=>{reads++;return false;});
-  v.staticWakeStatus.value={...base,enabled:status==='applied',phase:status};
+  v.staticWakeStatus.value={...base,enabled:status!=='applied',phase:status==='applied'?'idle':'applied'};
+  reply={...base,enabled:status==='applied',phase:status,devices:status==='applied'?1:0};
   await v.onStaticWakeAutoScan(false,()=>accepted++);
-  assert.equal(submits,1);assert.equal(reads,1);assert.equal(accepted,0);assert.equal(calls.length,0);
+  await new Promise(setImmediate);
+  assert.equal(submits,1);assert.equal(reads,1);assert.equal(accepted,0);
+  assert.deepEqual(calls.map(call=>[call.command,call.args?.requestId]),[['sleep.staticWake.get',undefined]]);
+  assert.equal(v.staticWakeStatusReadFailed.value,false);assert.equal(v.staticWakeStatus.value.phase,status);
   assert.equal(v.staticWakeAutoScanEnabled.value,false);assert.equal(v.staticWakeNeedsRestore.value,status==='applied');
   assert.match(v.msg.value,/如有待恢复项，请手动恢复/);assert.equal(v.busy.value,false);
  });
@@ -2010,11 +3040,32 @@ export async function runStaticWakeReceiptValidation(){
   assert.equal(v.staticWakeStatus.value,null);assert.equal(calls.length,1);
   power={...power,scopeReadbackPending:false,suspendSerial:3};reply={...base,restorePending:1};
   const next=v.staticWakeReadbackKey(power);
-  v.reconcileStaticWakeReadScope(next);v.reconcileStaticWakeReadScope(next);
+  v.reconcileStaticWakeReadScope(next,power.publicationRevision);v.reconcileStaticWakeReadScope(next,power.publicationRevision);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(v.staticWakeStatus.value.restorePending,1);
   assert.deepEqual(calls.map(call=>call.command),['sleep.staticWake.get','sleep.staticWake.get']);
  });
+ for (const patch of [{suspendSerial:3,publicationRevision:18},{publicationRevision:18}])
+  await check('A status event renews an in-flight manual receipt read on '+JSON.stringify(patch),async()=>{
+   power=readyPower();const v=view(),reads=[];
+   v.staticWakePendingRequest.value={requestId:id,action,scope:api.captureStaticWakeActionAdmission()};
+   try{
+    statusReply=(requestId,signal)=>new Promise(resolve=>reads.push({requestId,signal,resolve}));
+    const previous=v.refreshStaticWakeStatus();
+    await v.refreshStaticWakeStatus();
+    assert.equal(reads.length,1,'same-publication notifications share the original read');
+    power={...power,...patch};
+    const successor=v.refreshStaticWakeStatus();
+    assert.deepEqual(reads.map(read=>read.requestId),[id,id]);
+    assert.equal(reads[0].signal.aborted,true);
+    reads[1].resolve({...base,operation:{...done,ok:true}});
+    await successor;
+    reads[0].resolve({...base,operation:done,restorePending:1});
+    await previous;
+    assert.equal(v.staticWakePendingRequest.value,null);
+    assert.equal(v.staticWakeStatus.value.restorePending,0);
+   }finally{statusReply=undefined;}
+  });
  await check('A new Ready scope reads the original manual request without replaying it',async()=>{
   power=readyPower();const v=view(),scope=api.captureStaticWakeActionAdmission(),reads=[];
   v.staticWakePendingRequest.value={requestId:id,action,scope};

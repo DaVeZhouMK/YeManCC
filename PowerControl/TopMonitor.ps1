@@ -54,19 +54,21 @@ if (Test-Path $STOPFLAG) { Remove-Item $STOPFLAG -Force }
 #   温度    : CPU (Tctl/Tdie) 优先，Intel 使用 CPU Package，Core Temperatures 可兜底
 #   Charge  : 标签含 Charge Rate|Battery Power（排除 Level/Capacity/Remaining），单位 mW→/1000 转 W / W 原值 / mA 不可换算置 0
 function Read-HwinfoAll {
-    $res = @{ tdpW = 0.0; freqMhz = 0; tempC = 0.0; chargeW = 0.0; remainMin = -1; cpuUsage = 0.0; gpuPowerW = 0.0; gpuClockMhz = 0.0; ok = $false; err = '' }
+    $res = @{ tdpW = 0.0; cpuPowerValid = $false; freqMhz = 0; tempC = 0.0; cpuTempValid = $false; chargeW = 0.0; remainMin = -1; cpuUsage = 0.0; gpuPowerW = 0.0; gpuClockMhz = 0.0; ok = $false; err = '' }
     if (@(Get-Process -Name HWiNFO64 -ErrorAction SilentlyContinue).Count -eq 0) {
         $res.err = 'HWiNFO64.exe is not running'; return $res
     }
     $mmf = $null
     foreach ($nm in @('Global\HWiNFO_SENS_SM2','HWiNFO_SENS_SM2','Global\HWiNFO_SENS_SM','HWiNFO_SENS_SM')) {
-        try { $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($nm); if ($mmf) { break } } catch {}
+        try { $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($nm, [System.IO.MemoryMappedFiles.MemoryMappedFileRights]::Read); if ($mmf) { break } } catch {}
     }
     if (-not $mmf) { $res.err = 'no HWiNFO shared memory'; return $res }
     try {
-        $acc = $mmf.CreateViewAccessor(0, 0)
+        $acc = $mmf.CreateViewAccessor(0, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
         $sig = $acc.ReadUInt32(0)
         if ($sig -ne 0x53695748) { $res.err = 'bad HWiNFO signature'; return $res }
+        $res.poll = $acc.ReadInt64(12)
+        $res.period = $acc.ReadUInt32(44)
         $offReading = $acc.ReadUInt32(32)
         $szReading  = $acc.ReadUInt32(36)
         $numReading = $acc.ReadUInt32(40)
@@ -75,6 +77,7 @@ function Read-HwinfoAll {
         if ($offReading -ge [uint64]$acc.Capacity -or $endReading -gt [uint64]$acc.Capacity) { $res.err = 'reading section outside mapping'; return $res }
         $enc = [System.Text.Encoding]::ASCII
         $unitEncoding = [System.Text.Encoding]::GetEncoding(28591)
+        $hasUtf8Unit = $szReading -ge 460 -and $acc.ReadUInt32(4) -eq 2
         $buf = New-Object byte[] 128
         $bufU = New-Object byte[] 16
         $temperaturePriority = 0
@@ -82,13 +85,18 @@ function Read-HwinfoAll {
             $base = [long]($offReading + $i * $szReading)
             $acc.ReadArray([long]($base + 12), $buf, 0, 128) | Out-Null   # szLabelOrig (ANSI)
             $lab = $enc.GetString($buf).TrimEnd([char]0)
+            $utf8Unit = ''
+            if ($hasUtf8Unit -and $lab -match 'CPU|^Core Temperatures$|GPU\s+Power') {
+                $acc.ReadArray([long]($base + 444), $bufU, 0, 16) | Out-Null
+                if ($bufU[15] -eq 0) { $utf8Unit = [Text.Encoding]::UTF8.GetString($bufU).Split([char]0)[0].Trim() }
+            }
             # ── CPU Package Power (W) ──
             if ($lab -match '(?i)CPU.*(Package|Pkg).*Power|Package Power.*CPU' -and $lab -notmatch '(?i)Core|CCD|SoC|GPU') {
                 $acc.ReadArray([long]($base + 268), $bufU, 0, 16) | Out-Null
                 $unit = $enc.GetString($bufU).TrimEnd([char]0)
-                if ($unit -match '^(W|Watts?)$' -and $acc.ReadUInt32($base) -ne 1) {
+                if ($unit -match '^(W|Watts?)$' -and $utf8Unit -match '^(W|Watts?)?$' -and $acc.ReadUInt32($base) -in 0,5) {
                     $pv = $acc.ReadDouble([long]($base + 284))
-                    if ($pv -gt 0) { $res.tdpW = $pv }
+                    if ($pv -ge 0 -and $pv -lt 2000) { $res.tdpW = $pv; $res.cpuPowerValid = $true }
                 }
                 continue
             }
@@ -115,12 +123,19 @@ function Read-HwinfoAll {
                 if ($kind -ne 0 -and $kind -ne 1) { continue }
                 $acc.ReadArray([long]($base + 268), $bufU, 0, 16) | Out-Null
                 $unit = $unitEncoding.GetString($bufU).TrimEnd([char]0).Trim()
-                if ($unit -match '^([mk]?W|(milli|kilo)?Watts?)$') { continue }
+                $lossy = !$unit -or $unit -match '^(?:\?[?CF]?$|[\x80-\xFF])'
+                if ($unit -notmatch '^(?:\xB0|\xC2\xB0)?[CF]$' -and !($kind -eq 1 -and $lossy)) { continue }
+                if ($utf8Unit) {
+                    if ($utf8Unit -match '^(?:\xB0?F|\u2109)$') { $unit = 'F' }
+                    elseif ($utf8Unit -eq '?F' -and $unit -in '', '?', '??') { $unit = 'F' }
+                    elseif ($utf8Unit -match '^(?:\xB0?C|\u2103)$') { $unit = 'C' }
+                    elseif ($utf8Unit -notmatch '^(?:\?[?CF]?$|[\u0080-\uFFFF])') { continue }
+                }
                 $tv = $acc.ReadDouble([long]($base + 284))
-                if ($unit -match '^(?:\xB0|\xC2\xB0)?F$') { $tv = ($tv - 32) * (5.0 / 9.0) }
-                elseif ($kind -eq 0 -and $unit -notmatch '^(?:\xB0|\xC2\xB0)?C$') { continue }
+                if ($unit -match '^(?:\?|\xB0|\xC2\xB0)?F$') { $tv = ($tv - 32) * (5.0 / 9.0) }
                 if ($tv -ge 0 -and $tv -le 150 -and ($priority -gt $temperaturePriority -or ($priority -eq $temperaturePriority -and $tv -gt $res.tempC))) {
                     $res.tempC = $tv
+                    $res.cpuTempValid = $true
                     $temperaturePriority = $priority
                 }
                 continue
@@ -154,7 +169,7 @@ function Read-HwinfoAll {
             if ($lab -match '(?i)GPU\s+Power(?:\s|$)' -and $lab -notmatch '(?i)Power\s*Limit|Limit\s*Power|Rated|Maximum|Max|Capability|TGP|TBP') {
                 $acc.ReadArray([long]($base + 268), $bufU, 0, 16) | Out-Null
                 $unit = $enc.GetString($bufU).TrimEnd([char]0)
-                if ($unit -match '(?i)^W$|Watts?') {
+                if ($unit -match '^(W|Watts?)$' -and $utf8Unit -match '^(W|Watts?)?$' -and $acc.ReadUInt32($base) -in 0,5) {
                     $pv = $acc.ReadDouble([long]($base + 284))
                     # 实时 GPU Power 允许正负/零，只记录有限值；多 GPU 取实时功耗最高者。
                     if (-not [double]::IsNaN($pv) -and -not [double]::IsInfinity($pv) -and $pv -ge 0 -and $pv -lt 1000 -and $pv -gt $res.gpuPowerW) {
@@ -174,13 +189,35 @@ function Read-HwinfoAll {
                 continue
             }
         }
-        # 健康条件是进程存在且共享内存结构可读，不要求特定传感器必须有非零值。
+        # A poll change during the scan invalidates this sample, not the process.
+        if ($res.poll -ne $acc.ReadInt64(12)) {
+            $res.poll = 0
+            $res.pollChanged = $true
+        }
         $res.ok = $true
     } finally {
         if ($acc) { $acc.Dispose() }
         $mmf.Dispose()
     }
     return $res
+}
+
+function Read-StableHwinfo {
+    $sample = Read-HwinfoAll
+    if ($sample.pollChanged) { return Read-HwinfoAll }
+    return $sample
+}
+
+function Get-HwLifetimeMs($sample) {
+    return [math]::Max(5000L, [math]::Min(6000L, [long]$sample.period + 3000L))
+}
+
+function Test-HwSampleFresh($sample, [long]$nowMs) {
+    if (!$sample.ok -or $sample.poll -le 0) { return $false }
+    # The display caps source lifetime at six seconds.
+    $budget = Get-HwLifetimeMs $sample
+    $age = $nowMs - $sample.poll * 1000L
+    return $age -ge -1000 -and $age -lt $budget
 }
 
 # ── GetSystemPowerStatus P/Invoke（ACLineStatus：1=AC 0=DC，零子进程开销）──
@@ -222,13 +259,18 @@ function Get-CpuUsagePct {
 
 # 工具：原子写（temp + File.Replace），读者永远看到完整内容（照搬 FPS-Monitor.ps1）
 function Write-Atomic($path, $content) {
+    $tmp = $path + '.tmp'
+    $staged = $false
     try {
-        $tmp = $path + '.tmp'
         [System.IO.File]::WriteAllText($tmp, $content)
-        if (Test-Path $path) { [System.IO.File]::Replace($tmp, $path, $null) }
+        $staged = $true
+        if ([System.IO.File]::Exists($path)) {
+            [System.IO.File]::Replace($tmp, $path, [System.Management.Automation.Language.NullString]::Value)
+        }
         else { [System.IO.File]::Move($tmp, $path) }
     } catch {
-        try { [System.IO.File]::WriteAllText($path, $content) } catch { }
+        # Keep the previous complete snapshot until the next normal sample.
+        if ($staged) { try { [System.IO.File]::Delete($tmp) } catch { } }
     }
 }
 function Touch-Delete($path) {
@@ -242,29 +284,29 @@ $recoveryTs = 0
 $RECOVERY_COOLDOWN_MS = 30000
 $RECOVERY_POLL_MS = 250
 $RECOVERY_POLL_COUNT = 120
-$hwPrereqMissing = $false
 
 # 主循环：每 2 秒一轮，无论有无游戏
 $cycle = 0
-while ($true) {
+:monitor while ($true) {
     $cycle++
-    if (Test-Path $STOPFLAG) { break }
+    if (Test-Path -LiteralPath $STOPFLAG) { break }
     try {
-        $hw = Read-HwinfoAll
+        $hw = Read-StableHwinfo
 
         # HWiNFO 强制复位：共享内存不可用时立即修复；只有必要文件缺失才停止。
-        if (-not $hw.ok -and -not $hwPrereqMissing) {
+        if (-not $hw.ok) {
             if (-not (Test-Path -LiteralPath $HWINFO_BAT -PathType Leaf)) {
-                $hwPrereqMissing = $true
                 $hwDown = $true
             } elseif (-not $recoveryAttempted -or ([DateTimeOffset]::Now.ToUnixTimeMilliseconds() - $recoveryTs) -ge $RECOVERY_COOLDOWN_MS) {
                 $recoveryAttempted = $true
                 $recoveryTs = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
                 # restart 统一覆盖无进程和共享内存失效，避免两套逻辑互相改变状态。
+                if (Test-Path -LiteralPath $STOPFLAG) { break monitor }
                 try { & cmd.exe /c "$HWINFO_BAT restart" 2>$null } catch { }
                 # HWiNFO 首次初始化共享内存可能较慢，保持同一轮恢复等待完成。
                 for ($i = 0; $i -lt $RECOVERY_POLL_COUNT; $i++) {
-                    $hw = Read-HwinfoAll
+                    if (Test-Path -LiteralPath $STOPFLAG) { break monitor }
+                    $hw = Read-StableHwinfo
                     if ($hw.ok) { $hwDown = $false; break }
                     Start-Sleep -Milliseconds $RECOVERY_POLL_MS
                 }
@@ -275,13 +317,12 @@ while ($true) {
         } else {
             $hwDown = $false
             $recoveryAttempted = $false
-            $hwPrereqMissing = $false
         }
 
         # ── 电池数据：AC/DC + 是否存在电池；台式机与电池设备由 hasBattery 区分 ──
         $power = Get-PowerStatus
+        $batteryStatusMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         $ac = [bool]$power.ac
-        $remainMin = if ($hw.remainMin -ge 0) { [int]$hw.remainMin } else { [int]$power.remainMin }
         $hasBattery = $false
         try {
             $hasBattery = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue).Count -gt 0
@@ -289,14 +330,28 @@ while ($true) {
 
         # ── 系统 CPU 总占用：Windows 原生（覆盖 HWiNFO 占位）──
         $cpuPct = Get-CpuUsagePct
+        $publishMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        if (!(Test-HwSampleFresh $hw $publishMs)) {
+            $hwDown = $true
+            $hw.cpuPowerValid = $hw.cpuTempValid = $false
+            $hw.tdpW = $hw.tempC = $hw.freqMhz = $hw.chargeW = $hw.cpuUsage = $hw.gpuPowerW = $hw.gpuClockMhz = 0
+            $hw.remainMin = -1
+        }
+        $remainMin = if ($hw.remainMin -ge 0) { [int]$hw.remainMin } else { [int]$power.remainMin }
         if ($cpuPct -ne $null) { $hw.cpuUsage = [math]::Round($cpuPct, 0) }
 
-        # ── 组装 topmon.json（每轮都写，ts 新鲜度即守护存活判据）──
+        # HW time follows the producer, not the file write or Windows counters.
+        $hwTs = if ($hwDown) { 0L } else { [math]::Min($publishMs, [long]$hw.poll * 1000L) }
+        $cpuTs = if ($null -ne $cpuPct) { $publishMs } else { 0L }
         $tdp  = [math]::Round($hw.tdpW, 1)
         $temp = [math]::Round($hw.tempC, 0)
         $chg  = [math]::Round($hw.chargeW, 1)
-        $json = '{"ts":' + [DateTimeOffset]::Now.ToUnixTimeMilliseconds() +
+        $json = '{"ts":' + $hwTs + ',"hwLifetimeMs":' + (Get-HwLifetimeMs $hw) +
+                ',"cpuUsageTs":' + $cpuTs + ',"cpuUsageValid":' + $(if ($cpuTs -gt 0) { 'true' } else { 'false' }) +
+                ',"batteryStatusTs":' + $batteryStatusMs +
                 ',"tdpW":' + $tdp + ',"freqMhz":' + $hw.freqMhz +
+                ',"cpuPowerValid":' + $(if ($hw.cpuPowerValid) { 'true' } else { 'false' }) +
+                ',"cpuTempValid":' + $(if ($hw.cpuTempValid) { 'true' } else { 'false' }) +
                 ',"tempC":' + $temp + ',"ac":' + $(if ($ac) { 1 } else { 0 }) +
                 ',"hasBattery":' + $(if ($hasBattery) { 'true' } else { 'false' }) +
                 ',"chargeW":' + $chg + ',"remainMin":' + $remainMin +
@@ -304,8 +359,10 @@ while ($true) {
                 ',"gpuPowerW":' + [math]::Round($hw.gpuPowerW, 1) +
                 ',"gpuClockMhz":' + $hw.gpuClockMhz +
                 ',"hwDown":' + $(if ($hwDown) { 'true' } else { 'false' }) + '}'
+        if (Test-Path -LiteralPath $STOPFLAG) { break monitor }
         Write-Atomic $STATUS $json
     } catch {
+        if (Test-Path -LiteralPath $STOPFLAG) { break monitor }
         # 任何异常不杀死循环（照搬 FPS-Monitor.ps1）
         Start-Sleep -Milliseconds 2000
     }

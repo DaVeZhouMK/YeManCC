@@ -26,6 +26,7 @@ static ULONGLONG testTick=100000,testFileTime=testEpoch,testDue=0;
 static ULONGLONG testEtwQueryDelayMs=0,testEtwQueryDelayAt=0,testPrivilegeDelayMs=0,testStopDelayMs=0,testCloseDelayMs=0,testJoinDelayMs=0;
 static unsigned testEtwClockMode=0;
 static bool testAdapterFinalQuery=false;
+static bool testResumeDuringFinalClock=false,testResumeOnNextClock=false;
 static unsigned testSubscriptions=0,testCloses=0,testSleepCalls=0,testPowerOffCalls=0,testTimerWrites=0;
 static bool testChannel=true,testAccepted=true,testPowerOffAccepted=true,testRetryBusy=false,testPrivilege=true,testWakeDuringPrivilege=false;
 static bool testSuspendOnHibernate=false,testTimerAvailable=true,testSuccessDuringPrivilege=false,testReplaceMarkerDuringRequest=false;
@@ -52,6 +53,7 @@ static bool sgPrepareSleepPrivilege(SgSystemSleepRequestResult& result){
 }
 static SgSystemSleepRequestResult sgRequestSystemSleep(ymcc::sleeprequest::Mode first,ymcc::sleeprequest::Mode,bool staged){
     check(staged,"stage uses shared power adapter");
+    if(testResumeDuringFinalClock)testResumeOnNextClock=true;
     if(testAdapterFinalQuery&&!sgAbnormalDispatchReady())return {false,ERROR_CANCELLED,0,first};
     if(testSkipHibernateApi&&first==ymcc::sleeprequest::Mode::Hibernate)
         return {false,ERROR_NOT_SUPPORTED,0,ymcc::sleeprequest::Mode::None};
@@ -68,7 +70,10 @@ static void sgMarkInternalSleepRequest(SgRetryKind kind){g_sgInternalSleepReques
 static void sgClearInternalSleepRequest(const char*){g_sgInternalSleepRequest={};}
 static bool sgSleepRetryActive(){return testRetryBusy;}
 static bool sgModernStandbyRepairSupported(){return true;}
-static ULONGLONG sgNowFileTime(){return testFileTime;}
+static ULONGLONG sgNowFileTime(){
+    if(testResumeOnNextClock){testResumeOnNextClock=false;g_powerLifecycle=PowerLifecycle::Resuming;}
+    return testFileTime;
+}
 static int sgKernelPowerEventId(const std::string& xml){return std::stoi(xml.substr(xml.find("<EventID>")+9));}
 static ULONGLONG testGetTick(){return testTick;}
 static BOOL testKillTimer(HWND,UINT_PTR){testDue=0;return TRUE;}
@@ -218,6 +223,7 @@ static void testAt(ULONGLONG ms){testTick=100000+ms;testFileTime=testEpoch+ms*10
 static void testPump(){while(!testMessages.empty()){const auto m=testMessages.front();testMessages.pop_front();sgAbnormalHandleEvent(m.lParam);}}
 static void testReset(){
     runtimeFactObserver=nullptr;
+    testResumeDuringFinalClock=testResumeOnNextClock=false;
     testEtwQueryDelayMs=testEtwQueryDelayAt=testPrivilegeDelayMs=testStopDelayMs=testCloseDelayMs=testJoinDelayMs=0;testEtwInfoCalls=testEtwSizeCalls=0;
     testEtwClockMode=0;testAdapterFinalQuery=testUnknownDuringEtwQuery=false;testEtwRecordFlags=testEtwRecordTask=0;testEtwPropertySizeOverride=0;
     testEtwJoin=true;testEtwStopError=ERROR_SUCCESS;sgAbnormalStop("fixture-reset");g_sgAbnormalLastHumanIntent=g_sgAbnormalLastOwnedRequest=0;g_sgAbnormalHumanIntent=0;g_sgResleepEnabled=true;g_sgAbnormalSuccessOrigin=0;g_sgAbnormalDropped=false;testAt(0);testDue=0;testSubscriptions=testCloses=testSleepCalls=testPowerOffCalls=testTimerWrites=0;
@@ -619,6 +625,10 @@ static unsigned abnormalRuntimeTests(const json& fixture){
         testBad(ymcc::abnormalsleep::Episode::deadlines[stage],30000);
         check(testSleepCalls==previousCalls&&!testDue,"real-adapter final QUERY hook also rejects evidence that aged after module preparation");
     }
+    prepareStage(0);testAdapterFinalQuery=true;testResumeDuringFinalClock=true;
+    testBad(30000,30000);
+    check(g_powerLifecycle==PowerLifecycle::Resuming&&!testResumeOnNextClock&&testSleepCalls==0,
+        "resume during the final dispatch clock sample vetoes the staged sleep request");
     for(const unsigned drain:{1U,2U,3U,4U}) {
         prepareStage(3);
         if(drain==1)testStopDelayMs=5001;else if(drain==2)testCloseDelayMs=5001;else if(drain==3)testJoinDelayMs=5001;

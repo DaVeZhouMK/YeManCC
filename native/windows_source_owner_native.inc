@@ -6,11 +6,13 @@ struct WindowsSelectionRequest {
     ymcc::sensors::selection::Proposal proposal;
     bool returnDefault=false;
     ymcc::sleeppower::SharedPowerV1 power;
+    std::function<bool()> ingressCurrent;
     std::shared_ptr<const WindowsSelectionWorkerContext> context;
     std::shared_ptr<std::atomic<bool>> cancelled=std::make_shared<std::atomic<bool>>(false);
 };
 static bool inputCaptureWindowsSelectionPowerCurrent(const WindowsSelectionRequest& request) noexcept {
-    return ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,request.power);
+    return ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,request.power)&&
+        (!request.ingressCurrent||request.ingressCurrent());
 }
 static std::mutex g_windowsSelectionMx;
 static bool g_windowsSelectionStaOpen=false,g_windowsSelectionRunning=false;
@@ -44,12 +46,12 @@ static bool inputCaptureWindowsSelectionHasWork() {
     if(g_windowsSelectionLeaseCount.load(std::memory_order_acquire))return true;
     std::lock_guard<std::mutex> lock(g_windowsSelectionMx);return bool(g_windowsSelectionPending);
 }
-static json inputCaptureWindowsSourceSelectionRequest(const json& args,bool returnDefault) {
+static json inputCaptureWindowsSourceSelectionRequest(const json& args,bool returnDefault=false,std::function<bool()> ingressCurrent={}) {
     using namespace ymcc::sensors;
     try {
         const auto context=g_windowsSelectionWorkerContext.load(std::memory_order_acquire);
         if(!inputCaptureWindowsSelectionContextCurrent(context))return {{"ok",false},{"reason","processing-context-not-current"}};
-        WindowsSelectionRequest request;request.returnDefault=returnDefault;
+        WindowsSelectionRequest request;request.returnDefault=returnDefault;request.ingressCurrent=std::move(ingressCurrent);
         if(!ymcc::sleeppower::capturePower(&readSharedSystemPower,request.power)||request.power.generation!=context->capture.power)
             return {{"ok",false},{"reason","power-transition"}};
         request.context=context;

@@ -3,9 +3,13 @@ param(
     [string]$OutputDirectory,
     [switch]$NativeReadObservation,
     [switch]$TrackerFreshGameLink,
+    [switch]$HistoricalStartupRetention,
     [switch]$TemporaryGameLinkJoin
 )
 $ErrorActionPreference = 'Stop'
+if ($HistoricalStartupRetention -and ($NativeReadObservation -or $TrackerFreshGameLink -or $TemporaryGameLinkJoin)) {
+    throw 'Historical startup retention must run alone'
+}
 if ($NativeReadObservation -and $TrackerFreshGameLink) { throw 'Select only one observer mode' }
 if ($TemporaryGameLinkJoin -and ($NativeReadObservation -or $TrackerFreshGameLink -or $PSBoundParameters.ContainsKey('OutputDirectory'))) {
     throw 'TemporaryGameLinkJoin uses both focused modes and owns its output directory'
@@ -56,7 +60,9 @@ Invoke-YmccWorkspaceFixture -Prefix 'steam-session-observer' -OutputDirectory $O
     }
 
     $fixtureArgs = @($scratch)
-    if ($NativeReadObservation) {
+    if ($HistoricalStartupRetention) {
+        $fixtureArgs += @('--steam-log-source','--case','historical-startup-retention')
+    } elseif ($NativeReadObservation) {
         $fixtureArgs += '--native-read-observation'
     } elseif ($TrackerFreshGameLink -or $TemporaryGameLinkJoin) {
         if ($TemporaryGameLinkJoin) { $fixtureArgs = @(Join-Path $scratch 'fresh') }

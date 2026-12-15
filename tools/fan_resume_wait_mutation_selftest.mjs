@@ -131,7 +131,7 @@ async function main(): Promise<void> {
   }
 
   // 3) 睡眠边界后迟到的**成功**心跳：不得替换 lease，不得再发 tick。
-  {
+  for (const validReceipt of [false, true]) {
     const a = new A();
     const life = new FanHostLifecycle({ enabled: true, adapter: a, launcher: new L(), heartbeatIntervalMs: 40, resumeWaitDeadlineMs: 2000 });
     await life.start();
@@ -143,9 +143,13 @@ async function main(): Promise<void> {
     await new Promise((r) => setTimeout(r, 20));
     const callsAtBoundary = a.calls.length;
     const leaseBefore = life.currentLease !== null ? life.currentLease.leaseId : null;
+    const validLate = { ...life.currentLease!, expiresAtMonoMs: 12345678 };
+    assert(a.nextHeartbeat === null, 'heartbeat must be in flight before sleep');
     life.observePowerBoundary('suspending', 0);
-    resolveLate!({ leaseId: 'lease-late', generation: 99 });
+    resolveLate!(validReceipt ? validLate : { leaseId: 'lease-late', generation: 99 });
     await inFlight;
+    assert(life.currentLease?.expiresAtMonoMs !== validLate.expiresAtMonoMs,
+      'late heartbeat success must not replace the lease expiry');
     assert(life.currentLease === null || life.currentLease.leaseId === leaseBefore,
       'late heartbeat success must not replace the lease (lease=' + (life.currentLease ? life.currentLease.leaseId : 'null') + ')');
     assert(life.currentLease === null || life.currentLease.leaseId !== 'lease-late', 'late heartbeat success must not be adopted');
@@ -184,7 +188,7 @@ const MUTATIONS = [
   {
     id: 'late-heartbeat-epoch-check-removed',
     expected: 'late heartbeat success must not replace the lease',
-    find: "  private isHeartbeatResultCurrent(attempt: FanHeartbeatAttempt): boolean {\n    return this.isHeartbeatIntentCurrent(attempt) && this.lease?.leaseId === attempt.leaseId;\n  }",
+    find: "  private isHeartbeatResultCurrent(attempt: FanHeartbeatAttempt): boolean {\n    return this.isHeartbeatIntentCurrent(attempt) && this.lease?.leaseId === attempt.leaseId\n      && this.lease.generation === attempt.leaseGeneration;\n  }",
     replace: "  private isHeartbeatResultCurrent(_attempt: FanHeartbeatAttempt): boolean { return true; }",
   },
 ];

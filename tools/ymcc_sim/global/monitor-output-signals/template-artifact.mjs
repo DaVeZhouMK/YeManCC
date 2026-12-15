@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {resolveSnapshotNodeTools} from '../../../fixtures/battery_ui_native_recovery/snapshot-node-binding.mjs';
 const moduleRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
 const pinFile=fileURLToPath(new URL('./template-artifact-pin.json',import.meta.url));
-const approved=Object.freeze({"schemaVersion":1,"kind":"ymcc-monitor-static-release-template","relative":"PowerControl/RTSS-Overlays/YeManOBS-W-1.ovl","sha256":"b8558bc179c7f4383512c4ce86c266df0e9b117f9917311db85fe98999d88a6f","bytes":23703,"role":"static-release-overlay-template"});
+const approved=Object.freeze({"schemaVersion":1,"kind":"ymcc-monitor-static-release-template","relative":"PowerControl/RTSS-Overlays/YeManOBS-W-1.ovl","sha256":"a8fbd81e49b13514d3ffd95653ddce6a7b5d9dc0e90da5b4ef48e9539b5a21fd","bytes":24325,"role":"static-release-overlay-template"});
 const need=(value,code)=>{if(!value)throw Error(code);};
 const key=file=>path.resolve(file).toLowerCase();
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');

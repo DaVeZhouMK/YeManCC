@@ -30,9 +30,10 @@ inline DWORD pipeState(std::wstring_view ownerId){
 }
 }
 
-// A live-create observation, not the later removal census. Read only the single
-// controller actually registered to the authenticated Host process and birth.
-inline std::optional<SdkOwner> observeCreatingOwner(const ProcessIdentity& host) {
+// Select only the single controller registered to the exact Host process and birth.
+// In the retired case the caller independently proves death and rechecks all
+// competing SDK rows while holding the endpoint claims before using the result.
+inline std::optional<SdkOwner> observeHostOwner(const ProcessIdentity& host,bool retired) {
     if(!detail::process(host))return {};
     namespace registry=psOwnerEvidence::registry;
     const auto start=GetTickCount64();
@@ -76,12 +77,16 @@ inline std::optional<SdkOwner> observeCreatingOwner(const ProcessIdentity& host)
         const auto endpoint=index?scope(root,identity,*index):std::nullopt;
         if(!endpoint||!current())return {};
         const auto pipeState=ownerRead::pipeState({ownerId,len});
-        if(pipeState!=ERROR_SUCCESS&&pipeState!=ERROR_SEM_TIMEOUT)return {};
+        if(retired ? pipeState!=ERROR_FILE_NOT_FOUND : (pipeState!=ERROR_SUCCESS&&pipeState!=ERROR_SEM_TIMEOUT))return {};
         std::string token;
         for(const auto ch:std::wstring_view(ownerId,len))token.push_back(static_cast<char>(ch));
         result=SdkOwner{detail::fold(token),*endpoint};
     }
     return {};
+}
+
+inline std::optional<SdkOwner> observeCreatingOwner(const ProcessIdentity& host) {
+    return observeHostOwner(host,false);
 }
 
 class RetiredOwnerCensus {
@@ -252,6 +257,27 @@ template<class ReadOwner,class Reader,class Current> inline std::optional<Presen
     const auto second=readPresent(reader,proof.fingerprint.endpoint);
     if(!sameIncarnation(proof.fingerprint,first,second)||!current()||!exactOwner()||!current())return {};
     return second;
+}
+
+// Old ledgers have no live-create witness. Recover only an exact SDK owner
+// row and a pair whose arrival predates this Native process. The caller repeats
+// the full collision census and exact PnP reads under the SDK claims before saving.
+template<class ReadOwner,class Reader,class Current> inline std::optional<CreateProof> captureRetired(
+        ReadOwner&& readOwner,Reader& reader,Current&& current,std::uint64_t hostBirth,
+        std::uint64_t currentNativeBirth,const std::string& boot) {
+    if(!hostBirth||hostBirth>=currentNativeBirth||!detail::psBootIdentity(boot)||!current())return {};
+    const auto owner=readOwner();
+    if(!owner||!current())return {};
+    const auto pair=readPresent(reader,owner->endpoint);
+    if(!pair||!current())return {};
+    const auto arrivedDuringHistory=[&](const DeviceTimes& times){
+        return times.lastArrival>=hostBirth&&times.lastArrival<currentNativeBirth;
+    };
+    if(!arrivedDuringHistory(pair->fingerprint.rootTime)||!arrivedDuringHistory(pair->fingerprint.childTime))return {};
+    const auto ownerAgain=readOwner();
+    if(!ownerAgain||*ownerAgain!=*owner||!current())return {};
+    CreateProof proof{pair->fingerprint,owner->token,boot,0,true};
+    return valid(proof)?std::optional{proof}:std::nullopt;
 }
 
 template<class ReadOwner,class Reader,class Current> inline std::optional<CreateProof> capture(

@@ -594,8 +594,23 @@ static void nativeOemUiMailboxCases() {
             nativeKeyboardShortcutsRefresh(fixtureTick);
             check(nativeShortcutLegacyDefaultAllowed("tdpShortcut",g_tdpShortcut),"first-run settings retain the original default TDP binding");
         }
-        const auto press=[&]{if(window)fixtureWindowTdp(1);else nativeAdjustTdp(1);};
+        const auto press=[&]{if(window)fixtureWindowTdp(1);else {ymcc::sleeppower::SharedPowerV1 sample;captureSharedPowerLifecycle(sample);nativeAdjustTdp(1,sample);}};
         const std::string route=window?"window":"default";
+        if (!window) {
+            ymcc::sleeppower::SharedPowerV1 oldSample;
+            check(captureSharedPowerLifecycle(oldSample), "default TDP captures the original pad sample");
+            ++fixtureNotificationSequence;
+            nativeAdjustTdp(1, oldSample);
+            check(fixtureJobs.empty(), "default TDP rejects a pad sample older than the notification");
+            ymcc::sleeppower::SharedPowerV1 currentSample;
+            check(captureSharedPowerLifecycle(currentSample), "default TDP captures a fresh pad sample");
+            ++fixturePublicationRevision;
+            nativeAdjustTdp(1, currentSample);
+            ++fixturePublicationRevision;
+            flushJobs();
+            check(fixtureDeltas.empty() && g_shortcutActionMailbox.size() == 0,
+                "default TDP tolerates sample-only diagnostics but retires the actual queued publication");
+        }
         press();check(fixtureJobs.size()==1,"actual "+route+" TDP route queues the press");
         ++fixtureSuspendSerial;flushJobs();
         check(fixtureDeltas.empty()&&g_shortcutActionMailbox.size()==0,"actual "+route+" TDP route retires the old press before signing");
@@ -934,7 +949,7 @@ static void startF7RetirementCases() {
     // independently of frontend migration or the compatibility boolean.
     enum class ExpectedKeys { None, F7Pair };
     const auto replayDoubleStart = [](ExpectedKeys expected) {
-#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+#if defined(YMCC_KEYBOARD_WORKER_SOURCE)
         nativeKeyboardSequenceStop();
         g_nativeKeyboardSequenceOwner.~NativeKeyboardSequenceOwner();
         new (&g_nativeKeyboardSequenceOwner) NativeKeyboardSequenceOwner;
@@ -946,13 +961,13 @@ static void startF7RetirementCases() {
         tick(0,10000); tick(XINPUT_GAMEPAD_START,10100); tick(0,10140);
         tick(XINPUT_GAMEPAD_START,10200); tick(XINPUT_GAMEPAD_START,10220);
         tick(0,10240); tick(0,11000);
-#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+#if defined(YMCC_KEYBOARD_WORKER_SOURCE)
         const bool expectsF7 = expected == ExpectedKeys::F7Pair;
         if (fixtureJobs.size() != (expectsF7 ? 1u : 0u))
             throw std::runtime_error("Unexpected retirement replay serial job count: " + std::to_string(fixtureJobs.size()));
 #endif
         flushJobs();
-#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+#if defined(YMCC_KEYBOARD_WORKER_SOURCE)
         bool released = !expectsF7;
         if (expectsF7) {
             std::unique_lock lock(fixtureKeyboardMx);
@@ -976,7 +991,7 @@ static void startF7RetirementCases() {
 #endif
     };
     const auto unshiftedF7 = [](bool sentF7) {
-#if defined(YMCC_SHORTCUT_RETIREMENT_ONLY)
+#if defined(YMCC_KEYBOARD_WORKER_SOURCE)
         // The exact trace already excludes any separate Shift event.
         return sentF7;
 #else
@@ -1094,6 +1109,21 @@ static void ayaNativeConsumptionCases(bool extensionsOnly=false) {
         int(OemChordProfileId::AyaneoCec),int(OemChordProfileId::AyaneoFlip1SKb)};
     check(extensionsOnly?(observedProfiles==extensionProfiles&&legacyAirModels==0):(observedProfiles==expected&&legacyAirModels==3),
         extensionsOnly?"AYA explicit extensions keep existing family fallback without frozen model entries":"AYA covers ten existing profiles and all three legacy AIR model bindings");
+}
+static LRESULT recordedMouse(WORD vk,bool up=false,DWORD flags=0) {
+    ++fixtureTick;MSLLHOOKSTRUCT m{};m.pt={500,300};m.flags=flags;
+    WPARAM message=vk==VK_LBUTTON?(up?WM_LBUTTONUP:WM_LBUTTONDOWN):
+        vk==VK_RBUTTON?(up?WM_RBUTTONUP:WM_RBUTTONDOWN):
+        vk==VK_MBUTTON?(up?WM_MBUTTONUP:WM_MBUTTONDOWN):(up?WM_XBUTTONUP:WM_XBUTTONDOWN);
+    if(vk==VK_XBUTTON1||vk==VK_XBUTTON2)m.mouseData=DWORD(vk==VK_XBUTTON1?XBUTTON1:XBUTTON2)<<16;
+    return oemBackMouseHookProc(HC_ACTION,message,reinterpret_cast<LPARAM>(&m));
+}
+static LRESULT recordedMouseKeyboard(WORD vk,bool up=false,DWORD flags=0) {
+    ++fixtureTick;KBDLLHOOKSTRUCT key{};key.vkCode=vk;key.scanCode=vk;key.flags=flags|(up?LLKHF_UP:0);
+    return oemBackHookProc(HC_ACTION,up?WM_KEYUP:WM_KEYDOWN,reinterpret_cast<LPARAM>(&key));
+}
+static void recordedMouseDrain() {
+    deliverPhysicalReceipts();fixturePhysicalReceipts.clear();fixtureReceiptTimes.clear();nativeDesktopFunctionDrain();flushJobs();
 }
 #if defined(YMCC_SHORTCUT_GATE_CASE_MODE)
 #ifdef YMCC_SHORTCUT_FUNCTION_SUBSET
@@ -1235,6 +1265,13 @@ static void nativeDesktopFunctionCases() {
         nativeDesktopFunctionDrain();flushJobs();check(fixtureOwnActions.size()==1,"one very short global keyboard pair executes the bound native action: "+code);
         check(fixtureReplayed.empty()&&!oemKeyboardConsumeBusy()&&g_desktopFunctionEdges.size()==0,"paired original input is returned without replay debt: "+code);
         check(!g_inputHostProcess&&!g_inputHostPrepared&&fixtureRefreshes==0,"explicit key requires no virtual Host or refresh: "+code);
+        check(key(vk)==1 && key(vk,true)==1,"second short pair queued: "+code);
+        fixtureTick+=NATIVE_KEYBOARD_SHORTCUT_REFRESH_MS+1;
+        const auto beforeReads=fixtureSettingsViewReads;
+        nativeDesktopFunctionDrain();
+        check(fixtureSettingsViewReads-beforeReads==1,"delayed pair shares one due settings read: "+code);
+        flushJobs();
+        check(fixtureOwnActions.size()==2,"delayed pair executes once: "+code);
     }
     setup("F18");g_inputReleaseRequired=true;fixtureCustomLibraryOwner=true;
     check(key(VK_F18)==1&&key(VK_F18,true)==1,"pure keyboard receipt has no controller release/source prerequisite");
@@ -1497,21 +1534,6 @@ static void recordedMouseSetup(const json& inputs,const char* trigger="press") {
     g_machineIdentity.resolved=true;g_machineIdentity.family=YmccFamily::Ayn;
     g_machineIdentity.deviceClass="HandheldCompanion.Devices.AynLoki";
     oemBackMappingRefreshGate(false,"disabled",false);oemBackMappingReconcileOnUi();sampledDesktopTick();
-}
-static LRESULT recordedMouse(WORD vk,bool up=false,DWORD flags=0) {
-    ++fixtureTick;MSLLHOOKSTRUCT m{};m.pt={500,300};m.flags=flags;
-    WPARAM message=vk==VK_LBUTTON?(up?WM_LBUTTONUP:WM_LBUTTONDOWN):
-        vk==VK_RBUTTON?(up?WM_RBUTTONUP:WM_RBUTTONDOWN):
-        vk==VK_MBUTTON?(up?WM_MBUTTONUP:WM_MBUTTONDOWN):(up?WM_XBUTTONUP:WM_XBUTTONDOWN);
-    if(vk==VK_XBUTTON1||vk==VK_XBUTTON2)m.mouseData=DWORD(vk==VK_XBUTTON1?XBUTTON1:XBUTTON2)<<16;
-    return oemBackMouseHookProc(HC_ACTION,message,reinterpret_cast<LPARAM>(&m));
-}
-static LRESULT recordedMouseKeyboard(WORD vk,bool up=false,DWORD flags=0) {
-    ++fixtureTick;KBDLLHOOKSTRUCT key{};key.vkCode=vk;key.scanCode=vk;key.flags=flags|(up?LLKHF_UP:0);
-    return oemBackHookProc(HC_ACTION,up?WM_KEYUP:WM_KEYDOWN,reinterpret_cast<LPARAM>(&key));
-}
-static void recordedMouseDrain() {
-    deliverPhysicalReceipts();fixturePhysicalReceipts.clear();fixtureReceiptTimes.clear();nativeDesktopFunctionDrain();flushJobs();
 }
 static void nativeRecordedMousePulseCases() {
     struct Item{const char* code;WORD vk;};
@@ -2559,12 +2581,18 @@ static void oneXConsumptionCases() {
                 g_onexX2PublishedPower=currentPowerGeneration();g_onexX2PublishedTopology=g_onexX2DeviceEpoch.load();g_onexX2PublishedReady=true;
                 if(std::string(key.keyId)=="home"&&captureClass!="HandheldCompanion.Devices.OneXPlayer3"){
                     const auto generation=oemProducerBegin(OemProducerId::OneXX2Home);
-                    check(oemProducerPublishOnexX2Home(generation,++fixtureTick,0x24),"OneX X2 Home uses actual click publication");
+                    ymcc::sleeppower::SharedPowerV1 observed{};
+                    check(captureSharedPowerLifecycle(observed),"OneX X2 Home captures current power before publication");
+                    check(oemProducerPublishOnexX2Home(generation,++fixtureTick,0x24,observed),"OneX X2 Home uses actual click publication");
                 }else{
                     const auto generation=oemProducerBegin(OemProducerId::OneXX2Rear);
-                    check(oemProducerPublish(OemProducerId::OneXX2Rear,generation,0,bit),"OneX held event establishes its own neutral");nativeOemProducerDrain();
-                    ++fixtureTick;check(oemProducerPublish(OemProducerId::OneXX2Rear,generation,bit,bit),"OneX held event publishes press");
-                    ++fixtureTick;check(oemProducerPublish(OemProducerId::OneXX2Rear,generation,0,bit),"OneX held event publishes release");
+                    const auto publish=[&](uint64_t mask){
+                        ymcc::sleeppower::SharedPowerV1 observed{};
+                        return captureSharedPowerLifecycle(observed)&&oemProducerPublish(OemProducerId::OneXX2Rear,generation,mask,bit,&observed);
+                    };
+                    check(publish(0),"OneX held event establishes its own neutral");nativeOemProducerDrain();
+                    ++fixtureTick;check(publish(bit),"OneX held event publishes press");
+                    ++fixtureTick;check(publish(0),"OneX held event publishes release");
                 }
                 nativeOemProducerDrain();
             };
@@ -2959,6 +2987,7 @@ static void nativeOemVirtualSourceLifeCases() {
 #endif
 }
 
+static void fixtureMixedController(WORD buttons,bool publish);
 static void nativeOemVirtualUiFirstCases() {
     const auto setup=[](json item=producerRule("legionr")) {
         resetRoute(json::array({item}));activateProducer(OemProducerId::Legion);
@@ -2973,7 +3002,7 @@ static void nativeOemVirtualUiFirstCases() {
     nativeOemProducerDrain();flushJobs();
     check(fixtureOwnActions.size()==1,"UI-first control executes the original Y1 action before any BUS frame");
     producerSample(OemProducerId::Legion,kOemBitLegionR|kOemBitLegionY2);
-    check(fixtureVirtualRear()==0,"HC206-C01: extra OEM key cannot return the already-consumed Y1 before first BUS");
+    check(fixtureVirtualRear()==4&&fixtureVirtualRear("dualsense-edge")==4,"HC206-C01: only independent Y2 survives consumed Y1 before first BUS");
 
     setup();producerSample(OemProducerId::Legion,kOemBitLegionR);nativeOemProducerDrain();flushJobs();removeBinding();
     check(fixtureOwnActions.size()==1&&fixtureVirtualRear()==0,"UI action then binding removal retains original press ownership before first BUS");
@@ -2988,15 +3017,15 @@ static void nativeOemVirtualUiFirstCases() {
     producerSample(OemProducerId::Legion,kOemBitLegionR|kOemBitLegionY2);
     nativeOemProducerDrain();flushJobs();
     check(fixtureOwnActions.size()==1,"retained DOWN1 still executes its original short action after UP and unmatched DOWN2");
-    check(fixtureVirtualRear()==3,"old DOWN1 action cannot reserve the new same-generation DOWN2");
+    check(fixtureVirtualRear()==7&&fixtureVirtualRear("dualsense-edge")==7,"old DOWN1 action cannot reserve the new same-generation DOWN2");
 
     setup();producerSample(OemProducerId::Legion,kOemBitLegionR|kOemBitLegionY2);nativeOemProducerDrain();flushJobs();
-    check(fixtureOwnActions.empty()&&fixtureVirtualRear()==3,"initial extra OEM key is incomplete and cannot gain consumption ownership");
+    check(fixtureOwnActions.empty()&&fixtureVirtualRear()==7&&fixtureVirtualRear("dualsense-edge")==7,"initial extra OEM key is incomplete and cannot gain consumption ownership");
 
     auto mixed=producerRule("legionr");mixed["inputs"].push_back({{"source","controller"},{"code","a"}});
     setup(mixed);producerSample(OemProducerId::Legion,kOemBitLegionR);nativeOemProducerDrain();flushJobs();
     check(fixtureOwnActions.empty()&&fixtureVirtualRear()==3,"UI cannot consume an initially incomplete controller/OEM gesture");
-    setup(mixed);g_curW=XINPUT_GAMEPAD_A;g_curPad.wButtons=XINPUT_GAMEPAD_A;
+    setup(mixed);fixtureMixedController(XINPUT_GAMEPAD_A,true);
     producerSample(OemProducerId::Legion,kOemBitLegionR);nativeOemProducerDrain();flushJobs();removeBinding();
     check(fixtureOwnActions.size()==1&&fixtureVirtualRear()==0,"UI consumes a complete controller/OEM gesture before BUS without inheriting it after edit");
     g_curW=0;g_curPad={};
@@ -3535,9 +3564,158 @@ static void nativeOemVirtualFirstFrameCases() {
 }
 
 static void nativeOemVirtualRearConsumptionCases() {
+    uint32_t availableKeys=0;
+    for(DWORD vk=1;vk<256;++vk)availableKeys|=oemBackHookVkBit(vk);
+    unsigned chordCount=0;
+    for(int id=0;id<int(std::size(kOemProfiles));++id){
+        const auto& profile=oemChordProfileFor(id);
+        for(int n=0;n<profile.count;++n){
+            const auto& rule=profile.rules[n];
+            const auto label="profile "+std::to_string(id)+" row "+std::to_string(n);
+            check((rule.keys&~availableKeys)==0,"OEM virtual keys reachable "+label);
+            uint64_t actual=0;
+            oemChordEvalRules(id,rule.keys,rule.mouseChord,true,&actual,nullptr,nullptr,nullptr,nullptr);
+            check(actual==rule.bit&&actual!=0,"OEM exact chord "+label);
+            oemChordEvalRules(id,0,false,true,&actual,nullptr,nullptr,nullptr,nullptr);
+            check(actual==0,"OEM release "+label);
+            ++chordCount;
+        }
+    }
+    check(chordCount>=114,"OEM all configured chord entries covered: "+std::to_string(chordCount));
+    for(int screen:{0,1,2,4,8,16,32,63}){
+        check(fixtureVirtualScreen("steamdeck",false,7,true,true,screen)==(screen|2),"Neptune Quick Access joins current Deck screen keys");
+        check(fixtureVirtualScreen("steamdeck",false,7,true,false,screen)==screen,"Neptune Quick Access release retains screen keys");
+        check(fixtureVirtualScreen("steamdeck",true,7,true,true,screen)==0&&
+              fixtureVirtualScreen("steamdeck",false,0,true,true,screen)==screen&&
+              fixtureVirtualScreen("steamdeck",false,7,false,true,screen)==screen&&
+              fixtureVirtualScreen("dualsense-edge",false,7,true,true,screen)==screen&&
+              fixtureVirtualScreen("elite",false,7,true,true,0)==0,"Quick Access rejects stale samples and never becomes PS mute");
+    }
+    const auto observe=[](const std::string& source,int actual,int expected) {
+        std::cout<<"REAR-WIRE "<<json{{"source",source},{"actual",actual},{"expected",expected}}.dump()<<'\n';
+        return actual==expected;
+    };
+    for(bool zotac:{false,true}){
+        resetRoute(json::array());g_oemBackProfileId=int(zotac?OemChordProfileId::Zotac:OemChordProfileId::OneXX2MiniPro);
+        tick(0,fixtureTick);
+        if(zotac){recordedMouseKeyboard(VK_LCONTROL);recordedMouseKeyboard(VK_LWIN);}
+        for(int bits:{1,3,2,0}){
+            const auto vk=bits==1||bits==2?(zotac?VK_F11:VK_F15):(zotac?VK_F12:VK_F16);
+            recordedMouseKeyboard(vk,bits==2||bits==0);
+            check(observe(zotac?"zotac":"onex-mini",fixtureVirtualRear(),bits),"model-specific keyboard chord matches catalog side");
+        }
+        if(zotac){recordedMouseKeyboard(VK_LWIN,true);recordedMouseKeyboard(VK_LCONTROL,true);}
+    }
+    resetRoute(json::array({producerRule("m1")}));
+    g_oemBackProfileId=int(OemChordProfileId::Zotac);tick(0,fixtureTick);
+    recordedMouseKeyboard(VK_F11);
+    check(fixtureVirtualRear()==0,"Zotac F11 alone is not a paddle");
+    recordedMouseKeyboard(VK_F11,true);
+    recordedMouseKeyboard(VK_LCONTROL);recordedMouseKeyboard(VK_LWIN);recordedMouseKeyboard(VK_F11);
+    check(fixtureVirtualRear()==0,"Zotac M1 shortcut owns only the left paddle");
+    deliverPhysicalReceipts();flushJobs();
+    recordedMouseKeyboard(VK_F12);
+    check(fixtureOwnActions.size()==1&&fixtureVirtualRear()==2,"Zotac M2 survives consumed M1");
+    recordedMouseKeyboard(VK_F12,true);recordedMouseKeyboard(VK_F11,true);
+    recordedMouseKeyboard(VK_LWIN,true);recordedMouseKeyboard(VK_LCONTROL,true);
+    check(fixtureVirtualRear()==0,"Zotac release clears both paddles");
+    for(bool rog:{false,true}){
+        resetRoute(json::array());g_oemBackProfileId=int(rog?OemChordProfileId::Rog:OemChordProfileId::Msi);
+        tick(0,fixtureTick);
+        g_oemRawPathActive=rog;
+        for(int bits:{1,3,2,0}){
+            if(rog){
+                g_oemKbDownRaw=(bits&1?kVkF17:0)|(bits&2?kVkF18:0);
+                oemBackHookRecompute();
+            }else{
+                recordedMouseKeyboard(bits==1||bits==2?VK_F14:VK_F11,bits==2||bits==0);
+            }
+            check(observe(rog?"rog-raw":"msi-keyboard",fixtureVirtualRear(),bits),"keyboard rear pair preserves sides and release");
+        }
+        g_oemRawPathActive=false;
+    }
+    for(int mask=0;mask<16;++mask){
+        check(observe("neptune",fixtureVirtualRear("steamdeck",false,0,false,{},7,mask),mask),"Neptune SD passthrough "+std::to_string(mask));
+        check(fixtureVirtualRear("steamdeck",false,5ull<<16,false,{},7,mask)==(mask&10),"Neptune per-button release barrier");
+        check(fixtureVirtualRear("steamdeck",true,0,false,{},7,mask)==0&&
+            fixtureVirtualRear("steamdeck",false,0,false,{},0,mask)==0&&
+            fixtureVirtualRear("steamdeck",false,0,false,{},7,mask,false)==0&&
+            fixtureVirtualRear("dualsense-edge",true,0,false,{},7,mask)==0&&
+            fixtureVirtualRear("dualsense-edge",false,0,false,{},0,mask)==0&&
+            fixtureVirtualRear("dualsense-edge",false,0,false,{},7,mask,false)==0&&
+            fixtureVirtualRear("elite",false,0,false,{},7,mask)==0,"Neptune never reuses withdrawn, neutral or foreign input");
+        check(observe("edge/neptune",fixtureVirtualRear("dualsense-edge",false,0,false,{},7,mask),mask),"Neptune Edge passthrough");
+        check(fixtureVirtualRear("dualsense-edge",false,10ull<<16,false,{},7,mask)==(mask&5),"Neptune Edge barrier");
+    }
+    check(observe("edge/neptune/up",fixtureVirtualRear("dualsense-edge",false,0,false,{},7,0),0),"Neptune Edge release");
+    {
+        resetRoute(json::array({producerRule("cc")}));
+        g_oemBackProfileId=int(OemChordProfileId::Rog);
+        const auto generation=activateProducer(OemProducerId::RogClick);tick(0,fixtureTick);
+        BYTE batch[]={0x5a,0,0,0,0,0,0x5a,0xa6,0,0,0,0,0x5a,0,0,0,0,0};
+        rogOemKeyParse(batch,sizeof(batch),generation+1);
+        rogOemKeyParse(batch,sizeof(batch)-1,generation);
+        batch[12]=0;rogOemKeyParse(batch,sizeof(batch),generation);batch[12]=0x5a;
+        batch[8]=1;rogOemKeyParse(batch,sizeof(batch),generation);batch[8]=0;
+        batch[7]=0xec;rogOemKeyParse(batch,sizeof(batch),generation);batch[7]=0xa6;
+        nativeOemProducerDrain();flushJobs();
+        check(fixtureOwnActions.empty()&&g_oemKeyMaskRog.load()==0,"ROG rejects malformed, unknown or retired multi-report clicks");
+        rogOemKeyParse(batch,sizeof(batch),generation);
+        nativeOemProducerDrain();flushJobs();
+        check(fixtureOwnActions.size()==1&&g_oemKeyMaskRog.load()==kOemBitCc&&fixtureVirtualRear()==0,
+            "ROG 20261109 nested CC emits one action without a rear press");
+        closeProducer(OemProducerId::RogClick);
+    }
+    for(const auto& item:std::array<std::tuple<DWORD,uint64_t,int>,4>{{
+            {VK_F19,kOemBitM1,1},{VK_F20,kOemBitM2,2},{VK_F17,kOemBitL4,4},{VK_F18,kOemBitR4,8}}}){
+        const auto [vk,bit,slot]=item;
+        resetRoute(json::array());g_oemBackProfileId=int(OemChordProfileId::AyaneoNext2);tick(0,fixtureTick);
+        recordedMouseKeyboard(vk);
+        check((oemBackMergedKeyMask()&bit)!=0,"NEXT2 original OEM edge "+std::to_string(vk));
+        check(observe("next2/"+std::to_string(vk),fixtureVirtualRear(),slot),"NEXT2 Deck catalog slot "+std::to_string(slot));
+        check(fixtureVirtualRear("steamdeck",true)==0&&fixtureVirtualRear("steamdeck",false,slot<<16)==0,"NEXT2 isolation");
+        g_oemRearMapToR5=bit;
+        check(fixtureVirtualRear()==2,"NEXT2 explicit mapping replaces default");
+        recordedMouseKeyboard(vk,true);check(observe("next2/up",fixtureVirtualRear(),0),"NEXT2 release");
+        const char* code=slot==1?"m1":slot==2?"m2":slot==4?"l4":"r4";
+        resetRoute(json::array({producerRule(code)}));
+        g_oemBackProfileId=int(OemChordProfileId::AyaneoNext2);tick(0,fixtureTick);
+        recordedMouseKeyboard(vk);
+        check(fixtureVirtualRear()==0,"NEXT2 shortcut reserves before BUS");
+        deliverPhysicalReceipts();flushJobs();
+        check(fixtureOwnActions.size()==1&&fixtureVirtualRear()==0,"NEXT2 shortcut executes once without rear leak");
+        recordedMouseKeyboard(vk,true);
+        check(fixtureVirtualRear()==0,"NEXT2 bound release");
+    }
+    resetRoute(json::array());activateProducer(OemProducerId::Legion);
+    {
+        ymcc::sleeppower::SharedPowerV1 power;
+        captureSharedPowerLifecycle(power);
+        BYTE report[64]={1,0};
+        report[16]=0xc0;
+        for(const auto [raw,expected]:std::array<std::pair<BYTE,int>,5>{{{0x40,4},{0x20,8},{0x64,14},{0x18,0},{0,0}}}){
+            report[18]=raw;
+            legionBackParse(report,sizeof(report),g_legionBack.actionGeneration,&power);
+            nativeOemProducerDrain();
+            check(fixtureVirtualRear()==expected,"Legion HC offset -2 separates front buttons and rear "+std::to_string(raw));
+        }
+    }
+    for(unsigned bits=0;bits<16;++bits){
+        producerSample(OemProducerId::Legion,(bits&1?kOemBitLegionR:0)|(bits&2?kOemBitLegionM3:0)|
+            (bits&4?kOemBitLegionY2:0)|(bits&8?kOemBitLegionY3:0));
+        nativeOemProducerDrain();
+        check(observe("legion",fixtureVirtualRear(),int(bits)),"Deck four HC rear slots: "+std::to_string(bits));
+        check(fixtureVirtualRear("steamdeck",false,12ull<<16)==int(bits&3),"secondary pair respects barrier");
+        check(observe("edge/legion",fixtureVirtualRear("dualsense-edge"),int(bits))&&fixtureVirtualRear("elite")==int(bits&3),"Edge four slots, Elite unchanged");
+    }
+    producerSample(OemProducerId::Legion,0);nativeOemProducerDrain();
+    check(fixtureVirtualRear()==0,"all four rear slots released");
+    closeProducer(OemProducerId::Legion);
     const struct { OemProducerId source; const char* code; uint64_t bit; int rear; } sources[]={
         {OemProducerId::Legion,"legionr",kOemBitLegionR,1},
         {OemProducerId::Legion,"legionm3",kOemBitLegionM3,2},
+        {OemProducerId::Legion,"legiony2",kOemBitLegionY2,4},
+        {OemProducerId::Legion,"legiony3",kOemBitLegionY3,8},
         {OemProducerId::LegionS,"legionl",kOemBitLegionL,1},
         {OemProducerId::LegionS,"legionr",kOemBitLegionR,2},
         {OemProducerId::Gpd,"l4",kOemBitL4,1},
@@ -3551,7 +3729,7 @@ static void nativeOemVirtualRearConsumptionCases() {
         resetRoute(json::array());auto generation=activateProducer(item.source);
         producerSample(item.source,0);nativeOemProducerDrain();tick(0,fixtureTick);
         producerSample(item.source,item.bit);nativeOemProducerDrain();
-        check(fixtureVirtualRear()==item.rear,"unbound source retains its final rear: "+label+
+        check(observe(label,fixtureVirtualRear(),item.rear),"unbound source retains its final rear: "+label+
             " final="+std::to_string(fixtureVirtualRear())+" raw="+std::to_string(oemLiveBackBits())+
             " canonical="+std::to_string(oemBackMergedKeyMask())+" generation="+
             std::to_string(g_oemProducerGenerations[static_cast<size_t>(item.source)].load()));
@@ -3637,8 +3815,8 @@ int main() {
         const auto fieldGeneration=activateProducer(OemProducerId::RogClick);
         BYTE fieldLib[]={0x5A,147};
         for (int n=0;n<2;++n) { fixtureTick+=1000; rogOemKeyParse(fieldLib,sizeof(fieldLib),fieldGeneration); nativeOemProducerDrain(); flushJobs(); }
-        check(fixtureOwnActions.size()==2 && fixtureOwnActions[0]=="window.summon" && fixtureOwnActions[1]=="window.summon" && fixtureLegacyRog==0,
-            "R12 exported native-default LIB click reaches summon exactly once per actual click");
+        check(fixtureOwnActions.size()==2 && fixtureOwnActions[0]=="window.summon" && fixtureOwnActions[1]=="window.hideToTray" && fixtureLegacyRog==0,
+            "R12 exported LIB binding toggles the window exactly once per click");
 #endif
 #if defined(YMCC_MSI_NATIVE_ONLY_REAR_SOURCE) && defined(YMCC_PRODUCER_EDGE_SOURCE)
         if(fixtureFieldInput.is_object()) {
@@ -3752,10 +3930,22 @@ int main() {
         resetRoute(json::array({rule("input.virtualGamepadToggle", "elite")})); fixtureAssets = false; tick(0, 1000); tick(XINPUT_GAMEPAD_A, 1100); flushJobs();
         check(effectiveRuntimeInputSettings()["outputTarget"]["persona"] == "disabled" && fixtureRefreshes == 0, "failed enable leaves runtime/settings untouched when assets missing");
         auto desktop = rule("input.gyroToggle", "steam", "press", "keyboard", "ControlLeft"); desktop["inputs"].push_back({{"source", "mouse"}, {"code", "MouseRight"}});
-        resetRoute(json::array({desktop})); tick(0, 1000); tick(0, 1050); fixtureDesktopDown = {VK_LCONTROL, VK_RBUTTON}; tick(0, 1100); tick(0, 1150); flushJobs();
+        const auto desktopPress=[](){
+            fixtureDesktopDown={VK_LCONTROL,VK_RBUTTON};
+            recordedMouseKeyboard(VK_LCONTROL);recordedMouse(VK_RBUTTON);nativeDesktopFunctionDrain();
+        };
+        const auto desktopRelease=[](){
+            fixtureDesktopDown.clear();
+            recordedMouse(VK_RBUTTON,true);recordedMouseKeyboard(VK_LCONTROL,true);recordedMouseDrain();
+        };
+        resetRoute(json::array({desktop})); tick(0, 1000); tick(0, 1050); desktopPress(); tick(0, 1100); tick(0, 1150); flushJobs();
         check(g_nativeKeyboardShortcuts.size() == 1 && fixtureRefreshes == 1 && effectiveRuntimeInputSettings()["gyroMotion"]["preset"] == "steam", "real keyboard+mouse rule toggles selected preset exactly once");
+        desktopRelease();
         resetRoute(json::array({desktop})); fixtureDesktopDown = {VK_LCONTROL, VK_RBUTTON}; tick(0, 1000); tick(0, 1100);
-        check(fixtureJobs.empty(), "new desktop rule cannot fire against keys already held before activation"); fixtureDesktopDown.clear(); tick(0, 1200); fixtureDesktopDown = {VK_LCONTROL, VK_RBUTTON}; tick(0, 1250); check(fixtureJobs.size() == 1, "desktop rule rearms only after neutral");
+        check(fixtureJobs.empty(), "new desktop rule cannot fire against keys already held before activation");
+        desktopRelease(); tick(0, 1200); desktopPress(); tick(0, 1250);
+        check(fixtureJobs.size() == 1, "desktop rule rearms only after neutral");
+        desktopRelease();
         resetRoute(json::array({rule("input.gyroToggle", "fps")})); tick(XINPUT_GAMEPAD_A, 1000); tick(XINPUT_GAMEPAD_A, 1100); check(fixtureJobs.empty(), "controller rule also requires release before first action");
         resetRoute(json::array({rule("input.gyroToggle", "fps")})); tick(0, 1000); tick(XINPUT_GAMEPAD_A, 1100); fixtureInput = dedicated(fixtureInput, "next-game", false); flushJobs();
         check(fixtureRefreshes == 1 && effectiveRuntimeInputSettings()["gyroMotion"]["enabled"] == true, "real queued job ignores legacy game metadata and applies the global temporary toggle");
@@ -3843,7 +4033,9 @@ int main() {
         auto wrongOem = own; wrongOem["inputs"][0]["code"] = "a";
         auto wrongController = own; wrongController["inputs"][0]["source"] = "controller";
         resetRoute(json::array({mixed, wrongOem, wrongController})); tick(0, 1000);
-        check(g_nativeKeyboardShortcuts.empty(), "native rejects mixed OEM/controller and wrong source classes");
+        check(g_nativeKeyboardShortcuts.size()==1 &&
+              g_nativeKeyboardShortcuts.front().requiredMask==(kOemBitCc|XINPUT_GAMEPAD_A),
+              "only the valid OEM/controller pair is admitted, both wrong source classes are rejected");
         for (const auto& action : {"power.tdpAdjust", "display.brightnessAdjust"}) {
             auto step = rule(action, "unused", "press", "oem", "cc");
             step["params"] = {{"direction", std::string(action) == "power.tdpAdjust" ? "down" : "left"}, {"amount", "13"}};
@@ -3875,9 +4067,28 @@ int main() {
         check(fixtureOwnActions.empty(), "queued own action rechecks terminal exit at actual execution");
         auto invalid = rule("input.gyroToggle", "invalid"); auto disabled = rule("input.virtualGamepadToggle", "elite"); disabled["enabled"] = false;
         resetRoute(json::array({invalid, disabled, rule("unknown", "fps")})); tick(0, 1000); check(g_nativeKeyboardShortcuts.empty(), "native parser rejects invalid/disabled/unknown action rules");
+#if defined(YMCC_KEYBOARD_WORKER_SOURCE)
+        nativeKeyboardSequenceStop();
+        g_nativeKeyboardSequenceOwner.~NativeKeyboardSequenceOwner();
+        new (&g_nativeKeyboardSequenceOwner) NativeKeyboardSequenceOwner;
+        { std::lock_guard lock(fixtureKeyboardMx); fixtureKeyboardTrace.clear(); }
+        GamepadSerialEvent::RulesApplied.store(GamepadSerialEvent::RulesRequired.load());
+#endif
         auto keyboard = rule("keyboard.numeric", "unused"); keyboard["params"] = {{"key", "F7"}};
         resetRoute(json::array({keyboard})); tick(0, 1000); tick(XINPUT_GAMEPAD_A, 1100); check(fixtureJobs.size() == 1 && fixtureJobs[0].second == SerialJobKind::ExternalInjection, "existing keyboard action retains its original external-injection queue"); flushJobs();
+#if defined(YMCC_KEYBOARD_WORKER_SOURCE)
+        {
+            std::unique_lock lock(fixtureKeyboardMx);
+            fixtureKeyboardCv.wait_for(lock,std::chrono::seconds(2),[]{return fixtureKeyboardTrace.size()>=2;});
+        }
+        nativeKeyboardSequenceStop();
+        check(fixtureKeyboardTrace.size()==2 && fixtureKeyboardTrace[0].vk==VK_F7 &&
+              fixtureKeyboardTrace[1].vk==VK_F7 && !fixtureKeyboardTrace[0].up && fixtureKeyboardTrace[1].up &&
+              fixtureKeyboardTrace[0].accepted && fixtureKeyboardTrace[1].accepted && fixtureRefreshes==0 &&
+              fixtureInjections.empty(), "existing F7 action sends one down/up pair without toggling input");
+#else
         check(fixtureInjections.size() == 1 && fixtureInjections[0].first == VK_F7 && fixtureRefreshes == 0, "existing F7 action sends F7 without toggling input");
+#endif
         auto gyroOnly = baseInput(true, "elite"); gyroOnly["outputTarget"]["buttonMappingEnabled"] = false;
         ymcc::InputShortcutRuntime gyroOnlyRuntime;
         check(!gyroOnlyRuntime.toggle(gyroOnly, "memory-session", "input.virtualGamepadToggle", "steamdeck").enabled,
@@ -3889,7 +4100,8 @@ int main() {
         auto runtimeFeedback = inputShortcutRuntimeSnapshot();
         check(runtimeFeedback["active"] == true && runtimeFeedback["gyroEnabled"] == true,
             "read-only runtime feedback reports actual temporary gyro state");
-        clearInputShortcutRuntime();
+        check(clearInputShortcutRuntime(nullptr)==InputShortcutClear::Cleared,
+            "manual shortcut reset without a policy write is accepted");
         check(inputShortcutRuntimeSnapshot()["active"] == false && inputShortcutRuntimeSnapshot()["gyroEnabled"] == false,
             "manual clear restores base state without a settings write");
         // GP-OEM-EDGE-R3: both physical edges arrive between heartbeat samples.
@@ -4220,7 +4432,7 @@ int main() {
             for(unsigned m=0;m<4;++m)if(prefix&(1u<<m))keyEvent(win5Modifiers[m]);
             const DWORD baseKey=left?VK_F14:VK_F15;keyEvent(baseKey);
             nativeKeyboardShortcutsEvaluate(0,XINPUT_GAMEPAD{},fixtureTick,false);
-            check(oemLiveBackBits()==(left?2:1) && fixtureReplayed.empty(),
+            check(oemLiveBackBits()==(left?1:2) && fixtureReplayed.empty(),
                 "Win5 real hook rear survives maintenance with modifier prefix: "+std::to_string(prefix)+(left?":L4":":R4"));
             keyEvent(baseKey,true);nativeKeyboardShortcutsEvaluate(0,XINPUT_GAMEPAD{},fixtureTick+50,false);
             check(oemLiveBackBits()==0,
@@ -4330,7 +4542,8 @@ int main() {
             {kVkCtrl,VK_LCONTROL},{kVkShift,VK_LSHIFT},{kVkAlt,VK_LMENU},{kVkWin,VK_LWIN},
             {kVkF3,VK_F3},{kVkF10,VK_F10},{kVkF11,VK_F11},{kVkF12,VK_F12},
             {kVkF13,VK_F13},{kVkF14,VK_F14},{kVkF15,VK_F15},{kVkF16,VK_F16},
-            {kVkF17,VK_F17},{kVkF18,VK_F18},{kVkF21,VK_F21},{kVkF22,VK_F22},
+            {kVkF17,VK_F17},{kVkF18,VK_F18},{kVkF19,VK_F19},{kVkF20,VK_F20},
+            {kVkF21,VK_F21},{kVkF22,VK_F22},
             {kVkF23,VK_F23},{kVkF24,VK_F24},{kVkL,'L'},{kVkR,'R'},
             {kVkO,'O'},{kVkG,'G'},{kVkT,'T'},{kVkD,'D'},
             {kVkEsc,VK_ESCAPE},{kVkDel,VK_DELETE},{kVkSnap,VK_SNAPSHOT},{kVkTab,VK_TAB}};
@@ -4525,7 +4738,7 @@ int main() {
         check(fixtureOwnActions.size() == 1, "accepted Screen stroke releases when its original member actually releases");
         resetRoute(json::array({rearRule})); g_oemBackProfileId = static_cast<int>(OemChordProfileId::GpdLegacy); tick(0, 1000);
         keyEvent(VK_F11); keyEvent('L'); keyEvent(VK_LCONTROL);
-        check(g_oemKeyMask == kOemBitL4 && g_oemBackStateKb == 2, "existing subset mapper keeps canonical and swapped rear output coherent across later modifier DOWN");
+        check(g_oemKeyMask == kOemBitL4 && g_oemBackStateKb == 1, "GPD legacy L4 retains left bit across later modifier DOWN");
         keyEvent('L', true); keyEvent(VK_F11, true); keyEvent(VK_LCONTROL, true);
         check(g_oemKeyMask == 0 && g_oemBackStateKb == 0, "rear member release clears both output domains");
         resetRoute(json::array({rearRule})); tick(0, 1000);
@@ -4892,11 +5105,15 @@ int main() {
             check(fixtureOwnActions.size()==1,std::string("release arms snapshot source for fresh next press: ")+oemProducerName(id));
         }
         resetRoute(json::array({producerRule("m1")}));fixtureMsiAuthority=static_cast<int>(kOemBitM1|kOemBitM2);msiGeneration=msiDinputShortcutBeginRead();
-        (void)msiDinputShortcutPublish(0,msiGeneration);nativeOemProducerDrain();
+        const auto publishMsiRead=[](uint64_t mask,uint64_t generation){
+            ymcc::sleeppower::SharedPowerV1 observation{};
+            return captureSharedPowerLifecycle(observation)&&msiDinputShortcutPublish(mask,generation,&observation);
+        };
+        (void)publishMsiRead(0,msiGeneration);nativeOemProducerDrain();
         msiDinputShortcutCancel();auto newMsi=msiDinputShortcutBeginRead();
-        check(!msiDinputShortcutPublish(kOemBitM1,msiGeneration) && g_oemProducerEdgeCount==0,
+        check(!publishMsiRead(kOemBitM1,msiGeneration) && g_oemProducerEdgeCount==0,
             "MSI read cancelled before commit cannot open a replacement action generation");
-        (void)msiDinputShortcutPublish(0,newMsi);(void)msiDinputShortcutPublish(kOemBitM1,newMsi);(void)msiDinputShortcutPublish(0,newMsi);nativeOemProducerDrain();flushJobs();
+        (void)publishMsiRead(0,newMsi);(void)publishMsiRead(kOemBitM1,newMsi);(void)publishMsiRead(0,newMsi);nativeOemProducerDrain();flushJobs();
         check(fixtureOwnActions.size()==1,"MSI fresh read generation recovers after rejected stale commit");
 
         resetRoute(json::array({producerRule("m1"),producerRule("legionr")}));msiGeneration=activateProducer(OemProducerId::Msi);auto legionGeneration=activateProducer(OemProducerId::Legion);

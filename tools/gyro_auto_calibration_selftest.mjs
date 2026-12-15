@@ -259,6 +259,19 @@ int main(int argc, char** argv) {
     reset(); g_gmGetConf = nullptr; runAt(1000); runAt(9000); check("missing-required-api-no-start", !started());
     reset(); g_gmProcessedThisTick = false; manualRequest(); runAt(1000);
     check("manual-request-still-bypasses-auto-magnitude-only", g_gyroCalibStageAtomic == GyroCalibStage::EnterFusion);
+    reset(); g_gmProcessedThisTick = false; runAt(1000);
+    check("idle-consumer-has-no-request", !inputCaptureGyroCalibrationTakeRequest());
+    manualRequest(); runAt(1008);
+    check("manual-after-idle-enters-fusion-without-processed-frame",
+          g_gyroCalibStageAtomic == GyroCalibStage::EnterFusion && g_windowsManualGyroActive);
+    reset(); meta.gyroPresent = false; g_gmProcessedThisTick = false; runAt(1000);
+    manualRequest(); ++fixturePower.publicationRevision; runAt(1008);
+    check("no-sensor-still-retires-revoked-manual-request",
+          !g_windowsManualGyroRequest.load() && !g_windowsManualGyroActive &&
+          g_gyroCalibStageAtomic == GyroCalibStage::None && !writes && !stores);
+    reset(); g_autoGyroStillPower = fixturePower; g_gyroCalibRequested = true;
+    check("automatic-request-consumed-exactly-once", inputCaptureGyroCalibrationTakeRequest() &&
+          !g_gyroCalibRequested.load() && !inputCaptureGyroCalibrationTakeRequest());
     reset(); manualRequest();
     check("manual-refresh-consumes-original-request", inputCaptureGyroCalibrationTakeRequest());
     inputCaptureGyroCalibrationResubscribe();

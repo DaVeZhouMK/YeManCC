@@ -10,8 +10,8 @@ const end = source.indexOf('/**', start);
 assert(start >= 0 && end > start);
 const code = transformSync(source.slice(start + 'export '.length, end) + '\nclearInputDiagnosticLogs;', { loader: 'ts' }).code;
 
-for (const name of ['no-permit', 'retired', 'partial', 'sharing-failure', 'unknown', 'committed-late', 'current']) {
-  let requests = 0, clears = 0, syncs = 0, live = true;
+for (const name of ['no-permit', 'retired', 'partial', 'sharing-failure', 'unknown', 'committed-late', 'unbroadcast-sleep', 'lost-confirmation', 'retired-during-confirmation', 'current']) {
+  let requests = 0, clears = 0, syncs = 0, confirms = 0, live = true;
   const permit = { current: () => live };
   const run = runInNewContext(code, {
     captureSharedPowerPublicationPermit: () => name === 'no-permit' ? null : permit,
@@ -25,13 +25,23 @@ for (const name of ['no-permit', 'retired', 'partial', 'sharing-failure', 'unkno
       if (name === 'committed-late') live = false;
       return { ok: true };
     } },
+    confirmSharedPowerPublication: async supplied => {
+      assert.equal(supplied, permit);
+      assert.equal(requests, 1);
+      ++confirms;
+      if (name === 'lost-confirmation') throw new Error('power read unavailable');
+      if (name === 'retired-during-confirmation') live = false;
+      return name !== 'unbroadcast-sleep';
+    },
     inputDiagnosticsBus: { clear: () => { ++clears; } },
     syncSnapshot: () => { ++syncs; },
   });
-  if (name === 'current' || name === 'committed-late') assert.equal(await run(), name === 'current');
+  const acknowledged = ['current', 'committed-late', 'unbroadcast-sleep', 'lost-confirmation', 'retired-during-confirmation'];
+  if (acknowledged.includes(name)) assert.equal(await run(), name === 'current');
   else await assert.rejects(run(), { partial: /部分文件已删除/, 'sharing-failure': /fixture: busy/, unknown: /timeout/ }[name] ?? /唤醒后/);
   assert.equal(requests, name === 'no-permit' ? 0 : 1);
   assert.equal(clears, name === 'current' ? 1 : 0);
   assert.equal(syncs, clears);
+  assert.equal(confirms, acknowledged.includes(name) && name !== 'committed-late' ? 1 : 0);
   console.log('PASS', name);
 }

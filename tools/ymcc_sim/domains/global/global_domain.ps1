@@ -24,8 +24,10 @@ param(
  [string]$Baseline='',
  [string]$Candidate='',
  [string]$LogRoot='',
+ [string]$MaxArchives='',
  [string]$Archive='',
  [string]$Python='',
+ [switch]$StdoutOnly,
  [string]$Receipts='',
  [switch]$AuditRegistered,
  [switch]$RequireAll,
@@ -46,8 +48,11 @@ if($PSBoundParameters.ContainsKey('Capabilities')){
 }
 $simRoot=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $entry=Join-Path $simRoot 'global\cli.mjs'
-$node=Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
 $arguments=@($entry,'--mode',$Mode,'--profile',$Profile)
+if($PSBoundParameters.ContainsKey('MaxArchives')){
+ if([string]::IsNullOrWhiteSpace($MaxArchives)){throw 'INVALID_MAX_ARCHIVES'}
+ $arguments+=@('--max-archives',$MaxArchives)
+}
 if($CommonHidRuntimeOnly){$arguments+='--common-hid-runtime-only'}
 foreach($commonHidPair in @(@('--common-hid-runtime-case',$CommonHidRuntimeCase),@('--MainFile',$MainFile),@('--HeaderRoot',$HeaderRoot))){
  if(-not [string]::IsNullOrWhiteSpace([string]$commonHidPair[1])){$arguments+=@([string]$commonHidPair[0],[string]$commonHidPair[1])}
@@ -67,5 +72,35 @@ $arguments+=@('--powershell',$pwsh)
 if($AuditRegistered){$arguments+='--audit-registered'}
 if($RequireAll){$arguments+='--require-all'}
 if($SingleCase){$arguments+='--single-case'}
-& $node.Source @arguments
-exit $LASTEXITCODE
+if($StdoutOnly){$arguments+='--stdout-only'}
+$workspace='G:\YeManCC-Work'
+$workspacePrefix=$workspace+'\'
+if(-not [IO.Path]::GetFullPath($simRoot).StartsWith($workspacePrefix,[StringComparison]::OrdinalIgnoreCase)){
+ $node=Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+ & $node.Source @arguments
+ exit $LASTEXITCODE
+}
+. (Join-Path $simRoot 'lib\sim_core.ps1')
+$null=Resolve-SimEvidenceDirectory $simRoot
+$nodeDir=Resolve-SimEvidenceDirectory (Join-Path $workspace 'Environment\Toolchains\nodejs\node-v22.14.0-win-x64')
+$node=Get-Item -LiteralPath (Join-Path $nodeDir 'node.exe') -Force
+if($node.PSIsContainer -or ($node.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'GLOBAL_WORKSPACE_NODE_MUST_BE_ORDINARY_FILE'}
+$temp=Resolve-SimEvidenceDirectory $(if($env:YMCC_SIM_MANAGED_RUN){$env:TEMP}else{Join-Path $workspace 'Testing\YMCC\Evidence\Build\Sim\Temp'})
+if(!$StdoutOnly -and !(Test-Path -LiteralPath $temp -PathType Container)){
+ if($env:YMCC_SIM_MANAGED_RUN){throw 'GLOBAL_WORKSPACE_TEMP_MISSING'}
+ [void][IO.Directory]::CreateDirectory($temp)
+}
+$overrides=@{TEMP=$temp;TMP=$temp;TMPDIR=$temp;ESBUILD_TEMP_DIR=$temp;NODE_DISABLE_COMPILE_CACHE='1';
+ NODE_OPTIONS=$null;NODE_PATH=$null;NODE_V8_COVERAGE=$null;NODE_COMPILE_CACHE=$null}
+$saved=@{}
+try{
+ foreach($name in $overrides.Keys){
+  $saved[$name]=[Environment]::GetEnvironmentVariable($name,'Process')
+ }
+ Restore-SimProcessEnvironment $overrides
+ & $node.FullName @arguments
+ $code=$LASTEXITCODE
+}finally{
+ Restore-SimProcessEnvironment $saved
+}
+exit $code

@@ -1,7 +1,7 @@
 import { app, fs, shell, windowApi } from '@/bridge/api';
 import { invoke, on, IpcRemoteError } from '@/bridge/ipc';
 import { reportFrontendError } from '@/robust/frontendDiagnostics';
-import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 
 /**
  * Preparation gate for the Custom Steam Library integration.
@@ -57,6 +57,7 @@ interface SessionWatch {
   detachHints: (() => void) | null;
 }
 let sessionGeneration = 0;
+let sessionOwner: symbol | undefined;
 let sessionWatch: SessionWatch | null = null;
 let launchPreparation: AbortController | null = null;
 // A local abort cannot undo a dispatched mutation. The queue waits for the
@@ -399,8 +400,9 @@ function summaryFromScan(scan: any): CustomSteamLibrarySummary | null {
 }
 
 /** Read only the latest local cache for the first-level summary bubble. */
-export async function readCustomSteamLibrarySummary(): Promise<CustomSteamLibrarySummary | null> {
-  const exeDir = await app.exeDir().catch(() => '');
+export async function readCustomSteamLibrarySummary(signal?: AbortSignal): Promise<CustomSteamLibrarySummary | null> {
+  if (signal?.aborted) return null;
+  const exeDir = await app.exeDir(undefined, signal).catch(() => '');
   const roots = [
     CUSTOM_STEAM_LIBRARY_DATA_ROOT,
     exeDir ? joinWindowsPath(exeDir, 'CustomSteamLibrary\\data') : '',
@@ -409,7 +411,9 @@ export async function readCustomSteamLibrarySummary(): Promise<CustomSteamLibrar
     .filter((root, index, all) => all.indexOf(root) === index);
   for (const root of roots) {
     try {
-      const raw = await fs.readTextFile(`${root}\\state\\steam-add-plan.json`, 2 << 20);
+      if (signal?.aborted) return null;
+      const raw = await fs.readTextFile(`${root}\\state\\steam-add-plan.json`, 2 << 20, { signal });
+      if (signal?.aborted) return null;
       const summary = summaryFromPlan(JSON.parse(raw), root);
       if (!summary) throw new Error('Steam plan is invalid or belongs to another data root');
       return summary;
@@ -419,7 +423,9 @@ export async function readCustomSteamLibrarySummary(): Promise<CustomSteamLibrar
   }
   for (const root of roots) {
     try {
-      const raw = await fs.readTextFile(`${root}\\state\\library-scan.json`, 2 << 20);
+      if (signal?.aborted) return null;
+      const raw = await fs.readTextFile(`${root}\\state\\library-scan.json`, 2 << 20, { signal });
+      if (signal?.aborted) return null;
       const scan = summaryFromScan(JSON.parse(raw));
       if (!scan) throw new Error('Library scan cache is invalid');
       return scan;
@@ -445,14 +451,14 @@ function clearSessionWatch(onRetired?: () => void): void {
 }
 
 async function setCustomSteamLibrarySessionIntent(enabled: boolean, generation: number, beforeSend = () => true,
-  powerScope?: SharedPowerWriteScope): Promise<boolean | undefined> {
-  if (enabled && (!CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED || !powerScope)) return false;
+  power?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>['wire']): Promise<boolean | undefined> {
+  if (enabled && (!CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED || !power)) return false;
   return mutateSession(generation, async () => {
     if (!enabled) await recoverPriorMutation();
     if (!beforeSend() || generation !== sessionGeneration) return;
     return submitSessionMutation(enabled ? 'enable' : 'disable', generation, beforeSend,
       mutationTicket => invoke<boolean>('customSteamLibrary.setIntegrationSession',
-        { enabled, mutationTicket, ...(powerScope ? { powerScope } : {}) }, { timeoutMs: MUTATION_ACK_MS }));
+        { enabled, mutationTicket, ...(enabled ? power : undefined) }, { timeoutMs: MUTATION_ACK_MS }));
   });
 }
 async function stopNativeIntegrationSession(generation: number): Promise<void> {
@@ -510,7 +516,9 @@ function beginSessionWatch(generation: number, powerInterrupted = false, handoff
     clearSessionWatch(() => requestYeManWindowAction('show', permit));
     await stopNativeIntegrationSession(generation);
     if (generation !== sessionGeneration) return;
-    window.dispatchEvent(new CustomEvent('customSteamLibrary:' + event, { detail }));
+    window.dispatchEvent(new CustomEvent('customSteamLibrary:' + event, {
+      detail: sessionOwner === undefined ? detail : { ...detail, sessionOwner },
+    }));
   };
   const poll = async () => {
     if (!admitted() || watch.read) return;
@@ -597,21 +605,19 @@ function beginSessionWatch(generation: number, powerInterrupted = false, handoff
   if (!current()) stopPower();
 }
 
-export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaunchResult> {
+export async function launchCustomSteamLibrary(permit = captureSharedPowerPublicationPermit(), owner?: symbol): Promise<CustomSteamLibraryLaunchResult> {
   if (!CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED) {
     return { ok: false, executable: '', reason: 'Custom Steam Library integration is hidden' };
   }
-  const observedScope = () => sharedPowerOperationKey(getSharedPowerLifecycle());
-  const power = getSharedPowerLifecycle();
-  const powerScope = sharedPowerWriteScope(power);
-  const origin = sharedPowerOperationKey(power);
-  if (!powerScope || !origin) return { ok: false, executable: '', reason: '电源状态尚未就绪，请稍后重试' };
+  if (!permit?.current()) return { ok: false, executable: '', reason: '电源状态尚未就绪，请稍后重试' };
+  const { powerScope } = permit.wire;
   const generation = ++sessionGeneration;
+  sessionOwner = owner;
   openRequested = true;
   launchPreparation?.abort();
   const preparation = new AbortController();
   launchPreparation = preparation;
-  const admitted = () => !preparation.signal.aborted && observedScope() === origin;
+  const admitted = () => !preparation.signal.aborted && permit.current();
   let stopPower: (() => void) | undefined;
   let enableSent = false;
   let executable = '';
@@ -625,7 +631,7 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
   try {
     stopPower = onSharedPowerLifecycle(() => {
       if (!admitted()) preparation.abort();
-    }, { observeNotificationSequence: true, observeSuspendSerial: true });
+    }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
     await mutateSession(generation, recoverPriorMutation);
     if (generation !== sessionGeneration) return superseded();
     if (!admitted()) return await retire();
@@ -643,7 +649,7 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
       if (!admitted()) return false;
       enableSent = true;
       return true;
-    }, powerScope);
+    }, permit.wire);
     if (generation !== sessionGeneration) return superseded();
     if (!admitted()) return await retire();
     if (armed !== true) throw new Error('Custom Steam Library session was not accepted');
@@ -662,7 +668,7 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
       '--parent-pid=' + parentPid,
       '--input-owner=parent',
       '--workspace-launch-scope=' + powerScope.join(':'),
-    ], MUTATION_ACK_MS, false, { powerScope, mutationTicket })) : undefined);
+    ], MUTATION_ACK_MS, false, { ...permit.wire, mutationTicket })) : undefined);
     if (generation !== sessionGeneration) return superseded();
     if (launched?.ok === true) {
       const readyForHandoff = admitted();
@@ -690,8 +696,10 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
   }
 }
 
-export async function stopCustomSteamLibrarySession(): Promise<void> {
+export async function stopCustomSteamLibrarySession(owner?: symbol): Promise<void> {
+  if (owner !== undefined && owner !== sessionOwner) return;
   const generation = ++sessionGeneration;
+  sessionOwner = undefined;
   openRequested = false;
   recoveredLaunch = undefined;
   launchPreparation?.abort();

@@ -32,6 +32,7 @@ import {
 import {
   SPEED_PRESETS,
   applyGameSpeed,
+  captureSpeedActionAdmission,
   clearGameSpeed,
   isMinecraftTarget,
 } from '@/bridge/speedhack';
@@ -68,7 +69,7 @@ import {
   type MusicWritePermit,
   toggleMute,
 } from '@/bridge/music';
-import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { isNativeRuntime } from '@/bridge/ipc';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { getOptiDialogPlacement } from '@/components/optiDialogLayout';
@@ -457,7 +458,14 @@ const displayTopologyOptions: Array<{ value: DisplayTopology; label: string; det
 let displayEpoch = 0;
 const displayPowerKey = ref<string>();
 let stopDisplayPower: (() => void) | undefined;
-const displayPageReady = () => quickPageActive && (!isNativeRuntime || displayPowerKey.value !== undefined);
+function liveDisplayPowerKey() {
+  const power = getSharedPowerLifecycle();
+  if (power?.known !== true || power.scopeReadbackPending || power.publicationRevision === undefined) return undefined;
+  const key = sharedPowerOperationKey(power);
+  return key === undefined ? undefined : `${key}:${power.publicationRevision}`;
+}
+const displayPageReady = () => quickPageActive && (!isNativeRuntime ||
+  (displayPowerKey.value !== undefined && liveDisplayPowerKey() === displayPowerKey.value));
 const displayPageCurrent = (epoch: number) => displayPageReady() && epoch === displayEpoch;
 
 function createPageRefreshLane(busy: { value: boolean }, refresh: () => Promise<void>) {
@@ -489,10 +497,8 @@ const displayLane = createPageRefreshLane(displayBusy, refreshDisplayModes);
 function startDisplayPower() {
   if (!isNativeRuntime) { displayLane.activate(); scaleLane.activate(); return; }
   if (stopDisplayPower) return;
-  stopDisplayPower = onSharedPowerLifecycle(power => {
-    const key = power.known === true && !power.scopeReadbackPending && power.publicationRevision !== undefined
-      ? sharedPowerOperationKey(power) : undefined;
-    const next = key === undefined ? undefined : `${key}:${power.publicationRevision}`;
+  stopDisplayPower = onSharedPowerLifecycle(() => {
+    const next = liveDisplayPowerKey();
     if (next === displayPowerKey.value) return;
     displayPowerKey.value = next;
     ++displayEpoch;
@@ -710,23 +716,27 @@ const activeSpeed = ref<number | null>(null); // 当前生效的倍率，null=�
 
 async function onSpeedApply(factor: number) {
   if (factor === 1) { await onSpeedOff(); return; }
+  if (!quickPageActive) return;
   errMsg.value = '';
   statusMsg.value = '';
   if (!game.value) {
     errMsg.value = '请先刷新识别当前游戏，再加速。';
     return;
   }
+  const target = { ...game.value }, epoch = quickPageEpoch;
+  const admission = captureSpeedActionAdmission(() => quickPageActive && epoch === quickPageEpoch && isCurrentGameTarget(target));
+  if (!admission) return;
   const release = tryAcquireQuickAction('quickapp-speed');
   if (!release) { errMsg.value = '已有其它快捷操作正在执行，请稍候。'; return; }
   speedBusy.value = true;
   try {
-    const target = game.value;
     if (isMinecraftTarget(target)) {
       activeSpeed.value = null;
       statusMsg.value = `${detectedGameName(target) || target.name} 暂不支持安全变速，已保持 1×`;
       return;
     }
-    const r = await applyGameSpeed(target.pid, factor, target, 'user-factor');
+    const r = await applyGameSpeed(target.pid, factor, target, 'user-factor', admission);
+    if (!admission.current()) return;
     if (r.skipped) {
       activeSpeed.value = null;
       statusMsg.value = r.reason === 'bridge_conflict'
@@ -734,7 +744,7 @@ async function onSpeedApply(factor: number) {
         : `${detectedGameName(target) || target.name} 暂不支持安全变速，已保持 1×`;
     } else if (r.ok) {
       activeSpeed.value = factor;
-      statusMsg.value = `已对 ${detectedGameName(game.value) || game.value.name} 应用 ${factor}× 变速`;
+      statusMsg.value = `已对 ${detectedGameName(target) || target.name} 应用 ${factor}× 变速`;
     } else {
       activeSpeed.value = null;
       if (r.safeFallback) {
@@ -744,6 +754,7 @@ async function onSpeedApply(factor: number) {
       }
     }
   } catch (e) {
+    if (!admission.current()) return;
     activeSpeed.value = null;
     statusMsg.value = '变速执行异常，未继续改变速度；当前按 1× 处理';
   } finally {
@@ -753,6 +764,7 @@ async function onSpeedApply(factor: number) {
 }
 
 async function onSpeedOff() {
+  if (!quickPageActive) return;
   errMsg.value = '';
   statusMsg.value = '';
   if (!game.value) {
@@ -764,11 +776,15 @@ async function onSpeedOff() {
     statusMsg.value = 'Minecraft 未执行变速，保持 1×';
     return;
   }
+  const target = { ...game.value }, epoch = quickPageEpoch;
+  const admission = captureSpeedActionAdmission(() => quickPageActive && epoch === quickPageEpoch && isCurrentGameTarget(target));
+  if (!admission) return;
   const release = tryAcquireQuickAction('quickapp-speed-reset');
   if (!release) { errMsg.value = '已有其它快捷操作正在执行，请稍候。'; return; }
   speedBusy.value = true;
   try {
-    const r = await clearGameSpeed(game.value.pid, 'user-reset');
+    const r = await clearGameSpeed(target.pid, 'user-reset', admission);
+    if (!admission.current()) return;
     if (r.ok) {
       activeSpeed.value = null;
       statusMsg.value = '已关闭变速，恢复原始速度。';
@@ -779,7 +795,7 @@ async function onSpeedOff() {
       errMsg.value = '关闭变速失败：' + (r.msgs.join('; ') || '未知错误');
     }
   } catch (e) {
-    errMsg.value = '关闭变速失败：' + (e as Error).message;
+    if (admission.current()) errMsg.value = '关闭变速失败：' + (e as Error).message;
   } finally {
     speedBusy.value = false;
     release();
@@ -788,6 +804,10 @@ async function onSpeedOff() {
 
 
 async function onLaunchLs() {
+  const permit = captureSharedPowerPublicationPermit();
+  if (!quickPageActive || !permit) return;
+  const epoch = quickPageEpoch;
+  const ownsAction = () => quickPageActive && epoch === quickPageEpoch && permit.current();
   const release = tryAcquireQuickAction('quickapp-lossless');
   if (!release) { errMsg.value = '已有其它快捷操作正在执行，请稍候。'; return; }
   errMsg.value = '';
@@ -798,17 +818,18 @@ async function onLaunchLs() {
     return;
   }
   busy.value = true;
+  const target = { ...game.value };
   try {
-    const target = { ...game.value };
-    const checkpoint = () => {
+    const checkpoint = Object.assign(() => {
+      if (!ownsAction()) throw new Error('快捷操作会话已变化，请重新操作');
       if (!isCurrentGameTarget(target)) throw new Error('游戏目标已变化或暂未确认，请刷新后重试。');
-    };
+    }, { permit });
     checkpoint();
     const result = await setLosslessScalingEnabled(target.path, true, checkpoint, target);
     checkpoint();
     statusMsg.value = result.notice;
   } catch (e) {
-    errMsg.value = '插帧失败：' + (e as Error).message;
+    if (ownsAction() && isCurrentGameTarget(target)) errMsg.value = '插帧失败：' + (e as Error).message;
   } finally {
     busy.value = false;
     release();
@@ -820,6 +841,9 @@ async function onLaunchLs() {
 // 不重新识别游戏，避免把新启动的进程误当成刚才的目标。
 async function onOptiScalerCurrent() {
   if (busy.value) return;
+  const permit = captureSharedPowerPublicationPermit();
+  const epoch = quickPageEpoch;
+  const ownsAction = () => quickPageActive && epoch === quickPageEpoch && permit?.current() === true;
   const release = tryAcquireQuickAction('quickapp-fsr');
   if (!release) { errMsg.value = '已有其它快捷操作正在执行，请稍候。'; return; }
   errMsg.value = '';
@@ -832,14 +856,16 @@ async function onOptiScalerCurrent() {
     if (!picked) { statusMsg.value = '已取消 OptiScaler 操作。'; return; }
     if (picked === 'client') { await onOpenOptiConsole(); return; }
     if (picked === 'help') { await showFsrMessage('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, 'info', true); return; }
-    const power = captureTaskBatchPower();
+    if (!permit || !ownsAction()) return;
+    const power = captureTaskBatchPower(undefined, undefined, { wire: permit.wire, current: ownsAction });
     // A button click must use a fresh detection result. refreshGameStatus may
     // intentionally retain the last shared state after a transient poll error;
     // that is useful for the page, but unsafe for a destructive file operation.
     const current = await detectGame(true).catch((e) => {
-      errMsg.value = '识别当前游戏失败：' + (e as Error).message;
+      if (ownsAction()) errMsg.value = '识别当前游戏失败：' + (e as Error).message;
       return null;
     });
+    if (!ownsAction()) return;
     let gamePath = current?.path?.trim() || '';
     let gamePid = Number(current?.pid) || 0;
     let gameName = current ? (detectedGameName(current) || basename(gamePath)) : '';
@@ -852,16 +878,18 @@ async function onOptiScalerCurrent() {
         '按 B 取消',
         true,
       );
+      if (!ownsAction()) return;
       if (!chooseManual) {
         statusMsg.value = '已取消 OptiScaler 操作。';
         return;
       }
       const picked = await dialog.openFile([
         { name: '可执行程序', extensions: ['exe'] },
-      ]).catch((e) => {
-        errMsg.value = '打开程序选择器失败：' + (e as Error).message;
+      ], undefined, permit.wire).catch((e) => {
+        if (ownsAction()) errMsg.value = '打开程序选择器失败：' + (e as Error).message;
         return null;
       });
+      if (!ownsAction()) return;
       if (!picked) {
         if (!errMsg.value) statusMsg.value = '已取消 OptiScaler 操作。';
         return;
@@ -882,7 +910,8 @@ async function onOptiScalerCurrent() {
 
     let antiCheatAcknowledged = false;
     if (!uninstall) {
-      const preflight = await optiscalerAnalyze(gamePath);
+      const preflight = await optiscalerAnalyze(gamePath, { wire: permit.wire, current: ownsAction });
+      if (!ownsAction()) return;
       if (!preflight.ok || !preflight.scanComplete || !preflight.availableBackends?.includes(selectedBackend as OptiBackend)) {
         throw new Error(preflight.missing?.join('；') || '分析未通过或所选模式缺少缓存，请检查文件/控制器版本。');
       }
@@ -900,6 +929,7 @@ async function onOptiScalerCurrent() {
         `「${gameName}」正在运行，${action}前必须结束游戏并释放文件。\n是否立即结束当前游戏？`,
         '结束游戏并继续',
       );
+      if (!ownsAction()) return;
       if (!terminate) {
         statusMsg.value = `已取消${action}，游戏未结束。`;
         return;
@@ -908,6 +938,7 @@ async function onOptiScalerCurrent() {
       statusMsg.value = `正在结束 ${gameName}…`;
       power.check();
       const closed = await closeGame(gamePid, gameName, current.processCreated, current, power);
+      if (!ownsAction()) return;
       if (!closed.ok) {
         errMsg.value = '关闭游戏失败：' + (closed.msgs?.join('；') || '未知错误');
         await showFsrMessage('OptiScaler 操作失败', errMsg.value, 'error');
@@ -927,6 +958,7 @@ async function onOptiScalerCurrent() {
     statusMsg.value = `${action}中，请稍候…`;
     power.check();
     const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power });
+    if (!ownsAction()) return;
     if (!result.ok) {
       errMsg.value = `${action}失败：${result.msgs?.join('；') || '未知错误'}`;
       await showFsrMessage(`OptiScaler ${action}失败`, errMsg.value, 'error');
@@ -950,11 +982,13 @@ async function onOptiScalerCurrent() {
         `「${gameName}」已安装完成。\n是否现在启动游戏？`,
         '启动游戏',
       );
+      if (!ownsAction()) return;
       if (restart) {
         try {
           if (!await executePowerScoped(gamePath, [], undefined, restartPower)) throw new Error('系统未接受启动请求');
-          statusMsg.value = `已启动：${gameName}`;
+          if (ownsAction()) statusMsg.value = `已启动：${gameName}`;
         } catch (e) {
+          if (!ownsAction()) return;
           errMsg.value = '重启游戏失败：' + (e as Error).message;
           await showFsrMessage('重启游戏失败', errMsg.value, 'error');
         }
@@ -963,7 +997,7 @@ async function onOptiScalerCurrent() {
       }
     }
   } catch (e) {
-    errMsg.value = 'OptiScaler 操作失败：' + (e as Error).message;
+    if (ownsAction()) errMsg.value = 'OptiScaler 操作失败：' + (e as Error).message;
     await showFsrMessage('OptiScaler 操作失败', errMsg.value, 'error').catch(() => {});
   } finally {
     busy.value = false;
@@ -1138,7 +1172,7 @@ async function addLaunchApp(event: MouseEvent) {
       { name: '可执行程序', extensions: ['exe'] },
       { name: '快捷方式', extensions: ['lnk'] },
       { name: '脚本/批处理', extensions: ['bat', 'cmd', 'ps1'] },
-    ]);
+    ], undefined, { powerScope: power.powerScope, powerPublicationRevision: power.powerPublicationRevision });
     if (!picked || !stillOwnsPicker()) return;
     const name = basename(picked);
     const key = quickAppPathKey(picked);
@@ -1146,9 +1180,9 @@ async function addLaunchApp(event: MouseEvent) {
       errMsg.value = '该应用已在列表中。';
       return;
     }
-    if (await saveLaunchApps([...launchApps.value, { name, path: picked }], power, stillOwnsPicker)) {
+    if (await saveLaunchApps([...launchApps.value, { name, path: picked }], power, stillOwnsPicker) && stillOwnsPicker()) {
       statusMsg.value = `已添加：${name}`;
-      if (stillOwnsPicker()) sendKeyFeedback('DefaultOk', trigger, origin);
+      sendKeyFeedback('DefaultOk', trigger, origin);
     }
   } catch (e) {
     if (stillOwnsPicker()) errMsg.value = '添加自定义应用失败：' + (e as Error).message;
@@ -1258,21 +1292,27 @@ function onGamepadBack(e: Event) {
 
 async function launchApp(index: number, event: MouseEvent) {
   if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  const isCurrent = () => quickPageActive && epoch === quickPageEpoch && permit.current();
   closeMenu(false, null, false);
   const app = launchApps.value[index];
-  if (!app) return;
+  if (!app || !isCurrent()) return;
   errMsg.value = '';
   statusMsg.value = '';
   launchBusy.value = true;
+  let dispatched = false;
   try {
-    if (!await launchSteamAddon(app.path, { userInitiated: true,
-      isCurrent: () => quickPageActive && epoch === quickPageEpoch,
+    const power = captureTaskBatchPower(undefined, undefined, permit);
+    if (!await launchSteamAddon(app.path, { userInitiated: true, power, isCurrent,
+      onNativeDispatch: () => { dispatched = true; },
     })) throw new Error('原生组件未确认启动请求');
+    if (!isCurrent()) return;
     statusMsg.value = `已发送启动请求：${app.name}`;
     confirmLaunchAction(epoch, origin);
   } catch (e) {
-    errMsg.value = `启动失败：${(e as Error).message}`;
+    if (isCurrent()) errMsg.value = dispatched ? '启动请求已发出，后续状态未确认。' : `启动未确认：${(e as Error).message}`;
   } finally {
     launchBusy.value = false;
   }
@@ -1364,7 +1404,7 @@ function beginMusicVolume() {
   musicVolumeDraft = draft;
   draft.stop = onSharedPowerLifecycle(() => {
     if (musicVolumeDraft === draft && !power.current()) cancelMusicVolume();
-  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+  }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
   if (musicVolumeDraft !== draft) draft.stop();
 }
 function previewMusicVolume(value: number) {

@@ -7,29 +7,49 @@ import {
   launchCustomSteamLibrary,
   stopCustomSteamLibrarySession,
 } from '@/bridge/customSteamLibrary';
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
 
 const router = useRouter();
 const status = ref('准备启动…');
 const error = ref('');
+const owner = Symbol('custom-library-staging');
+let active = false;
+let started = false;
 
 onMounted(async () => {
   if (!CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED) {
     await router.replace('/schedule');
     return;
   }
+  active = true;
+  window.addEventListener('customSteamLibrary:closed', onLibraryClosed);
+  window.addEventListener('customSteamLibrary:conflict', onLibraryConflict);
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) {
+    status.value = '未启动';
+    error.value = '电源状态尚未就绪';
+    return;
+  }
+  started = true;
   try {
-    const result = await launchCustomSteamLibrary();
+    const result = await launchCustomSteamLibrary(permit, owner);
+    if (!active || !started) return;
+    if (!permit.current()) { status.value = '启动状态待确认'; return; }
     if (!result.ok) throw new Error(result.reason || '启动失败');
-    status.value = `${CUSTOM_STEAM_LIBRARY_TITLE} 正在启动，父程序输入已屏蔽`;
+    status.value = `${CUSTOM_STEAM_LIBRARY_TITLE} 正在启动`;
   } catch (cause) {
-    await stopCustomSteamLibrarySession();
+    if (!active || !started) return;
+    if (!permit.current()) { status.value = '启动状态待确认'; return; }
     error.value = cause instanceof Error ? cause.message : String(cause);
     status.value = '启动失败';
   }
 });
 
 function onLibraryClosed(event: Event) {
-  const startupError = (event as CustomEvent<{ startupError?: string }>).detail?.startupError;
+  const detail = (event as CustomEvent<{ sessionOwner?: symbol; startupError?: string }>).detail;
+  if (!active || !started || detail?.sessionOwner !== owner) return;
+  started = false;
+  const startupError = detail.startupError;
   if (startupError) {
     status.value = '启动失败';
     error.value = startupError;
@@ -40,19 +60,19 @@ function onLibraryClosed(event: Event) {
 }
 
 function onLibraryConflict(event: Event) {
-  const detail = (event as CustomEvent<{ inputOwner?: string }>).detail;
+  const detail = (event as CustomEvent<{ sessionOwner?: symbol; inputOwner?: string }>).detail;
+  if (!active || !started || detail?.sessionOwner !== owner) return;
+  started = false;
   status.value = `${CUSTOM_STEAM_LIBRARY_TITLE} 未接管输入，已阻止主程序重复响应`;
   error.value = `检测到现有窗口输入所有者：${detail?.inputOwner || 'unknown'}。请先关闭独立版窗口，再从主程序打开。`;
   void router.replace('/schedule');
 }
 
-onMounted(() => window.addEventListener('customSteamLibrary:closed', onLibraryClosed));
-onMounted(() => window.addEventListener('customSteamLibrary:conflict', onLibraryConflict));
-
 onBeforeUnmount(() => {
+  active = false;
   window.removeEventListener('customSteamLibrary:closed', onLibraryClosed);
   window.removeEventListener('customSteamLibrary:conflict', onLibraryConflict);
-  void stopCustomSteamLibrarySession();
+  if (started) void stopCustomSteamLibrarySession(owner);
 });
 </script>
 

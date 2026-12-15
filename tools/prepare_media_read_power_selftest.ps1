@@ -12,7 +12,7 @@ $scope=(Extract '(?ms)^struct PowerWriteAdmissionRejected .*?^};\r?\n')+(Extract
 if($main.Contains('static PowerPolicyWriteScope requireMediaReadPermit(')){
     $scope+=Extract '(?ms)^static PowerPolicyWriteScope requireMediaReadPermit\(.*?(?=^// The opt-in)'
 }
-$ingressStart=if($main.Contains('const bool optionalMediaRead=')){'const bool optionalMediaRead='}else{'if\(cmd=="gameMedia\.inventory"'}
+$ingressStart=if($main.Contains('const bool scopedMediaHttp=')){'const bool scopedMediaHttp='}elseif($main.Contains('const bool optionalMediaRead=')){'const bool optionalMediaRead='}else{'if\(cmd=="gameMedia\.inventory"'}
 $ingress=Extract ('(?ms)^        '+$ingressStart+'.*?^        }\r?\n(?=        if\(cmd=="gameMedia\.background")')
 $helpers=Extract '(?ms)^    const auto mediaReadPermit=.*?(?=^    ipc_on\("gameMedia\.(?:downloads|preparationPolicy)")'
 $prep=Extract '(?ms)^    ipc_on\("gameMedia\.preparationPolicy", (.*?)^    }\);' 1

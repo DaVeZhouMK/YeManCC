@@ -3,14 +3,471 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {spawnSync} from 'node:child_process';
-import {bootFixtureChildEnvironment, captureBootFixturePng, createBootFileScratch, displayOwnerDirectory, launchBootBrowser, outputDirectory, repo, writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+import {bootFixtureChildEnvironment, captureBootFixturePng, createBootFileScratch, displayOwnerDirectory, launchBootBrowser, outputDirectory, repo, reserveBootFixtureReport, writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
 
 const workspace = 'G:/YeManCC-Work';
+// Directed only: do not turn the normal output controls into native builds.
+if (process.argv[2] === '--boot-archive-storage') {
+  assert.equal(process.argv.length,3);
+  const {withBootFixtureOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+  let owner;
+  await withBootFixtureOutput(['--ephemeral'],async (work,_writer,archive)=>{
+    owner=path.dirname(work);
+    const nested=path.join(work,'performance-preferences-owner');
+    fs.mkdirSync(nested);
+    fs.writeFileSync(path.join(nested,'owner.stdout.log'),'nested evidence',{flag:'wx'});
+    fs.writeFileSync(path.join(work,'boot-modes-runtime.json'),JSON.stringify({pass:false,reason:'control'}),{flag:'wx'});
+    const file=archive();
+    assert.equal(file,path.join(owner,'failure.zip'));
+    assert.deepEqual(fs.readdirSync(owner),['failure.zip']);
+    const {archivePowerShell,archiveEnvironment}=await import('./fixtures/fixture_failure_budget.mjs');
+    const probe=spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',`
+      $ErrorActionPreference='Stop'
+      $zip=[IO.Compression.ZipFile]::OpenRead((Join-Path $PWD 'failure.zip'))
+      try {
+        if ($zip.Entries.Count -ne 2) {throw 'unexpected count'}
+        foreach ($name in 'boot-modes-runtime.json','performance-preferences-owner/owner.stdout.log'){
+          $reader=[IO.StreamReader]::new($zip.GetEntry($name).Open())
+          try {$reader.ReadToEnd()} finally {$reader.Dispose()}
+        }
+      } finally {$zip.Dispose()}
+    `],{cwd:owner,env:archiveEnvironment(owner,bootFixtureChildEnvironment(owner)),windowsHide:true,timeout:15000,encoding:'utf8'});
+    assert.ifError(probe.error);
+    assert.equal(probe.status,0,probe.stderr);
+    const [report,log]=probe.stdout.trim().split(/\r?\n/);
+    assert.deepEqual(JSON.parse(report),{pass:false,reason:'control'});
+    assert.equal(log,'nested evidence');
+    return true;
+  },{ephemeral:true});
+  assert.equal(fs.existsSync(owner),false);
+  console.log('PASS boot archive nested readback and cleanup');
+} else if (process.argv[2] === '--boot-page-storage') {
+  assert.equal(process.argv.length,3);
+  const {buildBrowser,bootPageServer}=await import('./boot_modes_fixture/buildBrowser.mjs');
+  const {hash,listenBootFixture,runtimeBundle}=await import('./boot_modes_fixture/harness.mjs');
+  const {createHash}=await import('node:crypto');
+  const owned=createBootFileScratch();
+  const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const names=['boot-browser.css','boot-browser.js','index.html'];
+  try{
+    const runtime=await runtimeBundle(owned.root,{inMemory:true});
+    const seed=await runtime.boot.captureBootModeSnapshot();
+    const compact=await buildBrowser(owned.root,seed,{inMemory:true});
+    const pinned=[];
+    const server=bootPageServer(compact,(name,bytes)=>pinned.push([name,digest(bytes)]));
+    await listenBootFixture(server);
+    try{
+      const origin='http://127.0.0.1:'+server.address().port;
+      for(const name of names){
+        const res=await fetch(origin+'/'+(name==='index.html'?'':name));
+        assert.equal(res.status,200);
+        assert.equal(digest(Buffer.from(await res.arrayBuffer())),compact.generated[name].sha256);
+        assert.equal(compact.generated[name].retained,false);
+      }
+      const media='boot-modes/xbox.svg';
+      const response=await fetch(origin+'/'+media);
+      assert.equal(response.status,200);
+      assert.equal(digest(Buffer.from(await response.arrayBuffer())),hash(path.join(repo,'public',media)));
+      assert.deepEqual(pinned,[['public/'+media,hash(path.join(repo,'public',media))]]);
+      for(const name of ['missing-file','__proto__','constructor'])assert.equal((await fetch(origin+'/'+name)).status,404);
+      assert.equal((await fetch(origin+'/%zz')).status,400);
+    }finally{
+      await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+    }
+    assert.deepEqual(fs.readdirSync(owned.root),[]);
+    const full=await buildBrowser(owned.root,seed);
+    assert.deepEqual(fs.readdirSync(owned.root).sort(),names);
+    assert.deepEqual(full.sourceHashes,compact.sourceHashes);
+    for(const name of names){
+      const file=path.join(owned.root,name);
+      assert.deepEqual(full.generated[name],{...compact.generated[name],retained:true});
+      assert.equal(hash(file),full.generated[name].sha256);
+      assert.equal(fs.statSync(file).size,full.generated[name].bytes);
+    }
+  }finally{owned.remove();}
+  assert(!fs.existsSync(owned.root));
+  console.log('Boot page storage: memory and retained assets identical, media pinned, loopback checked, scratch returned');
+} else if (process.argv[2] === '--startup-wire-storage') {
+  assert.equal(process.argv.length,3);
+  const {gunzipSync}=await import('node:zlib');
+  const owned=createBootFileScratch();
+  try {
+    const env=bootFixtureChildEnvironment(owned.root);
+    const name='explicit startup controller choices stay separate from ordinary toggles across four modes';
+    const read=(mode,...flags)=>{
+      const dir=path.join(owned.root,mode);
+      const child=spawnSync(process.execPath,['tools/boot_modes_selftest.mjs','--out-dir',dir,'--case',name,...flags],
+        {cwd:repo,env,windowsHide:true,encoding:'utf8',timeout:60000});
+      assert.ifError(child.error);
+      assert.equal(child.status,0,(child.stderr||child.stdout).slice(-2048));
+      return JSON.parse(fs.readFileSync(path.join(dir,'EXPLICIT-STARTUP-NATIVE-WIRES.json'),'utf8'));
+    };
+    const packed=read('packed'),separate=read('separate','--keep-startup-wires');
+    const archive=path.join(owned.root,'packed','startup-controller.jsonl.gz');
+    const lines=gunzipSync(fs.readFileSync(archive)).toString('utf8').split('\n');
+    assert.equal(lines.pop(),'');
+    assert.equal(lines.length,28);
+    assert.equal(packed.length,28);
+    assert.equal(separate.length,28);
+    assert.equal(fs.readdirSync(path.dirname(archive)).length,3);
+    for(const [index,{archive:source,line,...record}] of packed.entries()){
+      const {file,...expected}=separate[index];
+      assert.deepEqual(record,expected);
+      assert.equal(source,archive);
+      assert.equal(line,index+1);
+      assert.equal(lines[index],fs.readFileSync(file,'utf8'));
+    }
+    const failed=path.join(owned.root,'failed');
+    const inject=`import assert from 'node:assert/strict';
+      const check=assert.deepEqual;
+      let seen=0;
+      assert.deepEqual=(a,b,message)=>{
+        check(a,b,message);
+        if(message==='ordinary controller ON must not enter global mode memory'&&++seen===4)
+          throw Error('controlled fourth controller failure');
+      };`;
+    const child=spawnSync(process.execPath,['--import=data:text/javascript;base64,'+Buffer.from(inject).toString('base64'),
+      'tools/boot_modes_selftest.mjs','--out-dir',failed,'--case',name],
+      {cwd:repo,env,windowsHide:true,encoding:'utf8',timeout:60000});
+    assert.ifError(child.error);
+    assert.equal(child.status,1);
+    const report=JSON.parse(fs.readFileSync(path.join(failed,'boot-modes-runtime.json'),'utf8'));
+    assert.equal(report.pass,false);
+    assert.match(report.assertions[0].error,/controlled fourth controller failure/);
+    for(const leaf of ['EXPLICIT-STARTUP-NATIVE-WIRES.json','startup-controller.jsonl.gz'])
+      assert(!fs.existsSync(path.join(failed,leaf)));
+    const partial=JSON.parse(gunzipSync(fs.readFileSync(path.join(failed,'startup-controller.incomplete.json.gz'))));
+    assert.equal(partial.status,'INCOMPLETE');
+    assert.equal(partial.pass,false);
+    assert.equal(partial.completed.length,3);
+    for(const [index,{settings,...metadata}] of partial.completed.entries()){
+      const {file,...expected}=separate[index];
+      assert.deepEqual(metadata,expected);
+      assert.equal(JSON.stringify(settings),lines[index]);
+    }
+  } finally {owned.remove();}
+  console.log('Startup controller: 28 matching settings; fourth-case failure preserves three completed settings');
+} else if (['--browser-storage','--browser-storage-guards'].includes(process.argv[2])) {
+  assert.equal(process.argv.length,3);
+  checkBrowserOutputGuards();
+  if(process.argv[2]==='--browser-storage')await checkBrowserStorageLifecycle();
+
+  function checkBrowserOutputGuards(){
+    const env=bootFixtureChildEnvironment(process.env.YMCC_SIM_MANAGED_RUN||path.join(workspace,'Testing/YMCC/Evidence/Build/Sim'));
+    env.YMCC_UI_BROWSER_OUT=workspace+'/Testing/YMCC/Evidence/Build/Sim/Cache';
+    env.YMCC_CARD_PREVIEW_OUT=env.YMCC_UI_BROWSER_OUT;
+    env.YMCC_SCALING_TEST_OUT=env.YMCC_UI_BROWSER_OUT;
+    const block='import fs from "node:fs";fs.mkdirSync=fs.writeFileSync=fs.mkdtempSync=()=>{throw Error("unexpected write")};';
+    const preload='--import=data:text/javascript;base64,'+Buffer.from(block).toString('base64');
+    const entries=['controller_creation_layout_browser','controller_preview_retention_browser','controller_shortcuts_preview_browser','continuous_performance_browser','controller_display_browser','controller_output_actions_browser',
+      'controller_shortcut_editor_responsive_browser','controller_shortcut_ui_merge_browser','controller_keyboard_sequence_feedback_browser',
+      'monitor_controller_browser','monitor_hud_scaling_browser','controller_editor_refinement_browser','controller_selection_blink_browser','controller_summon_rebind_browser',
+      'controller_editor_scale_focus_browser','controller_shortcut_repair_browser',
+      'controller_shortcut_data_browser','controller_oem_recording_browser','gamepad_oem_preview','music_player_alignment_browser','quick_app_ui_browser'];
+    for(const entry of entries){
+      const r=spawnSync(process.execPath,[preload,'tools/'+entry+'_selftest.mjs'],
+        {cwd:repo,env,encoding:'utf8',windowsHide:true,timeout:10000});
+      assert.ifError(r.error);
+      assert.equal(r.status,1,entry);
+      assert.match(r.stderr,/Error: FIXTURE_STORAGE_OUTPUT_ESCAPE/,entry+': '+r.stderr.slice(0,300));
+    }
+    console.log('Browser storage: '+entries.length+' entry guards passed');
+  }
+  async function checkBrowserStorageLifecycle(){
+  const {withBrowserFixtureOutput} = await import('./fixtures/browser_fixture_output.mjs');
+  const owned=createBootFileScratch();
+  const envKeys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+  const prior=envKeys.map(key=>process.env[key]);
+  const destination=path.join(owned.root,'explicit');
+  try {
+    const run=async out=>{
+      for(const key of envKeys)assert.equal(process.env[key],path.resolve(out));
+      await assert.rejects(withBrowserFixtureOutput(null,()=>assert.fail()),/FIXTURE_STORAGE_BUSY/);
+      fs.writeFileSync(path.join(out,'test.txt'),'original',{flag:'wx'});
+      return out;
+    };
+    const scratch=await withBrowserFixtureOutput(null,run);
+    assert(!fs.existsSync(scratch));
+    let empty;
+    await assert.rejects(withBrowserFixtureOutput(null,async out=>{
+      empty=out;
+      throw Error('before evidence');
+    }),/before evidence/);
+    assert(empty&&!fs.existsSync(empty));
+    const explicitEmpty=path.join(owned.root,'empty');
+    await assert.rejects(withBrowserFixtureOutput(explicitEmpty,async()=>{throw Error('empty explicit');}),/empty explicit/);
+    assert.deepEqual(fs.readdirSync(explicitEmpty),[]);
+    fs.rmdirSync(explicitEmpty);
+    const changed=path.join(owned.root,'changed');
+    await assert.rejects(withBrowserFixtureOutput(changed,async out=>{
+      fs.renameSync(out,changed+'-original');
+      fs.mkdirSync(out);
+      throw Error('after replacement');
+    }),error=>error instanceof AggregateError&&error.cause.message==='after replacement'&&
+      error.errors[1].message==='Browser fixture output replaced');
+    assert(fs.existsSync(changed)&&fs.existsSync(changed+'-original'));
+    fs.rmdirSync(changed);
+    fs.rmdirSync(changed+'-original');
+    await assert.rejects(withBrowserFixtureOutput(destination,async out=>{
+      await run(out);
+      throw Error('controlled failure');
+    }),/controlled failure/);
+    assert.deepEqual(envKeys.map(key=>process.env[key]),prior);
+    await assert.rejects(withBrowserFixtureOutput(destination,run),{code:'EEXIST'});
+    assert.equal(fs.readFileSync(path.join(destination,'test.txt'),'utf8'),'original');
+    fs.unlinkSync(path.join(destination,'test.txt'));
+    fs.rmdirSync(destination);
+    await withBrowserFixtureOutput(path.join(owned.root,'success'),run);
+    assert.equal(fs.readFileSync(path.join(owned.root,'success','test.txt'),'utf8'),'original');
+    fs.unlinkSync(path.join(owned.root,'success','test.txt'));
+    fs.rmdirSync(path.join(owned.root,'success'));
+    await withBrowserFixtureOutput(null,async()=>{
+      let profile,attempts=0,closed=false,busy=true;
+      const session=await launchBootBrowser(()=>({async launch(options){
+        profile=options.downloadsPath;
+        fs.writeFileSync(path.join(profile,'profile.txt'),'owned');
+        return {async close(){closed=true;}};
+      }}));
+      const remove=fs.rmSync;
+      try{
+        fs.rmSync=(dir,options)=>{
+          if(dir===profile){
+            assert(closed);
+            attempts++;
+            if(busy||attempts<=2)throw Object.assign(Error('profile busy'),{code:'EBUSY'});
+          }
+          return remove(dir,options);
+        };
+        await assert.rejects(session.close(),{code:'EBUSY'});
+        assert.equal(attempts,4);
+        assert.equal(fs.readFileSync(path.join(profile,'profile.txt'),'utf8'),'owned');
+        busy=false;
+        attempts=0;
+        await session.close();
+      }finally{fs.rmSync=remove;}
+      assert.equal(attempts,3);
+      assert(!fs.existsSync(profile));
+    });
+  } finally { owned.remove(); }
+  assert(!fs.existsSync(owned.root));
+  console.log('Browser storage: temp restore, exclusive writer, success cleanup and retained receipts passed');
+  }
+} else if (['--boot-runtime-storage','--mouse-runtime-storage'].includes(process.argv[2])) {
+  assert.equal(process.argv.length,3);
+  const {runtimeBundle,importBootMemoryModule} = await import('./boot_modes_fixture/harness.mjs');
+  const {createHash} = await import('node:crypto');
+  const bytes=Buffer.from('//'+ 'x'.repeat(128*1024)+'\nexport function fail(){throw Error("controlled boot failure")}');
+  const digest=createHash('sha256').update(bytes).digest('hex');
+  const memory=await importBootMemoryModule('boot-runtime',bytes);
+  assert.notEqual(memory,await importBootMemoryModule('boot-runtime',bytes));
+  assert.throws(memory.fail,error=>error.message==='controlled boot failure'&&error.stack.length<4096&&
+    error.stack.includes('ymcc-fixture://boot-runtime/'+digest+'.mjs:2:')&&!error.stack.includes('data:text/javascript'));
+  const cases = process.argv[2] === '--mouse-runtime-storage' ? [
+    'legacy input references never promote a running mouse template into another mode',
+    'legacy global origin never launches missing inherited software or fabricates input activation',
+    'global mouse defaults to automatic YMCC and explicit scene overrides remain independent',
+    'deferred mouse reconnect respects retirement or replacement of the pending input snapshot',
+    'saving a future mouse/persona draft and choosing a different next boot preserve the original startup deferred handoff',
+    'deferred mouse resumes from public Ready',
+    'overlapping native mouse events serialize one provider read and one confirmed backend/start transaction',
+  ] : [
+    'selected legacy schedule tiers survive modern global inheritance without replacing explicit controls',
+    'old performance presets preserve unspecified frame sides and apply explicit OFF without capturing references',
+    'first boot frame rates honor legacy sources, explicit off, and device templates',
+    'empty and metadata-only scheduling fields never claim performance during frame restoration',
+    'a frame-only scene never claims the global performance schedule on startup',
+    'platform preparation actual native reader and strict audio startup reader reject unknown observation',
+    'actual display platform rejects invented brightness and retains saved but inactive power-plan receipts',
+    'startup applies the monitor owner selection and matches its durable receipt in every mode',
+    'save returns increasing revisions, rejects stale writers, and preserves games and unrelated extensions',
+  ];
+  const owned = createBootFileScratch();
+  try {
+    const bundle=path.join(owned.root,'boot-runtime.mjs');
+    const load=()=>runtimeBundle(owned.root,{reuseCompiled:true});
+    const first=await load(), before=fs.statSync(bundle,{bigint:true});
+    first.inputs.push('first-instance-only');
+    first.mockedModules.push('first-instance-only');
+    first.ports.calls.push({op:'first-instance-only'});
+    const next=await load(), after=fs.statSync(bundle,{bigint:true});
+    for(const key of ['dev','ino','birthtimeNs','mtimeNs','size'])assert.equal(after[key],before[key]);
+    for(const key of ['ports','model','boot'])assert.notEqual(first[key],next[key]);
+    assert(!next.inputs.includes('first-instance-only'));
+    assert(!next.mockedModules.includes('first-instance-only'));
+    assert(!next.ports.calls.some(row=>row.op==='first-instance-only'));
+    fs.appendFileSync(bundle,'\n// controlled drift\n');
+    await assert.rejects(load(),/Compiled runtime changed/);
+    await assert.rejects(runtimeBundle(owned.root,{reuseCompiled:true,bootModesSource:'src/bridge/bootModes.ts'}),/cannot reuse/);
+    const memoryLoad=()=>runtimeBundle(owned.root,{inMemory:true,reuseCompiled:true});
+    const a=await memoryLoad();
+    a.inputs.push('memory-only');
+    a.ports.calls.push({op:'memory-only'});
+    const b=await memoryLoad();
+    assert.notEqual(a.boot,b.boot);
+    assert(!b.inputs.includes('memory-only'));
+    assert(!b.ports.calls.some(row=>row.op==='memory-only'));
+    await assert.rejects(runtimeBundle(owned.root,{inMemory:true,reuseCompiled:true,bootModesSource:'src/bridge/bootModes.ts'}),/cannot reuse/);
+    const disposable=path.join(owned.root,'disposable');
+    fs.mkdirSync(disposable);
+    const filename=path.join(disposable,'boot-runtime.mjs');
+    const instance=await runtimeBundle(disposable,{reuseCompiled:true,disposable:true});
+    fs.renameSync(filename,filename+'.before');
+    fs.copyFileSync(filename+'.before',filename,fs.constants.COPYFILE_EXCL);
+    assert.throws(()=>instance.releaseRuntime(),/replaced boot runtime/);
+    assert(fs.existsSync(filename)&&fs.existsSync(filename+'.before'));
+    const env=bootFixtureChildEnvironment(owned.root);
+    const receipts=[];
+    for(const [mode,flags] of [['standard',[]],['compact',['--runtime-receipt-only']],['retained',['--keep-bundles']]]){
+      const out=path.join(owned.root,mode);
+      const result=spawnSync(process.execPath,['tools/boot_modes_selftest.mjs','--out-dir',out,
+        ...cases.flatMap(name=>['--case',name]),...flags],
+        {cwd:repo,env,windowsHide:true,encoding:'utf8',timeout:60000});
+      assert.ifError(result.error);
+      assert.equal(result.status,0,(result.stderr||result.stdout).slice(-2048));
+      assert.deepEqual(fs.readdirSync(out).sort(),mode==='retained'?['boot-modes-runtime.json','boot-runtime.mjs']:['boot-modes-runtime.json']);
+      const raw=fs.readFileSync(path.join(out,'boot-modes-runtime.json'),'utf8');
+      const report=JSON.parse(raw);
+      assert.equal(report.pass,true);
+      assert.deepEqual(report.assertions.map(row=>row.name).sort(),[...cases].sort());
+      assert(report.assertions.every(row=>row.pass===true));
+      receipts.push(raw);
+    }
+    for(const [index,raw] of receipts.entries()){
+      if(raw===receipts[0])continue;
+      const before=JSON.parse(receipts[0]).sourceHashes,after=JSON.parse(raw).sourceHashes;
+      const changed=[...new Set([...Object.keys(before),...Object.keys(after)])].filter(name=>before[name]!==after[name]);
+      if(changed.length)assert.fail('Boot runtime source hashes changed between storage modes 0 and '+index+': '+changed.slice(0,5).join(', '));
+      let at=0;
+      while(at<raw.length&&raw[at]===receipts[0][at])at++;
+      const context=text=>text.slice(Math.max(0,at-80),at+90);
+      assert.fail('Boot runtime storage changed the selected receipt: mode '+index+' at '+at+
+        '\nstandard: '+context(receipts[0])+'\nactual: '+context(raw));
+    }
+  } finally { owned.remove(); }
+  assert(!fs.existsSync(owned.root));
+  console.log('Boot runtime storage: bounded stack, fresh modules, stable bundle, independent inputs, drift rejection and '+cases.length+' identical case receipts passed');
+} else if (process.argv[2] === '--monitor-generation-storage') {
+  assert.equal(process.argv.length,3);
+  const {runMonitorGeneration} = await import('./boot_modes_fixture/monitorGeneration.mjs');
+  const {prepareLockedSettings} = await import('./boot_modes_fixture/lockedSettings.mjs');
+  const {hash} = await import('./boot_modes_fixture/harness.mjs');
+  const {workspaceMsvcRoot} = await import('./fixtures/monitor_workspace_msvc.mjs');
+  const tools = workspaceMsvcRoot();
+  process.env.YMCC_BOOT_FIXTURE_MSVC = path.join(tools,'vc');
+  process.env.YMCC_BOOT_FIXTURE_SDK = path.join(tools,'sdk');
+  const owned = createBootFileScratch();
+  const nativeDir = path.join(owned.root,'native');
+  const json = file => JSON.parse(fs.readFileSync(file,'utf8'));
+  const read = out => json(path.join(out,'MONITOR-GENERATION.json'));
+  const single = ['--monitor-generation-only=global/on/current'];
+  try {
+    const oldDir=path.join(owned.root,'prior');
+    fs.mkdirSync(oldDir);
+    fs.writeFileSync(path.join(oldDir,'file-settings.obj'),'original',{flag:'wx'});
+    assert.throws(()=>prepareLockedSettings(oldDir),/requires fresh output/);
+    assert.deepEqual(fs.readdirSync(oldDir),['file-settings.obj']);
+    assert.equal(fs.readFileSync(path.join(oldDir,'file-settings.obj'),'utf8'),'original');
+    const cache=path.join(workspace,'Testing/YMCC/Evidence/Build/Sim/Cache');
+    for(const options of [{storageRoot:cache},{tempRoot:cache}]){
+      const {prepareDiskSettings}=await import('./boot_modes_fixture/diskSettings.mjs');
+      assert.throws(()=>prepareDiskSettings(nativeDir,options),/FIXTURE_STORAGE_OUTPUT_ESCAPE/);
+      assert(!fs.existsSync(nativeDir));
+    }
+    const native = prepareLockedSettings(nativeDir,{storageRoot:owned.root});
+    let intermediate;
+    try {
+      intermediate=path.join(nativeDir,fs.readdirSync(nativeDir).find(n=>n.startsWith('scratch-')));
+      const build=json(path.join(nativeDir,'native-build.json'));
+      assert.deepEqual(build.binaries.map(b=>b.name),['file-settings.exe','file-settings.obj']);
+      for(const entry of build.binaries){
+        const file=path.join(intermediate,entry.name);
+        assert.equal(hash(file),entry.sha256);
+        assert.equal(fs.statSync(file).size,entry.bytes);
+      }
+      assert.equal(build.exeSha256,build.binaries[0].sha256);
+      const one = path.join(owned.root,'one');
+      await runMonitorGeneration(one,single,{native});
+      const original = read(one);
+      assert.equal(original.complete,true);
+      assert.equal(original.sharedRuntime,null);
+      assert(fs.statSync(path.join(one,'global-on-current/initial/boot-runtime.mjs')).isFile());
+      await assert.rejects(runMonitorGeneration(one,single,{native}),/requires fresh output/);
+      assert.deepEqual(read(one),original);
+
+      const changed = path.join(owned.root,'changed');
+      let mutated = false;
+      const changing = {...native,invoke(file,request) {
+        if (!mutated) {
+          const target = path.join(changed,'monitor-generation-runtime/boot-runtime.mjs');
+          fs.appendFileSync(target,'\n// controlled drift\n');
+          mutated = true;
+        }
+        return native.invoke(file,request);
+      }};
+      await assert.rejects(runMonitorGeneration(changed,[],{native:changing}),/Compiled runtime changed/);
+      assert(mutated);
+      assert.equal(read(changed).actualRows,1);
+      assert.equal(read(changed).complete,false);
+
+      const late = path.join(owned.root,'late');
+      const trace = path.join(late,'global-on-current/file-trace.json');
+      const write = fs.writeFileSync;
+      fs.writeFileSync = (file,...args)=>{
+        if (typeof file==='string' && path.resolve(file)===trace) throw Error('controlled final trace failure');
+        return write(file,...args);
+      };
+      try {
+        await assert.rejects(runMonitorGeneration(late,single,{native}),/controlled final trace failure/);
+      } finally { fs.writeFileSync = write; }
+      const failed = read(late);
+      assert.equal(failed.actualRows,failed.selectedNames.length);
+      assert.equal(failed.complete,false);
+      assert(native.sourceIntake().every(row=>row.unchanged));
+    } finally {
+      const closing=native.close();
+      assert.equal(closing,native.close());
+      await closing;
+    }
+    assert(!fs.existsSync(intermediate));
+    const end = json(path.join(nativeDir,'native-request-count.json'));
+    assert(end.requests>0);
+    assert.equal(end.requests,end.replies);
+    assert.equal(end.binariesRemoved,true);
+    assert.equal(end.pending,0);
+    assert.equal(end.exitCode,0);
+    assert.equal(end.signalCode,null);
+    const changedDir=path.join(owned.root,'changed-binary');
+    const second=prepareLockedSettings(changedDir,{storageRoot:owned.root});
+    const folder=path.join(changedDir,fs.readdirSync(changedDir).find(n=>n.startsWith('scratch-')));
+    const object=path.join(folder,'file-settings.obj');
+    try {
+      fs.appendFileSync(object,'controlled drift');
+    } finally {
+      await assert.rejects(second.close(),/Disk helper binary changed/);
+    }
+    const failed=json(path.join(changedDir,'native-request-count.json'));
+    assert.equal(failed.exitCode,0);
+    assert.equal(failed.binariesRemoved,false);
+    assert.match(failed.cleanupError,/Disk helper binary changed/);
+    assert.deepEqual(fs.readdirSync(folder).sort(),['file-settings.exe','file-settings.obj']);
+  } finally { owned.remove(); }
+  assert(!fs.existsSync(owned.root));
+  console.log('Monitor disk controls: single scene, existing receipt, shared code drift, failed trace, native cleanup and changed binary refusal passed; scratch returned');
+  process.exitCode=0;
+} else {
 const outside = /must be inside/;
 const invalid = /Invalid fixture evidence directory/;
 const required = /An evidence directory is required/;
 const ordinary = /must use ordinary directories/;
+const simStorage = workspace + '/Testing/YMCC/Evidence/Build/Sim';
+const escape = /FIXTURE_STORAGE_OUTPUT_ESCAPE/;
 const cases = [
+  [[workspace + '/Temp/fixture'], escape],
+  [[simStorage], escape],
+  [[simStorage + '/Temp'], escape],
+  [[simStorage + '/Runs'], escape],
+  [[simStorage + '/Cache/fixture'], escape],
+  [[simStorage + '/Runs-other/fixture'], escape],
   [['--out-dir', workspace], outside],
   [[workspace + '-other/fixture'], outside],
   [['C:/YMCC-fixture-must-not-be-created'], outside],
@@ -32,8 +489,55 @@ function rejectsWithoutMkdir(args, error) {
   finally { fs.mkdirSync = mkdir; }
 }
 for (const [args, error] of cases) rejectsWithoutMkdir(args, error);
+const savedRun=process.env.YMCC_SIM_MANAGED_RUN;
+try {
+  process.env.YMCC_SIM_MANAGED_RUN=simStorage+'/Runs/.';
+  rejectsWithoutMkdir([simStorage+'/Runs/other/output'],/FIXTURE_STORAGE_INVALID_RUN/);
+  const missing=path.join(simStorage,'Runs','absent-'+process.pid);
+  assert(!fs.existsSync(missing));
+  process.env.YMCC_SIM_MANAGED_RUN=missing;
+  rejectsWithoutMkdir([path.join(missing,'out')],/FIXTURE_STORAGE_INVALID_RUN/);
+  assert.throws(()=>createBootFileScratch(),/FIXTURE_STORAGE_INVALID_RUN/);
+  assert(!fs.existsSync(missing));
+  const resolve=path.resolve;
+  if(savedRun===undefined)delete process.env.YMCC_SIM_MANAGED_RUN;
+  else process.env.YMCC_SIM_MANAGED_RUN=savedRun;
+  const sandbox=createBootFileScratch();
+  try {
+    const base=path.join(sandbox.root,'Sim');
+    let isolated;
+    try {
+      path.resolve=(...args)=>args.length===1&&args[0]===simStorage?base:resolve(...args);
+      isolated=await import('./boot_modes_fixture/harness.mjs?isolated-run-storage');
+    } finally {path.resolve=resolve;}
+    const run=path.join(base,'Runs','controlled');
+    fs.mkdirSync(run,{recursive:true});
+    process.env.YMCC_SIM_MANAGED_RUN=run;
+    for(const dir of ['Runs/controlled','Runs/controlled-other/out','Temp/example']){
+      assert.throws(()=>isolated.fixtureOutputDirectory(path.join(base,dir)),escape);
+    }
+    assert.equal(isolated.fixtureOutputDirectory(path.join(run,'out')),path.join(run,'out'));
+    fs.rmdirSync(run);
+    assert.throws(()=>isolated.outputDirectory([path.join(run,'out')]),/FIXTURE_STORAGE_INVALID_RUN/);
+    assert(!fs.existsSync(run));
+    delete process.env.YMCC_SIM_MANAGED_RUN;
+    const temp=path.join(base,'Temp');
+    assert.equal(isolated.fixtureScratchParent(),temp);
+    fs.rmdirSync(temp);
+    const restored=isolated.createBootFileScratch();
+    assert.equal(path.dirname(restored.root),temp);
+    restored.remove();
+    assert.deepEqual(fs.readdirSync(temp),[]);
+  } finally {sandbox.remove();}
+} finally {
+  if(savedRun===undefined)delete process.env.YMCC_SIM_MANAGED_RUN;
+  else process.env.YMCC_SIM_MANAGED_RUN=savedRun;
+}
 
-const scratch = fs.mkdtempSync(displayOwnerDirectory(workspace + '/.boot-output-test-'));
+const scratchOwner = createBootFileScratch();
+const scratch = scratchOwner.root;
+const expectedParent = path.resolve(process.env.YMCC_SIM_MANAGED_RUN || workspace + '/Testing/YMCC/Evidence/Build/Sim/Temp');
+assert.equal(path.dirname(scratch),expectedParent);
 const dir = path.join(scratch, 'output');
 const link = path.join(scratch, 'redirect');
 try {
@@ -47,10 +551,10 @@ try {
   // Only remove these exact entries under the directory created by mkdtemp.
   if (fs.lstatSync(link, {throwIfNoEntry:false})?.isSymbolicLink()) fs.unlinkSync(link);
   if (fs.existsSync(dir)) fs.rmdirSync(dir);
-  fs.rmdirSync(scratch);
+  scratchOwner.remove();
 }
 assert.equal(fs.existsSync(scratch), false);
-console.log(`${cases.length + 6} boot fixture output checks passed; scratch removed`);
+console.log(`${cases.length + 10} boot fixture output checks passed; scratch removed`);
 
 const owned = createBootFileScratch();
 const redirected = path.join(owned.root, 'redirect');
@@ -88,7 +592,7 @@ let browserRoot, refuseClose = true;
 const bootBrowser = await launchBootBrowser(() => ({async launch(options) {
   assert.equal(options.channel, 'msedge');
   browserRoot = options.downloadsPath;
-  assert.equal(path.dirname(browserRoot), path.resolve(workspace, 'Temp'));
+  assert.equal(path.dirname(browserRoot), expectedParent);
   assert.equal(options.tracesDir, browserRoot);
   assert.equal(os.tmpdir(), browserRoot);
   assert.deepEqual(tempState(), tempKeys.map(() => browserRoot));
@@ -141,6 +645,16 @@ const redirectOutput = path.join(generated.root,'index.html');
 try {
   assert.equal(writeBootFixtureFile(generated.root,'boot-runtime.mjs','first'),ordinaryOutput);
   writeBootFixtureFile(generated.root,'boot-runtime.mjs','second');
+  const open=fs.openSync, write=fs.writeFileSync;
+  const tooLarge=/FIXTURE_STORAGE_FILE_BYTES/;
+  try {
+    fs.openSync=fs.writeFileSync=()=>assert.fail('Oversized artifact reached disk');
+    assert.throws(()=>writeBootFixtureFile(generated.root,'boot-runtime.mjs',Buffer.alloc(16*1024*1024+1)),tooLarge);
+    const text='\u754c'.repeat(6*1024*1024);
+    assert.throws(()=>writeBootFixtureFile(generated.root,'boot-runtime.mjs',text),tooLarge);
+    assert.throws(()=>reserveBootFixtureReport(generated.root,'oversize.json','Oversize',{text},[]),tooLarge);
+  } finally { fs.openSync=open; fs.writeFileSync=write; }
+  assert.deepEqual(fs.readdirSync(generated.root),['boot-runtime.mjs']);
   assert.equal(fs.readFileSync(ordinaryOutput,'utf8'),'second');
   fs.writeFileSync(originalOutput,'keep');
   fs.linkSync(originalOutput,linkOutput);
@@ -160,7 +674,7 @@ try {
   generated.remove();
 }
 assert.equal(fs.existsSync(generated.root),false);
-console.log('13 generated output checks passed; scratch removed');
+console.log('17 generated output checks passed; scratch removed');
 
 const startupEvidence = createBootFileScratch();
 const stage = path.join(startupEvidence.root,'kernel-session');
@@ -231,8 +745,25 @@ try {
   const result = JSON.parse(fs.readFileSync(path.join(completed,receipt),'utf8'));
   assert.equal(result.pass,true);
   assert.deepEqual(result.counts,{passed:1,failed:0});
-  assert.deepEqual(fs.readdirSync(completed).sort(),[receipt,bundle]);
+  assert.deepEqual(fs.readdirSync(completed),[receipt]);
   rejectRuntimeReuse(completed);
+  const retained=path.join(runtimeEvidence.root,'retained');
+  const saved=invokeRuntime(retained,'--keep-bundles');
+  assert.equal(saved.status,0,saved.stderr);
+  assert.deepEqual(fs.readdirSync(retained).sort(),[receipt,bundle]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(retained,receipt),'utf8')),result);
+  const failed=path.join(runtimeEvidence.root,'failed');
+  const invalid=invokeRuntime(failed,'--case','unregistered storage control');
+  assert.equal(invalid.status,1);
+  assert.deepEqual(fs.readdirSync(failed).sort(),[receipt,bundle]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(failed,receipt),'utf8')).pass,false);
+  rejectRuntimeReuse(failed);
+  const mixed=path.join(runtimeEvidence.root,'mixed');
+  const other='queued disable then enable follows latest mode and does not overlap .earlystart writes';
+  const mixedRun=invokeRuntime(mixed,'--case',other);
+  assert.equal(mixedRun.status,0,mixedRun.stderr||mixedRun.stdout);
+  assert.deepEqual(fs.readdirSync(mixed),[receipt]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(mixed,receipt),'utf8')).counts,{passed:2,failed:0});
   const compact = path.join(runtimeEvidence.root,'compact');
   const compactRun = invokeRuntime(compact,'--runtime-receipt-only');
   assert.equal(compactRun.status,0,compactRun.stderr||compactRun.stdout);
@@ -247,7 +778,7 @@ try {
   assert.equal(fs.existsSync(rejected),false);
 } finally {runtimeEvidence.remove();}
 assert.equal(fs.existsSync(runtimeEvidence.root),false);
-console.log('6 runtime evidence scenarios passed; all scratch removed');
+console.log('9 runtime evidence scenarios passed; all scratch removed');
 
 
 const browserEvidence = createBootFileScratch();
@@ -492,3 +1023,4 @@ try{
 }
 assert.equal(fs.existsSync(mediaProbe.root),false);
 console.log('7 wallpaper probe scenarios passed; actual loopback HTTP, browser port doubled, no retained output');
+}

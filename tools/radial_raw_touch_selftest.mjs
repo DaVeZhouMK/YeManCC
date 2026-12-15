@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFileSync} from 'node:child_process';
+import {createFixtureCaseScratch,fixtureScratchParent} from './boot_modes_fixture/harness.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
 
 const workspace=path.resolve('G:/YeManCC-Work'),root=path.resolve(import.meta.dirname,'..');
-const scratch=path.join(workspace,'Temp');
 const out=process.argv[2]===undefined?null:path.resolve(process.argv[2]);
 if(process.argv.length>3)throw Error('Usage: node radial_raw_touch_selftest.mjs [fresh evidence directory]');
 function plain(target,directory){
@@ -20,27 +21,21 @@ function plain(target,directory){
 }
 function reportReady(){
  if(!out)return;
+ if(process.env.YMCC_SIM_MANAGED_RUN&&!out.toLowerCase().startsWith(fixtureScratchParent().toLowerCase()+path.sep))throw Error('FIXTURE_STORAGE_OUTPUT_ESCAPE');
  plain(path.dirname(out),true);
  if(fs.lstatSync(out,{throwIfNoEntry:false}))throw Error('Output directory must be new');
 }
-plain(root,true);plain(scratch,true);reportReady();
-const tool=path.join(scratch,'SleepSdk6'),bin=path.join(tool,'vc/bin/Hostx64/x64'),cl=path.join(bin,'cl.exe');
-const sdk=path.join(tool,'sdk'),version='10.0.26100.0';
-const includes=[path.join(tool,'vc/include'),...['ucrt','shared','um','winrt'].map(part=>path.join(sdk,'Include',version,part))];
-const libraries=[path.join(tool,'vc/lib/x64'),...['ucrt','um'].map(part=>path.join(sdk,'Lib',version,part,'x64'))];
-for(const dir of includes.concat(libraries))plain(dir,true);
-plain(cl,false);plain(path.join(bin,'link.exe'),false);
-const sourceFiles=['native/radial_raw_touch.h','tools/radial_raw_touch_selftest.cpp','tools/radial_raw_touch_selftest.mjs'];
+plain(root,true);reportReady();
+const sourceFiles=['native/radial_raw_touch.h','tools/radial_raw_touch_selftest.cpp','tools/radial_raw_touch_selftest.mjs',
+ 'tools/boot_modes_fixture/harness.mjs','tools/fixtures/monitor_workspace_msvc.mjs'];
 const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const sources=sourceFiles.map(file=>{const source=path.join(root,file);plain(source,false);return {file,sha256:sha(source)};});
 const result={pass:false,sources,physicalAcceptance:false,normalYmccStarted:false,systemRawInputRegistered:false,hardwareAccessed:false};
-const work=fs.mkdtempSync(path.join(scratch,'radial-raw-'));plain(work,true);
-const blocked=new Set(['cl','_cl_','link','_link_','libpath','temp','tmp','tmpdir','path','include','lib']);
-const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>!blocked.has(key.toLowerCase())));
-Object.assign(env,{TEMP:work,TMP:work,TMPDIR:work,PATH:[bin,path.join(process.env.SystemRoot||'C:/Windows','System32')].join(';'),INCLUDE:includes.join(';'),LIB:libraries.join(';')});
-const opts={cwd:work,env,encoding:'utf8',windowsHide:true,maxBuffer:2e6};
+const scratch=createFixtureCaseScratch(),work=scratch.root;
 let receipt;
 try{
+ const {vc:cl,env}=monitorWorkspaceMsvc(work);
+ const opts={cwd:work,env,encoding:'utf8',windowsHide:true,maxBuffer:2e6};
  const exe=path.join(work,'raw-touch-selftest.exe');
  execFileSync(cl,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O1','/DUNICODE','/D_UNICODE',
   path.join(root,'tools/radial_raw_touch_selftest.cpp'),`/Fo${path.join(work,'test.obj')}`,`/Fe${exe}`,'/link','user32.lib','hid.lib'],{...opts,timeout:45000});
@@ -54,9 +49,9 @@ finally{
  plain(work,true);let count=0,bytes=0;
  for(const name of fs.readdirSync(work)){
   if(!/^(?:test\.obj|raw-touch-selftest\.(?:exe|pdb|ilk))$/i.test(name))throw Error('Unexpected scratch file: '+name);
-  const file=path.join(work,name);plain(file,false);bytes+=fs.statSync(file).size;++count;fs.unlinkSync(file);
+  const file=path.join(work,name);plain(file,false);bytes+=fs.statSync(file).size;++count;
  }
- fs.rmdirSync(work);result.reclaimed={files:count,bytes,residual:fs.existsSync(work)};
+ scratch.remove();result.reclaimed={files:count,bytes,residual:fs.existsSync(work)};
 }
 if(out){
  reportReady();fs.mkdirSync(out);plain(out,true);

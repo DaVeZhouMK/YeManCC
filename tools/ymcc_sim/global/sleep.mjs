@@ -29,7 +29,11 @@ const legacyAdapter = (id, title, mode, port, timeoutMs = 120000) => adapter(id,
     referenceMeaning: 'Native sender lineage only; this HTTP Host mock does not execute native/main.cpp',
     scope: mode === 'sleeptypes' ? 'source-contract' : 'host-mock', timeoutMs,
     profiles: mode === 'sleeptypes' ? ['desktop', 'sleep', 'full'] : ['sleep', 'full'],
-    args: ['-Mode', mode, '-EvidenceDir', '{outDir}', '-Port', String(port)],
+    // The type-classifier adapter is explicitly offline. Keep field evidence
+    // out of its default contract; callers that need physical typing must use
+    // the sleep domain directly with an explicitly pinned S3 receipt.
+    args: ['-Mode', mode, '-EvidenceDir', '{outDir}', '-Port', String(port),
+      ...(mode === 'sleeptypes' ? ['-TypingScope', 'software'] : [])],
     resultFiles: ['sleep-host-result.json'], requiresExclusiveHost: mode !== 'sleeptypes',
     requiresPayloadRoot: mode !== 'sleeptypes', blockedExitCodes: [10],
   });

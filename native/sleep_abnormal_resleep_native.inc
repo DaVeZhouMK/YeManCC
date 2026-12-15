@@ -91,8 +91,8 @@ static void sgAbnormalSchedule() {
 }
 static bool sgAbnormalDispatchCurrent() {
     using namespace ymcc::abnormalsleep;
-    const auto phase=g_powerLifecycle.load(std::memory_order_acquire);
     const auto nowTick=GetTickCount64(),nowFileTime=sgNowFileTime();
+    const auto phase=g_powerLifecycle.load(std::memory_order_acquire);
     const bool same=g_sgAbnormalDispatchOrigin&&g_sgAbnormalDispatchOrigin==g_sgAbnormalEpisode.origin;
     const auto decision=same?g_sgAbnormalEpisode.dispatch(g_sgAbnormalDispatchStage,nowTick,nowFileTime):Decision{};
     const bool permitted=same&&!g_sgAbnormalPending.load(std::memory_order_acquire)&&

@@ -13,12 +13,16 @@ export interface DisplayFeedDeps<T> {
 export function createLatestDisplayFeed<T>(initial: T, deps: DisplayFeedDeps<T>) {
   const interval = Math.max(200, Math.min(1000, deps.intervalMs ?? MONITOR_DISPLAY_INTERVAL_MS));
   let latest = initial, latestKey = deps.key(initial), sentKey = latestKey;
-  let latestDown = deps.unavailable?.(initial) === true, sentDown = latestDown;
+  let latestDown = false, sentDown = false;
   let lastSent = -Infinity, timer: unknown = null, timerAt = 0, token = 0, dispatching = false, disposed = false;
   // One identity per registration: an old disposer/batch must never own a
   // later registration of the same callback. No wrapper call on publication.
   type Subscription = { readonly listener: (value: T) => void };
   const listeners = new Set<Subscription>();
+  // A late subscriber can see a pending frame that rolls back before broadcast.
+  let replayed: Set<Subscription> | undefined;
+  // A new listener may see recovery while everyone else is still offline.
+  let recovered: Set<Subscription> | undefined;
   // Reuse the ordered batch until membership changes. A dispatch keeps its
   // own batch if a callback invalidates this cache by adding/removing owners.
   let listenerBatch: readonly Subscription[] | null = null;
@@ -30,27 +34,44 @@ export function createLatestDisplayFeed<T>(initial: T, deps: DisplayFeedDeps<T>)
     timer = deps.setTimer(() => { if (disposed || own !== token) return; timer = null; timerAt = 0; flush(); }, Math.max(1, Math.ceil(at - deps.now())));
   }
   function pending() {
-    if (disposed || !listeners.size || latestKey === sentKey) return;
-    const now = deps.now(), urgent = latestDown && !sentDown;
+    if (disposed || !listeners.size || (latestKey === sentKey && !replayed?.size)) return;
+    const now = deps.now(), urgent = latestDown && (!sentDown || !!recovered?.size);
     if (Number.isFinite(now)) arm(now + (urgent ? 1 : Math.max(1, interval - (now - lastSent))));
   }
   function flush() {
-    if (disposed || !listeners.size || latestKey === sentKey) { if (timer !== null) cancel(); return; }
+    const correcting = latestKey === sentKey;
+    if (disposed || !listeners.size || (correcting && !replayed?.size)) { if (timer !== null) cancel(); return; }
     if (dispatching) { pending(); return; }
     const now = deps.now(), urgent = latestDown && !sentDown;
     if (!Number.isFinite(now)) return;
     const remaining = interval - (now - lastSent);
+    if (remaining > 0 && latestDown && sentDown && recovered?.size) {
+      const recipients = recovered, value = latest;
+      recovered = undefined;
+      if (correcting) for (const sub of recipients) replayed?.delete(sub);
+      cancel();
+      dispatching = true;
+      try {
+        for (const sub of recipients) if (listeners.has(sub)) notify(sub.listener, value);
+      } finally { dispatching = false; }
+      pending();
+      return;
+    }
     if (!urgent && remaining > 0) { arm(now + Math.ceil(remaining)); return; }
     cancel(); const value = latest;
+    const recipients = correcting ? replayed : undefined;
+    replayed = undefined;
+    recovered = undefined;
     sentKey = latestKey; sentDown = latestDown;
     // First outage clears immediately. Further unavailable frames share the
     // normal 1Hz budget; an outage cannot open another fresh-data budget.
-    if (!urgent) lastSent = now;
+    // A targeted offline correction isn't a new broadcast, even after a delayed timer.
+    if (!urgent && !(correcting && latestDown)) lastSent = now;
     dispatching = true;
     try {
       // A coherent publication for existing consumers. Newly added consumers
       // get their initial cache once, not a second live-Set iteration replay.
-      for (const subscription of (listenerBatch ??= Array.from(listeners))) {
+      for (const subscription of recipients ?? (listenerBatch ??= Array.from(listeners))) {
         if (disposed) break;
         if (listeners.has(subscription)) notify(subscription.listener, value);
       }
@@ -61,22 +82,39 @@ export function createLatestDisplayFeed<T>(initial: T, deps: DisplayFeedDeps<T>)
     push(value: T) {
       if (disposed) return;
       const key = deps.key(value); if (key === latestKey) return;
-      latest = value; latestKey = key; latestDown = deps.unavailable?.(value) === true;
+      latest = value; latestKey = key;
       if (!listeners.size) return;
-      if (latestKey === sentKey) { if (timer !== null) cancel(); return; }
+      latestDown = deps.unavailable?.(value) === true;
       flush();
     },
     subscribe(listener: (value: T) => void) {
       if (disposed) return () => {};
       const wasEmpty = !listeners.size, subscription = { listener }; listeners.add(subscription); listenerBatch = null;
-      if (wasEmpty) { sentKey = latestKey; sentDown = latestDown; lastSent = latestDown ? -Infinity : deps.now(); }
+      if (wasEmpty) {
+        // Data cached with no subscriber may have expired before this replay.
+        latestDown = deps.unavailable?.(latest) === true;
+        sentKey = latestKey;
+        sentDown = latestDown;
+        lastSent = latestDown ? -Infinity : deps.now();
+      } else if (latestKey !== sentKey) {
+        (replayed ??= new Set()).add(subscription);
+        if (sentDown && !latestDown) (recovered ??= new Set()).add(subscription);
+      }
       const wasDispatching = dispatching; dispatching = true;
       try { notify(listener, latest); } finally { dispatching = wasDispatching; }
       if (!dispatching) pending();
       let released = false;
-      return () => { if (released) return; released = true; listeners.delete(subscription); listenerBatch = null; if (!listeners.size && timer !== null) cancel(); };
+      return () => {
+        if (released) return;
+        released = true;
+        listeners.delete(subscription);
+        replayed?.delete(subscription);
+        recovered?.delete(subscription);
+        listenerBatch = null;
+        if (timer !== null && (!listeners.size || (latestKey === sentKey && !replayed?.size))) cancel();
+      };
     },
-    dispose() { disposed = true; cancel(); listeners.clear(); listenerBatch = null; },
+    dispose() { disposed = true; cancel(); listeners.clear(); replayed = recovered = undefined; listenerBatch = null; },
     pending: () => timer !== null,
     advance: () => flush(),
   };
@@ -85,7 +123,7 @@ export function monitorSnapshotDisplayKey(value: MonitorSnapshotView | null): st
   // Public callers may reuse a mutable view; never memoize its identity.
   if (value === null) return 'unavailable';
   const key = [value.session, value.generation, value.seq, value.source,
-    value.hwDown, value.top?.hwDown, value.top?.ts, value.top?.cpuUsage, value.top?.cpuUsageValid, value.top?.cpuUsageTs, value.top?.coreUsageTs, value.fps?.ts, value.topActive, value.fpsActive,
+    value.hwDown, value.top?.hwDown, value.top?.ts, value.top?.hwLifetimeMs, value.top?.cpuUsage, value.top?.cpuUsageValid, value.top?.cpuUsageTs, value.top?.coreUsageTs, value.fps?.ts, value.topActive, value.fpsActive,
     value.top?.batteryStatusTs, value.top?.batteryPowerTs, value.top?.batteryTimeTs,
     value.top?.batteryPowerValid, value.top?.batteryTimeValid, value.top?.batteryPowerEstimated, value.top?.batteryTimeEstimated,
     value.top?.fpsLimit, value.top?.fpsLimitValid, value.top?.fpsLimitTs, value.top?.fpsLimitSource,

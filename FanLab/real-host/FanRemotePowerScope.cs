@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using YeManCC.SharedSleepPower;
 
 namespace YeManFanHost;
@@ -153,6 +154,61 @@ internal sealed partial class FanRemotePowerScope : IDisposable
         }
     }
 
+    // Process totals for completed importer checks. No logging, IPC or
+    // owner operations under this lock. Overlapping wall times are not CPU.
+    private static readonly object currentStatsGate = new();
+    private static long currentChecks, currentUnconfirmed, currentWallTicks;
+    private static long verifyChecks, verifyUnconfirmed, verifyWallTicks;
+    [ThreadStatic] private static bool inVerification;
+
+    // Synchronous scopes on each side of the STA dispatch. Never flow this
+    // attribution to a timer, continuation or unrelated worker.
+    internal readonly struct VerificationTiming : IDisposable
+    {
+        private readonly bool previous;
+        internal VerificationTiming(bool active)
+        {
+            previous = inVerification;
+            inVerification = active;
+        }
+        public void Dispose() => inVerification = previous;
+    }
+
+    internal static (long Checks, long Unconfirmed, double WallMs,
+        long VerifyChecks, long VerifyUnconfirmed, double VerifyWallMs) CurrentTotals()
+    {
+        lock (currentStatsGate)
+            return (currentChecks, currentUnconfirmed, currentWallTicks * 1000d / Stopwatch.Frequency,
+                verifyChecks, verifyUnconfirmed, verifyWallTicks * 1000d / Stopwatch.Frequency);
+    }
+
+    private bool CheckImporterCurrent()
+    {
+        var start = Stopwatch.GetTimestamp();
+        var confirmed = false;
+        try
+        {
+            confirmed = owner.Scope.Current(owner.Purpose);
+            return confirmed;
+        }
+        finally
+        {
+            var elapsed = Stopwatch.GetTimestamp() - start;
+            lock (currentStatsGate)
+            {
+                currentChecks++;
+                if (!confirmed) currentUnconfirmed++;
+                currentWallTicks += elapsed;
+                if (inVerification)
+                {
+                    verifyChecks++;
+                    if (!confirmed) verifyUnconfirmed++;
+                    verifyWallTicks += elapsed;
+                }
+            }
+        }
+    }
+
     private bool CurrentLocked()
     {
         if (released || !owner.ValidBinding || owner.Cancelled || owner.ReturnedPrepared) return false;
@@ -162,7 +218,7 @@ internal sealed partial class FanRemotePowerScope : IDisposable
             // readable observation alone never authorizes a fan operation.
             if (SameBinding(owner.Binding, owner.Scope.Binding))
             {
-                if (owner.Scope.Current(owner.Purpose)) return true;
+                if (CheckImporterCurrent()) return true;
                 // The concrete FanWrite importer keeps its kernel handles
                 // live on an unknown transport result. This call fails; it
                 // cannot turn an unconfirmed reply into permanent revocation.

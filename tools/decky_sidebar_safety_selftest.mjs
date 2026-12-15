@@ -10,6 +10,13 @@ const option=name=>{
  return value;
 };
 const bridgeOption=option('--bridge-source'),selected=option('--case');
+const artifactRoot=process.env.YMCC_DECKY_ARTIFACT_ROOT;
+let receiptPath;
+if(artifactRoot!==undefined){
+ assert(artifactRoot.trim(),'Decky safety artifact root must not be blank');
+ receiptPath=path.resolve(artifactRoot,'SAFETY-NOTIFICATION.json');
+ assert(!fs.lstatSync(receiptPath,{throwIfNoEntry:false}),'Decky safety receipt already exists');
+}
 const bridgeSource=bridgeOption===null?path.join(root,'src/bridge/deckySidebar.ts'):path.resolve(bridgeOption);
 const ready={phase:'ready',known:true,hardwareWritesAllowed:true,generation:4,suspendSerial:7,observedNotificationSequence:9,publicationRevision:11,admissionRevision:1};
 const stamp={powerScope:[4,7,9],powerPublicationRevision:11};
@@ -95,6 +102,18 @@ isolatedPowerCase('manual repair wire pins explicit identity and exact Ready',as
  assert.equal(await repair(),acceptedRepair);assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(start).map(x=>x.slice(0,2)))),
   [['deckySidebar.repairConnection',{userInitiated:true,pid:123,birth:'456',revision:3,...stamp}],['power.lifecycle',{}]]);
 });
+isolatedPowerCase('manual repair never recaptures a newer Ready for a retired click',async start=>{
+ live={...ready,publicationRevision:12};
+ const result=await api.deckySidebar.repairConnection(123,'456',3,{wire:stamp,current:()=>false});
+ assert.equal(result.reason,'decky-repair-power-expired');assert.equal(calls.length,start);
+});
+isolatedPowerCase('manual repair sends the original click publication and confirms its receipt',async start=>{
+ onRequest=op=>op==='deckySidebar.repairConnection'?acceptedRepair:undefined;
+ const permit={wire:stamp,current:()=>live.publicationRevision===stamp.powerPublicationRevision};
+ assert.equal(await api.deckySidebar.repairConnection(123,'456',3,permit),acceptedRepair);
+ assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(start).map(row=>row.slice(0,2)))),
+  [['deckySidebar.repairConnection',{userInitiated:true,pid:123,birth:'456',revision:3,...stamp}],['power.lifecycle',{}]]);
+});
 isolatedPowerCase('manual repair while suspended is a local no-op',async start=>{
  live={...ready,phase:'suspended',hardwareWritesAllowed:false};const result=await repair();
  assert.equal(calls.length,start);assert.equal(result.requestDispatched,false);assert.equal(result.reason,'decky-repair-power-expired');
@@ -119,4 +138,12 @@ const chosen=selected===null?registered:registered.filter(row=>row.name===select
 assert(chosen.length>0,'Unknown or empty exact Decky safety selection');
 assert(new Set(registered.map(row=>row.name)).size===registered.length,'Duplicate Decky safety case');
 for(const {name,fn} of chosen){await fn();cases.push(name);}
-const out=path.resolve(process.env.YMCC_DECKY_ARTIFACT_ROOT||'work/decky-health');fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'SAFETY-NOTIFICATION.json'),JSON.stringify({passed:true,cases:cases.length,results:cases,nativeSettingsWrites:0,realSteam:false},null,2));console.log('Decky safety notification tests passed: '+cases.length);
+const report={passed:true,cases:cases.length,results:cases,nativeSettingsWrites:0,realSteam:false};
+const text=JSON.stringify(report,null,2);
+if(receiptPath){
+ fs.mkdirSync(path.dirname(receiptPath),{recursive:true});
+ fs.writeFileSync(receiptPath,text,{flag:'wx'});
+ console.log('Decky safety notification tests passed: '+cases.length);
+}else{
+ console.log(text);
+}

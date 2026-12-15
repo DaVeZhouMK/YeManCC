@@ -2,6 +2,7 @@
 #include "native_refresh_writer_runtime.h"
 #include "native_foreground_source_policy.h"
 #include "virtual_target_return_physical_path.h"
+#include "virtual_target_return_cold_execution.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -20,6 +21,9 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_inputReady{true},g_msiNativeForegroundPowerHold{false},g_exitRequested{false},g_inputCaptureStop{false},g_inputHostPowerAdmissionRevoked{false},g_msiNativeForegroundCyclePending{false},g_postHideCycleOwned{false};
 static std::uint64_t g_inputHostSwitchRecoveryStartDeadline=0,powerGeneration=1;
 static std::atomic<std::uint64_t> g_inputHostVirtualIntentRevision{1};
+static std::atomic<std::uint64_t> g_inputHostVirtualIntentWriters{0},g_sharedPowerSuspendSerial{0};
+static bool sgVirtualWriterAllowedNow(){throw std::logic_error("boot configuration not selected");}
+static bool inputHostTargetReturnColdHidden(std::vector<std::string>&){throw std::logic_error("boot visibility reader not selected");}
 static std::atomic<bool> g_externalPriorityVirtualSuspended{false},g_shortcutRecordingActive{false};
 static std::uint64_t requestId=1;
 static std::string configuredPersona="disabled";

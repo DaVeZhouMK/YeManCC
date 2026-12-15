@@ -15,7 +15,7 @@ async function scenario({game=false,entry=true}={}){
  const memory=fixture(initial,{generation:()=>s.generation,game:()=>s.game});await memory.store.loadGameCustomConfig();
  const schedule={version:2,configured:true,enabled:true,active:{ac:'performance',dc:'eco'},profiles:{ac:{},dc:{}}};for(const side of ['ac','dc'])for(const mode of ['eco','balanced','medium','performance','elite','extreme'])schedule.profiles[side][mode]={...base};
  const gyro=()=>({virtualPad:s.input.outputTarget.persona!=='disabled',padPersona:s.input.outputTarget.persona,enabled:s.input.outputTarget.gyroEnabled&&s.input.gyroMotion.enabled,preset:s.input.gyroMotion.preset,source:JSON.stringify(s.input)});
- const power=async()=>({generation:s.generation,phase:s.powerReady?'ready':'suspending',hardwareWritesAllowed:s.powerReady,inputReady:true});
+ const power=async()=>({generation:s.generation,phase:s.powerReady?'ready':'suspending',hardwareWritesAllowed:s.powerReady,inputReady:true,publicationRevision:s.powerPublication??1,suspendSerial:0,observedNotificationSequence:0});
  const acquire=()=>{if(s.busy)return null;s.busy=true;return()=>s.busy=false};
  const readGlobal=async()=>globalMirrorRead(schedule,s.input,s.policy);
  const actions=createRadialInputActions({read:async()=>{if(s.delay)await s.delay;const common={policy:s.policy,locked:s.locked,busy:s.busy};return s.game?{...common,scope:'game',game:clone(s.game),entry:(await memory.store.loadGameCustomConfig()).entries[gamePolicyKey(s.game)],schedule:clone(schedule),gyro:gyro(),label:'测试游戏'}:{...common,scope:'global',global:await readGlobal()};},
@@ -28,9 +28,32 @@ async function scenario({game=false,entry=true}={}){
 }
 try{
  await test('changed persona confirms settings after the existing clear, never device readiness',async()=>{const f=await scenario();const r=await f.choose('padPersona','elite');assert.equal(r.feedbackProof,'input-choice-saved');assert.equal(r.applied,false);assert.equal(f.s.clear,1);assert.equal((await f.choose('padPersona','elite')).feedbackProof,undefined);assert.equal(f.s.writes.length,2)});
+ await test('native Ready superseded after CAS blocks shortcut dispatch even before the renderer is notified',async()=>{
+  const f=await scenario();
+  f.context.inputPower={current:()=>true,wire:{powerPublicationRevision:1,powerScope:[1,0,0]}};
+  f.s.adjustCommit=()=>{f.s.powerPublication=2;};
+  const result=await f.choose('padPersona','elite');
+  assert.equal(result.saved,true);
+  assert.equal(result.pending,true);
+  assert.equal(result.applied,false);
+  assert.equal(result.feedbackProof,undefined);
+  assert.equal(f.s.writes.length,1);
+  assert.equal(f.s.clear,0);
+ });
  await test('unconfirmed shortcut clear keeps a saved persona silent without retry',async()=>{const f=await scenario();f.s.refuseClear=true;const r=await f.choose('padPersona','elite');assert.equal(r.saved,true);assert.equal(r.feedbackProof,undefined);assert.equal(f.s.clear,1)});
  await test('gyro switches and presets follow saved values and never suppress the original write',async()=>{const f=await scenario();f.s.input.gyroMotion.virtualPadLink=false;await f.choose('padPersona','elite');assert.equal((await f.choose('gyroEnabled','on')).feedbackProof,'input-gyro-on-saved');assert.equal((await f.choose('gyroPreset','racing')).feedbackProof,'input-choice-saved');assert.equal((await f.choose('gyroPreset','racing')).feedbackProof,undefined);assert.equal((await f.choose('gyroEnabled','off')).feedbackProof,'input-gyro-off-saved');assert.equal(f.s.writes.length,4)});
  for(const [label,replace] of [['new revision',s=>s.input.revision++],['same revision with replaced durable field',s=>s.input.foreignRoot.kept++],['target policy changed at settlement',s=>{s.policy={steamDeckSelfOutputBlocked:true,reason:'physical-steamdeck-self-output-blocked'}}]])await test('accepted commit can be retired by '+label,async()=>{const f=await scenario();f.s.afterCommit=()=>replace(f.s);const r=await f.choose('padPersona','steamdeck');assert.equal(r.saved,true);assert.equal(r.feedbackProof,undefined)});
+ await test('native publication changes during shortcut clear retire the radial confirmation',async()=>{
+  const f=await scenario();
+  f.context.inputPower={current:()=>true,wire:{powerPublicationRevision:1,powerScope:[1,0,0]}};
+  f.s.afterCommit=()=>{f.s.powerPublication=2;};
+  const result=await f.choose('padPersona','elite');
+  assert.equal(result.saved,true);
+  assert.equal(result.applied,false);
+  assert.equal(result.feedbackProof,undefined);
+  assert.equal(f.s.clear,1);
+  assert.equal(f.s.writes.length,1);
+ });
  await test('application bookkeeping in readback cannot mask matching durable settings',async()=>{const f=await scenario();f.s.afterCommit=()=>{f.s.input.applyStatus='active';f.s.input.appliedRevision=f.s.input.revision};assert.equal((await f.choose('padPersona','elite')).feedbackProof,'input-choice-saved')});
  await test('reply without coupled gyro fields cannot confirm the pad choice',async()=>{const f=await scenario();f.s.adjustCommit=()=>{f.s.input.gyroMotion.enabled=false};assert.equal((await f.choose('padPersona','elite')).feedbackProof,undefined)});
  await test('queued CAS conflict never clears the override or admits a cue',async()=>{const f=await scenario();f.s.casConflict=true;await assert.rejects(f.choose('padPersona','elite'),/SOURCE_CHANGED/);assert.equal(f.s.clear,0);assert.equal(f.s.writes.length,0)});

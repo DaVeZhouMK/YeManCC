@@ -4,6 +4,7 @@
 #include "monitor_freshness.h"
 #include <optional>
 #include <memory>
+#include <string_view>
 namespace ymcc::monitorframe {
 // Display-only grace. Hardware health/control proofs remain immediate. Both
 // carriers consume this state through the existing coherent unified snapshot.
@@ -11,6 +12,7 @@ class Output {
     std::uint64_t pid_=0,birth_=0,boundAt_=0,hardwareAt_=0;
     std::array<std::uint64_t,3> losslessOutput_{};
     std::uint64_t losslessRetiredPollAt_=0;
+    std::uint64_t unavailablePollAt_=0;
     json hardware_=json::object();
     // Reuse the hardware packet and its history nodes across publications.
     std::uint64_t hardwareRevision_=0,packetHardwareRevision_=0,packetLastNow_=0;
@@ -25,7 +27,7 @@ class Output {
     std::unique_ptr<std::string> packetTextScratch_;
     std::shared_ptr<PacketTextAdapter> packetTextAdapter_;
     std::unique_ptr<nlohmann::detail::serializer<json>> packetSerializer_;
-    bool packetHadHistory_=false;
+    bool packetHadHistory_=false,historySamplesCurrent_=false;
     History hardwareHistory_;
     void touchHardware() noexcept { if (++hardwareRevision_==0) hardwareRevision_=1; }
     // Refresh the same ordered base object instead of rebuilding every JSON
@@ -65,12 +67,22 @@ class Output {
     // not retain a curve or validity proof from the newer timeline; the next
     // accepted receipt establishes a fresh timeline without adding a reader.
     static constexpr std::uint64_t hardwareRollbackGraceMs = 1000;
-    void clearFrameProof() {
+    void clearLowProof() {
         hardwareLow_=-1;hardwareLowAt_=hardwareLowEnd_=hardwareLowPeriod_=0;
+        if (!hardware_.empty()) {
+            *hardware_.find("fps1")=-1;*hardware_.find("fps1ObservedAt")=0ULL;
+            *hardware_.find("fps1ValidUntil")=0ULL;*hardware_.find("fps1PollPeriodMs")=0ULL;
+        }
+    }
+    void clearCurve() {
         hardwareFrameLifetime_=missingGraceMs;hardwareFramePeriod_=0;hardwareHistory_.reset();
+        historySamplesCurrent_=false;
+    }
+    void clearFrameProof() {
+        clearLowProof();
+        clearCurve();
         if(!hardware_.empty()){
             *hardware_.find("fpsObservedAt")=0ULL;*hardware_.find("fpsValidUntil")=0ULL;*hardware_.find("fpsPollPeriodMs")=0ULL;
-            *hardware_.find("fps1")=-1;*hardware_.find("fps1ObservedAt")=0ULL;*hardware_.find("fps1ValidUntil")=0ULL;*hardware_.find("fps1PollPeriodMs")=0ULL;
         }
         touchHardware();
     }
@@ -102,57 +114,108 @@ class Output {
         }else hardware_.find("game")->get_ref<json::string_t&>()=game;
     }
 public:
+    // A rejected reading must not switch sources or invalidate a newer game frame.
+    bool acceptsHardwarePoll(std::uint64_t poll, std::uint64_t now) const {
+        if(!monitorProducerTimeRepresentable(poll))return false;
+        const auto observed=poll*1000ULL;
+        if(observed<=boundAt_ || observed>now || observed==unavailablePollAt_)return false;
+        return (observed>=hardwareAt_ && observed>unavailablePollAt_) || now-observed<=hardwareRollbackGraceMs;
+    }
+    // Control is published before bind(). Only compare clocks for the same game instance.
+    bool acceptsControlPoll(std::uint64_t pid,std::uint64_t birth,std::uint64_t poll,std::uint64_t now) const {
+        return pid!=pid_ || birth!=birth_ || (!hardwareAt_ && !unavailablePollAt_) || acceptsHardwarePoll(poll,now);
+    }
     // These metrics come from the same ordinary hardware receipt, independently
     // of Presented FPS, with their own producer observation and deadline.
-    void hardwareMetrics(std::uint64_t poll,double gpu,double power,const std::string& game,std::uint64_t now,std::uint64_t periodMs=0){
-        if(!pid_ || !birth_)return;
-        if(!poll){prepareHardware(game,now);invalidateHardwareMetrics();return;}
-        if(!monitorProducerTimeRepresentable(poll) || poll*1000ULL<=boundAt_ || poll*1000ULL>now)return;
+    bool hardwareMetrics(std::uint64_t poll,double gpu,double power,const std::string& game,std::uint64_t now,std::uint64_t periodMs=0){
+        if(!pid_ || !birth_)return false;
+        if(!poll){prepareHardware(game,now);invalidateHardwareMetrics();return false;}
+        if(!acceptsHardwarePoll(poll,now))return false;
         const auto observed=poll*1000ULL;
-        if(observed<hardware_.value("hardwareObservedAt",0ULL)){
-            if(now<observed || now-observed>hardwareRollbackGraceMs)return;
-            resetHardwareProofForRollback();
-        }
+        // A metrics-only poll also advances the producer clock. Resolve rollback
+        // once, before taking any FPS, Low or curve samples from this receipt.
+        if(observed<hardwareAt_)resetHardwareProofForRollback();
         prepareHardware(game,now);
         auto& gpuValue=*hardware_.find("gpu");
         if(std::isfinite(gpu)&&gpu>=0&&gpu<=100)gpuValue=static_cast<int>(std::round(gpu));else gpuValue=nullptr;
         auto& powerValue=*hardware_.find("packagePower");
         if(std::isfinite(power)&&power>=0&&power<2000)powerValue=std::round(power*10)/10;else powerValue=-1;
         // Repeated reads/corrections of one poll retain its original deadline.
-        if(observed!=hardware_.value("hardwareObservedAt",0ULL)){
+        if(observed!=hardwareAt_){
+            hardwareAt_=observed;
             *hardware_.find("hardwareObservedAt")=observed;
             *hardware_.find("hardwareValidUntil")=observed+monitorFreshnessThresholdMs(periodMs);
             *hardware_.find("hardwarePollPeriodMs")=boundedHardwarePeriodMs(periodMs);
         }
         touchHardware();
+        return true;
     }
     void invalidateHardwareMetrics(){
         if(hardware_.empty())return;
         *hardware_.find("gpu")=nullptr;*hardware_.find("packagePower")=-1;
         touchHardware();
-        // Keep the original proof for diagnostics and monotonic admission. A
-        // failed read withdraws the values immediately without touching FPS.
+    }
+    // A newer poll for another app is a missing game sample, not a correction.
+    // bind() already retires changed games. Never renew the previous deadline.
+    void frameTargetUnconfirmed(std::uint64_t poll=0, bool paired=true) {
+        const auto observed=hardware_.value("fpsObservedAt", std::uint64_t{0});
+        if (observed && poll*1000ULL<=observed) clearFrameProof();
+        else if (observed && !paired) {
+            // A single diverted sensor can bridge the average only.
+            clearLowProof();
+            clearCurve();
+            touchHardware();
+        }
+    }
+    void frameSourcesUnconfirmed(bool presented, bool displayed) {
+        if (!hardware_.value("fpsObservedAt", std::uint64_t{0})) return;
+        const std::string_view fpsSource = hardware_.find("fpsSource")->get_ref<const json::string_t&>();
+        if ((presented && fpsSource == "hwinfo-presented") || (displayed && fpsSource == "hwinfo-displayed")) {
+            clearFrameProof();
+            return;
+        }
+        // Frame time is always Presented, even when Displayed wins both FPS values.
+        if (presented) clearCurve();
+        const std::string_view lowSource = hardwareLowSource_;
+        if (hardwareLowAt_ && ((presented && lowSource == "hwinfo-presented-1percent-low") ||
+                              (displayed && lowSource == "hwinfo-displayed-1percent-low"))) {
+            clearLowProof();
+            touchHardware();
+        }
+    }
+    // A failed or stale producer read ends the FPS, LOW and curve proofs.
+    // Preserve the game binding and wait for a new producer observation.
+    void hardwareUnavailable() {
+        if (!hardwareAt_) return;
+        unavailablePollAt_ = hardwareAt_;
+        const auto retiredOutputPoll = losslessRetiredPollAt_;
+        resetHardwareProofForRollback();
+        losslessRetiredPollAt_ = retiredOutputPoll;
     }
     void reset(){
         hardwareLow_=-1;hardwareLowAt_=hardwareLowEnd_=hardwareLowPeriod_=0;
         hardwareLowSource_="hwinfo-presented-1percent-low";
         hardwareFrameLifetime_=missingGraceMs;hardwareFramePeriod_=0;
         pid_=birth_=boundAt_=hardwareAt_=0;hardware_=json::object();
-        losslessOutput_={};losslessRetiredPollAt_=0;
+        losslessOutput_={};losslessRetiredPollAt_=unavailablePollAt_=0;
         hardwareRevision_=packetHardwareRevision_=packetLastNow_=0;
         packetScratch_=json(nullptr);frameTimesNode_.reset();for(auto& node:frameMetaNodes_)node.reset();packetSerializer_.reset();packetTextAdapter_.reset();packetTextScratch_.reset();packetHadHistory_=false;
-        hardwareHistory_.reset();
+        hardwareHistory_.reset();historySamplesCurrent_=false;
     }
-    void setLosslessOutput(const std::array<std::uint64_t,3>& output){
+    bool setLosslessOutput(std::array<std::uint64_t,3> output,std::uint64_t poll,std::uint64_t now){
         // Do not carry a game's Low/curve into the compositor or vice versa.
         if(losslessOutput_!=output){
             if(losslessOutput_[0]&&!hardware_.empty())
                 losslessRetiredPollAt_=(std::max)(losslessRetiredPollAt_,std::uint64_t(hardware_.value("fpsObservedAt",0ULL)));
-            losslessOutput_=output;clearFrameProof();
+            // A new HWND cannot reuse the retired poll. Keep a valid direct game instead.
+            if(output[0] && (!acceptsHardwarePoll(poll,now) || poll*1000ULL==losslessRetiredPollAt_))output={};
+            if(losslessOutput_!=output){losslessOutput_=output;clearFrameProof();}
         }
+        return losslessOutput_[0]!=0;
     }
     void bind(std::uint64_t pid,std::uint64_t birth,std::uint64_t selectedAt=0){
-        if(pid!=pid_ || birth!=birth_ || !pid || !birth){
+        // The first transition to no game already retired every proof.
+        if(pid!=pid_ || birth!=birth_){
             reset();pid_=pid;birth_=birth;boundAt_=selectedAt;
             // A cached observation from the previous target cannot acquire a
             // new process identity. FILETIME also bounds PID-reuse admission.
@@ -161,29 +224,21 @@ public:
         }
     }
     void hardware(std::uint64_t poll,double fps,double fps1,double gpu,double power,const std::string& game,std::uint64_t now,double ms,std::uint64_t periodMs=0,bool displayed=false,bool displayedLow=false){
-        if(!pid_ || !birth_ || !poll || poll>UINT64_MAX/1000ULL || poll*1000ULL<=boundAt_ || !std::isfinite(fps) || fps<0 || fps>1000000)return;
-        // A missing Presented poll may retain its original display deadline;
-        // fallback never renews or immediately replaces that valid proof.
-        if(displayed && hardwareFpsFresh(now) && hardware_.value("fpsSource",std::string{})=="hwinfo-presented"){
-            hardwareMetrics(poll,gpu,power,game,now,periodMs);return;
-        }
-        const auto observed=poll*1000ULL;
-        if(observed<hardwareAt_){
-            if(now<observed || now-observed>hardwareRollbackGraceMs)return;
-            resetHardwareProofForRollback();
-        }
-        hardwareAt_=observed;
+        if(!poll || !std::isfinite(fps) || fps<0 || fps>1000000)return;
+        if(!hardwareMetrics(poll,gpu,power,game,now,periodMs))return;
+        const auto observed=hardwareAt_;
         // After the compositor proof breaks, its last poll is no longer
         // evidence for this output (even if the same HWND reappears). Ordinary
         // game FPS and independently observed HW metrics keep their own rules.
-        if(losslessOutput_[0]&&observed<=losslessRetiredPollAt_){
-            hardwareMetrics(poll,gpu,power,game,now,periodMs);return;
-        }
+        if(losslessOutput_[0]&&observed<=losslessRetiredPollAt_)return;
         // A transient zero/sub-one PresentMon value is unavailable for the HUD.
         // Keep the preceding genuine HW proof only to its original deadline.
         // Metrics retain their independent current receipt. No FPS/LOW/frame
         // proof is refreshed, so sustained loss still expires normally.
-        if(fps<1){hardwareMetrics(poll,gpu,power,game,now,periodMs);return;}
+        if(fps<1)return;
+        // Metrics may recover before a frame arrives. Only a new accepted
+        // frame can retire the previous FPS observation's outage fence.
+        unavailablePollAt_=0;
         const bool lowValid=std::isfinite(fps1)&&fps1>=0&&fps1<=1000000;
         // Producer timestamps have 1-second resolution; native checks hardware
         // once per second. These are transport/clock bounds, not fabricated
@@ -192,17 +247,17 @@ public:
         const auto lifetime=hardwareLifetimeMs(periodMs);
         // One observed LOW has one deadline. Invalid observations do not renew
         // it; newer genuine values replace it, including a genuine zero.
-        if(lowValid && poll*1000ULL>=hardwareLowAt_){
-            if(poll*1000ULL!=hardwareLowAt_ || hardwareLowAt_==0){hardwareLowAt_=poll*1000ULL;hardwareLowEnd_=hardwareLowAt_+lifetime;hardwareLowPeriod_=periodMs;}
+        if(lowValid && observed>=hardwareLowAt_){
+            if(observed!=hardwareLowAt_){hardwareLowAt_=observed;hardwareLowEnd_=observed+lifetime;hardwareLowPeriod_=periodMs;}
             hardwareLow_=std::round(fps1*10)/10;
             hardwareLowSource_=displayedLow?"hwinfo-displayed-1percent-low":"hwinfo-presented-1percent-low";
         }
-        hardwareMetrics(poll,gpu,power,game,now,periodMs);
-        if(hardware_.empty())prepareHardware(game,now);
         const auto update=[this](const char* key,auto value){*hardware_.find(key)=value;};
         update("ts",now);update("fps",std::round(fps*10)/10);update("fps1",hardwareLow_);
         // Source labels are retained strings; same-source polls need not rebuild them.
-        hardware_.find("fpsSource")->get_ref<json::string_t&>()=losslessOutput_[0]?"hwinfo-lossless-presented":displayed?"hwinfo-displayed":"hwinfo-presented";
+        hardware_.find("fpsSource")->get_ref<json::string_t&>()=losslessOutput_[0]
+            ? (displayed?"hwinfo-lossless-displayed":"hwinfo-lossless-presented")
+            : (displayed?"hwinfo-displayed":"hwinfo-presented");
         hardware_.find("fps1Source")->get_ref<json::string_t&>()=hardwareLowSource_;
         update("fps1ObservedAt",hardwareLowAt_);update("fps1ValidUntil",hardwareLowEnd_);
         update("fps1PollPeriodMs",hardwareLowPeriod_);
@@ -211,9 +266,12 @@ public:
             update("fpsObservedAt",observed);update("fpsValidUntil",observed+lifetime);
             update("fpsPollPeriodMs",periodMs);
         }
-        const bool newProof=hardwareHistory_.timestamp()!=poll*1000ULL;
-        if(hardwareHistory_.observe(pid_,birth_,poll,ms,lifetime)&&newProof){hardwareFrameLifetime_=lifetime;hardwareFramePeriod_=periodMs;}
-        touchHardware();
+        const bool newProof=hardwareHistory_.timestamp()!=observed;
+        const bool changedSample=newProof||hardwareHistory_.last()!=ms;
+        if(hardwareHistory_.observeAt(pid_,birth_,observed,ms,lifetime)){
+            if(newProof){hardwareFrameLifetime_=lifetime;hardwareFramePeriod_=periodMs;}
+            if(changedSample)historySamplesCurrent_=false;
+        }
     }
     const json& packetView(std::uint64_t now){
         clearPacketHistory();
@@ -245,9 +303,14 @@ public:
                 auto& value=object["frameTimes"];
                 if(!value.is_array())value=json::array();
                 samples=&value.get_ref<json::array_t&>();
+                historySamplesCurrent_=false;
             }
-            samples->clear();samples->reserve(history->size());
-            for(std::size_t i=0;i<history->size();++i)samples->push_back(history->at(i));
+            // The extracted node retains its array even when the packet base changes.
+            if(!historySamplesCurrent_){
+                samples->clear();samples->reserve(history->size());
+                for(std::size_t i=0;i<history->size();++i)samples->push_back(history->at(i));
+                historySamplesCurrent_=true;
+            }
             auto setMeta=[&](std::size_t index,const char* key,auto value){
                 auto it=object.find(key);
                 if(frameMetaNodes_[index]){auto inserted=object.insert(std::move(*frameMetaNodes_[index]));frameMetaNodes_[index].reset();it=inserted.position;}
@@ -265,17 +328,23 @@ public:
         return packetScratch_;
     }
     json packet(std::uint64_t now){return packetView(now);}
-    std::string& packetTextView(std::uint64_t now){
+    void writePacketText(std::uint64_t now,std::string& text){
         const json& value=packetView(now);
-        if(!packetTextScratch_){
-            packetTextScratch_=std::make_unique<std::string>();
-            packetTextAdapter_=std::make_shared<PacketTextAdapter>();packetTextAdapter_->target=packetTextScratch_.get();
+        text.clear();
+        if(value.is_null())return;
+        if(!packetSerializer_){
+            packetTextAdapter_=std::make_shared<PacketTextAdapter>();
             packetSerializer_=std::make_unique<nlohmann::detail::serializer<json>>(
                 nlohmann::detail::output_adapter_t<char>(packetTextAdapter_),' ',nlohmann::detail::error_handler_t::strict);
         }
-        auto& text=*packetTextScratch_;text.clear();
-        if(value.is_null())return text;
-        packetSerializer_->dump(value,false,false,0);return text;
+        packetTextAdapter_->target=&text;
+        struct ClearTarget { PacketTextAdapter& adapter; ~ClearTarget(){adapter.target=nullptr;} } clear{*packetTextAdapter_};
+        packetSerializer_->dump(value,false,false,0);
+    }
+    std::string& packetTextView(std::uint64_t now){
+        if(!packetTextScratch_)packetTextScratch_=std::make_unique<std::string>();
+        writePacketText(now,*packetTextScratch_);
+        return *packetTextScratch_;
     }
 };
 }

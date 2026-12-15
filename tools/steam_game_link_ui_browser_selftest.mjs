@@ -193,6 +193,35 @@ try {
     assert.equal(await page.evaluate(() => window.__fixture.linkReads), before + (outcome === 'retry' ? 3 : 2));
     cases.push(`a public confirmation held during a contact read: ${outcome}`);
   }
+  await page.evaluate(() => {
+    const f = window.__fixture;
+    f.holdNext = true;
+    f.releaseOld = null;
+    f.publish('ready', 11);
+  });
+  await page.waitForFunction(() => window.__fixture.releaseOld);
+  await page.evaluate(() => {
+    const f = window.__fixture;
+    // Native has crossed a sleep boundary. The renderer has received no event yet.
+    f.power = { ...f.power, phase: 'suspended', generation: 12, suspendSerial: 12,
+      observedNotificationSequence: 12, publicationRevision: 12, hardwareWritesAllowed: false };
+    f.releaseOld();
+  });
+  await page.waitForFunction(() => !document.querySelector('.steam-recovery-diagnostics')?.textContent.includes('正在读取 Steam 联系状态'));
+  assert.equal(await page.getByText('已联合确认', {exact:true}).count(), 0);
+  await page.evaluate(() => window.__fixture.publish('ready', 13));
+  await page.getByText('已联合确认', {exact:true}).waitFor();
+  cases.push('contact readback rejects an unbroadcast sleep boundary and recovers on successor Ready');
+  await page.evaluate(() => {
+    const f = window.__fixture;
+    f.link = { ...f.link, linked: false, transportConnected: true };
+    f.power = { ...f.power, generation: 14, suspendSerial: 14, observedNotificationSequence: 14,
+      publicationRevision: 14, hardwareWritesAllowed: false };
+    window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged', {detail:f.power}));
+  });
+  await page.getByText('已连通', {exact:true}).waitFor();
+  assert.equal(await page.getByText('已联合确认', {exact:true}).count(), 0);
+  cases.push('read-only contact accepts presentation Ready with hardware writes denied');
   assert.equal(await page.evaluate(() => window.__fixture.launches + window.__fixture.modeSwitches), 0);
   assert.ok(await page.evaluate(() => window.__fixture.linkReads >= 3));
   assert.equal(await page.evaluate(() => window.__fixture.recoveryWrites),0);

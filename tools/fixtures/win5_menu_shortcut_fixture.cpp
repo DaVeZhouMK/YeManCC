@@ -42,7 +42,7 @@ int main() {
     require(!sample(Reading::Down, 900) && !sample(Reading::Up, 1030), "sample gap invalidates press");
     require(!sample(Reading::Down, 1040) && !sample(Reading::Up, 1035), "clock reversal invalidates press");
 
-    for (int kind = 0; kind < 9; ++kind) {
+    for (int kind = 0; kind < 11; ++kind) {
         press.reset();
         require(!sample(Reading::Up, 100) && !sample(Reading::Down, 105), "prepare boundary case");
         auto changed = base;
@@ -56,6 +56,8 @@ int main() {
         case 6: ++changed.ruleEpoch; break;
         case 7: ++changed.foreground; break;
         case 8: changed.recording = false; break;
+        case 9: ++changed.source.suspendSerial; break;
+        case 10: ++changed.source.notificationSequence; break;
         }
         require(!press.observe(changed, Reading::Up, 110), "changed scope discards old down");
         require(!press.observe(changed, Reading::Down, 120) && press.observe(changed, Reading::Up, 140),

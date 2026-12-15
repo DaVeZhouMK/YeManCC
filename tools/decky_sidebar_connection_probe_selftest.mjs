@@ -1,9 +1,31 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {load} from './fixtures/decky_game_memory_store.mjs';
+import {root,load} from './fixtures/decky_game_memory_store.mjs';
 import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';
-import {root,validation} from './fixtures/decky_task_paths.mjs';
+import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
+
+const requestedOutput = process.env.YMCC_DECKY_ARTIFACT_ROOT;
+assert(requestedOutput === undefined || requestedOutput.trim(), 'Decky fixture output must not be blank');
+const validation = requestedOutput === undefined
+  ? null
+  : displayOwnerDirectory(path.join(displayOwnerDirectory(requestedOutput), 'validation'));
+
+function reportResult(filename, report, exclusive = false) {
+  if (!validation) {
+    console.log(JSON.stringify(report));
+    return;
+  }
+  fs.mkdirSync(validation, {recursive: true});
+  displayOwnerDirectory(validation);
+  const destination = path.join(validation, filename);
+  const existing = fs.lstatSync(destination, {throwIfNoEntry: false});
+  if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink !== 1 ||
+      path.relative(destination, fs.realpathSync.native(destination)))) {
+    throw Error('Decky connection receipt must be an ordinary file');
+  }
+  fs.writeFileSync(destination, JSON.stringify(report, null, 2), {flag: existing && !exclusive ? 'w' : 'wx'});
+}
 const context=load(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8'));
 const {ReadOnlyMirrorRelay}=load(fs.readFileSync(path.join(root,'src/bridge/deckyMirrorRelay.ts'),'utf8'),{'../../decky-plugin/src/steamRunningContext':context});
 const runId='a'.repeat(32),replies=[],tests=[];let reads=0,writes=0;
@@ -37,12 +59,12 @@ function checkRecoveryExhaustion(){
 if(process.argv.includes('--host-peer-rejection-only')){
  relay.dispose();
  await checkSelected(peerRejectionCase,checkHostPeerRejection);
- fs.writeFileSync(path.join(validation,'CONNECTION-HOST-PEER-REJECTION-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,scope:'Selected actual host request admission and diagnostic only',realHardware:false},null,2),{flag:'wx'});
+ reportResult('CONNECTION-HOST-PEER-REJECTION-SELFTEST.json', {passed:tests.length,tests,scope:'Selected actual host request admission and diagnostic only',realHardware:false}, true);
  console.log('Connection host peer rejection PASS '+tests.length);
 }else if(process.argv.includes('--exhaustion-only')){
  relay.dispose();
  await checkSelected(recoveryExhaustionCase,checkRecoveryExhaustion);
- fs.writeFileSync(path.join(validation,'CONNECTION-EXHAUSTION-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,scope:'Selected UI projection only; not the full connection probe',realHardware:false},null,2));
+ reportResult('CONNECTION-EXHAUSTION-SELFTEST.json', {passed:tests.length,tests,scope:'Selected UI projection only; not the full connection probe',realHardware:false});
  console.log('Connection exhaustion projection PASS '+tests.length);
 }else{
 const request=extra=>relay.request({connection:'1',runId,request:{command:'snapshot',runId,clientId:'probe-client',...extra}});
@@ -182,7 +204,7 @@ await check('proven elevated desktop refusal keeps its specific UI reason ahead 
   const summary=ui.deckyConnectionSummary(state);assert.equal(summary.label,'启动权限不满足');assert.match(summary.detail,/Windows 桌面也在以管理员权限运行/);assert.equal(summary.tone,'warning');assert.equal(ui.deckySidebarCanRepair(state),false);}
 });
 await check(recoveryExhaustionCase,checkRecoveryExhaustion);
-fs.writeFileSync(path.join(validation,'CONNECTION-PROBE-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,realHardware:false,productionRelay:true},null,2));console.log('Connection probe PASS '+tests.length);
+reportResult('CONNECTION-PROBE-SELFTEST.json', {passed:tests.length,tests,realHardware:false,productionRelay:true});console.log('Connection probe PASS '+tests.length);
 }
 
 async function checkHostPeerRejection(){

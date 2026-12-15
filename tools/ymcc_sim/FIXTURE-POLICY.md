@@ -2,6 +2,171 @@
 
 本规范来自 2026-10-23 用户要求，适用于现有夹具维护及后续 AI 协作。当前旧扩建与自动整轮重跑已暂停。产品修复、测试扩建、导出分别按用户明确任务执行。时间预算按 2026-11-19 用户重申的“耗时、覆盖及协作”执行；该条优先于本文及历史任务记录中要求逐次确认追加时间、仅能使用原余量的旧要求。
 
+## 本机运行目录与容量
+
+手柄快捷键创建向导 controller_creation_layout_browser_selftest.mjs 使用内存页面。设置 YMCC_UI_BROWSER_MODULE_DIR 指向工作区 Playwright 所在的 node_modules。默认成功后不保留文件；指定全新受管目录作为首个参数或设置 YMCC_UI_BROWSER_OUT 后，布局回放保留 24 张截图和报告，--output-step-focus 仅保留焦点报告。
+
+手柄输出动作回放 controller_output_actions_browser_selftest.mjs 使用内存设置和页面。YMCC_UI_BROWSER_MODULE_DIR 指向工作区 Playwright 所在的 node_modules。默认成功后不留文件；指定 YMCC_UI_BROWSER_OUT 为受管区域内全新目录时保存 8 张截图、来源清单、序列输入及验收报告，不再生成 editor.html 和 memory-settings.json。
+
+手柄编辑器预览回放 controller_preview_retention_browser_selftest.mjs 使用模拟设置和内存页面，默认成功后自动回收。设置 YMCC_UI_BROWSER_MODULE_DIR 指向工作区 Playwright 所在的 node_modules。需留证时通过首个参数或 YMCC_UI_BROWSER_OUT 指定受管区域内的全新目录，成功时只保留 ACCEPTANCE.json 和 source-manifest.json。
+
+手柄快捷卡片预览 controller_shortcuts_preview_browser_selftest.mjs 使用内存页面，成功后默认不留文件。设置 YMCC_UI_BROWSER_MODULE_DIR 指向工作区 Playwright 所在的 node_modules。需要保留六张截图和 ACCEPTANCE.json 时，指定受管区域内全新目录 YMCC_CARD_PREVIEW_OUT 或 YMCC_UI_BROWSER_OUT，前者优先。
+
+手柄快捷键保存和修复模型（controller_shortcut_save_model_selftest.mjs、controller_shortcut_repair_model_selftest.mjs）默认只输出终端摘要。需要 JSON 时将 Sim 下允许的全新输出目录作为首个参数，受管任务只写当前轮次内。修复模型的定义检查使用 --case definitions --native-catalog-report <已验证报告>。
+
+连续性能页面夹具 continuous_performance_browser_selftest.mjs 使用本机回环与模拟供电状态。设置 YMCC_UI_BROWSER_MODULE_DIR 指向工作区 Playwright 所在的 node_modules；默认成功后回收，显式设置 YMCC_UI_BROWSER_OUT 为全新受管子目录可保留截图和 verification.json。旧 Build/Tasks 目录不再写入。
+
+启动夹具在独立运行时可按需重建 Sim\Temp。若已指定 YMCC_SIM_MANAGED_RUN，轮次目录必须已由外层创建；目录被手动删除后，后续入口拒绝写入，不自动重建该轮次或改写其他位置。
+
+非用户唤醒原生回放出现 YMCC_NATIVE_WAKE_BUILD_COMPLETE 后若运行失败，默认先写 linked-artifacts.json 再回收对象文件，保留程序、原始日志和退出码。--retain-native-build 保留两份编译产物。native-build-artifacts.json 中的 buildCleanupError 表示回收异常，不代表业务通过。
+
+启动手柄压缩模式在场景执行中捕获异常且已有完成项时，将已完成场景的元数据和设置写入 startup-controller.incomplete.json.gz（status=INCOMPLETE，pass=false），原错误仍记入回放报告。该文件不能作为完整通过证据。强制终止进程可能来不及写入。
+
+启动手柄选择回放默认将 28 份设置写入 startup-controller.jsonl.gz。EXPLICIT-STARTUP-NATIVE-WIRES.json 中的 archive 是压缩包路径，line 是从 1 开始的行号。需要原有 file 字段和逐份 JSON 时使用 --keep-startup-wires；--ordinary-preferences-native-files 自动保留逐份文件。用 boot_modes_output_directory_selftest.mjs --startup-wire-storage 对照两种格式。
+
+共享浏览器入口在测试失败时也复核目录身份，独立运行时同时检查容量和磁盘余量。只移除本次自动创建且仍为空的输出目录。已写入证据的目录、显式指定的目录和浏览器关闭失败后保留的配置目录不自动删除；强制结束进程可能跳过清理。
+
+非用户唤醒联合回放整轮通过时，JOIN-RESULT.json 的 processes 中 stderrBytes=0 且 emptyStderrOmitted=true 表示对应空错误日志有意省略。非空错误流仍按原字节保存；失败或超时仍保留对应日志。不要从缺少日志文件单独推断成功。
+
+快照写入或改名失败时，只在目录与文件创建时间匹配、已写内容与本轮压缩数据前缀一致时回收临时文件。目标冲突时不覆盖原包。进程被强制终止可能跳过清理；残留的 .partial 不参与复用。
+
+日常快照统一从 Testing/YMCC 下的 `Run.ps1 -SnapshotSources @('native/main.cpp','native/sleep_kernel_cycle.h')` 进入，自动分配新轮次名称，不能和其他模式混用。下方主线脚本为同一个实现。
+
+源码快照以磁盘上实际的目录名和文件名生成 ZIP 和清单，统一斜杠，按路径排序并固定包内时间。同一组源码不会因调用者改变路径大小写、输入顺序或轮次名产生重复包。相同 ZIP 经 SHA-256 复核后返回原包位置和 reused=true，不保留重复目录。源码变化仍保存独立完整包。调用方须使用返回的 archive 路径，不要按新轮次名猜测位置。删除原包会影响所有引用者。新包写入 sources.zip.partial，校验后才改名为 sources.zip；中断残留的 partial 不算有效快照。
+
+仅需保存主线源码证据时，使用 [save-source-snapshot.ps1](optimization/save-source-snapshot.ps1) 直接生成 Sim\Runs\Snapshot-名称\sources.zip，不再逐项复制目录。PowerShell 7.4 示例：`& ./tools/ymcc_sim/optimization/save-source-snapshot.ps1 -RunName Snapshot-Example -RelativePath @('native/main.cpp','native/sleep_kernel_cycle.h')`。用全新轮次名；输入为当前主线 native、deps、capabilities 下的相对源码路径，最多 2,048 项、单项 16 MiB、合计 128 MiB、压缩包 16 MiB。包内 inputs.json 记录实际来源 SHA-256。借用旧清单路径时读取的仍是当前主线，不代表历史版本，也不是编译通过证明。需要展开编译或已有脚本引用的目录不自动替换。
+
+`usage.browserShaderCache` 只统计 Temp 下 boot-browser 临时目录中 Playwright 配置的 GrShaderCache、ShaderCache 两类目录及直接子文件 index、data_0 至 data_3。roots 为目录数，files 为普通文件数，entries 为两者合计，bytes 为这些文件的逻辑字节数。该统计已计入总量，扫描截断时不完整，不判断进程是否退出，也不授权删除。
+
+只读容量诊断的 `usage.webViewProfiles` 汇总 Runs、Temp 各任务目录内最外层 EBWebView 目录数、含根条目数和普通文件字节数，topOwners 按条目数列前五。统计已包含在总量内，不另加；truncated 时只代表已扫描部分。目录名仅用于定位，不证明可以删除。新建 WebView2 夹具应将独占的临时用户数据与结果分开；成功后由创建方确认浏览器进程退出和目录身份未变，再回收本轮临时数据。保留失败现场、显式留证和共享引用。
+
+用 `Run.ps1 -StorageStatus` 查看 `capacity.entryMargin`：剩余条目扣除下一轮预留（单轮上限加 3）后的数量。零表示刚好够，负数表示缺口，扫描截断时为空。能否开跑还要看 `canStartWriter`。按文件和目录总数排名的前五项见 `usage.mostEntriesRuns` 和 `usage.mostEntriesTemp`，条目多不代表可以删除。
+
+离线 HUD 性能夹具 `monitor_hud_cpu_benchmark.mjs` 要求 YMCC_MONITOR_CPU_OUT 指向 Sim\Runs 或 Sim\Temp 下的全新目录（父目录须存在，受管时限定当前轮次），YMCC_UI_BROWSER_MODULE_DIR 指向工作区 Playwright 所在的 node_modules。只写性能报告和截图，网页与模型从内存加载。原采样时长、轮数和性能门槛不变；构建预检不能作为性能验收。
+
+监控设置浏览器夹具 `monitor_hwinfo_settings_browser_selftest.mjs` 默认只输出回执。指定 YMCC_MONITOR_HW_UI_OUT 为受管区域内的全新目录时，默认只保存 custom-monitor.png 和 rtss-monitor.png；需要同时保留 fixture.html 时加 --keep-html。--receipt-only 不留截图，不与 --keep-html 合用。
+
+睡眠驻留和静态唤醒调度默认在链接后写 linked-artifacts.json 并立即回收 selftest.obj 或 static_schedule.obj。执行结束后按原判定决定是否回收程序，删除前复核文件身份和 SHA-256，程序被替换、丢失或对象文件重新出现时拒绝清理并报告失败。显式 --keep-build-files 保留程序及对象文件。静态调度 --prepare-only 不编译，也不生成链接记录。
+
+睡眠请求回退夹具 `sleep_request_fallback_selftest.py` 在本机使用共享写锁和容量检查。显式输出必须是 Sim\Runs 或 Sim\Temp 下的全新目录，受管时只能写当前轮次内。链接后先写 linked-artifacts.json 再回收 selftest.obj；成功及预期故障命中后核对身份和哈希再回收 selftest.exe。未预期的运行失败保留程序和日志。链接记录不代表运行通过。
+
+非用户唤醒夹具 `sleep_non_user_wake_selftest.py` 的显式输出限 Sim\Runs 或 Sim\Temp 子目录，受管时仅限当前轮次内。本机直调与睡眠驻留共用写锁和容量检查，广播分组和归档子进程继承同一锁句柄。仍按原规则独占全新或空目录，classic capability 只允许全新目录。联合回放生成的 joined.cpp 按 UTF-8 限制为 16 MiB，超限拒写；该文件参与编译复用验证，不按文件名批量清理。
+
+监控目标选择和生产时间回放在所有选中侧的断言、源码校验通过后，默认回收 target.exe 和 producer-time.exe。显式指定结果目录并设置 YMCC_MONITOR_KEEP_EXE=1 可保留程序。TARGET-BINDING.json 的 results[侧名].executable 或各侧 RESULT.json 的 executable 记录大小、SHA-256 和 retained。断言失败时保留程序及原始结果。
+
+睡眠驻留 Node 入口 `global/sleep-fixtures/residency-entry.mjs` 和本机直调 `tools/sleep_residency_evidence_selftest.py` 共用独立写锁，容量检查通过后才创建全新结果目录。Python 子进程核对继承的写锁句柄，临时环境指向本轮目录。退出时复核目录身份、容量和剩余空间，直调请以最终退出码为准。运行中峰值监控仍须使用 Run.ps1。
+
+本机通过 `preparePerformanceEvidence` 发布的 JSON 报告只允许放在 Sim\Temp 或 Sim\Runs 子目录，受管时限定当前轮次的子目录。每份报告包括末尾换行在内最多 16 MiB（UTF-8），超限时不创建目录或写文件。该限制不代替整轮容量守护。只输出到终端的模式无需创建报告目录。
+
+启动模式和独立性能偏好回放默认将 application、partial、lifecycle 三份观察日志直接写为 `*-observations.jsonl.gz`，不同时生成明文副本。每行是独立 gzip 成员，读取时需解压全部成员（如 Node 的 `gunzipSync`）。需要明文时运行 `continuous_performance_selftest.mjs <目录> --boot-preferences-only --plain-observations`。原 `--gzip-observations` 仍有效，两个格式参数不能同时指定。每份日志按压缩前 UTF-8 字节累计，超过 16 MiB 时拒绝写入该行并报错，已写记录保留。
+
+`-StorageStatus` 的 `usage.repeatedTempNames` 列出 Temp 下出现至少两次、累计字节数最大的五组文件名（不区分大小写）。仅在详细查询时汇总，不读取文件内容。同名不表示内容相同，统计结果不能作为批量删除依据。
+
+统一用 `G:\YeManCC-Work\Testing\YMCC\Run.ps1`，新运行文件唯一管理根为 `G:\YeManCC-Work\Testing\YMCC\Evidence\Build\Sim`。用 `-StorageStatus` 只读查看；阈值只在 [fixture-storage.ps1](optimization/fixture-storage.ps1) 调整。该政策优先于下文的旧默认路径示例。
+
+- 总预算 8 GiB、40,000 个条目；单轮 2 GiB、10,000 个条目，文件和目录都计数。启动须预留整轮及 G 盘 20 GiB 余量。一个写任务占用互斥锁；超额、目录异常或并发时停止，不转写其他位置。统计为文件逻辑长度，硬链接按名称计，不跟随目录链接。达到枚举上限后用量为下界。
+- 守护进程每约 1.5 秒及退出时复核本轮目录和剩余空间，外层启动及结束时检查总量。采样可能短时超出预算，并非文件系统硬配额。
+- 只读 `-StorageStatus` 的 capacity 按 MiB 显示总用量、预算和余额，按 GiB 显示盘上余量和保留量。能否预留完整一轮看 canReserveRun 和 blockedBy。usage.byArea 按 Runs、Cache、Temp 和其他条目分组；largestRuns 和 largestFiles 分别最多列出 5 个目录和 5 个文件，文件路径相对 Sim。truncated 为真时只代表已扫描部分，不估剩余 MiB。并行写入时总量变化不等于某一轮的新增量。
+- usage.byType 按末尾扩展名汇总 Objects、Programs、Symbols、Sources、Scripts、Reports、Logs、Media、Archives、Other 十类文件，各列 bytes、files、tempBytes、runBytes。总字节含 Cache 和其他位置，因此未必等于临时区和运行区之和。沿用同一次有界目录扫描，不读取内容；只在 -StorageStatus 提供，日常轮询不分类。类型和文件名均不证明归属、内容重复或可以删除。
+- `canReserveRun` 只判断容量，`canStartWriter` 还要求 `writerMutex`（受管互斥对象）和 `standaloneWriter`（独立监控留证锁）均为 absent。任一为 present 或 unknown 均应暂缓清理。该状态仅代表查询时刻，不保证没有其他独立脚本或后续写入。大文件榜不是删除名单，尤其不要仅凭 .obj、.exe 等后缀清理 Runs。
+- 监控传感器语义、跨机型、C-State、PD、RTSS 镜像和磁盘等价回放默认在本轮或 Sim\Temp 独占目录生成并回收中间件。独立显式输出只能使用 Sim\Runs 或 Sim\Temp 的子目录；受管调用还须在本轮内。每个入口最多输出 4 个文件，每份上限 1 MiB，日志超限标记后保留末尾，结果超限报错，不覆盖旧件。跨机型历史行通过 YMCC_MONITOR_MACHINE_ROWS 只读指定（最多 1 MiB、4096 行）；缺失不回写旧地址。
+- nativeToolchain.selected 是默认本地编译工具目录，仅检查关键路径，不证明编译或工具版本通过。优先 Environment\Toolchains\SleepSdk6，仅在该目录不存在时兼容 Temp\SleepSdk6。两者均为只读共享依赖，不在 Sim 配额内，不得作为普通临时文件清理。原路径仍被脚本和历史证据引用时，不自动迁移或复制。监控、手柄状态与径向触控的日常编译输出使用本轮目录或 Sim\Temp 下的独占子目录。
+- 本机固定 Node 22.14.0 / libuv 1.49.2 的受管索引锁随句柄关闭自动释放，已存在的锁仍拒绝覆盖。其他运行时沿用原有身份校验清理。索引发布前在本轮受管临时目录暂存；中断后不能确定归属的文件不按年龄自动删除。
+- 本机主线直接调用 ymcc_sim.ps1、global/cli.mjs 或 optimization/cli.mjs 时，无显式输出的普通默认写入也经 Run.ps1 管理。默认全局计划与清单只回摘要。独立调用明确指定的输出、已有隔离或发布环境、另有固定路径的深层工具、历史、共享依赖及 CPU 专项不在此配额内。
+- Runs 保存正式结果、失败和无法确认归还的现场；禁止整目录清空。显式 `-EvidenceDir` 只收 Runs 的全新直接子目录。日常 global inventory/plan 仅输出摘要，显式 -StdoutOnly 仍提供完整 JSON。普通优化计划仅在成功、无待核问题且已观察到子进程归零时回收；要留证须指定新目录。Cache 为按用例复用的索引，不代替原件。
+- 默认优化运行若全部命中经核验的成功原件、未启动用例、Job 自然退出且仅有预期的查询文件，回收本轮查询目录，终端返回原件路径和 SHA。引用的实际执行及通过数均为 0。显式留证、实际执行、失败或混合结果仍保存。只有属于本轮的受管随机目录名不参与环境指纹，其他配置、来源与证据校验仍生效。
+- Temp 是可再生临时区。手动清理前停止全部相关任务，确认不是目录链接，仅清理已确认属于临时任务的内容。下次受管写入会补建缺失目录，不会复原已删除的证据。不要删除 Workspace/NodeTools、历史 Evidence、State、主线、备份、交付物或工具链。保留内容占满时先核对归属和引用再处理，不自动按日期清空。
+- 本机共享睡眠夹具临时目录及 Win5 Guide 写入回放使用 Sim\Temp，受管时改用当前轮次。Guide 默认独占 ymcc-guide-writer-scratch，超时或中断保留，已有目录拒绝覆盖。Guide 和静态唤醒调度显式留证限 Sim\Runs 或 Sim\Temp 的子目录，受管时只准当前轮次内。静态调度实跑只读主线 json.hpp 并核验编译依赖，--prepare-only 仍生成可独立使用的副本。直接调用 Python 的路径检查不替代 Run.ps1 的容量守护。
+
+### 启动模式与浏览器输出
+
+启动模式运行时、浏览器、文件 UI、原生启动、输入启动兼容页和陀螺仪启动这六个入口的独立留证共用 withBootFixtureOutput。先校验参数和输出边界，再获取与监控夹具相同的独立写锁，检查受管任务占用和整轮容量，最后才创建结果目录。指定目录的父目录须已存在。执行前后检查该目录的条目和字节，退出时复核目录身份及盘上余量。兼容页的两份报告在同一次锁内写入；异步报错时保留现场，并恢复临时环境、释放写锁。
+
+独立检查不采样过程峰值；通过 Run.ps1 执行时沿用本轮的目录和预算守护，不再获取第二把锁。纯终端选项不要求结果目录。陀螺仪启动场景共用内存编译结果，各自重新加载独立实例，仅保留 report.json，同名文件拒绝覆盖。
+
+启动模式浏览器 boot_modes_browser_selftest.mjs 和文件 UI boot_modes_file_ui_selftest.mjs 的页面回放，设置 YMCC_UI_BROWSER_EXE 指向 G 工作区的无头浏览器；Playwright 不在主线时，设置 YMCC_UI_BROWSER_MODULE_DIR 指向工作区中的 node_modules。两者使用本机回环和独占临时配置，不连接远程浏览器。
+
+默认在内存构建并提供页面，报告 generated 按文件记录 HTML、JS、CSS 的字节数、SHA-256 和保留状态。显式加 --keep-bundles 才额外保存页面及启动种子脚本。原始断言、截图、文件操作轨迹和磁盘回放所需的独立模块不因省略页面而取消。GPU 调度等单独要求完整产物的入口不由此开关改变。工作区 Node 运行 tools/boot_modes_output_directory_selftest.mjs --boot-page-storage 可核对本地页面响应、媒体读取和两种输出的一致性。
+
+旧输入引用、旧全局来源、全局鼠标默认值、延迟重连、未来配置草稿、Ready 恢复和并发鼠标事件七条精确用例支持 --runtime-receipt-only。用 tools/boot_modes_output_directory_selftest.mjs --mouse-runtime-storage 比对默认、显式精简和保留脚本三种模式的回执，不改变原运行时父组选择。
+
+启动模式运行时、原生启动、浏览器和文件 UI、陀螺仪启动、输入启动页面以及触控板、USBIP、虚拟输出状态的显式输出，必须指向 Sim\Runs 或 Sim\Temp 下的独立子目录。受管运行只能写进当前轮次的子目录；禁止把分区根、Cache、旧工作区 Temp、主线或备份用作输出目录。原只读输入路径不受此变更影响。手动指定的结果仍由调用者保管，不能把 Temp 下的所有内容都当作本轮可删文件。
+
+共享 [harness.mjs](../boot_modes_fixture/harness.mjs) 中的回执占位和原子写入（包括脚本、JSON 和截图）每份最多 16 MiB，按实际字节数计算。超过上限在写入前报 FIXTURE_STORAGE_FILE_BYTES，保留已有内容，不截断结果、不拆分重试。此限制不覆盖独立工具直接写出的原生文件或逐行日志；整体配额和并发控制应通过 Run.ps1 使用。
+
+启动模式 boot_modes_selftest.mjs 的普通 --out-dir 配合已支持的精确 --case（包括旧性能计划继承）时默认内存加载，也可加 --collect-failures。显式 --runtime-receipt-only 仍严格检查用例和参数，不兼容 --keep-bundles 或历史源码输入。内存模式与普通磁盘模式同轮可复用编译，每个场景重新导入独立实例，复用前重核输入和磁盘产物哈希。显示平台与监控保存场景在内存加载，堆栈保留模块名、编译字节 SHA-256 和行列号。
+
+其他普通组合回放共用本轮根目录的一份 boot-runtime.mjs。全部选中断言通过后，仅回收本次独占创建、身份与内容均未变的脚本。运行失败不删除已生成的脚本，指定历史源码或 --keep-bundles 时保留根脚本。磁盘设置回放独立模块和原生启动输入仍按原接口留证。专项验证用工作区 Node 运行 tools/boot_modes_output_directory_selftest.mjs --boot-runtime-storage；不带参数检查输出路径、单文件上限及清理。
+
+手柄显示、输出动作、快捷编辑器响应式、快捷 UI 合并、OEM 预览、音乐布局、快捷应用七个旧浏览器入口通过 [browser_fixture_output.mjs](../fixtures/browser_fixture_output.mjs) 运行。默认使用本轮或 Sim\Temp 下的新独占目录，正常完成并关闭资源后回收。失败会在终端指出保留位置。需要保留截图或构建报告时用 YMCC_UI_BROWSER_OUT 指定全新子目录（父目录须存在），手柄显示也支持原有输出参数。旧带日期的默认目录不再写入，历史只读输入不迁移。单独调用也使用同一写锁和启动容量检查，成功退出前检查本轮容量，过程峰值仍需 Run.ps1 守护；脚本直接写入的文件不享有上述 16 MiB 单文件限制。用 tools/boot_modes_output_directory_selftest.mjs --browser-storage 只验路径和清理，不启动浏览器。
+
+### 原生设置文件助手
+
+独立设置基线 settings_baseline_native_selftest.mjs 和准备入口 settings_baseline_native_prepare.mjs 的 YMCC_BASELINE_EVIDENCE 只能指向 Sim\Runs 或 Sim\Temp 子目录，受管任务必须在本轮内。使用空目录，父目录须存在。执行入口有显式输出时统一检查写锁和容量，优先使用工作区离线 MSVC、SDK；准备入口单独使用只生成输入，不能代替执行。监控编辑器仅保留精简回执。
+
+settings-baseline-native.obj 在成功链接并核验两个产物后立即回收。linked-artifacts.json 记录当时的大小和 SHA-256，不表示用例通过。程序留到最后一次调用、断言和来源复核通过才删除；result.json 或对应专项回执的 executable.retained 表明程序是否留存。需要长期保留程序时，在完整显式留证入口单次设置 YMCC_BASELINE_KEEP_EXE=1，不支持精简编辑器回执。输出目录里原有失败不会清空。主线变动时报 NATIVE_BASELINE_INPUT_CHANGED，不放宽身份检查；可使用原有 --source-main 和 --source-main-sha256 对指定快照单独验证，不代表之后的版本。
+
+启动模式、HUD 编辑、摇杆校准和设置基线共用 [diskSettings.mjs](../boot_modes_fixture/diskSettings.mjs)。构建、临时目录、场景文件和模块目录限定在 Sim\Runs 或 Sim\Temp 的子目录，受管运行再限定到本轮。校准 --ephemeral 成功后回收独占目录。基线 --native-files 和 YMCC_BASELINE_REPORT 分别使用新目录和受控子目录中的新报告，不复用旧输出。
+
+本轮 file-settings.obj 和 file-settings.exe 在独占编译子目录内生成。native-build.json 的 binaries 记录名称、字节和 SHA-256；native-request-count.json 分列请求、回复、待办、退出码和 binariesRemoved。助手正常退出、请求全部回包且两份文件身份与内容均未变时，关闭助手才回收这两份中间件。异常退出、篡改或出现额外文件时拒绝清理。编译失败保留原日志；生成源码、编译命令、依赖和请求轨迹随留证目录保存。清理成功不等于具体业务场景或设备验证通过。专项检查使用工作区 Node 运行 tools/boot_modes_output_directory_selftest.mjs --monitor-generation-storage。
+
+### 日志快照回放
+
+已有 tools/fixtures/log_snapshot_power.cpp 的合成文件场景（ModeLog）使用工作区 Node 执行 tools/log_snapshot_power_selftest.mjs。沿用 33 项原检查，其中索引 6 项；仅创建合成日志，不接收用户日志。编译限时 90 秒，执行限时 15 秒，不新增默认父组或发布前置。
+
+需要交叉核对启动日志时使用 tools/log_snapshot_power_selftest.mjs --boot-evidence。四种原始模式各检查运行中、许可失效、同一启动已领取、激活完成。先在内存运行启动逻辑和设置页实际导出处理函数，捕获发给模拟 IPC 的 16 条请求（采集上限 20 秒），再由同轮同一 EXE 的 --boot-evidence-stdin 读取校验（单次上限 15 秒）。显式留证另存 cross-boot-evidence.json，不留生成的网页、媒体副本或整个请求。此选测不代替真实网页构建、日志归档或设备验收。
+
+默认只输出结果，回收本次独占的程序、对象和合成目录。需要留证时加 --out-dir 指向 Sim\Runs 或 Sim\Temp 下的空子目录，父目录须存在，受管调用限本轮内。成功保留 result.json 和 binding.json，过程报错时记录 failure.json，每份最多 1 MiB。绑定只记录所选源码、工具与产物摘要，不是完整依赖闭包。原先手动编译的 ModeLog 目录及其文件不自动删除。
+
+### 性能夹具留证
+
+启动模式的性能偏好回放在内存加载 boot-model，仍执行原仓库读写模拟和场景校验。完整组保留 performance-preferences.json 和 application、partial、lifecycle 三份原始观察记录。不要按历史 boot-model/boot-runtime.mjs 是否存在判断本轮是否执行。
+
+使用工作区 Node 运行 `tools/retired_power_pages_selftest.mjs --scope ccd` 可做不留存的离线回放。显式留证用 `--evidence-dir <绝对路径>`，限定在 Sim 下的新运行位置，不再写旧 _scratch。统一入口的 `performance.dormant-cpu-capability` 保留原 bridge 范围与 30 秒用例限制；使用工作区 MSVC 和 SDK，拒绝旧 vcvars/SDK 重定向。两组原生程序先在独占目录校验对象、可执行文件与运行日志，结束后回收对象与可执行文件。显式输出保留生成源码、日志和结果，build 记录字节数、SHA-256 与 retained 状态。实际设备、设置、驱动及安装均不在该验证范围。未证明完整依赖闭包时不允许自动缓存签过。
+
+### 监控与 HUD 留证
+
+monitor_presented_target_selftest.mjs 和 monitor_producer_time_bound_selftest.mjs 使用工作区离线编译器，链接后、运行场景前校验并回收本轮明确指定的对象文件。linked-artifacts.json 只表示链接时的产物信息，不代表业务通过。显式留证时，运行断言失败仍保留程序、编译命令及日志和已有原始结果，不删除历史目录。不要据此清理其他消费者仍需使用的对象（例如 joined.obj）。
+
+目标检查用 YMCC_PRESENTED_TARGET_OUT，生产时间检查用 YMCC_PRODUCER_TIME_OUT。日常当前版本选 YMCC_PRODUCER_TIME_SIDE=after；before 或默认 both 仍需旧版 before/native 与 before-generator 原件，可用 YMCC_PRODUCER_TIME_BASELINE 指定独立只读目录。无原件时不能用当前源码代替。未指定输出只在本轮独占目录运行，显式目录位于 Sim 管理区并要求对应输出未被占用。
+
+monitor_producer_time_consumer_selftest.mjs 用 YMCC_PRODUCER_TIME_INPUT 只读指定含 before/RESULT.json 和 after/RESULT.json 的目录，默认内存回放、仅向终端报告。要留证时设置 YMCC_PRODUCER_TIME_OUT；仅设置 OUT 时兼容从中读取两份结果。保留 TIME-CONSUMER-RESULT.json、输入与脚本哈希，不再写 consumer.mjs 或旧日期目录。
+
+HUD 主机 monitor_hud_host_optional_selftest.mjs 和路由 monitor_optional_steam_carrier_selftest.mjs 默认在内存执行，只向终端报告。分别用 YMCC_HUD_OPTIONAL_OUT 和 YMCC_MONITOR_ROUTING_OUT 指定 Sim\Runs 或 Sim\Temp 下的输出目录（父目录须存在）。每份 JSON 上限 1 MiB，保留原始结果和带 SHA-256 的脚本回执；显式留证再加 --keep-bundle 才保存脚本，单份最多 16 MiB。旧脚本或同名回执存在时拒绝覆盖。
+
+原 sensor.monitor-owned-close-consumer 选测保持 60 秒总预算及每个进程 30 秒上限。两套用例共用同一轮 tools.before.json，每个进程独立核验清单和工具文件。父级根据实际编译追踪核对脚本回执，不把内存执行当缓存，不复用先前结果。
+
+启动模式的监控回执文件测试在同一组多场景中仅生成一份 monitor-generation-runtime/boot-runtime.mjs。每次导入独立模块并复核源码与编译结果，主文件、备份、文件轨迹、观察者和断言仍按场景隔离。MONITOR-GENERATION.json 的 sharedRuntime 记录相对路径、字节数和 SHA-256；单场景与指定旧源码保留原有逐场景文件，不跨组复用。回执、模块或场景目标已存在时拒绝覆盖。专项控制使用工作区 Node 运行 tools/boot_modes_output_directory_selftest.mjs --monitor-generation-storage，显式选测才编译原生助手。
+
+查看临时区时，使用 -StorageStatus 的 usage.tempDirectoryCount 和 usage.largestTemp，后者最多列出五个最大的 Temp 直接子目录，包含嵌套文件用量，不跟随链接。不要将目录排名、锁释放或最后修改时间当成删除许可。
+
+使用 `withHwinfoFixtureOutput` 的脚本统一将显式输出限制在 Sim\Runs 或 Sim\Temp 的子目录。受管调用再限定到本轮内。独立显式输出先独占 `Sim\.monitor-writer.lock`，再核对受管互斥对象和同一份 PowerShell 容量政策；Run.ps1 取得互斥锁后也会检查该文件。竞争或状态不明时报错，不创建本轮结果目录。工作区固定 Node 22.14.0 / libuv 1.49.2 在最后一个句柄关闭时自动释放该锁；其他版本在正常退出路径校验身份后移除，异常退出可能留下锁。不要按时间或文件大小删除锁；先停相关任务并核实归属。
+
+独立显式留证须能预留完整一轮。开始前检查目标树的既有用量，回调完成或抛错时再检查目录身份、输出树大小、条目数和盘上余量。超额会报错并保留现场。独立调用不采样执行中的峰值；未指定输出的独占临时回放不占留证锁，不能代替 Run.ps1 的守护。历史输入仍可从工作区只读加载。
+
+- GPU 与电压端到端回放：`monitor_gpu_publication_selftest.mjs --replay` 或 `monitor_voltage_publication_selftest.mjs --replay` 使用工作区工具链，消费者只读取本轮生成的原生数据，结束回收中间文件。不要搭配显式输出或 live 选项。
+- 仅回放旧数据：`monitor_gpu_consumer_selftest.mjs` 用 `YMCC_MONITOR_GPU_INPUT`、`monitor_cpu_robustness_selftest.mjs` 用 `YMCC_MONITOR_CPU_ROBUST_INPUT` 指定只读 JSON 文件，最多 4 MiB。对应 `_OUT` 未设置时只输出到终端；设置后写入一份不超过 1 MiB 的新回执，拒绝输入变化和同名覆盖。只传 `_OUT` 时兼容该受控目录中的原生数据。
+- `monitor_sample_projection_deadline_selftest.mjs` 可用 `YMCC_SAMPLE_PROJECTION_BEFORE` 指定历史 TS 文件。设置 `YMCC_SAMPLE_PROJECTION_OUT` 时默认只写 projection 下的结果、来源与两侧脚本哈希；显式加 `--keep-bundles` 才保留两份生成脚本。每份上限 1 MiB。
+
+### HUD 布局与截图
+
+自动隐藏、核心图块、十字标记、数据链路、重点布局、百分比图形六个浏览器入口使用 `replayLayout` 和工作区浏览器。旧 Build/Tasks 路径不再作为输出。默认执行原页面动作与截图，结束回收浏览器配置和临时页面；终端返回通过的场景、截图数量和字节数。设置原入口对应的 `_OUT` 变量时，结果目录必须为空且位于 Sim\Runs 或 Sim\Temp 下；受管运行还要在本轮内。重点布局和百分比图形沿用 focus-browser 和 percent-browser 子目录。
+
+成功默认只写一份 JSON，附 HTML 与每次截图的 SHA-256 和字节数。需要原图和页面时同时指定输出和 `--keep-artifacts`，同名截图按顺序区分。HTML 和截图总量分别不超过 8 MiB，截图最多 32 张，JSON 不超过 1 MiB。显式留证遇到页面断言失败时尝试额外保留一张不超过 1 MiB 的 failure.png。旧回执不被覆盖，失败和未经验证的布局不能计为通过。
+
+### HUD 页面构建与回放
+
+在唯一主线使用工作区 Node，`YMCC_UI_BROWSER_EXE` 指向 G 工作区内的无头浏览器；Playwright 不在主线时用 `YMCC_UI_BROWSER_MODULE_DIR` 指向工作区内的依赖目录。结果目录用 Sim\Runs 下的新目录，受管调用限定本轮内。优先使用下面的构建入口，不另把完整 Vite 目录放在 Runs：
+
+- `node tools/monitor_hud_output_artifact_selftest.mjs --build <新结果目录>`：在本轮独占目录按主线配置构建，实际回放 HUD 页面。目录中的 `hud-page` 只保留回放请求的 HTML、JS、CSS（合计最多 128 个文件、8 MiB）；同级 `HUD-OUTPUT-ARTIFACT.json` 最多 1 MiB，含资源 SHA、页面检查、状态、构建文件数和字节数。临时构建和浏览器临时目录按归属回收，超限或失败不签通过。
+- `node tools/monitor_hud_output_artifact_selftest.mjs <已有构建目录或上述 hud-page> <另一新结果目录>`：只读复用输入，不复制、删除或覆盖原构建。模拟 WebView2 传输和时钟，仅验证此次页面业务路径。精简资源不是完整站点、发布包或真机验收。
+
+### HWiNFO 设置回放
+
+在唯一主线用工作区 Node 运行 `tools/monitor_hwinfo_settings_projection_selftest.mjs`。无参数仅运行当前 4 MiB 读取合同的 32 项检查。回读和中断测试按需在同一次调用中选用 `--fixture-policy-final-readback`、`--fixture-policy-write-preimage`、`--fixture-policy-write-boundaries`，共用一次编译；只测回执边界时用 `--fixture-policy-receipt-boundaries`，不要与已包含它的 write-boundaries 同选。只接模拟分支，不传 live 参数。无需手写批处理或将 settings.obj 放入 Runs。
+
+默认用本轮目录或 Sim\Temp 的独占子目录，结束回收编译文件及模拟设置。显式 `YMCC_HWINFO_PROJECTION_OUT` 只接受 Sim\Runs 或 Sim\Temp 下的子目录，受管调用限定本轮；成功写 RESULT.json，执行失败尝试写 FAILURE.json，单份上限 1 MiB，不覆盖原件。历史 `monitor_hwinfo_settings_buffer_selftest.mjs` 的 16 MiB 分配对照单独使用 `YMCC_HWINFO_BUFFER_BEFORE` 指定旧头文件，`YMCC_HWINFO_BUFFER_OUT` 留证另含 ALLOCATION-RESULT.json。原件缺失、正文不匹配或主线已换读取合同，均在建目录前拒绝，不能用现行 32 项替旧 274 项签过。
+
 ## 一个入口、一个用例身份
 
 - 项目入口为 `G:\YeManCC-Work\Testing\YMCC\Run.ps1`，正式夹具仍登记在 `tools/ymcc_sim/global`；成本入口复用原登记和原执行器。

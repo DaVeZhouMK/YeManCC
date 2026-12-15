@@ -1,5 +1,7 @@
 import { loadSettings, updateSettings, getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState } from './settingsRepository';
-import { bindScheduledTaskPower, captureTaskBatchPower, DESKTOP_MODE_BOOT_TASK, taskExists, toggleTask, withFirstTaskPower, type TaskPower } from './yeman';
+import { bindScheduledTaskPower, captureTaskBatchPower, DESKTOP_MODE_BOOT_TASK, taskExists, toggleTask, type TaskPower } from './yeman';
+
+import { withStartupTaskPower } from './startupTaskPower';
 
 export { DESKTOP_MODE_BOOT_TASK };
 export const DESKTOP_MODE_BOOT_CHANGED_EVENT = 'desktop-mode-startup:changed';
@@ -20,7 +22,7 @@ async function readConfirmedSettings(generation: number, power: TaskPower) {
         throw new Error('配置尚未确认，未修改桌面模式开机任务。');
     return settings;
 }
-async function commit(enabled: boolean, generation: number, power: TaskPower): Promise<void> {
+async function commit(enabled: boolean, generation: number, power: TaskPower, beforeWrite?: () => void): Promise<void> {
     const check = () => { assertSettingsGeneration(generation); power.check(); };
     check();
     const before = await taskExists(DESKTOP_MODE_BOOT_TASK, power);
@@ -30,10 +32,12 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
     let settingsMayHaveCommitted = false;
     try {
         if (changed) {
+            beforeWrite?.();
             confirmedTaskChange = await toggleTask(DESKTOP_MODE_BOOT_TASK, enabled, power) === enabled;
             if (!confirmedTaskChange) throw new Error('未确认桌面模式开机任务状态');
         }
         check();
+        beforeWrite?.();
         await updateSettings(settings => {
             check();
             settings.startupDesired = { ...settings.startupDesired, desktopModeOnBoot: enabled };
@@ -58,13 +62,12 @@ async function commit(enabled: boolean, generation: number, power: TaskPower): P
 /** First app startup only: prepare the next-logon task; never run its script now. */
 export function ensureDesktopModeStartupDefault(signal: AbortSignal): Promise<void> {
     const generation = getSettingsGeneration();
-    return withFirstTaskPower(signal, submitted => serialized(async () => {
-        const power = bindScheduledTaskPower(submitted);
+    return withStartupTaskPower(signal, (power, beforeWrite) => serialized(async () => {
         const settings = await readConfirmedSettings(generation, power);
         // An explicit ON or OFF is also the migration receipt. Page reads and
         // later renderer/app restarts never silently replace the user's choice.
         if (typeof settings.startupDesired.desktopModeOnBoot === 'boolean') return;
-        await commit(true, generation, power);
+        await commit(true, generation, power, beforeWrite);
     }));
 }
 export async function setDesktopModeStartup(enabled: boolean, submitted = captureTaskBatchPower(),

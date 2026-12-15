@@ -44,10 +44,16 @@ def run(context):
     if kernel.count(owner) != 1:
         raise RuntimeError('kernel entry owner not unique')
     entry = '\n'.join((owner,
-                       '[[maybe_unused]] '+function('sgKernelPowerWakePredatesLatestEntry', timeout)))
+                       function('sgButtonEntryConflicted', timeout),
+                       function('sgKnownIdleDisplayExit', kernel, noexcept=True),
+                       '[[maybe_unused]] '+function('sgKernelPowerWakePredatesLatestEntry', timeout),
+                       function('sgNonUserWakeAccountingDenied', kernel, noexcept=True)))
     parts = {'ENUMS': '\n'.join(enums), 'RESULT': block('struct SgSystemSleepRequestResult {')+';',
              'USER_VETO': function('sgUserWakeCancelsSleepIntent'), 'READER': reader, 'SENDER': sender,
-             'BUTTON_MODE': button_mode, 'KERNEL_ENTRY': entry}
+             'BUTTON_MODE': button_mode, 'KERNEL_ENTRY': entry,
+             'CONTINUED_WAKE': '\n'.join((timeout[timeout.index('struct SgContinuedWake {'):timeout.index('static ULONGLONG sgContinuedWakeOrigin(')],
+                                         function('sgContinuedWakeOrigin', timeout), function('sgContinuedWakeAge', timeout))),
+             'TIMEOUT_WINDOW_CURRENT': function('sgSleepTimeoutDispatchWindowCurrent', timeout)}
     cpp = template
     for name, value in parts.items():
         token = '@@'+name+'@@'
@@ -58,7 +64,7 @@ def run(context):
         raise RuntimeError('unknown sender fixture slot')
     (out / 'sender.cpp').write_text(cpp, encoding='utf-8')
     copied = []
-    for name in ['sleep_power_dispatch.h', 'sleep_power_state.h', 'sleep_power_observation.h', 'sleep_request_fallback.h', 'sleep_kernel_cycle.h']:
+    for name in ['sleep_power_dispatch.h', 'sleep_power_state.h', 'sleep_power_observation.h', 'sleep_request_fallback.h', 'sleep_kernel_cycle.h', 'sleep_timeout_policy.h']:
         original = args.source.parent / name
         content = original.read_bytes()
         (out / name).write_bytes(content)
@@ -112,7 +118,11 @@ def run(context):
         if [row['name'] for row in result['native']['cases']] != binding['expectedCases']:
             raise RuntimeError('actual sender selected cases differ')
         result['nativeExitCode'] = native.returncode
-        result['pass'] = native.returncode == 0
+        if native.returncode == 0:
+            from runpy import run_path
+            retire_build = run_path(str(Path(__file__).with_name('resume_sender_join.py')))['retire_joined_build']
+            retire_build(out, False, result, ('sender.exe', 'sender.obj'))
+            result['pass'] = True
     except Exception as error:
         result['error'] = str(error)
     result['elapsedMs'] = (time.perf_counter()-started)*1000

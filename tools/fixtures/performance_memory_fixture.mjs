@@ -52,17 +52,32 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     },
     onGameCustomWriteSettled:listener=>{writeSettledListeners.add(listener);return()=>writeSettledListeners.delete(listener);},
     writeTextFileAtomic:async(p,v,_timeout,options)=>{
+      const assertPublication=()=>{
+        if(options?.powerPublicationRevision!==undefined)
+          assert.equal(getSchedulePower()?.publicationRevision,options.powerPublicationRevision,'fixture-stale-power-publication');
+      };
       const ticket=options?.gameCustomWriteTicket;
       if(ticket!==undefined){
         await ports.beforeCustomWriteStart?.(p);
         assertScope(options?.powerScope);
+        assertPublication();
         if(ticket!==writeTicket||inspectWrite().state!=='reserved'||!sameScope(writeScope,options?.powerScope))throw Error('fixture-write-not-admitted');
         writeState='running';
       }
-      try{await ports.beforeCustomWriteCommit?.(p);effects.push('file-save');files.set(p,v);if(ticket!==undefined)writeState='committed';}
+      try{
+        await ports.beforeCustomWriteCommit?.(p);
+        assertScope(options?.powerScope);
+        if(options?.requireExactPowerPublication){
+          assert(options.powerScope&&options.powerPublicationRevision!==undefined,'fixture-exact-publication-required');
+          assertPublication();
+        }
+        // Model a replace already past Native's final scope check.
+        if(ports.beforeCustomWriteReplace)await ports.beforeCustomWriteReplace(p);
+        effects.push('file-save');files.set(p,v);if(ticket!==undefined)writeState='committed';
+      }
       catch(error){if(ticket!==undefined)writeState='failed';throw error;}
       finally{if(ticket!==undefined&&ports.deliverCustomWriteHint?.(ticket)!==false)publishWriteSettled(ticket);}
-      await ports.afterCustomWrite?.(p);
+      await ports.afterCustomWrite?.(p,files);
     },
     writeTextFile:async(p,v)=>{effects.push('file-save');files.set(p,v)},
   };
@@ -110,7 +125,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     setActiveScheme:async guid=>{activeScheme=guid;effects.push('set-active');hardwareWrites.push({kind:'active-scheme',guid})},detectCoreArchitecture:async signal=>{await ports.beforeArchitectureRead?.(signal);return {heterogeneous:true}},
     setCoreModeAc:async mode=>{effects.push('core-ac');hardwareWrites.push({kind:'core',side:'ac',mode})},setCoreModeDc:async mode=>{effects.push('core-dc');hardwareWrites.push({kind:'core',side:'dc',mode})},
     setCoreModeForPowerScope:async(side,mode,scope,revision)=>{ports.onScopedCoreWrite?.(scope,revision);return side==='ac'?yeman.setCoreModeAc(mode):yeman.setCoreModeDc(mode)},
-    setActiveSchemeForPowerScope:async(guid,scope,revision)=>{ports.onScopedActivation?.(scope,revision);return yeman.setActiveScheme(guid)},
+    setActiveSchemeForPowerScope:async(guid,scope,revision,refreshCurrentOnly)=>{ports.onScopedActivation?.(scope,revision,refreshCurrentOnly);return yeman.setActiveScheme(guid)},
     setTdp:async(s,w,opts)=>{await ports.beforeTdpWrite?.(s,w,opts);if(opts.isCurrent&&!opts.isCurrent())return false;effects.push('tdp-'+s);hardwareWrites.push({kind:'tdp',side:s,watts:w});await ports.afterTdpWrite?.(s,w);if(opts.isCurrent&&!opts.isCurrent())return false;opts.onAccepted?.(w);ports.onTdpAccepted?.(s,w);return true},
     applyManualPowerParams:async(p,admission)=>{await ports.beforeCpuWrite?.(clone(p));if(admission?.isCurrent?.()===false)return false;effects.push('cpu-'+p.sides[0]);hardwareWrites.push({kind:'cpu',params:clone(p)});await ports.afterCpuWrite?.(clone(p),clone(admission?.power));return admission?.isCurrent?.()!==false},setRtssLimit:async()=>effects.push('rtss'),readRtssLimit:async()=>120,rebuildYemanScheme:async()=>effects.push('rebuild')};
   // Optional actual frame owner; default fixture behavior remains unchanged.
@@ -124,16 +139,16 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
   const getSchedulePower=()=>sharedPower.getSharedPowerLifecycle()??(ports.lifecycle?null:defaultPower);
   const coreWrite=async call=>{corePolicyCalls.push(call);return (await ports.onCorePolicyCall?.(call))??true};
   const corePolicy=evaluatePerformanceModule(source('src/bridge/gameCorePolicy.ts'),{'./powerLifecycleState':sharedPower,'./ipc':{invoke:async(command,body,options)=>{
-    ports.onCorePolicyTransport?.(options);
+    ports.onCorePolicyTransport?.(options, body);
     if(command==='game.corePolicy.apply'){
-      const {mode,hyperThreadMode,powerScope,...target}=body;
+      const {mode,hyperThreadMode,powerScope,powerPublicationRevision,...target}=body;
       const ok=await coreWrite({kind:'apply',args:clone([target,mode,hyperThreadMode,powerScope])});return {ok,applied:ok};
     }
-    assert.equal(command,'game.corePolicy.clear');const {powerScope,...target}=body;
+    assert.equal(command,'game.corePolicy.clear');const {powerScope,powerPublicationRevision,...target}=body;
     return {ok:await coreWrite({kind:'clear',powerScope:clone(powerScope),...(Object.keys(target).length?{target:clone(target)}:{})})};
   }}});
   const newSchedule=()=>evaluatePerformanceModule(source('src/bridge/performanceSchedule.ts'),{
-    './tdpStaticDiagnostics':{observePerformanceReceipt:()=>{}},
+    './tdpStaticDiagnostics':{observePerformanceReceipt:ports.observePerformanceReceipt??(()=>{})},
     './bootModeGlobalPreferences':bootPreferences,'./controllerPersona':persona,'./performanceControls':models,'./powerSource':{powerSourceMode:sourceMode},
     // Static fixtures model an already-mounted app; explicit lifecycle ports
     // must obtain their authority through the actual subscription/readback.
@@ -142,7 +157,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     './gamePolicyTarget':targets,'./gamedetect':gameDetection,'./settingsSnapshot':snapshots,'./settingsRepository':repo,'./yeman':yeman,'./cpuProfiles':ports.actualCpuProfiles?evaluatePerformanceModule(source('src/bridge/cpuProfiles.ts'),{'./settingsRepository':repo}):{loadCpuProfiles:async()=>({profiles:{}})},
     './api':{powerLifecycle:{get:async(_timeout,signal)=>{const power=ports.lifecycle??defaultPower;await ports.beforeSchedulePowerRead?.(signal);return power}},fs:customFs},
     './frameRateLimits':frameRateService,
-    './autofloat':{reassertContinuousFloatTdp:async()=>{if(!floating)return null;if(!ownerLease||!await ownerLease())return false;return yeman.setTdp(ownerSide,ownerWatts,{isCurrent:()=>ownerLease?.isCurrent?.()!==false})},pauseContinuousFloatForTdpEdit:async()=>{if(!ownerLease)return null;const prior=ownerLease;return {current:()=>ownerLease===prior,accept:(_requested,accepted)=>{ownerWatts=accepted??0},release(){}}},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false,tdpControlObservedAt:ports.floatObservedAt??ports.now??Date.now()}),disableFloat:async()=>{effects.push('stop-float');floating=false;ownerLease=null},updateContinuousFloatCoreRules:()=>effects.push('update-core-rules'),holdContinuousFloatAfterCoreChange:()=>effects.push('hold-core'),enableContinuousFloat:async(_bank,side,_target,current)=>{effects.push('start-float');floating=true;ownerLease=current;ownerSide=side;ownerWatts=_bank.tdp},cancelPendingRtssSync(){},setFloatRtssLinked(){}}
+    './autofloat':{reassertContinuousFloatTdp:async()=>{if(!floating)return null;if(!ownerLease||!await ownerLease())return false;return yeman.setTdp(ownerSide,ownerWatts,{isCurrent:()=>ownerLease?.isCurrent?.()!==false})},pauseContinuousFloatForTdpEdit:async()=>{if(!ownerLease)return null;const prior=ownerLease;return {current:()=>ownerLease===prior,accept:(_requested,accepted)=>{ownerWatts=accepted??0},release(){}}},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false,tdpControlObservedAt:ports.floatObservedAt??ports.now??Date.now()}),disableFloat:async()=>{effects.push('stop-float');floating=false;ownerLease=null},updateContinuousFloatCoreRules:()=>effects.push('update-core-rules'),holdContinuousFloatAfterCoreChange:()=>effects.push('hold-core'),enableContinuousFloat:async(_bank,side,_target,current)=>{effects.push('start-float');floating=true;ownerLease=current;ownerSide=side;ownerWatts=_bank.tdp;ports.onFloatTarget?.(side,_target)},cancelPendingRtssSync(){},setFloatRtssLinked(){}}
   },{
     AbortController,
     ...(ports.profileReadNow?{Date:class extends Date{static now(){return ports.profileReadNow();}}}:{}),
@@ -171,7 +186,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     './api':{powerLifecycle:{get:async(_timeout,signal)=>{const power=ports.lifecycle??defaultPower;await ports.beforeRuntimePowerRead?.(signal);return power}}},
     '@/scheduler':{registerScheduledTask:(name,_ms,run)=>{tasks.set(name,run);return()=>tasks.delete(name)}},
     './quickActionLock':{isQuickActionBusy:()=>ports.isQuickActionBusy?.()??false},
-    './gameCorePolicy':{...corePolicy,detectGameCorePolicy:async signal=>{if(ports.beforeRuntimeCoreRead)await ports.beforeRuntimeCoreRead(signal);return {detected:true,heterogeneous:false,smtAvailable:ports.smtAvailable??false}}}
+    './gameCorePolicy':{...corePolicy,detectGameCorePolicy:async signal=>{if(ports.beforeRuntimeCoreRead)await ports.beforeRuntimeCoreRead(signal);return ports.runtimeCoreCapabilities?.()??{detected:true,heterogeneous:false,smtAvailable:ports.smtAvailable??false,smtLogical:ports.smtAvailable?16:8,smtPhysical:8}}}
   },{AbortController,Date:class extends Date{static now(){return ports.now??Date.now()}}});
   return {schedule,newSchedule,runtime,frameRateService,powerTerminals:yeman,settingsRepository:repo,effects,hardwareWrites,schemeAttempts,corePolicyCalls,sourceMode,powerListeners,tasks,publishWriteSettled,writeSettledListeners,get activeScheme(){return activeScheme},get settings(){return settings},get floating(){return floating},get game(){return game},get ownerLease(){return ownerLease},get ownerSide(){return ownerSide},
     observePower:(listener=()=>{},options)=>sharedPower.onSharedPowerLifecycle(listener,options),

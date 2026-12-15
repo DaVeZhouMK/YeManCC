@@ -121,6 +121,7 @@ export async function prepareColdSources({repo,out,selection='original-cold-envi
  const save=(name,v)=>fs.writeFileSync(path.join(out,name),JSON.stringify(v,null,2)+'\n',{flag:'wx'});
  function copy(file,relative){plain(file);const st=fs.lstatSync(file);assert(!st.isSymbolicLink(),'cold source reparse rejected');if(st.isDirectory()){for(const item of fs.readdirSync(file))copy(path.join(file,item),path.join(relative,item));return;}assert(st.isFile(),'regular cold source required');const dest=path.join(snapshot,relative),bytes=fs.readFileSync(file);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,bytes,{flag:'wx'});records.push({relative:relative.replaceAll('\\','/'),original:file,snapshot:dest,sha256:sha(bytes),bytes:bytes.length});}
  const copied=['native','capabilities','deps/json','deps/webview2/build/native/include','deps/webview2/build/native/x64/WebView2LoaderStatic.lib','tools/fixtures/input_coordinator_lifecycle','tools/fixtures/input_coordinator_cold_return','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/lib/hc_controller_motion_fixture.mjs','tools/virtual_controller_runtime_source.mjs','tools/virtual_controller_runtime_source.test.mjs','tools/input_coordinator_lifecycle_selftest.mjs','tools/input_coordinator_cold_return_selftest.mjs','tools/msi_late_hide_pending_regression.h','tools/msi_late_hide_publication_regression.h','tools/msi_late_hide_inflight_regression.h'];
+ copied.push('tools/gpd-idle-wake.mjs');
  for(const relative of copied)copy(path.join(repo,relative),relative);
  const expanded=readVirtualControllerSource(path.join(snapshot,'native/main.cpp')),source=expanded.source,key=p=>path.resolve(p).toLowerCase();
  const primary=expanded.inputs.map(i=>{const row=records.find(r=>key(r.snapshot)===key(i.file));assert(row&&row.sha256===i.sha256);return row;});save('EXPANSION.json',expanded.manifest);
@@ -135,6 +136,25 @@ export async function prepareColdSources({repo,out,selection='original-cold-envi
  const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
  const prepare=new AsyncFunction(...Object.keys(bindings),...parameters,slice+';return {inert,core,structCore,compilerHeaderBindings,substitutions,fragments};');
  const prepared=await prepare(...Object.values(bindings),source,null,out,exclusiveFs,path,sha,extract,replaceUniqueSourceText,snapshot);let inert=prepared.inert;const localLeaves=[];
+ const {extractGpdFirstOnBusAdmission}=await import(pathToFileURL(path.join(snapshot,'tools/gpd-idle-wake.mjs')).href);
+ const bus=extractGpdFirstOnBusAdmission(fs.readFileSync(path.join(snapshot,'native/main.cpp'),'utf8'));
+ assert.equal(extractGpdFirstOnBusAdmission(inert).fragment,bus.fragment,'cold BUS dispatch changed during preparation');
+ inert+='\nstatic void fixtureColdBusAdmission(){\n'+bus.fragment+'}\n';
+ prepared.fragments.push({symbol:'inputCaptureBusTick/admission-dispatch',source:'native/main.cpp',
+   sourceRange:{start:bus.start,end:bus.end},sha256:sha(bus.fragment),exact:true,scope:'Original BUS admission, not the OEM or sampling preamble'});
+ {
+  const symbol='inputHostTargetReturnCliInstalling',old=extract(inert,symbol).code;
+  let next=once(old,'g_gamepadDriverSetup.active()','coldSetupRunning');
+  next=once(next,'GetFileAttributesW(path.c_str())','((void)path,++coldCliPathChecks,coldCliPathError?INVALID_FILE_ATTRIBUTES:FILE_ATTRIBUTE_NORMAL)');
+  next=once(next,'GetLastError()','coldCliPathError');
+  inert=once(inert,old,next);localLeaves.push({symbol,beforeSha256:sha(old),afterSha256:sha(next),scope:'Installer active flag and CLI file attributes only; retain missing-path classification'});
+ }
+ {
+  const symbol='ymStartPipeSeamServe',old=extract(inert,symbol).code;
+  const reply='*responseOut = json{{"status", expectedStatus ? expectedStatus : ""}, {"detail", ""}};';
+  const next=once(old,reply,reply+'\n            if(cmd=="PREPARE_TARGET"&&!coldElitePrepareDetail.empty())(*responseOut)["targetPnpDetail"]=coldElitePrepareDetail;');
+  inert=once(inert,old,next);localLeaves.push({symbol,beforeSha256:sha(old),afterSha256:sha(next),scope:'Optional fake PREPARE_TARGET identity only; original Elite confirmation and slot readback unchanged'});
+ }
  const steam=extract(inert,'steamOriginalRecoveryEngineHandle').code,steamStub=steam.slice(0,steam.indexOf('{')+1)+'\n throw std::logic_error("Steam recovery outside cold-only scope");\n}';inert=once(inert,steam,steamStub);localLeaves.push({symbol:'steamOriginalRecoveryEngineHandle',beforeSha256:sha(steam),afterSha256:sha(steamStub),scope:'Existing unsupported Steam endpoint remains throw-only outside cold scope'});
  if(selection==='win5-ps-cold-reopen'||selection==='win5-ps-cold-reopen-absent-first'){
   const symbol='ymStartSeamTrace',old=extract(inert,symbol).code;
@@ -150,6 +170,11 @@ export async function prepareColdSources({repo,out,selection='original-cold-envi
   inert=once(inert,hide,hidden);localLeaves.push({symbol:hideSymbol,beforeSha256:sha(hide),afterSha256:sha(hidden),scope:'Reuse the offline GPD successor hide journal with unavailable optional refresh inventory'});
  }
  for(const [symbol,body]of [['inputHostTargetReturnMachineBinding','return coldBinding();'],['hidHideCliWriterRecordPath','return coldWriterPath();'],['hidHideCliWriterMachineBinding','return coldBinding();'],['inputHostTargetReturnColdAbsence','return coldAbsence(knownIds);'],['inputHostTargetReturnColdHidden','return coldHidden(hidden);'],['inputHostTargetReturnProbePhysicalWriter','return coldProbe(owner);'],['inputHostTargetReturnVerifyPhysicalPath','return coldProof(root,target);'],['hidHideRun','return coldCli(arguments,output,exitCodeOut);']]){const old=extract(inert,symbol).code,next=old.slice(0,old.indexOf('{')+1)+'\n'+body+'\n}';inert=once(inert,old,next);localLeaves.push({symbol,beforeSha256:sha(old),afterSha256:sha(next),scope:'Existing cold OS/helper input endpoint only'});}
+ const bootSymbol='bootModeStartupIdentity',bootIdentity=extract(inert,bootSymbol).code;
+ const bootBody=bootIdentity.indexOf('{')+1;
+ const bootOverride=bootIdentity.slice(0,bootBody)+'\n if(!coldRepairBootIdentity.empty())return coldRepairBootIdentity;\n'+bootIdentity.slice(bootBody);
+ inert=once(inert,bootIdentity,bootOverride);
+ localLeaves.push({symbol:bootSymbol,beforeSha256:sha(bootIdentity),afterSha256:sha(bootOverride),scope:'Private same-boot identity for fenced startup cases'});
  const ownerFile=path.join(snapshot,'native/msi_native_foreground_isolation_runtime.h'),ownerBefore=fs.readFileSync(ownerFile,'utf8');let owner=ownerBefore;const observations=[];
  // Preserve the actual product owner and its contention return values.
  for(const [name,tag,anchor]of [['msiNativeForegroundHandleWork','work','if(msiPostHideMaintainOwner("post-hide-maintenance"))return;'],['msiNativeForegroundMaintenance','maintenance','if(msiPostHideMaintainOwner("post-hide-period-ended"))return;']]){const old=extract(owner,name).code,next=once(old,anchor,anchor+'\n coldRepairObserveGeneric("'+tag+'");');owner=once(owner,old,next);observations.push({symbol:name,beforeSha256:sha(old),afterSha256:sha(next),scope:'Controlled generic-entry observation only'});}
@@ -161,7 +186,7 @@ export async function prepareColdSources({repo,out,selection='original-cold-envi
  if(selection==='foreground-matrix'){
   const ui=fs.readFileSync(path.join(snapshot,'native/background_controller_ui_runtime.h'),'utf8'),fse=extract(ui,'fseActive').code;
   const modeled=once(once(fse,'const auto now=GetTickCount64();','const auto now=fixtureMatrixClock;'),
-    'ymcc::bootmode::readPlatform()','ymcc::bootmode::platformObservation(true,true,true,fixtureMatrixFse)');
+    'ymcc::bootmode::readInputActive()','std::optional<bool>{fixtureMatrixFse}');
   const adapter=path.join(snapshot,'native/background_controller_ui_runtime.fixture.h');
   fs.writeFileSync(adapter,once(ui,fse,modeled),{flag:'wx'});
   inert=once(inert,'#include "background_controller_ui_runtime.h"','#include "background_controller_ui_runtime.fixture.h"');

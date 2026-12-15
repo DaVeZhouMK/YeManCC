@@ -48,14 +48,14 @@ class Overlay {
  Config config;ComPtr<ICoreWebView2Environment> environment;std::shared_ptr<State> current;int nextId=1;
  bool owns(const std::shared_ptr<State>& s)const{return current==s&&!s->closed;}
  bool permitted()const{return !config.powerCurrent||config.powerCurrent();}
- void send(const std::shared_ptr<State>& s,const std::string& event,const Json& data){
+ bool send(const std::shared_ptr<State>& s,const std::string& event,const Json& data,const std::function<bool()>& admit={}){
   // Closing is cleanup, not a grant to deliver input or results. Check the
   // original overlay permit again after serialization and UTF-16 conversion.
   const bool closing=event=="radial.closing";
-  const auto canPost=[&]{return owns(s)&&s->view&&(closing?s->closing:!s->closing&&permitted());};
-  if(!canPost())return;
+  const auto canPost=[&]{return owns(s)&&s->view&&(closing?s->closing:!s->closing&&permitted())&&(!admit||admit());};
+  if(!canPost())return false;
   const auto message=wide(Json{{"event",event},{"data",data}}.dump());
-  if(canPost())s->view->PostWebMessageAsJson(message.c_str());
+  return canPost()&&SUCCEEDED(s->view->PostWebMessageAsJson(message.c_str()));
  }
  void feedbackOpen(const std::shared_ptr<State>& s){
   if(!s->feedbackOpened&&s->ready&&s->feedbackPresented&&s->feedbackRegions&&!s->closing&&permitted()&&
@@ -227,7 +227,18 @@ public:
   }).Get());
   if(FAILED(hr)){close(s->id,nonce,"create-failed");throw std::runtime_error("Wheel renderer creation failed");}return {{"id",s->id},{"nonce",s->nonce},{"rect",{{"left",left},{"top",top},{"width",width},{"height",height}}}};
  }
- bool update(int id,const std::string& nonce,const Json& payload){auto s=current;if(!s||s->id!=id||s->nonce!=nonce||!permitted())return false;const auto origin=s->payload.value("transitionOrigin",Json::object()),transition=s->payload.value("transition",Json::object());if(s->closing)return false;s->payload=payload;s->payload["transitionOrigin"]=origin;s->payload["transition"]=transition;if(s->ready)send(s,"radial.frame",s->payload);return true;}
+ bool update(int id,const std::string& nonce,const Json& payload,const std::function<bool()>& admit={},bool* waitingRenderer=nullptr){
+  auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing||!permitted())return false;
+  auto next=payload;next["transitionOrigin"]=s->payload.value("transitionOrigin",Json::object());next["transition"]=s->payload.value("transition",Json::object());
+  if(admit){
+   if(!admit())return false;
+   if(!s->ready){if(waitingRenderer)*waitingRenderer=true;return false;}
+   // An exact preflight frame must not be queued for a later radial.ready.
+   if(!send(s,"radial.frame",next,admit))return false;
+   s->payload=std::move(next);return true;
+  }
+  s->payload=std::move(next);if(s->ready)send(s,"radial.frame",s->payload);return true;
+ }
  bool renew(int id,const std::string& nonce){auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing||!permitted())return false;s->deadline=GetTickCount64()+7000;return true;}
  bool result(int id,const std::string& nonce,const Json& result){
   auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing||!permitted())return false;

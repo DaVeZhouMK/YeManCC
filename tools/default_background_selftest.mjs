@@ -80,6 +80,7 @@ if(!nativeOnly){
   assert(apply.includes(String.raw`state.file?.split(/[\\/]/).pop()`));
   assert(apply.includes('未选择背景文件'));
   assert(change.includes('await backgroundInstall(picked, expected, permit.wire)'));
+  assert.match(change, /await dialog\.openFile\(\[[\s\S]*?\], undefined, permit\.wire\)/);
   assert(change.includes('await backgroundClear(expected, permit.wire)'));
   assert(change.includes('notifyBackgroundChanged(state);'));
   assert(bridge.includes("invoke<BackgroundState>('background.get')"));
@@ -221,16 +222,34 @@ console.log(nativeOnly?'PASS original12 native checks; legacy UI label assertion
 // and its setup remain unchanged; an owned runner compiles only this selection.
 function runExportGate(){
   generateConfigStorm();
-  function execute(program, args, log){
-    const result = spawnSync(program, args, { cwd: out, encoding: 'utf8', timeout: 120000, windowsHide: true });
-    fs.writeFileSync(path.join(out, log), (result.stdout || '') + (result.stderr || ''));
+  const scratch = fs.mkdtempSync(path.join(out, 'compile-'));
+  const expectedScratch = path.join(fs.realpathSync.native(out), path.basename(scratch));
+  function execute(program, args, log, cwd = out){
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (['TEMP', 'TMP', 'TMPDIR'].includes(key.toUpperCase())) delete env[key];
+    }
+    Object.assign(env, { TEMP: cwd, TMP: cwd, TMPDIR: cwd });
+    const result = spawnSync(program, args, { cwd, env, encoding: 'utf8', timeout: 120000, windowsHide: true });
+    try {
+      fs.writeFileSync(path.join(out, log), (result.stdout || '') + (result.stderr || ''));
+    } finally {
+      // After a timeout, a linker child may still be using its files.
+      if (cwd === scratch && !result.error && result.status !== null) {
+        assert(!fs.lstatSync(scratch).isSymbolicLink() &&
+          path.relative(expectedScratch, fs.realpathSync.native(scratch)) === '',
+          'Wallpaper compiler scratch directory was redirected');
+        fs.rmSync(scratch, { recursive: true });
+      }
+    }
     if (result.error || result.status !== 0) {
       throw new Error(`Wallpaper export regression gate failed: ${result.error || `exit ${result.status}`}\n${result.stdout || ''}${result.stderr || ''}\nEvidence: ${out}`);
     }
     return result.stdout;
   }
   execute('cl.exe', ['/nologo', '/std:c++20', '/utf-8', '/EHsc', '/MT',
-    `/I${path.join(root, 'deps/json')}`, 'config-fixture.cpp', '/Fe:fixture.exe'], 'build.log');
+    `/I${path.join(root, 'deps/json')}`, path.join(out, 'config-fixture.cpp'),
+    '/Fo:config-fixture.obj', `/Fe:${path.join(out, 'fixture.exe')}`], 'build.log', scratch);
   const runDir = fs.mkdirSync(path.join(out, 'run'), { recursive: true });
   const result = JSON.parse(execute(path.join(out, 'fixture.exe'), [runDir, exportCase], 'result.json'));
   assert.deepEqual(result, { passed: 1, failed: 0, cases: [{ name: exportCase, ok: true }] });

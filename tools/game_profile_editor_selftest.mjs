@@ -75,7 +75,7 @@ const autofloat={
 const snapshots=evaluate('src/bridge/settingsSnapshot.ts',{vue:require('vue')});
 const profileReady=(generation=1,publicationRevision=10)=>({phase:'ready',known:true,hardwareWritesAllowed:true,
   generation,publicationRevision,suspendSerial:generation+4,observedNotificationSequence:generation+6,notificationPending:false});
-let profilePowerFact=profileReady(), profilePowerRead, profileWrites=[];
+let profilePowerFact=profileReady(), profilePowerRead, profileWrites=[], profileReadHook;
 const profilePower=evaluate('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:async()=>profilePowerFact,on:()=>()=>{}}});
 const schedule=evaluate('src/bridge/performanceSchedule.ts',{
   './settingsSnapshot':snapshots,
@@ -88,7 +88,7 @@ const schedule=evaluate('src/bridge/performanceSchedule.ts',{
     gameCustomWriteTicket:async()=>{writeState='reserved';return ++writeTicket;},
     gameCustomWriteStatus:async ticket=>({ticket,state:ticket===writeTicket?writeState:'unknown'}),
     gameCustomWriteCurrent:async()=>({ticket:writeTicket,state:writeState,remainingMs:0}),
-    exists:async p=>files.has(p),readTextFile:async p=>files.get(p),
+    exists:async p=>files.has(p),readTextFile:async p=>{profileReadHook?.(p);return files.get(p);},
     writeTextFileAtomic:async(p,v,_limit,options)=>{profileWrites.push({p,options});if(failFileWrites&&p===sourcePath){writeState='failed';throw Error('disk full');}files.set(p,v);writeState='committed';},
     writeTextFile:async(p,v)=>{files.set(p,v)},
   }},
@@ -141,7 +141,7 @@ await check('睡前的专属删除确认不能使用新 Ready，也不预约写�
   const revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);
   const before=files.get(sourcePath), ticket=writeTicket,count=profileWrites.length;
   publish(profileReady(2,11));
-  await assert.rejects(schedule.removeGameCustomProfile(current,revision,permit));
+  await assert.rejects(schedule.removeGameCustomProfile(current,revision,permit,false));
   assert.equal(files.get(sourcePath),before);assert.equal(writeTicket,ticket);assert.equal(profileWrites.length,count);
  }finally{stop();profilePowerFact=profileReady();}
 });
@@ -153,7 +153,7 @@ await check('Native 读回比页面通知早，写前撤销且保留原配置',a
   const custom=await schedule.loadGameCustomConfig('read-only'),before=files.get(sourcePath),ticket=writeTicket,count=profileWrites.length;
   const revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);
   profilePowerRead=()=>profileReady(1,11);
-  await assert.rejects(schedule.removeGameCustomProfile(profileTarget(),revision,permit));
+  await assert.rejects(schedule.removeGameCustomProfile(profileTarget(),revision,permit,false));
   assert.equal(files.get(sourcePath),before);assert.equal(writeTicket,ticket);assert.equal(profileWrites.length,count);
  }finally{profilePowerRead=undefined;stop();}
 });
@@ -164,7 +164,7 @@ await check('同许可确认成功，所有写入携带原三元组和 publicati
   const permit=profilePower.captureSharedPowerPublicationPermit();assert(permit);
   const custom=await schedule.loadGameCustomConfig('read-only'),count=profileWrites.length;
   const revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);
-  await schedule.removeGameCustomProfile(profileTarget(),revision,permit);
+  await schedule.removeGameCustomProfile(profileTarget(),revision,permit,false);
   assert.equal((await schedule.loadGameCustomConfig('read-only')).entries['a.exe'],undefined);
   const observed=profileWrites.slice(count);assert(observed.some(row=>row.p===sourcePath));
   for(const {options} of observed){assert.deepEqual(Array.from(options.powerScope),[1,5,7]);assert.equal(options.powerPublicationRevision,10);assert.equal(options.requireExactPowerPublication,true);}
@@ -192,8 +192,15 @@ await check('Decky 删除动作保留进入时许可，跨 publication 不交给
   await assert.rejects(actions.execute(command,seq),/GAME_PROFILE_POWER_NOT_READY/);
   assert.equal(removes,0);assert.equal(restores,0);
   rotate=false;
+  const changed=JSON.stringify({...profile,autoMemory:true});
+  files.set(sourcePath,changed);
+  await assert.rejects(actions.execute(command,seq),/自动添加设置已变化/);
+  assert.equal(files.get(sourcePath),changed);
+  assert.equal(removes,1);assert.equal(restores,0);
+  normalized.autoMemory=true;
   const fresh=await actions.execute(command,seq);assert.equal(fresh.saved,true);assert.equal(fresh.applied,true);
-  assert.equal(removes,1);assert.equal(restores,1);assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
+  assert.equal(removes,2);assert.equal(restores,1);assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
+  assert.equal(schedule.isGameCustomAutoMemoryExcluded(await schedule.loadGameCustomConfig('read-only'),'a.exe'),true);
  }finally{stop();profilePowerFact=profileReady();}
 });
 await check('专属导入不接受退役 publication，手工创建同样不得越界读取',async()=>{
@@ -265,6 +272,26 @@ await check('Decky 导入的最后快照不能把旧动作换成新许可',async
   rotate=false;
   assert.equal((await actions.execute(command,context)).saved,true);assert.equal(count,1);
   assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
+  const disabled=await schedule.loadGameCustomConfig('read-only');
+  Object.assign(disabled.entries['a.exe'],{enabled:false,displayName:'Saved A',futureField:27});
+  disabled.entries['a.exe'].controls.ac.tdp=17;
+  disabled.entries['a.exe'].controls.dc.tdp=9;
+  disabled.rtss['a.exe'].acFps=42;
+  disabled.autoMemoryExcluded=['a.exe','other.exe'];
+  files.set(sourcePath,JSON.stringify(disabled));
+  Object.assign(baseline,await schedule.loadGameCustomConfig('read-only'));
+  context.gameAdmission.profile=mirror.gameProfileRevision(baseline,'a.exe');
+  const restoreCommand={field:'profile',value:'restore'};
+  const restored=await actions.execute(restoreCommand,context);
+  const actual=await schedule.loadGameCustomConfig('read-only');
+  assert.deepEqual(structuredClone(actual.entries['a.exe']),{...structuredClone(baseline.entries['a.exe']),enabled:true});
+  assert.deepEqual(actual.rtss,baseline.rtss);
+  assert.deepEqual(structuredClone(actual.autoMemoryExcluded),['other.exe']);
+  assert.match(restored.notice,/恢复/);
+  await assert.rejects(actions.execute(restoreCommand,context),/专属配置已变化/);
+  const beforeNoop=profileWrites.length;
+  assert.equal((await actions.execute({field:'profile',value:'global'},context)).saved,false);
+  assert.equal(profileWrites.length,beforeNoop);
  }finally{stop();profilePowerFact=profileReady();}
 });
 await check('自动记忆开关不能借用新 Ready，变更只触及原 opt-in',async()=>{
@@ -285,6 +312,71 @@ await check('自动记忆开关不能借用新 Ready，变更只触及原 opt-in
   assert.equal(profileWrites.at(-1).options.powerPublicationRevision,11);
   assert.equal(profileWrites.at(-1).options.requireExactPowerPublication,true);
  }finally{stop();profilePowerFact=profileReady();}
+});
+await check('自动添加遇到主文件或备份临时读失败时不允许用空配置覆盖，重试保留已有预设',async()=>{
+ const backup=sourcePath+'.bak';
+ const raw=JSON.stringify({version:1,entries:{'a.exe':{enabled:true,displayName:'A'}},rtss:{'a.exe':{acFps:42}},autoMemory:false});
+ try{
+  for(const failed of [sourcePath,backup]){
+   files.set(sourcePath,raw);files.set(backup,raw);
+   const ticket=writeTicket;
+   profileReadHook=p=>{if(p===failed){profileReadHook=undefined;throw Error('temporary read failure');}};
+   await assert.rejects(schedule.setGameCustomAutoMemory(true,generation),/temporary read failure/);
+   assert.equal(writeTicket,ticket);assert.equal(files.get(sourcePath),raw);assert.equal(files.get(backup),raw);
+   await schedule.setGameCustomAutoMemory(true,generation);
+   const saved=JSON.parse(files.get(sourcePath));
+   assert.equal(saved.autoMemory,true);assert.equal(saved.entries['a.exe'].displayName,'A');assert.equal(saved.rtss['a.exe'].acFps,42);
+  }
+ }finally{profileReadHook=undefined;}
+});
+await check('从备份恢复时拒绝编辑期间和保存前被替换的备份，重试读取最新内容',async()=>{
+ const backup=sourcePath+'.bak';
+ const document=name=>JSON.stringify({version:1,entries:{'a.exe':{enabled:true,displayName:name}},rtss:{'a.exe':{dcFps:36}}});
+ const previous=files.get(sourcePath),priorBackup=files.get(backup);
+ try{
+  for(const at of [2,3]){
+   files.set(sourcePath,'{broken');files.set(backup,document('old'));
+   let reads=0;
+   profileReadHook=p=>{if(p===backup&&++reads===at)files.set(backup,document('new'));};
+   await assert.rejects(schedule.setGameCustomAutoMemory(true,generation),/备份.*变化/);
+   assert.equal(files.get(sourcePath),'{broken');assert.equal(files.get(backup),document('new'));
+   profileReadHook=undefined;
+   await schedule.setGameCustomAutoMemory(true,generation);
+   const saved=JSON.parse(files.get(sourcePath));
+   assert.equal(saved.entries['a.exe'].displayName,'new');assert.equal(saved.rtss['a.exe'].dcFps,36);
+   assert.equal(saved.autoMemory,true);assert.equal(files.get(backup),document('new'));
+  }
+ }finally{profileReadHook=undefined;files.set(sourcePath,previous);files.set(backup,priorBackup);}
+});
+await check('旧版专属迁移后可在同一操作内保存自动添加并保留原预设',async()=>{
+ const backup=sourcePath+'.bak',oldMain=files.get(sourcePath),oldBackup=files.get(backup),legacy=settings.gameCustom;
+ try{
+  files.delete(sourcePath);files.delete(backup);
+  settings.gameCustom={version:1,entries:{'a.exe':{enabled:true,displayName:'Legacy A'}},rtss:{'a.exe':{acFps:48}},autoMemory:false};
+  await schedule.setGameCustomAutoMemory(true,generation);
+  const saved=JSON.parse(files.get(sourcePath));
+  assert.equal(saved.autoMemory,true);assert.equal(saved.entries['a.exe'].displayName,'Legacy A');
+  assert.equal(saved.rtss['a.exe'].acFps,48);assert.equal(JSON.parse(files.get(backup)).autoMemory,false);
+  assert.equal(settings.gameCustom.entries['a.exe'],undefined);
+ }finally{files.set(sourcePath,oldMain);files.set(backup,oldBackup);settings.gameCustom=legacy;}
+});
+await check('菜单打开后主备均损坏时拒绝局部更新，完整修复保留损坏原件',async()=>{
+ const backup=sourcePath+'.bak',oldMain=files.get(sourcePath),oldBackup=files.get(backup);
+ try{
+  const original=JSON.stringify({version:1,entries:{'a.exe':{enabled:true,displayName:'A'}},rtss:{'a.exe':{acFps:48}},autoMemory:false});
+  files.set(sourcePath,original);
+  const good=await schedule.loadGameCustomConfig('read-only',{requireReady:true});
+  files.set(sourcePath,'{bad-main');files.set(backup,'{bad-backup');
+  const ticket=writeTicket;
+  await assert.rejects(schedule.loadGameCustomConfig('read-only',{requireReady:true,forAutoMemory:true}),/可靠读取/);
+  await assert.rejects(schedule.setGameCustomAutoMemory(true,generation),/损坏/);
+  assert.equal(writeTicket,ticket);assert.equal(files.get(sourcePath),'{bad-main');assert.equal(files.get(backup),'{bad-backup');
+  await schedule.saveGameCustomConfig(good);
+  const restored=await schedule.loadGameCustomConfig('read-only',{requireReady:true});
+  assert.equal(restored.entries['a.exe'].displayName,'A');assert.equal(restored.rtss['a.exe'].acFps,48);
+  for(const [path,raw] of [[sourcePath,'{bad-main'],[backup,'{bad-backup']])
+   assert([...files].some(([name,value])=>name.startsWith(path+'.corrupt-')&&value===raw));
+ }finally{files.set(sourcePath,oldMain);files.set(backup,oldBackup);}
 });
 await check('自动记忆开关第二次电源读回拒绝晚到的撤销，不预约文件写入',async()=>{
  const stop=profilePower.onSharedPowerLifecycle(()=>{});
@@ -331,17 +423,17 @@ await check('并发全局输入由CAS拒绝旧修订，性能编辑不影响全�
  const fresh=await editor.readGameInputEditor(),s=await schedule.getContinuousPerformanceSnapshot('effective');await schedule.updateContinuousPerformanceControls(s.identity,{tdp:27});assert.equal((await editor.saveGameInputEditor(fresh,{outputTarget:{persona:'steamdeck',buttonMappingEnabled:true}})).ok,true);assert.equal((await schedule.getContinuousPerformanceSnapshot('effective')).bank.tdp,27);
 });
 await check('确认期间配置变更、换游戏与配置重置仍不删除错误条目',async()=>{
- const current=profileTarget();let custom=await schedule.loadGameCustomConfig(),revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);custom.entries['a.exe'].displayName='Changed after confirmation';await schedule.saveGameCustomConfig(custom);await assert.rejects(schedule.removeGameCustomProfile(current,revision,null));
- custom=await schedule.loadGameCustomConfig();revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);setGame(makeGame(22,'b.exe'));await assert.rejects(schedule.removeGameCustomProfile(current,revision,null));setGame(a);assert.ok((await schedule.loadGameCustomConfig()).entries['a.exe']);generation++;await assert.rejects(schedule.removeGameCustomProfile(current,revision,null));generation--;
+ const current=profileTarget();let custom=await schedule.loadGameCustomConfig(),revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);custom.entries['a.exe'].displayName='Changed after confirmation';await schedule.saveGameCustomConfig(custom);await assert.rejects(schedule.removeGameCustomProfile(current,revision,null,false));
+ custom=await schedule.loadGameCustomConfig();revision=JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]);setGame(makeGame(22,'b.exe'));await assert.rejects(schedule.removeGameCustomProfile(current,revision,null,false));setGame(a);assert.ok((await schedule.loadGameCustomConfig()).entries['a.exe']);generation++;await assert.rejects(schedule.removeGameCustomProfile(current,revision,null,false));generation--;
 });
 await check('停用和启用专属不使全局输入快照失效',async()=>{
  const current=await editor.readGameInputEditor(),captured=profileTarget();await schedule.patchGameCustomProfile(captured,{enabled:false});await schedule.patchGameCustomProfile(captured,{enabled:true});assert.equal((await editor.saveGameInputEditor(current,{gyroMotion:{enabled:true}})).ok,true);assert.equal((await editor.readGameInputEditor()).profile,undefined);
 });
 await check('解除专属写盘失败保留原配置，队列恢复后仍可重试',async()=>{
- const current=profileTarget(),custom=await schedule.loadGameCustomConfig(),before=files.get(sourcePath);failFileWrites=true;try{await assert.rejects(schedule.removeGameCustomProfile(current,JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]),null))}finally{failFileWrites=false}assert.equal(files.get(sourcePath),before);assert.ok((await schedule.loadGameCustomConfig()).entries['a.exe']);
+ const current=profileTarget(),custom=await schedule.loadGameCustomConfig(),before=files.get(sourcePath);failFileWrites=true;try{await assert.rejects(schedule.removeGameCustomProfile(current,JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]),null,false))}finally{failFileWrites=false}assert.equal(files.get(sourcePath),before);assert.ok((await schedule.loadGameCustomConfig()).entries['a.exe']);
 });
 await check('解除专属删除性能和RTSS，既有全局输入编辑不能重建游戏条目',async()=>{
- const current=await editor.readGameInputEditor(),custom=await schedule.loadGameCustomConfig();await schedule.removeGameCustomProfile(profileTarget(),JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]),null);const saved=await schedule.loadGameCustomConfig();assert.equal(saved.entries['a.exe'],undefined);assert.equal(saved.rtss['a.exe'],undefined);assert.equal((await schedule.getContinuousPerformanceSnapshot('effective')).identity.scope,'global');
+ const current=await editor.readGameInputEditor(),custom=await schedule.loadGameCustomConfig();await schedule.removeGameCustomProfile(profileTarget(),JSON.stringify([custom.entries['a.exe'],custom.rtss['a.exe']]),null,false);const saved=await schedule.loadGameCustomConfig();assert.equal(saved.entries['a.exe'],undefined);assert.equal(saved.rtss['a.exe'],undefined);assert.equal((await schedule.getContinuousPerformanceSnapshot('effective')).identity.scope,'global');
  assert.equal((await editor.saveGameInputEditor(current,{outputTarget:{persona:'elite'}})).ok,true);assert.equal((await schedule.loadGameCustomConfig()).entries['a.exe'],undefined);assert.equal((await editor.readGameInputEditor()).input.gyroMotion.gyroWeight,2.4);
 });
 await check('普通页只订阅全局输入且取消后无残留，游戏识别未知也可读取',async()=>{

@@ -27,10 +27,12 @@ const previousSelection=main.match(/^ +IpcFn fn = (?:cmd=="monitor\.hwinfo\.mana
 const selection=previousSelection??(!baseline?main.match(/^ +IpcFn fn = vibration \? std::move\(vibration\) : receiverBound \? receiverBound :\n +cmd=="monitor\.hwinfo\.manage" \? bindMonitorHWiNFOManageRequest\(\) : it->second;$/m)?.[0]:undefined);
 assert(selection&&(baseline?!selection.includes('bindMonitor'):selection.includes('bindMonitor')));
 const fixture=fs.readFileSync('tools/fixtures/monitor_hwinfo_native_ipc.cpp.in','utf8');
-const source=fixture.replace('// MANAGER_SCOPE',captured).replace('// MANAGER_BODY',manager)
+const source=(baseline?'#define YMCC_BASELINE 1\n':'')+fixture.replace('// MANAGER_SCOPE',captured).replace('// MANAGER_BODY',manager)
   .replace('// REQUEST_BINDING',binding).replace('// ASYNC_PREDICATE',asyncFn)
   .replace('// REGISTER',registration).replace('// SELECT',selection);
 fs.mkdirSync(out,{recursive:true});
+assert.equal(fs.readdirSync(out).length, 0, 'Use a fresh or empty output directory');
+fs.closeSync(fs.openSync(path.join(out, '.fixture-output.claim'), 'wx'));
 fs.writeFileSync(path.join(out,'ipc.cpp'),source);
 fs.writeFileSync(path.join(out,'INPUT.json'),JSON.stringify({baseline:!!baseline,mainSha256:createHash('sha256').update(data).digest('hex')},null,2));
 const bin=path.join(sdk,'vc/bin/Hostx64/x64'),version='10.0.26100.0';
@@ -47,4 +49,14 @@ const result=JSON.parse(fs.readFileSync(origin,'utf8'));
 const failed=result.checks.filter(c=>!c.ok).map(c=>c.name);
 assert.equal(run.status,baseline?1:0);
 assert.deepEqual(failed,baseline?['new Ready cannot grant an old request','closed ingress cannot borrow later Ready','sticky revoke with identical public fields','direct registry invocation grants no permit','registered permit stays revoked during producer work']:[]);
-console.log(JSON.stringify({out,baseline:!!baseline,checks:result.checks.length,failed}));
+const buildArtifacts = ['ipc.exe', 'ipc.obj'].map(name => {
+  const bytes = fs.readFileSync(path.join(out, name));
+  return {name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex')};
+});
+for (const artifact of buildArtifacts) {
+  fs.unlinkSync(path.join(out, artifact.name));
+}
+const receipt = {out, baseline: !!baseline, checks: result.checks.length, failed,
+  exitCode: run.status, removedBuildFiles: buildArtifacts};
+fs.writeFileSync(path.join(out, 'BUILD-RETIREMENT.json'), JSON.stringify(receipt, null, 2) + '\n');
+console.log(JSON.stringify(receipt));

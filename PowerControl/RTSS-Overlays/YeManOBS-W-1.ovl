@@ -12,11 +12,11 @@ LockUserSettings=0
 EmbeddedImage=
 PingAddr=
 [General]
-Sources=80
+Sources=84
 Tables=0
 Layers=74
 [Source0]
-Name=FPS
+Name=HWP
 Units=FPS
 Format=
 Formula=
@@ -34,7 +34,7 @@ SensorInst=0
 ReadingType=8
 ReadingName=Frame Time Presented (avg)
 [Source2]
-Name=FPS Low
+Name=HWLP
 Units=FPS
 Format=
 Formula=
@@ -675,6 +675,42 @@ Provider=HwInfo
 SensorInst=0
 ReadingType=8
 ReadingName=Total Errors
+[Source80]
+Name=HWD
+Units=FPS
+Format=
+Formula=
+Provider=HwInfo
+SensorInst=0
+ReadingType=8
+ReadingName=Framerate Displayed (avg)
+[Source81]
+Name=HWLD
+Units=FPS
+Format=
+Formula=
+Provider=HwInfo
+SensorInst=0
+ReadingType=8
+ReadingName=Framerate Displayed (1%)
+[Source82]
+Name=FPS
+Units=FPS
+Format=
+Formula=if(validate(HWP),if(validate(HWD),max(HWP,HWD),HWP),HWD)
+Provider=HwInfo
+SensorInst=0
+ReadingType=0
+ReadingName=YMCC FPS
+[Source83]
+Name=FPS Low
+Units=FPS
+Format=
+Formula=if(validate(HWLP),if(validate(HWLD),max(HWLP,HWLD),HWLP),HWLD)
+Provider=HwInfo
+SensorInst=0
+ReadingType=0
+ReadingName=YMCC Low
 [Layer0]
 Name=YeMan RTSS
 Text=

@@ -1,13 +1,12 @@
-import { boundedHudData, normalizeHudDisplayPreferences, type HudData, type HudDisplayPreferences, type MonitorOutputPreferences } from './monitorHudModel';
+import { boundedHudData, normalizeHudDisplayPreferences, type HudData, type HudDisplayPreferences } from './monitorHudModel';
 export interface DesktopHudFrame {
   type:'desktop-hud';protocol:1;hudId:number;nonce:string;seq:number;expiresAt:number;show:boolean;
-  preferences:MonitorOutputPreferences;data:HudData;
+  preferences:HudDisplayPreferences;data:HudData;
   policyGame?:{pid:number;processCreated:string}|null;
   templateReceipt?:number; // Native carrier consumes it; renderer never needs it.
   templateRejected?:number;
 }
-type AdmittedDesktopHudFrame = Omit<DesktopHudFrame, 'preferences'> & { preferences: HudDisplayPreferences };
-export function admitDesktopHudFrame(raw:unknown,id:number,nonce:string,now:number,lastSeq:number):AdmittedDesktopHudFrame|null {
+export function admitDesktopHudFrame(raw:unknown,id:number,nonce:string,now:number,lastSeq:number):DesktopHudFrame|null {
   const value=raw as DesktopHudFrame;
   if(!value||value.type!=='desktop-hud'||value.protocol!==1||value.hudId!==id||value.nonce!==nonce||
     !Number.isSafeInteger(value.seq)||value.seq<=lastSeq||!Number.isFinite(value.expiresAt)||value.expiresAt<=now||value.expiresAt>now+7000||

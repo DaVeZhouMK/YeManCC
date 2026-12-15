@@ -354,6 +354,7 @@ internal static class MachineWideInstallTest {
   Check(new Engine(oldSeedOnly,s=>{}).RecoverInterrupted()==1&&File.ReadAllText(existingSeed)=="matching first writer bytes"&&File.ReadAllText(Path.Combine(seedBackup,"rollback.json")).Contains("memreduct.ini"),"obsolete INI-only intent retains matching bytes without blocking installer recovery");
   var oldInventory=new HashSet<string>(StringComparer.OrdinalIgnoreCase){@"POWERCONTROL\YEMAN-SETTINGS.JSON",@"PowerControl\yeman-settings.json.bak",@"PowerControl\game-custom.json.bak",@"PowerControl\boot_config.json",@"PowerControl\ui-background\dynamic.json.before-upgrade-1",@"PowerControl\Sleep",@"PowerControl\settings-defaults-v1.json",MaintenanceRegistration.MainImage};
   oldInventory.UnionWith(new[]{@"PowerControl\MG-AUTO\memreduct.ini", "yEMANcc/POWERCONTROL/mg-auto/MEMREDUCT.INI", @"PowerControl\MG-AUTO\memreduct.exe", @"PowerControl\AnotherTool\memreduct.ini"});
+  oldInventory.UnionWith(new[]{@"PowerControl\Sleep\quickapp_suspended.json",@"PowerControl\Sleep\manual-suspended\123.txt",@"YeManCC\PowerControl\Sleep\suspended\.123.resume.json"});
   Config.ExcludeUserSettingsPaths(oldInventory);
   Check(oldInventory.SetEquals(new[]{MaintenanceRegistration.MainImage,@"PowerControl\settings-defaults-v1.json",@"PowerControl\MG-AUTO\memreduct.exe",@"PowerControl\AnotherTool\memreduct.ini"}),"merged removal inventory protects exact Mem Reduct INI paths without excluding other managed files");
 

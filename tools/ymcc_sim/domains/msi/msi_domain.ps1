@@ -34,6 +34,7 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $scriptDir)) 'lib\sim_core.ps1')
 $D = Get-SimDefaults
 if (-not $EvidenceDir) { $EvidenceDir = $D.evidenceDir }
+$EvidenceDir = Resolve-SimEvidenceDirectory $EvidenceDir
 if (-not (Test-Path -LiteralPath $EvidenceDir)) { New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null }
 $rulesPath = Join-Path $scriptDir 'msi_rules.json'
 $fixturesDir = Join-Path $scriptDir 'fixtures'
@@ -104,30 +105,53 @@ function Test-MsiFixtureExpectation {
 }
 
 # ---------------------------------------------------------------- modes ----
+function Read-MsiRouteDeclaration([string]$Source) {
+  # Use PowerShell's C# parser. Only a single direct Add in BuildFanRoutes is evidence.
+  $root = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($Source).GetRoot()
+  $methods = @($root.Members.Members | Where-Object {
+    $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax] -and $_.Identifier.ValueText -ceq 'RealHcBackend'
+  } | ForEach-Object { $_.Members } | Where-Object {
+    $_ -is [Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax] -and $_.Identifier.ValueText -ceq 'BuildFanRoutes'
+  })
+  if ($methods.Count -ne 1 -or !$methods[0].Body -or $methods[0].ContainsDiagnostics) { return }
+  $matchesFound = @(foreach ($statement in $methods[0].Body.Statements) {
+    if ($statement -isnot [Microsoft.CodeAnalysis.CSharp.Syntax.ExpressionStatementSyntax]) { continue }
+    $call = $statement.Expression
+    if ($call -isnot [Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax] -or $call.Expression.ToString() -cne 'Add') { continue }
+    $arguments = $call.ArgumentList.Arguments
+    if ($arguments.Count -ge 6 -and $arguments[0].Expression.ToString() -ceq 'FanRouteKind.ProfileCurve' -and
+        $arguments[2].Expression.ToString() -ceq 'FanRestoreStrategy.MsiHcDefaultRelease') { $statement }
+  })
+  if ($matchesFound.Count -ne 1) { return }
+  $statement = $matchesFound[0]
+  $arguments = $statement.Expression.ArgumentList.Arguments
+  $names = @(for ($i = 5; $i -lt $arguments.Count; $i++) {
+    $expr = $arguments[$i].Expression
+    if ($expr -is [Microsoft.CodeAnalysis.CSharp.Syntax.LiteralExpressionSyntax] -and
+        $expr.Token.Value -is [string]) { $expr.Token.Value }
+  })
+  $span = $statement.GetLocation().GetLineSpan()
+  [pscustomobject]@{ first=$span.StartLinePosition.Line+1; last=$span.EndLinePosition.Line+1; text=$statement.ToString(); names=$names }
+}
+
 function Get-MsiRouteAnchorFacts {
-  # READ-ONLY scan of the fan route table (Program.cs is never modified): confirm every MSI model is mapped
-  # onto the ProfileCurve + MsiHcDefaultRelease route line, and record the anchor plus the raw line text.
   $yeManCCRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $scriptDir)))
   $progPath = Join-Path $yeManCCRoot 'FanLab\real-host\Program.cs'
   $models = @('ClawA1M', 'ClawA2VM', 'ClawBZ2EM', 'ClawCG3EM')
   $facts = [ordered]@{ path = $progPath; exists = $false; anchor = $null; lineText = $null; routeKind = $null; strategy = $null; modelsFound = @(); allFourPresent = $false }
   if (-not (Test-Path -LiteralPath $progPath -PathType Leaf)) { return $facts }
   $facts.exists = $true
-  $lines = @(Get-Content -LiteralPath $progPath -Encoding UTF8)
-  for ($i = 0; $i -lt $lines.Count; $i++) {
-    if ($lines[$i] -match 'ProfileCurve' -and $lines[$i] -match 'MsiHcDefaultRelease') {
-      $span = $lines[$i]
-      if (($i + 1) -lt $lines.Count) { $span = $span + ' ' + $lines[$i + 1] }
-      $facts.anchor = ("Program.cs:{0}-{1}" -f ($i + 1), ($i + 2))
-      $facts.lineText = $span.Trim()
-      $facts.routeKind = 'ProfileCurve'
-      $facts.strategy = 'MsiHcDefaultRelease'
-      foreach ($m in $models) { if ($span.Contains($m)) { $facts.modelsFound += $m } }
-      $facts.modelsFound = @($facts.modelsFound)
-      break
-    }
+  $source = [IO.File]::ReadAllBytes($progPath)
+  $facts.sourceSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($source)).ToLowerInvariant()
+  $route = Read-MsiRouteDeclaration ([Text.Encoding]::UTF8.GetString($source))
+  if ($route) {
+    $facts.anchor = ("Program.cs:{0}-{1}" -f $route.first, $route.last)
+    $facts.lineText = $route.text
+    $facts.routeKind = 'ProfileCurve'
+    $facts.strategy = 'MsiHcDefaultRelease'
+    $facts.modelsFound = @($models | Where-Object { $route.names -ccontains $_ })
   }
-  $facts.allFourPresent = (@($models | Where-Object { @($facts.modelsFound) -contains $_ }).Count -eq 4)
+  $facts.allFourPresent = $facts.modelsFound.Count -eq $models.Count
   return $facts
 }
 
@@ -164,7 +188,7 @@ function Show-MsiTable {
   Write-Host ''
   Write-Host '--- 能力细节：HC 可写路由 / 回读 / RPM / OEM / CT ---' -ForegroundColor White
   $cap = [ordered]@{
-    hcRoute          = ('yes: FanRouteKind.ProfileCurve + FanRestoreStrategy.MsiHcDefaultRelease @ {0}' -f $(if ($anchor.anchor) { $anchor.anchor } else { 'anchor-not-found' }))
+    hcRoute          = $(if ($anchor.allFourPresent) { "declared: ProfileCurve + MsiHcDefaultRelease @ $($anchor.anchor)" } else { 'unconfirmed: missing or incomplete MSI route declaration' })
     hcRouteFourTypes = ('4-type check: ' + $(if ($anchor.allFourPresent) { 'all present' } else { 'MISSING' }) + ' [' + (@($anchor.modelsFound) -join ',') + ']')
     readback         = 'unknown: software readback not observed (HC ReadFanDuty is a 0 placeholder); status=MSI_DEVICE_PENDING'
     rpm              = 'unproven: curve bytes are dutyPercent, never RPM; status=MSI_DEVICE_PENDING'
@@ -174,8 +198,8 @@ function Show-MsiTable {
   }
   $script:Run.extra['capabilityDetail'] = $cap
   foreach ($k in @($cap.Keys)) { Write-Host ("  {0,-16} {1}" -f $k, $cap[$k]) -ForegroundColor Gray }
-  Add-SimCheck -Run $script:Run -Form 'TABLE' -Name 'HC writable route anchored to Program.cs:4755-4756 (read-only scan)' -Ok ([bool]$anchor.allFourPresent) -Detail ("anchor={0} text={1}" -f $anchor.anchor, $anchor.lineText)
-  Add-SimCheck -Run $script:Run -Form 'TABLE' -Name 'four MSI models all present on the route table line (read-only)' -Ok (@($anchor.modelsFound).Count -eq 4) -Detail ("found=" + (@($anchor.modelsFound) -join ','))
+  Add-SimCheck -Run $script:Run -Form 'TABLE' -Name 'HC writable route anchored to Program.cs BuildFanRoutes (read-only scan)' -Ok ([bool]$anchor.allFourPresent) -Detail ("anchor={0} text={1}" -f $anchor.anchor, $anchor.lineText)
+  Add-SimCheck -Run $script:Run -Form 'TABLE' -Name 'four exact MSI models in the same route declaration (read-only)' -Ok (@($anchor.modelsFound).Count -eq 4) -Detail ("found=" + (@($anchor.modelsFound) -join ','))
   Add-SimCheck -Run $script:Run -Form 'TABLE' -Name 'readback/RPM/OEM/CT status words are MSI_DEVICE_PENDING (unknown never becomes 0 or RPM)' -Ok (@(@($cap.readback, $cap.rpm, $cap.oemOwnership, $cap.ctReference) | Where-Object { $_ -match 'MSI_DEVICE_PENDING' }).Count -eq 4) -Detail 'four columns declared pending'
 }
 
@@ -230,6 +254,25 @@ function Invoke-MsiFixtures {
   $missing = @($covered.Keys | Where-Object { [int]$covered[$_] -lt 1 })
   Add-SimCheck -Run $script:Run -Form 'FIXTURES' -Name 'fixture coverage: all required kinds present and asserted' -Ok ($missing.Count -eq 0) -Detail ("missing=" + $(if ($missing.Count) { $missing -join ',' } else { 'none' }) + " covered=" + (($covered.Keys | ForEach-Object { "{0}={1}" -f $_, $covered[$_] }) -join ' '))
   $ro = Assert-MsiReadOnly
+  # Keep the route parser regression entirely in memory, without editing Program.cs.
+  $decl = 'Add(FanRouteKind.ProfileCurve, "desc", FanRestoreStrategy.MsiHcDefaultRelease,
+               evidence, guard,
+               "ClawA1M", "ClawA2VM", "ClawBZ2EM", "ClawCG3EM");'
+  $samples = [ordered]@{
+    multiline=$decl
+    comment=$decl.Replace('"ClawA1M",','/* "ClawA1M", */')
+    suffix=$decl.Replace('ClawA1M','ClawA1M_new')
+    other=$decl.Replace('"ClawA1M",','') + ' Add(Other, "ClawA1M");'
+    wrongStrategy=$decl.Replace('MsiHcDefaultRelease','LenovoHcDefaultTable')
+    duplicate=$decl+$decl
+    split=$decl.Replace('ClawA1M','other')+$decl.Replace('ClawA2VM','other')
+  }
+  $unexpected = @(foreach ($sample in $samples.GetEnumerator()) {
+    $parsed = Read-MsiRouteDeclaration ('namespace Test; class RealHcBackend { void BuildFanRoutes(){' + $sample.Value + '} }')
+    $exact = $parsed -and ($parsed.names -join ',') -ceq 'ClawA1M,ClawA2VM,ClawBZ2EM,ClawCG3EM'
+    if ($exact -ne ($sample.Key -eq 'multiline')) { $sample.Key }
+  })
+  Add-SimCheck -Run $script:Run -Form 'FIXTURES' -Name 'MSI route declaration spans lines but never joins calls or comments' -Ok ($unexpected.Count -eq 0) -Detail ("samples=$($samples.Count) unexpected=" + ($unexpected -join ','))
   Add-SimCheck -Run $script:Run -Form 'FIXTURES' -Name 'read path contains no write call (no Set_* call site, no EC/file write token)' -Ok (@($ro).Count -eq 0) -Detail ("hits=" + $(if (@($ro).Count) { $ro -join ',' } else { 'none' }))
   Add-SimCheck -Run $script:Run -Form 'FIXTURES' -Name 'zero-fill ban: unknown telemetry keeps values=null' -Ok (@($script:Run.extra['fixtures'] | Where-Object { $_.name -eq 'telemetry-block0' -and $_.rawOnly -and $null -eq (ConvertFrom-MsiCurve -Fixture (Get-Content -LiteralPath (Join-Path $fixturesDir 'telemetry-block0.json') -Raw -Encoding UTF8 | ConvertFrom-Json)).values }).Count -eq 1) -Detail 'telemetry fixture returns raw only'
 }

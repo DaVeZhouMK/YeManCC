@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { windowApi } from '@/bridge/api';
+import { createSimulationEditorWidth } from '@/bridge/simulationEditorWidth';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, feedbackOnGamepadReturn, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { isNativeRuntime, on as onIpc } from '@/bridge/ipc';
-import { isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { createMotorcycle, createRange, updateMotorcycle, updateRange, triggerSnapshot, clamp, type SimulationScene } from '@/gyroSimulation/model';
@@ -23,9 +24,11 @@ const hud=ref({speed:270,shots:0,hits:0,ammo:30,reload:false,ads:false,lt:false,
 const signal=computed(()=>demo.value?'演示动作 · 仅预览':!playing.value?'按 Start 开始测试 · RT / LT 操作':!inputActive.value?'等待测试窗口接管输入':!props.connected?'可用鼠标或键盘体验':!props.enabled?'陀螺仪已关闭':props.admitted?'使用实际陀螺仪输出':'等待触发或有效输出');
 const opener=document.activeElement as HTMLElement|null;
 const widthOwner=`gyro-simulation-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-let alive=true,widthOwned=false,frame:number|null=null,renderGeneration=0,last=0,lastHud=0,range=createRange(),motorcycle=createMotorcycle();
+let alive=true,frame:number|null=null,renderGeneration=0,last=0,lastHud=0,range=createRange(),motorcycle=createMotorcycle();
 let nativePad=triggerSnapshot(null),stopPad:(()=>void)|undefined,stopVisibility:(()=>void)|undefined,triggerArmed=true,restartHeld=false;
 let stopPower:(()=>void)|undefined,previewPower:string|undefined;
+let padPublication:number|undefined;
+let requestedPadPublication:number|undefined;
 const canPlay=()=>isUiVisible()&&(!isNativeRuntime||previewPower!==undefined);
 let pointerLT=false,pointerRT=false,dragging=false,mouseX=0,mouseY=0;
 let feedbackPad:HapticPad|null=null,feedbackRunning=false;const haptics=createGameHaptics(()=>feedbackPad);
@@ -109,6 +112,32 @@ function visibility(){if(document.hidden){neutralize();pauseRendering();}else sc
 function browserBlur(){if(isNativeRuntime)clearInput();else neutralize();}
 function acceptPad(raw:unknown){
  if(!canPlay())return;
+ if(isNativeRuntime){
+  const power=getSharedPowerLifecycle();
+  if(power?.known!==true||sharedPowerOperationKey(power)!==previewPower||power.publicationRevision!==padPublication)return;
+  if(!gyroTelemetryReceiptCurrent(raw,power)){
+   const scope=(raw as {inputReceiptPowerScope?:unknown}|null)?.inputReceiptPowerScope;
+   const current=sharedPowerWriteScope(power);
+   // A newer sampled scope can request readback, but only the shared owner
+   // can admit it. Old or malformed scopes cannot affect current play.
+   if(current&&Array.isArray(scope)&&scope.length===3&&
+      scope.every((value,i)=>Number.isSafeInteger(value)&&value>=current[i])&&
+      scope.some((value,i)=>value>current[i])){
+    requestSharedPowerLifecycleScopedReadback([scope[0],scope[1],scope[2]]);
+   }
+   return;
+  }
+  const revision=(raw as {inputReceiptPowerPublicationRevision?:unknown}).inputReceiptPowerPublicationRevision;
+  if(revision!==undefined&&revision!==padPublication){
+   if(typeof revision==='number'&&Number.isSafeInteger(revision)&&padPublication!==undefined&&
+      revision>padPublication&&revision>(requestedPadPublication??padPublication)){
+    requestedPadPublication=revision;
+    requestSharedPowerLifecycleReconcile('gyro-preview-pad-publication');
+   }
+   return;
+  }
+  if(power.publicationAdmissionReused)return;
+ }
  const connected=nativePad.connected;
  nativePad=triggerSnapshot(raw);
  if(!nativePad.connected){triggerArmed=!isNativeRuntime;if(isNativeRuntime){haptics.stop();feedbackRunning=false;}}
@@ -167,17 +196,33 @@ function draw(now:number){
  if(now-lastHud>85){lastHud=now;hud.value={speed:Math.round(motorcycle.speed),shots:range.shots,hits:range.hits,ammo:range.ammo,reload:range.reload>0,ads:range.ads>.55,
   lt:active&&input.brake>.2,rt:active&&input.throttle>.2,health:Math.round(motorcycle.health),score:motorcycle.score,knockouts:motorcycle.knockouts,haptic:haptics.status};}
 }
-async function widen(){if(!isNativeRuntime||/[?&]__ymccChild=\d+/.test(location.hash))return;try{const result=await windowApi.controllerEditorWidth(widthOwner,true,2);if(!alive){if(result.ok)await windowApi.controllerEditorWidth(widthOwner,false);return;}widthOwned=result.ok;}catch{/* Keep the local overlay usable. */}}
+const widen=createSimulationEditorWidth(()=>{
+ if(!isNativeRuntime||!alive||!isUiVisible()||!previewPower||/[?&]__ymccChild=\d+/.test(location.hash))return null;
+ const permit=captureSharedPowerPublicationPermit();
+ return permit?.operationKey===previewPower?permit:null;
+},permit=>windowApi.controllerEditorWidth(widthOwner,true,2,permit),()=>windowApi.controllerEditorWidth(widthOwner,false));
 onMounted(async()=>{
  void loadRange3D().then(renderer=>{if(!alive){renderer.dispose();return;}range3d=renderer;modelStatus.value='ready';}).catch(()=>{if(alive)modelStatus.value='fallback';});
  if(isNativeRuntime)stopPower=onSharedPowerLifecycle(power=>{
   const next=power.known===true&&isUiPowerReady(power)?sharedPowerOperationKey(power):undefined;
-  if(next===previewPower)return;
-  previewPower=next;
-  neutralize();
- },{observeSuspendSerial:true,observeNotificationSequence:true});
- void widen();stopPad=onIpc('gamepad.state',acceptPad);
- stopVisibility=onUiVisibilityChange(({visible})=>{if(!visible){neutralize();pauseRendering();}else scheduleFrame();});
+  if(next!==previewPower){
+   previewPower=next;
+   requestedPadPublication=undefined;
+   neutralize();
+  }else if(next&&padPublication!==power.publicationRevision){
+   // Keep play open across a publication-only update. Retire the sampled pad
+   // and wait for a neutral sample before rearming its held controls.
+   nativePad=triggerSnapshot(null);
+   triggerArmed=false;
+   restartHeld=false;
+   haptics.stop();
+   feedbackRunning=false;
+  }
+  padPublication=next?power.publicationRevision:undefined;
+  void widen();
+ },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true});
+ stopPad=onIpc('gamepad.state',acceptPad);
+ stopVisibility=onUiVisibilityChange(({visible})=>{if(!visible){neutralize();pauseRendering();}else scheduleFrame();void widen();});
  window.addEventListener('ipc:window.blur',neutralize);
  window.addEventListener('ipc:gamepad-back',back);window.addEventListener('gp:page-command',pageCommand);
  window.addEventListener('keydown',keydown);window.addEventListener('keyup',keyup);window.addEventListener('blur',browserBlur);document.addEventListener('visibilitychange',visibility);
@@ -187,7 +232,7 @@ onMounted(async()=>{
 onBeforeUnmount(()=>{
  alive=false;haptics.dispose();range3d?.dispose();range3d=null;clearInput();stopPower?.();stopPad?.();stopVisibility?.();pauseRendering();emit('settings-host',null);
  window.removeEventListener('ipc:window.blur',neutralize);window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('gp:page-command',pageCommand);window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',browserBlur);document.removeEventListener('visibilitychange',visibility);
- if(widthOwned)void windowApi.controllerEditorWidth(widthOwner,false).catch(()=>undefined);if(opener?.isConnected)opener.focus({preventScroll:true});
+ void widen();if(opener?.isConnected)opener.focus({preventScroll:true});
 });
 </script>
 <template>

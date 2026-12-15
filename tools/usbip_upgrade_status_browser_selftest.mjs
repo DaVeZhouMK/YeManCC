@@ -9,14 +9,14 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { build, stop } from 'esbuild';
 import { parse, compileScript, compileStyle } from 'vue/compiler-sfc';
-import { bootFixtureChildEnvironment, createBootFileScratch, displayOwnerDirectory, launchBootBrowser,
+import { bootFixtureChildEnvironment, createBootFileScratch, displayOwnerDirectory, fixtureOutputDirectory, launchBootBrowser,
   reserveBootFixtureReport, writeBootFixtureFile } from './boot_modes_fixture/harness.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [mode, output, ...rest] = process.argv.slice(2);
 assert(!rest.length && (mode === '--stdout-only' ? output === undefined : mode === '--out' && output),
   'Usage: --stdout-only or --out <fresh-output-directory>');
 assert(!process.env.SELENIUM_REMOTE_URL, 'USBIP fixture requires a local browser');
-const out = output === undefined ? undefined : displayOwnerDirectory(output);
+const out = output === undefined ? undefined : fixtureOutputDirectory(output);
 if (out) {
   const relative = path.relative(repo, out);
   assert(relative === '..' || relative.startsWith('..' + path.sep), 'Keep evidence outside the shared repository');

@@ -57,8 +57,10 @@ export function startUpdatePredownload(): { stop(): void } {
     if (adoptedRead?.current() && adoptedRead.operationId === operationId &&
       adoptedRead.phase === phase && adoptedRead.installerActive === installerActive) return adoptedRead.task;
     adoptedRead?.controller.abort();
-    const controller = new AbortController(), scopeCurrent = capturePowerScope();
-    const current = () => !controller.signal.aborted && scopeCurrent();
+    const permit = captureWritePermit();
+    if (!permit) return Promise.resolve('retired');
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && permit.current();
     const task = (async () => {
       try { await refreshAdoptedUpdate(current, controller.signal); }
       catch (error) { if (current()) throw error; }
@@ -80,7 +82,10 @@ export function startUpdatePredownload(): { stop(): void } {
   const scheduler = createUpdatePredownloadScheduler({
     now: Date.now, timer: (fn, ms) => setTimeout(fn, ms), clearTimer: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
     online: () => navigator.onLine !== false, canRun,
-    // A completed policy read belongs to the observation in which it started.
+    capturePolicyReadScope: () => {
+      const permit = captureWritePermit();
+      return () => permit?.current() === true;
+    },
     capturePolicyScope: () => {
       const revision=powerRevision,admissionRevision=getSharedPowerLifecycle()?.admissionRevision??0;
       return () => !ended&&revision===powerRevision&&admissionRevision===(getSharedPowerLifecycle()?.admissionRevision??0);
@@ -98,7 +103,10 @@ export function startUpdatePredownload(): { stop(): void } {
     refresh: refreshAdopted,
     current: () => ({ info: updateInfo.value, progress: updateSnapshot }),
     check: async () => {
-      const current=capturePowerScope(),reader=initialManifestRead=new AbortController();
+      const permit = captureWritePermit();
+      if (!permit) return 'retired';
+      const reader = initialManifestRead = new AbortController();
+      const current = () => !reader.signal.aborted && permit.current();
       try{
         const checked=await checkForUpdate(APP_VERSION,true,current,reader.signal);
         return current()?checked:'retired';
@@ -131,6 +139,7 @@ export function startUpdatePredownload(): { stop(): void } {
   let retryActivityPolicy:((confirmed?:boolean)=>Promise<void>)|undefined;
   let cancelActivityConfirmation:(()=>void)|undefined;
   let lastGameKnown:boolean|undefined;
+  let submittedIdleScope: ReturnType<typeof sharedPowerWriteScope> = null;
   const syncActivity=async(confirmRejection=false)=>{
     const ticket=++activityRevision,known=isPolicyGameCurrent(),allowed=idleEvidence();
     const power=allowed?sharedPowerWriteScope(getSharedPowerLifecycle()):null;
@@ -153,8 +162,13 @@ export function startUpdatePredownload(): { stop(): void } {
       setBackgroundGamePaused(!allowed);
       if(!current())return;
       // A shared confirmation can arrive before Native acknowledges idle admission.
-      if(allowed)retainActivityReady=retainReady;
-      const receipt=await invoke<unknown>('app.updatePredownloadActivity',{known,idle:allowed,power},{timeoutMs:5000});
+      if (allowed) {
+        retainActivityReady = retainReady;
+        if (power) submittedIdleScope = power;
+      }
+      const receipt = await invoke<unknown>('app.updatePredownloadActivity', {
+        known, idle: allowed, power: allowed ? power : submittedIdleScope,
+      }, { timeoutMs: 5000 });
       if(receipt===false&&confirmRejection&&allowed&&power&&current()){
         // Native rejected the write. One confirmed read can restore this wake's idle admission.
         cancelActivityConfirmation=requestSharedPowerLifecycleReadyConfirmation(()=>{
@@ -189,8 +203,9 @@ export function startUpdatePredownload(): { stop(): void } {
               saved=await readPolicy();
             }
             if(!reading())return;
-            await restoreHint(saved,reading);
+            await restoreHint(saved,()=>reading()&&permit?.current()===true);
             if(!reading())return;
+            if(!permit?.current())throw new Error('后台更新策略读取已失效');
             retryActivityPolicy=undefined;activityNeedsRecovery=false;
             admission=true;setBackgroundGamePaused(false);
             if(reading())scheduler.wake(true);
@@ -220,6 +235,7 @@ export function startUpdatePredownload(): { stop(): void } {
   let projectedPowerGeneration=initialPower?.generation??null,projectedSuspendSerial=initialPower?.suspendSerial;
   let projectedNotificationSequence=initialPower?.observedNotificationSequence;
   let projectedAdmissionRevision=initialPower?.admissionRevision??0;
+  let projectedPublicationRevision=initialPower?.publicationRevision;
   let observedGame=false;
   const offGame=subscribePolicyGameStatus(()=>{observedGame=true;void syncActivity();});
   // The shared source immediately reports an already initialized target.
@@ -237,6 +253,8 @@ export function startUpdatePredownload(): { stop(): void } {
     const changed=next!==suspending||snapshot.generation!==projectedPowerGeneration||
       snapshot.suspendSerial!==projectedSuspendSerial||nextAdmissionRevision!==projectedAdmissionRevision;
     const observationChanged=snapshot.observedNotificationSequence!==projectedNotificationSequence;
+    const publicationChanged=snapshot.publicationRevision!==projectedPublicationRevision;
+    projectedPublicationRevision=snapshot.publicationRevision;
     suspending=next;projectedPowerGeneration=snapshot.generation;
     projectedSuspendSerial=snapshot.suspendSerial;projectedNotificationSequence=snapshot.observedNotificationSequence;
     projectedAdmissionRevision=nextAdmissionRevision;
@@ -256,8 +274,31 @@ export function startUpdatePredownload(): { stop(): void } {
       else if(replacingPolicyRead&&canRun())scheduler.wake();
       else if(adoptedRead&&!updateSnapshot.installerActive&&canRun())scheduler.wake();
       reconcileProbe();
+    } else if (!next && publicationChanged) {
+      const installerRead = adoptedRead;
+      const initialRead = initialManifestRead;
+      const policyRead = schedulerPolicyRead;
+      const manifestRead = successorManifestRead;
+      if (installerRead && installerRead.installerActive) resumeProbe = true;
+      const retiredRead = activityPolicyRead;
+      const retry = retryActivityPolicy;
+      if (manifestRead) {
+        resumeProbe = true;
+        // The signal cancels the manifest read. The manager still owns any
+        // target save that has already been submitted.
+        manifestRead.abort();
+      }
+      if (retiredRead && retry && activityPolicyRead === retiredRead && retryActivityPolicy === retry) {
+        activityPolicyRead = null;
+        retiredRead.abort();
+        if (!ended && retryActivityPolicy === retry && !activityPolicyRead) void retry();
+      }
+      initialRead?.abort();
+      policyRead?.abort();
+      installerRead?.controller.abort();
+      if (installerRead?.installerActive) reconcileProbe();
     }
-  },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:()=>{
+  },{observeSuspendSerial:true,observeNotificationSequence:true,observePublicationRevision:true,onReadyRecheck:()=>{
     if(ended||suspending)return;
     scheduler.wakeInitialization();
     if(retryActivityPolicy)void retryActivityPolicy(true);
@@ -318,7 +359,9 @@ export function startUpdatePredownload(): { stop(): void } {
     successorManifestRead?.abort();
     activityPolicyRead?.abort();
     schedulerPolicyRead?.abort();
-    setBackgroundGamePaused(true);void invoke('app.updatePredownloadActivity',{known:false,idle:false},{timeoutMs:5000}).catch(()=>{});
+    setBackgroundGamePaused(true);
+    void invoke('app.updatePredownloadActivity', { known: false, idle: false, power: submittedIdleScope },
+      { timeoutMs: 5000 }).catch(() => {});
     active = null; stopProgress(); stopMaintenance(); stopProbeState(); offGame(); offGameReadiness(); offPower(); window.removeEventListener('online', recover); window.removeEventListener('offline', offline);
     scheduler.stop(); unregister();
   } };

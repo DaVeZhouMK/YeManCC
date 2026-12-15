@@ -1,34 +1,39 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { launchBootBrowser, writeBootFixtureFile } from './boot_modes_fixture/harness.mjs';
+import { withBrowserFixtureOutput } from './fixtures/browser_fixture_output.mjs';
 import { buildEditorPreview } from './controller_shortcut_editor_preview.mjs';
 
-assert(process.argv[2], 'Specify a fresh output directory');
-const pickerOnly = process.argv.includes('--output-picker');
-const triggerOnly = process.argv.includes('--trigger-timing');
-const parametersOnly = process.argv.includes('--action-parameters');
-const reloadOnly = process.argv.includes('--draft-reload');
-const resetOnly = process.argv.includes('--reset-preview');
-const disclosureOnly = process.argv.includes('--disclosure');
-assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly || parametersOnly || reloadOnly || resetOnly || disclosureOnly)), 'Unknown sequence feedback selection');
-const out = path.resolve(process.argv[2]);
-fs.mkdirSync(out);
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+const args = process.argv.slice(2);
+const requested = args[0] && !args[0].startsWith('--') ? args.shift() : process.env.YMCC_UI_BROWSER_OUT;
+const pickerOnly = args.includes('--output-picker');
+const triggerOnly = args.includes('--trigger-timing');
+const parametersOnly = args.includes('--action-parameters');
+const reloadOnly = args.includes('--draft-reload');
+const resetOnly = args.includes('--reset-preview');
+const disclosureOnly = args.includes('--disclosure');
+assert(!args.length || (args.length === 1 && (pickerOnly || triggerOnly || parametersOnly || reloadOnly || resetOnly || disclosureOnly)), 'Unknown sequence feedback selection');
+await withBrowserFixtureOutput(requested, runSequence);
+
+async function runSequence(out) {
+const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR;
+assert(runtime, 'Set YMCC_UI_BROWSER_MODULE_DIR to the workspace browser tools node_modules directory');
 const { chromium } = createRequire(path.join(runtime, '_sequence-feedback.cjs'))('playwright');
 const initial = { version: 1, steps: [{ keys: [{ actionId: 'keyboard.letter', code: 'KeyA' }], holdMs: 80 }], mode: 'once', repeatCount: 1, intervalMs: 150 };
 const rule = { id: 'sequence-test', origin: 'custom', enabled: true, actionId: 'keyboard.letter', inputs: [{ source: 'controller', code: 'y' }], trigger: 'repeat', holdMs: 300, intervalMs: 180, params: { key: 'KeyA', keySequence: JSON.stringify(initial), future: 'preserve' } };
-const settingsPath = path.join(out, 'memory-settings.json');
 const initialRule = disclosureOnly ? { ...rule, actionId: 'display.frameRateControl', trigger: 'press', params: { operation: 'toggle', fps: '60' } } : rule;
-fs.writeFileSync(settingsPath, JSON.stringify({ input: { buttonMapping: { rules: { shortcutRulesInitialized: true, shortcutRules: [initialRule] } } }, gamepad: {}, quickApps: { apps: [] } }));
-const preview = path.join(out, 'editor');
-await buildEditorPreview({ settingsPath, out: preview, withGamepadEngine: true, recordingFeedback: true });
-const browser = await chromium.launch({ channel: 'msedge', headless: true });
+const memorySettings = { input: { buttonMapping: { rules: { shortcutRulesInitialized: true, shortcutRules: [initialRule] } } }, gamepad: {}, quickApps: { apps: [] } };
+const { html } = await buildEditorPreview({ memorySettings, withGamepadEngine: true, recordingFeedback: true });
+const url = 'http://ymcc-fixture.invalid/editor';
+const run = await launchBootBrowser(() => chromium, { executablePath: process.env.YMCC_UI_BROWSER_EXE });
+const { browser } = run;
 const checks = [], errors = [];
 let page, scenario;
 try {
   page = await browser.newPage({ viewport: { width: 1280, height: 720 }, hasTouch: true });
+  await page.route('**/*', route => route.request().url() === url
+    ? route.fulfill({ contentType: 'text/html; charset=utf-8', body: html }) : route.abort());
   page.setDefaultTimeout(5500);
   page.on('pageerror', error => errors.push(String(error)));
   const controller = action => page.evaluate(action => window.__editorPreview.controllerAction(action), action);
@@ -50,7 +55,7 @@ try {
   const key = code => keyboard.locator(`[data-key-code="${code}"]:is(button)`);
   if (disclosureOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
-    await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+    await page.goto(url);
     const disclosure = page.locator('.output-help > summary');
     const body = page.locator('.output-help > .field-hint');
     await disclosure.waitFor();
@@ -112,7 +117,7 @@ try {
   } else if (resetOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     for (const input of ['A', 'touch']) {
-      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await page.goto(url);
       await once.waitFor();
       const selector = page.getByRole('button', { name: '手柄图示', exact: true });
       const menu = page.locator('[role=listbox]:not([inert])');
@@ -241,7 +246,7 @@ try {
   } else if (reloadOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     for (const input of ['A', 'touch']) {
-      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await page.goto(url);
       await once.waitFor();
       const discard = page.locator('[data-editor-action=discard]');
       const restore = page.locator('[data-editor-action=restore]');
@@ -348,7 +353,7 @@ try {
     const dirty = () => page.locator('[data-editor-action=discard]').isEnabled();
     const focused = control => control.evaluate(el => el === document.activeElement);
     async function load(virtual, layout = 'popover', blocked = false) {
-      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await page.goto(url);
       await once.waitFor();
       await page.evaluate(async ({ virtual, layout, blocked }) => {
         const p = window.__editorPreview;
@@ -501,7 +506,7 @@ try {
     const option = label => menu.getByRole('option', { name: label, exact: true });
     const selected = () => triggers.locator('.seg-btn.active .seg-main').allTextContents();
     const load = async setup => {
-      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await page.goto(url);
       await once.waitFor();
       if (setup) await page.evaluate(setup);
     };
@@ -666,7 +671,7 @@ try {
   } else if (pickerOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     for (const input of ['touch', 'A']) {
-      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await page.goto(url);
       await once.waitFor();
       const macro = input === 'A';
       await page.evaluate(async macro => {
@@ -783,7 +788,7 @@ try {
   } else for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     for (const input of ['touch', 'A']) {
-      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await page.goto(url);
       await once.waitFor();
       const saved = (await snapshot()).rule;
       const draftOnly = async () => {
@@ -903,7 +908,7 @@ try {
       console.log(`PASS ${height}/${input}`);
     }
     scenario = `${height}: step limit`;
-    await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+    await page.goto(url);
     await once.waitFor();
     await page.evaluate(async () => {
       const p = window.__editorPreview;
@@ -927,11 +932,14 @@ try {
     checks.push(scenario);
   }
   assert.deepEqual(errors, []);
-  fs.writeFileSync(path.join(out, 'ACCEPTANCE.json'), JSON.stringify({ pass: true, checks, resolutions: [720, 800], physicalInput: false, settingsIo: 'memory' }, null, 2));
+  const report = { pass: true, checks, resolutions: [720, 800], physicalInput: false, settingsIo: 'memory' };
+  if (requested) writeBootFixtureFile(out, 'ACCEPTANCE.json', JSON.stringify(report, null, 2));
+  console.log(JSON.stringify(report));
 } catch (error) {
-  fs.writeFileSync(path.join(out, 'FAILURE.json'), JSON.stringify({ scenario, checks, errors, error: String(error) }, null, 2));
-  if (page) await page.screenshot({ path: path.join(out, 'failure.png') }).catch(() => {});
+  writeBootFixtureFile(out, 'FAILURE.json', JSON.stringify({ scenario, checks, errors, error: String(error) }, null, 2));
+  if (page) await page.screenshot().then(bytes => writeBootFixtureFile(out, 'failure.png', bytes)).catch(() => {});
   throw error;
 } finally {
-  await browser.close();
+  await run.close();
+}
 }

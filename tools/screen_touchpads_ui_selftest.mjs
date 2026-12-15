@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { transformSync } from 'esbuild';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
@@ -9,6 +12,47 @@ import { renderToString } from 'vue/server-renderer';
 import { createBootFileScratch } from './boot_modes_fixture/harness.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const source=readFileSync(path.join(root,'src/components/ScreenTouchpadsSettings.vue'),'utf8');
+function segment(start,end){
+  const from=source.indexOf(start),to=source.indexOf(end,from+1);
+  assert(from>=0&&to>from,start);
+  return source.slice(from,to);
+}
+const statusCode=transformSync([
+  segment('let disposed =','const baseLocked'),
+  segment('async function refresh()','async function saveLivePatch('),
+  segment('function sliderPower(','function ownsSlider('),
+  segment('onMounted(() => {','onActivated(() =>'),
+].join('\n'),{loader:'ts'}).code;
+{
+  const reads=[],state={value:null},loading={value:true};
+  let power={phase:'ready',key:'1:2:3:0',publicationRevision:7},listener,options;
+  const context={state,loading,saving:{value:false},error:{value:''},props:{},profile:'steamdeck',
+    AbortController,isNativeRuntime:true,getSharedPowerLifecycle:()=>power,isUiPowerReady:p=>p.phase==='ready',
+    sharedPowerOperationKey:p=>p.key,onMounted:fn=>fn(),window:{addEventListener(){}},syncPlacement(){},loadUiSettings:async()=>{},
+    on:()=>()=>{},onSharedPowerLifecycle(fn,config){listener=fn;options=config;return ()=>{};},
+    screenTouchpadsGet(persona,signal){assert.equal(persona,'steamdeck');const reply=Promise.withResolvers();reads.push({...reply,signal});return reply.promise;},
+  };
+  runInNewContext(statusCode,context);
+  assert.equal(reads.length,1);
+  const republish=()=>{
+    power={...power,publicationRevision:power.publicationRevision+1};
+    if(options.observePublicationRevision)listener(power);
+  };
+  republish();
+  assert.equal(reads.length,2,'new Ready must read touchpad status before the old reply');
+  assert.equal(reads[0].signal.aborted,true);
+  reads[1].resolve({persona:'steamdeck',available:true,visible:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  reads[0].resolve({persona:'steamdeck',available:false,visible:false});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(state.value.available,true);
+  assert.equal(state.value.visible,true);
+  assert.equal(loading.value,false);
+  republish();
+  assert.equal(reads.length,2,'a settled status does not need another read');
+  console.log('PASS same-scope Ready retires only a pending touchpad status read');
+}
 const scratch = createBootFileScratch();
 let server;
 const renders=[];

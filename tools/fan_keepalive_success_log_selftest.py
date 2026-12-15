@@ -72,7 +72,7 @@ def run_fixture(project,source,out,mode,*,retain):
     original=extract(text,'static void fanLeaseKeepaliveTick() {')
     disarm=extract_disarm(text)
     (out/'DisarmExtract.inc').write_bytes(disarm.encode('utf-8'))
-    patterns=[(r'json detail = (\{\s*\{"status", static_cast<int>\(status\)\},\s*\{"leasePresent", true\},\s*\{"source", "native.ready"\}\s*\});','CountSuccessDetail'),
+    patterns=[(r'json detail = (\{\s*\{"status", static_cast<int>\(status\)\},\s*\{"leasePresent", true\},\s*\{"source", "native.ready"\}(?:,\s*\{"requestLeaseSequence", logLeaseSequence\},\s*\{"requestFanPowerGeneration", requestPower\})?\s*\});','CountSuccessDetail'),
               (r'json detail = (\{\s*\{"status", static_cast<int>\(status\)\},\s*\{"errorCode", errorCode\},\s*\{"rejected", rejected\}(?:,\s*\{"missLogSelection", selection\},\s*\{"requestLeaseSequence", logLeaseSequence\},\s*\{"requestFanPowerGeneration", requestPower\})?\s*\});','CountFailureDetail')]
     metered=original;replacements=[]
     for pattern,counter in patterns:
@@ -86,7 +86,9 @@ def run_fixture(project,source,out,mode,*,retain):
     for replacement,before in replacements:
         assert restored.count(replacement)==1;restored=restored.replace(replacement,before,1)
     assert restored==original,'metering changed production control code'
-    (out/'TickExtract.inc').write_bytes(metered.encode('utf-8'))
+    success_payload = re.search(patterns[0][0], original).group(1)
+    success_scope = '#define FIXTURE_SUCCESS_REQUEST_SCOPE 1\n' if 'requestLeaseSequence' in success_payload else ''
+    (out/'TickExtract.inc').write_bytes((success_scope + metered).encode('utf-8'))
     fixture=Path(__file__).with_suffix('.cpp');fixture_copy=out/'fixture.cpp';fixture_copy.write_bytes(fixture.read_bytes())
     compile_cmd=out/'compile.cmd'
     compile_cmd.write_text('@echo off\nset "PATH=%SystemRoot%\\System32;%PATH%"\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\nif errorlevel 1 exit /b 1\ncl /nologo /std:c++20 /EHsc /W4 /WX /utf-8 /MT /I"'+str(project/'native')+'" /I"'+str(out)+'" "'+str(fixture_copy)+'" /Fo"'+str(out/'fixture.obj')+'" /Fe"'+str(out/'fixture.exe')+'"\n',encoding='ascii')
@@ -98,6 +100,7 @@ def run_fixture(project,source,out,mode,*,retain):
                   'same-id-rearm-success','same-id-rearm-rejection','withdrawn-before-disarm'])
     cases.extend(['renderer-expiry-same-lease','renderer-expiry-new-lease','renderer-expiry-second-reload',
                   'renderer-expiry-suspend','renderer-expiry-off'])
+    cases.extend(['renderer-renewal-during-clock-read', 'renewal-boundary', 'grant-miss-then-expiry'])
     for case in cases:
         run=subprocess.run([str(out/'fixture.exe'),case,mode],cwd=out,env=child_env,capture_output=True,text=True,encoding='utf-8')
         if retain:

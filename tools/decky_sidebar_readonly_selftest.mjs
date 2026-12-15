@@ -5,6 +5,281 @@ import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs'
 const runId='a'.repeat(32),peer={connection:'1',runId,connected:true};const cases=[];const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};
 const selected=new Set();for(let i=2;i<process.argv.length;i+=2){const name=process.argv[i+1];assert(process.argv[i]==='--case'&&name&&!selected.has(name),'Use --case with a unique exact name');selected.add(name);}
 async function check(name,fn){if(!selected.size||selected.has(name)){await fn();cases.push(name);}}
+await check('relay retires observations interrupted during registration',async()=>{
+ for(const same of [true,false]){
+  let reads=0,demands=0,follow,release;
+  const held=new Promise(resolve=>{release=resolve;}),packets=[];
+  const request=probeId=>relay.request({...peer,request:{command:'snapshot',runId,probeId}});
+  const relay=new ReadOnlyMirrorRelay({
+   observe:()=>()=>{},snapshotDemand:()=>{demands++;},
+   read:async()=>{
+    const generation=++reads;
+    if(generation===1)follow=request('probe:new:2');
+    await held;
+    return {generation,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]}};
+   },
+   reply:async(_,message)=>{packets.push(message.probeId);return true;}
+  });
+  try{
+   const first=request(same?'probe:new:2':'probe:old:1'),duplicate=request('probe:new:2');
+   release();await Promise.all([first,follow,duplicate]);await flush();
+   assert.equal(demands,same?1:2,'duplicate joins the current probe even during synchronous read handoff');
+   assert.equal(reads,same?1:2);
+   assert.equal(packets.filter(id=>id==='probe:new:2').length,1);
+  }finally{release();relay.dispose();}
+ }
+ for(const edge of ['replace','power','same']){
+  const next=edge==='replace'?{...peer,connection:'2'}:peer;
+  let reads=0,follow,release;
+  const held=new Promise(resolve=>{release=resolve;}),packets=[];
+  const request=owner=>relay.request({...owner,request:{command:'snapshot',runId}});
+  const relay=new ReadOnlyMirrorRelay({
+   observe:()=>()=>{},
+   read:async()=>{
+    const generation=++reads;
+    if(generation===1){
+     if(edge==='replace')relay.connected(next);
+     if(edge==='power')relay.advancePowerScope();
+     follow=request(next);
+    }
+    await held;
+    return {generation,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]}};
+   },
+   reply:async(connection,message)=>{packets.push([connection,message.snapshot.generation]);return true;}
+  });
+  try{
+   const first=request(peer);
+   await flush();
+   const last=request(next);await flush();
+   const expected=edge==='same'?1:2;
+   assert.equal(reads,expected,edge+' shares only the active read during synchronous handoff');
+   release();await Promise.all([first,follow,last]);await flush();
+   assert.deepEqual(packets,[[next.connection,expected]],edge+' delivers the active read once');
+  }finally{release();relay.dispose();}
+ }
+ for(const edge of ['dispose','replace','disconnect']){
+  let release,reads=0,settled=0;
+  const packets=[],held=new Promise(resolve=>{release=resolve;});
+  const relay=new ReadOnlyMirrorRelay({
+   observe:()=>()=>{},
+   read:async()=>{const generation=++reads;if(generation===1)await held;
+    return {generation,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]}};},
+   reply:async(connection,message)=>{packets.push([connection,message.snapshot.generation]);return true;}
+  });
+  const request=owner=>relay.request({...owner,request:{command:'snapshot',runId}});
+  try{
+   const old=Array.from({length:32},()=>request(peer).then(()=>++settled));
+   await flush();assert.equal(reads,1);
+   if(edge==='dispose')relay.dispose();
+   else if(edge==='disconnect')relay.connected({...peer,connected:false});
+   else {const next={...peer,connection:'2'};relay.connected(next);await request(next);}
+   await flush();
+   assert.equal(settled,32,edge+' releases all snapshot waiters before old IO completes');
+   release();await Promise.all(old);await flush();
+   assert.deepEqual(packets,edge==='replace'?[['2',2]]:[]);
+   assert.equal(reads,edge==='replace'?2:1);
+  }finally{release();relay.dispose();}
+ }
+ {
+  const replies=[],pending=[],timers=new Set();
+  let reads=0,first=true;
+  const request=probeId=>relay.request({...peer,request:{command:'snapshot',runId,probeId}});
+  const relay=new ReadOnlyMirrorRelay({
+   observe(){
+    if(first){
+     first=false;
+     void relay.request({...peer,request:{command:'snapshot',runId,subscribe:false}});
+     pending.push(request('probe:nested:1'),request('probe:nested:2'));
+    }
+    return ()=>{};
+   },
+   schedule:fn=>{timers.add(fn);return fn;},cancel:fn=>timers.delete(fn),
+   read:async()=>{++reads;return {generation:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]}};},
+   reply:async(_,message)=>{replies.push(message.probeId);return replies.length>1;}
+  });
+  try{
+   await request();await Promise.all(pending);await flush();
+   assert.deepEqual(replies,['probe:nested:2']);assert.equal(timers.size,1);
+   for(const fn of timers){timers.delete(fn);fn();}
+   await flush();
+   assert.equal(reads,1);
+   assert.deepEqual(replies,['probe:nested:2','probe:nested:2']);
+  }finally{relay.dispose();}
+ }
+ for(const edge of ['expired','at-limit','just-in-time','reopened','live','ordinary','shared','registration']){
+  let now=100,release;
+  const replies=[],timers=new Set();
+  const relay=new ReadOnlyMirrorRelay({
+   now:()=>now,observe:()=>{if(edge==='registration')now+=150;return ()=>{};},
+   schedule:(fn,ms)=>{assert.equal(ms,250);timers.add(fn);return fn;},cancel:fn=>timers.delete(fn),
+   read:async()=>({generation:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]}}),
+   reply:async(_,message)=>{
+    replies.push(message.probeId);
+    if(replies.length===1)return new Promise(resolve=>{release=resolve;});
+    return replies.length>2;
+   }
+  });
+  const request=fields=>relay.request({...peer,request:{command:'snapshot',runId,...fields}});
+  try{
+   const first=request({probeId:'probe:late:1'});await flush();
+   if(edge==='reopened'){
+    await request({subscribe:false});
+    await request({probeId:'probe:late:2'});
+   }
+   if(edge==='expired')now+=15000;
+   if(edge==='registration')now+=14600;
+   if(edge==='at-limit'||edge==='ordinary')now+=14750;
+   if(edge==='just-in-time')now+=14749;
+   if(edge==='ordinary')await request({});
+   if(edge==='shared'){
+    now+=14600;
+    await request({});
+    now+=200;
+   }
+   release(false);await first;await flush();
+   const tooLate=edge==='expired'||edge==='at-limit'||edge==='registration';
+   assert.equal(timers.size,Number(!tooLate),edge+' pending retry count');
+   now+=edge==='shared'?50:250;
+   for(const fn of timers){timers.delete(fn);fn();}
+   await flush();
+   assert.deepEqual(replies,edge==='shared'?['probe:late:1',undefined,'probe:late:1']:
+    tooLate?['probe:late:1']:edge==='ordinary'?
+    ['probe:late:1',undefined,undefined]:edge==='reopened'?
+    ['probe:late:1','probe:late:2','probe:late:2']:['probe:late:1','probe:late:1']);
+  }finally{relay.dispose();}
+ }
+ {
+  let first=true,delayed;
+  const replies=[],timers=new Map();
+  const request=probeId=>relay.request({...peer,request:{command:'snapshot',runId,probeId}});
+  const relay=new ReadOnlyMirrorRelay({
+   observe(){
+    if(first){
+     first=false;
+     void relay.request({...peer,request:{command:'snapshot',runId,subscribe:false}});
+     delayed=request('probe:panel:1');
+    }
+    return ()=>{};
+   },
+   schedule:fn=>{timers.set(fn,fn);return fn;},cancel:fn=>timers.delete(fn),
+   read:async()=>({generation:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]}}),
+   reply:async(_,message)=>{replies.push(message.probeId);return replies.length>1;}
+  });
+  try{
+   relay.connected(peer);
+   const initial=request();
+   await request('probe:panel:2');await delayed;await initial;await flush();
+   assert.deepEqual(replies,['probe:panel:2'],'older queued probe cannot reclaim the opening');
+   assert.equal(timers.size,1);
+   for(const fn of [...timers.keys()]){timers.delete(fn);fn();}
+   await flush();
+   assert.deepEqual(replies,['probe:panel:2','probe:panel:2'],'only current probe retries');
+  }finally{relay.dispose();}
+ }
+ for(const newer of [false,true]){
+  const observed=[],delivered=[];
+  let follow,first=true;
+  const request=steam=>relay.request({...peer,request:{command:'snapshot',runId,steam}});
+  const relay=new ReadOnlyMirrorRelay({
+   observeSteam:value=>{observed.push(value.appId);return true;},
+   observe(){
+    if(first){
+     first=false;
+     void relay.request({...peer,request:{command:'snapshot',runId,subscribe:false}});
+     const steam={availability:'observed',appId:'480',runningCount:1};
+     follow=request(steam);
+     steam.appId='777';
+    }
+    return ()=>{};
+   },
+   read:async()=>({generation:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]},
+    steam:{availability:'observed',appId:observed.at(-1),runningCount:1}}),
+   reply:async(_,message)=>{delivered.push(message.snapshot.steam.appId);return true;}
+  });
+  try{
+   relay.connected(peer);
+   const opening=request();
+   if(newer)await request({availability:'observed',appId:'730',runningCount:1});
+   await opening;await follow;await flush();
+   assert.deepEqual(observed,newer?['480','730']:['480'],'read Steam facts synchronously in arrival order');
+   assert.deepEqual(delivered,[newer?'730':'480'],'only the current selection reaches the panel');
+  }finally{relay.dispose();}
+ }
+ for(const edge of ['hide-reopen','hide-reopen-hide','hide-after-cleanup','replace']){
+  let active=0,peak=0,follow,first=true;
+  const replies=[];
+  const request=(owner,subscribe=true)=>relay.request({...owner,request:{command:'snapshot',runId,subscribe}});
+  const next={...peer,connection:'2'};
+  const relay=new ReadOnlyMirrorRelay({
+   observe(){
+    peak=Math.max(peak,++active);
+    return ()=>{
+     if(first){
+      first=false;follow=request(peer);
+      if(edge==='hide-reopen-hide')request(peer,false);
+     }
+     --active;
+    };
+   },
+   read:async()=>({generation:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]}}),
+   reply:async connection=>{replies.push(connection);return true;}
+  });
+  try{
+   relay.connected(peer);await request(peer);
+   if(edge==='replace')relay.connected(next);
+   else if(edge==='hide-after-cleanup'){
+    const closing=request(peer,false);
+    await request(peer,false);await closing;
+   }else await request(peer,false);
+   await follow;await flush();
+   assert.equal(peak,1,edge+' waits for observer cleanup');
+   assert.equal(active,Number(edge==='hide-reopen'),edge+' current owners only');
+   assert.deepEqual(replies,edge==='hide-reopen'?['1','1']:['1'],edge);
+   if(edge==='replace'){await request(next);assert.deepEqual(replies,['1','2']);}
+  }finally{relay.dispose();}
+  assert.equal(active,0,edge+' releases all observers');
+ }
+ for(const edge of ['hide','dispose','replace','replace-throw','replace-cleanup','reopen','reopen-hide']){
+  let reads=0,active=0,peak=0,registrations=0,follow;
+  const responses=[];
+  const snapshot=(owner,subscribe=true)=>relay.request({...owner,request:{command:'snapshot',runId,subscribe}});
+  const next={...peer,connection:'2'};
+  const relay=new ReadOnlyMirrorRelay({
+   observe(){
+    peak=Math.max(peak,++active);
+    if(++registrations===1){
+     if(edge==='dispose')relay.dispose();
+     else if(edge.startsWith('replace')){
+      relay.connected(next);follow=snapshot(next);
+      if(edge==='replace-throw'){--active;throw Error('registration rolled back');}
+      if(edge==='replace-cleanup')return ()=>{--active;throw Error('retired cleanup');};
+     }
+     else{
+      snapshot(peer,false);
+      if(edge.startsWith('reopen'))follow=snapshot(peer);
+      if(edge==='reopen-hide')snapshot(peer,false);
+     }
+    }
+    return ()=>{--active;};
+   },
+   read:async()=>{++reads;return {generation:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]}};},
+   reply:async connection=>{responses.push(connection);return true;}
+  });
+  try{
+   relay.connected(peer);await snapshot(peer);await follow;await flush();
+   const wanted=edge.startsWith('replace')||edge==='reopen';
+   assert.equal(peak,1,edge+' never overlaps registrations');
+   assert.equal(active,Number(wanted),edge+' live observers');
+   assert.equal(reads,Number(wanted),edge+' reads');
+   assert.deepEqual(responses,wanted?[edge.startsWith('replace')?'2':'1']:[],edge);
+   const owner=edge.startsWith('replace')?next:peer;
+   await snapshot(owner,false);await relay.refreshSnapshotAfterAttach(owner);await flush();
+   assert.equal(active,0,edge+' stays paused after attach');
+   assert.equal(reads,Number(wanted),edge+' no extra read after attach');
+  }finally{relay.dispose();}
+  assert.equal(active,0,edge+' cleanup');
+ }
+});
 function relayFixture(){let reads=0,observes=0;const replies=[];let invalidate=()=>{};const relay=new ReadOnlyMirrorRelay({read:async()=>{reads++;return {generation:1,ready:true,game:null,fan:{supported:false,enabled:false,preset:'',choices:[]},actions:{performance:false}};},observe:fn=>{observes++;invalidate=fn;return()=>{};},reply:async(connection,message)=>{replies.push({connection,message});return true;}});return {relay,replies,reads:()=>reads,observes:()=>observes,invalidate:()=>invalidate()};}
 await check('relay waits for authenticated demand',async()=>{// Compilation reuse must not reuse a context, module, dependency, globals or a changed source.
 const text='globalThis.loadCounter=(globalThis.loadCounter??0)+1;module.exports={marker:globalThis.loadCounter,value:fixtureValue,dep:require("fixture-dep"),count:0};';
@@ -96,13 +371,14 @@ await check('host read is side-effect free and exposes only continuous performan
     }else{
      configFails=mode!=='controller';await demand(true);if(configFails)for(const delay of [250,1000,3000,10000]){f.advanceController(delay);await flush();}
      assert.equal(latest().ready,true);assert.equal(f.controllerTimerCount(),configFails?1:0);const powerBefore=f.counts.power;
-     const payload=mode==='monitor'?{...structuredClone(f.state.monitor),enabled:false}:mode==='controller'?rawController:{...f.state.power,known:true,phase:'suspending',generation:f.state.power.generation+1,hardwareWritesAllowed:false};
+     const payload=mode==='monitor'?{...structuredClone(f.state.monitor),enabled:false}:mode==='controller'?{...rawController,inputReceiptPowerScope:[f.state.power.generation,f.state.power.suspendSerial,f.state.power.observedNotificationSequence],inputReceiptPowerPublicationRevision:f.state.power.publicationRevision}:{...f.state.power,known:true,phase:'suspending',generation:f.state.power.generation+1,hardwareWritesAllowed:false};
      oldEvent.callback(structuredClone(payload));await flush();const afterOld=f.counts.power;f.advanceController(250);await flush();
      console.log(JSON.stringify({retiredHostObserved:{mode,powerBefore,afterOld,powerAfter250:f.counts.power,recoveryTimers:f.controllerTimerCount(),ready:latest()?.ready}}));
      assert.equal(f.counts.power,powerBefore,'Retired '+mode+' callback cannot start a current read');assert.equal(f.controllerTimerCount(),configFails?1:0,'Retired callback cannot rearm current recovery or controller timers');
      for(let i=0;i<100;i++)oldEvent.callback(structuredClone(payload));await flush();assert.equal(f.counts.power,powerBefore,'Repeated retired notifications cannot bypass the new demand');
      if(mode==='controller'){
-      f.state.gamepadState=structuredClone(rawController);f.emit('gamepad.state',f.state.gamepadState);await flush();assert.equal(f.counts.power,powerBefore+1);assert.equal(latest().virtualController.locked,true);assert.equal(f.controllerTimerCount(),1);f.advanceController(1000);await flush();assert.equal(latest().virtualController.locked,false);assert.equal(f.controllerTimerCount(),0);
+      f.state.power.publicationRevision++;f.emit('power.lifecycleChanged',structuredClone(f.state.power));await flush();
+      f.setControllerFrame(structuredClone(rawController));f.emit('gamepad.state',f.state.gamepadState);await flush();assert.equal(f.counts.power,powerBefore+1);assert.equal(latest().virtualController.locked,true);assert.equal(f.controllerTimerCount(),1);f.advanceController(1000);await flush();assert.equal(latest().virtualController.locked,false);assert.equal(f.controllerTimerCount(),0);
      }else{
       f.state.monitor={...f.state.monitor,enabled:false};f.monitorChanged();await flush();assert.equal(latest().monitor.enabled,false);assert.equal(latest().actions.monitor,true);
       const view=latest(),clientId='retired-'+mode,id=clientId+':1';f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'monitor.setEnabled',runId,id,clientId,sequence:1,generation:view.generation,revision:view.revision,args:{enabled:true}}});await flush();assert.equal(f.replies.find(row=>row.message.id===id)?.message.ok,true);assert.equal(f.counts.monitorSaves,1);assert.equal(f.counts.monitorApplies,1);

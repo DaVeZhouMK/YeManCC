@@ -9,6 +9,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
+import { withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
@@ -27,16 +28,19 @@ const compiled = transformSync(`${section}\nexport { detailLoggingEnabled, detai
 const passed = [];
 
 async function check(name, fn) { await fn(); passed.push(name); }
-function fixture(handler) {
+function fixture(handler, getBootModeStartupEvidence = () => ({schema:1,stage:'steam-startup',outcome:'power-retired'})) {
   const calls = [], messages = [], errMsg = ref('');
   const module = { exports: {} };
   vm.runInNewContext(compiled, {
     module, exports: module.exports, ref, errMsg, Error, String, tdpDiagnosticDeliveryFailures: () => 0, tdpDiagnosticDeliveryEvidence: () => ({schema:1,inFlightRequests:0}),
     frontendDiagnosticDeliveryFailures: () => 0, frontendDiagnosticDeliveryEvidence: () => ({schema:1,failureCount:0,channels:[]}),
     getSharedPowerLifecycleDiagnostics: () => ({}),
+    getBootModeStartupEvidence,
     captureKeyFeedbackPopupActivation: () => null, settingsFeedbackEpoch: 0,
     takeOrdinaryExportReplyEvidence: () => null, rememberOrdinaryExportReply: () => {},
-    performance, settingsActive: ref(false), settingsSection: ref('diagnostics'),
+    performance, settingsActive: ref(true), settingsSection: ref('diagnostics'), isUiVisible: () => true, watch() {},
+    captureSharedPowerPublicationPermit: () => ({ wire: { powerScope: [1, 2, 3], powerPublicationRevision: 4 }, current: () => true }),
+    sendKeyFeedback() {},
     invoke: async (...args) => { calls.push(args); return handler(...args); },
     dialog: { message: async (...args) => { messages.push(args); throw new Error('Unexpected popup'); } },
   }, { filename: sourcePath });
@@ -46,6 +50,26 @@ const successfulArchive = { ok: true, path: 'X:\\fixture\\YeManCC-logs.zip', cou
 const exportText = `日志 ZIP 已导出到桌面（本次收集 7 个日志文件）：${successfulArchive.path}`;
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
+// Use the same production export handler as the UI tests, with a live fixture
+// getter. Forward the actual request handed to the inert archive IPC port.
+export async function captureBootExport(getEvidence) {
+  assert.equal(typeof getEvidence,'function');
+  let observation;
+  const f=fixture(async()=>successfulArchive,()=> {
+    assert.equal(observation,undefined);
+    observation=getEvidence();
+    return observation;
+  });
+  await f.exportAllLogs({currentTarget:null});
+  assert.equal(f.calls.length,1);
+  const [command,args]=f.calls[0];
+  assert.equal(command,'logs.exportAll');
+  assert(observation && args.bootModeStartup===observation);
+  assert.equal(f.detailLogStatus.value,exportText);
+  assert.equal(f.messages.length,0);
+  return JSON.parse(JSON.stringify(args));
+}
+if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
 try {
   await check('real-vue-script-and-template-compile', () => {
     assert.deepEqual(errors, []);
@@ -108,9 +132,9 @@ try {
   });
   await check('toggle-on-only-updates-button-state', async () => {
     const f = fixture(async () => ({ ok: true, virtual: true }));
-    await f.toggleDetailLogging();
+    await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
     assert.equal(f.calls[0][0], 'logs.domainSetEnabled');
-    assert.equal(JSON.stringify(f.calls[0][1]), '{"domain":"virtual","enabled":true}');
+    assert.equal(JSON.stringify(f.calls[0][1]), '{"domain":"virtual","enabled":true,"powerScope":[1,2,3],"powerPublicationRevision":4}');
     assert.equal(f.detailLoggingEnabled.value, true);
     assert.equal(f.detailLogBusy.value, false);
     assert.equal(f.detailLogStatus.value, '');
@@ -120,7 +144,7 @@ try {
   await check('toggle-off-only-updates-button-state', async () => {
     const f = fixture(async () => ({ ok: true, virtual: false }));
     f.detailLoggingEnabled.value = true;
-    await f.toggleDetailLogging();
+    await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
     assert.equal(f.calls[0][1].enabled, false);
     assert.equal(f.detailLoggingEnabled.value, false);
     assert.equal(f.detailLogStatus.value, '');
@@ -130,13 +154,13 @@ try {
   await check('toggle-preserves-previous-export-information', async () => {
     const f = fixture(async () => ({ ok: true, virtual: true }));
     f.detailLogStatus.value = exportText;
-    await f.toggleDetailLogging();
+    await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
     assert.equal(f.detailLogStatus.value, exportText);
     assert.equal(f.messages.length, 0);
   });
   await check('failed-save-retains-button-state-and-reports-only-in-page-error-area', async () => {
     const f = fixture(async () => ({ ok: false, reason: 'fixture-write-failed' }));
-    await f.toggleDetailLogging();
+    await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
     assert.equal(f.errMsg.value, '日志设置失败：fixture-write-failed');
     assert.equal(f.detailLoggingEnabled.value, false);
     assert.equal(f.detailLogBusy.value, false);
@@ -146,7 +170,7 @@ try {
   await check('unconfirmed-save-or-invalid-state-does-not-update-button', async () => {
     for (const response of [{ virtual: true }, { ok: true, virtual: 'true' }]) {
       const f = fixture(async () => response);
-      await f.toggleDetailLogging();
+      await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
       assert(f.errMsg.value.startsWith('日志设置失败：'));
       assert.equal(f.detailLoggingEnabled.value, false);
       assert.equal(f.detailLogStatus.value, '');
@@ -155,14 +179,15 @@ try {
   });
   await check('ordinary-export-reports-one-zip-destination-and-input-log-count', async () => {
     const f = fixture(async () => successfulArchive);
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.calls[0][0], 'logs.exportAll');
     assert.deepEqual(Object.keys(f.calls[0][1]).sort(), [
-      'frontendDiagnosticDeliveryEvidence', 'frontendDiagnosticDeliveryFailures', 'sharedPowerLifecycleDiagnostics',
+      'bootModeStartup', 'frontendDiagnosticDeliveryEvidence', 'frontendDiagnosticDeliveryFailures', 'powerPublicationRevision', 'powerScope', 'priorOrdinaryExportReply', 'sharedPowerLifecycleDiagnostics',
       'tdpDiagnosticDeliveryEvidence', 'tdpDiagnosticDeliveryFailures',
     ]);
     assert.deepEqual(f.calls[0][1].tdpDiagnosticDeliveryEvidence,{schema:1,inFlightRequests:0});
     assert.deepEqual(f.calls[0][1].frontendDiagnosticDeliveryEvidence,{schema:1,failureCount:0,channels:[]});
+    assert.deepEqual(f.calls[0][1].bootModeStartup,{schema:1,stage:'steam-startup',outcome:'power-retired'});
     assert.equal(f.calls[0][2].timeoutMs, 900000, '15-minute UI wait covers two five-minute attempts and snapshot work');
     assert.equal(f.detailLogStatus.value, exportText);
     assert.equal(f.detailLogBusy.value, false);
@@ -170,26 +195,26 @@ try {
   });
   await check('steam-complete-export-reports-copied-count-inline', async () => {
     const f = fixture(async () => ({ ...successfulArchive, steamLogs: { status: 'collected', copied: 45, skipped: 0, discoveryIssues: 0 } }));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.detailLogStatus.value, exportText + '；Steam 日志已复制 45 个');
     assert.equal(f.messages.length, 0);
   });
   await check('steam-partial-export-cannot-look-complete', async () => {
     const f = fixture(async () => ({ ...successfulArchive, steamLogs: { status: 'snapshot-partial', copied: 44, skipped: 1, discoveryIssues: 0 } }));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert(f.detailLogStatus.value.includes('收集不完整（1 项）'));
     assert(f.detailLogStatus.value.includes('steam/steam-log-export.json'));
     assert.equal(f.detailLogBusy.value, false);
   });
   await check('steam-missing-installation-is-explicit-not-an-export-failure', async () => {
     const f = fixture(async () => ({ ...successfulArchive, steamLogs: { status: 'not-installed-or-unavailable', copied: 0, skipped: 0 } }));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert(f.detailLogStatus.value.includes('Steam 日志已复制 0 个（not-installed-or-unavailable）'));
     assert(!f.detailLogStatus.value.startsWith('导出失败'));
   });
   await check('export-failure-is-inline-and-clears-busy-state', async () => {
     const f = fixture(async () => ({ ok: false, reason: 'archive-failed-after-2-attempts' }));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.detailLogStatus.value, '导出未完成：日志打包失败');
     assert.equal(f.detailLogBusy.value, false);
     assert.equal(f.messages.length, 0);
@@ -200,7 +225,7 @@ try {
       ['archive-failed-after-2-attempts', 'tar-exit-nonzero', 5, 2],
     ]) {
       const f = fixture(async () => ({ ok: false, reason, lastError, win32Error, attempts, cleanupOk: false }));
-      await f.exportAllLogs();
+      await f.exportAllLogs({ currentTarget: null });
       assert.equal(f.detailLogStatus.value, `导出未完成：日志打包失败；失败阶段：${lastError}；Win32 代码：${win32Error}；尝试次数：${attempts}；临时文件清理未完成`);
       assert.equal(f.detailLogBusy.value, false);
       assert.equal(f.calls.length, 1, 'Showing native retry count must not retry the export');
@@ -216,7 +241,7 @@ try {
       [{ cleanupOk: false }, '临时文件清理未完成'],
     ]) {
       const f = fixture(async () => ({ ok: false, ...fields }));
-      await f.exportAllLogs();
+      await f.exportAllLogs({ currentTarget: null });
       assert(f.detailLogStatus.value.startsWith('导出未完成：'));
       assert(f.detailLogStatus.value.includes(detail), detail);
       assert(!f.detailLogStatus.value.includes('undefined'));
@@ -227,14 +252,14 @@ try {
   });
   await check('export-success-with-cleanup-and-attempt-metadata-keeps-original-feedback', async () => {
     const f = fixture(async () => ({ ...successfulArchive, attempts: 2, cleanupOk: true }));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.detailLogStatus.value, exportText);
     assert.equal(f.detailLogBusy.value, false);
     assert.equal(f.messages.length, 0);
   });
   await check('export-success-with-cleanup-failure-stays-success-with-inline-warning', async () => {
     const f = fixture(async () => ({ ...successfulArchive, cleanupOk: false }));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.detailLogStatus.value, exportText + '；临时文件清理未完成');
     assert.equal(f.detailLogBusy.value, false);
     assert.equal(f.calls.length, 1);
@@ -243,9 +268,9 @@ try {
   await check('successful-export-after-detailed-failure-clears-stale-diagnostics', async () => {
     let calls = 0;
     const f = fixture(async () => ++calls === 1 ? { ok: false, reason: 'archive-failed-after-2-attempts', lastError: 'publish-zip-failed', win32Error: 32, attempts: 2, cleanupOk: false } : successfulArchive);
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert(f.detailLogStatus.value.includes('publish-zip-failed'));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.detailLogStatus.value, exportText);
     assert.equal(f.detailLogBusy.value, false);
     assert.equal(f.calls.length, 2);
@@ -254,7 +279,7 @@ try {
   await check('unconfirmed-export-or-missing-path-cannot-show-success', async () => {
     for (const response of [{ ok: true }, { path: successfulArchive.path }]) {
       const f = fixture(async () => response);
-      await f.exportAllLogs();
+      await f.exportAllLogs({ currentTarget: null });
       assert(f.detailLogStatus.value.startsWith('导出结果未确认：'));
       assert.equal(f.messages.length, 0);
     }
@@ -263,11 +288,11 @@ try {
     const pending = deferred();
     const f = fixture(() => pending.promise);
     f.detailLogStatus.value = 'old-export';
-    const work = f.exportAllLogs();
+    const work = f.exportAllLogs({ currentTarget: null });
     assert.equal(f.detailLogBusy.value, true);
     assert.equal(f.detailLogStatus.value, '正在打包全部日志…');
-    await f.exportAllLogs();
-    await f.toggleDetailLogging();
+    await f.exportAllLogs({ currentTarget: null });
+    await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
     assert.equal(f.calls.length, 1);
     pending.resolve(successfulArchive);
     await work;
@@ -278,11 +303,11 @@ try {
   await check('pending-save-has-no-extra-feedback-and-rejects-duplicate-actions', async () => {
     const pending = deferred();
     const f = fixture(() => pending.promise);
-    const work = f.toggleDetailLogging();
+    const work = f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
     assert.equal(f.detailLogBusy.value, true);
     assert.equal(f.detailLogStatus.value, '');
-    await f.toggleDetailLogging();
-    await f.exportAllLogs();
+    await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
+    await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.calls.length, 1);
     pending.resolve({ ok: true, virtual: true });
     await work;
@@ -291,7 +316,7 @@ try {
   });
   await check('snapshot-half-tail-warning-preserves-success-and-no-popup', async () => {
     const f = fixture(async () => ({ ok: true, path: 'C:\\fixture\\export.zip', count: 4, snapshotBoundaryWarnings: 1 }));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert(f.detailLogStatus.value.includes('已导出'));
     assert(f.detailLogStatus.value.includes('日志快照异常'));
     assert(f.detailLogStatus.value.includes('log-export-snapshot.json'));
@@ -299,13 +324,13 @@ try {
   });
   await check('snapshot-inspection-failure-is-not-silently-complete', async () => {
     const f = fixture(async () => ({ ok: true, path: 'C:\\fixture\\export.zip', count: 4, snapshotInspectionFailures: 1 }));
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert(f.detailLogStatus.value.includes('快照检查未完成'));
     assert.equal(f.messages.length, 0);
   });
   await check('export-transport-error-is-inline-without-popup', async () => {
     const f = fixture(async () => { throw 'fixture-transport-failed'; });
-    await f.exportAllLogs();
+    await f.exportAllLogs({ currentTarget: null });
     assert.equal(f.detailLogStatus.value, '导出结果未确认：fixture-transport-failed');
     assert.equal(f.detailLogBusy.value, false);
     assert.equal(f.messages.length, 0);
@@ -313,7 +338,7 @@ try {
   await check('successful-toggle-clears-previous-save-error-without-success-message', async () => {
     const f = fixture(async () => ({ ok: true, virtual: true }));
     f.errMsg.value = '日志设置失败：fixture';
-    await f.toggleDetailLogging();
+    await f.toggleDetailLogging(!f.detailLoggingEnabled.value, () => {});
     assert.equal(f.errMsg.value, '');
     assert.equal(f.detailLogStatus.value, '');
     assert.equal(f.messages.length, 0);
@@ -321,8 +346,8 @@ try {
   }
   await check('bound-view-unchanged-during-test', () => assert(bound.equals(fs.readFileSync(sourcePath))));
   const arg = process.argv.indexOf('--output-dir');
-  const output = arg >= 0 ? path.resolve(process.argv[arg + 1]) : path.resolve(root, '../../Build/Validation/DiagnosticLogUI');
-  fs.mkdirSync(output, { recursive: true });
+  const requestedOutput = arg < 0 ? null : process.argv[arg + 1];
+  assert(arg < 0 || (requestedOutput && !requestedOutput.startsWith('--')), '--output-dir requires a directory');
   const report = {
     suite: 'Diagnostic log UI no-popup inline export feedback', selection: exportFeedbackOnly ? 'export-feedback-only' : 'all',
     passed: passed.length, failures: 0, cases: passed,
@@ -330,9 +355,14 @@ try {
     scope: 'Compiled real Vue SFC and extracted production log handlers with fixture IPC/dialog',
     realProductOrHardwareExecuted: false, realUserSettingsRead: false, releasePackageRebuilt: false,
   };
-  fs.writeFileSync(path.join(output, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+  if (requestedOutput) {
+    withHwinfoFixtureOutput(requestedOutput, 'diagnostic-log-ui', output => {
+      fs.writeFileSync(path.join(output, 'report.json'), JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
+    });
+  }
   console.log(JSON.stringify(report, null, 2));
 } catch (error) {
   console.error('FAILED after', passed.length, 'checks:', error);
   process.exitCode = 1;
+}
 }

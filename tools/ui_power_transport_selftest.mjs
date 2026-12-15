@@ -51,7 +51,7 @@ async function fixture(){
  const hintWithBackoff=async(name,ms)=>{const count=sent.length;await event(name);assert.equal(sent.length,count,'a hint cannot bypass the shared retry timer');await fire(ms);assert.equal(sent.length,count+1,'the armed timer starts exactly one read');};
  const cleanup=async()=>{reader.stop();while(held.length)await wire.release();await flush();assert.equal(timers.size,0,'no pending IPC timeout or shared retry survives disposal');assert.equal(legacyCalls,0);};
  const visibility=async state=>{document.visibilityState=state;document.dispatchEvent(new Event('visibilitychange'));await flush();};
- activeFixture={wire,life,powerLifecycle,getSharedPowerLifecycle,onSharedPowerLifecycle,reader,event,suspend,fire,hintWithBackoff,sent,held,timers,cleanup,visibility};
+ activeFixture={window,wire,life,powerLifecycle,getSharedPowerLifecycle,onSharedPowerLifecycle,reader,event,suspend,fire,hintWithBackoff,sent,held,timers,cleanup,visibility};
  await flush();return activeFixture;
 }
 const checks=[];
@@ -78,6 +78,18 @@ await test('WebView recovering retires the pending read; only its replacement ca
  assert.equal(f.held.length,2);assert.deepEqual([...f.timers.values()].map(t=>t.ms),[3000]);
  assert.equal(f.life.isUiVisible(),false);
  await f.wire.release();assert.equal(f.life.isUiVisible(),false,'late Ready from the retired IPC must not reopen the UI');
+ await f.wire.release();assert.equal(f.life.isUiVisible(),true);assert.equal(f.timers.size,0);
+});
+await test('untagged recovery cannot cancel or fan out after tagged WebView recovery',async()=>{
+ const f=await fixture();await f.suspend(2);await holdReady(f,2);
+ let delivered=0;f.window.addEventListener('ipc:webview.recovering',()=>{++delivered;});
+ const count=f.sent.length;f.wire.hold=true;
+ await f.event('webview.recovering',{generation:14});
+ assert.equal(f.sent.length,count+1);assert.equal(f.held.length,2);assert.equal(delivered,1);
+ for(const detail of [{generation:13},{generation:14},{reason:'untagged'},{generation:0}])await f.event('webview.recovering',detail);
+ assert.equal(delivered,1,'obsolete recovery must not reach DOM subscribers');
+ assert.equal(f.sent.length,count+1,'obsolete recovery must not replace the current read');
+ await f.wire.release();assert.equal(f.life.isUiVisible(),false);
  await f.wire.release();assert.equal(f.life.isUiVisible(),true);assert.equal(f.timers.size,0);
 });
 await test('actual IPC timeout stays closed and next existing edge retries the read',async()=>{
@@ -108,7 +120,7 @@ await test('document-only visibility return repairs a missed suspend behind cach
  f.wire.state=ready(2);await f.hintWithBackoff('window.shown',1000);assert.equal(f.life.isUiVisible(),true);
  await f.visibility('hidden');await f.event('power.lifecycleChanged',ready(3));
  const settled=f.sent.length;await f.visibility('visible');await f.visibility('visible');
- assert.equal(f.sent.length,settled,'a current Ready or duplicate visible event must not start another read');
+ assert.equal(f.sent.length,settled+1,'one visible-edge read covers later missed cycles; duplicate visible events do not add reads');
  assert.equal(f.life.getUiVisibilityState().powerGeneration,3);
 });
 await test('replacing a hidden presentation owner cannot settle the visible read from cached Ready',async()=>{

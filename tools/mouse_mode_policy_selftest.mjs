@@ -3,19 +3,22 @@ import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const args=process.argv.slice(2),positional=[];let selected=null,mainSource=null;
 for(let i=0;i<args.length;++i){
- if(args[i]==='--selected'){assert.equal(selected,null,'Duplicate selection');selected=args[++i];assert.ok(['release-retry','mode-save','shortcut-modes','isolation-stop','desktop-speed','joy-speed','application-copy-boundary'].includes(selected),'Unknown mouse policy selection');}
+ if(args[i]==='--selected'){assert.equal(selected,null,'Duplicate selection');selected=args[++i];assert.ok(['release-retry','mode-save','shortcut-modes','isolation-stop','external-owner','desktop-speed','joy-speed','application-copy-boundary'].includes(selected),'Unknown mouse policy selection');}
  else if(args[i]==='--main-source'){assert.equal(mainSource,null,'Duplicate main source');assert.ok(args[i+1]&&!args[i+1].startsWith('--'),'Missing main source');mainSource=path.resolve(args[++i]);}
  else {assert.ok(!args[i].startsWith('--'),'Unknown mouse policy option: '+args[i]);positional.push(args[i]);}
 }
 assert.equal(positional.length,1,'Expected one evidence directory');
 const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(positional[0]);fs.mkdirSync(out,{recursive:true});
+const resultPath=path.join(out,'mouse-policy-result.json');
+assert.equal(path.relative(out,fs.realpathSync(out)),'','Evidence directory must resolve to itself');
+assert.equal(fs.lstatSync(resultPath,{throwIfNoEntry:false}),undefined,'Existing mouse policy receipt');
 const inputs=[mainSource||'native/main.cpp','native/game_application_catalog.h','native/game_library_blacklist_entries.h','native/mouse_mode_application_rules.h','tools/fixtures/legion_motion_consumer/extract_main.mjs','native/mouse_mode_policy.h','native/mouse_mode_foreground.h','native/mouse_mode_foreground_rules.h','native/sleep_power_state.h','tools/mouse_mode_policy_selftest.cpp','deps/json/json.hpp'];const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');const hashes=Object.fromEntries(inputs.map(f=>[f,hash(path.resolve(root,f))]));
 const inherited=process.env.YMCC_MOUSE_FIXTURE_INHERIT_TOOLCHAIN==='1';
 const prefix=inherited?'@echo off\r\n':calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');const results=[];
 const variants=selected==='mode-save'?['Checked','Optimized','ignore-mode-save-failure','ignore-mode-save-conflict']:selected?['Checked','Optimized','release-retry-disabled','release-retry-no-backoff','release-retry-no-context-check','stale-off-publication']:['Checked','Optimized','desktop-guard-removed','old-shell-class-filter','stale-off-publication','old-desktop-only','category-guards-removed'];
-for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-still-debounced']:selected==='joy-speed'?['Checked','Optimized','joy-still-debounced']:selected==='isolation-stop'||selected==='shortcut-modes'||selected==='application-copy-boundary'?['Checked','Optimized']:variants){
+for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-still-debounced']:selected==='joy-speed'?['Checked','Optimized','joy-still-debounced']:selected==='isolation-stop'||selected==='external-owner'||selected==='shortcut-modes'||selected==='application-copy-boundary'?['Checked','Optimized']:variants){
  // Variant logs are evidence; the compiler tree always has a fresh owner.
- const evidence=path.join(out,variant);fs.mkdirSync(evidence,{recursive:true});
+ const evidence=path.join(out,variant);fs.mkdirSync(evidence);
  const evidenceRoot=fs.realpathSync(out);
  const dir=fs.mkdtempSync(path.join(evidenceRoot,'.mouse-policy-build-'));
  try {
@@ -68,11 +71,11 @@ for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-
  fs.copyFileSync(path.join(root,'native/mouse_mode_application_rules.h'),path.join(dir,'mouse_mode_application_rules.h'));
  const runtime=inherited?(variant==='Checked'?'/MTd':'/MT'):(variant==='Checked'?'/MDd':'/MD');
  const cmd=prefix+'set "CL="\r\nset "_CL_="\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 '+(variant==='Checked'?'/Od /RTC1':'/O2')+' '+runtime+' /I"'+dir+'" /I"'+root+'/native" /I"'+root+'/deps/json" "'+root+'/tools/mouse_mode_policy_selftest.cpp" /Fo"'+dir+'/test.obj" /Fe"'+dir+'/test.exe"\r\nexit /b %errorlevel%\r\n';fs.writeFileSync(path.join(dir,'compile.cmd'),cmd);
- const build=spawnSync('cmd.exe',['/d','/c',path.join(dir,'compile.cmd')],{encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(evidence,'build.log'),build.stdout+'\n'+build.stderr);assert.equal(build.status,0,'Policy compilation failed: '+dir);
+ const build=spawnSync('cmd.exe',['/d','/c',path.join(dir,'compile.cmd')],{cwd:dir,env:{...process.env,TEMP:dir,TMP:dir,TMPDIR:dir},encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(evidence,'build.log'),build.stdout+'\n'+build.stderr,{flag:'wx'});assert.equal(build.status,0,'Policy compilation failed: '+dir);
  const scenario=variant==='stale-off-publication'?'readback-epoch-fence':variant==='release-retry-no-context-check'?'current-context-and-mode':'stable-game-provider-recovers';
  const selection=selected==='mode-save'||selected==='desktop-speed'||selected==='joy-speed'||selected==='application-copy-boundary'?selected:selected?(variant==='Checked'||variant==='Optimized'?selected:'release-retry:'+scenario):null;
  const runArgs=selection?['--selected',selection]:[];
- const run=spawnSync(path.join(dir,'test.exe'),runArgs,{encoding:'utf8',windowsHide:true,timeout:25000});fs.writeFileSync(path.join(evidence,'execution.log'),run.stdout+'\n'+run.stderr);const report=JSON.parse(run.stdout);
+ const run=spawnSync(path.join(dir,'test.exe'),runArgs,{cwd:dir,env:{...process.env,TEMP:dir,TMP:dir,TMPDIR:dir},encoding:'utf8',windowsHide:true,timeout:25000});fs.writeFileSync(path.join(evidence,'execution.log'),run.stdout+'\n'+run.stderr,{flag:'wx'});const report=JSON.parse(run.stdout);
  const rejection=selected?{'release-retry-disabled':'release-retry-stable-game-recovers-without-context-change','release-retry-no-backoff':'release-retry-never-runs-before-backoff','release-retry-no-context-check':'release-retry-reobserves-before-off-dispatch','stale-off-publication':'release-retry-old-result-cannot-overwrite-new-readback-epoch'}:{'desktop-guard-removed':'null-foreground-never-desktop','old-shell-class-filter':'logged-explorer-popup-remains-desktop','stale-off-publication':'inflight-retained-off-must-not-overwrite-new-readback','old-desktop-only':'ordinary-browser-with-no-game-enables','category-guards-removed':'shared-emulator-profile-blocked-before-game-threshold'};
  const expectedRejection=variant==='desktop-still-debounced'?'desktop-speed-prepare-must-not-debounce':variant==='joy-still-debounced'?'joy-speed-start-must-not-debounce':selected==='mode-save'?{'ignore-mode-save-failure':'failed-mode-write-cannot-confirm','ignore-mode-save-conflict':'conflict-returns-observed-disk-mode-without-confirming'}[variant]:rejection[variant];
  if(expectedRejection){assert.equal(run.status,1);assert.equal(report.error,expectedRejection);}else {assert.equal(run.status,0,JSON.stringify(report));assert.equal(report.status,'PASS');if(selection)assert.equal(report.selection,selection);}
@@ -85,9 +88,9 @@ for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-
   const retired=fs.readdirSync(resolved,{withFileTypes:true}).filter(entry=>entry.isFile()).map(entry=>{
    const file=path.join(resolved,entry.name);return {name:entry.name,bytes:fs.statSync(file).size,sha256:hash(file)};
   });
-  fs.writeFileSync(path.join(evidence,'retired-build-files.json'),JSON.stringify(retired,null,2));
+  fs.writeFileSync(path.join(evidence,'retired-build-files.json'),JSON.stringify(retired,null,2),{flag:'wx'});
   fs.rmSync(resolved,{recursive:true,maxRetries:3,retryDelay:100});
  }
 }
 for(const [f,h]of Object.entries(hashes))assert.equal(hash(path.resolve(root,f)),h,'Input changed: '+f);
-fs.writeFileSync(path.join(out,'mouse-policy-result.json'),JSON.stringify({status:'PASS',selection:selected,sourceHashes:hashes,results},null,2));console.log(JSON.stringify({status:'PASS',selection:selected,results},null,2));
+fs.writeFileSync(resultPath,JSON.stringify({status:'PASS',selection:selected,sourceHashes:hashes,results},null,2),{flag:'wx'});console.log(JSON.stringify({status:'PASS',selection:selected,results},null,2));

@@ -6,9 +6,15 @@ const observerCase='a throwing UI observer does not prevent other observers or c
 const selectionArgs=process.argv.slice(2);let observerOnly=false,debounceOnly=false,baseline=false,legacyArtifact=null;
 for(const arg of selectionArgs){if(arg==='--debounce-only'){assert(!debounceOnly,'STABILITY_SELECTOR_DUPLICATE');debounceOnly=true;}else if(arg==='--observer-only'){assert(!observerOnly,'STABILITY_SELECTOR_DUPLICATE');observerOnly=true;}else if(arg==='--baseline'){assert(!baseline,'STABILITY_SELECTOR_DUPLICATE');baseline=true;}else{assert(path.isAbsolute(arg)&&legacyArtifact===null,'STABILITY_SELECTOR_UNKNOWN');legacyArtifact=arg;}}
 assert(!(observerOnly&&debounceOnly),'STABILITY_SELECTOR_CONFLICT');
-// Reject malformed selections before fixture modules create output or load business sources.
+const artifactRoot=process.env.YMCC_DECKY_ARTIFACT_ROOT;
+const label=baseline?'BASELINE-STABILITY-MATRIX.json':'DECKY-STABILITY-MATRIX.json';
+let receiptPath;
+if(artifactRoot!==undefined){
+ assert(artifactRoot.trim(),'STABILITY_ARTIFACT_ROOT_EMPTY');
+ receiptPath=path.resolve(artifactRoot,'validation',label);
+ assert(!fs.lstatSync(receiptPath,{throwIfNoEntry:false}),'Stability matrix receipt already exists');
+}
 const {root,load}=await import('./fixtures/decky_game_memory_store.mjs');
-const {task,validation}=await import('./fixtures/decky_task_paths.mjs');
 const {createMirrorHostFixture}=await import('./fixtures/decky_mirror_host_fixture.mjs');
 const omitted=[],initialObserverBoundaries=[];
 const source=p=>fs.readFileSync(path.join(root,p),'utf8');
@@ -16,6 +22,8 @@ const steam=load(source('decky-plugin/src/steamRunningContext.ts'));
 const gameContext=load(source('src/bridge/gameSteamContextModel.ts'));
 const {MirrorClient}=load(fs.readFileSync(process.env.YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{'./steamRunningContext':steam,'../../src/bridge/gameSteamContextModel':gameContext});
 const {ReadOnlyMirrorRelay}=load(source('src/bridge/deckyMirrorRelay.ts'),{'../../decky-plugin/src/steamRunningContext':steam},{AbortController});
+const {captureSharedPowerPublicationPermit}=load(source('src/bridge/powerLifecycleState.ts'),{'./ipc':{}});
+const readyPower={phase:'ready',generation:1,known:true,hardwareWritesAllowed:true,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1};
 const {PowerChoiceDebounce}=load(source('decky-plugin/src/powerChoiceDebounce.ts'));
 const {FanChoiceDebounce}=load(source('decky-plugin/src/fanChoiceDebounce.ts'));
 const runId='a'.repeat(32),peer={connection:'1',runId,connected:true};
@@ -77,7 +85,7 @@ for(const seed of seeds)await check('状态机','seed '+seed+'：600 show/hide/H
   metrics.clientTransitions++;assert(f.sockets.filter(s=>!s.closed).length<=1,'more than one socket seed '+seed+' step '+i);assert(f.c.timers.size<=1,'unbounded timers seed '+seed+' step '+i);if(!f.visible&&!f.passive){assert.equal(f.c.timers.size,0);assert.equal(f.client.snapshot().connected,false);}const state=f.client.snapshot();if(!f.visible)assert.equal(state.snapshot,null);
  }f.close();assert.equal(f.c.timers.size,0);const count=f.sockets.length;f.show(true);f.hud(true);f.c.advance(3600000);assert.equal(f.sockets.length,count);}finally{f.close();}
 });
-function relayFixture(options={}){let current=snapshot(1),sequence=0;const c=clock(),replies=[],effects=[],observers=new Set(),captures=[];const relay=new ReadOnlyMirrorRelay({read:options.read??(async()=>{const {runId,revision,...data}=current;return {...data,controlAdmission:{trainer:'PRIVATE-SHA-PATH'}};}),observe:cb=>{observers.add(cb);captures.push(cb);return()=>observers.delete(cb);},reply:async(connection,message)=>{replies.push({connection,message:structuredClone(message)});return true;},execute:async(command,args,context)=>{effects.push({command,args,context});metrics.relayMutations++;return options.execute?options.execute(command,args,context):{saved:false,applied:true,notice:'memory ACK'};},schedule:c.schedule,cancel:c.cancel});
+function relayFixture(options={}){let current=snapshot(1),sequence=0;const c=clock(),replies=[],effects=[],observers=new Set(),captures=[];const relay=new ReadOnlyMirrorRelay({read:options.read??(async()=>{const {runId,revision,...data}=current;return {...data,controlAdmission:{trainer:'PRIVATE-SHA-PATH'}};}),observe:cb=>{observers.add(cb);captures.push(cb);return()=>observers.delete(cb);},reply:async(connection,message)=>{replies.push({connection,message:structuredClone(message)});return true;},captureMutationPowerPermit:()=>captureSharedPowerPublicationPermit(()=>readyPower),execute:async(command,args,context)=>{effects.push({command,args,context});metrics.relayMutations++;return options.execute?options.execute(command,args,context):{saved:false,applied:true,notice:'memory ACK'};},schedule:c.schedule,cancel:c.cancel});
  const f={relay,c,replies,effects,observers,captures,set(v){current=v;},get latest(){return replies.filter(r=>r.message.type==='snapshot').at(-1)?.message.snapshot;},async open(){relay.connected(peer);await relay.request({...peer,request:{command:'snapshot',runId}});},request:request=>relay.request({...peer,request}),packet(command='game.setField',args={field:'corePolicyMode',value:'only-big'},overrides={}){const snap=f.latest;sequence++;return {command,args,runId,clientId:'matrix',sequence,id:'matrix:'+sequence,generation:snap.generation,revision:snap.revision,identity:command==='global.setField'?'':snap.game?.identity,...overrides};},dispose(){relay.dispose();assert.equal(observers.size,0);assert.equal(c.timers.size,0);}};return f;
 }
 const aliases=['open','launch','start','prepare','download','search','cancel','toggle','apply','game.openTrainer','trainer.open','trainer.launch','打开修改器','已发现修改器','未找到修改器','小黄鸭','LosslessScaling 插帧','监控总开关','风扇控制','核心调度','游戏变速','触摸板','global.setField ','GAME.SETFIELD','snapshot.open','snapshot.subscribe','hud.start'];
@@ -99,4 +107,12 @@ for(const [label,fieldName,value]of [['trainer download','trainer','download'],[
  const f=await createMirrorHostFixture();try{f.ready();f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();const snap=f.replies.filter(r=>r.message.type==='snapshot').at(-1).message.snapshot;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'game.setField',runId,id:'alias:1',clientId:'alias',sequence:1,generation:snap.generation,revision:snap.revision,identity:snap.game.identity,args:{field:fieldName,value}}});await flush();const reply=f.replies.filter(r=>r.message.type==='reply').at(-1)?.message;assert(reply);/* Legacy power aliases are retired; continuous performance uses performance.setControls. */assert.equal(reply.ok,false);for(const name of ['saves','inputSaves','fanSaves','monitorSaves','globalFrameSaves','trainerLaunches','speedApply','speedClear'])assert.equal(f.counts[name],0,name);metrics.semanticRejections++;}finally{f.stop();}
 });
 const failed=cases.filter(c=>c.status==='failed'),report={selection:observerOnly?'observer-only':debounceOnly?'debounce-only':'all',omitted,initialObserverBoundaries,status:failed.length?'failed':'passed',cases:cases.length,passed:cases.length-failed.length,failed:failed.length,metrics,seeds,results:cases,realSteam:false,realDownloads:0,realProcessLaunches:0,realSettingsWrites:0,scope:'Production client/relay/host/debounce source, memory IO and deterministic virtual clocks. Semantic words are negative protocol values; Decky does not parse natural language. Stress counts are simulated, not elapsed real-world stability hours.'};
-const label=process.argv.includes('--baseline')?'BASELINE-STABILITY-MATRIX.json':'DECKY-STABILITY-MATRIX.json';fs.writeFileSync(path.join(validation,label),JSON.stringify(report,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify({status:report.status,cases:report.cases,passed:report.passed,failed:report.failed,metrics,failures:failed.map(c=>({group:c.group,name:c.name,error:c.error.split('\n').slice(0,4).join('\n')}))},null,2));if(failed.length)process.exitCode=1;
+if(receiptPath){
+ fs.mkdirSync(path.dirname(receiptPath),{recursive:true});
+ fs.writeFileSync(receiptPath,JSON.stringify(report,null,2)+'\n',{flag:'wx'});
+ const failures=failed.map(c=>({group:c.group,name:c.name,error:c.error.split('\n').slice(0,4).join('\n')}));
+ console.log(JSON.stringify({status:report.status,cases:report.cases,passed:report.passed,failed:report.failed,metrics,failures},null,2));
+}else{
+ console.log(JSON.stringify(report,null,2));
+}
+if(failed.length)process.exitCode=1;

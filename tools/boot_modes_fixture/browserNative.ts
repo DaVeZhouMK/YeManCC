@@ -1,6 +1,7 @@
 // Browser IO is a closed memory boundary. Actual Vue controls and gamepad engine stay intact.
 export * from './runtimePorts';
 import {calls,record,copy,settings,state,invoke as invokeRuntimePort,updateSettings as updateRuntimeSettings} from './runtimePorts';
+import type {UiScopedSwitch} from '@/bridge/uiSettings';
 import {captureSharedPowerPublicationPermit,getSharedPowerLifecycle,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
 export function captureTaskBatchPower(signal?:AbortSignal){
  const permit=captureSharedPowerPublicationPermit();
@@ -97,11 +98,52 @@ export async function searchState(){record('common.read.searchState');return 'fu
 export async function readBootMirrorState(){record('common.read.bootMirror');return (window as any).__bootCommonFixture?.taskOn === true;}
 export async function readBootRtssState(){record('common.read.rtss');return false;}
 export async function readHardwareGpuSchedule(){record('common.read.gpuSchedule');return false;}
-export async function readSettingsSection(section:string){record('common.read.settings',section);return copy(settings[section]||{});}
+export async function readSettingsSection(section:string){
+ record('common.read.settings',section);
+ if(section==='startupDesired')Object.assign(calls[calls.length-1],{readyAtRead:!!captureSharedPowerPublicationPermit()});
+ return copy(settings[section]||{});
+}
 export async function readPersistedDynamicBackgroundEnabled(){return (await readSettingsSection('ui')).dynamicBackgroundEnabled===true;}
+async function readScopedUiPreferences(check:()=>void){
+ check();
+ const ui=await readSettingsSection('ui');
+ check();
+ return ui;
+}
+export async function readPersistedWindowPlacement(check:()=>void){
+ return (await readScopedUiPreferences(check)).windowPlacement==='left'?'left':'right';
+}
+export async function readPersistedBootBackground(_check:()=>void,_owner:unknown):Promise<never>{
+ throw Error('Boot background owner read is outside this browser fixture scope');
+}
+export async function readPersistedWallpaperDownloadCpuThreshold(check:()=>void){
+ return (await readScopedUiPreferences(check)).steamWallpaperDownloadCpuThreshold;
+}
+export async function readPersistedWallpaperDownloadSwitches(check:()=>void){
+ const ui=await readScopedUiPreferences(check);
+ return {steamWallpaperBackgroundDownload:ui.steamWallpaperBackgroundDownload!==false,steamWallpaperPauseOnBattery:ui.steamWallpaperPauseOnBattery===true};
+}
+export async function readPersistedBootSteamWallpaper(check:()=>void){
+ const ui=await readScopedUiPreferences(check);
+ return {steamDynamicWallpaperEnabled:ui.steamDynamicWallpaperEnabled!==false,steamWallpaperBackgroundDownload:ui.steamWallpaperBackgroundDownload!==false,
+  steamWallpaperDownloadCpuThreshold:ui.steamWallpaperDownloadCpuThreshold};
+}
+export async function readPersistedSteamOverlayBoot(check:()=>void){
+ check();
+ const {steamOverlayOnBoot}=await readSettingsSection('startupDesired');
+ check();
+ return steamOverlayOnBoot===undefined||steamOverlayOnBoot===true;
+}
+export async function readPersistedUiScopedSwitch(key:UiScopedSwitch,check:()=>void){
+ const value=(await readScopedUiPreferences(check))[key];
+ if(key==='radialTestingEnabled')return value===true;
+ return key==='floatingSummonEnabled'||key==='videoBatteryPause'||key==='trainerAutoPrepare'
+  ?value!==false:value===undefined||value===true;
+}
 export async function saveWallpaperPosition(){throw Error('Wallpaper position is outside this fixture scope');}
 export async function saveWallpaperTuning(){throw Error('Wallpaper tuning is outside this fixture scope');}
-export async function saveSettingsSection(section:string,value:any){
+export async function saveSettingsSection(section:string,value:any,_generation?:number,_origin?:unknown,check?:()=>void){
+ check?.();
  record('common.write.settings',{section,value});
  const fixture=(window as any).__bootCommonFixture;
  if(fixture)await fixture.save(section,value);

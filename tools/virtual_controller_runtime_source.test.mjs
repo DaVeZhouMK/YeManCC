@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {bindLifecycleBusDiscovery} from './fixtures/input_coordinator_lifecycle/compiler_inputs.mjs';
 import {fileURLToPath} from 'node:url';
 import {readVirtualControllerSource,snapshotVirtualControllerSource,replaceUniqueSourceText,virtualControllerRuntimeHeaders} from './virtual_controller_runtime_source.mjs';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
@@ -11,18 +12,36 @@ import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const requestedEvidenceRoot=process.env.YMCC_RUNTIME_SOURCE_TEST_OUT;
 if(requestedEvidenceRoot)assert(path.isAbsolute(requestedEvidenceRoot),'Explicit source-preparation output must be absolute');
-const root=requestedEvidenceRoot?path.resolve(requestedEvidenceRoot):path.resolve(repo,'../../../Build/Validation/VirtualController-Lifecycle-20261019/player-switch-lock12','runtime-source-tools-tests-'+Date.now()+'-'+process.pid);
-assert(!fs.existsSync(root),'Source-preparation evidence must be fresh');
-fs.mkdirSync(root,{recursive:true});
+function preparationRoot() {
+ if(requestedEvidenceRoot){
+  const explicit=path.resolve(requestedEvidenceRoot);
+  fs.mkdirSync(path.dirname(explicit),{recursive:true});
+  fs.mkdirSync(explicit);
+  return explicit;
+ }
+ const base=path.resolve(repo,'../../../Build/Validation/VirtualController-Lifecycle-20261019/player-switch-lock12');
+ fs.mkdirSync(base,{recursive:true});
+ const parent=fs.realpathSync(base);
+ const owned=fs.mkdtempSync(path.join(parent,'runtime-source-tools-tests-'));
+ test.after(()=>{
+  assert.equal(path.dirname(fs.realpathSync(owned)),parent);
+  assert(!fs.lstatSync(owned).isSymbolicLink());
+  fs.rmSync(owned,{recursive:true,maxRetries:3});
+ });
+ return owned;
+}
+const root=preparationRoot();
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
-const main=path.join(root,'main.cpp'),[capability,start,stop,ui]=virtualControllerRuntimeHeaders;
+const main=path.join(root,'main.cpp'),[capability,start,,stop,ui]=virtualControllerRuntimeHeaders;
 function memory(files){return readVirtualControllerSource(main,{readFile:file=>{const data=files[path.basename(file)];if(data===undefined)throw Error('MISSING:'+path.basename(file));return Buffer.from(data);}});}
 
-test('allowlist is exactly four execution modules plus target, CLI writer and cold bridges',()=>{
+test('allowlist matches the explicit execution, target, CLI writer and recovery modules',()=>{
  assert.deepEqual(virtualControllerRuntimeHeaders,[
   'virtual_controller_capability_runtime.h','virtual_controller_start_runtime.h',
+  'virtual_controller_onex_start_runtime.h',
   'virtual_controller_stop_runtime.h','virtual_controller_ui_output_runtime.h',
-  'virtual_target_return_runtime.h','hidhide_cli_writer_runtime.h','virtual_target_return_cold_runtime.h']);
+  'virtual_target_return_runtime.h','hidhide_cli_writer_runtime.h','virtual_target_return_cold_runtime.h',
+  'virtual_runtime_recovery_runtime.h','virtual_recovery_fallback_runtime.h']);
 });
 test('legacy main remains byte-identical without moved includes',()=>{
  const source='static bool oldMain() { return true; }\r\n';
@@ -89,8 +108,12 @@ test('snapshot archives every contributor plus expanded identity without overwri
 // Execute the existing preparation statements verbatim. Stop before any compile
 // or fixture run: these checks cannot claim behavioral negative-control kills.
 const productionRoot=path.join(root,'production');
-const production=snapshotVirtualControllerSource(path.join(repo,'native/main.cpp'),productionRoot);
-const compilerHeaderInputs=['native/virtual_target_return_cold_execution.h','native/virtual_target_return_pnp_absence.h','native/virtual_target_return_record.h','native/virtual_target_return_session.h','native/virtual_target_return_store.h','native/virtual_switch_execution_return_runtime.h'].map(relative=>{
+const production=snapshotVirtualControllerSource(path.join(repo,'native/main.cpp'),path.join(productionRoot,'native'));
+const compilerHeaderInputs=[
+ 'native/external_controller_priority_runtime.h','native/input_host_shared_power.h','native/sleep_power_state.h',
+ 'native/sleep_power_observation.h','native/sleep_power_revocation.h','native/msi_power_rearm_work_runtime.h',
+ 'native/virtual_wake_execution_runtime.h',
+ 'native/managed_host_launch_environment.h','native/msi_late_hide_pending.h','native/virtual_switch_recovery_runtime.h','native/virtual_switch_verification_runtime.h','native/virtual_target_return_cold_execution.h','native/virtual_target_return_pnp_absence.h','native/virtual_target_return_record.h','native/virtual_target_return_session.h','native/virtual_target_return_store.h','native/virtual_switch_execution_return_runtime.h'].map(relative=>{
  const original=path.join(repo,relative),snapshot=path.join(productionRoot,relative),bytes=fs.readFileSync(original);fs.mkdirSync(path.dirname(snapshot),{recursive:true});fs.writeFileSync(snapshot,bytes,{flag:'wx'});return {relative,original,snapshot,sha256:sha(bytes)};
 });
 const preparedTools=['tools/virtual_controller_runtime_source.mjs','tools/input_coordinator_lifecycle_selftest.mjs','tools/virtual_controller_runtime_source.test.mjs'].map(relative=>{
@@ -98,7 +121,9 @@ const preparedTools=['tools/virtual_controller_runtime_source.mjs','tools/input_
 });
 fs.writeFileSync(path.join(root,'SOURCE-PREP-INPUTS.json'),JSON.stringify({sourceExpansion:production.manifest,compilerHeaderInputs,tools:preparedTools},null,2)+'\n');
 test('actual production modules all contribute; old nested includes stay compiler inputs',()=>{
- assert.equal(production.inputs.length,8);
+ assert.equal(production.inputs.length,1+virtualControllerRuntimeHeaders.length);
+ assert(production.source.includes('#include "managed_host_launch_environment.h"'));
+ for(const row of compilerHeaderInputs)assert.equal(sha(fs.readFileSync(row.snapshot)),row.sha256);
  for(const name of virtualControllerRuntimeHeaders)assert(production.inputs.some(row=>path.basename(row.file)===name));
  assert(production.source.includes('#include "virtual_switch_execution_return_runtime.h"'));
  assert(production.source.includes('#include "msi_persona_mode_handoff_runtime.h"'));
@@ -108,13 +133,32 @@ test('actual driver prepares the same TU, existing mutations and three target du
  const text=fs.readFileSync(path.join(repo,'tools/input_coordinator_lifecycle_selftest.mjs'),'utf8');
  const begin=text.indexOf('let inert=source;const substitutions=[];'),end=text.indexOf("fs.writeFileSync(path.join(snapshot,'native/main.inert.cpp'),inert)");
  assert(begin>=0&&end>begin);
- const prepare=new Function('source','mutation','out','fs','path','sha','extract','replaceUniqueSourceText','snapshot',text.slice(begin,end)+';return {inert,core,structCore,compilerHeaderBindings,substitutions,fragments};');
+ const defaults={
+  records:compilerHeaderInputs.map(({relative,sha256})=>({path:relative,sha256})),
+  repo,bindLifecycleBusDiscovery,expanded:production,suite:'target-return',selectedCase:null,
+  psExitReceiptSelected:false,psExitReceiptPair:false,wakeKeptSourceSelected:false,gpdPersonaMutexSelected:false,applicationMatrixRows:null,
+  oemAfterOffSelected:false,gpdPreHideSelected:false,gpdLiveSdTransferSelected:false,sdOffSourceLostSelected:false,
+  prepareRejectionSelected:false,sourceReconfirmSelected:false,sourceWakeSelected:false,gpdR4CandidateBinding:null,
+  deniedTouchpadInputSelected:false,gpdSettledFirstOnFullCycleSelected:false,pcPublicSelected:false
+ };
+ const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+ const parserStart=text.indexOf('function extract(text,symbol,'),parserEnd=text.indexOf('import {readVirtualControllerSource',parserStart);
+ assert(parserStart>=0&&parserEnd>parserStart);
+ const driverExtract=new Function('originalExtract','crypto',text.slice(parserStart,parserEnd)+';return extract;')(extract,crypto);
+ const prepare=new AsyncFunction('source','mutation','out','fs','path','sha','extract','replaceUniqueSourceText','snapshot',...Object.keys(defaults),text.slice(begin,end)+';return {inert,core,structCore,compilerHeaderBindings,substitutions,fragments};');
  const modes=[null,'bypass-admission','rollback-recovery-inheritance','rollback-cancellation-guards','rollback-request-ownership','rollback-ps-endpoint-ownership','rollback-ps-binding-revision','rollback-switch-return-rearm','rollback-switch-fault-owner','rollback-pipe-stage-budget','rollback-initial-start-budget','rollback-wake-return-continuation','rollback-target-reservation','rollback-target-pin-store','rollback-target-settlement'];
- for(const mutation of modes)await t.test(mutation??'positive',()=>{
-  const result=prepare(production.source,mutation,root,fs,path,sha,extract,replaceUniqueSourceText,productionRoot);
+ for(const mutation of modes)await t.test(mutation??'positive',async ()=>{
+  const extract=driverExtract;
+  const caseRoot=path.join(root,mutation??'positive');
+  fs.mkdirSync(caseRoot);
+  const result=await prepare(production.source,mutation,caseRoot,fs,path,sha,extract,replaceUniqueSourceText,productionRoot,...Object.values(defaults));
   const continuation=fs.readFileSync(path.join(repo,'native/virtual_switch_execution_return_runtime.h'),'utf8');
   const continuationNames=[...continuation.matchAll(/^static[^\n;{]*?\b([A-Za-z_]\w*)\s*\(/gm)].map(m=>m[1]);
-  assert.equal(result.core.length,60+continuationNames.length,'60 expanded real functions plus each actual continuation function');
+  assert.equal(result.core.length,154+continuationNames.length,'Current lifecycle functions plus each actual continuation function');
+  for(const row of result.core) {
+   assert.match(row.sha256,/^[a-f0-9]{64}$/,row.symbol);
+   if(row.unchanged)assert.equal(row.executedSha256,row.sha256,row.symbol);
+  }
   assert.equal(new Set(result.core.map(row=>row.symbol)).size,result.core.length,'No synthetic or duplicate core entry');
   for(const symbol of continuationNames){const row=result.core.find(x=>x.symbol===symbol);assert(row?.compilerObservedHeader&&row.unchanged);assert.equal(row.sha256,sha(extract(continuation,symbol).code));}
   const recreateCore=result.core.find(row=>row.symbol==='inputHostTargetReturnAcceptedRecreateLocked');
@@ -141,7 +185,7 @@ test('actual driver prepares the same TU, existing mutations and three target du
   const inertCmLeaf=extract(result.inert,'inputHostTargetReturnVerifyPhysicalPath').code;
   assert.equal(cmLeaves[0].beforeSha256,sha(originalCmLeaf));
   assert.equal(cmLeaves[0].afterSha256,sha(inertCmLeaf));
-  assert.match(inertCmLeaf,/\+\+forbiddenIo;throw std::logic_error\("unexpected-physical-return-CM-verification"\);/);
+  assert.match(inertCmLeaf.replace(`std::cerr<<"fixture-forbidden-io: inputHostTargetReturnVerifyPhysicalPath\\n";`,''),/\+\+forbiddenIo;throw std::logic_error\("unexpected-physical-return-CM-verification"\);/);
   assert(!inertCmLeaf.includes('physicalPath::verify('),'Prepared TU cannot invoke the real CM ancestry verifier');
   const processLeaves=result.substitutions.filter(row=>row.symbol==='inputHostTargetReturnProbePhysicalWriter');
   assert.equal(processLeaves.length,1,'Exactly one explicit physical-writer process-probe OS leaf');
@@ -149,7 +193,7 @@ test('actual driver prepares the same TU, existing mutations and three target du
   const inertProcessLeaf=extract(result.inert,'inputHostTargetReturnProbePhysicalWriter').code;
   assert.equal(processLeaves[0].beforeSha256,sha(originalProcessLeaf));
   assert.equal(processLeaves[0].afterSha256,sha(inertProcessLeaf));
-  assert.match(inertProcessLeaf,/\+\+forbiddenIo;throw std::logic_error\("unexpected-physical-return-process-probe"\);/);
+  assert.match(inertProcessLeaf.replace(`std::cerr<<"fixture-forbidden-io: inputHostTargetReturnProbePhysicalWriter\\n";`,''),/\+\+forbiddenIo;throw std::logic_error\("unexpected-physical-return-process-probe"\);/);
   assert(!inertProcessLeaf.includes('probeRecordedOwner('),'Prepared TU cannot probe a real recorded writer PID');
   assert.equal(extract(result.inert,'physicalWritersQuiescent').code,extract(production.source,'physicalWritersQuiescent').code,'Physical writer quiescence algorithm remains verbatim');
   const physicalCore=result.core.filter(row=>targetHooks.slice(3).includes(row.symbol));
@@ -162,7 +206,7 @@ test('actual driver prepares the same TU, existing mutations and three target du
    const original=extract(production.source,symbol).code,prepared=extract(result.inert,symbol).code;
    const row=result.substitutions.find(x=>x.symbol===symbol);
    assert.equal(row.beforeSha256,sha(original));assert.equal(row.afterSha256,sha(prepared));
-   assert.match(prepared,/\+\+forbiddenIo;throw std::logic_error\("unexpected-CLI-writer-/);
+   assert.match(prepared.replace(`std::cerr<<"fixture-forbidden-io: ${symbol}\\n";`,''),/\+\+forbiddenIo;throw std::logic_error\("unexpected-CLI-writer-/);
    assert(!/yemancc_data_dir|OpenJobObjectW|probeRecordedOwner|process::capture/.test(prepared),'No real CLI environment leaf remains reachable');
   }
   const writer=fs.readFileSync(path.join(repo,'native/hidhide_cli_writer_runtime.h'),'utf8');
@@ -178,7 +222,7 @@ test('actual driver prepares the same TU, existing mutations and three target du
   for(const symbol of coldLeaves){
    const original=extract(production.source,symbol).code,prepared=extract(result.inert,symbol).code,row=result.substitutions.find(x=>x.symbol===symbol);
    assert.equal(row.beforeSha256,sha(original));assert.equal(row.afterSha256,sha(prepared));
-   assert.match(prepared,/\+\+forbiddenIo;throw std::logic_error\("unexpected-cold-return-/);
+   assert.match(prepared.replace(`std::cerr<<"fixture-forbidden-io: ${symbol}\\n";`,''),/\+\+forbiddenIo;throw std::logic_error\("unexpected-cold-return-/);
    assert(!/pnpAbsence::verify|hidHideRun/.test(prepared),'No production census or driver query can run through a prepared cold read leaf');
   }
   for(const symbol of ['inputHostTargetReturnHistorySettledLocked','inputHostTargetReturnColdPassLocked','inputHostTargetReturnQueueColdStartup']){
@@ -188,7 +232,13 @@ test('actual driver prepares the same TU, existing mutations and three target du
   const environment=extract(production.source,'ColdEnvironment','struct').code;
   assert.equal(extract(result.inert,'ColdEnvironment','struct').code,environment,'Entire Env including current/dead/writer/store behavior stays verbatim');
   assert.equal(result.structCore.length,1);assert.equal(result.structCore[0].sha256,sha(environment));
-  assert.equal(result.compilerHeaderBindings.length,6);
+  assert.deepEqual(result.compilerHeaderBindings.map(row=>row.source),[
+   'native/msi_late_hide_pending.h','native/virtual_target_return_cold_execution.h',
+   'native/virtual_target_return_pnp_absence.h','native/virtual_target_return_record.h',
+   'native/virtual_target_return_session.h','native/virtual_target_return_store.h',
+   'native/virtual_switch_execution_return_runtime.h','native/virtual_switch_recovery_runtime.h',
+   'native/virtual_switch_verification_runtime.h'
+  ]);
   const compilerTexts=[result.inert,...result.compilerHeaderBindings.map(row=>fs.readFileSync(path.join(repo,row.source),'utf8'))].join('\n');
   for(const row of result.compilerHeaderBindings){assert(row.compilerObservationRequired);assert.equal(row.sha256,sha(fs.readFileSync(path.join(repo,row.source))));assert(compilerTexts.includes('#include "'+path.basename(row.source)+'"'),'Real direct/transitive algorithm/data/continuation header stays compiler input: '+row.source);}
 
@@ -197,13 +247,15 @@ test('actual driver prepares the same TU, existing mutations and three target du
 });
 test('actual focus fixture preparation retains four real gates and all source snapshots',()=>{
  const file=path.join(repo,'tools/custom_steam_library_virtual_input_selftest.mjs'),text=fs.readFileSync(file,'utf8');
- const begin=text.indexOf('const mainFile ='),end=text.indexOf('function run(name, mutant = false)');assert(begin>0&&end>begin);
- const prepare=new Function('repo','root','fs','path','assert','snapshotVirtualControllerSource',text.slice(begin,end)+';return {generated:generate(),expanded,outputGates,replacements};');
+ const begin=text.indexOf('const preparationInputs='),end=text.indexOf('function run(name, mutant = false)');assert(begin>0&&end>begin);
+ const prepare=new Function('repo','root','fs','path','assert','snapshotVirtualControllerSource','createHash',text.slice(begin,end)+';return {generated:generate(),expanded,outputGates,replacements,preparationInputs};');
  const out=path.join(root,'focus');fs.mkdirSync(out);
- const result=prepare(repo,out,fs,path,assert,snapshotVirtualControllerSource);
- assert.equal(result.outputGates.match(/return gamepadUiInputEligible\(\);/g)?.length,4);
+ const result=prepare(repo,out,fs,path,assert,snapshotVirtualControllerSource,crypto.createHash);
+ for(const row of result.preparationInputs)assert.equal(sha(fs.readFileSync(row.snapshot)),row.sha256);
+ assert.equal(result.outputGates.match(/return gamepadUiOutputIsolationEligible\(\);/g)?.length,4);
+ assert(!result.outputGates.includes('CustomSteamLibraryInputPhase'));
  assert(!result.generated.includes('//__PRODUCTION_'));
- assert.equal(result.expanded.inputs.length,8);
+ assert.equal(result.expanded.inputs.length,1+virtualControllerRuntimeHeaders.length);
  for(const row of result.expanded.manifest.inputs)assert.equal(sha(fs.readFileSync(row.snapshot)),row.sha256);
  fs.writeFileSync(path.join(out,'prepared-fixture.cpp'),result.generated);
 });
@@ -217,7 +269,7 @@ test('actual target policy preparation extracts Start and binds moved raw header
  assert(result.prefix.includes('if (!ymcc::controllerPersona::currentOutput(requestedPersona)) return false;'));
  const fullStart=extract(result.expanded.source,'inputHostStart').code;
  assert.equal(result.prefix,fullStart.slice(0,fullStart.indexOf('    msiControllerVisibilityObserverStart();'))+'    ++boundaryCalls; return true;\n}');
- assert.equal(result.expanded.inputs.length,8);
+ assert.equal(result.expanded.inputs.length,1+virtualControllerRuntimeHeaders.length);
  for(const name of virtualControllerRuntimeHeaders)assert(receipt.inputs.some(row=>row.path==='native/'+name));
 });
 process.on('exit',()=>console.log('SOURCE_PREPARATION_EVIDENCE='+root));

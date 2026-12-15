@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {getCapabilityCatalogAdapters} from './adapter.mjs';
+import {getCapabilityCatalogAdapters,reviewedRoslynReferencePath} from './adapter.mjs';
 
 export const REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
 const FILES=Object.freeze({
@@ -23,12 +23,51 @@ const parseJson=bytes=>JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));
 const read=file=>parseJson(readJsonBytes(file));
 const need=(value,code)=>{if(!value)throw Error(code);};
 export function inside(root,file){const rel=path.relative(root,file);return rel===''||(!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep));}
-export function evidenceRoot(value){need(typeof value==='string'&&path.isAbsolute(value),'CATALOG_ABSOLUTE_EVIDENCE_ROOT_REQUIRED');const root=path.resolve(value);need(!inside(REPO,root)&&!inside(root,REPO),'CATALOG_EVIDENCE_REPOSITORY_BOUNDARY');for(let p=root;;){if(fs.existsSync(p))need(!fs.lstatSync(p).isSymbolicLink(),'CATALOG_REPARSE_EVIDENCE');const parent=path.dirname(p);if(parent===p)break;p=parent;}need(fs.statSync(root).isDirectory(),'CATALOG_EVIDENCE_DIRECTORY_REQUIRED');return root;}
+export function evidenceRoot(value){need(typeof value==='string'&&path.isAbsolute(value),'CATALOG_ABSOLUTE_EVIDENCE_ROOT_REQUIRED');const root=path.resolve(value);need(!inside(REPO,root)&&!inside(root,REPO),'CATALOG_EVIDENCE_REPOSITORY_BOUNDARY');if(process.platform==='win32')need(inside('G:/YeManCC-Work',root),'CATALOG_EVIDENCE_WORKSPACE_REQUIRED');for(let p=root;;){const info=fs.lstatSync(p,{throwIfNoEntry:false});if(info)need(!info.isSymbolicLink(),'CATALOG_REPARSE_EVIDENCE');const parent=path.dirname(p);if(parent===p)break;p=parent;}need(fs.statSync(root).isDirectory(),'CATALOG_EVIDENCE_DIRECTORY_REQUIRED');return root;}
 function walk(root){const rows=[];function visit(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,entry.name),stat=fs.lstatSync(file);need(!stat.isSymbolicLink(),'CATALOG_REPARSE_OUTPUT');if(stat.isDirectory())visit(file);else{need(stat.isFile(),'CATALOG_NONFILE_OUTPUT');need(rows.length<12000,'CATALOG_OUTPUT_FILE_LIMIT');rows.push(file);}}}visit(root);return rows.sort();}
 function sdkIdentity(){const spec=read(path.join(REPO,'tools/ymcc_sim/global/capability-catalog/toolchain-inputs.json')),call=spawnSync('dotnet',['--version'],{cwd:REPO,windowsHide:true,encoding:'utf8',timeout:15000,maxBuffer:128*1024});need(!call.error&&call.status===0&&call.stdout.trim()===spec.sdkVersion,'CATALOG_SDK_IDENTITY_CHANGED');return spec;}
-function inputPaths(caseId){const adapter=getCapabilityCatalogAdapters(REPO).find(row=>row.id===caseId);need(adapter&&FILES[caseId],'CATALOG_CASE_UNKNOWN');const spec=sdkIdentity();const sources=[...new Set([adapter.path,...adapter.evidenceInputs])].map(file=>path.resolve(REPO,file)),artifacts=[...new Set(adapter.artifactInputs.map(file=>path.resolve(file)))];for(const row of spec.roslynReferences){const file=path.join(process.env.ProgramFiles??'C:/Program Files','dotnet','sdk',spec.sdkVersion,'Roslyn','bincore',row.file);need(hash(file)===row.sha256,'CATALOG_SDK_REFERENCE_CHANGED');need(artifacts.includes(path.resolve(file)),'CATALOG_SDK_REFERENCE_NOT_DECLARED');}return{sources,artifacts};}
+function inputPaths(caseId){const adapter=getCapabilityCatalogAdapters(REPO).find(row=>row.id===caseId);need(adapter&&FILES[caseId],'CATALOG_CASE_UNKNOWN');const spec=sdkIdentity();const sources=[...new Set([adapter.path,...adapter.evidenceInputs])].map(file=>path.resolve(REPO,file)),artifacts=[...new Set(adapter.artifactInputs.map(file=>path.resolve(file)))];for(const row of spec.roslynReferences){const file=path.resolve(reviewedRoslynReferencePath(spec.sdkVersion,row.file));need(artifacts.includes(file),'CATALOG_SDK_REFERENCE_NOT_DECLARED');need(hash(file)===row.sha256,'CATALOG_SDK_REFERENCE_CHANGED');}return{sources,artifacts};}
 function verifyInputs(snapshot,root,caseId,current){need(snapshot.schemaVersion===1&&snapshot.caseId===caseId&&path.resolve(snapshot.evidenceRoot)===root,'CATALOG_INPUT_SNAPSHOT_MISMATCH');const expected=[...current.sources,...current.artifacts].map(file=>path.resolve(file).toLowerCase()).sort();need(JSON.stringify(expected)===JSON.stringify(snapshot.inputs.map(row=>path.resolve(row.path).toLowerCase()).sort()),'CATALOG_INPUT_MEMBERSHIP_CHANGED');for(const row of snapshot.inputs){need(hash(row.path)===row.sha256,'CATALOG_INPUT_CHANGED');if(row.snapshotPath)need(hash(row.snapshotPath)===row.sha256,'CATALOG_INPUT_SNAPSHOT_COPY_CHANGED');}return snapshot.inputs;}
-export function capturePaths(caseId,evidenceDir,paths){const root=evidenceRoot(evidenceDir),checkpoint=path.join(root,'catalog-input-snapshot.json');need(!fs.existsSync(checkpoint),'CATALOG_INPUT_SNAPSHOT_ALREADY_EXISTS');const inputs=[];for(const[kind,files]of Object.entries(paths))for(const file of files){need(fs.statSync(file).isFile()&&!fs.lstatSync(file).isSymbolicLink(),'CATALOG_INPUT_NOT_REGULAR');const sha256=hash(file);let receiptPath;if(inside(REPO,file))receiptPath=path.relative(REPO,file).replaceAll('\\','/');else{receiptPath=path.join(root,'external-inputs',sha256.slice(0,16)+'-'+path.basename(file));fs.mkdirSync(path.dirname(receiptPath),{recursive:true});if(!fs.existsSync(receiptPath))fs.copyFileSync(file,receiptPath,fs.constants.COPYFILE_EXCL);need(hash(receiptPath)===sha256,'CATALOG_EXTERNAL_COPY_DIFFERS');}let snapshotPath=inside(REPO,file)&&kind==='sources'?path.join(root,'input-sources',path.relative(REPO,file)):!inside(REPO,file)?receiptPath:null;if(snapshotPath&&snapshotPath!==receiptPath){fs.mkdirSync(path.dirname(snapshotPath),{recursive:true});fs.copyFileSync(file,snapshotPath,fs.constants.COPYFILE_EXCL);need(hash(snapshotPath)===sha256,'CATALOG_SOURCE_COPY_DIFFERS');}inputs.push({kind,path:file,receiptPath,snapshotPath,sha256});}const snapshot={schemaVersion:1,caseId,evidenceRoot:root,capturedAt:new Date().toISOString(),inputs,artifactMeaning:'All declared possible sibling DLLs and explicit Roslyn references; do not infer the subset actually loaded.'};fs.writeFileSync(checkpoint,JSON.stringify(snapshot,null,2)+'\n');return snapshot;}
+export function capturePaths(caseId,evidenceDir,paths){
+ const root=evidenceRoot(evidenceDir),checkpoint=path.join(root,'catalog-input-snapshot.json');
+ const localCopies=path.join(root,'input-sources'),externalCopies=path.join(root,'external-inputs');
+ need(!fs.lstatSync(checkpoint,{throwIfNoEntry:false}),'CATALOG_INPUT_SNAPSHOT_ALREADY_EXISTS');
+ for(const dir of [localCopies,externalCopies])need(!fs.lstatSync(dir,{throwIfNoEntry:false}),'CATALOG_INPUT_COPY_DIRECTORY_EXISTS');
+ const inputs=[],copies=new Map(),copyRoots=new Set();
+ for(const [kind,files] of Object.entries(paths))for(const file of files){
+  const stat=fs.lstatSync(file,{bigint:true});
+  need(stat.isFile(),'CATALOG_INPUT_NOT_REGULAR');
+  const sha256=hash(file),inRepo=inside(REPO,file),relative=path.relative(REPO,file);
+  const receiptPath=inRepo?relative.replaceAll('\\','/'):path.join(externalCopies,sha256.slice(0,16)+'-'+path.basename(file));
+  const snapshotPath=inRepo?(kind==='sources'?path.join(localCopies,relative):null):receiptPath;
+  if(snapshotPath){
+   const key=process.platform==='win32'?snapshotPath.toLowerCase():snapshotPath,prior=copies.get(key);
+   need(!prior||prior.sha256===sha256,'CATALOG_INPUT_COPY_NAME_COLLISION');
+   if(!prior)copies.set(key,{file,target:snapshotPath,sha256,size:stat.size,inRepo});
+   copyRoots.add(inRepo?localCopies:externalCopies);
+  }
+  inputs.push({kind,path:file,receiptPath,snapshotPath,sha256});
+ }
+ const snapshot={schemaVersion:1,caseId,evidenceRoot:root,capturedAt:new Date().toISOString(),inputs,artifactMeaning:'All declared possible sibling DLLs and explicit Roslyn references; do not infer the subset actually loaded.'};
+ const payload=JSON.stringify(snapshot,null,2)+'\n',payloadSize=Buffer.byteLength(payload);
+ need(payloadSize<=maxJsonBytes,'CATALOG_JSON_TOO_LARGE');
+ const {bavail,bsize}=fs.statfsSync(root,{bigint:true});
+ need(bsize>0n&&bavail>=0n,'CATALOG_CAPTURE_SPACE_UNAVAILABLE');
+ const allocation=size=>((size+bsize-1n)/bsize)*bsize;
+ // This covers capture only; the later build and its outputs are separate.
+ let required=16n*1024n*1024n+allocation(BigInt(payloadSize));
+ for(const copy of copies.values())required+=allocation(copy.size);
+ const available=bavail*bsize;
+ need(available>=required,`CATALOG_INSUFFICIENT_CAPTURE_SPACE: availableBytes=${available}, requiredBytes=${required}`);
+ for(const dir of [localCopies,externalCopies])if(copyRoots.has(dir))fs.mkdirSync(dir);
+ for(const copy of copies.values()){
+  fs.mkdirSync(path.dirname(copy.target),{recursive:true});
+  fs.copyFileSync(copy.file,copy.target,fs.constants.COPYFILE_EXCL);
+  need(hash(copy.target)===copy.sha256,copy.inRepo?'CATALOG_SOURCE_COPY_DIFFERS':'CATALOG_EXTERNAL_COPY_DIFFERS');
+ }
+ fs.writeFileSync(checkpoint,payload,{flag:'wx'});
+ return snapshot;
+}
 function requireGeneratedArtifacts(root,files,contract){
  const build=path.join(root,'build');
  for(const name of contract.assemblies)for(const suffix of ['.dll','.pdb'])need(files.some(file=>inside(build,file)&&path.basename(file)===name+suffix),'CATALOG_REQUIRED_GENERATED_ARTIFACT_MISSING');

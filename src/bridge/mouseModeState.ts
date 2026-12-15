@@ -1,4 +1,5 @@
 import {shallowRef,watch} from 'vue';
+import type {captureSharedPowerPublicationPermit} from './powerLifecycleState';
 import {admitMouseModePresentation,type MouseModePresentation} from './mouseModePresentation';
 export const mouseModeState=shallowRef<MouseModePresentation|null>(null);
 function samePublication(a:MouseModePresentation,b:MouseModePresentation):boolean {
@@ -9,7 +10,12 @@ function samePublication(a:MouseModePresentation,b:MouseModePresentation):boolea
   a.ok===b.ok&&a.sequence===b.sequence&&a.policyReason===b.policyReason&&a.ymccVisitRevision===b.ymccVisitRevision&&
   a.error===b.error&&((!left&&!right)||!!left&&!!right&&left.every((value,index)=>value===right[index]));
 }
-export function acceptMouseModeState(raw:unknown):boolean {
+type MouseModeReadbackPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+// The permit is local to a confirmed read and never comes from an event payload.
+const readbackPermits = new WeakMap<MouseModePresentation, MouseModeReadbackPermit>();
+
+export function acceptMouseModeState(raw:unknown, readbackPermit?:MouseModeReadbackPermit):boolean {
+ if(readbackPermit&&!readbackPermit.current())return false;
  const next=admitMouseModePresentation(raw);if(!next)return false;
  const old=mouseModeState.value;
  if(old&&next.sequence>0){
@@ -18,10 +24,11 @@ export function acceptMouseModeState(raw:unknown):boolean {
  // Carry the observed visit across rapid summon/minimize and backend settlement.
  next.ymccVisitRevision=Math.max(old?.ymccVisitRevision??0,next.ymccVisitRevision??0)+(next.scene==='ymcc'&&old?.scene!=='ymcc'?1:0);
  // Compatibility events may carry the same native publication.
- if(old&&next.sequence>0&&old.sequence===next.sequence&&samePublication(old,next))return true;
+ if(old&&next.sequence>0&&old.sequence===next.sequence&&samePublication(old,next)&&(!readbackPermit||readbackPermits.get(old)===readbackPermit))return true;
+ if(readbackPermit)readbackPermits.set(next,readbackPermit);
  mouseModeState.value=next;return true;
 }
 // Every consumer follows the same admitted sequence.
-export function watchMouseModeState(consume:(state:MouseModePresentation|null)=>void):()=>void {
- return watch(mouseModeState,consume,{immediate:true,flush:'sync'});
+export function watchMouseModeState(consume:(state:MouseModePresentation|null, readbackPermit?:MouseModeReadbackPermit)=>void):()=>void {
+ return watch(mouseModeState,state=>consume(state,state?readbackPermits.get(state):undefined),{immediate:true,flush:'sync'});
 }

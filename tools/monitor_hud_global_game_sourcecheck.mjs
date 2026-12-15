@@ -15,22 +15,26 @@ check('own HUD feedback events excluded',s.includes('hwnd==s->hwnd||IsChild(s->h
 check('event changes coalesced into one window message',s.includes('if(!s->queued){s->queued=true;if(!PostMessageW'));
 check('same-geometry foreground switch stays non-activating',stack.includes('SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE')&&s.includes('hudstack::raise(s->hwnd)')&&mapping.includes('hudstack::raise(display,false)'));
 check('same-geometry monitor raise is event or confirmed late global occlusion only',s.includes('hudplacement::needsRaise(s->global,raise,!raise&&s->global&&hudstack::foregroundOccludes(s->hwnd,foreground))')&&s.includes('s->queuedRaise=false;'));
-check('repair checks overlapping topmost foreground and bounded native Z-order, no target binding',stack.includes('GetWindowLongPtrW(root,GWL_EXSTYLE)&WS_EX_TOPMOST')&&stack.includes('IntersectRect(&intersection,&hud,&game)')&&stack.includes('before&&count<128')&&stack.includes('GW_HWNDPREV'));
+check('repair checks both topmost styles, foreground overlap and bounded native Z-order',stack.includes('GetWindowLongPtrW(root,GWL_EXSTYLE)&WS_EX_TOPMOST')&&stack.includes('GetWindowLongPtrW(display,GWL_EXSTYLE)&WS_EX_TOPMOST')&&stack.includes('IntersectRect(&intersection,&hud,&game)')&&stack.includes('before&&count<128')&&stack.includes('GW_HWNDPREV'));
 check('window geometry never becomes a new telemetry collector',!s.includes('HWiNFO')&&!s.includes('GetSystemTimes')&&!s.includes('PdhCollectQueryData'));
 check('native timers are only the existing contact, radial fade and lease timers',
   (s.match(/SetTimer\(/g)||[]).length===(s.match(/SetTimer\((?:s->hwnd|hwnd),(?:holdTimer|radialFadeTimer|leaseTimer),/g)||[]).length&&!stack.includes('SetTimer('));
-check('mapping shares the watcher and successful desktop-frame cadence, with no own timer',mapping.includes('hudstack::Watch displayWatch_')&&mapping.includes('hudstack::raiseEvent(event)')&&main.includes('if(result&&g_gamepadStatusOverlay.enabled())g_gamepadStatusOverlay.checkDesktopStack(')&&!mapping.includes('SetTimer('));
+check('mapping shares the watcher and successful desktop-frame cadence, with no own timer',mapping.includes('hudstack::Watch displayWatch_')&&mapping.includes('hudstack::raiseEvent(event)')&&
+  s.includes('if(config.visibleFramePlaced&&IsWindowVisible(s->hwnd))config.visibleFramePlaced(s->hwnd);')&&
+  main.includes('if(g_gamepadStatusOverlay.enabled())g_gamepadStatusOverlay.checkDesktopStack(monitor);')&&!mapping.includes('SetTimer('));
 check('desktop and mapping share composition target setup, with one mapping fallback',
   s.includes('hudcomposition::attachRoot(')&&composition.includes('hudcomposition::attachRoot(')&&
   composition.includes('DXGI_ALPHA_MODE_PREMULTIPLIED')&&main.includes('ymcc::monitorgamepad::DisplayPath::DesktopComposition')&&
   mapping.includes('retireShownFrame();layeredFallback_=true;request(owner);')&&mapping.includes('composition_.reset();'));
-check('coordinator seeds only the admitted identity and does not replay old input',main.includes('g_gamepadStatusOverlay.reconcilePower(g_hwnd,admitted')&&main.includes('g_publishedPadPowerScope==scope'));
+check('coordinator seeds only the admitted identity and does not replay old input',main.includes('g_gamepadStatusOverlay.reconcilePower(g_hwnd,admitted')&&
+  /Frame seedGamepadStatusFrame\([^)]*\) noexcept \{\s*(?:\/\/[^\n]*\s*)?return \{\};\s*\}/.test(main));
 check('failed mapping recovery reuses a visible desktop frame once under its current power scope',
-  main.includes('g_gamepadStatusOverlay.needsDesktopRecovery()&&g_desktopMonitorHud.hasVisibleFrame()')&&
-  s.includes('current->armed&&current->layout&&current->hwnd&&IsWindowVisible(current->hwnd)')&&
+  s.includes('if(!positioned||!s->layout)')&&s.includes('s->ready&&s->armed&&s->expires>wallNow()')&&
+  mapping.includes('return IsWindowVisible(monitor)&&!hudstack::foregroundOccludes(monitor,focused);')&&
   mapping.includes('return paintFailed_&&!desktopRetryUsed_;')&&
   mapping.includes('if(!useDesktopStack_||!power_[0]||!current_||!current_(power_))return;')&&
-  mapping.includes('if(!monitorVisible||!needsDesktopRecovery())return;')&&
+  mapping.includes('if(!monitor||!needsDesktopRecovery()||!monitorInFront(monitor,GetForegroundWindow()))return;')&&
+  mapping.includes('if(!retryMonitor||!needsDesktopRecovery()||!monitorInFront(retryMonitor,GetForegroundWindow()))return;')&&
   mapping.includes('desktopRetryUsed_=true;paintFailed_=false;geometry_=true;'));
 check('transition receipts are retained without logging individual input frames',
   main.includes('"desktop-hud-event", "monitor-gamepad-display", "screen-touchpads-state"')&&

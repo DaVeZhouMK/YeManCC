@@ -18,7 +18,7 @@ int main(){
   std::filesystem::create_directories(home);
   {
    Runtime runtime;std::atomic<unsigned> preparations{0};
-   runtime.initialize({executable,home,[]{return std::string{};},{},{},{},{},[&]{return ++preparations==1?std::string("live-debug-unavailable"):std::string{};}});
+   runtime.initialize({.executable=executable,.home=home,.preflight=[]{return std::string{};},.changed={},.refreshBinding={},.beginPending={},.cancelPending={},.prepareBinding=[&]{return ++preparations==1?std::string("live-debug-unavailable"):std::string{};}});
    runtime.observeSteam(1);runtime.setEnabled(true);
    check(until([&]{return preparations==1&&runtime.snapshot().phase=="unavailable";}),"startup missing listener observed");
    check(runtime.snapshot().bindingRetry,"missing listener must open finite retry, not terminal unavailable");
@@ -29,26 +29,26 @@ int main(){
   }
   {
    Runtime runtime;std::atomic<unsigned> preparations{0};
-   runtime.initialize({executable,home,[]{return std::string{};},{},{},{},{},[&]{++preparations;return std::string("live-debug-unavailable");}});
+   runtime.initialize({.executable=executable,.home=home,.preflight=[]{return std::string{};},.changed={},.refreshBinding={},.beginPending={},.cancelPending={},.prepareBinding=[&]{++preparations;return std::string("live-debug-unavailable");}});
    runtime.observeSteam(1);runtime.setEnabled(true);check(until([&]{return runtime.snapshot().bindingRetry;}),"cancel case has bounded startup window");runtime.setEnabled(false);Sleep(1100);
    check(preparations==1&&!runtime.snapshot().pid,"disable cancels retry before launch");runtime.shutdown();
   }
   {
    Runtime runtime;std::atomic<unsigned> preparations{0};
-   runtime.initialize({executable,home,[]{return std::string{};},{},{},{},{},[&]{++preparations;return std::string("live-debug-not-loopback");}});
+   runtime.initialize({.executable=executable,.home=home,.preflight=[]{return std::string{};},.changed={},.refreshBinding={},.beginPending={},.cancelPending={},.prepareBinding=[&]{++preparations;return std::string("live-debug-not-loopback");}});
    runtime.observeSteam(1);runtime.setEnabled(true);check(until([&]{return runtime.snapshot().phase=="unavailable";}),"network-exposed listener rejected");Sleep(1100);
    check(preparations==1&&!runtime.snapshot().bindingRetry&&!runtime.snapshot().pid,"permanent admission error never retried");runtime.shutdown();
   }
   {
    Runtime runtime;std::atomic<unsigned> refreshes{0};
-   runtime.initialize({executable,home,[]{return std::string{};},{},[&]{return ++refreshes==1?std::string("live-debug-unavailable"):std::string{};},{},{},[]{return std::string{};}});
+   runtime.initialize({.executable=executable,.home=home,.preflight=[]{return std::string{};},.changed={},.refreshBinding=[&]{return ++refreshes==1?std::string("live-debug-unavailable"):std::string{};},.beginPending={},.cancelPending={},.prepareBinding=[]{return std::string{};}});
    runtime.observeSteam(1);runtime.setEnabled(true);check(until([&]{return runtime.snapshot().pid!=0;}),"existing inert child starts");const auto pid=runtime.snapshot().pid;
    check(runtime.requestBindingRefresh(42),"original demand opens transport-only refresh");check(until([&]{return runtime.snapshot().bindingRetry;}),"existing child missing listener gets bounded transport window");
    check(until([&]{return refreshes==2&&!runtime.snapshot().bindingRetry;}),"transport becomes available on finite retry");check(runtime.snapshot().pid==pid,"transport retry never restarts the child");runtime.shutdown();
   }
   {
    Runtime runtime;std::atomic<unsigned> preparations{0},refreshes{0};
-   runtime.initialize({executable,home,[]{return std::string{};},{},[&]{++refreshes;return std::string{};},{},{},[&]{++preparations;return std::string{};}});
+   runtime.initialize({.executable=executable,.home=home,.preflight=[]{return std::string{};},.changed={},.refreshBinding=[&]{++refreshes;return std::string{};},.beginPending={},.cancelPending={},.prepareBinding=[&]{++preparations;return std::string{};}});
    runtime.observeSteam(1);runtime.setEnabled(true);check(until([&]{return runtime.snapshot().pid!=0;}),"owned inert child starts for unexpected exit test");
    const auto first=runtime.snapshot().pid;HANDLE owned=OpenProcess(PROCESS_TERMINATE|SYNCHRONIZE,FALSE,first);
    check(owned!=nullptr,"only fixture child lease opened");check(TerminateProcess(owned,1)!=FALSE,"inert fixture child exits unexpectedly");CloseHandle(owned);

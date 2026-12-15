@@ -28,6 +28,7 @@ for (const name of ['no-admission', 'retired', 'committed-late']) {
     captureSharedPowerPublicationPermit: () => name === 'no-admission' ? null : { wire, current: () => live },
     tdpDiagnosticDeliveryFailures: () => 0, tdpDiagnosticDeliveryEvidence: () => null,
     frontendDiagnosticDeliveryFailures: () => 0, frontendDiagnosticDeliveryEvidence: () => null,
+    getBootModeStartupEvidence: () => null,
     getSharedPowerLifecycleDiagnostics: () => ({}), performance: { now: () => 100 },
     takeOrdinaryExportReplyEvidence: () => ++consumed,
     rememberOrdinaryExportReply: () => { ++remembered; },
@@ -114,6 +115,7 @@ for (const [label, snippet, expression] of [
     const toggle = runInNewContext(toggleCode, {
       captureSharedPowerPublicationPermit: () => live ? { wire, current: () => live } : null,
       detailLoggingEnabled: enabled, detailLogBusy: busy, detailMaintenanceBusy: { value: false }, errMsg: error,
+      settingsFeedbackEpoch: 0, detailLogReadRevision: 0, loadDetailLogging() {},
       invoke: async (command, args) => {
         ++sent;
         assert.equal(command, 'logs.domainSetEnabled');
@@ -130,12 +132,65 @@ for (const [label, snippet, expression] of [
       else await assert.rejects(toggle('virtual', true), /唤醒后重试/);
     } else {
       await toggle(true, () => ++accepted);
-      assert.equal(enabled.value, scenario === 'confirmed-late');
-      assert.equal(accepted, Number(enabled.value));
+      assert.equal(enabled.value, false);
+      assert.equal(accepted, 0);
       assert.equal(busy.value, false);
-      if (!enabled.value) assert.match(error.value, /唤醒后重试/);
+      if (scenario === 'confirmed-late') assert.equal(error.value, '');
+      else assert.match(error.value, /唤醒后重试/);
     }
     assert.equal(sent, scenario === 'not-ready' ? 0 : 1);
     console.log('PASS log toggle', label, scenario);
   }
+}
+
+{
+  const fragment = source.slice(source.indexOf('const detailLoggingEnabled = ref(false);'), start);
+  const program = transformSync(fragment, { loader: 'ts' }).code;
+  const ref = value => ({ value });
+  let publication = 4, activate, notify, maintenanceChanged;
+  const calls = [];
+  const context = { ref, settingsActive: ref(true), settingsSection: ref('diagnostics'), settingsFeedbackEpoch: 0,
+    isUiVisible: () => true, errMsg: ref(''),
+    watch(target, callback) { if (Array.isArray(target)) activate = callback; else maintenanceChanged = callback; },
+    onSharedPowerLifecycle(callback) { notify = callback; return () => {}; },
+    captureSharedPowerPublicationPermit: () => {
+      const revision = publication;
+      return revision && { operationKey: String(revision), wire: { ...wire, powerPublicationRevision: revision }, current: () => revision === publication };
+    },
+    invoke: (command) => new Promise(resolve => calls.push({ command, resolve })),
+  };
+  const panel = runInNewContext(program + '\n({loadDetailLogging, detailLoggingEnabled, detailMaintenanceBusy});', context);
+  activate([true, 'diagnostics'], undefined, () => {});
+  assert.equal(calls.length, 1);
+  publication = 0;
+  notify();
+  assert.equal(calls.length, 1);
+  publication = 5;
+  notify();
+  notify();
+  assert.equal(calls.length, 2);
+  calls[1].resolve({ virtual: true });
+  await new Promise(resolve => setImmediate(resolve));
+  calls[0].resolve({ virtual: false });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panel.detailLoggingEnabled.value, true, 'retired diagnostic read must not replace successor Ready');
+  console.log('PASS diagnostic log read ordering after Ready');
+
+  // An old read can settle after maintenance completes under the same permit.
+  const preMaintenance = panel.loadDetailLogging();
+  assert.equal(calls.length, 3);
+  panel.detailMaintenanceBusy.value = true;
+  maintenanceChanged(true);
+  await panel.loadDetailLogging();
+  assert.equal(calls.length, 3, 'maintenance must defer diagnostic reads');
+  panel.detailMaintenanceBusy.value = false;
+  maintenanceChanged(false);
+  assert.equal(calls.length, 4, 'maintenance completion must read the confirmed state');
+  calls[3].resolve({ virtual: false });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panel.detailLoggingEnabled.value, false);
+  calls[2].resolve({ virtual: true });
+  await preMaintenance;
+  assert.equal(panel.detailLoggingEnabled.value, false, 'late pre-maintenance read must not replace the confirmed state');
+  console.log('PASS diagnostic log read ordering after maintenance');
 }

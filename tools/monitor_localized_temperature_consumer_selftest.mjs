@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
 import { build } from 'esbuild';
 
-const root=process.cwd(), out=path.resolve(process.argv[2]);
-const {ok,examples}=JSON.parse(fs.readFileSync(path.join(out,'EVIDENCE-RESULT.json'),'utf8'));
+assert.equal(process.argv.length,3,'Use --replay or supply a native evidence directory');
+const root=process.cwd(),selection=process.argv[2];
+const {ok,examples}=selection==='--replay'
+ ? (await import('./monitor_gpu_memory_evidence_selftest.mjs')).runGpuMemoryEvidence()
+ : JSON.parse(fs.readFileSync(resolveHwinfoInput(path.join(selection,'EVIDENCE-RESULT.json')),'utf8'));
 assert.equal(ok,true);
 const localized=examples['localized-temperature-top'], missing=examples['missing-temperature-top'];
 assert(localized&&missing);
@@ -19,9 +22,7 @@ const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:['monitorD
   b.onResolve({filter:/^\./},a=>Object.hasOwn(stubs,a.path)?{path:a.path,namespace:'inert'}:undefined);
   b.onLoad({filter:/.*/,namespace:'inert'},a=>({contents:stubs[a.path],loader:'ts'}));
  }}]});
-const file=path.join(out,'localized-temperature-consumer.mjs');
-fs.writeFileSync(file,bundle.outputFiles[0].text);
-const m=await import(pathToFileURL(file));
+const m=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 let now=localized.ts, seq=0;
 const noIO=()=>{throw Error('unexpected IO or timer');};
 const hub=m.createMonitorDataHub({now:()=>now,invoke:noIO,readTextFile:noIO,setTimer:noIO,clearTimer:noIO});

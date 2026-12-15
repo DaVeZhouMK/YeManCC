@@ -38,6 +38,37 @@ int wmain(int argc,wchar_t** argv) {
                 document["extensions"]["bootModes"]["revision"]==5);
             const auto original=document;
             check("native-noop-save-does-not-advance-mode-revision",boot::rememberSection(document,"screenTouchpads",touch,intent) && document==original);
+            auto legacy=original;
+            auto& raw=legacy["extensions"]["bootModes"];
+            raw["global"].erase("touch");
+            raw["unresolvedGlobal"]=Json::array({"monitor"});
+            check("first-partial-touch-preserves-unknown-fields",boot::rememberSection(legacy,"screenTouchpads",touch,intent) &&
+                raw["global"]["touch"]["profiles"]==intent && raw["unresolvedGlobal"]==Json::array({"monitor","touch"}) &&
+                raw["scenes"]==scenes && raw["revision"]==6);
+            const Json brightness={{"brightness",43}};
+            check("first-brightness-is-not-a-complete-display",boot::rememberDisplay(legacy,brightness) &&
+                raw["global"]["display"]==brightness && raw["unresolvedGlobal"]==Json::array({"monitor","touch","display"}) &&
+                raw["revision"]==7);
+            const auto first=legacy;
+            check("partial-repeats-preserve-revision-and-markers",boot::rememberDisplay(legacy,brightness) &&
+                boot::rememberSection(legacy,"screenTouchpads",touch,intent) && legacy==first);
+            auto absent=original;
+            auto& absentMode=absent["extensions"]["bootModes"];
+            check("first-display-creates-missing-marker",boot::rememberDisplay(absent,brightness) &&
+                absentMode["unresolvedGlobal"]==Json::array({"display"}));
+            absentMode["global"].erase("display");
+            check("recreated-module-preserves-single-marker",boot::rememberDisplay(absent,brightness) &&
+                absentMode["unresolvedGlobal"]==Json::array({"display"}));
+            auto saturated=original;
+            saturated["extensions"]["bootModes"]["revision"]=9007199254740991LL;
+            const auto saturatedBefore=saturated;
+            check("failed-write-does-not-leak-new-marker",!boot::rememberDisplay(saturated,brightness) && saturated==saturatedBefore);
+            auto bad=original;
+            bad["extensions"]["bootModes"]["global"].erase("touch");
+            bad["extensions"]["bootModes"]["unresolvedGlobal"]="invalid";
+            const auto badBefore=bad;
+            check("partial-edits-reject-broken-markers-without-mutation",!boot::rememberDisplay(bad,brightness) &&
+                !boot::rememberSection(bad,"screenTouchpads",touch,intent) && bad==badBefore);
             document["extensions"]["bootModes"]["revision"]=9007199254740991LL;
             const auto overflow=document;
             check("native-invalid-mode-revision-does-not-reject-shared-sleep",boot::prepareSection(prepared,document,"sleep",{{"retryOnSleepTimeout",false}},boot::WriteOrigin::Ordinary) && prepared["retryOnSleepTimeout"]==false && document==overflow);

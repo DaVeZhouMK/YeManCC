@@ -2,7 +2,7 @@ import {watch} from 'vue';
 import {APP_VERSION} from '@/version';
 import {invoke} from './ipc';
 import {powerLifecycle} from './api';
-import {beginSharedPowerLifecycleReadback,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,requestSharedPowerLifecycleReadyConfirmation,requestSharedPowerLifecycleReconcile} from './powerLifecycleState';
+import {beginSharedPowerLifecycleReadback,captureSharedPowerPublicationPermit,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,requestSharedPowerLifecycleReadyConfirmation,requestSharedPowerLifecycleReconcile,sharedPowerPublicationKey} from './powerLifecycleState';
 import {refreshGameStatusStrict} from './gamedetect';
 import {isPolicyGameInitialized,getPolicyGame,subscribePolicyGameStatus} from './gamePolicyTarget';
 import {ensureUpdateManager,updateSnapshot,updateInfo,checkForUpdate,prepareUpdate,downloadAndInstall} from './updateManager';
@@ -11,21 +11,32 @@ import {createDeckyUpdaterService} from './deckyUpdaterService';
 // Adapter to the existing, verified full-package updater. No new package origin or installer.
 export function startDeckyUpdaterHost(allowed:()=>boolean){
   const sharedPowerReady=()=>isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle());
+  type PowerSnapshot=ReturnType<typeof getSharedPowerLifecycle>;
+  const sameNativeScope=(state:PowerSnapshot,initial:PowerSnapshot)=>isSharedPowerLifecycleAdmitted(state)&&
+    state?.generation===initial?.generation&&state?.observedNotificationSequence===initial?.observedNotificationSequence&&state?.suspendSerial===initial?.suspendSerial;
+  const sameInstallScope=(state:PowerSnapshot,initial:PowerSnapshot)=>sameNativeScope(state,initial)&&
+    state?.known===true&&!state.scopeReadbackPending&&initial?.publicationRevision!==undefined&&
+    state.publicationRevision===initial.publicationRevision&&(state.admissionRevision??0)===(initial.admissionRevision??0);
   let disposed=false;
   let installPreflight:AbortController|null=null;
   const refreshPower=()=>{if(disposed)return;requestSharedPowerLifecycleReconcile('decky-updater');service.changed();};
   const service=createDeckyUpdaterService({version:APP_VERSION,read:()=>({state:updateSnapshot,target:updateInfo.value}),ready:()=>!disposed&&allowed()&&isPolicyGameInitialized(),gameRunning:()=>getPolicyGame()!==null,powerReady:sharedPowerReady,
     check:()=>checkForUpdate(APP_VERSION),download:()=>prepareUpdate(),install:()=>downloadAndInstall(),
+    captureActionAdmission:action=>{
+      if(action!=='install'){
+        const permit=captureSharedPowerPublicationPermit();
+        return ()=>permit?.current()===true;
+      }
+      const initial=getSharedPowerLifecycle();
+      return ()=>sameInstallScope(getSharedPowerLifecycle(),initial);
+    },
     validateInstall:async()=>{
       const initial=getSharedPowerLifecycle(),preflight=new AbortController();
       installPreflight=preflight;
-      const sameNativeScope=(state:ReturnType<typeof getSharedPowerLifecycle>)=>isSharedPowerLifecycleAdmitted(state)&&
-        state?.generation===initial?.generation&&state?.observedNotificationSequence===initial?.observedNotificationSequence&&state?.suspendSerial===initial?.suspendSerial;
-      const sameScope=(state:ReturnType<typeof getSharedPowerLifecycle>)=>sameNativeScope(state)&&
-        (state?.admissionRevision??0)===(initial?.admissionRevision??0);
+      const sameScope=(state:PowerSnapshot)=>sameInstallScope(state,initial);
       // Retire this explicit request on any intervening denial, even if the
       // same generation returns Ready before an awaited read completes.
-      const stop=onSharedPowerLifecycle(state=>{if(!sameScope(state))preflight.abort();},{observeNotificationSequence:true,observeSuspendSerial:true});
+      const stop=onSharedPowerLifecycle(state=>{if(!sameScope(state))preflight.abort();},{observeNotificationSequence:true,observeSuspendSerial:true,observePublicationRevision:true});
       const changedBeforeInstall=()=>Error('正在恢复电源状态，请恢复完成后重新确认安装。');
       const assertPower=()=>{if(disposed||preflight.signal.aborted||!sameScope(getSharedPowerLifecycle()))throw changedBeforeInstall();};
       let onRetired:(()=>void)|undefined;
@@ -44,9 +55,8 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
           // A newer Native fact can retire this confirmation before its event arrives.
           acceptPower(power);assertPower();
           if(game||getPolicyGame())throw Error('游戏运行中，请退出游戏后安装。');
-          const shared=getSharedPowerLifecycle();
-          if(!sameNativeScope(power)||power.known!==true||shared?.known!==true||
-            power.publicationRevision===undefined||power.publicationRevision!==shared.publicationRevision)throw changedBeforeInstall();
+          if(!sameNativeScope(power,initial)||power.known!==true||
+            power.publicationRevision!==initial?.publicationRevision)throw changedBeforeInstall();
           if(!allowed()||!isPolicyGameInitialized())throw Error('YMCC 状态已改变，请重新确认安装。');
           // The service rechecks this captured scope after its final await.
           return assertPower;
@@ -64,13 +74,14 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
       let attempt:{scope:ReturnType<typeof getSharedPowerLifecycle>;firstPending:boolean;retry?:()=>void;retryStarted?:boolean;rechecked?:boolean}|null=null;
       let cancelConfirmation:(()=>void)|undefined;
       const retire=()=>{attempt=null;cancelConfirmation?.();cancelConfirmation=undefined;};
-      const sameScope=(a:ReturnType<typeof getSharedPowerLifecycle>,b:ReturnType<typeof getSharedPowerLifecycle>)=>
-        a?.generation===b?.generation&&a?.suspendSerial===b?.suspendSerial&&a?.observedNotificationSequence===b?.observedNotificationSequence&&
-        (a?.admissionRevision??0)===(b?.admissionRevision??0);
+      const sameScope=(a:PowerSnapshot,b:PowerSnapshot)=>{
+        const key=sharedPowerPublicationKey(a);
+        return a===null ? b===null : key!==undefined&&key===sharedPowerPublicationKey(b);
+      };
       const readStatus=(initial=false)=>{
         if(disposed||!observing)return;
         const scope=getSharedPowerLifecycle();
-        if(!isSharedPowerLifecycleAdmitted(scope)&&!(initial&&scope===null)){retire();return;}
+        if(sharedPowerPublicationKey(scope)===undefined&&!(initial&&scope===null)){retire();return;}
         if(attempt&&sameScope(attempt.scope,scope))return;
         retire();
         const owner:NonNullable<typeof attempt>={scope,firstPending:true};
@@ -116,7 +127,7 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
         stops.push(watch(()=>[JSON.stringify(updateSnapshot),updateInfo.value?.version,updateInfo.value?.sha256],changed));
         stops.push(subscribePolicyGameStatus(changed));
         stops.push(onSharedPowerLifecycle(()=>{if(disposed||!observing)return;readStatus();changed();},{
-          observeNotificationSequence:true,observeSuspendSerial:true,
+          observeNotificationSequence:true,observeSuspendSerial:true,observePublicationRevision:true,
           onReadyRecheck:confirmed=>{
             const owner=attempt;
             if(observing&&!disposed&&owner&&sameScope(owner.scope,confirmed)&&sameScope(confirmed,getSharedPowerLifecycle())){

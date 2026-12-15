@@ -6,6 +6,10 @@ The owned helper has no Windows/device/network/real-settings API. The WebView bo
 
 ## Stable entry points
 
+Archive observations are memory-only. For native mailbox execution use the local
+managed runner or pass an explicit workDir outside the runner. Managed outputs
+must stay inside the current run. No default native output is written to Workspace.
+
 ```js
 import {
   replayInputSignals, runInputSignalRegressions,
@@ -39,7 +43,7 @@ node tools/ymcc_sim/global/input-signals/input-signal-consumer.mjs --events <log
 node --test tools/ymcc_sim/global/input-signals/input-signal-consumer.test.mjs
 ```
 
-Set `YMCC_INPUT_WORK_DIR` for the test runner if the default `work/ymcc-input-signals` is unsuitable. Windows uses an existing complete MSVC/x64 SDK; other systems use an existing `c++`. Build failure is reported, never replaced with a model-only success.
+The Node test runner uses per-case scratch directories under `G:/YeManCC-Work/Testing/YMCC/Workspace` and removes them after the case. Set `YMCC_INPUT_WORK_DIR` to an explicit directory inside `G:/YeManCC-Work` to retain test artifacts; the runner does not remove caller-provided directories. The fixture requires the declared Windows MSVC/x64 SDK and tools. Build failure is reported, never replaced with a model-only success.
 
 ## Compatibility inputs
 

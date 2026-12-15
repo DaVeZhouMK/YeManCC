@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {parseArgs,verifyOriginalExecution,frozenCompilerOptions} from './run.mjs';
+import {parseArgs,runTdpConsumer,verifyOriginalExecution,frozenCompilerOptions} from './run.mjs';
+import {createFixtureCaseScratch,displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 import {createIoBoundary,executeOriginalBundle} from './vm-io.mjs';
 import {getTdpConsumerAdapters,CASE_ID} from './adapter.mjs';
 import {simulationCorePath} from '../release-host-environment.mjs';
@@ -118,8 +119,27 @@ test('an async hang is bounded and cannot leave a success report',async t=>{
  const result=await executeOriginalBundle(file,path.join(root,'scratch'),{timeoutMs:50});
  assert.equal(result.thrown,'TDP_ORIGINAL_TIMEOUT');assert.equal(result.report,null);
 });
-test('CLI refuses unknown and incomplete arguments, source writes and reused directories',t=>{
- const root=fixture(t);
+test('CLI and direct runner reject reused, redirected and out-of-workspace evidence',async t=>{
+ const {root,remove}=createFixtureCaseScratch(simulationCorePath('Workspace'));t.after(remove);
  for(const args of [[],['--unknown',root],['--evidence-dir','relative'],['--evidence-dir',root],['--evidence-dir',root,'--extra','x']])assert.throws(()=>parseArgs(args));
- const fresh=path.join(root,'fresh');assert.equal(parseArgs(['--evidence-dir',fresh]).root,fresh);assert.equal(fs.existsSync(fresh),false);
+ const fresh=path.join(root,'fresh');assert.deepEqual(parseArgs(['--evidence-dir',fresh]),{root:fresh,selection:'default'});
+ assert.deepEqual(parseArgs(['--evidence-dir',fresh,'--shared-sleep-only']),{root:fresh,selection:'shared-sleep-only'});
+ assert.equal(fs.existsSync(fresh),false);
+ const outside='C:/never-create-'+path.basename(root);
+ assert.throws(()=>parseArgs(['--evidence-dir',outside]),/inside G:/);
+ await assert.rejects(runTdpConsumer(outside),/inside G:/);
+ await assert.rejects(runTdpConsumer(fresh,{repoRoot:root}),/TDP_EVIDENCE_IN_SOURCE/);
+ const target=path.join(root,'target'),alias=path.join(root,'alias');fs.mkdirSync(target);fs.symlinkSync(target,alias,'junction');
+ const identity=fs.lstatSync(alias,{bigint:true}),linkTarget=fs.readlinkSync(alias);
+ try{
+  const redirected=path.join(alias,'fresh');
+  assert.throws(()=>parseArgs(['--evidence-dir',redirected]),/ordinary directories/);
+  await assert.rejects(runTdpConsumer(redirected),/ordinary directories/);
+  assert.deepEqual(fs.readdirSync(target),[]);
+ }finally{
+  displayOwnerDirectory(path.dirname(alias));
+  const current=fs.lstatSync(alias,{bigint:true});
+  assert(current.isSymbolicLink()&&current.dev===identity.dev&&current.ino===identity.ino&&current.birthtimeNs===identity.birthtimeNs&&fs.readlinkSync(alias)===linkTarget);
+  fs.unlinkSync(alias);
+ }
 });

@@ -15,6 +15,19 @@ const start=1700000000000, checks=[];
 function harness(){let now=start,id=0,maxTimers=0;const timers=new Map(),events=[];const gate=model.createHudFpsVisibilityGate({now:()=>now,emit:ready=>events.push({at:now,ready}),setTimer(fn,ms){const next=++id;timers.set(next,{fn,at:now+ms});maxTimers=Math.max(maxTimers,timers.size);return next},clearTimer:id=>timers.delete(id)});return {gate,timers,events,get now(){return now},get maxTimers(){return maxTimers},set(t){now=t},advance(t){now=t;for(const [key,timer] of [...timers])if(timer.at<=now){timers.delete(key);timer.fn()}}};}
 function data(at, patch={}){return {...model.makeHudFixture(),source:'ymcc-uniform',stale:false,fpsSource:'hwinfo-presented',fpsObservedAt:at,fpsTarget:'session|generation|2077|created',freshUntil:{fps:at+5000},...patch};}
 const run=(name,body)=>{body();checks.push(name)};
+run('a second HW poll arriving before the 3s wait ends needs no third poll',()=>{
+ for(const fpsSource of ['hwinfo-presented','hwinfo-lossless-displayed']){
+  const h=harness();
+  h.gate.accept(data(start-1718,{fpsSource}));
+  h.set(start+2031);
+  h.gate.accept(data(start+1282,{fpsSource}));
+  h.advance(start+2999);assert(!h.gate.ready());
+  h.advance(start+3000);assert(h.gate.ready());
+  h.advance(start+6282);assert(!h.gate.ready());
+  assert.equal(h.maxTimers,1);
+  assert.deepEqual(h.events,[{at:start+3000,ready:true},{at:start+6282,ready:false}]);
+ }
+});
 run('genuine FPS >=1 observes 3s before entry',()=>{const h=harness();for(const dt of [0,1000,2000,2999,3000]){h.set(start+dt);h.gate.accept(data(h.now,{values:{fps:1}}));assert.equal(h.gate.ready(),dt>=3000)}assert.equal(h.events.length,1);assert.equal(h.maxTimers,1);h.gate.dispose();assert.equal(h.timers.size,0)});
 run('one cached success cannot enter after 3s, including repeat deliveries',()=>{const h=harness(),d=data(start);for(const dt of [0,1000,2000,3000,4999]){h.set(start+dt);h.gate.accept(d);assert.equal(h.gate.ready(),false)}h.advance(start+5000);assert.equal(h.gate.ready(),false);assert.equal(h.timers.size,0)});
 run('5s loss deadline hides and returning FPS must requalify',()=>{const h=harness();for(let dt=0;dt<=3000;dt+=1000){h.set(start+dt);h.gate.accept(data(h.now))}h.advance(start+7999);assert(h.gate.ready());h.advance(start+8000);assert(!h.gate.ready());for(let dt=9000;dt<=12000;dt+=1000){h.set(start+dt);h.gate.accept(data(h.now));assert.equal(h.gate.ready(),dt>=12000)}assert.equal(h.maxTimers,1)});
@@ -31,11 +44,104 @@ run('the two HWiNFO sources track their own observation order',()=>{
  assert.deepEqual(h.events.map(e=>e.ready),[true]);assert.equal(h.maxTimers,1);
  h.set(start+4600);h.gate.accept(data(start+3500,{fpsSource:'hwinfo-presented'}));assert(!h.gate.ready(),'a rollback within the same source still resets');
 });
+run('Lossless average winners share one compositor clock and switch without hiding the FPS family',()=>{
+ const h=harness();
+ for(let dt=0;dt<=4000;dt+=1000){
+  const fpsSource=dt%2000?'hwinfo-lossless-displayed':'hwinfo-lossless-presented';
+  const frame=model.boundedHudData(data(start+dt,{fpsSource}));
+  assert.equal(frame.fpsSource,fpsSource);
+  h.set(start+dt);h.gate.accept(frame);assert.equal(h.gate.ready(),dt>=3000);
+ }
+ h.set(start+4500);h.gate.accept(data(start+3500,{fpsSource:'hwinfo-lossless-displayed'}));
+ assert(!h.gate.ready(),'switching the winner cannot conceal a compositor clock rollback');
+ assert.equal(h.maxTimers,1);
+});
 run('source proofs survive bounded projection and trigger family updates',()=>{
  const a=data(start,{fpsSource:'hwinfo-presented'}),b={...a,fpsSource:'rtss'};
  assert.equal(model.boundedHudData(a).fpsSource,'hwinfo-presented');assert.equal(model.boundedHudData(b).values.fps,null);
  assert.equal(model.boundedHudData({...a,fpsSource:'unknown'}).fpsSource,undefined);
  assert(!model.sameHudData(a,b,{fps1:true}));assert(model.sameHudData(a,b,{fpsLimit:true}));
+});
+run('slow HW entry survives timer-first delivery without showing expired frames',()=>{
+ for(const source of ['hwinfo-presented','hwinfo-displayed','hwinfo-lossless-presented','hwinfo-lossless-displayed']){
+  for(const aged of [false,true]){
+   const h=harness();
+   const sample=at=>data(at,{fpsSource:source,freshUntil:{fps:at+6000}});
+   h.set(start+1100);h.gate.accept(sample(start));
+   for(let i=1;i<=3;i++){
+    const at=start+5000*i;
+    h.advance(at+1000);
+    assert(!h.gate.ready());assert.equal(h.timers.size,0);
+    if(aged)h.gate.accept({...sample(at-5000),values:{fps:null}});
+    h.set(at+1100);h.gate.accept(sample(at));
+    assert(h.gate.ready(),source+' did not enter on a continuous fresh sample');
+   }
+   h.gate.dispose();assert.equal(h.timers.size,0);assert.equal(h.maxTimers,1);
+  }
+ }
+});
+run('a background PresentMon poll cannot keep restarting entry for the same game',()=>{
+ for(const fpsSource of ['hwinfo-presented','hwinfo-displayed','hwinfo-lossless-displayed']){
+  for(const variant of ['same','new-game','gap','repeat']){
+   const h=harness();
+   h.gate.accept(data(start,{fpsSource,freshUntil:{fps:start+6000}}));
+   for(const dt of [3000,4000,5000]){
+    h.advance(start+dt);
+    h.gate.accept(model.boundedHudData({...model.makeHudFixture(),source:'ymcc-uniform',values:{fps:null},freshUntil:{}}));
+    assert(!h.gate.ready());assert.equal(h.timers.size,0);
+   }
+   const at=start+(variant==='gap'?6100:variant==='repeat'?0:6000);
+   h.set(start+6200);
+   h.gate.accept(data(at,{fpsSource,...(variant==='new-game'?{fpsTarget:'other-game'}:{})}));
+   assert.equal(h.gate.ready(),variant==='same',fpsSource+': '+variant);
+   h.gate.dispose();
+  }
+ }
+});
+run('same process returns after two diverted polls without another three-second wait',()=>{
+ for(const variant of ['same','birth','session','expired-hw','silent','long','legacy']){
+  const h=harness();
+  const identity={hardwareSession:9,fpsTarget:variant==='legacy'?'9|77|legacy-generation:1':'9|77|134417167484328307'};
+  for(const dt of [0,3000]){
+   h.set(start+dt);h.gate.accept(data(h.now,{...identity,freshUntil:{fps:h.now+6000}}));
+  }
+  assert(h.gate.ready());
+  h.advance(start+9000);
+  assert(!h.gate.ready());
+  if(variant!=='silent')h.gate.accept({source:'ymcc-uniform',hardwareSession:variant==='session'?10:9,
+    values:{fps:null},stale:false,freshUntil:{hardware:h.now+(variant==='expired-hw'?0:6000)}});
+  assert(!h.gate.ready());
+  h.set(start+(variant==='long'?16000:12200));
+  h.gate.accept(data(h.now-200,{...identity,...(variant==='birth'?{fpsTarget:'9|77|134417167484328308'}:{})}));
+  assert.equal(h.gate.ready(),variant==='same',variant);
+  h.gate.dispose();
+ }
+});
+run('pending entrance still requires continuous positive observations for the same target',()=>{
+ for(const reason of ['gap','new-game','zero','reset','stale-repeat','foreign-null','rtss']){
+  const h=harness();
+  h.gate.accept(data(start));h.advance(start+5000);
+  if(reason==='reset')h.gate.reset();
+  if(reason==='zero')h.gate.accept(data(h.now,{values:{fps:0}}));
+  if(reason==='foreign-null')h.gate.accept(data(h.now,{fpsTarget:'new-game',values:{fps:null}}));
+  if(reason==='rtss')h.gate.accept(data(h.now,{fpsSource:'rtss'}));
+  h.set(start+5300);
+  const at=reason==='gap'?start+5100:reason==='stale-repeat'?start:start+4000;
+  h.gate.accept(data(at,reason==='new-game'?{fpsTarget:'other-game'}:{}));
+  assert(!h.gate.ready(),reason);h.gate.dispose();assert.equal(h.timers.size,0);
+ }
+});
+run('a rebuilt empty projection cannot restart slow entry or transfer it to another process',()=>{
+ for(const changed of [false,true]){
+  const h=harness();
+  h.set(start+1100);h.gate.accept(data(start,{freshUntil:{fps:start+6000}}));
+  h.advance(start+6000);
+  h.gate.accept(model.boundedHudData({...model.makeHudFixture(),source:'ymcc-uniform',values:{fps:null},freshUntil:{}}));
+  assert(!h.gate.ready());assert.equal(h.timers.size,0);
+  h.set(start+6100);
+  h.gate.accept(data(start+5000,changed?{fpsTarget:'session|generation|2077|different-birth'}:{}));
+  assert.equal(h.gate.ready(),!changed);h.gate.dispose();
+ }
 });
 run('continuous nonzero HW FPS resumes after delayed delivery without a second entrance wait',()=>{
  for(const expiredProjection of [false,true]){

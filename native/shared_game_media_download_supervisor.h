@@ -1,6 +1,7 @@
 #pragma once
 #include "process_efficiency.h"
 #include "shared_game_media_download_queue.h"
+#include "shared_game_media_video_hosts.h"
 #include "shared_game_media_download_resources.h"
 #include "shared_game_media_identity_worker.h"
 #include "steam_source_lease.h"
@@ -309,8 +310,11 @@ class Supervisor {
     if(scopedManual(queue_.snapshot())&&manifest.value("backgroundVideoSelectionProtocol",0)!=1){const std::string reason="download-video-selection-worker-upgrade-required";queue_.rejectManualUpgrade(token,reason,requirePower);queue_.end(token,"deferred",reason);return;}
     requirePower();
     auto* publicTransport=sleeppower::task::transport();if(!publicTransport)throw std::runtime_error(sleeppower::task::paused);
-    // Capture once. Missing source affects only shortcut lanes in this child.
-    auto source=ymcc::steaminfo::transfer::Export::capture(ymcc::steaminfo::acquireSourceV2());
+    // An exact, scoped video choice needs no shortcut facts. Without a source
+    // to revoke, that choice survives unrelated Steam account changes. Any
+    // later shortcut claim in this child still refuses missing facts.
+    auto source=queue_.canLaunchSelectedVideoWithoutSteamSource(token)?nullptr:
+        ymcc::steaminfo::transfer::Export::capture(ymcc::steaminfo::acquireSourceV2());
     SourceJob closeJob(std::move(source));
     if(!closeJob.transfer().prepare(token))throw std::runtime_error("media-shared-power-unavailable");
     const HANDLE job=closeJob.get();
@@ -516,6 +520,7 @@ class Supervisor {
         [tick](const auto& task){return tick<task.expires&&task.permit->current();});
   }
   void loop() {
+    unsigned aliasReadRetries=0;
     for (;;) {
       if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0)
         return;
@@ -632,19 +637,62 @@ class Supervisor {
       // Only outstanding exact cleanup debt uses the existing slow owner wait.
       if(SourceJob::reap()&&delay<0)delay=limits_.recheck;
       bool slowRecovery=false;
+      struct AliasWatch {
+        HANDLE change=INVALID_HANDLE_VALUE;
+        ~AliasWatch(){if(change!=INVALID_HANDLE_VALUE)FindCloseChangeNotification(change);}
+      } aliasWatch;
       try{const auto retained=armed_.load()?queue_.snapshot():Json::object();
         // Queue repair cannot lift an explicit policy pause. The policy owner
         // publishes a wake when it changes; only eligible stranded work polls.
         slowRecovery=armed_.load()&&hasRetainedQueueWork(retained)&&delay<0;
         if(slowRecovery)delay=limits_.recheck;
+        // Subscribe before reading so an accelerator restart cannot fall
+        // between the snapshot and the existing owner wait. No idle polling.
+        const bool waitingVideo=retained.value("waitingVideoAlias",Json{})==true;
+        const bool waitingStore=retained.value("waitingStoreAlias",Json{})==true;
+        const bool idle=delay<0&&!retained.value("remaining",size_t{0});
+        const bool cooling=delay>0&&retained.value("nextDueAt",int64_t{-1})>now();
+        if((idle||cooling)&&(waitingVideo||waitingStore)&&retained.value("enabled",true)&&
+           !manualRun(retained)&&!policyBlocked(retained)){
+          const auto dir=videoHosts::directory();
+          if(!dir.empty()){
+            aliasWatch.change=FindFirstChangeNotificationW(dir.c_str(),FALSE,
+                FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_LAST_WRITE);
+            bool mappedVideo=false,mappedStore=false;
+            const bool readable=videoHosts::readMappings(dir,[&](const auto& host,const auto& address){
+              if(address!="127.0.0.1"&&address!="::1")return;
+              if(waitingVideo&&host==videoHosts::alias)mappedVideo=true;
+              if(waitingStore&&(host==videoHosts::storeAlias||host==videoHosts::storeHost))mappedStore=true;
+            });
+            // A rename notification can precede the writer closing the file
+            // (ERROR_SHARING_VIOLATION). Bound retries to this notification.
+            constexpr int64_t retryDelays[]={100,300,1000,2000};
+            if(readable)aliasReadRetries=0;
+            else if(aliasReadRetries<std::size(retryDelays)){
+              const auto retry=retryDelays[aliasReadRetries++];
+              delay=delay<0?retry:(std::min)(delay,retry);
+            }
+            if(readable&&(mappedVideo||mappedStore)){
+              const auto power=sleeppower::task::Scope::capture();
+              if(power&&power->current()){
+                const auto current=[&]{return power->current();};
+                // A cooling video probe may be ineligible even when the
+                // same Hosts change made a store retry immediately usable.
+                if(mappedVideo&&queue_.tryNewAlias(Queue::Alias::video,current))continue;
+                if(mappedStore&&queue_.tryNewAlias(Queue::Alias::store,current))continue;
+              }
+            }
+          }
+        }
       }catch(...){delay=limits_.recheck;}
-      HANDLE events[] = {stop_, wake_};
+      HANDLE events[] = {stop_, wake_,aliasWatch.change};
       const auto wait =
           delay < 0 ? INFINITE
                     : static_cast<DWORD>((std::min)(
                           int64_t{3600000}, (std::max)(int64_t{250}, delay)));
-      const auto result=waitOwner(2, events, FALSE, wait);
+      const auto result=waitOwner(aliasWatch.change==INVALID_HANDLE_VALUE?2:3,events,FALSE,wait);
       if(result==WAIT_OBJECT_0)return;
+      if(result==WAIT_OBJECT_0+2)aliasReadRetries=0;
       if(result==WAIT_TIMEOUT&&slowRecovery)try{queue_.recheck();}catch(...){}
     }
   }

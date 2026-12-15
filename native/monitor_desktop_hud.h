@@ -30,9 +30,37 @@
 #include <vector>
 namespace ymcc::desktophud {
 using Json=nlohmann::json;
+// Only report fixed caller labels. This is not a close authorization or an inferred root cause.
+inline const char* reportedCloseTrigger(const Json& args) noexcept {
+ try {
+   const auto it=args.find("closeTriggerV1");
+   if(it==args.end()||!it->is_string())return nullptr;
+   const auto& label=it->get_ref<const std::string&>();
+   for(const char* allowed:{"opening-timeout","request-expired","frame-rejected","frame-unconfirmed",
+       "visibility-repair","carrier-unavailable","carrier-expired","output-switch","create-failed",
+       "owner-disposed","unadopted-create"}){
+     if(label==allowed)return allowed;
+   }
+ } catch (...) {}
+ return nullptr;
+}
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Callback;
 inline std::wstring wide(const std::string& s){if(s.empty())return {};int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),(int)s.size(),nullptr,0);if(!n)throw std::runtime_error("Invalid UTF-8");std::wstring v(n,L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),(int)s.size(),v.data(),n);return v;}
+// The caller has already serialized and bounded the body to 64 KiB.
+inline std::unique_ptr<wchar_t[]> wideDesktopFrameEvent(std::string_view body) {
+    constexpr std::wstring_view prefix = L"{\"data\":";
+    constexpr std::wstring_view suffix = L",\"event\":\"desktopHud.frame\"}";
+    const int bytes = static_cast<int>(body.size());
+    // UTF-16 code units cannot outnumber the input UTF-8 bytes.
+    auto text = std::make_unique_for_overwrite<wchar_t[]>(prefix.size() + bytes + suffix.size() + 1);
+    const int count = bytes ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body.data(), bytes, text.get() + prefix.size(), bytes) : 0;
+    if (bytes && !count) throw std::runtime_error("Invalid UTF-8");
+    std::copy(prefix.begin(), prefix.end(), text.get());
+    const auto end = std::copy(suffix.begin(), suffix.end(), text.get() + prefix.size() + count);
+    *end = L'\0';
+    return text;
+}
 inline std::string utf8(const std::wstring& s){if(s.empty())return {};int n=WideCharToMultiByte(CP_UTF8,0,s.data(),(int)s.size(),nullptr,0,nullptr,nullptr);std::string v(n,'\0');WideCharToMultiByte(CP_UTF8,0,s.data(),(int)s.size(),v.data(),n,nullptr,nullptr);return v;}
 inline bool tokenValid(const std::string& s){return s.size()>=16&&s.size()<=80&&std::all_of(s.begin(),s.end(),[](unsigned char c){return c>='a'&&c<='z'||c>='A'&&c<='Z'||c>='0'&&c<='9'||c=='-';});}
 inline ULONGLONG wallNow(){FILETIME f{};GetSystemTimeAsFileTime(&f);ULARGE_INTEGER t{};t.LowPart=f.dwLowDateTime;t.HighPart=f.dwHighDateTime;return (t.QuadPart-116444736000000000ULL)/10000;}
@@ -64,10 +92,14 @@ struct Config {
  std::function<Json()> captureInteractionPower;
  void (*visibleFramePlaced)(HWND) noexcept=nullptr;
  sleeppower::Reader readFramePower=nullptr;
+ void (*stackRepair)(const Json&)=nullptr;
+ void (*windowShown)(const Json&)=nullptr;
 };
 class Carrier {
 #if defined(YMCC_RADIAL_NATIVE_TEST) || defined(YMCC_MONITOR_NOTICE_NATIVE_TEST)
  friend struct CarrierTestAccess; // Owned native renderer acceptance only.
+ void (*testRendererMessage)(const Json&)=nullptr;
+ HRESULT (*testFramePost)(LPCWSTR)=nullptr;
 #endif
  static constexpr UINT updateMessage=WM_APP+47;
  static constexpr UINT_PTR holdTimer=65047;
@@ -88,6 +120,8 @@ class Carrier {
    Carrier* owner=nullptr;int id=0;unsigned long long noticeLease=0;std::string nonce;std::shared_ptr<Target> target;bool global=false,notice=false;HMONITOR monitor=nullptr;
    std::function<bool()> pendingOwner; // Released by the first valid prepared/painted receipt.
    std::function<bool()> noticeFrameOwner;
+   Json noticeSliderIdentity;
+   Json noticeOccupied;
    sleeppower::SharedPowerV1 framePower;
    bool powerLayoutPending=false;
    HWND hwnd=nullptr;ComPtr<ICoreWebView2Controller> controller;ComPtr<ICoreWebView2> view;
@@ -98,14 +132,18 @@ class Carrier {
    std::string activeTemplate="A";unsigned long long templateRevision=0;
    unsigned long long lastPlacementProposal=0;
    Json placementPower,placementTapPower,radialContactPower;
+   unsigned long long placementStartSeq=0,placementTapStartSeq=0;
    int configuredPosition=1;
    TemplateGesture templateGesture;
    int width=0,height=0,position=1;unsigned long long seq=0,expires=0;
    DWORD policyGamePid=0;hudvisibility::Mode visibility=hudvisibility::Mode::Always;bool policyWaiting=false;unsigned long long visibilityRevision=0;
+   bool shownReported=false;
    Json inputWithdrawal; // Last actual input withdrawal only; no periodic collection.
    std::string url,reason="creating";unsigned long long paintedSeq=0;
+   unsigned stackReceipts=0;
    hudserialization::DesktopLayoutKey<Json> layoutKey;
    std::optional<Viewport> lastViewport;
+   unsigned long long viewportRetrySeq=0;
  };
  std::shared_ptr<State> current;
  ComPtr<ICoreWebView2Environment> environment;
@@ -174,6 +212,7 @@ class Carrier {
  }
  static void hideOutput(State* s,bool suspendRender=true,bool templateRedraw=false){
    if(!s)return;
+   s->shownReported=false;
    if(!templateRedraw)s->templateGesture.withdraw();
    if(s->hwnd)ShowWindow(s->hwnd,SW_HIDE);
    if(s->owner&&s->owner->current.get()==s)s->owner->stopInteraction(s->owner->current);
@@ -222,7 +261,7 @@ class Carrier {
      {"captureClass",utf8(className)},{"dragContact",s.drag.contact()},{"dragging",s.drag.dragging()},
      {"mouseContact",s.mouseContact},{"touchContact",s.touchContact},{"radialContact",s.radialContact}};
  }
- void emit(const std::shared_ptr<State>& s,const std::string& name){
+ void emit(const std::shared_ptr<State>& s,const std::string& name,const char* closeTrigger=nullptr){
    if(!config.notify)return;Json value={{"id",s->id},{"nonce",s->nonce},{"reason",s->reason},{"ready",s->ready},{"armed",s->armed},{"visible",s->hwnd&&IsWindowVisible(s->hwnd)},{"seq",s->seq},{"visibilityRevision",s->visibilityRevision}};
    if(name=="desktopHud.closed"&&s->inputWithdrawal.is_object()){try{value["inputWithdrawal"]=s->inputWithdrawal;}catch(...){/* Diagnostic allocation cannot block ownership cleanup. */}}
    if(name=="desktopHud.closed"){try{value["inputRelease"]={{"inputDestroyed",!s->inputWindow||!IsWindow(s->inputWindow)},
@@ -230,6 +269,9 @@ class Carrier {
      {"controllerReleased",!s->controller},{"contactsCleared",!s->drag.contact()&&!s->mouseContact&&!s->touchContact&&!s->radialContact&&!s->radialArmed},
      {"captureRetained",s->inputWindow&&GetCapture()==s->inputWindow}};}catch(...){/* Closing is already complete; missing diagnostic stays unknown. */}}
 
+   if(closeTrigger&&name=="desktopHud.closed"&&s->reason=="explicit-close"){
+     try{value["closeTriggerV1"]=closeTrigger;}catch(...){/* Optional diagnostic only. */}
+   }
    config.notify(name,value);
  }
  bool powerPermits()const{try{return !config.powerAllowed||config.powerAllowed();}catch(...){return false;}}
@@ -238,6 +280,8 @@ class Carrier {
      ? sleeppower::powerCurrent(config.readFramePower,s.framePower) : powerPermits();
  }
  void holdFrameForPower(State* s){
+   s->stackReceipts=0;
+   s->viewportRetrySeq=0;
    if(s->armed&&!s->notice&&config.readFramePower){s->layout=false;s->powerLayoutPending=true;}
    s->armed=false;s->noticeFrameOwner={};s->reason="shared-power-held";hideOutput(s);
  }
@@ -269,8 +313,7 @@ class Carrier {
    send(s,{{"event","desktopHud.interaction"},{"data",value}});
  }
  static bool samePlacementPower(const Json& started,const Json& released){
-   const auto a=started.find("powerScope"),b=released.find("powerScope");
-   return a!=started.end()&&b!=released.end()&&a->is_array()&&a->size()==3&&*a==*b;
+   return huddrag::sameGesturePowerPublication(started,released);
  }
  bool proposePlacement(const std::shared_ptr<State>& s){
    if(!config.notify||!owns(s)||!s->armed||radialSuspended||!IsWindowVisible(s->hwnd)||!policyPermits(*s,GetForegroundWindow()))return false;
@@ -283,7 +326,7 @@ class Carrier {
    const auto floor=(std::max)(s->lastPlacementProposal,static_cast<unsigned long long>(previous.revision));
    if(floor>=huddrag::maxSafeRevision)return false;
    next.revision=s->lastPlacementProposal=huddrag::nextRevision(floor,wallNow());
-   event.update(Json{{"id",s->id},{"nonce",s->nonce},{"seq",s->seq},
+   event.update(Json{{"id",s->id},{"nonce",s->nonce},{"seq",s->placementStartSeq},
      {"sourceTemplate",s->activeTemplate},{"sourceRevision",s->templateRevision},{"sourcePosition",s->configuredPosition},
      {"sourcePlacement",placement(previous)},{"placement",placement(next)}});
    config.notify("desktopHud.placement",event);
@@ -460,6 +503,10 @@ class Carrier {
    if(e.type!=PT_TOUCH&&e.type!=PT_PEN&&e.type!=PT_MOUSE)return;
    auto* raw=static_cast<State*>(context);if(!raw||raw->inputSuspended||!raw->owner)return;
    auto* owner=raw->owner;auto s=owner->current;if(!s||s.get()!=raw||!owner->owns(s)||!IsWindowVisible(s->hwnd)||!s->inputWindow||source!=s->inputWindow||!IsWindowVisible(s->inputWindow))return;
+   if(!s->armed||!owner->framePowerPermits(*s)){
+     owner->holdFrameForPower(s.get());
+     return;
+   }
    POINT p{(LONG)std::lround(e.x),(LONG)std::lround(e.y)};
    if(!ClientToScreen(s->inputWindow,&p)){owner->stopInteraction(s);return;}
    if(e.phase==screeninput::Phase::Down&&(e.x<0||e.y<0||e.x>=s->width||e.y>=s->height))return;
@@ -479,6 +526,7 @@ class Carrier {
    if(down){if(s->drag.begin(e.id,e.type==PT_TOUCH||e.type==PT_PEN,p.x,p.y,s->panel.left,s->panel.top,at)){
      if(scoped&&!samePlacementPower(s->placementTapPower,interactionPower))s->drag.forgetTap();
      s->placementPower=interactionPower;
+     s->placementStartSeq=s->seq;
      if(wheelHold)SetTimer(s->hwnd,holdTimer,owner->config.radialHoldDuration?owner->config.radialHoldDuration():650,nullptr);s->dragHaptic.begin((float)p.x,(float)p.y,s->width,s->height,at);if(e.type!=PT_MOUSE&&owner->config.haptic)owner->config.haptic(true,true);
    }else if(wheelHold&&s->radialContact)SetTimer(s->hwnd,holdTimer,owner->config.radialHoldDuration?owner->config.radialHoldDuration():650,nullptr);return;}
    if(e.phase==screeninput::Phase::Move&&!cancelled){
@@ -489,7 +537,7 @@ class Carrier {
    }
    if(wheelHold&&s->radialContact&&e.id==s->radialContactId&&up&&!cancelled&&(!scoped||samePlacementPower(s->radialContactPower,interactionPower))&&at>=s->radialDownAt&&at-s->radialDownAt>=(owner->config.radialHoldDuration?owner->config.radialHoldDuration():650)){
      s->radialContact=false;s->radialArmed=false;KillTimer(s->hwnd,holdTimer);s->drag.cancel();s->placementPower=nullptr;s->placementTapPower=nullptr;s->radialContactPower=nullptr;owner->send(s,{{"event","desktopHud.radialHold"},{"data",{{"active",false}}}});if(owner->config.haptic)owner->config.haptic(false,false);
-     if(owner->owns(s)&&(!scoped||samePlacementPower(interactionPower,owner->config.captureInteractionPower())))
+     if(owner->owns(s)&&s->armed&&owner->framePowerPermits(*s)&&(!scoped||samePlacementPower(interactionPower,owner->config.captureInteractionPower())))
        owner->config.radialSummon(s->panel.left+(s->panel.right-s->panel.left)/2,s->panel.top+(s->panel.bottom-s->panel.top)/2);
      return;
    }
@@ -504,7 +552,8 @@ class Carrier {
        const auto proposal=(!scoped||samePlacementPower(s->placementPower,event))?s->templateGesture.issue(targetB,s->templateRevision,wallNow(),GetTickCount64()):0;
        if(proposal){
          if(owner->config.captureTemplateCue)s->templateGesture.cue=owner->config.captureTemplateCue(event);
-         event.update(Json{{"id",s->id},{"nonce",s->nonce},{"seq",s->seq},
+         // The frame that started the first tap also owns the double tap.
+         event.update(Json{{"id",s->id},{"nonce",s->nonce},{"seq",s->placementTapStartSeq},
            {"sourceTemplate",s->activeTemplate},{"sourceRevision",s->templateRevision},{"template",targetB?"B":"A"},{"revision",proposal}});
          owner->config.notify("desktopHud.template",event);
        }
@@ -513,7 +562,12 @@ class Carrier {
 
    if(r.commit)owner->finishPlacement(s);
    if(r.ended){owner->interaction(s);owner->refresh(s);}
-   if(!s->drag.contact()){s->placementTapPower=cancelled?Json{}:std::move(s->placementPower);s->placementPower=nullptr;s->dragHaptic={};if(owner->config.haptic)owner->config.haptic(false,false);}
+   if(!s->drag.contact()){
+     s->placementTapPower=cancelled?Json{}:std::move(s->placementPower);
+     s->placementTapStartSeq=s->placementStartSeq;
+     s->placementPower=nullptr;s->dragHaptic={};
+     if(owner->config.haptic)owner->config.haptic(false,false);
+   }
  }
  void failInteraction(const std::shared_ptr<State>& s,const std::string& reason){
    s->templateGesture.withdraw();
@@ -564,9 +618,14 @@ class Carrier {
  }
  void refresh(const std::shared_ptr<State>& s,bool raise=false){
    if(!pendingCurrent(s))return;
-   if(!framePowerPermits(*s)||(s->notice&&s->armed&&!requestCurrent(s->noticeFrameOwner))){
-     holdFrameForPower(s.get());return;
-   }
+   const auto sequence=s->seq;
+   const auto placementCurrent=[&] {
+     if(!pendingCurrent(s)||s->seq!=sequence)return false;
+     if(framePowerPermits(*s)&&(!s->notice||!s->armed||requestCurrent(s->noticeFrameOwner)))return true;
+     holdFrameForPower(s.get());
+     return false;
+   };
+   if(!placementCurrent())return;
    if(radialSuspended){stopInteraction(s);if(!radialHideAt||GetTickCount64()>=radialHideAt)hideOutput(s.get());return;}
    // Revalidate before showing/raising, including returning-game and data events.
    // Fail closed: an invalid display HWND may not become an input blocker.
@@ -586,8 +645,13 @@ class Carrier {
    if(s->ready){
      Viewport viewport;
      screenKnown=readViewport(*s,screen,work,viewport);
-     if(s->lastViewport!=viewport){
+     const bool changed=s->lastViewport!=viewport;
+     // A lost viewport normally cannot be remeasured until the next resize.
+     // Retry once on a newer visible frame, never on a same-frame refresh.
+     if(changed||(!s->layout&&s->armed&&s->viewportRetrySeq&&sequence>s->viewportRetrySeq)){
+       s->viewportRetrySeq=changed&&!s->notice&&s->armed?sequence:0;
        auto data=viewport.message();s->lastViewport=viewport;s->layout=false;hideOutput(s.get(),!s->armed);
+       if(!placementCurrent())return;
        send(s,{{"event","desktopHud.viewport"},{"data",std::move(data)}});return;
      }
    }
@@ -610,27 +674,54 @@ class Carrier {
    s->panel={p.x,p.y,p.x+s->width,p.y+s->height};
    int outputWidth=s->width,outputHeight=s->height;
    if(s->crosshair){
-     RECT full{},work{};if(!screenRects(*s,full,work))return;
+     // Use the same monitor snapshot for the viewport receipt and crosshair placement.
+     if(!screenKnown&&!screenRects(*s,screen,work))return;
      // Use rcMonitor, never rcWork: taskbar insets cannot move the aiming point.
-     p.area=area(full);p.x=full.left;p.y=full.top;p.fits=hudplacement::fits(area(work),s->width,s->height);
-     outputWidth=full.right-full.left;outputHeight=full.bottom-full.top;
+     p.area=area(screen);p.x=screen.left;p.y=screen.top;p.fits=hudplacement::fits(area(work),s->width,s->height);
+     outputWidth=screen.right-screen.left;outputHeight=screen.bottom-screen.top;
    }
    if(!p.fits){s->reason=s->global?"content-exceeds-global-viewport":"content-exceeds-game-window";hideOutput(s.get());emit(s,"desktopHud.unavailable");return;}
    RECT old{};GetWindowRect(s->hwnd,&old);
-   const bool geometryChanged=old.left!=p.x||old.top!=p.y||old.right-old.left!=outputWidth||old.bottom-old.top!=outputHeight||!IsWindowVisible(s->hwnd);
+   const bool wasHidden=!IsWindowVisible(s->hwnd);
+   const bool geometryChanged=wasHidden||old.left!=p.x||old.top!=p.y||old.right-old.left!=outputWidth||old.bottom-old.top!=outputHeight;
    if(s->crosshair&&!s->notice&&!s->drag.position.placed&&(panelChanged||geometryChanged))interaction(s);
+   if(!placementCurrent())return;
    if(geometryChanged){
-     if(!pendingCurrent(s))return;
      SetWindowPos(s->hwnd,HWND_TOPMOST,p.x,p.y,outputWidth,outputHeight,SWP_NOACTIVATE|SWP_SHOWWINDOW);
-     if(!pendingCurrent(s))return;
-     if(s->controller){s->controller->put_IsVisible(TRUE);s->controller->NotifyParentWindowPositionChanged();}if(s->device)s->device->Commit();
+     if(!placementCurrent())return;
+     if(s->controller){
+       s->controller->put_IsVisible(TRUE);
+       if(!placementCurrent())return;
+       s->controller->NotifyParentWindowPositionChanged();
+       if(!placementCurrent())return;
+     }
+     if(s->device)s->device->Commit();
    }else if(hudplacement::needsRaise(s->global,raise,!raise&&s->global&&hudstack::foregroundOccludes(s->hwnd,foreground))){
      // A returning borderless game can promote itself AFTER the foreground
      // event. Repair on that event or a confirmed overlap in the existing
      // data cadence; never raise an already-front HUD or steal game input.
-     if(!pendingCurrent(s))return;
-     hudstack::raise(s->hwnd);
+     // Only the ordinary placement path has proved actual foreground overlap.
+     // Event-only raises are not evidence that the display was covered.
+     const bool record=!raise&&!s->notice&&config.stackRepair;
+     const bool topmost=record&&(GetWindowLongPtrW(s->hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST);
+     const bool raised=hudstack::raise(s->hwnd);
+     if(record){
+       const auto error=raised?ERROR_SUCCESS:GetLastError();
+       if(!placementCurrent())return;
+       const bool changed=GetForegroundWindow()!=foreground;
+       const bool covered=raised&&!changed&&hudstack::foregroundOccludes(s->hwnd,foreground);
+       // Once per outcome and original style, reset on the shared sleep hold.
+       const unsigned result=!raised?0u:changed?1u:covered?2u:3u;
+       const unsigned bit=1u<<(result+(topmost?4u:0u));
+       if(!(s->stackReceipts&bit)){
+         s->stackReceipts|=bit;
+         try{config.stackRepair({{"id",s->id},{"seq",sequence},{"wasTopmost",topmost},
+           {"result",!raised?"raise-failed":changed?"foreground-changed":covered?"still-covered":"no-longer-detected"},
+           {"win32Error",error}});}catch(...){/* Diagnostics cannot interrupt placement. */}
+       }
+     }
    }
+   if(!placementCurrent())return;
    // SetWindowRgn also synchronously sends WM_WINDOWPOSCHANGED. Update the
    // display HWND first so its unchanged mismatch guard observes committed
    // geometry, rather than cancelling the drag against the previous frame.
@@ -645,16 +736,34 @@ class Carrier {
    if(!displayPlacementMatches(*s)){
      s->reason="display-placement-failed";hideOutput(s.get());emit(s,"desktopHud.unavailable");return;
    }
-   if(!pendingCurrent(s))return;
+   if(!placementCurrent())return;
    syncInteraction(s);
-   if(!pendingCurrent(s))return;
-   if(config.readFramePower&&!framePowerPermits(*s)){holdFrameForPower(s.get());return;}
+   if(!placementCurrent())return;
    // The renderer's layout receipt and native window events can reach this
    // point without a new parent data IPC. Share the actual presentation edge.
-   if(config.visibleFramePlaced&&IsWindowVisible(s->hwnd))config.visibleFramePlaced(s->hwnd);
+   // A retained HWND can reappear after sleep without a game-policy transition.
+   // Let its existing paint receipt invalidate pre-hide visibility checks.
+   const bool redisplayed=wasHidden&&!resumed&&!s->notice&&s->paintedSeq!=0;
+   if((config.visibleFramePlaced||config.windowShown||redisplayed)&&IsWindowVisible(s->hwnd)){
+     if(redisplayed)++s->visibilityRevision;
+     if(!s->shownReported&&!s->notice&&config.windowShown){
+       s->shownReported=true;
+       try{config.windowShown({{"id",s->id},{"seq",s->seq},{"visible",true},{"crosshair",s->crosshair},{"shownUtcMs",wallNow()}});}
+       catch(...){/* Diagnostic failures must not interrupt presentation. */}
+       if(!placementCurrent())return;
+     }
+     if(config.visibleFramePlaced)config.visibleFramePlaced(s->hwnd);
+   }
+   if(!placementCurrent())return;
    if(resumed&&IsWindowVisible(s->hwnd)){++s->visibilityRevision;emit(s,"desktopHud.visibility");}
  }
- void send(const std::shared_ptr<State>& s,const Json& value){if((!s->pendingOwner||pendingCurrent(s))&&s->view&&!s->closed)s->view->PostWebMessageAsJson(wide(value.dump()).c_str());}
+ void send(const std::shared_ptr<State>& s,const Json& value){
+   if((s->pendingOwner&&!pendingCurrent(s))||s->closed)return;
+#if defined(YMCC_RADIAL_NATIVE_TEST) || defined(YMCC_MONITOR_NOTICE_NATIVE_TEST)
+   if(!s->view&&testRendererMessage)testRendererMessage(value);
+#endif
+   if(s->view)s->view->PostWebMessageAsJson(wide(value.dump()).c_str());
+ }
  bool admitted(const State& s,const Json& a){return a.is_object()&&a.value("hudId",0)==s.id&&a.value("nonce",std::string{})==s.nonce;}
  void receive(const std::shared_ptr<State>& s,ICoreWebView2WebMessageReceivedEventArgs* args){
    if(!pendingCurrent(s)||!args)return;LPWSTR raw=nullptr,source=nullptr;
@@ -685,6 +794,7 @@ class Carrier {
        if(!s->notice&&config.readFramePower&&(!framePowerPermits(*s)||s->powerLayoutPending)){
          holdFrameForPower(s.get());response["result"]=true;send(s,response);return;
        }
+       s->viewportRetrySeq=0;
        s->width=(int)std::ceil(w);s->height=(int)std::ceil(h);s->position=p;s->layout=true;refresh(s);response["result"]=true;
        if(pendingCurrent(s)&&IsWindowVisible(s->hwnd)&&s->paintedSeq!=s->seq){s->paintedSeq=s->seq;emit(s,"desktopHud.painted");s->pendingOwner={};}
      }else if(cmd=="desktopHud.close"){
@@ -714,6 +824,11 @@ class Carrier {
        }
      }
      if(msg==WM_TIMER&&w==holdTimer){KillTimer(hwnd,holdTimer);if(s->owner&&s->owner->current.get()==s){auto* owner=s->owner;
+       if(!s->armed||!owner->framePowerPermits(*s)){
+         const auto held=owner->current;
+         owner->holdFrameForPower(held.get());
+         return 0;
+       }
        if(s->radialContact&&owner->config.radialHoldEnabled&&owner->config.radialHoldEnabled()){
          if(owner->config.captureInteractionPower&&!samePlacementPower(s->radialContactPower,owner->config.captureInteractionPower())){
            owner->stopInteraction(owner->current);owner->refresh(owner->current);return 0;
@@ -764,7 +879,7 @@ class Carrier {
        }
        return 0;
      }}
-     if(msg==WM_TIMER&&w==leaseTimer){KillTimer(hwnd,leaseTimer);s->armed=false;s->noticeFrameOwner={};s->reason="parent-data-lease-expired";hideOutput(s);if(s->notice)s->owner->send(s->owner->current,{{"event","monitorNotice.hide"},{"data",Json::object()}});if(s->owner&&s->owner->current.get()==s)s->owner->emit(s->owner->current,"desktopHud.expired");return 0;}
+     if(msg==WM_TIMER&&w==leaseTimer){if(s->armed&&s->expires>wallNow())return 0;KillTimer(hwnd,leaseTimer);s->armed=false;s->noticeFrameOwner={};s->reason="parent-data-lease-expired";hideOutput(s);if(s->notice)s->owner->send(s->owner->current,{{"event","monitorNotice.hide"},{"data",Json::object()}});if(s->owner&&s->owner->current.get()==s)s->owner->emit(s->owner->current,"desktopHud.expired");return 0;}
      if(msg==WM_CLOSE){if(s->owner)s->owner->close(s->id,s->nonce,"window-close");return 0;}
      if(msg==WM_DESTROY){
        auto* owner=s->owner;auto state=owner&&owner->current.get()==s?owner->current:std::shared_ptr<State>{};
@@ -917,17 +1032,40 @@ public:
    const auto now=wallNow(),expires=payload.value("expiresAt",0ULL),sequence=payload.value("seq",0ULL);const auto& feedback=payload["feedback"];
    if(!feedback.is_object()||expires<=now||expires>now+10000||sequence<=s->seq||feedback.value("expiresAtUnixMs",0ULL)!=expires)return false;
    if(!powerPermits()||!requestCurrent(admission))return false;
-   hideOutput(s.get());if(!owns(s)||s->seq>=sequence||!requestCurrent(admission))return false;
-   s->noticeFrameOwner=std::move(admission);s->seq=sequence;s->expires=expires;s->armed=true;s->layout=false;s->crosshair=true;s->reason="transient-notice";
+   Json sliderIdentity;
+   const auto action=feedback.find("actionId"), value=feedback.find("value"), title=feedback.find("title");
+   if (feedback.value("state", Json{}) == "applied" && action!=feedback.end() && title!=feedback.end() && title->is_string() &&
+       value!=feedback.end() && value->is_object() && value->contains("number") && (*value)["number"].is_number()) {
+     const auto level=(*value)["number"].get<double>();
+     const auto unit=value->value("unit", Json{});
+     const bool percent=(*action=="audio.volumeAdjust" || *action=="display.brightnessAdjust") &&
+         unit=="%" && level>=0 && level<=100;
+     const bool watts=*action=="power.tdpAdjust" && unit=="W" && value->contains("min") && (*value)["min"].is_number() &&
+         value->contains("max") && (*value)["max"].is_number() && (*value)["min"]>=0 &&
+         (*value)["min"]<(*value)["max"] && (*value)["max"]<=150 &&
+         level>=(*value)["min"].get<double>() && level<=(*value)["max"].get<double>();
+     if(percent||watts)sliderIdentity=Json::array({*action,*title,feedback.value("powerScope",Json{})});
+   }
+   auto occupied=payload.value("occupied",Json::array());
+   const bool reuseLayout=!sliderIdentity.is_null() && s->armed && s->expires>now && s->layout &&
+       IsWindowVisible(s->hwnd) && sliderIdentity==s->noticeSliderIdentity && occupied==s->noticeOccupied;
+   if(!reuseLayout)hideOutput(s.get());
+   if(!owns(s)||s->seq>=sequence||!requestCurrent(admission))return false;
+   s->noticeSliderIdentity=std::move(sliderIdentity);
+   s->noticeOccupied=std::move(occupied);
+   s->noticeFrameOwner=std::move(admission);s->seq=sequence;s->expires=expires;s->armed=true;s->layout=reuseLayout;s->crosshair=true;s->reason="transient-notice";
    // Resume only to measure this admitted frame. HWND stays hidden until its
    // matching layout receipt; stale geometry cannot flash during a new notice.
-   if(s->controller&&FAILED(s->controller->put_IsVisible(TRUE))){s->armed=false;s->noticeFrameOwner={};hideOutput(s.get());return false;}
+   if(!reuseLayout&&s->controller&&FAILED(s->controller->put_IsVisible(TRUE))){s->armed=false;s->noticeFrameOwner={};hideOutput(s.get());return false;}
    if(!owns(s)||s->seq!=sequence||!s->armed||!requestCurrent(s->noticeFrameOwner)){if(owns(s)&&s->seq==sequence)refresh(s);return false;}
    KillTimer(s->hwnd,leaseTimer);
    if(!SetTimer(s->hwnd,leaseTimer,(UINT)(expires-now),nullptr)){
      fail(s,"parent-data-lease-timer-unavailable");close(s->id,s->nonce,s->reason);return false;
    }
-   send(s,{{"event","monitorNotice.frame"},{"data",payload}});refresh(s);return owns(s)&&s->seq==sequence&&s->armed;
+   auto rendererFrame=payload;
+   rendererFrame["reuseLayout"]=reuseLayout;
+   send(s,{{"event","monitorNotice.frame"},{"data",std::move(rendererFrame)}});
+   refresh(s);return owns(s)&&s->seq==sequence&&s->armed;
  }
  Json status()const{
    if(!current)return {{"leaseProtocol",config.noticeOnly?1:0},{"available",available()},{"rendererFailures",recovery.failures()},{"recoveryBlocked",!recovery.available()},{"id",0},{"ready",false},{"armed",false},{"visible",false},{"hiddenConfirmed",true}};
@@ -952,7 +1090,8 @@ public:
    sleeppower::SharedPowerV1 power;
    if(!sleeppower::capturePower(config.readFramePower,power)||scope[0]!=power.generation||
       scope[1]!=power.suspendSerial||scope[2]!=power.observedNotificationSequence)return "power-changed";
-   if(frame(id,nonce,payload,owner,&power))return true;
+   // Classify an obsolete power scope before evaluating the startup owner.
+   if(requestCurrent(owner)&&frame(id,nonce,payload,owner,&power))return true;
    if(!sleeppower::powerCurrent(config.readFramePower,power))return "power-changed";
    return false;
  }
@@ -987,7 +1126,7 @@ public:
    }
    std::optional<Json> reentryPreferences;
    const auto templateRevision=preferences->value("ymccTemplateRevision",0ULL);
-   const auto selected=preferences->value("ymccTemplate",std::string{"A"})=="B";
+   const bool selected=templateRevision>=s->templateRevision&&preferences->value("ymccTemplate",std::string{"A"})=="B";
    const auto configuredPosition=appearance->value("position",1);
    const bool changedDragOrigin=s->drag.contact()&&(s->drag.changedBy(drag)||configuredPosition!=s->configuredPosition||
       (templateRevision>=s->templateRevision&&(templateRevision!=s->templateRevision||selected!=(s->activeTemplate=="B"))));
@@ -1042,16 +1181,37 @@ public:
    if(s->armed&&policyPermits(*s,GetForegroundWindow())){
      if(s->controller&&FAILED(s->controller->put_IsVisible(TRUE))){s->armed=false;hideOutput(s.get());return false;}
    }else hideOutput(s.get());
-   // Identical JSON event bytes; serialize the body once, without a JSON-tree copy.
-   if(!pendingCurrent(s)||!requestCurrent(owner)||s->seq!=seq||!submissionCurrent())return false;
-   const bool delivered=s->view&&SUCCEEDED(s->view->PostWebMessageAsJson(wide(hudserialization::desktopFrameEvent(body)).c_str()));
+   const auto frameStillCurrent=[&] {
+     if(!pendingCurrent(s)||!requestCurrent(owner)||s->seq!=seq)return false;
+     if(submissionCurrent())return true;
+     holdFrameForPower(s.get());
+     return false;
+   };
+   // Convert the serialized body directly into the UTF-16 event envelope.
+   if(!frameStillCurrent())return false;
+   const bool delivered=
+#if defined(YMCC_RADIAL_NATIVE_TEST) || defined(YMCC_MONITOR_NOTICE_NATIVE_TEST)
+       testFramePost ? SUCCEEDED(testFramePost(wideDesktopFrameEvent(body).get())) :
+#endif
+       s->view&&SUCCEEDED(s->view->PostWebMessageAsJson(wideDesktopFrameEvent(body).get()));
+   if(!frameStillCurrent())return false;
+   // A production frame requires a live renderer. Never show or renew the
+   // previous pixels when the current owner's WebView rejected this frame.
+   if(!delivered&&(submittedPower||s->view)){
+     fail(s,"renderer-frame-post-failed");
+     return false;
+   }
    refresh(s);
-   const bool accepted=pendingCurrent(s)&&requestCurrent(owner);
-   if(accepted&&templateCue&&delivered&&s->seq==seq&&s->templateRevision==templateRevision&&s->armed&&
-      !radialSuspended&&policyPermits(*s,GetForegroundWindow())&&s->templateGesture.finish(templateRevision,GetTickCount64()))templateCue();
-   return accepted;
+   if(!frameStillCurrent())return false;
+   if(templateCue&&delivered&&s->templateRevision==templateRevision&&s->armed&&
+      !radialSuspended&&policyPermits(*s,GetForegroundWindow())&&frameStillCurrent()&&
+      s->templateGesture.finish(templateRevision,GetTickCount64())){
+     templateCue();
+     return frameStillCurrent();
+   }
+   return true;
  }
- bool close(int id,const std::string& nonce,const std::string& reason="explicit-close"){
+ bool close(int id,const std::string& nonce,const std::string& reason="explicit-close",const char* closeTrigger=nullptr){
    auto s=current;if(!s)return true;if(s->id!=id||s->nonce!=nonce)return false;
    // COM/Win32 teardown may reenter the same carrier. Pending destruction is
    // not a completed close ACK and must not run Close or publish twice.
@@ -1066,7 +1226,7 @@ public:
    if(s->composition)s->composition->put_RootVisualTarget(nullptr);if(s->visualTarget)s->visualTarget->SetRoot(nullptr);if(s->device)s->device->Commit();
    if(s->controller)s->controller->Close();s->view.Reset();s->controller.Reset();s->composition.Reset();s->visual.Reset();s->visualTarget.Reset();s->device.Reset();if(s->hwnd)DestroyWindow(s->hwnd);
    if(s->hwnd&&IsWindow(s->hwnd)||s->inputWindow&&IsWindow(s->inputWindow)){s->reason="owned-window-destruction-unconfirmed";return false;}
-   s->hwnd=nullptr;s->inputWindow=nullptr;emit(s,"desktopHud.closed");s->owner=nullptr;current.reset();return true;
+   s->hwnd=nullptr;s->inputWindow=nullptr;emit(s,"desktopHud.closed",closeTrigger);s->owner=nullptr;current.reset();return true;
  }
  void shutdown(){noticeLeaseRetired=true;noticeReservationOwner={};if(current)close(current->id,current->nonce,"main-process-shutdown");unhook();environment.Reset();}
  ~Carrier(){shutdown();}

@@ -1,6 +1,19 @@
 // Count deterministic work, NOT CPU percent: virtual callbacks and no hardware.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_CPU_ROBUST_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/cpu-robustness-pass-20261012');fs.mkdirSync(out,{recursive:true});const {build}=createRequire(path.join(root,'package.json'))('esbuild');const built=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorHudFreshness.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorHudSampleSource.ts';export * from './src/bridge/monitorData.ts';export * from './src/bridge/desktopHudProtocol.ts';export * from './src/bridge/monitorHudProtocol.ts';`},bundle:true,format:'esm',platform:'node',write:false,alias:{'@':path.join(root,'src')},plugins:[{name:'no-native',setup(b){const mocks={'./ipc':'export const isNativeRuntime=false;export async function invoke(){throw Error("no IO")}export function on(){return()=>{}}','./api':'export const fs={};export const windowApi={};','./monitorAppliedTdp':'export function advanceMonitorTdpDisplay(){}export function subscribeMonitorTdpState(){return()=>{}}'};b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:null);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));}}]});const file=path.join(out,'under-test.mjs');fs.writeFileSync(file,built.outputFiles[0].text);const m=await import(pathToFileURL(file)+'?'+Date.now());const cases=[],work={};async function test(name,fn){try{await fn();cases.push({name,ok:true});}catch(e){cases.push({name,ok:false,error:String(e.stack)});}}
+import assert from 'node:assert/strict';
+import {assertHudPresets} from './fixtures/monitor_hud_presets.mjs';
+import {assertHudRows, loadHudModel, openHudReplay} from './fixtures/monitor_hud_replay.mjs';
+
+const replay = openHudReplay('YMCC_MONITOR_CPU_ROBUST_OUT', 'NATIVE-VOLTAGE-PAYLOADS.json',
+  process.env.YMCC_MONITOR_CPU_BASELINE ? 'BEFORE.json' : 'SELFTEST.json');
+const volts = replay.data;
+assertHudRows(volts, [
+  'measured-not-VID', 'priority-not-largest-VID', 'millivolts', 'case-insensitive',
+  'exclude-SoC-memory-12V-battery-VID', 'invalid-reading-no-average-fallback',
+  'invalid-unit-or-zero-or-rail-range', 'same-priority-highest-measured-rail',
+  'stale-HWiNFO-cannot-publish-voltage',
+]);
+const m = await loadHudModel({sampleSource: true});
+const cases=[],work={};async function test(name,fn){try{await fn();cases.push({name,ok:true});}catch(e){cases.push({name,ok:false,error:String(e.stack)});}}
 function leaseHarness(){let now=100000,id=0,sets=0,clears=0;const timers=new Map(),events=[];const lease=m.createHudAgeLease({now:()=>now,emit:d=>events.push(d),setTimer:(fn,ms)=>{sets++;timers.set(++id,{fn,at:now+ms});return id},clearTimer:id=>{clears++;timers.delete(id)}});return{lease,events,timers,counts:()=>({sets,clears}),now:()=>now,setNow:x=>now=x,fire(){const [id,t]=[...timers][0];timers.delete(id);t.fn();}};}
 const data=()=>({...m.makeHudFixture(),source:'ymcc-uniform',freshUntil:{hardware:106000,fps:106000,cores:106000,batteryStatus:106000,batteryPower:106000,batteryTime:106000,fpsLimit:106000}});
 await test('500 repeated frames reuse one expiry timer instead of clear/rearm per frame',()=>{const h=leaseHarness();for(let i=0;i<500;i++)h.lease.accept(data());work.repeatedExpiryFrames=h.counts();assert.equal(h.counts().sets,1);assert.equal(h.counts().clears,0);assert.equal(h.timers.size,1);h.lease.dispose();assert.equal(h.timers.size,0);});
@@ -23,13 +36,41 @@ await test('subscriber added during delivery receives initial value once, not li
 await test('throwing listener does not block other subscribers or disposal',()=>{const h=feedHarness(),seen=[];h.feed.subscribe(()=>{throw Error('consumer failed');});h.feed.subscribe(v=>seen.push(v.seq));h.feed.push({seq:1,down:false});assert.deepEqual(seen,[0,1]);h.feed.dispose();assert.equal(h.timers.size,0);});
 await test('dispose inside a notification stops delivery and cannot arm work',()=>{const h=feedHarness(),seen=[];h.feed.subscribe(v=>{if(v.seq===1)h.feed.dispose();});h.feed.subscribe(v=>seen.push(v.seq));h.feed.push({seq:1,down:false});assert.deepEqual(seen,[0]);assert.equal(h.timers.size,0);});
 
-await test('four saved presets include the user simple default; primary detail tiers grow and clock stays opt-in',()=>{assert.equal(m.HUD_METRICS.length,41);const ids=m.HUD_DATA_PRESETS.map(p=>p.value);assert.deepEqual(ids,['simple','minimal','standard','detailed']);const counts=ids.map(id=>Object.values(m.hudDataPresetFields(id)).filter(Boolean).length);assert.deepEqual(counts,[21,3,24,40]);for(const [small,large]of [['minimal','standard'],['standard','detailed']]){const a=m.hudDataPresetFields(small),b=m.hudDataPresetFields(large);for(const k of Object.keys(a))if(a[k])assert.equal(b[k],true);}const defaults=m.normalizeMonitorOutput().ymcc;assert.equal(m.detectHudDataPreset(defaults.fields),'simple');assert.equal(defaults.layout,'capsule');assert.equal(defaults.hideUnavailable,true);assert.equal(m.hudDataPresetFields('detailed').clock,false);for(const metric of m.HUD_METRICS)if(metric.id!=='clock')assert.equal(m.hudDataPresetFields('detailed')[metric.id],true);assert.equal(m.hudDataPresetFields('detailed').cpuVoltage,true);assert.equal(m.hudDataPresetFields('standard').gpuVoltage,false);const x=m.hudDataPresetFields('minimal');x.cpuVoltage=true;assert.equal(m.hudDataPresetFields('minimal').cpuVoltage,false);});
+await test('four saved presets; simple A, minimal B, growing detail tiers and opt-in clock', () => {
+  assertHudPresets(m);
+  for (const [small, large] of [['minimal', 'standard'], ['standard', 'detailed']]) {
+    const a = m.hudDataPresetFields(small), b = m.hudDataPresetFields(large);
+    for (const key of Object.keys(a)) if (a[key]) assert.equal(b[key], true, key);
+  }
+  const defaults = m.normalizeMonitorOutput();
+  assert.equal(defaults.ymccTemplate, 'B');
+  assert.equal(m.detectHudDataPreset(defaults.ymcc.fields), 'minimal');
+  for (const [bank, preset] of [['A', 'simple'], ['B', 'minimal']]) {
+    const template = defaults.ymccTemplates[bank];
+    assert.equal(m.detectHudDataPreset(template.fields), preset);
+    assert.equal(template.dataPreset, preset);
+    assert.equal(template.layout, bank === 'A' ? 'singleRow' : 'capsule');
+    assert.equal(template.hideUnavailable, true);
+  }
+  assert.equal(m.hudDataPresetFields('detailed').clock, false);
+  for (const metric of m.HUD_METRICS) {
+    if (metric.id !== 'clock') assert.equal(m.hudDataPresetFields('detailed')[metric.id], true);
+  }
+  assert.equal(m.hudDataPresetFields('detailed').cpuVoltage, true);
+  assert.equal(m.hudDataPresetFields('standard').gpuVoltage, false);
+  const copy = m.hudDataPresetFields('minimal');
+  copy.cpuVoltage = true;
+  assert.equal(m.hudDataPresetFields('minimal').cpuVoltage, false);
+});
 await test('saved custom choices survive normalization and individual override leaves preset mode',()=>{const fields=m.hudDataPresetFields('minimal');fields.clock=true;fields.fpsLimit=false;const p=m.normalizeMonitorOutput({ymcc:{fields}});assert.deepEqual(p.ymcc.fields,fields);assert.equal(m.detectHudDataPreset(p.ymcc.fields),'custom');assert.equal(m.normalizeMonitorOutput({ymcc:{fields:{cpuVoltage:false,gpuVoltage:true}}}).ymcc.fields.gpuVoltage,true);});
-const volts=JSON.parse(fs.readFileSync(path.join(out,'NATIVE-VOLTAGE-PAYLOADS.json'),'utf8'));const voltageNow=1700000000000;
+const voltageNow = 1700000000000;
 function voltageView(top){const hub=m.createMonitorDataHub({now:()=>voltageNow,invoke:async()=>{throw Error('no IO')},readTextFile:async()=>{throw Error('no extra reader')},setTimer:()=>1,clearTimer(){}});return hub.admitDisplayPublication({schema:1,available:true,session:1,generation:1,seq:1,collectedAt:voltageNow,topActive:true,fpsActive:false,hwDown:top.hwDown,top:JSON.stringify(top),fps:null});}
 await test('actual native voltage payloads cross uniform hub, model, both protocols, and own expiry',()=>{for(const input of volts){const v=voltageView(input.top);assert(v);const data=m.hudFromUniformSnapshot(v,voltageNow),p=m.normalizeMonitorOutput({ymcc:{fields:m.hudDataPresetFields('detailed')}});const desktop=m.admitDesktopHudFrame({type:'desktop-hud',protocol:1,hudId:1,nonce:'cpu-pass-nonce-token',seq:1,expiresAt:voltageNow+6000,show:true,preferences:p,data},1,'cpu-pass-nonce-token',voltageNow,0),steam=m.admitHudFrame({type:'hud',protocol:1,runId:'a'.repeat(32),session:'cpu-pass-session-token',seq:1,operation:1,expiresAt:voltageNow+6000,show:false,game:null,preferences:p,data},'a'.repeat(32),voltageNow,0);assert(desktop&&steam);for(const d of [data,desktop.data,steam.data])for(const [id,num] of [['cpuVoltage',input.cpu],['gpuVoltage',input.gpu]]){assert.equal(m.hudValue(d,id),num<.05?'—':num.toFixed(3));assert.equal(m.hudValue(m.ageHudData(d,voltageNow+6000),id),'—');}}});
 await test('bad voltage values/missing source/old hardware never become zero voltage',()=>{const top=volts[0].top;for(const bad of [0,-1,3.1,NaN,Infinity,'1.1',false,null]){const v=voltageView({...top,cpuVoltageV:bad});assert.equal(v.top.cpuVoltageV,null);assert.equal(m.hudValue(m.hudFromUniformSnapshot(v,voltageNow),'cpuVoltage'),'—');}const d=m.boundedHudData({...m.makeHudFixture(),source:'ymcc-uniform'});assert.equal(d.values.cpuVoltage,null);assert.equal(d.values.gpuVoltage,null);const v=voltageView({...top,ts:voltageNow-6000});assert.equal(m.hudValue(m.hudFromUniformSnapshot(v,voltageNow),'cpuVoltage'),'—');});
 await test('auto-hide removes absent voltage but retains switches for later sensor recovery',()=>{const fields=m.hudDataPresetFields('detailed'),missing=m.hudFromUniformSnapshot(voltageView(volts[4].top),voltageNow);assert.equal(m.hudVisibleFields(fields,missing,true).cpuVoltage,false);assert.equal(fields.cpuVoltage,true);const live=m.hudFromUniformSnapshot(voltageView(volts[0].top),voltageNow);assert.equal(m.hudVisibleFields(fields,live,true).cpuVoltage,true);});
 await test('legacy seq-zero dedup observes voltage change within same hardware timestamp',()=>{const v=voltageView(volts[0].top);v.seq=0;assert.notEqual(m.monitorSnapshotDisplayKey(v),m.monitorSnapshotDisplayKey({...v,top:{...v.top,cpuVoltageV:1.05}}));});
 await test('selected-field rendering ignores hidden data but preserves graph dependencies and ownership comparison',()=>{const d=m.makeHudFixture(),fields=m.hudDataPresetFields('minimal');assert(m.sameHudData(d,{...d,values:{...d.values,netDown:99,cpuVoltage:1.7}},fields));assert(!m.sameHudData(d,{...d,values:{...d.values,netDown:99}}));const bar={...fields,gpuUsage:false,gpuBar:true};assert(!m.sameHudData(d,{...d,values:{...d.values,gpuUsage:90}},bar));const cores={...fields,cpuCores:true};const coreUsage=Array(128).fill(50),base={...d,coreUsage};const changed=[...coreUsage];changed[30]=70;assert(m.sameHudData(base,{...base,coreUsage:changed},cores));changed[0]=70;assert(!m.sameHudData(base,{...base,coreUsage:changed},cores));assert(!m.sameHudData(d,{...d,stale:true},fields));});
-const report={ok:cases.every(c=>c.ok),passed:cases.filter(c=>c.ok).length,failed:cases.filter(c=>!c.ok).length,cases,work,scope:'Production pure logic with virtual callbacks; operation counts, not CPU percentage or actual overlay/game proof.'};fs.writeFileSync(path.join(out,process.env.YMCC_MONITOR_CPU_BASELINE?'BEFORE.json':'SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));if(!report.ok)process.exitCode=1;
+const report={ok:cases.every(c=>c.ok),passed:cases.filter(c=>c.ok).length,failed:cases.filter(c=>!c.ok).length,cases,work,scope:'Production pure logic with virtual callbacks; operation counts, not CPU percentage or actual overlay/game proof.'};
+replay.write(report);
+console.log(JSON.stringify(report, null, 2));
+if (!report.ok) process.exitCode = 1;

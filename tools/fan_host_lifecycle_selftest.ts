@@ -1249,7 +1249,11 @@ async function main(): Promise<void> {
     fanWriteAdmissionBody.includes('kHardwareAllowed') &&
     fanWriteAdmissionBody.includes('kNotificationPending') &&
     fanWriteAdmissionBody.includes('powerObservationCurrent(&readSharedSystemPower, power)') &&
-    fanWriteAdmissionBody.includes('entry==g_sgLatestSleepEntryFileTime.load') &&
+    // Display-only entries are not Fan suspend boundaries. Sample and
+    // recheck the same control-qualified entry around the Ready decision.
+    fanWriteAdmissionBody.includes('const auto entry=sgLatestKernelControlSuspendEntryFileTime();') &&
+    fanWriteAdmissionBody.includes('entry==sgLatestKernelControlSuspendEntryFileTime()') &&
+    !fanWriteAdmissionBody.includes('g_sgLatestSleepEntryFileTime.load') &&
     fanWriteAdmissionBody.includes('fanHostPhysicalWakeCurrent()') &&
     keepaliveTickBody.includes('fanLeaseKeepaliveMayRun()') &&
     keepaliveTickBody.includes('fanLeaseKeepalivePostHeartbeat') &&
@@ -1358,7 +1362,10 @@ async function main(): Promise<void> {
     temperatureWriterBody.includes('Invoke(fanProfile, "SetTemperature", temperatureDispatchArgs)') &&
     temperatureWriterBody.includes('ReferenceEquals(fanTemperatureWriterProfile, fanProfile)') &&
     temperatureWriterBody.includes('method.CreateDelegate<Action<double>>(fanProfile)');
-  const dutyArgsReuse = temperatureDispatchBody.includes('WriteFanProfileDuty(duty)') &&
+  const admission = temperatureDispatchBody.indexOf('RequireCurrentPublicPower();');
+  const sampleCheck = temperatureDispatchBody.indexOf('!TryAcceptTemperatureSample(source, out _)', admission);
+  const dutyArgsReuse = admission >= 0 && sampleCheck > admission &&
+    temperatureDispatchBody.indexOf('DispatchAuthorizedFanDuty(duty, null);') > sampleCheck &&
     dutyDispatchBody.includes('fanDutyDispatchArgs[0] = duty') &&
     dutyDispatchBody.includes('ReferenceEquals(fanDutyWriterDevice, currentDevice)') &&
     dutyDispatchBody.includes('method.CreateDelegate<Action<double>>(currentDevice)');
@@ -1378,12 +1385,15 @@ async function main(): Promise<void> {
   'temperature monitor must consume the existing fresh HWiNFO snapshot, keep invalid/stale data out of HC fan dispatch, and avoid making startup depend on hashing the legacy HC monitor assembly');
   const engineCloseStart = hostSource.indexOf('public object Close()');
   const engineCloseBody = hostSource.slice(engineCloseStart, engineCloseStart + 1800);
+  const resumeGate = hostSource.slice(hostSource.indexOf('public bool TryAllowWritesAfterResume('),
+    hostSource.indexOf('internal long SuspendGateEpochForResume'));
+  const closeCheck = resumeGate.indexOf('if (Volatile.Read(ref closeWriteBlocked) != 0) return false;');
   assert(engineCloseStart >= 0 &&
     engineCloseBody.indexOf('BlockWritesForClose();') >= 0 &&
     engineCloseBody.indexOf('BlockWritesForClose();') < engineCloseBody.indexOf('lock (gate)') &&
     hostSource.includes('Volatile.Write(ref closeWriteBlocked, 1);') &&
     hostSource.includes('realBackend?.BlockWritesForClose();') &&
-    hostSource.includes('if (Volatile.Read(ref closeWriteBlocked) == 0)') &&
+    closeCheck >= 0 && resumeGate.indexOf('Interlocked.CompareExchange(ref writeAllowEpoch') > closeCheck &&
     hostSource.includes('"HOST_CLOSING"'),
   'close must block future temperature/API writes before waiting on the Host engine lock, and a late Resume must not reopen that gate');
 
@@ -1935,6 +1945,72 @@ async function main(): Promise<void> {
     midTakeoverLauncher.calls.join(',') === 'start,stop',
   'mid-session takeover close must complete a confirmed Host shutdown');
 
+  {
+    const adapter = new FakeAdapter();
+    const renewed: string[] = [];
+    const submissions: { id?: string; nodes: string }[] = [];
+    const originalEnable = adapter.enable.bind(adapter);
+    adapter.enable = async (nodes, id?: string) => {
+      submissions.push({ id, nodes: JSON.stringify(nodes) });
+      return originalEnable(nodes);
+    };
+    const originalBeat = adapter.heartbeat.bind(adapter);
+    adapter.heartbeat = async id => { renewed.push(id); return originalBeat(id); };
+    const lifecycle = newFanLifecycle({ enabled: true, adapter, launcher: new FakeLauncher(), heartbeatIntervalMs: 5000 });
+    const originalInterval = globalThis.setInterval;
+    const originalClear = globalThis.clearInterval;
+    const timers = new Map<number, () => void>();
+    let key = -100;
+    globalThis.setInterval = ((fn: () => void, ms: number, ...args: unknown[]) => {
+      if (ms !== 5000) return originalInterval(fn, ms, ...args);
+      timers.set(--key, fn);
+      return key;
+    }) as typeof setInterval;
+    globalThis.clearInterval = ((id: number) => {
+      if (!timers.delete(id)) originalClear(id);
+    }) as typeof clearInterval;
+    const tick = async () => {
+      assert(timers.size === 1, 'expected a single automatic renewal owner');
+      [...timers.values()][0]();
+      await (lifecycle as unknown as {timerHeartbeatPending: Promise<void>}).timerHeartbeatPending;
+    };
+    try {
+      await lifecycle.start();
+      await lifecycle.apply([{ tempC: 0, dutyPercent: 0 }, { tempC: 40, dutyPercent: 20 },
+        { tempC: 60, dutyPercent: 45 }, { tempC: 100, dutyPercent: 90 }]);
+      const at = adapter.calls.length;
+      const retiredTick = [...timers.values()][0];
+      adapter.heartbeatFailures = 1;
+      adapter.heartbeatFailureError = new FanApiError('deferred', 409, 'FAN_PUBLIC_POWER_SUPERSEDED');
+      await tick();
+      assert(lifecycle.currentLease?.leaseId === 'lease-1' && !adapter.calls.slice(at).includes('enable'),
+        'unconfirmed grant must not replay or discard the issued lease');
+      adapter.lease = { leaseId: 'fresh-lease-2', generation: 2 };
+      adapter.heartbeatFailures = 1;
+      adapter.heartbeatFailureError = new FanApiError('expired', 409, 'LEASE_INVALID');
+      await tick();
+      assert(timers.size === 1 && ![...timers.values()].includes(retiredTick),
+        'lease replacement must install a fresh heartbeat timer');
+      retiredTick();
+      await (lifecycle as unknown as {timerHeartbeatPending: Promise<void> | null}).timerHeartbeatPending;
+      assert(renewed.length === 2, 'late timer callback must not renew the replacement lease');
+      await tick();
+      assert(renewed.join(',') === 'lease-1,lease-1,fresh-lease-2' && lifecycle.currentLease?.generation === 2 &&
+        adapter.calls.slice(at).filter(c => ['acquire','enable','restore','release','close'].includes(c)).join(',') === 'acquire,enable',
+        'automatic expiry repair must acquire and rewrite once, then renew only the new lease');
+      assert(submissions.length === 2 && submissions[0].id === 'lease-1' &&
+        submissions[1].id === 'fresh-lease-2' && submissions[1].nodes === submissions[0].nodes,
+        'automatic repair must submit the original curve under the new grant');
+      await lifecycle.disable();
+      assert(submissions.length === 2 && timers.size === 0, 'OFF must retire automatic repair and renewal');
+      await lifecycle.close();
+      assert(timers.size === 0, 'close must retire the replacement heartbeat');
+    } finally {
+      globalThis.setInterval = originalInterval;
+      globalThis.clearInterval = originalClear;
+    }
+  }
+
   // HID removal is owned by the resident Host's one Close/unbind boundary.
   // Once that boundary is observable, the bridge may probe a stable route and
   // replay the acknowledged curve through the canonical Open -> OpenEvents ->
@@ -2441,7 +2517,9 @@ async function main(): Promise<void> {
   const powerRow = powerRows[0];
   const fanBootBinding = powerRow.includes('v-model="fanControlOnBoot"') || powerRow.includes(':model-value="fanControlOnBoot"');
   const fanBootCopy = /\bdescription="([^"]+)"/.exec(powerRow)?.[1];
-  assert(fanBootBinding && powerRow.includes(':commit="onFanControlBootToggle"') &&
+  const startupSwitch = /const startupSwitch\s*=\s*\{([\s\S]*?)\n\};/.exec(powerSource)?.[1] ?? '';
+  assert(fanBootBinding && powerRow.includes(':commit="startupSwitch.fan"') &&
+    /\bfan:\s*ownStartupSwitch\(onFanControlBootToggle\)/.test(startupSwitch) &&
     !powerRow.includes(':disabled="true"') &&
     (fanBootCopy === '\u6839\u636e\u9002\u914d\u673a\u578b\u81ea\u52a8\u542f\u52a8\u98ce\u6247' ||
       fanBootCopy === '\u5f00\u673a\u5e94\u7528\u98ce\u6247\u6321\u4f4d\u5e76\u542f\u52a8'),
@@ -2466,7 +2544,7 @@ async function main(): Promise<void> {
     return start >= 0 && apply > start && deniesBeforeApply(source);
   };
   assert(autoStartBody.includes('fanHostLifecycle.hasControlIntent') &&
-    autoStartBody.includes("readSettingsSection<{ fanControl?: boolean }>('startupDesired')") &&
+    autoStartBody.includes("readSettingsSection<{ fanControl?: boolean }>('startupDesired', { retryTransientRead: true })") &&
     autoStartBody.includes('startup.fanControl !== true') &&
     autoStartBody.includes('fanHostLifecycle.start(') &&
     autoStartBody.includes('gate.allowed') && autoStartBody.includes('gate.writeReady') &&
@@ -2494,9 +2572,14 @@ async function main(): Promise<void> {
   const wakeStart = shellSource.indexOf('function onFanResumeReady(');
   const wakeEnd = shellSource.indexOf('function onPowerResumed(', wakeStart);
   const wakeBody = shellSource.slice(wakeStart, wakeEnd);
+  const wakeAdmission = wakeBody.indexOf('fanHostLifecycle.resumeAfterNativeReady(resumeGeneration, committedWake).catch((error) => {');
+  const wakeResult = wakeBody.indexOf('}).then((resumeOk) => {', wakeAdmission);
+  const wakeFailure = wakeBody.slice(wakeAdmission, wakeResult);
   assert(wakeStart >= 0 && wakeEnd > wakeStart &&
     (shellSource.match(/ensureFanAutoStart\('resume', resumeGeneration\)/g) ?? []).length === 1 &&
-    /fanHostLifecycle\.resumeAfterNativeReady\(resumeGeneration, committedWake\)\.then\(\(resumeOk\) => \{\s*request\.nativeReadyInFlight = false;\s*if \(!stillCurrent\(\)\) return;\s*if \(resumeOk\) \{[^}]*if \(fanHostLifecycle\.hasControlIntent\) return;\s*return ensureFanAutoStart\('resume', resumeGeneration\);/.test(wakeBody),
+    wakeAdmission >= 0 && wakeResult > wakeAdmission &&
+    /if \(!stillCurrent\(\) \|\| fanHostLifecycle\.coordinatorSnapshot\.wakeReadyGeneration === resumeGeneration\) \{\s*request\.nativeReadyInFlight = false;\s*throw error;\s*\}\s*reportFailure\(error\);\s*return false;\s*$/.test(wakeFailure) &&
+    /^\}\)\.then\(\(resumeOk\) => \{\s*request\.nativeReadyInFlight = false;\s*if \(!stillCurrent\(\)\) return;\s*if \(resumeOk\) \{[^}]*if \(fanHostLifecycle\.hasControlIntent\) return;\s*return ensureFanAutoStart\('resume', resumeGeneration\);/.test(wakeBody.slice(wakeResult)),
   'wake must complete resume() before it may auto-start');
 
   // FAN-932 §2.1(3): an already-established intent reports itself, which is what

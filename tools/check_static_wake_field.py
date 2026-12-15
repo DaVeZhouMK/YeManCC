@@ -16,7 +16,7 @@ if __name__ == '__main__':
 from sleep_field_retry_audit import (EXPORT_OPERATION_SCOPE, MAX_LINE_BYTES, MAX_ZIP_BYTES,
                                      NATIVE_IDENTITY_FIELDS, archive_source, bounded_hash,
                                      bind_candidate_receipt, build_comparison, candidate_native, load_json, member,
-                                     read_running_receipt, running_comparison, u64,
+                                     collection_read_pacing, read_running_receipt, running_comparison, static_wake_work_timing, u64,
                                      verify_archive_unchanged)
 
 EVENTS = frozenset(('static-wake-delay-armed', 'static-wake-delay-canceled',
@@ -30,7 +30,8 @@ MAX_WARNING_SAMPLES_PER_MEMBER = 4
 SLEEP_FACT_MEMBERS = ('sleep-facts.log.previous', 'sleep-facts.log.prev',
                       'sleep-facts.log.1', 'sleep-facts.log')
 CANCEL_REASONS = ('arm-delivery-unavailable', 'superseded-before-message', 'admission-retired',
-                  'timer-unavailable', 'sleep-setting-off-or-exit')
+                  'timer-unavailable', 'sleep-setting-off-or-exit', 'coordinator-gate-closed',
+                  'kernel-power-506', 'setting-off', 'manual-operation')
 ARM_TRIGGERS = ('startup', 'restore-completed', 'confirmed-wake-or-enable')
 SCAN_TRIGGERS = ('manual', 'delayed-boot-or-confirmed-wake')
 EVENT_TRIGGERS = {
@@ -45,6 +46,11 @@ JOURNAL_KINDS = ('software', 'devices', 'timers')
 JOURNAL_STAGES = ('observed', 'applied', 'prepared', 'restore-prepared', 'retry-pending', 'restored',
                   'preexisting', 'external-change')
 STATUS_ERROR_TAGS = {
+    **{prefix + reason: reason
+       for prefix in ('', 'restore-read: ', 'restore-prewrite-read: ', 'restore-readback: ')
+       for reason in ('wake-armed-unrecognized-output', 'wake-armed-empty-output-unproven',
+                      'wake-armed-embedded-nul', 'wake-armed-invalid-label-format', 'wake-armed-invalid-utf8',
+                      'wake-armed-label-conversion-failed', 'wake-armed-label-not-in-inventory')},
     'power-admission-retired': 'power-admission-retired',
     'static-wake-operation-busy': 'operation-busy',
     'machine-journal-owner-lock-unavailable': 'machine-owner-lock-unavailable',
@@ -57,7 +63,8 @@ STATUS_ERROR_TAGS = {
     'restore-readback: device-name-or-instance-identity-changed': 'restore-device-identity-unconfirmed',
     **{f'{stage}: {reason}': f'restore-{reason}'
        for stage in ('restore-read', 'restore-prewrite-read', 'restore-write', 'restore-readback')
-       for reason in ('device-label-not-found', 'device-label-not-unique', 'device-instance-id-mismatch')},
+       for reason in ('device-label-not-found', 'device-label-not-unique', 'device-instance-id-mismatch',
+                      'device-instance-present-original-label-missing')},
 }
 JOURNAL_SECURITY = re.compile(
     r'journal-(load|persist): journal-(directory|file)-'
@@ -139,20 +146,9 @@ def operation_metrics(details, action):
     elapsed = u64(raw.get('elapsedMs'))
     if elapsed is not None and raw.get('elapsedScope') == 'operation-uptime;may-include-suspension;not-CPU-time':
         out['elapsedUptimeMs'] = elapsed
-    timing = raw.get('workTimingV1')
-    if 'elapsedUptimeMs' in out and isinstance(timing, dict) and timing.get('scope') == (
-            'disjoint-call-uptime;may-include-suspension;not-CPU-time'):
-        stages = {}
-        for key in ('softwareSnapshot', 'write', 'journalPersist'):
-            stage = timing.get(key)
-            if not isinstance(stage, dict):
-                break
-            calls, duration = u64(stage.get('calls')), u64(stage.get('elapsedMs'))
-            if calls is None or duration is None or (not calls and duration):
-                break
-            stages[key] = dict(calls=calls, elapsedMs=duration)
-        if len(stages) == 3 and sum(stage['elapsedMs'] for stage in stages.values()) <= elapsed:
-            out['workTimingV1'] = dict(scope=timing['scope'], **stages)
+    timing = static_wake_work_timing(raw)
+    if timing is not None:
+        out['workTimingV1'] = timing
     snapshot = raw.get('softwareSnapshot')
     if isinstance(snapshot, dict) and snapshot.get('attemptScope') == (
             'loader-invocations-including-caller-validation;not-powercfg-process-count'):
@@ -165,14 +161,13 @@ def operation_metrics(details, action):
                 out['softwareSnapshot']['firstFailureTag'] = (
                     STATUS_ERROR_TAGS.get(failure, 'other-unclassified') if isinstance(failure, str)
                     else 'unqualified')
-    pacing = raw.get('collectionReadPacing')
-    if isinstance(pacing, dict) and pacing.get('scope') == (
-            'discovery-collection-and-between-observations-only;snapshot-loads-unpaced;'
-            'not-CPU-time;strict-readback-and-restore-unpaced'):
-        fields = ('minimumGapMs', 'admittedReads', 'requestedWaitMs')
-        values = {key: u64(pacing.get(key)) for key in fields}
-        if values['minimumGapMs'] and None not in values.values():
-            out['collectionReadPacing'] = dict(values, scope=pacing['scope'])
+            elif attempts and 'firstFailure' not in snapshot:
+                stop = snapshot.get('operationStop')
+                if stop in ('operation-canceled', 'operation-deadline-180s'):
+                    out['softwareSnapshot']['operationStop'] = stop
+    pacing = collection_read_pacing(raw.get('collectionReadPacing'))
+    if pacing is not None:
+        out['collectionReadPacing'] = pacing
     return out or None
 
 
@@ -240,7 +235,8 @@ def restore_scan_sequences(observations, *, incomplete):
         if tagged and (not ordinal or restore.get(ordinal_field) != ordinal):
             continue
         ticks = [row['observedTickMs'] for row in rows]
-        if (generation is None or arm.get('generation') != generation or scan.get('generation') != generation or
+        if (not generation or arm.get('generation') != generation or scan.get('generation') != generation or
+                restore.get('generation', generation) != generation or result.get('generation', generation) != generation or
                 None in ticks or ticks != sorted(ticks) or
                 begin.get('trigger') != 'scan-prerequisite' or not begin.get('restorePendingAtStart') or
                 restore.get('trigger') != 'automatic-scan-prerequisite' or restore.get('ok') is not True or
@@ -378,8 +374,8 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, include_jou
                         if ('restorePrerequisiteOrdinal' in details and event in (
                                 'static-wake-auto-restore-start', 'static-wake-restore-result', 'static-wake-auto-skipped')):
                             out['restorePrerequisiteOrdinal'] = u64(details['restorePrerequisiteOrdinal'])
-                        if (generation := u64(details.get('generation'))) is not None:
-                            out['generation'] = generation
+                        if 'generation' in details:
+                            out['generation'] = u64(details['generation'])
                         trigger = details.get('trigger')
                         if trigger in EVENT_TRIGGERS.get(event, ()):
                             out['trigger'] = trigger
@@ -393,6 +389,23 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, include_jou
                                         'restore-prerequisite-failed', 'restore-prerequisite-retired'))
                             reason = details.get('reason')
                             out['reason'] = reason if reason in reasons else None
+                        if event == 'static-wake-delay-canceled' and out['reason'] == 'admission-retired':
+                            timing = details.get('timerAdmission')
+                            if isinstance(timing, dict) and timing.get('clock') == 'windows-boot-tick-ms':
+                                ticks = ('dueTickMs', 'checkedTickMs', 'armedGeneration',
+                                         'armedSuspendSerial', 'armedNotificationSequence')
+                                flags = ('scopeCurrentAtCheck', 'continuationPresent', 'revocationObserved')
+                                values = {key: u64(timing.get(key)) for key in ticks}
+                                if (None not in values.values() and values['dueTickMs'] > 0 and
+                                        values['armedGeneration'] > 0 and
+                                        tick is not None and 0 < values['checkedTickMs'] <= tick and
+                                        all(type(timing.get(key)) is bool for key in flags) and
+                                        (timing['continuationPresent'] or not timing['revocationObserved']) and
+                                        (not timing['scopeCurrentAtCheck'] or not timing['continuationPresent'] or
+                                         timing['revocationObserved'])):
+                                    out['timerAdmission'] = dict(
+                                        clock=timing['clock'], **values, **{key: timing[key] for key in flags},
+                                        checkedMinusDueMs=values['checkedTickMs'] - values['dueTickMs'])
                         if event == 'static-wake-auto-skipped' and type(details.get('retry')) is bool:
                             out['retry'] = details['retry']
                         if (event == 'static-wake-auto-skipped' and out['reason'] == 'worker-admission-retired' and
@@ -460,6 +473,19 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, include_jou
         if only['event'] == 'static-wake-delay-armed' and only.get('trigger') == 'startup' and remaining > 0:
             screening.update(state='export-started-during-observed-startup-delay',
                              remainingAtExportStartMs=remaining, locator=only['locator'])
+    elif not incomplete and active in available and len(observations) == 3:
+        arm, scan, result = observations
+        generation = arm.get('generation')
+        ticks = [row['observedTickMs'] for row in observations]
+        delay = arm.get('delayMs')
+        if (arm['event'] == 'static-wake-delay-armed' and arm.get('trigger') == 'startup' and
+                scan['event'] == 'static-wake-scan-start' and scan.get('trigger') == 'delayed-boot-or-confirmed-wake' and
+                result['event'] == 'static-wake-scan-result' and type(result.get('ok')) is bool and
+                generation and scan.get('generation') == result.get('generation') == generation and
+                None not in ticks and ticks == sorted(ticks) and delay and ticks[1] - ticks[0] >= delay):
+            screening.update(state='startup-scan-result-observed', generation=generation,
+                             scanReportedOk=result['ok'], observedArmToScanMs=ticks[1] - ticks[0],
+                             locators=[row['locator'] for row in observations])
     return dict(schemaVersion=1, archiveSha256=digest, archiveSizeBytes=size,
                 scope='ordinary retained root facts; no build, full chronology or physical outcome claim',
                 writerPid=pid, writerProcessCreation100ns=str(birth), exportStartedTickMs=started,

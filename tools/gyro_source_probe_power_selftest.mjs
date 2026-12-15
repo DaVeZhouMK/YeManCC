@@ -7,7 +7,9 @@ const read=file=>fs.readFileSync(new URL('../'+file,import.meta.url),'utf8');
 const power=read('src/bridge/powerLifecycleState.ts').split('type Listener=')[0].replace(/^import .*$/gm,'').replace(/^export /gm,'');
 const page=read('src/views/GyroMotionView.vue');
 const view=page.split('const sourceProbeRunning = ref(false);')[1].split('</script>')[0];
-const {code}=transformSync(power+'\nconst sourceProbeRunning = ref(false);'+view+'\nObject.assign(globalThis,{sourceProbeRunning,sourceProbeMessage,retireSourceProbe});',{loader:'ts'});
+const confirmation=read('src/bridge/powerLifecycleState.ts').split('export async function confirmSharedPowerPublication')[1];
+assert(confirmation);
+const {code}=transformSync(power+'\nasync function confirmSharedPowerPublication'+confirmation+'\nconst sourceProbeRunning = ref(false);'+view+'\nObject.assign(globalThis,{sourceProbeRunning,sourceProbeMessage,retireSourceProbe});',{loader:'ts'});
 const ready={known:true,phase:'ready',hardwareWritesAllowed:true,generation:3,suspendSerial:2,observedNotificationSequence:6,publicationRevision:20,admissionRevision:1};
 const ack={ok:true,requestId:7}, receipt={busy:false,lastObservation:{requestId:7},currentPairEvidence:[{parts:[{kind:'gyro',rawSourceCurrent:true}]}]};
 function setup(value=ready){
@@ -16,13 +18,15 @@ function setup(value=ready){
     AbortController,gyroPageActive:true,
     window:{setTimeout:callback=>{timers.push(callback);return timers.length;},clearTimeout:id=>cleared.push(id)},captureGyroConfirmation:()=>()=>++c.cues};
   c.getSharedPowerLifecycle=()=>c.power;
-  c.invoke=(name,args,{signal}={})=>new Promise((resolve,reject)=>{
+  let nativePower;
+  c.beginSharedPowerLifecycleReadback=()=>()=>{};
+  c.invoke=(name,args,{signal}={})=>name==="power.lifecycle" ? Promise.resolve({...nativePower??c.power}) : new Promise((resolve,reject)=>{
     const abort=()=>reject(Error('IPC request retired'));
     signal?.addEventListener('abort',abort,{once:true});
     calls.push({name,args,signal,resolve:value=>{signal?.removeEventListener('abort',abort);resolve(value);}});
   });
   vm.runInNewContext(code,c);
-  return {c,calls,timers,cleared,publish:patch=>{Object.assign(c.power,patch);c.reconcileSourceProbePower?.();},
+  return {c,calls,timers,cleared,advanceNative:()=>{nativePower={...c.power,publicationRevision:c.power.publicationRevision+1};},publish:patch=>{Object.assign(c.power,patch);c.reconcileSourceProbePower?.();},
     run:()=>c.detectMotionSources({}),tick:()=>new Promise(resolve=>setImmediate(resolve))};
 }
 {
@@ -73,8 +77,30 @@ function setup(value=ready){
   assert.equal(f.c.sourceProbeRunning.value,true);assert.equal(f.calls[0].signal?.aborted,false);
   f.calls[0].resolve({ok:false,reason:'busy'});await p;
 }
+{
+  const f=setup(),p=f.run();
+  f.advanceNative();
+  f.calls[0].resolve(ack);
+  await f.tick();
+  assert.equal(f.c.cues,0,'a retired start ACK must not confirm the probe');
+  assert.equal(f.timers.length,0,'a retired start ACK must not start polling');
+  await p;
+  assert.match(f.c.sourceProbeMessage.value,/电源状态变化/);
+}
+{
+  const f=setup(),p=f.run();
+  f.calls[0].resolve(ack);
+  await f.tick();
+  f.timers[0]();
+  await f.tick();
+  f.advanceNative();
+  f.calls[1].resolve(receipt);
+  await p;
+  assert.match(f.c.sourceProbeMessage.value,/电源状态变化/,'a retired result must not publish detected sources');
+  assert.equal(f.c.sourceProbeRunning.value,false);
+}
 assert.match(page,/function observeVirtualPower\([^\n]*\{\s*reconcileSourceProbePower\(\);/);
 assert.match(page,/onSharedPowerLifecycle\(observeVirtualPower, \{ observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true \}\)/);
 for(const hook of ['onDeactivated','onBeforeUnmount'])
   assert.match(page.split(hook+'(() => {')[1].split('\n});')[0],/retireSourceProbe\(\)/);
-console.log('GYRO_SOURCE_PROBE_POWER_OK scenarios=9 ports=memory owner-wiring=verified');
+console.log('GYRO_SOURCE_PROBE_POWER_OK scenarios=11 ports=memory owner-wiring=verified');

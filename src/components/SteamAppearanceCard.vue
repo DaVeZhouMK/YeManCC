@@ -98,6 +98,8 @@ function retireObservation(acrossPowerBoundary = false) {
 }
 function visibilityChanged(powerGeneration?: number) {
   if (!readVisible()) { retireObservation(powerGeneration !== undefined); return; }
+  // UI visibility and the power listener can deliver the same Ready in turn.
+  if (powerGeneration !== undefined && appearanceReadQueued === 'resume') return;
   const hint = earlyResume;
   earlyResume = null;
   appearanceReadBudget.renew();
@@ -341,12 +343,14 @@ onMounted(() => {
   });
   let powerReady = false, suspendSerial = 0;
   let notificationSequence: number | undefined;
+  let publicationRevision: number | undefined;
   let admissionRevision: number | undefined;
   stopPower = onSharedPowerLifecycle(state => {
     const wasPending = powerScopePending;
     powerScopePending = state.scopeReadbackPending === true;
     const ready = isUiPowerReady(state), serial = state.suspendSerial ?? suspendSerial;
     const lostReady = powerReady && !ready;
+    const gainedReady = ready && !powerReady;
     const sequence = state.observedNotificationSequence;
     const revision = state.admissionRevision ?? 0;
     const mergedSuspend = ready && powerReady && (serial !== suspendSerial ||
@@ -354,6 +358,9 @@ onMounted(() => {
     if (lostReady || mergedSuspend) readyRepairSpent = false;
     const newerObservation = ready && powerReady && sequence !== undefined &&
       notificationSequence !== undefined && sequence > notificationSequence;
+    const newerPublication = ready && powerReady && state.publicationRevision !== undefined &&
+      publicationRevision !== undefined && state.publicationRevision > publicationRevision;
+    publicationRevision = state.publicationRevision ?? publicationRevision;
     powerReady = ready;
     suspendSerial = serial;
     notificationSequence = sequence ?? notificationSequence;
@@ -364,8 +371,8 @@ onMounted(() => {
       return;
     }
     if (mergedSuspend && !wasPending) retireObservation(true);
-    if (ready && (mergedSuspend || wasPending)) visibilityChanged(state.generation);
-    else if (newerObservation) {
+    if (ready && (gainedReady || mergedSuspend || wasPending)) visibilityChanged(state.generation);
+    else if (newerObservation || (newerPublication && activeRead)) {
       if (activeRead) {
         // Replace the in-flight observation and keep its existing read budget.
         retireObservation(true);
@@ -375,6 +382,7 @@ onMounted(() => {
   }, {
     observeSuspendSerial: true,
     observeNotificationSequence: true,
+    observePublicationRevision: true,
     onReadyRecheck(state) {
       if (readyRepairSpent || !powerReady || !isUiPowerReady(state) || !alive || !active || !readVisible()) return;
       if (activeRead) {

@@ -1,34 +1,34 @@
 import vm from 'node:vm';import crypto from 'node:crypto';
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
 async function runUpdaterHostPowerCases({root,out,selection='all'}){
- const installCases=['read-sequence','native-sequence','handoff-sequence','denied-return','generation-change','metadata-only','healthy','legacy','stop','read-suspend-serial','native-suspend-serial','handoff-suspend-serial','held-game-read','held-power-read','held-power-read-readmission','submitted-install','native-readback-first','native-denial-first','incomplete-ready'];
- const observeCases=['observe-while-suspended','observe-merged-ready','observe-unsubscribed','observe-replaced','observe-readmission','observe-wake-read-failed','observe-wake-read-failed-unsubscribed','observe-wake-read-failed-resuspended','observe-wake-read-failed-twice','observe-wake-read-failed-in-flight','observe-wake-read-failed-first-in-flight'];
- const observing=selection==='observe'||observeCases.includes(selection),names=observing?observeCases:installCases;
+ const installCases=['ingress-publication','read-sequence','native-sequence','handoff-sequence','handoff-publication','denied-return','generation-change','metadata-only','healthy','legacy','stop','read-suspend-serial','native-suspend-serial','handoff-suspend-serial','held-game-read','held-power-read','held-power-read-readmission','submitted-install','native-readback-first','native-denial-first','incomplete-ready'];
+ const observeCases=['observe-while-suspended','observe-merged-ready','observe-publication-in-flight','observe-unsubscribed','observe-replaced','observe-readmission','observe-wake-read-failed','observe-wake-read-failed-unsubscribed','observe-wake-read-failed-resuspended','observe-wake-read-failed-twice','observe-wake-read-failed-in-flight','observe-wake-read-failed-first-in-flight'];
+ const observing=selection==='observe'||observeCases.includes(selection),names=observing?observeCases:[...installCases,'check-ingress-publication','download-ingress-publication'];
  assert(selection==='all'||selection==='observe'||names.includes(selection),'Unknown updater host power case');
  fs.mkdirSync(out,{recursive:true});assert(!fs.existsSync(path.join(out,'HOST-POWER-RESULT.json')),'Raw result already exists');
  const hostVersion=/export const APP_VERSION = "(\d+)\.\d+\.\d+"/.exec(fs.readFileSync(path.join(root,'src/version.ts'),'utf8'));
  assert(hostVersion,'Fixture requires the current generated app version');
  const installVersion=`${Number(hostVersion[1])+1}.0.0`;
  const req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),ports={
-  'src/bridge/ipc.ts':"export const invoke=(...args)=>globalThis.__updaterHostPower.invoke(...args);export const on=(name,fn)=>globalThis.__updaterHostPower.on(name,fn);export class IpcRemoteError extends Error {}",
+  'src/bridge/ipc.ts':"export const invoke=(...args)=>globalThis.__updaterHostPower.invoke(...args);export const on=(name,fn)=>globalThis.__updaterHostPower.on(name,fn);export const isNativeRuntime=true;export class IpcRemoteError extends Error {} export class IpcPostError extends Error {}",
   'src/bridge/gamedetect.ts':"export const refreshGameStatusStrict=()=>globalThis.__updaterHostPower.readGame();",
   'src/bridge/gamePolicyTarget.ts':"export const isPolicyGameInitialized=()=>true;export const getPolicyGame=()=>globalThis.__updaterHostPower.game;export const subscribePolicyGameStatus=fn=>{globalThis.__updaterHostPower.gameListeners.add(fn);return()=>globalThis.__updaterHostPower.gameListeners.delete(fn)};",
-  'src/bridge/updateManager.ts':`const version=${JSON.stringify(installVersion)};export const updateSnapshot={phase:'downloaded',version,sha256:'a'.repeat(64)};export const updateInfo={value:{version,sha256:'a'.repeat(64)}};export const ensureUpdateManager=()=>Promise.resolve();export const checkForUpdate=()=>{throw Error('No updater check expected')};export const prepareUpdate=()=>{throw Error('No updater download expected')};export const downloadAndInstall=()=>globalThis.__updaterHostPower.install();`,
+  'src/bridge/updateManager.ts':`const version=${JSON.stringify(installVersion)};export const updateSnapshot={phase:${JSON.stringify(selection==='download-ingress-publication'?'available':'downloaded')},version,sha256:'a'.repeat(64)};export const updateInfo={value:{version,sha256:'a'.repeat(64)}};export const ensureUpdateManager=()=>Promise.resolve();export const checkForUpdate=()=>globalThis.__updaterHostPower.manual('check');export const prepareUpdate=()=>globalThis.__updaterHostPower.manual('download');export const downloadAndInstall=()=>globalThis.__updaterHostPower.install();`,
   'src/bridge/deckyMirrorExtensions.ts':"export const registerDeckyMirrorExtension=value=>{const h=globalThis.__updaterHostPower;assertUnique(h);h.extension=value;return()=>{if(h.extension===value)h.extension=null}};function assertUnique(h){if(h.extension)throw Error('Duplicate fixture extension')}",
  };
  if(observing){
   delete ports['src/bridge/updateManager.ts'];
   // The real manager links the scheduler's game-policy consumers. These paths must stay inert during a status read.
-  for(const [file,names] of Object.entries({gamedetect:['validateGameTarget','isCurrentGameTarget','isGameStatusCurrent'],gamePolicyTarget:['gamePolicyKey','detectPolicyGame','isPolicyTargetCurrent']})){
+  for(const [file,names] of Object.entries({gamedetect:['validateGameTarget','isCurrentGameTarget','isGameStatusCurrent','subscribeGameTargetReadiness'],gamePolicyTarget:['gamePolicyKey','detectPolicyGame','isPolicyTargetCurrent']})){
    ports[`src/bridge/${file}.ts`]+=names.map(name=>`export function ${name}(){globalThis.__updaterHostPower.unexpected('${name}');}`).join('');
   }
  }
- const loaded=[],built=await build({stdin:{contents:"export {startDeckyUpdaterHost} from './src/bridge/deckyUpdaterHost';export {powerLifecycle} from './src/bridge/api';export {onSharedPowerLifecycle,getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';",resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',target:'es2022',tsconfig:path.join(root,'tsconfig.json'),plugins:[{name:'explicit-updater-host-leaves',setup(b){b.onLoad({filter:/\.(?:ts|tsx|js|mjs)$/},a=>{const rel=path.relative(root,a.path).replaceAll('\\','/');const content=ports[rel]??fs.readFileSync(a.path,'utf8');loaded.push({path:a.path,relative:rel,kind:ports[rel]?'inert-leaf':'actual',sha256:crypto.createHash('sha256').update(content).digest('hex'),...(ports[rel]?{contents:content}:{bytes:Buffer.byteLength(content)})});return{contents:content,loader:a.path.endsWith('.tsx')?'tsx':a.path.endsWith('.ts')?'ts':'js',resolveDir:path.dirname(a.path)}})}}]});
+ const loaded=[],built=await build({stdin:{contents:"export {ensureUpdateManager} from './src/bridge/updateManager';export {startDeckyUpdaterHost} from './src/bridge/deckyUpdaterHost';export {powerLifecycle} from './src/bridge/api';export {onSharedPowerLifecycle,getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';",resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',target:'es2022',tsconfig:path.join(root,'tsconfig.json'),plugins:[{name:'explicit-updater-host-leaves',setup(b){b.onLoad({filter:/\.(?:ts|tsx|js|mjs)$/},a=>{const rel=path.relative(root,a.path).replaceAll('\\','/');const content=ports[rel]??fs.readFileSync(a.path,'utf8');loaded.push({path:a.path,relative:rel,kind:ports[rel]?'inert-leaf':'actual',sha256:crypto.createHash('sha256').update(content).digest('hex'),...(ports[rel]?{contents:content}:{bytes:Buffer.byteLength(content)})});return{contents:content,loader:a.path.endsWith('.tsx')?'tsx':a.path.endsWith('.ts')?'ts':'js',resolveDir:path.dirname(a.path)}})}}]});
  fs.writeFileSync(path.join(out,'HOST-POWER.cjs'),built.outputFiles[0].contents,{flag:'wx'});fs.writeFileSync(path.join(out,'HOST-POWER-GRAPH.json'),JSON.stringify({loaded,metafile:built.metafile},null,2)+'\n',{flag:'wx'});
  const flush=async()=>{for(let i=0;i<50;i++)await Promise.resolve();},defer=()=>{let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j});return{promise,resolve,reject}};
  const fact=(seq=10,revision=1,extra={})=>({known:true,generation:7,phase:'ready',inputReady:true,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:revision,suspendSerial:0,...(seq===undefined?{}:{observedNotificationSequence:seq}),...extra});
  const results=[];
- for(const name of names.filter(n=>selection==='all'||selection==='observe'||n===selection)){
+ for(const name of names.filter(n=>(selection==='all'&&installCases.includes(n))||selection==='observe'||n===selection)){
   const events=new Map(),timers=new Map(),gameListeners=new Set(),gameGate=defer(),nativeGate=defer(),installGate=defer(),messages=[],observations=[];let serial=0,powerReads=0,installPowerReads=0,gameReads=0,installs=0,nativeSettled=false,host=null,release=null,m=null,error=null,oldPowerSignal;
   const readbackFirst=name==='native-readback-first'||name==='native-denial-first'||name==='incomplete-ready';
   const reentrant=name.endsWith('-readmission');
@@ -66,11 +66,14 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
   const baseline=m.getSharedPowerLifecycleDiagnostics(),baselineEvents=[...events.values()].reduce((n,s)=>n+s.size,0);
   const emit=value=>{current={...value};h.emit('power.lifecycleChanged',current)};
   const peer={connection:'1',runId:'b'.repeat(32)},clientId='aabbccdd-1122-3344-5566-778899aabbcc',send=id=>h.extension.request({...peer,request:{command:'updater.request',runId:peer.runId,clientId,id,action:'install',version:installVersion,sha256:'a'.repeat(64)}});
+  const manualAction=name==='check-ingress-publication'?'check':name==='download-ingress-publication'?'download':null;
+  const manualCalls=[];
+  h.manual=action=>{assert.equal(action,manualAction);manualCalls.push(m.getSharedPowerLifecycle()?.publicationRevision);return Promise.resolve(true);};
   try{
    release=m.onSharedPowerLifecycle(state=>{if(reentrant&&state.notificationPending)emit(fact(10,3));});await flush();assert.equal(m.getSharedPowerLifecycle().phase,startsSuspended?'suspended':'ready');
    host=m.startDeckyUpdaterHost(()=>true);h.extension.connected(peer);h.extension.request({...peer,request:{command:'updater.status',runId:peer.runId}});await flush();
    if(observing){
-    const next=reentrant?fact(10,2,{notificationPending:true}):fact(11,2,{suspendSerial:1}),replacement={...peer,connection:'2'};
+    const next=reentrant?fact(10,2,{notificationPending:true}):name==='observe-publication-in-flight'?fact(10,2):fact(11,2,{suspendSerial:1}),replacement={...peer,connection:'2'};
     const status=(p,subscribe)=>h.extension.request({...p,request:{command:'updater.status',runId:p.runId,subscribe}});
     const saved=(version,operationId)=>({phase:'installing',stage:'install',installerActive:true,version,operationId,sha256:'a'.repeat(64)});
     const first=startsSuspended?0:1;
@@ -83,6 +86,13 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
     if(!startsSuspended)assert.equal(stateReads[0].signal.aborted,true,'Merged Ready must retire the old manager slot');
     observations.push({stage:'after-ready',stateReads:stateReads.length,source:m.getSharedPowerLifecycleDiagnostics()});
     assert.equal(stateReads.length,first+Number(!retired),'The admitted observer must read exactly once for its current scope');
+    let mergedRead;
+    if(name==='observe-publication-in-flight'){
+     mergedRead=m.ensureUpdateManager();await flush();
+     assert.equal(stateReads.length,2,'Concurrent observers must share the successor read');
+     stateReads[0].resolve(saved('100.0.0','obsolete-installer'));await flush();
+     assert(!messages.some(x=>x.view?.targetVersion==='100.0.0'),'Retired reply must be ignored while the successor read is pending');
+    }
     if(failedWakeRead){
      if(confirmedDuringFirst){
       const reads=powerReads;
@@ -129,6 +139,7 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
       status(replacement,true);await flush();assert.equal(stateReads.length,2);
      }
      stateReads.at(-1).resolve(saved('99.0.0','current-installer'));await flush();
+     if(mergedRead)assert.equal(await mergedRead,true,'The shared successor read must settle successfully');
      const published=messages.filter(x=>x.type==='ymcc-updater').at(-1);
      assert.equal(published?.view?.targetVersion,'99.0.0');assert.equal(published.connection,name==='observe-replaced'?'2':'1');
      const sent=messages.length;
@@ -142,7 +153,26 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
     }
     assert.deepEqual(unexpected,[]);assert.equal(gameReads,0);assert.equal(installs,0);
    }else{
-   send(1);await flush();assert.equal(gameReads,1,'Actual Host must enter game read');
+   if(manualAction){
+    const request=id=>h.extension.request({...peer,request:{command:'updater.request',runId:peer.runId,clientId,id,action:manualAction,version:installVersion,sha256:'a'.repeat(64)}});
+    request(1);emit(fact(10,2));await flush();
+    assert.deepEqual(manualCalls,[],'An old manual request must not enter the update manager');
+    request(1);await flush();assert.deepEqual(manualCalls,[],'A duplicate must not rebind the old request');
+    const refused=messages.filter(x=>x.type==='ymcc-updater-result'&&x.id===1);
+    assert.equal(refused.length,2);assert(refused.every(x=>x.ok===false),'A retired request must not receive an accepted receipt');
+    request(2);await flush();assert.deepEqual(manualCalls,[2],'A fresh request uses the successor publication');
+    assert.equal(messages.find(x=>x.type==='ymcc-updater-result'&&x.id===2)?.ok,true);
+    observations.push({stage:'manual-ingress',action:manualAction,manualCalls,refused});
+   }else{
+   send(1);
+   if(name==='ingress-publication'){
+    emit(fact(10,2));await flush();
+    assert.equal(gameReads,0,'An old request must retire before preflight');assert.equal(installs,0);
+    send(1);await flush();assert.equal(gameReads,0,'Retransmission must not rebind the confirmation');
+    send(2);gameGate.resolve(null);nativeSettled=true;nativeGate.resolve({...current});await flush();
+    assert.equal(gameReads,1);assert.equal(installs,1,'A new confirmation can use the new publication');
+   }else{
+   await flush();assert.equal(gameReads,1,'Actual Host must enter game read');
     if(readbackFirst){
      const prior={...current},denied=name==='native-denial-first';
      gameGate.resolve(null);await flush();assert.equal(installPowerReads,1,'The original install must reach its Native read');
@@ -194,18 +224,20 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
    if(name==='stop'){host.stop();host=null;}
    gameGate.resolve(null);await flush();
    if(name==='native-sequence')emit(fact(11,2));
-   const handoff=name==='handoff-sequence'||name==='handoff-suspend-serial';
+   const handoff=name.startsWith('handoff-');
    if(handoff){
-    nativeSettled=true;nativeGate.resolve({...current});let ticks=0;const inject=()=>{const source=m.getSharedPowerLifecycleDiagnostics();if(source.subscriberCount===2){observations.push({stage:'after-validation-release-before-service-continuation',source,ticks,installsAtNotification:installs});emit(name==='handoff-sequence'?fact(11,2):fact(10,2,{suspendSerial:1}));}else if(++ticks<16)queueMicrotask(inject);else observations.push({stage:'handoff-injection-missed',source,ticks});};queueMicrotask(inject);
+    nativeSettled=true;nativeGate.resolve({...current});let ticks=0;const inject=()=>{const source=m.getSharedPowerLifecycleDiagnostics();if(source.subscriberCount===2){observations.push({stage:'after-validation-release-before-service-continuation',source,ticks,installsAtNotification:installs});emit(name==='handoff-sequence'?fact(11,2):name==='handoff-publication'?fact(10,2):fact(10,2,{suspendSerial:1}));}else if(++ticks<16)queueMicrotask(inject);else observations.push({stage:'handoff-injection-missed',source,ticks});};queueMicrotask(inject);
    }else {nativeSettled=true;nativeGate.resolve(name==='native-suspend-serial'?fact(10,2,{suspendSerial:1}):{...current});}
    await flush();
    if(handoff){const edge=observations.find(o=>o.stage==='after-validation-release-before-service-continuation');assert(edge,'Actual validation subscription must have retired before the handoff event');assert.equal(edge.source.subscriberCount,2);assert.equal(edge.installsAtNotification,0,'Event must precede first install write');}
-   const expected=['metadata-only','healthy','legacy'].includes(name)?1:0;
+   const expected=['healthy','legacy'].includes(name)?1:0;
    observations.push({stage:'settled-old-request',installs,expected,gameReads,powerReads,source:m.getSharedPowerLifecycleDiagnostics(),message:messages.filter(x=>x.type==='ymcc-updater').at(-1)?.view?.message});
    assert.equal(installs,expected,'Old explicit install must retire when its public notification scope changes: '+name);
-   if(name.endsWith('-sequence')||name.endsWith('-suspend-serial')){
+   if(name==='metadata-only'||name==='handoff-publication'||name.endsWith('-sequence')||name.endsWith('-suspend-serial')){
     if(name==='native-suspend-serial')emit(fact(10,2,{suspendSerial:1}));
     send(2);await flush();assert.equal(installs,1,'A fresh explicit request may use the new admitted scope');assert.equal(gameReads,2);
+   }
+   }
    }
    }
    }
@@ -214,7 +246,7 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
    host?.stop();for(const read of stateReads)read.resolve({phase:'idle'});release?.();await flush();
    const diagnostic=m.getSharedPowerLifecycleDiagnostics(),progressListeners=events.get('update.progress')?.size??0,activeEvents=[...events.values()].reduce((n,s)=>n+s.size,0);
    observations.push({stage:'disposed',activeTimers:timers.size,activeEvents,baselineEvents,progressListeners,gameListeners:gameListeners.size,extensionPresent:!!h.extension,source:diagnostic});
-   try{assert.equal(timers.size,0);assert.equal(activeEvents,baselineEvents+progressListeners);assert(progressListeners<=(observing?1:0));assert.equal(gameListeners.size,0);assert.equal(h.extension,null);assert.equal(diagnostic.active,baseline.active);assert.equal(diagnostic.subscriberCount,baseline.subscriberCount);}catch(e){error??={message:e.message,stack:e.stack}}
+   try{assert.equal(timers.size,0);assert.equal(activeEvents,baselineEvents+progressListeners);assert(progressListeners<=(observing?1:0));assert.equal(gameListeners.size,0);assert.equal(h.extension,null);assert.equal(diagnostic.active,baseline.active);assert.equal(diagnostic.subscriberCount,baseline.subscriberCount+progressListeners);}catch(e){error??={message:e.message,stack:e.stack}}
   }
   results.push({name,pass:!error,error,installs,gameReads,powerReads,stateReads:stateReads.length,unexpected,observations});
  }
@@ -229,7 +261,13 @@ if(process.argv.includes('--host-power-case')){
  console.log(JSON.stringify({status:result.status,cases:result.results.map(r=>({name:r.name,pass:r.pass,error:r.error?.message}))}));process.exit(result.status==='PASS'?0:2);
 }
 const selectedName='replacement page owns demand and old teardown cannot disable it';let output=null,onlyCase=null,excludeCase=null,ownerVariant=null;const args=process.argv.slice(2);for(let n=0;n<args.length;n++){const arg=args[n];if(arg.startsWith('--owner-variant=')){assert(ownerVariant===null,'UPDATER_OWNER_VARIANT_DUPLICATE');ownerVariant=arg.slice('--owner-variant='.length);assert(['reopen-only','mirror-close','open-handoff'].includes(ownerVariant),'UPDATER_OWNER_VARIANT_UNKNOWN');continue;}if(arg==='--case'||arg==='--exclude-case'){assert(n+1<args.length,'UPDATER_SERVICE_SELECTION_EMPTY');const value=args[++n];assert(value&&!value.startsWith('--'),'UPDATER_SERVICE_SELECTION_EMPTY');if(arg==='--case'){assert(onlyCase===null,'UPDATER_SERVICE_SELECTION_DUPLICATE');onlyCase=value;}else{assert(excludeCase===null,'UPDATER_SERVICE_SELECTION_DUPLICATE');excludeCase=value;}}else{assert(arg&&!arg.startsWith('-')&&output===null,'UPDATER_SERVICE_ARGUMENT_UNKNOWN');output=arg;}}assert(onlyCase===null||onlyCase===selectedName,'UPDATER_SERVICE_CASE_UNKNOWN');assert(excludeCase===null||excludeCase===selectedName,'UPDATER_SERVICE_EXCLUDE_UNKNOWN');assert(onlyCase===null||excludeCase===null,'UPDATER_SERVICE_SELECTION_CONFLICT');assert(ownerVariant===null||onlyCase===selectedName,'UPDATER_OWNER_VARIANT_CASE_CONFLICT');
-const root=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(root,'package.json')),{build}=require('esbuild'),out=path.resolve(output||'work/decky-updater-tests');fs.mkdirSync(out,{recursive:true});
+let receiptPath;
+if(output!==null){
+ assert(output.trim(),'UPDATER_SERVICE_OUTPUT_EMPTY');
+ receiptPath=path.resolve(output,'UPDATER-SERVICE.json');
+ assert(!fs.lstatSync(receiptPath,{throwIfNoEntry:false}),'UPDATER_SERVICE_RECEIPT_EXISTS');
+}
+const root=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(root,'package.json')),{build}=require('esbuild');
 const loadedInputs=new Map(),digest=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const bindInputs=result=>{for(const input of Object.keys(result.metafile.inputs)){const file=path.resolve(root,input),sha256=digest(file);if(loadedInputs.has(file))assert.equal(loadedInputs.get(file),sha256,'Bundled updater input changed between consumers: '+file);loadedInputs.set(file,sha256);}};
 const load=async(file)=>{const result=await build({entryPoints:[path.join(root,file)],bundle:true,write:false,metafile:true,platform:'node',format:'esm',target:'es2022'});bindInputs(result);return import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'));};
@@ -449,4 +487,13 @@ const h=portFixture(),old=new DeckyUpdaterClient(h.port,clientId),next=new Decky
 });
 
 const sourceInputs=[...loadedInputs].map(([file,sha256])=>({path:file,sha256})),sourceDrift=sourceInputs.filter(row=>digest(row.path)!==row.sha256);
-const report={onlyCase,excludeCase,ownerVariant,omitted,ownershipObservations,ownershipFacts,status:rows.every(x=>x.status==='passed')&&sourceDrift.length===0?'passed':'failed',sourceInputs,sourceDrift,cases:rows.length,results:rows,productionService:true,productionClient:true,recoveryMeasurements,liveNativeInstallation:false,steamUIActions:0};fs.writeFileSync(path.join(out,'UPDATER-SERVICE.json'),JSON.stringify(report,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify({status:report.status,cases:rows.length,failed:rows.filter(x=>x.status==='failed').map(x=>x.name)}));if(report.status!=='passed')process.exitCode=1;
+const report={onlyCase,excludeCase,ownerVariant,omitted,ownershipObservations,ownershipFacts,status:rows.every(x=>x.status==='passed')&&sourceDrift.length===0?'passed':'failed',sourceInputs,sourceDrift,cases:rows.length,results:rows,productionService:true,productionClient:true,recoveryMeasurements,liveNativeInstallation:false,steamUIActions:0};
+const reportText=JSON.stringify(report,null,2);
+if(receiptPath){
+ fs.mkdirSync(path.dirname(receiptPath),{recursive:true});
+ fs.writeFileSync(receiptPath,reportText+'\n',{flag:'wx'});
+ console.log(JSON.stringify({status:report.status,cases:rows.length,failed:rows.filter(x=>x.status==='failed').map(x=>x.name)}));
+}else{
+ console.log(reportText);
+}
+if(report.status!=='passed')process.exitCode=1;

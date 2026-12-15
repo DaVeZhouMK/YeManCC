@@ -39,6 +39,21 @@ function fixture(t) {
  const observation=id=>evidence.lifecycleEvidence.features[0].observations.find(row=>row.requirement===id);
  return {root,write,feature,adapter,evidence,result,save,audit,observation};
 }
+test('disk admission skips lifecycle receipts for both roles without file access',t=>{
+ const feature={id:'fixture.resident',persistence:'persistent',rationale:'Synthetic memory-only control for skipped lifecycle execution.',sourceInputs:['src/resident.ts'],resources:['windows'],evidenceFile:'lifecycle/result.json',requiredComponents:['fixture.component']};
+ const parent={id:'fixture.parent',lifecycleContract:{schemaVersion:1,features:[feature]}};
+ const component={id:'fixture.component',lifecycleComponent:{featureId:feature.id,parentAdapterId:parent.id,persistence:'persistent',role:'native-exit-component',rationale:feature.rationale,sourceInputs:['src/component.ts'],resources:['windows'],evidenceFile:'component/result.json',fullPersistentAcceptance:false}};
+ const reason='BUDGET_INSUFFICIENT_DISK_SPACE';
+ const results=[parent,component].map(({id})=>({id,status:'NOT_RUN_DISK_SPACE',reason,executedThisRun:false,actualPassedThisRun:false}));
+ for(const method of ['readFileSync','realpathSync','mkdirSync'])t.mock.method(fs,method,()=>{throw Error('UNEXPECTED_EVIDENCE_IO:'+method);});
+ const report=auditLifecycleAcceptance({adapters:[parent,component],results,requireAll:true});
+ assert.equal(report.status,'INCOMPLETE');
+ assert.equal(report.softwareAcceptance,false);
+ assert.equal(report.executedTests,0);
+ assert.deepEqual(report.features[0].diagnostics,[{code:'LIFECYCLE_RUNTIME_NOT_RUN',reason}]);
+ assert.deepEqual(report.components[0].diagnostics,[{code:'LIFECYCLE_COMPONENT_NOT_RUN',reason}]);
+ assert.equal(report.components[0].componentExecutionStatus,'NOT_RUN');
+});
 test('synthetic complete evidence passes only the declared software scope',t=>{const f=fixture(t),r=f.audit();assert.equal(r.status,'PASS');assert.equal(r.softwareAcceptance,true);assert.equal(r.physicalHardwareAcceptance,false);assert.equal(r.executedTests,0);});
 test('missing classification is open, and blocks a full gate even if every process exited 0',t=>{const f=fixture(t);delete f.adapter.lifecycleContract;const r=f.audit({requireAll:true});assert.equal(r.status,'INCOMPLETE');assert.deepEqual(r.unclassifiedAdapterIds,[f.adapter.id]);assert.equal(applyLifecycleVerdict({status:'PASS_SELECTED_SCOPE',exitCode:0},r,{requireAll:true}).exitCode,10);});
 test('unknown persistence cannot be admitted as a one-shot default',t=>{const f=fixture(t);f.feature.persistence='unknown';assert.equal(f.audit().status,'INCOMPLETE');});

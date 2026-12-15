@@ -91,11 +91,11 @@ function readRecords(input,limits,diagnostic) {
 }
 /** sourceIdentity.sha256 hashes the array's JSON.stringify bytes, or exact JSONL bytes. */
 export function normalizeFanApiRecords(records,{sourceIdentity,limits:requestedLimits}={}) {
- const diagnostics=[];let rejected=false,incomplete=false;
+ const diagnostics=[];let rejected=false,incomplete=false,diagnosticBudgetExhausted=false;
  function diagnostic(code,recordIndex=null,severity='reject') {
   if(severity==='reject')rejected=true;else incomplete=true;
   if(diagnostics.length<63)diagnostics.push({code,recordIndex,severity});
-  else if(diagnostics.length===63){diagnostics.push({code:'DIAGNOSTIC_BUDGET_EXCEEDED',recordIndex:null,severity:'reject'});rejected=true;}
+  else if(!diagnosticBudgetExhausted){diagnostics.push({code:'DIAGNOSTIC_BUDGET_EXCEEDED',recordIndex:null,severity:'reject'});rejected=true;diagnosticBudgetExhausted=true;}
  }
  let limits;try{limits=limitsOf(requestedLimits);}catch{limits={...FAN_API_LOG_LIMITS};diagnostic('LIMIT_OPTIONS_INVALID');}
  const input=readRecords(records,limits,diagnostic);
@@ -106,6 +106,8 @@ export function normalizeFanApiRecords(records,{sourceIdentity,limits:requestedL
  else if(input.hash&&sourceIdentity.sha256!==input.hash)diagnostic('SOURCE_IDENTITY_MISMATCH');
  let origin=null,previousTime=null,previousGeneration=null;const events=[],seen=new Set();
  for(const {value:row,line} of input.rows) {
+  // Admission already checked the input; a saturated receipt cannot publish events.
+  if(diagnosticBudgetExhausted)break;
   const bad=code=>diagnostic(code,line);
   if(!object(row)||typeof row.event!=='string'||!object(row.details)){bad('RECORD_ENVELOPE_INVALID');continue;}
   if(row.event==='api.request-failure'){diagnostic('RESPONSE_REQUEST_FAILURE_NOT_TRANSPORT',line,'incomplete');continue;}

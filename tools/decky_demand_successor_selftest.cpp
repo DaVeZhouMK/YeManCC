@@ -22,6 +22,168 @@ struct Event {
     void set() const { SetEvent(handle); }
 };
 
+Event* peerEntered = nullptr;
+Event* peerRelease = nullptr;
+std::atomic<unsigned> peerCalls;
+unsigned long long readPeer() {
+    if (++peerCalls == 2) {
+        peerEntered->set();
+        if (!peerRelease->wait(2000)) return 0;
+    }
+    return 31;
+}
+
+bool lateReady(bool alreadyDispatched) {
+    Event entered, release, firstPublished, settled;
+    if (!entered.handle || !release.handle || !firstPublished.handle || !settled.handle) return false;
+    peerEntered = &entered; peerRelease = &release; peerCalls = 0;
+    notification = 20;
+    std::atomic<unsigned> reads{0};
+    std::atomic<bool> acceptedRead{false}, retiredRead{false};
+    ModeObserver observer;
+    const ymcc::steamsession::Session session{L"G:\\InertSteam",41,123,57};
+    ModeObserverConfig config;
+    config.debounceMs = 10;
+    config.minimumGapMs = 120;
+    config.admissionPowerReader = &readPower;
+    if (!alreadyDispatched) config.readDeckyPeerRevision = &readPeer;
+    config.readOwned = [&](const auto&, const auto& current) -> ModeJson {
+        if (++reads == 2) {
+            if (alreadyDispatched) {
+                entered.set();
+                retiredRead = release.wait(2000) && !current();
+            } else acceptedRead = notification == 21 && current();
+            settled.set();
+        }
+        return {{"mode","bigpicture"},{"known",true},{"running",true},{"pid",session.pid},
+                {"birth",std::to_string(session.created)}};
+    };
+    config.changed = [&](const auto&, const auto&) { firstPublished.set(); };
+    if (!observer.initialize(std::move(config))) return false;
+    observer.setDemand(ModeConsumer::Decky, true);
+    observer.observeSteam(session);
+    SharedPowerV1 original, latest;
+    const bool wasHeld = firstPublished.wait(1500) && capturePower(&readPower, original) &&
+        observer.requestDeckyResumeRefresh(session, original) && entered.wait(2000);
+    ++notification;
+    const bool refreshed = wasHeld && capturePower(&readPower, latest) &&
+        observer.refreshQueuedDeckyResume(session, latest);
+    release.set();
+    const bool finished = refreshed && settled.wait(1000);
+    Sleep(250); // At least two ordinary read gaps: no replay/duplicate may enter.
+    observer.shutdown();
+    return finished && reads == 2 && (alreadyDispatched ? retiredRead.load() : acceptedRead.load());
+}
+
+bool latePublication(bool change, bool beforeCss = false) {
+    Event first, revoked, fresh;
+    std::atomic<unsigned> reads{0}, staleCalls{0}, freshCalls{0};
+    std::atomic<unsigned> staleCss{0}, freshCss{0};
+    std::atomic<unsigned> stalePage{0}, freshPage{0};
+    std::atomic<bool> pending{false};
+    notification = 30;
+    ModeObserver observer;
+    const ymcc::steamsession::Session session{L"G:\\InertSteam",41,123,57};
+    ModeObserverConfig config;
+    config.debounceMs = 10;
+    config.minimumGapMs = 100;
+    config.admissionPowerReader = &readPower;
+    config.read = [&](const auto&) {
+        ++reads;
+        if (!change && reads == 2)
+            pending = observer.passiveSnapshot(session).value("reason",std::string{}) == "shared-mode-pending";
+        if (beforeCss && reads == 2) { ++notification; revoked.set(); }
+        return ModeJson{{"mode","bigpicture"},{"known",true},{"running",true},{"pid",session.pid},
+            {"birth",std::to_string(session.created)},{"deckyBackendConnected",change && reads == 1},
+            {"deckyBackendState",change && reads == 1 ? "socket-open" : "socket-closed"},{"sample",reads.load()}};
+    };
+    config.changedWithTrigger = [&](const auto&,const ModeJson& result,const char* trigger){
+        if (reads == 1) first.set();
+        else if (reads == 2) ++staleCalls;
+        else if (change && reads == 3 && result.at("sample") == 3 && trigger) { ++freshCalls; fresh.set(); }
+    };
+    config.cssBigPicturePublished = [&](const auto&,const auto&,const auto&,bool stable) {
+        if (beforeCss && reads == 2) ++staleCss;
+        if (!beforeCss && stable != change && reads == 2) { ++notification; revoked.set(); }
+        if (reads == 3 && stable != change) ++freshCss;
+    };
+    config.stableBigPicture = [&](const auto&) {
+        if (reads == 2) ++staleCalls;
+        if (!change && reads == 3) ++freshCalls;
+    };
+    config.settled = [&](const auto&) {
+        if (reads == 2) ++stalePage;
+        if (reads == 3) { ++freshPage; fresh.set(); }
+    };
+    if (!observer.initialize(std::move(config))) return false;
+    observer.setDemand(ModeConsumer::Css,true);
+    observer.setDemand(ModeConsumer::Decky,true);
+    observer.observeSteam(session);
+    const auto published = [&] {
+        if (!beforeCss) return true;
+        const auto limit = GetTickCount64() + 1500;
+        do {
+            if (observer.snapshot(session).value("sample",0) == 2) return true;
+            Sleep(5);
+        } while (GetTickCount64() < limit);
+        return false;
+    };
+    const bool completed = first.wait(1500) && observer.requestRefresh(session,!change) && revoked.wait(1500) && published() &&
+        observer.requestRefresh(session,false) && fresh.wait(1500);
+    observer.shutdown();
+    std::cout << (change ? "changed" : "stable") << " reads=" << reads << " stale=" << staleCalls << " fresh=" << freshCalls << '\n';
+    if (beforeCss) std::cout << "CSS stale=" << staleCss << " fresh=" << freshCss << '\n';
+    if (!change) std::cout << "page pending=" << pending << " stale=" << stalePage << " fresh=" << freshPage << '\n';
+    return completed && reads == 3 && staleCalls == 0 && freshCalls == 1 && staleCss == 0 && freshCss == 1 &&
+        stalePage == 0 && (change ? freshPage == 0 : pending && freshPage == 1);
+}
+
+bool doubleWake(bool reconnect) {
+    Event first, revokedOnce, revokedTwice, delivered, settled;
+    std::atomic<unsigned> reads{0}, changes{0}, stableCalls{0};
+    notification = 40;
+    const ymcc::steamsession::Session session{L"G:\\InertSteam",41,123,57};
+    ModeObserver observer;
+    ModeObserverConfig config;
+    config.debounceMs = 10;
+    config.minimumGapMs = 100;
+    config.admissionPowerReader = &readPower;
+    config.read = [&](const auto&) {
+        const auto sample = ++reads;
+        const bool connected = sample == 1 || (reconnect && sample >= 4);
+        return ModeJson{{"mode","bigpicture"},{"known",true},{"running",true},{"pid",session.pid},
+            {"birth",std::to_string(session.created)},{"deckyBackendConnected",connected},
+            {"deckyBackendState",connected ? "socket-open" : "socket-closed"},{"sample",sample}};
+    };
+    config.cssBigPicturePublished = [&](const auto&,const ModeJson& value,const auto&,bool) {
+        if (value.at("sample") == 2) { ++notification; revokedOnce.set(); }
+        if (value.at("sample") == 3) { ++notification; revokedTwice.set(); }
+    };
+    config.changedWithTrigger = [&](const auto&,const ModeJson& value,const char* trigger) {
+        if (value.at("sample") == 1) { first.set(); return; }
+        ++changes;
+        if (value.at("sample") == 4 && value.at("deckyBackendConnected") == reconnect &&
+            trigger && std::string_view(trigger) == (reconnect ? "backend-connection" : "power-recheck"))
+            delivered.set();
+    };
+    config.stableBigPicture = [&](const auto&) {
+        ++stableCalls;
+        if (reads == 5) settled.set();
+    };
+    if (!observer.initialize(std::move(config))) return false;
+    observer.setDemand(ModeConsumer::Css,true);
+    observer.setDemand(ModeConsumer::Decky,true);
+    observer.observeSteam(session);
+    const auto refresh = [&](Event& event) { return observer.requestRefresh(session,false) && event.wait(1500); };
+    const bool completed = first.wait(1500) && refresh(revokedOnce) && refresh(revokedTwice) &&
+        refresh(delivered) && refresh(settled);
+    observer.shutdown();
+    const bool passed = completed && reads == 5 && changes == 1 && stableCalls == 1;
+    std::cout << (passed ? "PASS" : "FAIL") << " double wake reconnect=" << reconnect
+              << " reads=" << reads << " changes=" << changes << " stable=" << stableCalls << '\n';
+    return passed;
+}
+
 enum class Boundary { Reopen, CssOnly, Notification, NoDemand, PublicRequest, CurrentJoin };
 bool check(Boundary boundary, bool wake) {
     Event entered, release, successor, finished;
@@ -86,6 +248,12 @@ bool check(Boundary boundary, bool wake) {
 
 int main() {
     unsigned failures = 0;
+    if (!latePublication(false)) ++failures;
+    if (!latePublication(true)) ++failures;
+    if (!latePublication(false,true)) ++failures;
+    if (!latePublication(true,true)) ++failures;
+    if (!doubleWake(false)) ++failures;
+    if (!doubleWake(true)) ++failures;
     const auto run = [&](Boundary boundary, const char* label, bool wake = false) {
         const bool passed = check(boundary, wake);
         std::cout << (passed ? "PASS " : "FAIL ") << label << '\n';
@@ -99,5 +267,12 @@ int main() {
     run(Boundary::CssOnly, "Decky resume read retires with CSS still enabled", true);
     run(Boundary::PublicRequest, "public Ready does not join a retired Decky resume read", true);
     run(Boundary::CurrentJoin, "public Ready still joins a current Decky resume read", true);
+    for (const bool dispatched : {false, true}) {
+        const bool passed = lateReady(dispatched);
+        std::cout << (passed ? "PASS " : "FAIL ") << (dispatched ?
+            "late Ready never replays an already dispatched Decky read" :
+            "late Ready reaches the Decky read reserved before peer capture") << '\n';
+        if (!passed) ++failures;
+    }
     return failures ? 1 : 0;
 }

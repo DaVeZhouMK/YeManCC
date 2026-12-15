@@ -230,6 +230,8 @@ function Test-InstalledPowerControlExcluded([string]$Relative, [bool]$IsDirector
   if ($r -match '^(fan-host(?:-v2)?|light-setter|feature-assets|handheldcompanion-runtime|ymcc-shared-runtime|redist)(?:-quarantine|\\|$)') { return $true }
   if ($r -match '(^|\\)(\.git|build|dist|__pycache__|KX\.bak_removed|product-old-files-[^\\]+)(\\|$)') { return $true }
   if ($r -match '^(TPD|intel|ryzenadj|tools|pawnio|OpenSpeedy|RTSS-Overlays)(\\|$)') { return $true }
+  # Per-machine process leases and crash-recovery journals never travel with program files.
+  if ($r -match '^Sleep\\(?:manual-suspended|suspended)(?:\\|$)') { return $true }
   if ($IsDirectory) { return $false }
   if ($r -match '\.bak(?:_|$)' -or $r -match '\.(obj|pdb|ilk|log|pid|hb|tmp)$') { return $true }
   if ($r -match '\.(md|py|spec)$') { return $true }

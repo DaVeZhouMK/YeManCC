@@ -36,11 +36,17 @@ withHwinfoFixtureOutput(undefined, 'config-retry', (out, env) => {
     check(spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${batch}""`],
         { ...options, windowsVerbatimArguments: true, timeout: 60000 }), 'compile');
     const resultFile = `${out}/result.json`;
-    check(spawnSync(`${out}/after.exe`, [`${out}/fixture-files`, resultFile],
-        { ...options, timeout: 15000 }), 'run');
-    const result = JSON.parse(fs.readFileSync(resultFile));
-    assert(result.ok === true && result.cases.length && result.cases.every(test => test.ok === true));
-    for (const [file, bytes] of inputs) assert(fs.readFileSync(file).equals(bytes), `fixture source changed: ${file}`);
-    console.log(JSON.stringify({ ok: true, cases: result.cases.length, scope: result.scope,
+    const execution = spawnSync(`${out}/after.exe`, [`${out}/fixture-files`, resultFile],
+        { ...options, timeout: 15000 });
+    const result = fs.existsSync(resultFile) ? JSON.parse(fs.readFileSync(resultFile)) : null;
+    const receipts = result?.cases ?? [];
+    const changedInputs = inputs.filter(([file, bytes]) => !fs.readFileSync(file).equals(bytes)).map(([file]) => file);
+    const ok = !execution.error && execution.status === 0 && result?.ok === true &&
+        receipts.length > 0 && receipts.every(test => test.ok === true) && changedInputs.length === 0;
+    console.log(JSON.stringify({ ok, cases: receipts.length, scope: result?.scope, receipts,
+        exitCode: execution.status, signal: execution.signal, changedInputs,
         configureBodySha256: createHash('sha256').update(body).digest('hex') }));
-});
+    check(execution, 'run');
+    assert.deepEqual(changedInputs, [], 'fixture source changed');
+    assert(ok, 'HWiNFO config retry returned missing or failing case receipts');
+}, { logCleanup: console.error });

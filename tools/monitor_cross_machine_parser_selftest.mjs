@@ -1,10 +1,9 @@
 // Actual parser/publisher across explicitly synthetic machine-shaped packets.
-// Existing recorded local rows are also reencoded; no live sensor reads.
-import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'node:child_process';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_MACHINE_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/cross-machine-audit-20261015/parser');fs.mkdirSync(out,{recursive:true});process.env.YMCC_MONITOR_MEMORY_OUT=out;await import('./monitor_memory_publication_selftest.mjs');
-let source=fs.readFileSync(out+'/memory-publication.cpp','utf8');
-if(process.env.YMCC_MONITOR_MACHINE_BASELINE){const prior=fs.readFileSync(process.env.YMCC_MONITOR_MACHINE_BASELINE,'utf8'),current=fs.readFileSync('native/main.cpp','utf8');const cut=text=>{const a=text.indexOf('static bool monitorParseHWiNFOView('),b=text.indexOf('static bool monitorReadHWiNFO(',a);if(a<0||b<a)throw Error('parser boundary');return text.slice(a,b);};source=source.replace(cut(current),cut(prior));}
-const marker=' if(argc>2){std::ifstream in(argv[2]);';if(!source.includes(marker))throw Error(marker);
+// Optionally reencode existing recorded rows. No live sensor reads.
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {runPublicationParser} from './fixtures/monitor_native_publication.mjs';
+const marker=' if(argc>2){std::ifstream in(argv[2]);';
 const cases=String.raw`
  int faultFailures=0;auto evidence=[&](const char* name,bool ok){std::cout<<(ok?"PASS ":"FAIL ")<<name<<"\n";if(!ok)++faultFailures;};
  p=parse({{"CPU Package Power","W",30},{"CPU Package","C",70},{"Core Clock","MHz",3500},{"CPU Core Voltage","mV",850}});assert(p["cpuPowerValid"]==true&&p["tdpW"]==30&&p["cpuTempValid"]==true&&p["tempC"]==70&&p["cpuClockValid"]==true&&p["cpuVoltageV"]==.85);save("synthetic-Intel-package-sensors-not-G3E-live-rows",p);
@@ -24,6 +23,33 @@ const cases=String.raw`
   auto b=buffer({{"Estimated Remaining Time","min",60,6},{"Estimated Remaining Time","min",120,7}});NativeMonitorHw hw;bool unstable=false;assert(monitorParseHWiNFOView(b.data(),b.size(),hw,unstable));evidence("multiple HWiNFO battery groups cannot prove system runtime",hw.remainMin<0);save("multi-battery-last-pack-duration-never-claims-system-duration",{{"remainMin",hw.remainMin}});
  }
 `;
-const main=fs.readFileSync('native/main.cpp','utf8');
-if(!main.includes('hwHealthy && hw.chargeWFound && !batteryFallback.hasMultipleSystemBatteries()')||!main.includes('hw.remainMin >= 0 && !batteryFallback.hasMultipleSystemBatteries()'))throw Error('sole worker must fence partial HWiNFO data when existing Windows cache confirms multiple packs');
-source=source.replace(marker,cases+" if(faultFailures)return 2;\n"+marker);fs.writeFileSync(out+'/memory-publication.cpp',source);const run=spawnSync('cmd.exe',['/d','/c',out+'/build-memory-test.cmd'],{cwd:out,encoding:'utf8',maxBuffer:2e6});fs.writeFileSync(out+'/MACHINE-PARSER-BUILD.log',(run.stdout||'')+(run.stderr||''));const report={ok:run.status===0,exitCode:run.status,scope:'Actual HWiNFO parser/sole publisher; machine-shaped synthetic label fixtures are not attributed to missing G3E sensor logs.'};if(report.ok)report.scenarios=JSON.parse(fs.readFileSync(out+'/NATIVE-MEMORY-PAYLOADS.json')).length;fs.writeFileSync(out+'/MACHINE-PARSER-RESULT.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report));if(!report.ok){console.log(((run.stdout||'')+(run.stderr||'')).slice(-2000));process.exitCode=2;}
+runPublicationParser({
+  variable:'YMCC_MONITOR_MACHINE_OUT',name:'cross-machine',
+  baseline:process.env.YMCC_MONITOR_MACHINE_BASELINE,recordedRows:true,
+  receipt:'NATIVE-MEMORY-PAYLOADS.json',report:'MACHINE-PARSER-RESULT.json',logFile:'MACHINE-PARSER-BUILD.log',
+  buildSource({generated,main,prior}){
+    if(!main.includes('hwHealthy && hw.chargeWFound && !batteryFallback.hasMultipleSystemBatteries()')||!main.includes('hw.remainMin >= 0 && !batteryFallback.hasMultipleSystemBatteries()'))throw Error('sole worker must fence partial HWiNFO data when existing Windows cache confirms multiple packs');
+    let source=generated;
+    if(prior){
+      const parser=text=>{
+        const start=text.indexOf('static bool monitorParseHWiNFOView(');
+        const end=text.indexOf('static bool monitorReadHWiNFO(',start);
+        assert(start>=0&&end>start,'parser boundary');
+        return text.slice(start,end);
+      };
+      const current=parser(main),replacement=parser(fs.readFileSync(prior,'utf8'));
+      assert.equal(source.split(current).length,2,'Expected exactly one current parser');
+      source=source.replace(current,()=>replacement);
+      assert(source.includes(replacement),'Historical parser not bound');
+    }
+    assert.equal(source.split(marker).length,2,'Missing archived-row boundary');
+    return source.replace(marker,()=>cases+" if(faultFailures)return 2;\n"+marker);
+  },
+  verify(rows,archivedRowCount){
+    const archive=archivedRowCount>0;
+    assert.equal(rows.length,28+Number(archive));
+    assert.equal(rows.some(row=>row.name==='readonly-local-rows-reencoded-through-production-parser'),archive);
+    return {ok:true,exitCode:0,scenarios:rows.length,archivedRowsIncluded:archive,archivedRowCount,
+      scope:'Actual HWiNFO parser/sole publisher; machine-shaped synthetic label fixtures are not attributed to missing G3E sensor logs.'};
+  },
+});

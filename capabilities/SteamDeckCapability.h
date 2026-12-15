@@ -1,0 +1,27 @@
+#pragma once
+#include <string_view>
+
+namespace ymcc::capabilities::deck {
+enum class Model { Unknown, Lcd, Oled, Conflict };
+
+// Normalized SMBIOS strings. The controller VID/PID is shared by virtual devices.
+constexpr Model variant(std::string_view product) noexcept {
+    return product == "JUPITER" ? Model::Lcd :
+           product == "GALILEO" ? Model::Oled : Model::Unknown;
+}
+constexpr Model identify(std::string_view manufacturer, std::string_view board,
+                         std::string_view system) noexcept {
+    if (manufacturer != "VALVE" || board == "FREMONT") return Model::Unknown;
+    const auto b = variant(board), s = variant(system);
+    if (b != Model::Unknown && s != Model::Unknown && b != s) return Model::Conflict;
+    return b == Model::Unknown ? s : b;
+}
+constexpr bool supported(Model m) noexcept { return m == Model::Lcd || m == Model::Oled; }
+constexpr const char* label(Model m) noexcept {
+    return m == Model::Lcd ? "Steam Deck LCD" : m == Model::Oled ? "Steam Deck OLED" : "";
+}
+
+// HC Devices/Valve/SteamDeck.cs cTDP. This is a scheduling domain, not a
+// detected firmware maximum or a substitute for the helper's CPU dispatch.
+inline constexpr int minimumWatts = 4, maximumWatts = 15;
+} // namespace ymcc::capabilities::deck

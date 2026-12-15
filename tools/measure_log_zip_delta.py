@@ -20,7 +20,7 @@ from log_lane_audit import (COLD_RETURN_COPY_STAGES, FAN_WAKE_CURVE_RECEIPT, FAN
                             SNAPSHOT_WRITER_BOUNDARIES,
                             ForegroundRefreshAttemptVolume, archive_attempt_context_record, buffered_native_sink_evidence,
                             SYSTEM_XINPUT_READBACK, VIRTUAL_PERIODIC_EVENTS, copy_observation_evidence, cost_compaction_member_evidence,
-                            domain_writer_envelope_record, fan_wake_curve_receipt_evidence, frontend_detail_export_members,
+                            domain_writer_envelope_record, fan_background_submitted_mode, fan_wake_curve_receipt_evidence, frontend_detail_export_members,
                             input_host_exit_record, msi_cost_budget_evidence, msi_cost_deferred_window_identity, native_foreground_lane_state,
                             system_xinput_readback_selection, virtual_sampling_wrong_lane,
                             _selected_physical_row_locations)
@@ -1690,8 +1690,15 @@ def _segment(data, start, preceding_lines, b_sha, member, name, writer, *, snaps
             fan_fault_groups[fan_fault_key]['rows'] += 1
             fan_fault_groups[fan_fault_key]['bytes'] += len(raw)
         if fan_boundary_key is not None:
-            fan_boundary_groups[fan_boundary_key]['rows'] += 1
-            fan_boundary_groups[fan_boundary_key]['bytes'] += len(raw)
+            group = fan_boundary_groups[fan_boundary_key]
+            group['rows'] += 1
+            group['bytes'] += len(raw)
+            if fan_boundary_key[2] in ('entered', 'scope-ended'):
+                mode = fan_background_submitted_mode(row)
+                if mode is not None:
+                    bucket = group.setdefault('backgroundSubmittedFanModes', {}).setdefault(mode, dict(rows=0, bytes=0))
+                    bucket['rows'] += 1
+                    bucket['bytes'] += len(raw)
         offset += len(raw)
     result = {}
     if foreground_window_groups is not None:

@@ -1,9 +1,31 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import test from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
 import {getExtraAdapters} from './extra-adapters.mjs';
+import {getBatteryHostProcessOwnerAdapters} from './battery-host-process-owner/adapter.mjs';
 import {getSleepDirectoryResumeConsumerAdapters} from './sleep-directory-resume-consumer/adapter.mjs';
 import {assertReviewedRegistryRow} from './registry-maintenance/assert-lists.mjs';
+
+test('battery process owner declares missing tools without swallowing other errors',t=>{
+ const repo=path.resolve(import.meta.dirname,'../../..');
+ const manifest=JSON.parse(fs.readFileSync(path.join(repo,'tools/fixtures/radial_private/native-tools.json'),'utf8'));
+ const first=manifest.files[0];
+ const tool=first.repoRelative?path.resolve(repo,first.repoRelative):first.path;
+ let code='ENOENT';
+ const realpath=fs.realpathSync;
+ t.mock.method(fs,'realpathSync',(file,...args)=>{
+  if(file===tool)throw Object.assign(new Error('controlled tool path error'),{code});
+  return realpath(file,...args);
+ });
+ const [blocked]=getBatteryHostProcessOwnerAdapters(repo);
+ assert.equal(blocked.id,'battery.host-process-owner');
+ assert.equal(blocked.blockedReason,'RADIAL_PRIVATE_NATIVE_TOOL_MISSING:'+tool);
+ assert.equal(blocked.artifactInputs,undefined);
+ code='EACCES';
+ assert.throws(()=>getBatteryHostProcessOwnerAdapters(repo),{code});
+});
 
 test('actual extra registry exposes the reviewed original TDP consumer exactly once',()=>{
  const id='performance.tdp-frontend-consumer';

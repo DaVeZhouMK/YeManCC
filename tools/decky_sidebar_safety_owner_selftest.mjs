@@ -9,15 +9,16 @@ const boundedTimeout=limit=>{
  return Math.min(limit,remaining);
 };
 boundedTimeout(60000);
-const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]||process.env.YMCC_DECKY_ARTIFACT_ROOT||'work/decky-health-owner');fs.mkdirSync(out,{recursive:true});
+const root=path.resolve(import.meta.dirname,'..');
 const nativeSourceAt=process.argv.indexOf('--native-source'),nativeFile=nativeSourceAt<0?path.join(root,'native/main.cpp'):path.resolve(process.argv[nativeSourceAt+1]);
 const native=fs.readFileSync(nativeFile,'utf8'),begin=native.indexOf('static json deckySidebarSetEnabled('),end=native.indexOf('\n// One shared production consumer',begin);if(begin<0||end<0)throw Error('Review owner helper source boundary');
 const productionFunction=name=>{const start=native.indexOf('static '+(name==='mouseModeBootOwnerCheck'?'std::function<bool()> ':'bool ')+name+'(');if(start<0)throw Error('missing actual owner '+name);const end=native.indexOf('\n}',start);if(end<0)throw Error('missing owner end '+name);return native.slice(start,end+2);};
 const ipcStart=native.indexOf('    ipc_on("deckySidebar.setEnabled"'),ipcEnd=native.indexOf('\n    });',ipcStart);if(ipcStart<0||ipcEnd<0)throw Error('missing actual Decky IPC');
 const ipc=native.slice(ipcStart,ipcEnd+'\n    });'.length);
 const powerStart=native.indexOf('static bool captureTdpPowerScope(const json& scope, ymcc::sleeppower::SharedPowerV1& power) {');
-const powerEnd=native.indexOf('static void requireTdpRequestAdmission(',powerStart);
-if(powerStart<0||powerEnd<0)throw Error('missing actual power permit helpers');
+const publicationStart=native.indexOf('static bool captureTdpPowerPublication(',powerStart);
+const powerEnd=publicationStart<0?-1:native.indexOf('\n}',publicationStart)+2;
+if(powerStart<0||publicationStart<0||powerEnd<=publicationStart)throw Error('missing actual power permit helpers');
 const powerHelpers=native.slice(powerStart,powerEnd);
 const defaults=fs.readFileSync(path.join(root,'PowerControl/settings-defaults-v1.json'),'utf8');
 const source=String.raw`
@@ -197,10 +198,34 @@ try{
  std::cout<<"DECKY_SAFETY_OWNER_OK checks="<<checks<<" sourceExtracted=true realSettingsWrites=0 realSteamActions=0\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
 `;
-const cpp=path.join(out,'owner-safety-test.cpp'),exe=path.join(out,'owner-safety-test.exe');fs.writeFileSync(cpp,source);
-const compileArgs=['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/DNOMINMAX','/sourceDependencies',path.join(out,'source-dependencies.json'),'/I'+path.join(root,'deps/json'),'/I'+path.join(root,'native'),cpp,'/Fo'+path.join(out,'owner-safety-test.obj'),'/Fe'+exe],compileBegan=Date.now(),compileLimit=boundedTimeout(60000);
-const compiled=spawnSync('cl.exe',compileArgs,{encoding:'utf8',windowsHide:true,timeout:compileLimit,maxBuffer:16777216});
-for(const stream of ['stdout','stderr'])fs.writeFileSync(path.join(out,'compile.'+stream+'.raw'),compiled[stream]??'',{flag:'wx'});
-fs.writeFileSync(path.join(out,'compile.process.json'),JSON.stringify({program:'cl.exe',args:compileArgs,elapsedMs:Date.now()-compileBegan,timeoutMs:compileLimit,exitCode:compiled.status,signal:compiled.signal,error:compiled.error?.message??null,etimedout:compiled.error?.code==='ETIMEDOUT'},null,2)+'\n',{flag:'wx'});
-if(compiled.error||compiled.signal||compiled.status!==0)throw Error('Decky owner compiler incomplete: '+(compiled.stderr??'')+(compiled.stdout??''));
-const result=execFileSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:boundedTimeout(15000)});fs.writeFileSync(path.join(out,'native.stdout.raw'),result,{flag:'wx'});process.stdout.write(result);const ownerRows=JSON.parse(result.split('DECKY_BOOT_OWNER_ROWS ')[1].split('\n')[0]);if(ownerRows.length!==224||new Set(ownerRows.map(r=>[r.mode,r.enabled,r.stage,r.change].join('|'))).size!==224)throw Error('actual native Decky selection differs');fs.writeFileSync(path.join(out,'BOOT-OWNER-ROWS.json'),JSON.stringify(ownerRows,null,2),{flag:'wx'});fs.writeFileSync(path.join(out,'SAFETY-OWNER.json'),JSON.stringify({passed:true,checks:Number(/checks=(\d+)/.exec(result)[1]),productionSourceExtracted:true,settingsWrites:0,realSteamActions:0},null,2));
+const requestedOutput=process.argv[2]??process.env.YMCC_DECKY_ARTIFACT_ROOT;
+if(requestedOutput!==undefined&&!requestedOutput.trim())throw Error('Decky owner artifact root must not be blank');
+const scratchHelpers=requestedOutput===undefined?await import('./boot_modes_fixture/harness.mjs'):null;
+const scratch=scratchHelpers?.createFixtureCaseScratch(path.resolve(root,'../../..','Testing/YMCC/Workspace'));
+const out=scratch?.root??path.resolve(requestedOutput);
+try{
+ fs.mkdirSync(out,{recursive:true});
+ const childOptions=scratch?{cwd:out,env:scratchHelpers.bootFixtureChildEnvironment(out)}:{};
+ const cpp=path.join(out,'owner-safety-test.cpp'),exe=path.join(out,'owner-safety-test.exe');
+ if(fs.lstatSync(cpp,{throwIfNoEntry:false}))throw Error('Decky owner fixture already exists');
+ fs.writeFileSync(cpp,source,{flag:'wx'});
+ const compileArgs=['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/DNOMINMAX','/sourceDependencies',path.join(out,'source-dependencies.json'),'/I'+path.join(root,'deps/json'),'/I'+path.join(root,'native'),cpp,'/Fo'+path.join(out,'owner-safety-test.obj'),'/Fe'+exe];
+ const compileBegan=Date.now(),compileLimit=boundedTimeout(60000);
+ const compiled=spawnSync('cl.exe',compileArgs,{...childOptions,encoding:'utf8',windowsHide:true,timeout:compileLimit,maxBuffer:16777216});
+ if(!scratch){
+  for(const stream of ['stdout','stderr'])fs.writeFileSync(path.join(out,'compile.'+stream+'.raw'),compiled[stream]??'',{flag:'wx'});
+  fs.writeFileSync(path.join(out,'compile.process.json'),JSON.stringify({program:'cl.exe',args:compileArgs,elapsedMs:Date.now()-compileBegan,timeoutMs:compileLimit,exitCode:compiled.status,signal:compiled.signal,error:compiled.error?.message??null,etimedout:compiled.error?.code==='ETIMEDOUT'},null,2)+'\n',{flag:'wx'});
+ }
+ if(compiled.error||compiled.signal||compiled.status!==0)throw Error('Decky owner compiler incomplete: '+(compiled.error?.message??'')+(compiled.stderr??'')+(compiled.stdout??''));
+ const result=execFileSync(exe,[],{...childOptions,encoding:'utf8',windowsHide:true,timeout:boundedTimeout(15000)});
+ if(!scratch)fs.writeFileSync(path.join(out,'native.stdout.raw'),result,{flag:'wx'});
+ process.stdout.write(result);
+ const ownerRows=JSON.parse(result.split('DECKY_BOOT_OWNER_ROWS ')[1].split('\n')[0]);
+ if(ownerRows.length!==224||new Set(ownerRows.map(r=>[r.mode,r.enabled,r.stage,r.change].join('|'))).size!==224)throw Error('actual native Decky selection differs');
+ if(!scratch){
+  fs.writeFileSync(path.join(out,'BOOT-OWNER-ROWS.json'),JSON.stringify(ownerRows,null,2),{flag:'wx'});
+  fs.writeFileSync(path.join(out,'SAFETY-OWNER.json'),JSON.stringify({passed:true,checks:Number(/checks=(\d+)/.exec(result)[1]),productionSourceExtracted:true,settingsWrites:0,realSteamActions:0},null,2),{flag:'wx'});
+ }
+}finally{
+ scratch?.remove();
+}

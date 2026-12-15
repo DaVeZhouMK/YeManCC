@@ -38,6 +38,10 @@ const backupInputs = backupMode ? ['src/bridge/yeman.ts', 'PowerControl/Repair-G
   .concat([fileURLToPath(import.meta.url), ...['src/bridge/gamingHomePolicy.ts','src/bridge/frameRateModel.ts','src/bridge/tdpRuntimeState.ts','PowerControl/Xbox大屏游戏模式.xml','PowerControl/YeManSteam2.bat'].map(p=>path.join(root,p)), process.execPath])
   .map(p => ({ path: p, sha256: digest(fs.readFileSync(p)) })) : [];
 const cases = [];
+const historicalPageCases = [];
+function historicalPageCheck(name, _run) {
+  if (!backupMode && !powerOnly) historicalPageCases.push(name);
+}
 async function check(name, fn) {
   if (powerOnly && !/^(actual bridge|failed legacy task export|revoked full-screen startup)/.test(name)) return;
   if (backupMode && !selectedOriginalBackups.has(name) && !name.startsWith('backup storm:')) return;
@@ -172,7 +176,7 @@ const renderer=vue.createRenderer({createElement:element,createText:text=>elemen
   remove(n){if(n.parent)n.parent.children.splice(n.parent.children.indexOf(n),1);n.parent=null;},patchProp(n,k,p,v){n.props[k]=v;}});
 const descendants=n=>[n,...n.children.flatMap(descendants)];
 async function flush(){for(let i=0;i<60;i++){await Promise.resolve();await vue.nextTick();}}
-const inputPolicy=backupMode || powerOnly ? null : evaluate(fs.readFileSync(path.join(root,'src/bridge/inputStartupPolicy.ts'),'utf8'));
+
 async function pageFixture(registryFixture=fixture({device:46,startup:1}), trayOptions={}){
   const actions=[], refreshKey=vue.ref(0), visible=vue.ref(true);let readFailure=false;
   const yeman=new Proxy({BOOT_CONTROL_CENTER_TASK:'boot',BOOT_MIRROR_CHANGED_EVENT:'boot-changed',
@@ -186,6 +190,7 @@ async function pageFixture(registryFixture=fixture({device:46,startup:1}), trayO
   let trayPreference=trayOptions.initial===true;
   const trayRequests=[];
   const realTray=evaluate(fs.readFileSync(path.join(root,'src/bridge/trayResident.ts'),'utf8'),{
+    './powerLifecycleState':{confirmSharedPowerPublication:async()=>assert.fail('Unexpected scoped tray operation')},
     './api':{tray:{setResident:async value=>{
       trayRequests.push(value);
       if(trayOptions.error)throw Error(trayOptions.error);
@@ -197,6 +202,8 @@ async function pageFixture(registryFixture=fixture({device:46,startup:1}), trayO
       saveSettingsSection:async(section,value)=>{assert.equal(section,'tray');trayPreference=value.resident;},
     },
   });
+  const persona = evaluate(fs.readFileSync(path.join(root, 'src/bridge/controllerPersona.ts'), 'utf8'));
+  const inputPolicy = evaluate(fs.readFileSync(path.join(root, 'src/bridge/inputStartupPolicy.ts'), 'utf8'), {'./controllerPersona': persona});
   const imports={'@/bridge/yeman':yeman,'@/bridge/inputStartupPolicy':inputPolicy,
     '@/bridge/settingsRepository':{readSettingsSection:async()=>({}),saveSettingsSection:async()=>{}},
     '@/bridge/api':{fs:{readTextFile:async()=>'{}'},shell:{open:async()=>{}}},
@@ -212,17 +219,17 @@ async function pageFixture(registryFixture=fixture({device:46,startup:1}), trayO
     async refresh(){refreshKey.value++;await flush();},async activate(){visible.value=false;await flush();visible.value=true;await flush();},
     set readFailure(v){readFailure=v;},unmount(){app.unmount();}};
 }
-await check('real page mount, refresh and activation retain enabled startup without a legacy task',async()=>{
+historicalPageCheck('real page mount, refresh and activation retain enabled startup without a legacy task',async()=>{
   const f=await pageFixture();await f.refresh();await f.activate();
   assert.equal(await f.registryFixture.get('HKCU',CFG,'StartupToGamingHome'),1);assert.equal(f.registryFixture.writes.length,0);
   assert(!f.actions.some(([name])=>['writeGamingHomeStartup','steamMasterSet','setTrayResident'].includes(name)));
   assert(!f.actions.some(a=>a.includes('Xbox大屏游戏模式')));f.unmount();
 });
-await check('page read failure does not disable startup or change tray / Steam settings',async()=>{
+historicalPageCheck('page read failure does not disable startup or change tray / Steam settings',async()=>{
   const f=await pageFixture();f.readFailure=true;await f.refresh();assert.equal(f.registryFixture.writes.length,0);
   assert(f.container.textContent.includes('读取全屏启动配置失败'));f.unmount();
 });
-await check('real page enables an ordinary non-ROG desktop without Steam or tray coupling; disable retains DeviceForm',async()=>{
+historicalPageCheck('real page enables an ordinary non-ROG desktop without Steam or tray coupling; disable retains DeviceForm',async()=>{
   const f=await pageFixture(fixture({device:3,manufacturer:'Dell Inc.',product:'Desktop PC'}));
   f.toggle('开机进入Xbox全屏游戏模式',true);await flush();
   const startup=descendants(f.container).find(n=>n.props['data-label']==='开机进入Xbox全屏游戏模式');
@@ -232,7 +239,7 @@ await check('real page enables an ordinary non-ROG desktop without Steam or tray
   f.toggle('开机进入Xbox全屏游戏模式',false);await flush();assert.equal(await f.registryFixture.get('HKLM',OEM,'DeviceForm'),46);
   assert.equal(await f.registryFixture.get('HKCU',CFG,'StartupToGamingHome'),0);f.unmount();
 });
-await check('Steam toggle is independent of system startup',async()=>{
+historicalPageCheck('Steam toggle is independent of system startup',async()=>{
   const f=await pageFixture();f.toggle('Steam高级开机启动(earlystart)',false);await flush();
   assert(f.actions.some(([name])=>name==='steamMasterSet'));assert.equal(f.registryFixture.writes.length,0);f.unmount();
 });
@@ -474,7 +481,7 @@ await check('revoked full-screen startup preserves backup and does not issue rol
 });
 
 
-await check('requested Xbox/Steam labels and description render, technical startup description is absent',async()=>{
+historicalPageCheck('requested Xbox/Steam labels and description render, technical startup description is absent',async()=>{
   const f=await pageFixture(),text=f.container.textContent;
   assert(text.includes('Xbox全屏游戏模式'));assert(!text.includes('Windows 全屏游戏模式'));
   assert(text.includes('Steam大屏开机启动'));assert(!text.includes('Steam 独立启动'));
@@ -483,7 +490,7 @@ await check('requested Xbox/Steam labels and description render, technical start
   const steam=descendants(f.container).find(n=>n.props['data-label']==='Steam高级开机启动(earlystart)');
   assert.equal(steam.props['data-description'],'开启的是Steam大屏页面的联动模式');f.unmount();
 });
-await check('real page plus real residency bridge accepts successful disable without an error banner',async()=>{
+historicalPageCheck('real page plus real residency bridge accepts successful disable without an error banner',async()=>{
   const f=await pageFixture(fixture({device:46,startup:1}),{initial:true});
   f.toggle('任务栏常驻',false);await flush();
   assert.equal(f.trayPreference,false);assert.deepEqual(f.trayRequests,[false]);
@@ -492,7 +499,7 @@ await check('real page plus real residency bridge accepts successful disable wit
   assert(!descendants(f.container).some(n=>n.props.class==='err-bar'));
   assert.equal(f.registryFixture.writes.length,0);f.unmount();
 });
-await check('real page still shows genuine residency mismatch and restores the prior preference',async()=>{
+historicalPageCheck('real page still shows genuine residency mismatch and restores the prior preference',async()=>{
   const f=await pageFixture(fixture({device:46,startup:1}),{initial:true,mismatch:true});
   f.toggle('任务栏常驻',false);await flush();assert.equal(f.trayPreference,true);
   const toggle=descendants(f.container).find(n=>n.props['data-label']==='任务栏常驻');
@@ -501,6 +508,16 @@ await check('real page still shows genuine residency mismatch and restores the p
   assert.equal(f.registryFixture.writes.length,0);f.unmount();
 });
 
+await check('current PowerView delegates boot selection to BootModesPanel', () => {
+  const view = fs.readFileSync(path.join(root, 'src/views/PowerView.vue'), 'utf8');
+  const panel = fs.readFileSync(path.join(root, 'src/components/BootModesPanel.vue'), 'utf8');
+  assert.match(view, /<BootModesPanel\s*\/>/);
+  assert.match(panel, /await chooseBootMode\(id, documentState\.value, true, documentInitialSource\)/);
+  assert.doesNotMatch(view, /开机进入Xbox全屏游戏模式|Steam高级开机启动|任务栏常驻/);
+});
+if (historicalPageCases.length) {
+  for (const name of historicalPageCases) console.log('NOT_RUN (retired PowerView controls):', name);
+}
 if (!backupMode) console.log('\n'+cases.length+' checks passed. All registry/task operations were mocks or source inspection; no real system changes.');
 
 

@@ -1,6 +1,6 @@
 // Dedicated inert renderer: no App, gamepad, acquisition, or settings imports.
 import { invoke, on, isNativeRuntime } from './bridge/ipc';
-import { createMonitorNoticeCard } from './bridge/monitorNoticeCard';
+import { createMonitorNoticeCard, updateMonitorNoticeSlider } from './bridge/monitorNoticeCard';
 import { createMonitorNoticeState, noticeAppearance } from './bridge/monitorShortcutNotice';
 import type { ShortcutActionFeedback } from './bridge/shortcutActionFeedback';
 import { createHudLayoutLane } from './bridge/monitorHudLayoutLane';
@@ -12,10 +12,13 @@ const args=new URLSearchParams(location.search),hudId=Number(args.get('hudId')),
 const trusted=isNativeRuntime&&Number.isSafeInteger(hudId)&&hudId>0&&/^[a-zA-Z0-9-]{16,80}$/.test(nonce);
 const root=document.getElementById('notice')!,identity={hudId,nonce};
 let disposed=false,seq=0,viewport:HudViewport|undefined,occupied:NoticeRect[]=[],raf=0;
-let appearance=noticeAppearance(null);
+let appearance=noticeAppearance(null), sliderUpdatedInPlace=false;
 const state=createMonitorNoticeState({now:Date.now,setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:id=>clearTimeout(id as ReturnType<typeof setTimeout>),changed:value=>{
- const card=value&&createMonitorNoticeCard(value,appearance.opacity);
- if(card)root.replaceChildren(card);else{root.replaceChildren();root.style.visibility='hidden';}
+ const existing=root.firstElementChild as HTMLElement|null;
+ sliderUpdatedInPlace=!!(value&&existing&&updateMonitorNoticeSlider(existing,value));
+ if(sliderUpdatedInPlace)return;
+ if(value)root.replaceChildren(createMonitorNoticeCard(value,appearance.opacity));
+ else{root.replaceChildren();root.style.visibility='hidden';}
 }});
 const close=()=>{if(trusted)void invoke('desktopHud.close',identity,{timeoutMs:2000}).catch(()=>{});};
 const lane=createHudLayoutLane({sequence:()=>seq,send:layout=>invoke<boolean>('desktopHud.layout',{...identity,...layout},{timeoutMs:2000}),failure:()=>{state.clear();close();}});
@@ -23,13 +26,21 @@ function schedule(){if(disposed||raf)return;raf=requestAnimationFrame(()=>{raf=0
 function acceptViewport(raw:unknown){if(!validHudViewport(raw))return;viewport=raw;lane.invalidate();schedule();}
 const offViewport=on<HudViewport&{id:number}>('desktopHud.viewport',value=>{if(value.id===hudId)acceptViewport(value);});
 const offHide=on('monitorNotice.hide',()=>state.clear());
-interface NoticeFrame {type:string;protocol:number;hudId:number;nonce:string;seq:number;expiresAt:number;feedback:ShortcutActionFeedback;appearance:unknown;occupied?:NoticeRect[];}
+interface NoticeFrame {type:string;protocol:number;hudId:number;nonce:string;seq:number;expiresAt:number;feedback:ShortcutActionFeedback;appearance:unknown;occupied?:NoticeRect[];reuseLayout?:boolean;}
 const offFrame=on<NoticeFrame>('monitorNotice.frame',raw=>{
  if(!trusted||disposed||raw?.type!=='monitor-notice'||raw.protocol!==1||raw.hudId!==hudId||raw.nonce!==nonce||!Number.isSafeInteger(raw.seq)||raw.seq<=seq||raw.expiresAt!==raw.feedback?.expiresAtUnixMs)return;
  appearance=noticeAppearance(raw.appearance);document.documentElement.dataset.theme=appearance.theme;
  (root.firstElementChild as HTMLElement|null)?.style.setProperty('--notice-opacity',String(appearance.opacity));
  occupied=Array.isArray(raw.occupied)?raw.occupied.slice(0,8).filter((r:NoticeRect)=>r&&[r.x,r.y,r.width,r.height].every(Number.isFinite)&&r.width>0&&r.height>0):[];
- if(state.accept(raw.feedback)||state.inspect().current?.id===raw.feedback?.id){seq=raw.seq;lane.invalidate();schedule();}
+ sliderUpdatedInPlace=false;
+ if(state.accept(raw.feedback)||state.inspect().current?.id===raw.feedback?.id){
+  seq=raw.seq;
+  // ResizeObserver and desktopHud.viewport still handle real geometry changes.
+  if(!sliderUpdatedInPlace||raw.reuseLayout!==true){
+   lane.invalidate();
+   schedule();
+  }
+ }
 });
 const observer=new ResizeObserver(schedule);observer.observe(root);
 const visibility=()=>{state.check();schedule();};document.addEventListener('visibilitychange',visibility);

@@ -64,6 +64,7 @@ function Get-CustomSteamLibrarySourceIndex {
       'native/worker_thread_name.h','native/steam_listener_executor.h','native/steam_source_owner.h','native/steam_startup_capture_diagnostic.h',
       'native/steam_process_discovery.h','native/process_inventory.h','native/opti_catalog_startup.h','native/webview_process_efficiency.h','native/shared_game_media.h','native/shared_game_media_capacity.h','native/shared_game_media_power.h','native/power_source_state.h','native/power_source_channel.h',
       'native/shared_game_media_download_queue.h','native/shared_game_media_download_worker.h','native/shared_game_media_download_resources.h',
+      'native/shared_game_media_video_hosts.h',
       'native/shared_game_media_frame_probe.h','native/shared_game_media_hardware_video.h','native/shared_game_media_playback30_job.h','native/shared_game_media_playback30_deadline.h',
       'native/sleep_power_native_task.h','native/sleep_power_remote_client.h','native/sleep_power_remote_contract.h',
       'native/sleep_power_remote_provider.h','native/sleep_power_remote_transport.h','native/sleep_power_state.h',

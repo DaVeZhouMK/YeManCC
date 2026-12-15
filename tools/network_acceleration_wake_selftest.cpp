@@ -284,6 +284,16 @@ int main(int argc, char** argv) {
 #endif
         reset(); fixtureReadable=false; expect("power-deferred-before-launch",0);
         fixtureReadable=true; expect("launch-request-accepted",1);
+#if !defined(YMCC_NETWORK_ACCEL_WAKE_OLD) && !defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
+        reset(); advanceOnRun=true;
+        const auto overtaken=wake(10,0);
+        check(overtaken["reason"]=="power-changed-after-launch" && overtaken["ok"]==false &&
+            overtaken["submitted"]==true && overtaken["suspendSerial"]==0 && calls==1,
+            "a Run accepted during revocation must return a terminal stale receipt");
+        advanceOnRun=false;
+        expect("stale-or-suspended",1);
+        expect("launch-request-accepted",2,10,1);
+#endif
         reset(); advanceOnRun=true; runResult=false; expect("launch-request-failed",1);
         advanceOnRun=false; runResult=true; expect("stale-or-suspended",1);
         expect("launch-request-accepted",2,10,1);

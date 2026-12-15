@@ -27,6 +27,7 @@
     "src/bridge/monitorHudModel.ts",
     "src/bridge/monitorHudProtocol.ts",
     "src/bridge/monitorHudSampleSource.ts",
+    "src/bridge/monitorHudVisibility.ts",
     "src/bridge/monitorHudWire.ts",
     "src/bridge/monitorNativeDemand.ts",
     "src/bridge/monitorOutput.ts",
@@ -35,6 +36,7 @@
     "src/bridge/mouseModePresentation.ts",
     "src/bridge/mouseModeState.ts",
     "src/bridge/powerLifecycleState.ts",
+    "src/bridge/rtssOsdIntent.ts",
     "src/bridge/screenTouchpadDefaults.ts",
     "src/bridge/settingsBaseline.ts",
     "src/bridge/settingsSnapshot.ts",
@@ -45,12 +47,12 @@
   ],
   "syntheticPorts": {
     "src/bridge/monitorData.ts": "105b670fe6a5e627d02885719039593c01b6cf4577334382668af04f53e7190e",
-    "src/bridge/ipc.ts": "55886060d790e5ba57dfce64833bf727ec3b553dc818113cb66701781ac27d6b",
+    "src/bridge/ipc.ts": "38f3d1377477567b73571b77d50be1f90d3c4d648e1e6fdf004893098f8ae6c8",
     "src/bridge/monitorNoticeHost.ts": "10c25689de4b5c80b97364eee4028001f7b4a54d8801ea18b80c26fbac16a3c4",
     "src/bridge/monitorGameLogo.ts": "7d47242a120f6b61b9a6e8598b0cd41af7b8e75027261ad691fa0d9fcc90bac9",
-    "src/bridge/settingsRepository.ts": "829403278dcaacff9428aa6d6087851c2c70fdc86afc19a8f0ce92114d2aad1a",
+    "src/bridge/settingsRepository.ts": "d1d1bb02e2aff486814634df4fefa6be780addd06168bc8e377eb5bcb236c877",
     "src/bridge/deckyMirrorExtensions.ts": "bd83ede6aac005febaab5856bf0d79efb10c309bb56c5dd88f106bc647c01564",
-    "src/bridge/yeman.ts": "564f8b18b26aa62b77584538a95bb1b62d799bf3b87c8664778f96b607a17cb3"
+    "src/bridge/yeman.ts": "1d6fb6d4e4bb704c3f15a655a18b0bd43947ee92d8ba79aab19ea457557f0d57"
   },
   "suites": [
     {
@@ -88,8 +90,9 @@
         "Unconfirmed master OFF cannot auto-enable the previous custom output after its eventual native close",
         "A pre-existing availability wait cannot reapply RTSS after an explicit RTSS switch already completed",
         "Appearance edits during a pending native availability query still restore the current custom output once",
-        "OFF after failed backend start closes the actual owned desktop and releases data despite unconfirmed RTSS",
-        "Registered native OFF closes before held capability IO and waits to report overall completion"
+        "OFF after failed backend start releases the owned desktop with verified offline RTSS save",
+        "OFF after failed backend start releases the owned desktop with unconfirmed RTSS save",
+        "RTSS OFF closes the registered HUD before awaiting RTSS acknowledgement"
       ]
     },
     {

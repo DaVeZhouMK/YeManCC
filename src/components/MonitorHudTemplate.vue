@@ -7,7 +7,7 @@ import { createHudFpsVisibilityGate } from '@/bridge/monitorHudFpsVisibility';
 import { packedBarWidth } from '@/bridge/monitorBarPacking';
 import { coreTileLayout, coreTileUsage } from '@/bridge/monitorCoreTiles';
 import { HUD_METRICS, HUD_PERCENT_GRAPHS, hudBaseLayout, isVerticalHudLayout, hudFontFamily, hudPercentValue, hudTemperatureWarning, hudMetricDigitSlots, hudTextScale, HUD_VALUE_SCALE_MAX, hudValue, hudMetricAvailable, hudVisibleFields, sameHudFields, sameHudRenderData, percentBar, type HudMetricId, type HudAppearance, type HudMetricToggles, type HudData } from '@/bridge/monitorHudModel';
-import { createFrameTimeCurveCache } from '@/bridge/monitorFrameTime';
+import { createFrameTimeCurveCache, isLosslessFpsSource } from '@/bridge/monitorFrameTime';
 import { HUD_TIFA_UNDERLAY } from '@/bridge/monitorHudUnderlayDemo';
 import { HUD_AC8_UNDERLAY } from '@/bridge/monitorHudUnderlayAc8';
 const props = defineProps<{ appearance: HudAppearance; fields: HudMetricToggles; data: HudData; fitSingleRow?: boolean }>();
@@ -27,7 +27,7 @@ const visibleFields = computed<HudMetricToggles>((previous) => {
   return previous && sameHudFields(previous, next) ? previous : next;
 });
 const fpsValid = computed(() => fpsReady.value && hudMetricAvailable(props.data, 'fps'));
-const fpsLabel = computed(() => fpsValid.value && props.data.fpsSource === 'hwinfo-lossless-presented' ? 'LS FPS' : 'FPS帧数');
+const fpsLabel = computed(() => fpsValid.value && isLosslessFpsSource(props.data.fpsSource) ? 'LS FPS' : 'FPS帧数');
 // Keep proof admission above live; only the render-read immutable view may stay stable.
 // Full signatures keep direct reactive previews and all appearance switches live.
 const renderAppearance = computed(() => JSON.stringify(props.appearance));

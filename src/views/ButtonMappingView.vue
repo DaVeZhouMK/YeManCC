@@ -10,7 +10,7 @@ import ControllerChannelStatus from '@/components/ControllerChannelStatus.vue';
 import Toggle from '@/components/Toggle.vue';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
 import GameProfileRemoveDialog from '@/components/GameProfileRemoveDialog.vue';
-import {loadGameCustomConfig,removeGameCustomProfile,restorePerformanceScheduleIfConfigured,type GameCustomProfileTarget} from '@/bridge/performanceSchedule';
+import {allowsGameCustomAutoMemory,loadGameCustomConfig,removeGameCustomProfile,restorePerformanceScheduleIfConfigured,type GameCustomProfileTarget} from '@/bridge/performanceSchedule';
 import {tryAcquireQuickAction} from '@/bridge/quickActionLock';
 import {focusGamepadElement} from '@/gamepad/focus';
 import IntegratedPage from '@/components/IntegratedPage.vue';
@@ -27,7 +27,7 @@ import ControllerCalibrationCard from '@/components/ControllerCalibrationCard.vu
 import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.vue';
 import { compareAndSwapInputSettings, onInputSettingsChanged, VirtualStartProtectionActive, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { invoke, isNativeRuntime, on, setGyroTelemetryInterest } from '@/bridge/ipc';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { onInputShortcutRuntime, type InputShortcutRuntimeSnapshot } from '@/bridge/inputShortcutRuntimeState';
 import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { gamepadEnvironmentNotice, LEGACY_HIDHIDE_TARGET_MESSAGE } from '@/bridge/gamepadEnvironmentNotice';
@@ -39,7 +39,7 @@ import { VirtualStartProtectionView, VIRTUAL_START_MAX_WAIT_MS } from '@/bridge/
 import { reportFrontendTrace } from '@/robust/frontendDiagnostics';
 import { readGameInputEditor, saveGameInputEditor, onGameInputEditorChanged, type GameInputEditor } from '@/bridge/gameInputEditor';
 import { closeJoyxoffIfRunning } from '@/bridge/gameproc';
-import { acceptVirtualOutputRuntime, externalControllerPriorityPresentation, virtualOutputPresentation, type ExternalPriorityRuntimeState, type VirtualOutputRuntimeState, type VirtualStartProtectionState } from '@/bridge/virtualOutputStatus';
+import { acceptVirtualOutputRuntime, externalControllerPriorityPresentation, virtualOutputPresentation, type ExternalPriorityRuntimeState, type VirtualOutputPresentation, type VirtualOutputRuntimeState, type VirtualStartProtectionState } from '@/bridge/virtualOutputStatus';
 
 // Only the current three virtual outputs are selectable or admitted.
 const basePersonaOptions = CONTROLLER_PERSONA_OPTIONS;
@@ -88,6 +88,9 @@ let channelPowerReady = false;
 let channelRead: { controller: AbortController; rechecked: boolean } | null = null;
 let channelReadFailed = false, channelRepairSpent = false;
 const oemUsage = ref<OemInputUsage | null>(null);
+const capturableOemKeys = computed(() => new Set(
+  oemUsage.value?.keys.filter(key => key.captureImplemented !== false).map(key => key.keyId),
+));
 const observedOemKeys = ref<string[]>([]);
 function retireChannelRead(): void {
   const old = channelRead;
@@ -118,9 +121,18 @@ async function readPhysicalChannelCapabilities(): Promise<void> {
     const raw = await invoke<unknown>('oem.keys.status', args, options);
     if (!current()) return;
     if (raw && typeof raw === 'object' && (raw as { ok?: unknown }).ok === false) throw Error('OEM channel status not admitted');
-    const usage = normalizeOemInputUsage(raw);
-    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', args, options));
+    if (permit && !await confirmSharedPowerPublication({ wire: permit.wire, current }, options.signal)) return;
     if (!current()) return;
+    const usage = normalizeOemInputUsage(raw);
+    let state: ReturnType<typeof normalizeOemKeysSnapshot>;
+    if (usage) state = usage;
+    else {
+      const catalog = await invoke<unknown>('oem.keys.get', args, options);
+      if (!current()) return;
+      if (permit && !await confirmSharedPowerPublication({ wire: permit.wire, current }, options.signal)) return;
+      if (!current()) return;
+      state = normalizeOemKeysSnapshot(catalog);
+    }
     oemUsage.value = usage;
     if (!state.supported) { physicalBackButtons.value = null; physicalBackButtonsCaptured.value = null; return; }
     const keys = state.keys.filter(key => key.backIndex !== null);
@@ -270,7 +282,7 @@ const editingGame = computed(() => inputEditor.value?.gameName || '');
 const gameLocked = computed(() => !inputEditor.value);
 
 const controllerRoot = ref<HTMLElement | null>(null);
-const profileRemoval = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
+const profileRemoval = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;exclude:boolean;power:ReturnType<typeof captureSharedPowerPublicationPermit>}|null>(null);
 const profileRemovalBusy = ref(false), profileRemovalError = ref(''), profileRemovalNote = ref('');
 let controllerActive = true, profileRemovalEpoch = 0;
 function restoreControllerFocus(selector = '[data-controller-profile-exit]'): void {
@@ -283,20 +295,23 @@ function restoreControllerFocus(selector = '[data-controller-profile-exit]'): vo
 }
 async function requestProfileRemoval(): Promise<void> {
   const editor = inputEditor.value;
-  if (!controllerActive || !editor?.profile || targetBusy.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
+  if (!controllerActive || !editor?.profile || targetBusy.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value || profileRemoval.value) return;
   const power = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
   if (isNativeRuntime && !power) return;
   const target = {...editor.target}, gameName = editingGame.value, requestEpoch = ++profileRemovalEpoch;
+  const ownsRead = () => controllerActive && requestEpoch === profileRemovalEpoch && power?.current() !== false;
   profileRemovalBusy.value = true; profileRemovalNote.value = '';
   try {
-    const config = await loadGameCustomConfig('read-only'), current = inputEditor.value, entry = config.entries[target.exe];
-    if (!controllerActive || requestEpoch !== profileRemovalEpoch || power?.current() === false) return;
+    const config = await loadGameCustomConfig('read-only', {displayCurrent: ownsRead});
+    if (!ownsRead() || (power && !await confirmSharedPowerPublication({wire: power.wire, current: ownsRead}))) return;
+    if (!ownsRead()) return;
+    const current = inputEditor.value, entry = config.entries[target.exe];
     if (!current?.profile || current.ownerEpoch !== editor.ownerEpoch || current.target.exe !== target.exe || current.target.pid !== target.pid || current.target.processCreated !== target.processCreated || current.target.generation !== target.generation || !entry)
       throw new Error('当前游戏已变化，请重新确认退出专属');
     profileRemovalError.value = '';
-    profileRemoval.value = {target,gameName,power,revision:JSON.stringify([entry,config.rtss[target.exe]])};
+    profileRemoval.value = {target,gameName,power,exclude:allowsGameCustomAutoMemory(config,target.exe),revision:JSON.stringify([entry,config.rtss[target.exe]])};
   } catch (error) {
-    if (controllerActive && requestEpoch === profileRemovalEpoch) profileRemovalNote.value = `退出专属失败：${(error as Error).message}`;
+    if (ownsRead()) profileRemovalNote.value = `退出专属失败：${(error as Error).message}`;
   } finally { profileRemovalBusy.value = false; }
 }
 function cancelProfileRemoval(): void {
@@ -305,23 +320,38 @@ function cancelProfileRemoval(): void {
 }
 async function confirmProfileRemoval(): Promise<void> {
   const request = profileRemoval.value;
-  if (!request || profileRemovalBusy.value || frontendIsolationBusy.value) return;
+  if (!request || !controllerActive || profileRemovalBusy.value || frontendIsolationBusy.value) return;
   if (isNativeRuntime && !request.power?.current()) { cancelProfileRemoval(); return; }
   const release = tryAcquireQuickAction('controller-profile-remove');
   if (!release) { profileRemovalError.value = '已有其它快捷操作正在执行，请稍候'; return; }
-  profileRemovalBusy.value = true; profileRemovalError.value = ''; let deleted = false;
+  const requestEpoch = profileRemovalEpoch;
+  const ownsPresentation = () => controllerActive && requestEpoch === profileRemovalEpoch;
+  profileRemovalBusy.value = true;
+  profileRemovalError.value = '';
+  let deleted = false, refreshAfterDelete = false;
   try {
-    await removeGameCustomProfile(request.target, request.revision, request.power);
-    deleted = true; profileRemoval.value = null;
-    if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
+    await removeGameCustomProfile(request.target, request.revision, request.power, request.exclude);
+    deleted = true;
+    if (profileRemoval.value === request) profileRemoval.value = null;
+    // The delete may have committed before a suspend edge that has not reached this page yet.
+    if (request.power && !await confirmSharedPowerPublication(request.power))
+      throw new Error('电源状态已变化，等待唤醒调度');
+    refreshAfterDelete = true;
     await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest: request.power?.current});
     if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
   } catch (error) {
-    if (deleted) profileRemovalNote.value = `专属已删除，恢复公用调度未完成：${(error as Error).message}`;
-    else profileRemovalError.value = (error as Error).message;
+    if (ownsPresentation()) {
+      if (deleted) profileRemovalNote.value = `专属已删除，恢复公用调度未完成：${(error as Error).message}`;
+      else if (profileRemoval.value === request) profileRemovalError.value = (error as Error).message;
+    }
   } finally {
-    profileRemovalBusy.value = false; release();
-    if (deleted && controllerActive) { await loadTarget().catch(() => undefined); restoreControllerFocus('.persona-btn.active:not(:disabled)'); }
+    profileRemovalBusy.value = false;
+    release();
+    const canRefresh = () => ownsPresentation() && request.power?.current() !== false;
+    if (refreshAfterDelete && canRefresh()) {
+      await loadTarget().catch(() => undefined);
+      if (canRefresh()) restoreControllerFocus('.persona-btn.active:not(:disabled)');
+    }
   }
 }
 
@@ -373,10 +403,13 @@ const PERSONA_CAPABILITIES: Record<string, { gyro: boolean; backButtons: number 
   'dualsense-edge': { gyro: true, backButtons: 2 },
   elite: { gyro: false, backButtons: 0 },
 };
-const virtualOutputStatus = computed(() => {
+const virtualOutputStatus = computed<VirtualOutputPresentation>((previous) => {
   const blocked = controllerTargetSelectionError(displayPersona.value, displayTargetEnabled.value);
-  return blocked ? { text: '虚拟手柄-本机不可用', detail: blocked, tone: 'warning' as const }
+  const next = blocked ? { text: '虚拟手柄-本机不可用', detail: blocked, tone: 'warning' as const }
     : virtualOutputPresentation(virtualOutputRuntime.value, displayTargetEnabled.value, displayPersona.value, targetBusy.value, externalPriorityRuntime.value);
+  // Axis-only frames carry new runtime objects, but need not rerender the channel card.
+  return previous && previous.text === next.text && previous.detail === next.detail && previous.tone === next.tone
+    ? previous : next;
 });
 const externalPriorityStatus = computed(() => {
   if (externalPriorityError.value) return { text: externalPriorityError.value, detail: '设置未保存，请重试。', tone: 'warning' };
@@ -410,12 +443,13 @@ function applyInputSnapshot(input: InputSettingsSnapshot): void {
 }
 async function loadTarget(): Promise<void> {
   const permit = captureSharedPowerPublicationPermit();
-  const current = () => controllerActive && (permit?.current() ?? !isNativeRuntime);
-  if (!current()) return;
+  if (!controllerActive || (isNativeRuntime && !permit)) return;
   const generation = ++loadGeneration;
+  const current = () => controllerActive && generation === loadGeneration && (permit?.current() ?? !isNativeRuntime);
   const editor = await readGameInputEditor();
-  if (generation !== loadGeneration || !current()) return;
-  publishInputEditor(editor);
+  if (!current()) return;
+  if (permit && !await confirmSharedPowerPublication({ wire: permit.wire, current })) return;
+  if (current()) publishInputEditor(editor);
 }
 function publishInputEditor(editor: GameInputEditor): void {
   if (snapshot.value && editor.input.revision < snapshot.value.revision) return;
@@ -442,6 +476,13 @@ async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'exte
     return powerKey ? sharedPowerOperationKey(live) === powerKey && isUiPowerReady(live) : live === power && (!live || isUiPowerReady(live));
   };
   const readbackCurrent = () => powerCurrent() && controllerActive && presentation === personaPresentation;
+  const confirmReadbackPower = async () => {
+    if (!readbackCurrent()) return false;
+    if (powerPublication && !await confirmSharedPowerPublication({
+      wire: powerPublication.wire, current: readbackCurrent,
+    }).catch(() => false)) return false;
+    return readbackCurrent();
+  };
   const current = () => readbackCurrent() && !presentationRetired && isUiVisible() && controllerPage.value === 'controller' &&
     !editorOpen.value && !profileRemoval.value && !!row && isControlAvailable(row) && gamepadTargetInCurrentLayer(row);
   if (!current()) return;
@@ -459,9 +500,9 @@ async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'exte
         latest => current() && (!isolation || !startProtectionLocked.value) && (!latest || read(latest.input) === baseline),
         { powerPublication: powerPublication ?? undefined });
       // A successful commit may outlive this interaction. A new scope reads its own state.
-      if (!readbackCurrent()) return;
+      if (!await confirmReadbackPower() || !readbackCurrent()) return;
       const committed = await readGameInputEditor();
-      if (!readbackCurrent()) return;
+      if (!await confirmReadbackPower() || !readbackCurrent()) return;
       publishInputEditor(committed);
       if (!current()) return;
       const actual = read(snapshot.value);
@@ -498,6 +539,7 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
   const editorAtRequest = inputEditor.value;
   const epoch = ++targetSaveEpoch;
   const current = () => powerCurrent() && targetRequestCurrent(epoch);
+  const confirmPower = () => permit ? confirmSharedPowerPublication({ wire: permit.wire, current }) : Promise.resolve(current());
   targetProtectionNotice.value = '';
   targetBusy.value = true;
   targetOperationEpoch = epoch;
@@ -530,7 +572,7 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     const result = await saveGameInputEditor(editor, patch, () => current() &&
       !startProtectionLocked.value &&
       !controllerTargetSelectionError(nextPersona, nextEnabled), permit ?? undefined);
-    if (!current()) return;
+    if (!await confirmPower() || !current()) return;
     if (result.ok === false) {
       if (result.reason === 'virtual-start-protection-active') {
         acceptStartProtection(result.startProtection);
@@ -541,7 +583,7 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     }
     applyInputSnapshot(result.value);
     const committedEditor = await readGameInputEditor();
-    if (!current()) return;
+    if (!await confirmPower() || !current()) return;
     publishInputEditor(committedEditor);
     const matchesSelection = (input: InputSettingsSnapshot) => input.outputTarget?.persona === nextPersona &&
       (input.outputTarget?.buttonMappingEnabled === true) === nextEnabled;
@@ -551,7 +593,7 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     }
     // A manual selection wins over a runtime-only shortcut, even if reselecting the saved persona.
     const cleared = await invoke<{ ok?: boolean; reason?: string; startProtection?: VirtualStartProtectionState }>('input.shortcutRuntime.clear', { observeProtection: true, ...permit?.wire });
-    if (!current()) return;
+    if (!await confirmPower() || !current()) return;
     // Both successful and refused ACKs carry the producer's original deadline.
     // This observes admission only; it cannot declare target creation complete.
     if (cleared?.startProtection) acceptStartProtection(cleared.startProtection);
@@ -599,6 +641,7 @@ onMounted(() => {
     const previous = channelPower;
     const wasReady = channelPowerReady;
     channelPower = state;
+    if (profileRemoval.value?.power?.current() === false) profileRemoval.value = null;
     channelPowerReady = isUiPowerReady(state) && state.scopeReadbackPending !== true;
     const nextRuntimeScope = channelPowerReady ? sharedPowerOperationKey(state) : undefined;
     if (nextRuntimeScope) lastReadyControllerScope = sharedPowerWriteScope(state);
@@ -663,7 +706,7 @@ onMounted(() => {
   stopOemObserved = on<unknown>('oem.keys.observed', receipt => {
     if (!controllerActive || !channelPowerReady || !channelStatusMounted) return;
     const power = getSharedPowerLifecycle();
-    if (!isUiPowerReady(power) || !oemObservationCurrent(receipt, sharedPowerWriteScope(power))) return;
+    if (!oemObservationCurrent(receipt, power)) return;
     const keys = oneXOemObservationKeys(receipt, oemUsage.value);
     if (keys.some(key => !observedOemKeys.value.includes(key)))
       observedOemKeys.value = [...new Set([...observedOemKeys.value, ...keys])];
@@ -676,13 +719,16 @@ onMounted(() => {
   // Native publishes the read-only backend state with gamepad.state; the card
   // only re-renders, it never disables anything. 用户裁决（2026-09-14）：
   // DS4 冲突告警已整体移除，不再消费 virtualInputConflicts。
-  stopBackendState = on<HidHideSetupSnapshot & { backendFaultHold?: boolean; recoveryFallback?: number; virtualOutput?: VirtualOutputRuntimeState; externalPriority?: ExternalPriorityRuntimeState; inputReceiptPowerScope?: unknown; oemPressedKeys?: string[] }>('gamepad.state', (state) => {
-    if (controllerActive && channelStatusMounted && channelPowerReady && Array.isArray(state.oemPressedKeys) && oemUsage.value) {
+  stopBackendState = on<HidHideSetupSnapshot & { backendFaultHold?: boolean; recoveryFallback?: number; virtualOutput?: VirtualOutputRuntimeState; externalPriority?: ExternalPriorityRuntimeState; inputReceiptPowerScope?: unknown; inputReceiptPowerPublicationRevision?: unknown; oemPressedKeys?: string[] }>('gamepad.state', (state) => {
+    if (controllerActive && channelStatusMounted && channelPowerReady && Array.isArray(state.oemPressedKeys) && state.oemPressedKeys.length && oemUsage.value) {
       const power = getSharedPowerLifecycle();
       const live = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
       const scope = state.inputReceiptPowerScope;
-      if (Array.isArray(scope) && scope.length === 3 && live?.every((n, i) => n === scope[i])) {
-        const known = new Set(oemUsage.value.keys.filter(key => key.captureImplemented !== false).map(key => key.keyId));
+      const publication = state.inputReceiptPowerPublicationRevision;
+      if (!power?.publicationAdmissionReused && Array.isArray(scope) && scope.length === 3 &&
+          live?.every((n, i) => n === scope[i]) &&
+          (publication === undefined || (Number.isSafeInteger(publication) && publication === power?.publicationRevision))) {
+        const known = capturableOemKeys.value;
         const pressed = state.oemPressedKeys.filter(key => typeof key === 'string' && known.has(key));
         if (pressed.some(key => !observedOemKeys.value.includes(key))) observedOemKeys.value = [...new Set([...observedOemKeys.value, ...pressed])];
       }
@@ -819,7 +865,7 @@ function closeShortcutEditor(restoreFocus: boolean): void {
     <ControllerFeedbackCapabilitiesCard v-if="controllerPage==='feedback'" />
     </div>
     <ControllerShortcutEditorView v-if="editorOpen" :persona="displayPersona" :feedback-origin="shortcutEditorOrigin" @close="closeShortcutEditor" />
-    <GameProfileRemoveDialog v-if="profileRemoval" :game-name="profileRemoval.gameName" :busy="profileRemovalBusy" :error="profileRemovalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
+    <GameProfileRemoveDialog v-if="profileRemoval" :game-name="profileRemoval.gameName" :auto-memory="profileRemoval.exclude" :busy="profileRemovalBusy" :error="profileRemovalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
   </div>
 
   </IntegratedPage>

@@ -45,9 +45,9 @@ $frontDoor = Join-Path $simRoot 'ymcc_sim.ps1'
 
 $D = Get-SimDefaults
 if (-not $EvidenceDir) { $EvidenceDir = $D.evidenceDir }
+$EvidenceDir = Resolve-SimEvidenceDirectory $EvidenceDir
 if (-not (Test-Path -LiteralPath $EvidenceDir)) { New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null }
-$segDir = Join-Path $EvidenceDir 'full-segments'
-New-Item -ItemType Directory -Force -Path $segDir | Out-Null
+$segDir = Resolve-SimEvidenceDirectory (Join-Path $EvidenceDir 'full-segments')
 
 $script:Run = New-SimRun -Domain 'full' -Mode $Mode -ModeKind 'offline-injection' -ToolPath $PSCommandPath
 
@@ -63,7 +63,7 @@ $segments = @(
 # Share these exact paths between the plan and execution branches. Child roots
 # stay fresh until their original domain creates them.
 foreach ($segment in $segments) {
-  $childEvidence = Join-Path $segDir $segment.name
+  $childEvidence = Resolve-SimEvidenceDirectory (Join-Path $segDir $segment.name)
   $segment['evidenceDir'] = $childEvidence
   if ($segment.args[0] -eq '-File') { $segment.args += @('-OutDir', $childEvidence) }
   else { $segment.args += @('-EvidenceDir', $childEvidence) }
@@ -102,6 +102,18 @@ try {
       $script:Run.extra['verdict'] = 'NEEDS_ELEVATION'
       $exitCode = 6
     } else {
+      if (-not $DryRun) {
+        foreach ($s in $readyList) {
+          if ($s.skip -or -not $s.ready) { continue }
+          $stdoutLog = Join-Path $segDir ($s.name + '-stdout.log')
+          foreach ($path in @($s.evidenceDir, $stdoutLog)) {
+            if (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue) {
+              throw "FULL_SEGMENT_OUTPUT_ALREADY_EXISTS: $path; select a fresh -EvidenceDir"
+            }
+          }
+        }
+        $null = [IO.Directory]::CreateDirectory($segDir)
+      }
       foreach ($s in $readyList) {
         if ($s.skip) {
           Add-SimStatus -Run $script:Run -Scope $s.name -Status 'NOT_RUN' -Detail 'segment skipped by switch (-SkipForms/-SkipToolGate)' -Required $false
@@ -122,10 +134,15 @@ try {
         else { $childArgs = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $frontDoor) + $s.args }
         Write-Host ("--- [{0}] {1}" -f $s.name, $s.note) -ForegroundColor White
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $out = & powershell @childArgs 2>&1 | Out-String
-        $code = $LASTEXITCODE
         $stdoutLog = Join-Path $segDir ($s.name + '-stdout.log')
-        [IO.File]::WriteAllText($stdoutLog, $out, [Text.UTF8Encoding]::new($false))
+        $stream = [IO.File]::Open($stdoutLog, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+          $child = Invoke-SimPowerShellFixtureCommand 'powershell' $childArgs
+          $out = $child.Output
+          $code = $child.ExitCode
+          $bytes = [Text.UTF8Encoding]::new($false).GetBytes($out)
+          $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
         $sw.Stop()
         $tail = (@($out -split "`r?`n") | Where-Object { "$_".Trim() -ne '' } | Select-Object -Last 2) -join ' | '
         $s['exitCode'] = [int]$code

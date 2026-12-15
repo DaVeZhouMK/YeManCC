@@ -37,12 +37,13 @@ const fpsHardware=evaluate('src/bridge/monitorFpsHardware.ts',{'./monitorFrameTi
 const snapshotSignals=fs.existsSync('src/bridge/monitorSnapshotSignals.ts')
  ? evaluate('src/bridge/monitorSnapshotSignals.ts',{'./monitorFrameTime':frameTime,'./monitorCoreTiles':evaluate('src/bridge/monitorCoreTiles.ts')}) : null;
 const capability={ready:true,selected:true,minPL1:2,maxPL1:150};
+let deferredCapability=null,deferredPowerParams=null,daemonStarts=0;
 const yeman={PW:{YEMAN:'fixture'},readTdp:async()=>{if(savedTdp==='throw')throw Error('settings unavailable');return savedTdp},detectPowerMode:async()=>side,detectPowerModeReliable:async()=>{sideProbes++;return side},
  getActiveScheme:async()=> 'fixture',setActiveSchemeForPowerScope:async(_scheme,_scope,publication)=>{activationPublications.push(publication)},detectVendor:async()=>{if(deferVendorOnce){deferVendorOnce=false;return new Promise(resolve=>{releaseVendor=resolve})}return 'amd'},getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>150,
- getTdpExecutionCapability:async()=>capability,resolveTdpTarget:w=>({intentW:w,effectiveW:Math.max(2,Math.min(150,w))}),clampTdp:w=>w,
- readPowerParams:async()=>({}),readRtssLimit:async current=>rtssRead ? rtssRead(current) : 60,setRtssLimit:async(target,current,_retired,scope,_reuse,publication)=>{
+ getTdpExecutionCapability:async()=>deferredCapability ? deferredCapability() : capability,resolveTdpTarget:w=>({intentW:w,effectiveW:Math.max(2,Math.min(150,w))}),clampTdp:w=>w,
+ readPowerParams:async()=>deferredPowerParams ? deferredPowerParams() : ({}),readRtssLimit:async current=>rtssRead ? rtssRead(current) : 60,setRtssLimit:async(target,current,_retired,scope,_reuse,publication)=>{
   assert.equal(current(),true);rtssWrites.push({target,scope:[...(scope??[])],publication});await rtssHeldWrite?.();return current();
- },ensureTdpDaemon:async()=>{},
+ },ensureTdpDaemon:async()=>{daemonStarts++},
  applyFloatPowerParams:async(value,admission)=>{parameterWrites.push(structuredClone(value));if(holdCpu)await holdCpu(admission);return !cpuFailure},
  setTdp:async(s,w,opts)=>{if(holdTdpDispatch)await new Promise(resolve=>{releaseTdpDispatch=resolve});if(opts.isCurrent&&!opts.isCurrent())return false;tdpWrites.push({side:s,requested:w,at:now});if(holdTdp)await new Promise((resolve,reject)=>{releaseTdp=resolve;rejectTdp=reject});if(tdpFailure==='throw'||tdpFailure==='rollback-throw'&&tdpWrites.length>1)throw Error('transport rejected');if(tdpFailure===true||tdpFailure==='rollback-false'&&tdpWrites.length>1)return false;if(tdpFailure==='no-receipt')return true;opts.onAccepted?.(Math.min(w,acceptedCeiling)-acceptedDelta);return true}};
 let settingsGeneration=1;
@@ -463,6 +464,38 @@ await check('Float RTSS: late startup write cannot reacquire monitor demand afte
   await runtime.disableFloat();assert.equal(monitorDemandOwners,0);
  } finally {rtssHeldWrite=null;release?.();await runtime.__test.settled();await runtime.disableFloat();}
 });
+await check('Float startup: shared Ready replacement retires unfinished peripheral and CPU snapshot work',async()=>{
+ await runtime.disableFloat();resetState();
+ const bank=controls.defaultContinuousBank('ac');bank.tdp=30;
+ const previousStarts=daemonStarts;
+ let releaseCapability,releaseParams;
+ deferredCapability=()=>new Promise(resolve=>{releaseCapability=resolve;});
+ deferredPowerParams=()=>new Promise(resolve=>{releaseParams=resolve;});
+ try {
+  await runtime.enableContinuousFloat(bank,'ac',65,async()=>true,async()=>{}, {requested:30,accepted:30});
+  for(let n=0;n<100&&!releaseCapability;n++) await Promise.resolve();
+  assert.equal(typeof releaseCapability,'function');
+  assert.equal(typeof releaseParams,'function');
+  const oldRevision=floatPower.publicationRevision;
+  floatPower={...floatPower,notificationPending:true,publicationRevision:oldRevision+1};
+  floatPower={...floatPower,notificationPending:false,publicationRevision:oldRevision+2};
+  releaseParams({acFreq:3200});releaseCapability(capability);
+  await runtime.__test.settled();
+  assert.equal(daemonStarts,previousStarts,'old startup dispatched daemon work under successor Ready');
+  assert.equal(runtime.getFloatSnapshot(),null,'old CPU snapshot was accepted under successor Ready');
+  assert.equal(monitorDemandOwners,1,'resident run retains brokered monitor demand across Ready replacement');
+  deferredPowerParams=null;deferredCapability=null;
+  await runtime.enableContinuousFloat(bank,'ac',65,async()=>true,async()=>{}, {requested:30,accepted:30});
+  await runtime.__test.settled();
+  assert.equal(daemonStarts,previousStarts+1);
+  assert.ok(runtime.getFloatSnapshot());
+  assert.equal(monitorDemandOwners,1);
+ } finally {
+  deferredPowerParams=null;deferredCapability=null;
+  releaseParams?.(null);releaseCapability?.(null);
+  await runtime.disableFloat();
+ }
+});
 await check('Float RTSS: a rejected in-flight write does not strand the latest queued target',async()=>{
  await start();rtssWrites=[];
  const publication=floatPower.publicationRevision;
@@ -542,6 +575,12 @@ await check('TDP recovery: enabled flag cannot claim an expired cached float own
  ownerValid=false;assert.equal(runtime.getFloatInfo().enabled,true);assert.equal(runtime.getFloatInfo().tdpOwnerCurrent,false);
  for(let n=0;n<60;n++){runtime.getFloatInfo();await step();}
  assert.equal(sideProbes,0);assert.equal(tdpWrites.length,0);assert.equal(parameterWrites.length,0);
+ ownerValid=true;fps=0;low=0;packagePower=44;
+ assert.equal(runtime.getFloatInfo().tdpOwnerCurrent,true);
+ for(let n=0;n<14;n++)await step();
+ assert.equal(tdpWrites.length,1,'valid owner resumes without restarting the float loop');
+ assert.equal(tdpWrites[0].requested,30);
+ assert.equal(parameterWrites.length,0);
 });
 await check('TDP recovery: first write failure with no FPS/GPU retries30 with original backoff then sustained44 only reasserts30',async()=>{
  await start(0,30,'medium',false);fps=0;low=0;gpu=null;packagePower=44;tdpFailure=true;
@@ -716,6 +755,86 @@ await check('无启动回执首次真实全额写入的OEM接受值仍可建立3
  await start(0,35,'aggressive',false,null);acceptedCeiling=20;await step();
  assert.equal(tdpWrites[0]?.requested,35);assert.equal(runtime.__test.bank().tdp,20);assert.equal(runtime.getFloatInfo().tdpMax,20);assert.equal(runtime.getFloatInfo().tdpTarget,10);
 });
+await check('浮动FPS换代重新累计稳定帧且保留同作用域连续性',async()=>{
+ const initialPower=floatPower;
+ try {
+  for(const sameScope of [false,true]){
+   await start(0);await step();assert.equal(runtime.__test.state().stable,1);
+   const previousFrame=now;
+   floatPower={...floatPower,publicationRevision:floatPower.publicationRevision+1};
+   if(!sameScope){
+    floatPower.observedNotificationSequence++;
+    frameAt=previousFrame;await step();assert.deepEqual(tdpWrites,[]);
+    frameAt=null;await step();assert.deepEqual(tdpWrites,[]);
+   }
+   await step();assert.deepEqual(tdpWrites.map(write=>write.requested),[30]);
+  }
+ }finally{floatPower=initialPower;}
+});
+await check('浮动FPS换代按新准入撤回已写试探，待确认时不写',async()=>{
+ const initialPower=floatPower;
+ try {
+  await start(0);await step();await step();
+  assert.equal(runtime.__test.state().trial?.axis,'both');
+  assert.deepEqual(tdpWrites.map(write=>write.requested),[30]);
+  const cpuWrites=parameterWrites.length;
+  floatPower={...floatPower,notificationPending:true,publicationRevision:floatPower.publicationRevision+1};
+  await step();assert.equal(tdpWrites.length,1);assert.equal(parameterWrites.length,cpuWrites);
+  floatPower={...floatPower,notificationPending:false,observedNotificationSequence:floatPower.observedNotificationSequence+1,publicationRevision:floatPower.publicationRevision+1};
+  await step();
+  assert.deepEqual(tdpWrites.map(write=>write.requested),[30,35]);
+  assert.equal(parameterWrites.length,cpuWrites+1);
+  assert.equal(runtime.__test.state().trial,null);
+  assert.equal(runtime.__test.state().stable,0);
+ }finally{floatPower=initialPower;}
+});
+await check('浮动FPS换代撤回部分失败后按原退避补完',async()=>{
+ const initialPower=floatPower;
+ try {
+  await start(0);await step();await step();
+  assert.equal(runtime.__test.state().trial?.axis,'both');
+  floatPower={...floatPower,observedNotificationSequence:floatPower.observedNotificationSequence+1,publicationRevision:floatPower.publicationRevision+1};
+  tdpFailure='throw';await step();
+  assert.equal(runtime.__test.state().trial?.axis,'both');
+  assert.deepEqual(tdpWrites.map(write=>write.requested),[30,35]);
+  const cpuWrites=parameterWrites.length;
+  tdpFailure=false;cpuFailure=true;await step();await step();
+  assert.equal(tdpWrites.length,2);assert.equal(parameterWrites.length,cpuWrites);
+  await step();assert.deepEqual(tdpWrites.map(write=>write.requested),[30,35,35]);
+  assert.equal(parameterWrites.length,cpuWrites+1);
+  assert.equal(runtime.__test.state().trial?.axis,'both');
+  cpuFailure=false;await step();await step();await step();
+  assert.equal(tdpWrites.length,3);assert.equal(parameterWrites.length,cpuWrites+2);
+  assert.equal(runtime.__test.state().trial,null);
+ }finally{floatPower=initialPower;}
+});
+for(const pendingAxis of ['tdp','cpu'])await check(`浮动FPS晚到试探回执恢复已交给写入端口的轴 ${pendingAxis}`,async()=>{
+ const originalPower=floatPower;
+ let releaseCpu,pending;
+ try {
+  await start(0);await step();
+  if(pendingAxis==='tdp')holdTdp=true;
+  else holdCpu=()=>new Promise(resolve=>{releaseCpu=resolve});
+  pending=step();
+  for(let n=0;n<200&&!(releaseCpu||releaseTdp);n++)await Promise.resolve();
+  assert.equal(typeof (pendingAxis==='tdp'?releaseTdp:releaseCpu),'function');
+  assert.deepEqual(tdpWrites.map(write=>write.requested),[30]);
+  assert.equal(parameterWrites.length,pendingAxis==='cpu'?1:0);
+  floatPower={...floatPower,notificationPending:true,publicationRevision:floatPower.publicationRevision+1};
+  holdTdp=false;holdCpu=null;(releaseCpu??releaseTdp)();await pending;
+  assert.equal(runtime.__test.state().watts,35);
+  assert.equal(runtime.__test.state().trial??null,null);
+  await step();assert.equal(tdpWrites.length,1);
+  floatPower={...floatPower,notificationPending:false,observedNotificationSequence:floatPower.observedNotificationSequence+1,publicationRevision:floatPower.publicationRevision+1};
+  assert.equal(await runtime.reassertContinuousFloatTdp(),false);
+  assert.equal(tdpWrites.length,1);
+  await step();assert.deepEqual(tdpWrites.map(write=>write.requested),[30,35]);
+  assert.equal(parameterWrites.length,pendingAxis==='cpu'?2:0);
+  if(pendingAxis==='cpu')assert.equal(parameterWrites.at(-1).acFreq,initialParameterWrites.at(-1).acFreq);
+  assert.equal(runtime.__test.state().trial??null,null);
+  await step();assert.equal(tdpWrites.length,2);
+ }finally{holdTdp=false;holdCpu=null;(releaseCpu??releaseTdp)?.();await pending;floatPower=originalPower;}
+});
 await check('TDP试降后FPS失联只撤回该试探，已有10秒观察超时不永久停留低瓦',async()=>{
  await start(0);for(let n=0;n<2;n++)await step();assert.equal(runtime.__test.state().watts,30);
  fps=0;low=0;for(let n=0;n<10;n++)await step();
@@ -769,6 +888,78 @@ await check('持续超额最多每30秒一次纠正，实测恢复后立即停�
  for(let n=1;n<tdpWrites.length;n++)assert.ok(tdpWrites[n].at-tdpWrites[n-1].at>=30000);
  assert.ok(tdpWrites.every(x=>x.requested===15));const count=tdpWrites.length;
  packagePower=15;for(let n=0;n<90;n++)await step();assert.equal(tdpWrites.length,count);
+});
+await check('共享睡眠作用域换代清除浮动超限计时与控制观察，普通发布保留',async()=>{
+ const originalPower=floatPower;
+ try {
+  for(const boundary of ['notification','admission','publication']){
+   await start(0,15,'medium');fps=40;low=40;packagePower=30;
+   for(let n=0;n<6;n++)await step();
+   assert.equal(tdpWrites.length,0);
+   assert.equal(runtime.getFloatInfo().tdpControlObservedAt,now);
+   floatPower={...floatPower,publicationRevision:floatPower.publicationRevision+1};
+   if(boundary==='notification')floatPower.observedNotificationSequence++;
+   if(boundary==='admission')floatPower.admissionRevision=(floatPower.admissionRevision??0)+1;
+   await step();
+   if(boundary==='publication'){
+    assert.deepEqual(tdpWrites.map(w=>w.requested),[15]);
+   }else{
+    assert.equal(tdpWrites.length,0,`${boundary}: stale high samples authorize a correction`);
+    for(let n=0;n<5;n++)await step();
+    assert.equal(tdpWrites.length,0);
+    await step();
+    assert.deepEqual(tdpWrites.map(w=>w.requested),[15]);
+   }
+  }
+ }finally{floatPower=originalPower;}
+});
+await check('Float HWiNFO: retired Ready cannot publish a queued health sample',async()=>{
+ const originalPower=floatPower;
+ try {
+  await start(0,15,'medium');
+  assert.equal(runtime.getFloatInfo().hwinfoDown,false);
+  now+=3000;
+  const view={...monitorSample(),hwDown:true};
+  const pending=runtime.__test.tick(view);
+  retireFloatPublication();
+  await pending;
+  assert.equal(runtime.getFloatInfo().hwinfoDown,false,'old Ready published a stale HWiNFO failure');
+  now++;
+  await runtime.__test.tick({...monitorSample(),hwDown:true});
+  assert.equal(runtime.getFloatInfo().hwinfoDown,true,'a fresh observation can use the new Ready immediately');
+ } finally {
+  floatPower=originalPower;
+  await runtime.disableFloat();
+ }
+});
+await check('共享睡眠作用域换代立即撤下浮动控制观察',async()=>{
+ const originalPower=floatPower;
+ try {
+  await start(0,15,'medium');await step();
+  const observedAt=runtime.getFloatInfo().tdpControlObservedAt;
+  assert.equal(observedAt,now);
+  floatPower={...floatPower,publicationRevision:floatPower.publicationRevision+1};
+  assert.equal(runtime.getFloatInfo().tdpControlObservedAt,observedAt);
+  floatPower={...floatPower,notificationPending:true,publicationRevision:floatPower.publicationRevision+1};
+  assert.equal(runtime.getFloatInfo().tdpControlObservedAt,0);
+  floatPower={...floatPower,notificationPending:false,observedNotificationSequence:floatPower.observedNotificationSequence+1,publicationRevision:floatPower.publicationRevision+1};
+  assert.equal(runtime.getFloatInfo().tdpControlObservedAt,0);
+  await step();assert.equal(runtime.getFloatInfo().tdpControlObservedAt,now);
+ }finally{floatPower=originalPower;}
+});
+await check('共享睡眠作用域换代允许现有轮询接替旧推送',async()=>{
+ const originalPower=floatPower;
+ try {
+  await start(0,15,'medium');monitorReads=0;
+  await publishMonitor();assert.equal(runtime.getFloatInfo().tdpControlObservedAt,now);
+  floatPower={...floatPower,publicationRevision:floatPower.publicationRevision+1};
+  intervalCallback();await runtime.__test.drain();assert.equal(monitorReads,0);
+  floatPower={...floatPower,notificationPending:true,publicationRevision:floatPower.publicationRevision+1};
+  intervalCallback();await runtime.__test.drain();assert.equal(monitorReads,0);
+  floatPower={...floatPower,notificationPending:false,observedNotificationSequence:floatPower.observedNotificationSequence+1,publicationRevision:floatPower.publicationRevision+1};
+  intervalCallback();await runtime.__test.drain();assert.equal(monitorReads,1);
+  assert.equal(runtime.getFloatInfo().tdpControlObservedAt,now);
+ }finally{floatPower=originalPower;}
 });
 await check('纠正失败保留未知与30秒退避，后续有效请求可恢复',async()=>{
  await start(0,15,'medium');fps=0;low=0;packagePower=30;tdpFailure=true;

@@ -21,8 +21,15 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
+import { bootFixtureChildEnvironment } from '../../boot_modes_fixture/harness.mjs';
 
 const READER = fileURLToPath(new URL('./log-zip-reader.py', import.meta.url));
+const WINDOWS_WORKSPACE = 'G:/YeManCC-Work';
+function insideWorkspace(file) {
+  const relative = path.relative(WINDOWS_WORKSPACE, file);
+  return relative !== '' && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+const workspaceReader = process.platform === 'win32' && insideWorkspace(READER);
 const TARGET = 'owned-mock-only';
 const DEFAULTS = Object.freeze({
   maxArchives: 64, maxScanEntries: 4096, maxDepth: 8,
@@ -35,6 +42,7 @@ const DEFAULTS = Object.freeze({
 const LABELS = new Map([['微星G3E', 'MSI G3E'], ['MSI G3E', 'MSI G3E'],
   ['MSI-G3E', 'MSI G3E'], ['ROG-Xbox-2025', 'ROG-Xbox-2025'], ['Win5', 'Win5']]);
 const fault = (status, code, extra = {}) => ({ status, code, ...extra });
+const sameArchiveStat = (a, b) => b?.isFile() && ['dev', 'ino', 'size', 'mtimeNs'].every(key => a[key] === b[key]);
 const overall = statuses => statuses.includes('FAIL') ? 'FAIL' : statuses.includes('BLOCKED') ? 'BLOCKED'
   : statuses.some(s => s === 'INCOMPLETE' || s === 'UNSUPPORTED') ? 'INCOMPLETE' : 'READY';
 const base = kind => ({ schemaVersion: 1, kind, target: TARGET, readOnly: true,
@@ -65,28 +73,46 @@ function operatorLabel(archivePath) {
 }
 async function runtime(explicit) {
   const selected = explicit ?? process.env.YMCC_SIM_PYTHON;
-  const candidates = selected !== undefined ? [selected] : [
+  const candidates = selected !== undefined ? [selected] : workspaceReader ? [
+    path.join(WINDOWS_WORKSPACE, 'Environment/Toolchains/python-embed/3.13.17/python.exe'),
+  ] : [
     path.join(os.homedir(), '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'python', 'python.exe'),
     path.join(os.homedir(), '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'python', 'bin', 'python3'),
   ];
   for (const candidate of candidates) {
     if (typeof candidate !== 'string' || !path.isAbsolute(candidate) || /[\0\r\n]/.test(candidate) || /(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(candidate)) continue;
     if (!/^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(path.basename(candidate))) continue;
+    if (workspaceReader && !insideWorkspace(candidate)) continue;
     try {
       const resolved = await fs.realpath(candidate);
       if (/(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(resolved)) continue;
+      if (workspaceReader && path.relative(candidate, resolved)) continue;
       if ((await fs.stat(resolved)).isFile()) return resolved;
     } catch { /* No PATH search, installation or download. */ }
   }
   return null;
 }
 async function readArchive(archivePath, mode, config) {
+  if (workspaceReader) {
+    const refused = code => ({ status: 'FAIL', diagnostics: [fault('FAIL', code)], members: [], events: [], summary: {} });
+    if (!insideWorkspace(archivePath)) return refused('ARCHIVE_OUTSIDE_WORKSPACE');
+    try {
+      if (path.relative(archivePath, await fs.realpath(archivePath))) return refused('ARCHIVE_PATH_REDIRECTED');
+    } catch {
+      return refused('ARCHIVE_INVALID_OR_UNREADABLE');
+    }
+  }
   const python = await runtime(config.pythonPath);
   if (!python) return { status: 'BLOCKED', diagnostics: [fault('BLOCKED', 'PYTHON_RUNTIME_UNAVAILABLE')], members: [], events: [], summary: {} };
+  let env;
+  if (workspaceReader) {
+    try { env = bootFixtureChildEnvironment(path.join(WINDOWS_WORKSPACE, 'Temp')); }
+    catch { return {status:'BLOCKED', diagnostics:[fault('BLOCKED','READER_TEMP_UNAVAILABLE')], members:[], events:[], summary:{}}; }
+  }
   return new Promise(resolve => {
     const child = execFile(python, ['-I', '-B', READER], {
       shell: false, windowsHide: true, timeout: config.timeoutMs, maxBuffer: 32 * 1024 * 1024,
-      encoding: 'utf8', cwd: path.dirname(READER),
+      encoding: 'utf8', cwd: path.dirname(READER), env,
     }, (error, stdout) => {
       if (error) {
         const code = error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'READER_OUTPUT_LIMIT'
@@ -115,42 +141,116 @@ export async function indexLogCorpus(root, options = {}) {
   if (typeof root !== 'string' || !root || /[\0\r\n]/.test(root)) {
     result.status = 'FAIL'; result.diagnostics.push(fault('FAIL', 'INVALID_ROOT')); return result;
   }
-  const rootPath = path.resolve(root), paths = [];
+  const rootPath = path.resolve(root), selected = [];
+  if (workspaceReader && !insideWorkspace(rootPath) && path.relative(WINDOWS_WORKSPACE, rootPath)) {
+    result.status = 'FAIL'; result.diagnostics.push(fault('FAIL', 'ROOT_OUTSIDE_WORKSPACE')); return result;
+  }
+  const byPath = (a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+  const byFreshness = (a, b) => a.stat.mtimeNs > b.stat.mtimeNs ? -1 : a.stat.mtimeNs < b.stat.mtimeNs ? 1 : byPath(a, b);
+  let discoveredArchiveCount = 0;
+  function rememberArchive(candidate) {
+    discoveredArchiveCount++;
+    // Keep only the newest candidates; the scan limit still bounds discovery.
+    if (selected.length === config.limits.maxArchives) {
+      if (byFreshness(candidate, selected.at(-1)) >= 0) return;
+      selected.pop();
+    }
+    let low = 0, high = selected.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (byFreshness(candidate, selected[mid]) < 0) high = mid;
+      else low = mid + 1;
+    }
+    selected.splice(low, 0, candidate);
+  }
+  const discoveryDiagnostics = new Map();
+  function noteDiscoveryIssue(code) {
+    const prior = discoveryDiagnostics.get(code);
+    if (prior) prior.count = (prior.count ?? 1) + 1;
+    else {
+      const diagnostic = fault('INCOMPLETE', code);
+      discoveryDiagnostics.set(code, diagnostic);
+      result.diagnostics.push(diagnostic);
+    }
+  }
   let scanned = 0, exhausted = false;
-  async function walk(directory, depth) {
+  const directories = [{ directory: rootPath, depth: 0 }];
+  async function ordinaryDirectory(directory) {
+    const stat = await fs.lstat(directory);
+    return stat.isDirectory() && !stat.isSymbolicLink() && !path.relative(directory, await fs.realpath(directory));
+  }
+  async function scanDirectory(directory, depth) {
     let dir;
-    try { dir = await fs.opendir(directory); }
-    catch { result.diagnostics.push(fault('INCOMPLETE', 'DIRECTORY_UNREADABLE')); return; }
+    try {
+      if (!await ordinaryDirectory(directory)) { noteDiscoveryIssue('DIRECTORY_REDIRECTED'); return; }
+      dir = await fs.opendir(directory);
+    }
+    catch { noteDiscoveryIssue('DIRECTORY_UNREADABLE'); return; }
     try {
       for await (const entry of dir) {
-        if (exhausted) break;
-        if (++scanned > config.limits.maxScanEntries) { exhausted = true; result.diagnostics.push(fault('INCOMPLETE', 'SCAN_ENTRY_LIMIT')); break; }
+        if (++scanned > config.limits.maxScanEntries) { exhausted = true; noteDiscoveryIssue('SCAN_ENTRY_LIMIT'); break; }
         const absolute = path.join(directory, entry.name);
-        if (entry.isSymbolicLink()) { result.diagnostics.push(fault('INCOMPLETE', 'SYMLINK_SKIPPED')); continue; }
+        if (entry.isSymbolicLink()) { noteDiscoveryIssue('SYMLINK_SKIPPED'); continue; }
         if (entry.isDirectory()) {
-          if (depth >= config.limits.maxDepth) { result.diagnostics.push(fault('INCOMPLETE', 'SCAN_DEPTH_LIMIT')); continue; }
-          await walk(absolute, depth + 1);
+          if (depth >= config.limits.maxDepth) { noteDiscoveryIssue('SCAN_DEPTH_LIMIT'); continue; }
+          directories.push({ directory: absolute, depth: depth + 1 });
         } else if (entry.isFile() && /\.zip$/i.test(entry.name)) {
-          if (paths.length >= config.limits.maxArchives) { exhausted = true; result.diagnostics.push(fault('INCOMPLETE', 'ARCHIVE_COUNT_LIMIT')); break; }
-          paths.push(absolute);
+          try {
+            const stat = await fs.lstat(absolute, { bigint: true });
+            if (!stat.isFile()) throw new Error();
+            rememberArchive({ path: absolute, stat });
+          } catch { noteDiscoveryIssue('ARCHIVE_METADATA_UNAVAILABLE'); }
         }
       }
-    } catch { result.diagnostics.push(fault('INCOMPLETE', 'DIRECTORY_UNREADABLE')); }
+    } catch { noteDiscoveryIssue('DIRECTORY_UNREADABLE'); }
   }
   try {
-    const stat = await fs.lstat(rootPath);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error();
-    await walk(rootPath, 0);
+    if (!await ordinaryDirectory(rootPath)) throw new Error();
+    // Spend the scan budget on shallow feedback before descending into older trees.
+    for (let i = 0; i < directories.length && !exhausted; i++) {
+      const { directory, depth } = directories[i];
+      await scanDirectory(directory, depth);
+    }
   } catch { result.status = 'FAIL'; result.diagnostics.push(fault('FAIL', 'ROOT_UNREADABLE')); return result; }
-  for (const [index, archivePath] of paths.sort().entries()) {
-    const data = await readArchive(archivePath, 'index', config);
-    result.archives.push({ id: `archive-${String(index + 1).padStart(4, '0')}`, archivePath,
-      operatorLabel: operatorLabel(archivePath), ...data });
+  if (discoveredArchiveCount > config.limits.maxArchives) {
+    result.diagnostics.push(fault('INCOMPLETE', 'ARCHIVE_COUNT_LIMIT'));
+  }
+  let readerInvocationCount = 0;
+  for (const { path: archivePath, stat } of selected) {
+    const matchesDiscovery = async () => sameArchiveStat(stat, await fs.lstat(archivePath, { bigint: true }).catch(() => null));
+    const changed = () => ({ status: 'INCOMPLETE', diagnostics: [fault('INCOMPLETE', 'ARCHIVE_CHANGED_SINCE_DISCOVERY')],
+      sourceArchive: null, members: [], events: [], summary: {} });
+    let data;
+    if (await matchesDiscovery()) {
+      readerInvocationCount++;
+      data = await readArchive(archivePath, 'index', config);
+      if (data.status !== 'BLOCKED' && !await matchesDiscovery()) data = changed();
+    } else data = changed();
+    result.archives.push({archivePath, operatorLabel: operatorLabel(archivePath), ...data});
     if (data.status === 'BLOCKED') break;
   }
-  if (!paths.length) result.diagnostics.push(fault('INCOMPLETE', 'NO_ARCHIVES'));
+  // Read fresh feedback first; keep the published path order and duplicate ownership stable.
+  result.archives.sort((a, b) => byPath({path:a.archivePath}, {path:b.archivePath}));
+  const contentOwners = new Map();
+  let duplicateArchiveCount = 0;
+  for (const [index, archive] of result.archives.entries()) {
+    archive.id = `archive-${String(index + 1).padStart(4, '0')}`;
+    const source = archive.sourceArchive;
+    if (['READY', 'INCOMPLETE'].includes(archive.status) && source?.stable === true && source.sha256) {
+      const key = `${source.bytes}:${source.sha256}`;
+      const owner = contentOwners.get(key);
+      if (owner) {
+        archive.duplicateOfArchiveId = owner;
+        duplicateArchiveCount++;
+      } else contentOwners.set(key, archive.id);
+    }
+  }
+  if (!selected.length) result.diagnostics.push(fault('INCOMPLETE', 'NO_ARCHIVES'));
   result.status = overall([...result.archives.map(a => a.status), ...result.diagnostics.map(d => d.status)]);
-  result.summary = { archiveCount: result.archives.length, discoveredArchiveCount: paths.length,
+  result.summary = { archiveCount: result.archives.length, discoveredArchiveCount,
+    selectedArchiveCount: selected.length, budgetExcludedArchiveCount: discoveredArchiveCount - selected.length,
+    unprocessedSelectedArchiveCount: selected.length - result.archives.length, readerInvocationCount,
+    uniqueStableArchiveCount: contentOwners.size, duplicateArchiveCount,
     memberCount: result.archives.reduce((n, a) => n + a.members.length, 0),
     allowlistedMemberCount: result.archives.reduce((n, a) => n + a.members.filter(m => m.policy === 'ALLOWLIST_BOUNDED_READ').length, 0),
     operatorLabels: [...new Set(result.archives.map(a => a.operatorLabel.value).filter(Boolean))],
@@ -172,16 +272,46 @@ export async function buildLogReplayPlan(archivePath, options = {}) {
   result.archivePath = path.resolve(archivePath);
   result.operatorLabel = operatorLabel(result.archivePath);
   result.selectedDomains = config.domains.length ? config.domains : ['fan', 'sleep', 'input', 'performance'];
-  const ingestionSources=['log-corpus.mjs','log-zip-reader.py','fan-api-corpus.mjs','fan-api-log-consumer/normalize.mjs'];
-  const sourceSnapshot=()=>Promise.all(ingestionSources.map(async name=>({path:'tools/ymcc_sim/global/'+name,
-    sha256:createHash('sha256').update(await fs.readFile(new URL(name,import.meta.url))).digest('hex')})));
+  const ingestionSources=['tools/ymcc_sim/global/log-corpus.mjs','tools/ymcc_sim/global/log-zip-reader.py',
+    'tools/ymcc_sim/global/fan-api-corpus.mjs','tools/ymcc_sim/global/fan-api-log-consumer/normalize.mjs',
+    'tools/boot_modes_fixture/harness.mjs'];
+  const sourceSnapshot=()=>Promise.all(ingestionSources.map(async name=>({path:name,
+    sha256:createHash('sha256').update(await fs.readFile(new URL('../../../'+name,import.meta.url))).digest('hex')}))).catch(()=>null);
   result.sourceHashes=await sourceSnapshot();
+  if (!result.sourceHashes) {
+    result.status='FAIL';result.diagnostics.push(fault('FAIL','INGESTION_SOURCE_UNAVAILABLE_BEFORE_READ'));
+    return result;
+  }
   const data = await readArchive(result.archivePath, 'replay', config);
   Object.assign(result, data);
   connectFanApiProjections(result);
   const sourceHashesAfter=await sourceSnapshot();
   if(JSON.stringify(result.sourceHashes)!==JSON.stringify(sourceHashesAfter)) {
-    result.status='FAIL';result.events=[];result.diagnostics.push(fault('FAIL','INGESTION_SOURCE_CHANGED_DURING_READ'));
+    result.status='FAIL';result.events=[];
+    delete result.fanApiIngestion;
+    delete result.summary.fanHeartbeatReceipts;
+    result.diagnostics.push(fault('FAIL',sourceHashesAfter?'INGESTION_SOURCE_CHANGED_DURING_READ':'INGESTION_SOURCE_UNAVAILABLE_AFTER_READ'));
+  } else if (data.sourceArchive?.stable === true && ['READY', 'INCOMPLETE'].includes(data.status)) {
+    // Preserve a diagnostic count even if the independent fan API gate rejects replay.
+    const verified = new Set(data.members.filter(member => member.integrity === 'CRC_VERIFIED').map(member => member.id));
+    let reportedSessionAclRefusalRows = 0, deckyPanelRows;
+    for (const event of data.events) {
+      if (!verified.has(event.memberId)) continue;
+      if (event.startupRefusalCategory === 'reported-session-token-acl-refusal') reportedSessionAclRefusalRows++;
+      if (event.event === 'decky-sidebar.steam-mode-read' && event.deckyQamPanelQualification) {
+        deckyPanelRows ??= { scope: 'projected-rows-from-crc-verified-members-only', exportWriterAttribution: 'not-evaluated',
+          liveBigPicture: { unobserved: 0, committed: 0, 'native-ready-commit': 0 }, unqualified: 0 };
+        if (event.deckyQamPanelQualification === 'live-bigpicture') {
+          deckyPanelRows.liveBigPicture[event.deckyQamPanelState]++;
+        } else {
+          deckyPanelRows.unqualified++;
+        }
+      }
+    }
+    if (reportedSessionAclRefusalRows) result.summary.fanHostStartupEvidence = {
+      scope: 'projected-rows-from-crc-verified-members-only', reportedSessionAclRefusalRows,
+    };
+    if (deckyPanelRows) result.summary.deckyPanelRows = deckyPanelRows;
   }
 
   const grouped = new Map();

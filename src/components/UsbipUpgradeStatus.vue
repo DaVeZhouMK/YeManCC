@@ -15,7 +15,7 @@ function observationPower() {
   const revision = current?.publicationRevision;
   if (current?.known !== true || current.scopeReadbackPending || !key || !powerScope ||
       revision === undefined || !Number.isSafeInteger(revision) || revision < 0) return null;
-  return { key, wire:{powerScope, powerPublicationRevision:revision} };
+  return { key, requiresFreshReceipt: current.publicationAdmissionReused === true, wire:{powerScope, powerPublicationRevision:revision} };
 }
 const retiredObservation = Symbol('retired USBIP observation');
 function currentObservation(value: unknown): boolean {
@@ -23,7 +23,8 @@ function currentObservation(value: unknown): boolean {
   const upgrade = (value as {usbipUpgrade?: {observationOnly?: unknown; observationPower?: {powerScope?: unknown; powerPublicationRevision?: unknown}}}|null)?.usbipUpgrade;
   if (upgrade?.observationOnly !== true) return true;
   const current = observationPower(), proof = upgrade.observationPower, scope = proof?.powerScope;
-  return !!current && proof?.powerPublicationRevision === current.wire.powerPublicationRevision &&
+  return !!current && (!current.requiresFreshReceipt || (value as {usbipObservationFresh?: unknown}).usbipObservationFresh === true) &&
+    proof?.powerPublicationRevision === current.wire.powerPublicationRevision &&
     Array.isArray(scope) && scope.length === 3 && current.wire.powerScope.every((part,index) => scope[index] === part);
 }
 const controller = createUsbipUpgradeStatusController({

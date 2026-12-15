@@ -2,7 +2,7 @@
 // invoked obsolete callback checks the power fence.
 // Native calls/events and unified source are inert. No desktop/game/CPU access.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {monitorMemoryTemp,importMonitorBundle} from './fixtures/hwinfo_fixture_output.mjs';
 const root=process.cwd(),workspace='G:/YeManCC-Work';
 assert(!process.env.YMCC_HUD_CONTROL_CLOCK_OUT,'YMCC_HUD_CONTROL_CLOCK_OUT is retired; this fixture uses self-cleaning scratch');
 assert(!process.env.ESBUILD_BINARY_PATH,'Unset ESBUILD_BINARY_PATH for this fixture');
@@ -11,21 +11,20 @@ function workspaceFile(file){
  assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith(`..${path.sep}`)&&fs.statSync(physical).isFile(),'Dependency must resolve inside the workspace');
  return physical;
 }
-await withHwinfoFixtureOutput(null,'hud-control-clock',async out=>{
+await (async out=>{
 const req=createRequire(path.join(root,'package.json')),esbuild=workspaceFile(req.resolve('esbuild'));
 const scoped={TEMP:out,TMP:out,TMPDIR:out,ESBUILD_BINARY_PATH:workspaceFile(createRequire(esbuild).resolve(`@esbuild/win32-${process.arch}/esbuild.exe`))};
 const previous=Object.fromEntries(Object.keys(scoped).map(key=>[key,process.env[key]]));
 Object.assign(process.env,scoped);let stop;
 try {
 const {build,stop:stopBuild}=req(esbuild);stop=stopBuild;
-const importBundle=result=>import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 const b=await build({stdin:{resolveDir:root,loader:'ts',contents:"export * from './src/bridge/monitorHudClock.ts';export * from './src/bridge/steamHudRelay.ts';export * from './src/bridge/desktopHudOwner.ts';export * from './src/bridge/monitorHudCarrierRouter.ts';export * from './src/bridge/monitorHudSampleSource.ts';export * from './src/bridge/monitorHudModel.ts'"},bundle:true,format:'esm',platform:'node',write:false});
-const m=await importBundle(b);const cases=[];
+const m=await importMonitorBundle(b,'hud-control-clock');const cases=[];
 const check=(name,f)=>{f();cases.push(name)},flush=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject};};
 function clockHarness(options={}) {
  let now=10000,nextNonce=0,nextTimer=0,pulses=0,liveKey=null;const timers=new Map(),calls=[],failures=[];
- const owner=m.createHudClock({now:()=>now,publicationRevision:()=>1,currentPowerKey:()=>liveKey,nonce:()=> 'native-control-clock-'+String(++nextNonce).padStart(8,'0'),
+ const owner=m.createHudClock({confirmPowerPublication:options.confirmPowerPublication,now:()=>now,publicationRevision:()=>options.revision??1,currentPowerKey:()=>liveKey,nonce:()=> 'native-control-clock-'+String(++nextNonce).padStart(8,'0'),
   setTimer:(fn,ms)=>{timers.set(++nextTimer,{fn,ms});return nextTimer},clearTimer:id=>timers.delete(id),
   invoke:async(command,args)=>{calls.push([command,{...args}]);if(command==='monitor.hudPulse.set'&&args.enabled){if(options.start)return options.start.promise;return options.failStart!==true;}if(command==='monitor.hudPulse.ack'){if(options.ack)return options.ack.promise;return options.failAck!==true;}return true;},
   pulse:(snapshot,current)=>{pulses++;options.pulse?.(snapshot,current)},failed:reason=>{failures.push(reason);options.failed?.(reason)}});
@@ -65,6 +64,123 @@ function clockHarness(options={}) {
   assert.equal(h.failures.length,0);assert(!h.clock.inspect().enabled);assert(h.calls.some(([,a])=>a.enabled===false));
  });
  h.clock.setPower(null,null);assert.equal(h.timers.size,0);release();
+}
+{
+ const start=deferred(),options={start},h=clockHarness(options),release=h.clock.acquire();
+ const old=h.clock.inspect().nonce;
+ options.revision=2;delete options.start;start.resolve(false);await flush();
+ check('Explicit startup refusal after a new publication retries once in the same admitted operation',()=>{
+  const enables=h.calls.filter(([,a])=>a.enabled===true).map(([,a])=>a.powerPublicationRevision);
+  assert.deepEqual(enables,[1,2]);assert.notEqual(h.clock.inspect().nonce,old);
+  assert(h.clock.inspect().enabled);assert.equal(h.failures.length,0);assert.equal(h.timers.size,0);
+ });
+ options.revision=3;assert(await h.tick());
+ check('A live HUD pulse does not re-enable on publication-only changes',()=>{
+  assert.equal(h.calls.filter(([,a])=>a.enabled===true).length,2);
+ });release();
+}
+{
+ const start=deferred(),options={start},h=clockHarness(options),release=h.clock.acquire();
+ options.revision=2;h.setLiveKey(null);start.resolve(false);await flush();
+ check('Sleep admission loss forbids retry even with a newer publication',()=>{
+  assert.equal(h.calls.filter(([,a])=>a.enabled===true).length,1);assert.equal(h.failures.length,0);
+ });release();
+}
+{
+ const start=deferred(),options={start},h=clockHarness(options),release=h.clock.acquire();
+ options.revision=2;h.setNow(h.now()+3000);start.resolve(false);await flush();
+ check('Explicit refusal after the original startup deadline cannot rearm',()=>{
+  assert.equal(h.calls.filter(([,a])=>a.enabled===true).length,1);assert(h.clock.inspect().failed);
+ });release();
+}
+{
+ const first=deferred(),second=deferred(),options={start:first},h=clockHarness(options),release=h.clock.acquire();
+ h.setNow(h.now()+2200);options.revision=2;options.start=second;first.resolve(false);await flush();
+ check('The replacement enable gets only the remaining startup budget',()=>{
+  assert.deepEqual([...h.timers.values()].map(t=>t.ms),[800]);
+ });
+ options.revision=3;second.resolve(false);await flush();
+ check('Repeated publication churn cannot trigger a third enable',()=>{
+  assert.deepEqual(h.calls.filter(([,a])=>a.enabled===true).map(([,a])=>a.powerPublicationRevision),[1,2]);
+  assert.equal(h.failures.length,1);assert.equal(h.timers.size,0);
+ });release();
+}
+{
+ const start=deferred(),options={start},h=clockHarness(options),release=h.clock.acquire();
+ options.revision=2;start.reject(new Error('missing transport receipt'));await flush();
+ check('An ambiguous startup result cannot grant a new enable',()=>{
+  assert.equal(h.calls.filter(([,a])=>a.enabled===true).length,1);assert.equal(h.failures.length,1);
+ });release();
+}
+for(const delivery of ['broadcast','readback']){
+ const confirmation=deferred();let signal,reads=0;
+ const options={failStart:true,confirmPowerPublication(value){
+  signal=value;++reads;
+  value.addEventListener('abort',confirmation.resolve,{once:true});
+  return confirmation.promise;
+ }};
+ const h=clockHarness(options),release=h.clock.acquire();await flush();
+ assert.equal(reads,1);
+ h.clock.observeReadyPublication();
+ assert.equal(signal.aborted,false);
+ h.setNow(h.now()+500);
+ options.revision=2;
+ options.failStart=false;
+ if(delivery==='broadcast')h.clock.observeReadyPublication();
+ else confirmation.resolve();
+ await flush();
+ check(`A newer Ready ${delivery} unblocks an older refused HUD enable`,()=>{
+  assert.equal(signal.aborted,delivery==='broadcast');
+  assert.deepEqual(h.calls.filter(([,args])=>args.enabled===true).map(([,args])=>args.powerPublicationRevision),[1,2]);
+  assert.equal(reads,1);
+  assert.equal(h.failures.length,0);
+  assert.equal(h.clock.inspect().enabled,true);
+ });
+ confirmation.resolve();await flush();
+ assert.equal(h.calls.filter(([,args])=>args.enabled===true).length,2);
+ release();
+}
+{
+ const confirmation=deferred();let signal,reads=0;
+ const options={failStart:true,confirmPowerPublication(value){signal=value;++reads;return confirmation.promise;}};
+ const h=clockHarness(options),release=h.clock.acquire();await flush();
+ assert.equal(reads,1);assert.equal(signal.aborted,false);
+ h.setNow(h.now()+3000);[...h.timers.values()][0].fn();
+ options.revision=2;confirmation.resolve();await flush();
+ check('A refused clock enable cancels its Ready read at the original deadline',()=>{
+  assert.equal(signal.aborted,true);assert.equal(h.failures.length,1);
+  assert.equal(h.calls.filter(([,args])=>args.enabled===true).length,1);
+ });release();
+}
+{
+ const confirmation=deferred();let signal;
+ const options={failStart:true,confirmPowerPublication(value){signal=value;return confirmation.promise;}};
+ const h=clockHarness(options),release=h.clock.acquire();await flush();
+ h.clock.setPower(null,null);
+ options.revision=2;confirmation.resolve();await flush();
+ check('A successor sleep cancels the Ready read and rejects its late completion',()=>{
+  assert.equal(signal.aborted,true);assert.equal(h.failures.length,0);assert.equal(h.timers.size,0);
+  assert.equal(h.calls.filter(([,args])=>args.enabled===true).length,1);
+ });release();
+}
+{
+ const confirmation=deferred();let signal;
+ const options={failStart:true,confirmPowerPublication(value){signal=value;return confirmation.promise;}};
+ const h=clockHarness(options),release=h.clock.acquire();await flush();
+ assert(await h.tick());assert.equal(signal.aborted,true);
+ options.revision=2;confirmation.resolve();await flush();
+ check('A timely native pulse retires the Ready confirmation without replacing its proven nonce',()=>{
+  assert(h.clock.inspect().enabled);assert.equal(h.failures.length,0);assert.equal(h.timers.size,0);
+  assert.equal(h.calls.filter(([,args])=>args.enabled===true).length,1);
+ });release();
+}
+{
+ let reads=0;
+ const h=clockHarness({failStart:true,async confirmPowerPublication(){++reads;}}),release=h.clock.acquire();await flush();
+ check('A confirmed unchanged publication settles the refusal without re-enabling the clock',()=>{
+  assert.equal(reads,1);assert.equal(h.failures.length,1);
+  assert.equal(h.calls.filter(([,args])=>args.enabled===true).length,1);
+ });release();
 }
 {
  const h=clockHarness(),a=h.clock.acquire(),b=h.clock.acquire();await flush();
@@ -145,6 +261,80 @@ function clockHarness(options={}) {
  check('Last logical release during sleep prevents wake from rearming',()=>{assert.equal(h.clock.inspect().users,0);assert.equal(h.timers.size,0);assert.equal(h.calls.filter(([c,a])=>a.enabled===true).length,starts);});
 }
 if(!process.argv.includes('--pulse-only')){
+{
+ const now = 1700000000000;
+ const subscriptions = [], reads = [], active = new Set();
+ let rejectHardware = false;
+ const software = {top:false, fps:false};
+ const thermal = {top:true, fps:false};
+ const tdp = {mode:'ac',status:'applied',watts:30,proof:'write-ack',revision:1,confirmedAt:now};
+ const frame = tempC => ({schema:1, available:true, session:1, generation:1, seq:1,
+   hwDown:false, top:{ts:now, tempC, cpuTempValid:true}});
+ const source=m.createHudSampleSource({
+   now:()=>now,
+   subscribeSnapshot(push) {
+     const subscription = {push, closed:false};
+     subscriptions.push(subscription);
+     return ()=>{subscription.closed=true;};
+   },
+   subscribeTdp(push) {push(tdp); return ()=>{};},
+   readOnce() {const read=deferred(); reads.push(read); return read.promise;},
+   acquire(need) {
+     if (rejectHardware && need.top) throw Error('Hardware lease rejected');
+     active.add(need);
+     return ()=>active.delete(need);
+   },
+ });
+ source.setDemand(software);
+ const closeDesktop = source.acquire(), closeSteam = source.acquire();
+ check('Clock and applied TDP share an output without touching the hardware snapshot',()=>{
+   assert.equal(active.size,1);
+   assert.equal(subscriptions.length,0);
+   assert.equal(reads.length,0);
+   assert.equal(source.sample().values.tdpLimit,30);
+   assert.equal(typeof source.sample().values.clock,'string');
+ });
+ rejectHardware = true;
+ check('Failed hardware activation retires its snapshot subscription and keeps software output',()=>{
+   assert.throws(()=>source.setDemand(thermal), /Hardware lease rejected/);
+   assert.equal(subscriptions.length,1);
+   assert.equal(subscriptions[0].closed,true);
+   assert.equal(reads.length,0);
+   assert.equal(active.size,1);
+   assert.equal(source.sample().values.tdpLimit,30);
+ });
+ rejectHardware = false;
+ source.setDemand(thermal);
+ subscriptions[1].push(frame(62));
+ check('Selecting temperature opens one shared reader and displays an admitted value',()=>{
+   assert.equal(reads.length,1);
+   assert.equal(active.size,1);
+   assert.equal(source.sample().values.cpuTemp,62);
+ });
+ source.setDemand(software);
+ source.setDemand(thermal);
+ subscriptions[1].push(frame(41));
+ reads[0].resolve(frame(42));
+ await flush();
+ check('Old subscription callbacks and reads cannot seed a newly selected hardware channel',()=>{
+   assert.equal(subscriptions[1].closed,true);
+   assert.equal(reads.length,2);
+   assert.equal(source.sample().values.cpuTemp,undefined);
+   assert.equal(source.sample().values.tdpLimit,30);
+ });
+ subscriptions[2].push(frame(63));
+ reads[1].resolve(frame(43));
+ await flush();
+ check('Current publish wins over its pending startup read and closes with the last carrier',()=>{
+   assert.equal(source.sample().values.cpuTemp,63);
+   closeDesktop();
+   assert.equal(subscriptions[2].closed,false);
+   closeSteam();
+   assert.equal(subscriptions[2].closed,true);
+   assert.equal(active.size,0);
+ });
+}
+
 const game={appId:1091500,gameId:'1091500',browserGameId:'1091500',overlayTitle:'SP Overlay: 77/88/3',overlayPid:77,overlayBrowserId:88,ownerBrowserId:99,overlayBrowserType:3,overlayNativeAppId:1091500};
 const peer={connection:'1',runId:'a'.repeat(32),connected:true};
 function relayHarness(options={}) {
@@ -368,7 +558,7 @@ let wakeIpc;
  const originalWindow=globalThis.window;
  globalThis.window={chrome:{webview:{postMessage:msg=>sent.push(msg),addEventListener:(type,fn)=>{assert.equal(type,'message');receive=fn;}}}};
  try{
-  const wire=await importBundle(bundle);
+  const wire=await importMonitorBundle(bundle,'hud-clock-wire');
   wire.setLogSink(entry=>log.push(entry));
   let liveKey='initial';
   const clock=wire.createHudClock({now:()=>t,publicationRevision:()=>3,currentPowerKey:()=>liveKey,nonce:()=> 'native-ipc-clock-'+String(++wireNonce).padStart(6,'0'),invoke:(cmd,args,signal)=>wire.invoke(cmd,args,signal?{signal}:undefined),
@@ -417,4 +607,4 @@ console.log('YMCC_HUD_CONTROL_CLOCK_RESULT '+JSON.stringify(report));
   for(const [key,value] of Object.entries(previous))value===undefined?delete process.env[key]:process.env[key]=value;
  }
 }
-});
+})(monitorMemoryTemp());

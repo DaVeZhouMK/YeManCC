@@ -1264,6 +1264,32 @@ class FieldInputTests(unittest.TestCase):
             self.assertEqual(no_writer['identityState'], 'matching-digest-writer-unqualified')
             self.assertEqual(no_writer['paths'], [str(inbox / 'no-writer.zip')])
 
+    def test_verified_inbox_router_keeps_unreadable_byte_evidence_out_of_review_queues(self):
+        delivery, inbox = (self.directory / name for name in ('delivery-bytes', 'inbox-bytes'))
+        delivery.mkdir()
+        inbox.mkdir()
+        (delivery / 'YeManCC.zip').write_bytes(self.package.read_bytes())
+        (delivery / 'DELIVERY-VERIFIED.json').write_text(json.dumps(self.receipt), encoding='utf-8')
+        payloads = {'empty.zip': b'', 'zero.zip': bytes(389120), 'opaque.zip': b'\x00X'}
+        for name, raw in payloads.items():
+            (inbox / name).write_bytes(raw)
+        targets = [('isolation', delivery)]
+        fast = route_field_returns(inbox, targets)
+        verified = route_field_returns(inbox, targets, check_running_marker=True, scan_running_only=True)
+        self.assertEqual(verified['countsByState'], {'unreadable': 3})
+        self.assertEqual(verified['reviewQueueV1'], [dict(delivery='isolation', distinctArchives=[])])
+        self.assertTrue(all('archiveByteEvidenceV1' not in row for row in fast['archives']))
+        by_name = {Path(row['path']).name: row for row in verified['archives']}
+        for name, state in (('empty.zip', 'empty-file'), ('zero.zip', 'nonempty-all-zero-file')):
+            raw = payloads[name]
+            row = by_name[name]
+            self.assertEqual(row['zipSha256'], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(row['archiveByteEvidenceV1'], dict(state=state, bytes=len(raw),
+                nextCheck='return-readable-original-export', highFrequency='keep-off',
+                provesExportFailureCause=False))
+            self.assertNotIn('matchingDeliveries', row)
+        self.assertNotIn('archiveByteEvidenceV1', by_name['opaque.zip'])
+
     def test_running_marker_router_requires_disk_writer_and_availability_operation(self):
         from check_log_field_inputs import NATIVE_BUILD_MARKER, RUNNING_NATIVE_AVAILABILITY, RUNNING_NATIVE_SCOPE
         delivery, inbox = (self.directory / name for name in ('delivery-marker', 'inbox-marker'))
@@ -1338,6 +1364,11 @@ class FieldInputTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'requires running-marker verification'):
             route_field_returns(inbox, targets, scan_running_only=True)
         scan = route_field_returns(inbox, targets, check_running_marker=True, scan_running_only=True)
+        explicit = [('isolation', delivery / 'YeManCC.zip', delivery / 'DELIVERY-VERIFIED.json')]
+        self.assertEqual(scan, route_field_returns(inbox, [], package_targets=explicit,
+                                                  check_running_marker=True, scan_running_only=True))
+        with self.assertRaisesRegex(ValueError, 'duplicate delivery label'):
+            route_field_returns(inbox, targets, package_targets=explicit)
         self.assertEqual(scan['reviewQueueV1'], routed['reviewQueueV1'])
         rows = {Path(x['path']).stem: x for x in scan['archives']}
         self.assertEqual(rows['wrong-disk']['state'], 'other-reported-native')
@@ -1403,6 +1434,28 @@ class FieldInputTests(unittest.TestCase):
         self.assertNotIn(str(mutable), [path for entry in queue['distinctArchives'] for path in entry['paths']])
         self.assertIn(str(inbox / 'wrong-disk-copy.zip'),
                       [path for entry in queue['distinctArchives'] for path in entry['paths']])
+        # A registered disk build and a different registered executing build
+        # must not turn one archive into two independent review candidates.
+        other_marker = NATIVE_BUILD_MARKER + 'b' * 64
+        other_exe = b'fixture\0' + other_marker.encode() + b'\0'
+        other_package = self.make_zip('other-marker-package', [('YeManCC/YeManCC.exe', other_exe)])
+        other_receipt = self.directory / 'other-marker-receipt.json'
+        other_receipt.write_text(json.dumps(dict(zipSha256=hashlib.sha256(other_package.read_bytes()).hexdigest(),
+            nativeSha256=hashlib.sha256(other_exe).hexdigest(), nativeBuildId='b' * 64)), encoding='utf-8')
+        conflict_path = inbox / 'other-build.zip'
+        conflict_copy = inbox / 'other-build-copy.zip'
+        conflict_copy.write_bytes(conflict_path.read_bytes())
+        routed = route_field_returns(inbox, targets, package_targets=[('other', other_package, other_receipt)],
+                                     check_running_marker=True, scan_running_only=True)
+        self.assertEqual(routed['countsByState']['registered-disk-runtime-conflict'], 2)
+        conflict, = routed['registeredDiskRuntimeConflictsV1']
+        self.assertEqual(conflict, dict(zipSha256=hashlib.sha256(conflict_path.read_bytes()).hexdigest(),
+            diskDeliveryLabels=['isolation'], runtimeDeliveryLabels=['other'],
+            nextCheck='reconcile-export-writer-and-disk-build-before-field-review',
+            highFrequency='keep-off', fieldAdmissionProven=False, paths=[str(conflict_copy), str(conflict_path)]))
+        for queue in routed['reviewQueueV1'] + routed['runtimeOnlyRoutingV1']['deliveryQueue']:
+            for entry in queue['distinctArchives']:
+                self.assertTrue(set(entry['paths']).isdisjoint(conflict['paths']))
         receipt_file.write_text(json.dumps(dict(receipt, nativeBuildId='b' * 64)), encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'embedded Native marker'):
             route_field_returns(inbox, targets, check_running_marker=True)
@@ -1547,7 +1600,9 @@ class FieldInputTests(unittest.TestCase):
         window = parse_device_local_window('2026-12-06T01:50:00.000', '2026-12-06T01:51:00.000')
         rotation = dict(witness, stage='rotation-size-still-at-limit', tick=400, bufferedRowsAtObservation=0)
         counts = dict(attempts=4, reopenedBelowLimit=2, reopenedAtOrAboveLimit=1)
-        rotated = dict(sample, failureObservations=2, last=rotation, rotationObservationsV1=counts)
+        calls = dict(replaced=2,belowLimit=0,replaceErrors=1,sizeErrors=0,
+                     lastError=dict(stage='replace',attemptTickMs=400,code=32))
+        rotated = dict(sample, failureObservations=2, last=rotation, rotationObservationsV1=counts,rotationCallsV1=calls)
         rotation_wrapper = dict(wrapper, sinks=[event, rotated])
         for label, slot_wrapper, op in (
                 ('matched', wrapper, operation), ('other-pid', dict(rotation_wrapper, writerPid=38), operation),
@@ -1578,6 +1633,13 @@ class FieldInputTests(unittest.TestCase):
                                    [dict(member='virtual-gamepad-samples.log', sourceRowIndex=1, state='invalid-fields')]
                                    if label == 'bad-counts' else [])
                 self.assertEqual(per_arm['bufferReview']['rotationObservationsV1'], expected_counts)
+                if label=='rotation-endpoint':
+                    projected, = per_arm['bufferReview']['rotationCallsV1']
+                    self.assertEqual(projected['reported'],calls)
+                    self.assertEqual(projected['unclassifiedAttempts'],1)
+                    self.assertEqual(projected['lastErrorDomain'],'win32')
+                else:
+                    self.assertNotIn('rotationCallsV1',per_arm['bufferReview'])
                 self.assertEqual(per_arm['bufferReview']['receiptSha256'], view['receiptSha256'])
                 summary = pair['virtualPairOptimizationReviewV1']['blockers']
                 self.assertEqual([item for item in summary if item.startswith('off:') and '-buffer-' in item],
@@ -3543,6 +3605,23 @@ class FieldInputTests(unittest.TestCase):
         self.assertNotIn('manifestSha256', changed)
         self.assertNotIn('reportedNativeSha256', changed)
         self.assertNotIn('runningNativeBuildV1', changed)
+
+    def test_unreadable_archive_only_classifies_verified_bounded_zero_bytes(self):
+        path = self.make_zip('archive-byte-evidence', [])
+        for raw, state in ((b'', 'empty-file'), (bytes(389120), 'nonempty-all-zero-file'),
+                           (bytes(4095) + b'X', None), (bytes(1024 * 1024 + 1), None)):
+            with self.subTest(size=len(raw), state=state):
+                path.write_bytes(raw)
+                result = log_identity(path, self.native)
+                self.assertEqual(result['state'], 'unreadable')
+                self.assertEqual(result['zipSha256'], hashlib.sha256(raw).hexdigest())
+                if state is None:
+                    self.assertNotIn('archiveByteEvidenceV1', result)
+                else:
+                    self.assertEqual(result['archiveByteEvidenceV1'], dict(state=state, bytes=len(raw),
+                        nextCheck='return-readable-original-export', highFrequency='keep-off',
+                        provesExportFailureCause=False))
+                self.assertNotIn('writerPid', result)
 
     def test_invalid_ambiguous_and_unqualified_manifest(self):
         raw = self.manifest()

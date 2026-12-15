@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {createRequire} from 'node:module';
 export async function verifyMouseStatusHint(root) {
- const {build}=createRequire(path.join(root,'package.json'))('esbuild');
+ const {build,transformSync}=createRequire(path.join(root,'package.json'))('esbuild');
  const compiled=await build({stdin:{contents:"export {admitDesktopHudFrame} from './src/bridge/desktopHudProtocol';export {acceptMouseModeState,watchMouseModeState,mouseModeState} from './src/bridge/mouseModeState';export {createMouseStatusHint,MOUSE_STATUS_HINT_MS} from './src/bridge/mouseStatusHint';export {mouseModeText} from './src/bridge/mouseModePresentation';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel';export {createShortcutFeedbackChannel} from './src/bridge/shortcutActionFeedback';",resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'iife',globalName:'consumer',plugins:[{name:'isolated-ipc',setup(b){b.onResolve({filter:/^\.\/ipc$/},()=>({path:'ipc',namespace:'memory'}));b.onLoad({filter:/.*/,namespace:'memory'},()=>({contents:'export const on=()=>()=>{};',loader:'js'}));}}]});
  const context=vm.createContext({structuredClone,setTimeout,clearTimeout});vm.runInContext(compiled.outputFiles[0].text,context);
  const {createMouseStatusHint,mouseModeText,normalizeMonitorOutput,createShortcutFeedbackChannel}=context.consumer;
@@ -121,5 +122,64 @@ export async function verifyMouseStatusHint(root) {
  need(acceptMouseModeState({...base,on:true,sequence:121,noticePowerScope:[1,0,2]})===true&&updates===beforeDuplicate+1,
   'same-power-scope-by-value-does-not-notify-watchers');
  stop();const beforeStop=updates;acceptMouseModeState({...base,on:false,sequence:122});need(updates===beforeStop,'gamepad-state-observer-disposes-without-polling');
+ const app=readFileSync(path.join(root,'src/App.vue'),'utf8');
+ const handlerStart=app.indexOf('type ScopedMouseModeEvent =');
+ const handlerEnd=app.indexOf('\nfunction onFanGuardState(',handlerStart);
+ assert(handlerStart>=0&&handlerEnd>handlerStart);
+ const handlerCode=transformSync(app.slice(handlerStart,handlerEnd)+'\n({handle:onGamepadMouseToggle,advance:continueMouseModeEvent});',{loader:'ts'}).code;
+ const emitted=[];
+ const requests=[];
+ const mouseReads=[];
+ let permitLive=true, admission=2;
+ let livePower={phase:'ready',generation:4,suspendSerial:3,observedNotificationSequence:20};
+ const {handle,advance:advancePower}=vm.runInNewContext(handlerCode,{
+  getSharedPowerLifecycle:()=>livePower,acceptMouseModeState,mouseModeState,
+  startupTaskLifetime:new AbortController(),
+  captureSharedPowerPublicationPermit:()=>({operationKey:'scope:24:admission:'+admission,wire:{powerPublicationRevision:30},current:()=>permitLive}),
+  getMouseModeState:()=>new Promise(resolve=>mouseReads.push(resolve)),
+  isUiPowerReady:power=>power?.phase==='ready'&&!power.scopeReadbackPending&&!power.notificationPending,
+  requestSharedPowerLifecycleScopedReadback:scope=>requests.push(Array.from(scope)),
+  CustomEvent:class {constructor(type,init){this.type=type;this.detail=init.detail;}},
+  window:{dispatchEvent:event=>emitted.push(event.type)},
+ });
+ let navigationReadback;
+ const stopReadbackWatch=context.consumer.watchMouseModeState((_,permit)=>{navigationReadback=permit;});
+ const latest=mouseModeState.value;
+ handle({detail:{...base,sequence:123,ok:false,on:true,noticePowerScope:[4,3,19]}});
+ need(mouseModeState.value===latest&&emitted.length===0,'old-sleep-scope-cannot-publish-state-or-error-even-with-newer-mouse-sequence');
+ handle({detail:{...base,sequence:124,noticePowerScope:[4,3]}});
+ need(mouseModeState.value===latest&&emitted.length===0,'malformed-sleep-scope-cannot-publish-mouse-event');
+ handle({detail:{...base,sequence:124,on:true,noticePowerScope:[4,3,20]}});
+ need(mouseModeState.value.sequence===124&&emitted.join()==='gp:mouse-mode','matching-sleep-scope-publishes-mouse-event');
+ handle({detail:{...base,sequence:125,on:false,noticePowerScope:[4,3,21]}});
+ need(mouseModeState.value.sequence===124&&emitted.length===1&&requests.length===1,'ahead-of-shared-notice-waits-before-publishing');
+ handle({detail:{...base,sequence:125,on:false,noticePowerScope:[4,3,21]}});
+ need(requests.length===1,'compatibility-copy-does-not-repeat-power-readback');
+ livePower={...livePower,observedNotificationSequence:21,notificationPending:true};advancePower(livePower);
+ need(mouseModeState.value.sequence===124,'pending-power-cannot-publish-queued-mouse-state');
+ livePower={...livePower,notificationPending:false};advancePower(livePower);advancePower(livePower);
+ need(mouseModeState.value.sequence===125&&emitted.length===2,'matching-ready-publishes-queued-mouse-state-once');
+ handle({detail:{...base,sequence:126,on:true,noticePowerScope:[4,3,22]}});
+ livePower={...livePower,observedNotificationSequence:23};advancePower(livePower);
+ need(mouseModeState.value.sequence===125&&emitted.length===2,'newer-power-scope-retires-held-mouse-state');
+ handle({detail:{...base,sequence:127,on:true,noticePowerScope:[4,3,24]}});
+ livePower={...livePower,observedNotificationSequence:24,publicationAdmissionReused:true};advancePower(livePower);
+ need(mouseModeState.value.sequence===125&&emitted.length===2,'reused-publication-does-not-release-held-mouse-state');
+ need(mouseReads.length===1,'reused-publication-requests-current-mouse-readback');
+ handle({detail:{...base,sequence:127,on:true,noticePowerScope:[4,3,24]}});
+ need(mouseReads.length===1,'same-reused-admission-shares-mouse-readback');
+ mouseReads[0]({...base,sequence:128,on:true});
+ await new Promise(resolve=>setImmediate(resolve));
+ need(mouseModeState.value.sequence===128&&emitted.length===3,'current-mouse-readback-restores-presentation');
+ need(navigationReadback?.operationKey==='scope:24:admission:2'&&navigationReadback.current(),
+  'app-readback-passes-the-original-permit-to-navigation-observers');
+ ++admission;
+ handle({detail:{...base,sequence:129,on:false,noticePowerScope:[4,3,24]}});
+ need(mouseReads.length===2,'new-admission-can-request-its-own-readback');
+ permitLive=false;
+ mouseReads[1]({...base,sequence:130,on:false});
+ await new Promise(resolve=>setImmediate(resolve));
+ need(mouseModeState.value.sequence===128&&emitted.length===3,'retired-readback-cannot-publish');
+ stopReadbackWatch();
  return {status:'PASS',cases:cases.length,matrixCases,modeMatrixCases,names:cases,consumer:'compiled-production-hint-controller-presentation-preferences-feedback;injected-clock'};
 }

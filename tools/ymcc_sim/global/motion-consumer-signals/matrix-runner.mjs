@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {runProcess} from '../runner.mjs';
 import {ADAPTER_TIMEOUT_MS} from './contracts.mjs';
-import {hashFile,readJson,ownedFile,ownedTree} from './evidence.mjs';
+import {hashFile,readJson,ownedFile,ownedTree,validateSupplementOutput} from './evidence.mjs';
 import {MATRIX_PROBE,MATRIX_BUDGET_MS,MATRIX_CHILD_TIMEOUT_MS,MATRIX_OUTPUT_LIMIT,sha,assertMatrixProcess,matrixCheckerArguments,createMatrixFaults,verifyMatrixEvidence} from './matrix-evidence.mjs';
 
 /** Called only after the unchanged complete producer/report/evidence guards pass. */
 export async function runMatrixSupplement({repo,out,generated,source,sourceBytes,sourceInputs,externalInputs,tools,generatedClosure,env,adapterStartedAt}){
- if(!path.isAbsolute(out)||path.parse(out).root.toLowerCase()!=='d:\\'||path.resolve(out)!==path.join(path.dirname(path.resolve(generated)),'q')||!Number.isFinite(adapterStartedAt))throw Error('MATRIX_D_OWNED_CASE_REQUIRED');
+ if(!Number.isFinite(adapterStartedAt))throw Error('MATRIX_OWNED_CASE_REQUIRED');
+ out=validateSupplementOutput(out,generated,repo,'q','MATRIX_OWNED_CASE_REQUIRED');
  if(fs.existsSync(out))throw Error('MATRIX_FRESH_OUTPUT_REQUIRED');fs.mkdirSync(out);
  const start=Date.now(),deadline=Math.min(start+MATRIX_BUDGET_MS,adapterStartedAt+ADAPTER_TIMEOUT_MS-10000);
  const aggregate={schemaVersion:1,kind:'motion-matrix-binding-supplement',status:'FAIL',startedAt:new Date(start).toISOString(),budget:{supplementMs:MATRIX_BUDGET_MS,childMaxMs:MATRIX_CHILD_TIMEOUT_MS,originalProducerMs:840000,unchangedAdapterMs:ADAPTER_TIMEOUT_MS,reservedFinishMs:10000,availableMs:Math.max(0,deadline-start)},positive:null,faults:[],declaredToolInputs:tools.files,toolAllowlistMeaning:'All inherited members retained; only per-configuration sourceDependencies rows are observed includes.',sourceHashes:[],fullBusExecuted:false,hardwareIo:false,physicalAcceptance:false,wholeProcessCpuReduction:null};

@@ -28,6 +28,7 @@ export interface TopMonData {
   fanSpeedSource?: 'ymcc-fan-target' | 'unavailable';
   fpsLimitSource?: 'rtss-global' | 'unavailable';
   ts: number;
+  hwLifetimeMs?: number; // Source lifetime from ts; legacy top packets use 6s.
   cpuPowerValid?: boolean; // Explicit producer proof; missing sensors are not measured zero.
   cpuClockValid?: boolean;
   cpuTempValid?: boolean;
@@ -103,10 +104,14 @@ export function setTopMonitorData(data: TopMonData | null): void {
   const current = topMonitorData.value;
   // Equal sensor data and projected facts need no replacement, even when a
   // repeated raw snapshot carries the old AC/DC or battery capability.
-  if (current && current.ac === ac && current.hasBattery === hasBattery &&
-    (current === data || Object.is(current.ts, data.ts)) &&
-    Object.keys(current).length === Object.keys(data).length &&
-    Object.keys(data).every(key => key === 'ac' || key === 'hasBattery' || Object.is(current[key], data[key]))) return;
+  if (current && current.ac === ac && current.hasBattery === hasBattery) {
+    if (current === data) return;
+    if (Object.is(current.ts, data.ts)) {
+      const keys = Object.keys(data);
+      if (Object.keys(current).length === keys.length &&
+        keys.every(key => key === 'ac' || key === 'hasBattery' || Object.is(current[key], data[key]))) return;
+    }
+  }
   topMonitorData.value = data.ac === ac && data.hasBattery === hasBattery ? data : { ...data, ac, hasBattery };
 }
 

@@ -12,14 +12,17 @@ const constants=Object.fromEntries([...source.matchAll(/\b(kOemBit\w+)\s*=\s*1ul
 const producerEnum=/enum class OemProducerId[^\{]+\{([^}]+)\}/.exec(source)?.[1].split(',').map(s=>s.trim()).filter(s=>s!=='Count');
 const producerBody=/static constexpr std::array<uint64_t, kOemProducerCount> kOemProducerMasks = \{([\s\S]*?)\n\};/.exec(source)?.[1];if(!producerEnum||!producerBody)throw Error('Missing producer scope declarations');
 const producers=producerBody.split(',').map((expr,i)=>{const names=expr.match(/kOemBit\w+/g)||[];const value=names.reduce((v,k)=>{if(!(k in constants))throw Error('Unknown source mask '+k);return v|constants[k]},0n);return{name:producerEnum[i],mask:value,names};});if(producers.length!==producerEnum.length)throw Error('Producer mask order mismatch');
-const desc=block('static OnexCapDescriptor onexCapDescriptorFor(');const onexClasses=[...desc.matchAll(/cls == "([^"]+)"/g)].map(m=>m[1]);
+const desc=block('static OnexCapDescriptor onexCapDescriptorFor(');
+const contract=fs.readFileSync(path.join(repo,'capabilities/HcOneXVendorInputContract.h'),'utf8');
+const descriptorLookup=contract.match(/^inline constexpr Descriptor descriptorFor\(std::string_view cls\) \{[\s\S]*?^\}/m)?.[0];
+if(!descriptorLookup||!desc.includes('ymcc::capabilities::oem::onex::descriptorFor(cls)'))throw Error('OneX descriptor source changed');
+const onexClasses=[...descriptorLookup.matchAll(/cls == "([^"]+)"/g)].map(m=>m[1]);
+if(new Set(onexClasses).size!==6)throw Error('Review OneX descriptor model coverage');
 // Bind this analysis to actual selection and dispatch seams. Missing or changed
 // structural anchors require review rather than silently counting every key.
 const anchors=[
  'const bool gpdFam = g_machineIdentity.family == YmccFamily::Gpd &&',
  'g_machineIdentity.deviceClass == "HandheldCompanion.Devices.GPDWin5"',
- 'g_machineIdentity.family == YmccFamily::OneXPlayer &&',
- 'onexCapDescriptorFor(onexCls).valid',
  'if (gpdFam != g_gpdBack.enabled) gpdBackSetEnabled(gpdFam);',
  'if (onexFam != g_onexBack.enabled) onexBackSetEnabled(onexFam);',
  'const bool msiFam = g_machineIdentity.family == YmccFamily::MsiClaw;',
@@ -27,6 +30,10 @@ const anchors=[
  'if (msiFam != g_msiDinput.enabled.load(std::memory_order_acquire)) msiDinputSetEnabled(msiFam);',
  'return id(OemChordProfileId::None);',
 ];for(const a of anchors)if(!source.includes(a))throw Error('Reader-dispatch contract changed: '+a);
+const applyOneX=functionBody('onexBackApplyDescriptor');
+if(!/bool onexFam = false;\s+if \(g_machineIdentity\.family == YmccFamily::OneXPlayer\) \{\s+const auto descriptor = onexCapDescriptorFor\(onexCls\);\s+onexFam = descriptor\.valid;\s+if \(onexFam\) onexBackApplyDescriptor\(onexCls, descriptor\);/.test(source) ||
+   applyOneX.includes('onexCapDescriptorFor(') || source.split('onexCapDescriptorFor(onexCls)').length!==2)
+  throw Error('OneX per-tick descriptor admission changed');
 const classes=[];const seen=new Set();let keys=0,gaps=[];
 for(const m of matrix.models){if(seen.has(m.deviceClass))continue;seen.add(m.deviceClass);
  const family=m.family,cls=m.deviceClass;let selected=[];
@@ -59,7 +66,7 @@ const invariants={steamDeckSpecial2HasNoGlobalProducer:((globalKeyboardMask|allP
 if(!invariants.steamDeckSpecial2HasNoGlobalProducer||!invariants.steamDeckDoesNotSelectOneXSource)throw Error('Steam Deck source gap hypothesis contradicted; inspect current new reader');
 const report={schema:1,nativeMainSha256:sha(source),compiledMatrixSha256:sha(matrixData),modelClasses:classes.length,catalogKeys:keys,
   staticCandidateKeys:keys-gaps.length,sourceGaps:gaps,classes,invariants,
-  sourceBindings:{producerMasksSha256:sha(producerBody),onexDescriptorSha256:sha(desc),consumerSha256:sha(functionBody('nativeOemKeyMask')),keyboardEvaluatorSha256:sha(functionBody('oemChordEvalRules'))},
+  sourceBindings:{producerMasksSha256:sha(producerBody),onexDescriptorSha256:sha(desc),onexLookupSha256:sha(descriptorLookup),consumerSha256:sha(functionBody('nativeOemKeyMask')),keyboardEvaluatorSha256:sha(functionBody('oemChordEvalRules'))},
   producerScopes:producers.map(p=>({name:p.name,canonicalNames:p.names,maskDecimal:p.mask.toString()})),
   proofLimit:'static reachability; no claim of hardware readiness, event delivery, action suppression, lifecycle or real per-key input',hardwareIo:false,goalComplete:false};
 fs.writeFileSync(path.join(out,'oem-key-source-reachability.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({classes:classes.length,keys,staticCandidates:keys-gaps.length,sourceGaps:gaps.map(g=>g.deviceClass+':'+g.keyId),invariants},null,2));

@@ -7,6 +7,7 @@ import {REPO,MODULE,CASE_ID,moduleSources} from './adapter.mjs';
 import {allocateScratch,verifyScratch,archiveScratch,cleanupScratch} from './scratch.mjs';
 import {verifyCurrentReviewedScripts,reverseReviewedDelta} from './script-review.mjs';
 import {createRequire} from 'node:module';
+import {displayOwnerDirectory,fixturePowerShellJobEnvironment} from '../../../boot_modes_fixture/harness.mjs';
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const write=(file,value)=>fs.writeFileSync(file,JSON.stringify(value,null,2)+'\n');
@@ -14,9 +15,7 @@ const need=(ok,code)=>{if(!ok)throw Error(code);};
 const inside=(base,file)=>{const relative=path.relative(path.resolve(base),path.resolve(file));return !path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep);};
 export function evidencePath(value){
  need(typeof value==='string'&&/^[A-Za-z]:[\\/]/.test(value)&&!/[\0\r\n]/.test(value),'NATIVE_RECOVERY_EXPLICIT_LOCAL_OUTPUT');
- const root=path.resolve(value);need(!inside(REPO,root)&&!inside(root,REPO),'NATIVE_RECOVERY_REPO_BOUNDARY');
- need(path.parse(root).root.toLowerCase()!==(process.env.SystemDrive??'C:').toLowerCase()+'\\','NATIVE_RECOVERY_SYSTEM_VOLUME');
- for(let current=root;;){let stat;try{stat=fs.lstatSync(current);}catch(error){need(error.code==='ENOENT','NATIVE_RECOVERY_PATH_UNREADABLE');}if(stat)need(stat.isDirectory()&&!stat.isSymbolicLink(),'NATIVE_RECOVERY_REPARSE_OR_NOT_DIRECTORY');const parent=path.dirname(current);if(parent===current)break;current=parent;}
+ const root=displayOwnerDirectory(value);need(!inside(REPO,root)&&!inside(root,REPO),'NATIVE_RECOVERY_REPO_BOUNDARY');
  need(!fs.existsSync(root),'NATIVE_RECOVERY_FRESH_OUTPUT_REQUIRED');return root;
 }
 function walk(root){const files=[];function visit(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,entry.name);need(!entry.isSymbolicLink(),'NATIVE_RECOVERY_OUTPUT_REPARSE');if(entry.isDirectory())visit(file);else{need(entry.isFile(),'NATIVE_RECOVERY_OUTPUT_TYPE');files.push(file);}need(files.length<12000,'NATIVE_RECOVERY_OUTPUT_LIMIT');}}visit(root);return files.sort();}
@@ -110,7 +109,7 @@ export function runNativeRecovery(value,{prototype=false}={}){
  const verified=verifySourceContinuity(REPO,'native',spec,verifyCurrentReviewedScripts,reverseReviewedDelta),originalScriptReview=verified.receipt;
  for(const row of tool.files)need(hash(row.path)===row.sha256,'NATIVE_RECOVERY_TOOL_CHANGED:'+row.path);
  fs.mkdirSync(root,{recursive:true});const snapshot=captureInputs(root,spec,tool,verified),record=allocateScratch(root);write(path.join(root,'scratch-allocation.json'),record);const scratch=prepareExecution(record,root,snapshot),frozen=path.join(scratch,'input-sources',MODULE),args=path.join(root,'job-arguments.json');
- write(args,[path.join(frozen,'worker.mjs'),scratch]);const env={...process.env,PATHEXT:'.COM;.EXE;.BAT;.CMD'};delete env.NODE_OPTIONS;delete env.NODE_PATH;
+ write(args,[path.join(frozen,'worker.mjs'),scratch]);const env={...fixturePowerShellJobEnvironment(scratch),PATHEXT:'.COM;.EXE;.BAT;.CMD'};
  const jobStartedEpochMs=Date.now(),jobDeadlineEpochMs=jobStartedEpochMs+215000,jobReceiptPath=path.join(root,'owned-job.json');
  const job=spawnSync(tool.powershellExecutable,['-NoLogo','-NoProfile','-File',path.join(scratch,'input-sources/tools/ymcc_sim/global/host-process.ps1'),'-ProgramPath',tool.nodeExecutable,'-ArgumentsPath',args,'-DeadlineEpochMs',String(jobDeadlineEpochMs),'-CleanupReserveMs','5000','-DeadlineReceiptPath',jobReceiptPath],{cwd:scratch,env,windowsHide:true,timeout:220000,maxBuffer:4*1024*1024});
  fs.writeFileSync(path.join(root,'job.stdout.log'),job.stdout??'');fs.writeFileSync(path.join(root,'job.stderr.log'),job.stderr??'');

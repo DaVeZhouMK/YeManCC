@@ -33,7 +33,7 @@ export function monitorCpuTemperature(top: MonitorTop): number | null {
 }
 
 export function monitorHardwareFresh(top: MonitorTop, now: number, hwDown: boolean | undefined): boolean {
-  return !!top && !hwDown && !top.hwDown && top.ts > 0 && now - top.ts >= 0 && now - top.ts < 6000;
+  return !!top && !hwDown && !top.hwDown && top.ts > 0 && now >= top.ts && now - top.ts < (top.hwLifetimeMs ?? 6000);
 }
 export function monitorCoreFresh(top: MonitorTop, now: number, topFresh: boolean): boolean {
   return top?.coreUsageTs === undefined ? topFresh :

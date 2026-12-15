@@ -5,7 +5,13 @@ import crypto from 'node:crypto';
 import { spawnSync, execFile } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import {pathToFileURL} from 'node:url';
+import {pinBaselineBuild} from './fixtures/baseline_build_storage.mjs';
+import {fixtureOutputDirectory} from './boot_modes_fixture/harness.mjs';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 const root=process.cwd(), evidence=process.env.YMCC_BASELINE_EVIDENCE;
+const retention=process.env.YMCC_BASELINE_KEEP_EXE;
+if(retention!==undefined&&retention!=='1')throw Error('Use YMCC_BASELINE_KEEP_EXE=1 with explicit output');
+const keepExe=retention==='1';
 const virtualStartWriteFailure=process.argv.includes('--virtual-start-write-failure');
 const quickAppList=process.argv.includes('--quick-app-list');
 if(quickAppList&&process.argv.length!==3)throw Error('quick-app-list requires its own exclusive scope');
@@ -39,8 +45,7 @@ if(caseAt>=0&&(!(cleanupOnly||upgradeBoundaries||inputRuntimePower)||!process.ar
 const selectedCase=caseAt>=0?process.argv[caseAt+1]:null;
 async function runBaseline(evidence,monitorTools){
 if(!evidence)throw Error('Set YMCC_BASELINE_EVIDENCE to an owned isolated evidence directory');
-const {displayOwnerDirectory:boundedEvidenceDirectory}=await import(pathToFileURL(path.join(root,'tools/boot_modes_fixture/harness.mjs')).href);
-const out=boundedEvidenceDirectory(evidence), sourceRoot=path.resolve(root);
+const out=fixtureOutputDirectory(evidence), sourceRoot=path.resolve(root);
 if(out===sourceRoot||out.toLowerCase().startsWith(path.join(sourceRoot,'PowerControl').toLowerCase()+path.sep))throw Error('Evidence directory cannot overwrite configuration sources');
 const setup=monitorTools?.cl||process.env.YMCC_BASELINE_ENV_CMD||'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
 if(!fs.existsSync(setup)||/["%\r\n]/.test(setup))throw Error('Invalid explicit compiler environment');
@@ -65,13 +70,7 @@ const runRecorded=(name,program,args,options)=>{
 const inputs=JSON.parse(fs.readFileSync(path.join(out,'native-source-inputs.json'),'utf8'));
 const before=fs.readFileSync(path.join(out,'settings-baseline-native.cpp'));
 const sha=value=>crypto.createHash('sha256').update(value).digest('hex');
-function removeCompiledObject(){
- const file=path.join(out,'settings-baseline-native.obj'),entry=fs.lstatSync(file);
- if(!entry.isFile()||entry.isSymbolicLink())throw Error('Unexpected native baseline object');
- const receipt={path:file,bytes:entry.size,sha256:sha(fs.readFileSync(file))};
- fs.unlinkSync(file);
- return receipt;
-}
+
 const environmentInputs=(monitorTools?[setup,path.join(monitorTools.bin,'link.exe')]:[setup,path.join(root,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')]).map(file=>({path:path.resolve(file),sha256:sha(fs.readFileSync(file))}));
 const verifyInputs=()=>{
  for(const input of [...inputs,...environmentInputs])if(sha(fs.readFileSync(path.isAbsolute(input.path)?input.path:path.join(root,input.path)))!==input.sha256)throw Error('NATIVE_BASELINE_INPUT_CHANGED '+input.path);
@@ -79,7 +78,7 @@ const verifyInputs=()=>{
 };
 // Explicit private candidates must retain the bytes selected by prepare, both
 // before compilation and after execution, including an expected semantic FAIL.
-if(sectionCacheOnly||sourceMainCandidate||serialConfigOnly||virtualStartWriteFailure)verifyInputs();
+verifyInputs();
 let commandPreamble='', built;
 const source=path.join(out,'settings-baseline-native.cpp'), executable=path.join(out,'settings-baseline-native.exe');
 const compileOptions={cwd:out,encoding:'utf8',timeout:120000,windowsHide:true};
@@ -96,6 +95,9 @@ if(monitorTools){
 const diagnostics=(built.stdout||'')+(built.stderr||'');
 fs.writeFileSync(path.join(out,'compile.log'),diagnostics);
 if(built.status!==0)throw Error('NATIVE_BASELINE_COMPILE_FAILED '+(built.error?.message||built.status)+(monitorTools?'\n'+diagnostics.slice(-3500):''));
+const artifacts=pinBaselineBuild(out);
+artifacts.releaseObject();
+verifyInputs();
 const nativeArgs=[path.join(root,'PowerControl/settings-defaults-v1.json')];
 if(keyFeedbackCas){
  const owned=path.join(out,'owned'),file=path.join(owned,'key-feedback-test.json'),backup=file+'.bak';
@@ -117,7 +119,8 @@ if(keyFeedbackCas){
     try{const row=JSON.parse(stdout);assert(row.pid===child.pid,'writer PID mismatch');resolve(row);}catch(error){reject(error);}
    });
  });
- const request=(channel,level,expected=policy)=>({channel,level,expected});
+ const power={powerScope:[7,3,19],powerPublicationRevision:11};
+ const request=(channel,level,expected=policy)=>({channel,level,expected,...power});
  const unchanged=async(name,call,status)=>{
   const before=snapshot(),row=await run(call);
   assert(row.receipt.status===status&&JSON.stringify(snapshot())===JSON.stringify(before),name);
@@ -126,6 +129,13 @@ if(keyFeedbackCas){
  };
  const disk=()=>JSON.parse(snapshot()[0]);
  set(seed);
+ await unchanged('missing key feedback power scope never writes', {channel:'sound',level:2,expected:policy}, 'invalid-request');
+ await unchanged('superseded key feedback publication never writes', {...request('sound',2),powerPublicationRevision:10}, 'power-superseded');
+ await unchanged('key feedback retires before backup replacement', {...request('sound',2),fixtureRetireOnFlush:1}, 'power-superseded');
+ const beforeMain=fs.readFileSync(file,'utf8');
+ const retired=await run({...request('vibration',2),fixtureRetireOnFlush:2});
+ assert(retired.receipt.status==='power-superseded'&&fs.readFileSync(file,'utf8')===beforeMain,'key feedback retires before main replacement');
+ cases.push({name:'key feedback retires before main replacement',...retired});
  const same=await Promise.all([run(request('sound',0)),run(request('sound',2))]);
  assert(new Set(same.map(row=>row.pid)).size===2,'distinct writers required');
  const win=same.find(row=>row.receipt.status==='changed'),loss=same.find(row=>row.receipt.status==='conflict');
@@ -163,9 +173,9 @@ if(keyFeedbackCas){
  await unchanged('broken main is not silently recovered by a tier change',request('sound',2),'unavailable');
  verifyInputs();
  fs.writeFileSync(path.join(out,'key-feedback-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,
-  generatedConsumerSha256:sha(before),executableSha256:sha(fs.readFileSync(program)),removedObject:removeCompiledObject()},null,2),{flag:'wx'});
+  generatedConsumerSha256:sha(before),executableSha256:artifacts.executableSha256,...artifacts.retire(keepExe)},null,2),{flag:'wx'});
  console.log(`PASS native key feedback CAS: ${cases.length} cases`);
- process.exit(0);
+ return;
 }
 if(wallpaperPositionCas){
  const owned=path.join(out,'owned'),file=path.join(owned,'wallpaper-position-test.json'),backup=file+'.bak';
@@ -238,9 +248,9 @@ if(wallpaperPositionCas){
  cases.push({name:'both tuning fields commit independently',rows:tuningRows});
  verifyInputs();
  fs.writeFileSync(path.join(out,'wallpaper-position-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,
-   positionCases:tuningStart,tuningCases:cases.length-tuningStart,generatedConsumerSha256:sha(before),executableSha256:sha(fs.readFileSync(program)),removedObject:removeCompiledObject()},null,2),{flag:'wx'});
+   positionCases:tuningStart,tuningCases:cases.length-tuningStart,generatedConsumerSha256:sha(before),executableSha256:artifacts.executableSha256,...artifacts.retire(keepExe)},null,2),{flag:'wx'});
  console.log(`PASS native wallpaper position CAS: ${tuningStart} cases; tuning CAS: ${cases.length-tuningStart} cases`);
- process.exit(0);
+ return;
 }
 if(quickAppList)nativeArgs.push('--quick-app-list',path.join(out,'quick-app-list-owned'));
 if(fanPreset)nativeArgs.push('--fan-preset',path.join(out,'fan-preset-owned'));
@@ -286,9 +296,9 @@ if(fanBootCas){
  assert(legacy.status==='changed'&&legacy.enabled===true&&JSON.parse(snapshot()[0]).startupDesired.steamOverlayOnBoot===true,'legacy absence did not behave as OFF');
  cases.push({name:'legacy missing field',receipt:legacy});
  verifyInputs();
- fs.writeFileSync(path.join(out,'fan-boot-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,removedObject:removeCompiledObject()},null,2),{flag:'wx'});
+ fs.writeFileSync(path.join(out,'fan-boot-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,...artifacts.retire(keepExe)},null,2),{flag:'wx'});
  console.log(`PASS native fan boot CAS: ${cases.length} cases`);
- process.exit(0);
+ return;
 }
 if(controllerLighting)nativeArgs.push('--controller-lighting',path.join(out,'controller-lighting-owned'));
 if(monitorUnderlay)nativeArgs.push('--monitor-underlay',path.join(out,'monitor-underlay-owned'));
@@ -299,7 +309,7 @@ if(upgradeBoundaries)nativeArgs.push('--upgrade-boundaries',path.join(out,'upgra
 if(cleanupOnly)nativeArgs.push('--cleanup-history',path.join(out,'cleanup-history-owned'),...(selectedCase?[selectedCase]:[]));
 if(sectionCacheOnly)nativeArgs.push('--section-cache',path.join(out,'section-cache-owned'));
 if(serialConfigOnly)nativeArgs.push('--serial-config',path.join(out,'serial-config-owned'));
-fs.writeFileSync(path.join(out,'native-execution-identity.json'),JSON.stringify({generatedConsumerSha256:crypto.createHash('sha256').update(before).digest('hex'),executableSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(out,'settings-baseline-native.exe'))).digest('hex'),args:nativeArgs,scope:monitorEditor?'monitor-editor':monitorUnderlay?'monitor-underlay':controllerLighting?'controller-lighting':fanPreset?'fan-preset':quickAppList?'quick-app-list':virtualStartWriteFailure?'virtual-start-write-failure':inputRuntimePower?'input-runtime-power':upgradeBoundaries?'upgrade-boundaries-real-win32-io':serialConfigOnly?'serial-config-storage':sectionCacheOnly?'section-cache-real-win32-io':cleanupOnly?'cleanup-history-only':'original-default'},null,2)+'\n');
+fs.writeFileSync(path.join(out,'native-execution-identity.json'),JSON.stringify({generatedConsumerSha256:crypto.createHash('sha256').update(before).digest('hex'),executableSha256:artifacts.executableSha256,args:nativeArgs,scope:monitorEditor?'monitor-editor':monitorUnderlay?'monitor-underlay':controllerLighting?'controller-lighting':fanPreset?'fan-preset':quickAppList?'quick-app-list':virtualStartWriteFailure?'virtual-start-write-failure':inputRuntimePower?'input-runtime-power':upgradeBoundaries?'upgrade-boundaries-real-win32-io':serialConfigOnly?'serial-config-storage':sectionCacheOnly?'section-cache-real-win32-io':cleanupOnly?'cleanup-history-only':'original-default'},null,2)+'\n');
 const ran=runRecorded('native',path.join(out,'settings-baseline-native.exe'),nativeArgs,{cwd:out,encoding:'utf8',timeout:60000,windowsHide:true});
 const nativeDiagnostics=(ran.stdout||'')+(ran.stderr||'');
 fs.writeFileSync(path.join(out,'result.log'),nativeDiagnostics);
@@ -309,13 +319,15 @@ if(!sectionCacheOnly&&!sourceMainCandidate&&!serialConfigOnly&&!virtualStartWrit
 const result=JSON.parse(ran.stdout.trim().split(/\r?\n/).at(-1));
 if(quickAppList&&(result.status!=='PASS'||result.scope!=='quick-app-list'||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_QUICK_APP_LIST_SCOPE_MISMATCH');
 if(fanPreset&&(result.status!=='PASS'||result.scope!=='fan-preset'||result.fanHandlerCases!==5||result.fanRealIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_FAN_PRESET_SCOPE_MISMATCH');
-if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==14||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
-if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==23||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
+if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==15||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
+if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==32||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
 if(monitorEditor){
  const requiredCases=['passive gamepad disabled before commit','passive gamepad locked before commit',
-  'passive gamepad full position preimage changed','passive gamepad position preserves unrelated appearance'];
+  'passive gamepad full position preimage changed','passive gamepad position preserves unrelated appearance',
+  'timing repair after a live change','timing repair after a mode change',
+  'timing repair with unrelated change','timing-only boot repair'];
  if(result.status!=='PASS'||result.scope!=='monitor-editor'||result.oldHandlerCrossedTemplate!==true||
-    result.cases?.length!==27||new Set(result.cases).size!==27||requiredCases.some(name=>!result.cases.includes(name))||
+    result.cases?.length!==31||new Set(result.cases).size!==31||requiredCases.some(name=>!result.cases.includes(name))||
     result.installedSettingsWritten!==false)throw Error('NATIVE_MONITOR_EDITOR_SCOPE_MISMATCH');
  const {isDeepStrictEqual:equal}=await import('node:util');
  const initial=JSON.parse(fs.readFileSync(nativeArgs[0],'utf8'));
@@ -430,15 +442,12 @@ if(result.sourceSegmentsExtracted.cleanupUpgradePort)result.upgradeRecoveryBound
  purePolicyInput:result.sourceSegmentsExtracted.cleanupUpgradePort.purePolicy,
  purePolicyTransitiveInputs:result.sourceSegmentsExtracted.cleanupUpgradePort.purePolicyTransitive
 };
-if(result.status==='PASS')result.removedObject=removeCompiledObject();
-if(monitorTools)return result;
+if(result.status==='PASS')Object.assign(result,artifacts.retire(keepExe));
+if(monitorEditor||monitorUnderlay)return result;
 fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(result));
 }
 
-// Monitor editor builds are disposable. An explicit output reserves a new
-// directory for the compact receipt only; no source, binary, or settings pair.
-async function runMonitorSettingsScope(){
- const workspace=path.resolve('G:/YeManCC-Work'), temp=path.join(workspace,'Temp');
+const workspace=path.resolve('G:/YeManCC-Work');
  function plain(target,directory){
   const rel=path.relative(workspace,target);
   if(path.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+path.sep))throw Error('Monitor editor paths must stay inside G:/YeManCC-Work');
@@ -450,34 +459,39 @@ async function runMonitorSettingsScope(){
    directory=true;
   }
  }
- const report=evidence?path.resolve(evidence):null;
- function validateReport(){
-  if(!report)return;
-  plain(path.dirname(report),true);
-  if(fs.lstatSync(report,{throwIfNoEntry:false}))throw Error('Monitor editor evidence directory must be new');
- }
- plain(root,true);plain(temp,true);validateReport();
- const tool=path.join(temp,'SleepSdk6'), bin=path.join(tool,'vc/bin/Hostx64/x64'), cl=path.join(bin,'cl.exe');
+async function workspaceTools(){
+ const {workspaceMsvcRoot}=await import('./fixtures/monitor_workspace_msvc.mjs');
+ plain(root,true);
+ const tool=workspaceMsvcRoot(), bin=path.join(tool,'vc/bin/Hostx64/x64'), cl=path.join(bin,'cl.exe');
  const sdk=path.join(tool,'sdk'), version='10.0.26100.0';
  const includes=[path.join(tool,'vc/include'),...['ucrt','shared','um','winrt'].map(name=>path.join(sdk,'Include',version,name))];
  const libraries=[path.join(tool,'vc/lib/x64'),...['ucrt','um'].map(name=>path.join(sdk,'Lib',version,name,'x64'))];
  for(const dir of [...includes,...libraries])plain(dir,true);
  plain(cl,false);plain(path.join(bin,'link.exe'),false);
+ return {bin,cl,includes,libraries};
+}
+// Monitor editor publishes only a compact receipt, not the settings pair.
+async function runMonitorSettingsScope(){
+ const {createFixtureCaseScratch}=await import('./boot_modes_fixture/harness.mjs');
+ const {bin,cl,includes,libraries}=await workspaceTools();
+ const report=evidence?fixtureOutputDirectory(evidence):null;
  if(monitorUnderlay&&report){
   const result=await runBaseline(report,{bin,cl,includes,libraries});
   fs.writeFileSync(path.join(report,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
   console.log(JSON.stringify(result));
   return;
  }
- const work=fs.mkdtempSync(path.join(temp,monitorUnderlay?'settings-monitor-underlay-':'settings-monitor-editor-'));
+ const scratch=createFixtureCaseScratch(),work=scratch.root;
  process.env.YMCC_BASELINE_EVIDENCE=work;
  let result, reclaimed;
  try{result=await runBaseline(work,{bin,cl,includes,libraries});}
  finally{
+  if(evidence===undefined)delete process.env.YMCC_BASELINE_EVIDENCE;
+  else process.env.YMCC_BASELINE_EVIDENCE=evidence;
   plain(work,true);
   const allowed=new Set(['settings-baseline-native.cpp','settings-baseline-native.exe','settings-baseline-native.obj',
    'source-segments.json','native-source-inputs.json','compile-process.json','compile.log','source-dependencies.json',
-   'native-execution-identity.json','native-process.json','result.log']);
+   'linked-artifacts.json','native-execution-identity.json','native-process.json','result.log']);
   const entries=fs.readdirSync(work).map(name=>{
    const target=path.join(work,name), runtime=name==='runtime-temp';
    if(!runtime&&!allowed.has(name))throw Error('Unexpected monitor editor scratch entry: '+name);
@@ -486,19 +500,28 @@ async function runMonitorSettingsScope(){
    return {target,runtime};
   });
   reclaimed={files:0,bytes:0,residual:false};
-  for(const {target,runtime} of entries){
-   if(runtime)fs.rmdirSync(target);
-   else{reclaimed.bytes+=fs.statSync(target).size;fs.unlinkSync(target);++reclaimed.files;}
-  }
-  fs.rmdirSync(work);reclaimed.residual=fs.existsSync(work);
+  for(const {target,runtime} of entries)if(!runtime){reclaimed.bytes+=fs.statSync(target).size;++reclaimed.files;}
+  scratch.remove();reclaimed.residual=fs.existsSync(work);
   if(!result)console.error('MONITOR_EDITOR_FAILED_SCRATCH_RECLAIMED '+JSON.stringify(reclaimed));
  }
  result.scratchReclaimed=reclaimed;
  if(report){
-  validateReport();fs.mkdirSync(report);plain(report,true);
+  plain(fixtureOutputDirectory(report),true);
   fs.writeFileSync(path.join(report,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
  }
  console.log(JSON.stringify(result));
 }
-if(monitorEditor||monitorUnderlay)await runMonitorSettingsScope();
-else await runBaseline(evidence);
+if(keepExe&&(!evidence||monitorEditor))throw Error('Keeping the EXE requires full explicit native evidence');
+async function runSelected(){
+ if(monitorEditor||monitorUnderlay)return runMonitorSettingsScope();
+ const tools=process.env.YMCC_BASELINE_ENV_CMD?null:await workspaceTools();
+ return runBaseline(evidence,tools);
+}
+if(evidence){
+ const out=fixtureOutputDirectory(evidence);
+ if((monitorEditor||monitorUnderlay)&&fs.lstatSync(out,{throwIfNoEntry:false}))throw Error('Monitor editor evidence directory must be new');
+ await withHwinfoFixtureOutput(out,'baseline-native',runSelected);
+}else{
+ if(!monitorEditor&&!monitorUnderlay)throw Error('Set YMCC_BASELINE_EVIDENCE to an owned isolated evidence directory');
+ await runSelected();
+}

@@ -27,7 +27,7 @@ static BOOL WINAPI controlledExit(HANDLE,LPDWORD code){*code=0;return TRUE;}
 #undef GetExitCodeProcess
 #undef WaitForSingleObject
 using json=nlohmann::json;
-#include "sleep_power_revocation.h"
+#include "input_host_shared_power.h"
 using namespace ymcc::sleeppower;
 static SharedPowerV1 fixturePower;
 static RevocationMirrors revocation;
@@ -45,11 +45,24 @@ static std::deque<std::function<void()>> jobs;
 static bool acceptJobs=true;
 static unsigned polls=0;
 static std::atomic<bool> g_inputModuleReplayPending{false};
-static bool inputModulePayloadCurrent(){return true;}
+static unsigned payloadReads=0, replayStarts=0;
+static std::function<void()> duringPayloadRead;
+static bool inputModulePayloadCurrent(const std::function<bool()>& cancelled){
+ ++payloadReads;
+ if(duringPayloadRead) duringPayloadRead();
+ return !cancelled();
+}
 namespace ymcc::moduleMaintenance { static bool available(){return true;} }
 static std::atomic<bool> g_inputHostFaultHoldsStart{false};
 static void appendNativeLifecycleLog(const char*,const json&){}
-static bool inputHostQueueLifecycleWork(const char*){return true;}
+using ReplayPower=std::shared_ptr<ymcc::inputHost::sharedPower::Scope>;
+static ReplayPower queuedReplayPower;
+static int __cdecl readSharedSystemPower(SharedPowerV1* p,std::uint32_t bytes) noexcept{return readPower(p,bytes);}
+#define g_sharedPowerRevocations revocation
+static bool inputHostQueueLifecycleWorkInternal(const char*,void*,void*,const ReplayPower& power){
+ if(!power||!power->current())return false;
+ queuedReplayPower=power;++replayStarts;return true;
+}
 static bool gamepadSerialSubmit(std::function<void()> work){if(!acceptJobs)return false;jobs.push_back(std::move(work));return true;}
 static bool gamepadDriverSetupPollAndPublish(){++polls;return fixtureSetup->poll();}
 
@@ -94,6 +107,25 @@ int wmain(int argc,wchar_t** argv){try{
  acceptJobs=false;gamepadDriverSetupRequestRead();need("rejected queue submission releases coalescing ownership",jobs.empty()&&!g_gamepadSetupReadQueued.load());acceptJobs=true;gamepadDriverSetupRequestRead();need("next normal event can request observation after queue rejection",jobs.size()==1);
  g_exitRequested=true;work=std::move(jobs.front());jobs.pop_front();work();need("late queued work after exit does not sample or revive owner",polls==1&&!g_gamepadSetupReadQueued.load());gamepadDriverSetupRequestRead();need("exit rejects all fresh observation work",jobs.empty());g_exitRequested=false;}
 
+ {ymcc::GamepadDriverSetup setup;fixtureSetup=&setup;resetPower();
+  g_inputModuleReplayPending=true;fixturePower.flags|=kNotificationPending;
+  auto runRead=[&]{g_moduleMaintenanceNextProbe=0;gamepadDriverSetupRequestRead();
+   if(jobs.size()!=1)throw std::runtime_error("expected one setup worker");
+   auto work=std::move(jobs.front());jobs.pop_front();work();};
+  runRead();
+  need("pending suspend retains module replay without hashing",g_inputModuleReplayPending&&payloadReads==0&&replayStarts==0);
+  resetPower();duringPayloadRead=[] {revocation.revoke();};runRead();
+  need("revocation during hash retains module replay without starting or latching a fault",g_inputModuleReplayPending&&payloadReads==1&&replayStarts==0&&!g_inputHostFaultHoldsStart);
+  duringPayloadRead={};resetPower();++fixturePower.generation;runRead();
+  need("next ready scope revalidates payload and queues exactly one replay",!g_inputModuleReplayPending&&payloadReads==2&&replayStarts==1&&queuedReplayPower&&queuedReplayPower->current());
+  const auto retired=queuedReplayPower;
+  revocation.revoke();++fixturePower.generation;
+  need("retired queued replay restores the pending marker in a newer Ready",!inputModuleReplayPowerCurrent(retired)&&g_inputModuleReplayPending);
+  runRead();
+  need("restored replay issues a fresh scope only after new payload verification",payloadReads==3&&replayStarts==2&&!g_inputModuleReplayPending&&queuedReplayPower!=retired&&queuedReplayPower->current());
+  queuedReplayPower.reset();
+ }
+
  {ymcc::GamepadDriverSetup setup;seed(setup,out/L"live-refresh");setup.state_.store(ymcc::GamepadDriverSetup::Failed);setup.usbipUpgrade_["phase"]="failed";setup.usbipUpgrade_["detail"]="Access to the path is denied";setup.publishUsbipLocked();
   int reads=0;auto read=[&](const std::wstring& command){++reads;need("refresh launches observation only with no prepare mode",command.find(L"--usbip-observe")!=std::wstring::npos&&command.find(L"--prepare")==std::wstring::npos);auto bytes=std::filesystem::path(setup.root_).u8string();return json{{"batch","GP-USBIP-OBSERVE-1"},{"ownerPid",GetCurrentProcessId()},{"installRoot",std::string(bytes.begin(),bytes.end())},{"session",setup.sessionToken_},{"usbipUpgrade",{{"schemaVersion",1},{"phase","current"},{"installedVersion","0.9.8.1"},{"targetVersion","0.9.8.1"},{"detail","current verified inventory"},{"sequence",0}}}};};
   need("completed failed startup accepts current read-only inventory",setup.refreshUsbipObservation(read,fixtureCurrent,fixtureStamp));need("live inventory clears stale presentation without rewriting installer state",setup.usbipUpgradeSnapshot().value("phase","")=="current"&&setup.usbipUpgradeSnapshot().value("observationOnly",false)&&setup.state()==ymcc::GamepadDriverSetup::Failed);
@@ -124,8 +156,13 @@ int wmain(int argc,wchar_t** argv){try{
   const auto refreshed=observedHandler(request);need("actual refresh IPC consumes live inventory and broadcasts it",refreshed.at("usbipUpgrade").value("phase","")=="current"&&helperCalls==1&&eventCalls==1);
   need("actual refresh snapshot preserves startup failure separately",refreshed.at("usbipMaintenanceHistory").value("phase","")=="failed"&&refreshed.at("driverSetup")==ymcc::GamepadDriverSetup::Failed);
   need("live cache and event carry native admission identity",refreshed.at("usbipUpgrade").at("observationPower")==fixtureStamp);
-  observedHandler(request);need("actual repeated IPC does not repeat helper or broadcast",helperCalls==1&&eventCalls==1);
-  g_exitRequested=true;setup.lastObservationAt_=0;need("actual IPC exit fence rejects new observation",denied(request)&&helperCalls==1&&eventCalls==1);g_exitRequested=false;
+  need("a fresh reply identifies the exact sample",refreshed.value("usbipObservationFresh",false));
+  const auto cached=observedHandler(request);
+  need("throttled IPC cannot claim a fresh sample or repeat helper or broadcast",!cached.contains("usbipObservationFresh")&&helperCalls==1&&eventCalls==1);
+  setup.lastObservationAt_=0;
+  const auto resampled=observedHandler(request);
+  need("unchanged sample confirms the fresh reply without another broadcast",resampled.value("usbipObservationFresh",false)&&helperCalls==2&&eventCalls==1);
+  g_exitRequested=true;setup.lastObservationAt_=0;need("actual IPC exit fence rejects new observation",denied(request)&&helperCalls==2&&eventCalls==1);g_exitRequested=false;
  }
  std::ofstream(out/L"usbip-robustness-native.json")<<json({{"status","PASS"},{"checks",checks},{"actualConsumers",{"GamepadDriverSetup.poll","GamepadDriverSetup.usbipUpgradeSnapshot","gamepadDriverSetupRequestRead extracted from current main.cpp"}},{"hardwareIo",false},{"nativeWindowLoopExecuted",false}}).dump(2);std::cout<<"USBIP_ROBUSTNESS_NATIVE_PASS checks="<<checks.size()<<" hardwareIo=false\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

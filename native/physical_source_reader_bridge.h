@@ -17,6 +17,7 @@
 #include <thread>
 #include <utility>
 #include "decky_sidebar_launch.h"
+#include "managed_host_launch_environment.h"
 #if defined(_MSC_VER)
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -309,6 +310,7 @@ private:
         };
         for (const auto& arg : args) { command.push_back(L' '); command += detail::quote(arg); }
         if (command.size() >= 32767) return fail("command-length", ERROR_BAD_LENGTH);
+        auto environment = ymccManagedHostLaunchEnvironment();
         if (!current(revision)) return false;
         status(revision, "launching", true);
         STARTUPINFOW startup{};
@@ -316,7 +318,8 @@ private:
         startup.dwFlags = STARTF_USESHOWWINDOW;
         startup.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION info{};
-        const auto result = deckylaunch::create(context.helperExe, command, nullptr,
+        const auto result = deckylaunch::create(context.helperExe, command,
+            environment.empty() ? nullptr : environment.data(),
             std::filesystem::path(context.helperExe).parent_path().wstring(), startup, info);
         // Adopt immediately, including an exceptional creator failure that left
         // its own suspended child in PROCESS_INFORMATION.

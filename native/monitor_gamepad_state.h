@@ -35,6 +35,31 @@ inline Frame project(bool connected,const XINPUT_GAMEPAD& pad,bool guide,std::ui
     return {true,guide,buttons(pad),{stickPixel(pad.sThumbLX),-stickPixel(pad.sThumbLY),stickPixel(pad.sThumbRX),-stickPixel(pad.sThumbRY)},oem};
 }
 
+// The display can follow either controller while UI navigation and virtual
+// output continue to use their existing canonical source. Keep one entire
+// pad and its own Guide bit so simultaneous inputs cannot form a hybrid pad.
+template<class Canonicalize, class Active>
+inline Frame projectDisplayInput(bool connected, const XINPUT_GAMEPAD& primary, bool primaryGuide,
+    std::uint64_t oem, DWORD admitted, DWORD primarySlot, bool externalPriority,
+    const std::array<XINPUT_GAMEPAD,4>& pads, const std::array<bool,4>& guides,
+    Canonicalize canonicalize, Active active) noexcept {
+    if (connected && !externalPriority && primarySlot < pads.size() &&
+        (admitted & (admitted - 1u)) && !primaryGuide && !active(primary)) {
+        const DWORD alternate = admitted & ~(1u << primarySlot);
+        for (DWORD slot=0; slot<pads.size(); ++slot) {
+            if (!(alternate & (1u << slot))) continue;
+            const auto pad=canonicalize(pads[slot]);
+            if (guides[slot] || active(pad)) return project(true,pad,guides[slot],oem);
+        }
+    }
+    return project(connected,primary,primaryGuide,oem);
+}
+
+struct InputEpoch {
+    unsigned topology=0,identity=0;
+    bool operator==(const InputEpoch&) const noexcept=default;
+};
+
 struct PadMark {
     std::uint8_t x=0,y=0;
     bool down=false,click=false;

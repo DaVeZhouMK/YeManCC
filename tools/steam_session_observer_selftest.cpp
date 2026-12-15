@@ -1117,6 +1117,36 @@ static void historicalStartupRetentionCases(const std::wstring& root,const std::
         WaitForSingleObject(sameImage.shippingProcess.value,0)==WAIT_TIMEOUT);
     cache.clear();
     sourceCheck("historical-startup-fixture-trees-return",exact.finish()&&wrongImage.finish()&&contradicted.finish()&&sameImage.finish()&&unrelated.finish()&&late.finish()&&bridged.finish());
+    // A single full shortcut can start a second instance of the same image.
+    // The window is already known, but the first process has not exited yet.
+    Tree pending(root,gamePath,gamePath);
+    if(!capture(pending))throw std::runtime_error("pending same-image capture");
+    const auto pendingRow=row(pending,gamePath,full);
+    write(pendingRow);
+    const auto live=lateRead(pending);
+    const auto& pendingRemoval=live.startupRemovalWatch;
+    sourceCheck("pending-same-image-retains-retry-not-proof",live.complete&&!live.historicalStartupHandoff&&!!pendingRemoval);
+    const auto observeRow=[&](const std::string& text){
+        write(text);
+        std::shared_ptr<const SteamLogSourceView> notice;
+        owner.captureStartupLaunches(key,current,&notice);
+        if(!notice||!notice->complete)throw std::runtime_error("pending same-image notice");
+        return notice;
+    };
+    const auto noise=observeRow(pendingRow+"[2025-01-01 00:00:00] SSGL: unrelated update\n");
+    sourceCheck("pending-same-image-ignores-other-writes",pendingRemoval&&!pendingRemoval(*noise));
+    if(!pending.finishRoot())throw std::runtime_error("pending same-image parent exit");
+    const auto wrong=observeRow(pendingRow+drop(pending,other));
+    sourceCheck("pending-same-image-ignores-other-card",pendingRemoval&&!pendingRemoval(*wrong));
+    const auto removed=observeRow(pendingRow+drop(pending,full));
+    sourceCheck("pending-same-image-wakes-on-full-removal",pendingRemoval&&pendingRemoval(*removed));
+    const auto joined=lateRead(pending).historicalStartupHandoff;
+    sourceCheck("pending-same-image-fresh-read-joins-live-game",joined&&joined->launcherRemoved()&&
+        joined->historicalParent()->child()->witness().pid==pending.shippingPid&&joined->fullGameId()==full);
+    owner.retireStartupLaunches();
+    sourceCheck("pending-same-image-watch-dies-with-owner",pendingRemoval&&!pendingRemoval(*removed));
+    cache.clear();
+    sourceCheck("pending-same-image-processes-return",pending.finish());
 }
 int wmain(int argc, wchar_t** argv) {
     if(const auto result=SteamGameGroupRoleFixture::childMain(argc,argv))return *result;

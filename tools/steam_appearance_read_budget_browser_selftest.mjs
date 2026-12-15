@@ -46,7 +46,8 @@ try{
  const unknown={...absent,known:false,mode:'unknown'};
  const statusSession=state=>({steamRunning:state.running,steamPid:state.pid,steamBirth:state.birth});
  async function sessionPage({status=statusSession(steamSession()),holdUi=false,holdStatus=false,holdStatusReceipt=false,holdPolicy=false,failStatus=false,power=null,policyFromStatus=false,reentry=false}={}) {
-  const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));
+  const page=await browser.newPage();page.on('pageerror',e=>{errors.push(e.message);console.error(e.message);});
+  page.on('console',message=>{if(message.type()==='error')console.error(message.text().slice(0,300));});
   await page.clock.install();
   await page.addInitScript(options=>{
    const p=window.__sessionProbe={...options,calls:[]};
@@ -67,7 +68,13 @@ try{
   await page.goto('http://127.0.0.1:'+server.address().port);
   return {
    reads:()=>page.evaluate(()=>window.__fixture.calls.map(c=>c.action)),
-   snapshot:()=>page.waitForFunction(()=>window.__draft.getState().snapshot),
+   snapshot:async()=>{
+    try{return await page.waitForFunction(()=>window.__draft.getState().snapshot);}
+    catch(error){
+     console.error(await page.evaluate(()=>({actions:window.__fixture.calls.map(c=>c.action),error:window.__draft.getState().error,visible:window.__powerVisibility?.(),text:document.body.innerText.slice(0,350)})));
+     throw error;
+    }
+   },
    mode:mode=>page.waitForFunction(mode=>document.querySelector('.steam-state-card .sc-text')?.textContent===mode,mode,{timeout:5000}),
    setStatus:state=>page.evaluate(status=>Object.assign(window.__fixture.snapshot,status),statusSession(state)),
    release:kind=>page.evaluate(kind=>{const p=window.__sessionProbe;p['hold'+kind]=false;p['release'+kind]();},kind),
@@ -81,7 +88,7 @@ try{
  }
  const assertSessionReads=async(test,count,message)=>assert.deepEqual(await test.reads(),Array(count).fill('Status'),message);
  const powerState=(generation,publicationRevision,phase='ready',notificationPending=false)=>({
-  generation,publicationRevision,phase,notificationPending,known:true,observedNotificationSequence:generation,
+  generation,suspendSerial:generation,publicationRevision,phase,notificationPending,known:true,observedNotificationSequence:generation,
   hardwareWritesAllowed:phase==='ready'&&!notificationPending,inputReady:phase==='ready'&&!notificationPending,
  });
  const publishPower=(test,state)=>test.page.evaluate(state=>{
@@ -371,7 +378,7 @@ try{
    new CustomEvent('ipc:steamAppearance.backendChanged',{detail})),{phase,reason,linked:true,steamRunning:true});
   const burst=async test=>{for(const event of [settle,recheck,wait])await notice(test,event);};
   async function resumePage({bigpicture=true,powered=false}={}){
-   const test=await sessionPage(powered?{power:powerState(1,1)}:{});
+   const test=await sessionPage({power:powerState(1,1)});
    await test.snapshot();await test.mode('桌面Steam运行中');
    if(powered)await test.page.waitForFunction(()=>window.__powerVisibility()?.powerGeneration===1);
    if(bigpicture){await test.publish(steamSession('100','bigpicture'));await test.mode('大屏Steam运行中');}

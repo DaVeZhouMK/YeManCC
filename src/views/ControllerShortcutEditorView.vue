@@ -24,6 +24,7 @@ import ControllerKeyboardPreview from '@/components/ControllerKeyboardPreview.vu
 import { on as onIpc, isNativeRuntime } from '@/bridge/ipc';
 import { windowApi } from '@/bridge/api';
 import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { createSimulationEditorWidth } from '@/bridge/simulationEditorWidth';
 import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, syncSummonShortcutRules, type GamepadSettings } from '@/bridge/yeman';
 import { compareAndSwapInputSettings, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { focusGamepadElement } from '@/gamepad/focus';
@@ -166,36 +167,27 @@ const recordingInputs = ref<ControllerShortcutInput[]>([]);
 const pendingCombination = ref<ControllerShortcutInput[] | null>(null);
 watch(() => props.inputFlowVariant, () => { pendingCombination.value = null; cancelRecording(); });
 const widthOwner = `controller-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-const widthSession = ref(false);
 let editorDisposed = false;
 let editorLoadRevision = 0;
 const ownsMainWindow = isNativeRuntime && !/[?&]__ymccChild=\d+/.test(window.location.hash);
-let editorWidthRequest: Promise<void> | null = null;
-function setEditorWindowWidth(): Promise<void> {
-  if (!ownsMainWindow || editorDisposed) return Promise.resolve();
-  if (editorWidthRequest) return editorWidthRequest;
-  const permit = captureSharedPowerPublicationPermit();
-  if (!permit) return Promise.resolve();
-  const task = (async () => {
+let editorWidthActive = false, editorWidthReleased = false;
+const canOwnEditorWidth = () => ownsMainWindow && editorWidthActive && !editorWidthReleased && !editorDisposed && !closing.value;
+const setEditorWindowWidth = createSimulationEditorWidth(
+  () => canOwnEditorWidth() ? captureSharedPowerPublicationPermit() : null,
+  async permit => {
     try {
       const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2, permit);
-      if (editorDisposed || !permit.current()) {
-        if (receipt.ok) await windowApi.controllerEditorWidth(widthOwner, false).catch(() => undefined);
-        return;
-      }
-      widthSession.value = receipt.ok;
-      if (!receipt.ok) status.value = '当前窗口未能加宽，请检查窗口状态。';
-    } catch { if (!editorDisposed && permit.current()) status.value = '窗口加宽失败，仍可继续编辑。'; }
-  })();
-  editorWidthRequest = task;
-  void task.finally(() => { if (editorWidthRequest === task) editorWidthRequest = null; });
-  return task;
-}
-async function releaseEditorWindowWidth(): Promise<void> {
-  await editorWidthRequest;
-  if (!widthSession.value) return;
-  widthSession.value = false;
-  await windowApi.controllerEditorWidth(widthOwner, false).catch(() => undefined);
+      if (!receipt.ok && canOwnEditorWidth() && permit.current()) status.value = '当前窗口未能加宽，请检查窗口状态。';
+      return receipt;
+    } catch {
+      if (canOwnEditorWidth() && permit.current()) status.value = '窗口加宽失败，仍可继续编辑。';
+      return { ok: false };
+    }
+  }, () => windowApi.controllerEditorWidth(widthOwner, false),
+);
+function releaseEditorWindowWidth(): Promise<void> {
+  editorWidthReleased = true;
+  return setEditorWindowWidth.drain();
 }
 defineExpose({ releaseEditorWindowWidth });
 const allActionOptions = CONTROLLER_SHORTCUT_ACTIONS.filter((action) => action.available).map((action) => ({ value: action.id, label: `${action.category} · ${action.label}` }));
@@ -1287,6 +1279,7 @@ function closeKeydown(event: KeyboardEvent): void {
 function cancel(acknowledge: () => void): void {
   if (editorDisposed || closing.value) return;
   closing.value = true;
+  void releaseEditorWindowWidth();
   cancelRecording();
   const finish = () => {
     if (editorDisposed) return;
@@ -1356,12 +1349,23 @@ function onGamepadBack(event: Event): void {
   requestClose(origin);
 }
 
+function onGamepadPageCommand(event: Event): void {
+  if ((event as CustomEvent<{ action?: string }>).detail?.action !== 'edit-game' || event.defaultPrevented ||
+      firstLoadPending || !ownsFeedbackLayer(overlayEl.value)) return;
+  const button = dialogEl.value?.querySelector<HTMLButtonElement>('.new-action');
+  if (!button || !isControlAvailable(button) || !gamepadTargetInCurrentLayer(button) || !canEditDraft()) return;
+  event.preventDefault();
+  const origin = captureKeyFeedbackGamepadPower();
+  if (addRule() && origin) sendKeyFeedback('DefaultOk', button, origin);
+}
+
 let firstLoadPending = true;
 onMounted(() => {
   const initialFocus = document.activeElement;
   if (props.feedbackOrigin) editorFeedback.show(overlayEl.value, props.feedbackOrigin);
   holdCoveredBackground();
   observePreviewStage();
+  editorWidthActive = true;
   void setEditorWindowWidth();
   void load()
     .then(loaded => { if (loaded && props.initialActionId) { const existing = rules.value.find(rule => rule.actionId === props.initialActionId); if (existing) selectRule(existing.id); else addRule(); } })
@@ -1375,6 +1379,7 @@ onMounted(() => {
     });
   document.addEventListener('keydown', onKeydown);
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
+  window.addEventListener('gp:page-command', onGamepadPageCommand);
   window.addEventListener('keydown', onCaptureKeydown, true);
   window.addEventListener('keyup', onCaptureKeyup, true);
   window.addEventListener('pointerdown', onCapturePointerdown, true);
@@ -1385,7 +1390,9 @@ onMounted(() => {
   stopGamepadRecordingState = onIpc('shortcut.recording.stopped', onNativeRecordingStopped);
   if (isNativeRuntime) stopRecordingPower = onSharedPowerLifecycle(() => {
     if (recordingPermit && !recordingAdmitted()) cancelRecording('电源状态已变化，录制已取消，原组合已保留。');
-  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
+    void setEditorWindowWidth();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true,
+    onReadyRecheck: () => { void setEditorWindowWidth(); } });
   void nextTick(() => {
     const focused = document.activeElement;
     if ((focused === initialFocus || focused === document.body) && !closing.value && !closeConfirm.value && ownsFeedbackLayer(overlayEl.value)) {
@@ -1393,8 +1400,8 @@ onMounted(() => {
     }
   });
 });
-onActivated(() => { holdCoveredBackground(); if (!firstLoadPending && !props.initialActionId && !dirty.value && !recording.value) void load().catch(() => undefined); });
-onDeactivated(() => { ++editorLoadRevision; releaseCoveredBackground(); });
+onActivated(() => { editorWidthActive = true; void setEditorWindowWidth(); holdCoveredBackground(); if (!firstLoadPending && !props.initialActionId && !dirty.value && !recording.value) void load().catch(() => undefined); });
+onDeactivated(() => { editorWidthActive = false; void setEditorWindowWidth(); ++editorLoadRevision; releaseCoveredBackground(); });
 onBeforeUnmount(() => {
   releaseCoveredBackground();
   previewResizeObserver?.disconnect(); previewResizeObserver = null;
@@ -1402,6 +1409,7 @@ onBeforeUnmount(() => {
   void releaseEditorWindowWidth();
   document.removeEventListener('keydown', onKeydown);
   window.removeEventListener('ipc:gamepad-back', onGamepadBack);
+  window.removeEventListener('gp:page-command', onGamepadPageCommand);
   window.removeEventListener('keydown', onCaptureKeydown, true);
   window.removeEventListener('keyup', onCaptureKeyup, true);
   window.removeEventListener('pointerdown', onCapturePointerdown, true);
@@ -1465,7 +1473,7 @@ onBeforeUnmount(() => {
                   </template>
                   <span v-else class="action-management-hint">选择卡片管理动作</span>
                 </div>
-                <button class="new-action small-action" type="button" :disabled="busy || recording || recordingBusy || Boolean(newDraft)" data-key-feedback-own-cue @click="runDraftCommand($event, addRule)">{{newDraft?'正在新建…':'+ 新建动作'}}</button>
+                <button class="new-action small-action" type="button" :disabled="busy || recording || recordingBusy || Boolean(newDraft)" data-key-feedback-own-cue @click="runDraftCommand($event, addRule)">{{newDraft?'正在新建…':'Y · 新建动作'}}</button>
                 <nav class="rule-pagination" aria-label="快捷规则分页"><button type="button" :disabled="safeRulePage === 0 || recording || recordingBusy || busy" data-key-feedback-own-cue @click="turnRulePage(-1, $event)">上一页</button><span aria-live="polite">{{ safeRulePage + 1 }} / {{ rulePageCount }}</span><button type="button" :disabled="safeRulePage + 1 >= rulePageCount || recording || recordingBusy || busy" data-key-feedback-own-cue @click="turnRulePage(1, $event)">下一页</button></nav>
               </div>
             </section>
@@ -1570,7 +1578,7 @@ onBeforeUnmount(() => {
  * underneath them instead of being squeezed into a third column.
  */
 .editor-overlay{padding:0;overflow:hidden}
-.editor-stage{width:100%;height:100%;display:grid;place-items:center;overflow:hidden;transform:none}
+.editor-stage{container:editor-stage / inline-size;width:100%;height:100%;display:grid;place-items:center;overflow:hidden;transform:none}
 .editor-dialog{width:calc(100% - 24px);height:calc(100% - 24px);max-height:none;box-sizing:border-box;overflow:auto;scrollbar-gutter:stable;padding:14px}
 .editor-layout{grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
 .edit-column{grid-column:1/-1}
@@ -1641,14 +1649,14 @@ onBeforeUnmount(() => {
    .focused 由手柄引擎显式切换（tokens.css 只提供基础蓝环）。 */
 .small-action.focused,.apply-action.focused,.record-action.focused,.rule-enabled-action.active.focused{box-shadow:inset 0 0 0 2px #fff,var(--focus-ring)}
 
-@media(max-width:980px){
+@container editor-stage (max-width:980px){
   .editor-layout{grid-template-columns:repeat(2,minmax(0,1fr))}
   .preview-column,.rules-column{grid-column:auto}
   .edit-column{grid-column:1/-1}
   .rule-list{grid-template-columns:repeat(2,minmax(0,1fr));max-height:250px}
   .mirror-card :deep(.gamepad-visualizer){transform:scale(.74);margin-bottom:-34px}
 }
-@media(max-width:650px){
+@container editor-stage (max-width:650px){
   .editor-layout{grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
   .preview-column{display:grid}
   .preview-column,.rules-column{grid-column:auto}
@@ -1659,7 +1667,7 @@ onBeforeUnmount(() => {
   .timing-row{grid-template-columns:1fr 1fr}
   .editor-actions{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
-@media(max-width:420px){
+@container editor-stage (max-width:420px){
   .timing-row{grid-template-columns:1fr}
   .editor-actions{grid-template-columns:repeat(3,minmax(0,1fr))}
   .editor-actions span{display:none}
@@ -1702,13 +1710,13 @@ onBeforeUnmount(() => {
   .parameter-grid.keyboard-key-grid{grid-template-columns:repeat(auto-fit,minmax(44px,1fr))}
   .editor-actions{grid-template-columns:repeat(auto-fit,minmax(110px,1fr))}
 }
-@media(max-width:520px){
+@container editor-stage (max-width:520px){
   .editor-layout{grid-template-columns:minmax(0,1fr)}
   .rule-editor-card{grid-template-columns:minmax(0,1fr);grid-template-rows:none}
   .action-trigger-grid>div:first-child,.action-trigger-grid>div:nth-child(2),.recorder-bubble{grid-column:1;grid-row:auto}
   .mirror-card :deep(.gamepad-visualizer){transform:scale(.74);margin-bottom:-34px}
 }
-@media(min-width:860px){
+@container editor-stage (min-width:860px){
   .editor-layout{grid-template-columns:minmax(200px,.75fr) minmax(230px,.85fr) minmax(0,1.6fr);gap:14px}
   .edit-column,.preview-column,.rules-column{grid-column:auto}
   .rule-list{grid-template-columns:repeat(2,minmax(0,1fr));max-height:540px}
@@ -1733,7 +1741,7 @@ onBeforeUnmount(() => {
 .mirror-legend{display:flex;flex-wrap:wrap;gap:14px;font-size:11px}
 .mirror-legend span{display:inline-flex;align-items:center;gap:6px}
 .mirror-legend i{width:6px;height:6px;border-radius:50%}.selected-dot{background:var(--accent)}.live-dot{background:var(--diagram-live-color,var(--ok))}
-@media(min-width:980px){
+@container editor-stage (min-width:980px){
   /* Parameter/recording panels scroll independently; never recenter the device. */
   .editor-dialog{display:flex;flex-direction:column;overflow:hidden}
   .editor-top,.editor-width-toolbar{flex-shrink:0}
@@ -1777,18 +1785,18 @@ onBeforeUnmount(() => {
 .rule-pagination{padding-top:0;margin-top:0}
 .action-management-dock{box-sizing:border-box;min-height:117px;display:grid;align-content:center;padding:10px 0;border-top:1px solid rgba(255,255,255,.12)}
 .action-management-hint{color:var(--text-dim);font-size:11px;text-align:center}
-@media(min-width:980px){
+@container editor-stage (min-width:980px){
  .rule-list-card .rule-list{flex:1;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
  [data-layout-variant=popover] .rule-list-card .rule-list{overflow:visible}
  .editor-layout{grid-template-columns:minmax(185px,.78fr) minmax(0,1.9fr) minmax(285px,1.25fr)}
  .rule-list-card .rule-row{min-height:58px}
 }
-@media(max-width:650px){
+@container editor-stage (max-width:650px){
  .rule-list-card .rule-list{grid-template-columns:repeat(2,minmax(0,1fr))}
  .action-management-dock{min-height:117px}
 }
 
-@media(max-width:380px){.rule-list-card .rule-list{grid-template-columns:minmax(0,1fr)}}
+@container editor-stage (max-width:380px){.rule-list-card .rule-list{grid-template-columns:minmax(0,1fr)}}
 /* The accepted card popover stays fixed; only the global action placement varies. */
 .editor-top{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;margin-bottom:12px;flex-shrink:0}
 .editor-heading{display:flex;align-items:center;gap:18px;min-width:0}
@@ -1799,10 +1807,10 @@ onBeforeUnmount(() => {
 .editor-save-state.dirty i{background:#f5b942}
 .editor-global-footer{display:flex;align-items:center;justify-content:center;flex:0 0 auto;box-sizing:border-box;padding-top:10px;margin-top:10px;border-top:1px solid rgba(255,255,255,.08)}
 .editor-global-footer-split{justify-content:flex-end}
-@media(max-width:980px){.editor-top{align-items:flex-start;flex-wrap:wrap}.editor-heading{flex:1 1 100%}}
-@media(max-width:650px){.editor-top{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}.editor-heading{flex-wrap:wrap;gap:6px}.editor-global-footer{display:block}}
+@container editor-stage (max-width:980px){.editor-top{align-items:flex-start;flex-wrap:wrap}.editor-heading{flex:1 1 100%}}
+@container editor-stage (max-width:650px){.editor-top{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}.editor-heading{flex-wrap:wrap;gap:6px}.editor-global-footer{display:block}}
 /* Accepted desktop layout: wider two-column cards, modestly smaller device. */
-@media(min-width:980px){
+@container editor-stage (min-width:980px){
  .editor-layout{grid-template-columns:minmax(300px,1fr) minmax(0,1.45fr) minmax(350px,1.25fr)}
  .rule-list-card .rule-list{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
  .rule-list-card .rule-row{min-height:72px;padding:10px 9px}

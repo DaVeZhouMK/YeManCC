@@ -4,7 +4,8 @@ import InlineIcon from '@/components/InlineIcon.vue';
 import SleepRecoveryPanel from '@/components/SleepRecoveryPanel.vue';
 import { getSteamGameLink, type SteamGameLinkSnapshot } from '@/bridge/steamGameLink';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
-import { onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { invoke } from '@/bridge/ipc';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerPublicationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const snapshot = ref<SteamGameLinkSnapshot | null>(null);
 const busy = ref(false);
@@ -24,7 +25,7 @@ const note = computed(() => {
 let active = false;
 let read: { controller: AbortController; canRetainConfirmation: boolean; confirmed: boolean } | null = null;
 let cancelConfirmation: (() => void) | undefined;
-let powerReady = false;
+const powerReady = ref(false);
 let confirmNextReadFailure = false;
 let powerScope: string | undefined;
 let stopVisibility: (() => void) | undefined;
@@ -39,10 +40,12 @@ function retireRead(): void {
   retired?.controller.abort();
 }
 function observationScope(state: SharedPowerLifecycleSnapshot, ready: boolean): string {
-  return JSON.stringify([state.generation, state.suspendSerial, state.observedNotificationSequence, state.admissionRevision, ready]);
+  return JSON.stringify([state.generation, state.suspendSerial, state.observedNotificationSequence, state.admissionRevision, state.publicationRevision, ready]);
 }
 async function refresh(fromConfirmation = false): Promise<void> {
-  if (!active || !powerReady || !isUiVisible() || read) return;
+  if (!active || !powerReady.value || !isUiVisible() || read) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit) return;
   const owner = { controller: new AbortController(), canRetainConfirmation: !fromConfirmation, confirmed: false };
   const scope = powerScope;
   read = owner;
@@ -52,7 +55,21 @@ async function refresh(fromConfirmation = false): Promise<void> {
   if (fromConfirmation) queueMicrotask(() => { owner.canRetainConfirmation = true; });
   let retry = false;
   try {
-    const value = await getSteamGameLink(owner.controller.signal);
+    const signal = owner.controller.signal;
+    const value = await getSteamGameLink(permit, signal);
+    if (read !== owner) return;
+    const acceptPower = beginSharedPowerLifecycleReadback({ confirmReady: true });
+    const fact = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, { timeoutMs: 3000, signal });
+    if (read !== owner || signal.aborted) return;
+    acceptPower(fact);
+    if (read !== owner) return;
+    const live = getSharedPowerLifecycle();
+    if (!permit.current() || fact?.known !== true || !isUiPowerReady(fact) || live?.known !== true || !isUiPowerReady(live) ||
+        observationScope(live, true) !== scope || fact.generation !== live.generation ||
+        fact.suspendSerial !== live.suspendSerial || fact.observedNotificationSequence !== live.observedNotificationSequence ||
+        fact.publicationRevision !== live.publicationRevision) {
+      throw new Error('Steam contact power scope expired');
+    }
     if (read === owner) {
       confirmNextReadFailure = false;
       snapshot.value = value;
@@ -87,12 +104,11 @@ function activate(): void {
   if (active) return;
   active = true;
   stopPower = onSharedPowerLifecycle(state => {
-    const ready = state.phase === 'ready' && state.known === true &&
-      state.notificationPending !== true && state.scopeReadbackPending !== true;
+    const ready = sharedPowerPublicationKey(state) !== undefined;
     const scope = observationScope(state, ready);
     if (scope === powerScope) return;
     powerScope = scope;
-    powerReady = ready;
+    powerReady.value = ready;
     // The first read may only start when the window becomes visible.
     confirmNextReadFailure = ready;
     retireRead();
@@ -102,8 +118,9 @@ function activate(): void {
   }, {
     observeSuspendSerial: true,
     observeNotificationSequence: true,
+    observePublicationRevision: true,
     onReadyRecheck(state) {
-      if (!powerReady || cancelConfirmation || observationScope(state, true) !== powerScope) return;
+      if (!powerReady.value || cancelConfirmation || observationScope(state, true) !== powerScope) return;
       if (read) {
         if (read.canRetainConfirmation) read.confirmed = true;
       } else if (error.value) void refresh();
@@ -115,7 +132,7 @@ function activate(): void {
 function deactivate(): void {
   active = false;
   retireRead();
-  powerReady = false;
+  powerReady.value = false;
   confirmNextReadFailure = false;
   powerScope = undefined;
   snapshot.value = null;
@@ -131,7 +148,7 @@ onMounted(activate); onActivated(activate); onDeactivated(deactivate); onBeforeU
   <section class="steam-recovery-diagnostics" aria-label="非 Steam 游戏修复">
     <div class="recovery-heading">
       <h3><InlineIcon name="tools" />非 Steam 游戏修复</h3>
-      <button type="button" class="recovery-refresh" :disabled="busy" @click="refresh()">
+      <button type="button" class="recovery-refresh" :disabled="busy || !powerReady" @click="refresh()">
         <InlineIcon name="refresh" />{{ busy ? '读取中…' : '检查状态' }}
       </button>
     </div>

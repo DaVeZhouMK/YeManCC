@@ -37,7 +37,7 @@ set "LIB=%VCTOOLS%\lib\x64;%SDK%\Lib\%SDKVERSION%\um\x64;%SDK%\Lib\%SDKVERSION%\
 set "PATH=%SystemRoot%\System32;%VCTOOLS%\bin\Hostx64\x64;%PATH%"
 '''
     results=[]
-    variants=[('positive',None),('skip-required-blacklist',('if (!savedPathWhitelisted) userExcludes = sgExcludes();','if (false) userExcludes = sgExcludes();')),('skip-whitelist-refresh',('whitelist = sgGameWhitelist();','whitelist = {};')),('skip-custom-config',('if (snapshot.game.customConfigured) configuredGameExes = nativeConfiguredGameExes();','if (false) configuredGameExes = nativeConfiguredGameExes();'))]
+    variants=[('positive',None),('skip-required-blacklist',('if (!savedPathWhitelisted) userExcludes = sgExcludes(&valveLease);','if (false) userExcludes = sgExcludes(&valveLease);')),('skip-whitelist-refresh',('whitelist = sgGameWhitelist();','whitelist = {};')),('skip-custom-config',('if (snapshot.game.customConfigured) configuredGameExes = nativeConfiguredGameExes();','if (false) configuredGameExes = nativeConfiguredGameExes();'))]
     for name,mutation in variants:
         current=after
         if mutation:

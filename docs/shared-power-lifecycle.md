@@ -1,5 +1,15 @@
 # 统一睡眠生命周期
 
+## 当前接入核查（2026-12-13，未完成）
+
+当前主线 HEAD `2a59fa84`。旧段落中引用的 `all-consumers/CONSUMER-INVENTORY.json` 当前磁盘缺失，不能作为现版接入完成证明。当前核查清单位于工作区 `Testing/YMCC/Evidence/Sleep-Integration-Audit-20261213/INVENTORY.json`，绑定本次实际读取的源文件 SHA；没有恢复或伪造缺失的旧回执。
+
+已逐个核对 App 的 13 个现役驻留/恢复入口：监控 HUD、控制器快捷操作、轮盘、游戏策略、自动记忆、修改器自动准备、Lossless、后台更新、Steam 壁纸、共享游戏媒体、速度清理、降压和 App 恢复事务；其共享源接线存在。接线核对不是运行 PASS，更不是全部任务接入完成。页面功能、Native/managed 后台生产者、硬件/进程实际归还尚须逐项闭合。
+
+最近实际局部回归分别记录于 `Sleep-HUD-Frame-Failure-20261213`、`Sleep-HUD-Metadata-Retirement-20261213`、`Sleep-Resume-Transaction-Receipt-20261213`、`Sleep-Lossless-Program-Delivery-20261213` 的报告。各报告只证明其自身源/模拟范围，不拼接为整包或真实睡眠成功。
+
+Win5 9364 的迟到原游戏捕获、9367 的唤醒证明撤销，以及监控唤醒可见性仍以 `Sleep-Win5-Monitor-165751-20261213/REPORT.md` 等现场核查为入口；不以一次性 RunningLost、亮屏或已有模拟通过代替新一轮实际恢复授权。下一项优先核对修改器首选项/目录读取跨睡眠的持有与交接，必须保留设置写入串行合同，不为释放旧读取绕过尚未知完成的写入。
+
 原生 `native/main.cpp` 的 `PowerLifecycle`、generation 和恢复事务是唯一电源权威。`sleep_power_dispatch.h` 只负责进程内通知顺序及补送，`sleep_power_state.h` 是同进程只读 ABI。前端 `src/bridge/powerLifecycleState.ts` 共享读取原生当前事实，由首个／最后一个订阅者管理生命周期，不提交唤醒、不重放业务写入。
 
 `publicationRevision` 和 `observedNotificationSequence` 必须分别防倒退。callback 接收通知后、UI 消费并发布前，接收序号已经变化，而发布版本与 generation 可以不变；此时诊断 phase 仍可为 Ready，但 pending 门已经关闭硬件准入。旧 Ready 不能覆盖这个观察，也不能满足新的 Ready 确认。拒绝旧事实必须先于修改两个水位；最后一个订阅者退出时清除水位，晚回包不得进入新生命周期。

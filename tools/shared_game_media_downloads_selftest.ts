@@ -1,15 +1,34 @@
 import {strict as assert} from 'node:assert';
 import {MediaDownloads,downloadDescription,downloadInterruptionReason,type MediaDownloadState} from '../src/bridge/gameMediaDownloads';
-import {getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
+import {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
 if(process.argv.includes('--public-power-case')) {await publicMediaPowerCases();} else {
 const events=new EventTarget();Object.assign(globalThis,{window:events});
 let checks=0;const check=(value:unknown,message:string)=>{checks++;assert.ok(value,message);};const tick=()=>new Promise(resolve=>setImmediate(resolve));
 let ready=false,enabled=true,listen:((state:MediaDownloadState)=>void)|null=null,calls:any[]=[],pending:((state:MediaDownloadState)=>void)[]=[];
 const service=new MediaDownloads({ready:()=>ready,enabled:()=>enabled,listen:callback=>{listen=callback;return()=>{listen=null;};},invoke:((command:string,args:any)=>{calls.push({command,args});return new Promise(resolve=>pending.push(resolve as any));}) as any});
-const stop=service.start();check(calls.length===0,'no default-on startup before saved settings load');ready=true;events.dispatchEvent(new Event('ui-settings:loaded'));check(calls.length===1&&calls[0].args.enabled,'default-on applies once loaded');check(calls[0].args.cpuThreshold===15,'default threshold is fifteen percent');check(calls[0].args.pauseReason==='capacity-unavailable','capacity must be known before download');enabled=false;service.sync();service.policy('game-running');check(calls.length===1,'configuration requests coalesce behind one in-flight write');pending.shift()!({statusRevision:1,enabled:true});await tick();check(calls.length===2&&calls[1].args.enabled===false&&calls[1].args.pauseReason==='game-running','newest disabled setting and policy win');listen!({statusRevision:5,enabled:false,phase:'paused'});pending.shift()!({statusRevision:2,enabled:false,phase:'starting'});await tick();check(service.state.statusRevision===5,'older IPC response cannot overwrite newer event');check(downloadDescription(service.state).includes('已关闭'),'off label');enabled=true;service.policy('');check(calls.length===3&&calls[2].args.enabled,'policy resume reuses native queue');pending.shift()!({statusRevision:6,enabled:true,phase:'downloading',current:{name:'Fixture'},bytes:25,totalBytes:100,total:4,completed:1});await tick();check(downloadDescription(service.state).includes('25%'),'shared byte progress label');check(downloadDescription({enabled:true,phase:'completed',total:4,completed:4,unavailable:1}).includes('已跳过'),'no source is distinct from a downloaded video');check(downloadDescription({enabled:true,resourcePauseReason:'on-battery'}).includes('电池模式'),'battery stop label');check(downloadDescription({enabled:true,resourcePauseReason:'cpu-busy',cpuThreshold:30}).includes('30%'),'configured CPU pause label');check(downloadDescription({enabled:true,resourcePauseReason:'startup-protection'}).includes('30 秒'),'startup protection label');check(downloadInterruptionReason('media-network-read-failed').includes('网络'),'network interruption has a user reason');check(downloadInterruptionReason('worker-stalled').includes('无进展'),'stalled interruption has a user reason');stop();events.dispatchEvent(new Event('ui-settings:changed'));check(calls.length===3&&listen===null,'stop releases event subscriptions without polling');
+const stop=service.start();check(calls.length===0,'no default-on startup before saved settings load');ready=true;events.dispatchEvent(new Event('ui-settings:loaded'));check(calls.length===1&&calls[0].args.enabled,'default-on applies once loaded');check(calls[0].args.cpuThreshold===15,'default threshold is fifteen percent');check(calls[0].args.pauseReason==='capacity-unavailable','capacity must be known before download');enabled=false;service.sync();service.policy('game-running');check(calls.length===1,'configuration requests coalesce behind one in-flight write');pending.shift()!({statusRevision:1,enabled:true});await tick();check(calls.length===2&&calls[1].args.enabled===false&&calls[1].args.pauseReason==='game-running','newest disabled setting and policy win');listen!({statusRevision:5,enabled:false,phase:'paused'});pending.shift()!({statusRevision:2,enabled:false,phase:'starting'});await tick();check(service.state.statusRevision===5,'older IPC response cannot overwrite newer event');check(downloadDescription(service.state).includes('已关闭'),'off label');enabled=true;service.policy('');check(calls.length===3&&calls[2].args.enabled,'policy resume reuses native queue');pending.shift()!({statusRevision:6,enabled:true,phase:'downloading',current:{name:'Fixture'},bytes:25,totalBytes:100,total:4,completed:1});await tick();check(downloadDescription(service.state).includes('25%'),'shared byte progress label');check(downloadDescription({enabled:true,phase:'completed',total:4,completed:4,remaining:0,unavailable:1}).includes('已跳过'),'no source is distinct from a downloaded video');check(downloadDescription({enabled:true,resourcePauseReason:'on-battery'}).includes('电池模式'),'battery stop label');check(downloadDescription({enabled:true,resourcePauseReason:'cpu-busy',cpuThreshold:30}).includes('30%'),'configured CPU pause label');check(downloadDescription({enabled:true,resourcePauseReason:'startup-protection'}).includes('30 秒'),'startup protection label');check(downloadInterruptionReason('media-network-read-failed').includes('网络'),'network interruption has a user reason');check(downloadInterruptionReason('worker-stalled').includes('无进展'),'stalled interruption has a user reason');stop();events.dispatchEvent(new Event('ui-settings:changed'));check(calls.length===3&&listen===null,'stop releases event subscriptions without polling');
 check(downloadDescription({enabled:true,phase:'downloading',activeCount:10,parallelSlots:10,total:12,completed:2,bytes:1,totalBytes:4}).includes('正在下载 10 个'),'shared ten-lane status');
 check(downloadDescription({enabled:true,phase:'downloading',activeCount:5,resumedBytes:8192}).includes('断点续传'),'verified partial is visible in main UI');
+for(const [phase,label] of [['retrying','等待重试'],['requesting','正在重新请求']])for(const manual of [false,true]){
+ const detail=downloadDescription({enabled:!manual,phase,activeCount:1,total:4,completed:1,remaining:3,current:{name:'Fixture'},...(manual?{manualUntil:Date.now()+60000,manualTotal:1,manualCompleted:0}:{})});
+ check(detail.includes(label)&&detail.includes('Fixture')&&detail.includes(manual?'0 / 1':'1 / 4')&&!detail.includes('本轮已处理'),'active retry status and correct count for '+phase+' manual='+manual);
+}
 check(downloadInterruptionReason('media-staging-budget-full').includes('暂存'),'staging pause has a user reason');
+{
+ const sessionEnd:MediaDownloadState={enabled:true,phase:'completed',total:111,completed:109,remaining:2};
+ check(downloadDescription(sessionEnd).includes('等待下载')&&!downloadDescription(sessionEnd).includes('本轮已处理'),'session completion cannot imply a drained queue');
+ check(downloadDescription({...sessionEnd,pauseReason:'media-cache-budget-full'}).includes('自动壁纸缓存上限'),'retained work still reports its capacity pause');
+ const drained={...sessionEnd,total:109,remaining:0};
+ check(downloadDescription({...drained,catalogPending:true}).includes('正在准备本轮队列'),'pending discovery cannot borrow drained counters');
+ check(!downloadDescription({...drained,remaining:undefined}).includes('本轮已处理'),'missing remaining counter is not evidence of completion');
+ check(!downloadDescription({...drained,failed:1}).includes('本轮已处理'),'failed items cannot be hidden behind completion');
+ check(downloadDescription(drained).includes('本轮已处理'),'settled counters still display completion');
+}
+for(const [reason,detail] of [['media-cache-budget-full','自动壁纸缓存上限'],['media-cache-budget-unknown','用量暂不可确认'],['media-disk-space-low','磁盘余量不足']]){
+ check(downloadDescription({enabled:true,remaining:1,pauseReason:reason}).includes(detail),'preparation pause explains '+reason);
+ check(downloadDescription({enabled:true,remaining:1,phase:'deferred',reason}).includes(detail),'worker pause explains '+reason);
+ check(downloadDescription({enabled:true,remaining:1,phase:'deferred',pendingReason:reason,nextDueAt:Date.now()+20000}).includes(detail),'retry reports '+reason);
+}
 check(calls[0].args.catalog===false,'loaded production settings never request popular discovery');check(!downloadDescription({enabled:true,catalogStatus:'fetching'}).includes('热门榜'),'legacy catalog status does not display retired discovery');check(!downloadDescription({enabled:true,phase:'deferred',catalogStatus:'deferred'}).includes('热门榜'),'legacy catalog failure cannot block the local queue');
 check(downloadInterruptionReason('media-video-selection-expired').includes('重新搜索'),'expired chosen video has an actionable status reason');check(downloadDescription({enabled:false,reason:'media-video-selection-expired',phase:'deferred'}).includes('重新搜索'),'auto-off does not hide selected video failure');check(downloadDescription({enabled:false,manualUntil:Date.now()+60000,manualTotal:1,manualCompleted:0,total:30,completed:20}).includes('0 / 1'),'selected request counts only its own target');
 check(downloadDescription({enabled:true,pauseReason:'game-running',reason:'media-video-selection-expired',manualState:'deferred'}).includes('重新搜索'),'game pause does not hide a failed chosen-video request');
@@ -72,34 +91,41 @@ check(downloadDescription({enabled:true,pauseReason:'game-running',reason:'media
  for(const reason of ['battery-saver','low-battery','media-storage-unavailable','media-disk-space-low'])check(!downloadDescription({...manual,pauseReason:reason}).includes('手动补齐中'),'manual feedback retains hard policy pause: '+reason);
  check(downloadDescription({...manual,phase:'deferred',reason:'queue-unreadable'}).includes('暂不可读'),'unreadable diagnostic still precedes accepted manual feedback');
  check(downloadDescription({...manual,manualUntil:0,resourcePauseReason:'cpu-busy',remaining:1}).includes('CPU 占用'),'automatic work still displays CPU pause');
- check(downloadDescription({...manual,manualUntil:0,phase:'completed'}).includes('本轮已处理'),'settled automatic work still displays completion');
+ check(downloadDescription({...manual,manualUntil:0,inventoryAwaitUntil:0,phase:'completed'}).includes('本轮已处理'),'settled automatic work still displays completion');
+}
+for(const reason of ['media-cache-budget-full','media-cache-budget-unknown']){
+ const active={enabled:false,manualUntil:Date.now()+60000,manualSelectedCacheOverride:true,pauseReason:reason,current:{name:'Fixture'}};
+ check(downloadDescription(active).includes('手动补齐中'),'scoped selection shows its live status at '+reason);
+ check(downloadDescription({...active,resourcePauseReason:'media-disk-space-low'}).includes('磁盘余量不足'),'scoped cache exception preserves disk status');
 }
 console.log(JSON.stringify({ok:true,checks,scope:'production download coordinator; deterministic settings/IPC events, no native startup'}));
-
 }
 
 async function publicMediaPowerCases():Promise<void>{
- const args=process.argv.slice(2),names=['sequence-held-read','denial-ready','generation-change','metadata-only','startup-sequence','held-recheck','late-failure','stop','coalesced-ready','same-scope-readmission','recheck-observer-suspend'];
- assert.equal(args.length,4);assert.equal(args[0],'--public-power-case');assert.equal(args[2],'--out');
+ const args=process.argv.slice(2),names=['sequence-held-read','denial-ready','generation-change','metadata-only','startup-sequence','held-recheck','late-failure','stop','coalesced-ready','same-scope-readmission','reused-stamp-progress','recheck-observer-suspend'];
+ const receiptOnly = args.length === 3 && args[2] === '--receipt-only';
+ assert(args[0] === '--public-power-case' && (receiptOnly || (args.length === 4 && args[2] === '--out')));
  const selected=args[1];assert(selected==='all'||names.includes(selected),'Unknown public media power case');
- const {writeFileSync}=await import('node:fs');const {join,isAbsolute}=await import('node:path');assert(isAbsolute(args[3]));
+ const {writeFileSync}=await import('node:fs');const {join,isAbsolute}=await import('node:path');
+ if (!receiptOnly) assert(isAbsolute(args[3]));
  const results:any[]=[];const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
  for(const name of selected==='all'?names:[selected]){
-  const events=new EventTarget(),timers=new Map<number,{fn:()=>void,at:number}>(),calls:any[]=[],holds:any[]=[];let serial=0,now=0,hold=name!=='startup-sequence'&&name!=='recheck-observer-suspend';
+  const events=new EventTarget(),timers=new Map<number,{fn:()=>void,at:number}>(),calls:any[]=[],holds:any[]=[];let serial=0,now=0,hold=!['startup-sequence','recheck-observer-suspend','reused-stamp-progress'].includes(name);
   class Detail extends Event {detail:any;constructor(type:string,detail:any){super(type);this.detail=detail;}}
   const original={window:(globalThis as any).window,document:(globalThis as any).document,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout};
   const state:any={known:true,phase:'ready',generation:100,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:7};
   Object.assign(globalThis,{window:events,document:{visibilityState:'visible',addEventListener(){},removeEventListener(){}},setTimeout:(fn:()=>void,ms:number)=>{const id=++serial;timers.set(id,{fn,at:now+ms});return id;},clearTimeout:(id:number)=>timers.delete(id),__mediaPowerRead:()=>Promise.resolve({...state})});
-  const startupDeadline=Date.now()+30000;let downloads=0,rechecks=0;
+  const startupDeadline=Date.now()+30000;let downloads=0,rechecks=0,statusRevision=20,completed=2;
+  let push:((state:MediaDownloadState)=>void)|undefined;
   const invoke=async(command:string,args:any)=>{
    calls.push({command,args:{...args}});
    const status=command==='gameMedia.downloads',recheck=command==='gameMedia.background'&&args.recheck===true;
    if(status)downloads++;if(recheck)rechecks++;
    if(recheck&&name==='recheck-observer-suspend')return {statusRevision:30,enabled:false,phase:'paused',completed:2,remaining:1};
    if((status&&downloads===1&&name!=='held-recheck'||recheck&&name==='held-recheck')&&hold){return new Promise((resolve,reject)=>holds.push({resolve,reject}));}
-   return {statusRevision:20,enabled:true,phase:'paused',completed:2,remaining:1,...(name==='startup-sequence'?{resourcePauseReason:'startup-protection',startupProtectionUntil:startupDeadline}:{})};
+   return {statusRevision,enabled:true,phase:'paused',completed,remaining:1,...(name==='startup-sequence'?{resourcePauseReason:'startup-protection',startupProtectionUntil:startupDeadline}:{})};
   };
-  const owner=new MediaDownloads({workAllowed:()=>true,ready:()=>true,enabled:()=>true,threshold:()=>15,listen:()=>()=>{},invoke:invoke as any,schedule:((fn:any,ms:any)=>globalThis.setTimeout(fn,ms)) as any,cancel:((id:any)=>globalThis.clearTimeout(id)) as any});
+  const owner=new MediaDownloads({workAllowed:()=>true,ready:()=>true,enabled:()=>true,threshold:()=>15,listen:listener=>{push=listener;return()=>{push=undefined;};},invoke:invoke as any,schedule:((fn:any,ms:any)=>globalThis.setTimeout(fn,ms)) as any,cancel:((id:any)=>globalThis.clearTimeout(id)) as any});
   let stop:(()=>void)|undefined,offEarlier:(()=>void)|undefined,error:any;
   const publish=async(patch:any)=>{Object.assign(state,patch);events.dispatchEvent(new Detail('ipc:power.lifecycleChanged',{...state}));await flush();};
   try{
@@ -119,6 +145,23 @@ async function publicMediaPowerCases():Promise<void>{
     await publish({phase:'ready',hardwareWritesAllowed:true,notificationPending:false,publicationRevision:3});
     await owner.recheck();await flush();assert.equal(countWrites(),writes+1,'a fresh recheck can repair the same mismatch after Ready');
     results.push({name,passed:true,downloads,rechecks,backgroundWrites:countWrites()});continue;
+   }
+   if(name==='reused-stamp-progress'){
+    stop?.();stop=owner.start();await flush();
+    assert.equal(getSharedPowerLifecycle()?.publicationAdmissionReused,true);
+    assert.equal(downloads,before+1,'remount confirms status on the reused stamp');
+    statusRevision=22;completed=3;
+    push?.({statusRevision:22,completed:99});
+    assert.equal(owner.state.completed,2,'queued push cannot publish after remount readback');
+    await flush();assert.equal(owner.state.completed,3,'fresh read publishes actual progress');
+    push?.({statusRevision:22,completed:99});await flush();
+    assert.equal(downloads,before+2,'duplicate hint does not read twice');
+    await publish({publicationRevision:2});
+    push?.({statusRevision:23,completed:4});await flush();
+    assert.equal(owner.state.completed,4,'a new Native stamp restores normal progress delivery');
+    assert.equal(downloads,before+2);
+    assert.equal(calls.filter(x=>x.command==='gameMedia.background').length,writes+1,'only explicit remount may submit configuration');
+    results.push({name,passed:true,downloads});continue;
    }
    if(name==='stop') {stop();stop=undefined;await publish({publicationRevision:2,observedNotificationSequence:2});assert.equal(downloads,before);}
    else if(name==='metadata-only'){await publish({publicationRevision:2});assert.equal(downloads,before,'publication-only update must not duplicate healthy/held work');}
@@ -161,7 +204,9 @@ async function publicMediaPowerCases():Promise<void>{
   if(error)break;
  }
  const result={ok:results.length>0&&results.every(x=>x.passed),cases:results,scope:'actual MediaDownloads+actual public power source;memory-only IPC/settings/wallpaper facts and logical timers;no native/network/installed application',realDownloads:0,realPolicyWrites:0};
- writeFileSync(join(args[3],'MEDIA-POWER-RESULT.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;
+ if (!receiptOnly) writeFileSync(join(args[3],'MEDIA-POWER-RESULT.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
+ console.log(JSON.stringify(result));
+ if (!result.ok) process.exitCode=1;
 }
 
 async function publicMediaIpcCase(name:any,f:any){
@@ -373,8 +418,17 @@ async function publicMediaIpcCase(name:any,f:any){
   f.bus.dispatchEvent(new Event('pageshow'));await f.flush();
   check(reads().length===baseline+3,'explicit Native retirement must not retry or reacquire the same scope on focus');
   f.native.statusRevision++;f.native.completed=8;
-  await f.publish({publicationRevision:4,observedNotificationSequence:4});
-  check(reads().length===baseline+4&&f.service.state.completed===8,'only the successor scope repairs the retired checkpoint');
+  await f.publish({publicationRevision:4});
+  check(reads().length===baseline+4&&f.service.state.completed===8,'a new Ready publication repairs the retired checkpoint in the same scope');
+  assert.deepEqual(Array.from(reads().at(-1).args.powerScope),[100,0,3]);
+  await f.publish({publicationRevision:5});
+  check(reads().length===baseline+4,'another publication does not reread a healthy checkpoint');
+  f.dropStatus(1);const overtaken=f.service.refresh();await f.flush();
+  const older=reads().at(-1);
+  await f.publish({publicationRevision:6});
+  check(reads().length===baseline+5,'healthy held transport keeps its original deadline');
+  f.reply(older,{error:'media-power-transition'});await overtaken;await f.flush();
+  check(reads().length===baseline+6,'a late denial from the old publication repairs under the newer Ready');
   f.pushDownloadStatus({...f.native,statusRevision:++f.native.statusRevision,completed:9});await f.flush();
   check(f.service.state.completed===9&&writes().length===1,'passive current progress remains usable without replaying policy');
  }else if(name==='wake-status-ready-recheck'){
@@ -409,6 +463,10 @@ async function publicMediaIpcCase(name:any,f:any){
   await f.advance(10000);
   check(reads()===initial+2,'original wake read and its bounded retry must have expired');
   f.pushDownloadStatus(preSleep);await f.flush();
+  // This queued push was produced before suspend but its revision is newer
+  // than the renderer's last observed revision.
+  f.pushDownloadStatus({...preSleep,statusRevision:preSleep.statusRevision+1,completed:2});await f.flush();
+  check(f.service.state.completed===preSleep.completed,'newer queued pre-sleep push must await scoped readback');
   f.native.statusRevision++;f.native.completed=3;
   await f.publish({publicationRevision:3,observedNotificationSequence:3});
   check(reads()===initial+3&&f.service.state.completed===3,'duplicate pre-sleep push must not satisfy the wake read debt');
@@ -417,6 +475,24 @@ async function publicMediaIpcCase(name:any,f:any){
   await f.publish({publicationRevision:5,observedNotificationSequence:5});
   await f.advance(40000);
   check(reads()===initial+4&&writes().length===originalWrites&&manual().length===0,'a current equal-revision read settles recovery without replay or polling');
+  f.pushDownloadStatus({...f.native,statusRevision:++f.native.statusRevision,completed:4});await f.flush();
+  check(f.service.state.completed===4&&reads()===initial+4,'passive progress resumes after scoped readback');
+  const olderRead={...f.native};
+  f.dropStatus(1);
+  await f.publish({publicationRevision:6,suspendSerial:3,observedNotificationSequence:6});
+  const overtaken=f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads').at(-1);
+  f.native.statusRevision++;f.native.completed=5;
+  f.pushDownloadStatus({...f.native});await f.flush();
+  check(f.service.state.completed===4,'push alone must not publish during wake read');
+  f.dropStatus(1);
+  f.reply(overtaken,{result:olderRead});await f.flush();
+  const retry=f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads').at(-1);
+  assert.deepEqual(Array.from(retry.args.powerScope),[100,3,6]);
+  f.pushDownloadStatus({...f.native,statusRevision:f.native.statusRevision+1,completed:99});await f.flush();
+  check(f.service.state.completed===4,'unscoped progress remains unconfirmed while the retry is in flight');
+  f.reply(retry,{result:{...f.native}});await f.flush();
+  check(f.service.state.completed===5&&reads()===initial+6,'new progress overtaking the wake reply requires one current read');
+  check(writes().length===originalWrites&&manual().length===0,'progress hint cannot submit a command');
  }else if(name==='wake-status-checkpoint-unreadable'){
   const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads').length;
   const commands=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.background').length;
@@ -435,6 +511,16 @@ async function publicMediaIpcCase(name:any,f:any){
   await f.publish({publicationRevision:5,suspendSerial:3,observedNotificationSequence:5});
   check(reads()===originalReads+5&&f.service.state.reason===upgrade.reason,'a checkpoint format requiring upgrade is not a transient read failure');
   check(commands()===originalCommands,'checkpoint read recovery must not submit configuration, recheck or download commands');
+ }else if(name==='policy-reply-older-than-progress'){
+  check(writes().length===1&&f.heldPolicy===writes()[0],'initial policy response remains in flight');
+  f.pushDownloadStatus({statusRevision:5,enabled:true,phase:'completed',total:1,completed:1,remaining:0});
+  await f.flush();
+  check(f.service.state.statusRevision===5&&f.service.state.completed===1,'current Ready accepts the completed download notification');
+  f.reply(f.heldPolicy,{result:{...f.native,statusRevision:2,enabled:true,phase:'starting',completed:0}});
+  await f.flush();
+  check(f.service.state.statusRevision===5&&f.service.state.completed===1&&f.service.state.phase==='completed',
+    'late configuration response cannot replace the completed download with starting');
+  check(writes().length===1,'the old response does not restart the configuration request');
  }else if(name==='policy-lost-return'||name==='policy-remote-failure'){
   check(writes().length===1,'one original in-flight configuration');await f.publish({publicationRevision:2,observedNotificationSequence:2});
   check(writes().length===1,'a current snapshot must not replay an unknown transaction immediately');

@@ -2967,6 +2967,8 @@ async function profileRemovalFeedback(page,input,expected,trigger,dedicated){
   await dialog.getByRole('alert').filter({hasText:/专属配置已变化/}).waitFor();
   assert.deepEqual(await sounds(),[],'Conflicting revisions must not sound successful');
   assert.equal(await writes(),before);
+  assert.deepEqual(await input('back',[2,2,9],false,[2,2,9]),[]);
+  assert.equal(await dialog.count(),1,'A retired input cannot dismiss the live dialog');
   assert.deepEqual(await input('back',[2,2,9]),[]);
   assert.equal(await dialog.count(),0);
   await page.evaluate(()=>window.__profileChanged());
@@ -7213,14 +7215,15 @@ try{
       const power=[3,2,10];
       await page.waitForFunction(stamp=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(stamp),power);
       let seq=0;
-      const input=(action,stamp=power,keyFeedbackConfirm=false)=>page.evaluate(async ({action,stamp,keyFeedbackConfirm,uiSeq})=>{
+      const input=(action,stamp=power,keyFeedbackConfirm=false,inputScope)=>page.evaluate(async ({action,stamp,keyFeedbackConfirm,uiSeq,inputScope})=>{
         const f=window.__sectionFeedback;
         f.sounds.length=0;
         window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq,repeat:false,
-          provenance:{session:'section-fixture',keyFeedbackPower:stamp,keyFeedbackConfirm}}}));
+          provenance:{session:'section-fixture',keyFeedbackPower:stamp,keyFeedbackConfirm,
+            inputPowerScope:inputScope??f.scope(),inputPowerPublicationRevision:window.__uiPowerFixture.state.publicationRevision}}}));
         while(f.pending())await new Promise(requestAnimationFrame);
         return f.sounds.slice();
-      },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
+      },{action,stamp,keyFeedbackConfirm,uiSeq:++seq,inputScope});
       const expected=cue=>[{cue,document:'section-feedback',power}];
       if(mode==='mapping-return'){
         await steamMappingReturnFeedback(page,input,expected,reachByDirection);
@@ -7347,9 +7350,14 @@ try{
       if(mode){
         if(mode==='top'){
           await input('edit-game');
-          await page.locator('[data-gp-game-quick-menu]').waitFor();
+          await page.locator('[data-gp-game-quick-menu]').waitFor().catch(async error=>{
+            const state=await page.evaluate(()=>({errors:window.__previewErrors,focus:document.activeElement?.className,
+              game:document.querySelector('.game-recognition-status')?.innerText,
+              popup:document.querySelector('.game-recognition-popover')?.innerText,modal:document.querySelector('[data-gp-modal]')?.className}));
+            throw Error('Y menu did not open: '+JSON.stringify(state),{cause:error});
+          });
         }
-        const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
+        const trigger=mode==='top'?page.locator('[data-gp-game-quick-menu]').getByRole('button',{name:'全局模式',exact:true}):page.locator('[data-performance-remove]');
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
         else if(mode==='rules-edit')await gameRuleEditFeedback(page,input,expected);
         else if(mode==='profile-create')await profileCreateFeedback(page,input,expected);

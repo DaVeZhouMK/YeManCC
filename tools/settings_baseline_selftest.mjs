@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileSettingsConsumer, createSettingsFixture } from './fixtures/settings_baseline.mjs';
 
 export async function runSettingsBaselineChecks(options = {}) {
-const root = options.root || process.cwd();
+const root = options.root || fileURLToPath(new URL('../', import.meta.url));
 const contract = JSON.parse(fs.readFileSync(path.join(root, 'PowerControl/settings-baseline.json'), 'utf8'));
 const defaults = JSON.parse(fs.readFileSync(path.join(root, 'PowerControl', contract.defaultsFile), 'utf8'));
 const code = options.compiled || await compileSettingsConsumer(root);
@@ -24,6 +24,7 @@ const inactive = value => {
   assert.equal(value.input.applyStatus, 'safe-stop');
   for (const name of ['appliedRevision','appliedConfigHash','pendingConfigHash','hostAcknowledgedRevision','hostAcknowledgedConfigHash']) assert.equal(value.input[name], null);
   assert.equal(value.performanceSchedule.enabled, false);
+  assert.equal(value.performanceSchedule.suspended, true);
   assert.equal(value.startupDesired.virtualGamepadPersona, 'disabled');
   assert.equal(value.startupDesired.fanControl, false);
   assert.equal(value.fan.featureEnabled, false);
@@ -31,6 +32,134 @@ const inactive = value => {
   assert.equal(value.tdp.autoApply.wake, false);
 };
 const old = () => ({ schemaVersion: 1, ui: { theme: 'user-theme', custom: { keep: true } }, input: { revision: 17 }, extensions: { manualModule: { version: 'user' } }, future: { keep: true } });
+await check('controller lighting repository carries the original power publication over IPC', async () => {
+  const initial = detached(defaults);
+  Object.assign(initial.gamepad.feedback.lighting, { ownership: 'ymcc', enabled: true, off: false, mode: 'breathing', brightness: 65, speed: 55 });
+  const power = { powerScope: [7, 3, 19], powerPublicationRevision: 11 };
+  let current = true;
+  let retireDuringMetadata = false;
+  const fixture = createSettingsFixture(code, initial, undefined, { afterExists: () => {
+    if (retireDuringMetadata) current = false;
+  }, controllerLightingWrite: args => {
+    if (args.scope === 'speed') return { ok: false, reason: 'settings-power-superseded', content: '' };
+    current = false; // The commit succeeded before the originating publication retired.
+    return { ok: true, content: args.content };
+  } });
+  await fixture.repo.loadSettings();
+  const baseline = { value: 65, mode: 'breathing' };
+  assert.equal(await fixture.repo.saveControllerLightingTuning('brightness', 76, baseline, () => false, power), undefined);
+  assert.equal(fixture.state.calls.filter(message => message.cmd === 'settings.controllerLighting.write').length, 0);
+  retireDuringMetadata = true;
+  const beforeRetired = fixture.state.calls.length;
+  assert.equal(await fixture.repo.saveControllerLightingTuning('brightness', 76, baseline, () => current, power), undefined);
+  assert.deepEqual(fixture.state.calls.slice(beforeRetired).map(call=>call.cmd), ['fs.exists']);
+  retireDuringMetadata = false;
+  current = true;
+  const result = await fixture.repo.saveControllerLightingTuning('brightness', 76, baseline, () => current, power);
+  assert.equal(result.confirmed, true);
+  assert.equal(result.lighting.brightness, 76);
+  await assert.rejects(fixture.repo.saveControllerLightingTuning('speed', 81, { value: 55, mode: 'breathing' }, () => true, power), /电源状态已变化/);
+  const reads = fixture.state.calls.filter(message => message.cmd === 'fs.readTextFile');
+  assert.equal(reads.length, 2);
+  for (const {args} of reads) {
+    assert.deepEqual(Array.from(args.powerScope), power.powerScope);
+    assert.equal(args.powerPublicationRevision, 11);
+  }
+  const writes = fixture.state.calls.filter(message => message.cmd === 'settings.controllerLighting.write');
+  assert.deepEqual(writes.map(({ args }) => [args.scope, Array.from(args.powerScope), args.powerPublicationRevision]), [
+    ['brightness', [7, 3, 19], 11], ['speed', [7, 3, 19], 11],
+  ]);
+});
+await check('key feedback queue keeps the original publication and preserves a committed reply', async () => {
+  const policy = { sound: true, volume: 100, soundIntensity: 1, vibration: false, intensity: 1 };
+  let publication = 11;
+  const permit = { wire: { powerScope: [7, 3, 19], powerPublicationRevision: 11 }, current: () => publication === 11 };
+  const fixture = createSettingsFixture(code, detached(defaults), undefined, { keyFeedbackWrite: args => {
+    assert.equal(args.powerPublicationRevision, 11);
+    assert.deepEqual(Array.from(args.powerScope), [7, 3, 19]);
+    publication = 12;
+    return { status: 'changed', policy: { ...policy, soundIntensity: 2 } };
+  } });
+  const committed = fixture.repo.saveKeyFeedbackLevel('sound', policy, 2, permit);
+  const queued = fixture.repo.saveKeyFeedbackLevel('vibration', policy, 2, permit);
+  const rejected = assert.rejects(queued, /电源状态已变化/);
+  assert.equal((await committed).policy.soundIntensity, 2);
+  await rejected;
+  assert.equal(fixture.state.calls.filter(message => message.cmd === 'settings.keyFeedback.write').length, 1);
+});
+await check('key feedback wake read does not adopt an older settings sample', async () => {
+  const initial = detached(defaults);
+  initial.ui.keyFeedback = { sound: true, volume: 100, soundIntensity: 1, vibration: false, intensity: 1 };
+  for (const retire of [false, true]) {
+    const sampled = Promise.withResolvers(), release = Promise.withResolvers();
+    let reads = 0, current = true;
+    const fixture = createSettingsFixture(code, initial, undefined, { afterReadSample: async () => {
+      if (++reads === 1) { sampled.resolve(); await release.promise; }
+    } });
+    const old = fixture.repo.readKeyFeedbackConfig();
+    await sampled.promise;
+    const newer = detached(initial);
+    newer.ui.keyFeedback.intensity = 2;
+    fixture.state.files.set(fixture.state.file.toLowerCase(), JSON.stringify(newer));
+    const wire = {powerScope:[7,3,19],powerPublicationRevision:11};
+    const wake = fixture.repo.readKeyFeedbackConfig({current:()=>current,wire});
+    if (retire) current = false;
+    release.resolve();
+    assert.equal((await old).policy.intensity, 1);
+    const config = await wake;
+    assert.equal(config?.policy.intensity, retire ? undefined : 2);
+    assert.equal(reads, 1);
+    const scopedReads = fixture.state.calls.filter(call=>call.cmd==='fs.readTextFile');
+    assert.equal(scopedReads.length,retire?0:1);
+    if (!retire) {
+      assert.deepEqual(Array.from(scopedReads[0].args.powerScope),wire.powerScope);
+      assert.equal(scopedReads[0].args.powerPublicationRevision,11);
+    }
+    assert.equal(fixture.state.writes.length, 0);
+  }
+});
+await check('monitor placement readback carries the original publication and stops after retired metadata', async () => {
+  const power = {powerScope:[7,3,19],powerPublicationRevision:11};
+  for (const retireDuringExists of [false,true]) {
+    let current = true;
+    const fixture = createSettingsFixture(code, detached(defaults), undefined, {
+      afterExists: () => { if (retireDuringExists) current = false; },
+    });
+    const read = fixture.repo.readPersistedMonitorOutput({...power,check:()=>{
+      if (!current) throw Error('monitor read retired');
+    }});
+    if (retireDuringExists) await assert.rejects(read,/monitor read retired/);
+    else await read;
+    const reads = fixture.state.calls.filter(({cmd})=>cmd==='fs.readTextFile');
+    assert.equal(reads.length,retireDuringExists?0:1);
+    if (!retireDuringExists) {
+      assert.deepEqual(Array.from(reads[0].args.powerScope),power.powerScope);
+      assert.equal(reads[0].args.powerPublicationRevision,power.powerPublicationRevision);
+    }
+    assert.equal(fixture.state.writes.length,0);
+  }
+});
+await check('scoped settings updates bind the preimage read to the write publication', async () => {
+  const power = {powerScope:[7,3,19],powerPublicationRevision:11};
+  const currentFixture = createSettingsFixture(code, detached(defaults));
+  const check = () => {};
+  await currentFixture.repo.saveSettingsSection('tray',{resident:true},undefined,{},check,power);
+  await currentFixture.repo.updateSettings(value=>{value.tray.resident=false;},{},{...power,check,confirm:async()=>{}});
+  const reads = currentFixture.state.calls.filter(({cmd})=>cmd==='fs.readTextFile');
+  assert.equal(reads.length,2);
+  for(const {args} of reads){
+    assert.deepEqual(Array.from(args.powerScope),power.powerScope);
+    assert.equal(args.powerPublicationRevision,power.powerPublicationRevision);
+  }
+  assert.equal(currentFixture.state.writes.length,2);
+  let current = true;
+  const retired = createSettingsFixture(code, detached(defaults), undefined,{afterExists:()=>{current=false;}});
+  await assert.rejects(retired.repo.saveSettingsSection('tray',{resident:true},undefined,{},()=>{
+    if(!current)throw Error('retired preimage');
+  },power),/retired preimage/);
+  assert.equal(retired.state.calls.filter(({cmd})=>cmd==='fs.readTextFile').length,0);
+  assert.equal(retired.state.writes.length,0);
+});
 await check('global mouse defaults to automatic YMCC while retaining saved choices', async () => {
   const mouse = ({gamepad: {mouseMode, mouseBackend}}) => ({mouseMode, mouseBackend});
   const automatic = {mouseMode: 'auto', mouseBackend: 'ymcc'};
@@ -114,6 +243,25 @@ await check('common Steam overlay startup preserves missing ON and explicit OFF 
   }
   if (process.env.YMCC_BASELINE_OVERLAY_ROWS) fs.writeFileSync(process.env.YMCC_BASELINE_OVERLAY_ROWS, JSON.stringify(rows, null, 2), { flag: 'wx' });
 });
+await check('scoped Steam overlay startup readback does not replay a retired write', async () => {
+  const f=createFixture(code,detached(defaults));
+  await f.repo.loadSettings();
+  const baseline=f.state.writes.length;
+  let revision=11, complete, capture;
+  const sent=new Promise(resolve=>capture=resolve);
+  f.state.beforeWrite=args=>new Promise(resolve=>{complete=resolve;capture(args);});
+  const check=()=>{if(revision!==11)throw Error('STEAM_OVERLAY_BOOT_POWER_SUPERSEDED');};
+  const pending=f.repo.saveSettingsSection('startupDesired',{steamOverlayOnBoot:false},undefined,undefined,check,{powerScope:[2,1,3],powerPublicationRevision:11});
+  const args=await sent;
+  assert.deepEqual(Array.from(args.powerScope),[2,1,3]);
+  assert.equal(args.powerPublicationRevision,11);
+  revision++;complete();
+  await pending.catch(()=>{});
+  await assert.rejects(f.repo.readPersistedSteamOverlayBoot(check, {powerScope:[7,3,19],powerPublicationRevision:11}),/SUPERSEDED/);
+  assert.equal(await f.repo.readPersistedSteamOverlayBoot(()=>assert.equal(revision,12), {powerScope:[7,3,19],powerPublicationRevision:12}),false);
+  assert.equal(f.state.writes.length,baseline+1);
+  assert.equal(f.document().startupDesired.fanControl,defaults.startupDesired.fanControl);
+});
 await check('an existing boot template cannot overwrite a concurrent ordinary mouse preference', async () => {
   // The memory terminal does not implement the native three-way delta.
   for (const competing of ['mouseMode', 'mouseBackend', ...(nativeScope ? ['unrelated'] : [])]) {
@@ -188,6 +336,52 @@ await check('legacy 035 imports missing sections and commits receipt with an ato
   assert.equal(loaded.future.keep, true); assert.equal(f.state.writes.length, 1);
   assert.equal(f.state.writes[0].initialize, false); assert.deepEqual(detached(f.state.writes[0].baseline), original);
   assert.equal(loaded.configurationBaseline.revision, contract.revision);
+});
+await check('scoped input CAS binds its disk preimage to the original Ready publication', async () => {
+  const wire = {powerScope:[7,3,19],powerPublicationRevision:11};
+  for (const retire of [false,true]) {
+    let current = true;
+    const initial = detached(defaults);
+    initial.input.revision = 17;
+    const f = createSettingsFixture(code, initial, undefined, {afterExists:()=>{ if (retire) current=false; }});
+    const saving = f.repo.compareAndSwapInputSettings(17,{outputTarget:{persona:'steamdeck'}},undefined,
+      {powerPublication:{wire,current:()=>current}});
+    if (retire) await assert.rejects(saving,/电源许可已失效/);
+    else assert.equal((await saving).ok,true);
+    const reads=f.state.calls.filter(({cmd})=>cmd==='fs.readTextFile');
+    assert.equal(reads.length,retire?0:1);
+    assert.equal(f.state.writes.length,retire?0:1);
+    if (!retire) {
+      assert.deepEqual(Array.from(reads[0].args.powerScope),wire.powerScope);
+      assert.equal(reads[0].args.powerPublicationRevision,11);
+    }
+  }
+});
+await check('scoped input CAS retires old success and conflict replies before publication', async () => {
+  const wire = {powerScope:[7,3,19],powerPublicationRevision:11};
+  for (const conflict of [false,true]) {
+    let current = true, notifications = 0;
+    const initial = detached(defaults);
+    initial.input.revision = 17;
+    const f = createSettingsFixture(code, initial);
+    const stop = f.repo.onInputSettingsChanged(()=>{ notifications++; });
+    try {
+      f.state.beforeWrite = () => {
+        if (conflict) {
+          const newer = f.document();
+          newer.input.revision = 19;
+          f.state.files.set(f.state.file.toLowerCase(),JSON.stringify(newer));
+        }
+        current = false;
+      };
+      const result = await f.repo.compareAndSwapInputSettings(17,{outputTarget:{persona:'steamdeck'}},undefined,
+        {powerPublication:{wire,current:()=>current}});
+      assert.equal(result.reason,'cancelled');
+      assert.equal(result.currentRevision,17);
+      assert.equal(notifications,0);
+      assert.equal(f.document().input.revision,conflict?19:18);
+    } finally { stop(); }
+  }
 });
 await check('first input CAS completes legacy migration before publishing a completion receipt', async () => {
   const overlayRows=[];
@@ -282,6 +476,41 @@ await check('unknown fields including baseline extensions and native receipts su
   assert.equal(f.document().configurationBaseline.note.keep, true); assert.equal(f.document().domainLogs.virtual, true);
   assert.equal(f.document().steamDeckMouse.revision, 27); assert.equal(f.document().input.revision, current.input.revision);
 });
+await check('global CCD preference survives unrelated writes and explicit reset without changing legacy CPU preferences', async () => {
+  const current = detached(defaults);
+  current.cpu.autostart.ccd = { enabled: true, mode: 1 };
+  current.cpu.lock.ac = 80;
+  const f = createFixture(code, current);
+  const original = await f.repo.loadSettings({ requireReady: true });
+  assert.equal(original.cpu.ccdMode, undefined, 'legacy autostart must not silently become active intent');
+  await f.repo.updateSettings(settings => { settings.cpu.ccdMode = 2; });
+  const bank = coreMode => ({ mode: 'manual', tdp: 24, tdpCeiling: 30,
+    auto: { bias: 50, saving: 'none', coreSplit: 15, coreLow: 'littleOnly', coreHigh: 'bigFirst' },
+    manual: { frequencyMHz: 3000, unlimited: false, aggressiveness: 60, turbo: true, coreMode } });
+  const controls = { version: 1, ac: bank('bigOnly'), dc: bank('littleOnly') };
+  await f.repo.updateSettings(settings => {
+    settings.performanceSchedule.controls = detached(controls);
+    settings.performanceSchedule.hyperThreadPolicy = 'off';
+    settings.performanceSchedule.templateDefaults = false;
+  });
+  assert.equal(f.document().cpu.ccdMode, 2, 'saving the performance schedule must not overwrite CCD');
+  await f.repo.saveSettingsSection('music', { volume: 0.33 });
+  for (const mode of [2, 0]) {
+    if (mode === 0) await f.repo.updateSettings(settings => { settings.cpu.ccdMode = 0; });
+    f.repo.clearSettingsCache();
+    const reopened = await f.repo.loadSettings({ requireReady: true });
+    assert.equal(f.document().cpu.ccdMode, mode);
+    assert.equal(reopened.cpu.ccdMode, mode);
+    assert.equal(f.document().performanceSchedule.hyperThreadPolicy, 'off');
+    assert.equal(reopened.performanceSchedule.hyperThreadPolicy, 'off');
+    assert.deepEqual(detached(f.document().performanceSchedule.controls), controls);
+    assert.deepEqual(detached(reopened.performanceSchedule.controls), controls);
+    assert.deepEqual(detached(reopened.cpu.autostart), detached(original.cpu.autostart));
+    assert.deepEqual(detached(reopened.cpu.lock), detached(original.cpu.lock));
+    assert.equal(reopened.music.volume, 0.33);
+  }
+  assert.equal(f.state.writes.length, 4, 'reopening a healthy document must not rewrite it');
+});
 await check('future or malformed baseline cannot read, CAS, rewrite or fall back to stale mirrors', async () => {
   for (const stamp of [null, [], 'future', { id: 'other', revision: 1, legacyImported: true },
     { id: contract.id, revision: 2, legacyImported: true }, { id: contract.id, revision: '1', legacyImported: true },
@@ -304,14 +533,21 @@ await check('future or malformed baseline cannot read, CAS, rewrite or fall back
   }
 });
 await check('failed first migration preserves originals and retries without a false completion marker', async () => {
-  const f = createFixture(code, old()), before = f.text();
-  f.state.writeFailure = true; inactive(await f.repo.loadSettings());
+  const legacy = old();
+  legacy.performanceSchedule = { configured: true, enabled: false, suspended: false,
+    profiles: { ac: { balanced: { coreMode: 'only-big' } }, dc: { balanced: { coreMode: 'only-small' } } } };
+  const f = createFixture(code, legacy), before = f.text();
+  f.state.writeFailure = true;
+  const fallback = await f.repo.loadSettings(); inactive(fallback);
+  assert.equal(fallback.performanceSchedule.configured, true);
+  assert.deepEqual(detached(fallback.performanceSchedule.profiles), legacy.performanceSchedule.profiles);
   const recovery = f.repo.getSettingsRecoveryState();
   assert.equal(recovery.status, 'runtime-fallback'); assert.equal(recovery.reason, 'write-failed');
   assert.equal(recovery.persisted, false); assert.match(recovery.message, /interrupted/);
   assert.equal(f.text(), before); assert.equal(f.state.writes.length, 0);
   assert.equal(Object.hasOwn(f.document(), 'configurationBaseline'), false);
   f.state.writeFailure = false; const loaded = await f.repo.loadSettings();
+  assert.equal(loaded.performanceSchedule.suspended, false, 'temporary fallback must not persist a pause over the saved schedule');
   assert.equal(loaded.configurationBaseline.legacyImported, true); assert.equal(f.state.writes.length, 1);
   assert.equal(f.repo.getSettingsRecoveryState().status, 'ready');
 });
@@ -361,6 +597,46 @@ await check('compatible baseline backup restores and closes legacy import withou
   assert.equal(f.text(f.state.file + '.bak'), JSON.stringify(defaults));
   assert([...f.state.files.values()].includes('{broken-main'));
   assert(!f.state.calls.some(c => c.cmd === 'fs.readTextFile' && f.key(c.args.path).endsWith('music_player.json')));
+});
+await check('first monitor toggle after backup recovery preserves global timing, both templates and independent modes', async () => {
+  for (const mode of ['global', 'xbox', 'steam', 'xbox-steam']) {
+    const backup = detached(defaults), enabled = mode === 'steam' || mode === 'xbox-steam';
+    const preferences = {enabled: !enabled, output: 'ymcc', ymccVisibility: 'game-running', ymccTemplate: 'A',
+      ymcc: {visibility: 'game-running', scale: 1.25}, ymccTemplates: {A: {scale: 1.25}, B: {scale: .75}}};
+    const saved = {schema: 1, current: mode, boot: mode, bootEnabled: true, revision: 11,
+      global: {monitor: {preferences}, audioOptimization: {enabled: !enabled}},
+      scenes: {steam: {overrides: {monitor: {preferences: {ymccTemplate: 'B'}}, audioOptimization: {enabled}}}},
+      presets: {global: {saved: {overrides: {monitor: {preferences: detached(preferences)}}}}}};
+    backup.extensions.bootModes = saved;
+    backup.cpu.ccdMode = 2;
+    backup.performanceSchedule.hyperThreadPolicy = 'off';
+    delete backup.rtss.monitorOutput;
+    const f = createFixture(code, '{broken-main', backup);
+    const recovered = await f.repo.loadSettings({requireReady: true});
+    assert.equal(f.repo.getSettingsRecoveryState().source, 'backup');
+    assert.deepEqual(detached(recovered.extensions.bootModes), saved);
+    assert.equal(f.text(f.state.file + '.bak'), JSON.stringify(backup));
+    const before = f.document();
+    const view = await f.repo.readSettingsSection('rtss', {retryTransientRead: true});
+    assert.equal(view.monitorOutput?.ymccVisibility, 'game-running', 'first HUD read lost global timing');
+    const wake = await f.repo.readPersistedMonitorOutput({powerScope:[1,0,0],powerPublicationRevision:1,check(){}});
+    assert.equal(wake?.ymccVisibility, 'game-running', 'wake HUD read lost global timing');
+    assert.deepEqual(f.document(), before, 'a read-only HUD view rewrote recovered settings');
+    // The enabled-only shortcut owns the effective switch, not the rest of the saved HUD.
+    await f.repo.updateSettingsWithReceipt(settings => {
+      settings.rtss.monitorOutput = {...settings.rtss.monitorOutput, enabled};
+    }, settings => settings.rtss.monitorOutput);
+    assert.deepEqual(JSON.parse(f.text(f.state.file + '.bak')), before);
+    f.repo.clearSettingsCache();
+    const reopened = await f.repo.loadSettings({requireReady: true});
+    const expected = detached(saved);
+    expected.global.monitor.preferences.enabled = enabled;
+    expected.revision++;
+    assert.deepEqual(detached(reopened.extensions.bootModes), expected, mode + ': only the global switch may change');
+    assert.equal(reopened.cpu.ccdMode, 2);
+    assert.equal(reopened.performanceSchedule.hyperThreadPolicy, 'off');
+    assert.equal(f.state.writes.length, 2, 'recovery and toggle must each commit once');
+  }
 });
 await check('recovering malformed compatible backup commits repairs once using its original delta baseline', async () => {
   const backup=detached(defaults);backup.rtss=null;backup.cpu.profiles='old-shape';backup.future={preserve:true};
@@ -445,7 +721,15 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     if(process.argv[i]==='--case')selectedNames.push(process.argv[i+1]);
     else {assert(nativeFilesDir===undefined,'duplicate native file mode');nativeFilesDir=process.argv[i+1];}
   }
+  let reportFile;
+  if (process.env.YMCC_BASELINE_REPORT) {
+    const {fixtureOutputDirectory,bootFixtureOutputFile}=await import('./boot_modes_fixture/harness.mjs');
+    const requested=process.env.YMCC_BASELINE_REPORT;
+    const parent=fixtureOutputDirectory(path.dirname(requested));
+    reportFile=bootFixtureOutputFile(parent,path.basename(requested));
+    assert(!fs.existsSync(reportFile),'Baseline report requires fresh output');
+  }
   const result = await runSettingsBaselineChecks({ selectedNames,nativeFilesDir });
-  if (process.env.YMCC_BASELINE_REPORT) fs.writeFileSync(process.env.YMCC_BASELINE_REPORT, JSON.stringify(result,null,2)+'\n', { flag: 'wx' });
+  if (reportFile) fs.writeFileSync(reportFile, JSON.stringify(result,null,2)+'\n', { flag: 'wx' });
   console.log(JSON.stringify({status:result.status,passed:result.passed,failed:result.failed})); if (result.failed||result.status!=='PASS') process.exitCode = 1;
 }

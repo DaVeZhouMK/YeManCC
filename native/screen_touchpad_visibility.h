@@ -87,9 +87,12 @@ inline void CALLBACK screenVisibilityObserved(HWINEVENTHOOK,DWORD event,HWND h,L
     const bool desktopOrder=event==EVENT_OBJECT_REORDER&&(h==GetDesktopWindow()||h==GetShellWindow())&&
         (object==OBJID_WINDOW||object==OBJID_CLIENT);
     if(!desktopOrder&&object!=OBJID_WINDOW)return;
-    if(!desktopOrder){
-        const HWND foreground=GetForegroundWindow();
-        if(h!=foreground&&(!foreground||h!=GetAncestor(foreground,GA_ROOT)))return;
+    const HWND foreground=desktopOrder?nullptr:GetForegroundWindow();
+    HWND root=nullptr;
+    if(!desktopOrder&&h!=foreground){
+        if(!foreground)return;
+        root=GetAncestor(foreground,GA_ROOT);
+        if(h!=root)return;
     }
     ++ownerVisibilityEvents;
     const bool transition=event==EVENT_SYSTEM_FOREGROUND||event==EVENT_OBJECT_SHOW||event==EVENT_SYSTEM_MINIMIZEEND;
@@ -103,8 +106,8 @@ inline void CALLBACK screenVisibilityObserved(HWINEVENTHOOK,DWORD event,HWND h,L
         const bool transitionQueued=transition&&(ownerVisibilityQueuedForceSources&
             static_cast<unsigned>(OwnerVisibilityForceSource::WindowTransition));
         if((event==EVENT_OBJECT_LOCATIONCHANGE||transitionQueued)&&r.timer&&r.epoch==ownerVisibilityEpoch){
-            const HWND foreground=GetForegroundWindow();
-            if(foreground&&GetAncestor(foreground,GA_ROOT)==r.foreground)return;
+            // Filter and coalesce against one foreground observation for this event.
+            if(foreground&&(root?root:GetAncestor(foreground,GA_ROOT))==r.foreground)return;
         }
     }
     if(queueOwnerVisibility(transition,false,OwnerVisibilityForceSource::WindowTransition)&&(transition||event==EVENT_OBJECT_LOCATIONCHANGE))beginOwnerVisibilityRechecks();
@@ -227,13 +230,13 @@ inline bool screenPairMouseSafe(HWND input,HWND outline,ScreenPairInputSlot slot
 inline void restoreScreenLayerPair(HWND input,HWND outline,HWND foreground,bool requestRaise=false,ScreenPairInputSlot slot={}){
     const ScreenPairVisibilityEpoch binding;
     const auto current=[&]{return binding.current(slot.kind)&&sharedInputAllowed();};
-    if(!current()||!input||!IsWindowVisible(input)||!screenPairMouseSafe(input,outline,slot,binding)||!current())return;
+    if(!input||!current()||!IsWindowVisible(input)||!screenPairMouseSafe(input,outline,slot,binding)||!current())return;
     // Reuse the foreground geometry only for these two read-only checks. A
     // later pair reads afresh after any style repair or SetWindowPos reentry.
     ScreenForegroundGeometry geometry{foreground};
     if(requestRaise){if(!geometry.overlaps(input)&&!geometry.overlaps(outline))return;}
     else if(!geometry.occludes(input)&&!geometry.occludes(outline))return;
-    for(HWND layer:{input,outline})if(current()&&layer&&IsWindowVisible(layer)){
+    for(HWND layer:{input,outline})if(layer&&current()&&IsWindowVisible(layer)){
         if(SetWindowPos(layer,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)){
             ++ownerVisibilityRaises;
             ++(requestRaise?ownerVisibilityWork.forcedPairLayerRaises:ownerVisibilityWork.occlusionPairLayerRaises);

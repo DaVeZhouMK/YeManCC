@@ -263,6 +263,33 @@ def main(argv=None):
             "member": "sleep-facts.log", "line": 1, "jsonPointer": "/details/repairTriggered"})
     case("wake-armed-facts-are-observations-not-action-receipts", wake_arming_projection)
 
+    def wake_result_writer_scope():
+        terminal = "sleep-recovery-automatic-result"
+        identity = {"writerIdentityStatus": "pid-and-process-creation-known", "writerPid": 321,
+                    "writerProcessCreation100ns": "134413181039478398", "writerSequence": 96}
+        payload = {"event": terminal, "details": {"generation": 7, "writerPid": 123}}
+        archive_path = archive("wake-result-writer.zip", [
+            ("sleep-facts.log.previous", json.dumps(payload | identity) + "\n"),
+            ("sleep-facts.log", "".join(json.dumps(payload | identity | overrides) + "\n" for overrides in (
+                {"writerProcessCreation100ns": "134413181039478399"},
+                {"writerIdentityStatus": "pid-only;process-creation-unavailable"},
+                {"writerSequence": True},
+                {"writerProcessCreation100ns": "18446744073709551616"},
+            ))),
+        ])
+        report = TOOL.Extractor().run(archive_path)
+        require(report["status"] == "parsed" and not report["errors"], str(report["errors"]))
+        rows = {(row["source"]["member"], row["source"]["line"]): row["journalWriter"] for row in report["events"]}
+        historical = rows[("sleep-facts.log.previous", 1)]
+        require(historical["writerPid"] == {"value": 321, "source": {
+            "member": "sleep-facts.log.previous", "line": 1, "jsonPointer": "/writerPid"}})
+        require(historical["writerProcessCreation100ns"]["value"] == identity["writerProcessCreation100ns"])
+        require(historical["writerSequence"]["value"] == 96)
+        require(rows[("sleep-facts.log", 1)]["writerProcessCreation100ns"]["value"] == "134413181039478399")
+        require(rows[("sleep-facts.log", 2)] == rows[("sleep-facts.log", 4)] == "unknown")
+        require("writerSequence" not in rows[("sleep-facts.log", 3)])
+    case("wake-result-writer-uses-only-exact-journal-envelope", wake_result_writer_scope)
+
     def wake_attempt_counters():
         terminal = "sleep-recovery-automatic-result"
         counters = {"list": 0, "input": 1, "inputDispatches": 2, "pidWindow": 3}

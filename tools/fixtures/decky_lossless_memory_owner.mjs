@@ -30,22 +30,24 @@ export function createOriginalLosslessMemoryOwner({withProfile=true,uiReadable=t
  const power=load(fs.readFileSync(path.join(root,'src/bridge/powerLifecycleState.ts'),'utf8'),{'./ipc':ipc},{window:{},queueMicrotask,setTimeout,clearTimeout});
  power.onSharedPowerLifecycle(()=>{});listeners.get('power.lifecycleChanged')({...ready});
  const runtime=load(fs.readFileSync(path.join(root,'src/bridge/losslessRuntimeState.ts'),'utf8'),{'./api':api,'./ipc':ipc,'./powerLifecycleState':power,'./gamePolicyTarget':{subscribePolicyGameStatus:()=>()=>{}}});
- const owner=load(fs.readFileSync(path.join(root,'src/bridge/quickapp.ts'),'utf8'),{'./api':api,'./losslessProfiles':profiles,'./losslessRuntimeState':runtime,'./powerLifecycleState':power,'./gamedetect':{},'./optiscalerClientSync':{syncOptiClientGame:()=>{throw Error('Unrelated OptiScaler action');},flushOptiClientGames:()=>{throw Error('Unrelated OptiScaler action');}}});
+ const unexpectedOpti=()=>{throw Error('Unrelated OptiScaler action');};
+ const owner=load(fs.readFileSync(path.join(root,'src/bridge/quickapp.ts'),'utf8'),{'./api':api,'./losslessProfiles':profiles,'./losslessRuntimeState':runtime,'./powerLifecycleState':power,'./gamedetect':{},'./yeman':{captureTaskBatchPower:unexpectedOpti,executePowerScoped:unexpectedOpti},'./optiscalerClientSync':{syncOptiClientGame:unexpectedOpti,flushOptiClientGames:unexpectedOpti}});
  return {owner,power,setObservedRuntime:next=>{if('running' in next)running=next.running;if('title' in next)title=next.title;if('button' in next)button=next.button;runtime.invalidateLosslessRuntime();},failActivations:(count,timeout=false,reason='scaling-paused')=>{failures=count;timeoutFailure=timeout;failureReason=reason;},readLosslessProgram:runtime.readLosslessProgram,setUiReadable:value=>{assert.equal(typeof value,'boolean');uiReadable=value;runtime.invalidateLosslessRuntime();},setCloseDenied:value=>{assert.equal(typeof value,'boolean');closeDenied=value;},replaceProcess:({pid=pidValue,processCreated=birth}={})=>{pidValue=pid;birth=processCreated;runtime.invalidateLosslessRuntime();},readMemoryXml:()=>files.get(file),setLaunchDenied:value=>{assert.equal(typeof value,'boolean');launchDenied=value;},stats:()=>({running,events:[...events],returnTargets:structuredClone(returnTargets),profileXmlUnchanged:files.get(file)===initialXml,memoryProfileWrites:memoryWrites,profilePresent:!!profiles.matchLsProfile(profiles.parseLsProfiles(files.get(file)),'C:\\Games\\Game.exe'),profileEnabled:profiles.matchLsProfile(profiles.parseLsProfiles(files.get(file)),'C:\\Games\\Game.exe')?.enabled===true,realFilesWritten:0,realProcessesStarted:0,physicalHardwareWrites:0})};
 }
 
 // Compile the actual Y-panel SFC and render its real button VNodes. Unrelated
 // page components and OS boundaries stay inert; Vue refs/computed/watch are real.
 export function createLosslessTopActions(ownerFixture,game,speedOwner=null){
- const require=createRequire(path.join(root,'package.json')),vue=require('vue'),{parse,compileScript,compileTemplate}=require('@vue/compiler-sfc');
+ const require=createRequire(path.join(root,'package.json')),vue=require('vue'),{parse,compileScript,compileTemplate}=require('vue/compiler-sfc');
  const source=fs.readFileSync(path.join(root,'src/components/GameQuickActions.vue'),'utf8');
  const {descriptor,errors}=parse(source);assert.deepEqual(errors,[]);
  const script=compileScript(descriptor,{id:'lossless-top-actions'});
  const template=compileTemplate({id:'lossless-top-actions',source:descriptor.template.content,compilerOptions:{bindingMetadata:script.bindings}});
  assert.deepEqual(template.errors,[]);const events=[],scope=vue.effectScope();let locked={...game,lockGeneration:1};
- const originalSession=load(fs.readFileSync(path.join(root,'src/bridge/gameQuickSession.ts'),'utf8'),{'./gamedetect':{}});
+ const originalSession=load(fs.readFileSync(path.join(root,'src/bridge/gameQuickSession.ts'),'utf8'),{'./gamedetect':{},'./powerLifecycleState':ownerFixture.power});
  const same=originalSession.isGameTargetSame;
  const program=load(fs.readFileSync(path.join(root,'src/bridge/losslessProgramState.ts'),'utf8'));
+ const losslessMenu={render:()=>null},document={body:{}};document.activeElement=document.body;
  const modules={vue:{...vue,onMounted(){},onBeforeUnmount(){}},
    '@/bridge/mouseModeState':load(fs.readFileSync(path.join(root,'src/bridge/mouseModeState.ts'),'utf8'),{vue,'./mouseModePresentation':load(fs.readFileSync(path.join(root,'src/bridge/mouseModePresentation.ts'),'utf8'))}),
   '@/bridge/losslessProgramState':program,'@/bridge/losslessRuntimeState':{retainLosslessObservation:()=>()=>{},readLosslessProgram:ownerFixture.readLosslessProgram},
@@ -58,13 +60,18 @@ export function createLosslessTopActions(ownerFixture,game,speedOwner=null){
   '@/assets/apps/lossless-scaling.png':'fixture:lossless-icon',
   './optiDialogLayout':load(fs.readFileSync(path.join(root,'src/components/optiDialogLayout.ts'),'utf8'),{'@/gamepad/focus':{}}),
   '@/gamepad/taskViewTouchActivation':load(fs.readFileSync(path.join(root,'src/gamepad/taskViewTouchActivation.ts'),'utf8'),{'@/bridge/api':{windowApi:{}}}),
-  '@/bridge/optiImportPolicy':{},'@/gamepad/focus':{},'@/gamepad/engine':{},'@/gamepad/activationEvidence':{}};
- function compile(text){const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console,require:name=>{
+  '@/bridge/optiImportPolicy':{},'@/gamepad/focus':{},'@/gamepad/engine':{},'@/gamepad/activationEvidence':{},
+  '@/components/GameLosslessMenu.vue':losslessMenu,
+  '@/bridge/yeman':{},'@/gamepad/controlScope':{topGamepadModal:()=>null},
+  '@/bridge/keyFeedback':{createPopupKeyFeedback:()=>({show(){},close(){}}),captureKeyFeedbackPopupActivation:()=>null}};
+ modules['@/gamepad/focus'].focusGamepadElement=()=>{};
+ function compile(text){const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,console,document,getComputedStyle:()=>({visibility:'visible'}),require:name=>{
   if(Object.hasOwn(modules,name))return modules[name];
   if(name.endsWith('.vue'))return {render:()=>null};throw Error('Unmocked Y-panel dependency '+name);
  }});return module.exports;}
  const component=compile(script.content).default,render=compile(template.code).render;
  const props={open:true,game};let raw;scope.run(()=>{raw=component.setup(props,{expose(){},emit:(...args)=>events.push(args)});});
+ raw.losslessEntry.value={isConnected:true,getClientRects:()=>[{}]};
  const setup=vue.proxyRefs(raw);function nodes(node,out=[]){if(Array.isArray(node))node.forEach(n=>nodes(n,out));else if(node&&typeof node==='object'){out.push(node);nodes(node.children,out);}return out;}
  const tree=()=>render({...setup,...props},[],props,setup,{},{}),controls=()=>nodes(tree()).filter(n=>n.type==='button');
  const find=id=>controls().find(n=>n.props?.['data-gp-game-control']===id);
@@ -82,5 +89,5 @@ export function createLosslessTopActions(ownerFixture,game,speedOwner=null){
   vm.runInNewContext(transformSync(nav.getText(engineAst)+'\nmodule.exports=moveGameMenuFocus;',{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,focusables:()=>elements,gameMenuControlForRow:(_,row)=>elements.find(e=>e.dataset.gpGameRow===row)});
   return module.exports(menu,elements.find(e=>e.id===id),dy)?.id;
  }
- return {raw,events,refresh:()=>raw.refreshLosslessState(),find,text,navigate,stop:()=>scope.stop()};
+ return {raw,events,refresh:()=>raw.refreshLosslessState(),find,losslessMenu:()=>nodes(tree()).find(n=>n.type===losslessMenu),text,navigate,stop:()=>scope.stop()};
 }

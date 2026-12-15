@@ -77,6 +77,13 @@ internal static class Program
             var inSource = Inside(repo, path);
             var leaf = Path.GetFileName(path);
             var generated = leaf is "YeManFanHost.GlobalUsings.g.cs" or "YeManFanHost.AssemblyInfo.cs" or "YeManFanBackend.GlobalUsings.g.cs" or "YeManFanBackend.AssemblyInfo.cs" or ".NETCoreApp,Version=v10.0.AssemblyAttributes.cs";
+            if (module == "YeManFanHost" && !inSource && !generated)
+            {
+                var generator = Path.Combine(Path.GetFullPath(buildRoot), "obj", module, "release_win-x64",
+                    "generated", "System.Text.Json.SourceGeneration", "System.Text.Json.SourceGeneration.JsonSourceGenerator");
+                generated = string.Equals(Path.GetDirectoryName(path), generator, StringComparison.OrdinalIgnoreCase)
+                    && System.Text.RegularExpressions.Regex.IsMatch(leaf, @"\AFanSampleJson(?:\.[A-Za-z0-9_]+)?\.g\.cs\z");
+            }
             Need(inSource || Inside(buildRoot, path) && generated, "SOURCE_ARCHIVE_UNQUALIFIED_DOCUMENT: " + original);
             return path;
         }

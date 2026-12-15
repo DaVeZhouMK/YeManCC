@@ -3,7 +3,21 @@ import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';i
 const {transformSync}=createRequire(path.join(root,'package.json'))('esbuild');
 function load(file,modules={}){const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,file),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,require:n=>{assert(Object.hasOwn(modules,n),'Unexpected import '+n);return modules[n];}});return module.exports;}
 const controls=load('src/bridge/performanceControls.ts'),model=load('decky-plugin/src/performanceModel.ts'),adapter=load('src/bridge/deckyPerformanceActions.ts',{'./performanceControls':controls,'../../decky-plugin/src/performanceModel':model});
-function fixture({side='ac',mode='auto',scope='global',hybrid=true}={}){const banks=controls.normalizeContinuousControls({ac:{tdp:20,tdpCeiling:35,mode},dc:{tdp:10,tdpCeiling:20,mode}});let snapshot={identity:{scope,side,exe:scope==='dedicated'?'game.exe':'',pid:scope==='dedicated'?123:0,processCreated:'birth',generation:4,revision:'saved-1'},controls:banks,side,bank:banks[side],hardwareMinimum:5,hardwareMaximum:35,hybrid,smtAvailable:true,hyperThreadMode:'default',configured:true};let power={phase:'ready',hardwareWritesAllowed:true,generation:4},updates=0,releases=0;const actions=adapter.createPerformanceMirrorActions({allowed:()=>true,read:async()=>structuredClone(snapshot),power:async()=>power,acquire:()=>()=>{releases++;},update:async(identity,patch)=>{assert.equal(identity.side,snapshot.side);updates++;snapshot.controls[snapshot.side]=controls.patchContinuousBank(snapshot.bank,patch,snapshot.side);snapshot.bank=snapshot.controls[snapshot.side];return structuredClone(snapshot);}});const context=()=>({generation:4,checkpoint(){},controlAdmission:{performance:adapter.performanceMirrorSource(snapshot)}});return{view:()=>adapter.performanceMirrorView(snapshot,'1'),state:()=>snapshot,counts:()=>({updates,releases}),power,execute:(patch,c=context())=>actions.execute({patch},c),context};}
+const shared=load('src/bridge/powerLifecycleState.ts',{'./ipc':{}});
+function fixture({side='ac',mode='auto',scope='global',hybrid=true}={}){
+ const banks=controls.normalizeContinuousControls({ac:{tdp:20,tdpCeiling:35,mode},dc:{tdp:10,tdpCeiling:20,mode}});
+ const snapshot={identity:{scope,side,exe:scope==='dedicated'?'game.exe':'',pid:scope==='dedicated'?123:0,processCreated:'birth',generation:4,revision:'saved-1'},controls:banks,side,bank:banks[side],hardwareMinimum:5,hardwareMaximum:35,hybrid,smtAvailable:true,hyperThreadMode:'default',configured:true};
+ const power={phase:'ready',hardwareWritesAllowed:true,known:true,generation:4,suspendSerial:0,observedNotificationSequence:1,publicationRevision:1},hooks={};
+ let updates=0,releases=0,submitted;
+ const settlements=[];
+ const actions=adapter.createPerformanceMirrorActions({allowed:()=>true,read:async()=>{hooks.read?.();return structuredClone(snapshot);},power:async()=>({...power}),acquire:()=>()=>{releases++;},update:async(identity,patch,admit,permit)=>{
+  assert.equal(identity.side,snapshot.side);hooks.beforeUpdate?.();admit?.();submitted=permit?.wire;updates++;
+  snapshot.controls[snapshot.side]=controls.patchContinuousBank(snapshot.bank,patch,snapshot.side);snapshot.bank=snapshot.controls[snapshot.side];
+  return {...structuredClone(snapshot),tdpWriteReceipt:hooks.afterUpdate?.(patch)};
+ },reportTdpSettled:async detail=>{settlements.push(detail);}});
+ const context=()=>({generation:4,performancePowerPermit:shared.captureSharedPowerPublicationPermit(()=>power),checkpoint(){},controlAdmission:{performance:adapter.performanceMirrorSource(snapshot)}});
+ return {view:()=>adapter.performanceMirrorView(snapshot,'1'),state:()=>snapshot,counts:()=>({updates,releases}),power,hooks,submitted:()=>submitted,execute:(patch,c=context())=>actions.execute({patch},c),context,settlements};
+}
 const cases=[];async function check(name,fn){await fn();cases.push(name);}
 await check('automatic controls follow the current continuous mainline schema and retain shared core vocabulary',()=>{const f=fixture(),v=f.view();assert.equal(v.enabled,true);assert.deepEqual(Array.from(v.controls,c=>c.key),['tdp','mode','bias','saving','coreHigh','coreLow','coreSplit','hyperThreadMode']);assert.equal(v.controls.find(c=>c.key==='tdp').max,35);assert.deepEqual(Array.from(v.controls.find(c=>c.key==='coreHigh').choices,c=>c.data),Array.from(controls.CONTROL_CORE_OPTIONS,c=>c.value));assert(!v.controls.some(c=>/acMode|dcMode|tdpCeiling/.test(c.key)));});
 await check('manual mode exposes current frequency, unlimited, turbo, core and SMT controls',()=>{const f=fixture({mode:'manual',scope:'dedicated'}),v=f.view();assert.deepEqual(Array.from(v.controls,c=>c.key),['tdp','mode','powerScheme','frequencyMHz','aggressiveness','unlimited','turbo','coreMode','hyperThreadMode']);assert.equal(v.scope,'game');assert.equal(v.controls.find(c=>c.key==='hyperThreadMode').enabled,true);});
@@ -18,5 +32,31 @@ await check('a DC intent preserves AC settings',async()=>{const f=fixture({side:
 await check('manual frequency and turbo route to the original nested bank fields',async()=>{const f=fixture({mode:'manual'});await f.execute({frequencyMHz:4200,turbo:false});assert.equal(f.state().bank.manual.frequencyMHz,4200);assert.equal(f.state().bank.manual.turbo,false);});
 await check('changing the owning config after admission rejects a slider intent before any update',async()=>{const f=fixture(),c=f.context();f.state().bank.tdp=21;f.state().identity.revision='saved-2';await assert.rejects(f.execute({tdp:25},c),/SOURCE_CHANGED/);assert.equal(f.counts().updates,0);assert.equal(f.counts().releases,1);});
 await check('power recovery and generation changes reject old intents without writes',async()=>{for(const change of [{phase:'resuming'},{generation:5},{hardwareWritesAllowed:false}]){const f=fixture();Object.assign(f.power,change);await assert.rejects(f.execute({tdp:25}),/POWER_NOT_READY/);assert.equal(f.counts().updates,0);}});
+await check('publication-only changes retire an intent during read or at the original owner boundary',async()=>{
+ for(const stage of ['read','beforeUpdate']){const f=fixture();f.hooks[stage]=()=>{f.power.publicationRevision++;};
+  await assert.rejects(f.execute({tdp:25}),/POWER_NOT_READY/);assert.equal(f.counts().updates,0);
+  delete f.hooks[stage];await f.execute({tdp:25});assert.equal(f.counts().updates,1);assert.equal(f.submitted().powerPublicationRevision,2);
+ }
+});
+await check('a retired receipt cannot acknowledge a previously completed Decky edit',async()=>{
+ for(const patch of [{tdp:25},{bias:65}]){
+  const f=fixture();
+  f.hooks.afterUpdate=()=>{
+   f.power.publicationRevision++;
+   return patch.tdp===undefined?undefined:{ok:true,proof:'write-ack',requested:25,accepted:25};
+  };
+  await assert.rejects(f.execute(patch),/POWER_NOT_READY/);
+  assert.deepEqual(f.counts(),{updates:1,releases:1});
+  if(patch.tdp!==undefined){
+   assert.equal(f.state().bank.tdp,25);
+   assert.equal(f.settlements.length,1);
+   assert.equal(f.settlements[0].outcome,'write-ack');
+   assert.equal(f.settlements[0].generation,4);
+  }else{
+   assert.equal(f.state().bank.auto.bias,65);
+   assert.equal(f.settlements.length,0);
+  }
+ }
+});
 await check('unsupported hybrid cores and out-of-range slider values never reach the owner',async()=>{const f=fixture({hybrid:false});assert.equal(f.view().controls.find(c=>c.key==='coreHigh').enabled,false);for(const patch of [{coreHigh:'littleOnly'},{tdp:36},{bias:53},{unknown:1}]){await assert.rejects(f.execute(patch));assert.equal(f.counts().updates,0);}});
 fs.writeFileSync(path.join(validation,'MAINLINE-CONTROLS-COMPATIBILITY.json'),JSON.stringify({status:'passed',cases:cases.length,results:cases,productionProjection:true,productionIntentAdapter:true,productionBankPatcher:true,physicalHardwareWrites:0},null,2)+'\n');console.log('Mainline control compatibility PASS '+cases.length);

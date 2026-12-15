@@ -1,5 +1,6 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
 import {CONFIGURATIONS,EXPECTED_MUTATIONS,SOURCE_FINISH_FLAGS,needsCapabilityGrid,validHash,MAX_RAW_REPORT_JSON_BYTES,MAX_COMPILER_INPUT_PATH_CHARS} from './contracts.mjs';
+import {displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 const hashBytes=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 export const hashFile=file=>hashBytes(fs.readFileSync(file));
 export function inside(root,target){const rel=path.relative(root,target);return rel===''||(!rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel));}
@@ -11,7 +12,12 @@ export function validateOutputRoot(value,repoRoot){
  const out=path.resolve(value),repo=fs.realpathSync(repoRoot);
  if(out===path.parse(out).root||inside(repo,out)||inside(path.resolve('C:/SOFT/YeMan'),out)||out.startsWith('\\\\'))throw Error('MOTION_OUTPUT_MUST_BE_OUTSIDE_REPOSITORY');
  if(longestCompilerInputPath(out).length>MAX_COMPILER_INPUT_PATH_CHARS)throw Error('MOTION_COMPILER_OUTPUT_PATH_TOO_LONG');
- noReparseAncestors(out);if(fs.existsSync(out))throw Error('MOTION_FRESH_OUTPUT_REQUIRED');return out;
+ displayOwnerDirectory(value);if(fs.existsSync(out))throw Error('MOTION_FRESH_OUTPUT_REQUIRED');return out;
+}
+export function validateSupplementOutput(out,generated,repo,leaf,code){
+ if(!path.isAbsolute(out)||!path.isAbsolute(generated)||path.resolve(out)!==path.join(path.dirname(path.resolve(generated)),leaf)||inside(path.resolve(repo),path.resolve(out)))throw Error(code);
+ displayOwnerDirectory(generated);
+ return displayOwnerDirectory(out);
 }
 export function ownedFile(root,relative){
  if(typeof relative!=='string'||!relative||path.isAbsolute(relative)||relative.split(/[\\/]/).includes('..'))throw Error('MOTION_EVIDENCE_PATH_INVALID');

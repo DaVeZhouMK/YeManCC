@@ -7,10 +7,13 @@ static bool win5MenuBoard() noexcept {
 }
 
 static bool win5MenuSourceCurrent(const ymcc::win5Menu::Source& source) noexcept {
+    ymcc::sleeppower::SharedPowerV1 live;
     return source.valid() && g_powerLifecycle.load() == PowerLifecycle::Ready &&
         source.power == currentPowerGeneration() && source.topology == g_xinputTopologyEpoch.load() &&
         source.identity == g_xinputSlotIdentityEpoch.load() && source.intent == g_inputHostVirtualIntentRevision.load() &&
-        !g_inputHostVirtualIntentWriters.load() && !g_externalPriorityVirtualSuspended.load() && !g_exitRequested.load();
+        !g_inputHostVirtualIntentWriters.load() && !g_externalPriorityVirtualSuspended.load() && !g_exitRequested.load() &&
+        captureSharedPowerLifecycle(live) &&
+        source.matchesPower(live.generation, live.suspendSerial, live.observedNotificationSequence);
 }
 
 struct Win5MenuUsbProof {
@@ -51,9 +54,9 @@ static void win5MenuConfirmUsbAsync(const ymcc::win5Menu::Source& source, std::w
             // external port anywhere in the parent chain defeats admission.
             const int kind = root.rfind("USB\\VID_045E&PID_028E\\", 0) == 0
                 ? externalPriorityUsbPortKindWithEvidence(root, nullptr, 0) : -1;
-            if (!win5MenuSourceCurrent(source)) return;
             {
                 std::lock_guard<std::mutex> lock(g_win5MenuProofMx);
+                if (!win5MenuSourceCurrent(source)) return;
                 g_win5MenuUsbProof = {source, path, kind};
             }
             appendNativeLifecycleLog("win5-menu-source", {{"sourceLaneV1", 1}, {"slot", source.slot}, {"episode", source.episode},
@@ -65,15 +68,19 @@ static void win5MenuConfirmUsbAsync(const ymcc::win5Menu::Source& source, std::w
 }
 
 static void win5MenuPublishSample(bool requested, const std::array<Win5GuideRead, 4>& reads,
-        ULONGLONG power, unsigned topology, unsigned identity, ULONGLONG intent, DWORD admitted) noexcept {
+        const ymcc::sleeppower::SharedPowerV1& samplePower, ULONGLONG power,
+        unsigned topology, unsigned identity, ULONGLONG intent, DWORD admitted) noexcept {
     Win5MenuSample next;
     const auto slot = g_xinputSemanticSlot;
-    if (requested && slot < 4 && (admitted & (1u << slot)) &&
+    if (requested && ymcc::sleeppower::powerAdmitted(samplePower) && samplePower.generation == power &&
+            slot < 4 && (admitted & (1u << slot)) &&
             !((g_xinputVirtualEndpointMask | g_xinputSlotUnknownMask) & (1u << slot)) &&
             g_xinputSlotIdentityResolvedEpoch[slot] == identity) {
         const auto proof = g_xinputFeedbackIdentity[slot].capture(identity, power);
         const auto path = g_xinputFeedbackIdentity[slot].physicalPath(identity, power);
-        const ymcc::win5Menu::Source source{power, topology, identity, intent, proof.episode, slot};
+        // Bind Guide readings and USB confirmation to the sleep scope captured before polling.
+        const ymcc::win5Menu::Source source{power, topology, identity, intent, proof.episode, slot,
+            samplePower.suspendSerial, samplePower.observedNotificationSequence};
         const auto status = reads[slot].status;
         if (!path.empty() && win5MenuSourceCurrent(source) &&
             (status == Win5GuideProbe::Up || status == Win5GuideProbe::Down)) {

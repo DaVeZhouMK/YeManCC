@@ -2,18 +2,36 @@ import {strict as assert} from 'node:assert';
 import {downloadDescription,MediaDownloads} from '../src/bridge/gameMediaDownloads';
 import {SharedGameMedia} from '../src/bridge/sharedGameMedia';
 import {beginSharedPowerLifecycleReadback,createSharedPowerLifecycleSource,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
+// The shared source remembers a previously admitted stamp across listener
+// lifetimes. Independent fixtures are distinct publications, not old broadcasts.
+let publicationRevision=1;
 const powerPublications=new WeakMap<EventTarget,number>();
-function nativePower(bus:EventTarget,phase:'ready'|'suspending',generation:number,flags:Record<string,unknown>={}){const revision=(powerPublications.get(bus)||0)+1;powerPublications.set(bus,revision);bus.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{phase,generation,known:true,hardwareWritesAllowed:phase==='ready',notificationPending:false,publicationRevision:revision,observedNotificationSequence:revision,...flags}}));}
+function nativePower(bus:EventTarget,phase:'ready'|'suspending',generation:number,flags:Record<string,unknown>={}){const revision=(powerPublications.get(bus)||0)+1;powerPublications.set(bus,revision);bus.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{phase,generation,suspendSerial:0,known:true,hardwareWritesAllowed:phase==='ready',notificationPending:false,publicationRevision:++publicationRevision,observedNotificationSequence:revision,...flags}}));}
 async function admitFixture(f:ReturnType<typeof fixture>,generation=1){const calls=f.calls.length;nativePower(f.bus,'ready',generation);assert.equal(f.calls.length,calls+1,'current Native Ready needs one fresh download status read');assert.equal(f.calls.at(-1).command,'gameMedia.downloads');f.pending.shift()!.resolve(f.service.state);await tick();}
 const reports:any[]=[];let checks=0;const check=(x:unknown,why:string)=>{checks++;assert.ok(x,why);};const tick=()=>new Promise(resolve=>setImmediate(resolve));
-function fixture(power?:ReturnType<typeof createSharedPowerLifecycleSource>){const bus=new EventTarget();Object.assign(globalThis,{window:bus});let enabled=true;const calls:any[]=[],pending:Array<{resolve:(x:any)=>void;reject:(x:any)=>void}>=[],timers=new Map<number,()=>void>();let timerId=0,listener:((state:any)=>void)|null=null;const service=new MediaDownloads({ready:()=>true,enabled:()=>enabled,threshold:()=>15,...(power?{subscribePower:power.onSharedPowerLifecycle}:{}),listen:callback=>{listener=callback;return()=>{listener=null;};},invoke:((command:string,args:any,options?:{signal?:AbortSignal})=>{calls.push({command,args,signal:options?.signal});return new Promise((resolve,reject)=>pending.push({resolve,reject}));}) as any,schedule:((fn:()=>void)=>{timers.set(++timerId,fn);return timerId;}) as any,cancel:((id:number)=>timers.delete(id)) as any} as any);return{service,bus,calls,pending,timers,setEnabled:(x:boolean)=>enabled=x,emit:(s:any)=>listener?.(s)};}
+function fixture(power?:ReturnType<typeof createSharedPowerLifecycleSource>){const bus=new EventTarget();Object.assign(globalThis,{window:bus});let enabled=true;const calls:any[]=[],pending:Array<{resolve:(x:any)=>void;reject:(x:any)=>void}>=[],timers=new Map<number,()=>void>();let timerId=0,listener:((state:any)=>void)|null=null;const service=new MediaDownloads({ready:()=>true,enabled:()=>enabled,threshold:()=>15,...(power?{subscribePower:power.onSharedPowerLifecycle,readPower:power.getSharedPowerLifecycle}:{}),listen:callback=>{listener=callback;return()=>{listener=null;};},invoke:((command:string,args:any,options?:{signal?:AbortSignal})=>{calls.push({command,args,signal:options?.signal});return new Promise((resolve,reject)=>pending.push({resolve,reject}));}) as any,schedule:((fn:()=>void)=>{timers.set(++timerId,fn);return timerId;}) as any,cancel:((id:number)=>timers.delete(id)) as any} as any);return{service,bus,calls,pending,timers,setEnabled:(x:boolean)=>enabled=x,emit:(s:any)=>listener?.(s)};}
 const scenarios:Array<{name:string;fn:()=>Promise<void>}>=[];async function run(name:string,fn:()=>Promise<void>){scenarios.push({name,fn});}
 await run('unchanged-settings-do-not-resubmit',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();for(let i=0;i<100;i++)f.bus.dispatchEvent(new Event('ui-settings:changed'));await tick();check(f.calls.length===1,'unrelated appearance settings trigger redundant native writes/wakes');stop();});
-await run('duplicate-progress-revision-does-not-render',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();let updates=0;const off=f.service.subscribe(()=>updates++);const value={statusRevision:2,enabled:true,phase:'downloading',bytes:50,totalBytes:100};f.emit(value);for(let i=0;i<100;i++)f.emit({...value});check(updates===1,'same authoritative progress revision repeatedly updates the UI');off();stop();});
+await run('duplicate-progress-revision-does-not-render',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();await admitFixture(f);let updates=0;const off=f.service.subscribe(()=>updates++);const value={statusRevision:2,enabled:true,phase:'downloading',bytes:50,totalBytes:100};f.emit(value);for(let i=0;i<100;i++)f.emit({...value});check(updates===1,'same authoritative progress revision repeatedly updates the UI');off();stop();});
 await run('lost-configuration-return-retries-itself',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.reject(Error('temporary IPC loss'));await tick();check(f.timers.size===1,'temporary IPC failure never schedules recovery without user interaction');const timer=[...f.timers][0];f.timers.delete(timer[0]);timer[1]();check(f.calls.length===2,'scheduled recovery does not resubmit configuration');f.pending.shift()!.resolve({statusRevision:2,enabled:true});await tick();check(f.timers.size===0,'successful return leaves an idle retry timer');stop();});
 await run('old-return-cannot-override-restarted-owner',async()=>{const f=fixture(),stop=f.service.start();const old=f.pending.shift()!;stop();const stopNew=f.service.start();old.resolve({statusRevision:99,enabled:false});await tick();check(f.service.state.enabled!==false,'previous lifecycle response is accepted by the restarted service');stopNew();});
 await run('on-off-on-returns-to-latest-intent',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();f.setEnabled(false);f.service.sync();const disabling=f.pending.shift()!;f.setEnabled(true);f.service.sync();disabling.resolve({statusRevision:2,enabled:false});await tick();check(f.calls.length===3&&f.calls.at(-1).args.enabled===true,'late off return loses the newest on intent');f.pending.shift()!.resolve({statusRevision:3,enabled:true});await tick();check(f.service.state.enabled===true,'latest on return was not accepted');stop();});
 await run('ambiguous-off-failure-reasserts-latest-on',async()=>{const f=fixture(),stop=f.service.start();f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();f.setEnabled(false);f.service.sync();const disabling=f.pending.shift()!;f.setEnabled(true);f.service.sync();disabling.reject(Error('return lost after native write'));await tick();check(f.calls.length===3&&f.calls.at(-1).args.enabled,'ambiguous failure incorrectly assumes the old on state is still native');stop();});
+await run('network-recovery-is-not-terminal-completion',async()=>{
+ const state={enabled:true,phase:'completed',completed:71,total:71,remaining:0,failed:0,unavailable:3,
+  nextDueAt:-1,waitingForAcceleration:2};
+ const label=downloadDescription(state);
+ check(label.includes('2 个等待加速恢复')&&label.includes('1 个已跳过')&&!label.includes('本轮已处理'),'waiting games counted as permanently skipped: '+label);
+ check(downloadDescription({...state,phase:'deferred'}).includes('2 个等待加速恢复'),'a failed probe still leaves the other games waiting');
+ for(const [change,expected] of [
+  [{enabled:false},'已关闭'],[{resourcePauseReason:'on-battery'},'电池'],[{pauseReason:'game-running'},'游戏运行中'],
+  [{manualUntil:Date.now()+60000},'手动补齐'],[{remaining:1,completed:70,nextDueAt:Date.now()+30000},'等待重试'],
+  [{checkpointReadable:false},'不可读'],[{waitingForAcceleration:0},'本轮已处理'],[{waitingForAcceleration:4},'本轮已处理']
+ ] as const){
+  const text=downloadDescription({...state,...change});
+  check(text.includes(expected)&&!text.includes('等待加速恢复'),'wrong precedence or invalid count: '+text);
+ }
+});
 await run('library-refresh-cannot-bypass-native-protection',async()=>{
  const previous=Object.getOwnPropertyDescriptor(globalThis,'window');
  Object.assign(globalThis,{window:new EventTarget()});
@@ -111,11 +129,11 @@ for(const command of ['requestNow','cancelManual'] as const)await run(`current-$
 const readableProgress=(revision=20)=>({statusRevision:revision,enabled:true,pauseReason:'capacity-unavailable',cpuThreshold:15,phase:'downloading',bytes:50,totalBytes:100,total:4,completed:1,remaining:3,workerPid:17});
 const unreadableProgress=(reason='queue-unreadable')=>({enabled:false,phase:'deferred',reason,workerPid:0});
 for(const reason of ['queue-unreadable','media-download-checkpoint-upgrade-required'])await run(`unversioned-${reason}-is-visible-and-keeps-native-revision-floor`,async()=>{
- const f=fixture(),stop=f.service.start();try{const good=readableProgress();f.pending.shift()!.resolve(good);await tick();let updates=0,completions=0;const off=f.service.subscribe(()=>updates++),offCompleted=f.service.watchCompleted(()=>completions++);const error=unreadableProgress(reason);f.emit(error);const displayed=f.service.state;
+ const f=fixture(),stop=f.service.start();try{const good=readableProgress();f.pending.shift()!.resolve(good);await tick();await admitFixture(f);const admittedCalls=f.calls.length;let updates=0,completions=0;const off=f.service.subscribe(()=>updates++),offCompleted=f.service.watchCompleted(()=>completions++);const error=unreadableProgress(reason);f.emit(error);const displayed=f.service.state;
  check(displayed.reason===reason&&displayed.phase==='deferred','unversioned native read error was swallowed after authoritative progress');const label=downloadDescription(displayed);check(label.includes(reason==='queue-unreadable'?'不可读':'待更新')&&!label.includes('已关闭')&&!label.includes('已处理'),'read failure was presented as saved OFF or successful progress');
  check(displayed.remaining===3&&displayed.completed===1&&displayed.activeCount===0&&displayed.workerPid===0,'unavailable projection lost retained recovery counts or claimed active work');
  for(let n=0;n<40;n++)f.emit({...error});check(updates===1,'duplicate unavailable status repeatedly renders');f.emit(readableProgress(19));check(f.service.state===displayed&&updates===1,'unavailable display erased the authoritative revision floor');
- f.emit({...good});check(f.service.state.statusRevision===20&&f.service.state.phase==='downloading'&&updates===2,'same-revision healthy native truth could not clear the error');f.emit({...good});check(updates===2,'restored duplicate progress rendered again');check(f.calls.length===1&&f.timers.size===0&&completions===0,'unavailable presentation creates retry IPC, a timer or false completion refresh');off();offCompleted();
+ f.emit({...good});check(f.service.state.statusRevision===20&&f.service.state.phase==='downloading'&&updates===2,'same-revision healthy native truth could not clear the error');f.emit({...good});check(updates===2,'restored duplicate progress rendered again');check(f.calls.length===admittedCalls&&f.timers.size===0&&completions===0,'unavailable presentation creates retry IPC, a timer or false completion refresh');off();offCompleted();
  }finally{stop();}
 });
 for(const method of ['refresh','recheck','requestNow','cancelManual'] as const)await run(`older-${method}-unversioned-error-cannot-cover-a-newer-push`,async()=>{
@@ -132,22 +150,22 @@ await run('same-revision-read-clears-a-current-transport-error',async()=>{
  }finally{stop();}
 });
 for(const kind of ['recheck','configuration'] as const)await run(`older-${kind}-transport-failure-cannot-cover-a-newer-push`,async()=>{
- const f=fixture(),stop=f.service.start();try{f.pending.shift()!.resolve(readableProgress());await tick();if(kind==='recheck')await admitFixture(f);let waiting:Promise<unknown>|undefined;if(kind==='recheck')waiting=f.service.recheck();else{f.setEnabled(false);f.service.sync();}const old=f.pending.shift()!;const fresh={...readableProgress(21),enabled:kind==='recheck'};f.emit(fresh);old.reject(Error('owned obsolete transport failure'));if(waiting)await waiting;await tick();
- check(f.service.state===fresh,'obsolete transport failure replaced a newer healthy push with host-unavailable');check(f.calls.length===(kind==='recheck'?3:2),'transport failure replayed work immediately');
+ const f=fixture(),stop=f.service.start();try{f.pending.shift()!.resolve(readableProgress());await tick();await admitFixture(f);let waiting:Promise<unknown>|undefined;if(kind==='recheck')waiting=f.service.recheck();else{f.setEnabled(false);f.service.sync();}const old=f.pending.shift()!;const fresh={...readableProgress(21),enabled:kind==='recheck'};f.emit(fresh);old.reject(Error('owned obsolete transport failure'));if(waiting)await waiting;await tick();
+ check(f.service.state===fresh,'obsolete transport failure replaced a newer healthy push with host-unavailable');check(f.calls.length===3,'transport failure replayed work immediately');
  }finally{stop();}
 });
 await run('observer-sync-failure-keeps-push-siblings-and-completion',async()=>{
- const f=fixture(),stop=f.service.start();try{f.pending.shift()!.resolve({statusRevision:1,enabled:true,completed:0});await tick();let updates=0,completed=0;
+ const f=fixture(),stop=f.service.start();try{f.pending.shift()!.resolve({statusRevision:1,enabled:true,completed:0});await tick();await admitFixture(f);const admittedCalls=f.calls.length;let updates=0,completed=0;
  const bad=f.service.subscribe(()=>{throw Error('owned display observer');}),good=f.service.subscribe(()=>updates++),offCompleted=f.service.watchCompleted(()=>completed++);
  const value={statusRevision:2,enabled:true,completed:1};let error:unknown;try{f.emit(value);}catch(e){error=e;}
  check(!error,'display observer escaped the accepted native push');check(f.service.state===value&&updates===1&&completed===1,'one observer blocked siblings or completion notification');
- f.emit({...value});check(updates===1&&completed===1,'duplicate native revision redelivered after observer failure');check(f.calls.length===1&&f.timers.size===0,'display failure replayed work or created a recovery timer');bad();good();offCompleted();
+ f.emit({...value});check(updates===1&&completed===1,'duplicate native revision redelivered after observer failure');check(f.calls.length===admittedCalls&&f.timers.size===0,'display failure replayed work or created a recovery timer');bad();good();offCompleted();
  }finally{stop();}
 });
 await run('observer-async-rejection-is-contained',async()=>{
  const f=fixture(),stop=f.service.start(),rejections:unknown[]=[];const onRejected=(error:unknown)=>rejections.push(error);process.on('unhandledRejection',onRejected);
- try{f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();let updates=0;const bad=f.service.subscribe(async()=>{throw Error('owned async observer');}),good=f.service.subscribe(()=>updates++);
- f.emit({statusRevision:2,enabled:true});await tick();await tick();check(rejections.length===0,'async display observer produced an unhandled rejection');check(updates===1&&f.service.state.statusRevision===2,'async observer prevented native display delivery');check(f.calls.length===1&&f.timers.size===0,'async display failure scheduled business work');bad();good();
+ try{f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();await admitFixture(f);const admittedCalls=f.calls.length;let updates=0;const bad=f.service.subscribe(async()=>{throw Error('owned async observer');}),good=f.service.subscribe(()=>updates++);
+ f.emit({statusRevision:2,enabled:true});await tick();await tick();check(rejections.length===0,'async display observer produced an unhandled rejection');check(updates===1&&f.service.state.statusRevision===2,'async observer prevented native display delivery');check(f.calls.length===admittedCalls&&f.timers.size===0,'async display failure scheduled business work');bad();good();
  }finally{stop();process.removeListener('unhandledRejection',onRejected);}
 });
 await run('observer-failure-keeps-recheck-setting-repair',async()=>{
@@ -174,8 +192,8 @@ await run('observer-failure-keeps-wake-truth-and-sleep-fence',async()=>{
  }finally{stop();for(const p of f.pending)p.resolve({});}
 });
 await run('observer-disposal-removes-not-yet-called-subscriber',async()=>{
- const f=fixture(),stop=f.service.start();try{f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();let removed=0,survivor=0,offLater=()=>{};f.service.subscribe(()=>{offLater();throw Error('owned detach observer');});offLater=f.service.subscribe(()=>removed++);f.service.subscribe(()=>survivor++);
- let error:unknown;try{f.emit({statusRevision:2,enabled:true});}catch(e){error=e;}check(!error,'detaching observer escaped dispatch');check(removed===0&&survivor===1,'display dispatch lost live-set disposal semantics');check(f.calls.length===1&&f.timers.size===0,'disposal scheduled business work');
+ const f=fixture(),stop=f.service.start();try{f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();await admitFixture(f);const admittedCalls=f.calls.length;let removed=0,survivor=0,offLater=()=>{};f.service.subscribe(()=>{offLater();throw Error('owned detach observer');});offLater=f.service.subscribe(()=>removed++);f.service.subscribe(()=>survivor++);
+ let error:unknown;try{f.emit({statusRevision:2,enabled:true});}catch(e){error=e;}check(!error,'detaching observer escaped dispatch');check(removed===0&&survivor===1,'display dispatch lost live-set disposal semantics');check(f.calls.length===admittedCalls&&f.timers.size===0,'disposal scheduled business work');
  }finally{stop();}
 });
 for(const command of ['requestNow','cancelManual'] as const)await run(`observer-failure-keeps-current-${command}-receipt`,async()=>{
@@ -211,7 +229,7 @@ await run('stale-native-ready-cannot-reopen-current-pending-ingress',async()=>{
 });
 await run('diagnostic-and-input-metadata-keep-current-media-read',async()=>{
  const f=fixture(),stop=f.service.start();try{f.pending.shift()!.resolve({statusRevision:1,enabled:true});await tick();await admitFixture(f,55);const waiting=f.service.refresh(),receipt=f.pending.shift()!,calls=f.calls.length;let updates=0;f.service.subscribe(()=>updates++);
- nativePower(f.bus,'ready',55,{inputReady:false});nativePower(f.bus,'ready',55,{inputReady:false});receipt.resolve({statusRevision:2,enabled:true});await waiting;check(f.calls.length===calls&&updates===1&&f.service.state.statusRevision===2,'metadata-only or input-only change cancelled or duplicated healthy media observation');check(f.timers.size===0,'healthy media admission created a resident polling timer');
+ nativePower(f.bus,'ready',55,{inputReady:false,observedNotificationSequence:1});nativePower(f.bus,'ready',55,{inputReady:false,observedNotificationSequence:1});receipt.resolve({statusRevision:2,enabled:true});await waiting;check(f.calls.length===calls&&updates===1&&f.service.state.statusRevision===2,'metadata-only or input-only change cancelled or duplicated healthy media observation');check(f.timers.size===0,'healthy media admission created a resident polling timer');
  }finally{stop();for(const p of f.pending)p.resolve({});}
 });
 
@@ -226,7 +244,10 @@ await run('notification-sequence-fences-manual-receipt-without-cancelling-status
   check(await command===receipt&&f.service.state.statusRevision===20,'retired manual receipt lost original result or published into current state');
   check(signal?.aborted===false&&f.service.refresh()===reading,'notification alone retired healthy status');
   read.resolve(readableProgress(21));await reading;
-  check(f.service.state.statusRevision===21&&f.calls.length===count&&f.timers.size===0,'current status failed or manual action was replayed');
+  check(f.service.state.statusRevision===20&&f.calls.length===count+1&&f.calls.at(-1).command==='gameMedia.downloads','old status must yield to exactly one read in the new scope');
+  check(f.calls.filter(c=>c.args.manual===true).length===1,'manual action must not be replayed');
+  f.pending.shift()!.resolve(readableProgress(23));await tick();
+  check(f.service.state.statusRevision===23&&f.calls.length===count+1&&f.timers.size===0,'only the new scoped reply can settle the display');
  }finally{stop();for(const p of f.pending)p.resolve({});}
 });
 

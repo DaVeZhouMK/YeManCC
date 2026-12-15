@@ -27,7 +27,7 @@ async function check(name, test) {
 }
 
 function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2.mp3'], enabled = true, openFolder, setFolder, getState, readDir, setMode, setVolume, native = true } = {}) {
-  const calls = { random: 0, get: 0, folder: 0, reload: 0, modes: [], writes: [], permits: [], reads: [], directories: [] };
+  const calls = { random: 0, get: 0, folder: 0, reload: 0, modes: [], writes: [], permits: [], reads: [], directories: [], directoryPublications: [] };
   let sequence = 0;
   const snapshot = key => ({ key, known: true, phase: key ? 'ready' : 'suspending', generation: 1,
     suspendSerial: 0, observedNotificationSequence: sequence, publicationRevision: sequence + 10, scope: [1, 0, sequence] });
@@ -79,8 +79,11 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
       setMode: async (value, permit) => { calls.modes.push(value); calls.permits.push(permit); return setMode ? setMode(value) : { mode: value }; },
       setVolume: async (value, permit) => { calls.permits.push(permit); return setVolume ? setVolume(value) : { volume: value }; },
     },
-    fs: { readDir: async (_path, options) => { calls.directories.push(options?.powerScope); return readDir ? readDir(options?.signal) : names.map(name => ({ isFile: true, name })); } },
-    dialog: { openFolder: async signal => { calls.folder++; return openFolder ? openFolder(signal) : enabled ? state.folder : null; } },
+    fs: { readDir: async (_path, options) => {
+      calls.directories.push(options?.powerScope);calls.directoryPublications.push(options?.powerPublicationRevision);
+      return readDir ? readDir(options?.signal) : names.map(name => ({ isFile: true, name }));
+    } },
+    dialog: { openFolder: async (signal, permit) => { calls.folder++; return openFolder ? openFolder(signal, permit) : enabled ? state.folder : null; } },
   };
   const math = Object.create(Math);
   math.random = () => { calls.random++; return randomValue; };
@@ -107,6 +110,7 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
     power(key) { if (power.key !== key) ++sequence; power = snapshot(key); for (const listener of [...powerListeners.keys()]) listener(power); },
     revise(fields, deliver = true) { power = { ...power, ...fields }; if (deliver) for (const listener of [...powerListeners.keys()]) listener(power); },
     get subscribers() { return powerListeners.size; },
+    get observesPublication() { return [...powerListeners.values()].some(options => options?.observePublicationRevision); },
     holdPlay() { pendingPlay = true; },
     allowNewPlay() { pendingPlay = false; },
     finishPlay() { pendingPlay = false; assert.ok(resolvePlay); resolvePlay(); resolvePlay = undefined; },
@@ -147,6 +151,119 @@ await check('Volume cannot submit a retired gesture or report success from its l
   const next = f.music.persistVolume(.3, f.music.captureMusicWritePower());
   finish();
   assert.equal(await next, true);
+});
+
+await check('A revision-only Ready blocks an old volume gesture before IPC', async () => {
+  const f = fixture();
+  const permit = f.music.captureMusicWritePower();
+  f.revise({ publicationRevision: 11 });
+  assert.equal(await f.music.persistVolume(.25, permit), false);
+  assert.equal(f.calls.permits.length, 0);
+});
+
+await check('A committed mode with a late receipt is read under the new publication, not replayed', async () => {
+  let finish;
+  const f = fixture({
+    getState: (_signal, state) => ({ ...state, mode: finish ? 'sequential' : state.mode }),
+    setMode: value => new Promise(resolve => { finish = () => resolve({ mode: value }); }),
+  });
+  await f.music.initMusic();
+  const saving = f.music.setMode('sequential');
+  f.revise({ publicationRevision: 11 });
+  finish();
+  assert.equal(await saving, false);
+  await Promise.resolve();
+  assert.equal(f.music.mode.value, 'sequential');
+  assert.equal(f.calls.reads.at(-1).powerPublicationRevision, 11);
+  assert.deepEqual(f.calls.modes, ['sequential']);
+});
+
+for (const newerPreview of [false, true]) {
+  await check(`Volume readback waits for Ready and ${newerPreview ? 'preserves a newer preview' : 'does not unmute'}`, async () => {
+    let finishWrite, finishRead, committed;
+    const f = fixture({
+      getState: (_signal, state) => committed === undefined ? state :
+        new Promise(resolve => { finishRead = () => resolve({ ...state, volume: committed }); }),
+      setVolume: value => new Promise(resolve => { committed = value; finishWrite = () => resolve({ volume: value }); }),
+    });
+    await f.music.initMusic();
+    f.music.toggleMute();
+    const saving = f.music.persistVolume(.25, f.music.captureMusicWritePower());
+    f.power(undefined);
+    finishWrite();
+    assert.equal(await saving, false);
+    assert.equal(f.calls.get, 1);
+    f.power('new-ready');
+    assert.equal(f.calls.get, 2);
+    assert.equal(f.calls.reads.at(-1).powerPublicationRevision, 12);
+    if (newerPreview) f.music.setVolume(.6, false);
+    finishRead();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.music.volume.value, newerPreview ? .6 : .25);
+    assert.equal(f.music.muted.value, true);
+    assert.equal(f.calls.permits.length, 1);
+    assert.equal(f.subscribers, 0);
+  });
+}
+
+for (const sameScope of [false, true]) {
+  await check(sameScope
+    ? 'A revision-only Ready replaces an in-flight volume read once'
+    : 'A new Ready reads saved volume while the retired read is still in flight', async () => {
+    let finishWrite;
+    const reads = [];
+    const f = fixture({
+      getState: (signal, state) => !finishWrite ? state : new Promise(resolve => {
+        reads.push({ signal, resolve: volume => resolve({ ...state, volume }) });
+      }),
+      setVolume: volume => new Promise(resolve => { finishWrite = () => resolve({ volume }); }),
+    });
+    await f.music.initMusic();
+    const saving = f.music.persistVolume(.25, f.music.captureMusicWritePower());
+    f.revise({ publicationRevision: 11 });
+    finishWrite();
+    assert.equal(await saving, false);
+    assert.equal(reads.length, 1);
+
+    if (!sameScope) {
+      f.power(undefined);
+      f.power('new-ready');
+    }
+    f.revise({ publicationRevision: 12 });
+    f.revise({ publicationRevision: 12 });
+    assert.equal(reads.length, 2, 'Ready must not wait for a retired read');
+    assert.equal(reads[0].signal.aborted, true);
+    assert.equal(reads[1].signal.aborted, false);
+    assert.equal(f.calls.reads.at(-1).powerPublicationRevision, 12);
+    reads[1].resolve(.25);
+    await new Promise(resolve => setImmediate(resolve));
+    reads[0].resolve(.8);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.music.volume.value, .25);
+    assert.equal(reads.length, 2);
+    assert.equal(f.calls.permits.length, 1);
+    assert.equal(f.subscribers, 0);
+  });
+}
+
+await check('A retired same-scope rescan cannot replace the playlist or stop current audio', async () => {
+  let reads = 0, finish;
+  const f = fixture({ readDir: () => {
+    if (++reads === 1) return [{ isFile: true, name: 'Original.mp3' }];
+    if (reads === 2) return new Promise(resolve => { finish = resolve; });
+    return [{ isFile: true, name: 'Fresh.mp3' }];
+  } });
+  await f.music.initMusic();
+  f.music.togglePlay();
+  const scan = f.music.scanFolder();
+  f.revise({ publicationRevision: 11 });
+  finish([{ isFile: true, name: 'Stale.mp3' }]);
+  assert.equal(await scan, false);
+  assert.equal(f.audio.paused, false);
+  assert.deepEqual(Array.from(f.music.tracks.value), ['Original.mp3']);
+  assert.equal(await f.music.scanFolder(), true);
+  assert.deepEqual(Array.from(f.music.tracks.value), ['Fresh.mp3']);
+  assert.deepEqual(f.calls.directoryPublications, [10, 10, 11]);
 });
 
 await check('A directory listing that returns after sleep cannot replace the current playlist', async () => {
@@ -202,6 +319,33 @@ for (const stage of ['settings', 'directory']) {
     f.power('ready-2');
     assert.equal(f.calls.get, 2, 'duplicate Ready does not reload music');
     assert.deepEqual(f.calls.writes, []);
+  });
+}
+
+for (const stage of ['settings', 'directory']) {
+  await check(`A revision-only Ready retires pending music initialization (${stage})`, async () => {
+    let pending;
+    const hold = (signal, value) => new Promise(resolve => { pending = { signal, resolve, value }; });
+    const f = fixture({
+      getState: (signal, state) => stage === 'settings' && f.calls.get === 1 ? hold(signal, state) : state,
+      readDir: signal => stage === 'directory' && f.calls.directories.length === 1
+        ? hold(signal, [{isFile: true, name: 'Stale.mp3'}]) : [{isFile: true, name: 'Current.mp3'}],
+    });
+    const old = f.music.initMusic();
+    await new Promise(setImmediate);
+    assert.ok(pending);
+    assert.equal(f.observesPublication, true);
+    f.revise({publicationRevision: 11});
+    assert.equal(pending.signal.aborted, true);
+    await old;
+    await new Promise(setImmediate);
+    assert.deepEqual(f.calls.directoryPublications, stage === 'directory' ? [10, 11] : [11]);
+    assert.deepEqual(Array.from(f.music.tracks.value), ['Current.mp3']);
+    pending.resolve(pending.value);
+    await new Promise(setImmediate);
+    assert.deepEqual(Array.from(f.music.tracks.value), ['Current.mp3']);
+    f.revise({publicationRevision: 11});
+    assert.equal(f.calls.get, 2);
   });
 }
 
@@ -294,6 +438,24 @@ for (const explicitSuspend of [true, false]) {
     assert.deepEqual(f.calls.writes, ['C:/fixture/music']);
   });
 }
+
+await check('A revision-only Ready supersedes the original music picker without replay', async () => {
+  const pending = [];
+  const f = fixture({openFolder: (signal, permit) => new Promise(resolve => pending.push({signal, permit, resolve}))});
+  const old = f.music.chooseFolder();
+  assert.deepEqual(JSON.parse(JSON.stringify(pending[0].permit)), {powerScope:[1,0,0], powerPublicationRevision:10});
+  f.revise({publicationRevision:11});
+  assert.equal(pending[0].signal.aborted,true);
+  const fresh = f.music.chooseFolder();
+  assert.deepEqual(JSON.parse(JSON.stringify(pending[1].permit)), {powerScope:[1,0,0], powerPublicationRevision:11});
+  pending[0].resolve('C:/old');
+  await old;
+  assert.deepEqual(f.calls.writes,[]);
+  pending[1].resolve('C:/fixture/music');
+  await fresh;
+  assert.deepEqual(f.calls.writes,['C:/fixture/music']);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.permits[0])), JSON.parse(JSON.stringify(pending[1].permit)));
+});
 
 await check('An old save acknowledgement cannot reload or replace the new music choice', async () => {
   const pending = [];

@@ -670,6 +670,19 @@ async function sharedSleepMain(){
   const writes=calls.filter(c=>c.cmd==='tdpDaemon.request'&&c.args.op==='set');
   check('shared-sleep-same-scope-publication-retires-queued-watts-and-late-receipt',oldResults.every(result=>!result)&&newResult&&
    JSON.stringify(writes.map(c=>[c.args.args.watts,c.args.powerScope,c.args.powerPublicationRevision]))===JSON.stringify([[32,[2,21,125],127],[34,[2,21,125],128]]));
+
+  const priorWatts=tdpRuntimeStore.get();
+  check('shared-sleep-generation-only-control-has-confirmed-old-watts',priorWatts.status==='applied'&&priorWatts.watts===34);
+  calls=[];
+  powerGeneration=3;
+  lifecycleScope={publicationRevision:129,observedNotificationSequence:125,suspendSerial:21,notificationPending:false};
+  emitMockIpcEvent('power.lifecycleChanged',{...restored,...lifecycleScope,generation:3});
+  const immediatePower=getSharedPowerLifecycle();
+  const immediateWatts=tdpRuntimeStore.get();
+  await settle();
+  check('shared-sleep-generation-only-ready-retires-applied-watts-without-replay',
+   immediatePower?.generation===3&&immediatePower.suspendSerial===21&&immediatePower.observedNotificationSequence===125&&
+   immediateWatts.status==='unknown'&&immediateWatts.watts===null&&tdpRuntimeStore.get().status!=='applied'&&!sentControl());
  }finally{settleOld(null);releaseCapability();lifecycleFails=lifecycleUnknown=false;(globalThis as any).__mockIpcResponder=originalResponder;await stopTdpDaemon();}
  const report={checks,failures:checks.filter(c=>!c.pass).length,selection:'shared-sleep-only',scope:'REAL_FRONTEND_UNIFIED_ENTRY_WITH_OFFLINE_IPC_NO_PRODUCT_OR_HARDWARE',realHardwareExecuted:false};writeFileSync(join(base,'report.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report));process.exitCode=report.failures?1:0;
 }

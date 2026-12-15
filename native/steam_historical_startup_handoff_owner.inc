@@ -78,6 +78,24 @@
         }
         return removed;
     }
+    // A notification can only spend the existing startup retry. The next
+    // fresh read still has to establish the complete exited-parent relation.
+    template<class Parent>
+    static StartupRemovalWatch watchHistoricalRemoval(const SteamLogSourceView& source,
+        const ymcc::sleepsteam::TrackedProcessRow& row,std::shared_ptr<const Parent> parent,
+        TrackerOwnerCurrent current){
+        return [parent=std::move(parent),current=std::move(current),steam=source.steam,row,
+                exact=std::string(source.lineAt(row.sourceLine-1))](const SteamLogSourceView& observed){
+            if(!tracker_detail::ownerCurrent(current)||observed.steam!=steam||!observed.complete||observed.diagnosticOnly||
+                observed.kind!=SteamLogKind::GameProcess||observed.policy!=SteamLogReadPolicy::CompleteOnly||
+                !observed.runningInventory.complete||!observed.lifetimeInventory.complete||row.sourceLine>observed.lineCount()||
+                observed.lineAt(row.sourceLine-1)!=exact||!parent->child()->stillAlive())return false;
+            bool conflict=false;
+            const auto next=findHistoricalParentSourceRow(observed,*parent,conflict);
+            return !conflict&&next&&next->removed&&next->row.sourceLine==row.sourceLine&&
+                exactHistoricalRemoval(observed,row)&&tracker_detail::ownerCurrent(current);
+        };
+    }
     // Called only by the existing capture flight, under startupCaptureMutex_.
     // This retains an object pair, not a selected game or handoff proof.
     void retainHistoricalParentsFromSource(const SteamLogSourceView& source,std::uint64_t generation,
@@ -211,7 +229,17 @@ private:
                 // Complete source + actual selected child can retain this pending
                 // object across slow initialization, without issuing exited proof.
                 if(!entry->historical)entry->historical=processParentEvidenceOwner().completeStartupWindowParent(entry->pending);
-                const auto& history=entry->historical;if(!history){trace.reached("join-source-bound-parent-pending");continue;}
+                const auto& history=entry->historical;
+                if(!history){
+                    trace.reached("join-source-bound-parent-pending");
+                    // The window and its parent may precede Steam's removal
+                    // row. Do not let the next unrelated log write win the race.
+                    if(removalWatch&&!match->removed&&fullShortcutIdentity(matched->fullGameId)&&current()&&entry->current())
+                        *removalWatch=watchHistoricalRemoval(*source,*matched,entry->pending,[entry]{
+                            return entry->current()&&tracker_detail::ownerCurrent(entry->retainedScopeCurrent);
+                        });
+                    continue;
+                }
                 if(result)return {};
                 result=std::shared_ptr<const HistoricalStartupHandoffEvidence>(new HistoricalStartupHandoffEvidence(history,steam,entry->retainedScopeCurrent,epoch,entry->retained,
                     source->observation.sourceRevision,matched->fullGameId,matched->appid,matched->sourceLine,matched->path,std::string(exact),match->removed));
@@ -246,15 +274,9 @@ private:
                     if(!match->removed){
                         trace.reached("join-late-parent-awaiting-exact-removal");
                         if(removalWatch&&current()&&epoch->load(std::memory_order_acquire))
-                            *removalWatch=[history,steam,epoch,row,exact=std::string(source->lineAt(row.sourceLine-1))](const SteamLogSourceView& observed){
-                                if(!epoch->load(std::memory_order_acquire)||observed.steam!=steam||!observed.complete||observed.diagnosticOnly||
-                                    observed.kind!=SteamLogKind::GameProcess||observed.policy!=SteamLogReadPolicy::CompleteOnly||
-                                    !observed.runningInventory.complete||!observed.lifetimeInventory.complete||row.sourceLine>observed.lineCount()||
-                                    observed.lineAt(row.sourceLine-1)!=exact||!history->child()->stillAlive())return false;
-                                bool conflict=false;
-                                const auto next=findHistoricalParentSourceRow(observed,*history,conflict);
-                                return !conflict&&next&&next->removed&&next->row.sourceLine==row.sourceLine&&exactHistoricalRemoval(observed,row);
-                            };
+                            *removalWatch=watchHistoricalRemoval(*source,row,history,[epoch]{
+                                return epoch->load(std::memory_order_acquire);
+                            });
                         return {};
                     }
                     result=std::shared_ptr<const HistoricalStartupHandoffEvidence>(new HistoricalStartupHandoffEvidence(history,steam,sourceCurrent,epoch,epoch,

@@ -210,4 +210,60 @@ await check('new authorized wake waits for a submitted write receipt before disp
    return {oldOutcome,outcome,writtenGenerations:f.h.writtenGenerations};
  }finally{receipt.release();await old;await next?.catch(()=>{});await f.l.close().catch(()=>{});}
 });
+for (const mode of ['matched', 'missing-receipt', 'old-lease', 'old-host-power', 'revoked', 'new-curve', 'manual-off', 'retired-at-host'] as const) {
+ await check(`Win5 temperature handoff ${mode}`, async () => {
+  const f = await setup('GPDWin5');
+  const before = f.count();
+  const lease = f.h.lease!;
+  const receiptId = '1234567890abcdef1234567890abcdef';
+  const read = f.h.getState.bind(f.h);
+  const enable = f.h.enable.bind(f.h);
+  const gate = makeReplyGate();
+  let receiptLive = mode !== 'missing-receipt';
+  let permitted = true;
+  let guardedAttempts = 0;
+  const wire = { powerScope: [2, 3, 4] as const, powerPublicationRevision: 9 };
+  f.h.getState = async () => {
+   const state = await read();
+   if (!receiptLive) return state;
+   const receipt = { receiptId, leaseGeneration: lease.generation! + (mode === 'old-lease' ? 1 : 0),
+    powerOperationGeneration: f.h.generation + (mode === 'old-host-power' ? 1 : 0) };
+   gate.entered = true;
+   if (mode === 'revoked' || mode === 'new-curve' || mode === 'manual-off') await gate.pending;
+   return { ...state, temperatureSafetyHandoff: receipt };
+  };
+  const adapter = f.h as import('../src/bridge/fanApi').FanApiAdapter;
+  adapter.enable = async (nodes, id, replay) => {
+   if (replay) {
+    guardedAttempts++;
+    assert.deepEqual(replay, { receiptId, power: wire });
+    assert.equal(id, lease.leaseId);
+    if (!receiptLive || mode === 'retired-at-host')
+     throw new FanApiError('temperature receipt retired', 409, 'FAN_TEMPERATURE_HANDOFF_RETIRED');
+   }
+   receiptLive = false;
+   return enable(nodes, id);
+  };
+  const launch = () => f.l.recheckTemperatureSafetyHandoff({operationKey:'2:3:4:0', wire, current:()=>permitted},()=>true);
+  let next: Promise<unknown> | undefined;
+  try {
+   const pending = launch();
+   if (mode === 'revoked' || mode === 'new-curve' || mode === 'manual-off') {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(gate.entered, true);
+    if (mode === 'revoked') permitted = false;
+    else next = mode === 'new-curve' ? f.l.apply(newer) : f.l.disable();
+    gate.release();
+   }
+   assert.equal(await pending, mode === 'matched');
+   await next;
+   if (mode === 'matched') assert.equal(await launch(), false);
+   assert.equal(guardedAttempts, mode === 'matched' || mode === 'retired-at-host' ? 1 : 0);
+   assert.equal(f.count(), before + (mode === 'matched' || mode === 'new-curve' ? 1 : 0));
+  } finally {
+   gate.release();
+   await f.l.close();
+  }
+ });
+}
 const result={ok:cases.every(c=>c.ok),checks:cases.length,cases,hardwareCalls:0,cpuBenchmark:false,scope:'real bridge public resume/commit/Ready/apply/preset/OFF/sleep; inert Host receipts with real-style activeCurve; no physical proof'};console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;

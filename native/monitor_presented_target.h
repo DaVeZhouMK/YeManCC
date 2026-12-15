@@ -8,13 +8,26 @@
 // user caption. Consume it beside YMCC's existing elected game, without IO,
 // process enumeration, display selection, or another recognition source.
 namespace ymcc::monitorpresented {
+struct CompositorReadings {
+    double presented=-1, displayed=-1, presentedLow=-1, displayedLow=-1, frameTime=-1;
+};
 inline unsigned asciiLower(unsigned c) noexcept {return c>='A'&&c<='Z'?c+('a'-'A'):c;}
 enum class TargetMatch { Foreign, Unknown, Exact };
+template<class Char>
+inline bool binImage(std::basic_string_view<Char> name) noexcept {
+    const auto n=name.size();
+    return n>4 && name[n-4]=='.' && asciiLower(name[n-3])=='b' && asciiLower(name[n-2])=='i' && asciiLower(name[n-1])=='n';
+}
+template<class Char>
+inline bool exeImage(std::basic_string_view<Char> name) noexcept {
+    const auto n=name.size();
+    return n>4 && name[n-4]=='.' && asciiLower(name[n-3])=='e' && asciiLower(name[n-2])=='x' && asciiLower(name[n-1])=='e';
+}
 inline bool validUtf8Caption(std::string_view caption) noexcept {
     constexpr std::string_view prefix="PresentMon [";
     if(caption.size()<=prefix.size()+5||!caption.starts_with(prefix)||caption.back()!=']'||caption.find('?')!=caption.npos)return false;
-    const auto ext=caption.substr(caption.size()-5,4);
-    if(ext[0]!='.'||asciiLower(ext[1])!='e'||asciiLower(ext[2])!='x'||asciiLower(ext[3])!='e')return false;
+    const auto name=caption.substr(prefix.size(),caption.size()-prefix.size()-1);
+    if(!exeImage(name)&&!binImage(name))return false;
     char scratch[512];
     return !monitorhwtext::display(caption,scratch,CP_UTF8).empty();
 }
@@ -22,10 +35,14 @@ inline TargetMatch match(std::string_view caption,std::wstring_view game,UINT an
     constexpr std::string_view prefix="PresentMon [";
     if(caption.size()<=prefix.size()+1||caption.size()>127||caption.substr(0,prefix.size())!=prefix||caption.back()!=']')return TargetMatch::Unknown;
     auto name=caption.substr(prefix.size(),caption.size()-prefix.size()-1);
-    if(name.size()<=4||name[name.size()-4]!='.'||asciiLower(name[name.size()-3])!='e'||asciiLower(name[name.size()-2])!='x'||asciiLower(name.back())!='e')return TargetMatch::Unknown;
-    name.remove_suffix(4);
     const auto gameSlash=game.find_last_of(L"/\\");if(gameSlash!=std::wstring_view::npos)game.remove_prefix(gameSlash+1);
-    if(game.size()>4&&game[game.size()-4]==L'.'&&asciiLower(game[game.size()-3])=='e'&&asciiLower(game[game.size()-2])=='x'&&asciiLower(game.back())=='e')game.remove_suffix(4);
+    // Game identity strips only .exe. Keep .bin on both sides, never alias a launcher.
+    if(!binImage(name)){
+        if(!exeImage(name))return TargetMatch::Unknown;
+        if(binImage(game))return TargetMatch::Foreign;
+        name.remove_suffix(4);
+        if(exeImage(game))game.remove_suffix(4);
+    }
     // '?' is not valid in a Windows filename. ANSI conversion can insert it
     // in place of a character; it cannot prove this sensor belongs to another app.
     if(name.empty()||game.empty()||name.find('?')!=name.npos)return TargetMatch::Unknown;
@@ -50,7 +67,9 @@ inline TargetMatch match(std::string_view caption,std::wstring_view game,UINT an
     const int order=CompareStringOrdinal(leaf.data(),static_cast<int>(leaf.size()),game.data(),static_cast<int>(game.size()),TRUE);
     return order==CSTR_EQUAL?TargetMatch::Exact:order&&utf8?TargetMatch::Foreign:TargetMatch::Unknown;
 }
-inline bool targetMatches(std::string_view caption,std::wstring_view game) noexcept {return match(caption,game)!=TargetMatch::Foreign;}
+inline bool targetMatches(std::string_view caption, std::wstring_view game) noexcept {
+    return match(caption, game) == TargetMatch::Exact;
+}
 inline bool losslessPresented(std::uint32_t group,std::string_view caption) noexcept {
     return group==0xF0000FF0u && match(caption,L"LosslessScaling.exe")==TargetMatch::Exact;
 }

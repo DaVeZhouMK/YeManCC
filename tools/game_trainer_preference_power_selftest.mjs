@@ -18,6 +18,7 @@ function fixture(){
    const hold=holds.shift();if(hold)await hold;
    if(p.current()&&cache!==value){cache=value;win.dispatchEvent(new Event('ui-settings:changed'));}return value;
   },
+  onSharedPowerLifecycle:()=>()=>{},
   subscribeTrainerLifecycle:(invalidate,admit,recheck)=>{lifecycle={invalidate,admit,recheck};if(ready)admit();return()=>{};},
   startGameTrainerRecovery:()=>()=>{},subscribePolicyGameStatus:cb=>{game=cb;return()=>{};},
   subscribeGameTargetReadiness:()=>()=>{},subscribeGameTrainerState:()=>()=>{},detectedGameName:()=> 'fixture',
@@ -43,6 +44,14 @@ function fixture(){
  f.suspend();f.setDisk(false);f.resume();await flush();assert.equal(f.timers.size,0);
  resumeRead();await flush();assert.equal(f.timers.size,0);assert.deepEqual(f.counts(),[3,0,0]);f.stop();
  console.log('PASS delayed old ON read cannot reopen either timer');
+}
+{
+ const f=fixture();await flush();f.suspend();
+ let release;f.holds.push(new Promise(resolve=>{release=resolve;}));f.resume();await flush();
+ f.suspend();f.setDisk(false);f.resume();await flush();
+ try{assert.equal(f.counts()[0],3,'new Ready must start its own preference read before the retired read settles');}
+ finally{release();await flush();f.stop();}
+ console.log('PASS successor Ready bypasses a held retired preference read');
 }
 const {parse}=await import('vue/compiler-sfc');
 const menu=parse(fs.readFileSync(new URL('../src/components/GameTrainerMenu.vue',import.meta.url),'utf8')).descriptor.scriptSetup.content;
@@ -75,6 +84,27 @@ for(const error of [undefined,Error('retired write error')]){
  assert.equal(f.ctx.autoEnabled.value,false);assert.equal(f.events.length,0);assert.deepEqual(f.counts(),[1,1,0]);
  console.log('PASS menu fresh read, no stale '+(error?'failure':'success')+' cue');
 }
+{
+ const names=new Set(['readCeAvailability','retireTrainerReadiness','recheckTrainerReadiness','admitTrainerReadiness']);
+ const code=ts.transpile(ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&names.has(n.name?.text)).map(n=>n.getText(ast)).join('\n'),{target:ts.ScriptTarget.ES2022});
+ const probes=[];let revision=1,admitted=false;
+ const ctx={closed:false,trainerReady:false,autoPreferenceEpoch:0,autoPreferenceReady:{value:false},ceProbeEpoch:-1,ceScanAvailable:{value:false},
+  readAutoPreference(){},position(){},nextTick:async()=>{},
+  captureSharedPowerPublicationPermit:()=>{const original=revision;return admitted?{current:()=>admitted&&revision===original}:null;},
+  isGameValueScanAvailable:()=>{const result=Promise.withResolvers();probes.push(result);return result.promise;},
+ };
+ const handler=vm.runInNewContext(code+'\n({retireTrainerReadiness,recheckTrainerReadiness,admitTrainerReadiness})',ctx);
+ handler.recheckTrainerReadiness();assert.equal(probes.length,0);
+ admitted=true;handler.admitTrainerReadiness();handler.recheckTrainerReadiness();assert.equal(probes.length,1);
+ probes[0].resolve(true);await flush();assert.equal(ctx.ceScanAvailable.value,true);
+ admitted=false;revision++;handler.retireTrainerReadiness();assert.equal(ctx.ceScanAvailable.value,false);
+ admitted=true;revision++;handler.admitTrainerReadiness();assert.equal(probes.length,2);
+ admitted=false;revision++;handler.retireTrainerReadiness();
+ admitted=true;revision++;handler.admitTrainerReadiness();assert.equal(probes.length,3);
+ probes[2].resolve(false);probes[1].resolve(true);await flush();
+ assert.equal(ctx.ceScanAvailable.value,false);assert.equal(probes.length,3);
+ console.log('PASS menu hides suspended capability and rejects a late prior-Ready result');
+}
 const {compileSettingsConsumer,createSettingsFixture}=await import('./fixtures/settings_baseline.mjs');
 const bw=await compileSettingsConsumer(process.cwd(),{uiSettings:true});
 const defaults=JSON.parse(fs.readFileSync(new URL('../PowerControl/settings-defaults-v1.json',import.meta.url),'utf8'));
@@ -86,6 +116,39 @@ const submitted=new Promise(signal=>{f.state.beforeWrite=args=>new Promise(resol
 const writeStart=f.state.writes.length;
 const write=assert.rejects(f.ui.setUiScopedSwitch('trainerAutoPrepare',false,permit()),/SUPERSEDED/);
 const args=await submitted;assert.deepEqual(Array.from(args.powerScope),[2,1,1]);assert.equal(args.powerPublicationRevision,9);
-rev++;const read=f.ui.refreshUiScopedSwitch('trainerAutoPrepare',permit());finish();await write;
+rev++;
+const cancelledController=new AbortController();
+const cancelled=assert.rejects(f.ui.refreshUiScopedSwitch('trainerAutoPrepare',permit(),cancelledController.signal),/RETIRED/);
+cancelledController.abort();
+let delivered=false;
+const read=f.ui.refreshUiScopedSwitch('trainerAutoPrepare',permit());
+void read.then(()=>{delivered=true;});await flush();
+assert.equal(delivered,false,'canceling a queued read cannot release its predecessor write');
+finish();await write;await cancelled;
 assert.equal(await read,false);assert.equal(f.ui.getUiSetting('trainerAutoPrepare'),false);assert.equal(f.document().ui.trainerAutoPrepare,false);assert.equal(f.state.writes.length,writeStart+1);
 console.log('PASS production settings queue and IPC readback waits behind ambiguous OFF');
+
+{
+ let block=false,release,entered;
+ const started=new Promise(resolve=>{entered=resolve;});
+ const f=createSettingsFixture(bw,defaults,undefined,{afterExists:async()=>{
+  if(block){block=false;entered();await new Promise(resolve=>{release=resolve;});}
+ }});
+ await f.ui.loadUiSettings();block=true;
+ let revision=30,settled=false;
+ const permit=()=>{const captured=revision;return {current:()=>revision===captured,operationKey:'2:1:1:0',wire:{powerScope:[2,1,1],powerPublicationRevision:captured}};};
+ const controller=new AbortController();
+ const old=f.ui.refreshUiScopedSwitch('trainerAutoPrepare',permit(),controller.signal).then(()=>{settled=true;},()=>{settled=true;});
+ await started;revision++;controller.abort();await flush();
+ const before=f.state.writes.length;
+ let successorValue;
+ const successor=f.ui.refreshUiScopedSwitch('trainerAutoPrepare',permit()).then(value=>{successorValue=value;});
+ try{
+  for(let n=0;n<8;n++)await flush();
+  assert.equal(settled,true,'production read wait must release without waiting for its stale native reply');
+  assert.equal(successorValue,true,'successor read must finish before the old native reply');
+ }finally{release();await Promise.all([old,successor]);}
+ assert.equal(f.ui.getUiSetting('trainerAutoPrepare'),true);
+ assert.equal(f.state.writes.length,before,'read retirement cannot replay any setting write');
+ console.log('PASS production readonly queue retires independently without replaying a write');
+}

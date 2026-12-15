@@ -23,10 +23,10 @@ private:
     OffRequest startupOffRequest_{};
     std::uint64_t startupOffFence_=0;
     bool startupOffApplied_=false;
-    bool startupClaimed_=false, startupPublished_=false;
+    bool startupClaimed_=false, startupRegistering_=false, startupPublished_=false;
     bool boundary_=false, firstRaw_=false, sharedAwake_=true;
     void clearStartupLocked() {
-        startupWake_=startupUntil_=startupSuspend_=startupIntent_=0;startupClaimed_=startupPublished_=false;
+        startupWake_=startupUntil_=startupSuspend_=startupIntent_=0;startupClaimed_=startupRegistering_=startupPublished_=false;
         startupSerial_=startupPbt_=startupBoundaryAt_=0;
     }
     void syncLocked(std::uint64_t shared) {
@@ -55,9 +55,9 @@ private:
         return startupOffRequest_.view==request.view && startupOffRequest_.navigation==request.navigation;
     }
     bool cancelStartupLocked(std::uint64_t fence) {
-        const bool wasPublished=startupPublished_ && startupBoundaryAt_>startupOffAt_;
+        const bool needsWithdrawal=(startupRegistering_||startupPublished_) && startupBoundaryAt_>startupOffAt_;
         if(fence>startupOffAt_)startupOffAt_=fence;
-        return wasPublished && startupBoundaryAt_<=startupOffAt_;
+        return needsWithdrawal && startupBoundaryAt_<=startupOffAt_;
     }
 public:
     enum class CloseAdmission { Ignored, Queued, StartWorker };
@@ -256,10 +256,19 @@ public:
         std::lock_guard<std::mutex> l(mutex_);
         return startupClaimed_&&startupSuspend_==suspendSerial&&startupIntent_==intent&&startupCurrentLocked(g,latestEntry,now);
     }
-    bool publishStartup(std::uint64_t g,std::uint64_t latestEntry,std::uint64_t now,std::uint64_t suspendSerial,std::uint64_t intent) {
+    // Arm OFF cancellation before handing work to the Host. The public
+    // snapshot remains unpublished until the scheduler acknowledges it.
+    bool beginStartup(std::uint64_t g,std::uint64_t latestEntry,std::uint64_t now,std::uint64_t suspendSerial,std::uint64_t intent) {
         std::lock_guard<std::mutex> l(mutex_);
         if(!startupClaimed_||startupSuspend_!=suspendSerial||startupIntent_!=intent||
            !startupCurrentLocked(g,latestEntry,now)||!readyLocked(g,latestEntry))return false;
+        startupRegistering_=true;return true;
+    }
+    bool publishStartup(std::uint64_t g,std::uint64_t latestEntry,std::uint64_t now,std::uint64_t suspendSerial,std::uint64_t intent,bool registered) {
+        std::lock_guard<std::mutex> l(mutex_);
+        if(!startupRegistering_||generation_!=g||startupSuspend_!=suspendSerial||startupIntent_!=intent)return false;
+        startupRegistering_=false;
+        if(!registered||!startupCurrentLocked(g,latestEntry,now)||!readyLocked(g,latestEntry))return false;
         startupPublished_=true;published_=g;return true;
     }
     bool startupPublicationCurrent(std::uint64_t g,std::uint64_t intent,std::uint64_t now) const {

@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {getAdapters} from '../global/adapters.mjs';
 import {getSleepAdapters} from '../global/sleep.mjs';
-import {executeAdapter,validateAdapters,sha256File,makeRunDirectory,orderDeckyOwnedAfterParent,deckyOwnedExecutionOptions,deckyOwnedParentNotRun} from '../global/runner.mjs';
+import {executeAdapter,validateAdapters,sha256File,makeRunDirectory,orderDeckyOwnedAfterParent,deckyOwnedExecutionOptions,deckyOwnedParentNotRun,requireEvidenceFreeSpace,isEvidenceSpaceError,diskSpaceNotRun} from '../global/runner.mjs';
 import {configureCandidateAdapters,validateCommonHidSelection,validateInputResumeSelection} from '../global/candidate-options.mjs';
 import {INPUT_RESUME_ID} from '../global/input-resume-options.mjs';
 import {BUNDLED_AUTHORITY_SOURCES,lockBundledNodeTools} from '../global/bundled-node-tool-authority.mjs';
@@ -17,7 +17,8 @@ import {HOST_PROTOCOL_ID,HOST_PARENT_ID,isHostLifecycleCacheAdapter,hostLifecycl
 import {selectReleaseBugs,RELEASE_CANDIDATE_PATH_KEYS} from './release-bugs.mjs';
 import {validateSelectionPolicy} from './selection-policy.mjs';
 import {configureUiPowerCache,uiPowerCacheStillQualified,uiPowerResolutionMembership,verifyUiPowerBuildReceipt,verifyUiPowerParentReturn} from './ui-power-cache-contract.mjs';
-import {runWithWallBudget,readBudgetWorker,validateWallBudget,MAX_WALL_BUDGET_MS} from './execution-budget.mjs';
+import {runWithWallBudget,readBudgetWorker,validateWallBudget,MAX_WALL_BUDGET_MS,localDefaultCli,dispatchLocalCli} from './execution-budget.mjs';
+import {createFixtureCaseScratch,displayOwnerDirectory} from '../../boot_modes_fixture/harness.mjs';
 const REPO=path.resolve(import.meta.dirname,'../../..');
 const CORE=simulationCorePath();
 const CONFIG_FILE=fileURLToPath(new URL('./modules.json',import.meta.url));
@@ -26,9 +27,43 @@ const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
 const pin=file=>({path:path.resolve(file),sha256:sha256File(file)});
 const inside=(root,file)=>{const r=path.relative(root,file);return r===''||(!path.isAbsolute(r)&&r!=='..'&&!r.startsWith('..'+path.sep));};
-const write=(file,value)=>{
- const data=JSON.stringify(value,null,2)+'\n',fd=fs.openSync(file,'wx');
- try{fs.writeFileSync(fd,data);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+const fileIdentity=file=>fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+const sameFileIdentity=(current,original)=>current?.isFile()&&current.dev===original.dev&&current.ino===original.ino&&current.birthtimeNs===original.birthtimeNs;
+function openedFileIdentity(file,fd,errorCode){
+ const opened=fs.fstatSync(fd,{bigint:true}),named=fileIdentity(file);
+ // Windows reports different device IDs for path and handle stat.
+ if(!named?.isFile()||named.ino!==opened.ino||named.birthtimeNs!==opened.birthtimeNs||
+    (process.platform!=='win32'&&named.dev!==opened.dev))throw Object.assign(new Error(errorCode),{code:errorCode});
+ return named;
+}
+const write=(file,value,publishTo)=>{
+ const data=JSON.stringify(value)+'\n',fd=fs.openSync(file,'wx');
+ let staged;
+ const ownsStage=()=>staged&&sameFileIdentity(fileIdentity(file),staged);
+ try{
+  try{
+   if(publishTo)staged=openedFileIdentity(file,fd,'CACHE_STAGING_IDENTITY_CHANGED');
+   fs.writeFileSync(fd,data);fs.fsyncSync(fd);
+  }finally{fs.closeSync(fd);}
+  if(publishTo){
+   if(!ownsStage())throw Error('CACHE_STAGING_IDENTITY_CHANGED');
+   fs.renameSync(file,publishTo);
+  }
+ }catch(error){
+  if(publishTo&&staged)try{if(ownsStage())fs.unlinkSync(file);}catch(cleanup){
+   if(cleanup.code!=='ENOENT')throw new AggregateError([error,cleanup],`Cache publication and cleanup failed: ${error.message}; ${cleanup.message}`);
+  }
+  throw error;
+ }
+};
+const publishCache=(file,value)=>{
+ const run=process.env.YMCC_SIM_MANAGED_RUN;
+ if(!run)return write(file+'.tmp-'+process.pid+'-'+crypto.randomUUID(),value,file);
+ // Stage on the same volume, inside the job's owned scratch. A stopped
+ // worker must never leave unbounded .tmp files next to the shared indexes.
+ const temp=displayOwnerDirectory(process.env.TEMP);
+ if(!inside(run,temp)||path.relative(path.dirname(run),path.join(CORE,'Evidence/Build/Sim/Runs')))throw Error('CACHE_STAGE_OUTSIDE_MANAGED_RUN');
+ write(path.join(temp,'.cache-'+crypto.randomUUID()+'.pending'),value,file);
 };
 export {write as writeFreshJson};
 export function parseOptions(args){
@@ -160,7 +195,20 @@ function resolutionMembership(paths){
  const dirs=new Set(paths.map(p=>path.dirname(path.resolve(REPO,p))));
  return [...dirs].filter(d=>inside(REPO,d)).sort().map(d=>({path:path.relative(REPO,d),entries:fs.readdirSync(d,{withFileTypes:true}).map(e=>({name:e.name,type:e.isSymbolicLink()?'link':e.isDirectory()?'dir':'file'})).sort((a,b)=>a.name.localeCompare(b.name))}));
 }
-function environmentIdentity(){return hash(JSON.stringify(Object.entries(process.env).filter(([k])=>/^(PATH|NODE_OPTIONS|ESBUILD_BINARY_PATH|YMCC|YEMAN)/i.test(k)).sort()));}
+function environmentIdentity(runDir){
+ const variables=Object.entries(process.env).filter(([k])=>/^(PATH|NODE_OPTIONS|ESBUILD_BINARY_PATH|YMCC|YEMAN)/i.test(k));
+ // Only the per-run allocation changes. Keep the storage root and all other
+ // environment inputs, including unbound or foreign output paths, in the key.
+ const runs=path.join(CORE,'Evidence/Build/Sim/Runs');
+ for(const pair of variables){
+  const [name,value]=pair;
+  if(name.toUpperCase()==='YMCC_SIM_MANAGED_RUN'&&runDir&&path.isAbsolute(value)&&
+     !path.relative(runs,path.dirname(value))&&inside(value,runDir)){
+   pair[1]={managedRuns:runs};
+  }
+ }
+ return hash(JSON.stringify(variables.sort()));
+}
 function identityFor(a,previous,o,authority,runDir){
  let wire=null,wireError=null,preHost=null,preHostError=null,hostProtocol=null,hostProtocolError=null;
  if(isHostLifecycleCacheAdapter(a))try{hostProtocol=hostLifecycleDescriptorContract(a,REPO);}catch(error){hostProtocolError=error.message;}
@@ -173,7 +221,7 @@ function identityFor(a,previous,o,authority,runDir){
  return fingerprintCase({repoRoot:REPO,adapter:a,toolIdentities:tools,options:{closureComplete:closure,toolClosureComplete:closure,wireFixedContract:wire,wireContractError:wireError,preHostFixedContract:preHost?.contract??null,preHostContractError:preHostError,hostProtocolFixedContract:hostProtocol?.contract??null,hostProtocolContractError:hostProtocolError,
   resolvedInputs:[...implementation,...(typed?[...BUNDLED_AUTHORITY_SOURCES,'package.json','pnpm-lock.yaml','tsconfig.json','tsconfig.node.json']:[]),...(PURE_NODE_INPUTS[a.id]??[]),...(preHost?.sourceInputs??[]),...(hostProtocol?.sourceInputs??[]),...(previous?.dependencyPaths??[])],
   resolutionMembership:uiPower?uiPowerResolutionMembership(a,REPO):typed||preHost||hostProtocol?resolutionMembership([a.path,...a.evidenceInputs,...(previous?.dependencyPaths??[])]):[],
-  profile:o.profile,payloadRoot:o.payloadRoot??null,environmentIdentity:preHost?.environmentIdentity??hostProtocol?.environmentIdentity??environmentIdentity(),execArgv:process.execArgv,
+  profile:o.profile,payloadRoot:o.payloadRoot??null,environmentIdentity:preHost?.environmentIdentity??hostProtocol?.environmentIdentity??environmentIdentity(runDir),execArgv:process.execArgv,
   closureReview:typed?'registered-reviewed-graph-plus-actual-bundle-inputs':pure?'pinned-pure-node-contract':wire?'fixed-direct-native-wire-tool-environment-and-path-contract':preHost?'fixed-prehost-original-native-input-output-and-parent-job-contract':hostProtocol?'fixed-managed-original-host-protocol-and-parent-return-contract':uiPower?'reviewed-ui-power-esbuild-graphs':'legacy-dynamic-closure-not-certified'}});
 }
 export function inspectSelectedCache(a,identity,cacheEntry,{pendingParentReturn=false}={}){
@@ -201,7 +249,37 @@ function evidencePins(result,a,{includeParent=true,hostProtocolEvidence}={}){
  if(result.bundle?.path)files.push(result.bundle.path);
  return [...new Set(files)].filter(f=>fs.existsSync(f)&&fs.statSync(f).isFile()).map(pin);
 }
-function cacheFile(a){const root=path.join(CORE,'State/ExecutionCache');fs.mkdirSync(root,{recursive:true});const suffix=a.id===PREHOST_ID&&a.args?.includes('--win5-return-exit2')?'.win5-return-exit2':'';return path.join(root,a.id+suffix+'.json');}
+function cacheFile(a){
+ const suffix=a.id===PREHOST_ID&&a.args?.includes('--win5-return-exit2')?'.win5-return-exit2':'';
+ const cache=process.env.YMCC_SIM_MANAGED_RUN?'Evidence/Build/Sim/Cache':'State/ExecutionCache';
+ return path.join(CORE,cache,a.id+suffix+'.json');
+}
+export function openCacheLock(file){
+ const parent=path.dirname(file);
+ const check=()=>{try{displayOwnerDirectory(parent);}catch(cause){throw Object.assign(new Error('CACHE_DIRECTORY_UNSAFE',{cause}),{code:'CACHE_DIRECTORY_UNSAFE'});}};
+ check();
+ fs.mkdirSync(parent,{recursive:true});
+ check();
+ // The bundled Windows runtime accepts _O_TEMPORARY and UV_FS_O_EXLOCK
+ // as numeric flags. Bind them to the tested ABI only. CREATE_NEW still
+ // rejects every pre-existing lock, including one left by an older build.
+ const handleOwned=Boolean(process.env.YMCC_SIM_MANAGED_RUN)&&process.platform==='win32'&&
+  process.version==='v22.14.0'&&process.versions.uv==='1.49.2';
+ const temporary=0x40,exclusive=0x10000000;
+ const flags=handleOwned?(fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_WRONLY|temporary|exclusive):'wx';
+ const lockPath=file+'.lock',fd=fs.openSync(lockPath,flags);
+ try{return {fd,lockPath,handleOwned,identity:openedFileIdentity(lockPath,fd,'CACHE_LOCK_IDENTITY_CHANGED')};}
+ catch(error){fs.closeSync(fd);throw error;}
+}
+export function releaseCacheLock({fd,lockPath,identity,handleOwned}){
+ fs.closeSync(fd);
+ // The last handle releases this exact object, even on forced job exit.
+ // Never unlink a successor that acquired the name after close.
+ if(handleOwned)return;
+ // A replacement already visible at cleanup is not ours. The path check and unlink are not atomic.
+ try{if(sameFileIdentity(fileIdentity(lockPath),identity))fs.unlinkSync(lockPath);}
+ catch(error){if(error.code!=='ENOENT')throw error;}
+}
 // Reuse the exact read-only identity/evidence consumers for explicit intake.
 export {identityFor as fingerprintSelectedCase,evidencePins as collectCacheEvidencePins};
 const cached=file=>{try{return read(file);}catch{return null;}};
@@ -247,16 +325,19 @@ async function executePlan(args=process.argv.slice(2),context){
   const dispatchDeadlineEpochMs=context?context.deadlineEpochMs-context.cleanupReserveMs-Math.min(1000,context.cleanupReserveMs):undefined;
   const exitCode=await legacy.main(argv,{dispatchDeadlineEpochMs});write(path.join(runDir,'result.json'),{schemaVersion:1,status:'EXPLICIT_FULL_DELEGATED',exitCode,dispatchDeadlineEpochMs,cacheUsed:false,originalLifecycleAndCoverageGates:true,wallMs:performance.now()-start,fullProductAcceptance:false});return exitCode;
  }
- const rows=selection.deferred.map(a=>({id:a.id,status:'NOT_RUN_UNPROVEN_CLOSURE',registrationOnly:true,reason:'ADAPTER_MATERIALIZATION_DEFERRED',cacheEvaluated:false,executedThisRun:false,actualPassedThisRun:false}));let failedBug=null,lockedIdentityMs=0,lockedFingerprintMs=0,lockedReferenceCheckMs=0;for(const a of orderDeckyOwnedAfterParent(selection.adapters)){
+ const rows=selection.deferred.map(a=>({id:a.id,status:'NOT_RUN_UNPROVEN_CLOSURE',registrationOnly:true,reason:'ADAPTER_MATERIALIZATION_DEFERRED',cacheEvaluated:false,executedThisRun:false,actualPassedThisRun:false}));let failedBug=null,diskStop=null,lockedIdentityMs=0,lockedFingerprintMs=0,lockedReferenceCheckMs=0;for(const a of orderDeckyOwnedAfterParent(selection.adapters)){
+  if(diskStop){rows.push(diskSpaceNotRun(a,diskStop));continue;}
   if(failedBug){rows.push({id:a.id,status:'NOT_RUN_AFTER_FAILURE',reason:'REQUIRED_RELEASE_BUG_FAILED',blockedBy:failedBug.id,blockingStatus:failedBug.status,attemptedThisRun:false,executedThisRun:false,actualPassedThisRun:false,durationMs:0});continue;}
   if(context&&context.remainingMs()<=0){rows.push({id:a.id,status:'NOT_RUN_BUDGET',executedThisRun:false,actualPassedThisRun:false});continue;}
   const parentNotRun=deckyOwnedParentNotRun(a,selection.adapters,rows);
   if(parentNotRun){rows.push(parentNotRun);continue;}
+  try{requireEvidenceFreeSpace(runDir);}
+  catch(error){if(!isEvidenceSpaceError(error))throw error;diskStop=error;rows.push(diskSpaceNotRun(a,error));continue;}
   const file=cacheFile(a);let lock;
-  try{lock=fs.openSync(file+'.lock','wx');}
+  try{lock=openCacheLock(file);}
   catch(e){rows.push({id:a.id,status:'NOT_RUN_BUSY',reason:e.code,executedThisRun:false,actualPassedThisRun:false});continue;}
   try{
-   try{fs.writeFileSync(lock,JSON.stringify({pid:process.pid,at:new Date().toISOString(),id:a.id}));}
+   try{fs.writeFileSync(lock.fd,JSON.stringify({pid:process.pid,at:new Date().toISOString(),id:a.id}));}
    catch(e){rows.push({id:a.id,status:'NOT_RUN_LOCK_RECORDING_FAILED',reason:e.code??e.name,lockRecordingError:String(e.message??e).slice(0,1600),attemptedThisRun:false,executedThisRun:false,actualPassedThisRun:false});continue;}
    const lockedIdentityStart=performance.now();
    const prior=cached(file);const identity=identityFor(a,prior,o,authority,runDir);
@@ -274,7 +355,9 @@ async function executePlan(args=process.argv.slice(2),context){
     write(before,{schemaVersion:1,stage:'before',atUtc:new Date().toISOString(),snapshot:captureHostProtocolLookupGuards(REPO,caseDir,{negativeGroup:a.id===HOST_PARENT_ID?'negative-cancellation-omitted':'negative-dispose-retention-omitted'})});
     hostProtocolEvidence={kind:'optimized',result:path.join(runDir,'result.json'),guards:[runDir],lookupGuards:{before:pin(before)}};
    }
-   const t=performance.now();const result=await executeAdapter(a,deckyOwnedExecutionOptions(a,selection.adapters,{repoRoot:REPO,runDir,powershell:o.powershell??'pwsh.exe',payloadRoot:o.payloadRoot,remainingMs:context?.remainingMs}));
+   const t=performance.now();let result;
+   try{result=await executeAdapter(a,deckyOwnedExecutionOptions(a,selection.adapters,{repoRoot:REPO,runDir,powershell:o.powershell??'pwsh.exe',payloadRoot:o.payloadRoot,remainingMs:context?.remainingMs}));}
+   catch(error){if(!isEvidenceSpaceError(error))throw error;diskStop=error;rows.push(diskSpaceNotRun(a,error));continue;}
    if(hostProtocolEvidence){
     const after=path.join(runDir,a.id===HOST_PARENT_ID?'host-parent-lookups-after.json':'host-protocol-lookups-after.json');
     write(after,{schemaVersion:1,stage:'after',atUtc:new Date().toISOString(),snapshot:captureHostProtocolLookupGuards(REPO,path.join(runDir,'cases',a.id),{negativeGroup:a.id===HOST_PARENT_ID?'negative-cancellation-omitted':'negative-dispose-retention-omitted'})});
@@ -305,10 +388,10 @@ async function executePlan(args=process.argv.slice(2),context){
       const proof=inspectSelectedCache(a,after,entry,{pendingParentReturn:true});
       if(proof.status==='CACHED_REFERENCE'){write(path.join(runDir,a.id+'-cache-pending.json'),{adapter:a,entry});row.cacheWrite='PENDING_PARENT_RETURN';}
       else{row.cacheWrite='NOT_STORED_UI_POWER_GRAPH_UNPROVEN';row.cacheQualification=proof.reasons;}
-     }else{const temp=file+'.tmp-'+process.pid;write(temp,entry);fs.renameSync(temp,file);}}
+     }else publishCache(file,entry);}
    row.cacheable=after.cacheable;row.cacheReasons=after.reasons;
    if(o.bugPlan&&['FAIL','TIMEOUT','INCOMPLETE_IDENTITY_DRIFT'].includes(row.status))failedBug={id:a.id,status:row.status};
-  }finally{fs.closeSync(lock);fs.unlinkSync(file+'.lock');}
+  }finally{releaseCacheLock(lock);}
  }
  const selectionOrder=new Map([...selection.deferred,...selection.adapters].map((a,i)=>[a.id,i]));
  rows.sort((a,b)=>selectionOrder.get(a.id)-selectionOrder.get(b.id));
@@ -333,8 +416,8 @@ function finalizeCompletedParentCache(runDir,o,budget,kind='prehost'){
   if(!budget.resourceZeroVerified||budget.exitCode!==0||budget.timedOut)throw Error('PREHOST_PARENT_NOT_CLOSED_SUCCESSFULLY');
   const pending=read(pendingFile),a=pending.adapter;validateAdapters([a],REPO);
   if(!(host?(isHostLifecycleCacheAdapter(a)&&a.id===(kind==='host-parent'?HOST_PARENT_ID:HOST_PROTOCOL_ID)):isPreHostCacheAdapter(a)))throw Error('COMPLETED_PARENT_PENDING_DESCRIPTOR_INVALID');
-  file=cacheFile(a);lock=fs.openSync(file+'.lock','wx');
-  fs.writeFileSync(lock,JSON.stringify({pid:process.pid,id:a.id,phase:'completed-parent-cache-admission'}));
+  file=cacheFile(a);lock=openCacheLock(file);
+  fs.writeFileSync(lock.fd,JSON.stringify({pid:process.pid,id:a.id,phase:'completed-parent-cache-admission'}));
   const identity=identityFor(a,{dependencyPaths:pending.entry.dependencyPaths},o,null,runDir);
   if(!identity.cacheable||identity.identity!==pending.entry.identity)throw Error('PREHOST_COMPLETED_INPUT_IDENTITY_CHANGED');
   checkDeadline();
@@ -343,11 +426,11 @@ function finalizeCompletedParentCache(runDir,o,budget,kind='prehost'){
   const inspection=inspectCachedResult({identity,cacheEntry:entry});
   if(inspection.status!=='CACHED_REFERENCE')throw Error('PREHOST_COMPLETED_CACHE_REJECTED:'+JSON.stringify(inspection.reasons));
   checkDeadline();
-  const temp=file+'.tmp-'+process.pid;write(temp,entry);fs.renameSync(temp,file);
+  publishCache(file,entry);
   write(receipt,{status:'CACHE_STORED_AFTER_PARENT_RETURN',index:pin(file),result:entry.result,executedThisRun:0,actualPassedThisRun:0,elapsedMs:performance.now()-started,resourceObservation:host?inspection.hostLifecycleReference?.parentReturn??null:inspection.preHostReference?.outerCleanup??null});
  }catch(error){
   write(receipt,{status:'CACHE_NOT_STORED',error:error.code??error.message,executedThisRun:0,actualPassedThisRun:0,elapsedMs:performance.now()-started});
- }finally{if(lock!==null){fs.closeSync(lock);fs.unlinkSync(file+'.lock');}}
+ }finally{if(lock!==null)releaseCacheLock(lock);}
 }
 function finalizeUiPowerCaches(o,budget){
  const runDir=budget.runDir,names=['lifecycle.ui-power-transport','lifecycle.ui-power-recovery'];
@@ -361,26 +444,91 @@ function finalizeUiPowerCaches(o,budget){
    if(!Number.isSafeInteger(deadline)||Date.now()>=deadline)throw Error('UI_POWER_CACHE_DEADLINE');
    const {adapter,entry}=read(pending);
    if(adapter.id!==id||!adapter.uiPowerCacheContract||path.resolve(entry.result.path)!==path.join(runDir,'cases',id,'result.json'))throw Error('UI_POWER_PENDING_DESCRIPTOR_INVALID');
-   file=cacheFile(adapter);lock=fs.openSync(file+'.lock','wx');fs.writeFileSync(lock,JSON.stringify({pid:process.pid,id,phase:'completed-parent-cache-admission'}));
+   file=cacheFile(adapter);lock=openCacheLock(file);fs.writeFileSync(lock.fd,JSON.stringify({pid:process.pid,id,phase:'completed-parent-cache-admission'}));
    const fresh=identityFor(adapter,{dependencyPaths:entry.dependencyPaths},o,null,runDir);
    entry.evidencePins.push(...['result.json','execution-budget.json','owned-job.json'].map(name=>pin(path.join(runDir,name))));
    const proof=inspectSelectedCache(adapter,fresh,entry);
    if(proof.status!=='CACHED_REFERENCE')throw Error('UI_POWER_CACHE_FINAL_ADMISSION:'+JSON.stringify(proof.reasons));
    if(Date.now()>=deadline)throw Error('UI_POWER_CACHE_DEADLINE');
-   const temp=file+'.tmp-'+process.pid;write(temp,entry);fs.renameSync(temp,file);
+   publishCache(file,entry);
    outcome={status:'CACHE_STORED_AFTER_PARENT_RETURN',index:pin(file),result:entry.result};
   }catch(error){outcome={status:'CACHE_NOT_STORED',error:String(error?.message??error)};}
-  finally{if(lock!==null){fs.closeSync(lock);fs.unlinkSync(file+'.lock');}}
+  finally{if(lock!==null)releaseCacheLock(lock);}
   write(receipt,{...outcome,executedThisRun:0,actualPassedThisRun:0});
  }
 }
+// Only a default, wholly cached lookup has no new evidence to retain. Never
+// recurse, prune previous runs or remove a case that actually started.
+function releaseCachedLookup(invocation,o){
+ const {result:budget,createdRun}=invocation;
+ const parent=process.env.YMCC_SIM_MANAGED_RUN;
+ if(process.env.YMCC_SIM_TRANSIENT_REFERENCES!=='1'||!parent||parent!==o.outDir||
+    o.mode!=='run'||o.rerun||o.bugPlan||o.fullAcceptance||!createdRun||
+    invocation.exitCode!==0||budget.status!=='COMPLETE_WITH_CACHED_REFERENCES'||
+    !budget.resourceNaturalZeroVerified||budget.actualPassedThisRun!==0)return;
+ const dir=budget.runDir;
+ const checkDir=()=>{
+  const current=fileIdentity(displayOwnerDirectory(dir));
+  if(path.dirname(dir)!==parent||!current?.isDirectory()||current.ino!==createdRun.ino||
+     current.dev!==createdRun.dev||current.birthtimeNs!==createdRun.birthtimeNs)throw Error('LOOKUP_RUN_REPLACED');
+ };
+ checkDir();
+ const names=['budget-arguments.json','budget-context.json','budget.stderr.log','budget.stdout.log',
+  'execution-budget.json','owned-job.json','plan.json','result.json'];
+ if(JSON.stringify(fs.readdirSync(dir).sort())!==JSON.stringify(names))throw Error('LOOKUP_UNEXPECTED_FILES');
+ const files=names.map(name=>{
+  const file=path.join(dir,name),stat=fileIdentity(file);
+  if(!stat?.isFile()||stat.nlink!==1n||path.relative(file,fs.realpathSync.native(file)))throw Error('LOOKUP_REDIRECTED_FILE');
+  return {file,stat};
+ });
+ const result=read(path.join(dir,'result.json')),plan=read(path.join(dir,'plan.json'));
+ if(plan.toolError||files[2].stat.size!==0n)return;
+ const rows=result.rows;
+ if(result.runDir!==dir||result.status!==budget.status||!rows?.length||!Array.isArray(rows)||
+    result.summary.selected!==rows.length||result.summary.cachedReferences!==rows.length||
+    result.summary.executionAttemptsThisRun!==0||result.summary.executedThisRun!==0||result.summary.actualPassedThisRun!==0||
+    rows.some(r=>r.status!=='CACHED_REFERENCE'||r.previousStatus!=='PASS'||r.attemptedThisRun||
+     r.executedThisRun!==false||r.actualPassedThisRun!==false||!r.reference?.path||
+     inside(parent,r.reference.path)||sha256File(r.reference.path)!==r.reference.sha256)){
+  throw Error('LOOKUP_REFERENCE_CHANGED');
+ }
+ for(const {file,stat} of files){
+  checkDir();
+  const current=fileIdentity(file);
+  if(!sameFileIdentity(current,stat)||current.nlink!==1n||current.size!==stat.size||current.mtimeNs!==stat.mtimeNs)throw Error('LOOKUP_FILE_CHANGED');
+  fs.unlinkSync(file);
+ }
+ checkDir();
+ fs.rmdirSync(dir);
+ console.log(JSON.stringify({status:result.status,retained:false,...result.summary,
+  references:rows.map(({id,reference})=>({id,...reference}))}));
+}
 export async function main(args=process.argv.slice(2)){
  const o=parseOptions(args);if(o.help)return executePlan(args);
- const invocation=await runWithWallBudget(args,{repoRoot:REPO,coreRoot:CORE,workerEntry:fileURLToPath(import.meta.url),budgetMs:o.budgetMs,powershell:o.powershell??'pwsh.exe',outDir:o.outDir,additionalInputs:[CONFIG_FILE,fileURLToPath(new URL('./selection-policy.mjs',import.meta.url)),...(o.bugPlan?[path.resolve(o.bugPlan)]:[])]});
+ if(localDefaultCli(REPO,o))return dispatchLocalCli('optimization',args);
+ const disposable=process.env.YMCC_SIM_DISPOSABLE_PLAN==='1'&&o.mode==='plan'&&!o.bugPlan&&o.outDir&&o.outDir===process.env.YMCC_SIM_MANAGED_RUN;
+ const scratch=disposable?createFixtureCaseScratch(o.outDir):null;
+ const invocation=await runWithWallBudget(args,{repoRoot:REPO,coreRoot:CORE,workerEntry:fileURLToPath(import.meta.url),budgetMs:o.budgetMs,powershell:o.powershell??'pwsh.exe',outDir:scratch?.root??o.outDir,additionalInputs:[CONFIG_FILE,fileURLToPath(new URL('./selection-policy.mjs',import.meta.url)),...(o.bugPlan?[path.resolve(o.bugPlan)]:[])]});
+ if(scratch&&invocation.exitCode===0&&invocation.result.status==='PLAN_ONLY'&&invocation.result.resourceNaturalZeroVerified){
+  const dir=invocation.result.runDir;
+  const expected=['budget-arguments.json','budget-context.json','budget.stderr.log','budget.stdout.log','execution-budget.json','owned-job.json','plan.json'];
+  if(path.dirname(dir)!==scratch.root||fs.readdirSync(scratch.root).length!==1||
+     JSON.stringify(fs.readdirSync(displayOwnerDirectory(dir)).sort())!==JSON.stringify(expected)||
+     expected.some(name=>!fileIdentity(path.join(dir,name))?.isFile()))throw Error('FIXTURE_PLAN_UNEXPECTED_ARTIFACT');
+  const plan=read(path.join(dir,'plan.json'));
+  if(plan.toolError||plan.tests?.some(row=>row.decision==='NOT_RUN_UNPROVEN_CLOSURE')){
+   console.log(JSON.stringify({status:'PLAN_RETAINED_FOR_REVIEW',runDir:dir}));
+  }else{
+   scratch.remove();
+   console.log(JSON.stringify({status:'PLAN_ONLY',retained:false,executedThisRun:0,tests:plan.tests?.map(({id,decision})=>({id,decision}))}));
+  }
+  return invocation.exitCode;
+ }
  finalizeCompletedParentCache(invocation.result.runDir,o,invocation.result);
  finalizeCompletedParentCache(invocation.result.runDir,o,invocation.result,'host-protocol');
  finalizeCompletedParentCache(invocation.result.runDir,o,invocation.result,'host-parent');
  finalizeUiPowerCaches(o,invocation.result);
+ releaseCachedLookup(invocation,o);
  return invocation.exitCode;
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){

@@ -15,7 +15,7 @@ const deferred = () => {
   return {promise,resolve};
 };
 function fixture({ native = true, initialPower = 1 } = {}) {
-  let power = initialPower;
+  let power = initialPower, confirmed = true;
   const reads = [], writes = [];
   const api = runInNewContext(code, {
     isNativeRuntime:native, structuredClone, ref:value=>({value}), gyroVirtualCaptureEnabled:async()=>true,
@@ -24,11 +24,13 @@ function fixture({ native = true, initialPower = 1 } = {}) {
       return origin === null ? null : {wire:{powerScope:[origin,0,0],powerPublicationRevision:origin},current:()=>power === origin};
     },
     loadSettings:()=>{const pending = deferred(); reads.push(pending); return pending.promise;},
+    loadScopedSettings:scope=>{scope.check();const pending = deferred();reads.push({...pending,scope});return pending.promise;},
+    confirmSharedPowerPublication:async permit=>permit.current() && confirmed,
     compareAndSwapInputSettings:(revision, patch, current, options)=>{
       const pending = deferred(); writes.push({...pending,revision,patch,current,options}); return pending.promise;
     },
   });
-  return {...api, reads, writes, power(value){power = value;}};
+  return {...api, reads, writes, power(value){power = value;}, confirm(value){confirmed = value;}};
 }
 const drain = () => new Promise(resolve => setImmediate(resolve));
 async function save(f, enabled, committed = true) {
@@ -67,19 +69,33 @@ async function save(f, enabled, committed = true) {
 {
   const f = fixture();
   const change = await save(f,true,false);
+  assert.deepEqual(Array.from(f.reads[0].scope.powerScope), [1,0,0]);
+  assert.equal(f.reads[0].scope.powerPublicationRevision,1);
   assert.equal(change.write.options.powerPublication.wire.powerPublicationRevision,1);
   assert.equal(change.write.current(),true);
+  const rejected = assert.rejects(change.pending,/电源状态/);
   f.power(null);
   f.power(2);
   assert.equal(change.write.current(),false);
   assert.equal(change.write.options.powerPublication.current(),false);
   change.write.resolve({ok:true});
-  await change.pending;
-  assert.equal(f.inputDiagnosticsLoggingEnabled.value,true);
+  await rejected;
+  assert.equal(f.inputDiagnosticsLoggingEnabled.value,false);
   assert.equal(f.inputDiagnosticsLogCount.value,0);
   await (await save(f,true)).pending;
   assert.equal(f.inputDiagnosticsLogCount.value,1);
-  console.log('PASS old completion saves preference only; fresh Ready operation can append');
+  console.log('PASS old completion cannot publish preference; fresh Ready operation can append');
+}
+{
+  const f = fixture();
+  const change = await save(f,true,false);
+  const rejected = assert.rejects(change.pending,/电源状态/);
+  f.confirm(false);
+  change.write.resolve({ok:true});
+  await rejected;
+  assert.equal(f.inputDiagnosticsLoggingEnabled.value,false);
+  assert.equal(f.inputDiagnosticsLogCount.value,0);
+  console.log('PASS missed suspend is confirmed before preference or diagnostic publication');
 }
 {
   const f = fixture();
@@ -183,11 +199,11 @@ function repositoryFixture() {
   await drain();
   f.retire();
   f.disk.resolve(settings(false));
-  assert.equal((await pending).reason,'cancelled');
+  await assert.rejects(pending, /电源许可已失效/);
   assert.equal(f.transactions.length,0);
   console.log('PASS repository retirement during disk read prevents dispatch');
 }
-for (const committed of [false,true]) {
+for (const outcome of ['native-denied', 'committed-late', 'committed-current']) {
   const f = repositoryFixture(), pending = f.start();
   f.disk.resolve(settings(false));
   await drain();
@@ -196,13 +212,13 @@ for (const committed of [false,true]) {
   assert.deepEqual(options.powerScope,[8,13,21]);
   assert.equal(options.powerPublicationRevision,34);
   assert.equal(options.expectedInputRevision,7);
-  f.retire();
-  f.reply.resolve(committed ? {ok:true, content} : {ok:false, reason:'settings-power-superseded'});
+  if (outcome === 'committed-late') f.retire();
+  f.reply.resolve(outcome === 'native-denied' ? {ok:false, reason:'settings-power-superseded'} : {ok:true, content});
   const result = await pending;
-  assert.equal(result.ok,committed);
-  if (committed) assert.equal(result.value.diagnostics.inputLoggingEnabled,true);
+  assert.equal(result.ok,outcome === 'committed-current');
+  if (result.ok) assert.equal(result.value.diagnostics.inputLoggingEnabled,true);
   else assert.equal(result.reason,'cancelled');
-  console.log(`PASS repository exact wire and ${committed ? 'late durable receipt' : 'Native retirement result'}`);
+  console.log(`PASS repository exact wire and ${outcome}`);
 }
 
 {
@@ -214,6 +230,7 @@ for (const committed of [false,true]) {
     fs:{exists:(file,_timeout,signal)=>{
       const probe=deferred(); probes.push({...probe,file,signal}); return probe.promise;
     }},
+    captureSharedPowerPublicationPermit:()=>null,
     isUiPowerReady:power=>power.phase==='ready' && !power.notificationPending,
     onSharedPowerLifecycle:callback=>{listener=callback;return()=>{listener=undefined;};},
   });
@@ -265,6 +282,7 @@ for (const committed of [false,true]) {
 {
   const codeWithFeature = transformSync(read('gyroVirtualFeature').replace('import.meta', '({})'), {loader:'ts'}).code + '\n' + code;
   const features = [], reads = [], visibility = [];
+  let power;
   let listener;
   const ui = runInNewContext(codeWithFeature, {
     isNativeRuntime:true, ref:value=>({value}), computed:fn=>({get value(){return fn();}}), AbortController,
@@ -275,12 +293,22 @@ for (const committed of [false,true]) {
     }},
     window:{dispatchEvent:event=>visibility.push(event.detail)},
     CustomEvent:class { constructor(type,{detail}) { this.detail=detail; } },
-    loadSettings:options=>{assert.equal(options.requireReady,true);const probe=deferred();reads.push(probe);return probe.promise;},
+    captureSharedPowerPublicationPermit:()=>{
+      const origin=power;
+      return {wire:{powerScope:[origin.generation,origin.suspendSerial,origin.observedNotificationSequence],
+        powerPublicationRevision:origin.publicationRevision},current:()=>power===origin};
+    },
+    loadScopedSettings:scope=>{
+      scope.check();const probe=deferred();reads.push({...probe,scope});return probe.promise;
+    },
     isUiPowerReady:power=>power.phase==='ready' && !power.notificationPending,
-    onSharedPowerLifecycle:callback=>{listener=callback;return()=>{listener=undefined;};},
+    onSharedPowerLifecycle:(callback,options)=>{
+      assert.equal(options.observePublicationRevision,true);
+      listener=next=>{power=next;callback(next);};return()=>{listener=undefined;};
+    },
   });
   const owner=ui.observeInputDiagnosticsUi();
-  const ready=generation=>({phase:'ready',generation,suspendSerial:generation,observedNotificationSequence:generation});
+  const ready=generation=>({phase:'ready',generation,suspendSerial:generation,observedNotificationSequence:generation,publicationRevision:generation});
   const resolveFeatures=(start,value)=>features.slice(start,start+2).forEach(probe=>probe.resolve(value));
   assert.equal(features.length,0);
   listener(ready(1));
@@ -293,9 +321,14 @@ for (const committed of [false,true]) {
   await drain();
   assert.equal(visibility.length,1,'retired feature result cannot republish shared visibility');
   assert.equal(reads.length,1);
-  listener(ready(3));
+  listener({...ready(2),publicationRevision:3});
   resolveFeatures(4,true);
   await drain();
+  assert.equal(reads.length,2,'new Ready publication must start a preference read before the old reply');
+  assert.equal(reads[0].scope.signal.aborted,true);
+  assert.throws(reads[0].scope.check,/已失效/);
+  assert.deepEqual(Array.from(reads[1].scope.powerScope),[2,2,2]);
+  assert.equal(reads[1].scope.powerPublicationRevision,3);
   reads[1].resolve(settings(true));
   await drain();
   reads[0].resolve(settings(false));

@@ -1,41 +1,36 @@
 // Exact host/coordinator/router/clock/relay/desktop owner integration with inert IO.
 // All native HWNDs, Steam statuses and snapshots here are synthetic test receipts.
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-const root=process.cwd(),requestedOut=process.env.YMCC_HUD_OPTIONAL_OUT;
-const out=requestedOut===undefined?null:path.resolve(requestedOut);
-function verifyOut(){
- const workspace=path.resolve('G:/YeManCC-Work'),relative=path.relative(workspace,out);
- assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),'Output must stay inside G:/YeManCC-Work');
- for(let dir=out;;dir=path.dirname(dir)){
-  const stat=fs.lstatSync(dir,{throwIfNoEntry:false});
-  if(stat)assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(dir,fs.realpathSync.native(dir))==='','Redirected output is not allowed');
-  if(path.relative(workspace,dir)==='')break;
- }
-}
-const artifactNames=['HOST-COMPILED-INPUTS.json','host-under-test.mjs','HOST-STARTUP-SELFTEST.json','HOST-OPTIONAL-STEAM-SELFTEST.json'];
-if(out){
- verifyOut();
- for(const name of artifactNames)assert(!fs.lstatSync(path.join(out,name),{throwIfNoEntry:false}),'Output artifact already exists: '+name);
-}
-function emitArtifact(name,contents){
- if(!out)return;
- verifyOut();fs.mkdirSync(out,{recursive:true});verifyOut();
- fs.writeFileSync(path.join(out,name),contents,{flag:'wx'});
-}
+import {withHudModule} from './fixtures/monitor_hud_module.mjs';
+const root=process.cwd();
+await withHudModule('host',process.env.YMCC_HUD_OPTIONAL_OUT,async({args,emitArtifact,loadModule})=>{
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const mocks={
+ // Boot receipt parsing must not run the unrelated power scheduler.
+ 'src/bridge/performanceSchedule.ts':`export function snapshotPerformanceSchedule(){throw Error('Unexpected performance scheduling in HUD replay')}
+ export const continuousControlsFromSchedule=snapshotPerformanceSchedule;`,
  // Transient notifications have separate consumer/renderer coverage; this fixture
  // isolates the persistent HUD data-demand and output-coordinator lifecycle.
  'src/bridge/monitorNoticeHost.ts':`export function startMonitorNoticeHost(){return {ready(){},update(){},stop(){}}}`,
  'src/bridge/monitorGameLogo.ts':"export const subscribeMonitorGameLogo=()=>()=>{};",
- 'src/bridge/ipc.ts':"export class IpcRemoteError extends Error {} export const isNativeRuntime=true;export const invoke=(command,args,options)=>globalThis.__hudHostTest.invoke(command,args,options);export function on(name,fn){const f=globalThis.__hudHostTest;const listeners=f.events.get(name)||new Set();f.events.set(name,listeners);listeners.add(fn);return ()=>listeners.delete(fn)}",
+ 'src/bridge/ipc.ts':"export class IpcRemoteError extends Error {} export class IpcPostError extends Error {} export const isNativeRuntime=true;export const invoke=(command,args,options)=>globalThis.__hudHostTest.invoke(command,args,options);export function on(name,fn){const f=globalThis.__hudHostTest;const listeners=f.events.get(name)||new Set();f.events.set(name,listeners);listeners.add(fn);return ()=>listeners.delete(fn)}",
  'src/bridge/settingsRepository.ts':"export function cachedBootStartupReceiptOwner(){return undefined}export async function loadSettings(){return structuredClone(globalThis.__hudHostTest.settings)}export async function updateSettings(edit){edit(globalThis.__hudHostTest.settings)}export async function readSettingsSection(name){const f=globalThis.__hudHostTest;f.settingsReads++;if(f.settingsReadFailures>0){--f.settingsReadFailures;throw Error('synthetic settings read failure')}const value=structuredClone(f.settings[name]||{});if(f.settingsReadGate){const wait=f.settingsReadGate;f.settingsReadGate=null;await wait}return value}export async function saveSettingsSection(name,patch){Object.assign(globalThis.__hudHostTest.settings[name],structuredClone(patch))}",
- 'src/bridge/yeman.ts':`import {beginRtssOsdEnable} from './rtssOsdIntent';const f=()=>globalThis.__hudHostTest;export async function rtssRunning(){return f().rtss}export async function toggleRtss(show){if(!show)throw Error('RTSS must remain in background');++f().backendStarts;if(f().failRtssStart)throw Error('synthetic RTSS backend unavailable');f().rtss=show}export async function readRtssMonitorState(check){const layout=await readOverlayLayout();return {layout,visible:check?.(layout)===false?null:await monitorOn(layout)}};export async function readOverlayLayout(){return f().layout};export async function monitorOn(layout){return !!layout&&layout!=='Empty.ovl'&&f().osd!==false}export async function setOverlayLayout(v,_scale,current,_power,options){if(v!=='off')beginRtssOsdEnable();if(current&&!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');if(!options?.visibilityOnly)f().rtssLoads.push(v);if(v==='off'&&f().rtssOffGate)await f().rtssOffGate;if(current&&!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');if(options?.visibilityOnly){if(f().failRtssOff)throw Error('synthetic RTSS visibility save failure');f().osd=false;return {mode:'hidden'}}if(v==='off'?f().failRtssOff:f().failRtssLoad)throw Error('synthetic RTSS template save or readback failure');f().osd=v!=='off';f().layout=v==='off'?'Empty.ovl':({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[v];return {mode:f().rtss?'live':'saved'}}export async function readRtssZoom(){return 5}export async function detectCpuName(){return 'Fixture CPU'}`,
+ 'src/bridge/yeman.ts':`import {beginRtssOsdEnable} from './rtssOsdIntent';const f=()=>globalThis.__hudHostTest;export async function rtssRunning(){return f().rtss}export async function toggleRtss(show){if(!show)throw Error('RTSS must remain in background');++f().backendStarts;if(f().failRtssStart)throw Error('synthetic RTSS backend unavailable');f().rtss=show}export async function readRtssMonitorState(check){const layout=await readOverlayLayout();return {layout,visible:check?.(layout)===false?null:await monitorOn(layout)}};export async function readOverlayLayout(){return f().layout};export async function monitorOn(layout){return !!layout&&layout!=='Empty.ovl'&&f().osd!==false}export async function setOverlayLayout(v,_scale,current,_power,options){if(v!=='off')beginRtssOsdEnable();if(current&&!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');if(options?.visibilityOnly)f().calls.push(['fixture.rtssHideOnly',current?.startupPower?.wire]);else f().rtssLoads.push(v);if(v==='off'&&f().rtssOffGate)await f().rtssOffGate;if(current&&!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');if(options?.visibilityOnly){if(f().failRtssOff)throw Error('synthetic RTSS visibility save failure');f().osd=false;return {mode:'hidden'}}if(v==='off'?f().failRtssOff:f().failRtssLoad)throw Error('synthetic RTSS template save or readback failure');f().osd=v!=='off';f().layout=v==='off'?'Empty.ovl':({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[v];return {mode:f().rtss?'live':'saved'}}export async function readRtssZoom(){return 5}export async function detectCpuName(){return 'Fixture CPU'}`,
  'src/bridge/monitorData.ts':"const f=()=>globalThis.__hudHostTest;export function acquireMonitorDemand(){f().demand++;let closed=false;return()=>{if(!closed){closed=true;f().demand--}}}export async function readMonitorSnapshot(){f().reads++;return f().snapshot}export function subscribeMonitorSnapshot(fn){fn(f().snapshot);return ()=>{}}export const subscribeMonitorHudSnapshot=subscribeMonitorSnapshot;export function subscribeMonitorTdpState(fn){fn(null);return ()=>{}}export function acceptPublishedMonitorSnapshot(){}export function isOwnedMonitorDisplaySnapshot(){return false}",
  'src/bridge/deckyMirrorExtensions.ts':"export function registerDeckyMirrorExtension(ext){globalThis.__hudHostTest.extension=ext;return()=>{globalThis.__hudHostTest.extension=null}}",
 };
-mocks['src/bridge/settingsRepository.ts']+=`export async function updateSettingsWithReceipt(edit,select){await updateSettings(edit);return structuredClone(select(globalThis.__hudHostTest.settings))}
- export async function readPersistedMonitorOutput(){throw Error('Unexpected placement readback')}`;
+mocks['src/bridge/settingsRepository.ts']+=`export async function loadScopedSettings(scope){
+  const f=globalThis.__hudHostTest;
+  scope?.check();
+  f.bootReadPermits?.push(scope && {powerScope:[...scope.powerScope],powerPublicationRevision:scope.powerPublicationRevision});
+  const settings=await loadSettings();
+  await f.bootReadHook?.();
+  scope?.check();
+  return settings;
+ }
+ export class SettingsPowerSuperseded extends Error {}
+ export async function updateSettingsWithReceipt(edit,select){await updateSettings(edit);return structuredClone(select(globalThis.__hudHostTest.settings))}
+ export async function readPersistedMonitorOutput(scope){const f=globalThis.__hudHostTest;if(!f.placementRead)throw Error('Unexpected placement readback');scope.check();const output=await f.placementRead(scope);scope.check();return output;}`;
 mocks['src/bridge/settingsRepository.ts']+=`
  export class MonitorUnderlayWriteConflict extends Error {}
  async function writeChecked(edit,select,confirm,Conflict){
@@ -44,34 +39,57 @@ mocks['src/bridge/settingsRepository.ts']+=`
   if(!confirm(value))throw new Conflict('Synthetic settings receipt mismatch');
   fixture.settings=next;return structuredClone(value);
  }
- export function updateMonitorEditorWithReceipt(edit,select,confirm){return writeChecked(edit,select,confirm,Error)}
+ export async function updateMonitorEditorWithReceipt(edit,select,confirm){
+  const f=globalThis.__hudHostTest;
+  if(f.rejectPlacementWrite)throw Error('Synthetic lost placement receipt');
+  const receipt=await writeChecked(edit,select,confirm,Error);
+  await f.afterEditorWrite?.();
+  return receipt;
+ }
  export function updateMonitorUnderlayWithReceipt(edit,select,confirm){return writeChecked(edit,select,confirm,MonitorUnderlayWriteConflict)}`;
-const args=process.argv.slice(2),startupOnly=args.includes('--startup-only'),withStartup=args.includes('--with-startup');
+const startupOnly=args.includes('--startup-only'),withStartup=args.includes('--with-startup');
+const editedVisibilityWakeNames=['visibility-edit-wake-running','visibility-edit-wake-focused','visibility-edit-wake-always'];
 const selectionArgs=args.filter(v=>v.startsWith('--startup-case=')),selectedStartup=selectionArgs[0]?.slice('--startup-case='.length);
 if(args.some(v=>v!=='--startup-only'&&v!=='--with-startup'&&!v.startsWith('--startup-case='))||new Set(args).size!==args.length||selectionArgs.length>1||startupOnly&&withStartup||selectionArgs.length&&(!selectedStartup||!startupOnly&&!withStartup)||withStartup&&!selectedStartup)throw Error('Unknown HUD fixture selection');
-const visibilityNames=['visibility-terminal','visibility-frame-rejection','visibility-cadence','visibility-missing','visibility-hidden','visibility-transient','visibility-policy-hold','visibility-sleep','visibility-late-off','visibility-budget','visibility-healthy-reset','visibility-status-failure','visibility-foreign'];
-const scopedVisibilityNames=['visibility-late-stop','visibility-stale-frame-after-wake'];
-const supervisionNames=['supervision-clock-expired-unowned','supervision-clock-expired','supervision-unavailable','supervision-aborted','supervision-exhaustion','supervision-late-off'];
+const visibilityNames=['visibility-terminal','visibility-frame-rejection','visibility-frame-reply-before-suspend-notice','visibility-frame-error-before-suspend-notice','visibility-cadence','visibility-missing','visibility-hidden','visibility-repair-missed-suspend','visibility-transient','visibility-policy-hold','visibility-sleep','visibility-late-off','visibility-budget','visibility-healthy-reset','visibility-status-failure','visibility-foreign'];
+visibilityNames.push('visibility-post-failure','visibility-post-closed-first','visibility-layout-lost','visibility-restored-during-confirm','visibility-stale-during-confirm');
+visibilityNames.push('visibility-restored-between-checks','visibility-stale-between-checks');
+visibilityNames.push('visibility-repaint-during-confirm','visibility-ordinary-paint-during-confirm');
+visibilityNames.push('visibility-restored-before-close','visibility-restored-last-check');
+const scopedVisibilityNames=['visibility-late-stop','visibility-late-after-wake','visibility-stale-frame-after-wake','visibility-frame-power-readback','visibility-frame-power-refusal-after-recovery','visibility-clock-back'];
+const supervisionNames=['supervision-clock-expired-unowned','supervision-clock-expired','supervision-unavailable','supervision-unavailable-before-pulse','supervision-unknown-before-pulse','supervision-outdated-pulse','supervision-aborted','supervision-exhaustion','supervision-late-off'];
 const wakeSettingsNames=['settings-wake-confirm','settings-wake-stays-failed','settings-wake-off','settings-wake-output-switch','settings-wake-stop','settings-wake-new-hold'];
-const startupNames=[...wakeSettingsNames,...visibilityNames,...supervisionNames,'read-retry','create-retry','unavailable-retry','exhaustion','off-cancels','output-switch','read-race-off','read-race-on','sleep-retry','native-terminal','stale-reconcile-off','healthy-cost','read-exhaustion','stop-pending','retry-native-pulse','late-create-off','settings-confirmed-during','settings-confirmed-after','settings-confirmed-hold','settings-confirmed-repeat-failure'];
-const powerScopeNames=['power-scope-inflight','power-scope-readmission','power-scope-retry-deadline','power-scope-reentrant-ready-retry','power-scope-held-settings-deadline','power-scope-exhausted','power-scope-completed-carrier','power-scope-stop'];
+const gameVisibilityWakeNames=['game-visibility-wake-retry','game-visibility-wake-early','game-visibility-wake-off','game-visibility-wake-cap','game-visibility-wake-always','game-visibility-wake-new-hold','game-visibility-wake-owned','game-visibility-wake-late-close','game-visibility-wake-late-close-withdrawn','game-visibility-wake-withdrawn','game-visibility-wake-withdrawn-inflight'];
+gameVisibilityWakeNames.push('game-visibility-wake-late-close-delayed','game-visibility-wake-late-close-delayed-withdrawn');
+const gameCarrierRepairNames=['game-carrier-repair','game-carrier-repair-cap','game-carrier-repair-late-off','game-carrier-repair-late-hold','game-carrier-repair-late-game-exit'];
+const startupNames=[...gameCarrierRepairNames,...gameVisibilityWakeNames,...wakeSettingsNames,...visibilityNames,...supervisionNames,'read-retry','create-retry','unavailable-retry','exhaustion','off-cancels','output-switch','read-race-off','read-race-on','sleep-retry','native-terminal','stale-reconcile-off','healthy-cost','read-exhaustion','stop-pending','retry-native-pulse','late-create-off','settings-confirmed-during','settings-confirmed-after','settings-confirmed-hold','settings-confirmed-repeat-failure'];
+const powerScopeNames=['power-scope-inflight','power-scope-readmission','power-scope-retry-deadline','power-scope-reentrant-ready-retry','power-scope-held-settings-deadline','power-scope-exhausted','power-scope-completed-carrier','power-scope-stop','power-scope-native-notice-late','power-scope-rtss-retirement','power-scope-rtss-retirement-second-hold','power-scope-rtss-retirement-new-publication','power-scope-rtss-retirement-active-publication'];
+powerScopeNames.push('power-scope-held-settings-clock-back','power-scope-resume-settings-clock-back');
 const pendingWakeClockNames=['power-wake-clock-pending-expired','power-wake-clock-pending-retained','power-wake-clock-pending-rejected','power-wake-clock-pending-stopped'];
-const wakeClockNames=['power-wake-clock-lost','power-wake-clock-retained',...pendingWakeClockNames];
+const wakeClockNames=['power-wake-clock-refusal-before-publication','power-wake-clock-publication-during-read','power-wake-clock-lost','power-wake-clock-retained',...pendingWakeClockNames];
 const startupSelection=selectedStartup?.split(',');
-const bootReceiptNames=['boot-receipt-saved','boot-receipt-replaced','boot-monitor-replaced','boot-receipt-inflight-replaced'];
+const bootReceiptNames=['boot-receipt-saved','boot-receipt-replaced','boot-monitor-replaced','boot-receipt-inflight-replaced','boot-receipt-read-retired'];
 const settingsBoundaryNames=['settings-boundary-merged-off','settings-boundary-suspend-on','settings-boundary-notification'];
 const earlyCloseNames=['create-closed-before-ack','create-closed-after-timeout','create-closed-before-ack-off','create-closed-before-ack-new-hold','create-closed-notice-lost-after-wake'];
 earlyCloseNames.push('create-all-receipts-lost-after-wake','create-settlement-foreign-nonce','create-not-delivered-after-wake','create-retirement-reply-lost');
 earlyCloseNames.push('create-retirement-readback-new-hold');
 earlyCloseNames.push('owned-close-reply-and-notice-lost','owned-close-still-present');
 const steamFallbackNames=['steam-fallback-same-binding','steam-fallback-new-power','steam-fallback-new-peer','steam-fallback-explicit','steam-fallback-off'];
-const mappingAdmissionNames=['mapping-publication-retry','mapping-publication-cap','mapping-publication-off','mapping-remote-error'];
-const selectableStartupNames=[...startupNames,...powerScopeNames,...scopedVisibilityNames,...wakeClockNames,...bootReceiptNames,...settingsBoundaryNames,...earlyCloseNames,...steamFallbackNames,...mappingAdmissionNames];
+const steamPublicationName='steam-hud-explicit-publication';
+const mappingAdmissionNames=['mapping-publication-retry','mapping-publication-cap','mapping-publication-off','mapping-remote-error','mapping-missed-ready','mapping-refused-current'];
+const placementWakeNames=['placement-wake-held-read','placement-wake-missing-notice','placement-current-rollback'];
+const desktopGestureNames=['desktop-gesture-held-read','desktop-gesture-missing-notice'];
+const selectableStartupNames=[...startupNames,...powerScopeNames,...scopedVisibilityNames,...wakeClockNames,...bootReceiptNames,...settingsBoundaryNames,...earlyCloseNames,...steamFallbackNames,...mappingAdmissionNames,...placementWakeNames,...desktopGestureNames,...editedVisibilityWakeNames,steamPublicationName];
 if(startupSelection&&(new Set(startupSelection).size!==startupSelection.length||startupSelection.some(name=>!selectableStartupNames.includes(name))))throw Error('Unknown HUD startup case');
+// Only these scenarios inject a changing game identity. The owned-close
+// selection still exercises the production game target and detector.
+if((startupOnly||withStartup)&&(!startupSelection||startupSelection.some(name=>gameCarrierRepairNames.includes(name)||editedVisibilityWakeNames.includes(name)||name==='visibility-layout-lost'))){
+ mocks['src/bridge/gamePolicyTarget.ts']=`export const getPolicyGame=()=>globalThis.__hudHostTest.policyGame??null;export const isPolicyGameCurrent=()=>globalThis.__hudHostTest.policyGameCurrent===true;`;
+}
 const compiledInputs={};
-const b=await build({metafile:true,stdin:{contents:"export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel.ts';export {monitorOutputCoordinator,saveMonitorOutputPreferences} from './src/bridge/monitorOutput.ts';export {onSharedPowerLifecycle,getSharedPowerLifecycle} from './src/bridge/powerLifecycleState.ts';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert-host-io',setup(build){build.onLoad({filter:/\.ts$/},args=>{const key=path.relative(root,args.path).replaceAll('\\','/');const sourcePath=key==='src/bridge/desktopHudOwner.ts'&&process.env.YMCC_HUD_DESKTOP_SOURCE||key==='src/bridge/monitorOutput.ts'&&process.env.YMCC_HUD_OUTPUT_SOURCE||key==='src/bridge/monitorOutputCoordinator.ts'&&process.env.YMCC_HUD_COORDINATOR_SOURCE||key==='src/bridge/monitorHudHost.ts'&&process.env.YMCC_HUD_HOST_SOURCE||key==='src/bridge/monitorHudClock.ts'&&process.env.YMCC_HUD_CLOCK_SOURCE||args.path;const contents=mocks[key]??fs.readFileSync(sourcePath,'utf8');compiledInputs[args.path]={kind:mocks[key]?'synthetic-port':'production',sourcePath:mocks[key]?undefined:sourcePath,sha256:crypto.createHash('sha256').update(contents).digest('hex')};return {contents,loader:'ts',resolveDir:path.dirname(args.path)}})}}]});
+const b=await build({metafile:true,stdin:{contents:"export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';export {normalizeMonitorOutput,monitorHudChoiceContext} from './src/bridge/monitorHudModel.ts';export {monitorOutputCoordinator,saveMonitorOutputPreferences,saveMonitorHudChoice} from './src/bridge/monitorOutput.ts';export {onSharedPowerLifecycle,getSharedPowerLifecycle,captureSharedPowerPublicationPermit} from './src/bridge/powerLifecycleState.ts';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert-host-io',setup(build){build.onLoad({filter:/\.ts$/},args=>{const key=path.relative(root,args.path).replaceAll('\\','/');const sourcePath=key==='src/bridge/desktopHudOwner.ts'&&process.env.YMCC_HUD_DESKTOP_SOURCE||key==='src/bridge/monitorOutput.ts'&&process.env.YMCC_HUD_OUTPUT_SOURCE||key==='src/bridge/monitorOutputCoordinator.ts'&&process.env.YMCC_HUD_COORDINATOR_SOURCE||key==='src/bridge/monitorHudHost.ts'&&process.env.YMCC_HUD_HOST_SOURCE||key==='src/bridge/monitorHudClock.ts'&&process.env.YMCC_HUD_CLOCK_SOURCE||args.path;const contents=mocks[key]??fs.readFileSync(sourcePath,'utf8');compiledInputs[args.path]={kind:mocks[key]?'synthetic-port':'production',sourcePath:mocks[key]?undefined:sourcePath,sha256:crypto.createHash('sha256').update(contents).digest('hex')};return {contents,loader:'ts',resolveDir:path.dirname(args.path)}})}}]});
 for(const input of Object.keys(b.metafile.inputs)){const resolved=path.resolve(root,input);if(!compiledInputs[resolved]&&fs.existsSync(resolved))compiledInputs[resolved]={kind:'production',sha256:crypto.createHash('sha256').update(fs.readFileSync(resolved)).digest('hex')};}emitArtifact('HOST-COMPILED-INPUTS.json',JSON.stringify(compiledInputs,null,2));
-emitArtifact('host-under-test.mjs',b.outputFiles[0].text);const cases=[];let host;
+const cases=[];let host;
 const now=Date.now(),runId='a'.repeat(32),peer={connection:'1',runId,connected:true};
 const game={appId:1091500,gameId:'1091500',browserGameId:'1091500',overlayTitle:'SP Overlay: 2/3/4',overlayPid:2,overlayBrowserId:3,ownerBrowserId:5,overlayBrowserType:4,overlayNativeAppId:1091500};
 const f={settings:{rtss:{}},events:new Map(),calls:[],native:null,nextId:1,extension:null,rtss:true,layout:'YeManOBS-W-1.ovl',demand:0,reads:0,nativeFaults:0,steamShown:false,steamPresence:true,failSteamShow:false,snapshot:{top:{ts:now,cpuUsage:10,tempC:50,coreUsage:[10,20,30],hwDown:false},fps:{ts:now,fps:60,fps1:40,gpu:20},hwDown:false},emit(name,args){for(const fn of this.events.get(name)||[])fn(args)}};
@@ -112,7 +130,7 @@ f.invoke=async(command,args={})=>{
  }
  throw Error('Unexpected test IO '+command);
 };
-const m=await import('data:text/javascript;base64,'+Buffer.from(b.outputFiles[0].contents).toString('base64')),flush=async(n=12)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r))},check=(name,fn)=>{fn();cases.push(name)};
+const m=await loadModule(b.outputFiles[0].contents),flush=async(n=12)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r))},check=(name,fn)=>{fn();cases.push(name)};
 f.settings.rtss.monitorOutput=m.normalizeMonitorOutput();
 try{
  const runStartup=async()=>{
@@ -136,10 +154,353 @@ try{
   const originalApply=m.monitorOutputCoordinator.apply;const powerScopeCurrents=[];
   if(powerScopeNames.includes(name))m.monitorOutputCoordinator.apply=(...args)=>{if(args[2])powerScopeCurrents.push(args[2]);return originalApply(...args);};
   try{
-   if(mappingAdmissionNames.includes(name)){
+   if(gameCarrierRepairNames.includes(name)){
+    const prefs=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccCarrier:'desktop',ymcc:{visibility:'game-running'}});
+    f.settings.rtss.monitorOutput=prefs;
+    const invoke=f.invoke;
+    let frameRejected=false,statusPatch,statusGate,confirmationGate;
+    f.invoke=async(cmd,args,options)=>{
+     if(cmd==='power.lifecycle'&&confirmationGate){
+      const hold=confirmationGate;confirmationGate=null;await hold;
+     }
+     if(cmd==='desktopHud.frame'&&frameRejected){f.calls.push([cmd,args]);return false;}
+     if(cmd==='desktopHud.status'){
+      const status=await invoke(cmd,args,options);
+      const receipt={...status,hiddenConfirmed:!f.native,createIdle:true,createRevision:1,...statusPatch};
+      if(statusGate){const hold=statusGate;statusGate=null;await hold;}
+      return receipt;
+     }
+     return invoke(cmd,args,options);
+    };
+    const publish=async power=>{f.power=power;f.emit('power.lifecycleChanged',power);await flush(72);};
+    const pulse=async()=>{
+     await advance(10000);
+     const nonce=host.inspect().clock.nonce;
+     assert(nonce,'missing HUD retains the existing sensor-free supervision lease');
+     f.emit('monitor.hudPulse',{nonce,snapshot:f.snapshot});await flush(72);
+    };
+    try{
+     await start();assert.equal(creates(),1);assert(f.native);
+     const prior=f.native;
+     await publish({...f.power,phase:'suspending',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2});
+     f.native=null;f.emit('desktopHud.closed',prior);await flush(24);
+     frameRejected=true;
+     await publish({...f.power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:3});
+     await advance(1000);await advance(3000);
+     const exhausted=creates();
+     assert.equal(exhausted,4,'three post-wake creates fail before first paint');
+     assert.equal(host.inspect().recovery.restoreAttempts,3);
+     assert.equal(f.native,null);assert.equal(f.demand,0);
+     const reads=f.reads,settingsReads=f.settingsReads;
+     for(let i=0;i<8;i++)await pulse();
+     assert.equal(creates(),exhausted,'a missing game-only HUD remains idle before the game starts');
+     assert.equal(f.reads,reads);assert.equal(timers.size,0);
+     f.policyGame={pid:416,processCreated:'134416273872212414'};
+     await pulse();await pulse();
+     assert.equal(creates(),exhausted,'an unconfirmed or retained game is not enough');
+     f.policyGameCurrent=true;
+     statusPatch={id:0,createIdle:false};
+     await pulse();await pulse();
+     assert.equal(creates(),exhausted,'a native Create may still be in flight even with id=0');
+     statusPatch=undefined;
+     await pulse();
+     assert.equal(creates(),exhausted,'first empty status does not authorize replacement');
+     if(name==='game-carrier-repair-late-game-exit'){
+      const priorRepairs=host.inspect().desktop.visibilityHealth.repairs;
+      let release;
+      confirmationGate=new Promise(resolve=>{release=resolve});
+      await pulse();
+      assert.equal(confirmationGate,null,'the second empty status requested a power confirmation');
+      assert.equal(host.inspect().desktop.visibilityHealth.checking,true);
+      const running=f.policyGame;
+      f.policyGame=null;
+      release();await flush(72);
+      assert.equal(creates(),exhausted);
+      assert.equal(f.demand,0);
+      assert.equal(host.inspect().desktop.visibilityHealth.repairs,priorRepairs,'a game exit during confirmation must not spend a repair');
+      f.policyGame=running;frameRejected=false;
+      await pulse();
+      assert.equal(creates(),exhausted,'the next game needs two fresh empty receipts');
+      await pulse();
+      assert.equal(creates(),exhausted+1);
+      assert.equal(host.inspect().desktop.visibilityHealth.repairs,priorRepairs+1);
+      assert.equal(f.demand,1);
+     }else if(name==='game-carrier-repair-late-off'||name==='game-carrier-repair-late-hold'){
+      let release;
+      statusGate=new Promise(resolve=>{release=resolve});
+      await pulse();assert.equal(host.inspect().desktop.visibilityHealth.checking,true);
+      if(name==='game-carrier-repair-late-off'){
+       const off=m.normalizeMonitorOutput({...prefs,enabled:false});
+       await m.saveMonitorOutputPreferences(off);await m.monitorOutputCoordinator.apply(off);
+      }else await publish({...f.power,phase:'suspending',hardwareWritesAllowed:false,suspendSerial:3,publicationRevision:4,observedNotificationSequence:4});
+      release();await flush(72);
+      assert.equal(creates(),exhausted,'late missing receipt cannot resurrect a retired intent or Ready scope');
+      assert.equal(f.demand,0);assert.equal(f.native,null);assert.equal(timers.size,0);
+     }else if(name==='game-carrier-repair-cap'){
+      for(let i=0;i<10;i++)await pulse();
+      assert.equal(creates(),exhausted+3,'persistent failure is capped by the existing visibility repair budget');
+      assert.equal(f.demand,0);assert.equal(f.native,null);assert.equal(timers.size,0);
+     }else{
+      frameRejected=false;
+      await pulse();
+      assert.equal(creates(),exhausted+1,'confirmed empty carrier recovers after a later authoritative game starts');
+      assert(host.inspect().desktop.owned?.painted);
+      assert.equal(f.demand,1);assert.equal(f.settingsReads,settingsReads);
+      const frame=f.calls.filter(([cmd])=>cmd==='desktopHud.frame').at(-1)[1].frame;
+      assert.deepEqual(frame.policyGame,f.policyGame);
+      await pulse();await pulse();
+      assert.equal(creates(),exhausted+1,'a healthy carrier is reused');
+      assert.equal(timers.size,0);
+     }
+    }finally{f.invoke=invoke;f.policyGame=null;f.policyGameCurrent=false;}
+   }else if(editedVisibilityWakeNames.includes(name)){
+    const target=name.endsWith('-always')?'always':name.endsWith('-focused')?'game-focused':'game-running';
+    const initial=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccVisibility:target==='always'?'game-running':'always'});
+    f.settings.rtss.monitorOutput=initial;
+    const publish=async fact=>{f.power=fact;f.emit('power.lifecycleChanged',fact);await flush(64)};
+    await start();
+    assert.equal(creates(),1);
+    const first=f.native;
+    const saved=await m.saveMonitorHudChoice(m.monitorHudChoiceContext(initial),{key:'visibility',value:target});
+    assert.equal(saved.ymccVisibility,target);
+    assert.equal(f.settings.rtss.monitorOutput.ymcc.visibility,target);
+    assert.equal(creates(),1,'a presentation edit must not rebuild the window');
+    const hold={...f.power,phase:'suspended',hardwareWritesAllowed:false,generation:2,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2};
+    await publish(hold);
+    f.native=null;f.emit('desktopHud.closed',first);await flush(48);
+    const wakeAt=f.calls.length;
+    await publish({...hold,phase:'ready',hardwareWritesAllowed:true,generation:3,publicationRevision:3,observedNotificationSequence:3});
+    await flush(80);
+    assert.equal(creates(),2,'wake should replace only the closed HUD');
+    const frames=f.calls.slice(wakeAt).filter(([cmd])=>cmd==='desktopHud.frame').map(([,args])=>args);
+    assert(frames.length>0);
+    for(const frame of frames){
+     assert.equal(frame.hudId,f.native.id);
+     assert.equal(frame.frame.preferences.ymcc.visibility,target,'recreated HUD used a stale presentation policy');
+     assert.equal(frame.frame.policyGame,target==='always'?undefined:null);
+    }
+    const nonce=host.inspect().clock.nonce;
+    try{
+     f.policyGameCurrent=true;
+     for(const game of [{pid:123,processCreated:'101'},{pid:321,processCreated:'102'},null]){
+      f.policyGame=game;
+      const at=f.calls.length;
+      await advance(1000);f.emit('monitor.hudPulse',{nonce,snapshot:f.snapshot});await flush(48);
+      const sent=f.calls.slice(at).find(([cmd])=>cmd==='desktopHud.frame')?.[1].frame;
+      assert(sent,'missing post-wake HUD frame');
+      assert.equal(sent.preferences.ymcc.visibility,target);
+      assert.deepEqual(sent.policyGame,target==='always'?undefined:game);
+      assert.equal(creates(),2,'game changes should reuse the restored window');
+     }
+    }finally{f.policyGame=null;f.policyGameCurrent=false;}
+   }else if(gameVisibilityWakeNames.includes(name)){
+    const visibility=name==='game-visibility-wake-always'?'always':name==='game-visibility-wake-early'?'game-focused':'game-running';
+    f.settings.rtss.monitorOutput=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymcc:{visibility}});
+    const publish=async fact=>{f.power=fact;f.emit('power.lifecycleChanged',fact);await flush(64)};
+    await start();
+    assert.equal(creates(),1);
+    const first=f.native;
+    assert(first);
+    const hold={...f.power,phase:'suspended',hardwareWritesAllowed:false,generation:2,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2};
+    const wake={...hold,phase:'ready',hardwareWritesAllowed:true,generation:3,publicationRevision:3,observedNotificationSequence:3};
+    await publish(hold);
+    if(name==='game-visibility-wake-owned'){
+      await publish(wake);
+      const operations=f.calls.length;
+      await publish({...wake,gameWakeRecoveryRevision:1});
+      await advance(3000);
+      assert.equal(f.native?.id,first.id);
+      assert.equal(creates(),1);
+      assert(!f.calls.slice(operations).some(([cmd,args])=>cmd==='desktopHud.status'||
+        (cmd==='diagnostics.frontendTrace'&&args.message.includes('game-wake-restore-armed'))));
+    }else if(name.startsWith('game-visibility-wake-late-close')){
+      const withdrawn=name.endsWith('-withdrawn');
+      await publish(wake);
+      await publish({...wake,gameWakeRecoveryRevision:1});
+      assert.equal(creates(),1,'a still-owned HUD needs no new window');
+      if(name.includes('-delayed')){
+        await advance(24505);
+        await publish({...wake,gameWakeRecoveryRevision:1});
+        assert.equal(f.native?.id,first.id);
+        assert.equal(creates(),1,'duplicate recovery must not replace a retained window');
+      }
+      if(withdrawn)await publish({...wake,gameWakeRecoveryRevision:0,gameWakeRecoveryRevokedThrough:1});
+      f.nativeAvailable=false;
+      f.native=null;f.emit('desktopHud.closed',first);await flush(48);
+      await advance(1000);await advance(3000);
+      assert.equal(host.inspect().recovery.restoreAttempts,3);
+      f.nativeAvailable=true;
+      await advance(3000);
+      assert.equal(creates(),withdrawn?1:2,'a late close can use only a current game recovery continuation');
+    }else{
+      f.native=null;f.emit('desktopHud.closed',first);await flush(48);
+      f.nativeAvailable=false;
+      await publish(wake);
+      assert.equal(creates(),1);
+      if(name==='game-visibility-wake-early')await publish({...wake,gameWakeRecoveryRevision:1});
+      await advance(1000);await advance(3000);
+      assert.equal(host.inspect().recovery.restoreAttempts,3);
+      assert.equal(f.demand,0);
+      if(name!=='game-visibility-wake-cap')f.nativeAvailable=true;
+      await publish({...wake,gameWakeRecoveryRevision:1});
+      if(name==='game-visibility-wake-new-hold'){
+        assert(timers.size>0,'the prior wake actually queued a continuation');
+        const nextHold={...hold,generation:4,suspendSerial:3,publicationRevision:4,observedNotificationSequence:4,gameWakeRecoveryRevision:1};
+        await publish(nextHold);
+        f.emit('power.lifecycleChanged',{...wake,gameWakeRecoveryRevision:2});
+        await advance(3000);
+        assert.equal(creates(),1,'an old recovery event cannot reopen the HUD while asleep');
+        assert.equal(f.demand,0);
+        f.nativeAvailable=false;
+        const nextWake={...nextHold,phase:'ready',hardwareWritesAllowed:true,generation:5,publicationRevision:5,observedNotificationSequence:5};
+        await publish(nextWake);
+        await advance(1000);await advance(3000);
+        f.nativeAvailable=true;
+        f.emit('power.lifecycleChanged',{...wake,gameWakeRecoveryRevision:2});
+        await advance(3000);
+        assert.equal(creates(),1,'the next wake cannot inherit the retired continuation');
+        await publish({...nextWake,gameWakeRecoveryRevision:2});
+        await advance(3000);
+        assert.equal(creates(),2,'the next wake can use its own recovery receipt');
+      }else{
+        if(name==='game-visibility-wake-withdrawn'||name==='game-visibility-wake-withdrawn-inflight'){
+          assert(host.inspect().recovery.retryAt>0,'the recovery receipt queued the extra attempt');
+          let release,entered=false;
+          if(name==='game-visibility-wake-withdrawn-inflight'){
+            const gate=new Promise(resolve=>{release=resolve});
+            m.monitorOutputCoordinator.apply=async(...args)=>{entered=true;await gate;return originalApply(...args);};
+            await advance(3000);
+            assert(entered&&host.inspect().restoring,'the extra attempt entered the output transaction');
+          }
+          await publish({...wake,gameWakeRecoveryRevision:0,gameWakeRecoveryRevokedThrough:1});
+          assert.equal(host.inspect().recovery.powerHeld,false,'withdrawal can precede the shared hold');
+          release?.();
+          await advance(3000);
+          assert.equal(creates(),1,'a withdrawn game recovery cannot create the HUD');
+          assert.equal(host.inspect().recovery.retryAt,0);
+        }
+        if(name==='game-visibility-wake-off'){
+          const disabled=m.normalizeMonitorOutput({...f.settings.rtss.monitorOutput,enabled:false});
+          assert((await m.monitorOutputCoordinator.apply(disabled)).ok);
+        }
+        await advance(3000);
+        const restored=name==='game-visibility-wake-retry'||name==='game-visibility-wake-early';
+        assert.equal(creates(),restored?2:1,'game recovery restores a missing enabled game HUD at its bounded continuation');
+        assert.equal(f.demand,restored?1:0);
+        if(name==='game-visibility-wake-cap')assert.equal(host.inspect().recovery.restoreAttempts,4);
+        const statusCount=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.status').length;
+        const statusAfter=statusCount();
+        await publish({...wake,gameWakeRecoveryRevision:1});
+        await publish({...wake,gameWakeRecoveryRevision:2});
+        await advance(3000);
+        assert.equal(creates(),restored?2:1,'duplicate and subsequent recovery hints cannot recreate or refund the budget');
+        assert.equal(statusCount(),statusAfter);
+      }
+    }
+   }else if(desktopGestureNames.includes(name)){
+    const reads=[];
+    let releaseWrite,releaseRead;
+    f.afterEditorWrite=()=>new Promise(resolve=>{releaseWrite=resolve;});
+    const original=structuredClone(f.settings.rtss.monitorOutput);
+    const drag={dragX:.25,dragY:.5,dragRevision:10,dragLocked:false};
+    f.placementRead=async scope=>{
+      reads.push([...scope.powerScope]);
+      if(reads.length===1)return new Promise(resolve=>{releaseRead=resolve;});
+      return structuredClone(f.settings.rtss.monitorOutput);
+    };
+    const frames=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.frame').map(([,args])=>args);
+    const publish=async fact=>{f.power=fact;f.emit('power.lifecycleChanged',fact);await flush(48);};
+    try{
+      await start();
+      const first=frames().at(-1);
+      assert(first);
+      f.emit('desktopHud.placement',{id:first.hudId,nonce:first.nonce,seq:first.frame.seq,
+        sourceTemplate:original.ymccTemplate,sourceRevision:original.ymccTemplateRevision??0,
+        sourcePosition:original.ymcc.position,sourcePlacement:{dragLocked:false,dragRevision:0},placement:drag,
+        powerScope:[1,1,1],powerPublicationRevision:1});
+      await flush(48);
+      assert(releaseWrite,'the gesture must commit and hold its receipt');
+      await publish({...f.power,publicationRevision:2});
+      releaseWrite();await flush(48);
+      assert.deepEqual(reads,[[1,1,1]]);
+      assert(releaseRead);
+      // A different renderer saved a new output policy while the old read was held.
+      f.settings.rtss.monitorOutput=m.normalizeMonitorOutput({...f.settings.rtss.monitorOutput,ymccVisibility:'game-running'});
+      const next={...f.power,generation:2,suspendSerial:2,observedNotificationSequence:3,publicationRevision:4};
+      if(name==='desktop-gesture-held-read'){
+        await publish({...f.power,phase:'suspended',hardwareWritesAllowed:false,observedNotificationSequence:2,publicationRevision:3});
+        await publish(next);
+        assert.deepEqual(reads,[[1,1,1],[2,2,3]],'new Ready must not wait for retired appearance IO');
+      }else{
+        f.power=next;
+        assert.equal(m.getSharedPowerLifecycle()?.generation,1);
+      }
+      releaseRead(original);await flush(48);
+      assert.deepEqual(reads,[[1,1,1],[2,2,3]]);
+      const nonce=host.inspect().clock.nonce;
+      await advance(1000);f.emit('monitor.hudPulse',{nonce,snapshot:f.snapshot});await flush(48);
+      assert.equal(frames().at(-1)?.frame.preferences.ymcc.dragX,drag.dragX);
+      assert.equal(frames().at(-1)?.frame.preferences.ymcc.visibility,'game-running','gesture readback lost the newer output policy');
+    }finally{
+      releaseWrite?.();releaseRead?.(original);host?.stop();await flush(48);
+      f.placementRead=null;f.afterEditorWrite=null;
+    }
+   }else if(placementWakeNames.includes(name)){
+    const originalInvoke=f.invoke, mappingRequests=[], reads=[];
+    const held=new Promise(resolve=>{f.releasePlacementRead=resolve});
+    const previousPosition={x:.2,y:.3,revision:1}, currentPosition={x:.6,y:.7,revision:2};
+    f.settings.rtss.monitorOutput={...f.settings.rtss.monitorOutput,gamepadStatusEnabled:true,gamepadStatusPosition:previousPosition};
+    const originalOutput=structuredClone(f.settings.rtss.monitorOutput);
+    f.rejectPlacementWrite=true;
+    f.placementRead=async permit=>{
+      reads.push([...permit.powerScope]);
+      return reads.length===1?held:{...originalOutput,gamepadStatusPosition:currentPosition};
+    };
+    f.invoke=async(command,args,options)=>{
+      if(command!=='monitor.gamepadStatus.set')return originalInvoke(command,args,options);
+      mappingRequests.push(args);return true;
+    };
+    try{
+      await start();
+      const initial=mappingRequests.find(req=>req.enabled);
+      assert(initial);
+      const notice={...currentPosition,priorRevision:1,powerScope:initial.powerScope,
+        powerPublicationRevision:initial.powerPublicationRevision,placementOwner:initial.placementOwner};
+      f.emit('monitor.gamepadStatus.placement',notice);await flush(48);
+      assert.deepEqual(reads,[[1,1,1]]);
+      const sleeping={...f.power,phase:'suspended',hardwareWritesAllowed:false,observedNotificationSequence:2,publicationRevision:2};
+      const resumed={...f.power,generation:2,suspendSerial:2,observedNotificationSequence:3,publicationRevision:3};
+      if(name==='placement-current-rollback'){
+        f.releasePlacementRead(originalOutput);await flush(48);
+        assert.deepEqual(reads,[[1,1,1]]);
+        const rollbacks=mappingRequests.filter(req=>req.rejectedRevision!==undefined);
+        assert.equal(rollbacks.length,1);
+        assert.equal(rollbacks[0].rejectedRevision,2);
+        assert.deepEqual(rollbacks[0].position,previousPosition);
+      }else if(name==='placement-wake-held-read'){
+        f.power=sleeping;f.emit('power.lifecycleChanged',sleeping);await flush(48);
+        f.power=resumed;f.emit('power.lifecycleChanged',resumed);await flush(48);
+        assert.deepEqual(reads,[[1,1,1],[2,2,3]],'new Ready must overtake the old placement read');
+      }else{
+        f.power=resumed;
+        assert.equal(m.getSharedPowerLifecycle()?.generation,1);
+      }
+      if(name!=='placement-current-rollback'){
+        f.releasePlacementRead(originalOutput);await flush(48);
+        assert.deepEqual(reads,[[1,1,1],[2,2,3]]);
+        assert.equal(mappingRequests.some(req=>req.rejectedRevision!==undefined),false,'retired data must not roll back a drag');
+        assert.deepEqual(mappingRequests.filter(req=>req.enabled).at(-1)?.position,currentPosition);
+      }
+    }finally{
+      f.releasePlacementRead?.(originalOutput);host?.stop();await flush(48);
+      f.invoke=originalInvoke;f.placementRead=null;f.rejectPlacementWrite=false;f.releasePlacementRead=null;
+    }
+   }else if(mappingAdmissionNames.includes(name)){
     const originalInvoke=f.invoke, requests=[];
     let disableCount=0, admitted=false, release;
     const off=name==='mapping-publication-off', cap=name==='mapping-publication-cap', remoteError=name==='mapping-remote-error';
+    const missedReady=name==='mapping-missed-ready', refusedCurrent=name==='mapping-refused-current';
+    const powerReads=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='power.lifecycle').length;
     f.settings.rtss.monitorOutput={...f.settings.rtss.monitorOutput,gamepadStatusEnabled:true};
     const publish=async revision=>{
      f.power={...f.power,publicationRevision:revision};f.emit('power.lifecycleChanged',f.power);await flush(48);
@@ -152,12 +513,25 @@ try{
      requests.push({scope:args.powerScope,revision:args.powerPublicationRevision});
      await pending;
      if(remoteError)throw Error('synthetic unrelated IPC error');
-     if(!off && args.powerPublicationRevision===f.power.publicationRevision){admitted=true;return true;}
+     if(!off && !refusedCurrent && args.powerPublicationRevision===f.power.publicationRevision){admitted=true;return true;}
      return false;
     };
     try{
      await start();assert(f.native,'desktop monitor must already be active');
      assert.deepEqual(requests,[{scope:[1,1,1],revision:1}]);
+     if(missedReady || refusedCurrent){
+      const originalReads=powerReads();
+      if(missedReady)f.power={...f.power,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+      assert.equal(m.getSharedPowerLifecycle()?.generation,1);
+      release();await flush(48);
+      assert.equal(powerReads(),originalReads+1,'a refusal of the current publication requests one shared readback');
+      if(missedReady){
+       assert.deepEqual(requests,[{scope:[1,1,1],revision:1},{scope:[2,2,2],revision:2}]);
+       release();await flush(48);assert.equal(admitted,true);
+      }else{
+       assert.equal(requests.length,1,'an unchanged publication never resends the refused request');
+      }
+     }else{
      await publish(2);assert.equal(requests.length,1,'an in-flight request must deduplicate a publication-only update');
      if(off){
       await m.saveMonitorOutputPreferences({...f.settings.rtss.monitorOutput,gamepadStatusEnabled:false});await flush(48);
@@ -167,16 +541,85 @@ try{
      if(off||remoteError){assert.equal(requests.length,1);assert.equal(admitted,false);}
      else{
       assert.deepEqual(requests,[{scope:[1,1,1],revision:1},{scope:[1,1,1],revision:2}]);
-      if(cap)await publish(3);
+      if(cap){
+       await publish(3);
+       assert.equal(requests.length,2,'the second request stays in flight across a new publication');
+      }
       release();await flush(48);
-      assert.equal(requests.length,2,'one send may use at most one immediate publication retry');
-      assert.equal(admitted,!cap);
+      if(cap){
+       assert.deepEqual(requests,[{scope:[1,1,1],revision:1},{scope:[1,1,1],revision:2},{scope:[1,1,1],revision:3}]);
+       assert.equal(admitted,false,'the previous publication did not commit');
+       await publish(3);
+       assert.equal(requests.length,3,'a duplicate publication cannot resend the in-flight request');
+       release();await flush(48);
+       await publish(4);
+       assert.equal(requests.length,3,'later publications do not replay a successful request');
+      }else{
+       assert.equal(requests.length,2,'the admitted retry must not send another request');
+      }
+      assert.equal(admitted,true);
+     }
      }
      assert.equal(creates(),1,'the mapping admission must not recreate the desktop monitor');
      await advance(4000);assert.equal(timers.size,0,'the mapping must not schedule polling');
     }finally{
      release?.();host?.stop();await flush(48);f.invoke=originalInvoke;
     }
+   }else if(name==='power-wake-clock-refusal-before-publication'||name==='power-wake-clock-publication-during-read'){
+    const invoke=f.invoke;
+    const holdRead=name==='power-wake-clock-publication-during-read';
+    let settleRead,confirmationSignal;
+    const heldRead=new Promise(resolve=>{settleRead=resolve;});
+    f.pulseAdmission=true;
+    try{
+     await start();
+     const owned=f.native;
+     assert(owned);
+     const enables=()=>f.calls.slice(callStart).filter(([cmd,args])=>cmd==='monitor.hudPulse.set'&&args.enabled);
+     f.power={...f.power,phase:'resuming',generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2,hardwareWritesAllowed:false};
+     f.emit('power.lifecycleChanged',f.power);await flush(48);
+     let readsAfterRefusal=0, refused=false;
+     f.invoke=async (command,args,options)=>{
+      if(command==='monitor.hudPulse.set'&&args.enabled&&args.powerPublicationRevision===3){
+       // Native advances before answering this exact-publication request. Its broadcast is withheld.
+       f.power={...f.power,publicationRevision:4};
+       const accepted=await invoke(command,args,options);
+       assert.equal(accepted,false);
+       refused=true;
+       return accepted;
+      }
+      if(command==='power.lifecycle'&&refused){
+       ++readsAfterRefusal;
+       if(holdRead&&readsAfterRefusal===1){
+        confirmationSignal=options?.signal;
+        return heldRead;
+       }
+      }
+      return invoke(command,args,options);
+     };
+     f.power={...f.power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:3};
+     f.emit('power.lifecycleChanged',f.power);await flush(96);
+     assert.equal(readsAfterRefusal,1);
+     if(holdRead){
+      assert.equal(confirmationSignal?.aborted,false);
+      assert.deepEqual(enables().map(([,args])=>args.powerPublicationRevision),[1,3]);
+      assert.equal(m.getSharedPowerLifecycle().publicationRevision,3);
+      f.emit('power.lifecycleChanged',f.power);await flush(48);
+      assert.equal(m.getSharedPowerLifecycle().publicationRevision,4);
+     }
+     assert.deepEqual(enables().map(([,args])=>args.powerPublicationRevision),[1,3,4]);
+     if(holdRead){
+      assert.equal(confirmationSignal?.aborted,true);
+      settleRead({...f.power,publicationRevision:3});await flush(48);
+     }
+     assert.equal(m.getSharedPowerLifecycle().publicationRevision,4);
+     assert(host.inspect().clock.enabled);
+     assert.equal(f.native,owned);
+     assert.equal(creates(),1);
+     assert.equal(f.demand,1);
+     f.emit('power.lifecycleChanged',f.power);await flush(48);
+     assert.equal(enables().length,3);
+    }finally{settleRead?.(f.power);f.invoke=invoke;f.pulseAdmission=false;}
    }else if(wakeClockNames.includes(name)){
     f.pulseAdmission=true;f.pulseNonce=null;
     const invoke=f.invoke;
@@ -234,7 +677,9 @@ try{
      assert.equal(enables().length,2,'publication-only updates must not open another transport');
     }finally{finishOld(false);finishCurrent(false);f.invoke=invoke;f.pulseAdmission=false;f.pulseNonce=null;}
    }else if(supervisionNames.includes(name)){
-    if(name==='supervision-unavailable')f.nativeAvailable=false;
+    const ordinaryRecoveryFirst=['supervision-unavailable-before-pulse','supervision-unknown-before-pulse'].includes(name);
+    const unavailableAtStart=name==='supervision-unavailable'||ordinaryRecoveryFirst||name==='supervision-outdated-pulse';
+    if(unavailableAtStart)f.nativeAvailable=false;
     if(name==='supervision-exhaustion')f.createFailures=99;
     if(name==='supervision-aborted'||name==='supervision-late-off'||name==='supervision-clock-expired-unowned'){
      let abort=true;m.monitorOutputCoordinator.apply=(...args)=>{if(abort){abort=false;return Promise.reject(Error('MONITOR_OUTPUT_REQUEST_EXPIRED'))}return originalApply(...args)};
@@ -252,7 +697,7 @@ try{
      assert(f.native&&f.native.id!==oldId);assert.notEqual(host.inspect().clock.nonce,oldNonce);
      f.emit('monitor.hudPulse',{nonce:oldNonce,snapshot:null,expired:true});await flush(48);assert.equal(creates(),2,'obsolete expiry cannot kill the replacement clock');
     }else{
-    if(name==='supervision-unavailable'||name==='supervision-exhaustion'){await advance(1000);await advance(3000);}
+    if(unavailableAtStart||name==='supervision-exhaustion'){await advance(1000);await advance(3000);}
     assert.equal(f.native,null,'synthetic startup leaves no descriptor');assert.equal(f.demand,0);
     const nonce=host.inspect().clock.nonce;assert(nonce,'enabled monitor retains a sensor-free native supervision lease without a window');
     const statuses=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.status').length;
@@ -263,13 +708,53 @@ try{
      assert.equal(creates(),0);assert.equal(f.native,null);assert.equal(host.inspect().clock.users,0);
     }else{
      const base=statuses();await pulse(5999);assert.equal(statuses(),base,'no fast status loop during missing-owner supervision');
-     if(name==='supervision-unavailable')f.nativeAvailable=true;
+     if(name==='supervision-unavailable'||ordinaryRecoveryFirst)f.nativeAvailable=true;
+     if(ordinaryRecoveryFirst){
+      const readsBefore=statuses();
+      f.emit('deckySidebar.updated',{steamKnown:true,steamRunning:false});await flush(96);
+      assert(statuses()>readsBefore,'ordinary HUD availability reads before the next pulse');
+      assert.equal(creates(),0);
+     }
+     if(name==='supervision-unknown-before-pulse'){
+      const readsBefore=statuses();
+      f.statusFailures=1;
+      f.emit('deckySidebar.updated',{steamKnown:true,steamRunning:true});await flush(96);
+      assert(statuses()>readsBefore);
+      assert.equal(f.statusFailures,0,'an ordinary status request fails after the confirmed transition');
+      assert.equal(creates(),0);
+     }
+     if(name==='supervision-outdated-pulse'){
+      const invoke=f.invoke;
+      let release;
+      f.invoke=(cmd,...args)=>{
+       if(cmd==='desktopHud.status'&&!release)return new Promise(resolve=>{release=resolve});
+       return invoke(cmd,...args);
+      };
+      try{
+       await pulse(4001);
+       assert(release,'visibility pulse starts a held status read');
+       const readsBefore=statuses();
+       f.emit('deckySidebar.updated',{steamKnown:true,steamRunning:false});await flush(96);
+       assert(statuses()>readsBefore,'ordinary status read confirms the carrier is unavailable');
+       release({available:true,id:0});await flush(96);
+       assert.equal(host.inspect().recovery.restoreAttempts,3,'older pulse receipt cannot refund exhausted attempts');
+       assert.equal(creates(),0);
+      }finally{f.invoke=invoke;release?.({available:false,id:0});}
+      f.nativeAvailable=true;
+     }
      await pulse(4001);await pulse(10000);
      if(name==='supervision-exhaustion'){assert.equal(creates(),3,'read-only supervision never refunds failed creation attempts');assert.equal(f.native,null);assert.equal(host.inspect().recovery.restoreAttempts,3);}
      else{assert.equal(creates(),1,'current enabled intent recovers without a manual toggle');assert(f.native);assert.equal(f.demand,1);}
     }
     }
    }else if(visibilityNames.includes(name)||scopedVisibilityNames.includes(name)){
+    if(name==='visibility-stale-frame-after-wake'||name==='visibility-layout-lost'){
+     f.settings.rtss.monitorOutput=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccCarrier:'desktop',ymcc:{visibility:'game-focused'}});
+    }
+    if(name==='visibility-layout-lost'){
+     f.policyGame={pid:416,processCreated:'134416273872212414'};
+     f.policyGameCurrent=true;
+    }
     await start();assert(f.native);const first=f.native;
     const statuses=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.status').length;
     const pulse=async ms=>{await advance(ms);const nonce=host.inspect().clock.nonce;assert(nonce,'existing HUD clock remains owned');f.emit('monitor.hudPulse',{nonce,snapshot:f.snapshot});await flush(96)};
@@ -277,6 +762,72 @@ try{
     if(name==='visibility-terminal'){
      f.nativeFaults=3;await pulse(10000);assert.equal(statuses(),base+1);await pulse(10000);await pulse(10000);
      assert.equal(statuses(),base+1,'native terminal failure must also stop visibility probing');assert.equal(creates(),1);assert.equal(host.inspect().desktop.visibilityHealth.repairs,0);
+    }else if(name==='visibility-frame-power-readback'){
+     const invoke=f.invoke;
+     const readsBefore=f.calls.slice(callStart).filter(([command])=>command==='power.lifecycle').length;
+     const stale=f.power;
+     const successor={...stale,suspendSerial:2,publicationRevision:3,observedNotificationSequence:3};
+     const refused=[];
+     let finishRead;
+     const readGate=new Promise(resolve=>{finishRead=resolve;});
+     f.power=successor; // Native committed Ready. Its notification is missing.
+     f.invoke=(command,args,options)=>{
+      if(command==='desktopHud.frame'&&args.powerScope[1]===stale.suspendSerial){
+       refused.push(args.frame.seq);
+       return Promise.resolve('power-changed');
+      }
+      if(command==='power.lifecycle'){
+       f.calls.push([command,args]);
+       return readGate;
+      }
+      return invoke(command,args,options);
+     };
+     try{
+      await pulse(1000);
+      assert.equal(refused.length,1);
+      assert.equal(f.calls.slice(callStart).filter(([command])=>command==='power.lifecycle').length,readsBefore+1,
+       'Native refusal must wake the shared power read without a lifecycle notification');
+      await pulse(1000);
+      assert.equal(refused.length,2);
+      finishRead(successor);await flush(96);
+      await pulse(1000);
+      const calls=f.calls.slice(callStart);
+      assert.equal(calls.filter(([command])=>command==='power.lifecycle').length,readsBefore+1);
+      assert(calls.some(([command,args])=>command==='desktopHud.frame'&&args.powerScope[1]===2&&args.powerScope[2]===3));
+      assert.equal(creates(),1);
+      assert.deepEqual(f.native,first);
+      assert.equal(calls.filter(([command])=>command==='desktopHud.close').length,0);
+     }finally{finishRead(successor);f.invoke=invoke;}
+    }else if(name==='visibility-frame-power-refusal-after-recovery'){
+     const invoke=f.invoke;
+     const calls=()=>f.calls.slice(callStart);
+     const powerReads=()=>calls().filter(([command])=>command==='power.lifecycle').length;
+     const initialReads=powerReads();
+     let rejectNext=true;
+     f.invoke=(command,args,options)=>{
+      if(command==='desktopHud.frame'&&(rejectNext||args.powerScope[1]!==f.power.suspendSerial)){
+       rejectNext=false;
+       return Promise.resolve('power-changed');
+      }
+      return invoke(command,args,options);
+     };
+     try{
+      // Native held admission briefly, then a read already sees the same Ready.
+      await pulse(1000);
+      assert.equal(powerReads(),initialReads+1);
+      await pulse(1000);
+      assert(calls().filter(([command])=>command==='desktopHud.frame').length>=2);
+      assert.equal(powerReads(),initialReads+1,'accepted current frames require no shared read');
+      f.power={...f.power,suspendSerial:2,publicationRevision:3,observedNotificationSequence:3};
+      await pulse(1000);
+      assert.equal(powerReads(),initialReads+2,'a later refusal after successful frames must request another shared read');
+      await pulse(1000);
+      assert(calls().some(([command,args])=>command==='desktopHud.frame'&&args.powerScope[1]===2));
+      assert.equal(powerReads(),initialReads+2);
+      assert.equal(creates(),1);
+      assert.deepEqual(f.native,first);
+      assert.equal(calls().filter(([command])=>command==='desktopHud.close').length,0);
+     }finally{f.invoke=invoke;}
     }else if(name==='visibility-stale-frame-after-wake'){
      const invoke=f.invoke;let release;
      const oldNonce=host.inspect().clock.nonce;assert(oldNonce);
@@ -301,27 +852,231 @@ try{
       assert.equal(frames.length,2,'current frames must continue before the old reply');
       assert(frames[1]>frames[0]);
       assert.deepEqual(framePower,[[f.power.generation,1,1],[f.power.generation,2,3]],'each frame retains the scope captured at submission');
+      assert.equal(host.inspect().desktop.owned?.actualVisible,true);
+      f.emit('desktopHud.prepared',{...first,seq:frames[0],visibilityRevision:1,armed:true,visible:false});
+      await flush();
+      assert.equal(host.inspect().desktop.owned?.actualVisible,true,'a prepared receipt from the old scope cannot hide the current HUD');
+      f.emit('desktopHud.prepared',{...first,seq:frames[1],visibilityRevision:2,armed:true,visible:false});
+      await flush();
+      assert.equal(host.inspect().desktop.owned?.actualVisible,false,'current prepared receipt can still hide the HUD');
+      f.emit('desktopHud.visibility',{...first,seq:frames[0],visibilityRevision:3,armed:true,visible:true});
+      await flush();
+      assert.equal(host.inspect().desktop.owned?.actualVisible,false,'old visibility receipt cannot re-show the current HUD');
+      f.emit('desktopHud.painted',{...first,seq:frames[0],visibilityRevision:3,armed:true,visible:true});
+      await flush();
+      assert.equal(host.inspect().desktop.owned?.actualVisible,false,'old painted receipt cannot re-show the current HUD');
+      f.emit('desktopHud.visibility',{...first,seq:frames[1],visibilityRevision:4,armed:true,visible:true});
+      await flush();
+      assert.equal(host.inspect().desktop.owned?.actualVisible,true,'current visibility receipt still re-shows the HUD');
       release(false);await flush(80);
       assert.deepEqual(f.native,first,'the stale rejection must not close the surviving HUD');
       assert.equal(creates(),1);assert.equal(f.demand,1);
       assert.equal(f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.close').length,0);
      }finally{release?.(false);f.invoke=invoke;}
+    }else if(name==='visibility-post-failure'||name==='visibility-post-closed-first'){
+     const invoke=f.invoke,closedFirst=name==='visibility-post-closed-first';
+     let rejected=0;
+     f.invoke=(cmd,args,options)=>{
+      if(cmd==='desktopHud.frame'&&args.hudId===first.id){
+       f.calls.push([cmd,args]);++rejected;++f.nativeFaults;
+       if(closedFirst){
+        f.native=null;
+        f.emit('desktopHud.closed',{...first,reason:'renderer-frame-post-failed'});
+       }
+       return Promise.resolve(false);
+      }
+      return invoke(cmd,args,options);
+     };
+     try{
+      await pulse(1000);
+      assert.equal(rejected,1);
+      assert.equal(creates(),2,'a failed delivery must replace the renderer once');
+      assert(f.native&&f.native.id!==first.id&&host.inspect().desktop.owned.painted);
+      const replacement=f.native;
+      f.emit('desktopHud.closed',{...first,reason:'renderer-frame-post-failed'});
+      await pulse(1000);
+      assert.equal(f.native,replacement);assert.equal(creates(),2);assert.equal(f.demand,1);
+      assert.equal(f.nativeFaults,1);
+      const closed=f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.close');
+      assert.equal(closed.length,closedFirst?0:1);
+      if(!closedFirst)assert.equal(closed[0][1].closeTriggerV1,'frame-rejected');
+     }finally{f.invoke=invoke;}
+    }else if(name==='visibility-layout-lost'){
+     // Both viewport requests disappeared. The existing slow health check
+     // must still reach an owned, armed but unmeasured window.
+     const invoke=f.invoke;
+     f.invoke=(cmd,args,options)=>{
+      if(cmd==='desktopHud.frame'&&args.hudId===first.id){
+       f.calls.push([cmd,args]);return Promise.resolve(true); // no painted event without layout
+      }
+      return invoke(cmd,args,options);
+     };
+     try{
+      f.visibilityStatus={layoutReady:false,armed:true,visible:false,presentationAllowed:false,reason:'waiting-game-focus'};
+      await pulse(10000);await pulse(10000);
+      assert.equal(creates(),1,'the background game is intentionally hidden');
+      f.visibilityStatus={layoutReady:false,armed:true,visible:false,presentationAllowed:true};
+      await pulse(10000);assert.equal(creates(),1);
+      await pulse(10000);assert.equal(creates(),2);
+      f.visibilityStatus=undefined;
+      await pulse(10000);
+      assert(f.native&&f.native.id!==first.id&&host.inspect().desktop.owned.painted);
+      assert.equal(creates(),2);assert.equal(f.demand,1);
+      assert.equal(host.inspect().desktop.visibilityHealth.repairs,0);
+      const latest=f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.frame').at(-1)[1];
+      assert.equal(latest.hudId,f.native.id);
+      assert.deepEqual(latest.frame.policyGame,f.policyGame);
+     }finally{f.invoke=invoke;f.policyGame=null;f.policyGameCurrent=false;}
     }else if(name==='visibility-frame-rejection'){
      // Production native frame() rejects a vanished descriptor. A successful
      // close(id, nonce) when already absent sends no second closed event.
      f.rejectMissingFrames=true;f.native=null;await pulse(1000);
      assert.equal(creates(),2,'confirmed disappearance without a closed event must retire the successful host key');assert.equal(f.demand,1);assert.equal(host.inspect().desktop.visibilityHealth.repairs,0);
+    }else if(name==='visibility-frame-reply-before-suspend-notice'||name==='visibility-frame-error-before-suspend-notice'){
+     const invoke=f.invoke;
+     let complete;
+     f.invoke=(command,args,options)=>{
+      if(command==='desktopHud.frame'&&!complete){
+       return new Promise((resolve,reject)=>{
+        complete=()=>name==='visibility-frame-error-before-suspend-notice'?reject(Error('late frame transport error')):resolve(false);
+       });
+      }
+      return invoke(command,args,options);
+     };
+     try{
+      const powerReads=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='power.lifecycle').length;
+      await pulse(1000);assert(complete,'frame must already be in flight');
+      const readsBeforeFailure=powerReads(),retiredPulseNonce=host.inspect().clock.nonce;
+      f.power={...f.power,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2};
+      complete();await flush(96);
+      assert.equal(powerReads(),readsBeforeFailure+1,'old frame failure requires one shared power readback, not a polling loop');
+      assert.equal(f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.close').length,0,'an old frame failure must not close the HUD after Native suspends');
+      assert.deepEqual(f.native,first);
+      assert.equal(host.inspect().recovery.powerHeld,true,'shared readback must discover the missed suspend');
+      assert.equal(creates(),1);
+      assert.equal(host.inspect().clock.nonce,null,'the discovered suspend parks the HUD clock');for(let i=0;i<2;i++){await advance(1000);f.emit('monitor.hudPulse',{nonce:retiredPulseNonce,snapshot:f.snapshot});await flush(96);}
+      assert.equal(powerReads(),readsBeforeFailure+1,'held pulses cannot restart the failed-frame power read');
+      assert.equal(f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.close').length,0,'held pulses cannot close the original HUD');
+      f.power={...f.power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:3};
+      f.emit('power.lifecycleChanged',f.power);await flush(96);
+      await pulse(1000);
+      assert.equal(host.inspect().recovery.powerHeld,false);
+      assert.deepEqual(f.native,first,'successor Ready continues on the original descriptor');
+      assert.equal(creates(),1);
+      assert.equal(f.demand,1);
+     }finally{complete?.();f.invoke=invoke;}
+    }else if(name==='visibility-clock-back'){
+     const counts=()=>['desktopHud.frame','monitor.hudPulse.ack','desktopHud.status'].map(command=>
+       f.calls.slice(callStart).filter(([cmd])=>cmd===command).length);
+     await pulse(10000);
+     const before=counts();
+     const delta=()=>counts().map((count,index)=>count-before[index]);
+     currentNow-=60000;
+     await pulse(1000);
+     assert.deepEqual(delta(),[1,1,1],'clock rollback must not stall the display, its lease or supervision');
+     await pulse(0);
+     assert.deepEqual(delta(),[1,1,1],'repeated pulse must not double-send');
+     await pulse(1000);
+     assert.deepEqual(delta(),[2,2,1]);
+     await pulse(9000);
+     assert.deepEqual(delta(),[3,3,2],'normal cadence resumes after one correction');
+     assert.equal(creates(),1);assert.deepEqual(f.native,first);assert.equal(timers.size,0);
     }else if(name==='visibility-cadence'){
 
+     const powerReads=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='power.lifecycle').length;
+     const healthyPowerReads=powerReads();
      await pulse(9999);assert.equal(statuses(),base);await pulse(1);assert.equal(statuses(),base+1);
      for(let i=0;i<9;i++)await pulse(1000);assert.equal(statuses(),base+1);await pulse(1000);assert.equal(statuses(),base+2);
      assert.equal(creates(),1);assert.equal(f.reads,reads,'visibility must not read sensors');assert.equal(timers.size,0,'no visibility timer');
+     assert.equal(powerReads(),healthyPowerReads,'successful frames and healthy visibility add no power query');
     }else if(name==='visibility-missing'){
      f.native=null;await pulse(10000);assert.equal(creates(),1);await pulse(10000);
      assert.equal(creates(),2);assert(f.native&&f.native.id!==first.id);assert.equal(f.demand,1);
     }else if(name==='visibility-hidden'){
      f.visibilityStatus={visible:false};await pulse(10000);assert.equal(creates(),1);await pulse(10000);
      assert.equal(creates(),2);assert.equal(f.demand,1);assert.equal(host.inspect().desktop.visibilityHealth.repairs,1);
+     const repairCloses=f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.close');
+     assert.equal(repairCloses.length,1,'visibility repair closes only its original owned HUD');
+     assert.equal(repairCloses[0][1].hudId,first.id);
+     assert.equal(repairCloses[0][1].nonce,first.nonce);
+     assert.deepEqual(repairCloses[0][1].powerScope,[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence]);
+     assert.equal(repairCloses[0][1].powerPublicationRevision,f.power.publicationRevision,'visibility repair carries its current power publication to native close');
+    }else if(name==='visibility-restored-between-checks'||name==='visibility-stale-between-checks'){
+     const restored=name==='visibility-restored-between-checks';
+     const visible=visibilityRevision=>f.emit('desktopHud.visibility',{...first,seq:1,visibilityRevision,armed:true,visible:true});
+     visible(2);
+     f.visibilityStatus={visible:false};
+     await pulse(10000);
+     assert.equal(host.inspect().desktop.visibilityHealth.failures,1);
+     visible(restored?3:1);
+     await pulse(10000);
+     assert.equal(creates(),restored?1:2,'separate visibility incidents must not combine');
+     if(restored){
+      assert.equal(host.inspect().desktop.visibilityHealth.repairs,0);
+      await pulse(10000);
+      assert.equal(creates(),2,'two subsequent failures still repair the window');
+     }
+    }else if(name==='visibility-restored-before-close'||name==='visibility-restored-last-check'){
+     f.visibilityStatus={visible:false};
+     await pulse(10000);
+     const invoke=f.invoke;
+     let delivered=false;
+     f.invoke=(cmd,args,options)=>{
+      if(cmd==='diagnostics.frontendTrace'&&args.message.includes('visibility-repair')){
+       queueMicrotask(async()=>{
+        if(name==='visibility-restored-last-check'){
+         await Promise.resolve();
+         await Promise.resolve();
+         assert(!f.calls.slice(callStart).some(([command])=>command==='desktopHud.close'));
+        }
+        delivered=true;
+        f.visibilityStatus=undefined;
+        f.emit('desktopHud.visibility',{...first,seq:1,visibilityRevision:1,armed:true,visible:true});
+       });
+      }
+      return invoke(cmd,args,options);
+     };
+     try{
+      await pulse(10000);
+      assert(delivered,'expected a repair decision');
+      assert.equal(creates(),1,'late recovery must keep the original owner');
+      assert.equal(host.inspect().desktop.visibilityHealth.repairs,0,'cancelled close spent repair budget');
+      assert.equal(f.demand,1);
+      assert(!f.calls.slice(callStart).some(([cmd])=>cmd==='desktopHud.close'));
+     }finally{f.invoke=invoke;}
+    }else if(name.endsWith('-during-confirm')){
+     const paint=name.includes('paint');
+     const restored=name==='visibility-restored-during-confirm'||name==='visibility-repaint-during-confirm';
+     f.emit('desktopHud.visibility',{...first,seq:1,visibilityRevision:2,armed:true,visible:true});
+     f.visibilityStatus={visible:false};
+     await pulse(10000);
+     const invoke=f.invoke;
+     let release;
+     f.invoke=(cmd,args,options)=>cmd==='power.lifecycle'&&!release?new Promise(resolve=>{release=resolve;}):invoke(cmd,args,options);
+     try{
+      await pulse(10000);
+      assert(release,'repair must wait for power confirmation');
+      if(restored)f.visibilityStatus=undefined;
+      f.emit(paint?'desktopHud.painted':'desktopHud.visibility',{...first,seq:1,visibilityRevision:restored?3:paint?2:1,armed:true,visible:true});
+      await flush(24);
+      release(structuredClone(f.power));await flush(96);
+      assert.equal(f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.close').length,restored?0:1,'only a new visibility receipt may cancel repair');
+      assert.equal(creates(),restored?1:2);
+      assert.equal(host.inspect().desktop.visibilityHealth.repairs,restored?0:1);
+      assert.equal(host.inspect().restoring,false,'repair must finish before the next scenario');
+     }finally{f.invoke=invoke;}
+    }else if(name==='visibility-repair-missed-suspend'){
+     const powerReads=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='power.lifecycle').length;
+     const before=powerReads();
+     f.visibilityStatus={visible:false};await pulse(10000);
+     assert.equal(powerReads(),before,'one mismatch needs no extra read');
+     assert.equal(host.inspect().desktop.visibilityHealth.failures,1);
+     f.power={...f.power,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2};
+     await pulse(10000);
+     assert.equal(f.calls.slice(callStart).filter(([cmd])=>cmd==='desktopHud.close').length,0,'a missed suspend must keep the current HUD from being closed by visibility repair');
+     assert.equal(host.inspect().desktop.visibilityHealth.repairs,0);
+     assert.equal(powerReads(),before+1);
+     assert.equal(creates(),1);
     }else if(name==='visibility-transient'){
      f.visibilityStatus={visible:false};await pulse(10000);f.visibilityStatus=undefined;await pulse(10000);await pulse(10000);
      assert.equal(creates(),1);assert.equal(host.inspect().desktop.visibilityHealth.failures,0);
@@ -341,6 +1096,33 @@ try{
      const disabled=m.normalizeMonitorOutput({...f.settings.rtss.monitorOutput,enabled:false});await m.saveMonitorOutputPreferences(disabled);
      const result=await m.monitorOutputCoordinator.apply(disabled);assert(result.ok);release();await flush(96);
      assert.equal(f.native,null);assert.equal(creates(),1);assert.equal(f.demand,0);
+    }else if(name==='visibility-late-after-wake'){
+     const invoke=f.invoke;
+     const oldNonce=host.inspect().clock.nonce;
+     let release,signal;
+     f.invoke=(cmd,args,options)=>{
+      if(cmd==='desktopHud.status'&&!release){signal=options?.signal;return new Promise(resolve=>{release=resolve});}
+      return invoke(cmd,args,options);
+     };
+     const publish=async patch=>{f.power={...f.power,...patch};f.emit('power.lifecycleChanged',f.power);await flush(96);};
+     try{
+      await pulse(10000);
+      assert(release);
+      assert(host.inspect().desktop.visibilityHealth.checking);
+      await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2});
+      assert.equal(host.inspect().clock.nonce,null);
+      assert(signal?.aborted,'suspend cancels the old status transport');
+      await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:3});
+      assert.notEqual(host.inspect().clock.nonce,oldNonce);
+      const readsBefore=statuses();
+      await pulse(0);
+      assert(statuses()>readsBefore,'new Ready performs the visibility check before the old reply');
+      release({available:false,id:0,recoveryBlocked:true});await flush(96);
+      assert.equal(host.inspect().desktop.recoveryBlocked,false,'terminal status from a retired scope cannot block the HUD');
+      assert.equal(creates(),1);
+      assert.deepEqual(f.native,first);
+      assert.equal(f.demand,1);
+     }finally{f.invoke=invoke;release?.({available:false,id:0});}
     }else if(name==='visibility-late-stop'){
      const nonce=host.inspect().clock.nonce;f.visibilityStatus={visible:false};await pulse(10000);
      let release;f.statusGate=new Promise(resolve=>{release=resolve});f.statusHolds=1;
@@ -384,6 +1166,92 @@ try{
      if(name==='power-scope-stop'){assert.equal(creates(),0);assert.equal(f.native,null);assert.equal(f.demand,0);}
      else{const due=host.inspect().recovery.retryAt;assert.equal(due,currentNow+1000,'original obsolete-attempt settlement keeps its existing first retry delay');await advance(due-currentNow);assert.equal(creates(),1);assert(f.native);assert(powerScopeCurrents.length>=2);assert.equal(await powerScopeCurrents.at(-1)(),true);assert.equal(f.demand,1);}
     }finally{offPeer();release?.();f.powerScopeHold=false;await flush(48);}
+   }else if(name==='power-scope-rtss-retirement'||name==='power-scope-rtss-retirement-second-hold'||name==='power-scope-rtss-retirement-new-publication'||name==='power-scope-rtss-retirement-active-publication'){
+    await start();
+    const selected=m.normalizeMonitorOutput({enabled:true,output:'rtss'});
+    assert((await m.monitorOutputCoordinator.apply(selected)).ok);
+    assert.equal(f.osd,true);
+    let release;
+    f.rtssOffGate=new Promise(resolve=>{release=resolve;});
+    const hides=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='fixture.rtssHideOnly');
+    const publish=async patch=>{f.power={...f.power,...patch};f.emit('power.lifecycleChanged',f.power);await flush(96);};
+    try{
+     const permit=m.captureSharedPowerPublicationPermit();assert(permit);
+     assert((await m.monitorOutputCoordinator.applyScoped(f.settings.rtss.monitorOutput,permit,()=>true)).ok);
+     await flush(96);
+     assert.equal(hides().length,1);
+     const visible=f.native;assert(visible);
+     const created=creates();
+     await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2});
+     assert.equal(hides().length,1,'no RTSS retirement dispatch during shared hold');
+     await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:3});
+     assert.equal(hides().length,1,'the replacement waits for the outstanding RTSS retirement');
+     let expectedScope=[1,2,3], expectedPublication=3;
+     if(name==='power-scope-rtss-retirement-new-publication'){
+      await publish({publicationRevision:4});
+      assert.equal(hides().length,1);
+      expectedPublication=4;
+     }
+     if(name==='power-scope-rtss-retirement-second-hold'){
+      await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,publicationRevision:4,observedNotificationSequence:4});
+      release();await flush(96);
+      assert.equal(hides().length,1,'a queued resume is retired by the second hold');
+      assert.equal(f.osd,true);
+      await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:5,observedNotificationSequence:5});
+      expectedScope=[1,3,5];expectedPublication=5;
+     }else if(name==='power-scope-rtss-retirement-active-publication'){
+      const finishOld=release;
+      f.rtssOffGate=new Promise(resolve=>{release=resolve;});
+      finishOld();await flush(96);
+      assert.equal(hides().length,2,'the first successor is in flight');
+      await publish({publicationRevision:4});
+      assert.equal(hides().length,2,'only one hide may be in flight');
+      release();await flush(96);
+      expectedPublication=4;
+     }else{release();await flush(96);}
+     const expectedScopes=name==='power-scope-rtss-retirement-active-publication'?[[1,1,1],[1,2,3],expectedScope]:[[1,1,1],expectedScope];
+     assert.deepEqual(hides().map(([,wire])=>wire.powerScope),expectedScopes,'the next Ready must finish the RTSS hide');
+     assert.equal(hides().at(-1)[1].powerPublicationRevision,expectedPublication);
+     await publish({publicationRevision:expectedPublication+1});
+     assert.equal(hides().length,expectedScopes.length,'a completed hide is not replayed on later publications');
+     assert.equal(f.osd,false);
+     assert.deepEqual(f.native,visible);
+     assert.equal(creates(),created,'RTSS is retired without reopening the confirmed HUD');
+    }finally{release();f.rtssOffGate=null;}
+   }else if(name==='power-scope-native-notice-late'){
+    const invoke=f.invoke;
+    const original=m.getSharedPowerLifecycle;
+    let denied=0;
+    f.invoke=async(cmd,args,options)=>{
+     if(cmd!=='desktopHud.create')return invoke(cmd,args,options);
+     if(denied){
+      assert.deepEqual(args.powerScope,[1,1,1]);
+      assert.equal(args.powerPublicationRevision,f.power.publicationRevision);
+      scopeObservations.push({stage:'fresh-create-admitted',wireRevision:args.powerPublicationRevision,nativeRevision:f.power.publicationRevision});
+      return invoke(cmd,args,options);
+     }
+     const oldRevision=f.power.publicationRevision;
+     f.power={...f.power,publicationRevision:oldRevision+1};
+     assert.equal(original()?.publicationRevision,oldRevision,'Native updates before the renderer notification');
+     assert.deepEqual(args.powerScope,[1,1,1]);
+     assert.equal(args.powerPublicationRevision,oldRevision);
+     assert.notEqual(args.powerPublicationRevision,f.power.publicationRevision);
+     scopeObservations.push({stage:'native-create-refused',wireRevision:args.powerPublicationRevision,nativeRevision:f.power.publicationRevision});
+     f.calls.push([cmd,args]);
+     ++denied;
+     throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+    };
+    try{
+     await start();
+     assert.equal(denied,1);assert.equal(creates(),1);assert.equal(f.native,null);assert.equal(f.demand,0);
+     const due=host.inspect().recovery.retryAt;
+     assert.equal(due,currentNow+1000);
+     f.emit('power.lifecycleChanged',f.power);await flush(48);
+     assert.equal(original()?.publicationRevision,f.power.publicationRevision);
+     assert.equal(creates(),1);
+     await advance(due-currentNow);
+     assert.equal(creates(),2);assert(f.native);assert.equal(f.demand,1);
+    }finally{f.invoke=invoke;}
    }else if(name==='power-scope-retry-deadline'){
     f.createFailures=1;await start();const oldRetryAt=host.inspect().recovery.retryAt,charged=host.inspect().recovery.restoreAttempts;assert.equal(creates(),1);assert.equal(charged,1);assert.equal(oldRetryAt,currentNow+1000);
     f.power={...f.power,publicationRevision:2,observedNotificationSequence:2};f.emit('power.lifecycleChanged',f.power);await flush(48);
@@ -415,17 +1283,28 @@ try{
      assert(f.native);assert.equal(f.demand,1);
      release();await flush(48);assert.equal(creates(),2,'the retired read cannot reopen the HUD');
     }finally{release();f.invoke=invoke;await flush(48);}
-   }else if(name==='power-scope-held-settings-deadline'){
+   }else if(name==='power-scope-held-settings-deadline'||name==='power-scope-held-settings-clock-back'||name==='power-scope-resume-settings-clock-back'){
     f.settingsReadFailures=1;await start();const due=host.inspect().recovery.retryAt;
     assert.equal(due,currentNow+1000);assert.equal(f.settingsReads,1);
     const publish=(phase,writes,sequence)=>{f.power={...f.power,phase,hardwareWritesAllowed:writes,publicationRevision:sequence,observedNotificationSequence:sequence};f.emit('power.lifecycleChanged',f.power);};
     await advance(100);publish('resuming',false,2);await flush(48);
     assert.equal(timers.size,0,'a closed power gate owns no retry timer');assert.equal(host.inspect().clock.users,0);
+    if(name==='power-scope-resume-settings-clock-back')currentNow-=60000;
     await advance(100);publish('ready',true,3);await flush(48);
     assert.equal(f.settingsReads,1,'same sleep boundary must not spend the next read before its original deadline');
-    assert.equal(host.inspect().recovery.retryAt,due);
-    await advance(due-currentNow-1);assert.equal(f.settingsReads,1);
-    await advance(1);assert.equal(f.settingsReads,2);assert.equal(creates(),1);assert(f.native);assert.equal(timers.size,0);
+    if(name==='power-scope-resume-settings-clock-back'){
+     await advance(1000);
+    }else{
+     assert.equal(host.inspect().recovery.retryAt,due);
+     await advance(due-currentNow-1);assert.equal(f.settingsReads,1);
+     if(name==='power-scope-held-settings-clock-back'){
+      // Browser timers elapse independently of an OS wall-clock correction.
+      const [id,alarm]=[...timers].find(([,timer])=>timer.at===due);
+      currentNow+=1-60000;timers.delete(id);alarm.fn();await flush(48);
+     }else await advance(1);
+    }
+    assert.equal(f.settingsReads,2,'a wall-clock correction must not strand the retry');
+    assert.equal(creates(),1);assert(f.native);assert.equal(timers.size,0);
    }else if(name==='power-scope-exhausted'){
     f.createFailures=99;await start();await advance(1000);await advance(3000);assert.equal(creates(),3);assert.equal(host.inspect().recovery.restoreAttempts,3);
     for(const value of [{phase:'ready',hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:2},{phase:'resuming',hardwareWritesAllowed:false,publicationRevision:3,observedNotificationSequence:3},{phase:'ready',hardwareWritesAllowed:true,publicationRevision:4,observedNotificationSequence:4}]){f.power={...f.power,...value};f.emit('power.lifecycleChanged',f.power);await flush(48);}
@@ -474,7 +1353,21 @@ try{
      if(name==='boot-receipt-inflight-replaced'){
       f.powerScopeGate=new Promise(resolve=>{release=resolve;});f.powerScopeHold=true;f.powerScopeEntered=false;
      }
+     f.bootReadPermits=[];
+     if(name==='boot-receipt-read-retired'){
+      f.bootReadHook=()=>new Promise(resolve=>{release=resolve;});
+     }
+     const originalPower=f.power;
      f.nativeAvailable=true;await advance(1000);
+     assert(f.bootReadPermits.length>0);
+     assert(f.bootReadPermits.every(permit=>permit?.powerPublicationRevision===originalPower.publicationRevision));
+     assert.deepEqual(f.bootReadPermits[0].powerScope,[originalPower.generation,originalPower.suspendSerial,originalPower.observedNotificationSequence]);
+     if(name==='boot-receipt-read-retired'){
+      assert.equal(typeof release,'function');
+      f.power={...originalPower,phase:'suspending',hardwareWritesAllowed:false,publicationRevision:originalPower.publicationRevision+1};
+      f.emit('power.lifecycleChanged',f.power);
+      f.bootReadHook=undefined;release();await flush(48);
+     }
      if(name==='boot-receipt-inflight-replaced'){
       assert(f.powerScopeEntered,'the matching recovery must reach held carrier IO before replacement');
       f.settings.extensions.bootModesClaimWriteId='replacement-during-io';release();await flush(48);
@@ -484,7 +1377,7 @@ try{
      }else{
       assert.equal(creates(),0,'a retired boot monitor request reached the native carrier');assert.equal(f.native,null);
      }
-    }finally{release?.();f.powerScopeHold=false;await flush(48);f.settings=optional;}
+    }finally{release?.();f.bootReadHook=undefined;f.bootReadPermits=undefined;f.powerScopeHold=false;await flush(48);f.settings=optional;}
    }else if(name==='exhaustion'){
     f.createFailures=99;await start();await advance(1000);await advance(3000);
     assert.equal(creates(),3);assert.equal(f.native,null);assert.equal(f.demand,0);assert.equal(timers.size,0);assert.equal(host.inspect().clock.users,1,'only the sensor-free supervision lease remains');assert.equal(host.inspect().recovery.visibilityLease,true);
@@ -548,7 +1441,13 @@ try{
     const invoke=f.invoke;let release;const checked=[];
     const gate=new Promise(resolve=>{release=resolve});
     f.invoke=async(command,args,options)=>{
-     if(command==='power.lifecycle'){const receipt=await invoke(command,args,options);checked.push([receipt.generation,receipt.phase]);await gate;return receipt;}
+     if(command==='power.lifecycle'){
+      const settingsReads=f.settingsReads, created=creates();
+      const receipt=await invoke(command,args,options);
+      checked.push({generation:receipt.generation,phase:receipt.phase,settingsReads,created});
+      await gate;
+      return receipt;
+     }
      return invoke(command,args,options);
     };
     try{
@@ -565,8 +1464,11 @@ try{
      const continues=name==='settings-wake-confirm'||name==='settings-wake-stays-failed';
      assert.equal(f.settingsReads,continues?5:4,'only the current settings intent may use the final read');
      assert.equal(creates(),name==='settings-wake-confirm'?1:0);
-     assert.deepEqual(checked,name==='settings-wake-new-hold'?[[2,'ready'],[3,'suspended']]:[[2,'ready']],
-      'one wake confirmation may not start a retry loop or suppress observation of a new hold');
+     const expectedChecks=[{generation:2,phase:'ready',settingsReads:4,created:0}];
+     // A recovered carrier separately confirms its terminal receipt after creation.
+     if(name==='settings-wake-confirm')expectedChecks.push({generation:2,phase:'ready',settingsReads:5,created:1});
+     if(name==='settings-wake-new-hold')expectedChecks.push({generation:3,phase:'suspended',settingsReads:4,created:0});
+     assert.deepEqual(checked,expectedChecks,'settings recovery and carrier confirmation must stay bounded and observe a new hold');
      if(name!=='settings-wake-new-hold')assert.equal(timers.size,0);
     }finally{release();f.invoke=invoke;await flush(48);}
    }else if(name.startsWith('settings-confirmed-')){
@@ -640,6 +1542,25 @@ try{
     f.createFailures=1;await start();const nonce=host.inspect().clock.nonce;assert(nonce);
     currentNow+=1000;f.emit('monitor.hudPulse',{nonce,snapshot:null});await flush(48);
     assert.equal(creates(),2);assert(f.native);assert.equal(timers.size,0); // Browser timeouts never fired.
+   }else if(name===steamPublicationName){
+    f.steamPresence=true;await start();assert(f.native);
+    f.extension.connected(peer);
+    request({capable:true,game,shown:false,hiddenConfirmed:true,session:null,operation:0,reason:''});await flush(24);
+    const preferred=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccCarrier:'steam-preferred'});
+    const wire={powerScope:[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence],powerPublicationRevision:f.power.publicationRevision};
+    const power={wire,current:()=>f.power.publicationRevision===wire.powerPublicationRevision};
+    const from=f.calls.length;
+    assert((await m.monitorOutputCoordinator.applyScoped(preferred,power,()=>true)).ok);
+    const hud=()=>f.calls.slice(from).filter(([cmd,a])=>cmd==='deckySidebar.mirrorReply'&&a.message.type==='hud'&&a.message.show).map(([,a])=>a);
+    assert(hud().length);
+    assert.deepEqual(hud()[0].powerScope,wire.powerScope);
+    assert.equal(hud()[0].powerPublicationRevision,wire.powerPublicationRevision);
+    assert.equal(hud()[0].bootContext,undefined);
+    assert.equal(host.inspect().carrier,'steam');
+    const sent=hud().length,nonce=host.inspect().clock.nonce;assert(nonce);
+    currentNow+=1001;f.emit('monitor.hudPulse',{nonce,snapshot:null});await flush(24);
+    assert(hud().length>sent);
+    assert(hud().slice(sent).every(a=>!Object.hasOwn(a,'powerPublicationRevision')));
    }else if(steamFallbackNames.includes(name)){
     const invoke=f.invoke,preferred=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccCarrier:'steam-preferred'});
     const shownRequests=()=>f.calls.slice(callStart).filter(([cmd,args])=>cmd==='deckySidebar.mirrorReply'&&args.message?.type==='hud'&&args.message.show);
@@ -954,3 +1875,4 @@ try{
  }
  if(startupOnly||withStartup&&!process.exitCode)await runStartup();
 }finally{host?.stop();await flush();delete globalThis.__hudHostTest;delete globalThis.window}
+});

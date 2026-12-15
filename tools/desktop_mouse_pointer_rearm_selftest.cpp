@@ -75,9 +75,10 @@ static int desktopMouseDispatchUnbound(const Event& e,const Frame&){return deskt
 #include "desktop_mouse_pointer_rearm_consumer.inc"
 
 static void check(bool ok,const char* label){++checks;if(!ok){++failures;std::cerr<<label<<'\n';}}
-static void arm(bool exclusive=true,Profile profile=defaults()){
+static void arm(bool exclusive=true,Profile profile=defaults(),bool newBoundary=true){
     desktopMouseDisarm();events.clear();revoked=false;
-    desktopMouseBoundary();g_desktopMouseContext={};g_desktopMouseContext.exclusiveDesktop=exclusive;
+    if(newBoundary)desktopMouseBoundary();
+    g_desktopMouseContext={};g_desktopMouseContext.exclusiveDesktop=exclusive;
     g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary;
     g_desktopMouseActiveProfile=profile;
     g_desktopMouseStickInterest=stickInterest(profile);g_desktopMouseRepeatInterest=repeatInterest(profile);
@@ -241,6 +242,19 @@ int main(){
     check(g_desktopMouseFeedSession==afterFirstExpiry&&events.empty(),"repeated expiry cannot turn neutral refresh into a loop");
     sample(0,32767);sample(0,32767);
     check(events.empty(),"without a usable neutral sample a held stick still cannot arm");
+
+    // A new arm can start within the same desktop boundary.
+    const auto sameBoundary=g_desktopMouseBoundary.load();
+    arm(true,defaults(),false);
+    const auto newSession=g_desktopMouseFeedSession.load();
+    sample(0,0,0,0,1,false);fixtureTick+=101;desktopMousePump();
+    check(g_desktopMouseBoundary==sameBoundary&&g_desktopMouseFeedSession==(newSession^1),
+        "a new feed on the same desktop has its own neutral retry");
+    const auto newFeedWakes=wakes;
+    sample();
+    check(wakes==newFeedWakes+1&&events.empty(),"the next existing read supplies fresh neutral to the new feed");
+    sample(XINPUT_GAMEPAD_A);
+    check(one(Event::Down,LeftClick),"the first press on the new feed works after its fresh neutral");
 
     arm(false);sample(0,0,0,0,1,false);fixtureTick+=101;
     const auto ordinarySession=g_desktopMouseFeedSession.load();

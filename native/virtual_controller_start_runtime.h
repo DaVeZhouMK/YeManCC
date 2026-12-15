@@ -1,5 +1,6 @@
 #pragma once
 #include "virtual_controller_runtime_contract.h"
+#include "managed_host_launch_environment.h"
 
 // VC-LIFECYCLE-20261020-R3 — production definition module.
 // Actual target Start and its existing test terminals. The R3 player period is authoritative; all cleanup, admission, deadline and source receipts retain their original order.
@@ -263,12 +264,14 @@ static BOOL ymStartCreateProcessW(std::vector<wchar_t>& buf, const std::wstring&
         return (pi.hThread && pi.hProcess) ? TRUE : FALSE;
     }
 #endif
+    auto environment = ymccManagedHostLaunchEnvironment();
     if(!t_inputHostRequestPower || !t_inputHostRequestPower->current()){
         SetLastError(ERROR_OPERATION_ABORTED);
         return FALSE;
     }
-    return ymcc::processEfficiency::createProcess(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                          nullptr, hostDir.c_str(), &si, &pi);
+    const DWORD flags = CREATE_NO_WINDOW | (environment.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
+    return ymcc::processEfficiency::createProcess(nullptr, buf.data(), nullptr, nullptr, FALSE, flags,
+                          environment.empty() ? nullptr : environment.data(), hostDir.c_str(), &si, &pi);
 }
 
 // A start can fail after taking physical mode/visibility ownership or creating
@@ -461,7 +464,27 @@ static int ymStartReadmitGpdPostHideSource(uint64_t ticket) {
         if(!state.postHideTerminalTick)return 1;
         if(state.postHideReadmitted)return 0;
         if(state.postHideReadmitAttempted)return 2;
-        if(!msiPostHideRootStartedLocked())return 1;
+        // A completed scan with no eligible slot cannot admit this source.
+        // Only skip work: never carry a positive result across the root probe.
+#ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
+        if(!g_msiNativeForegroundTestIo.postHideReadmit)
+#endif
+        {
+            std::unique_lock sampling(g_gamepadReadMx,std::try_to_lock);
+            auto& wait=state.postHideWait;
+            if(!sampling.owns_lock()){++wait.busy;return 1;}
+            if(g_xinputPreTargetBoundaryScanned.load(std::memory_order_relaxed) &&
+                g_xinputBoundaryScanEpoch.load(std::memory_order_acquire)==g_xinputTopologyEpoch.load(std::memory_order_acquire)){
+                const DWORD physical=xinputNonVirtualConnectedMask();
+                if(!physical){
+                    if(g_xinputConnectedMask)++wait.virtualOnly;else ++wait.empty;
+                    return 1;
+                }
+                if(physical&g_xinputSlotUnknownMask){++wait.unknown;return 1;}
+                ++wait.candidate;
+            }else ++wait.scanPending;
+        }
+        if(!msiPostHideRootStartedLocked()){++state.postHideWait.rootWait;return 1;}
         root=state.root;positions=state.locations;power=state.power;
     }
     int admitted=1;
@@ -495,16 +518,19 @@ static int ymStartReadmitGpdPostHideSource(uint64_t ticket) {
             complete=!g_msiNativeForegroundTestIo.inventoryComplete || g_msiNativeForegroundTestIo.inventoryComplete();}else
 #endif
         (void)hidHideResolvePhysicalIdentities(sources,&complete);
-        if(!complete || sources.size()!=1 || !sources.front().resolved ||
-            ascii_lower(sources.front().baseContainerDeviceInstanceId)!=ascii_lower(root) ||
-            !nativeForegroundGameInputAdmitted(true,hidHideIsVirtualIdentity(sources.front().deviceInstanceId,root),
-                sources.front().vendorId,sources.front().productId,sources.front().usagePage,sources.front().usage) ||
-            !ymcc::msi::samePhysicalLocation(positions,msiForegroundIsolationLocations(root)))return 2;
+        // Enumeration can straddle a reconnect. A stale negative snapshot
+        // cannot abort the current Start any more than a stale match can bind it.
+        const bool matches=complete && sources.size()==1 && sources.front().resolved &&
+            ascii_lower(sources.front().baseContainerDeviceInstanceId)==ascii_lower(root) &&
+            nativeForegroundGameInputAdmitted(true,hidHideIsVirtualIdentity(sources.front().deviceInstanceId,root),
+                sources.front().vendorId,sources.front().productId,sources.front().usagePage,sources.front().usage) &&
+            ymcc::msi::samePhysicalLocation(positions,msiForegroundIsolationLocations(root));
         std::unique_lock sampling(g_gamepadReadMx,std::try_to_lock);if(!sampling.owns_lock())return 1;
         if(currentPowerGeneration()!=power || topology!=g_xinputTopologyEpoch.load(std::memory_order_acquire) ||
             identity!=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire) || physical!=xinputNonVirtualConnectedMask() ||
             (physical&g_xinputSlotUnknownMask) || !g_xinputPreTargetBoundaryScanned ||
             g_xinputBoundaryScanEpoch.load(std::memory_order_acquire)!=topology)return 1;
+        if(!matches)return 2;
         {
             std::unique_lock leaseLock(g_msiNativeForegroundMx,std::try_to_lock);if(!leaseLock.owns_lock())return 1;
             auto& state=g_msiNativeForegroundLease;
@@ -712,7 +738,8 @@ static bool inputHostStart() {
         return false;
     }
     if (g_externalPriorityVirtualSuspended.load(std::memory_order_acquire)) return false;
-    if (g_gamepadDriverSetup.active() || !ymcc::moduleMaintenance::available() || !inputModulePayloadCurrent()) {
+    if (g_gamepadDriverSetup.active() || !ymcc::moduleMaintenance::available() ||
+        !inputModulePayloadCurrent([&] { return !startPower->current(); })) {
         g_inputModuleReplayPending.store(true,std::memory_order_release);
         appendNativeLifecycleLog("input-host-start-blocked", {{"reason","input-module-update-pending"},{"newHostCreated",false}});
         return false;

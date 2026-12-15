@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, writeFile, readFile, unlink, rmdir, stat } from 'node:fs/promises';
-import os from 'node:os';
+import { writeFile, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { createFixtureCaseScratch } from '../../boot_modes_fixture/harness.mjs';
 import { getSleepAdapters, replaySleepLog, SLEEP_SCENARIOS } from './sleep.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -13,13 +13,15 @@ const fact = (event, details = {}, time = '2026-10-18 12:00:00.000') => ({ time,
 const pbt = (code, generation = 1, time = '2026-10-18 12:00:00.000') => fact('power-broadcast', { code, generation }, time);
 const encode = rows => rows.map(row => JSON.stringify(row)).join('\n') + '\n';
 
-async function replay(t, rows, options = {}) {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'ymcc-sleep-replay-'));
-  const file = path.join(dir, 'native.jsonl');
-  // Remove only this test's exact files. No recursive or name-based cleanup.
-  t.after(async () => { await unlink(file); await rmdir(dir); });
+async function replayInput(t, rows) {
+  const scratch = createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace');
+  t.after(() => scratch.remove());
+  const file = path.join(scratch.root, 'native.jsonl');
   await writeFile(file, typeof rows === 'string' ? rows : encode(rows));
-  return replaySleepLog(file, options);
+  return file;
+}
+async function replay(t, rows, options = {}) {
+  return replaySleepLog(await replayInput(t, rows), options);
 }
 const scenario = (result, id) => result.matrix.find(item => item.id === id);
 
@@ -317,11 +319,28 @@ test('read, byte, line and per-line bounds produce fixed failure codes', async t
   const width = await replay(t, [pbt(4)], { maxLineBytes: 8 });
   assert.equal(width.reason, 'INPUT_LINE_BYTE_LIMIT_EXCEEDED');
   for (const result of [byte, line, width]) assert.equal(result.status, 'FAIL');
-  const missing = await replaySleepLog(path.join(os.tmpdir(), 'private-never-export-this', 'missing.log'));
+  const file = await replayInput(t, []);
+  const missing = await replaySleepLog(path.join(path.dirname(file), 'private-never-export-this', 'missing.log'));
   assert.equal(missing.status, 'FAIL');
   assert(!JSON.stringify(missing).includes('private-never-export-this'));
   const directory = await replaySleepLog(repoRoot);
   assert.equal(directory.reason, 'INPUT_NOT_REGULAR_FILE');
+});
+
+test('stdout-only sleep replay returns the observer report and does not allocate evidence', async t => {
+  const {main} = await import('./cli.mjs');
+  const log = await replayInput(t, [pbt(4), pbt(18, 2, '2026-10-18 12:00:00.100')]);
+  const dir = path.dirname(log);
+  const reports = [];
+  t.mock.method(console, 'log', line => reports.push(JSON.parse(line)));
+  const args = ['--mode','replay','--stdout-only'];
+  assert.equal(await main([...args,'--log-path',log]), 10);
+  assert.deepEqual(reports.shift(), await replaySleepLog(log));
+  assert.equal(await main([...args,'--log-path',path.join(dir,'missing.log')]), 2);
+  assert.equal(reports.shift().reason, 'INPUT_UNREADABLE_OR_INVALID_UTF8');
+  await assert.rejects(main([...args,'--log-path',log,'--out-dir',path.join(dir,'output')]),
+    {message:'STDOUT_ONLY_REQUIRES_READ_ONLY_MODE_WITHOUT_OUT_DIR'});
+  assert.deepEqual(reports, []);
 });
 
 test('BOM/CRLF supported; unrecognized producers and unsafe option values are never inferred', async t => {

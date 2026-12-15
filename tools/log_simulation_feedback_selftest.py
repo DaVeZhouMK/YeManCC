@@ -15,11 +15,16 @@ class FeedbackTests(unittest.TestCase):
   self.root=Path(temp)
  def test_stdout_report_matches_explicit_new_file_and_creates_nothing(self):
   archive=self.pack({'YeManCC-export-manifest.txt':self.manifest()});before=set(self.root.iterdir())
-  with redirect_stdout(io.StringIO()) as stdout:main(['--zip',str(archive),'--stdout-only'])
-  self.assertEqual(set(self.root.iterdir()),before)
-  result=json.loads(stdout.getvalue());output=self.root/'feedback.json'
+  reports=[]
+  for flags in ([],['--stdout-only']):
+   with redirect_stdout(io.StringIO()) as stdout:main(['--zip',str(archive),*flags])
+   self.assertEqual(set(self.root.iterdir()),before)
+   reports.append(json.loads(stdout.getvalue()))
+  result=reports[0];self.assertEqual(result,reports[1]);output=self.root/'feedback.json'
   with redirect_stdout(io.StringIO()) as stdout:main(['--zip',str(archive),'--output',str(output)])
-  self.assertEqual(json.loads(output.read_text(encoding='utf-8')),result)
+  retained=output.read_bytes();self.assertEqual(json.loads(retained),result)
+  self.assertLess(len(retained),len(json.dumps(result,ensure_ascii=False,indent=2).encode('utf-8')))
+  self.assertEqual(len(retained.splitlines()),1)
   self.assertEqual(json.loads(stdout.getvalue())['status'],result['status'])
  def test_refuse_existing_or_outside_path_before_reading_archive(self):
   sentinel=self.root/'old.json';sentinel.write_bytes(b'original')
@@ -32,15 +37,49 @@ class FeedbackTests(unittest.TestCase):
   self.assertFalse((self.root/'missing').exists())
  def test_concurrent_create_does_not_overwrite_report(self):
   archive=self.pack({'YeManCC-export-manifest.txt':self.manifest()});output=self.root/'feedback.json'
-  real_open=Path.open
-  def competing_open(path,mode='r',*args,**kwargs):
-   if path==output and mode=='x':
-    with real_open(path,'xb') as stream:stream.write(b'other writer')
-   return real_open(path,mode,*args,**kwargs)
-  with patch.object(Path,'open',competing_open), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+  operation='rename' if os.name=='nt' else 'link'
+  real_publish=getattr(os,operation)
+  def competing_publish(stage,path):
+   self.assertEqual(path,output)
+   with path.open('xb') as stream:stream.write(b'other writer')
+   return real_publish(stage,path)
+  with patch.object(os,operation,competing_publish), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
    main(['--zip',str(archive),'--output',str(output)])
   self.assertEqual(stopped.exception.code,1)
   self.assertEqual(output.read_bytes(),b'other writer')
+  self.assertEqual(set(self.root.iterdir()),{archive,output})
+ def test_failed_report_sync_leaves_no_partial_file(self):
+  archive=self.pack({'YeManCC-export-manifest.txt':self.manifest()});output=self.root/'feedback.json'
+  def fail_sync(fd):
+   self.assertGreater(os.fstat(fd).st_size,0)
+   raise OSError('injected report sync failure')
+  with patch.object(os,'fsync',fail_sync), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+   main(['--zip',str(archive),'--output',str(output)])
+  self.assertEqual(stopped.exception.code,1)
+  self.assertEqual(set(self.root.iterdir()),{archive})
+ def test_all_zero_archive_requests_reexport_without_leaving_a_report(self):
+  archive=self.root/'sample.zip';output=self.root/'feedback.json'
+  data=bytearray(389120);archive.write_bytes(data)
+  with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as stopped:
+   main(['--zip',str(archive),'--output',str(output)])
+  self.assertEqual(stopped.exception.code,2)
+  self.assertIn('ARCHIVE_ALL_ZERO: re-export and resend',stderr.getvalue())
+  self.assertEqual(set(self.root.iterdir()),{archive})
+  data[68]=1;archive.write_bytes(data)
+  with self.assertRaises(zipfile.BadZipFile):audit_archive(archive)
+ def test_archive_zeroed_during_inspection_does_not_request_reexport(self):
+  archive=self.root/'sample.zip';archive.write_bytes(b'x'+bytes(389119));before=archive.stat()
+  output=self.root/'feedback.json'
+  def zero_during_inspection(*args):
+   with archive.open('r+b') as stream:stream.write(b'\0')
+   os.utime(archive,ns=(before.st_atime_ns,before.st_mtime_ns))
+   raise zipfile.BadZipFile('injected invalid ZIP')
+  with patch('log_simulation_feedback.inspect_archive',side_effect=zero_during_inspection), redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as stopped:
+   main(['--zip',str(archive),'--output',str(output)])
+  self.assertEqual(stopped.exception.code,2)
+  self.assertIn('ARCHIVE_CHANGED_DURING_INSPECTION',stderr.getvalue())
+  self.assertNotIn('ARCHIVE_ALL_ZERO',stderr.getvalue())
+  self.assertEqual(set(self.root.iterdir()),{archive})
  def pack(self,members):
   p=self.root/'sample.zip'
   with zipfile.ZipFile(p,'w',compression=zipfile.ZIP_STORED) as z:
@@ -51,6 +90,35 @@ class FeedbackTests(unittest.TestCase):
  def test_all_five_nodes_remain_evidence_not_acceptance(self):
   p=self.pack({'YeManCC-export-manifest.txt':self.manifest(),'native-lifecycle.log':self.lines({'event':'machine-identity','manufacturer':'GPD','product':'G1618-05','deviceClass':'HandheldCompanion.Devices.GPDWin5','time':'2026-10-19T11:00:00'},{'event':'wake-input-chain-first-frame','powerGeneration':2,'time':'2026-10-19T11:01:00'},{'event':'gamepad-setLed','physicalEffectVerified':False,'time':'2026-10-19T11:01:01'})})
   r=audit_archive(p);self.assertEqual(len(r['nodes']),5);self.assertFalse(r['physicalAcceptance']);self.assertEqual(r['commandsExecuted'],0);self.assertEqual(r['timeZoneOffset'],'+08:00');self.assertTrue(r['archiveStable']);self.assertNotIn('CONFIRMED_PRODUCT_DEFECT',[n['classification'] for n in r['nodes']])
+ def test_unavailable_host_startup_is_not_a_control_attempt(self):
+  details=dict(hostMode='real-hc-unavailable',hardwareCapable=False,hardwareWritesEnabled=False,hardwareWritesObserved=False)
+  handshake=dict(schemaVersion=2,eventName='startup.handshake',details=details)
+  http={'event':'api.response','details':{'path':'/api/handshake','status':200}}
+  report=audit_archive(self.pack({'YeManCC-export-manifest.txt':self.manifest(),
+     'yeman-fan-host-runtime.log':self.lines(handshake,dict(handshake,details=dict(details,hardwareWritesObserved=0)),
+                                           dict(handshake,schemaVersion=True)),
+     'fan-api.log':self.lines(handshake,http)}))
+  control=report['nodes'][1]
+  self.assertEqual(control['fanStartupEvidenceV1']['reportedUnavailableRows'],1)
+  self.assertEqual(control['fanStartupEvidenceV1']['explicitUnsupportedRows'],0)
+  self.assertEqual(control['fanStartupEvidenceV1']['reportedSessionAclRefusalRows'],0)
+  self.assertEqual(control['classification'],'NOT_OBSERVED')
+  self.assertEqual(control['recordCount'],0)
+  self.assertFalse(report['physicalAcceptance'])
+ def test_acl_refusal_counts_only_exact_reason_on_explicit_host_refusal(self):
+  reason='InvalidOperationException: Fan Host 会话令牌 ACL 不允许私有能力使用'
+  details=dict(hostMode='real-hc-unavailable',hardwareCapable=False,hardwareWritesEnabled=False,hardwareWritesObserved=False,ok=True,supported=False,reason=reason)
+  def row(**changes):return dict(schemaVersion=2,eventName='startup.handshake',details=dict(details,**changes))
+  report=audit_archive(self.pack({'YeManCC-export-manifest.txt':self.manifest(),
+    'yeman-fan-host-runtime.log':self.lines(row(),row(reason='System.'+reason),row(reason=reason+' PRIVATE_SENTINEL'),
+      row(reason={}),row(supported=0),row(ok=1),row(supported=True)),
+    'fan-api.log':self.lines(row())}))
+  control=report['nodes'][1];summary=control['fanStartupEvidenceV1']
+  self.assertEqual((summary['reportedUnavailableRows'],summary['explicitUnsupportedRows'],summary['reportedSessionAclRefusalRows']),(7,4,2))
+  self.assertEqual(control['recordCount'],0)
+  self.assertFalse(report['physicalAcceptance'])
+  self.assertNotIn('PRIVATE_SENTINEL',json.dumps(report))
+  self.assertNotIn(reason,json.dumps(report,ensure_ascii=False))
  def test_nonscalar_route_isolated_from_later_fan_evidence(self):
   for route in ([],{},42):
    with self.subTest(route=route):

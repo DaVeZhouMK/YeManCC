@@ -1,5 +1,7 @@
 import { invoke, isNativeRuntime } from './ipc';
-import { getSharedPowerLifecycle, sharedPowerWriteScope } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit } from './powerLifecycleState';
+
+export type SteamDeckMousePermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
 
 export interface SteamDeckMouseState {
   ok: boolean;
@@ -16,17 +18,19 @@ export interface SteamDeckMouseState {
   error?: string;
 }
 export const STEAM_DECK_MOUSE_DEFAULT = 100;
-export function steamDeckMouseGet(signal?: AbortSignal): Promise<SteamDeckMouseState> {
-  return invoke<SteamDeckMouseState>('steam.settings.get',{scope:'mouse'},{timeoutMs:30000,signal});
+export function steamDeckMouseGet(signal?: AbortSignal, permit?: SteamDeckMousePermit | null): Promise<SteamDeckMouseState> {
+  if (isNativeRuntime === true && !permit?.current()) {
+    return Promise.reject(new Error(steamDeckMouseMessage('steam-mouse-power-expired')));
+  }
+  return invoke<SteamDeckMouseState>('steam.settings.get', {scope:'mouse', ...permit?.wire}, {timeoutMs:30000, signal});
 }
-export function steamDeckMouseSet(percent: number, signal?: AbortSignal): Promise<SteamDeckMouseState> {
+export function steamDeckMouseSet(percent: number, signal?: AbortSignal, permit?: SteamDeckMousePermit | null): Promise<SteamDeckMouseState> {
   if (!Number.isInteger(percent) || percent < 1 || percent > 300) {
     return Promise.reject(new Error('灵敏度必须为 1%–300% 的整数'));
   }
-  const power=getSharedPowerLifecycle();
-  const scope=power?.scopeReadbackPending?null:sharedPowerWriteScope(power);
-  if(isNativeRuntime===true&&!scope)return Promise.reject(new Error(steamDeckMouseMessage('steam-mouse-power-expired')));
-  return invoke<SteamDeckMouseState>('steam.settings.set',{mousePercent:percent,...(scope?{powerScope:scope}:{})},{timeoutMs:30000,signal});
+  const original=permit===undefined&&isNativeRuntime===true?captureSharedPowerPublicationPermit():permit;
+  if(isNativeRuntime===true&&!original?.current())return Promise.reject(new Error(steamDeckMouseMessage('steam-mouse-power-expired')));
+  return invoke<SteamDeckMouseState>('steam.settings.set',{mousePercent:percent,...original?.wire},{timeoutMs:30000,signal});
 }
 export function steamDeckMouseMessage(reason?: string): string {
   switch (reason) {

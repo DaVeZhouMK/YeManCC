@@ -3,6 +3,10 @@ import { retireBootControllerSnapshots } from './bootModeSharedShortcuts';
 import { screenTouchpadDefaults, normalizeScreenTouchpadSummon } from './screenTouchpadDefaults';
 import { readInputApplicationProof, readInputApplicationRequest, sameInputApplication, type InputApplicationProof } from './inputApplicationReceipt';
 import { equalSettingsDocuments } from './settingsBaseline';
+import { readMonitorHudVisibility } from './monitorHudModel';
+import { CONTROL_POWER_SCHEMES, normalizeContinuousBank } from './performanceControls';
+import { frameRateSetting, type FrameRateSide } from './frameRateModel';
+import { bootPowerSchemeIntent, legacyBootTierControls, selectedLegacyBootTier } from './bootModePerformance';
 const XBOX_DEFAULTS_VERSION = 1;
 const AUDIO_DEFAULTS_VERSION = 1;
 const CONTROLLER_DEFAULTS_VERSION = 2;
@@ -231,8 +235,13 @@ export function normalizeBootConfig(value: unknown): BootConfig { return object(
 function normalizeTouchModule(value: BootConfig, seedMissing=false): BootConfig {
     const profiles = object(value.profiles) ? { ...value.profiles } : {};
     for(const persona of ['disabled','steamdeck','dualsense-edge','elite'] as const) {
-        if(object(profiles[persona])) profiles[persona]=normalizeScreenTouchpadSummon(profiles[persona] as BootConfig);
-        else if(seedMissing) {
+        const profile = profiles[persona];
+        if (object(profile)) {
+            // Migrating a partial profile must not turn a scale/opacity edit
+            // into a request to enable and reposition the summon control.
+            if (seedMissing || profile.summonPosition !== undefined || profile.summonEnabled !== undefined)
+                profiles[persona] = normalizeScreenTouchpadSummon(profile as BootConfig);
+        } else if(seedMissing) {
             const defaults=screenTouchpadDefaults(persona);
             profiles[persona]={summonPosition:defaults.summonPosition,summonEnabled:defaults.summonEnabled,
                 summonPlacementVersion:1,autoHideSeconds:defaults.autoHideSeconds};
@@ -260,9 +269,9 @@ const choice = (...values: (string | number)[]) => (v: unknown) => v === null ||
 const strings = (v: unknown) => Array.isArray(v) && v.every(item => typeof item === 'string');
 const nullableRecord = (v: unknown) => v === null || object(v);
 const core = choice('bigFirst', 'bigOnly', 'littleFirst', 'littleOnly');
-const bank: BootShape = { mode: choice('auto', 'manual'), tdp: numeric, tdpCeiling: numeric,
+const bank = { mode: choice('auto', 'manual'), tdp: numeric, tdpCeiling: numeric,
     auto: { bias: numeric, saving: choice('none', 'small', 'medium', 'large', 'aggressive'), coreSplit: numeric, coreLow: core, coreHigh: core },
-    manual: { frequencyMHz: numeric, unlimited: flag, aggressiveness: numeric, turbo: flag, coreMode: core } };
+    manual: { frequencyMHz: numeric, unlimited: flag, aggressiveness: numeric, turbo: flag, coreMode: core } } satisfies BootShape;
 const controls: BootShape = { ac: bank, dc: bank };
 const motion: BootShape = { enabled: flag, virtualPadLink: flag, preset: choice('fps', 'racing', 'custom', 'steam'),
     motionMode: choice('on', 'off', 'toggle', 'suppress'), motionTrigger: string, outputStick: choice('left', 'right'), outputAxis: choice('xy', 'x', 'y'),
@@ -371,23 +380,25 @@ export function createBootModeDocument(baseline: BootModeSnapshot): BootModeDocu
     global.input = { ...global.input, persona: 'disabled',
         outputTarget: { ...normalizeBootConfig(global.input.outputTarget), persona: 'disabled', buttonMappingEnabled: false },
         ...(global.input.mouse === 'steamdeck' ? { mouse: 'off' } : {}) };
+    // The global profile lives in gamepad. A running scene's temporary preset
+    // is not the default for a newly independent scene.
+    delete global.input.desktopMousePreset;
     global.audioOptimization = { ...global.audioOptimization, enabled: false };
     const xbox: BootModeScene = { name: '推荐预设', overrides: {} }, steam = steamRecommendedScene(), combined = steamRecommendedScene();
-    xbox.overrides.audioOptimization = { enabled: false };
-    combined.overrides.audioOptimization = { enabled: true };
-    steam.overrides.audioOptimization = { enabled: true };
     return { schema: 1, xboxDefaultsVersion: XBOX_DEFAULTS_VERSION, controllerDefaultsVersion: CONTROLLER_DEFAULTS_VERSION, audioDefaultsVersion: AUDIO_DEFAULTS_VERSION, revision: 0, current: 'global', boot: 'global', bootEnabled: false, global, activeSnapshot, scenes: { xbox, steam, 'xbox-steam': combined }, presets: {} };
 }
 export function isRetiredBootModeModule(value: unknown): boolean {
     return value === 'fan' || value === 'sleep';
 }
 
+export class BootSettingsVersionError extends Error {}
+
 export function readBootModeDocumentHeader(raw: unknown): Record<string, unknown> | undefined {
     if (raw == null) return undefined;
     if (!object(raw)) throw Error('开机模式配置格式无效，原配置已保留');
     if (raw.schema === 1) return raw;
     if (Object.keys(raw).length !== 0)
-        throw new Error('开机模式配置版本不受支持，原配置已保留，请使用兼容版本。');
+        throw new BootSettingsVersionError('开机模式配置版本不受支持，原配置已保留，请使用兼容版本。');
     return undefined;
 }
 
@@ -472,16 +483,11 @@ export function normalizeBootModeDocument(saved: unknown, baseline: BootModeSnap
             }
         }
     }
-    // Adopt new defaults once for legacy inherited modules. Explicit audio
-    // choices and a later follow-global choice remain authoritative.
-    if (legacyAudioDefaults) {
-        if (!unresolved.includes('audioOptimization') && typeof out.global.audioOptimization.enabled !== 'boolean')
-            out.global.audioOptimization.enabled = false;
-        for (const id of ['xbox', 'steam', 'xbox-steam'] as const) {
-            const audio = out.scenes[id].overrides.audioOptimization;
-            if (typeof audio?.enabled !== 'boolean')
-                out.scenes[id].overrides.audioOptimization = { ...audio, enabled: id !== 'xbox' };
-        }
+    // Legacy documents can lack a global switch. Scene choices already saved
+    // above stay authoritative, and scenes without a choice inherit global.
+    if (legacyAudioDefaults && !unresolved.includes('audioOptimization') &&
+        typeof out.global.audioOptimization.enabled !== 'boolean') {
+        out.global.audioOptimization.enabled = false;
     }
     if (object(raw.presets))
         for (const id of BOOT_MODE_IDS) {
@@ -505,7 +511,12 @@ export function normalizeBootModeDocument(saved: unknown, baseline: BootModeSnap
     Reflect.deleteProperty(out.activeSnapshot, 'fan');
     Reflect.deleteProperty(out.activeSnapshot, 'sleep');
     for (const [module, value] of Object.entries(active))
-        out.activeSnapshot[module as BootModeModule] = mergeBootConfig(baseline[module as BootModeModule], value);
+        out.activeSnapshot[module as BootModeModule] = mergeBootModule(module as BootModeModule, baseline[module as BootModeModule], value);
+    // Native retires the same-boot preset by removing it, without bumping
+    // the editable mode revision. Neither a stale draft nor a live capture
+    // can supply evidence for a missing preset in the durable snapshot.
+    if (active.input?.desktopMousePreset === undefined) delete out.activeSnapshot.input.desktopMousePreset;
+    delete out.global.input.desktopMousePreset;
     retireBootControllerSnapshots(out);
     out.global.touch=normalizeTouchModule(out.global.touch,!unresolved.includes('touch'));
     return out;
@@ -525,28 +536,143 @@ export function mergeBootConfig(baseline: BootConfig, override: BootConfig): Boo
 export function startupBootMode(document: BootModeDocument): BootModeId {
     return document.bootEnabled ? document.boot : 'global';
 }
+// Resolve legacy aliases within each layer first. Otherwise an inherited
+// top-level control masks a scene's explicit schedule.controls at startup.
+function mergeBootModule(module: BootModeModule, base: BootConfig, override: BootConfig): BootConfig {
+    if (module !== 'performance') return mergeBootConfig(base, override);
+    const layer = (value: BootConfig): BootConfig => {
+        const schedule = value.schedule;
+        if (!object(schedule)) return value;
+        const result = { ...value };
+        if (result.controls == null && object(schedule.controls)) result.controls = schedule.controls;
+        const schemes = bootPowerSchemeIntent(value);
+        if (object(schemes)) result.powerSchemes = schemes;
+        return result;
+    };
+    const own = layer(override), merged = mergeBootConfig(layer(base), own);
+    // Invalid markers belong to the target they describe. Only an explicit,
+    // valid replacement can clear one; a partial core edit clears neither.
+    if (object(own.controls) && object(merged.controls)) {
+        for (const side of ['ac', 'dc'] as const) {
+            const source = own.controls[side], target = merged.controls[side];
+            if (!object(source) || !object(target) || (target.tdpValid !== false && target.cpuValid !== false)) continue;
+            const checked = normalizeContinuousBank(source, side);
+            if (checked.tdpValid !== false) delete target.tdpValid;
+            if ((source.mode === 'auto' || source.mode === 'manual') && checked.cpuValid !== false) delete target.cpuValid;
+        }
+    }
+    return merged;
+}
+function projectBootScheduleTiers(value: BootConfig): BootConfig {
+    const tiers = legacyBootTierControls(value);
+    return tiers ? mergeBootModule('performance', { controls: normalizeBootConfig(tiers) }, value) : value;
+}
 export function resolveBootMode(document: BootModeDocument, id: BootModeId): BootModeSnapshot {
     if (!isBootModeId(id)) throw new Error('开机模式标识无效');
     const snapshot = cloneBootValue(document.global);
+    snapshot.performance = projectBootScheduleTiers(snapshot.performance);
     Reflect.deleteProperty(snapshot, 'fan');
     Reflect.deleteProperty(snapshot, 'sleep');
     if (id !== 'global')
         for (const module of BOOT_MODE_MODULES) {
             const value = document.scenes[id].overrides[module];
             if (value)
-                snapshot[module] = mergeBootConfig(snapshot[module], value);
+                snapshot[module] = mergeBootModule(module, snapshot[module], module === 'performance' ? projectBootScheduleTiers(schedulingLayer(value)) : value);
         }
+    const prefs = snapshot.monitor?.preferences;
+    if (object(prefs)) {
+        // A scene owns its appearance, not when the HUD is shown. A partial
+        // legacy global must leave timing absent for the reference merge.
+        const visibility = readMonitorHudVisibility(document.global.monitor?.preferences);
+        if (visibility === undefined && bootGlobalModuleUnresolved(document, 'monitor')) {
+            delete prefs.ymccVisibility;
+            if (object(prefs.ymcc)) delete prefs.ymcc.visibility;
+        } else {
+            prefs.ymccVisibility = visibility ?? 'always';
+            if (object(prefs.ymcc)) prefs.ymcc.visibility = prefs.ymccVisibility;
+        }
+    }
     retireBootControllerSnapshots({ global: snapshot });
     return snapshot;
 }
 export function bootGlobalModuleUnresolved(document: BootModeDocument, module: BootModeModule): boolean {
     return document.unresolvedGlobal?.includes(module) === true;
 }
+// A live mouse template belongs to the running scene. Its absence in a new
+// scene means use the ordinary YMCC profile, not an incomplete input choice.
+function globalModuleReference(module: BootModeModule, value: BootConfig): BootConfig {
+    if (module !== 'input' || value.desktopMousePreset === undefined) return value;
+    const shared = { ...value };
+    delete shared.desktopMousePreset;
+    return shared;
+}
+function hasScheduleValue(value: unknown, shape: BootShape): boolean {
+    if (value == null) return false;
+    if (typeof shape === 'function') return shape(value);
+    return object(value) && Object.entries(shape).some(([key, rule]) => hasScheduleValue(value[key], rule));
+}
+/** A frame cap alone does not opt the user into CPU or TDP scheduling. */
+export function hasBootScheduleSettings(performance: BootConfig | undefined): boolean {
+    if (!performance) return false;
+    const schedule = object(performance.schedule) ? performance.schedule : {};
+    const controls = performance.controls ?? schedule.controls;
+    const schemes = bootPowerSchemeIntent(performance);
+    return (['ac', 'dc'] as const).some(side => {
+        const control = object(controls) ? controls[side] : undefined;
+        return hasScheduleValue(control, bank) ||
+            (object(schemes) && CONTROL_POWER_SCHEMES.some(option => option.value === schemes[side])) ||
+            selectedLegacyBootTier(performance, side) !== undefined;
+    });
+}
+// Keep opaque fields in the saved document, but do not feed null targets or
+// legacy FPS-only profiles to the CPU/TDP normalizer as a schedule.
+function schedulingLayer(value: BootConfig): BootConfig {
+    if (hasBootScheduleSettings(value)) return value;
+    const { controls, schedule, powerSchemes, ...other } = value;
+    return other;
+}
+/** Missing FPS is not a request to reset that side to a factory default. */
+export function missingBootFrameSides(document: BootModeDocument, id: BootModeId): FrameRateSide[] {
+    const global = document.global.performance.frames;
+    const scene = id === 'global' ? undefined : document.scenes[id].overrides.performance?.frames;
+    return (['ac', 'dc'] as const).filter(side => {
+        const base = object(global) ? global[side] : undefined;
+        const own = object(scene) ? scene[side] : undefined;
+        return typeof (object(own) && 'fps' in own ? own.fps : object(base) ? base.fps : undefined) !== 'number';
+    });
+}
 /** Current values are references for an explicit edit, never recovered intent. */
 export function previewBootMode(document: BootModeDocument, id: BootModeId, reference: BootModeSnapshot): BootModeSnapshot {
     const snapshot = resolveBootMode(document, id);
-    for (const module of BOOT_MODE_MODULES)
-        if (document.unresolvedGlobal?.includes(module)) snapshot[module] = mergeBootConfig(reference[module] ?? {}, snapshot[module]);
+    for (const module of document.unresolvedGlobal ?? [])
+        snapshot[module] = mergeBootModule(module, globalModuleReference(module, reference[module] ?? {}), snapshot[module]);
+    // An appearance-only legacy preset must not reset the shared HUD timing.
+    const hud = snapshot.monitor?.preferences;
+    if (object(hud) && readMonitorHudVisibility(document.global.monitor?.preferences) === undefined) {
+        const timing = readMonitorHudVisibility(reference.monitor?.preferences);
+        if (timing !== undefined) {
+            hud.ymccVisibility = timing;
+            if (object(hud.ymcc)) hud.ymcc.visibility = timing;
+        }
+    }
+    // A legacy global module may contain only frames. Keep its saved fields
+    // separate while filling the missing schedule from the current owner.
+    if (!bootGlobalModuleUnresolved(document, 'performance') && !hasBootScheduleSettings(document.global.performance))
+        snapshot.performance = mergeBootModule('performance', reference.performance ?? {}, schedulingLayer(snapshot.performance));
+    const schedule = document.global.performance.schedule;
+    if (object(schedule) && schedule.profiles && !schedule.controls && object(reference.performance?.controls))
+        snapshot.performance = mergeBootModule('performance', { controls: reference.performance.controls }, snapshot.performance);
+    const prior = reference.performance?.frames;
+    if (object(prior)) {
+        const frames = object(snapshot.performance.frames) ? snapshot.performance.frames : {};
+        for (const side of ['ac', 'dc'] as const) {
+            const saved = frames[side], current = prior[side];
+            if (!object(current)) continue;
+            if (!object(saved) || typeof saved.fps !== 'number') frames[side] = cloneBootValue(current);
+            else frames[side] = { ...saved, ...frameRateSetting(saved, current) };
+        }
+        snapshot.performance.frames = frames;
+    }
     return snapshot;
 }
 function coversReference(reference: BootValue | BootConfig, intent: BootValue | undefined): boolean {
@@ -559,13 +685,14 @@ function coversReference(reference: BootValue | BootConfig, intent: BootValue | 
 export function unresolvedBootModeModules(document: BootModeDocument, id: BootModeId, reference: BootModeSnapshot): BootModeModule[] {
     const intent = resolveBootMode(document, id);
     return (document.unresolvedGlobal ?? []).filter(module => id === 'global' ||
-        !document.scenes[id].overrides[module] || !coversReference(reference[module], intent[module]));
+        !document.scenes[id].overrides[module] || !coversReference(globalModuleReference(module, reference[module] ?? {}), intent[module]));
 }
 export function adoptBootGlobalModule(document: BootModeDocument, module: BootModeModule, value: BootConfig): void {
     if (!BOOT_MODE_MODULES.includes(module)) throw new Error('全局栏目无效');
     assertBootShape(value, moduleShapes[module], 'global.' + module);
-    if (!Object.keys(value).length) throw new Error('此栏目尚无可确认的数据');
-    document.global[module] = cloneBootValue(value);
+    const shared = globalModuleReference(module, value);
+    if (!Object.keys(shared).length) throw new Error('此栏目尚无可确认的数据');
+    document.global[module] = cloneBootValue(shared);
     const remaining = (document.unresolvedGlobal ?? []).filter(id => id !== module);
     if (remaining.length) document.unresolvedGlobal = remaining;
     else delete document.unresolvedGlobal;
@@ -576,7 +703,8 @@ export function setBootModeModuleScope(document: BootModeDocument, id: BootModeI
     if (own) {
         if (!document.scenes[id].overrides[module])
             document.scenes[id].overrides[module] = cloneBootValue(document.scenes[id].rememberedOverrides?.[module] ??
-                (reference && bootGlobalModuleUnresolved(document, module) ? previewBootMode(document, id, reference)[module] : document.global[module]));
+                (module === 'performance' ? {} : reference && bootGlobalModuleUnresolved(document, module)
+                    ? previewBootMode(document, id, reference)[module] : document.global[module]));
     }
     else {
         const previous = document.scenes[id].overrides[module];

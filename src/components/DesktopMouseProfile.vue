@@ -12,6 +12,7 @@ import { isNativeRuntime } from '@/bridge/ipc';
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { createSimulationEditorWidth } from '@/bridge/simulationEditorWidth';
 
 const props = defineProps<{ disabled?: boolean }>();
 const state = shallowRef<DesktopMouseProfileState>();
@@ -74,24 +75,11 @@ const acquireBackgroundHold = inject(controllerEditorBackgroundHoldKey, null);
 let releaseBackgroundHold: (() => void) | undefined;
 const widthOwner = `desktop-mouse-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const ownsMainWindow = isNativeRuntime && !/[?&]__ymccChild=\d+/.test(window.location.hash);
-let widthRequests: Promise<void> = Promise.resolve();
-let widthSession = false;
-function reconcileWidth() {
-  if (!ownsMainWindow) return;
-  const opened = alive ? draft.value : undefined;
-  const permit = opened ? captureSharedPowerPublicationPermit() : null;
-  widthRequests = widthRequests.then(async () => {
-    if (!opened) {
-      if (!widthSession) return;
-      widthSession = false;
-      await windowApi.controllerEditorWidth(widthOwner, false);
-      return;
-    }
-    if (!alive || draft.value !== opened || widthSession || !permit?.current()) return;
-    const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2, permit);
-    widthSession = receipt.ok;
-  }).catch(() => undefined);
-}
+const reconcileWidth = createSimulationEditorWidth(
+  () => ownsMainWindow && draft.value && scopeCurrent() ? captureSharedPowerPublicationPermit() : null,
+  permit => windowApi.controllerEditorWidth(widthOwner, true, 2, permit),
+  () => windowApi.controllerEditorWidth(widthOwner, false),
+);
 async function refresh(canRetry=true){
   if(!scopeCurrent()||operation)return;
   const task=operation=new AbortController();
@@ -143,9 +131,13 @@ async function save(profile:DesktopMouseProfile,expected:DesktopMouseProfileStat
   finally{if(operation===task){operation=undefined;if(scopeCurrent())busy.value=false;}}
 }
 async function preset(value:string|number,accepted:()=>void){
-  const key=scope;
-  const expected=state.value,p=profileAt(expected,Number(value));
-  if(!p||!expected||sameProfile(p,expected.profile)||!await save(clone(p),expected)||props.disabled||key!==scope||!scopeCurrent())return;
+  const key = scope;
+  const publication = scopePublication;
+  const expected = state.value;
+  const profile = profileAt(expected, Number(value));
+  if (!profile || !expected || sameProfile(profile, expected.profile)) return;
+  if (!await save(clone(profile), expected)) return;
+  if (props.disabled || key !== scope || publication !== scopePublication || !scopeCurrent()) return;
   const root=profileRoot.value;
   if(!root?.isConnected)return;
   const modal=topGamepadModal(document);
@@ -272,7 +264,7 @@ watch(()=>props.disabled,value=>{if(value&&draft.value)close();});
 watch(()=>!!draft.value,open=>{
   if(open)releaseBackgroundHold=acquireBackgroundHold?.();
   else{releaseBackgroundHold?.();releaseBackgroundHold=undefined;}
-  reconcileWidth();
+  void reconcileWidth();
 },{flush:'sync'});
 function retireScope(){
   operation?.abort();operation=undefined;profileRead=undefined;
@@ -313,7 +305,7 @@ onBeforeUnmount(()=>{
   retireSlider();
   feedback.close(false);
   releaseBackgroundHold?.();releaseBackgroundHold=undefined;
-  reconcileWidth();
+  void reconcileWidth();
   window.removeEventListener('ipc:gamepad-back',back);
 });
 </script>

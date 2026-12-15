@@ -39,6 +39,28 @@ $zips = @(foreach ($path in $Zip) {
     if ($item -isnot [System.IO.FileInfo]) { throw "Expected an original ZIP file: $path" }
     $item.FullName
 })
+if (!$field) {
+    # Field mode keeps its existing structured preflight rejection report.
+    foreach ($path in $zips) {
+        $archive = $null
+        $hasFile = $false
+        try {
+            $archive = [IO.Compression.ZipFile]::OpenRead($path)
+            foreach ($entry in $archive.Entries) {
+                $name = $entry.FullName
+                if ($name.Length -gt 0 -and !$name.EndsWith('/') -and !$name.EndsWith('\')) {
+                    $hasFile = $true
+                    break
+                }
+            }
+        } catch {
+            throw "Cannot read ZIP directory; re-export or resend the original archive: $path"
+        } finally {
+            if ($null -ne $archive) { $archive.Dispose() }
+        }
+        if (!$hasFile) { throw "ZIP has no file entries; re-export or resend the original archive: $path" }
+    }
+}
 $zipArgs = @(foreach ($path in $zips) {
     '--zip'
     $path

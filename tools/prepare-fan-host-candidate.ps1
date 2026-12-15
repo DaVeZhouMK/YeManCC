@@ -26,6 +26,19 @@ function Copy-Checked([string]$From,[string]$To){$To=Safe-Target $To;Regular $Fr
 function Set-One([string]$Text,[string]$Pattern,[string]$Value){$m=[regex]::Matches($Text,$Pattern);if($m.Count-ne1-or$m[0].Groups.Count-ne2){throw "Candidate pin shape mismatch: $Pattern"};$g=$m[0].Groups[1];return $Text.Substring(0,$g.Index)+$Value+$Text.Substring($g.Index+$g.Length)}
 $inputs=[ordered]@{}
 function Input([string]$File){Regular $File;$p=[IO.Path]::GetFullPath($File);$h=Hash $p;if($inputs.Contains($p)-and$inputs[$p]-cne$h){throw "Candidate input drift: $p"};$inputs[$p]=$h}
+$runtimeName='YeManFanHost.runtimeconfig.json'
+$runtimePath=[IO.Path]::GetFullPath((Join-Path $ArtifactRoot $runtimeName))
+Input $runtimePath
+$runtimeDocument=[System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($runtimePath))
+try {
+ $node=$runtimeDocument.RootElement
+ foreach($key in 'runtimeOptions','configProperties','System.Runtime.TieredCompilation'){
+  $members=@($node.EnumerateObject() | Where-Object { $_.Name -ieq $key })
+  if($members.Count -ne 1 -or $members[0].Name -cne $key){throw "Candidate requires unique runtime setting: $key"}
+  $node=$members[0].Value
+ }
+ if($node.ValueKind -ne [System.Text.Json.JsonValueKind]::False){throw 'Candidate requires System.Runtime.TieredCompilation=false'}
+} finally { $runtimeDocument.Dispose() }
 Input $MetadataToolDll
 [IO.Directory]::CreateDirectory($out)|Out-Null
 $project=Join-Path $out 'project'
@@ -118,6 +131,7 @@ foreach($row in $old.files){
  Copy-Checked $from (Join-Path $payload $name)|Out-Null
 }
 foreach($name in @('YeManFanHost.exe','YeManFanHost.dll','YeManFanBackend.dll','YeManFanHost.deps.json','YeManFanHost.runtimeconfig.json','YeManFanHost.json')){Input (Join-Path $ArtifactRoot $name);Copy-Item -LiteralPath (Join-Path $ArtifactRoot $name) -Destination (Join-Path $payload $name) -Force}
+if((Hash (Join-Path $payload $runtimeName)) -cne $inputs[$runtimePath]){throw 'Candidate runtime config copy drift'}
 if((Hash (Join-Path $payload 'YeManFanHost.json'))-cne$contentHash){throw 'Candidate source and artifact config differ'}
 if($PayloadInstallerSource){Copy-Checked $PayloadInstallerSource (Join-Path $payload 'install-fan-host-payload.ps1')|Out-Null}
 $hostHash=Hash (Join-Path $payload 'YeManFanHost.dll');$exeHash=Hash (Join-Path $payload 'YeManFanHost.exe');$backendHash=Hash (Join-Path $payload 'YeManFanBackend.dll')

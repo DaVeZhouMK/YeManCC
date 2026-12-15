@@ -3,12 +3,14 @@
 // All writes use a cross-process mutex and replace one versioned document.
 #include <windows.h>
 #include <bcrypt.h>
+#include "custom-steam-library/custom_steam_library_title_text.h"
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
 #include <array>
 #include <functional>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <thread>
 #include <mutex>
@@ -17,6 +19,8 @@
 #include <sstream>
 #include <set>
 #include <map>
+#include <unordered_map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,6 +29,7 @@
 #include "shared_game_media_capacity.h"
 #include "shared_game_media_frame_probe.h"
 #include "shared_game_media_scan_projection.h"
+#include "steamdeck_mouse_vdf.h"
 #include "shared_game_media_power.h"
 #include "custom-steam-library/custom_steam_library_identity_cache.h"
 #include "custom-steam-library/custom_steam_library_console_video.h"
@@ -119,7 +124,20 @@ namespace fs = std::filesystem;
 inline int64_t now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 inline std::wstring wide(const std::string& v) { if(v.empty())return {};int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,v.data(),static_cast<int>(v.size()),nullptr,0);if(n<=0)throw std::runtime_error("media-invalid-utf8");std::wstring r(n,0);MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,v.data(),static_cast<int>(v.size()),r.data(),n);return r; }
 inline std::string utf8(const std::wstring& v) { if(v.empty())return {};int n=WideCharToMultiByte(CP_UTF8,0,v.data(),static_cast<int>(v.size()),nullptr,0,nullptr,nullptr);std::string r(n,0);WideCharToMultiByte(CP_UTF8,0,v.data(),static_cast<int>(v.size()),r.data(),n,nullptr,nullptr);return r; }
-inline std::string normalized(const std::string& v) { auto p=wide(v);std::replace(p.begin(),p.end(),L'/',L'\\');for(auto& c:p)c=static_cast<wchar_t>(towlower(c));return utf8(p); }
+inline std::wstring normalizedWide(std::wstring path) {
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    for (auto& c : path) c = static_cast<wchar_t>(towlower(c));
+    return path;
+}
+inline std::string normalized(const std::string& v) { return utf8(normalizedWide(wide(v))); }
+// Display only. A malformed Steam label must not discard a valid shortcut.
+inline std::string mediaDisplayTitle(const std::string& raw) {
+    try { return utf8(custom_steam_library::repairLegacyTitleText(wide(raw))); }
+    catch(const std::runtime_error& error) {
+        if(std::string_view(error.what())=="media-invalid-utf8")return {};
+        throw;
+    }
+}
 inline std::string digestKey(const std::string& s) { uint64_t n=1469598103934665603ull;for(unsigned char c:s){n^=c;n*=1099511628211ull;}std::ostringstream o;o<<std::hex<<n;return o.str(); }
 inline bool safeKey(const std::string& s) { return !s.empty()&&s.size()<=100&&std::all_of(s.begin(),s.end(),[](unsigned char c){return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-';}); }
 inline Json cadenceRecord(frameProbe::Cadence cadence) {
@@ -156,7 +174,7 @@ inline auto readMediaObserved(const fs::path& p,Parsed&& parsed,Bytes&& fromByte
         // MSVC reads binary ifstreams through a small CRT buffer. Group those
         // reads while still checking the complete, freshly opened document.
         constexpr size_t bufferSize=64*1024;
-        if(size>=bufferSize){
+        if(size>=16*1024){
             ioBuffer.reset(new(std::nothrow) char[bufferSize]);
             if(ioBuffer)in.rdbuf()->pubsetbuf(ioBuffer.get(),bufferSize);
         }
@@ -331,7 +349,139 @@ class Store {
     }
     static Json normalizeEntry(Json e){normalizeEntryInPlace(e);return e;}
     static void releasePreparation(Json& e){e["taskId"]="";e["leaseUntil"]=0;e["taskSlots"]=Json::array();e.erase("rendererLeaseId");e.erase("rendererLeaseScope");e.erase("rendererLeaseClaimed");}
-    static std::string canonicalKey(const Json& j,const Json& args){auto key=keyFor(args);for(int n=0;n<4;n++){if(!j.contains("aliases")||!j["aliases"].contains(key))return key;const auto next=j["aliases"][key].get<std::string>();if(!safeKey(next)||next==key)throw std::runtime_error("media-alias-invalid");key=next;}throw std::runtime_error("media-alias-cycle");}
+    static bool clearedSteamIdentity(const Json& item){
+        const auto flag=item.find("idCleared");return flag!=item.end()&&(!flag->is_boolean()||flag->get<bool>());
+    }
+    bool compatibleManualIdentity(const Json& match,const std::string& executable,const std::string& fileKey={},const std::function<void()>& check={})const{
+        if(executable.empty()&&fileKey.empty())return true;
+        struct Snapshot {
+            const Json document;
+            std::vector<const Json::object_t::value_type*> identityRows;
+            explicit Snapshot(Json value):document(std::move(value)){
+                const auto items=document.find("items");
+                if(items==document.end()||!items->is_object())return;
+                for(const auto& row:items->get_ref<const Json::object_t&>()){
+                    if(!row.first.empty()&&(row.second.contains("idCleared")||row.second.contains("steamId")||row.second.contains("igdbId")))
+                        identityRows.push_back(&row);
+                }
+            }
+        };
+        const auto share=[](Json value){return std::make_shared<const Snapshot>(std::move(value));};
+        const auto document=readMediaObserved(root_/L"config"/L"manual-overrides.json",share,[&](std::string bytes){
+            if(check)check();
+            if(bytes.size()>256*1024)return share(parseMediaBytes(bytes,check));
+            // Reuse parsing only after a fresh, complete read of identical bytes.
+            struct Entry {
+                std::string bytes;
+                std::shared_ptr<const Snapshot> document;
+            };
+            static std::mutex mutex;
+            static Entry cached;
+            {
+                std::lock_guard lock(mutex);
+                if(cached.document&&cached.bytes==bytes)return cached.document;
+            }
+            auto parsed=share(parseMediaBytes(bytes,check));
+            Entry next{std::move(bytes),parsed};
+            {std::lock_guard lock(mutex);std::swap(cached,next);}
+            return parsed;
+        },check);
+        const auto items=document->document.find("items");if(items==document->document.end())return true;
+        if(!items->is_object())throw std::runtime_error("media-manual-overrides-invalid");
+        const auto wanted=normalized(executable);
+        const auto conflicts=[&](const std::string& key,const Json& item){
+            const auto path=normalized(key);
+            return ((!wanted.empty()&&path==wanted)||(!fileKey.empty()&&"exe-"+digestKey(path)==fileKey))&&
+                !custom_steam_library::steamIdentityMatchesManualSelection(match,item);
+        };
+        // Checked callers visit every row to preserve cancellation checkpoints.
+        if(!check){
+            for(const auto* row:document->identityRows)if(conflicts(row->first,row->second))return false;
+            return true;
+        }
+        for(auto it=items->begin();it!=items->end();++it){
+            if(check)check();
+            const auto& item=it.value();
+            if(it.key().empty()||(!item.contains("idCleared")&&!item.contains("steamId")&&!item.contains("igdbId")))continue;
+            if(conflicts(it.key(),item))return false;
+        }
+        return true;
+    }
+    static std::string storedAliasKey(const Json& j,const std::string& original){
+        auto key=original;
+        for(int n=0;n<4;n++){
+            if(!j.contains("aliases")||!j["aliases"].contains(key))return key;
+            const auto next=j["aliases"][key].get<std::string>();if(!safeKey(next)||next==key)throw std::runtime_error("media-alias-invalid");key=next;
+        }
+        throw std::runtime_error("media-alias-cycle");
+    }
+    bool compatibleSteamKey(const std::string& key,const std::string& executable,const std::string& fileKey,const std::function<void()>& check)const{
+        if(!key.starts_with("steam-")||(executable.empty()&&fileKey.empty()))return true;
+        const auto suffix=std::string_view(key).substr(6);int64_t appId=0;
+        const auto [end,error]=std::from_chars(suffix.data(),suffix.data()+suffix.size(),appId);
+        if(error!=std::errc{}||end!=suffix.data()+suffix.size()||appId<=0||appId>2147483647)return false;
+        if(compatibleManualIdentity(Json{{"appId",appId}},executable,fileKey,check))return true;
+        // A base Steam ID can legitimately represent a saved content/IGDB ID,
+        // but only the exact EXE's verified cache can prove that relationship.
+        if(executable.empty()||(!fileKey.empty()&&fileKey!="exe-"+digestKey(normalized(executable))))return false;
+        if(check)check();const auto proof=identity(executable);if(check)check();
+        return proof.value("verified",false)&&proof.value("appId",int64_t{0})==appId;
+    }
+    bool contradictsExactSteamIdentity(const std::string& key,const std::string& executable,const std::function<void()>& check)const{
+        if(!key.starts_with("steam-")||executable.empty())return false;
+        if(check)check();const auto proof=identity(executable);if(check)check();
+        return proof.value("verified",false)&&key!="steam-"+std::to_string(proof.value("appId",int64_t{0}));
+    }
+    // A separately saved EXE wallpaper can outlive an override alongside a
+    // stale Steam alias. Reads, registration and queue admission must agree.
+    static bool foreignWallpaperAlias(const Json& j,const std::string& key,const std::string& original,
+                                      const std::string& executable,const std::string& source){
+        if(!key.starts_with("steam-")||!j.contains("aliases"))return false;
+        const bool byFile=original.starts_with("exe-");
+        if(!byFile&&(executable.empty()||(source!="steam-shortcut"&&source!="ymcc-confirmed")))return false;
+        const auto& entries=j.at("entries");
+        const auto foreign=entries.find(key);
+        if(foreign==entries.end())return false;
+        const auto other=normalized(stringField(*foreign,"executable"));
+        const auto requested=normalized(executable);
+        if(other.empty()||other==requested)return false;
+        const auto fileKey=byFile?original:"exe-"+digestKey(requested);
+        const auto local=entries.find(fileKey);
+        if(local==entries.end()||local->value("appId",int64_t{0})!=0||storedAliasKey(j,fileKey)!=key)return false;
+        const auto path=normalized(stringField(*local,"executable"));
+        const auto slots=local->value("manualSlots",Json::object());
+        return !path.empty()&&path!=other&&fileKey=="exe-"+digestKey(path)&&
+               (executable.empty()||path==requested)&&(slots.value("static",false)||slots.value("dynamic",false));
+    }
+    std::string canonicalKey(const Json& j,const Json& args,const std::function<void()>& check={},bool* fenced=nullptr)const{
+        const auto original=keyFor(args),key=storedAliasKey(j,original);
+        const auto executable=stringField(args,"executable");
+        const auto source=stringField(args,"catalogSource");
+        if(foreignWallpaperAlias(j,key,original,executable,source)){
+            if(fenced)*fenced=true;
+            if(original.starts_with("exe-")&&args.value("appId",int64_t{0})<=0)return original;
+            if(!fenced)throw std::runtime_error(source=="ymcc-confirmed"?"media-identity-binding-conflict":"media-shortcut-identity-conflict");
+            return key;
+        }
+        // A newly selected identity revokes the old alias without deleting its shared assets.
+        if(!compatibleSteamKey(key,executable,original.starts_with("exe-")?original:std::string{},check)){
+            if(fenced)*fenced=true;
+            if(original.starts_with("exe-")&&args.value("appId",int64_t{0})<=0)return original;
+            if(!fenced)throw std::runtime_error("media-manual-identity-conflict");
+        }else if(key.starts_with("steam-")&&!executable.empty()){
+            // Reads and writes must agree while inventory still holds an older alias.
+            if(original.starts_with("exe-")&&args.value("appId",int64_t{0})<=0&&original==keyFor(Json{{"executable",executable}})){
+                if(contradictsExactSteamIdentity(key,executable,check)){
+                    if(fenced)*fenced=true;
+                    return original;
+                }
+            }else if(stringField(args,"catalogSource")=="steam-shortcut"&&contradictsExactSteamIdentity(key,executable,check)){
+                if(!fenced)throw std::runtime_error("media-shortcut-identity-conflict");
+                *fenced=true;
+            }
+        }
+        return key;
+    }
     static Json normalizeDocument(Json j,Json* original=nullptr,const std::function<void()>& check={}){
         if(!j.contains("entries"))j["entries"]=Json::object();
         if(!j["entries"].is_object()||j.value("schemaVersion",1)!=1)throw std::runtime_error("media-schema-unsupported");
@@ -344,7 +494,7 @@ class Store {
         const auto build=[&](Json j){if(check)check();return std::make_shared<const Json>(normalizeDocument(std::move(j),nullptr,check));};
         return readMediaObserved(index(),build,[&](std::string bytes){
             if(check)check();
-            if(bytes.size()>256*1024)return build(parseMediaBytes(bytes,check));
+            if(bytes.size()>512*1024)return build(parseMediaBytes(bytes,check));
             // One immutable document per process, keyed by fresh complete bytes.
             // No modification time, timer or change event is a freshness proof.
             struct Entry{std::string bytes;std::shared_ptr<const Json> value;};
@@ -361,8 +511,7 @@ class Store {
             return value;
         },check);
     }
-    std::shared_ptr<const Json> queueAdmissionEntries()const{
-        Lock lock(root_);
+    std::shared_ptr<const Json> queueAdmissionEntriesLocked()const{
         auto document=readOnlyDocument();
         const auto* entries=&document->at("entries");
         return {std::move(document),entries};
@@ -382,7 +531,7 @@ class Store {
         const auto exe=normalized(a.value("executable",std::string{}));const auto appId=a.value("appId",int64_t{0});
         if(appId>0&&!exe.empty()&&a.value("verified",false)){
             const auto fileKey=keyFor(Json{{"executable",a.value("executable",std::string{})}});
-            const auto previous=canonicalKey(j,Json{{"executable",a.value("executable",std::string{})}});
+            const auto previous=storedAliasKey(j,fileKey);
             if(previous!=fileKey&&previous!=key){
                 // A fresh exact-file official cache may correct an earlier
                 // mistaken media alias. Caller verified=true alone never can.
@@ -462,9 +611,10 @@ class Store {
         const auto id="library-"+digestKey(utf8(relative.generic_wstring())+std::to_string(stamp)+std::to_string(bytes));
         return {{"id",id},{"revision",id},{"extension",ext},{"kind","image"},{"mime",ext=="jpg"?"image/jpeg":ext=="png"?"image/png":"image/"+ext},{"bytes",bytes},{"storage",utf8(relative.generic_wstring())}};
     }
-    Json localStatic(const std::string& executable,const std::string& gameDirectory={})const{
+    Json localStatic(const std::string& executable,const std::string& gameDirectory={},bool manualOnly=false)const{
         if(executable.empty()&&gameDirectory.empty())return Json::object();
         auto overrides=read(root_/L"config"/L"manual-overrides.json");const auto wanted=normalized(executable);
+        const Json* manualIdentity=nullptr;
         if(overrides.contains("items")&&overrides["items"].is_object())for(auto it=overrides["items"].begin();it!=overrides["items"].end();++it){
             if(normalized(it.key())!=wanted)continue;const auto& item=it.value();
             const auto policy=item.value("artworkProtection",Json::object()).value("wallpaper",std::string{});
@@ -472,7 +622,10 @@ class Store {
             if(policy=="deleted")return {{"deleted",true},{"selectionRevision",selection}};
             if(item.contains("wallpaper")){const auto& w=item["wallpaper"];const auto file=w.is_string()?w.get<std::string>():w.value("portableFile",w.value("file",std::string{}));
                 auto asset=reference(fs::path(wide(file)));if(!asset.empty())return {{"asset",asset},{"manual",true},{"selectionRevision",selection}};}
+            if(clearedSteamIdentity(item))return Json::object();
+            if(item.contains("steamId")||item.contains("igdbId"))manualIdentity=&item;
         }
+        if(manualOnly)return Json::object();
         std::vector<std::string> directories;if(!gameDirectory.empty())directories.push_back(gameDirectory);
         else {
             const auto state=read(root_/L"state"/L"library-scan.json");
@@ -488,6 +641,7 @@ class Store {
         }
         for(const auto& directory:directories){
             const auto manifest=read(root_/L"artwork"/wide(canonicalDirectoryId(fs::path(wide(directory))))/L"manifest.json");
+            if(manualIdentity&&!custom_steam_library::steamIdentityMatchesManualSelection(manifest.value("match",Json::object()),*manualIdentity))continue;
             for(const auto& item:manifest.value("artwork",Json::array())){
                 const auto type=item.value("type",std::string{});if(type!="hero"&&type!="wallpaper")continue;
                 const auto file=item.value("portableFile",item.value("file",std::string{}));if(file.empty())continue;
@@ -582,7 +736,9 @@ public:
     }
 private:
     Json resolveDocument(const Json& j,const Json& a,const std::function<void()>& check={})const{
-        auto key=canonicalKey(j,a);
+        bool fenced=false;auto key=canonicalKey(j,a,check,&fenced);
+        const auto missing=[&](){return Json{{"key",key},{"status","missing"},{"bindingRevision",0},{"ready",false}};};
+        if(fenced&&!key.starts_with("exe-"))return missing();
         if(!j["entries"].contains(key)){
             // Explicit media keys and store IDs may use a persisted alias,
             // but a missing binding must not borrow media by EXE alone.
@@ -590,14 +746,25 @@ private:
             const auto appId=a.value("appId",int64_t{0});
             if(appId>0&&appId<=2147483647)return {{"key",key},{"status","missing"},{"bindingRevision",0},{"ready",false}};
             const auto exe=normalized(a.value("executable",std::string{}));std::string found;
-            if(!exe.empty())for(auto it=j["entries"].begin();it!=j["entries"].end();++it){
+            if(!fenced&&!exe.empty())for(auto it=j["entries"].begin();it!=j["entries"].end();++it){
                 if(check)check();
-                if(normalized(it.value().value("executable",std::string{}))==exe){if(!found.empty())return {{"key",key},{"status","ambiguous"},{"bindingRevision",0}};found=it.key();}
+                if(normalized(it.value().value("executable",std::string{}))!=exe)continue;
+                if(!compatibleSteamKey(it.key(),stringField(a,"executable"),{},check))continue;
+                if(!found.empty())return {{"key",key},{"status","ambiguous"},{"bindingRevision",0}};found=it.key();
             }
             if(!found.empty())key=found;
         }
-        if(!j["entries"].contains(key))return {{"key",key},{"status","missing"},{"bindingRevision",0},{"ready",false}};
-        auto e=normalizeEntry(j["entries"][key]);
+        Json e;
+        if(j["entries"].contains(key))e=normalizeEntry(j["entries"][key]);
+        else {
+            const auto exe=stringField(a,"executable");
+            if(!fenced||exe.empty()||key!=keyFor(Json{{"executable",exe}}))return missing();
+            if(check)check();const auto local=localStatic(exe,{},true);if(check)check();
+            if(!local.contains("asset"))return missing();
+            // Render the exact saved image without a write, download or new lease.
+            e=normalizeEntry(Json{{"key",key},{"appId",0},{"executable",exe},{"status","ready"},{"bindingRevision",0},
+                {"assets",{{"static",local["asset"]}}},{"manualSlots",{{"static",true}}}});
+        }
         const auto fileReady=[&](const Json& asset){if(check)check();
             std::error_code ec;
             return fs::is_regular_file(custom_steam_library::ioPath(assetPath(asset)),ec)&&!ec;
@@ -635,7 +802,7 @@ private:
             if(check)check();const auto snapshot=cache::readSnapshot(cache::cachePath(root_,exe));if(check)check();
             if(snapshot.exists){
                 // Only an absent exact cache permits launcher inference.
-                if(!cache::recordValid(snapshot,exe,now()))return Json::object();
+                if(!cache::recordValid(snapshot,exe,now())||!compatibleManualIdentity(snapshot.value["match"],exe,{},check))return Json::object();
                 const auto appId=cache::integer(snapshot.value["match"],"appId");if(appId<=0)return Json::object();
                 const Json target={{"appId",appId}};
                 const auto expected=keyFor(target);
@@ -656,7 +823,8 @@ private:
                 if(!game.is_object())continue;
                 const auto primary=key(stringField(game,"primaryExecutable"));
                 if(primary!=wanted)continue;
-                if(!launcher.empty()||stringField(game,"status")!="ready"||stringField(game,"contentType")!="game"||
+                const auto type=stringField(game,"contentType");
+                if(matched||stringField(game,"status")!="ready"||(type!="game"&&type!="steam-native")||
                    stringField(game,"primaryRole")!="main-game"||!game.value("scanComplete",false)||
                    !game.value("uniquePrimaryInvariant",false)||custom_steam_library::builtinExcludedSteamTool(game))return Json::object();
                 directory=key(stringField(game,"gameDirectory"));
@@ -677,11 +845,19 @@ private:
                         launcher=path;
                     }
                 }
-                if(selected!=1||primaryRows!=1||launcher.empty())return Json::object();
+                if(selected!=1||primaryRows!=1)return Json::object();
                 matched=&game;
             }
-            if(launcher.empty())return Json::object();
-            const auto launcherKey=key(launcher);
+            if(!matched)return Json::object();
+            const bool nativeOnly=stringField(*matched,"contentType")=="steam-native";
+            if(!nativeOnly&&launcher.empty())return Json::object();
+            if(nativeOnly&&(!matched->value("steamNative",false)||stringField(*matched,"steamOwnership")!="native-steam"))return Json::object();
+            // A missing store entry cannot supply a video. Skip the cross-game
+            // candidate walk and configuration read before doing any disk verification.
+            const auto nativeId=nativeOnly?cache::integer(matched->at("steamNativeRecord"),"appId"):0;
+            if(nativeOnly&&(nativeId<=0||nativeId>2147483647||!j["entries"].contains(keyFor({{"appId",nativeId}}))))
+                return Json::object();
+            const auto launcherKey=nativeOnly?wanted:key(launcher);
             for(const auto& game:*games)if(game.is_object() && &game!=matched){if(check)check();
                 if(key(stringField(game,"primaryExecutable"))==launcherKey)return Json::object();
                 const auto candidates=game.find("candidates");
@@ -699,8 +875,39 @@ private:
                 const auto bucket=key(it.key());
                 if((bucket==wanted||bucket==launcherKey||bucket==directory)&&it.value().is_object()&&stringField(it.value(),"bucket")=="non-game")return Json::object();
             }
+            if(nativeOnly){
+                // A Steam install may have no launcher or EXE alias. Verify the scanned
+                // main executable against its live manifest before borrowing a video.
+                const auto& record=matched->at("steamNativeRecord");
+                const auto id=nativeId;
+                if(key(stringField(record,"executablePath"))!=wanted||
+                   key(stringField(record,"gameDirectory"))!=directory)return Json::object();
+                const fs::path dir(wide(directory)),common=dir.parent_path(),apps=common.parent_path();
+                if(!dir.is_absolute()||dir.root_name().wstring().size()!=2||common.filename()!=L"common"||
+                   apps.filename()!=L"steamapps")return Json::object();
+                const auto manifest=apps/(L"appmanifest_"+std::to_wstring(id)+L".acf");
+                if(key(stringField(record,"manifestPath"))!=key(utf8(manifest.wstring())))return Json::object();
+                const Json target={{"appId",id}};
+                const auto expected=keyFor(target);
+                if(canonicalKey(j,target)!=expected)return Json::object();
+                if(check)check();
+                std::ifstream file(manifest,std::ios::binary|std::ios::ate);
+                const auto size=file.tellg();
+                if(size<=0||size>2*1024*1024)return Json::object();
+                std::string bytes(static_cast<size_t>(size),'\0');
+                if(!file.seekg(0).read(bytes.data(),size)||file.peek()!=EOF)return Json::object();
+                if(check)check();
+                const auto roots=ymcc::steamdeck::Vdf(bytes).parse();
+                const auto* app=ymcc::steamdeck::unique(roots,"AppState");
+                if(!app||!app->object||ymcc::steamdeck::scalar(app->children,"appid")!=std::to_string(id)||
+                   normalized(ymcc::steamdeck::scalar(app->children,"installdir"))!=utf8(dir.filename().wstring()))return Json::object();
+                auto video=resolveDocument(j,target,check);
+                if(stringField(video,"key")!=expected||!playable(video,id))return Json::object();
+                video["currentGameWallpaperFallback"]=true;
+                return video;
+            }
             if(check)check();const auto proof=identity(launcher);if(check)check();
-            if(!proof.value("verified",false))return Json::object();
+            if(!proof.value("verified",false)||!compatibleManualIdentity(proof,exe,{},check))return Json::object();
             const auto appId=proof.value("appId",int64_t{0});if(appId<=0)return Json::object();
             auto video=resolveDocument(j,{{"appId",appId}},check);
             if(!playable(video,appId)||key(stringField(video,"executable"))!=launcherKey)return Json::object();
@@ -718,7 +925,8 @@ public:
         if(changed){e["bindingRevision"]=e.value("bindingRevision",uint64_t{0})+1;releasePreparation(e);}
         e=normalizeEntry(e);if(!exists||changed||j.value("_mediaChanged",false)){j["entries"][key]=e;workDemand::require(a);save(j,current);}return e;
     }
-    Json begin(const Json& a,const std::string& manualRequest={},const std::function<bool()>& current={},const std::string& rendererId={},int64_t rendererDeadline=0){
+    enum class PreparationSlots { all, selectedVideo };
+    Json begin(const Json& a,const std::string& manualRequest={},const std::function<bool()>& current={},const std::string& rendererId={},int64_t rendererDeadline=0,PreparationSlots preparation=PreparationSlots::all){
         if(!workDemand::allowed(a))return steamDemand::inactive();
         Lock lock(root_);requireCommitCurrent(current);if(!workDemand::allowed(a))return steamDemand::inactive();const auto originalKey=keyFor(a);
         if(!rendererId.empty()){
@@ -732,6 +940,7 @@ public:
         if(revoked){releasePreparation(e);e["status"]=e.value("ready",false)?"ready":"missing";}
         const bool retryOnce=safeKey(manualRequest)&&e.value("lastManualRetry",std::string{})!=manualRequest;
         Json slots=Json::array();for(const auto* slot:{"dynamic","static"}){
+            if(preparation==PreparationSlots::selectedVideo&&std::string_view(slot)!="dynamic")continue;
             bool exists=e.value(std::string(slot)+"Ready",false);std::error_code ec;if(exists)exists=fs::is_regular_file(custom_steam_library::ioPath(assetPath(e["assets"][slot])),ec)&&!ec;
             const bool refresh=pendingMediaRefresh(e,slot)||(std::string(slot)=="dynamic"&&a.value("videoQualityPolicy",0)>=videoQualityPolicy&&needsVideoQualityUpgrade(e,now()));
             if((!exists||refresh)&&!e["deletedSlots"].value(slot,false)&&(!e["manualSlots"].value(slot,false)||refresh)&&!(e.value(std::string(slot)=="dynamic"?"videoUnavailableUntil":"staticUnavailableUntil",int64_t{0})>now()&&!refresh&&!retryOnce))slots.push_back(slot);
@@ -905,7 +1114,8 @@ private:
             id==claim.value("id",std::string{})&&revision==claim.value("revision",std::string{})?&*row:nullptr;
     }
 public:
-    Json publish(const Json& a,const fs::path& source,bool manual,const std::function<bool()>& current={}){
+    Json publish(const Json& a,const fs::path& source,bool manual,const std::function<bool()>& current={},
+                 const std::function<void()>& requireSelectedDownload={}){
         requireCommitCurrent(current);
         if(manual)steamDemand::require(a);else workDemand::require(a);
         const auto ext=mediaKind(source);std::error_code ec;const auto bytes=fs::file_size(custom_steam_library::ioPath(source),ec);if(ec||bytes==0||bytes>capacity::maxAssetBytes)throw std::runtime_error("media-size-invalid");
@@ -922,11 +1132,17 @@ public:
             if(cadence)asset["consoleDimensionsChecked"]=true;
         }
         if(!manual&&std::string(slot)=="dynamic"&&a.value("videoQualityPolicy",0)>=videoQualityPolicy){asset["qualityPolicy"]=videoQualityPolicy;asset["targetHeight"]=preferredVideoHeight(e);if(a.value("selectedHeight",0)>0)asset["selectedHeight"]=a["selectedHeight"];}
-        capacity::require(root_,bytes,!manual);
+        if(requireSelectedDownload){
+            if(manual||std::string_view(slot)!="dynamic"||!pendingMediaRefresh(e,"dynamic")||
+               e.value("selectedVideo",Json::object()).empty()||e["selectedVideo"]!=a.value("selectedVideo",Json::object()))
+                throw std::runtime_error("media-stale-video-selection");
+            requireSelectedDownload();capacity::requireSelectedDownload(root_,bytes);
+        }else capacity::require(root_,bytes,!manual);
         requireCommitCurrent(current);
         const auto path=assetPath(asset),destination=custom_steam_library::ioPath(path);fs::create_directories(custom_steam_library::ioPath(path.parent_path()));fs::copy_file(custom_steam_library::ioPath(source),destination,fs::copy_options::none);
         try{
             if(manual)steamDemand::require(a);else{workDemand::require(a);workDemand::require(e);}
+            if(requireSelectedDownload)requireSelectedDownload();
             e["assets"][slot]=asset;e["invalidSlots"].erase(slot);e["manualSlots"][slot]=manual;e["deletedSlots"][slot]=false;e["bindingRevision"]=expected+1;e["manual"]=e["manualSlots"].value(e["wallpaperMode"].get<std::string>(),false);e["deleted"]=false;
             if(e.contains("taskSlots")){Json remaining=Json::array();for(const auto& value:e["taskSlots"])if(value!=slot)remaining.push_back(value);e["taskSlots"]=remaining;}
             if(pendingMediaRefresh(e,slot))setMediaRefresh(e,slot,false);
@@ -1046,7 +1262,14 @@ public:
             absent("dynamic","videoUnavailable","videoUnavailableUntil");
             absent("static","staticUnavailable","staticUnavailableUntil");
         }
-        const auto attempts=std::min(8,e.value("attempts",0)+1);e["status"]="error";e["attempts"]=attempts;e["leaseUntil"]=0;e["retryAt"]=now()+(e.value("demandConsumer",std::string{})=="background"?20000ll:std::min<int64_t>(3600000,30000ll*(1ll<<attempts)));e["error"]=a.value("reason",std::string{"prepare-failed"}).substr(0,160);j["entries"][key]=e;workDemand::require(a);workDemand::require(e);save(j,current);return e;
+        const auto reason=a.value("reason",std::string{"prepare-failed"}).substr(0,160);
+        const bool capacityPause=reason=="media-cache-budget-full"||reason=="media-cache-budget-unknown"||
+            reason=="media-disk-space-low"||reason=="media-storage-unavailable";
+        const auto attempts=std::clamp(e.value("attempts",0),0,8);
+        const auto charged=capacityPause?attempts:std::min(8,attempts+1);
+        e["status"]="error";e["attempts"]=charged;e["leaseUntil"]=0;
+        e["retryAt"]=now()+(capacityPause||e.value("demandConsumer",std::string{})=="background"?20000ll:std::min<int64_t>(3600000,30000ll*(1ll<<charged)));
+        e["error"]=reason;j["entries"][key]=e;workDemand::require(a);workDemand::require(e);save(j,current);return e;
     }
     Json edit(const Json& a,const std::function<bool()>& current={}){
         if(!steamDemand::allowed(a))return steamDemand::inactive();
@@ -1077,6 +1300,18 @@ public:
             e["bindingRevision"]=revision+1;e["updatedAt"]=now();normalizeEntryInPlace(e);
             if(e.value("error",std::string{}).empty())e["status"]=e.value("ready",false)?"ready":"missing";
             original["entries"][key]=e;save(original,current);return e;
+        }
+        if(a.value("action",std::string{})=="playback-failed"&&a.contains("shortcutTarget")){
+            // The delivered key alone cannot distinguish a shortcut from the game behind a stale alias.
+            const auto& target=a.at("shortcutTarget");
+            const auto exe=stringField(target,"executable"),reported=stringField(a,"key");
+            const auto appId=target.value("appId",int64_t{-1});
+            if(exe.empty()||!safeKey(reported)||appId<0||appId>2147483647)throw std::runtime_error("media-stale-playback-target");
+            const auto check=[&]{requireCommitCurrent(current);steamDemand::require(a);};
+            const Json selection={{"appId",appId},{"executable",exe},{"catalogSource","steam-shortcut"}};
+            bool fenced=false;
+            if(canonicalKey(j,selection,check,&fenced)!=reported||(fenced&&reported.starts_with("steam-")))
+                throw std::runtime_error("media-stale-playback-target");
         }
         auto e=seed(j,a);if(a.value("bindingRevision",uint64_t{0})!=e.value("bindingRevision",uint64_t{0}))throw std::runtime_error("media-edit-conflict");
         const auto action=a.value("action",std::string{});const auto slot=a.value("slot",e.value("wallpaperMode",std::string{"dynamic"}));if(slot!="static"&&slot!="dynamic")throw std::runtime_error("media-slot-invalid");
@@ -1169,17 +1404,29 @@ public:
     Json identity(const std::string& executable,bool* storageUnavailable=nullptr)const{
         if(storageUnavailable)*storageUnavailable=false;
         try{namespace cache=custom_steam_library::identity_cache;
-            auto snapshot=cache::readMediaSnapshot(cache::cachePath(root_,executable));
+            const auto key = cache::executableKey(executable);
+            auto snapshot = cache::readMediaSnapshot(cache::detail::cachePathForKey(root_, key));
             if(!snapshot.exists||snapshot.oversized)return Json::object();
             std::shared_ptr<const Json> parsed;
             Json uncached;
             if(snapshot.bytes.size()<=16*1024){
                 // Reuse only parsing. Fresh file and handle checks precede every lookup.
                 struct Slot{std::string bytes;std::shared_ptr<const Json> value;};
-                static std::array<Slot,128> slots;
+                struct Set { std::array<Slot, 2> slots; size_t victim = 0; };
+                static std::array<Set, 64> sets;
                 static std::mutex mutex;
-                const auto index=std::hash<std::string>{}(snapshot.bytes)%slots.size();
-                {std::lock_guard lock(mutex);const auto& slot=slots[index];if(slot.value&&slot.bytes==snapshot.bytes)parsed=slot.value;}
+                auto& set = sets[std::hash<std::string>{}(snapshot.bytes) % sets.size()];
+                {
+                    std::lock_guard lock(mutex);
+                    for (size_t way = 0; way < set.slots.size(); ++way) {
+                        const auto& slot = set.slots[way];
+                        if (slot.value && slot.bytes == snapshot.bytes) {
+                            parsed = slot.value;
+                            set.victim = 1 - way;
+                            break;
+                        }
+                    }
+                }
 #ifdef YMCC_IPC_PEAK_DIAGNOSTICS
                 if(auto* counts=cache::ipcPeak::current){if(parsed)++counts->hits;else ++counts->parses;}
 #endif
@@ -1187,7 +1434,18 @@ public:
                     try{parsed=std::make_shared<const Json>(cache::strictJson(snapshot.bytes));}
                     catch(...){return Json::object();}
                     Slot next{std::move(snapshot.bytes),parsed};
-                    {std::lock_guard lock(mutex);std::swap(slots[index],next);}
+                    {
+                        std::lock_guard lock(mutex);
+                        const auto existing = std::find_if(set.slots.begin(), set.slots.end(), [&](const Slot& slot) {
+                            return slot.value && slot.bytes == next.bytes;
+                        });
+                        if (existing == set.slots.end()) {
+                            std::swap(set.slots[set.victim], next);
+                            set.victim = 1 - set.victim;
+                        } else {
+                            set.victim = 1 - static_cast<size_t>(existing - set.slots.begin());
+                        }
+                    }
                 }
             }else{
 #ifdef YMCC_IPC_PEAK_DIAGNOSTICS
@@ -1197,8 +1455,9 @@ public:
                 catch(...){return Json::object();}
             }
             const auto& value=parsed?*parsed:uncached;
-            if(!cache::recordValidValue(value,executable,now()))return Json::object();
+            if (!cache::detail::recordValidValue(value, now(), [&]() -> const auto& { return key; })) return Json::object();
             const auto& match=value["match"];
+            if(!compatibleManualIdentity(match,executable))return Json::object();
             return {{"appId",cache::integer(match,"appId")},{"name",stringField(value,"formalName",stringField(match,"formalName",stringField(match,"displayName")))},
                 {"verified",true},{"source","library-identity"}};
         }catch(const std::exception& error){
@@ -1209,8 +1468,10 @@ public:
 private:
     // Display/cache reuse only. Steam membership still comes from the current
     // account VDF; this never changes the EXE used to validate that membership.
+    using InventoryAliasPaths = std::unordered_map<const Json*, std::string>;
     Json shortcutWallpaperIdentity(const std::string& executable,const Json* inventoryState,const Json* inventoryConfig,
-                                   std::shared_ptr<const Json>* admissionScan=nullptr,const std::function<void()>& check={})const{
+                                   std::shared_ptr<const Json>* admissionScan=nullptr,const std::function<void()>& check={},
+                                   InventoryAliasPaths* aliasPaths=nullptr)const{
         if(check)check();const auto exact=identity(executable);if(check)check();if(exact.value("verified",false))return exact;
         try{
             namespace cache=custom_steam_library::identity_cache;
@@ -1222,6 +1483,12 @@ private:
                 return normalized(utf8(path.lexically_normal().wstring()));
             };
             const auto wanted=key(executable);if(wanted.empty())return Json::object();
+            const auto matchesPath = [&](const Json& item) {
+                if (!aliasPaths) return key(stringField(item, "path")) == wanted;
+                const auto cached = aliasPaths->find(&item);
+                if (cached != aliasPaths->end()) return cached->second == wanted;
+                return aliasPaths->emplace(&item, key(stringField(item, "path"))).first->second == wanted;
+            };
             std::shared_ptr<const Json> owned;
             if(!inventoryState){
                 if(admissionScan){
@@ -1239,7 +1506,7 @@ private:
             for(const auto& game:state["games"]){
                 if(check)check();
                 if(!game.is_object()||!game.contains("candidates")||!game["candidates"].is_array())continue;
-                unsigned aliases=0;for(const auto& item:game["candidates"])if(item.is_object()&&key(stringField(item,"path"))==wanted){
+                unsigned aliases=0;for(const auto& item:game["candidates"])if(item.is_object()&&matchesPath(item)){
                     if(stringField(item,"role")!="launcher")return Json::object();++aliases;
                 }
                 if(!aliases)continue;if(aliases!=1||++associations!=1)return Json::object();
@@ -1256,7 +1523,8 @@ private:
                 if(config.contains("manualBuckets")&&config["manualBuckets"].is_object())for(auto it=config["manualBuckets"].begin();it!=config["manualBuckets"].end();++it){
                     const auto excluded=key(it.key());if((excluded==wanted||excluded==primaryKey||excluded==directory)&&it.value().is_object()&&stringField(it.value(),"bucket")=="non-game")return Json::object();
                 }
-                if(check)check();found=identity(primary);if(check)check();if(!found.value("verified",false))return Json::object();
+                if(check)check();found=identity(primary);if(check)check();
+                if(!found.value("verified",false)||!compatibleManualIdentity(found,executable,{},check))return Json::object();
                 found["source"]="library-launcher-wallpaper";
             }
             if(check)check();return associations==1?found:Json::object();
@@ -1268,28 +1536,39 @@ public:
     }
     template<class Allow>
     Json collectOrphans(const Allow& allow)const{
-        const auto counts=[](size_t examined,size_t removed,size_t temporaryRemoved){
-            return Json{{"examined",examined},{"removed",removed},{"temporaryRemoved",temporaryRemoved}};
+        const auto counts=[](size_t examined,size_t removed,size_t temporaryRemoved,bool complete){
+            return Json{{"examined",examined},{"removed",removed},{"temporaryRemoved",temporaryRemoved},{"complete",complete}};
         };
-        if(!allow())return counts(0,0,0);
+        if(!allow())return counts(0,0,0,false);
         Lock lock(root_);
-        if(!allow())return counts(0,0,0);
-        const auto j=readOnlyDocument();std::set<std::wstring> used;
+        if(!allow())return counts(0,0,0,false);
+        const auto j=readOnlyDocument();std::set<std::string> used;
         std::string collectionRoot;
+        const auto fileKey=[](const fs::path& path){return normalized(utf8(path.filename().wstring()));};
         for(const auto& e:j->at("entries"))for(const auto& a:e["assets"])if(a.is_object()){
-            used.insert(checkedAssetPath(a,&collectionRoot).filename().wstring());
-            if(const auto* variant=playback30Asset(a))used.insert(checkedAssetPath(*variant,&collectionRoot).filename().wstring());
+            used.insert(fileKey(checkedAssetPath(a,&collectionRoot)));
+            if(const auto* variant=playback30Asset(a))used.insert(fileKey(checkedAssetPath(*variant,&collectionRoot)));
         }
         if(!collectionRoot.empty()&&collectionRoot!=assetRootPrefix())throw std::runtime_error("media-storage-root-changed");
-        const auto directory=root_/L"artwork"/L"video";std::error_code ec;size_t examined=0,removed=0;
-        for(fs::directory_iterator it(directory,ec),end;!ec&&it!=end&&examined<10000;it.increment(ec),++examined){
-            if(it->is_symlink(ec)||!it->is_regular_file(ec)||used.count(it->path().filename().wstring()))continue;
-            const auto extension=it->path().extension().wstring();if(extension!=L".mp4"&&extension!=L".webm"&&extension!=L".jpg"&&extension!=L".png"&&extension!=L".webp"&&extension!=L".bmp"&&extension!=L".ico")continue;
-            const auto id=utf8(it->path().stem().wstring());if(id.size()!=32||!safeKey(id))continue;
-            const auto age=fs::file_time_type::clock::now()-it->last_write_time(ec);if(ec||age<std::chrono::hours(24))continue;
-            if(!allow())return counts(examined,removed,0);
-            if(fs::remove(it->path(),ec))++removed;ec.clear();
-        }return counts(examined,removed,capacity::collectTemporary(root_,allow));
+        const auto directory=custom_steam_library::ioPath(root_/L"artwork"/L"video");
+        std::error_code enumerationError;size_t examined=0,removed=0;bool fileError=false;
+        fs::directory_iterator it(directory,enumerationError),end;
+        if(enumerationError==std::errc::no_such_file_or_directory)enumerationError.clear();
+        for(;!enumerationError&&it!=end&&examined<10000;it.increment(enumerationError),++examined){
+            if(!capacity::ownedName(it->path())||used.count(fileKey(it->path())))continue;
+            std::error_code ec;
+            const auto status=it->symlink_status(ec);
+            if(ec){fileError=true;continue;}
+            if(!fs::is_regular_file(status))continue;
+            const auto age=fs::file_time_type::clock::now()-it->last_write_time(ec);
+            if(ec){fileError=true;continue;}
+            if(age<std::chrono::hours(24))continue;
+            if(!allow())return counts(examined,removed,0,false);
+            if(fs::remove(it->path(),ec))++removed;
+            if(ec)fileError=true;
+        }
+        const auto temporary=capacity::collectTemporary(root_,allow);
+        return counts(examined,removed,temporary.removed,!enumerationError&&!fileError&&it==end&&temporary.complete&&allow());
     }
     bool consoleOwnerCurrent(const Json& target)const{
         if(!localConsoleOffer(target))return false;
@@ -1314,9 +1593,9 @@ public:
         }
         return true;
     }
-    static bool consoleOwnerRow(const Json& row){
+    static bool consoleOwnerRow(const Json& row, bool passedInventoryFilter=false){
         return !row.value("steamNative",false)&&!row.contains("nativeSteam")&&!row.contains("steamNativeRecord")&&
-            !custom_steam_library::builtinExcludedSteamTool(row)&&stringField(row,"status")!="unrecognized-tool"&&
+            (passedInventoryFilter || (!custom_steam_library::builtinExcludedSteamTool(row)&&stringField(row,"status")!="unrecognized-tool"))&&
             stringField(row,"contentType")=="game"&&stringField(row,"primaryRole")=="main-game"&&
             row.value("scanComplete",false)&&row.value("uniquePrimaryInvariant",false);
     }
@@ -1341,23 +1620,35 @@ public:
         static constexpr std::wstring_view excludedStems[]={
 #include "game_detection_blacklist_entries.h"
         };
+        // All candidate addresses belong to this immutable inventory snapshot.
+        // A short shortcut list does not amortize the lookup table.
+        std::optional<InventoryAliasPaths> aliasPaths;
+        if (added.size() >= 8) aliasPaths.emplace();
         const auto accept=[&](const Json& game){
             if(check)check();
             if(!game.is_object())return;
             const auto exe=stringField(game,"primaryExecutable");if(exe.empty())return;
-            const auto exeKey=normalized(exe);if(!seen.insert(exeKey).second)return;
+            auto executablePath = wide(exe);
+            const auto exeKey = utf8(normalizedWide(executablePath));
+            if (!seen.insert(exeKey).second) return;
             if(stringField(game,"contentType")=="non-game"||stringField(game,"status")=="unrecognized-tool"||custom_steam_library::builtinExcludedSteamTool(game))return;
-            auto stem=wide(normalized(utf8(fs::path(wide(exe)).stem().wstring())));bool excluded=false;
+            const auto stem = normalizedWide(fs::path(std::move(executablePath)).stem().wstring());
+            bool excluded = false;
             for(auto pattern:excludedStems){if(pattern.ends_with(L"*")){pattern.remove_suffix(1);if(stem.starts_with(pattern)){excluded=true;break;}}else if(stem==pattern){excluded=true;break;}}
             if(excluded)return;const auto directory=stringField(game,"gameDirectory");
             if(!manuallyExcluded.empty()&&(manuallyExcluded.contains(exeKey)||
                 (!directory.empty()&&manuallyExcluded.contains(normalized(directory)))))return;
             const auto found=added.find(exeKey);
             // Use the same configuration snapshot for row filtering and alias eligibility.
-            auto id=found!=added.end()?shortcutWallpaperIdentity(exe,&state,&config):identity(exe);if(!id.value("verified",false))id={{"appId",0},{"name",stringField(game,"primaryProductName",stringField(game,"directoryName"))},{"verified",false}};
+            auto id=found!=added.end()?shortcutWallpaperIdentity(exe,&state,&config,nullptr,{},aliasPaths ? &*aliasPaths : nullptr):identity(exe);
+            if(!id.value("verified",false)){
+                auto title=mediaDisplayTitle(stringField(game,"primaryProductName",stringField(game,"directoryName")));
+                if(title.empty()&&found!=added.end())title=mediaDisplayTitle(stringField(*found->second,"name"));
+                id={{"appId",0},{"name",std::move(title)},{"verified",false}};
+            }
             id["executable"]=exe;id["gameDirectory"]=directory;id["sourceTier"]=2;id["catalogSource"]="ymcc-confirmed";
             if(found!=added.end()){id["catalogSource"]="steam-shortcut";for(const auto* field:{"shortcutAppId","steamAccount","lastPlayed"})if(found->second->contains(field))id[field]=(*found->second)[field];}
-            else if(!id.value("verified",false)&&consoleOwnerRow(game)&&localConsoleOffer(id))id["catalogSource"]="local-console";
+            else if(!id.value("verified",false)&&consoleOwnerRow(game, /*passedInventoryFilter=*/true)&&localConsoleOffer(id))id["catalogSource"]="local-console";
             result.push_back(std::move(id));
         };
         // Keep confirmed rows first without copying the library scan tree.

@@ -45,6 +45,8 @@ public:
 };
 using PurposeAdmission=std::function<bool(Purpose)>;
 using CancellationEventFactory=std::function<HANDLE(const DescriptorV1&)>;
+// The observer receives evidence from the failed check itself, with no second reader.
+using FanWriteRejectionObserver = void (*)(const DescriptorV1&, const char*, const SharedPowerV1*) noexcept;
 inline std::atomic<std::uint64_t> issuedScopeIdentities{0};
 
 // Source-side qualification/ledger. Transport authenticates the actual peer
@@ -63,6 +65,8 @@ class NativeScope final {
     const PurposeAdmission purposeAdmission_;
     const CancellationEventFactory eventFactory_;
     const std::shared_ptr<std::atomic<bool>> providerOpen_;
+    const FanWriteRejectionObserver observeFanWriteRejection_;
+    std::atomic<bool> fanWriteRejectionReported_{false};
     ProcessHold consumer_;
     RevocationMirrors::Registration registration_;
     std::shared_ptr<void> inheritedCancellation_; // Original source's one-way event link, not another power lease.
@@ -80,8 +84,20 @@ class NativeScope final {
     std::atomic<bool> nativeTaskPublished_{false},nativeTaskReturned_{false};
     HANDLE nativeTaskJob_=nullptr;
     NativeScope(DescriptorV1 binding,Reader reader,PurposeAdmission admission,
-                std::shared_ptr<std::atomic<bool>> providerOpen,CancellationEventFactory eventFactory)
-        :binding_(binding),reader_(reader),purposeAdmission_(std::move(admission)),eventFactory_(std::move(eventFactory)),providerOpen_(std::move(providerOpen)){}
+                std::shared_ptr<std::atomic<bool>> providerOpen,CancellationEventFactory eventFactory,
+                FanWriteRejectionObserver observer)
+        :binding_(binding),reader_(reader),purposeAdmission_(std::move(admission)),eventFactory_(std::move(eventFactory)),
+         providerOpen_(std::move(providerOpen)),observeFanWriteRejection_(observer){}
+    bool rejectCurrent(const char* reason, const SharedPowerV1* observed = nullptr,
+                       bool cancelScope = true) noexcept {
+        // Reserve the comparison evidence before signaling cancellation, so a
+        // subsequent liveness failure cannot consume the diagnostic first.
+        const bool report = observeFanWriteRejection_ && binding_.purpose == Purpose::FanWrite &&
+            !fanWriteRejectionReported_.exchange(true, std::memory_order_relaxed);
+        if (cancelScope) cancel();
+        if (report) observeFanWriteRejection_(binding_, reason, observed);
+        return false;
+    }
     bool snapshotCurrent(const SharedPowerV1& value) const noexcept {
         return binding_.purpose==Purpose::RtssOverlayCommand?samePowerRevocation(binding_.captured,value):
             samePowerObservation(binding_.captured,value);
@@ -118,16 +134,37 @@ public:
         output=value;return true;
     }
     bool current(HANDLE authenticatedPeer,Purpose required) noexcept {
-        if(required!=binding_.purpose||!peerCurrent(authenticatedPeer)||!live())return false;
-        if(!purposeAdmitted()){cancel();return false;}
+        if (required != binding_.purpose || !peerCurrent(authenticatedPeer)) return false;
+        if (!live()) return rejectCurrent("scope-not-live", nullptr, false);
+        if (!purposeAdmitted()) {
+            return rejectCurrent("purpose-denied");
+        }
+        if (!peerCurrent(authenticatedPeer) || !live()) {
+            return rejectCurrent("scope-lost-before-observation");
+        }
         SharedPowerV1 value;
-        if(!read(authenticatedPeer,value)||(value.flags&kNotificationPending)||
-           !snapshotCurrent(value)){cancel();return false;}
+        if (!capturePowerObservation(reader_, value)) {
+            return rejectCurrent("observation-unavailable");
+        }
+        if (!live() || !peerCurrent(authenticatedPeer)) {
+            return rejectCurrent("scope-lost-after-observation", &value);
+        }
+        if ((value.flags & kNotificationPending) || !snapshotCurrent(value)) {
+            return rejectCurrent("observation-changed", &value);
+        }
         // Purpose callbacks run outside the registry/provider locks. A second
         // Native current read closes a change made while the owner was checked.
-        if(purposeAdmitted()&&capturePowerObservation(reader_,value)&&snapshotCurrent(value)&&
-            live()&&peerCurrent(authenticatedPeer))return true;
-        cancel();return false;
+        if (!purposeAdmitted()) {
+            return rejectCurrent("purpose-denied-on-recheck");
+        }
+        if (!capturePowerObservation(reader_, value)) {
+            return rejectCurrent("observation-unavailable-on-recheck");
+        }
+        if (!snapshotCurrent(value)) {
+            return rejectCurrent("observation-changed-on-recheck", &value);
+        }
+        if (live() && peerCurrent(authenticatedPeer)) return true;
+        return rejectCurrent("scope-lost-on-recheck", &value);
     }
     void cancel() noexcept {
         cancelled_.store(true,std::memory_order_release);
@@ -167,6 +204,7 @@ private:
     RevocationMirrors& mirrors_;
     const std::size_t maximumOutstanding_;
     ProcessIdentityV1 provider_;
+    const FanWriteRejectionObserver observeFanWriteRejection_;
     std::shared_ptr<std::atomic<bool>> providerOpen_;
     std::atomic<bool> closed_{false},admissionSealed_{false};
     std::mutex mutex_;
@@ -210,8 +248,9 @@ private:
         }catch(...){return {};}
     }
 public:
-    NativeProvider(Reader reader,RevocationMirrors& mirrors,std::size_t maximumOutstanding=256) noexcept
-        :reader_(reader),mirrors_(mirrors),maximumOutstanding_(maximumOutstanding){
+    NativeProvider(Reader reader,RevocationMirrors& mirrors,std::size_t maximumOutstanding=256,
+                   FanWriteRejectionObserver observer=nullptr) noexcept
+        :reader_(reader),mirrors_(mirrors),maximumOutstanding_(maximumOutstanding),observeFanWriteRejection_(observer){
         try{providerOpen_=std::make_shared<std::atomic<bool>>(true);}catch(...){closed_=true;}
         changed_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if(!changed_)closed_=true;
@@ -252,7 +291,7 @@ private:
             binding.scope={scopeIdentity+1,provider_.birth100ns};
             // No Reader, purpose callback or Win32 allocation runs under the
             // provider lock. Original observeRead closes its registration race.
-            auto scope=std::shared_ptr<NativeScope>(new NativeScope(binding,reader_,std::move(admission),providerOpen_,eventFactory));
+            auto scope=std::shared_ptr<NativeScope>(new NativeScope(binding,reader_,std::move(admission),providerOpen_,eventFactory,observeFanWriteRejection_));
             if(nativeTaskOwner){
                 scope->nativeTaskBorrow_=true;*nativeTaskOwner=scope; // Retain every partial owned duplicate before another fallible step.
                 BOOL member=FALSE;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};

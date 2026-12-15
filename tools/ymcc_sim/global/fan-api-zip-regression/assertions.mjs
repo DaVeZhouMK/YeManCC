@@ -1,5 +1,6 @@
 /** Assertions about original CLI artifacts, never replacements for its consumer. */
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 const physicalFlags=['hardwareValidated','operatingSystemSleepPerformed','installedApplicationMutated','fullProductAcceptance','exactEventTimelineReplayed'];
 export function assertCliCompletion(execution,stdout,expectedExit,expectedStatus,signalFile) {
@@ -13,6 +14,13 @@ export function assertCliCompletion(execution,stdout,expectedExit,expectedStatus
  const outputs=stdout.split(/\r?\n/).filter(line=>line.startsWith('RESULT '));
  assert.equal(outputs.length,1,'UNIQUE_ACTUAL_RESULT');
  assert.equal(path.resolve(outputs[0].slice(7)),path.resolve(signalFile),'ACTUAL_RESULT_PATH');
+}
+export function readBoundPlan(bytes, signal) {
+ const reference=signal.planReference;
+ assert(reference?.path==='log-replay-plan.json'&&reference.jsonPointer==='', 'SIGNAL_PLAN_REFERENCE_TARGET');
+ assert.equal(reference.bytes,bytes.length,'SIGNAL_PLAN_REFERENCE_BYTES');
+ assert.equal(reference.sha256,createHash('sha256').update(bytes).digest('hex'),'SIGNAL_PLAN_REFERENCE_SHA256');
+ return JSON.parse(bytes);
 }
 export function assertScope(plan,signal,archiveSha) {
  assert.equal(plan.sourceArchive.sha256,archiveSha,'PLAN_ARCHIVE_IDENTITY');

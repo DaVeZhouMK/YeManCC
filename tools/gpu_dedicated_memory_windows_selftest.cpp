@@ -621,6 +621,25 @@ int main(int argc,char** argv){try{
     const auto powerApply=[&](const Json& snap,const std::function<bool()>& current){
         auto j=runtimeApply(root.wstring(),rogDeviceClass,Json{{"fence",snap.at("fence")},{"option","mib:4096"},{"confirmed",true}},current);balanced();return j;
     };
+    prepareRog();
+    auto scopedRogSnapshot = readRogNow();
+    auto probes = state.probeCalls;
+    auto asusOpens = state.asusOpens;
+    auto journalOpens = state.fileOpens;
+    auto retiredProbe = powerApply(scopedRogSnapshot,[&]{ return state.probeCalls == probes; });
+    check(retiredProbe == powerRetired() && state.probeCalls == probes + 1 &&
+        state.asusOpens == asusOpens && state.fileOpens == journalOpens && state.asusWrites == 0,
+        "retired save preflight must not start an ASUS read or open the journal");
+
+    prepareRog();
+    scopedRogSnapshot = readRogNow();
+    probes = state.probeCalls;
+    asusOpens = state.asusOpens;
+    const auto retiredBinding = powerApply(scopedRogSnapshot,[&]{ return state.probeCalls < probes + 2; });
+    check(!retiredBinding.at("ok").get<bool>() && !retiredBinding.at("writeDiagnostics").at("valueWriteAttempted").get<bool>() &&
+        state.probeCalls == probes + 2 && state.asusOpens == asusOpens + 1 && state.asusWrites == 0,
+        "retired write binding must stop before the next ASUS read and skip post-write verification");
+
     for(const auto phase:{"expired-at-intake","expired-at-journal-publish","expired-at-firmware-submit","expired-after-submit"}) {
         prepareRog();const auto snap=readRogNow();const auto opens=state.asusOpens;
         const std::string stage(phase);

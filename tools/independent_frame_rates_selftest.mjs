@@ -66,7 +66,9 @@ const loadLimits=backend=>evaluate(fs.readFileSync('src/bridge/frameRateLimits.t
 const limits=loadLimits(float);
 perf.onContinuousPerformanceApplied=cb=>{appliedListeners.add(cb);return()=>appliedListeners.delete(cb);};
 const runtime=directed?null:evaluate(fs.readFileSync('src/bridge/gamePolicyRuntime.ts','utf8'),{'./performanceControls':performanceModels,'./gamedetect':detectionPort,'./powerSource':{powerSourceMode:source,powerSourceBatteryPresent:vue.ref(true)},'./yeman':yeman,'./frameRateLimits':limits,'./autofloat':float,'./gamePolicyTarget':target,'./performanceSchedule':perf,'@/scheduler':{registerScheduledTask(name,ms,run){tasks.set(name,{ms,run});return()=>tasks.delete(name)}},'./api':api,'./quickActionLock':{isQuickActionBusy:()=>false},'./gameCorePolicy':{onForegroundSmtApplied:()=>()=>{},detectGameCorePolicy:async()=>({heterogeneous:false,smtAvailable:false}),applyGameCorePolicy:async()=>({ok:true,applied:true}),clearGameCorePolicy:async()=>{trace.cores.push('clear');return true}},
- './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},
+ './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted,
+  sharedPowerOperationKey:powerModule.sharedPowerOperationKey,
+  captureSharedPowerPublicationPermit:()=>powerModule.captureSharedPowerPublicationPermit(sharedPower.getSharedPowerLifecycle)},
  './powerResume':evaluate(fs.readFileSync('src/bridge/powerResume.ts','utf8')),'./settingsRepository':repository,
  './monitorData':{subscribeMonitorControlSnapshot:()=>()=>{}},
  './monitorSnapshotSignals':evaluate(fs.readFileSync('src/bridge/monitorSnapshotSignals.ts','utf8'),{'./monitorFrameTime':evaluate(fs.readFileSync('src/bridge/monitorFrameTime.ts','utf8')),'./monitorCoreTiles':evaluate(fs.readFileSync('src/bridge/monitorCoreTiles.ts','utf8'))}),
@@ -83,6 +85,53 @@ function record(ac,dc){return model.dedicatedFrameRateRecord(rates(ac,dc))}
 
 if(sharedPowerOnly){
  const results=[];
+ {
+ const kind='performance-panel-successor-ready-while-edit-pending';
+ try {
+  const source=fs.readFileSync('src/components/ContinuousPerformancePanel.vue','utf8');
+  const fragment=source.slice(source.indexOf('function invalidateDraft()'),source.indexOf('function saveFrame('));
+  for(const retiredRejects of [false,true]){
+   let publication=8, reads=0;
+   const writes=[];
+   const ref=value=>({value});
+   const data=fps=>({bank:{},side:'ac',powerScheme:'yeman',frameRates:{ac:{fps}},identity:{side:'ac'}});
+   const c={alive:true,epoch:0,readEpoch:0,draftRevision:0,pending:null,editingInput:null,contextInvalidated:false,
+    writingScheme:undefined,refreshPending:false,editSide:ref(null),saving:ref(false),savingChoice:ref(false),
+    removalBusy:ref(false),panelElement:ref(null),props:{scope:'global'},cpuManaged:ref(true),draft:ref({}),powerScheme:ref('yeman'),
+    snapshot:ref(data(60)),frames:ref({}),frame:ref(null),note:ref(''),activeCommit:undefined,observedPowerPublication:undefined,
+    window:{dispatchEvent(){}},CustomEvent:class{},structuredClone,emit(){},usesNativePerformancePower:()=>true,
+    captureSharedPowerPublicationPermit:()=>{const rev=publication;return rev && {operationKey:String(rev),wire:{powerScope:[rev,1,1],powerPublicationRevision:rev},current:()=>rev===publication};},
+    getContinuousPerformanceSnapshot:async(_scope,_side,_timing,access)=>{assert.equal(access,'read-only');++reads;return data(90);},patchContinuousBank:bank=>bank,merge:(prior,patch)=>({...prior,...patch}),
+    continuousPerformanceSaveNotice:()=>'',
+    updateContinuousPerformanceControls:()=>new Promise((resolve,reject)=>{writes.push({resolve,reject});})};
+   vm.runInNewContext(transformSync(fragment,{loader:'ts'}).code,c);
+   const old=c.commit({frameRate:{fps:70}});
+   assert.equal(writes.length,1);
+   publication=0;c.onPerformancePowerChanged();
+   assert.equal(reads,0,'sleep transition must not begin a read');
+   publication=9;c.onPerformancePowerChanged();c.onPerformancePowerChanged();
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(reads,1,'successor Ready must read before the previous edit settles');
+   assert.equal(c.frame.value?.fps,90,c.note.value);
+   const successor=c.commit({frameRate:{fps:95}});
+   assert.equal(writes.length,2);
+   assert.equal(c.saving.value,true);
+   if(retiredRejects)writes[0].reject(Error('retired edit failed'));
+   else writes[0].resolve(data(70));
+   await old;
+   assert.equal(c.frame.value.fps,90);
+   assert.equal(c.note.value,'');
+   assert.equal(c.saving.value,true,'retired edit must leave successor saving');
+   assert.equal(reads,1,'retired edit must not request another read');
+   writes[1].resolve(data(95));
+   await successor;
+   assert.equal(c.frame.value.fps,95);
+   assert.equal(c.saving.value,false);
+   assert.equal(c.note.value,'设置已保存');
+  }
+  results.push({kind,status:'PASS'});
+ }catch(error){results.push({kind,status:'FAIL',error:{message:error.message,stack:error.stack}});}
+ }
  const publish=patch=>{powerFact={...powerFact,...patch};powerEvents.get('power.lifecycleChanged')?.(powerSnapshot());};
  {
   const kind='retire-legacy-frame-migration-before-settings-dispatch';
@@ -367,11 +416,30 @@ if(sharedPowerOnly){
    await realFloat.enableContinuousFloat(bank,'ac',75,async()=>true,async()=>{});
    assert.equal(await service.applyIndependentFrameRates(),true);assert.equal(realFloat.getFloatInfo().target,45);
    assert.deepEqual(trace.writes,[]);assert.deepEqual(trace.rtss,[45]);
-   results.push({kind,status:'PASS',observed:{preferenceWrites:trace.writes.length,rtss:trace.rtss,newTarget:realFloat.getFloatInfo().target}});
+   const onlineObserved={rtss:[...trace.rtss],newTarget:realFloat.getFloatInfo().target};
+   await realFloat.setFloatTarget(75,'runtime');resetTrace();mockRtssOffline=true;
+   const targets=[],off=realFloat.onFloatUpdate(state=>targets.push(state.target));
+   const edit={side:'ac',dedicated:false,fps:45};
+   try{
+    assert.equal(await service.applyIndependentFrameRates(undefined,false,edit),false);
+    const offlineTarget=realFloat.getFloatInfo().target;assert.equal(offlineTarget,45);
+    assert.equal(await service.applyIndependentFrameRates(),true);
+    assert.deepEqual(targets,[45]);
+    assert.deepEqual(trace.writes,[]);assert.deepEqual(trace.rtss,[]);assert.deepEqual(trace.reloads,[]);
+    await realFloat.setFloatTarget(75,'runtime');targets.length=0;
+    let admitted=true;
+    powerReadHook=async read=>{if(read===3)admitted=false;};trace.powerReads=0;
+    assert.equal(await service.applyIndependentFrameRates(()=>admitted,false,edit),false);
+    assert.equal(trace.powerReads,3,'retire during the final side recheck');
+    assert.equal(realFloat.getFloatInfo().target,75);assert.deepEqual(targets,[]);
+    assert.deepEqual(trace.writes,[]);assert.deepEqual(trace.reloads,[]);
+    results.push({kind,status:'PASS',observed:{...onlineObserved,preferenceWrites:trace.writes.length,offlineTarget,
+     retiredOfflineTarget:realFloat.getFloatInfo().target,offlineReloads:trace.reloads.length}});
+   }finally{off();mockRtssOffline=false;powerReadHook=null;}
   }catch(error){results.push({kind,status:'FAIL',observed:{writes:trace.writes,rtss:trace.rtss},error:{message:error.message,stack:error.stack}});}
   finally{release(null);await closing;await realFloat.disableFloat();stop();powerFact=null;assert.equal(intervals.size,0);assert.equal(powerTimers.size,0);}
  }
- const result={option:'--shared-power-only',passed:results.filter(x=>x.status==='PASS').length,failed:results.filter(x=>x.status==='FAIL').length,cases:results,sourceBindings:['src/bridge/frameRateLimits.ts','src/bridge/autofloat.ts','src/bridge/performanceSchedule.ts','src/bridge/powerLifecycleState.ts','tools/fixtures/performance_memory_fixture.mjs','tools/independent_frame_rates_selftest.mjs'].map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')}))};
+ const result={option:'--shared-power-only',passed:results.filter(x=>x.status==='PASS').length,failed:results.filter(x=>x.status==='FAIL').length,cases:results,sourceBindings:['src/components/ContinuousPerformancePanel.vue','src/bridge/frameRateLimits.ts','src/bridge/autofloat.ts','src/bridge/performanceSchedule.ts','src/bridge/powerLifecycleState.ts','tools/fixtures/performance_memory_fixture.mjs','tools/independent_frame_rates_selftest.mjs'].map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')}))};
  saveReceipt(result);console.log(JSON.stringify({option:result.option,passed:result.passed,failed:result.failed}));
  if(result.failed){for(const {kind,error} of results.filter(row=>row.status==='FAIL'))console.error(`${kind}: ${error.message}`);process.exitCode=1;}
 }else if(postPowerAwaitOnly){
@@ -570,13 +638,20 @@ await check('An explicit noncurrent bank or owner does not dispatch an unrelated
  try{assert.equal(await limits.applyIndependentFrameRates(undefined,false,{side:'ac',dedicated:false}),false);assert.deepEqual(trace.reloads,[]);}
  finally{game=null}
 });
-await check('Offline is only a settled preference for the automatic caller, never an explicit SDK receipt',async()=>{
- game=null;mode='ac';source.value='ac';mockRtssOffline=true;resetTrace();
+await check('Offline reconciles the current optimizer target without an explicit SDK receipt',async()=>{
+ const before=prefs,priorOptimizer=optimizer;
+ game=null;mode='ac';source.value='ac';prefs={rtss:{frameRates:rates(110,60)}};
+ optimizer={enabled:true,target:75};mockRtssOffline=true;resetTrace();
  try {
+  assert.equal(await limits.applyIndependentFrameRates(undefined,false,{side:'dc',dedicated:false,fps:60}),false);
+  assert.deepEqual(trace.targets,[],'a noncurrent bank cannot change the optimizer');
   assert.equal(await limits.applyIndependentFrameRates(undefined,false,{side:'ac',dedicated:false,fps:110}),false);
+  assert.equal(optimizer.target,110,'explicit offline edit must not wait for the resident to update the optimizer');
   assert.equal(await limits.applyIndependentFrameRates(),true);
+  assert.deepEqual(trace.targets,[110],'resident reconciliation does not reapply the same optimizer target');
   assert.deepEqual(trace.reloads,[]);
- } finally {mockRtssOffline=false;}
+  assert.deepEqual(trace.writes,[]);
+ } finally {mockRtssOffline=false;prefs=before;optimizer=priorOptimizer;}
 });
 await check('Recording a noncurrent power-side value does not apply it to current output',async()=>{resetTrace();mode='ac';source.value='ac';await limits.saveGlobalFrameRate('dc',40);await limits.applyIndependentFrameRates();assert.equal(actual,110);assert.deepEqual(trace.rtss,[])});
 await check('Native power gate and uninitialized game policy defer hardware changes',async()=>{actual=10;phase='resuming';assert.equal(await limits.applyIndependentFrameRates(),false);assert.equal(actual,10);phase='ready';initialized=false;assert.equal(await limits.applyIndependentFrameRates(),false);initialized=true});
@@ -728,6 +803,26 @@ await check('A retired performance frame edit cannot publish its saved snapshot'
  assert.deepEqual(publish,[130,135],'no second publication after the reset');
  assert.equal(owner.settings.rtss.frameRates.ac.fps,140);
 });
+for(const field of ['ceiling','lastFps','dc'])await check('Final frame receipt follows the complete edited side: '+field,async()=>{
+ const owner=createPerformanceMemoryFixture(),service=owner.frameRateService;
+ const before=await owner.schedule.getContinuousPerformanceSnapshot('global');
+ const request=field==='lastFps'?{fps:0,ceiling:0,lastFps:75}:{fps:60,ceiling:90,lastFps:60};
+ let dispatches=0;
+ service.applyIndependentFrameRates=async(current,_wake,edit)=>{
+  assert(current());assert.equal(edit.fps,request.fps);dispatches++;
+  const pair=structuredClone(owner.settings.rtss.frameRates);
+  if(field==='dc')pair.dc=model.frameRateSetting(45);
+  else pair.ac[field]=field==='ceiling'?120:85;
+  owner.settings.rtss.frameRates=pair;
+  return true;
+ };
+ const result=await owner.schedule.updateContinuousPerformanceControls(before.identity,{frameRate:request});
+ assert.equal(dispatches,1);assert.equal(result.frameRateSaved,true);
+ assert.equal(result.frameRates.ac.fps,request.fps);
+ if(field==='dc')assert.equal(result.frameRates.dc.fps,45);
+ else assert.equal(result.frameRates.ac[field],field==='ceiling'?120:85);
+ assert.equal(result.frameRateApplied,field==='dc',field+' changed after dispatch');
+});
 await check('A performance frame receipt cannot confirm a different FPS in the final readback',async()=>{
  const owner=createPerformanceMemoryFixture(),service=owner.frameRateService;
  const read=service.ensureGlobalFrameRates,dispatches=[],published=[];
@@ -764,6 +859,31 @@ await check('A performance frame receipt cannot confirm a different FPS in the f
  assert.equal(subsequent.frameRates.ac.fps,105);
  assert.equal(subsequent.frameRateSaved,undefined);assert.equal(subsequent.frameRateApplied,undefined);
  assert.deepEqual(dispatches,[100,105,105]);assert.deepEqual(published,[100]);
+});
+await check('A rejected RTSS dispatch keeps the saved frame edit distinct from a failed preference write',async()=>{
+ const owner=createPerformanceMemoryFixture(),service=owner.frameRateService,dispatches=[],published=[];
+ let rejectDispatch=true;
+ service.publishFrameRatesChanged=pair=>published.push(pair.ac.fps);
+ service.applyIndependentFrameRates=async(current,_wake,edit)=>{
+  assert.equal(current(),true);dispatches.push(edit.fps);
+  if(rejectDispatch)throw Error('RTSS transport rejected');
+  return true;
+ };
+ const initial=await owner.schedule.getContinuousPerformanceSnapshot('global');
+ const edit=await owner.schedule.updateContinuousPerformanceControls(initial.identity,{frameRate:rates(100,60).ac});
+ assert.equal(edit.frameRates.ac.fps,100);
+ assert.equal(owner.settings.rtss.frameRates.ac.fps,100);
+ assert.equal(edit.frameRateSaved,true);assert.equal(edit.frameRateApplied,false);
+ assert.match(performanceModels.continuousPerformanceSaveNotice(edit),/已保存.*下发失败.*RTSS transport rejected/);
+ const unchanged=await owner.schedule.updateContinuousPerformanceControls(edit.identity,{frameRate:edit.frameRates.ac});
+ assert.equal(unchanged.frameRateSaved,false);assert.equal(unchanged.frameRateApplied,false);
+ assert.match(performanceModels.continuousPerformanceSaveNotice(unchanged),/未变.*下发失败/);
+ rejectDispatch=false;
+ const retried=await owner.schedule.updateContinuousPerformanceControls(unchanged.identity,{frameRate:unchanged.frameRates.ac});
+ assert.equal(retried.frameRateSaved,false);assert.equal(retried.frameRateApplied,true);
+ assert.equal(retried.frameRateDispatchError,undefined);
+ assert.equal((await owner.schedule.getContinuousPerformanceSnapshot('global')).frameRateDispatchError,undefined);
+ assert.deepEqual(dispatches,[100,100,100]);assert.deepEqual(published,[100]);
 });
 await check('A performance frame receipt remains bound to its owner through the final readback',async()=>{
  for(const boundary of ['power side','game instance','caller admission']){

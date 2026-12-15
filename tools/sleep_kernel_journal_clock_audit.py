@@ -51,9 +51,57 @@ def supported_clock_contract(row):
             row.get('clockScope') == CLOCK_SCOPE and row.get('observationScope') == OBSERVATION_SCOPE)
 
 
+def observe_original_event(row):
+    """Exact time attested by the journal writer, not a new receipt or latency."""
+    if not supported_clock_contract(row):
+        return dict(state='unsupported-clock-contract')
+    detail = row['details']
+    if 'originalFileTime100ns' not in detail:
+        return dict(state='legacy-no-original-filetime')
+    value = detail['originalFileTime100ns']
+    if value is None:
+        return dict(state='original-filetime-not-admitted-at-ingress')
+    if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]{0,19}', value) or not u64(value, string=True):
+        return dict(state='malformed-original-filetime')
+    result = dict(state='reported-original-filetime', fileTime100ns=value)
+    if event_id(row) == 506:
+        for key in ('bootId', 'scenarioInstanceIdV2'):
+            number = u64(detail.get(key))
+            if number is not None:
+                result[key] = str(number)
+        admission = detail.get('entryAdmission')
+        if admission in ('display-only', 'cancellation-veto-only', 'control-suspend', 'not-original-entry'):
+            result['entryAdmission'] = admission
+    return result
+
+
+def observe_journal_power(row):
+    if not supported_clock_contract(row):
+        return dict(state='unsupported-clock-contract')
+    detail = row['details']
+    if 'sharedPowerAtJournalRead' not in detail:
+        return dict(state='unreported')
+    raw = detail['sharedPowerAtJournalRead']
+    if raw == {'known': False} and raw['known'] is False:
+        return dict(state='unavailable-at-read')
+    counters = ('generation', 'publicationRevision', 'observedNotificationSequence', 'suspendSerial')
+    flags = ('hardwareWritesAllowed', 'notificationPending')
+    if (not isinstance(raw, dict) or raw.get('known') is not True or
+            any(u64(raw.get(key)) is None for key in counters) or not raw['generation'] or
+            type(raw.get('phase')) is not int or raw['phase'] not in range(4) or
+            any(type(raw.get(key)) is not bool for key in flags)):
+        return dict(state='malformed')
+    return dict(state='reported-at-journal-read', phase=raw['phase'],
+                **{key: raw[key] for key in counters + flags})
+
+
 def observe_clocks(row):
     if not supported_clock_contract(row):
         return dict(state='unsupported-clock-contract')
+    if 'originalFileTime100ns' in row['details']:
+        original_state = observe_original_event(row)['state']
+        if original_state != 'reported-original-filetime':
+            return dict(state=original_state)
     original = row['details'].get('fileTime')
     if not isinstance(original, str) or not re.fullmatch(STAMP_LOCAL, original):
         return dict(state='original-event-local-time-unreported-or-invalid')
@@ -162,7 +210,8 @@ def review(path, *, include_broadcast_receipts=False):
                     broadcast_conflicts.add(seq)
             elif n is not None or broadcast:
                 copies[seq] += 1
-    clock_states, forms, witnesses = Counter(), Counter(), []
+    clock_states, exact_states, forms, witnesses = Counter(), Counter(), Counter(), []
+    journal_power_states = Counter()
     broadcast_states, broadcast_examples = Counter(), []
     for seq, (_, n, broadcast, row, loc) in sorted(rows.items(), reverse=True):
         if broadcast and seq not in broadcast_conflicts:
@@ -174,22 +223,29 @@ def review(path, *, include_broadcast_receipts=False):
         if seq in conflicts or n is None:
             continue
         clocks = observe_clocks(row)
+        exact = observe_original_event(row)
+        journal_power = observe_journal_power(row)
+        journal_power_states[journal_power['state']] += 1
         forms[(n, row['event'])] += 1
         clock_states[clocks['state']] += 1
+        exact_states[exact['state']] += 1
         if len(witnesses) < MAX_EXAMPLES:
             detail = row['details']
             reason = detail.get('reason')
             witnesses.append(dict(eventId=n, receiptForm=row['event'], writerSequence=seq,
                                   writerPowerGeneration=u64(row.get('writerPowerGeneration')),
                                   reason=reason if type(reason) is int else None,
-                                  duplicatePhysicalCopies=copies[seq], clock=clocks, locator=loc))
+                                  duplicatePhysicalCopies=copies[seq], clock=clocks, originalEvent=exact,
+                                  sharedPowerAtJournalRead=journal_power, locator=loc))
     if include_broadcast_receipts:
         result['broadcastReceipts'].update(
             excluded=dict(broadcast_counts, conflictingSequences=len(broadcast_conflicts)),
             retainedRowsByState=dict(broadcast_states), examples=broadcast_examples[::-1],
             examplesOmitted=sum(broadcast_states.values())-len(broadcast_examples))
     return dict(result, exportOperation=op, excluded=dict(counts, conflictingSequences=len(conflicts)),
-                retainedClocksByState=dict(clock_states), retainedRowsByForm=[dict(eventId=n, receiptForm=form, rows=k)
+                retainedClocksByState=dict(clock_states), retainedOriginalEventByState=dict(exact_states),
+                retainedJournalPowerByState=dict(journal_power_states),
+                retainedRowsByForm=[dict(eventId=n, receiptForm=form, rows=k)
                     for (n,form),k in sorted(forms.items())], examples=witnesses[::-1],
                 examplesOmitted=sum(forms.values())-len(witnesses))
 

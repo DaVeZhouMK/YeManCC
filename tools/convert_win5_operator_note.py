@@ -20,11 +20,18 @@ VIRTUAL_TYPES = {'关闭': 'disabled', '关闭虚拟手柄': 'disabled', 'SteamD
                  'PS5': 'dualsense-edge', 'DualSense Edge': 'dualsense-edge', 'Xbox': 'elite', 'Xbox Elite': 'elite'}
 LABELS = ('设备日期 / UTC 偏移', '机型', '游戏 / 显示模式', '是否同一游戏进程', '普通隔离', '虚拟手柄', '虚拟手柄类型', '高频日志', '测试按键',
           '打开前按键时间', '发出打开动作时间', '浮层打开时按键时间', '发出关闭动作时间', '关闭后按键时间',
-          '按下导出时间', '未复现或其他现象')
+          '按下导出时间', '浮层实际消失时间', '未复现或其他现象')
 RESPONSE_PART = re.compile(r'(?:^|\s|[;；])(?P<name>YMCC|游戏)\s*[:：]\s*(?P<value>[^；;\s]*)\s*(?:[;；]|$)')
 # A colon surrounded by a known label is the only line delimiter; a clock's
 # internal colons must stay in the original value.
 FIELD = re.compile(r'^(?P<key>[^:：]+)[:：](?P<value>.*)$')
+# The retired delivery template embedded a colon-delimited marker in its label.
+LEGACY_IDENTITY_FIELDS = (
+    ('testPackageSha', re.compile(r'测试包 ZIP SHA-256（应为 `[0-9a-f]{64}`）[:：](.*)')),
+    ('runningMarker', re.compile(r'导出 `runningNativeBuild\.compiledMarker`（应为 `YMCC-NATIVE-BUILD:v1:[0-9a-f]{64}`）[:：](.*)')),
+    ('writerAgreement', re.compile(r'marker writer PID / birth 与 exportOperation PID / birth 一致[:：](.*)')),
+    ('fieldArchiveSha', re.compile(r'原始回传 ZIP SHA-256[:：](.*)')),
+)
 MINUTE = re.compile(r'[0-9]{2}:[0-9]{2}')
 CLOCK = re.compile(r'[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?')
 DEVICE_HEADER = re.compile(r'(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})\s*(?:/|\s)\s*(?P<offset>[+-][0-9]{2}:[0-9]{2})')
@@ -40,9 +47,26 @@ def known_choice(value, choices, field, unknown):
 
 def read_template(text, *, zip_sha256):
     fields = {}
+    legacy = set()
     for line in text.splitlines():
         line = line.strip()
         if not line or line in ('```', '```text'):
+            continue
+        for name, pattern in LEGACY_IDENTITY_FIELDS:
+            old = pattern.fullmatch(line)
+            if old is None:
+                continue
+            if name in legacy:
+                raise ValueError('重复旧版旁注身份标签')
+            legacy.add(name)
+            claim = old[1].strip()
+            if name == 'fieldArchiveSha' and claim not in UNKNOWN:
+                if not re.fullmatch(r'[0-9a-fA-F]{64}', claim) or claim.lower() != zip_sha256:
+                    raise ValueError('旧版旁注的原始回传 ZIP SHA-256 与配对原件不符')
+            break
+        else:
+            old = None
+        if old is not None:
             continue
         match = FIELD.fullmatch(line)
         if match is None or (key := match['key'].strip()) not in LABELS:
@@ -121,6 +145,8 @@ def read_template(text, *, zip_sha256):
     persona = known_choice(fields.get('虚拟手柄类型', ''), VIRTUAL_TYPES, '虚拟手柄类型', None)
     if persona is not None:
         note['virtualControllerType'] = persona
+    if '浮层实际消失时间' in fields:
+        note['overlayDisappeared'] = raw_time('浮层实际消失时间', fields['浮层实际消失时间'])
     other = fields.get('未复现或其他现象', '')
     if other not in UNKNOWN and other.isprintable():
         note['otherObservationV1'] = dict(state='truncated' if len(other) > 512 else 'retained', text=other[:512])

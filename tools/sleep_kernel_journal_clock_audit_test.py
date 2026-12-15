@@ -14,7 +14,7 @@ from fixtures.sleep_residency.output_scope import bind_output_environment, fixtu
 
 from sleep_kernel_journal_clock_audit import (
     CLOCK_SCOPE, MAX_BROADCAST_EXAMPLES, OBSERVATION_SCOPE, event_id,
-    observe_broadcast_receipt, observe_clocks, review,
+    observe_broadcast_receipt, observe_clocks, observe_journal_power, observe_original_event, review,
 )
 from sleep_field_retry_audit import audit
 from verify_log_line_locator import verify_line
@@ -88,12 +88,54 @@ class KernelJournalClockTests(unittest.TestCase):
                 self.assertEqual(result['state'], state)
                 self.assertNotIn('journalMinusOriginalWallLabelMs', result)
 
+    def test_explicit_invalid_filetime_is_not_replaced_by_legacy_wall_label(self):
+        self.assertEqual(observe_original_event(fact())['state'], 'legacy-no-original-filetime')
+        for value in (None, 134414867754432831, True, '0', '01', ' 10', '18446744073709551616'):
+            row = fact()
+            row['details']['originalFileTime100ns'] = value
+            expected = 'original-filetime-not-admitted-at-ingress' if value is None else 'malformed-original-filetime'
+            with self.subTest(value=value):
+                self.assertEqual(observe_original_event(row), {'state': expected})
+                self.assertEqual(observe_clocks(row), {'state': expected})
+
+    def test_same_millisecond_original_order_survives_reverse_receipt_order(self):
+        with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-kernel-clock-') as work:
+            path = Path(work) / 'fixture.zip'
+            label = '2026-12-06 15:48:30.251'
+            entry = fact(10, event='kernel-power-506', details=dict(reason=28, fileTime=label,
+                originalFileTime100ns='134414867754432831', bootId=1, scenarioInstanceIdV2=3,
+                entryAdmission='control-suspend'))
+            exit = fact(11, details=dict(eventId=507, reason=28, fileTime=label,
+                originalFileTime100ns='134414867754430513'))
+            with ZipFile(path,'w') as z:
+                z.writestr('YeManCC-export-manifest.txt',f'processId=37\nexportOperation={json.dumps(OP)}\n')
+                z.writestr('sleep-facts.log',line(entry)+line(exit))
+            result = review(path)
+            self.assertEqual(result['retainedOriginalEventByState'], {'reported-original-filetime': 2})
+            a, b = result['examples']
+            self.assertEqual(a['clock']['originalEventLocalLabel'], b['clock']['originalEventLocalLabel'])
+            self.assertEqual(int(a['originalEvent']['fileTime100ns'])-int(b['originalEvent']['fileTime100ns']), 2318)
+            self.assertEqual(a['originalEvent']['bootId'], '1')
+            self.assertEqual(a['originalEvent']['scenarioInstanceIdV2'], '3')
+            self.assertEqual(a['originalEvent']['entryAdmission'], 'control-suspend')
+            self.assertNotIn('entryAdmission', b['originalEvent'])
+            self.assertFalse(result['matchedOriginalEventsCounted'] or result['independentWindowsEventProven'])
+
+    def test_admission_is_only_reported_not_inferred(self):
+        row = fact(event='kernel-power-506', details=dict(reason=12, originalFileTime100ns='134414867754432831'))
+        self.assertNotIn('entryAdmission', observe_original_event(row))
+        row['details']['entryAdmission'] = {'unrecognized': True}
+        self.assertNotIn('entryAdmission', observe_original_event(row))
+        row['details']['entryAdmission'] = 'display-only'
+        self.assertEqual(observe_original_event(row)['entryAdmission'], 'display-only')
+
     def test_exact_rows_wrong_writer_and_conflicting_sequence(self):
         with fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix='ymcc-kernel-clock-') as work:
             path = Path(work) / 'fixture.zip'
             previous = line(fact()) + line(fact(8))
             root = line(fact()) + line(fact(8,event='unrelated-but-same-seq')) + line(fact(9,writerProcessCreation100ns='42'))
-            root += line(fact(10,event='kernel-power-506',details=dict(reason=12,fileTime='2026-12-06 15:48:30.251')))
+            root += line(fact(10, details=dict(eventId=506, reason=12,
+                fileTime='2026-12-06 15:48:30.251', sharedPowerAtJournalRead=dict(known=False))))
             root += line(fact(11)).removesuffix(b'\n')
             with ZipFile(path,'w') as z:
                 z.writestr('YeManCC-export-manifest.txt',f'processId=37\nexportOperation={json.dumps(OP)}\n')
@@ -104,12 +146,32 @@ class KernelJournalClockTests(unittest.TestCase):
             self.assertFalse(x['physicalSleepOrFanOutcomeProven'] or x['matchedOriginalEventsCounted'])
             self.assertEqual(x['excluded'],dict(otherOrUnknownWriterRows=1,unqualifiedSequenceOrLineRows=1,conflictingSequences=1))
             self.assertEqual([(w['writerSequence'],w['duplicatePhysicalCopies']) for w in x['examples']],[(7,1),(10,0)])
+            self.assertEqual(x['retainedJournalPowerByState'], {'unavailable-at-read': 1, 'unreported': 1})
+            self.assertEqual(x['examples'][-1]['sharedPowerAtJournalRead'], {'state': 'unavailable-at-read'})
             for item in x['examples']:
                 l=item['locator']
                 verified=verify_line(path,l['archiveSha256'],l['member'],l['archiveEntryOccurrence'],l['line'],
                                      l['byteOffset'],l['byteLength'],l['rawLineSha256'])
                 self.assertEqual(verified['state'],'verified-line-bytes')
 
+
+    def test_journal_power_preserves_the_read_point_and_rejects_invalid_values(self):
+        def row(value):
+            item = fact()
+            item['details']['sharedPowerAtJournalRead'] = value
+            return item
+
+        power = dict(known=True, generation=12, publicationRevision=8, observedNotificationSequence=7,
+                     suspendSerial=1, phase=0, hardwareWritesAllowed=True, notificationPending=False)
+        expected = {key: value for key, value in power.items() if key != 'known'}
+        self.assertEqual(observe_journal_power(row(power)), dict(state='reported-at-journal-read', **expected))
+        self.assertEqual(observe_journal_power(fact()), dict(state='unreported'))
+        self.assertEqual(observe_journal_power(row(dict(known=False))), dict(state='unavailable-at-read'))
+        for invalid in (None, dict(known=0), dict(power, known=1), dict(power, phase=True),
+                        dict(power, generation=0), dict(power, notificationPending=0),
+                        dict(power, observedNotificationSequence=2**64)):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(observe_journal_power(row(invalid)), dict(state='malformed'))
 
     def test_broadcast_monotonic_contract(self):
         self.assertEqual(observe_broadcast_receipt(broadcast())['journalMinusReceiptTickMs'], 156)

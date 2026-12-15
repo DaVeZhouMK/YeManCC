@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {gzipSync} from 'node:zlib';
 const [inputFile,resultFile]=process.argv.slice(2);
 const inline=(globalThis as typeof globalThis & {__ymccGpuFixtureInput?:string}).__ymccGpuFixtureInput;
 if(inline===undefined&&(!inputFile||!resultFile))throw Error('OWNED_INPUT_AND_RESULT_REQUIRED');
@@ -30,5 +31,5 @@ for(const event of input.events){
  rows.push({eventId:event.id,status:'PASS',input:{event:'machine-capability',capability:'gpu.dedicatedMemory',observed},consumer:{modules:['src/bridge/gpuDedicatedMemory.ts','src/bridge/ipc.ts'],operation:'gpuDedicatedMemory.read → parseDedicatedMemorySnapshot → presentation',memoryReadOnly:true},state,feedback:{missingObservedFields:missing,supplementedFields:Object.keys(supplemented),supplementationProvenance:'source-derived-inert-binding-fixture',bindingVerified:false,saveInvoked:false,physicalObservation:false}});
 }
 if(attempts.externalNetwork||attempts.userStorage||attempts.writes||requests.length!==rows.length)throw Error('READ_ONLY_BOUNDARY_VIOLATED');
-const receipt=JSON.stringify({status:'PASS',rows,requests,attempts,executedProductModules:['src/bridge/gpuDedicatedMemory.ts','src/bridge/ipc.ts']},null,2);
-if(inline===undefined)fs.writeFileSync(resultFile,receipt,{flag:'wx'});else process.stdout.write(receipt);
+const receipt=JSON.stringify({status:'PASS',rows,requests,attempts,executedProductModules:['src/bridge/gpuDedicatedMemory.ts','src/bridge/ipc.ts']});
+if(inline===undefined)fs.writeFileSync(resultFile,receipt,{flag:'wx'});else process.stdout.write(gzipSync(receipt,{level:1}));

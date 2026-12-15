@@ -77,6 +77,8 @@ export const gpuDedicatedMemory = {
     const result = await invoke<unknown>('gpu.dedicatedMemory.get', permit.wire, { timeoutMs: 10000, signal });
     return !signal?.aborted && permit.current() ? result : null;
   },
-  save: (fence: string, option: string, permit: DedicatedMemoryPower) =>
-    permit.current() ? invoke<unknown>('gpu.dedicatedMemory.set', { fence, option, confirmed: true, ...permit.wire }, { timeoutMs: 15000 }) : Promise.resolve(null),
+  save: (fence: string, option: string, permit: DedicatedMemoryPower, signal?: AbortSignal) =>
+    !signal?.aborted && permit.current()
+      ? invoke<unknown>('gpu.dedicatedMemory.set', { fence, option, confirmed: true, ...permit.wire }, { timeoutMs: 15000, signal })
+      : Promise.resolve(null),
 };

@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 export const MODULE='tools/ymcc_sim/global/tdp-schedule-consumer';
 export const REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
 export const CASE_ID='performance.tdp-schedule-consumer';
-export function moduleSources(){return ['adapter.mjs','run.mjs','vm-io.mjs','fixture-clock.ts','spec.json','toolchain-inputs.json','runner.test.mjs'].map(name=>MODULE+'/'+name);}
+export function moduleSources(){return ['adapter.mjs','run.mjs','vm-io.mjs','fixture-clock.ts','spec.json','toolchain-inputs.json','runner.test.mjs'].map(name=>MODULE+'/'+name).concat('tools/boot_modes_fixture/harness.mjs');}
 export function getTdpScheduleConsumerAdapters(repo=REPO){
  const spec=JSON.parse(fs.readFileSync(path.join(repo,MODULE,'spec.json'),'utf8'));
  const declaration=tdpToolDeclaration(repo,spec.sourceInputs,JSON.parse(fs.readFileSync(path.join(repo,MODULE,'toolchain-inputs.json'),'utf8')));

@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import {executeOriginalBundle} from './vm-io.mjs';
 import {MODULE,REPO,CASE_ID,moduleSources} from './adapter.mjs';
+import {displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 const digest=data=>crypto.createHash('sha256').update(data).digest('hex');
 const hash=file=>digest(fs.readFileSync(file));
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
@@ -13,7 +14,14 @@ const write=(file,data)=>fs.writeFileSync(file,JSON.stringify(data,null,2)+'\n')
 const need=(condition,code)=>{if(!condition)throw Error(code);};
 const inside=(root,target)=>{const rel=path.relative(root,target);return rel===''||(rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel));};
 function sourceFile(root,relative){need(typeof relative==='string'&&!path.isAbsolute(relative)&&!relative.split(/[\\/]/).includes('..'),'TDP_SOURCE_PATH_INVALID');const actual=fs.realpathSync(path.join(root,relative));need(inside(fs.realpathSync(root),actual),'TDP_SOURCE_OUTSIDE_REPOSITORY');return actual;}
-export function parseArgs(args){need(args.length===2&&args[0]==='--evidence-dir'&&typeof args[1]==='string'&&path.isAbsolute(args[1])&&!/[\0\r\n]/.test(args[1]),'TDP_ARGUMENTS_INVALID');const root=path.resolve(args[1]);need(!inside(REPO,root),'TDP_EVIDENCE_IN_SOURCE');need(!fs.existsSync(root),'TDP_FRESH_EVIDENCE_REQUIRED');return {root};}
+function freshEvidence(value,repoRoot){
+ need(typeof value==='string'&&path.isAbsolute(value),'TDP_FRESH_EXTERNAL_EVIDENCE_REQUIRED');
+ const root=displayOwnerDirectory(value);
+ need(!inside(REPO,root)&&!inside(repoRoot,root),'TDP_EVIDENCE_IN_SOURCE');
+ need(!fs.lstatSync(root,{throwIfNoEntry:false}),'TDP_FRESH_EVIDENCE_REQUIRED');
+ return root;
+}
+export function parseArgs(args){need(args.length===2&&args[0]==='--evidence-dir'&&typeof args[1]==='string'&&path.isAbsolute(args[1])&&!/[\0\r\n]/.test(args[1]),'TDP_ARGUMENTS_INVALID');return {root:freshEvidence(args[1],REPO)};}
 export function verifyOriginalExecution(execution,spec,{negative=false}={}){
  need(execution&&execution.thrown===null&&execution.processExitObserved===true,'TDP_SCHEDULE_MAIN_DID_NOT_COMPLETE');
  need(execution.boundary&&execution.boundary.denied.length===0&&execution.boundary.processAttempts===0&&execution.boundary.networkAttempts===0,'TDP_SCHEDULE_IO_BOUNDARY_VIOLATION');
@@ -24,7 +32,7 @@ export function verifyOriginalExecution(execution,spec,{negative=false}={}){
 }
 function walk(root){const files=[];function visit(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,entry.name);need(!entry.isSymbolicLink(),'TDP_OUTPUT_REPARSE');if(entry.isDirectory())visit(file);else if(entry.isFile())files.push(file);else throw Error('TDP_OUTPUT_NONFILE');need(files.length<=1500,'TDP_OUTPUT_COUNT_LIMIT');}}visit(root);return files.sort();}
 export async function runTdpConsumer(root,{repoRoot=REPO}={}){
- need(path.isAbsolute(root)&&!inside(repoRoot,root)&&!fs.existsSync(root),'TDP_FRESH_EXTERNAL_EVIDENCE_REQUIRED');
+ root=freshEvidence(root,repoRoot);
  const spec=read(path.join(repoRoot,MODULE,'spec.json')),tool=resolveTdpToolchain(repoRoot,read(path.join(repoRoot,MODULE,'toolchain-inputs.json')));
  need(spec.schemaVersion===1&&spec.expectedMarkers.length===3&&tool.schemaVersion===1&&tool.files.length===5,'TDP_PROFILE_INVALID');
  need(fs.realpathSync(process.execPath)===fs.realpathSync(tool.nodeExecutable),'TDP_NODE_IDENTITY');
@@ -32,7 +40,8 @@ export async function runTdpConsumer(root,{repoRoot=REPO}={}){
  const scope=beginTdpScope(repoRoot,spec.sourceInputs,tool);
  const inputs=[...new Set([...moduleSources(),...scope.sources])].sort();
  const snapshot=inputs.map(relative=>({path:relative,sha256:hash(sourceFile(repoRoot,relative))}));
- fs.mkdirSync(root,{recursive:true});
+ const parent=displayOwnerDirectory(path.dirname(root));fs.mkdirSync(parent,{recursive:true});
+ freshEvidence(root,repoRoot);fs.mkdirSync(root);displayOwnerDirectory(root);
  const frozen=new Map();
  for(const row of snapshot){const bytes=fs.readFileSync(sourceFile(repoRoot,row.path));need(digest(bytes)===row.sha256,'TDP_SOURCE_CHANGED_DURING_SNAPSHOT');const copy=path.join(root,'input-sources',row.path);fs.mkdirSync(path.dirname(copy),{recursive:true});fs.writeFileSync(copy,bytes);frozen.set(fs.realpathSync(path.join(repoRoot,row.path)),{...row,bytes,copy});}
  const require=createRequire(path.join(repoRoot,'package.json'));let esbuild;const previousBinary=process.env.ESBUILD_BINARY_PATH;

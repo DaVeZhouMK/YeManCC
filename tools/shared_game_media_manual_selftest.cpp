@@ -28,8 +28,36 @@ static int catalogSelectionProbe(const fs::path& base,const fs::path& capture={}
  Store demoStore(base/L"demo-selection");auto demoEntry=demoStore.registerEntry(target);auto catalog=rows[0]["catalog"];catalog["entryKey"]=demoEntry["key"];catalog["bindingRevision"]=demoEntry["bindingRevision"];catalog["searchToken"]="owned-demo-search";catalog["createdAt"]=now();
  const Json request={{"candidateId","0"},{"searchToken","owned-demo-search"},{"bindingRevision",demoEntry["bindingRevision"]},{"preferredHeight",1080}};
  const auto chosen=custom_steam_library::video_catalog::selection(demoEntry,catalog,request,now());check(chosen["appId"]==570&&chosen["url"]==host+"demo/movie1080.mp4","Demo catalog loses exact AppID or requested direct quality");
- auto saved=demoEntry;saved["action"]="select-video";saved["selectedVideo"]=chosen;demoEntry=demoStore.edit(saved);Queue demoQueue(demoStore.root());demoQueue.enqueue(Json::array({target}));
+ auto saved=demoEntry;saved["action"]="select-video";saved["selectedVideo"]=chosen;saved["selectedVideo"]["selectionToken"]="owned-demo-budget-selection";demoEntry=demoStore.edit(saved);Queue demoQueue(demoStore.root());demoQueue.enqueue(Json::array({target}));
  check(demoEntry.value("refreshRequested",false)&&demoQueue.document()["jobs"]["steam-570"]["selectedVideo"]["url"]==chosen["url"],"Demo catalog choice fails durable Store/Queue admission");
+ const std::string key="steam-570";
+ check(downloadGameBudget(demoQueue.document(),key,demoQueue.document()["jobs"][key])==automaticGameMs,"automatic selected source keeps ordinary total budget");
+ demoQueue.requestSupplement(true,key);
+ auto token=demoQueue.start();
+ demoQueue.update(token,[](Json& j){j["workerPid"]=GetCurrentProcessId();j["workerBirth"]=processBirthToken(GetCurrentProcessId());});
+ auto claim=demoQueue.claim(token);
+ check(claim.value("attemptBudgetMs",int64_t{0})==manualVideoAttemptMs,"bound manual video keeps six-minute per-attempt limit");
+ auto budgetState=demoQueue.document();++budgetState["manualTargetRevisions"][key].get_ref<Json::number_unsigned_t&>();
+ check(downloadGameBudget(budgetState,key,budgetState["jobs"][key])==automaticGameMs,"obsolete selection revision cannot extend retry budget");
+ const auto exhaustAttempt=[&](const std::string& session){
+  demoQueue.update(session,[&](Json& j){j["active"][key]["taskStartedAt"]=now()-manualVideoAttemptMs;});
+  demoQueue.result(session,key,false,"media-task-time-budget");
+ };
+ demoQueue.update(token,[&](Json& j){j["active"][key]["taskStartedAt"]=now()-manualVideoAttemptMs;});
+ const auto expiredClaim=demoQueue.document()["active"][key];
+ demoQueue.recover(token,"media-task-time-budget",key,&expiredClaim);
+ auto job=demoQueue.document()["jobs"][key];
+ check(job.value("automaticElapsedMs",int64_t{0})==manualVideoAttemptMs&&!job.value("autoStopped",true),"supervisor timeout keeps the selected retry pending");
+ check(manualRun(demoQueue.document()),"supervisor recovery preserves the same manual request");
+ check(demoQueue.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=now();}),"fixture advances the persisted backoff clock");
+ token=demoQueue.start();
+ check(!token.empty(),"due selected retry starts the next worker session");
+ demoQueue.update(token,[&](Json& j){j["workerPid"]=GetCurrentProcessId();j["workerBirth"]=processBirthToken(GetCurrentProcessId());});
+ check(demoQueue.claim(token).value("attemptBudgetMs",int64_t{0})==manualVideoAttemptMs,"second session can claim the same exact selection after its backoff");
+ exhaustAttempt(token);
+ job=demoQueue.document()["jobs"][key];
+ check(job.value("automaticElapsedMs",int64_t{0})==manualSelectedVideoTotalMs&&job.value("autoStopped",false),"second complete timeout exhausts the bounded selected budget");
+ demoQueue.end(token,"deferred");
  auto retired=request;retired["searchToken"]="retired";bool stale=false;try{custom_steam_library::video_catalog::selection(demoEntry,catalog,retired,now());}catch(...){stale=true;}check(stale,"Demo catalog accepted retired search or stale entry revision");
  Json catalogReport={{"ok",true},{"checks",checks},{"selection",catalogOnly?"catalog-only":"full-manual"},{"demoCases",rows},{"controls",controls},{"selectedVideo",chosen},{"scope",catalogOnly?"original candidate parser/selection/Store/Queue; no Controller child loop, HTTP or installed state":"production Queue/Controller/Supervisor with real isolated owned children; official candidate parser and durable selection, no live cache/Steam/network mutation"}};atomicWrite(base/L"catalog-result.json",catalogReport);std::cout<<catalogReport.dump()<<std::endl;return 0;
 }

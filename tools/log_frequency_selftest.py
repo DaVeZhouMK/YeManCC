@@ -34,10 +34,20 @@ def run_input_capture_writer_identity_case(args):
     raw = source.read_bytes()
     main = raw.decode('utf-8-sig').replace('\r\n', '\n')
     extracted = run / 'input-capture-writer-extracted.h'
-    signatures = ('template<class Record>\nstatic void inputCaptureAppendRecord(Record&& rec) {',
+    signatures = ('template<class Record>\nstatic auto inputCaptureAppendRecord(Record&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {',
                   'static void inputCaptureAppend(const json& rec) {',
-                  'static void inputCaptureAppendOwned(json&& rec) {')
-    extracted.write_text('\n\n'.join(extract(main, signature) for signature in signatures) + '\n', encoding='utf-8')
+                  'static auto inputCaptureAppendOwned(json&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {',
+                  'static json inputCaptureQueueEvidenceForExport() {',
+                  'static void inputCaptureQueueSample(json rec) {',
+                  'static void inputCaptureDrainQueuedSamples() {')
+    start = main.index('static std::mutex g_inputCaptureSampleQueueMx;')
+    end = main.index(';',main.index('static constexpr size_t kInputCaptureSampleQueueLimit',start))+1
+    init_start = main.index('    const auto captureLogPath = app_data_dir()', main.index('static void inputCaptureInit() {'))
+    init_end = main.index('    if (!g_oemInputCaptureOnly.load(', init_start)
+    clear = extract(main,'ipc_on("logs.clearInputCapture", [](const json& args) -> json {')
+    extracted.write_text(main[start:end]+'\n\n'+'\n\n'.join(extract(main, signature) for signature in signatures)
+        + '\nstatic void resetFixture(){\n'+main[init_start:init_end]+'}\n'
+        + 'static json clearFixture(const json& args) '+clear[clear.index('{'):]+'\n',encoding='utf-8')
     recipe = json.loads((ROOT / 'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json')
                         .read_text(encoding='utf-8-sig'))['native']
     fixture = ROOT / 'tools/fixtures/input_capture_writer_identity.cpp'
@@ -53,6 +63,12 @@ def run_input_capture_writer_identity_case(args):
         if result.returncode:
             raise RuntimeError(f'{name} failed with exit {result.returncode}: {run}')
     writer = json.loads(result.stdout)
+    activity = json.loads((run / 'input-capture.jsonl.queue-evidence.json').read_bytes())
+    rotation = json.loads((run / 'input-capture.jsonl.rotation.json').read_bytes())
+    maintenance = json.loads((run / 'input-capture.jsonl.maintenance.json').read_bytes())
+    cleared = json.loads((run / 'input-capture.jsonl.queue-clear.json').read_bytes())
+    restart = json.loads((run / 'input-capture.jsonl.restart.json').read_bytes())
+    window = json.loads((run / 'input-capture.jsonl.window.json').read_bytes())
     pid = writer['writerPid']
     operation = dict(writer, schema=1, id=f'{pid}-1000-1', ordinal='1', startedTickMs='1000',
                      scope='admitted-ordinary-log-export;diagnostic-correlation-only')
@@ -60,10 +76,69 @@ def run_input_capture_writer_identity_case(args):
     with zipfile.ZipFile(archive, 'x') as bundle:
         bundle.writestr('YeManCC-export-manifest.txt', f'processId={pid}\nexportOperation={json.dumps(operation)}\n')
         bundle.write(capture, 'input-capture.jsonl')
+        bundle.writestr('log-export-availability.json', json.dumps(dict(
+            inputCaptureQueueEvidence=activity['detached'],inputCaptureLogFailureEvidence=maintenance['recovered'])))
     audited = audit_zip(archive, {'baseEvents': []})
+    queue = audited['commonEvidence']['inputCaptureQueueEvidence']
+    rotation_view = audited['commonEvidence']['inputCaptureLogFailureEvidence']['rotationV1']
+    reset_view = audited['commonEvidence']['inputCaptureLogFailureEvidence']['maintenanceV1']
+    after_clear = run / 'after-clear.zip'
+    with zipfile.ZipFile(after_clear, 'x') as bundle:
+        bundle.writestr('YeManCC-export-manifest.txt', f'processId={pid}\nexportOperation={json.dumps(operation)}\n')
+        bundle.write(run / 'input-capture.jsonl.queue-clear' / 'input-capture.jsonl','input-capture.jsonl')
+        bundle.writestr('log-export-availability.json',json.dumps(dict(inputCaptureQueueEvidence=cleared['afterFresh'])))
+    clear_view = audit_zip(after_clear,{'baseEvents':[]})['commonEvidence']['inputCaptureQueueEvidence']
+    counters = clear_view['reported']['queueClearV1']
+    restart_views = {}
+    for i, case in enumerate(restart):
+        if case['mode']=='stop-fragment':
+            continue  # explicitly cleared in the Native test
+        folder = run / f'input-capture.jsonl.restart-{i}'
+        replay = run / f'restart-{i}.zip'
+        with zipfile.ZipFile(replay,'x') as bundle:
+            bundle.writestr('YeManCC-export-manifest.txt', f'processId={pid}\nexportOperation={json.dumps(operation)}\n')
+            bundle.writestr('log-export-availability.json',json.dumps(dict(inputCaptureLogFailureEvidence=case['receipt'])))
+            for name in ('input-capture.jsonl','input-capture.jsonl.prev'):
+                bundle.write(folder/name,name)
+        item = audit_zip(replay,{'baseEvents':[]})
+        view = item['commonEvidence']['inputCaptureLogFailureEvidence']['restartV1']
+        restart_views[case['mode']] = (view['reported']['state'],view['previousComparison'])
+        if case['priorInPrev']:
+            assert item['commonEvidence']['inputCaptureLogFailureEvidence']['restartWindowV1']['state']=='corroborated'
+    window_replay=run/'window-after-rotation.zip'
+    with zipfile.ZipFile(window_replay,'x') as bundle:
+        bundle.writestr('YeManCC-export-manifest.txt',f'processId={pid}\nexportOperation={json.dumps(operation)}\n')
+        bundle.writestr('log-export-availability.json',json.dumps(dict(inputCaptureLogFailureEvidence=window['rotated'])))
+    retained=audit_zip(window_replay,{'baseEvents':[]})['commonEvidence']['inputCaptureLogFailureEvidence']['restartWindowV1']
     evidence, = [member['mouseDefaultChordSampleEvidence'] for member in audited['files']
                  if 'mouseDefaultChordSampleEvidence' in member]
     checks = dict(currentSourceUnchanged=source.read_bytes() == raw,
+                  windowSurvivedRotation=window['replaced'] and retained['state']=='receipt-only' and
+                    retained['previousComparison']=='missing' and retained['reported']==window['moved']['restartWindowV1']
+                    and 'restartWindowV1' not in window['cleared'],
+                  restartThroughZip=restart_views=={
+                      'no-stop':('moved-to-previous','size-and-tail-match'),
+                      'fragment':('moved-to-previous','size-and-tail-match'),
+                      'duplicate-stop':('moved-to-previous','size-and-tail-match'),
+                      'unbound-stop':('moved-to-previous','size-and-tail-match'),
+                      'short':('moved-to-previous','size-and-tail-match'),
+                      'history-held':('replace-failed','not-applicable'),
+                      'normal-stop':('stop-reset','not-applicable'),'empty':('empty','not-applicable')},
+                  queueClearThroughZip=clear_view['queueClearState']=='clear-observed' and
+                    clear_view['exportWriterRelation']=='export-writer' and clear_view['reported']==cleared['afterFresh'] and
+                    counters['queuedRowsRemoved']==256 and counters['takenRowsSkipped']==256 and
+                    counters['queuedEvictionsRemoved']==1 and counters['takenDropNoticesSkipped']==1 and
+                    clear_view['appendReturnedWithoutErrorRows']==259 and not clear_view['completeDeliveryProven'],
+                  maintenanceThroughZip=reset_view['resetState']=='reset-after-failure' and
+                    reset_view['queueBoundaryApplied'] is True and
+                    reset_view['clearState']=='both-cleared-or-missing' and
+                    reset_view['reported']==maintenance['recovered']['maintenanceV1'],
+                  rotationHistoryThroughZip=rotation_view['state']=='replacement-after-failure' and
+                    rotation_view['reported']==rotation['recovered']['rotationV1'],
+                  detachedBatchThroughZip=queue.get('exportWriterRelation')=='export-writer' and
+                    queue.get('drainObservationStatus')=='active-batches-observed' and
+                    queue['queueObservationStatus']=='no-queued-rows-observed' and
+                    queue['reported']==activity['detached'] and not queue['completeDeliveryProven'],
                   archiveReadable=audited['memberReadCoverageComplete'],
                   writerMatches=evidence['reportedExportWriter'] == writer,
                   exactOwnerSamples=evidence['backAndYSetSamplesByWriter'] == {'export-writer': 16},
@@ -1544,8 +1619,14 @@ def run_deferred_post_witness_case(args):
         b=p.read_bytes();return dict(path=str(p.resolve()),bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
     template=ROOT/'tools/fixtures/log_frequency_deferred_post_witness.cpp'
     toolRecipe=ROOT/'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json'
-    inputs=[pathlib.Path(__file__),template,toolRecipe,ROOT/'deps/json/json.hpp',ROOT/'native/input_host_diagnostic_runtime.h',ROOT/'native/input_host_diagnostic_dispatch.h']
-    frozen={p:p.read_bytes() for p in inputs};cpp=run/'Actual.cpp';put(cpp,frozen[template])
+    inputs=[pathlib.Path(__file__),template,toolRecipe,ROOT/'deps/json/json.hpp',ROOT/'native/input_host_diagnostic_runtime.h',ROOT/'native/input_host_diagnostic_dispatch.h',ROOT/'native/diagnostic_log_epoch.h']
+    main_path=ROOT/'native/main.cpp'
+    signature='static void decorateDomainLogWriter(json& line) {'
+    decorator=extract(main_path.read_text(encoding='utf-8-sig'),signature)
+    frozen={p:p.read_bytes() for p in inputs};cpp=run/'Actual.cpp'
+    token=b'// ACTUAL_DOMAIN_WRITER_IDENTITY'
+    if frozen[template].count(token)!=1:raise ValueError('missing writer identity port')
+    put(cpp,frozen[template].replace(token,decorator.encode('utf-8')))
     recipe=json.loads(frozen[toolRecipe])['native'];exe=run/'Fixture.exe'
     command=[recipe['compiler'],'/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/W4','/WX','/wd4505','/showIncludes',
         *['/I'+p for p in recipe['include']],'/I'+str(ROOT/'native'),'/I'+str(ROOT/'deps/json'),str(cpp),'/Fo'+str(run/'Fixture.obj'),'/Fe'+str(exe),
@@ -1557,7 +1638,9 @@ def run_deferred_post_witness_case(args):
     if built.returncode:raise RuntimeError('deferred post witness compile failed: '+str(run))
     ran=subprocess.run([str(exe)]+(['--submission-kinds'] if args.deferred_post_phase=='submission-kinds' else []),cwd=run,capture_output=True,timeout=45)
     put(run/'native.stdout.raw',ran.stdout);put(run/'native.stderr.raw',ran.stderr);result=json.loads(ran.stdout)
-    result.update(nativeExitCode=ran.returncode,sourceStable=all(p.read_bytes()==b for p,b in frozen.items()),sourceInputs=[pin(p) for p in inputs],
+    result.update(nativeExitCode=ran.returncode,sourceStable=all(p.read_bytes()==b for p,b in frozen.items()) and
+        decorator==extract(main_path.read_text(encoding='utf-8-sig'),signature),
+        domainWriterIdentitySha256=hashlib.sha256(decorator.encode('utf-8')).hexdigest(),sourceInputs=[pin(p) for p in inputs],
         generatedCpp=pin(cpp),executable=pin(exe),runDirectory=str(run),elapsedMs=int((time.monotonic()-started)*1000))
     put(output/'report.json',json.dumps(result,ensure_ascii=False,indent=2)+'\n')
     print(json.dumps(dict(report=str(output/'report.json'),checks=result['checks'],nativeExitCode=ran.returncode)))
@@ -2329,9 +2412,9 @@ def main() -> int:
         "static void appendNativeLifecycleLog(const char* event, const json& observed) {",
         "static void domainLogGateRecord(const char* source, bool enabled) {",
         "static void inputHostCostFlagSync() {",
-        "template<class Record>\nstatic void inputCaptureAppendRecord(Record&& rec) {",
+        "template<class Record>\nstatic auto inputCaptureAppendRecord(Record&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {",
         "static void inputCaptureAppend(const json& rec) {",
-        "static void inputCaptureAppendOwned(json&& rec) {",
+        "static auto inputCaptureAppendOwned(json&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {",
         "static void inputCaptureQueueSample(json rec) {",
         "static void inputCaptureDrainQueuedSamples() {",
         "static void sgRecordFact(const char* event, const json& details) {",
@@ -2457,6 +2540,7 @@ static uint32_t g_inputCaptureSampleWrites = 0;
 static std::mutex g_inputCaptureSampleQueueMx;
 static std::deque<json> g_inputCaptureSampleQueue;
 static std::atomic<bool> g_inputCaptureSampleQueuePending{false};
+static ymcc::logging::CaptureDrainEvidence g_inputCaptureDrainEvidence;
 static uint64_t g_inputCaptureSampleQueueDrops = 0;
 static constexpr size_t kInputCaptureSampleQueueLimit = 256;
 static std::wstring fan_host_state_dir() { return g_testRoot; }

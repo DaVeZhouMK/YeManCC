@@ -1,6 +1,7 @@
 import { invoke } from './ipc';
 import { captureBootPreferenceWrite, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { getSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
+export type SteamMonitorPowerWire = { readonly powerScope: SharedPowerWriteScope; readonly powerPublicationRevision: number };
 export interface SteamMonitorValues { position:number;detail:number;scale:number;saturation:number;opacity:number; }
 export interface SteamMonitorState extends SteamMonitorValues {ok:boolean;available:boolean;pending:boolean;restartRequired?:boolean;reason?:string;via?:string;liveConfirmed?:boolean;applicationConfirmed?:boolean;}
 function monitorWriteScope(): SharedPowerWriteScope {
@@ -12,13 +13,17 @@ function monitorWriteScope(): SharedPowerWriteScope {
 // One native entry for monitor + desktop mouse; the sleep Overlay-off strategy is retired. Native owns
 // serialization/account binding and never edits Steam files while it is live.
 export const steamSettings = {
-  get<T>(scope:'monitor'|'mouse'):Promise<T>{return invoke<T>('steam.settings.get',{scope});},
-  set<T>(patch:{monitor:Partial<SteamMonitorValues>}):Promise<T>{return invoke<T>('steam.settings.set',{...patch,powerScope:monitorWriteScope()});},
+  get<T>(scope:'monitor'|'mouse',signal?:AbortSignal,power?:SteamMonitorPowerWire):Promise<T>{
+    return invoke<T>('steam.settings.get',{scope,...power},signal?{signal}:undefined);
+  },
+  set<T>(patch:{monitor:Partial<SteamMonitorValues>},power:SteamMonitorPowerWire):Promise<T>{
+    return invoke<T>('steam.settings.set',{...patch,...power});
+  },
   // Only explicit output switching waits on the existing native settings lane.
   // Native transport remains bounded even when the main WebView is backgrounded.
-  applyMonitor<T>(monitor:Partial<SteamMonitorValues>,options:BootPreferenceWrite={}):Promise<T>{
+  applyMonitor<T>(monitor:Partial<SteamMonitorValues>,options:BootPreferenceWrite={},power?:SteamMonitorPowerWire):Promise<T>{
     const submitted=captureBootPreferenceWrite(options);
-    return invoke<T>('steam.settings.set',{monitor,awaitApplied:true,powerScope:monitorWriteScope(),...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{})},{timeoutMs:25000});
+    return invoke<T>('steam.settings.set',{monitor,awaitApplied:true,...(power??{powerScope:monitorWriteScope()}),...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{})},{timeoutMs:25000});
   },
 };
 export const STEAM_MONITOR_POSITIONS = [

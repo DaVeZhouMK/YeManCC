@@ -1,7 +1,7 @@
 // Actual preview owner logic with memory-only child-window/channel APIs. This does
 // NOT create a HWND and must not be reported as native-window pixel acceptance.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {monitorMemoryTemp,importMonitorBundle} from './fixtures/hwinfo_fixture_output.mjs';
 const root=process.cwd(),workspace='G:/YeManCC-Work';
 assert(!process.env.ESBUILD_BINARY_PATH,'Unset ESBUILD_BINARY_PATH for this fixture');
 function workspaceFile(file){
@@ -9,7 +9,7 @@ function workspaceFile(file){
  assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith(`..${path.sep}`)&&fs.statSync(physical).isFile(),'Dependency must resolve inside the workspace');
  return physical;
 }
-await withHwinfoFixtureOutput(null,'native-hud-preview',async(out)=>{
+await (async out=>{
 const req=createRequire(path.join(root,'package.json')),esbuild=workspaceFile(req.resolve('esbuild'));
 const scoped={TEMP:out,TMP:out,TMPDIR:out,ESBUILD_BINARY_PATH:workspaceFile(createRequire(esbuild).resolve(`@esbuild/win32-${process.arch}/esbuild.exe`))};
 const previous=Object.fromEntries(Object.keys(scoped).map(k=>[k,process.env[k]]));
@@ -18,11 +18,12 @@ try {
 const {build,stop:stopBuild}=req(esbuild);stop=stopBuild;
 const mocks={ './monitorGameLogo':'export function subscribeMonitorGameLogo(){throw Error("Unexpected game-logo subscription")}', './api':'export const windowApi={}', './ipc':'export const isNativeRuntime=false;export function on(){return ()=>{}}', './monitorData':'export function subscribeMonitorTdpState(){return ()=>{}}export function acquireMonitorDemand(){return ()=>{}}export async function readMonitorSnapshot(){return null}export function subscribeMonitorSnapshot(){return ()=>{}}' };
 const bundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export {createHudPreviewOwner,HUD_PREVIEW_MAX_MS} from './src/bridge/monitorHudPreview.ts';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel.ts'`},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'memory-only-native',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]&&a.importer.endsWith('monitorHudPreview.ts')?{path:a.path,namespace:'fake'}:null);b.onLoad({filter:/.*/,namespace:'fake'},a=>({contents:mocks[a.path],loader:'ts'}))}}]});
-const file=path.join(out,'native-preview-owner-under-test.mjs');fs.writeFileSync(file,bundle.outputFiles[0].text);const m=await import('file:///'+file.replaceAll('\\','/')+'?'+Date.now());const cases=[];
+const m=await importMonitorBundle(bundle,'hud-native-preview');const cases=[];
 const check=(name,fn)=>{fn();cases.push(name)};
 function harness(options={}){
+ let watchPower,revision=1,epoch=1,admitted=true;
  const calls=[],channels=[],timers=new Map();let listener=null,tdpListener=null,tdpUsers=0,closed=null,now=100000,acquired=0,subscriptions=0,events=0,nextTimer=1,token=0;
- const snapshot={schema:1,session:1,generation:1,seq:1,collectedAt:99990,hwDown:false,top:{ts:99950,tdpW:26,tempC:62,cpuUsage:35,freqMhz:4400,gpuPowerW:105,gpuClockMhz:2300,hasBattery:false,hwDown:false},fps:{ts:99990,pid:77,processCreated:"123456",fps:69,fps1:48,gpu:80}};
+ const snapshot={schema:1,session:1,generation:1,seq:1,collectedAt:99990,hwDown:false,top:{ts:99950,tdpW:26,tempC:62,cpuUsage:35,freqMhz:4400,gpuPowerW:105,gpuClockMhz:2300,hasBattery:false,hwDown:false},fps:{ts:99990,pid:77,processCreated:"123456",fpsSource:'hwinfo-presented',fpsObservedAt:99990,fps:69,fps1:48,gpu:80}};
  const deps={available:()=>options.available!==false,token:()=> 'preview-owned-token-'+String(++token).padStart(6,'0'),now:()=>now,
   async createChild(args){calls.push(['create',args]);if(options.throwCreate)throw Error('create-failed');if(options.deferCreate)return await options.deferCreate;
    if(options.ack!==false)queueMicrotask(()=>channels.at(-1).onmessage?.({data:{kind:'ymcc-hud-preview-ready',token:'preview-owned-token-'+String(token).padStart(6,'0')}}));return 23},
@@ -35,7 +36,59 @@ function harness(options={}){
   childClosed(cb){closed=cb;events++;return()=>{closed=null;events--}},
   setTimer(fn,ms){const id=nextTimer++;timers.set(id,{fn,ms});return id},clearTimer(id){timers.delete(id)},baseUrl:()=> 'https://app.localhost/index.html#/rtss',
  };
+ if(options.power){
+  deps.capturePower=()=>{const originalRevision=revision,originalEpoch=epoch;return admitted ? {
+   openingCurrent:()=>admitted&&revision===originalRevision&&epoch===originalEpoch,
+   activeCurrent:()=>admitted&&epoch===originalEpoch,
+   wire:{powerScope:[originalEpoch,0,0],powerPublicationRevision:originalRevision},
+  }:null;};
+  deps.watchPower=fn=>{watchPower=fn;return()=>{watchPower=null}};
+ }
+ options.changePower=(value,{publishOnly=false,notify=true}={})=>{admitted=value;++revision;if(!publishOnly)++epoch;if(notify)watchPower?.();};
  const owner=m.createHudPreviewOwner(deps);return{owner,calls,channels,timers,snapshot,send(value){listener?.(value)},sendTdp(value){tdpListener?.(value)},tdpUsers:()=>tdpUsers,closed(id){closed?.(id)},counts:()=>({acquired,subscriptions,events}),fire(ms){const timer=[...timers].find(([,t])=>t.ms===ms);assert(timer);timers.delete(timer[0]);timer[1].fn()},setNow(v){now=v}};
+}
+{
+ let deliver;
+ const options={power:true,deferCreate:new Promise(r=>deliver=r)};
+ const h=harness(options);
+ options.changePower(false);
+ await assert.rejects(h.owner.open(m.normalizeMonitorOutput()),/电源/);
+ check('Suspending rejects preview before allocating a channel or creating a child',()=>{assert.equal(h.channels.length,0);assert.equal(h.calls.length,0)});
+ options.changePower(true);
+ const pending=h.owner.open(m.normalizeMonitorOutput());
+ options.changePower(false);
+ await assert.rejects(pending);
+ options.changePower(true);
+ deliver(27);await new Promise(setImmediate);
+ check('Revocation rejects before the create reply and closes only the late child',()=>{
+  assert.deepEqual(h.calls.map(c=>c[0]),['create','close']);assert.deepEqual(h.calls.at(-1),['close',27]);
+  assert.deepEqual(h.calls[0][1].powerScope,[3,0,0]);assert.equal(h.calls[0][1].powerPublicationRevision,3);
+  assert(h.channels[0].closed);assert.equal(h.timers.size,0);assert.equal(h.owner.isOpen(),false);
+ });
+}
+{
+ let finishRead;
+ const options={power:true,read:()=>new Promise(r=>finishRead=r)};
+ const h=harness(options);
+ const pending=h.owner.open(m.normalizeMonitorOutput());await new Promise(setImmediate);
+ const count=h.channels[0].packets.length;
+ options.changePower(true,{publishOnly:true,notify:false});
+ finishRead(h.snapshot);await assert.rejects(pending);
+ check('Late first read rechecks the exact opening publication even without a notification',()=>{
+  assert.equal(h.channels[0].packets.length,count);assert.deepEqual(h.calls.at(-1),['close',23]);assert(h.channels[0].closed);
+ });
+}
+{
+ const options={power:true};const h=harness(options);
+ await h.owner.open(m.normalizeMonitorOutput());
+ options.changePower(true,{publishOnly:true});
+ assert(h.owner.isOpen());
+ options.changePower(false);const count=h.channels[0].packets.length;
+ options.changePower(true);h.send(h.snapshot);
+ check('Open preview survives diagnostic revisions but retires its own feed on sleep without automatic reopen',()=>{
+  assert.equal(h.owner.isOpen(),false);assert.equal(h.channels[0].packets.length,count);assert.deepEqual(h.calls.at(-1),['close',23]);
+  assert.deepEqual(h.counts(),{acquired:0,subscriptions:0,events:0});assert.equal(h.timers.size,0);
+ });
 }
 // An event-loop checkpoint drains all resulting Promise jobs without using a wall-clock timeout.
 for (const end of ['close','dispose','childClosed','handshake timeout','owner deadline']) {
@@ -65,6 +118,7 @@ for (const end of ['close','dispose','childClosed','handshake timeout','owner de
  let finishRead; const heldRead=new Promise(resolve=>{finishRead=resolve});
  const h=harness({read:()=>heldRead}),prefs=m.normalizeMonitorOutput();
  const opening=h.owner.open(prefs);await new Promise(setImmediate);
+ await assert.rejects(h.owner.open(prefs),/正在创建/);
  h.setNow(101000);h.send({...h.snapshot,seq:2,fps:{...h.snapshot.fps,fps:71}});
  finishRead(h.snapshot);
  const id=await opening;
@@ -136,7 +190,7 @@ for(const closedId of [27, 99]){
  check('Aged real snapshot clears numbers, not simulated zero/retained old readings',()=>{const packet=h.channels[0].packets.at(-1);assert(packet.data.stale);assert.equal(packet.data.values.fps,undefined)});h.owner.dispose();
 }
 {
- const h=harness();await h.owner.open(m.normalizeMonitorOutput());h.setNow(101000);h.send({...h.snapshot,fps:{...h.snapshot.fps,ts:90000}});
+ const h=harness();await h.owner.open(m.normalizeMonitorOutput());h.setNow(101000);h.send({...h.snapshot,fps:{...h.snapshot.fps,ts:90000,fpsObservedAt:90000}});
  check('Old FPS timestamp cannot expire still-fresh CPU in the preview packet',()=>{const packet=h.channels[0].packets.at(-1);assert.equal(packet.data.values.cpuTemp,62);assert.equal(packet.data.values.fps,undefined);assert(packet.expiresAt>100000)});h.owner.dispose();
 }
 {
@@ -166,14 +220,15 @@ check('Preview route skips main shell hardware, gamepad and autostart startup',(
 check('Child source has no collector, snapshot polling, main-window close or fixture fallback',()=>{assert(!child.includes('makeHudFixture'));assert(!child.includes('readMonitorSnapshot'));assert(!child.includes('acquireMonitorDemand'));assert(!child.includes("'window.close'"));assert(child.includes('windowApi.closeChild(childId)'));assert(child.includes("raw.data?.source !== 'ymcc-uniform'"))});
 // Exercise passive subscription through the actual singleton wrapper as well.
 globalThis.__previewHubTest={calls:[],now:Date.now(),available:true};
-const hubBundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export {subscribeMonitorSnapshot,readMonitorSnapshot} from './src/bridge/monitorData.ts'`},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'mock-hub-ipc',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>a.importer.endsWith('monitorData.ts')?{path:a.path,namespace:'hub-fake'}:null);b.onLoad({filter:/.*/,namespace:'hub-fake'},a=>({loader:'ts',contents:a.path==='./api'?`export const fs={async readTextFile(){throw Error('No legacy-file read in preview subscription test')}}`:`export function on(){return ()=>{}} export async function invoke(cmd){const f=globalThis.__previewHubTest;f.calls.push(cmd);if(cmd==='monitor.snapshot')return {schema:1,session:1,relayEpoch:1,generation:1,seq:1,collectedAt:f.now,available:f.available,topActive:false,fpsActive:false,hwDown:false,top:JSON.stringify({ts:f.now,tdpW:21,tempC:58}),fps:JSON.stringify({ts:f.now,fps:77})};if(cmd==='monitor.takeover')return {ok:true,cleaned:true};return {ok:true}}`}))}}]});
-const hubFile=path.join(out,'passive-snapshot-under-test.mjs');fs.writeFileSync(hubFile,hubBundle.outputFiles[0].text);const hub=await import('file:///'+hubFile.replaceAll('\\','/')+'?'+Date.now());let observations=[];
+const hubBundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export {subscribeMonitorSnapshot,readMonitorSnapshot} from './src/bridge/monitorData.ts';export {onSharedPowerLifecycle} from './src/bridge/powerLifecycleState.ts'`},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'mock-hub-ipc',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>a.importer.endsWith('monitorData.ts')||a.importer.endsWith('powerLifecycleState.ts')?{path:a.path,namespace:'hub-fake'}:null);b.onLoad({filter:/.*/,namespace:'hub-fake'},a=>({loader:'ts',contents:a.path==='./api'?`export const fs={async readTextFile(){throw Error('No legacy-file read in preview subscription test')}}`:`export function on(){return ()=>{}} export async function invoke(cmd){const f=globalThis.__previewHubTest;f.calls.push(cmd);if(cmd==='power.lifecycle')return {known:true,phase:'ready',generation:1,publicationRevision:1,suspendSerial:0,observedNotificationSequence:0,hardwareWritesAllowed:true,inputReady:true,notificationPending:false};if(cmd==='monitor.snapshot')return {schema:1,session:1,relayEpoch:1,generation:1,seq:1,collectedAt:f.now,available:f.available,topActive:false,fpsActive:false,hwDown:false,top:JSON.stringify({ts:f.now,tdpW:21,tempC:58}),fps:JSON.stringify({ts:f.now,fps:77})};if(cmd==='monitor.takeover')return {ok:true,cleaned:true};return {ok:true}}`}))}}]});
+const hub=await importMonitorBundle(hubBundle,'hud-passive-snapshot');let observations=[];
+const offAppPower=hub.onSharedPowerLifecycle(()=>{});await new Promise(setImmediate);globalThis.__previewHubTest.calls.length=0;
 const off=hub.subscribeMonitorSnapshot(value=>observations.push(value)),bad=hub.subscribeMonitorSnapshot(()=>{throw Error('isolated display error')});
 check('Passive subscription itself issues no native calls or polling',()=>assert.equal(globalThis.__previewHubTest.calls.length,0));
 await Promise.all([hub.readMonitorSnapshot(),hub.readMonitorSnapshot()]);
 check('Subscribers share one in-flight singleton read and duplicate replies publish once',()=>{assert.equal(globalThis.__previewHubTest.calls.filter(x=>x==='monitor.snapshot').length,1);assert.equal(observations.length,2);assert.equal(observations[1].fps.fps,77)});
 const later=[];const laterOff=hub.subscribeMonitorSnapshot(v=>later.push(v));check('Late subscriber receives existing snapshot without another native read',()=>{assert.equal(later.length,1);assert.equal(later[0].fps.fps,77)});
-globalThis.__previewHubTest.available=false;await hub.readMonitorSnapshot();check('Unavailable snapshot publishes null instead of preserving old data',()=>assert.equal(observations.at(-1),null));off();bad();laterOff();check('Unsubscription does not stop another consumer/collector',()=>assert.equal(globalThis.__previewHubTest.calls.filter(x=>x==='monitor.start'||x==='monitor.stop').length,0));delete globalThis.__previewHubTest;
+globalThis.__previewHubTest.available=false;await hub.readMonitorSnapshot();check('Unavailable snapshot publishes null instead of preserving old data',()=>assert.equal(observations.at(-1),null));off();bad();laterOff();check('Unsubscription does not stop another consumer/collector',()=>assert.equal(globalThis.__previewHubTest.calls.filter(x=>x==='monitor.start'||x==='monitor.stop').length,0));offAppPower();delete globalThis.__previewHubTest;
 const report={suite:'YMCC native desktop preview ownership',passed:cases.length,cases,actualNativeWindowCreated:false,actualPixelAcceptance:false,scope:'Production owner with inert HWND/channel/demand APIs and static child admission checks; no installed app or desktop control'};console.log(JSON.stringify(report,null,2));
 
 } finally {
@@ -181,4 +236,4 @@ const report={suite:'YMCC native desktop preview ownership',passed:cases.length,
   for(const [key,value] of Object.entries(previous))value===undefined?delete process.env[key]:process.env[key]=value;
  }
 }
-});
+})(monitorMemoryTemp());

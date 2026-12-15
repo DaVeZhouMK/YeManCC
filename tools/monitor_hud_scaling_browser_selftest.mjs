@@ -1,7 +1,27 @@
 // Actual dedicated HUD entry + shared Vue renderer; mock HWND resize receipts only.
 // Synthetic values, no installed app, Steam, game, input or hardware interaction.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {createServer} from 'node:http';import {monitorHudVuePlugin} from './monitor_hud_vue_build.mjs';
-const root=process.cwd(),installedStage=process.env.YMCC_HUD_INSTALLED_STAGE||'',out=path.resolve(process.env.YMCC_SCALING_TEST_OUT||path.resolve(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-scale-200-20261011/browser'));fs.mkdirSync(out,{recursive:true});const {build}=createRequire(path.join(root,'package.json'))('esbuild');
+import {launchBootBrowser, writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+import {resolveHwinfoInput, resolveHwinfoOutput, withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {hudPackageFile} from './fixtures/monitor_hud_artifact.mjs';
+
+const requested=process.env.YMCC_SCALING_TEST_OUT;
+if(requested)resolveHwinfoOutput(requested);
+assert.equal(path.relative('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC',process.cwd()),'','Run from the sole mainline');
+const verifyBundle=process.argv[2]==='--verify-bundle';
+if(verifyBundle)assert(process.argv.length===3&&!requested&&!process.env.YMCC_HUD_INSTALLED_STAGE&&!process.env.YMCC_MONITOR_SCALING_BASELINE,'Bundle verification requires current mainline without output or replay');
+const requireDriver=createRequire(process.env.YMCC_UI_BROWSER_MODULE_DIR
+  ? path.join(process.env.YMCC_UI_BROWSER_MODULE_DIR,'_scaling.cjs') : import.meta.url);
+const driver=verifyBundle?null:hudPackageFile(requireDriver.resolve('playwright'));
+if(!verifyBundle)assert(process.env.YMCC_UI_BROWSER_EXE,'Set YMCC_UI_BROWSER_EXE to the workspace browser');
+const executablePath=verifyBundle?null:resolveHwinfoInput(process.env.YMCC_UI_BROWSER_EXE);
+if(verifyBundle)await run();
+else if(requested)await withHwinfoFixtureOutput(requested,'hud-scale',run);
+else await withBrowserFixtureOutput(null,run);
+async function run(out){
+const root=process.cwd(),installedStage=process.env.YMCC_HUD_INSTALLED_STAGE||'';
+const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 // Optional read-only before-source replay. Missing baseline modules use the
 // unchanged current source; never read installed files through this seam.
 const baselineRoot=process.env.YMCC_MONITOR_SCALING_BASELINE||'';
@@ -15,16 +35,30 @@ const baselinePlugin={name:'scaling-before-source-replay',setup(b){if(!baselineR
   if(!priorRelative.startsWith('..')){for(const file of [full,full+'.ts',full+'.vue'])if(fs.existsSync(file))return {path:file};const current=path.join(root,priorRelative);for(const file of [current,current+'.ts',current+'.vue'])if(fs.existsSync(file))return {path:file};}
  });
 }};
-const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:`${installedStage?'':"import './src/monitorHudOutputEntry.ts';"}import {makeHudFixture,normalizeMonitorOutput,HUD_METRICS,hudDataPresetFields} from './src/bridge/monitorHudModel.ts';let seq=0,prefs=normalizeMonitorOutput();let data={...makeHudFixture(),source:'ymcc-uniform'};window.__scaleSet=(layout,scale,all=false,preset='standard',crosshair='none')=>{window.__crosshairOn=crosshair!=='none';prefs=normalizeMonitorOutput({ymcc:{layout,scale,crosshair,fields:hudDataPresetFields(preset)}});if(all)for(const m of HUD_METRICS)prefs.ymcc.fields[m.id]=true;const at=Date.now();data={...data,fpsObservedAt:at,fpsTarget:'explicit-scaling-fixture-target',freshUntil:Object.fromEntries(['hardware','fps','fps1','cores','batteryStatus','batteryPower','batteryTime','fpsLimit','fan','fileSystem','gpu','frametime'].map(f=>[f,at+5000]))};window.__emit({type:'desktop-hud',protocol:1,hudId:1,nonce:'scaling-native-fixture-20261011',seq:(window.__nativeFrameSeq=++seq),expiresAt:Date.now()+6000,show:true,preferences:prefs,data});};window.__samples=()=>{for(let i=0;i<20;i++)window.__emit({type:'desktop-hud',protocol:1,hudId:1,nonce:'scaling-native-fixture-20261011',seq:(window.__nativeFrameSeq=++seq),expiresAt:Date.now()+6000,show:true,preferences:prefs,data:{...data,coreUsage:data.coreUsage.map(v=>v==null?null:(v+i)%101)}});};window.__normalizedScale=scale=>normalizeMonitorOutput({ymcc:{scale}}).ymcc.scale;`},outfile:path.join(out,'scaling-bundle.js'),bundle:true,write:false,platform:'browser',format:'iife',nodePaths:[path.join(root,'node_modules')],plugins:[{name:'display-only-ipc-fixture',setup(b){b.onResolve({filter:/(^|\/)ipc(\.ts)?$/},()=>({path:'ipc-fixture',namespace:'fixture'}));b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:`export const isNativeRuntime=true;export function on(command,fn){if(command==='desktopHud.viewport'){window.__viewport=fn;return ()=>{window.__viewport=()=>{}}}if(command==='desktopHud.interaction')return ()=>{};if(command!=='desktopHud.frame')throw Error('unexpected event '+command);window.__emit=fn;return ()=>{window.__emit=()=>{}}}export async function invoke(command,args){return window.__nativeInvoke(command,args)}`,loader:'ts'}));}},baselinePlugin,monitorHudVuePlugin(root)]});
-const css=bundle.outputFiles.filter(f=>f.path.endsWith('.css')).map(f=>f.text).join('\n')||fs.readFileSync('src/styles/monitorHudOutput.css','utf8');const html=`<!doctype html><meta charset="utf-8"><title>TEST ONLY — native resize/scale loop fixture</title><style>${css}</style><div id="hud"></div><script>${bundle.outputFiles.find(f=>!f.path.endsWith('.css')).text.replaceAll('</script','<\\/script')}</script>`;fs.writeFileSync(path.join(out,'native-scaling.html'),html);
+const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:`${installedStage?'':"import './src/monitorHudOutputEntry.ts';"}import {makeHudFixture,normalizeMonitorOutput,HUD_METRICS,hudDataPresetFields} from './src/bridge/monitorHudModel.ts';let seq=0,prefs=normalizeMonitorOutput();let data={...makeHudFixture(),source:'ymcc-uniform'};window.__scaleSet=(layout,scale,all=false,preset='standard',crosshair='none',fpsSource='hwinfo-presented',sample)=>{window.__crosshairOn=crosshair!=='none';prefs=normalizeMonitorOutput({ymcc:{layout,scale,crosshair,fields:hudDataPresetFields(preset)}});if(all)for(const m of HUD_METRICS)prefs.ymcc.fields[m.id]=true;const at=Date.now();data={...data,values:{...data.values,...sample},fpsSource,fpsObservedAt:at,fpsTarget:'explicit-scaling-fixture-target',freshUntil:Object.fromEntries(['hardware','fps','fps1','cores','batteryStatus','batteryPower','batteryTime','fpsLimit','fan','fileSystem','gpu','frametime'].map(f=>[f,at+5000]))};window.__emit({type:'desktop-hud',protocol:1,hudId:1,nonce:'scaling-native-fixture-20261011',seq:(window.__nativeFrameSeq=++seq),expiresAt:Date.now()+6000,show:true,preferences:prefs,data});};window.__samples=()=>{for(let i=0;i<20;i++)window.__emit({type:'desktop-hud',protocol:1,hudId:1,nonce:'scaling-native-fixture-20261011',seq:(window.__nativeFrameSeq=++seq),expiresAt:Date.now()+6000,show:true,preferences:prefs,data:{...data,coreUsage:data.coreUsage.map(v=>v==null?null:(v+i)%101)}});};window.__normalizedScale=scale=>normalizeMonitorOutput({ymcc:{scale}}).ymcc.scale;`},outfile:path.join(out??root,'scaling-bundle.js'),bundle:true,write:false,metafile:verifyBundle,platform:'browser',format:'iife',nodePaths:[path.join(root,'node_modules')],plugins:[{name:'display-only-ipc-fixture',setup(b){b.onResolve({filter:/(^|\/)ipc(\.ts)?$/},()=>({path:'ipc-fixture',namespace:'fixture'}));b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:`export const isNativeRuntime=true;export function on(command,fn){if(command==='desktopHud.viewport'){window.__viewport=fn;return ()=>{window.__viewport=()=>{}}}if(['desktopHud.interaction','desktopHud.radialHold','desktopHud.radialTransition'].includes(command))return ()=>{};if(command!=='desktopHud.frame')throw Error('unexpected event '+command);window.__emit=fn;return ()=>{window.__emit=()=>{}}}export async function invoke(command,args){return window.__nativeInvoke(command,args)}`,loader:'ts'}));}},baselinePlugin,monitorHudVuePlugin(root)]});
+const css=bundle.outputFiles.filter(f=>f.path.endsWith('.css')).map(f=>f.text).join('\n')||fs.readFileSync('src/styles/monitorHudOutput.css','utf8');const html=`<!doctype html><meta charset="utf-8"><title>TEST ONLY — native resize/scale loop fixture</title><style>${css}</style><div id="hud"></div><script>${bundle.outputFiles.find(f=>!f.path.endsWith('.css')).text.replaceAll('</script','<\\/script')}</script>`;
+if(verifyBundle){
+ const linked=new Set(Object.values(bundle.metafile.outputs).flatMap(output=>
+  Object.entries(output.inputs).filter(([,meta])=>meta.bytesInOutput>0).map(([key])=>key)));
+ for(const key of ['src/monitorHudOutputEntry.ts','src/bridge/monitorHudRenderer.ts','src/styles/monitorHudOutput.css','fixture:ipc-fixture']){
+  assert(linked.has(key),'Missing bundled HUD dependency: '+key);
+ }
+ assert(!linked.has('src/bridge/ipc.ts'),'Production IPC in synthetic scaling fixture');
+ assert(bundle.outputFiles.length===2&&css.trim()&&html.includes('window.__scaleSet'));
+ console.log(JSON.stringify({mode:'bundle-only',htmlBytes:Buffer.byteLength(html),linked:linked.size,layoutTested:false}));
+ return;
+}
+if(requested)writeBootFixtureFile(out,'native-scaling.html',html);
 const installedRoot='C:/SOFT/YeMan/YeManCC';const staged=installedStage?JSON.parse(fs.readFileSync(path.join(installedStage,'HOTFIX-STAGE-AND-TEST.json'),'utf8')).files.filter(f=>f.targetRoot===installedRoot):[];
 const server=createServer((req,res)=>{const p=new URL(req.url,'http://127.0.0.1').pathname;
  if(installedStage){if(p==='/fixture-controller.js'){res.setHeader('Content-Type','text/javascript');res.end(bundle.outputFiles.find(f=>!f.path.endsWith('.css')).text);return;}
  if(p.startsWith('/assets/')){const relative=p.slice(1),f=staged.find(f=>f.relative===relative);assert(/^assets\/[A-Za-z0-9_.-]+$/.test(relative));res.setHeader('Content-Type',p.endsWith('.css')?'text/css':'text/javascript');res.end(fs.readFileSync(f?f.candidate:path.join(installedRoot,relative)));return;}
  res.setHeader('Content-Type','text/html;charset=utf-8');res.end(fs.readFileSync(installedRoot+'/hud-output.html','utf8').replace('</body>','<script src="/fixture-controller.js"></script></body>'));return;}
- res.setHeader('Content-Type','text/html;charset=utf-8');res.end(html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_scaling.cjs')('playwright');let browser;const cases=[],metrics=[],errors=[];
+ res.setHeader('Content-Type','text/html;charset=utf-8');res.end(html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));let session,browser;const cases=[],metrics=[],errors=[];
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
-try{browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+try{
+ session=await launchBootBrowser(()=>requireDriver(driver).chromium,{executablePath});
+ browser=session.browser;
  for(const area of [{width:1280,height:720},{width:1920,height:1080}]){
   const page=await browser.newPage({viewport:area});page.on('pageerror',e=>errors.push(e.message));let activeArea={...area},calls=[],lastLayout=null,resizeQueue=Promise.resolve(),delayNext=false,releaseDelay=null,inflight=0,maximumInflight=0;
   // Virtual wall-clock jump supplies two genuine synthetic observations 3s
@@ -63,7 +97,7 @@ try{browser=await chromium.launch({headless:true,executablePath:'C:/Program File
    const s=await page.locator('[data-monitor-hud]').evaluate(el=>{const r=el.getBoundingClientRect();return{width:r.width,height:r.height,zoom:Number(getComputedStyle(el).zoom),fields:[...el.querySelectorAll('[data-hud-metric]')].map(n=>n.dataset.hudMetric),widthStyle:el.style.width}});
    assert.equal(s.zoom,scale);assert.deepEqual(s.fields,['fps','cpuPower','cpuTemp']);assert(Math.abs((await page.viewportSize()).width-Math.ceil(s.width))<=1);assert(Math.abs((await page.viewportSize()).height-Math.ceil(s.height))<=1);assert(s.width<=area.width&&s.height<=area.height);if(layout==='bar')assert.equal(s.widthStyle,'max-content');assert.equal(await page.locator('[data-monitor-hud]').count(),1);metrics.push({area,layout,scale,preset:'minimal',width:s.width,height:s.height});
   }cases.push(area.width+' '+layout+': minimal title/value grid completes native-layout lane at 100/140/200%, including intrinsic bar geometry');}
-  await page.screenshot({path:path.join(out,'minimal-200-'+area.width+'.png')});
+  if(requested)writeBootFixtureFile(out,'minimal-200-'+area.width+'.png',await page.screenshot());
   if(!installedStage){
     for(const kind of ['dot','cross','gap','ring','ring-dot']){
       await page.evaluate(v=>window.__scaleSet('corner',2,false,'minimal',v),kind);await wait(100);await resizeQueue;
@@ -75,9 +109,27 @@ try{browser=await chromium.launch({headless:true,executablePath:'C:/Program File
     assert(calls.length>changes);assert.deepEqual(page.viewportSize(),activeArea);let center=await page.locator('[data-monitor-crosshair]').evaluate(el=>{const r=el.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]});assert.deepEqual(center,[activeArea.width/2,activeArea.height/2]);
     await page.evaluate(()=>window.__viewport({id:99,width:500,height:300}));await wait(30);assert.equal(await page.locator('[data-monitor-scene]').evaluate(el=>el.clientWidth),activeArea.width);
     await page.evaluate(()=>window.__scaleSet('corner',1,false,'minimal','none'));await wait(120);await resizeQueue;assert.equal(await page.locator('[data-monitor-crosshair]').count(),0);assert.equal(await page.locator('[data-monitor-scene]').count(),0);assert.equal(await page.locator('#hud').evaluate(el=>el.clientWidth),activeArea.width-40);assert(page.viewportSize().width<activeArea.width);
+    for(const [crosshair,source,scale,value,low] of [
+      ['cross','hwinfo-presented',2,118,86], ['ring','hwinfo-lossless-displayed',1.4,187,109],
+      ['none','hwinfo-lossless-presented',1,163,101], ['none','hwinfo-displayed',2,97,66]
+    ]){
+      await page.evaluate(args=>window.__scaleSet(...args),['corner',scale,false,'standard',crosshair,source,{fps:value,fps1:low}]);
+      await wait(100);await resizeQueue;
+      const fps=page.locator('[data-hud-metric="fps"]');
+      assert.equal(await fps.locator('strong').textContent(),String(value));
+      assert.equal(await fps.locator('.hud-fps-label').textContent(),source.includes('lossless')?'LS FPS':'FPS帧数');
+      assert.equal((await page.locator('[data-hud-metric="fps1"]').textContent()).replace(/\s/g,''),'1%Low'+low+'FPS');
+      cases.push(area.width+' '+source+' '+crosshair+' '+scale+': FPS '+value+', 1% Low '+low);
+    }
     cases.push(area.width+': actual output entry: five crosshairs, full physical viewport, taskbar inset, same-sequence display resize, foreign event rejected, off restores compact window');
   }
   await page.close();
  }
- assert.deepEqual(errors,[]);const report={passed:cases.length,cases,metrics,pageErrors:errors,installedCandidate:installedStage||null,syntheticData:true,actualGame:false,actualNativeWindow:false,scope:'Actual dedicated production HUD entry / shared renderer / CSS, with explicit memory-only IPC and browser viewport emulating native HWND self-sizing. Not Steam/game/native acceptance.'};fs.writeFileSync(path.join(out,'SCALING-SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({passed:cases.length,measurements:metrics.length,pageErrors:errors},null,2));
-}catch(e){if(browser)for(const p of browser.contexts().flatMap(c=>c.pages())){await p.screenshot({path:path.join(out,'failure.png'),fullPage:true});console.error(await p.evaluate(()=>({text:document.body.innerText,width:innerWidth,height:innerHeight,container:document.querySelector('#hud')?.style.width})));}throw e;}finally{if(browser)await browser.close();await new Promise(r=>server.close(r));}
+ assert.deepEqual(errors,[]);const report={passed:cases.length,cases,metrics,pageErrors:errors,installedCandidate:installedStage||null,syntheticData:true,actualGame:false,actualNativeWindow:false,scope:'Actual dedicated production HUD entry / shared renderer / CSS, with explicit memory-only IPC and browser viewport emulating native HWND self-sizing. Not Steam/game/native acceptance.'};if(requested)writeBootFixtureFile(out,'SCALING-SELFTEST.json',JSON.stringify(report,null,2));console.log(JSON.stringify({passed:cases.length,measurements:metrics.length,pageErrors:errors},null,2));
+}catch(e){
+ writeBootFixtureFile(out,'FAILURE.json',JSON.stringify({error:String(e.stack||e),cases,metrics,errors},null,2));
+ const active=browser?.contexts().flatMap(c=>c.pages()).find(p=>!p.isClosed());
+ if(active)await active.screenshot({fullPage:true}).then(bytes=>writeBootFixtureFile(out,'failure.png',bytes)).catch(()=>{});
+ throw e;
+}finally{try{await session?.close();}finally{await new Promise(r=>server.close(r));}}
+}

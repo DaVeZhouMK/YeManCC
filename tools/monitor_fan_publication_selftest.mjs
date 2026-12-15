@@ -1,6 +1,25 @@
 // Extract production serializer + exercise actual passive receipt cache. No device/Host process I/O.
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_FAN_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/ymcc-fan-percent-20261012');fs.mkdirSync(out,{recursive:true});const s=fs.readFileSync('native/main.cpp','utf8');const cut=(a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);if(i<0||j<i)throw Error(a);return s.slice(i,j)};const structure=cut('struct NativeMonitorHw {','\n};')+'\n};',publisher=cut('static std::string nativeMonitorTopPayloadText(','\nstatic void nativeMonitorLoop()'),r=root.replaceAll('\\','/');const header=`#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <thread>\n#include <vector>\n#include "${r}/native/monitor_fan_receipt.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_freshness.h"\n#include "${r}/native/monitor_voltage.h"\nusing json=nlohmann::json;\n`;
+const root = process.cwd();
+const requested = process.env.YMCC_MONITOR_FAN_OUT;
+if (!requested) throw Error('Set YMCC_MONITOR_FAN_OUT to a private fan fixture directory');
+const out = path.resolve(requested);
+const workspace = 'G:/YeManCC-Work';
+const relative = path.relative(workspace, out);
+if (!relative || path.isAbsolute(relative) || relative.split(path.sep).includes('..') || /[%!"]/.test(out))
+  throw Error('Fan fixture requires a plain workspace directory');
+if (path.relative(fs.realpathSync.native(out), out) || fs.readdirSync(out).length)
+  throw Error('Fan fixture requires an empty, non-redirected directory');
+const s = fs.readFileSync('native/main.cpp','utf8');
+const extract = (start, end) => {
+  const i = s.indexOf(start), j = s.indexOf(end, i);
+  if (i < 0 || j <= i) throw Error('Missing native fan boundary: ' + start);
+  return s.slice(i, j + end.length);
+};
+const structure = extract('struct NativeMonitorHw {', '\n};');
+const publisher = extract('static std::string nativeMonitorTopPayloadText(', '\n}');
+const r = root.replaceAll('\\', '/');
+const header=`#include <windows.h>\n#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <thread>\n#include <vector>\n#include "${r}/native/monitor_fan_receipt.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_freshness.h"\n#include "${r}/native/monitor_voltage.h"\n#include "${r}/native/monitor_hw_text.h"\n#include "${r}/native/monitor_low_slots.h"\n#include "${r}/native/monitor_frame_time.h"\nusing json=nlohmann::json;\n`;
 const tests=String.raw`
 int main(int argc,char** argv){assert(argc==2);json cases=json::array();const long long now=1700000000000LL;NativeMonitorHw hw;
  auto reply=[&](double percent,long long ts){return json{{"ok",true},{"monitorFan",{{"enabled",true},{"percent",percent},{"sampledAt",ts},{"source","ymcc-fan-target"}}}};};

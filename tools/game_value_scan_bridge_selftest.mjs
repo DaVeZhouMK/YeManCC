@@ -20,18 +20,20 @@ function fixture({disk=false}={}){
  fx.write=(p,s)=>{if(fx.writeHook)fx.writeHook(p,s);fx.files.set(p,s);if(p.endsWith('config.json'))fx.config=JSON.parse(s);if(p.endsWith('\\stop')&&fx.config&&!fx.deferClosed){const receipt={...fx.config,engine:'cheat-engine',stage:'closed',ceExited:true,at:fx.now};if(fx.closedHook)fx.closedHook(receipt);fx.files.set(p.slice(0,-4)+'closed.json',JSON.stringify(receipt));}if(p.includes('\\requests\\')){const q=JSON.parse(s);fx.requests.push(q);fx.state={...fx.state,at:fx.now};if(q.action==='first')fx.state={...fx.state,stage:'ready',revision:fx.state.revision+1,count:1,rows:[{address:'0000000000001000',value:q.value}],dataType:q.dataType||'int32'};const r={id:q.id,token:q.token,ok:true,error:'',state:state()};if(fx.receiptHook)fx.receiptHook(r);fx.files.set(p.replace('\\requests\\','\\responses\\'),fx.rawReceiptHook?fx.rawReceiptHook(r):JSON.stringify(r));fx.files.set(fx.root+'\\status.json',JSON.stringify(fx.state));}return true};
  fx.launch=async(p,a,creationReceipt)=>{if(a[0]==='--release'){(fx.releases??=[]).push({program:p,args:a});const config=JSON.parse(fx.files.get(a[1]+'\\config.json'));const result={...config,engine:'cheat-engine',released:fx.releaseAvailable===true,message:'exit not yet confirmed',at:fx.now};if(fx.releaseHook)await fx.releaseHook(result);if(result.released===true&&!fx.omitReleasedClosed)fx.files.set(a[1]+'\\closed.json',JSON.stringify({...config,engine:'cheat-engine',stage:'closed',ceExited:true,at:fx.now}));fx.files.set(a[2],JSON.stringify(result));return{ok:true,pid:4001};}if(a[0]==='--probe'){fx.probes=(fx.probes||0)+1;if(fx.probeHook)await fx.probeHook();if(fx.probeError)throw Error(fx.probeError);fx.files.set(a[1],JSON.stringify(fx.probeReceipt||{engine:'cheat-engine',available:fx.ceAvailable!==false}));return{ok:true,pid:4000}}fx.root=a[0];(fx.dispatches??=[]).push({program:p,args:a,creationReceipt});if(fx.beforeLaunchHook){const result=await fx.beforeLaunchHook();if(result!==undefined)return result;}fx.launches.push({program:p,args:a});fx.state={...fx.config,engine:'cheat-engine',at:fx.now,stage:'idle',message:'ready',revision:0,dataType:'int32',count:0,offset:0,pageSize:40,rows:[],selected:'',selectedValue:null,frozen:false,frozenValue:null,scannedBytes:0,skippedBlocks:0,bulkLimit:32,scanRound:0,searchValue:'',lastWriteCount:0,lastWriteValue:'',temporarilyPaused:false,pauseRestored:true};if(disk&&producerPath){const produced=JSON.parse(fs.readFileSync(producerPath,'utf8'));fx.state={...produced,...fx.config,at:fx.now};}if(fx.launchHook)fx.launchHook();if(!fx.deferStatus)fx.files.set(fx.root+'\\status.json',JSON.stringify(fx.state));return{ok:true,pid:4567}};
  // Keep both simulated Native read paths on one ordered publication stream.
- let rawPower=fx.power,powerKey='',publicationRevision=0;
+ let rawPower=fx.power,powerKey='',publicationRevision=0,notificationSequence=0;
  Object.defineProperty(fx,'power',{
   get(){
    const key=`${rawPower.generation}:${rawPower.phase}:${rawPower.inputReady}:${rawPower.hardwareWritesAllowed}`;
-   if(key!==powerKey){powerKey=key;publicationRevision++;}
-   Object.assign(rawPower,{known:true,suspendSerial:rawPower.generation,observedNotificationSequence:publicationRevision,publicationRevision});
+   if(key!==powerKey){powerKey=key;publicationRevision++;notificationSequence++;}
+   Object.assign(rawPower,{known:true,suspendSerial:rawPower.generation,observedNotificationSequence:notificationSequence,publicationRevision});
    return rawPower;
   },
   set(value){rawPower=value;},
  });
+ fx.republish=()=>{const state=fx.power;publicationRevision++;Object.assign(state,{publicationRevision});
+  for(const fn of [...fx.events.get('ipc:power.lifecycleChanged')||[]])fn({detail:{...state}});};
  class Clock extends Date{static now(){return fx.now}}
- const module={exports:{}};vm.runInNewContext(bundle.outputFiles[0].text,{module,exports:module.exports,fx,crypto:webcrypto,console,TextEncoder,TextDecoder,Date:Clock,queueMicrotask,AbortController,window:{addEventListener:(name,cb)=>{if(!fx.events.has(name))fx.events.set(name,new Set());fx.events.get(name).add(cb)},removeEventListener:(name,cb)=>fx.events.get(name)?.delete(cb)},setTimeout:(fn,ms)=>setImmediate(()=>{fx.now+=ms;fn()}),clearTimeout:clearImmediate,setInterval:fn=>{const id=++fx.nextTimer;fx.intervals.set(id,fn);return id},clearInterval:id=>fx.intervals.delete(id)});
+ const module={exports:{}};vm.runInNewContext(bundle.outputFiles[0].text,{module,exports:module.exports,fx,crypto:webcrypto,console,TextEncoder,TextDecoder,Date:Clock,queueMicrotask,AbortController,window:{addEventListener:(name,cb)=>{if(!fx.events.has(name))fx.events.set(name,new Set());fx.events.get(name).add(cb)},removeEventListener:(name,cb)=>fx.events.get(name)?.delete(cb)},setTimeout:(fn,ms)=>setImmediate(()=>{fx.now+=ms;if(!fx.delayHook?.(ms,fn))fn()}),clearTimeout:clearImmediate,setInterval:fn=>{const id=++fx.nextTimer;fx.intervals.set(id,fn);return id},clearInterval:id=>fx.intervals.delete(id)});
  fx.emit=(type,generation)=>{for(const fn of [...fx.events.get(type)||[]])fn({type,detail:{generation}});};fx.tick=async ms=>{fx.now+=ms;for(const fn of [...fx.intervals.values()])fn();for(let i=0;i<100;i++)await Promise.resolve()};return{fx,scan:module.exports};
 }
 const checks=[],skipped=[];async function check(name,body){if((selected&&!name.startsWith('session-config:'))||(caseFilter&&!name.includes(caseFilter))){skipped.push(name);return;}try{await body();checks.push({name,ok:true});console.log('PASS '+name)}catch(error){checks.push({name,ok:false,error:error.message});console.log('FAIL '+name+': '+error.stack)}}
@@ -64,6 +66,54 @@ await check('lifecycle: relocking the same process retires the old startup autho
  assert.equal(active.scan.getGameValueDraft(oldTarget).firstValue,'','Old lock read the new lock draft');
  active.fx.generation++;assert.equal(active.scan.getGameValueDraft(newTarget).firstValue,'','A settings generation inherited the old session draft');await active.scan.stopGameValueSession();
 
+});
+await check('lifecycle: standalone probe denies nonready and retires before helper launch',async()=>{
+ const cold=fixture();cold.fx.power.phase='suspending';
+ assert.equal((await cold.scan.probeGameValueScanAvailability()).code,'power-retired');
+ assert.equal(cold.fx.probes,undefined);
+ const {fx,scan}=fixture();
+ const held=Promise.withResolvers(),release=Promise.withResolvers();
+ fx.appHook=name=>{if(name==='powerControlDir'){held.resolve();return release.promise;}};
+ const old=scan.probeGameValueScanAvailability();
+ await held.promise;fx.republish();release.resolve();
+ assert.equal((await old).code,'power-retired');assert.equal(fx.probes,undefined);
+ fx.appHook=null;assert.equal((await scan.probeGameValueScanAvailability()).available,true);
+ assert.equal(fx.probes,1);
+});
+await check('lifecycle: standalone probe rejects a late receipt after page recovery',async()=>{
+ const {fx,scan}=fixture();
+ const held=Promise.withResolvers(),release=Promise.withResolvers();
+ fx.readHook=async path=>{if(path.includes('ce-availability-')){held.resolve();await release.promise;}};
+ const old=scan.probeGameValueScanAvailability();
+ await held.promise;fx.emit('ipc:webview.recovering');release.resolve();
+ const result=await old;
+ assert.equal(result.available,false);assert.equal(result.code,'power-retired');
+ assert.equal(fx.probes,1);assert.equal(fx.diagnostics?.length??0,0);
+ assert.equal([...fx.files.keys()].filter(p=>p.includes('ce-availability-')).length,0);
+});
+await check('lifecycle: publication-only transition retires startup during discovery',async()=>{
+ const {fx,scan}=fixture();
+ let release;
+ fx.probeHook=()=>new Promise(resolve=>{release=resolve;});
+ const old=scan.startGameValueSession(fx.target),rejected=assert.rejects(old,/电源状态已改变/);
+ for(let i=0;i<200&&!release;i++)await Promise.resolve();
+ assert.ok(release);fx.republish();release();await rejected;
+ assert.equal(fx.launches.length,0);assert.equal(fx.intervals.size,0);
+ fx.probeHook=null;
+ await scan.startGameValueSession(fx.target);assert.equal(fx.launches.length,1);
+ await scan.stopGameValueSession();
+});
+await check('lifecycle: publication-only transition cannot commit an old pending command',async()=>{
+ const {fx,scan}=fixture();await scan.startGameValueSession(fx.target);
+ const held=Promise.withResolvers(),release=Promise.withResolvers();
+ fx.readHook=async p=>{if(p.endsWith('.pending')){held.resolve();await release.promise;}};
+ const old=scan.gameValueCommand('first',{value:'700',dataType:'int32'}),rejected=assert.rejects(old,/电源状态已改变/);
+ await held.promise;fx.republish();release.resolve();await rejected;
+ assert.equal(fx.requests.length,0);
+ fx.readHook=null;
+ await scan.gameValueCommand('first',{value:'800',dataType:'int32'});
+ assert.equal(fx.requests.length,1);assert.equal(fx.requests[0].value,'800');assert.equal(fx.launches.length,1);
+ await scan.stopGameValueSession();
 });
 await check('lifecycle: power transition cancels a pending startup without replay on wake',async()=>{
  const{fx,scan}=fixture();let release;fx.probeHook=()=>new Promise(resolve=>release=resolve);
@@ -193,8 +243,113 @@ await check('first scan keeps input values as strings and publishes only authent
 await check('wrong response token cannot be accepted by the UI',async()=>{const{fx,scan}=fixture();await scan.startGameValueSession(fx.target);fx.receiptHook=r=>r.token='wrong';await assert.rejects(scan.gameValueCommand('first',{value:'5000',dataType:'int32'}),/回执不匹配/);assert.equal(scan.getGameValueState().stage,'idle');await scan.stopGameValueSession()});
 await check('source switch during validation creates no queued write',async()=>{const{fx,scan}=fixture();await scan.startGameValueSession(fx.target);fx.powerHook=()=>{fx.generation++};await assert.rejects(scan.gameValueCommand('write',{value:'9999'}),/锁定游戏/);assert.equal(fx.requests.length,0);await scan.stopGameValueSession()});
 await check('another PID or creation time never inherits an active scan session',async()=>{for(const field of['pid','processCreated']){const{fx,scan}=fixture();const original={...fx.target};await scan.startGameValueSession(original);fx.target={...fx.target,[field]:field==='pid'?2345:'134365380584475514'};await assert.rejects(scan.gameValueCommand('write',{value:'9999'}),/未授权|格式/);assert.equal(fx.requests.length,0);await fx.tick(2000);assert.equal(fx.intervals.size,1);assert.equal(scan.getGameValueState().pid,original.pid);assert.equal(scan.getGameValueState().processCreated,original.processCreated);assert(!fx.files.has(fx.root+'\\stop'));await assert.rejects(scan.startGameValueSession(fx.target),/完成|取消/);await scan.stopGameValueSession()}});
+await check('lifecycle: reentrant sleep during startup state delivery retires the result and remaining observers',async()=>{
+ const {fx,scan}=fixture();
+ const deliveries=[];
+ const stopFirst=scan.subscribeGameValueState(state=>{
+  if(!state)return;
+  fx.power={...fx.power,generation:2,phase:'suspending',hardwareWritesAllowed:false};
+  for(const publish of [...fx.events.get('ipc:power.lifecycleChanged')||[]])publish({detail:{...fx.power}});
+ });
+ const stopSecond=scan.subscribeGameValueState(state=>deliveries.push(state?.stage??null));
+ try{
+  const result=await scan.startGameValueSession(fx.target).then(()=> 'fulfilled',()=> 'retired');
+  assert.deepEqual(deliveries,[null,null],'a later observer must receive only the retirement after the earlier observer sees sleep');
+  assert.equal(result,'retired','the old startup cannot return its state after notification reentrancy');
+  assert.equal(scan.getGameValueState(),null);
+  assert.equal(scan.getGameValueSessionTarget(),null);
+  assert.equal(fx.intervals.size,0);
+ }finally{stopFirst();stopSecond();await scan.stopGameValueSession();}
+});
 await check('stale helper status stops freeze indication and requests bounded session shutdown',async()=>{const{fx,scan}=fixture();await scan.startGameValueSession(fx.target);fx.state.frozen=true;fx.files.set(fx.root+'\\status.json',JSON.stringify(fx.state));await fx.tick(10000);const r=scan.getGameValueState();assert.equal(r.stage,'closed');assert.equal(r.frozen,false);assert.equal(fx.files.get(fx.root+'\\stop'),'stop');assert.equal(fx.intervals.size,0);await scan.stopGameValueSession()});
 await check('cancel writes one session marker without starting a replacement helper',async()=>{const{fx,scan}=fixture();await scan.startGameValueSession(fx.target);await scan.cancelGameValueScan();assert.equal(fx.files.get(fx.root+'\\cancel'),'cancel');assert.equal(fx.launches.length,1);await scan.stopGameValueSession()});
+for (const replacement of ['active', 'starting']) {
+ await check('lifecycle: delayed cancel preserves the ' + replacement + ' replacement', async () => {
+  const {fx, scan} = fixture();
+  const original = await scan.startGameValueSession(fx.target);
+  const oldRoot = fx.root;
+  const write = fx.write;
+  let releaseCancel;
+  fx.write = async (p, value) => {
+   const result = await write(p, value);
+   if (p === oldRoot + '\\cancel') await new Promise(resolve => { releaseCancel = resolve; });
+   return result;
+  };
+  const cancelled = scan.cancelGameValueScan();
+  for (let i = 0; i < 100; i++) await Promise.resolve();
+  assert(releaseCancel);
+  assert.equal(fx.files.get(oldRoot + '\\cancel'), 'cancel');
+
+  fx.power = {...fx.power, generation: 2, phase: 'suspending', hardwareWritesAllowed: false, inputReady: false};
+  fx.emit('ipc:power.lifecycleChanged', fx.power);
+  for (let i = 0; i < 100; i++) await Promise.resolve();
+  assert.equal(scan.getGameValueState(), null);
+  assert.equal(fx.files.get(oldRoot + '\\stop'), 'stop');
+  fx.power = {...fx.power, phase: 'ready', hardwareWritesAllowed: true, inputReady: true};
+  fx.emit('ipc:power.lifecycleChanged', fx.power);
+  let releaseStartup;
+  if (replacement === 'starting') fx.probeHook = () => new Promise(resolve => { releaseStartup = resolve; });
+  const reopened = scan.startGameValueSession(fx.target).then(state => ({state}), error => ({error}));
+  try {
+   if (replacement === 'active') assert((await reopened).state);
+   else {
+    for (let i = 0; i < 120; i++) await Promise.resolve();
+    assert(releaseStartup, 'replacement must already be in startup');
+   }
+   releaseCancel();
+   await cancelled;
+   releaseStartup?.();
+   const result = await reopened;
+   assert.ifError(result.error);
+   assert.notEqual(result.state.token, original.token);
+   assert.equal(scan.getGameValueState()?.token, result.state.token);
+   assert.equal(fx.intervals.size, 1);
+   assert.notEqual(fx.root, oldRoot);
+   assert(!fx.files.has(fx.root + '\\stop'));
+  } finally {
+   releaseCancel();
+   releaseStartup?.();
+   await scan.stopGameValueSession();
+  }
+ });
+}
+await check('lifecycle: delayed command timeout preserves the replacement', async () => {
+ const {fx, scan} = fixture();
+ const original = await scan.startGameValueSession(fx.target);
+ const oldRoot = fx.root;
+ const write = fx.write;
+ fx.write = async (p, value) => {
+  const result = await write(p, value);
+  if (p.startsWith(oldRoot + '\\requests\\')) fx.files.delete(p.replace('\\requests\\', '\\responses\\'));
+  return result;
+ };
+ let releasePoll;
+ fx.delayHook = (ms, run) => {
+  if (ms !== 250) return false;
+  releasePoll = run;
+  return true;
+ };
+ const command = assert.rejects(scan.gameValueCommand('first', {value: '5000'}), /未收到操作确认|会话已结束/);
+ for (let i = 0; i < 10 && !releasePoll; i++) await new Promise(resolve => setImmediate(resolve));
+ assert(releasePoll, 'the old command must already be waiting on its poll delay');
+
+ fx.power = {...fx.power, generation: 2, phase: 'suspending', hardwareWritesAllowed: false, inputReady: false};
+ fx.emit('ipc:power.lifecycleChanged', fx.power);
+ for (let i = 0; i < 100; i++) await Promise.resolve();
+ assert.equal(fx.files.get(oldRoot + '\\stop'), 'stop');
+ fx.now += 615001;
+ fx.power = {...fx.power, phase: 'ready', hardwareWritesAllowed: true, inputReady: true};
+ fx.emit('ipc:power.lifecycleChanged', fx.power);
+ try {
+  const replacement = await scan.startGameValueSession(fx.target);
+  assert.notEqual(replacement.token, original.token);
+  releasePoll();
+  await command;
+  assert.equal(scan.getGameValueState()?.token, replacement.token);
+  assert.equal(fx.intervals.size, 1);
+  assert(!fx.files.has(fx.root + '\\stop'));
+ } finally { await scan.stopGameValueSession(); }
+});
 await check('missing CE removes capability and cannot start any scanner',async()=>{
  const {fx,scan}=fixture();fx.ceAvailable=false;assert.equal(await scan.isGameValueScanAvailable(),false);await assert.rejects(scan.startGameValueSession(fx.target),/未安装CE/);assert.equal(fx.launches.length,0);assert.equal(fx.requests.length,0);
 });

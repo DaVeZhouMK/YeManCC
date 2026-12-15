@@ -1,32 +1,59 @@
 // Actual editor rebind -> save -> reload. All device/settings ports are memory-only.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';import {buildEditorPreview} from './controller_shortcut_editor_preview.mjs';
-if (process.argv[3] === '--press-default' && process.argv.length === 4) {
-  await checkRebindPressDefault(path.resolve(process.argv[2]));
-  process.exit(0);
-}
-if (process.argv.length > 3) throw Error('Unknown summon rebind selection');
-const root=process.cwd(),out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerSummonRebind-20261031/editor');fs.mkdirSync(out,{recursive:true});const settingsPath=path.join(out,'memory-settings.json');fs.writeFileSync(settingsPath,JSON.stringify({input:{},gamepad:{enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true},quickApps:{apps:[]}}));await buildEditorPreview({root,settingsPath,out:path.join(out,'actual-editor')});
-const{chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_summon.cjs')('playwright'),browser=await chromium.launch({channel:'msedge',headless:true}),checks=[],errors=[],exports=[];const check=(ok,name)=>{assert(ok,name);checks.push(name)};
-try{const page=await browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>errors.push(String(e)));await page.goto(pathToFileURL(path.join(out,'actual-editor/editor.html')).href);await page.locator('.rule-row').first().waitFor();
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {buildEditorPreview} from './controller_shortcut_editor_preview.mjs';
+import {launchBootBrowser,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+
+const args=process.argv.slice(2);
+const requested=args[0]&&!args[0].startsWith('--')?args.shift():process.env.YMCC_UI_BROWSER_OUT;
+if(args.length>1||args.length&&args[0]!=='--press-default')throw Error('Unknown summon rebind selection');
+const pressDefault=args.length===1;
+await withBrowserFixtureOutput(requested,async out=>{
+ const memorySettings=pressDefault?{input:{},gamepad:{enabled:true},quickApps:{apps:[]}}:
+  {input:{},gamepad:{enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true},quickApps:{apps:[]}};
+ const {html,manifest}=await buildEditorPreview({memorySettings,withGamepadEngine:pressDefault});
+ const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR;
+ assert(runtime,'Set YMCC_UI_BROWSER_MODULE_DIR to workspace browser tools');
+ const {chromium}=createRequire(path.join(runtime,'_summon.cjs'))('playwright');
+ const run=await launchBootBrowser(()=>chromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});
+ const url='http://ymcc-fixture.invalid/editor';
+ async function openEditor(page){
+  await page.route('**/*',route=>route.request().url()===url?route.fulfill({contentType:'text/html; charset=utf-8',body:html}):route.abort());
+  await page.goto(url);
+ }
+ try{
+  const execute=pressDefault?checkRebindPressDefault:checkRebind;
+  await execute(out,run.browser,openEditor,manifest);
+ }finally{await run.close()}
+});
+
+async function checkRebind(out,browser,openEditor,manifest){
+const checks=[],errors=[],exports=[];const check=(ok,name)=>{assert(ok,name);checks.push(name)};
+try{const page=await browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>errors.push(String(e)));await openEditor(page);await page.locator('.rule-row').first().waitFor();
 const reopen=async()=>{await page.evaluate(()=>window.__editorPreview.setCatalog('four'));await page.locator('.rule-row').first().waitFor()};const findSummon=()=>page.locator('.rule-row').filter({hasText:'呼出 YMCC'});const apply=async()=>{await page.locator('[data-editor-action=apply]').click();await page.waitForFunction(()=>document.querySelector('[data-editor-action=apply]')?.disabled)};
 await reopen();const baseline=await page.evaluate(()=>{const p=window.__editorPreview;return structuredClone(p.settings.input)});
 await findSummon().click();await page.locator('.action-manage-cancel').click();await page.locator('.record-action').click();await page.waitForFunction(()=>window.__editorPreview.recording);await page.evaluate(()=>{const p=window.__editorPreview,inputs=[{source:'oem',code:'legionr'}];p.emit('shortcut.recording.gamepad',{inputs,released:false});p.emit('shortcut.recording.gamepad',{inputs,released:true})});await page.waitForFunction(()=>!window.__editorPreview.recording);await page.locator('.action-trigger-bubble .seg-btn').filter({hasText:'按下'}).click();await apply();
-let saved=await page.evaluate(()=>structuredClone(window.__editorPreview.settings));let summon=saved.input.buttonMapping.rules.shortcutRules.filter(rule=>rule.actionId==='window.summon');check(summon.length===1,'editing default saves exactly one summon rule');check(summon[0].defaultKey==='enabled'&&summon[0].origin==='native-default','editing retains default-slot identity');check(summon[0].inputs.length===1&&summon[0].inputs[0].source==='oem'&&summon[0].inputs[0].code==='legionr','recorded L4 physical identity saved exactly');check(summon[0].trigger==='press','edited trigger saved exactly');exports.push({name:'edited-native-default-L4',input:saved.input});
-await reopen();check(await findSummon().locator('small').innerText()==='L4','reopening shows L4 instead of LB+RB');check(await page.locator('.rule-row').count()===8,'reopening does not seed a second default summon');
+// Keep L4 receipt IDs for the native consumer. Deck displays the primary Legion Y1 as L5.
+let saved=await page.evaluate(()=>structuredClone(window.__editorPreview.settings));let summon=saved.input.buttonMapping.rules.shortcutRules.filter(rule=>rule.actionId==='window.summon');check(summon.length===1,'editing default saves exactly one summon rule');check(summon[0].defaultKey==='enabled'&&summon[0].origin==='native-default','editing retains default-slot identity');check(summon[0].inputs.length===1&&summon[0].inputs[0].source==='oem'&&summon[0].inputs[0].code==='legionr','recorded Y1 physical identity saved exactly');check(summon[0].trigger==='press','edited trigger saved exactly');exports.push({name:'edited-native-default-L4',input:saved.input});
+await reopen();check(await findSummon().locator('small').innerText()==='L5','reopening shows L5 instead of LB+RB');check(await page.locator('.rule-row').count()===8,'reopening does not seed a second default summon');
 await findSummon().click();await page.getByRole('switch').click();await page.locator('.action-manage-cancel').click();await apply();await reopen();saved=await page.evaluate(()=>structuredClone(window.__editorPreview.settings));summon=saved.input.buttonMapping.rules.shortcutRules.filter(rule=>rule.actionId==='window.summon');check(summon.length===1&&summon[0].enabled===false,'disabled edited summon stays disabled after reload');exports.push({name:'disabled-native-default-L4',input:saved.input});
 await findSummon().click();await page.locator('.action-delete').click();await apply();await reopen();check(await findSummon().count()===0,'deleted default is not regenerated by editor reload');exports.push({name:'deleted-default',input:await page.evaluate(()=>structuredClone(window.__editorPreview.settings.input))});
-await page.locator('.new-action').click();await page.locator('.creation-record-entry').click();await page.evaluate(()=>{const p=window.__editorPreview,inputs=[{source:'oem',code:'legionr'}];p.emit('shortcut.recording.gamepad',{inputs,released:false});p.emit('shortcut.recording.gamepad',{inputs,released:true})});await page.locator('.action-trigger-bubble .seg-btn').filter({hasText:'按下'}).click();await page.locator('.creation-next').click();await page.locator('.output-summary').click();await page.locator('.output-choice').filter({hasText:'呼出 YMCC'}).click();await page.locator('.creation-finish').click();await apply();await reopen();saved=await page.evaluate(()=>structuredClone(window.__editorPreview.settings));summon=saved.input.buttonMapping.rules.shortcutRules.filter(rule=>rule.actionId==='window.summon');check(summon.length===1&&summon[0].origin==='custom'&&!summon[0].defaultKey,'new replacement keeps its custom identity without hidden template');check(summon[0].inputs.length===1&&summon[0].inputs[0].code==='legionr','custom L4 survives saved reload');check(await findSummon().locator('small').innerText()==='L4','custom replacement remains the displayed summon binding');exports.push({name:'custom-replacement-L4',input:saved.input});
-check(errors.length===0,'no editor browser exceptions');fs.writeFileSync(path.join(out,'SAVED-INPUTS.json'),JSON.stringify(exports,null,2));fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:true,checks,errors,memorySettings:true,nativeInputInjected:false,sourceManifest:JSON.parse(fs.readFileSync(path.join(out,'actual-editor/source-manifest.json'),'utf8'))},null,2));console.log('PASS '+checks.length+' actual editor summon rebind/save/reload checks');
-}catch(e){throw e}finally{await browser.close()}
+await page.locator('.new-action').click();await page.locator('.creation-record-entry').click();await page.evaluate(()=>{const p=window.__editorPreview,inputs=[{source:'oem',code:'legionr'}];p.emit('shortcut.recording.gamepad',{inputs,released:false});p.emit('shortcut.recording.gamepad',{inputs,released:true})});await page.locator('.action-trigger-bubble .seg-btn').filter({hasText:'按下'}).click();await page.locator('.creation-next').click();await page.locator('.output-summary').click();await page.locator('.output-choice').filter({hasText:'呼出 YMCC'}).click();await page.locator('.creation-finish').click();await apply();await reopen();saved=await page.evaluate(()=>structuredClone(window.__editorPreview.settings));summon=saved.input.buttonMapping.rules.shortcutRules.filter(rule=>rule.actionId==='window.summon');check(summon.length===1&&summon[0].origin==='custom'&&!summon[0].defaultKey,'new replacement keeps its custom identity without hidden template');check(summon[0].inputs.length===1&&summon[0].inputs[0].code==='legionr','custom L5 survives saved reload');check(await findSummon().locator('small').innerText()==='L5','custom replacement remains the displayed summon binding');exports.push({name:'custom-replacement-L4',input:saved.input});
+check(errors.length===0,'no editor browser exceptions');
+if(requested){
+ writeBootFixtureFile(out,'SAVED-INPUTS.json',JSON.stringify(exports,null,2));
+ writeBootFixtureFile(out,'ACCEPTANCE.json',JSON.stringify({pass:true,checks,errors,memorySettings:true,nativeInputInjected:false,sourceManifest:manifest},null,2));
+}
+console.log('PASS '+checks.length+' actual editor summon rebind/save/reload checks');
+}catch(e){
+ writeBootFixtureFile(out,'FAILURE.json',JSON.stringify({failure:String(e.stack||e),checks,errors,sourceManifest:manifest},null,2));
+ throw e;
+}
+}
 
-async function checkRebindPressDefault(out) {
-  fs.mkdirSync(out);
-  const settingsPath = path.join(out, 'memory-settings.json');
-  const preview = path.join(out, 'actual-editor');
-  fs.writeFileSync(settingsPath, JSON.stringify({ input: {}, gamepad: { enabled: true }, quickApps: { apps: [] } }), { flag: 'wx' });
-  await buildEditorPreview({ settingsPath, out: preview, withGamepadEngine: true });
-  const { chromium } = createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_summon.cjs')('playwright');
-  const browser = await chromium.launch({ channel: 'msedge', headless: true });
+async function checkRebindPressDefault(out,browser,openEditor,manifest) {
   const checks = [], errors = [];
   const equal = (actual, expected, name) => { checks.push({ name, actual, expected }); assert.deepEqual(actual, expected, name); };
   let failure = null;
@@ -35,7 +62,7 @@ async function checkRebindPressDefault(out) {
       const page = await browser.newPage({ viewport: { width: 1280, height } });
       page.setDefaultTimeout(7000);
       page.on('pageerror', error => errors.push(String(error)));
-      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await openEditor(page);
       const summon = page.locator('.rule-row').filter({ hasText: '呼出 YMCC' });
       const trigger = label => page.locator('.action-trigger-bubble').getByRole('button', { name: label, exact: true });
       const selected = () => page.locator('.action-trigger-bubble .seg-btn.active .seg-main').innerText();
@@ -116,12 +143,11 @@ async function checkRebindPressDefault(out) {
     failure = String(error.stack || error);
     throw error;
   } finally {
-    await browser.close();
-    fs.writeFileSync(path.join(out, 'PRESS-DEFAULT.json'), JSON.stringify({
+    if(requested||failure)writeBootFixtureFile(out,'PRESS-DEFAULT.json',JSON.stringify({
       pass: failure === null, selection: 'press-default', checks, errors, failure,
       memorySettings: true, nativeInputInjected: false,
-      sourceManifest: JSON.parse(fs.readFileSync(path.join(preview, 'source-manifest.json'), 'utf8')),
-    }, null, 2), { flag: 'wx' });
+      sourceManifest: manifest,
+    }, null, 2));
   }
   console.log(`PASS ${checks.length} actual editor press-default checks`);
 }

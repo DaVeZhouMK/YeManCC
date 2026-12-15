@@ -30,6 +30,17 @@
         "Controllers/MSI/DClawController.cs"
       ],
       "origin": "existing-reviewed-native-MSI-DInput-consumer"
+    },
+    {
+      "id": "controller.input.neptune.standard",
+      "kind": "Neptune",
+      "sourceAliases": ["neptune-hid"],
+      "requiresConnectedMask": false,
+      "frozenReferences": [
+        "Controllers/IController.cs",
+        "Controllers/Steam/NeptuneController.cs"
+      ],
+      "origin": "valve-neptune-physical-hid"
     }
   ],
   "scope": [

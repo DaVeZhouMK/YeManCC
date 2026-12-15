@@ -39,6 +39,11 @@ const oldPart=name=>cut(old,'// '+name+'_BEGIN','// '+name+'_END').slice(('// '+
 const state=cut(main,'struct MonitorSnapshotState {','\n};')+'\n};';
 const ordinary=cut(main,'            if (game.pid && game.processCreated)\n','            if (!monitorFpsText.empty())');
 const currentUnguarded='            monitorFpsText = frameOutput.packetTextView(nowMs);\n';
+if (!main.includes('static void monitorSnapshotPublishFramesBorrowed(')) {
+ throw new Error(source === root
+  ? 'Historical frame-buffer replay requires a frozen source with the borrowed fast publisher. Set YMCC_FRAME_BUFFER_SOURCE to that workspace source. For current FPS freshness, run node tools/monitor_frame_hardware_freshness_selftest.mjs --current-only.'
+  : 'YMCC_FRAME_BUFFER_SOURCE lacks the borrowed fast publisher required by the historical frame-buffer replay.');
+}
 const fastInput=cut(main,'                monitorSnapshotPublishFramesBorrowed(iterGeneration,static_cast<long long>(frameNow),','\n            }\n            continue;');
 assert(!ordinary.includes('packet(nowMs)')&&!fastInput.includes('framePacket'));
 const forwarded='frameOutput.packetTextView(frameNow),publishCurrent';

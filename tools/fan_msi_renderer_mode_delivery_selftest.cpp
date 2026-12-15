@@ -73,12 +73,27 @@ DWORD serve(const std::string& body,const json& headers,bool target=true,const s
  return 200;
 }
 struct FakeTransport{std::string body;void send(const std::string& value){body=value;}};
+bool missFirstBackup=false;
+ULONGLONG firstFailureMs=0,retryArrivalMs=0;
 bool fanLeaseKeepalivePostHeartbeat(const std::string& leaseId,std::string* renewed,DWORD* status,std::string* code,const FanHttpPowerAdmission& = {}){
  ++nativePosts;FakeTransport transport;
+ if(missFirstBackup&&nativePosts==1){fixtureClock+=firstFailureMs;*status=503;*code="FIXTURE_TRANSIENT";return false;}
+ if(missFirstBackup&&nativePosts==2)fixtureClock+=retryArrivalMs;
  #include "NativePayloadExtract.inc"
+ if(json::parse(transport.body).at("heartbeatOrigin")!="native")throw std::runtime_error("native heartbeat origin missing");
  *status=serve(transport.body,json{{"X-YeMan-Fan-Session","fixture-authorized-session"}});*code=*status==200?"":"LEASE_INVALID";*renewed=*status==200?leaseId:std::string{};return *status==200;
 }
 #include "TickExtract.inc"
+#include "PhaseDelay.inc"
+constexpr DWORD INFINITE=0xffffffffUL,WAIT_TIMEOUT=258;
+void ymccLogThreadRole(const char*){}
+struct ResetPort{void reset(){}};
+ResetPort fanKeepaliveProcessSelection(){return {};}
+namespace ymcc::fan_http { ResetPort currentThreadTransport(){return {};} }
+std::function<DWORD(DWORD)> simulatedWait;
+DWORD WaitForSingleObject(HANDLE,DWORD delay){return simulatedWait(delay);}
+void Sleep(DWORD){throw std::runtime_error("unexpected sleep");}
+#include "Worker.inc"
 struct FakeRequest{const json& headers;bool target;const std::string& method;const std::string& path;void send(const std::string& body){++rendererPosts;lastWireBody=body;wireBodies.push_back(body);lastStatus=serve(body,headers,target,method,path);}};
 json headers(){return json{{"Content-Type","application/json"},{"X-YeMan-Fan-Session","fixture-authorized-session"}};}
 std::string validBody(){return json{{"leaseId",g_fanLeaseId}}.dump();}
@@ -160,6 +175,160 @@ int main(int argc,char** argv){
     expect(nativePosts==6&&renewalTimes.size()==6,"native backup must still renew on its existing five-second ticks");
     expect(controlReceipts==30&&g_fanLeaseKeepaliveArmed,"ongoing control must remain reachable without reacquire/another process");
     expect(rendererPosts==0,"the fallback proof accidentally used renderer heartbeats");
+   }else if(scenario.rfind("jitter-",0)==0){
+    // Relative completion times from the 12:12:20 Win5 window. Neither
+    // alternating stream is proven to be the renderer, so exercise both.
+    constexpr ULONGLONG offsets[]={0,737,5054,5737,10102,10735,15151,15736,20198,20727,25253,25733};
+    const auto parity=scenario.at(7)-'0';
+    const auto omit=scenario.at(9)-'0'; // 6 keeps every receipt
+    const auto begin=fixtureClock;
+    modelLeaseExpiry=true;modelExpiresAt=begin+FAN_FIXTURE_LEASE_TTL_MS;
+    g_fanLeaseKeepaliveWake=&fixtureClock;
+    int next=0;
+    simulatedWait=[&](DWORD delay)->DWORD{
+     if(!delay||delay>5000)throw std::runtime_error("invalid jitter wait");
+     const auto deadline=fixtureClock+delay;
+     while(next<6){
+      const auto due=begin+4000+offsets[2*next+parity];
+      if(due>deadline)break;
+      if(next++==omit)continue;
+      fixtureClock=due;renderer(validBody());
+      expect(lastStatus==200,"jitter renderer missed lease");
+     }
+     fixtureClock=deadline;
+     if(deadline>begin+45000){g_exitRequested=true;return 0;}
+     return WAIT_TIMEOUT;
+    };
+    fanLeaseKeepaliveThreadProc();
+    expect(rendererPosts==(omit==6?6U:5U)&&!modelExpired,"jitter coverage failed");
+    expect(!renewalTimes.empty()&&renewalTimes.back()>begin+39000,"backup stalled after renderer stopped");
+    auto last=begin;
+    for(auto stamp:renewalTimes){
+     expect(stamp>=last&&stamp-last<=7000,"backup gap exceeded seven seconds");
+     last=stamp;
+    }
+    expect(nativePosts==(omit==6?3U:4U),"missing or redundant backup");
+    const auto firstWindow=std::count_if(renewalTimes.begin(),renewalTimes.end(),
+     [begin](ULONGLONG stamp){return stamp<begin+30000ULL;});
+    expect(firstWindow==(omit==5?5:6),"wrong coverage before renderer stop");
+   }else if(scenario=="delayed-receipt-retry"||scenario=="slow-backup-retry"||scenario=="stalled-backup-retry"){
+    const auto begin=fixtureClock;
+    // Host committed 2400 ms before this wait. Renderer receives it at +2500.
+    modelLeaseExpiry=true;modelExpiresAt=begin-2400+FAN_FIXTURE_LEASE_TTL_MS;
+    missFirstBackup=true;
+    if(scenario=="slow-backup-retry"){firstFailureMs=1950;retryArrivalMs=1200;}
+    if(scenario=="stalled-backup-retry"){firstFailureMs=3000;retryArrivalMs=100;}
+    g_fanLeaseKeepaliveWake=&fixtureClock;
+    unsigned waits=0;
+    simulatedWait=[&](DWORD delay)->DWORD{
+     if(++waits>5)throw std::runtime_error("worker stalled");
+     if(nativePosts>=2){expect(delay==5000,"retry credit leaked after success");g_exitRequested=true;return 0;}
+     if(nativePosts==1&&scenario=="stalled-backup-retry")expect(delay==250,"stalled backup must retain a bounded wait");
+     const auto deadline=fixtureClock+delay;
+     if(waits==1){
+      fixtureClock=begin+2500;
+      fanLeaseKeepaliveArm(g_fanLeaseId,"/api/heartbeat",g_monitorFanDisplay.epoch());
+     }
+     fixtureClock=deadline;
+     return WAIT_TIMEOUT;
+    };
+    fanLeaseKeepaliveThreadProc();
+    expect(nativePosts==2&&!modelExpired&&renewalTimes.size()==1,"late receipt consumed retry budget");
+    const auto retryAt=scenario=="stalled-backup-retry"?11000ULL:10000ULL;
+    expect(!renewalTimes.empty()&&renewalTimes.back()==begin+retryAt+retryArrivalMs,"retry drifted from the original deadline");
+    expect(g_fanLeaseKeepaliveArmed,"transient backup failure lost lease");
+   }else if(scenario.rfind("worker-",0)==0){
+    expect(!fanLeaseKeepalivePhaseDelay(10,20)&&!fanLeaseKeepalivePhaseDelay(5000,0),"invalid clock delayed backup");
+    const auto begin=fixtureClock;
+    g_fanLeaseKeepaliveWake=&fixtureClock;
+    unsigned calls=0;
+    simulatedWait=[&](DWORD delay)->DWORD{
+     if(++calls==1){
+      expect(delay==5000,"normal wait changed");
+      fixtureClock=begin+2500;renderer(validBody());fixtureClock=begin+5000;
+      return WAIT_TIMEOUT;
+     }
+     if(calls==2){
+      expect(delay==2750,"backup alignment wrong");
+      if(scenario=="worker-stop"){g_exitRequested=true;return 0;}
+      if(scenario=="worker-off"||scenario=="worker-suspend"){
+       fixtureClock+=100;
+       if(scenario=="worker-suspend")mayWrite=false;
+       fanLeaseKeepaliveDisarm(scenario.c_str());
+       return 0;
+      }
+      if(scenario=="worker-rebuild"||scenario=="worker-grace-expired"){
+       ++g_fanKeepaliveRendererEpoch;
+       fixtureClock=scenario=="worker-rebuild"?begin+7750:g_fanKeepaliveRendererGraceUntil;
+       return WAIT_TIMEOUT;
+      }
+      if(scenario=="worker-rearm"){
+       fixtureClock+=100;
+       fanLeaseKeepaliveArm("fixture-new-lease","/api/acquire-control",g_monitorFanDisplay.epoch());
+       return 0;
+      }
+      if(scenario=="worker-late"){fixtureClock=begin+7700;renderer(validBody());}
+      fixtureClock=begin+7750;return WAIT_TIMEOUT;
+     }
+     const bool inactive=scenario=="worker-off"||scenario=="worker-suspend"||scenario=="worker-grace-expired";
+     expect(calls==3&&delay==(inactive?INFINITE:5000UL),"unexpected additional wait");
+     expect(g_fanLeaseKeepaliveArmed.load()!=inactive,"wrong owner after phase delay");
+     g_exitRequested=true;return 0;
+    };
+    fanLeaseKeepaliveThreadProc();
+    expect(calls==(scenario=="worker-stop"?2U:3U),"wrong worker exit");
+    expect(nativePosts==((scenario=="worker-stall"||scenario=="worker-rebuild")?1U:0U),"worker missed backup or duplicated renewal");
+   }else if(scenario.rfind("phase-model-",0)==0){
+    const auto gap=std::stoull(scenario.substr(12));
+    const auto begin=fixtureClock;
+    modelLeaseExpiry=true;modelExpiresAt=begin+FAN_FIXTURE_LEASE_TTL_MS;
+    auto nextRenderer=begin+5000ULL-gap;
+    auto nextWorker=begin+5000ULL;
+    bool adjusted=false;
+    while(nextWorker<=begin+45000ULL){
+     if(nextRenderer<=nextWorker&&nextRenderer<=begin+30000ULL){
+      fixtureClock=nextRenderer;
+      renderer(validBody());
+      expect(lastStatus==200,"renderer denied during model");
+      nextRenderer+=5000ULL;
+      continue;
+     }
+     fixtureClock=nextWorker;
+     const auto delay=fanLeaseKeepalivePhaseDelay(fixtureClock,g_fanLeaseKeepaliveLastRenewTick.load());
+     if(!adjusted&&delay){
+      nextWorker+=delay;
+      adjusted=true;
+      continue;
+     }
+     adjusted=false;
+     fanLeaseKeepaliveTick();
+     nextWorker+=5000;
+    }
+    expect(!modelExpired&&rendererPosts==6,"renderer coverage or expiry changed");
+    expect(renewalTimes.size()>=8&&nativePosts>=2,"missing post-renderer backup");
+    auto last=begin;
+    for(auto stamp:renewalTimes){
+     expect(stamp>last&&stamp-last<=7000,"modeled renewal gap exceeded seven seconds");
+     last=stamp;
+    }
+    expect(renewalTimes.at(6)>begin+30000ULL,"duplicate backup during renderer coverage");
+   }else if(scenario.rfind("phase-gap-",0)==0){
+    const auto gap=std::stoull(scenario.substr(10));
+    const auto begin=fixtureClock;
+    modelLeaseExpiry=true;modelExpiresAt=begin+FAN_FIXTURE_LEASE_TTL_MS;
+    for(unsigned i=1;i<=6;++i){
+     fixtureClock=begin+i*5000ULL-gap;
+     renderer(validBody());
+     expect(lastStatus==200,"renderer renewal refused");
+     fixtureClock=begin+i*5000ULL;
+     fanLeaseKeepaliveTick();
+    }
+    expect(rendererPosts==6&&!modelExpired,"renderer coverage failed");
+    const auto backup=nativePosts;
+    expect(backup==(gap<2000?0U:6U),"unexpected phase overlap");
+    fixtureClock=begin+35000;
+    fanLeaseKeepaliveTick();
+    expect(nativePosts==backup+1&&renewalTimes.back()==fixtureClock&&!modelExpired,"backup missed renderer stop");
    }else if(scenario=="lease-clock-evidence"){
     const auto begin=fixtureClock;
     for(const auto* path:{"/api/enable","/api/preset","native.power-resume","unknown-origin"}){fixtureClock+=1000;fanLeaseKeepaliveArm(g_fanLeaseId,path,g_monitorFanDisplay.epoch());expect(g_fanLeaseKeepaliveLastRenewTick==begin,"a retained lease clock trusted a non-renewing/unknown receipt");}

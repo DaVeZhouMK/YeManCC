@@ -6,6 +6,7 @@ export const SOURCE_INPUTS=[
  ...['adapter.mjs','run.mjs','assertions.mjs','toolchain.mjs','observe-tools.cjs','write-fixture.py','README.md'].map(file=>MODULE+'/'+file),
  'tools/ymcc_sim/global/cli.mjs','tools/ymcc_sim/global/runner.mjs','tools/ymcc_sim/global/signal-replay.mjs',
  'tools/ymcc_sim/global/log-corpus.mjs','tools/ymcc_sim/global/log-zip-reader.py','tools/ymcc_sim/global/fan-api-corpus.mjs',
+ 'tools/boot_modes_fixture/harness.mjs',
  'tools/ymcc_sim/global/fan-api-log-consumer/fixture.mjs','tools/ymcc_sim/global/fan-api-log-consumer/normalize.mjs',
  'tools/ymcc_sim/global/fan-api-log-consumer/evidence-dir.mjs',
  'tools/ymcc_sim/global/fan-log-regression.mjs','tools/ymcc_sim/global/consumer/fan-signal-consumer.mjs','tools/ymcc_sim/global/consumer/fan-signal-fixture.mjs',

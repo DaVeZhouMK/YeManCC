@@ -92,16 +92,22 @@ try {
     }
     if(!$threads.Count){throw 'No thread handles qualified.'}
     $admissionFailures=$failed
-    $watch=[Diagnostics.Stopwatch]::StartNew()
+    if(![Diagnostics.Stopwatch]::IsHighResolution){throw 'A QPC-backed Stopwatch is required.'}
+    $frequency=[Diagnostics.Stopwatch]::Frequency
+    $anchor=[Diagnostics.Stopwatch]::GetTimestamp()
+    $previousBeginQpc=$null
+    $previousEndQpc=$null
     $previousEnd=$null
     $previousFocus=$null
     $spaceCheckMs=1000
     do {
-        $begin=$watch.Elapsed.TotalMilliseconds
+        $beginQpc=[Diagnostics.Stopwatch]::GetTimestamp()
+        $begin=($beginQpc-$anchor)*1000.0/$frequency
         if($begin -ge $spaceCheckMs){
             Assert-Space
             $spaceCheckMs=$begin+1000
-            $begin=$watch.Elapsed.TotalMilliseconds
+            $beginQpc=[Diagnostics.Stopwatch]::GetTimestamp()
+            $begin=($beginQpc-$anchor)*1000.0/$frequency
         }
         $focus=[YmccThreadBuckets]::Foreground()
         if($ExpectedForegroundProcessId){
@@ -134,14 +140,18 @@ try {
             if($IncludeCycles){$threadRow['cycleDelta']=$cycleDelta}
             [pscustomobject]$threadRow
         })
-        $end=$watch.Elapsed.TotalMilliseconds
+        $endQpc=[Diagnostics.Stopwatch]::GetTimestamp()
+        $end=($endQpc-$anchor)*1000.0/$frequency
         if($ExpectedForegroundProcessId -and !(Test-ExpectedForeground ([YmccThreadBuckets]::Foreground()))){
             throw 'Foreground changed during thread reads; no peak reported.'
         }
         if($null -ne $previousEnd){
             $sum=if($diffs.Count){($diffs | Measure-Object -Property cpuMs -Sum).Sum}else{$null}
             $ranking=@($diffs | Where-Object cpuMs -gt 0 | Sort-Object cpuMs -Descending | Select-Object -First 3)
-            $bucket=[pscustomobject]@{endMs=$end;intervalMs=$end-$previousEnd;readWidthMs=$end-$begin;foregroundPrevious=$previousFocus;foreground=$focus;matched=$diffs.Count;cpuMs=$sum;leading=$ranking}
+            $bucket=[pscustomobject]@{endMs=$end;intervalMs=$end-$previousEnd;readWidthMs=$end-$begin;
+                previousReadBeginQpc=[string]$previousBeginQpc;previousReadEndQpc=[string]$previousEndQpc;
+                currentReadBeginQpc=[string]$beginQpc;currentReadEndQpc=[string]$endQpc;
+                foregroundPrevious=$previousFocus;foreground=$focus;matched=$diffs.Count;cpuMs=$sum;leading=$ranking}
             if($IncludeCycles){
                 $cycleReads=@($diffs | Where-Object { $null -ne $_.cycleDelta })
                 if($cycleReads.Count -eq $threads.Count){
@@ -154,6 +164,8 @@ try {
             $rows.Add($bucket)
         }
         $previousEnd=$end
+        $previousBeginQpc=$beginQpc
+        $previousEndQpc=$endQpc
         $previousFocus=$focus
         if($end -lt $Seconds*1000){Start-Sleep -Milliseconds $IntervalMs}
     }while($end -lt $Seconds*1000)
@@ -164,6 +176,7 @@ try {
     $result=[pscustomobject]@{
         pid=$TargetProcessId;birthFileTime=[string]$birth;heldThreads=$threads.Count
         admissionFailures=$admissionFailures;readFailures=$failed-$admissionFailures
+        qpcAnchor=[string]$anchor;qpcFrequency=[string]$frequency
         elapsedMs=$end;bucketCount=$rows.Count;completeHeldThreadBuckets=$complete.Count;requestedSleepMs=$IntervalMs
         scope='Held initial host threads only; foreground sampled at boundaries; no stack, no scheduling trace.'
         foreground=@($rows | Group-Object foreground | ForEach-Object { [pscustomobject]@{owner=$_.Name;buckets=$_.Count} })

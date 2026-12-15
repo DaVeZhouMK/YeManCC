@@ -32,7 +32,7 @@ __CLASSIFIER_RECEIPT_FIELDS__
   g_sharedPowerSuspendSerial=suspendSerial;
   g_sgKernelCycles.record(506,{entryOriginal,original.generation,1});
   ingress(PBT_APMRESUMEAUTOMATIC,nativeBoundaryTick+1375);
-  assert(ingress(PBT_APMRESUMESUSPEND,nativeBoundaryTick+1375)==observedSequence);
+  assert(ingress(PBT_APMRESUMESUSPEND,interactiveTick)==observedSequence);
   assert(original.wakeBoundaryMatches(g_sleepPowerDispatch.observedSleepBoundarySequence(),g_sharedPowerSuspendSerial));
   const bool before=mode=="successor-native-before-worker";
   const bool after=mode=="successor-native-after-capture"||mode=="new-native-then-fresh-wake";
@@ -68,9 +68,14 @@ __CLASSIFIER_RECEIPT_FIELDS__
    if(beforeExitCalls||!intact){std::cerr<<"revoked game delivery crossed successor "<<mode<<std::endl;return 72;}
   }
   else assert(beforeExitCalls&&!owner.markerOwned&&procs[100].depth==0&&!exists(100));
-  if(journalBefore||journalAfter||journalMidOpen){
+  if(journalBefore){
+   // The original delivery is now rejected by sgRealWake before constructing a batch.
+   assert(!batchAdmitted&&!g_sgWakeRecoveryPending&&g_powerLifecycle==PowerLifecycle::Ready&&
+          fixturePublicGameWakeAllowed&&g_inputReady);
+  }
+  if(journalAfter||journalMidOpen){
    const auto& fact=lastFact("sleep-game-recovery-wake-superseded");
-   assert(fact.at("stage")== (journalBefore?"batch-admission":"batch-dispatch") &&
+   assert(fact.at("stage")=="batch-dispatch" &&
        fact.at("wakeQueuedFileTime100ns")==queuedGameFileTime &&
        fact.at("laterQualified506FileTime100ns")==boundaryAt(laterTick-1));
    assert(g_powerLifecycle==PowerLifecycle::Ready&&fixturePublicGameWakeAllowed&&g_inputReady);
@@ -102,15 +107,15 @@ __CLASSIFIER_RECEIPT_FIELDS__
  for(const bool retained:{false,true}){
   reset();::generation=original.generation;g_sgWorkQ.clear();g_sgRetainedWorkDelivery={};g_sgLastQueuedGameWake={};
   fixtureQueueTime=200;g_sgManualPauseSerial=1;
-  sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr);
+  sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr,false);
   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeGameQueuedFileTime==200);
   const auto old=g_sgWorkQ.front();
   if(retained){g_sgWorkQ.clear();assert(sgRetainWorkDeliveryLocked(old,false));}
-  fixtureQueueTime=250;sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr);
+  fixtureQueueTime=250;sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr,false);
   assert(g_sgWorkQ.size()==(retained?0:1)); // ordinary duplicates still coalesce
   g_sgKernelCycles.record(506,{300,generation,1});
   fixtureQueueTime=350;g_sgManualPauseSerial=2;
-  sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr);
+  sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr,false);
   assert(g_sgWorkQ.size()==(retained?1:2));
   auto fresh=g_sgWorkQ.back();
   assert(fresh.wakeGameQueuedFileTime==350&&fresh.wakeGameKnownEntry==300&&fresh.wakeManualPauseFence==old.wakeManualPauseFence);

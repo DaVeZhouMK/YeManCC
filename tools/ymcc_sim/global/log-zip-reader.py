@@ -6,6 +6,7 @@ never returned. All diagnostics are fixed codes, with ordinal member/line IDs.
 """
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -153,6 +154,8 @@ def kind_for(name):
         return "sleep"
     if base == "native-lifecycle.log":
         return "input"
+    if base == "decky-sidebar.log":
+        return "decky-sidebar"
     if base == "fan-lifecycle.log":
         return "fan-native"
     if base in {"fan-host.log", "fan-host.jsonl", "fan-host-fault.log", "fan-host-fault.jsonl",
@@ -193,6 +196,38 @@ def numeric_code(value):
     return None
 
 
+def zero_filled_prefix(stream, remaining, digest=None):
+    stream.seek(0)
+    while remaining:
+        count = min(remaining, 65536)
+        block = stream.read(count)
+        if len(block) != count or block.count(0) != count:
+            return False
+        if digest is not None:
+            digest.update(block)
+        remaining -= count
+    return True
+
+
+class CappedMemberStream(io.RawIOBase):
+    """Bound the bytes requested from ZipExtFile, including buffered read-ahead."""
+
+    def __init__(self, member, limit):
+        super().__init__()
+        self.member = member
+        self.remaining = limit
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if not self.remaining:
+            return 0
+        count = self.member.readinto(memoryview(buffer)[:self.remaining])
+        self.remaining -= count
+        return count
+
+
 def snapshot_signature(item):
     # Windows lstat can report birth time as ctime while fstat reports change
     # time. Compare the same identity/size/mtime fields across both APIs.
@@ -209,10 +244,12 @@ class Reader:
         self.events = []
         self.issues = {}
         self.bytes_read = 0
+        self.member_bytes_fetched = 0
         self.lines_read = 0
         self.unsupported = 0
         self.selected = 0
         self.complete_members = 0
+        self.compact_heartbeat_rows = {}
         self.source_archive = None
 
     def issue(self, status, code, member=None, line=None):
@@ -234,10 +271,18 @@ class Reader:
         stream.seek(max(0, size - 65557))
         tail = stream.read(min(size, 65557))
         offset = tail.rfind(b"PK\x05\x06")
+        if offset < 0 and size <= 8 * 1024 * 1024 and tail and tail.count(0) == len(tail):
+            # Only diagnose an all-zero export if its entire bounded prefix also matches.
+            if zero_filled_prefix(stream, size - len(tail)):
+                raise Rejected("ARCHIVE_ALL_ZERO")
         if offset < 0 or offset + 22 > len(tail):
             raise Rejected("INVALID_ZIP")
         _, disk, central_disk, disk_count, count, cd_size, cd_offset, comment = struct.unpack_from("<4s4H2LH", tail, offset)
-        if offset + 22 + comment != len(tail):
+        end = offset + 22 + comment
+        # Some field exports carry a short zero-filled suffix after the EOCD.
+        # Keep the original archive size/hash and reject all nonzero trailers.
+        padding = len(tail) - end
+        if padding < 0 or padding > 8192 or (padding and any(tail[end:])):
             raise Rejected("INVALID_ZIP_END")
         if disk or central_disk or disk_count != count:
             raise Rejected("MULTIDISK_UNSUPPORTED")
@@ -336,6 +381,16 @@ class Reader:
         if not isinstance(source, dict):
             self.issue("FAIL", "FAN_API_DETAILS_INVALID", member, line)
             return None
+        # Marker 2 is a receipt diagnostic, not a replay event or a device result.
+        request_id = source.get("requestId")
+        if (event == "api.response" and source.get("method") == "POST" and source.get("path") == "/api/heartbeat"
+                and type(source.get("observationSchemaVersion")) is int and source["observationSchemaVersion"] == 2
+                and type(source.get("heartbeatReceiptSchema")) is int and source["heartbeatReceiptSchema"] == 2
+                and isinstance(request_id, str) and re.fullmatch(r"[a-f0-9]{32}", request_id)
+                and not {"request", "receipt", "response", "status", "ok", "receiptValid", "bodyCompleteObserved",
+                         "bodyComplete", "errorCode", "error"}.intersection(source)
+                and ("responseReceived" not in source or source["responseReceived"] is True)):
+            self.compact_heartbeat_rows[member] = self.compact_heartbeat_rows.get(member, 0) + 1
         detail = {}
         numeric = {"observationSchemaVersion", "generation", "durationMs", "status"}
         booleans = {"ok", "receiptValid", "bodyCompleteObserved", "bodyComplete", "responseReceived"}
@@ -390,7 +445,47 @@ class Reader:
             self.issue("INCOMPLETE", "TIMESTAMP_MISSING_OR_INVALID", member, line)
         return output, clock
 
-    def normalize(self, text, kind, member, line):
+    def project_decky_sidebar(self, record, member, line):
+        event = record.get("event")
+        if event not in ("steam-mode-read", "manual-repair"):
+            return None
+        output = {"event": "decky-sidebar." + event, "domain": "input",
+                  "signalPolicy": "diagnostic-observation-only"}
+        if event == "steam-mode-read":
+            known = record.get("deckyClientVerifiedKnown")
+            verified = record.get("deckyClientVerified")
+            if ((known is True and type(verified) is bool) or
+                    (known is False and "deckyClientVerified" not in record)):
+                output["deckyClientVerifiedKnown"] = known
+                if known:
+                    output["deckyClientVerified"] = verified
+            elif "deckyClientVerifiedKnown" in record or "deckyClientVerified" in record:
+                self.issue("UNSUPPORTED", "DECKY_VERIFICATION_FIELD_UNSUPPORTED", member, line)
+            panel = record.get("deckyQamPanelState")
+            if panel in ("unobserved", "committed", "native-ready-commit"):
+                output["deckyQamPanelState"] = panel
+                qualified = (type(record.get("diagnosticSchema")) is int and record["diagnosticSchema"] == 2
+                             and record.get("modeReadPath") == "live-path" and record.get("launchMode") == "bigpicture"
+                             and all(record.get(key) is True for key in ("modeKnown", "modeRunning", "modeIdentityConfirmed")))
+                output["deckyQamPanelQualification"] = "live-bigpicture" if qualified else "unqualified"
+            elif "deckyQamPanelState" in record:
+                self.issue("UNSUPPORTED", "DECKY_PANEL_FIELD_UNSUPPORTED", member, line)
+        else:
+            for field in ("ok", "mutated"):
+                value = record.get(field)
+                if type(value) is bool:
+                    output[field] = value
+                elif field in record:
+                    self.issue("UNSUPPORTED", "DECKY_REPAIR_FIELD_UNSUPPORTED", member, line)
+        observed = timestamp(record.get("time"))
+        if observed:
+            output["time"], output["timeBasis"], clock = observed
+        else:
+            clock = None
+            self.issue("INCOMPLETE", "TIMESTAMP_MISSING_OR_INVALID", member, line)
+        return output, clock
+
+    def normalize(self, text, kind, member, line, basename):
         try:
             record = json.loads(text, object_pairs_hook=unique_object,
                                 parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
@@ -412,6 +507,8 @@ class Reader:
             return None
         if kind == "fan-api":
             return self.project_fan_api(record, member, line)
+        if kind == "decky-sidebar":
+            return self.project_decky_sidebar(record, member, line)
         if kind == "input-fatal":
             fatal_kind = record.get("kind")
             event = {"orderly": "input-host.orderly-exit-observed", "parent-lost": "input-host.parent-lost-observed",
@@ -548,8 +645,7 @@ class Reader:
                 else:
                     self.issue("UNSUPPORTED", "FIELD_UNSUPPORTED", member, line)
         # HostDiagnosticLog writes the actual Engine.Handshake response into
-        # details (Program.cs startup.handshake). Retain only its reviewed
-        # booleans, protocol and route enum; never merge records or free text.
+        # details (Program.cs startup.handshake). Never merge records or retain free text.
         if kind == "fan-host" and event == "startup.handshake":
             modes = {"real-hc-unavailable", "real-hc-authorized", "real-hc-read-only",
                      "real-hc-fault-locked", "safe-no-hardware", "mock-handshake"}
@@ -574,6 +670,15 @@ class Reader:
                     output["fanRoute"] = detail["fanRoute"]
                 else:
                     self.issue("UNSUPPORTED", "FIELD_UNSUPPORTED", member, line)
+            acl_refusal = ("InvalidOperationException: Fan Host \u4f1a\u8bdd\u4ee4\u724c ACL "
+                           "\u4e0d\u5141\u8bb8\u79c1\u6709\u80fd\u529b\u4f7f\u7528")
+            if (basename == "yeman-fan-host-runtime.log" and type(record.get("schemaVersion")) is int
+                    and record["schemaVersion"] == 2 and output.get("hostMode") == "real-hc-unavailable"
+                    and output.get("ok") is True and output.get("supported") is False
+                    and all(output.get(field) is False for field in (
+                        "hardwareCapable", "hardwareWritesEnabled", "hardwareWritesObserved"))
+                    and detail.get("reason") in (acl_refusal, "System." + acl_refusal)):
+                output["startupRefusalCategory"] = "reported-session-token-acl-refusal"
         error = record.get("errorCode", detail.get("errorCode"))
         if error is None and kind == "sleep":
             # These are Win32 error fields, unlike generic `code` (often a key).
@@ -594,8 +699,13 @@ class Reader:
         selected_domains = self.domains & set(member.get("domains", [member["domain"]]))
         event_counts = {domain: 0 for domain in selected_domains}
         read_bytes, lines, origin, last, basis, eof = 0, 0, None, None, None, False
+        member_budget = min(self.limits["maxMemberReadBytes"],
+                            self.limits["maxTotalReadBytes"] - self.member_bytes_fetched)
+        capped = None
         try:
-            with archive.open(info, "r") as stream:
+            # ZipExtFile.readline(limit) can return past the limit at a buffer boundary.
+            with archive.open(info, "r") as member_stream, \
+                    io.BufferedReader(capped := CappedMemberStream(member_stream, member_budget)) as stream:
                 while True:
                     # An exact limit at the actual member end is complete.
                     # Reading EOF also lets ZipExtFile finish its CRC check.
@@ -614,23 +724,25 @@ class Reader:
                     if lines >= self.limits["maxLinesPerMember"] or self.lines_read >= self.limits["maxTotalLines"]:
                         self.issue("INCOMPLETE", "LINE_COUNT_LIMIT", member_id)
                         break
-                    remaining = min(self.limits["maxMemberReadBytes"] - read_bytes,
-                                    self.limits["maxTotalReadBytes"] - self.bytes_read)
+                    remaining = member_budget - read_bytes
                     if remaining <= 0:
                         self.issue("INCOMPLETE", "READ_BYTE_LIMIT", member_id)
                         break
-                    raw = stream.readline(min(self.limits["maxLineBytes"], remaining) + 1)
+                    line_limit = self.limits["maxLineBytes"]
+                    raw = stream.readline(min(line_limit + 1, remaining))
                     read_bytes += len(raw)
                     self.bytes_read += len(raw)
                     if not raw:
-                        eof = True
+                        self.issue("FAIL", "MEMBER_SIZE_MISMATCH", member_id)
                         break
                     lines += 1
                     self.lines_read += 1
-                    if len(raw) > self.limits["maxLineBytes"]:
+                    # A non-final line without a newline still has bytes unread.
+                    cut_line = not raw.endswith(b"\n") and read_bytes < info.file_size
+                    if len(raw) > line_limit or (cut_line and len(raw) == line_limit):
                         self.issue("FAIL", "LINE_TOO_LONG", member_id, lines)
                         break
-                    if len(raw) > remaining:
+                    if cut_line and len(raw) == remaining:
                         self.issue("INCOMPLETE", "READ_BYTE_LIMIT", member_id, lines)
                         break
                     try:
@@ -640,7 +752,7 @@ class Reader:
                         break
                     if not text.strip():
                         continue
-                    parsed = self.normalize(text, kind, member_id, lines)
+                    parsed = self.normalize(text, kind, member_id, lines, member["basename"])
                     if not parsed:
                         continue
                     event, clock = parsed
@@ -663,6 +775,9 @@ class Reader:
                     self.events.append(event)
         except (zipfile.BadZipFile, EOFError, RuntimeError, OSError, ValueError):
             self.issue("FAIL", "MEMBER_INTEGRITY_FAILED", member_id)
+        finally:
+            if capped is not None:
+                self.member_bytes_fetched += member_budget - capped.remaining
         member["readBytes"] = read_bytes
         member["linesRead"] = lines
         member["integrity"] = "CRC_VERIFIED" if eof else "PARTIAL_UNVERIFIED"
@@ -698,6 +813,7 @@ class Reader:
 
     def run(self, archive_path, mode):
         initial = None
+        confirmed_zero_sha = None
         try:
             source_stat = os.lstat(archive_path)
             if not stat.S_ISREG(source_stat.st_mode):
@@ -706,7 +822,19 @@ class Reader:
                 initial = os.fstat(stream.fileno())
                 if snapshot_signature(source_stat) != snapshot_signature(initial):
                     raise Rejected("ARCHIVE_CHANGED")
-                count, central_offset = self.central(stream)
+                try:
+                    count, central_offset = self.central(stream)
+                except Rejected as error:
+                    if str(error) == "ARCHIVE_ALL_ZERO":
+                        # Reread the bounded candidate without reusing the buffered tail.
+                        digest = hashlib.sha256()
+                        with open(archive_path, "rb", buffering=0) as confirm:
+                            if (snapshot_signature(os.fstat(confirm.fileno())) != snapshot_signature(initial)
+                                    or not zero_filled_prefix(confirm, initial.st_size, digest) or confirm.read(1)
+                                    or snapshot_signature(os.fstat(confirm.fileno())) != snapshot_signature(initial)):
+                                raise Rejected("ARCHIVE_CHANGED") from error
+                        confirmed_zero_sha = digest.hexdigest()
+                    raise
                 self.fingerprint(stream, initial)
                 with zipfile.ZipFile(stream, "r") as archive:
                     infos = self.inventory(archive, count, central_offset)
@@ -734,6 +862,9 @@ class Reader:
                 self.issue("INCOMPLETE", "ARCHIVE_CHANGED")
             else:
                 self.issue("FAIL", code)
+                if code == "ARCHIVE_ALL_ZERO" and confirmed_zero_sha is not None:
+                    self.issues[("FAIL", code, None)]["rejectedArchiveBytes"] = {
+                        "bytes": initial.st_size, "sha256": confirmed_zero_sha}
         except (zipfile.BadZipFile, UnicodeError, EOFError, OSError, ValueError, struct.error, NotImplementedError):
             if self.changed_since(archive_path, initial):
                 self.issues.clear()
@@ -748,13 +879,34 @@ class Reader:
             self.source_archive["sha256"] = None
         if status == "FAIL" or not self.source_archive or not self.source_archive["stable"]:
             self.events = []  # Never schedule corrupt or unstable evidence.
+        heartbeat_summary = {}
+        if status != "FAIL" and self.source_archive and self.source_archive["stable"]:
+            selected = verified = compact_rows = 0
+            for member in self.members:
+                if member.get("format") != "fan-api" or not member.get("selectedForReplay"):
+                    continue
+                selected += 1
+                if member.get("integrity") == "CRC_VERIFIED":
+                    verified += 1
+                    compact_rows += self.compact_heartbeat_rows.get(member["id"], 0)
+            if selected:
+                heartbeat_summary["fanHeartbeatReceipts"] = {
+                    "scope": "diagnostic-rows-from-crc-verified-members-only",
+                    "selectedFanApiMembers": selected,
+                    "crcVerifiedFanApiMembers": verified,
+                    "unverifiedFanApiMembers": selected - verified,
+                    "compactSchema2Rows": compact_rows if verified else None,
+                    "exportWriterAttribution": "not-evaluated",
+                }
         return {"status": status, "sourceArchive": self.source_archive,
                 "members": self.members, "events": self.events, "diagnostics": diagnostics,
                 "summary": {"memberCount": len(self.members), "allowlistedMemberCount": self.allowlisted,
                             "selectedMemberCount": self.selected,
-                            "contentBytesRead": self.bytes_read, "linesRead": self.lines_read,
+                            "contentBytesRead": self.bytes_read,
+                            "memberBytesFetched": self.member_bytes_fetched, "linesRead": self.lines_read,
                             "completeMemberCount": self.complete_members, "unsupportedRecordCount": self.unsupported,
-                            "metadataOnly": mode == "index", "crossMemberOrderInferred": False}}
+                            "metadataOnly": mode == "index", "crossMemberOrderInferred": False,
+                            **heartbeat_summary}}
 
 
 def main():

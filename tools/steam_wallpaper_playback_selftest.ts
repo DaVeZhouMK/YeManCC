@@ -58,6 +58,29 @@ for(const mode of repeatedResumeCases){
   check(requests===2&&gate.allowed(),'later companion event keeps the new native proof: '+mode);
  }finally{gate.stop();}
 }
+for(const [first,second] of [['resume','pageshow'],['pageshow','resume'],['resume','visibilitychange'],['pageshow','visibilitychange']]){
+ const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
+ let focused=false,requests=0,id=0;
+ view.closed=false;view.setTimeout=(run:()=>void)=>{timers.set(++id,run);return id;};
+ view.clearTimeout=(key:number)=>timers.delete(key);
+ doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ gate.subscribe(force=>{if(force&&gate.localAllowed())requests++;});
+ const send=(type:string)=>{
+  const event=new Event(type);
+  Object.defineProperties(event,{isTrusted:{value:true},persisted:{value:true}});
+  (type==='resume'||type==='visibilitychange'?doc:view).dispatchEvent(event);
+ };
+ try{
+  send('pagehide');gate.recheckFromNativeHint(()=>{});send(first);
+  const stale=timers.get(id);
+  check(!!stale&&requests===0&&!gate.allowed(),'first thaw keeps waiting for local focus: '+first);
+  focused=true;send(second);
+  check(requests===1&&timers.size===0&&!gate.allowed(),'companion event consumes a focused hint immediately: '+first+' -> '+second);
+  gate.confirmNative(true);stale?.();
+  check(requests===1&&gate.allowed()&&id===1,'no duplicate request after the old timer: '+first);
+ }finally{gate.stop();}
+}
 const delayedBlurCases=['hidden-blur','frozen-blur','visible-blur'] as const;
 for(const mode of delayedBlurCases){
  const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
@@ -73,6 +96,12 @@ for(const mode of delayedBlurCases){
   gate.recheckFromNativeHint(veto=>receipts.push(veto));
   const stale=[...timers.values()][0];
   check(timers.size===(mode==='visible-blur'?1:0),'a parked hint schedules nothing behind the cover: '+mode);
+  if(mode!=='visible-blur'){
+   const count=receipts.length;
+   for(let i=0;i<20;i++)view.dispatchEvent(new Event('focus'));
+   check(receipts.length===count&&timers.size===0&&!gate.allowed(),
+    'parked focus cannot repeat receipts: '+mode+' extra='+ (receipts.length-count));
+  }
   focused=true; // CEF may still advertise old focus when dispatching blur.
   view.dispatchEvent(new Event('blur'));
   check(!gate.allowed()&&forced===0&&timers.size===0,'blur does not admit playback or start a timer: '+mode);
@@ -123,6 +152,12 @@ function checkScreensaverForegroundHint(){
    if(mode==='focusin-while-covered')gate.revalidateFocus({isTrusted:true} as Event);
    check(forced===0&&!gate.allowed(),'stale callback cannot start behind a screensaver: '+mode);
    cover(null);
+   if(mode==='no-hint'){
+    check(gate.localAllowed()&&!gate.nativeAdmitted,'silent saver return restores local focus only');
+    gate.confirmNative(true);
+    check(gate.allowed(),'silent saver return accepts fresh native proof');
+    gate.confirmNative(false);
+   }
    if(mode==='hidden-return'){
     check(forced===0&&timers.size===0&&!gate.allowed(),'dismissal while hidden cannot start wallpaper');
     doc.visibilityState='visible';doc.dispatchEvent(new Event('visibilitychange'));
@@ -134,6 +169,111 @@ function checkScreensaverForegroundHint(){
  }
 }
 checkScreensaverForegroundHint();
+for(const next of [49,50]){
+ const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
+ let focused=false,id=0,restored=0;
+ view.closed=false;view.setTimeout=(fn:()=>void)=>{timers.set(++id,fn);return id;};view.clearTimeout=(key:number)=>timers.delete(key);
+ doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ const receive=(veto:string|null)=>{if(!veto)++restored;};
+ try{
+  gate.recheckFromNativeHint(receive,49);
+  for(let i=0;i<2;i++){const fn=timers.get(id)!;timers.delete(id);fn();}
+  const stale=timers.get(id)!;
+  doc.dispatchEvent(new Event('freeze'));
+  gate.recheckFromNativeHint(receive,next);
+  stale();check(!timers.size&&!restored,'frozen page never schedules a focus check');
+  doc.dispatchEvent(new Event('resume'));
+  check(timers.size===Number(next!==49),'only a new notification restarts settlement after freeze cancelled the final delay: '+next);
+  focused=true;view.dispatchEvent(new Event('focus'));
+  check(restored===1&&!timers.size&&!gate.nativeAdmitted,'focus after freeze requires fresh native proof');
+ }finally{gate.stop();}
+}
+for(const mode of ['visibility','freeze']){
+ const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
+ let focused=false,next=0,restored=0;
+ view.closed=false;view.setTimeout=(fn:()=>void)=>{timers.set(++next,fn);return next;};view.clearTimeout=(id:number)=>timers.delete(id);
+ doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ try{
+  gate.recheckFromNativeHint(veto=>{if(!veto)++restored;},49);
+  for(let i=0;i<32;i++){
+   doc.visibilityState='hidden';doc.dispatchEvent(new Event(mode==='freeze'?'freeze':'visibilitychange'));
+   check(!timers.size&&!gate.allowed(),mode+' withdrawal cancels the pending check');
+   doc.visibilityState='visible';doc.dispatchEvent(new Event(mode==='freeze'?'resume':'visibilitychange'));
+  }
+  check(next===3&&!timers.size,mode+' churn stays within three delays, observed '+next);
+  focused=true;gate.recheckAfterMenuOpen();
+  check(restored===1&&!gate.nativeAdmitted,mode+' late menu can still ask for current focus');
+ }finally{gate.stop();}
+}
+for(const during of ['publish','receipt']){
+ const view:any=new EventTarget(),doc:any=new EventTarget();
+ let focused=true,scheduled=0,received=0;
+ view.closed=false;view.setTimeout=()=>++scheduled;view.clearTimeout=()=>{};
+ doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ try{
+  gate.confirmNative(true);
+  const off=gate.subscribe(()=>{if(during==='publish')off();});
+  focused=false;
+  gate.recheckFromNativeHint(()=>{++received;if(during==='receipt')off();},55);
+  check(!scheduled&&!gate.nativeAdmitted,'no timer after synchronous last unmount during '+during);
+  const before=received;focused=true;gate.resumeOnMount();
+  check(received===before+1&&!gate.nativeAdmitted,'remount consumes pending hint once after '+during);
+ }finally{gate.stop();}
+}
+{
+ const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
+ let next=0,focused=false,received=0;
+ view.closed=false;view.setTimeout=(fn:()=>void)=>{timers.set(++next,fn);return next;};view.clearTimeout=(id:number)=>timers.delete(id);
+ doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ try{
+  const first=gate.subscribe(()=>{}),second=gate.subscribe(()=>{});
+  gate.recheckFromNativeHint(()=>++received,53);
+  const stale=timers.get(1)!;
+  first();check(timers.size===1,'another mounted surface still needs the current focus check');
+  second();check(timers.size===0,'last unmount pauses pending settlement');
+  stale();check(received===1&&!timers.size,'late timer cannot emit after unmount');
+  focused=true;gate.resumeOnMount();
+  check(received===2&&!gate.nativeAdmitted&&!timers.size,'remount observes current focus without granting native admission');
+  focused=false;
+  const initial=next;
+  gate.recheckFromNativeHint(()=>++received,54);
+  for(let i=0;i<32;i++){
+   const detach=gate.subscribe(()=>{});
+   gate.resumeOnMount();detach();
+  }
+  check(next-initial===3&&!timers.size,'repeated remounts cannot renew the same three focus timers');
+  focused=true;const before=received;gate.resumeOnMount();
+  check(received===before+1&&!gate.nativeAdmitted,'late focus on mount still requests current admission');
+ }finally{gate.stop();}
+}
+{
+ const view:any=new EventTarget(),doc:any=new EventTarget(),receipts:Array<string|null>=[];
+ let focused=false,timers=0;
+ view.closed=false;view.setTimeout=()=>++timers;view.clearTimeout=()=>{};
+ doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ try{
+  gate.parkUntilMount(veto=>receipts.push(veto),49);
+  doc.dispatchEvent(new Event('visibilitychange'));view.dispatchEvent(new Event('focus'));
+  focused=true;gate.recheckAfterMenuOpen();gate.confirmNative(true);
+  check(!timers&&!receipts.length&&!gate.allowed(),'unmounted document keeps the hint dormant across visibility, focus and menu events');
+  gate.resumeOnMount();gate.resumeOnMount();
+  check(!timers&&receipts.length===1&&receipts[0]===null&&!gate.allowed(),'mount consumes one parked hint without granting playback');
+  gate.confirmNative(true);check(gate.allowed(),'fresh native admission restores mounted document');
+  gate.parkUntilMount(veto=>receipts.push(veto),50);
+  gate.cancelForegroundRecheck();gate.resumeOnMount();
+  check(receipts.length===1&&!gate.nativeAdmitted&&!timers,'OFF or disconnect discards the parked hint');
+  gate.parkUntilMount(veto=>receipts.push(veto),51);
+  gate.parkUntilMount(veto=>receipts.push(veto===null?'latest':veto),52);
+  view.dispatchEvent(new Event('blur'));
+  gate.resumeOnMount();
+  check(receipts.at(-1)==='latest'&&receipts.length===2&&!timers&&!gate.allowed(),'late blur while detached retains only the latest hint for remount');
+ }finally{gate.stop();}
+}
 {
  const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
  let focused=true,forced=0,nextId=0;
@@ -176,6 +316,12 @@ for(const mode of lateFocusCases){
    const run=timers.get(nextId);assert.ok(run);timers.delete(nextId);run();
   }
   check(nextId===3&&timers.size===0&&forced===0&&receipts.length===4,'focus settlement stops polling after three timers: '+mode);
+  let repaints=0;
+  const off=gate.subscribe(()=>{++repaints;});
+  for(let i=0;i<20;i++)view.dispatchEvent(new Event('focus'));
+  off();
+  check(repaints===0&&receipts.length===4&&nextId===3&&!gate.allowed(),
+   'unconfirmed window focus after settlement must stay idle: callbacks='+repaints);
   if(mode==='cancelled')gate.cancelForegroundRecheck();
   if(mode==='stopped')gate.stop();
   gate.revalidateFocus({isTrusted:true} as Event);
@@ -186,6 +332,70 @@ for(const mode of lateFocusCases){
   check(forced===Number(recovers)&&receipts.filter(veto=>veto===null).length===Number(recovers)&&nextId===3&&timers.size===0&&!gate.allowed(),
    'late trusted focus requests fresh native proof once without polling: '+mode);
   if(recovers){gate.confirmNative(true);check(gate.allowed(),'late trusted focus still needs host approval');}
+ }finally{gate.stop();}
+}
+for(const edge of ['settling','parked','exhausted']){
+ const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
+ let focused=false,id=0;
+ const receipts:number[]=[];
+ view.closed=false;view.setTimeout=(run:()=>void)=>{timers.set(++id,run);return id;};
+ view.clearTimeout=(key:number)=>timers.delete(key);
+ doc.defaultView=view;doc.visibilityState=edge==='parked'?'hidden':'visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ const hint=(revision:number)=>gate.recheckFromNativeHint(veto=>{if(!veto)receipts.push(revision);},revision);
+ const fire=()=>{const run=timers.get(id);assert.ok(run);timers.delete(id);run();};
+ try{
+  hint(18);const initial=id;hint(19);
+  check(id===initial,'a new hint must reuse the original timer or parked state');
+  if(edge==='exhausted'){
+   fire();fire();fire();hint(19);
+   check(id===3&&timers.size===0,'redelivering the latest hint cannot restart expired checks');
+  }
+  focused=true;
+  if(edge==='parked'){doc.visibilityState='visible';doc.dispatchEvent(new Event('visibilitychange'));}
+  else if(edge==='settling')fire();
+  else view.dispatchEvent(new Event('focus'));
+  check(receipts.join(',')==='19'&&!gate.allowed(),'later focus must report the latest hint: '+edge+' received '+receipts);
+  gate.confirmNative(true);check(gate.allowed(),'host confirmation is still required: '+edge);
+ }finally{gate.stop();}
+}
+for(const next of [18,19,undefined]){
+ const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
+ let focused=false,forced=0,id=0;
+ view.closed=false;view.setTimeout=(run:()=>void)=>{timers.set(++id,run);return id;};
+ view.clearTimeout=(key:number)=>timers.delete(key);
+ doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ gate.subscribe(force=>{if(force)++forced;});
+ const hint=(revision?:number)=>gate.recheckFromNativeHint(()=>{},revision);
+ try{
+  hint(18);
+  for(let i=0;i<3;i++){const run=timers.get(id);assert.ok(run);timers.delete(id);run();}
+  hint(next);
+  check(timers.size===Number(next!==18),'only a distinct or legacy hint can restart exhausted settlement: '+next);
+  focused=true;hint(next);
+  check(forced===1&&timers.size===0&&!gate.allowed(),'a duplicate can observe late focus but cannot grant playback');
+  gate.confirmNative(true);check(gate.allowed(),'fresh native proof still restores playback');
+ }finally{gate.stop();}
+}
+for(const next of [18,19,undefined]){
+ const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
+ let focused=false,id=0;
+ view.closed=false;view.setTimeout=(run:()=>void)=>{timers.set(++id,run);return id;};
+ view.clearTimeout=(key:number)=>timers.delete(key);
+ doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ try{
+  const detach=gate.subscribe(()=>{});
+  gate.recheckFromNativeHint(()=>{},18);
+  for(let i=0;i<3;i++){const run=timers.get(id);assert.ok(run);timers.delete(id);run();}
+  detach();
+  gate.parkUntilMount(()=>{},next);
+  check(!timers.size,'detached hint waits for mount: '+next);
+  gate.resumeOnMount();
+  check(timers.size===Number(next!==18),'fresh detached hint can recover after exhausted settlement: '+next);
+  focused=true;view.dispatchEvent(new Event('focus'));
+  check(!timers.size&&!gate.nativeAdmitted,'remounted focus still needs fresh host proof: '+next);
  }finally{gate.stop();}
 }
 const renewedHintCases=['parked','settling','still-hidden','still-unfocused','closed','stopped'] as const;
@@ -219,6 +429,33 @@ for(const mode of renewedHintCases){
  }finally{gate.stop();}
  check(timers.size===0,'disposal releases renewed-hint timer: '+mode);
 }
+for(const mode of ['hidden-return','still-hidden','still-unfocused','frozen','settling','no-hint'] as const){
+ const view:any=new EventTarget(),doc:any=new EventTarget(),timers=new Map<number,()=>void>();
+ let focused=false,requests=0,nextId=0;
+ const receipts:Array<string|null>=[];
+ view.closed=false;
+ view.setTimeout=(run:()=>void)=>{timers.set(++nextId,run);return nextId;};
+ view.clearTimeout=(id:number)=>timers.delete(id);
+ doc.defaultView=view;
+ doc.visibilityState=mode==='settling'?'visible':'hidden';
+ doc.hasFocus=()=>focused;
+ const gate=new WallpaperForeground(doc);
+ gate.subscribe(force=>{if(force)++requests;});
+ try{
+  if(mode==='frozen')doc.dispatchEvent(new Event('freeze'));
+  if(mode!=='no-hint')gate.recheckFromNativeHint(veto=>receipts.push(veto));
+  const scheduled=nextId;
+  if(mode!=='still-hidden')doc.visibilityState='visible';
+  focused=mode!=='still-unfocused';
+  // CEF can update visibility and focus without emitting either DOM event.
+  for(let i=0;i<20;i++)gate.recheckAfterMenuOpen();
+  const resumes=mode==='hidden-return';
+  check(requests===Number(resumes)&&!gate.allowed(),'menu opening recovers only a visible focused parked hint: '+mode);
+  check(nextId===scheduled&&timers.size===Number(mode==='settling'),'menu opening adds no timer or restart: '+mode);
+  check(receipts.filter(veto=>veto===null).length===Number(resumes),'parked hint produces one completion receipt: '+mode);
+  if(resumes){gate.confirmNative(true);check(gate.allowed(),'menu recovery requires fresh native proof');}
+ }finally{gate.stop();}
+}
 if(process.argv.includes('--foreground-screensaver')){
  assert.deepEqual(process.argv.slice(2),['--foreground-screensaver']);
  console.log(JSON.stringify({ok:true,canonicalId:'plugins.wallpaper-background',selection:'foreground-screensaver',checks,cases:[...screensaverHintCases,'trusted-focusin-before-window-edge',...lateFocusCases.map(mode=>'late-focus-'+mode),...renewedHintCases.map(mode=>'renewed-hint-'+mode)]}));
@@ -240,6 +477,22 @@ check(limited.start===0&&limited.end===30,'YMCC retains the configured segment l
 const explicitRandom=randomGameMediaRange(120,{...fromStart,startMode:'random'},()=>.5);
 check(explicitRandom.start===b.start&&explicitRandom.end===b.end&&explicitRandom.initialStart===b.initialStart,'restoring random restores the saved intro and remains equivalent to legacy');
 const chosen=randomGameMediaRange(120,DEFAULT_GAME_MEDIA_PLAYBACK,()=>.5);const video:any={readyState:2,duration:120,currentTime:120};applyGameMediaRange(video,chosen);check(video.currentTime===8,'whole-video loop returns after intro');video.currentTime=110;applyGameMediaRange(video,chosen);check(video.currentTime===110,'video can play beyond first30sec without rewinding');
+{
+ let position=12,reads=0,endReads=0;
+ const writes:number[]=[];
+ const node={readyState:2,duration:120,seeking:false,
+  get currentTime(){reads++;return position;},set currentTime(value:number){writes.push(value);}
+ } as HTMLVideoElement;
+ const range={start:8,get end(){endReads++;return 38;}};
+ for(let i=0;i<256;i++)applyGameMediaRange(node,range);
+ const steadyReads=reads,steadyEndReads=endReads;
+ Object.assign(node,{seeking:true});
+ for(let i=0;i<100;i++){position=i%2?0:40;applyGameMediaRange(node,range);}
+ check(writes.length===0,`pending seek was overwritten ${writes.length} times; steady reads ${steadyReads}, end reads ${steadyEndReads}`);
+ check(steadyReads===256&&steadyEndReads===256,'one playback position and one configured end read per update');
+ Object.assign(node,{seeking:false});position=38;applyGameMediaRange(node,range);
+ check(writes.length===1&&writes[0]===8,'settled current-game playback loops the requested segment');
+}
 // Execute the production player with inert media nodes. The Edge regression
 // separately exercises real decoding and the Surface foreground event chain.
 let focused=true,allowed=true,created=0,plays=0;const nodes:any[]=[];
@@ -310,6 +563,53 @@ function faultFixture(mode:PlayMode='normal',selectedFrame:any=frame,metadata={d
  return{pool,timers,media,failed,temporaryFailures,advance,ready,target,container,show:(seq=selectedFrame.contextSeq,key=selectedFrame.entry.assetId)=>pool.show(container,{...selectedFrame,contextSeq:seq,entry:{...selectedFrame.entry,assetId:key}}),plays:()=>playCount,created:()=>media.length,scheduled:()=>id,setPlayMode:(v:PlayMode)=>playMode=v,setAllowed:(v:boolean)=>admit=v,setFocus:(v:boolean)=>focus=v,doc,error:(code:number|null=null)=>{const n=media.at(-1);n.error=code===null?null:{code};n.fire('error');return n;}};
 }
 async function fault(name:string,run:()=>Promise<void>){try{await run();faultResults.push({name,ok:true});}catch(e){faultResults.push({name,ok:false,error:String(e instanceof Error?e.message:e)});}}
+for(const offset of [-.05,.05])for(const moving of [false,true]){
+ await fault('initial-seek-landing-'+offset+'-moving-'+moving,async()=>{
+  const f=faultFixture();
+  try{
+   f.show();const node=f.media[0];node.readyState=2;node.fire('loadedmetadata');
+   node.currentTime+=offset;node.fire('canplay');await flush();
+   check(!node.paused&&node.style.visibility==='visible','accepted seek landing starts playback');
+   await f.advance(14000);
+   if(moving){node.currentTime+=.25;node.fire('timeupdate');}
+   await f.advance(1000);
+   check(!!node.src===moving,'only real movement after seek landing renews the first deadline');
+   check(f.timers.size===1&&f.failed.length===0,'one watch or local recovery without cache invalidation');
+  }finally{f.pool.stop();}
+ });
+}
+for(const stage of ['preparing','recovering'])for(const action of ['stop','blur','switch']){
+ await fault('callback-'+stage+'-'+action,async()=>{
+  let triggered=false;
+  const f=faultFixture('normal',frame,undefined,{[stage]:()=>{
+   if(triggered)return;
+   triggered=true;
+   if(action==='stop')f.pool.stop();
+   if(action==='blur')f.setFocus(false);
+   if(action==='switch')f.show(55,'other');
+  }});
+  try{
+   f.show();const old=f.media[0];
+   if(stage==='recovering'){await f.advance(200);f.error(2);}
+   check(triggered&&!old.src&&old.paused,'the callback must retire the old source immediately');
+   const switched=action==='switch';
+   check(f.timers.size===Number(switched),'only the new selection may own a timer');
+   await f.advance(600);
+   check(f.created()===(switched?2:1)&&!f.failed.length,'no reopen or failure for retired source');
+   if(switched){const n=f.ready();await flush();check(!n.paused&&!!n.src,'new selection plays');}
+  }finally{f.pool.stop();}
+ });
+}
+await fault('cold-fallback-blur-during-recovery-notice',async()=>{
+ const f=faultFixture('normal',{...frame,entry:{...frame.entry,reducedPlayback:true,recoverOriginal:true}},undefined,{
+  recovering:()=>f.setFocus(false)
+ });
+ try{
+  f.show();await f.advance(900);
+  check(f.temporaryFailures.length===1&&f.temporaryFailures[0],'one handoff precedes the recovery notice');
+  check(!f.media[0].src&&f.timers.size===0,'blur during recovery drops the handoff retry immediately');
+ }finally{f.pool.stop();}
+});
 function compositionSignals(node:any,throws=false){
  let callback:VideoFrameRequestCallback|undefined,requests=0;const cancelled:number[]=[];
  Object.defineProperty(node,'isConnected',{get:()=>!!node.parentNode});
@@ -317,12 +617,193 @@ function compositionSignals(node:any,throws=false){
  node.cancelVideoFrameCallback=(id:number)=>cancelled.push(id);
  return {requests:()=>requests,cancelled,pending:()=>callback,deliver:(presentationTime=1025,presentedFrames=3)=>callback?.(1100,{presentationTime,presentedFrames} as VideoFrameCallbackMetadata)};
 }
+for(const signal of ['none','waiting','stalled'])for(const edge of ['moving','frozen','pending']){
+ await fault('late-first-play-'+signal+'-'+edge,async()=>{
+  const f=faultFixture('pending');
+  try{
+   f.show();const n=f.ready();
+   if(signal!=='none')n.fire(signal);
+   await f.advance(signal==='none'?14999:2499);
+   if(edge!=='pending'){n.paused=false;n.fire('playing');}
+   await f.advance(1);
+   check(!!n.src===(edge!=='pending'),'only an unconfirmed play expires immediately at the initial deadline');
+   if(edge==='pending')return;
+   check(f.timers.size===1&&f.created()===1,'late reveal keeps one decoder and one watch');
+   await f.advance(500);
+   if(edge==='moving'){n.currentTime+=.4;n.fire('timeupdate');}
+   for(let i=0;i<20;i++){n.fire('playing');f.show();}
+   await f.advance(1999);
+   check(!!n.src===(edge==='moving'),'repeated playing events cannot prolong a frozen first frame');
+  }finally{f.pool.stop();}
+ });
+}
+await fault('pending-play-keeps-native-background-until-confirmed-on-current-video',async()=>{
+ for(const signal of ['playing','resolved']){
+  const reports:number[]=[];
+  const f=faultFixture('normal',frame,undefined,{presented:value=>reports.push(value.contextSeq),observeComposition:()=>true,composited:()=>{}});
+  try{
+   f.show();const n=f.media[0],s=compositionSignals(n);
+   let finish!:()=>void,calls=0;
+   n.play=()=>{calls++;n.paused=false;return new Promise<void>(resolve=>{finish=resolve;});};
+   f.ready();const watch=[...f.timers.keys()][0];
+   for(let i=0;i<40;i++){f.show(frame.contextSeq+1);n.fire('canplay');}
+   await f.advance(1200);
+   check(calls===1&&f.timers.size===1&&f.timers.has(watch),'ready storm cannot add a play or a watch');
+   check(!reports.length&&!s.requests()&&n.style.visibility==='hidden'&&!f.target.getAttribute('data-ymcc-wallpaper-ready'),'pending play must not hide the Steam background or claim presentation');
+   if(signal==='playing')n.fire('playing');else finish();
+   await flush();
+   check(n.style.visibility==='visible'&&f.target.getAttribute('data-ymcc-wallpaper-ready')==='true','current playback confirmation reveals the video');
+   finish();n.fire('playing');await flush();
+   check(reports.length===1&&reports[0]===frame.contextSeq+1&&s.requests()===1&&calls===1,'only one reveal and compositor registration for the current context');
+  }finally{f.pool.stop();}
+ }
+});
+await fault('paused-seek-waits-through-repeated-surface-show',async()=>{
+ for(const allowed of [true,false]){
+  const f=faultFixture();
+  try{
+   f.show();const n=f.ready();await flush();
+   n.seeking=true;n.fire('seeking');n.pause();n.fire('pause');
+   const scheduled=f.scheduled();
+   for(let i=0;i<32;i++)f.show();
+   check(f.plays()===1&&n.paused,'show waits for a paused seek');
+   check(f.created()===1&&f.scheduled()===scheduled,'show reuses its decoder and existing watch');
+   f.setAllowed(allowed);n.seeking=false;n.fire('seeked');n.fire('canplay');await flush();
+   check(f.plays()===(allowed?2:1)&&n.paused!==allowed,'only eligible surface resumes once');
+   check(f.failed.length===0&&f.timers.size===Number(allowed),'no extra recovery or hidden timer');
+  }finally{f.pool.stop();}
+ }
+});
+await fault('current-play-confirmation-survives-a-transient-seek-buffer-or-detach',async()=>{
+ for(const edge of ['seek','buffer','detach']){
+  let reports=0;
+  const f=faultFixture('normal',frame,undefined,{presented:()=>{++reports;}});
+  try{
+   f.show();const n=f.ready();
+   if(edge==='seek')n.seeking=true;
+   if(edge==='buffer')n.readyState=1;
+   if(edge==='detach')n.isConnected=false;
+   await flush();
+   check(!reports&&!f.target.getAttribute('data-ymcc-wallpaper-ready'),'a confirmed play must still wait for a usable surface: '+edge);
+   if(edge==='seek'){n.seeking=false;n.fire('seeked');}
+   if(edge==='buffer'){n.readyState=2;n.fire('canplay');}
+   if(edge==='detach'){n.isConnected=true;f.show();}
+   check(reports===1&&f.target.getAttribute('data-ymcc-wallpaper-ready')==='true','confirmation should reach the recovered surface: '+edge);
+   check(f.plays()===1&&f.created()===1&&f.timers.size===1,'recovery needs no additional play, timer or decoder');
+  }finally{f.pool.stop();}
+ }
+ for(const edge of ['seek','buffer','detach','moved']){
+  let reports=0;
+  const f=faultFixture('normal',frame,undefined,{presented:()=>{++reports;}});
+  try{
+   f.show();const n=f.ready();
+   if(edge==='seek')n.seeking=true;
+   if(edge==='buffer')n.readyState=1;
+   if(edge==='detach')n.isConnected=false;
+   if(edge==='moved')n.parentNode={};
+   await flush();
+   n.currentTime=n.currentTime>40?20:60;n.fire('timeupdate');
+   check(!reports&&n.style.visibility==='hidden','progress cannot bypass a missing surface: '+edge);
+   n.seeking=false;n.readyState=2;n.isConnected=true;n.parentNode=f.container;
+   n.currentTime+=.25;n.fire('timeupdate');
+   check(reports===1&&n.style.visibility==='visible'&&f.target.getAttribute('data-ymcc-wallpaper-ready')==='true','only progress followed a deferred reveal: '+edge);
+   for(let i=0;i<32;++i){n.currentTime+=.05;n.fire('timeupdate');}
+   check(reports===1&&f.plays()===1&&f.created()===1&&f.scheduled()===1,'one presentation and the original watch only: '+edge);
+  }finally{f.pool.stop();}
+ }
+});
+await fault('hidden-media-progress-does-not-renew-unconfirmed-presentation',async()=>{
+ for(const state of ['pending','detached','buffering','paused-after-confirmation']){
+  let reports=0;
+  const f=faultFixture(state==='pending'?'pending':'normal',frame,undefined,{presented:()=>{++reports;}});
+  try{
+   f.show();const n=f.ready();
+   if(state==='pending')n.paused=false;
+   else if(state==='buffering')n.readyState=1;
+   else n.isConnected=false;
+   await flush();
+   if(state==='paused-after-confirmation'){n.paused=true;n.fire('pause');n.paused=false;n.isConnected=true;}
+   for(let i=0;i<4;i++){await f.advance(500);n.currentTime=20+i;n.fire('timeupdate');}
+   check(!reports&&n.style.visibility==='hidden'&&f.scheduled()<3,'unconfirmed progress is not presentation: '+state);
+   await f.advance(state==='paused-after-confirmation'?500:13000);
+   check(!n.src&&!reports&&!f.failed.length&&f.timers.size===1&&[...f.timers.values()][0].delay===500,'hidden progress cannot keep the decoder forever: '+state);
+   f.setPlayMode('normal');await f.advance(500);f.ready();await flush();
+   check(reports===1&&f.created()===2&&f.timers.size===1,'existing local reopen recovers once: '+state);
+  }finally{f.pool.stop();}
+ }
+});
+await fault('confirmed-play-survives-late-rejection',async()=>{
+ for(const edge of ['playing','paused','error','blur']){
+  const f=faultFixture('pending');
+  try{
+   f.show();const n=f.ready();n.paused=false;n.fire('playing');await flush();
+   check(n.style.visibility==='visible','real playing event confirms the video');
+   const timer=[...f.timers.keys()][0];
+   if(edge==='paused')n.paused=true;
+   if(edge==='error')n.error={code:3};
+   if(edge==='blur')f.setFocus(false);
+   n.rejectPlay(Object.assign(Error('late interruption'),{name:'AbortError'}));await flush();
+   if(edge==='playing'){
+    check(!!n.src&&!n.paused&&f.created()===1,'late rejection cannot unload confirmed playback');
+    check(f.timers.size===1&&f.timers.has(timer)&&!f.failed.length,'keep the existing watch without retries');
+   }else check(!n.src&&n.paused,'inactive or failed video is released: '+edge);
+  }finally{f.pool.stop();}
+ }
+});
+await fault('rejected-play-never-claims-presentation-or-hides-steam',async()=>{
+ for(const mode of ['reject','abort','throw'] as const){
+  let reports=0;
+  const f=faultFixture(mode,frame,undefined,{presented:()=>{++reports;}});
+  try{
+   f.show();const n=f.ready();await flush();
+   check(!reports&&!n.src&&!f.target.getAttribute('data-ymcc-wallpaper-ready'),'failed play must not claim a ready video: '+mode);
+   check(f.timers.size===1&&[...f.timers.values()][0].delay===500&&!f.failed.length,'existing retry remains the sole recovery');
+  }finally{f.pool.stop();}
+ }
+});
+await fault('late-play-confirmation-cannot-reveal-retired-or-unfocused-decoder',async()=>{
+ for(const edge of ['replace','stop','blur','off','hidden']){
+  let finish!:()=>void,reports=0;
+  const f=faultFixture('normal',frame,undefined,{presented:()=>{++reports;}});
+  try{
+   f.show();const n=f.media[0];
+   n.play=()=>{n.paused=false;return new Promise<void>(resolve=>{finish=resolve;});};
+   f.ready();await f.advance(200);
+   if(edge==='replace')f.show(frame.contextSeq+1,'other');
+   if(edge==='stop')f.pool.stop();
+   if(edge==='blur')f.setFocus(false);
+   if(edge==='off')f.setAllowed(false);
+   if(edge==='hidden')f.doc.visibilityState='hidden';
+   finish();await flush();n.fire('playing');
+   check(!reports&&!n.src&&!f.target.getAttribute('data-ymcc-wallpaper-ready'),'late play cannot reveal after '+edge);
+   check(f.timers.size===(edge==='replace'?1:0),'only a successor can still own a watch after '+edge);
+  }finally{f.pool.stop();}
+ }
+});
+for(const edge of ['fresh','stale','blur','budget']){
+ await fault('recovery-compositor-second-chance-'+edge,async()=>{
+  const reports:number[]=[];
+  const observer={retryStaleComposition:true,observeComposition:(renewed:boolean)=>!renewed||edge!=='budget',
+   composited:(_:unknown,detail:{sinceRevealMs:number})=>reports.push(detail.sinceRevealMs)};
+  const f=faultFixture('normal',frame,undefined,observer);
+  try{
+   f.show();const s=compositionSignals(f.media[0]);f.ready();await flush();
+   const timer=[...f.timers.keys()][0];
+   await f.advance(10);s.deliver(999);
+   check(!reports.length&&s.requests()===(edge==='budget'?1:2),'only an eligible recovery renews a stale frame');
+   if(edge==='blur')f.setFocus(false);
+   s.deliver(edge==='stale'?1009:1025);s.deliver(1050);
+   check(JSON.stringify(reports)===(edge==='fresh'?'[25]':'[]'),'only a new current submission counts from the first reveal');
+   check(s.requests()<=2&&f.timers.size===1&&f.timers.has(timer),'no extra watch or third callback');
+  }finally{f.pool.stop();}
+ });
+}
 await fault('video-compositor-accepts-clock-roundoff-but-not-a-stale-frame',async()=>{
  const registeredAt=1390.30000000075;
  for(const [presentationTime,expected] of [[1390.3,true],[registeredAt-.002,false],[NaN,false]] as const){
   const reports:number[]=[];
   const f=faultFixture('normal',frame,undefined,{observeComposition:()=>true,composited:(_,detail)=>reports.push(detail.sinceRevealMs)});try{
-   await f.advance(registeredAt-1000);f.show();const s=compositionSignals(f.media[0]);f.ready();
+   await f.advance(registeredAt-1000);f.show();const s=compositionSignals(f.media[0]);f.ready();await flush();
    const timer=[...f.timers.keys()][0];
    s.deliver(presentationTime);s.deliver(registeredAt+10);
    check(reports.length===Number(expected)&&(!expected||Object.is(reports[0],0)),'only the current clock-rounded submission logs at zero latency: '+presentationTime);
@@ -346,7 +827,7 @@ await fault('video-compositor-observation-is-one-shot-without-a-new-watch',async
 await fault('video-compositor-callback-cannot-escape-owner-or-off',async()=>{
  for(const edge of ['off','focus','context','replacement','recovery','stale-submission']){
   let reports=0;const f=faultFixture('normal',frame,undefined,{observeComposition:()=>true,composited:()=>{++reports;}});try{
-   f.show();const s=compositionSignals(f.media[0]);const n=f.ready();
+   f.show();const s=compositionSignals(f.media[0]);const n=f.ready();await flush();
    if(edge==='off')f.pool.stop();else if(edge==='focus')f.setFocus(false);else if(edge==='context')f.show(frame.contextSeq+1);else if(edge==='replacement')f.show(frame.contextSeq+1,'replacement');else if(edge==='recovery')f.error(2);
    s.deliver(edge==='stale-submission'?999:1025);
    check(reports===0,'late or pre-reveal frame must not log: '+edge);
@@ -359,7 +840,7 @@ await fault('video-compositor-reissue-keeps-one-current-receipt',async()=>{
   const reports:any[]=[],attempts:boolean[]=[];
   const f=faultFixture('normal',frame,undefined,{observeComposition:(renewed=false)=>{attempts.push(renewed);return edge!=='gate-closed'||!renewed;},composited:(shown,detail)=>reports.push({seq:shown.contextSeq,...detail})});
   try{
-   f.show();const signal=compositionSignals(f.media[0]);const node=f.ready(),old=signal.pending()!;
+   f.show();const signal=compositionSignals(f.media[0]);const node=f.ready();await flush();const old=signal.pending()!;
    const timer=[...f.timers.keys()][0];await f.advance(30);
    for(let seq=frame.contextSeq+1;seq<=frame.contextSeq+40;seq++)f.show(seq);
    check(signal.requests()===1&&reports.length===0,'reissue storm waits for the one outstanding observation');
@@ -380,7 +861,7 @@ await fault('video-compositor-observation-refusal-never-changes-playback',async(
  for(const edge of ['unsupported','missing-cancel','registration-throws','sink-throws']){
   let allowed=0;const f=faultFixture('normal',frame,undefined,{observeComposition:()=>{++allowed;return true;},composited:()=>{throw Error('inert sink refusal');}});try{
    f.show();const n=f.media[0];const s=edge==='unsupported'?null:compositionSignals(n,edge==='registration-throws');if(edge==='missing-cancel')delete n.cancelVideoFrameCallback;
-   f.ready();s?.deliver();await flush();
+   f.ready();await flush();s?.deliver();await flush();
    check(!n.paused&&!!n.src&&f.failed.length===0&&f.timers.size===1,'optional diagnostic cannot change media outcome: '+edge);
    check(allowed===Number(edge==='registration-throws'||edge==='sink-throws'),'unsupported browsers do not spend the installation budget: '+edge);
   }finally{f.pool.stop();}
@@ -552,6 +1033,27 @@ await fault('cold-generated-read-failure-requests-original-without-reopening',as
   }finally{f.pool.stop();}
  }
 });
+await fault('win5-141921-buffered-seek-still-requires-original',async()=>{
+ const generated={...frame,appId:'4167791958',contextSeq:18,entry:{...frame.entry,assetId:'generated',reducedPlayback:true,recoverOriginal:true}};
+ const recovery:any[]=[],f=faultFixture('normal',generated,undefined,{recovering:(_,detail)=>recovery.push(detail)});
+ try{
+  f.show();const old=f.media[0];let reads=0;
+  const range={length:1,start:()=>0,end:()=>old.duration};
+  for(const key of ['buffered','seekable'])Object.defineProperty(old,key,{get(){++reads;return range;}});
+  await f.advance(12);old.networkState=1;old.readyState=1;old.seeking=true;old.fire('loadedmetadata');
+  await f.advance(887);
+  check(reads===0&&!!old.src&&!f.failed.length,'no range sampling before the original deadline');
+  await f.advance(1);
+  const state=recovery[0]?.startupMediaState;
+  check(reads===2&&state?.networkState===1&&state.seeking&&state.bufferedAtTarget&&state.seekableAtTarget,'idle network and buffered bytes do not establish completed seek');
+  check(!old.src&&f.temporaryFailures.length===1&&f.temporaryFailures[0],'release and hand off once without quarantining the asset');
+  await f.advance(14);
+  f.pool.show(f.container,{...generated,entry:{...frame.entry,assetId:'original',url:'http://fixture/original.mp4'}});
+  const original=f.ready();await flush();
+  old.seeking=false;old.readyState=4;old.fire('seeked');old.fire('playing');
+  check(original.style.visibility==='visible'&&!original.paused&&f.media.filter(n=>!!n.src).length===1&&f.plays()===1,'late derivative events leave only the original playing');
+ }finally{f.pool.stop();}
+});
 await fault('win5-baseball-slow-generated-start-requests-one-temporary-original',async()=>{
  const generated={...frame,appId:'4128400',entry:{...frame.entry,assetId:'generated',reducedPlayback:true,recoverOriginal:true}};
  const original={...frame,appId:generated.appId,entry:{...frame.entry,assetId:'original',url:'http://fixture/original.mp4'}};
@@ -641,7 +1143,7 @@ await fault('win5-baseball-slow-generated-start-requests-one-temporary-original'
   const timings:any[]=[],recoveries:any[]=[],f=faultFixture('normal',selected,undefined,{presented:(_frame,detail)=>timings.push(detail),recovering:(_frame,detail)=>recoveries.push(detail)});
   try{
    f.show();const n=f.media[0];await f.advance(175);n.readyState=1;n.fire('loadedmetadata');n.seeking=true;
-   await f.advance(timeout-176);n.seeking=false;n.readyState=2;if(!queued)n.fire('seeked');await f.advance(1);
+   await f.advance(timeout-176);n.seeking=false;n.readyState=2;if(!queued){n.fire('seeked');await flush();}await f.advance(1);
    check(f.failed.length===0&&recoveries.length===0&&f.created()===1&&f.plays()===1&&!n.paused&&!!n.src&&f.timers.size===1,'already prepared variant is not replaced: '+variant+' queued='+queued);
    check(timings[0]?.prepareMs===(queued?timeout:timeout-1)&&timings[0]?.metadataMs===175&&timings[0]?.seekedMs===(queued?null:timeout-1),'ready receipt is measured from the same decoder');
    check(timings[0]?.seekTargetS===Math.round(n.currentTime*1000)/1000,'first ready receipt identifies the exact sampled seek');
@@ -673,10 +1175,28 @@ await fault('cold-deadline-cannot-fallback-offscreen-or-on-legacy-host',async()=
   const f=faultFixture('normal',{...frame,entry});try{f.show();await f.advance(900);check(f.failed.length===0&&[...f.timers.values()][0].delay===15000,'original and legacy hosts keep their existing startup watch');}finally{f.pool.stop();}
  }
 });
+for(const cause of ['original-timeout','reduced-timeout','network-error','settled']){
+ await fault('reopen-position-'+cause,async()=>{
+  const reduced=cause==='reduced-timeout';
+  const f=faultFixture('normal',reduced?{...frame,entry:{...frame.entry,reducedPlayback:true,recoverOriginal:true}}:frame);
+  try{
+   f.show();const n=f.ready();await flush();
+   n.currentTime=30;n.fire('timeupdate');n.currentTime=42;n.fire('timeupdate');
+   n.seeking=true;n.currentTime=89;n.fire('seeking');
+   if(cause==='settled'){n.seeking=false;n.fire('seeked');}
+   if(cause.endsWith('timeout'))await f.advance(reduced?5000:15000);
+   else f.error(2);
+   check(!n.src&&f.timers.size===1,'a failed seek releases one decoder');
+   await f.advance(500);const next=f.ready();await flush();
+   check(next.currentTime===(cause==='settled'?89:42),'reopen ignores unconfirmed seek destination: '+next.currentTime);
+   check(f.created()===2&&!next.paused&&!f.failed.length,'only one local retry, no asset invalidation');
+  }finally{f.pool.stop();}
+ });
+}
 await fault('warm-generated-seek-hang-requests-one-temporary-original',async()=>{
  const f=faultFixture('normal',{...frame,entry:{...frame.entry,reducedPlayback:true,recoverOriginal:true}});
  try{
-  f.show();let n=f.ready();n.seeking=true;n.fire('seeking');
+  f.show();let n=f.ready();await flush();n.seeking=true;n.fire('seeking');
   await f.advance(1000);n.seeking=false;n.currentTime+=1;n.fire('timeupdate');
   await f.advance(4000);check(!!n.src&&!f.failed.length,'completed seek does not reopen');
   n.seeking=true;n.fire('seeking');await f.advance(4999);
@@ -863,9 +1383,9 @@ win.dispatchEvent(new Event('blur'));pageDoc.visibilityState='hidden';foreground
 pageDoc.visibilityState='visible';pageDoc.dispatchEvent(new Event('freeze'));foreground.revalidateFocus({isTrusted:true} as Event);check(!foreground.allowed(),'trusted focus cannot thaw a frozen document');pageDoc.dispatchEvent(new Event('resume'));foreground.revalidateFocus({isTrusted:true} as Event);check(!foreground.allowed(),'trusted resumed selection still requires native proof');foreground.confirmNative(true);check(foreground.allowed(),'current native proof recovers after document resume');
 const stableUpdates=updates;for(let n=0;n<100;n++)foreground.confirmNative(true);check(updates===stableUpdates,'stable native foreground does not republish or restart player');foreground.confirmNative(false);check(!foreground.allowed(),'native blur vetoes stale affirmative document focus');foreground.confirmNative(true);
 const last=updates;foreground.stop();foreground.stop();win.dispatchEvent(new Event('focus'));pageDoc.dispatchEvent(new Event('resume'));check(updates===last&&!foreground.allowed(),'stopped event owner cannot publish or authorize playback');check(win.count()+pageDoc.count()===0,'disposal unregisters all document and window callbacks');
-for(const mode of ['exhausted','hidden','frozen','off','stopped','new-blur'] as const){
+for(const mode of ['exhausted','hidden','frozen','off','stopped','new-blur','delayed-blur'] as const){
  const view:any=new TrackedEvents(),doc:any=new TrackedEvents();
- let focused=mode==='new-blur',forced=0,notifications=0,id=0;const timers=new Map<number,{run:()=>void;ms:number}>(),receipts:(string|null)[]=[];
+ let focused=mode==='new-blur'||mode==='delayed-blur',forced=0,notifications=0,id=0;const timers=new Map<number,{run:()=>void;ms:number}>(),receipts:(string|null)[]=[];
  view.closed=false;view.setTimeout=(run:()=>void,ms:number)=>{timers.set(++id,{run,ms});return id;};view.clearTimeout=(key:number)=>timers.delete(key);
  doc.defaultView=view;doc.visibilityState='visible';doc.hasFocus=()=>focused;
  const gate=new WallpaperForeground(doc);gate.subscribe(force=>{++notifications;if(force)++forced;});
@@ -878,6 +1398,10 @@ for(const mode of ['exhausted','hidden','frozen','off','stopped','new-blur'] as 
   if(mode==='exhausted'){
    for(const delay of [250,500,1250]){
     const [key,timer]=[...timers][0];
+    const priorReceipts=receipts.length;
+    for(let n=0;n<20;n++)view.dispatchEvent(new Event('focus'));
+    check(timers.get(key)===timer&&receipts.length===priorReceipts&&!gate.allowed(),
+      'unconfirmed focus must not restart the '+delay+'ms check or repeat its receipt: timers='+id+', receipts='+receipts.length);
     for(let n=0;n<20;n++)view.dispatchEvent(new Event('blur'));
     check(timers.size===1&&timers.get(key)===timer&&timer.ms===delay,'duplicate blur neither re-arms nor cancels the finite foreground settlement deadline');fire();
    }
@@ -898,8 +1422,21 @@ for(const mode of ['exhausted','hidden','frozen','off','stopped','new-blur'] as 
   if(mode==='off')gate.cancelForegroundRecheck();
   if(mode==='stopped')gate.stop();
   if(mode==='new-blur'){
-   view.dispatchEvent(new Event('blur'));view.dispatchEvent(new Event('blur'));
+   focused=true;view.dispatchEvent(new Event('blur'));
+   focused=false;view.dispatchEvent(new Event('blur'));
    check(notifications===1,'a new blur still publishes immediately, but repeating it does not');
+  }
+  if(mode==='delayed-blur'){
+   const [key,timer]=[...timers][0];
+   view.dispatchEvent(new Event('blur'));view.dispatchEvent(new Event('blur'));
+   check(notifications===1&&timers.size===1&&timers.get(key)===timer,'blur after document focus loss revokes the local state without discarding or rearming the pending return hint');
+   gate.confirmNative(true);
+   check(!gate.nativeAdmitted&&forced===0,'an early host reply cannot authorize playback during delayed-blur settlement');
+   focused=true;fire();
+   check(timers.size===0&&forced===1&&!gate.allowed()&&receipts.at(-1)===null,'settled focus consumes the original hint once and requests fresh proof');
+   late.run();check(forced===1,'a stale timer cannot repeat the recovery request');
+   gate.confirmNative(true);check(gate.allowed(),'fresh native proof admits settled delayed-blur playback');
+   continue;
   }
   focused=true;late.run();
   check(timers.size===0&&forced===0&&!gate.allowed(),'stale callback does no work after a foreground veto or cancellation: '+mode);
@@ -926,6 +1463,11 @@ for(const mode of ['restore','expire','off'] as const){
   for(let i=0;i<3;i++)fire();
   cover(true);
   check(timers.size===0&&forced===0,'covered document stays idle after settlement expired');
+  let coveredUpdates=0;
+  const off=gate.subscribe(()=>{coveredUpdates++;});
+  for(let i=0;i<20;i++)view.dispatchEvent(new Event('focus'));
+  off();
+  check(coveredUpdates===0&&!gate.allowed(),'screensaver focus cannot republish a covered route');
   cover(false);
   check(timers.size===1&&forced===0&&!gate.allowed(),'saver exit gets one bounded settlement window for a retained hint');
   if(mode==='restore'){

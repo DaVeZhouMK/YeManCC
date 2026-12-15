@@ -160,6 +160,15 @@ function Show-Doctor {
 }
 
 # ------------------------------------------------------------------- routing --
+# A default local invocation has no external evidence owner. Hand it to the
+# workspace entry once; routed workers and explicit isolation keep their contract.
+if(!$Route -and !$Elevate -and !$env:YMCC_SIM_MANAGED_RUN -and !$env:YMCC_SIM_CORE_ROOT -and
+    !$env:YEMAN_SIM_ISOLATION_ROOT -and $env:YMCC_RELEASE_HOSTED_ENVIRONMENT -ne '1' -and
+    $simRoot -ieq 'G:\YeManCC-Work\Mainline\YeManCC-source\YeManCC\tools\ymcc_sim' -and
+    !@($Rest | Where-Object {$_ -match '^-(EvidenceDir|OutDir|StdoutOnly)(:|$)'}).Count){
+  & $childEngine @childArgs 'G:\YeManCC-Work\Testing\YMCC\Run.ps1' -Domain $Domain @Rest
+  exit $LASTEXITCODE
+}
 if ($Domain -eq 'doctor') { exit (Show-Doctor) }
 
 if ($Elevate) {
@@ -177,8 +186,13 @@ if (-not (Test-Path -LiteralPath $routing.script)) {
 }
 $line = (@($childArgs + $routing.script) + $routing.args) -join ' '
 $line = $childEngine + ' ' + $line
-Write-Host '=== ymcc_sim（YMCC 全局模拟器）===' -ForegroundColor White
-Write-Host ("domain={0}  route={1}" -f $Domain, $line) -ForegroundColor Gray
+$modeIndex = [array]::IndexOf([string[]]@($routing.args | ForEach-Object { $_.ToLowerInvariant() }), '-mode')
+$defaultReadOnlyStdout = $modeIndex -ge 0 -and $modeIndex + 1 -lt $routing.args.Count -and
+  $routing.args[$modeIndex + 1] -in @('corpus','replay-plan','audit','compare','replay') -and $routing.args -notcontains '-EvidenceDir'
+if ($Route -or $Domain -ne 'global' -or ($routing.args -notcontains '-StdoutOnly' -and -not $defaultReadOnlyStdout)) {
+  Write-Host '=== ymcc_sim（YMCC 全局模拟器）===' -ForegroundColor White
+  Write-Host ("domain={0}  route={1}" -f $Domain, $line) -ForegroundColor Gray
+}
 
 if ($Route) {
   Write-Output $line

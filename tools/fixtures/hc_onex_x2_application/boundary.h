@@ -74,5 +74,6 @@ inline BOOL WINAPI post(HWND,UINT message,WPARAM w,LPARAM l){test::check(message
 #define GetTickCount64 appmock::ticks
 #define PostMessageW appmock::post
 #include "onex_x2_windows.h"
+#include "../capabilities/OneXRearRoute.h"
 inline void appendNativeLifecycleLog(const char* event,const json& fields){appmock::logs.push_back({event,fields});}
 inline bool domainLogEnabled(const char*){return appmock::diagnostic;}

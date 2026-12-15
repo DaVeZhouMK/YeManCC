@@ -15,7 +15,7 @@ export interface HudSampleSourceDeps {
   canReuseSnapshot?(value:MonitorSnapshotView|null):boolean;
 }
 export function createHudSampleSource(deps:HudSampleSourceDeps){
-  let users=0,epoch=0,revision=0,snapshot:MonitorSnapshotView|null=null,tdp:TdpRuntimeSnapshot|null=null;
+  let users=0,epoch=0,snapshotEpoch=0,revision=0,snapshot:MonitorSnapshotView|null=null,tdp:TdpRuntimeSnapshot|null=null;
   let off:(()=>void)|null=null,offTdp:(()=>void)|null=null,release:(()=>void)|null=null;
   let demand:HudNativeDemand={top:true,fps:true};
   let logoEnabled=false,logo='',offLogo:(()=>void)|null=null,clockEnabled=true;
@@ -29,7 +29,30 @@ export function createHudSampleSource(deps:HudSampleSourceDeps){
     if(users>0&&logoEnabled&&!offLogo&&deps.subscribeGameLogo)offLogo=deps.subscribeGameLogo(image=>{logo=image;});
     if((users===0||!logoEnabled)&&offLogo){offLogo();offLogo=null;logo='';}
   }
+  const needsSnapshot = (need: HudNativeDemand) => need.top || need.fps;
+  function subscribeHardware() {
+    const owner = ++snapshotEpoch;
+    off = deps.subscribeSnapshot(value => {
+      if (owner !== snapshotEpoch) return;
+      ++revision;
+      snapshot = value;
+    });
+  }
+  function readInitialHardware() {
+    const owner = snapshotEpoch, atRead = revision;
+    void deps.readOnce().then(value => {
+      if (owner === snapshotEpoch && revision === atRead) snapshot = value;
+    }).catch(() => {});
+  }
+  function releaseHardware() {
+    ++snapshotEpoch;
+    snapshot = null;
+    const stop = off;
+    off = null;
+    stop?.();
+  }
   function cleanup() {
+    ++snapshotEpoch;
     const pending = [offLogo, off, offTdp, release]; offLogo = null; logo = ''; off = offTdp = release = null; snapshot = null; tdp = null;
     cachedUntil=-Infinity;cachedReusable=false;
     cachedSnapshot = null; cachedTdp = null; cachedAt = -1; cachedLogo = ''; cachedLogoEnabled = false; cachedClockEnabled = false; cachedData = null;
@@ -61,9 +84,21 @@ export function createHudSampleSource(deps:HudSampleSourceDeps){
       if(users>0){
         // The facade replaces this owner's token synchronously. Acquire first
         // so the retired disposer cannot create a transient zero-demand gap.
-        const replacement=deps.acquire(wanted),previous=release;
-        release=replacement;demand=wanted;
+        const addingHardware = needsSnapshot(wanted) && !needsSnapshot(demand);
+        let replacement: () => void;
+        try {
+          if (addingHardware) subscribeHardware();
+          replacement = deps.acquire(wanted);
+        } catch (error) {
+          if (addingHardware) releaseHardware();
+          throw error;
+        }
+        const previous = release;
+        release = replacement;
+        demand = wanted;
+        if (!needsSnapshot(wanted)) releaseHardware();
         previous?.();
+        if (addingHardware) readInitialHardware();
       }else demand=wanted;
     },
     setClockEnabled(enabled:boolean){clockEnabled=enabled;},
@@ -72,11 +107,10 @@ export function createHudSampleSource(deps:HudSampleSourceDeps){
       if(users++===0){
         const own=++epoch;
         try{
-          off=deps.subscribeSnapshot(value=>{if(own===epoch){++revision;snapshot=value;}});
+          if (needsSnapshot(demand)) subscribeHardware();
           offTdp=deps.subscribeTdp(value=>{if(own===epoch)tdp=value;});
           release=deps.acquire(demand);syncLogo();
-          const atRead=revision;
-          void deps.readOnce().then(value=>{if(own===epoch&&revision===atRead)snapshot=value;}).catch(()=>{});
+          if (needsSnapshot(demand)) readInitialHardware();
         }catch(error){users=0;++epoch;cleanup();throw error;}
       }
       const own=epoch;let stopped=false;return()=>{if(stopped)return;stopped=true;if(own!==epoch)return;if(--users===0){++epoch;cleanup();}};

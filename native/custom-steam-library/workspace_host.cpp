@@ -7176,6 +7176,11 @@ static json executeWorkspaceCommand(
             if(relative.empty()||relative.is_absolute()||*relative.begin()==L".."||relative==L".")return std::nullopt;
             return root;
         };
+        const auto requireDirectoryMatch=[&](const console::Game& game,const std::optional<fs::path>& directory){
+            if(game.requireSavedDirectory&&(!directory||directory->empty()||
+                console::matchLocalGame(toUtf8(directory->filename().wstring()),toUtf8(path.stem().wstring()))!=&game))
+                throw std::runtime_error("该视频需要已保存的游戏目录与独立启动程序同时匹配");
+        };
         if(command=="mediaSearchConsoleVideos"){
             auto query=jsonStringOr(arguments,"query");
             if(query.size()>256)throw std::runtime_error("游戏名称过长");
@@ -7195,6 +7200,7 @@ static json executeWorkspaceCommand(
             // A no-result publication retires the old offer through the same atomic gate.
             if(!game){atomicWrite(catalogPath,Json::object(),currentPower);return result;}
             if(!root)throw std::runtime_error("游戏库记录已移除或变更，请重新打开游戏卡片。");
+            requireDirectoryMatch(*game,root);
             auto current=store.resolve(libraryTarget);
             requireLocal(current,*game);
             if(!current.value("bindingRevision",uint64_t{})){
@@ -7227,6 +7233,7 @@ static json executeWorkspaceCommand(
             requireLocal(current,offer.game);
             const auto currentDirectory=savedDirectory();
             if(!currentDirectory)throw std::runtime_error("游戏库记录已移除或变更，请重新打开游戏卡片。");
+            requireDirectoryMatch(offer.game,currentDirectory);
             if(catalog.contains("savedLibraryDirectory")){
                 const auto expected=fs::path(toWide(jsonStringOr(catalog,"savedLibraryDirectory")));
                 if(!expected.is_absolute()||currentDirectory->empty()||!samePath(expected,*currentDirectory))

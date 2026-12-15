@@ -2,7 +2,7 @@ import { reactive } from 'vue';
 import { emitMockIpcEvent, holdMockIpcReply } from './mock-shell';
 import type { SharedPowerLifecycleSnapshot } from '../src/bridge/powerLifecycleState';
 import { startForegroundPowerSourceRefresh } from '../src/bridge/powerSource';
-import { mkdtempSync, rmSync, readFileSync } from 'fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { automaticCpuControls } from '../src/bridge/performanceControls';
@@ -47,9 +47,16 @@ async function runGameCustomPersistenceStorm(
   let readHook: ((p:string)=>Promise<void>) | null = null;
   let writeHook: ((p:string,content:string)=>Promise<void>) | null = null;
   let backupReadError=false,mainReplaceFailure=false;
+  let ticket=0, writeState='unknown';
   const otherCalls:string[]=[];
   const isGameFile = (p: unknown) => typeof p === 'string' && /game-custom\.json/i.test(p);
   (globalThis as any).__mockIpcResponder = (cmd:string,args:any) => {
+    if(cmd==='fs.gameCustomWriteCurrent')return {ticket,state:writeState,remainingMs:0};
+    if(cmd==='fs.gameCustomWriteTicket'){
+      assert(!['reserved','running'].includes(writeState),'fixture write already pending');
+      writeState='reserved';return ++ticket;
+    }
+    if(cmd==='fs.gameCustomWriteStatus')return {ticket:args.ticket,state:args.ticket===ticket?writeState:'unknown'};
     if (!isGameFile(args?.path)){otherCalls.push(cmd);return previousResponder(cmd,args);}
     return (async()=>{
     calls.push({cmd,args}); const key=fileKey(args.path);
@@ -61,9 +68,17 @@ async function runGameCustomPersistenceStorm(
       const raw=files.get(key)!;if(cmd==='fs.readTextRange'){const size=new TextEncoder().encode(raw).byteLength;return {content:size>args.maxBytes?'':raw,offset:0,size};}return raw;
     }
     if(cmd==='fs.writeTextFileAtomic') {
-      if(writeHook)await writeHook(args.path,args.content);
-      if(writeFailure || (mainReplaceFailure&&key===main) || (archiveFailure && key!==main && key!==backup))return false;
-      if(!falseSuccess)files.set(key,args.content);return true;
+      assert(args.gameCustomWriteTicket===ticket,'fixture write ticket mismatch');
+      assert(writeState==='reserved','fixture write ticket not reserved');
+      writeState='running';
+      try{
+        if(writeHook)await writeHook(args.path,args.content);
+        if(writeFailure || (mainReplaceFailure&&key===main) || (archiveFailure && key!==main && key!==backup)){
+          writeState='failed';return false;
+        }
+        if(!falseSuccess)files.set(key,args.content);
+        writeState='committed';return true;
+      }catch(error){writeState='failed';throw error;}
     }
     throw Error('Forbidden standalone operation '+cmd);
     })();
@@ -334,6 +349,7 @@ async function main(): Promise<void> {
   let powerLifecycleStates: Array<'ready' | 'resuming'> = [];
   let scopedPower: SharedPowerLifecycleSnapshot | null = null;
   let activationHook: (() => void) | null = null;
+  let beforeSettingsWrite: (() => void) | null = null;
   let blockedProfileAttempts = 0;
   let blockNextProfileWrite = false;
   let failNextRequiredProfileWrite = false;
@@ -352,6 +368,7 @@ async function main(): Promise<void> {
     return undefined;
   };
   (globalThis as any).__mockIpcResponder = (cmd: string, args: any) => {
+    if (cmd === 'settings.write') beforeSettingsWrite?.();
     if (cmd === 'registry.writePowerBatch') {
       const entries = Array.isArray(args?.entries) ? args.entries : [];
       const isFixedProfile = entries.some((entry: any) => entry.setting === CPU_MAX_STATE);
@@ -398,7 +415,8 @@ async function main(): Promise<void> {
     if (cmd === 'power.lifecycle') {
       if (scopedPower) return { ...scopedPower };
       const phase = powerLifecycleStates.shift() ?? 'ready';
-      return { phase, generation: 1, hardwareWritesAllowed: phase === 'ready', inputReady: phase === 'ready', hibernateAvailable: true };
+      return { phase, generation: 1, known: true, suspendSerial: 0, observedNotificationSequence: 0, publicationRevision: 0,
+        hardwareWritesAllowed: phase === 'ready', inputReady: phase === 'ready', hibernateAvailable: true };
     }
     if (cmd === 'sys.info') {
       return { cpuName: 'AMD Ryzen Threadripper 3970X', physicalCores: 32, logicalProcs: 64, totalMemoryBytes: 1, acLine: 0, powerMode: 'dc', hasBattery: true };
@@ -458,6 +476,10 @@ async function main(): Promise<void> {
     await frameRates.saveGlobalFrameRate('dc',60);
     await runGameCustomPersistenceStorm(schedule, settings, dir);
     if(process.env.YMCC_GAME_CUSTOM_ONLY==='1'){console.log('performance schedule GameCustom scope: PASS (original CPU/OEM cases NOT_RUN)');return;}
+    // The storm uses its own in-memory documents. Start the hardware cases
+    // with an existing standalone document, not a new legacy migration.
+    writeFileSync(join(dir, 'game-custom.json'), JSON.stringify({version:1,entries:{},rtss:{}}));
+    await schedule.loadGameCustomConfig('ensure', { requireReady: true });
     const autoApplied = await schedule.applyPerformanceSchedule('dc', 'balanced', config);
     assert(autoApplied, 'TDP rc=6 不应让手动→自动切换返回失败');
     assert(autofloat.getFloatInfo().enabled, 'TDP rc=6 后 CPU 浮动仍应启动');
@@ -532,19 +554,26 @@ async function main(): Promise<void> {
       await detection.refreshGameStatusStrict();
       let activations = 0;
       activationHook = () => { if (++activations === 1) throw Error(transition); };
-      assert(await schedule.applyPerformanceSchedule('dc', 'balanced', config) && activations === 2,
+      const denied = await schedule.applyPerformanceSchedule('dc', 'balanced', config).then(() => null, error => String(error));
+      assert(activations === 1 && denied?.includes(transition), 'a partly applied bank must not replay after activation denial');
+      activationHook = null;
+
+      // Inject a pre-commit denial. Only this phase can replay the operation.
+      let writeAttempts = 0;
+      beforeSettingsWrite = () => { if (++writeAttempts === 1) throw Error(transition); };
+      assert(await schedule.applyPerformanceSchedule('dc', 'balanced', config) && writeAttempts === 2,
         'same-scope Native ready can retry the original operation once');
 
       const newer = { ...readyPower, suspendSerial: 11, observedNotificationSequence: 11, publicationRevision: 11 };
-      activations = 0;
-      activationHook = () => { if (++activations === 1) { scopedPower = newer; throw Error(transition); } };
+      writeAttempts = 0;
+      beforeSettingsWrite = () => { if (++writeAttempts === 1) { scopedPower = newer; throw Error(transition); } };
       const stale = await schedule.applyPerformanceSchedule('dc', 'balanced', config).then(() => null, error => String(error));
-      assert(activations === 1 && stale?.includes(transition), 'a directly read newer Ready must not retry the old schedule operation');
+      assert(writeAttempts === 1 && stale?.includes(transition), 'a directly read newer Ready must not retry the old schedule operation');
       assert(shared.getSharedPowerLifecycle()?.suspendSerial === 11, 'the direct read must publish the missed public boundary');
       await detection.refreshGameStatusStrict();
 
-      activations = 0;
-      activationHook = () => { if (++activations === 1) { heldPower = holdMockIpcReply('power.lifecycle'); throw Error(transition); } };
+      writeAttempts = 0;
+      beforeSettingsWrite = () => { if (++writeAttempts === 1) { heldPower = holdMockIpcReply('power.lifecycle'); throw Error(transition); } };
       let retired = false;
       const held = schedule.applyPerformanceSchedule('dc', 'balanced', config).then(() => null, error => { retired = true; return String(error); });
       for (let i = 0; !heldPower?.captured() && i < 100; i++) await new Promise<void>(resolve => setImmediate(resolve));
@@ -558,11 +587,12 @@ async function main(): Promise<void> {
       assert(await schedule.applyPerformanceSchedule('dc', 'balanced', config), 'a new schedule operation must take the released queue');
       heldPower.release(newer);
       await Promise.resolve();
-      assert(activations === 2 && shared.getSharedPowerLifecycle()?.suspendSerial === 12 && !schedule.isPerformanceScheduleBusy(),
+      assert(writeAttempts === 2 && shared.getSharedPowerLifecycle()?.suspendSerial === 12 && !schedule.isPerformanceScheduleBusy(),
         'late read and retired owner must not write or retain the schedule queue');
-      console.log('Performance schedule scoped write retry: PASS (same-scope, missed newer Ready, in-flight retirement)');
+      console.log('Performance schedule scoped write retry: PASS (same-scope, missed newer Ready, in-flight retirement, no partial-bank replay)');
     } finally {
-      heldPower?.release(readyPower); activationHook = null; scopedPower = null; stopPower();
+      // Later cases must not roll the Native power envelope back to revision 0.
+      heldPower?.release(readyPower); activationHook = null; beforeSettingsWrite = null; stopPower();
     }
 
     failNextRequiredProfileWrite = true;

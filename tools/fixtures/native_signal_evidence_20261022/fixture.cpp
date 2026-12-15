@@ -49,6 +49,8 @@ static struct FixtureAxisSettings {
 #include "actual-frame-consumer.inc"
 #include "touch_haptic_dispatch.h"
 #include "sleep_power_state.h"
+#include "actual-dependencies.inc"
+#include "controller_axis_calibration.h"
 #include "actual-source-snapshot.inc"
 using Sample=InputCaptureGamepadSnapshot;
 static Sample physical=[] {Sample s;s.inputSource="msi-dinput";s.live=s.readContextStable=true;
@@ -97,16 +99,25 @@ static void flushNativeLifecycleLogs(){++controlExitFlushCalls;}
 #include "actual-exit-consumer.inc"
 #endif
 static std::atomic<unsigned long long> g_powerGeneration{1};
+static std::atomic<unsigned> g_powerLifecycle{0};
+using HidHideQuarantineResultLog=ymcc::logging::HidHideQuarantineResultLogState;
 #include "actual-classifier.inc"
 static unsigned checks=0;
 static void check(bool ok,const char* text){++checks;if(!ok)throw std::runtime_error(text);}
 static json request={{"runId","fixture-run"},{"hostInstanceId","fixture-host"},{"epoch",1},
     {"commandSequence",101},{"sampleSequence",10},{"hostAckAccepted",true}};
+struct FixtureProfile {ymcc::axisCalibration::Config config{};long long revision=367;};
+struct FixtureCalibration {
+    XINPUT_GAMEPAD pad{};const FixtureProfile* config=nullptr;
+    bool applied=false,ltEdited=false,rtEdited=false;
+};
 static void recordActual(const FocusFrameContent& effectiveContent,const XINPUT_GAMEPAD& pad,
     const XINPUT_GAMEPAD& outputPad,const FocusStickBlend& blend,bool analogAdmitted,
     unsigned long long nativeSignalWireTick,bool diagSubmitAttempted=true,bool accepted=true,
-    bool semanticNeutral=false,unsigned long long nativeSignalWireSample=11) {
+    bool semanticNeutral=false,unsigned long long nativeSignalWireSample=11,
+    const FixtureCalibration& axisCalibration={}) {
     const auto& commonFrameReceipt=request;
+    const auto& calibrationPad=outputPad;
     const unsigned long long nativeSignalRequestPower=1,barrierMask=4;
 #include "actual-observer-call.inc"
 }
@@ -333,7 +344,37 @@ int main(){try{
     fixtureTick=17001;record(screenButtons,17000);
     check(rows.back()["wireMonotonicTick"]==17000&&rows.back()["nativeFinalFrame"]==focusIsolationAssembleFrame(screenButtons),
         "nonzero screen button mask is retained exactly in the selected witness");
+    check(!rows.back()["composition"].contains("triggerCalibrationV1"),"no inferred calibration without an applied plan");
+    json calibrationRows=json::array();
+    FixtureProfile profile;
+    profile.config.enabled=true;
+    profile.config.lt.fullScalePct=70;
+    const auto plan=ymcc::axisCalibration::prepareRaw(profile.config);
+    for(const int value:{161,167}){
+        const auto tick=value==161?18000ULL:19000ULL;
+        fixtureTick=tick+1;
+        XINPUT_GAMEPAD original{};
+        original.bLeftTrigger=static_cast<BYTE>(value);
+        original.bRightTrigger=value==161?0:137;
+        ymcc::axisCalibration::RawPad raw{};
+        raw.lt=original.bLeftTrigger;raw.rt=original.bRightTrigger;
+        const auto mapped=ymcc::axisCalibration::applyRaw(raw,plan);
+        check(mapped.ok()&&mapped.value.lt==(value==161?230:239)&&mapped.value.rt==raw.rt,"70 percent LT range, identity RT");
+        FixtureCalibration actual{original,&profile,true,plan.ltEdited(),plan.rtEdited()};
+        actual.pad.bLeftTrigger=mapped.value.lt;
+        FocusFrameContent frame{};
+        frame.rawLtByte=mapped.value.lt;frame.rawRtByte=mapped.value.rt;
+        const auto prior=rows.size();
+        for(unsigned repeat=0;repeat<2;++repeat)
+            recordActual(frame,original,original,highBlend,true,tick,true,true,false,11,actual);
+        check(rows.size()==prior+1,"calibration does not add an extra witness in the same bucket");
+        const auto& evidence=rows.back().at("composition").at("triggerCalibrationV1");
+        check(evidence==json{{"inputRevision",367},{"lt",{{"beforeByte",value},{"afterByte",mapped.value.lt},
+            {"startDeadzonePct",0},{"fullScalePct",70}}}},"only the edited trigger is reported with the held revision");
+        calibrationRows.push_back(rows.back());
+    }
     std::cout<<json({{"pass",true},{"checks",checks},{"witnessRows",rows.size()},{"longRunRows",longRunRows},{"realDevicesUsed",false},{"driverOrGameConsumptionProven",false},{"compositionWitnesses",std::move(cases)},
+        {"triggerCalibrationWitnesses",std::move(calibrationRows)},
         {"compositionNonselectedCalls",10000},{"compositionNonselectedAllocations",nonselectedAllocations},
         {"closedGateAllocations",closedGateAllocations},
         {"actualProductionBlend",true},{"actualProductionAxisModifiers",true},

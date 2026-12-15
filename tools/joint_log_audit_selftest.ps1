@@ -912,5 +912,27 @@ Invoke-YmccWorkspaceFixture -Prefix 'ymcc-joint-audit' -SingleScratch -OutputDir
     catch { $refused = $true }
     Assert-Equal $refused $true 'Missing input refused'
     Assert-Equal (Test-Path -LiteralPath $missingOut) $false 'No output directory for missing input'
+
+    $zeroZip = Join-Path $root 'zero-filled.zip'
+    [IO.File]::WriteAllBytes($zeroZip, [byte[]]::new(389120))
+    $invalidOut = Join-Path $root 'invalid input output'
+    $refusal = $null
+    try { & $wrapper -PythonCommand $python -Zip @($first, $zeroZip) -OutputDirectory $invalidOut | Out-Null }
+    catch { $refusal = $_.Exception.Message }
+    Assert-Equal ($refusal -like 'Cannot read ZIP directory*zero-filled.zip') $true 'Zero-filled input rejected with archive name'
+    Assert-Equal (Test-Path -LiteralPath $invalidOut) $false 'No output directory for invalid ZIP input'
+    foreach ($dirOnly in $false, $true) {
+        $name = if ($dirOnly) { 'directory-only.zip' } else { 'empty.zip' }
+        $filelessZip = Join-Path $root $name
+        $archive = [IO.Compression.ZipFile]::Open($filelessZip, [IO.Compression.ZipArchiveMode]::Create)
+        try { if ($dirOnly) { $null = $archive.CreateEntry('logs/') } } finally { $archive.Dispose() }
+        $refusal = $null
+        try {
+            & $wrapper -PythonCommand { throw 'Unexpected audit invocation for a ZIP without files' } `
+                -Zip @($first, $filelessZip) -OutputDirectory $invalidOut | Out-Null
+        } catch { $refusal = $_.Exception.Message }
+        Assert-Equal ($refusal -like "ZIP has no file entries*$name") $true "Fileless archive rejected: $name"
+        Assert-Equal (Test-Path -LiteralPath $invalidOut) $false "No output directory for $name"
+    }
     'Joint log audit self-test passed.'
 }

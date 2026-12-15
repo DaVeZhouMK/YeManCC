@@ -7,6 +7,7 @@ export function getOneXFanCoexistenceAdapters() {
     blockedExitCodes: [3], profiles: ['desktop','full'], scope: 'behavioral-mock',
     resultFiles: ['onex-fan-coexistence/result.json'],
     evidenceInputs: [
+      'tools/boot_modes_fixture/harness.mjs',
       'tools/ymcc_sim/global/onex-fan-coexistence/run.mjs',
       'tools/ymcc_sim/global/onex-fan-coexistence/fault-payload-staging.mjs',
       'tools/ymcc_sim/global/onex-fan-coexistence/adapter.mjs',

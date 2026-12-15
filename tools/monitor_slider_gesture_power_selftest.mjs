@@ -57,6 +57,17 @@ for (const source of ['pointer', 'keyboard', 'gamepad']) {
     if (source === 'keyboard') f.handlers.onKeyup(f.event);
     if (source === 'gamepad') f.handlers.onChange(f.event);
   };
+  const blocked = fixture();
+  blocked.power(undefined);
+  begin(blocked);
+  finish(blocked);
+  assert.deepEqual(blocked.calls.filter(([name]) => name !== 'cancel'), [], `${source}: missing permit`);
+  assert.deepEqual(blocked.sounds, []);
+  blocked.power('ready:2');
+  begin(blocked);
+  finish(blocked);
+  assert.equal(blocked.calls.filter(([name]) => name === 'commit').length, 1, `${source}: fresh edit after missing permit`);
+  cases.push(`${source}: missing permit then fresh edit`);
   for (const boundary of ['retired', 'release-only-retired', 'end-listener-retired', 'current', 'unscoped']) {
     const f = fixture(boundary !== 'unscoped');
     begin(f);

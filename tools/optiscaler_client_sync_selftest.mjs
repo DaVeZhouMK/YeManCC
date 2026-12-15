@@ -39,11 +39,11 @@ const inputs=[sourcePath,path.join(root,'tools/optiscaler_client_sync_selftest.m
 let stormRunning=false;const receipts=[],originalNames=[],compiledInputs=[];
 
 const mockApi = `
-import {fs as actualFs,optiClient} from 'fixture-real-api';
+import {fs as actualFs,shell as actualShell,optiClient} from 'fixture-real-api';
 export {optiClient};
 const f=()=>globalThis.__optiFixture;
 export const fs={
- exists:async p=>{f().io.push({api:'exists',path:p});if(p===f().existsDenied)throw Error('ACCESS_DENIED');return Object.hasOwn(f().files,p)},
+ exists:async p=>{f().io.push({api:'exists',path:p});await f().existsHook?.(p);if(p===f().existsDenied)throw Error('ACCESS_DENIED');return Object.hasOwn(f().files,p)},
  readTextFile:async(p,maxBytes,options)=>{f().io.push({api:'read',path:p,maxBytes,bounded:options?.bounded===true});if(f().onRead)f().onRead(p);return actualFs.readTextFile(p,maxBytes,options)},
  mkdir:actualFs.mkdir,
  writeTextFileAtomic:async(p,s,t,options)=>{f().writes.push(p);if(p===f().failWrite)throw Error('denied write');return actualFs.writeTextFileAtomic(p,s,t,options)}
@@ -55,7 +55,7 @@ export const steamInformation={installationRoots:async()=>{throw Error('Steam di
 export const proc={running:async names=>{f().processNames.push(names);if(f().runningHook)await f().runningHook();const r=f().runningChecks?.length?f().runningChecks.shift():f().running;return {OptiscalerClient:r}}};
 export const registry={read:async()=>f().appData};
 export const app={powerControlDir:async()=> 'C:\\\\Fixture\\\\PowerControl',exeDir:async()=> 'C:\\\\Fixture\\\\YMCC'};
-export const shell={run:async()=>{throw Error('unscoped Shell run')},execute:async()=>{throw Error('unscoped Shell launch')}};
+export const shell={run:actualShell.run,execute:async()=>{throw Error('unscoped Shell launch')}};
 `;
 const output = await build({
  stdin:{contents:configStorm?`export * from ${JSON.stringify(sourcePath)};`:`export * from './src/bridge/optiscalerClientSync';export * from './src/bridge/quickapp';export * from './src/bridge/optiImportPolicy';export {captureTaskBatchPower} from './yeman';`,resolveDir:root,sourcefile:'opti-selftest.ts'},
@@ -84,6 +84,10 @@ function fixture(extra={}){
  globalThis.__optiFixture={files:{},directories:[],writes:[],processNames:[],runs:[],executions:[],io:[],running:false,appData,power:ready,result:{ok:true,version:'0.9.5-pre4/FSR_4.1.1b',backend:'fsr',analysis:{anti_cheat:false}},...extra};
  const current=globalThis.__optiFixture;
  current.invoke=async(cmd,args)=>{
+  if(cmd==='shell.run'){
+   assert.ok(current.readRunner,'unexpected shell.run');
+   return current.readRunner(args);
+  }
   if(cmd==='optiClient.mutate'){
    assert.deepEqual([args.expectedPowerGeneration,args.expectedPowerSuspendSerial,args.expectedPowerNotificationSequence,args.expectedPowerPublicationRevision],[4,7,11,8]);
    assert.equal(args.timeoutMs,60000);
@@ -141,6 +145,34 @@ async function test(name,fn){
  if(pass)passed++;console.log((pass?'PASS ':'FAIL ')+name+(error?' : '+error:''));
 }
 const catalog=()=>JSON.parse(globalThis.__optiFixture.files[paths.games]);
+await test('retired OptiScaler preflight cannot dispatch after controller lookup',async()=>{
+ const held=Promise.withResolvers(),release=Promise.withResolvers();
+ let dispatches=0;
+ const f=fixture({existsHook:async()=>{held.resolve();await release.promise;},readRunner:()=>{dispatches++;throw Error('unexpected dispatch');}});
+ const permit={wire:{powerScope:[4,7,11],powerPublicationRevision:8},current:()=>f.power.publicationRevision===8};
+ const old=m.optiscalerAnalyze(game,permit);
+ await held.promise;f.power={...f.power,publicationRevision:9};release.resolve();
+ const result=await old;assert.equal(result.ok,false);assert.match(result.missing[0],/已取消/);assert.equal(dispatches,0);
+});
+await test('OptiScaler preflight scope reaches real IPC and a late result cannot authorize import',async()=>{
+ const entered=Promise.withResolvers(),release=Promise.withResolvers();
+ const f=fixture({readRunner:async packet=>{
+  entered.resolve(packet);await release.promise;
+  return {exitCode:0,stdout:JSON.stringify({ok:true,scan_complete:true,available_backends:['fsr'],anti_cheat:true})};
+ }});
+ const permit={wire:{powerScope:[4,7,11],powerPublicationRevision:8},current:()=>f.power.publicationRevision===8};
+ const old=m.optiscalerAnalyze(game,permit);const packet=await entered.promise;
+ assert.deepEqual([packet.expectedPowerGeneration,packet.expectedPowerSuspendSerial,packet.expectedPowerNotificationSequence,packet.expectedPowerPublicationRevision],[4,7,11,8]);
+ assert.deepEqual(packet.args,['optiscaler','analyze',m.dirnameOf(game)]);assert.equal(packet.timeoutMs,20000);
+ f.power={...f.power,publicationRevision:9};release.resolve();
+ const result=await old;assert.equal(result.ok,false);assert.equal(result.scanComplete,undefined);assert.equal(result.antiCheat,undefined);
+ f.readRunner=async args=>{
+  assert.equal(args.expectedPowerPublicationRevision,9);
+  return {exitCode:0,stdout:JSON.stringify({ok:true,scan_complete:true,available_backends:['fsr'],anti_cheat:true})};
+ };
+ const fresh=await m.optiscalerAnalyze(game,{wire:{powerScope:[4,7,11],powerPublicationRevision:9},current:()=>f.power.publicationRevision===9});
+ assert.equal(fresh.ok,true);assert.equal(fresh.scanComplete,true);assert.equal(fresh.antiCheat,true);assert.deepEqual(fresh.availableBackends,['fsr']);
+});
 if(configStorm){
  stormRunning=true;
  const queued={executablePath:game,name:'Game',installed:true,version:'1.0/Extra'};
@@ -346,6 +378,38 @@ await test('opening waits for paced catalog preparation and shares repeated clic
  release();await first;assert.equal(f.executions.length,1);
  await m.openOptiConsole();assert.equal(f.preparations,2);assert.equal(f.executions.length,2);
 });
+await test('a fresh OPT open waits for the retired operation and owns its new admission',async()=>{
+ const hold=Promise.withResolvers();
+ const f=fixture({prepareHook:()=>hold.promise});
+ const old=m.openOptiConsole();
+ const oldResult=old.then(()=>null,error=>error);
+ assert.equal(f.preparations,1);
+ f.power={...ready,admissionRevision:2};
+ const fresh=m.openOptiConsole();
+ const freshResult=fresh.then(()=>null,error=>error);
+ try {
+  assert.notStrictEqual(fresh,old);
+  assert.strictEqual(m.openOptiConsole(),fresh);
+  assert.equal(f.preparations,1);
+ }finally{hold.resolve();await Promise.all([oldResult,freshResult]);}
+ assert.match(String(await oldResult),/未确认打开 OPT/);
+ assert.equal(await freshResult,null);
+ assert.equal(f.preparations,2);
+ assert.equal(f.executions.length,1);
+});
+await test('only the latest waiting OPT click can run after repeated readmission',async()=>{
+ const hold=Promise.withResolvers();
+ const f=fixture({prepareHook:()=>hold.promise});
+ const old=assert.rejects(m.openOptiConsole(),/未确认打开 OPT/);
+ f.power={...ready,admissionRevision:2};
+ const middle=assert.rejects(m.openOptiConsole(),/未确认打开 OPT/);
+ f.power={...ready,admissionRevision:3};
+ const latest=m.openOptiConsole();
+ hold.resolve();
+ await Promise.all([old,middle,latest]);
+ assert.equal(f.preparations,2);
+ assert.equal(f.executions.length,1);
+});
 await test('cancelled, busy or unavailable native preparation never opens another client',async()=>{
  for(const status of ['busy','cancelled','unavailable']){
   const f=fixture({prepareResult:{status}});await assert.rejects(m.openOptiConsole());assert.equal(f.executions.length,0);assert.equal(f.writes.length,0);
@@ -364,6 +428,15 @@ await test('late catalog preparation cannot continue under same-scope readmissio
  f.power={...ready,admissionRevision:2};release();
  await assert.rejects(opening,/未确认打开 OPT/);
  assert.deepEqual(f.processNames,[]);assert.deepEqual(f.writes,[]);assert.deepEqual(f.executions,[]);
+});
+await test('a late existing-window receipt cannot cross its publication',async()=>{
+ const hold=Promise.withResolvers();
+ const f=fixture({prepareHook:()=>hold.promise,prepareResult:{status:'running',focused:true}});
+ const receipt=assert.rejects(m.openOptiConsole(),/未确认打开 OPT/);
+ f.power={...ready,publicationRevision:9};hold.resolve();
+ await receipt;
+ assert.equal(f.preparations,1);
+ assert.deepEqual(f.executions,[]);
 });
 await test('OPT launch sends the original permit, rejects a late receipt and does not replay',async()=>{
  const f=fixture({dispatchHook:()=>{f.power={...ready,admissionRevision:2};}});

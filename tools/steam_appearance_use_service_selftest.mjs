@@ -6,18 +6,18 @@ const module={exports:{}};
 vm.runInNewContext(transformSync(fs.readFileSync(process.env.YMCC_STEAM_APPEARANCE_SERVICE_SOURCE||path.resolve(import.meta.dirname,'../src/bridge/steamAppearance.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,require:p=>p==='./bootModeGlobalPreferences'?preferenceModule.exports:p==='./ipc'?{invoke:async()=>{throw Error('no production IPC')}}:{fs:{},shell:{},settingsStore:{}},TextEncoder,btoa,performance:{now:()=>clock},Number,Error,JSON});
 const {createSteamAppearance,STEAM_APPEARANCE_THEMES,validAppearanceSnapshot}=module.exports;
 const payloadOf=args=>{const i=args.indexOf('-Payload');return i<0?undefined:JSON.parse(Buffer.from(args[i+1],'base64').toString('utf8'));};
-function fixture(){
+function fixture(captureObservationPower){
  clock=0;
  const snap={controlProtocol:2,targetId:'a'.repeat(16),revision:'b'.repeat(64),linked:true,backendReady:true,backendProcessCount:2,steamRunning:true,configuredMatchesBackend:true,note:'',themes:STEAM_APPEARANCE_THEMES.map(t=>({name:t.name,installed:true,configured:true,backendEnabled:true,parameterCount:0,error:''}))};
  const f={snap,policy:{supported:true,version:3,manualObservationProtocol:1,sharedSteamReadProtocol:1,processQuery:'Local\\YMCC.CssInventory.'+'a'.repeat(32),pid:42,birth:'100'},calls:[],statusReads:[],statusMs:0,begin:0,ensure:0,end:0,holdEnd:false,slowReady:0,readyReads:0,failEnsure:false,failIdle:false,failApply:false,failEnd:false,group:false,token:0,wait:null};
  Object.assign(f,{directory:'C:/fixture/PowerControl',locations:0,existPaths:[],policyReads:0,hasScript:true});
- f.api=createSteamAppearance({loadBootPreferences:async()=>{await f.onBootPreferences?.();return structuredClone(f.bootDocument);},rememberBootPreferences:async states=>{f.preferenceWrites=(f.preferenceWrites||0)+1;f.preferences={...(f.preferences||{}),...states};},
+ f.api=createSteamAppearance({captureObservationPower,loadBootPreferences:async()=>{await f.onBootPreferences?.();return structuredClone(f.bootDocument);},rememberBootPreferences:async (states,power)=>{f.preferencePower=power;f.preferenceWrites=(f.preferenceWrites||0)+1;f.preferences={...(f.preferences||{}),...states};},
  location:async()=>{f.locations++;f.onLocation?.();if(f.holdLocation)await f.holdLocation;if(f.locationError)throw Error('location transport failure');return {directory:f.directory};},
  exists:async file=>{f.existPaths.push(file);f.onExists?.();return f.hasScript;},hidden:async()=>{throw Error('detached launches forbidden')},delay:async ms=>{clock+=ms},idlePolicy:async()=>{f.policyReads++;return f.policy;},
- beginUse:async()=>{f.begin++;f.group=true;return {ok:true,token:String(++f.token),pid:42,birth:'100',backendPath:'C:\\fixture\\CssLoader-Standalone-Headless.exe'}},ensureUse:async()=>{f.ensure++;if(f.failEnsure)throw Error('fixture Ensure failed');Object.assign(snap,{backendReady:!f.slowReady,backendProcessCount:2,backendIdle:false,configuredMatchesBackend:true});f.onEnsure?.();return {ok:true,completionEvent:f.completionEvent}},
+ beginUse:async()=>{f.begin++;f.group=true;f.onBegin?.();return {ok:true,token:String(++f.token),pid:42,birth:'100',backendPath:'C:\\fixture\\CssLoader-Standalone-Headless.exe'}},ensureUse:async()=>{f.ensure++;if(f.failEnsure)throw Error('fixture Ensure failed');Object.assign(snap,{backendReady:!f.slowReady,backendProcessCount:2,backendIdle:false,configuredMatchesBackend:true});f.onEnsure?.();return {ok:true,completionEvent:f.completionEvent}},
  observeEnsure:token=>{assert.equal(token,String(f.token));f.observations=(f.observations||0)+1;return {wake:f.observe?.()||new Promise(()=>{}),close:()=>{f.closed=(f.closed||0)+1}}},
  endUse:async token=>{f.end++;assert.equal(token,String(f.token));f.onEnd?.();if(f.holdRelease)await f.holdRelease;if(f.holdEnd)return {ok:true,minimumHoldPending:true};f.group=false;if(f.failEnd){Object.assign(snap,{backendReady:true,backendProcessCount:1,backendIdle:false});return {ok:false};}return {ok:true}},
- run:async(program,args,timeoutMs)=>{const action=args[args.indexOf('-Action')+1];f.lastArgs=[...args];f.calls.push(action);if(f.bindingFailure)return {exitCode:1,stdout:'',stderr:'NamedParameterNotFound'};if(action==='Status'&&f.failStatus)throw Error('status transport failed');if(action==='Status'&&f.statusFailure)return {exitCode:1,stdout:JSON.stringify({ok:false,message:'status rejected'}),stderr:''};if(action==='Status'){f.statusReads.push({at:clock,timeoutMs,payload:payloadOf(args)});const response=f.statusResponses?.shift();if(response)return {exitCode:response.ok?0:1,stdout:JSON.stringify(response),stderr:''};if(f.ensure){clock+=Math.min(f.statusMs,timeoutMs);if(f.statusMs>timeoutMs)throw Error('fixture timeout');}}if(f.wait)await f.wait;let result;
+ run:async(program,args,timeoutMs,_write,admission)=>{f.lastAdmission=admission;const action=args[args.indexOf('-Action')+1];f.lastArgs=[...args];f.calls.push(action);if(f.bindingFailure)return {exitCode:1,stdout:'',stderr:'NamedParameterNotFound'};if(action==='Status'&&f.failStatus)throw Error('status transport failed');if(action==='Status'&&f.statusFailure)return {exitCode:1,stdout:JSON.stringify({ok:false,message:'status rejected'}),stderr:''};if(action==='Status'){f.statusReads.push({at:clock,timeoutMs,payload:payloadOf(args)});const response=f.statusResponses?.shift();if(response)return {exitCode:response.ok?0:1,stdout:JSON.stringify(response),stderr:''};if(f.ensure){clock+=Math.min(f.statusMs,timeoutMs);if(f.statusMs>timeoutMs)throw Error('fixture timeout');}}if(f.wait)await f.wait;let result;
   if(action==='Status'&&f.ensure&&f.readyAt!==undefined)snap.backendReady=clock>=f.readyAt;
   if(action==='Status'&&f.ensure&&f.slowReady&&++f.readyReads>=f.slowReady)snap.backendReady=true;
   if(action==='Reconcile')result={ok:true,snapshot:structuredClone(snap)};
@@ -460,6 +460,46 @@ await check('cancellation or a changed Steam identity ends before any post-Ensur
   await assert.rejects(f.api.start(),changed?/Steam 会话已变化/:/启动请求已取消/);assert.deepEqual(f.calls,['Status']);assert.equal(f.closed,1);assert.equal(f.end,1);
  }
 });
+await check('startup and reload stay on the original Steam process and theme directory',async()=>{
+ const probes=[];
+ for(const path of ['legacy','completed','timeout','reload']){
+  for(const edge of ['policy-birth','receipt-pid','receipt-birth','receipt-offline','receipt-missing','target','same']){
+   const f=fixture(),reload=path==='reload';
+   Object.assign(f.snap,{steamPid:42,steamBirth:'100',backendReady:reload,backendReloadRequired:reload});
+   if(path==='completed'||path==='timeout'){
+    f.completionEvent=1;f.observe=()=>({then:resolve=>{if(path==='timeout')clock+=15000;resolve(path);}});
+   }
+   const change=()=>{
+    if(edge==='policy-birth')f.policy.birth='101';
+    if(edge==='receipt-pid')f.snap.steamPid=43;
+    if(edge==='receipt-birth')f.snap.steamBirth='101';
+    if(edge==='receipt-offline')f.snap.steamRunning=false;
+    if(edge==='receipt-missing'){delete f.snap.steamPid;delete f.snap.steamBirth;}
+    if(edge==='target')f.snap.targetId='d'.repeat(16);
+   };
+   if(reload)f.onExists=()=>{if(f.begin)change();};else f.onEnsure=change;
+   let accepted=false,error;
+   try{accepted=(await f.api.start()).backendReady;}catch(e){error=e.message;}
+   probes.push({path,edge,accepted,error,calls:f.calls,ensure:f.ensure,end:f.end,policyReads:f.policyReads});
+  }
+ }
+ console.log(JSON.stringify({appearanceStartupScope:probes}));
+ for(const row of probes){
+  const {path,edge,accepted,error,calls,ensure,end,policyReads}=row;
+  assert.equal(accepted,edge==='same',JSON.stringify(row));
+  if(edge!=='same')assert.match(error,/会话已变化|主题目录已改变/);
+  assert.deepEqual(calls,edge==='policy-birth'?['Status']:['Status',path==='reload'?'Reload':'Status']);
+  assert.equal(ensure,path==='reload'?0:1);assert.equal(end,1);assert.equal(policyReads,3);
+ }
+ for(const missing of ['steamPid','steamBirth']){
+  const f=fixture();Object.assign(f.snap,{steamPid:42,steamBirth:'100'});delete f.snap[missing];
+  await assert.rejects(f.api.start(),/Steam 会话已变化/);
+  assert.deepEqual(f.calls,['Status']);assert.equal(f.begin+f.ensure+f.end,0);
+ }
+ const moved=fixture();Object.assign(moved.snap,{steamPid:42,steamBirth:'99'});
+ await assert.rejects(moved.api.start(),/Steam 会话已变化/);
+ assert.deepEqual(moved.calls,['Status']);assert.equal(moved.begin+moved.ensure+moved.end,0);
+});
 await check('failed launch closes the completion subscription before releasing the lease',async()=>{
  const f=fixture();f.snap.backendReady=false;f.failEnsure=true;f.onEnd=()=>assert.equal(f.closed,1);
  await assert.rejects(f.api.start(),/fixture Ensure failed/);assert.deepEqual(f.calls,['Status']);assert.equal(f.ensure,1);assert.equal(f.end,1);
@@ -625,4 +665,74 @@ await check('malformed owner channel cannot be forwarded to PowerShell',async()=
  const f=fixture();f.policy.processQuery='Local\\YMCC.CssInventory.invalid" -Action Ensure';await assert.rejects(f.api.read(),/公共读取组件/);assert.equal(f.lastArgs,undefined);assert.equal(f.begin+f.ensure,0);
 });
 await check('missing public Steam protocol refuses old native before launching any PowerShell request',async()=>{const f=fixture();delete f.policy.sharedSteamReadProtocol;await assert.rejects(f.api.read(),/公共读取组件/);assert.deepEqual(f.calls,[]);assert.equal(f.begin+f.ensure,0)});
+await check('appearance observation and automatic repair keep the original Ready publication',async()=>{
+ const permit=revision=>({wire:{powerScope:[3,2,4],powerPublicationRevision:revision},current:()=>live?.wire.powerPublicationRevision===revision});
+ let live=null;
+ const f=fixture(()=>live);
+ Object.assign(f.snap,{packOwned:true,configuredMatchesBackend:false,steamPid:42,steamBirth:'100'});
+ await assert.rejects(f.api.read(),/Appearance observation retired/);
+ assert.deepEqual(f.calls,[]);
+ assert.equal(f.policyReads,0);
+ live=permit(7);
+ f.onExists=()=>{live=permit(8);f.onExists=undefined;};
+ await assert.rejects(f.api.read(),/Appearance observation retired/);
+ assert.deepEqual(f.calls,[]);
+ const snapshot=await f.api.read();
+ const expected={expectedPowerGeneration:3,expectedPowerSuspendSerial:2,expectedPowerNotificationSequence:4,expectedPowerPublicationRevision:8};
+ assert.deepEqual({...f.lastAdmission},expected);
+ live=permit(9);
+ assert.equal(await f.api.reconcileExisting(snapshot),undefined);
+ assert.deepEqual(f.calls,['Status']);
+ const fresh=await f.api.read();
+ assert.equal((await f.api.reconcileExisting(fresh)).ok,true);
+ assert.deepEqual(f.calls,['Status','Status','Reconcile']);
+ assert.deepEqual({...f.lastAdmission},{...expected,expectedPowerPublicationRevision:9});
+});
+await check('shipping appearance adapter sends the observation stamp to shell.run',async()=>{
+ const {snap,policy}=fixture();
+ Object.assign(snap,{packOwned:true,configuredMatchesBackend:false,steamPid:42,steamBirth:'100'});
+ const wire={powerScope:[3,2,4],powerPublicationRevision:15},runCalls=[];
+ const production={exports:{}};
+ const ports={
+  './bootModeGlobalPreferences':preferenceModule.exports,
+  './powerLifecycleState':{captureSharedPowerPublicationPermit:()=>({wire,current:()=>true})},
+  './ipc':{invoke:async command=>{assert.equal(command,'steamAppearance.idlePolicy');return policy;}},
+  './api':{settingsStore:{location:async()=>({directory:'C:/fixture/PowerControl'})},fs:{exists:async()=>true},shell:{run:async (...args)=>{
+   runCalls.push(args);
+   return {exitCode:0,stdout:JSON.stringify({ok:true,snapshot:snap}),stderr:''};
+  }}},
+  './settingsRepository':{},
+ };
+ const source=fs.readFileSync(process.env.YMCC_STEAM_APPEARANCE_SERVICE_SOURCE||path.resolve(import.meta.dirname,'../src/bridge/steamAppearance.ts'),'utf8');
+ vm.runInNewContext(transformSync(source,{loader:'ts',format:'cjs'}).code,{module:production,exports:production.exports,require:p=>ports[p],TextEncoder,btoa,Number,Error,JSON});
+ const api=production.exports.steamAppearance;
+ assert.equal((await api.reconcileExisting(await api.read())).ok,true);
+ assert.deepEqual(runCalls.map(([,args])=>args[args.indexOf('-Action')+1]),['Status','Reconcile']);
+ for(const [, , , tdpObservation, admission, bootContext] of runCalls){
+  assert.equal(tdpObservation,undefined);
+  assert.equal(bootContext,undefined);
+  assert.deepEqual({...admission},{expectedPowerGeneration:3,expectedPowerSuspendSerial:2,expectedPowerNotificationSequence:4,expectedPowerPublicationRevision:15});
+ }
+});
+await check('manual draft blocks without Ready and retires a stale lease before any appearance write',async()=>{
+ let publication=0;
+ const f=fixture(()=>{
+  if(!publication)return null;
+  const revision=publication;
+  return {wire:{powerScope:[7,5,6],powerPublicationRevision:revision},current:()=>publication===revision};
+ });
+ const submit=()=>f.api.submitDraft(f.snap.targetId,{Round:false},'selection',()=>{});
+ await assert.rejects(submit(),/电源状态已变化/);
+ assert.deepEqual(f.calls,[]);
+ publication=10;
+ f.onBegin=()=>{publication=11;};
+ await assert.rejects(submit(),/电源状态已变化/);
+ assert.deepEqual(f.calls,['Status']);
+ assert.deepEqual([f.begin,f.end,f.preferenceWrites??0],[1,1,0]);
+ assert.equal(f.lastAdmission.expectedPowerPublicationRevision,10);
+ f.onBegin=undefined;
+ assert.equal((await submit()).ok,true);
+ assert.equal(f.lastAdmission.expectedPowerPublicationRevision,11);
+ assert.equal(f.preferencePower.wire.powerPublicationRevision,11);
+});
 const result={ok:true,passed:cases.length,cases,comparisons,actualSteamOperations:0,actualCssOperations:0};if(process.argv[2])fs.writeFileSync(process.argv[2],JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));

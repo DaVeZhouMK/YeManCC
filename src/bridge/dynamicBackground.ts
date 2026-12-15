@@ -1,6 +1,6 @@
 import {wallpaperPowerBlocked,captureWallpaperPower,wallpaperPowerCurrent} from './wallpaperPowerPolicy';
 import { invoke } from './ipc';
-import { hasWallpaperBinding, sharedGameMedia, type GameMediaEntry } from './sharedGameMedia';
+import { gameMediaPairComplete, hasWallpaperBinding, sharedGameMedia, type GameMediaEntry } from './sharedGameMedia';
 import {gameMediaRevisions} from './gameMediaRevisionFence';
 import { getDynamicBackgroundConfig, resolveSteamWallpaperIdentity, type DynamicBackgroundResult } from './steamMediaSource';
 import { detectGame, validateGameTarget, type DetectedGame } from './gamedetect';
@@ -111,7 +111,10 @@ async function refreshDynamicBackgroundImpl(game:DetectedGame,sleep:SharedPowerL
   }
   // Shared and verified legacy bytes render now, independently of network work.
   // The authoritative exact read already checked both files in this case.
-  const completeCache=cached===entry&&entry?.staticReady===true&&entry.dynamicReady===true&&!entry.refreshRequested&&usableBackgroundEntry(entry);
+  // A playable video needs no second lookup for a poster the shared queue
+  // won't prepare. Image-only hits still get the existing legacy video check.
+  const completeCache=cached===entry&&entry?.dynamicReady===true&&!entry.refreshRequested&&usableBackgroundEntry(entry)&&
+    (entry.staticReady===true||(entry.asset?.kind==='video'&&gameMediaPairComplete(entry)));
   if(admitted()&&foundBinding&&entry&&!entry.currentGameWallpaperFallback&&!completeCache)
     void withBackgroundPower(sleep,acdc,undefined,async (current,signal)=>{
       if(legacyArgs&&cached?.ready&&!cached.dynamicReady&&cached.asset?.kind!=='video'&&target.verified)

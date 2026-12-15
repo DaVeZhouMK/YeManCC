@@ -9,8 +9,15 @@
     <PlatformTarget>x64</PlatformTarget>
     <!-- Host-only scheduling for the existing serial async pipe and SDK callbacks. -->
     <UseWindowsThreadPool>true</UseWindowsThreadPool>
+    <!-- Trade first-use JIT time for fewer background CPU spikes during input. -->
+    <TieredCompilation>false</TieredCompilation>
     <YmccSharedRuntimeRoot Condition="'$(YmccSharedRuntimeRoot)' == ''">$(MSBuildThisFileDirectory)..\deps\ymcc-shared-runtime</YmccSharedRuntimeRoot>
   </PropertyGroup>
+  <Target Name="CheckInputHostCompilationPolicy" BeforeTargets="CoreCompile;Publish"
+          Condition="'$(Configuration)' == 'Release'">
+    <Error Condition="'$(TieredCompilation)' != 'false' Or '$(GenerateRuntimeConfigurationFiles)' != 'true'"
+           Text="YeManInputHost Release requires a runtimeconfig with TieredCompilation=false." />
+  </Target>
   <ItemGroup>
     <Reference Include="HIDMaestro.Core">
       <!-- Upstream stock HIDMaestro 2.0.0. Single repository reference; all payloads retained. -->

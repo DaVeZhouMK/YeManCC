@@ -4,6 +4,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include "log_jsonl_boundary.h"
 
 namespace ymcc::logging {
@@ -21,6 +22,21 @@ public:
     };
     struct RotationObservations {
         std::uint64_t attempts=0,reopenedBelowLimit=0,reopenedAtOrAboveLimit=0;
+        std::uint64_t replaced=0,belowLimit=0,sizeErrors=0,replaceErrors=0;
+        std::uint64_t lastErrorTick=0;
+        DWORD lastErrorCode=0;
+        const char* lastErrorStage=nullptr;
+        void observe(LogRotationResult value,std::uint64_t tick) noexcept {
+            using State=LogRotationResult::State;
+            auto increment=[](auto& n){if(n<CounterLimit)++n;};
+            if(value.state==State::Replaced){increment(replaced);return;}
+            if(value.state==State::BelowLimit){increment(belowLimit);return;}
+            const bool query=value.state==State::SizeError;
+            increment(query?sizeErrors:replaceErrors);
+            lastErrorStage=query?"file-size":"replace";
+            lastErrorCode=value.code;
+            lastErrorTick=tick;
+        }
     };
     struct Evidence {
         std::uint64_t failureObservations=0;
@@ -30,19 +46,23 @@ public:
         std::uint64_t tailSeparators=0,lastTailSeparatorTick=0,lastTailSeparatorOffset=0;
         JsonLineTailWitness lastTailWitness;
         RotationObservations rotation;
+        std::uint64_t appendCalls=0,acceptedLines=0;
     };
     Evidence evidenceSnapshot() const noexcept {
         return {failureObservations_,firstFailure_,lastFailure_,pending_,stream_.is_open(),stream_.good(),
-            tailSeparators_,lastTailSeparatorTick_,lastTailSeparatorOffset_,lastTailWitness_,rotation_};
+            tailSeparators_,lastTailSeparatorTick_,lastTailSeparatorOffset_,lastTailWitness_,rotation_,
+            appendCalls_,acceptedLines_};
     }
     template<class Rotate>
     bool append(const std::wstring& path, std::string_view line, std::uint64_t now,
-                bool urgent, std::uint64_t maxBytes, Rotate rotate) {
-        try { return appendImpl(path,line,now,urgent,maxBytes,rotate); }
+                bool urgent, std::uint64_t maxBytes, Rotate rotate, std::size_t batchByteLimit=0) {
+        if (appendCalls_ < CounterLimit) ++appendCalls_;
+        try { return appendImpl(path,line,now,urgent,maxBytes,rotate,batchByteLimit); }
         catch (...) { rememberFailure("append-exception",now,true);throw; }
     }
 
     bool flush(std::uint64_t tick=0,bool tickKnown=false) noexcept {
+        pendingBytes_ = 0;
         try {
             if (stream_.is_open() && pending_) {
                 stream_.flush();
@@ -79,7 +99,7 @@ private:
     }
     template<class Rotate>
     bool appendImpl(const std::wstring& path,std::string_view line,std::uint64_t now,
-                    bool urgent,std::uint64_t maxBytes,Rotate& rotate) {
+                    bool urgent,std::uint64_t maxBytes,Rotate& rotate,std::size_t batchByteLimit) {
         if (path_ != path) {
             close();
             path_ = path;
@@ -93,7 +113,10 @@ private:
             lastRotationTick_ = now;
             rotationAttempted_ = true;
             if(rotation_.attempts < CounterLimit) ++rotation_.attempts;
-            rotate(path_, maxBytes);
+            if constexpr(std::is_same_v<decltype(rotate(path_,maxBytes)),LogRotationResult>)
+                rotation_.observe(rotate(path_,maxBytes),now);
+            else
+                rotate(path_,maxBytes);
             bool reopenedSizeKnown=false;
             if (!open(now,&reopenedSizeKnown)) return false;
             if(reopenedSizeKnown){
@@ -103,15 +126,25 @@ private:
             if (bytes_ < maxBytes) rotationAttempted_ = false; // success has no retry delay
             else rememberFailure("rotation-size-still-at-limit",now,true);
         }
+        // Opt-in: keep a CRT buffer spill from exposing part of the next JSON row
+        // until the next batch flush. This is not an atomic or durable write.
+        if (batchByteLimit && pending_ && (!pendingBytes_ || pendingBytes_ >= batchByteLimit ||
+                line.size() >= batchByteLimit - pendingBytes_)) {
+            if (!flush(now,true)) { close(); return false; }
+        }
         stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
         if (!stream_) { rememberFailure("stream-write",now,true);close(); return false; }
         stream_.put('\n');
         if (!stream_) { rememberFailure("stream-line-delimiter",now,true);close(); return false; }
+        // Stream acceptance precedes any batch flush, which can still fail.
+        if (acceptedLines_ < CounterLimit) ++acceptedLines_;
         bytes_ += line.size() + 1;
         ++pending_;
+        if (batchByteLimit || pendingBytes_) pendingBytes_ += line.size() + 1;
         // Flush at the next write after 1s (not a periodic wakeup), on a full
         // 16-row batch, or immediately for an explicit failure/error event.
-        if (urgent || pending_ >= 16 || now - lastFlushTick_ >= 1000) {
+        if (urgent || pending_ >= 16 || now - lastFlushTick_ >= 1000 ||
+                (batchByteLimit && pendingBytes_ >= batchByteLimit)) {
             const bool flushed = flush(now,true);
             lastFlushTick_ = now;
             if (!flushed) { close(); return false; }
@@ -147,6 +180,7 @@ private:
         return true;
     }
     std::uint64_t failureObservations_=0;
+    std::uint64_t appendCalls_=0,acceptedLines_=0;
     std::uint64_t tailSeparators_=0,lastTailSeparatorTick_=0,lastTailSeparatorOffset_=0;
     JsonLineTailWitness lastTailWitness_;
     FailureRecord firstFailure_,lastFailure_;
@@ -154,9 +188,35 @@ private:
     std::ofstream stream_;
     std::wstring path_;
     std::uint64_t bytes_ = 0;
+    std::size_t pendingBytes_ = 0;
     std::uint64_t lastFlushTick_ = 0;
     std::uint64_t lastRotationTick_ = 0;
     unsigned pending_ = 0;
     bool rotationAttempted_ = false;
+};
+
+struct SampleOpenActivity {
+    bool observed = false, flushed = false;
+    std::uint64_t calls = 0, accepted = 0, tick = 0;
+    template<class Sync, class Capture>
+    bool observe(const Sync& sync, const Capture& capture, const BufferedDomainLog& stream) {
+        observed = false;
+        flushed = sync([&] {
+            capture();
+            const auto snapshot = stream.evidenceSnapshot();
+            calls = snapshot.appendCalls;
+            accepted = snapshot.acceptedLines;
+            tick = GetTickCount64();
+            observed = true;
+        });
+        return flushed;
+    }
+    template<class Json>
+    Json asJson(std::size_t index, bool gyro=false) const {
+        return {{"schema",1},{"listIndex",index},{"tickMs",std::to_string(tick)},
+                {"calls",calls},{"streamAcceptedLines",accepted},{"flushReturned",flushed},
+                {"scope",gyro ? "gyro-motion-samples.log;writer-cumulative-after-source-open;not-durability"
+                              : "virtual-gamepad-samples.log;writer-cumulative-after-source-open;not-durability"}};
+    }
 };
 }

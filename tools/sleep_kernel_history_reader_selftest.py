@@ -17,10 +17,11 @@ def xml(event_id, record, fields=(), *, time="2026-11-19T02:07:24.5820001Z", com
 
 
 class KernelHistoryReaderTests(unittest.TestCase):
-    def run_zip(self, rows=None, capture_status='events-collected', exhausted=True):
+    def run_zip(self, rows=None, capture_status='events-collected', exhausted=True, **history_fields):
         payload = {} if rows is None else {'windowsKernelPowerHistory': {
             'schemaVersion': 1, 'provider': PROVIDER, 'channel': 'System', 'lookbackMs': 10800000,
             'queryExhausted': exhausted, 'status': capture_status, 'events': [{'xml': text} for text in rows],
+            **history_fields,
         }}
         with BytesIO() as stream:
             with ZipFile(stream, 'w') as archive:
@@ -90,6 +91,25 @@ class KernelHistoryReaderTests(unittest.TestCase):
         self.assertFalse(interrupted['queryExhausted'])
         self.assertEqual(self.run_zip([], 'query-failed', False)['status'], 'no-raw-events')
 
+    def test_capture_event_limit_must_match_declared_bounded_capacity(self):
+        rows = [xml(506, record) for record in range(129, 0, -1)]
+        for maximum in (64, 128):
+            with self.subTest(maximum=maximum):
+                limit = self.run_zip(rows[:maximum], 'event-limit-reached', False, maxEvents=maximum)
+                self.assertEqual(len(limit['events']), maximum)
+                self.assertFalse(limit['queryExhausted'])
+                self.assertEqual(self.run_zip(rows[:maximum-1], 'event-limit-reached', False,
+                                              maxEvents=maximum)['status'], 'invalid-history')
+                self.assertEqual(self.run_zip(rows[:maximum+1], maxEvents=maximum)['status'], 'invalid-history')
+        self.assertEqual(len(self.run_zip(rows[:64], 'event-limit-reached', False)['events']), 64)
+        self.assertEqual(self.run_zip(rows[:65])['status'], 'invalid-history')
+        self.assertEqual(len(self.run_zip(rows[:65], maxEvents=128)['events']), 65)
+        for invalid in (True, 64.0, '128', 129, None):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.run_zip(rows[:1], maxEvents=invalid)['status'], 'invalid-history')
+        large = xml(506, 1, [('Padding', 'x' * 24000)])
+        self.assertEqual(self.run_zip([large] * 12, maxEvents=128)['status'], 'xml-total-too-large')
+
     def test_display_only_accounting_requires_two_explicit_unique_zero_drips(self):
         base = [('SleepEntered', 'false'), ('SleepDurationInUs', '0'),
                 ('IsCsSessionInProgressOnExit', 'false'), ('DurationInUs', '12000000'),
@@ -101,6 +121,10 @@ class KernelHistoryReaderTests(unittest.TestCase):
             (base + zero + zero[:1], 'missing-or-invalid-drips'),
             (base + zero[:1] + [('HwDripsResidencyInUs', 'unknown')], 'missing-or-invalid-drips'),
             (base + [('DripsResidencyInUs', '1')], 'nonzero-drips'),
+            (base + zero + [('FirstDripsEntryInUs', '1')], 'nonzero-drips'),
+            (base + zero + [('ScreenOffHwDripsResidencyInUs', '1')], 'nonzero-drips'),
+            (base + zero + [('DripsTransitions', 'invalid')], 'missing-or-invalid-drips'),
+            (base + zero + [('DripsTransitions', '0')] * 2, 'missing-or-invalid-drips'),
             (base + [('SleepSwDripsResidencyInUs', '0'), ('SleepHwDripsResidencyInUs', '0')],
              'missing-or-invalid-drips'),
             ([(key, '1' if key == 'ScreenOffDurationInUs' else value) for key, value in base] + zero, None),
@@ -181,6 +205,16 @@ class KernelHistoryReaderTests(unittest.TestCase):
         self.assertEqual((pair['reportedMode'], pair['windowsSleepStage']), ('S0', 'entered'))
         self.assertEqual(pair['windowsEventInterval100ns'], '1010000001')
         self.assertEqual(pair['reportedSleepDurationUs'], '99900000')
+        self.assertIsNone(pair['reportedScreenOffDurationUs'])
+        for screens, expected in ((['110000'], '110000'), (['0'], '0'),
+                                  (['100000001'], None), (['bad'], None),
+                                  (['100000', '100000'], None)):
+            with self.subTest(screens=screens):
+                updated = xml(507, 12, exit_fields + [('ScreenOffDurationInUs', v) for v in screens],
+                              time='2026-11-19T02:09:41.0000002Z')
+                matched, = self.run_zip([entry, updated])['modernStandbyPairs']
+                self.assertEqual(matched['reportedScreenOffDurationUs'], expected)
+                self.assertEqual(matched['reportedFirstDripsEntryUs'], '65500000')
         self.assertEqual(pair['reportedFirstDripsEntryUs'], '65500000')
         self.assertEqual(pair['scenarioInstanceIdV2'], '9007199254740993')
         self.assertEqual(pair['entry']['xmlSha256'], hashlib.sha256(entry.encode()).hexdigest())
@@ -192,6 +226,64 @@ class KernelHistoryReaderTests(unittest.TestCase):
         pair, = self.run_zip([entry, not_entered])['modernStandbyPairs']
         self.assertEqual(pair['windowsSleepStage'], 'not-entered')
         self.assertIsNone(pair['reportedFirstDripsEntryUs'])
+
+    def test_reported_first_drips_wall_projection_must_precede_exit(self):
+        identity = [('BootId', '1'), ('ScenarioInstanceIdV2', '2'), ('Reason', '1')]
+        start = xml(506, 10, identity, time='2026-11-19T02:08:00Z')
+        fields = identity + [('IsCsSessionInProgressOnExit', 'false'), ('SleepEntered', 'true'),
+                             ('DurationInUs', '90000000'), ('SleepDurationInUs', '20000000'),
+                             ('FirstDripsEntryInUs', '60000000')]
+        for end_time, fits in [('02:08:59.9999999', False), ('02:09:00', False), ('02:09:00.0000001', True)]:
+            with self.subTest(end_time=end_time):
+                end = xml(507, 11, fields, time=f'2026-11-19T{end_time}Z')
+                pair, = self.run_zip([start, end])['modernStandbyPairs']
+                self.assertEqual(pair['reportedFirstDripsEntryUs'], '60000000')
+                self.assertIs(pair['firstDripsOffsetFitsEventWindow'], fits)
+
+    def test_long_closed_screen_off_excludes_contradictory_drips(self):
+        base = [('SleepEntered', 'false'), ('SleepDurationInUs', '0'),
+                ('IsCsSessionInProgressOnExit', 'false'), ('DurationInUs', '300000000'),
+                ('ScreenOffDurationInUs', '299999000')]
+        controls = (
+            ([], 1),
+            ([('DripsResidencyInUs', '0')], 1),
+            ([('SleepHwDripsResidencyInUs', '1')], 0),
+            ([('HwDripsResidencyInUs', 'bad')], 0),
+            ([('DripsTransitions', '0')] * 2, 0),
+        )
+        for counters, expected_count in controls:
+            with self.subTest(counters=counters):
+                result = self.run_zip([xml(507, 1, base + counters)])
+                self.assertEqual(result['windowsExitStages'], {'not-entered': 1})
+                self.assertEqual(len(result['longScreenOffWithoutSleepExits']), expected_count)
+
+    def test_long_ac_segment_is_not_a_closed_s0_pair(self):
+        identity = [('BootId', '1'), ('ScenarioInstanceIdV2', '7')]
+        entry = xml(506, 10, identity + [('Reason', '12')], time='2026-11-19T02:00:00Z')
+        detail = dict(identity + [('Reason', '28'), ('IsCsSessionInProgressOnExit', 'true'),
+                                  ('PowerStateAc', 'true'), ('SleepEntered', 'false'),
+                                  ('SleepDurationInUs', '0'), ('DurationInUs', '300000000'),
+                                  ('ScreenOffDurationInUs', '299999000')])
+        def ending(fields):
+            return xml(507, 12, fields, time='2026-11-19T02:05:00Z')
+
+        result = self.run_zip([ending(detail.items()), entry])
+        self.assertEqual(result['modernStandbyPairs'], [])
+        self.assertEqual(result['longScreenOffWithoutSleepExits'], [])
+        segment, = result['continuingAcScreenOffSegments']
+        self.assertEqual((segment['entry']['recordId'], segment['exit']['recordId']), ('10', '12'))
+        self.assertEqual(segment['screenOffDurationUs'], 299999000)
+        self.assertIs(segment['sessionContinues'], True)
+        self.assertFalse(result['automaticRepairAuthorized'])
+        for change in ({'BootId': '2'}, {'ScenarioInstanceIdV2': '8'}, {'Reason': '1'},
+                       {'PowerStateAc': 'false'}, {'SleepEntered': ''}, {'SleepDurationInUs': '1'},
+                       {'IsCsSessionInProgressOnExit': 'false'}, {'DurationInUs': '306000000'}):
+            with self.subTest(change=change):
+                self.assertEqual(self.run_zip([entry, ending((detail | change).items())])[
+                    'continuingAcScreenOffSegments'], [])
+        for rows in ([entry, ending(list(detail.items()) + [('PowerStateAc', 'true')])],
+                     [entry, xml(506, 11, time='2026-11-19T02:03:00Z'), ending(detail.items())]):
+            self.assertEqual(self.run_zip(rows)['continuingAcScreenOffSegments'], [])
 
     def test_s0_pair_does_not_cross_handoff_continuation_or_identity_conflict(self):
         identity = [('BootId', '1'), ('ScenarioInstanceIdV2', '7')]

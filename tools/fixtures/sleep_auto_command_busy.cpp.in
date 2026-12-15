@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <climits>
 #include <functional>
+#include <utility>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -31,7 +32,8 @@ static ULONGLONG sgNowFileTime(){return utcNow;}static ULONGLONG currentPowerGen
 static bool sleepSteamRecoveryAllows(ULONGLONG g,ULONGLONG e){return allowed&&g_sleepRecoveryAutoEnabled&&!g_exitRequested&&g==generation&&e==g_sleepRecoveryAutoConfigEpoch;}
 static bool sleepRecoveryAutoAllows(ULONGLONG g,ULONGLONG e){return sleepSteamRecoveryAllows(g,e);}
 static bool sgSleepRetryActive(){return retrying;}static bool sharedSleepWakeClassified(ULONGLONG g){return classified&&g==generation;}
-static bool sgModernStandbyRepairSupported(){return true;}
+#include <optional>
+static std::optional<bool> sgModernStandbyRepairCapability(){return true;}
 static std::wstring SG_DIR=L"controlled-parent-memory";static json saved;
 static std::string W2U(const std::wstring& s){return std::string(s.begin(),s.end());}
 static bool sgEnsureMarkerDir(const std::wstring&){return true;}static bool sgWriteFileAtomic(const std::wstring&,const std::string& s){saved=json::parse(s);return true;}
@@ -44,7 +46,10 @@ static bool sgWriteFileAtomicFlags(const std::wstring& path,const std::string& t
 static bool fixtureArmFactThrows=false,fixtureArmStatusThrows=false;
 static unsigned fixtureArmDiagnosticFaults=0,fixtureWorkSignals=0,fixtureWakeRelays=0;
 static void sgNotifyWork(){++fixtureWorkSignals;}
-static void sgRecordFact(const char* event,const json&){
+static std::function<void()> fixtureOnBusyReceipt, fixtureAfterBusyTransport;
+static void sgRecordFact(const char* event,const json& data){
+ if(fixtureOnBusyReceipt&&data.value("reason",std::string{})=="steam-command-busy"&&
+    (std::string_view(event)=="sleep-steam-reconcile-result"||std::string_view(event)=="sleep-steam-input-resume-result"))fixtureOnBusyReceipt();
  if(fixtureArmFactThrows&&std::string_view(event)=="sleep-recovery-automatic-armed"){
   fixtureArmFactThrows=false;++fixtureArmDiagnosticFaults;throw std::bad_alloc();
  }
@@ -74,7 +79,8 @@ static unsigned fixtureAcceptedAdmissions=0;
 static unsigned fixtureSourceLeases=0,fixtureFinalAdmissions=0,fixtureSends=0,fixtureRunCalls=0,fixtureBusyRemaining=0,fixtureBusyReturns=0;
 static bool fixtureRepaired=false;static int fixtureMode=0;static json fixtureReply;
 static std::function<void()> fixtureAtIngress,fixtureBeforeAdmission,fixtureAfterAdmission;
-static std::function<void()> fixtureAfterProcessCheck,fixtureBeforeReply;
+static std::function<void()> fixtureDuringInspection;
+static std::function<void()> fixtureAfterProcessCheck,fixtureBeforeReply,fixtureDuringActionAdmission;
 static unsigned fixtureProcessChecks=0;
 static bool fixtureReplyCurrent=true;
 static std::unique_ptr<ymcc::steamcommand::Coordinator> fixtureCoordinator;
@@ -89,7 +95,13 @@ struct FixtureObserver{
  std::shared_ptr<FixtureIdentity> identity;
  std::shared_ptr<const FixtureIdentity> identitySnapshot()const{return identity;}
  void requestIdentityRefresh(){}
- struct Lease{FixtureObserver* owner;std::shared_ptr<const FixtureIdentity> identity;Lease(FixtureObserver* o):owner(o),identity(o->identity){++fixtureSourceLeases;}~Lease(){--fixtureSourceLeases;}};
+ struct Lease{FixtureObserver* owner;std::shared_ptr<const FixtureIdentity> identity;Lease(FixtureObserver* o):owner(o),identity(o->identity){++fixtureSourceLeases;}~Lease(){
+  --fixtureSourceLeases;
+  if(fixtureBusyReturns&&!fixtureRunCalls&&fixtureAfterBusyTransport){
+   auto callback=std::move(fixtureAfterBusyTransport);
+   callback();
+  }
+ }};
  struct View{std::shared_ptr<Lease> value;bool current()const{return fixtureSourceCurrent&&value&&value->owner->identity==value->identity;}};
  struct Read{std::shared_ptr<Lease> value;explicit operator bool()const{return bool(value);}View view()const{return{value};}};
  Read sourceRead(){if(fixtureAtIngress)fixtureAtIngress();if(fixtureBusyRemaining){--fixtureBusyRemaining;++fixtureBusyReturns;}else fixtureHeldCommand.reset();return{std::make_shared<Lease>(this)};}
@@ -148,17 +160,31 @@ struct Foreground{std::string role="original-game";DWORD pid=10708;ULONGLONG cre
 static Captured captured;static bool identity=true;
 static Captured capturedFor(ULONGLONG){return captured;}static Captured wakeBoundaryFor(ULONGLONG){return captured;}static bool originalTargetCurrent(const Captured&){return identity&&allowed&&fixtureGameCurrent&&fixtureSessionCurrent;}
 static json capturedPauseState(ULONGLONG){return {{"available",true},{"paused",false},{"waitForSleepRelease",false}};}
-static void cancelPreparedSuspend(){}static void closeSuspendEpisode(){}static void prepareSuspend(ULONGLONG){}static void captureSuspend(ULONGLONG,const std::shared_ptr<void>&,ULONGLONG){}
+static void cancelPreparedSuspend(){}static void closeSuspendEpisode(){}static void prepareSuspend(ULONGLONG,ULONGLONG,PowerLifecycle){}struct CaptureRequest;
+static void captureSuspend(ULONGLONG,const std::shared_ptr<CaptureRequest>&,ULONGLONG,bool=false){}
 static bool sameGame(const Game&){return fixtureGameCurrent;}static bool sameSession(const Session&){return fixtureSessionCurrent;}
-static bool gameNotPaused(const Game&){return true;}static bool nativePrimaryAllowsOriginal(const Session&,const Game&,std::uint32_t,bool){return fixtureGameCurrent&&fixtureSessionCurrent;}
+static bool gameNotPaused(const Game&){return true;}
+static void publishDuringActionAdmission(){
+ if(fixtureFinalAdmissions&&fixtureDuringActionAdmission){
+  auto publish=std::exchange(fixtureDuringActionAdmission,{});
+  publish();
+ }
+}
+static bool nativePrimaryAllowsOriginal(const Session&,const Game&,std::uint32_t,bool){
+ if(!fixtureMode)publishDuringActionAdmission();
+ return fixtureGameCurrent&&fixtureSessionCurrent;
+}
 static Foreground foreground(const Game&,const Session&){return {};}
-static bool sameForeground(const Foreground&,const Game&,const Session&){return true;}
+static bool sameForeground(const Foreground&,const Game&,const Session&){
+ publishDuringActionAdmission();return true;
+}
 static bool allowedForeground(const Foreground&){return true;}
 static json returnOriginalPidWindow(const Captured&,ULONGLONG,const json&,const Foreground&,const std::function<bool()>&,const std::function<bool()>&){throw std::runtime_error("unexpected-pid-focus-fallback");}
 static Session session(){return {};}
 @@SAME_CLIENT_EVIDENCE@@
 @@LIVE_REQUEST@@
 static json inspect(ULONGLONG g,const char* =nullptr){
+ if (auto duringInspection = std::exchange(fixtureDuringInspection, {})) duringInspection();
  const bool listNeed=!fixtureRepaired&&fixtureMode==0,inputNeed=!fixtureRepaired&&fixtureMode==1;
  return {{"generation",g},{"game",{{"pid",captured.game.pid},{"created",std::to_string(captured.game.created)},{"identityMatches",identity}}},
  {"suspendCapture",{{"available",true}}},{"steamSessionState",{{"ready",true},{"status","current"}}},{"gamePause",capturedPauseState(g)},
@@ -173,15 +199,24 @@ static json inspect(ULONGLONG g,const char* =nullptr){
 @@RECONCILE@@
 @@INPUT_RESUME@@
 }
+#include "sleep_power_dispatch.h"
+#include "sleep_kernel_cycle.h"
+static ymcc::sleeppower::Dispatch g_sleepPowerDispatch;
+static ymcc::sleeppower::KernelCycleObservations fixtureKernelJournal;
+static ULONGLONG sgLatestKernelCancellationReadyVetoEntryFileTime() noexcept {
+ return fixtureKernelJournal.latestCancellationReadyVetoEntryAt();
+}
 #include "sleep_recovery_auto.h"
 static json rows=json::array();static unsigned failed=0,checks=0;
 static void require(bool value,const char* name,json& list){++checks;list.push_back({{"name",name},{"passed",value}});if(!value)++failed;}
 static void drain(){while(!jobs.empty()){auto fn=std::move(jobs.front());jobs.erase(jobs.begin());fn();}}
 static void setup(int mode,unsigned busy=1,bool activate=true){std::cout<<"CASE_SETUP "<<mode<<" "<<busy<<std::endl;
+ fixtureKernelJournal.reset();
  fixtureHeldCommand.reset();fixtureProvider.reset();fixtureCoordinator.reset();
  allowed=classified=SleepSteamRecovery::identity=fixtureSessionCurrent=fixtureGameCurrent=fixtureSourceCurrent=true;retrying=false;generation=7;g_sleepRecoveryAutoEnabled=true;g_sleepRecoveryAutoConfigEpoch=1;g_exitRequested=false;g_powerLifecycle=PowerLifecycle::Ready;tickNow=1000;utcNow=134392908258301446ULL;SleepSteamRecovery::captured={};SleepRecoveryAuto::state={};ymcc::sleeppower::nativeWakeFacts.resetLocked();jobs.clear();saved=nullptr;
  fixtureMode=mode;fixtureBusyRemaining=busy;fixtureAcceptedAdmissions=fixtureBusyReturns=fixtureFinalAdmissions=fixtureSends=fixtureRunCalls=0;fixtureRepaired=false;fixtureReply=nullptr;fixtureAtIngress=fixtureBeforeAdmission=fixtureAfterAdmission={};
- fixtureAfterProcessCheck=fixtureBeforeReply={};fixtureProcessChecks=0;fixtureReplyCurrent=true;
+ fixtureDuringInspection={};fixtureOnBusyReceipt={};fixtureAfterBusyTransport={};
+ fixtureAfterProcessCheck=fixtureBeforeReply=fixtureDuringActionAdmission={};fixtureProcessChecks=0;fixtureReplyCurrent=true;
  fixtureArmFactThrows=fixtureArmStatusThrows=false;fixtureArmDiagnosticFaults=fixtureWorkSignals=fixtureWakeRelays=0;
  fixturePoolRefuses=false;fixturePoolOffers=0;
  g_steamSettingsObserver.identity=std::make_shared<FixtureIdentity>();auto& session=g_steamSettingsObserver.identity->session;session.pid=4000;session.created=134361500000000000ULL;session.account=42;session.root=L"controlled-steam";
@@ -197,31 +232,182 @@ static void record(const std::string& name,json v){stop();require(fixtureSourceL
 #if @@HAS_ACCOUNTING@@
 static void publicRevocationCases(){
  for(int mode=0;mode<2;++mode){
-  const auto run=[mode](const char* name,int point){
+  const auto run=[mode](const char* name,int point,bool journalOnly=false){
    setup(mode,0);
-   const auto entry=[] {++utcNow;ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,utcNow,utcNow);};
+   const auto entry=[journalOnly] {
+    ++utcNow;
+    if(journalOnly)fixtureKernelJournal.record(506,{utcNow,7,1});
+    else ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,utcNow,utcNow);
+   };
    if(point==0)fixtureAtIngress=entry;
    if(point==1)fixtureAfterProcessCheck=entry;
    if(point==2)fixtureBeforeReply=entry;
    if(point==3)fixtureAfterProcessCheck=[old=utcNow-1]{ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,old,old);};
+   if(point==5)fixtureDuringActionAdmission=entry;
+   if(point==6)fixtureDuringActionAdmission=[old=utcNow-1]{ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,old,old);};
+   const bool shouldRecord=point==3||point==4||point==6;
    drain();json v=json::array();
+   if(journalOnly)require(fixtureKernelJournal.latestCancellationReadyVetoEntryAt()!=0&&
+       !ymcc::sleeppower::nativeWakeFacts.snapshot().kernelSleepEntry.eventFileTime,"journal-before-publication",v);
+   require(!fixtureDuringActionAdmission,"action-admission-injection-consumed",v);
    require(g_powerLifecycle.load()==PowerLifecycle::Ready&&generation==7,"same-generation-ready",v);
    require(fixtureRunCalls==(point==0?0u:1u),"ingress-cancel-before-transport",v);
-   require(fixtureFinalAdmissions==(point==0?0u:1u)&&fixtureAcceptedAdmissions==(point==0?0u:1u),"final-admission-at-most-once",v);
-   require(fixtureSends==(point>=2?1u:0u),"only-current-command-sent",v);
+   require(fixtureFinalAdmissions==(point==0?0u:1u)&&fixtureAcceptedAdmissions==((point==0||point==5)?0u:1u),"final-admission-at-most-once",v);
+   require(fixtureSends==((point==2||shouldRecord)?1u:0u),"only-current-command-sent",v);
    require(fixtureReplyCurrent==(point!=2),"revoked-reply-is-not-acknowledged",v);
    require(!SleepRecoveryAuto::state.commandInFlight&&SleepRecoveryAuto::state.inputDispatches==(mode?1u:0u)&&SleepRecoveryAuto::state.listAttempted==!mode,"original-attempt-accounting",v);
-   if(point>=3)drive();
-   require((SleepRecoveryAuto::state.phase=="recorded")== (point>=3),"only-current-result-recorded",v);
+   if(shouldRecord)drive();
+   require((SleepRecoveryAuto::state.phase=="recorded")==shouldRecord,"only-current-result-recorded",v);
    record(std::string(mode?"input-":"list-")+name,v);
   };
   run("entry-during-ingress",0);run("entry-during-last-process-check",1);
   run("entry-before-reply",2);run("older-entry",3);run("healthy",4);
+  run("entry-during-action-admission",5);run("older-entry-during-action-admission",6);
+  run("journal-during-action-admission",5,true);
+  run("journal-during-last-process-check",1,true);
+  run("journal-before-reply",2,true);
  }
 }
 static void lateCase(){setup(1,0);fixtureAfterAdmission=[]{const auto delta=SleepRecoveryAuto::state.stageSince+45001-tickNow;tickNow+=delta;utcNow+=delta*10000;SleepRecoveryAuto::tick();};drain();json v=json::array();require(!g_sleepRecoveryAutoPending&&SleepRecoveryAuto::state.phase=="blocked","late-worker-keeps-original-terminal",v);require(fixtureFinalAdmissions==1&&fixtureSends==1&&SleepRecoveryAuto::state.inputDispatches==1,"late-worker-one-charged-call",v);require(saved.value("attempts",json::object()).value("inputDispatches",0u)==1,"late-snapshot-already-charged-before-send",v);require(!SleepRecoveryAuto::state.commandInFlight&&saved.value("commandInFlight",false),"late-return-settles-live-slot-without-rewriting-snapshot",v);record("actual-late-worker-return",v);}
 static int lifecycle(){
  publicRevocationCases();
+ for(int mode=0;mode<2;++mode)for(const bool beforePostflight:{false,true}){
+  setup(mode);json verified=json::array();
+  const auto armed=SleepRecoveryAuto::state.armed,stage=SleepRecoveryAuto::state.stageSince;
+  bool crossed=false;
+  auto& hook=beforePostflight?fixtureAfterBusyTransport:fixtureOnBusyReceipt;
+  hook=[&]{
+   ymcc::sleeppower::Dispatch::Receipt pending;
+   g_sleepPowerDispatch.callback(PBT_APMSUSPEND,tickNow,[&](auto receipt){pending=receipt;return false;},utcNow);
+   const auto receipt=g_sleepPowerDispatch.forwarded(pending.sequence,pending.type,tickNow);
+   g_sleepPowerDispatch.complete(receipt,tickNow,ymcc::sleeppower::Dispatch::SuspendDisposition::Ignored);
+   crossed=pending.sequence&&!g_sleepPowerDispatch.pendingSuspend();
+  };
+  drain();hook={};
+  require(crossed&&fixtureBusyReturns==1&&fixtureFinalAdmissions==0&&fixtureSends==0,"native-busy-crosses-ignored-ingress",verified);
+  require(SleepRecoveryAuto::state.commandWait.is_null()&&SleepRecoveryAuto::state.last.is_null(),"stale-busy-cannot-publish-receipt-or-inspection",verified);
+  require(SleepRecoveryAuto::zeroWakeActionsLocked()&&SleepRecoveryAuto::state.armed==armed&&SleepRecoveryAuto::state.stageSince==stage,"original-budget-and-stage-kept",verified);
+  drive();
+  require(SleepRecoveryAuto::state.phase=="recorded"&&fixtureSends==1&&fixtureFinalAdmissions==1,"fresh-inspection-admits-one-action",verified);
+  const std::string route=mode?"actual-input-busy":"actual-list-busy";
+  record(route+(beforePostflight?"-suspend-before-postflight":"-crosses-ignored-suspend"),verified);
+ }
+ for (int mode = 0; mode < 2; ++mode) {
+  setup(mode);
+  json verified = json::array();
+  const auto armed = SleepRecoveryAuto::state.armed;
+  const auto stage = SleepRecoveryAuto::state.stageSince;
+  ymcc::sleeppower::Dispatch::Receipt pending;
+  fixtureAfterBusyTransport = [&] {
+   g_sleepPowerDispatch.callback(PBT_APMSUSPEND, tickNow,
+    [&](auto receipt) { pending = receipt; return false; }, utcNow);
+  };
+  drain();
+  require(pending.sequence && g_sleepPowerDispatch.pendingSuspend() && fixtureBusyReturns == 1 &&
+    SleepRecoveryAuto::state.phase == "command-wait" && SleepRecoveryAuto::state.commandWait.is_null() &&
+    SleepRecoveryAuto::state.last.is_null() && SleepRecoveryAuto::zeroWakeActionsLocked(),
+    "pending-suspend-discards-unsent-busy-and-old-inspection", verified);
+  const auto offers = fixturePoolOffers;
+  const auto advanceTo = [&](ULONGLONG target) {
+   utcNow += (target - tickNow) * 10000ULL;
+   tickNow = target;
+  };
+  advanceTo(stage + 45000);
+  SleepRecoveryAuto::tick();
+  require(g_sleepRecoveryAutoPending && jobs.empty() && fixturePoolOffers == offers &&
+    SleepRecoveryAuto::state.armed == armed && SleepRecoveryAuto::state.stageSince == stage,
+    "pending-suspend-holds-busy-retry-through-last-valid-tick", verified);
+  advanceTo(stage + 45001);
+  const auto receipt = g_sleepPowerDispatch.forwarded(pending.sequence, pending.type, tickNow);
+  g_sleepPowerDispatch.complete(receipt, tickNow, ymcc::sleeppower::Dispatch::SuspendDisposition::Ignored);
+  SleepRecoveryAuto::tick();
+  require(!g_sleepPowerDispatch.pendingSuspend() && !g_sleepRecoveryAutoPending &&
+    SleepRecoveryAuto::state.phase == "blocked" && SleepRecoveryAuto::state.reason == "automatic-worker-timeout" &&
+    SleepRecoveryAuto::state.armed == armed && SleepRecoveryAuto::state.stageSince == stage &&
+    jobs.empty() && fixturePoolOffers == offers && fixtureFinalAdmissions == 0 && fixtureSends == 0 &&
+    SleepRecoveryAuto::zeroWakeActionsLocked(), "ignored-suspend-cannot-reopen-expired-busy-retry", verified);
+  record(mode ? "actual-input-busy-suspend-through-deadline" : "actual-list-busy-suspend-through-deadline", verified);
+ }
+ for (const bool enabled : {true, false}) {
+  setup(1,0);
+  json verified=json::array();
+  const auto originalEpoch=g_sleepRecoveryAutoConfigEpoch.load();
+  bool enteredInspection=false;
+  unsigned saves=0;
+  fixtureDuringInspection=[&] {
+   enteredInspection=SleepRecoveryAuto::state.phase=="inspecting"&&
+      SleepRecoveryAuto::state.queuedInitialInspection==0;
+   const auto receipt=SleepRecoveryAuto::set({{"enabled",enabled}},[&](bool requested) {
+    if(requested!=enabled)return false;
+    ++saves;
+    return true;
+   });
+   require(receipt.value("ok",false),"preference save completes inside inspection",verified);
+  };
+  drain();
+  require(enteredInspection&&saves==1,"save runs after the callback claims its inspection",verified);
+  require(g_sleepRecoveryAutoEnabled==enabled&&g_sleepRecoveryAutoConfigEpoch==originalEpoch+(enabled?0:1),
+    "only a preference change advances ownership",verified);
+  const unsigned expectedSends=enabled?1u:0u;
+  require(fixtureSends==expectedSends&&fixtureFinalAdmissions==expectedSends,
+    "only an inspection with current ownership can dispatch",verified);
+  if(!enabled)require(!g_sleepRecoveryAutoPending&&SleepRecoveryAuto::state.phase=="off",
+    "retired inspection leaves the disabled state intact",verified);
+  record(enabled?"actual-inspection-same-state-save":"actual-inspection-disabled-in-flight",verified);
+ }
+ {
+  setup(1,0);
+  json verified=json::array();
+  require(jobs.size()==1&&SleepRecoveryAuto::state.queuedInitialInspection!=0,
+    "initial inspection is queued before disabling recovery",verified);
+  const auto disabled=SleepRecoveryAuto::set({{"enabled",false}});
+  require(disabled.value("ok",false)&&!g_sleepRecoveryAutoEnabled,
+    "disabling recovery commits before the queued job runs",verified);
+  drain();
+  require(jobs.empty()&&fixtureRunCalls==0&&fixtureFinalAdmissions==0&&fixtureSends==0,
+    "accepted inspection cannot dispatch after recovery is disabled",verified);
+  require(!g_sleepRecoveryAutoPending&&SleepRecoveryAuto::state.phase=="off",
+    "late callback leaves the disabled state intact",verified);
+  record("actual-queued-inspection-after-disable",verified);
+ }
+ for (const int reason : {1,3,12,28}) {
+  setup(1,0);
+  json verified=json::array();
+  const auto armed=SleepRecoveryAuto::state.armed;
+  require(jobs.size()==1&&SleepRecoveryAuto::state.queuedInitialInspection,"first-inspection-queued",verified);
+  fixtureKernelJournal.record(506,{++utcNow,7,reason});
+  drain();
+  const bool sleep=reason==1||reason==3;
+  require(fixtureRunCalls==unsigned(!sleep)&&fixtureSends==unsigned(!sleep)&&
+      fixtureFinalAdmissions==unsigned(!sleep),"only-display-can-keep-original-send",verified);
+  require(!ymcc::sleeppower::nativeWakeFacts.snapshot().kernelSleepEntry.eventFileTime&&
+      SleepRecoveryAuto::state.armed==armed,"read-only-veto-no-new-proof-or-deadline",verified);
+  if(sleep){
+   require(!SleepRecoveryAuto::state.queuedInitialInspection&&SleepRecoveryAuto::zeroWakeActionsLocked(),
+       "retired-inspection-charged-no-command",verified);
+   SleepRecoveryAuto::tick();
+   require(!g_sleepRecoveryAutoPending&&SleepRecoveryAuto::state.wakeContinuation.awaiting()&&
+       fixtureSends==0&&jobs.empty(),"unused-episode-parked-after-worker-return",verified);
+  }
+  record("actual-queued-inspection-journal-"+std::to_string(reason),verified);
+ }
+ for (const bool newerEntry : {false, true}) {
+  setup(1,0);
+  json verified=json::array();
+  require(jobs.size()==1&&SleepRecoveryAuto::state.queuedInitialInspection!=0,
+    "inspection is queued before the kernel entry arrives",verified);
+  const auto entryTime=newerEntry?utcNow+10000:utcNow-10000;
+  if(newerEntry)utcNow=entryTime;
+  ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,entryTime,utcNow);
+  const auto facts=ymcc::sleeppower::nativeWakeFacts.snapshot();
+  require(facts.kernelSleepEntry.eventFileTime==entryTime&&g_powerLifecycle==PowerLifecycle::Ready,
+    "kernel entry reaches the native owner while Ready remains unchanged",verified);
+  drain();
+  const unsigned expectedCalls=newerEntry?0u:1u;
+  require(jobs.empty()&&fixtureFinalAdmissions==expectedCalls&&fixtureSends==expectedCalls,
+    "queued inspection only dispatches when its wake proof remains current",verified);
+  record(newerEntry?"actual-queued-inspection-newer-kernel-entry":"actual-queued-inspection-older-kernel-entry",verified);
+ }
  for(int mode=0;mode<2;++mode){setup(mode,10);drain();json v=json::array();const auto first=SleepRecoveryAuto::state.armed;
  for(int n=0;n<9;++n){require(SleepRecoveryAuto::zeroWakeActionsLocked()&&fixtureFinalAdmissions==0&&fixtureSends==0,"ten-native-busy-zero-budget-admission-send",v);require(SleepRecoveryAuto::waitMs(tickNow)==1500,"original-busy-observation-cadence",v);tickNow+=1500;utcNow+=1500ULL*10000;SleepRecoveryAuto::tick();drain();}
  drive();require(SleepRecoveryAuto::state.phase=="recorded"&&fixtureSends==1&&fixtureFinalAdmissions==1,"ten-busy-to-one-actual-call",v);require(SleepRecoveryAuto::state.armed==first&&SleepRecoveryAuto::state.inputDispatches==(mode?1u:0u),"first-armed-and-original-budget",v);record(mode?"actual-ten-input-busy":"actual-ten-list-busy",v);}

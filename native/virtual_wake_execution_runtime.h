@@ -134,13 +134,13 @@ static void retry(const Work& w,ULONGLONG backoff,const char* reason,bool physic
     if(repeated && !domainLogEnabled("virtual"))return;
     log(w,"retained",reason,episode.physicalReturnWaits,repeated);
 }
-// Caller holds the Host mutex and has checked this wake's admission. A Win5
-// SD Host can outlive the USB source; there is nothing current to hide yet.
-// Wait inside the original wake instead of spending an actual hide attempt.
-static bool deferWin5KeptHideForSourceLocked(const Work& w) {
-    if(g_machineIdentity.family!=YmccFamily::Gpd ||
-        g_machineIdentity.deviceClass!="HandheldCompanion.Devices.GPDWin5" ||
-        g_inputHostBoundPersona!="steamdeck" || !w.epoch || w.epoch!=g_inputHostEpoch ||
+// The retained virtual slot can outlive its physical source. Keep the original
+// Win5 SD wait; other outputs need a locked physical source with no live slot.
+static bool deferKeptHideForSourceLocked(const Work& w) {
+    const bool missingSlot=g_xinputPhysicalSourceLocked && !g_xinputPhysicalSourceMask &&
+        ymcc::controllerPersona::currentOutput(g_inputHostBoundPersona);
+    if((!missingSlot && !inputHostWin5KeptSteamDeckWake(g_inputHostBoundPersona)) ||
+        !w.epoch || w.epoch!=g_inputHostEpoch ||
         !sgShouldKeepInputDuringStandby() || !g_inputHostProcess || !inputHostProcessAliveLocked() ||
         !g_inputHostPrepared || !g_inputHostNeutralized || g_inputHostTransportFault ||
         g_inputHostReleaseQuarantined || g_inputHostRunId.empty() ||

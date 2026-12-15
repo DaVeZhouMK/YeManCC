@@ -13,11 +13,16 @@ param(
   [string]$GyroObservationRoot = '',
   [string]$GyroProvenancePath = ''
 )
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false # The aggregate records nonzero suite exits itself.
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 $testsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $simRoot = Split-Path -Parent $testsDir
 . (Join-Path $simRoot 'lib\sim_core.ps1')
+function Open-NewSuiteEvidence([string]$Path) {
+  $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  return [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($false))
+}
 # Explicit isolation is opt-in; a fresh root prevents reusing settings, tokens or old observations.
 $savedEnvironment = @{}
 foreach($name in @('LOCALAPPDATA','APPDATA','TEMP','TMP','YEMAN_SIM_ISOLATION_ROOT','YEMANCC_SELFTEST_LOG_ROOT')){
@@ -26,38 +31,19 @@ foreach($name in @('LOCALAPPDATA','APPDATA','TEMP','TMP','YEMAN_SIM_ISOLATION_RO
 try {
 if($IsolationRoot){
   if(-not $OutDir -or -not $GyroAssetsRoot -or -not $GyroObservationRoot -or -not $GyroProvenancePath){throw 'ISOLATED_RUN_REQUIRES_EXPLICIT_OUTPUT_AND_GYRO_INPUTS'}
-  if(-not [IO.Path]::IsPathFullyQualified($IsolationRoot) -or -not [IO.Path]::IsPathFullyQualified($OutDir)){throw 'ISOLATED_RUN_REQUIRES_ABSOLUTE_PATHS'}
-  $IsolationRoot=[IO.Path]::GetFullPath($IsolationRoot).TrimEnd('\')
-  $OutDir=[IO.Path]::GetFullPath($OutDir).TrimEnd('\')
-  $driveRoot=[IO.Path]::GetPathRoot($IsolationRoot).TrimEnd('\')
+  if($IsolationRoot -notmatch '^[A-Za-z]:[\\/]' -or $OutDir -notmatch '^[A-Za-z]:[\\/]'){throw 'ISOLATED_RUN_REQUIRES_ABSOLUTE_PATHS'}
+  $IsolationRoot=Resolve-SimEvidenceDirectory $IsolationRoot
+  $OutDir=Resolve-SimEvidenceDirectory $OutDir
   $repoRoot=[IO.Path]::GetFullPath((Join-Path $simRoot '..\..')).TrimEnd('\')
-  if($IsolationRoot.Length -le $driveRoot.Length+1 -or $IsolationRoot.StartsWith('\\') -or
-    $IsolationRoot -ieq 'C:\SOFT\YeMan' -or $IsolationRoot.StartsWith('C:\SOFT\YeMan\',[StringComparison]::OrdinalIgnoreCase) -or
-    $IsolationRoot -ieq $repoRoot -or $IsolationRoot.StartsWith($repoRoot+'\',[StringComparison]::OrdinalIgnoreCase)){
+  if($IsolationRoot -ieq $repoRoot -or $IsolationRoot.StartsWith($repoRoot+'\',[StringComparison]::OrdinalIgnoreCase)){
     throw 'ISOLATED_RUN_UNSAFE_ROOT'
   }
   if(-not $OutDir.StartsWith($IsolationRoot+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'ISOLATED_OUTPUT_MUST_STAY_IN_FRESH_ROOT'}
-  $cursor=$IsolationRoot
-  while($cursor -and $cursor.Length -ge $driveRoot.Length){
-    if((Test-Path -LiteralPath $cursor) -and ((Get-Item -LiteralPath $cursor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'ISOLATED_RUN_REPARSE_ROOT'}
-    if($cursor.TrimEnd('\') -ieq $driveRoot){break};$cursor=Split-Path -Parent $cursor
-  }
   if(Test-Path -LiteralPath $IsolationRoot){throw 'ISOLATED_RUN_REQUIRES_FRESH_ROOT'}
-  [IO.Directory]::CreateDirectory($IsolationRoot)|Out-Null
-  $context=[ordered]@{schemaVersion=1;kind='ymcc-sim-isolated-run';root=$IsolationRoot;createdUtc=[DateTime]::UtcNow.ToString('o')}
-  [IO.File]::WriteAllText((Join-Path $IsolationRoot 'isolation-context.json'),($context|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
-  $env:YEMAN_SIM_ISOLATION_ROOT=$IsolationRoot
-  $env:LOCALAPPDATA=Join-Path $IsolationRoot 'LocalAppData'
-  $env:APPDATA=Join-Path $IsolationRoot 'AppData'
-  $env:TEMP=Join-Path $IsolationRoot 'Temp'
-  $env:TMP=$env:TEMP
-  $env:YEMANCC_SELFTEST_LOG_ROOT=Join-Path $IsolationRoot 'selftest-logs'
-  foreach($directory in @($env:LOCALAPPDATA,$env:APPDATA,$env:TEMP,$env:YEMANCC_SELFTEST_LOG_ROOT,(Join-Path $IsolationRoot 'settings'))){[IO.Directory]::CreateDirectory($directory)|Out-Null}
-  [IO.File]::WriteAllText((Join-Path $IsolationRoot 'settings\yeman-settings.json'),'{"schemaVersion":1,"simulationFixture":true}',[Text.UTF8Encoding]::new($false))
 }
 $D = Get-SimDefaults
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'run-all' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = Resolve-SimEvidenceDirectory $OutDir
 
 $suites = New-Object System.Collections.ArrayList
 $suites.Add([ordered]@{ id = 'fan_connection'; file = (Join-Path $simRoot 'domains\fan\fan_domain.ps1'); args = @('-Mode','connect','-EvidenceDir',(Join-Path $OutDir ('fan-connection-'+[guid]::NewGuid().ToString('N')))); note = 'Real HC initialization and mock fan lifecycle; old broken DLL must fail' }) | Out-Null
@@ -78,8 +64,46 @@ if ($WithSleep) {
   }
 }
 $expected = @($suites).Count
+
+# Check every destination before creating a directory or launching the first suite.
+foreach ($s in $suites) {
+  $s['consolePath'] = Join-Path $OutDir ($s.id + '.console.log')
+  if (Get-Item -LiteralPath $s.consolePath -Force -ErrorAction SilentlyContinue) {
+    throw "RUN_ALL_CONSOLE_ALREADY_EXISTS: $($s.consolePath); select a fresh -OutDir"
+  }
+  $childOutput = if ($s.id -eq 'fan_connection') { $s.args[-1] } else { Join-Path $OutDir $s.id }
+  $childOutput = Resolve-SimEvidenceDirectory $childOutput
+  if (Test-Path -LiteralPath $childOutput) {
+    throw "RUN_ALL_SUITE_OUTPUT_ALREADY_EXISTS: $childOutput; select a fresh -OutDir"
+  }
+  if ($s.id.StartsWith('sleep-')) { $s['args'] += @('-EvidenceDir', $childOutput) }
+  elseif ($s.id -ne 'fan_connection') { $s['args'] += @('-OutDir', $childOutput) }
+}
+
 $suiteEngine=Join-Path $PSHOME 'pwsh.exe'
 if(-not(Test-Path -LiteralPath $suiteEngine)){$suiteEngine=(Get-Command pwsh.exe -ErrorAction Stop).Source}
+$suiteTemp = ''
+
+if ($IsolationRoot) {
+  $null = New-Item -ItemType Directory -Path $IsolationRoot -ErrorAction Stop
+  $context = [ordered]@{schemaVersion=1;kind='ymcc-sim-isolated-run';root=$IsolationRoot;createdUtc=[DateTime]::UtcNow.ToString('o')}
+  $writer = Open-NewSuiteEvidence (Join-Path $IsolationRoot 'isolation-context.json')
+  try { $writer.Write(($context | ConvertTo-Json)) } finally { $writer.Dispose() }
+  $env:YEMAN_SIM_ISOLATION_ROOT=$IsolationRoot
+  $env:LOCALAPPDATA=Join-Path $IsolationRoot 'LocalAppData'
+  $env:APPDATA=Join-Path $IsolationRoot 'AppData'
+  $env:TEMP=Join-Path $IsolationRoot 'Temp'
+  $env:TMP=$env:TEMP
+  $suiteTemp=$env:TEMP
+  $env:YEMANCC_SELFTEST_LOG_ROOT=Join-Path $IsolationRoot 'selftest-logs'
+  $settingsDir = Join-Path $IsolationRoot 'settings'
+  foreach ($directory in @($env:LOCALAPPDATA,$env:APPDATA,$env:TEMP,$env:YEMANCC_SELFTEST_LOG_ROOT,$settingsDir)) {
+    $null = New-Item -ItemType Directory -Path $directory -ErrorAction Stop
+  }
+  $writer = Open-NewSuiteEvidence (Join-Path $settingsDir 'yeman-settings.json')
+  try { $writer.Write('{"schemaVersion":1,"simulationFixture":true}') } finally { $writer.Dispose() }
+}
+$null = [IO.Directory]::CreateDirectory($OutDir)
 
 $run = New-SimRun -Domain 'tests' -Mode 'run-all' -ModeKind 'offline-injection' -ToolPath $PSCommandPath -Seed 204 -Notes @{ strength = $Strength; withSleep = [bool]$WithSleep; quick = [bool]$Quick }
 Write-Host '=== ymcc_sim 总门 run-all（全部套件一次运行）===' -ForegroundColor White
@@ -88,18 +112,18 @@ Write-Host ("套件 {0} 个；strength={1} withSleep={2}" -f $expected, $Strengt
 foreach ($s in $suites) {
   Write-Host ("--- [{0}] {1}" -f $s.id, $s.note) -ForegroundColor White
   $childArgs = @($s.args)
-  if($s.id -ne 'fan_connection'){
-    $childOutput=Join-Path $OutDir $s.id
-    if($s.id.StartsWith('sleep-')){$childArgs+=@('-EvidenceDir',$childOutput)}else{$childArgs+=@('-OutDir',$childOutput)}
-  }
   if($s.id -eq 'gyro_core' -and ($GyroAssetsRoot -or $GyroObservationRoot -or $GyroProvenancePath)){
     $childArgs+=@('-AssetsRoot',$GyroAssetsRoot,'-ObservationRoot',$GyroObservationRoot,'-ProvenancePath',$GyroProvenancePath)
   }
   $s['args'] = $childArgs
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  $out = & $suiteEngine -NoLogo -NoProfile -NonInteractive -File $s.file @childArgs 2>&1 | Out-String
-  $code = $LASTEXITCODE
-  [IO.File]::WriteAllText((Join-Path $OutDir ($s.id+'.console.log')),$out,[Text.UTF8Encoding]::new($false))
+  $writer = Open-NewSuiteEvidence $s.consolePath
+  try {
+    $child = Invoke-SimPowerShellFixture $suiteEngine $s.file $childArgs -TempDirectory $suiteTemp
+    $out = $child.Output
+    $code = $child.ExitCode
+    $writer.Write($out)
+  } finally { $writer.Dispose() }
   $sw.Stop()
   $tail = (@($out -split "`r?`n") | Where-Object { "$_".Trim() -ne '' } | Select-Object -Last 3) -join ' | '
   $counts = ''
@@ -125,5 +149,5 @@ $agg = Save-SimEvidence -Run $run -EvidenceDir $OutDir -Prefix 'run-all'
 Write-Host ("run-all: suites={0} failed={1} -> {2}（总判来自单一判定源）" -f @($suites).Count, $failed, $run.verdict) -ForegroundColor $(if ($failed -gt 0) { 'Red' } else { 'Green' })
 exit $agg
 } finally {
-  foreach($name in $savedEnvironment.Keys){[Environment]::SetEnvironmentVariable($name,$savedEnvironment[$name],'Process')}
+  Restore-SimProcessEnvironment $savedEnvironment
 }

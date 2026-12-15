@@ -4,9 +4,17 @@ const out=path.resolve(process.env.YMCC_MONITOR_GLOBAL_TEST_OUT||'../../../Build
 const b=await build({stdin:{resolveDir:process.cwd(),loader:'ts',contents:`export * from './src/bridge/desktopHudOwner';export * from './src/bridge/monitorHudCarrierRouter';export * from './src/bridge/monitorOutputCoordinator';export * from './src/bridge/monitorHudModel';export * from './src/bridge/rtssOsdIntent';`},bundle:true,platform:'node',format:'esm',write:false});const file=path.join(out,'production-global-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);const m=await import(pathToFileURL(file));
 let passed=0;const check=(name,fn)=>{fn();passed++;console.log('PASS '+name)};const prefs=m.normalizeMonitorOutput({output:'ymcc',enabled:true});
 let listener,users=0,gameReads=0,nativeCalls=[],nonce='global-desktop-session-0001',timers=new Map(),id=0;
-const owner=m.createDesktopHudOwner({scope:'global',target(){gameReads++;throw Error('global scope cannot ask game identity')},nonce:()=>nonce,now:()=>Date.now(),sample:()=>({source:'ymcc-uniform',stale:false,collectedAt:Date.now(),values:{fps:null,cpuTemp:52},coreUsage:[],coreClocks:[],frameTimes:[]}),acquire(){users++;return ()=>users--},observe(fn){listener=fn;return()=>{}},setTimer(fn,ms){const n=++id;timers.set(n,setTimeout(fn,ms));return n},clearTimer(n){clearTimeout(timers.get(n));timers.delete(n)},async invoke(command,args){nativeCalls.push([command,args]);if(command==='desktopHud.status')return {available:true,id:0,createRevision:1,createIdle:true,hiddenConfirmed:true};if(command==='desktopHud.create'){queueMicrotask(()=>listener('desktopHud.ready',{id:1,nonce}));return {id:1,nonce}}if(command==='desktopHud.frame'){queueMicrotask(()=>listener('desktopHud.painted',{id:1,nonce,seq:args.frame.seq}));return true}if(command==='desktopHud.close')return true;throw Error(command)}});
-assert(await owner.available());const shown=await owner.setVisible(true,prefs);
-check('global owner opens without any game identity',()=>{assert(shown.confirmed);assert.equal(gameReads,0);assert.equal(users,1);assert.equal(owner.state(),'shown');assert.deepEqual(nativeCalls.find(([c])=>c==='desktopHud.create')[1],{scope:'global',nonce,createRevision:1});assert.equal(owner.inspect().owned.target,null)});
+let createRevisionPower=52;
+const owner=m.createDesktopHudOwner({captureCreatePower(){const powerPublicationRevision=createRevisionPower;return powerPublicationRevision?{wire:{powerScope:[10,11,12],powerPublicationRevision},current:()=>powerPublicationRevision===createRevisionPower}:null;},scope:'global',target(){gameReads++;throw Error('global scope cannot ask game identity')},nonce:()=>nonce,now:()=>Date.now(),sample:()=>({source:'ymcc-uniform',stale:false,collectedAt:Date.now(),values:{fps:null,cpuTemp:52},coreUsage:[],coreClocks:[],frameTimes:[]}),acquire(){users++;return ()=>users--},observe(fn){listener=fn;return()=>{}},setTimer(fn,ms){const n=++id;timers.set(n,setTimeout(fn,ms));return n},clearTimer(n){clearTimeout(timers.get(n));timers.delete(n)},async invoke(command,args){nativeCalls.push([command,args]);if(command==='desktopHud.status')return {available:true,id:0,createRevision:1,createIdle:true,hiddenConfirmed:true};if(command==='desktopHud.create'){queueMicrotask(()=>listener('desktopHud.ready',{id:1,nonce}));return {id:1,nonce}}if(command==='desktopHud.frame'){queueMicrotask(()=>listener('desktopHud.painted',{id:1,nonce,seq:args.frame.seq}));return true}if(command==='desktopHud.close')return true;throw Error(command)}});
+assert(await owner.available());
+const latePower=await owner.setVisible(true,prefs,async()=>{++createRevisionPower;return true;});
+check('global HUD rejects an old create across a publication change',()=>{assert(!latePower.confirmed);assert(!nativeCalls.some(([c])=>c==='desktopHud.create'));});
+createRevisionPower=0;
+const unavailablePower=await owner.setVisible(true,prefs);
+check('global HUD cannot create without the shared permit',()=>{assert(!unavailablePower.confirmed);assert(!nativeCalls.some(([c])=>c==='desktopHud.create'));});
+createRevisionPower=54;
+const shown=await owner.setVisible(true,prefs);
+check('global owner opens without any game identity',()=>{assert(shown.confirmed);assert.equal(gameReads,0);assert.equal(users,1);assert.equal(owner.state(),'shown');assert.deepEqual(nativeCalls.find(([c])=>c==='desktopHud.create')[1],{scope:'global',nonce,createRevision:1,powerScope:[10,11,12],powerPublicationRevision:54});assert.equal(owner.inspect().owned.target,null)});
 check('global frame retains real-source admission and no placeholder game PID',()=>{const frame=nativeCalls.find(([c])=>c==='desktopHud.frame')[1].frame;assert.equal(frame.data.source,'ymcc-uniform');assert(!('target' in frame));assert(!('pid' in nativeCalls.find(([c])=>c==='desktopHud.create')[1]))});
 assert((await owner.setVisible(false,prefs)).confirmed);check('global off closes exact ownership and releases data demand',()=>{assert.equal(users,0);assert.equal(owner.state(),'hidden');assert.equal(timers.size,0)});await owner.dispose();
 let steamCalls=0,desktopCalls=[];const steam={available(){steamCalls++;throw Error('Steam unavailable')},visible(){steamCalls++;return true},state(){steamCalls++;return 'unknown'},async setVisible(){steamCalls++;throw Error('Steam unavailable')}};
@@ -98,6 +106,50 @@ for (const ymccConfirmed of [true,false]) {
  check('standalone enable also retires old unconfirmed debt, with no retry against the newer OSD',()=>{
   assert(osd);assert.equal(calls.length,attempts);
  });
+}
+{
+ for(const boundary of ['ready','hold','new-osd','old-hide-confirmed']){
+  const turn=()=>new Promise(resolve=>setImmediate(resolve));
+  let revision=1,release,hidden=false;
+  const attempts=[];
+  const current=()=>{
+   const publication=revision;
+   const permit={wire:{powerScope:[publication,publication,publication],powerPublicationRevision:publication},current:()=>revision===publication};
+   return Object.assign(async()=>permit.current(),{startupPower:permit});
+  };
+  const coordinator=m.createMonitorOutputCoordinator({
+   async capabilities(){return {steam:false,ymcc:true,ymccGlobal:true};},
+   async ensureRtss(){throw Error('unexpected backend start');},
+   async setSteam(){throw Error('unexpected Steam write');},
+   async setYmcc(){return {confirmed:true};},
+   async setRtss(show,_prefs,permit){
+    assert.equal(show,false);
+    const publication=permit.startupPower.wire.powerPublicationRevision;
+    attempts.push(publication);
+    if(publication===1){
+     await new Promise(resolve=>{release=resolve;});
+     if(boundary==='old-hide-confirmed'){hidden=true;return {confirmed:true};}
+    }
+    if(!await permit())return {confirmed:false};
+    hidden=true;return {confirmed:true};
+   },
+  });
+  coordinator.rememberRtssOutput();
+  assert((await coordinator.apply(prefs,current())).ok);
+  assert.equal(typeof release,'function');
+  revision=2;
+  assert((await coordinator.apply(prefs,current())).ok);
+  revision=3;
+  assert((await coordinator.apply(prefs,current())).ok);
+  assert.deepEqual(attempts,[1]);
+  if(boundary==='new-osd')m.beginRtssOsdEnable();
+  if(boundary==='hold')revision=4;
+  release();await turn();
+  check(`late RTSS retirement hands cleanup to current Ready only (${boundary})`,()=>{
+   assert.deepEqual(attempts,boundary==='ready'?[1,3]:[1]);
+   assert.equal(hidden,boundary==='ready'||boundary==='old-hide-confirmed');
+  });
+ }
 }
 {
  const now=100000, fps={ts:now,pid:7,processCreated:'99',fps:120,fpsObservedAt:now,fpsValidUntil:now+5000,fpsPollPeriodMs:0,fpsSource:'rtss',frametime:8,frameTimeSource:'rtss-current-frame',frameTimeTs:now,frameTimes:[8,9]};

@@ -4,7 +4,7 @@ import { normalizeScreenTouchpadSummon, screenTouchpadDefaults } from '../../src
 import { computeInputConfigHash } from '../../src/bridge/inputConfigHash';
 import { equalSettingsDocuments } from '../../src/bridge/settingsBaseline';
 import { captureBootPreferenceWrite, projectBootPreferenceExtensions, type BootPreferenceWrite } from '../../src/bridge/bootModeGlobalPreferences';
-import { onSharedPowerLifecycle as watchRealPower, captureSharedPowerPublicationPermit as captureRealPowerPermit } from '../../src/bridge/powerLifecycleState';
+import { onSharedPowerLifecycle as watchRealPower, captureSharedPowerPublicationPermit as captureRealPowerPermit, beginSharedPowerLifecycleReadback as beginRealPowerReadback } from '../../src/bridge/powerLifecycleState';
 /** In-memory native owners. Never imports production IO or writes user settings. */
 export const copy = <T>(value: T): T => structuredClone(value);
 export const calls: Array<{op:string;value?:any;origin?:string;scopedAppearanceRead?:boolean}> = [];
@@ -42,6 +42,8 @@ export function reset() {
 }
 reset();
 export async function loadSettings(){await hooks.settingsRead?.();return copy(settings);}
+export const loadScopedSettings=loadSettings;
+export class SettingsPowerSuperseded extends Error {}
 export function captureQuickAppListPower(){
  const origin=getSharedPowerLifecycle(),powerScope=sharedPowerWriteScope(origin),key=sharedPowerOperationKey(origin);
  if(!powerScope||origin.scopeReadbackPending)return null;
@@ -60,28 +62,47 @@ export async function saveQuickAppList(expected:any,apps:any[],power:NonNullable
 export async function saveSettingsSection(section:string,value:any){return updateSettings(draft=>{draft[section]={...draft[section],...copy(value)};});}
 export async function updateSettings(update:any,_options?:unknown,scope?:{check():void;confirm():Promise<void>}){record('settings.update');scope?.check();const draft=copy(settings);await update(draft);await scope?.confirm();await hooks.settingsWrite?.(copy(draft));if(draft.extensions?.bootModesStartupResult&&faults['startup.result.write']){faults['startup.result.write']--;throw Error('injected:startup.result.write');}settings=JSON.parse(JSON.stringify(draft));await hooks.settingsAfterCommit?.();return copy(settings);}
 export async function updateSettingsWithReceipt<T>(update:any,select:(committed:typeof settings)=>T):Promise<T>{return copy(select(await updateSettings(update)));}
-export async function updateSettingsForInputReceipt(identity:{revision:number;hash:string},update:any,isCurrent:(settings?:any)=>boolean=()=>true,_options:{origin?:string}={}){
+export async function updateSettingsForInputReceipt(identity:{revision:number;hash:string},update:any,isCurrent:(settings?:any)=>boolean=()=>true,{power,beforeSubmit}:{origin?:string;power?:{current():boolean};beforeSubmit?:()=>void}={}){
  const {revision,hash}=identity,epoch=generation;
  const matches=()=>settings.input.revision===revision&&computeInputConfigHash(settings.input)===hash;
- if(!isCurrent(copy(settings))||!matches())return false;
+ if((power&&!power.current())||!isCurrent(copy(settings))||!matches())return false;
  const draft=copy(settings);if(!update(draft))return false;
- record('settings.update');await hooks.settingsWrite?.(copy(draft));await hooks.inputReceiptCommit?.();
- if(epoch!==generation||!isCurrent(copy(settings))||!matches())return false;
+ beforeSubmit?.();
+ record('settings.update');await hooks.settingsWrite?.(copy(draft),'input-receipt');await hooks.inputReceiptCommit?.();
+ if((power&&!power.current())||epoch!==generation||!isCurrent(copy(settings))||!matches())return false;
  if(draft.extensions?.bootModesStartupResult&&faults['startup.result.write']){faults['startup.result.write']--;throw Error('injected:startup.result.write');}
- settings=JSON.parse(JSON.stringify(draft));return true;
+ settings=JSON.parse(JSON.stringify(draft));
+ if(power){await hooks.scopedInputReceiptAfterCommit?.(copy(draft),power);if(!power.current())throw new SettingsPowerSuperseded();}
+ return true;
 }
 export function getSettingsRecoveryState(){return {status:'ready',persisted:true,message:'',...hooks.recoveryState};}
 export function getSettingsGeneration(){return generation;}
 export function assertSettingsGeneration(expected:number){if(expected!==generation)throw new Error('stale generation');}
 export function invalidate(){generation++;}
-export async function compareAndSwapInputSettings(expected:number,patch:any,isCurrent?:(current?:any)=>boolean,options:{globalShortcuts?:boolean}={}){record('input.cas',{expected,patch});await hooks.inputCas?.();if(isCurrent&&!isCurrent(copy(settings)))return {ok:false,reason:'cancelled',currentRevision:settings.input.revision,value:copy(settings.input)};if(faults['input.stale']){faults['input.stale']--;return {ok:false,reason:'revision-conflict'};}if(expected!==settings.input.revision)return {ok:false,reason:'revision-conflict',value:copy(settings.input),...(options.globalShortcuts?{globalShortcutRules:globalShortcutContainer(settings)}:{})};const globalPatch=prepareGlobalShortcutEdit(patch);settings.input={...settings.input,...copy(globalPatch),...(globalPatch.ownership?{ownership:{...settings.input.ownership,...copy(globalPatch.ownership)}}:{}),revision:expected+1};if(faults['input.invalidate']){faults['input.invalidate']--;generation++;}return {ok:true,value:copy(settings.input),...(options.globalShortcuts?{globalShortcutRules:globalShortcutContainer(settings)}:{})};}
+export async function compareAndSwapInputSettings(expected:number,patch:any,isCurrent?:(current?:any)=>boolean,options:{globalShortcuts?:boolean;powerPublication?:{current():boolean}}={}){
+ const power=options.powerPublication,check=()=>{if(power&&!power.current())throw new SettingsPowerSuperseded();};
+ check();record('input.cas',{expected,patch});await hooks.inputCas?.(power);check();
+ if(isCurrent&&!isCurrent(copy(settings)))return {ok:false,reason:'cancelled',currentRevision:settings.input.revision,value:copy(settings.input)};
+ if(faults['input.stale']){faults['input.stale']--;return {ok:false,reason:'revision-conflict'};}
+ if(expected!==settings.input.revision)return {ok:false,reason:'revision-conflict',value:copy(settings.input),...(options.globalShortcuts?{globalShortcutRules:globalShortcutContainer(settings)}:{})};
+ const globalPatch=prepareGlobalShortcutEdit(patch);settings.input={...settings.input,...copy(globalPatch),...(globalPatch.ownership?{ownership:{...settings.input.ownership,...copy(globalPatch.ownership)}}:{}),revision:expected+1};
+ if(faults['input.invalidate']){faults['input.invalidate']--;generation++;}
+ if(power){await hooks.scopedInputCasAfterCommit?.(power);check();}
+ return {ok:true,value:copy(settings.input),...(options.globalShortcuts?{globalShortcutRules:globalShortcutContainer(settings)}:{})};
+}
 export async function loadPerformanceSchedule(){return typeof state.performanceLoad==='function'?state.performanceLoad():copy(settings.performanceSchedule);}
+export async function detectPerformanceTemplate(){return await hooks.performanceTemplate?.()??'portable';}
 export const snapshotPerformanceSchedule=(value:any)=>typeof state.performanceSnapshot==='function'?state.performanceSnapshot(value):copy(value);
 export const continuousControlsFromSchedule=(config:any)=>typeof state.performanceControls==='function'?state.performanceControls(config):copy(config.controls);
 export async function restorePerformanceScheduleIfConfigured(){record('performance.restore');return state.performanceOwnership??'auto';}
 export async function loadUiSettings(){return copy(state.ui);}
 export const getUiSettings=()=>copy(state.ui);
 export async function setUiSettings(patch:any){record('ui.set',patch);state.ui={...state.ui,...copy(patch)};}
+export async function setBootSteamWallpaperPreferences(patch:any,_options:any,permit:{current():boolean},ownerCurrent:()=>boolean){
+ if(!permit.current()||!ownerCurrent())throw Error('fixture stale wallpaper preferences');
+ await setUiSettings(patch);
+}
+export const setBootBackgroundPreferences=setBootSteamWallpaperPreferences;
 export function applyTheme(theme:any){record('theme.apply',theme);}
 // Mirrors native mouseModeSteamDeckBlocked(): effective game override and still-bound/build personas win over the new global default.
 export function nativeMouseSteamBlocked(){const target=settings.input.gameOverride?.outputTarget??settings.input.outputTarget;return target?.persona==='steamdeck'||state.boundPersona==='steamdeck'||state.buildPersona==='steamdeck';}
@@ -112,9 +133,9 @@ function bootSteamStartupExpired(context:any,enabled:boolean){
  const projected=copy(settings);projected.extensions.bootModes=copy(wanted);return bootMouseExpired(context,projected);
 }
 
-export async function setMouseModeEnabled(on:boolean,bootContext?:any){record('mouse.enable',on);await hooks.mouseWrite?.(copy(bootContext),on);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);state.mouse.on=on;state.mouse.mode=on?'on':'off';state.mouse.provider='ymcc';if(!bootContext)settings.gamepad.mouseMode=state.mouse.mode;else delete state.mouse.desktopMousePreset;if(on&&faults['mouse.start.partial']){faults['mouse.start.partial']--;throw new Error('injected:mouse.start.partial');}return copy(state.mouse);}
+export async function setMouseModeEnabled(on:boolean,bootContext?:any,power?:unknown){record('mouse.enable',on);const reply=await hooks.mouseWrite?.(copy(bootContext),on,power);if(reply?.reason==='power-transition')return reply;const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);state.mouse.on=on;state.mouse.mode=on?'on':'off';state.mouse.provider='ymcc';if(!bootContext)settings.gamepad.mouseMode=state.mouse.mode;else delete state.mouse.desktopMousePreset;if(on&&faults['mouse.start.partial']){faults['mouse.start.partial']--;throw new Error('injected:mouse.start.partial');}return copy(state.mouse);}
 export async function setMouseModePolicy(mode:'on'|'off'|'auto',bootContext?:any,_signal?:AbortSignal,_expected?:unknown,preset?:number){record('mouse.policy',mode);await hooks.mouseWrite?.(copy(bootContext),mode);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);state.mouse.mode=mode;state.mouse.on=mode==='auto'?state.mouseAutoOn:mode==='on';state.mouse.provider='ymcc';if(!bootContext)settings.gamepad.mouseMode=mode;else if(preset===undefined)delete state.mouse.desktopMousePreset;else state.mouse.desktopMousePreset=preset;return copy(state.mouse);}
-export async function setMouseBackend(backend:string,bootContext?:any){record('mouse.backend',backend);await hooks.mouseBackend?.(copy(bootContext),backend);const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);if(!['joyxoff','ymcc'].includes(backend))return {ok:false,backend:state.mouse.backend,reason:'invalid_backend'};state.mouse.backend=backend;state.nativeGamepadFlags.mouseBackend=backend;if(!bootContext)settings.gamepad.mouseBackend=backend;return copy(state.mouse);}
+export async function setMouseBackend(backend:string,bootContext?:any,_signal?:AbortSignal,power?:unknown){record('mouse.backend',backend);const reply=await hooks.mouseBackend?.(copy(bootContext),backend,power);if(reply?.reason==='power-transition')return reply;const expired=bootMouseExpired(bootContext);if(expired)return expired;if(nativeMouseSteamBlocked())return nativeSteamMouseState(true);if(!['joyxoff','ymcc'].includes(backend))return {ok:false,backend:state.mouse.backend,reason:'invalid_backend'};state.mouse.backend=backend;state.nativeGamepadFlags.mouseBackend=backend;if(!bootContext)settings.gamepad.mouseBackend=backend;return copy(state.mouse);}
 // Native summon.set updates the live g_summon shortcut cache as well as the saved gamepad section.
 export async function summonGet(){return copy(state.nativeGamepadFlags);}
 export async function summonSet(flags:any){record('summon.set',flags);await hooks.summonSet?.();for(const [key,value]of Object.entries(flags)){if(key in state.nativeGamepadFlags&&key!=='mouseBackend')state.nativeGamepadFlags[key]=value===true;if(key==='mouseBackend'&&['joyxoff','gamebar'].includes(String(value))){state.nativeGamepadFlags.mouseBackend=value;state.mouse.backend=value;}}settings.gamepad={...settings.gamepad,...copy(state.nativeGamepadFlags)};const result=copy(state.nativeGamepadFlags);if(faults['summon.ack-mismatch']){faults['summon.ack-mismatch']--;const key=Object.keys(flags).find(k=>typeof flags[k]==='boolean');if(key)result[key]=!flags[key];}return result;}
@@ -127,11 +148,24 @@ export async function launchSteam(options?:{userInitiated:true;isCurrent?:()=>bo
 export const STEAM_APPEARANCE_THEMES=[];
 export const steamAppearance={async read(){await hooks.appearanceRead?.();return copy(state.appearance);},async apply(_before:any,states:any,options?:any){record('appearance.apply',states);calls[calls.length-1].origin=options?.origin;return {ok:true};},async applyScene(states:any,options:any,observe:(read:()=>Promise<any>)=>Promise<any>){const snapshot=await observe(()=>this.read());const result=await this.apply(snapshot,states,options);calls[calls.length-1].scopedAppearanceRead=true;return result;}};
 export async function readMonitorOutputPreferences(){return copy(state.monitor);}
-export async function saveMonitorOutputPreferences(value:any){record('monitor.save',value);await hooks.monitorSave?.();state.monitor=copy(value);settings.rtss.monitorOutput=copy(value);}
-export function onMonitorOutputApplied(listener:(preferences:any,result:any,intent:any)=>unknown){return on('fixture.monitor-applied',value=>listener(value.preferences,value.result,value.intent));}
+export async function saveMonitorOutputPreferences(value:any,_options:any={},power?:MonitorReceiptPermit){
+ if(power&&!power.current())throw new SettingsPowerSuperseded();
+ record('monitor.save',value);await hooks.monitorSave?.(power);
+ if(power&&!power.current())throw new SettingsPowerSuperseded();
+ const saved=hooks.monitorWriter?await hooks.monitorWriter(value,_options,power):value;
+ state.monitor=copy(saved);settings.rtss.monitorOutput=copy(saved);
+ return copy(saved);
+}
+type MonitorReceiptPermit=ReturnType<typeof captureRealPowerPermit>;
+const monitorReceiptPermits=new Map<number,MonitorReceiptPermit>();
+let nextMonitorReceipt=0;
+export function onMonitorOutputApplied(listener:(preferences:any,result:any,intent:any,power?:MonitorReceiptPermit)=>unknown){return on('fixture.monitor-applied',value=>listener(value.preferences,value.result,value.intent,monitorReceiptPermits.get(value.id)));}
 function monitorReceiptOwner(value:any){return {boot:value.input.startupObservedBoot,writeId:value.extensions?.bootModesClaimWriteId??null};}
-export async function emitMonitorOutputApplied(preferences:any,result:any,intent:any={startupReceiptOwner:monitorReceiptOwner(settings)}){await emitMemoryIpc('fixture.monitor-applied',{preferences,result,intent});}
-export const monitorOutputCoordinator={async apply(value:any,options:any={}){record('monitor.apply',value);state.monitorApplyOptions=copy(options);const result=faults['monitor.pending']?(faults['monitor.pending']--,{ok:false,applied:'unknown',reason:'fixture monitor not confirmed'}):{ok:true,applied:value.enabled?value.output:'off',reason:'fixture owner confirmed'};void emitMonitorOutputApplied(value,result,{startupReceiptOwner:monitorReceiptOwner(options.bootContext??settings)});return result;}};
+export async function emitMonitorOutputApplied(preferences:any,result:any,intent:any={startupReceiptOwner:monitorReceiptOwner(settings)},power=captureSharedPowerPublicationPermit()){
+ const id=++nextMonitorReceipt;monitorReceiptPermits.set(id,power);
+ try{await emitMemoryIpc('fixture.monitor-applied',{preferences,result,intent,id});}finally{monitorReceiptPermits.delete(id);}
+}
+export const monitorOutputCoordinator={async apply(value:any,options:any={},power=captureSharedPowerPublicationPermit()){record('monitor.apply',value);state.monitorApplyOptions=copy(options);await hooks.monitorApply?.(power);const result=faults['monitor.pending']?(faults['monitor.pending']--,{ok:false,applied:'unknown',reason:'fixture monitor not confirmed'}):{ok:true,applied:value.enabled?value.output:'off',reason:'fixture owner confirmed'};void emitMonitorOutputApplied(value,result,{startupReceiptOwner:monitorReceiptOwner(options.bootContext??settings)},power);return result;},async applyStartup(value:any,options:any,power:MonitorReceiptPermit){if(!power?.current())throw new SettingsPowerSuperseded();return this.apply(value,options,power);}};
 export async function screenTouchpadsGet(persona:string){return copy(state.touch[persona]??{persona,layout:'off',enabled:false,ok:true,available:true});}
 export const screenTouchpadWriteKey=()=>'browser';
 export async function screenTouchpadsSet(patch:any,persona:string){record('touch.set',{patch,persona});state.touch[persona]={...state.touch[persona],...copy(patch)};return {ok:true,settingsSaved:true};}
@@ -153,11 +187,11 @@ export async function setTrayResident(enabled:boolean){record('tray.set',enabled
 export const shell={async execute(path:string,args:any,bootContext?:any,permit?:{current:()=>boolean}){if(bootContext&&!permit?.current())return false;record('app.launch',{path,args});await hooks.shellExecute?.(path,copy(bootContext));if(bootMouseExpired(bootContext)||(bootContext&&!permit?.current()))return false;(state.softwareEffects??=[]).push({op:'launch',path});return true;},async open(path:string){record('app.open',path);},async run(path:string,args:any[],timeout:any){record('app.run',{path,args,timeout});return {exitCode:state.shellExit??0,stdout:'',stderr:''};}};
 export const display={async getModes(){await hooks.displayRead?.();return {...copy(state.displayModes??{current:'',modes:[]}),powerCurrent:()=>true};},async setMode(mode:any,options:{origin?:string}={}){record('display.set',mode);(state.preferenceOrigins??=[]).push({part:'display',origin:options.origin});if(state.displayModes)state.displayModes.current=mode.id;return hooks.displayResult?hooks.displayResult():{...copy(mode),ok:true};}};
 export const gamepadFeedback={}; export const wakePassword={async set(enabled:boolean,options:{origin?:string}={}){record('wakePassword.set',enabled);(state.preferenceOrigins??=[]).push({part:'wake-password',origin:options.origin});const preferenceSaved=!faults['wakePassword.save'];if(!preferenceSaved)faults['wakePassword.save']--;return {ok:true,known:true,enabled,preferenceSaved};}};
-export const getPolicyGame=()=>null;
+export const getPolicyGame=()=>state.policyGame??null;
 export { performanceConsumptionSignature } from '../../src/bridge/performanceControls';
 export const isGameStatusCurrent=()=>true;
 export function onContinuousPerformanceApplied(listener:any,onInvalidated?:()=>void){
- const stop=on('performance.applied',raw=>listener(raw.signature,raw.context));
+ const stop=on('performance.applied',raw=>listener(raw.signature,raw.context,captureSharedPowerPublicationPermit()));
  const invalidated=on('performance.invalidated',()=>onInvalidated?.());
  return()=>{stop();invalidated();};
 }
@@ -220,6 +254,9 @@ export async function detectCoreArchitecture(){await hooks.cpuArchitectureRead?.
 async function retireLegacyStartup(args:any){
  const {step,bootContext}=args;
  await hooks.legacyStartupMutation?.(step);
+ const live=getSharedPowerLifecycle();
+ if(!isSharedPowerLifecycleAdmitted(live)||!equalSettingsDocuments(sharedPowerWriteScope(live),args.powerScope)||live.publicationRevision!==args.powerPublicationRevision)
+  throw Error('BOOT_LEGACY_STARTUP_POWER_EXPIRED');
  if(!bootContext||bootMouseExpired(bootContext))throw Error('BOOT_LEGACY_STARTUP_REQUEST_EXPIRED');
  if(step==='audioStartup'){const removed=state.fx;record('fx.set',false);state.fx=false;return {removed};}
  if(step==='frameStartup'){
@@ -236,6 +273,9 @@ async function retireLegacyStartup(args:any){
  throw Error('INVALID_BOOT_LEGACY_STARTUP_TARGET');
 }
 export const defaultReceiptPower={known:true,phase:'ready',generation:2,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,hardwareWritesAllowed:true,notificationPending:false};
+export function publishPreparationPower(value:typeof defaultReceiptPower){
+ const accept=beginRealPowerReadback({confirmReady:true});state.powerLifecycle=value;accept(value);
+}
 export const getSharedPowerLifecycle=()=>state.powerLifecycle??defaultReceiptPower;
 export const captureSharedPowerPublicationPermit=()=>captureRealPowerPermit(getSharedPowerLifecycle);
 export async function startAppPowerWatch(){

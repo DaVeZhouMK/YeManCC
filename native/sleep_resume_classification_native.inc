@@ -20,6 +20,8 @@ static bool sharedSleepWakeClassified(unsigned long long generation) noexcept {
         generation==g_powerGeneration.load(std::memory_order_acquire) &&
         g_sgResumeClassification.generation.load(std::memory_order_acquire)!=generation &&
         g_sgWakeClassificationBlockedGeneration.load(std::memory_order_acquire)!=generation &&
+        // A new suspend receipt closes eligibility before its UI delivery.
+        !g_sleepPowerDispatch.pendingSuspend() &&
         generation==g_powerGeneration.load(std::memory_order_acquire);
 }
 static void sgBlockSharedWakeClassification(unsigned long long generation) {
@@ -329,6 +331,10 @@ static void sgObserveSleepSessionDisplay(int previous,DWORD state) noexcept {
        g_exitRequested.load(std::memory_order_acquire))return;
     auto& display=g_sgSleepDisplayEvidence;
     const auto generation=currentPowerGeneration();
+    // A completed relight can still be waiting for its original 507. Keep its
+    // timestamp through dim/bright transitions until a fresh off edge.
+    if (display.on && display.onGeneration == generation &&
+        (state == 2 || (state == 1 && previous == 2))) return;
     const auto now=sgNowFileTime();
     if(state==0){
         display={};
@@ -372,8 +378,11 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
     // Refilling the shared budget requires an original button witness.
     const auto receiptOrigin=g_sgResumeClassification.origin;
     const auto originalButtonWake=g_sgOriginalPowerButtonWakeFileTime.load(std::memory_order_acquire);
-    const auto receiptWake=acceptedButtonMessage ? (acceptedButtonWake==originalButtonWake ? acceptedButtonWake : 0) :
-        (manual && originalButtonWake==buttonWake ? originalButtonWake : 0);
+    // Use the same generation-bound receipt as the window admission. The
+    // monotonic timestamp alone is only a veto for subsequent requests.
+    const auto receiptWake=acceptedButtonMessage
+        ? (g_sgKernelCycles.originalButtonWakeCurrent(acceptedButtonWake,generation) ? acceptedButtonWake : 0)
+        : (manual && originalButtonWake==buttonWake ? originalButtonWake : 0);
     const bool confirmedUserWake=receiptWake && receiptWake<=sgNowFileTime() &&
         (!origin || manual) && sgUserWakeCancelsSleepIntent(receiptOrigin,receiptWake);
     // A validated 507 can finish a newer wake, but it cannot rejuvenate the
@@ -395,11 +404,15 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
     const auto completionCurrent=[&](const char* stage) {
         if(generation!=currentPowerGeneration()||g_exitRequested.load(std::memory_order_acquire))return false;
         const auto entry=sgLatestKernelControlSuspendEntryFileTime();
-        if(!completionReceipt||entry<=completionReceipt)return true;
+        // Native can observe the next real Suspend before its window delivery or Windows 506.
+        const auto suspend=g_sleepPowerDispatch.latestActualSuspend();
+        const auto suspendAt=suspend?suspend.fileTime100ns:0;
+        if(!completionReceipt||(entry<=completionReceipt&&suspendAt<=completionReceipt))return true;
         sgBlockSharedWakeClassification(generation);
         sgRevokeResumeEntryObservation();
         try{sgRecordFact("resume-classification-consumer-superseded",{{"generation",generation},
             {"stage",stage},{"receiptFileTime100ns",completionReceipt},{"laterKernelEntryFileTime100ns",entry},
+            {"nativeSuspendFileTime100ns",suspendAt},{"nativeSuspendSequence",suspend.sequence},
             {"automaticReplay",false},{"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
         return false;
     };
@@ -453,7 +466,7 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
         {"detailLogsRequired",false},{"mandatoryEvidence",true}});});
     // Final resource recovery uses the original common owner and exact lease.
     if(!completionCurrent("before-common-recovery"))return;
-    handlePowerResumeNotification(SgWork::WakeSuspend,reason,nullptr,gameReadyOnly);
+    handlePowerResumeNotification(SgWork::WakeSuspend,reason,nullptr,gameReadyOnly,completionReceipt);
     // Input Ready may already have been de-duplicated. Notify the existing
     // deferred software consumer in this same generation, without a new budget.
     if(completionCurrent("before-shared-publication")&&sharedSleepWakeClassified(generation))
@@ -674,14 +687,23 @@ static bool sgIgnorePowerReturnBeforeCurrentIntent(const ymcc::sleeppower::Dispa
     // is not the sleep origin: a real wake can precede delayed suspend handling.
     const bool beforeOriginal=protectsOriginal&&entry==origin&&receipt.fileTime100ns&&receipt.fileTime100ns<entry;
     // The independent timeout keeps its original intent even after the wake guard retires its marker.
-    const auto timeoutOrigin=finalResume ? sgSleepTimeoutOwnedOriginalIntent() : 0;
+    // A query failure can also stop this timer through the window handler.
+    const auto timeoutOrigin=sgSleepTimeoutOwnedOriginalIntent();
     const bool beforeTimeout=timeoutOrigin&&receipt.fileTime100ns&&receipt.fileTime100ns<timeoutOrigin;
     // The timeout sender can still own an attempt after the original guard
-    // retires its marker. Compare the callback tick with the attempt's own tick.
-    const bool beforeAttempt=(!queryRejected ? taskCurrent : protectsOriginal)&&
-        receipt.tick&&sgSleepRetryActive()&&g_sgInternalSleepRequest.kind==g_sgTask.retryKind&&
-        receipt.tick<g_sgInternalSleepRequest.dispatchTick;
-    const bool missingForwardTime=protectsOriginal&&receipt.callback&&(!receipt.tick||(queryRejected&&!receipt.fileTime100ns));
+    // retires its marker. Reuse the sender's ingress watermark to identify
+    // notifications already observed by the coordinator, even in the same tick.
+    const auto& request=g_sgInternalSleepRequest;
+    const bool ownsAttempt=taskCurrent&&sgSleepRetryActive()&&
+        request.kind==g_sgTask.retryKind&&request.dispatchTick;
+    const bool observedBeforeAttempt=ownsAttempt&&receipt.sequence&&
+        receipt.sequence<=request.notificationSequenceAtDispatch;
+    const bool beforeAttempt=observedBeforeAttempt||
+        (ownsAttempt&&receipt.tick&&receipt.tick<request.dispatchTick);
+    // The dispatched attempt can outlive both the original guard and the timeout.
+    const bool missingForwardTime=receipt.callback&&
+        ((protectsOriginal&&(!receipt.tick||(queryRejected&&!receipt.fileTime100ns)))||
+         ((timeoutOrigin||ownsAttempt)&&(!receipt.tick||!receipt.fileTime100ns)));
     // A 506 can already own the original timeline without having updated the
     // window's task, generation or power-button cache. A resume predating it
     // cannot enter the common recovery path or touch the successor's lease.
@@ -695,6 +717,7 @@ static bool sgIgnorePowerReturnBeforeCurrentIntent(const ymcc::sleeppower::Dispa
         {"generation",currentPowerGeneration()},{"receiptSequence",receipt.sequence},
         {"receiptFileTime100ns",receipt.fileTime100ns},{"originalHumanIntent100ns",beforeTimeout?timeoutOrigin:origin},
         {"laterKernelEntryFileTime100ns",laterKernelEntry},
+        {"retryDispatchNotificationSequence",ownsAttempt?request.notificationSequenceAtDispatch:0},
         {"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
     return true;
 }

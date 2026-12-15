@@ -1,9 +1,24 @@
 import {wallpaperPowerBlocked,wallpaperPowerReason,subscribeWallpaperPowerChanged} from './wallpaperPowerPolicy';
 import {invoke,on,IpcRemoteError} from './ipc';
-import {getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
-import {getUiSetting,setUiSettings,uiSettingsLoaded} from './uiSettings';
-export interface MediaDownloadState {checkpointReadable?:boolean;recoveryRequired?:boolean;startupProtectionUntil?:number;autoStopped?:number;pendingReason?:string;nextDueAt?:number;inventoryAwaitUntil?:number;inventoryReadyId?:string;manualTotal?:number;manualCompleted?:number;manualUntil?:number;manualState?:string;manualRequestId?:string;inventoryRequestId?:string;catalogPending?:boolean;heartbeatAt?:number;updatedAt?:number;catalogStatus?:string;catalogError?:string;catalogRetryAt?:number;catalogCount?:number;sourceCounts?:{popular:number;steamNative:number;steamShortcuts?:number;identifying?:number;ymccConfirmed:number;other:number};statusRevision?:number;activeCount?:number;parallelSlots?:number;resumedBytes?:number;resourcePauseReason?:string;systemCpuPct?:number;cpuThreshold?:number;enabled?:boolean;phase?:string;pauseReason?:string;reason?:string;current?:{name?:string;appId?:number};bytes?:number;totalBytes?:number;completed?:number;remaining?:number;failed?:number;total?:number;unavailable?:number;workerPid?:number;}
+import {getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,sharedPowerOperationKey,sharedPowerPublicationKey,sharedPowerWriteScope} from './powerLifecycleState';
+import {getUiSetting,uiSettingsLoaded} from './uiSettings';
+export interface MediaDownloadState {checkpointReadable?:boolean;recoveryRequired?:boolean;startupProtectionUntil?:number;autoStopped?:number;pendingReason?:string;nextDueAt?:number;inventoryAwaitUntil?:number;inventoryReadyId?:string;manualTotal?:number;manualCompleted?:number;manualUntil?:number;manualState?:string;manualSelectedCacheOverride?:boolean;manualRequestId?:string;inventoryRequestId?:string;catalogPending?:boolean;heartbeatAt?:number;updatedAt?:number;catalogStatus?:string;catalogError?:string;catalogRetryAt?:number;catalogCount?:number;sourceCounts?:{popular:number;steamNative:number;steamShortcuts?:number;identifying?:number;ymccConfirmed:number;other:number};statusRevision?:number;activeCount?:number;parallelSlots?:number;resumedBytes?:number;resourcePauseReason?:string;systemCpuPct?:number;cpuThreshold?:number;enabled?:boolean;phase?:string;pauseReason?:string;reason?:string;current?:{name?:string;appId?:number};bytes?:number;totalBytes?:number;completed?:number;remaining?:number;failed?:number;total?:number;unavailable?:number;workerPid?:number;}
+function downloadStatusAdmission(power: ReturnType<typeof getSharedPowerLifecycle>) {
+  return sharedPowerPublicationKey(power) ?? sharedPowerOperationKey(power);
+}
 function downloadReadUnavailable(state:MediaDownloadState){return state.checkpointReadable===false||state.phase==='deferred'&&['queue-unreadable','media-download-checkpoint-upgrade-required','host-unavailable'].includes(state.reason||'');}
+const capacityPauses:ReadonlyMap<string,string>=new Map([
+  ['media-cache-budget-full','已达自动壁纸缓存上限，当前壁纸保留'],
+  ['media-cache-budget-unknown','壁纸缓存用量暂不可确认，等待复查'],
+  ['media-disk-space-low','磁盘余量不足，当前壁纸保留'],
+  ['media-storage-unavailable','存储暂不可用，等待恢复后继续下载'],
+]);
+export interface MediaDownloadState {waitingForAcceleration?:number;}
+export function accelerationWaitCount(state:MediaDownloadState){
+  const count=state.waitingForAcceleration??0;
+  return Number.isSafeInteger(count)&&count>0&&Number.isSafeInteger(state.unavailable)&&
+    count<=state.unavailable!&&state.unavailable!<=(state.completed??0)?count:0;
+}
 type ManualDownloadReply=MediaDownloadState&{manualReceipt?:{action:'start'|'cancel';requestId:string}};
 export function downloadDescription(state:MediaDownloadState){
   const label=currentDownloadDescription(state);
@@ -11,24 +26,39 @@ export function downloadDescription(state:MediaDownloadState){
 }
 function currentDownloadDescription(state:MediaDownloadState){
   if(downloadReadUnavailable(state))return downloadInterruptionReason(state.reason||'')||'下载队列暂不可读，稍后恢复';
-  const manual=Number(state.manualUntil||0)>Date.now();
+  const now=Date.now(),manual=Number(state.manualUntil||0)>now;
   if(state.enabled===false&&!manual){const reason=downloadInterruptionReason(state.reason||'');return '后台下载已关闭'+(reason?' · '+reason:'');}
-  if(!manual&&state.total&&state.remaining===0&&!state.workerPid&&!state.activeCount)return `本轮已处理 · ${state.completed||0} / ${state.total}${state.unavailable?` · ${state.unavailable} 个已跳过，不影响其他游戏`:''}`;
-  const pauses:Record<string,string>={'wallpaper-on-battery':'离电关闭已生效，壁纸缓存和下载已暂停','wallpaper-power-unknown':'正在确认真实电源，壁纸任务已暂停','game-running':'游戏运行中，后台下载已暂停','battery-saver':'节电模式下暂停后台下载','low-battery':'低电量，后台下载已暂停','capacity-unavailable':'正在检查下载条件','media-power-transition':'电源切换中，后台下载已暂停','media-storage-unavailable':'存储暂不可用，等待恢复后继续下载','media-disk-space-low':'磁盘余量不足，后台下载已暂停','media-cache-budget-full':'壁纸缓存已满，后台下载已暂停'};
+  const idle=!state.workerPid&&!state.activeCount;
+  const preparing=Number(state.inventoryAwaitUntil||0)>now&&state.inventoryReadyId!==state.inventoryRequestId;
+  const waiting=Number(state.nextDueAt||0)>now&&idle;
+  const drained=!manual&&idle&&!waiting&&!preparing&&!state.catalogPending&&!state.failed&&
+    (state.total||0)>0&&state.remaining===0&&state.completed===state.total;
+  const recovering=drained?accelerationWaitCount(state):0;
+  if(drained&&!recovering&&(['pending','completed'].includes(state.phase||'')||state.phase==='paused'&&state.nextDueAt===-1))
+    return `本轮已处理 · ${state.completed} / ${state.total}${state.unavailable?` · ${state.unavailable} 个已跳过，不影响其他游戏`:''}`;
+  const pauses:Record<string,string>={'wallpaper-on-battery':'离电关闭已生效，壁纸缓存和下载已暂停','wallpaper-power-unknown':'正在确认真实电源，壁纸任务已暂停','game-running':'游戏运行中，后台下载已暂停','battery-saver':'节电模式下暂停后台下载','low-battery':'低电量，后台下载已暂停','capacity-unavailable':'正在检查下载条件','media-power-transition':'电源切换中，后台下载已暂停'};
   const resource:Record<string,string>={'startup-protection':'启动保护：前 30 秒不自动下载','on-battery':'电池模式，自动下载已停止','power-unknown':'正在确认供电，暂不自动下载','cpu-unknown':'正在检测 CPU 负载','cpu-busy':`CPU 占用超过 ${state.cpuThreshold||15}%，自动下载已暂停`,'cpu-recovering':'CPU 负载下降，稳定后继续下载'};
   const resourcePause=manual&&['cpu-busy','cpu-unknown','cpu-recovering'].includes(state.resourcePauseReason||'')?'':state.resourcePauseReason;
-  if(resourcePause)return resource[resourcePause]||'后台下载等待恢复';
-  if(state.pauseReason&&!(manual&&state.pauseReason==='game-running'))return (pauses[state.pauseReason]||'后台下载已暂停，条件恢复后继续')+(/video-selection-expired/.test(state.reason||'')?' · '+downloadInterruptionReason(state.reason||''):'');
+  if(resourcePause)return resource[resourcePause]||capacityPauses.get(resourcePause)||'后台下载等待恢复';
+  if(state.pauseReason&&!(manual&&(state.pauseReason==='game-running'||state.manualSelectedCacheOverride===true&&['media-cache-budget-full','media-cache-budget-unknown'].includes(state.pauseReason))))return (capacityPauses.get(state.pauseReason)||pauses[state.pauseReason]||'后台下载已暂停，条件恢复后继续')+(/video-selection-expired/.test(state.reason||'')?' · '+downloadInterruptionReason(state.reason||''):'');
   const count=manual&&(state.manualTotal||0)>0?`${state.manualCompleted||0} / ${state.manualTotal}`:`${state.completed||0} / ${state.total||0}`;
-  const waiting=Number(state.nextDueAt||0)>Date.now()&&!state.workerPid&&!state.activeCount;
-  if(waiting){const reason=downloadInterruptionReason(state.pendingReason||state.reason||'');const seconds=Math.max(1,Math.ceil((Number(state.nextDueAt)-Date.now())/1000));return `${manual?'手动补齐':'后台下载'}等待重试 · ${reason||'本轮剩余任务暂不可用'} · 约 ${seconds} 秒后复查 · ${count}`;}
-  if(manual){const preparing=Number(state.inventoryAwaitUntil||0)>Date.now()&&state.inventoryReadyId!==state.inventoryRequestId;const detail=preparing?'正在获取游戏清单':state.workerPid?'下载进程正在准备':'正在启动下载';return `手动补齐中 · ${state.current?.name||detail}${preparing?'':` · ${count}`}`;}
+  if(recovering){
+    const skipped=state.unavailable!-recovering;
+    return `${recovering} 个等待加速恢复${skipped?` · ${skipped} 个已跳过`:''}`;
+  }
+  if(waiting){const reason=downloadInterruptionReason(state.pendingReason||state.reason||'');const seconds=Math.max(1,Math.ceil((Number(state.nextDueAt)-now)/1000));return `${manual?'手动补齐':'后台下载'}等待重试 · ${reason||'本轮剩余任务暂不可用'} · 约 ${seconds} 秒后复查 · ${count}`;}
+  if(state.phase==='retrying'||state.phase==='requesting')return `${manual?'手动补齐':'后台下载'}${state.phase==='retrying'?'等待重试':'正在重新请求'}${state.current?.name?` · ${state.current.name}`:''} · ${count}`;
+  if(manual){const detail=preparing?'正在获取游戏清单':state.workerPid?'下载进程正在准备':'正在启动下载';return `手动补齐中 · ${state.current?.name||detail}${preparing?'':` · ${count}`}`;}
   if(state.phase==='identifying')return `正在识别已加入 Steam 的非 Steam 游戏 · ${state.current?.name||''} · ${count}`;
   if(['starting','resolving','downloading','publishing'].includes(state.phase||''))return `${(state.activeCount||0)>1?`正在下载 ${state.activeCount} 个`:state.current?.name||'正在准备壁纸'}${state.resumedBytes?' · 断点续传':''} · ${count}${state.totalBytes?` · ${Math.min(100,Math.floor((state.bytes||0)*100/state.totalBytes))}%`:''}`;
   if(state.phase==='deferred'||state.phase==='paused'){const reason=downloadInterruptionReason(state.pendingReason||state.reason||'');return `${reason||'后台下载等待恢复'} · ${count}`;}
-  return state.total?`本轮已处理 · ${count}${state.unavailable?` · ${state.unavailable} 个已跳过，不影响其他游戏`: ''}`:'等待补齐动态壁纸';
+  if(preparing||state.catalogPending)return '正在准备本轮队列';
+  if((state.failed||0)>0)return `壁纸下载未完成 · ${state.failed} 项失败 · ${count}`;
+  if((state.remaining||0)>0)return `壁纸等待下载 · ${state.remaining} 项待办 · ${count}`;
+  return '等待补齐动态壁纸';
 }
 export function downloadInterruptionReason(reason:string){
+  const capacityPause=capacityPauses.get(reason);if(capacityPause)return capacityPause;
   if(reason==='media-steam-facts-unavailable')return '正在等待 Steam 状态确认，稍后自动重试';
   if(reason==='download-source-cleanup-incomplete')return '正在等待后台任务退出，稍后自动重试';
   if(/automatic-.*budget-exhausted/.test(reason))return '该游戏已用尽自动尝试预算，已跳过；可手动重试';
@@ -62,6 +92,7 @@ export function downloadInterruptionReason(reason:string){
 interface DownloadPorts {
   workAllowed:()=>boolean;invoke:typeof invoke;enabled:()=>boolean;ready:()=>boolean;threshold:()=>number;
   subscribePower:typeof onSharedPowerLifecycle;
+  readPower:typeof getSharedPowerLifecycle;
   listen:(listener:(state:MediaDownloadState)=>void)=>()=>void;
   schedule:typeof setTimeout;cancel:typeof clearTimeout;
 }
@@ -74,7 +105,8 @@ export class MediaDownloads {
   private wakeReadCanRetry=false;
   private wakeStatusPending=false;
   private wakeStatusFollowup=false;
-  private statusDeniedOperation:string|undefined;
+  private wakeProgressRevision=0;
+  private statusDeniedAdmission:string|undefined;
   private active=false;private suspended=false;private syncing=false;private again=false;private epoch=0;
   private applied='';private submitted='';private failures=0;
   private checking:Promise<void>|null=null;private reading:Promise<void>|null=null;
@@ -83,7 +115,7 @@ export class MediaDownloads {
   private startupTimer:ReturnType<typeof setTimeout>|null=null;private startupChecked=false;private startupDeadline=0;
   private retry:ReturnType<typeof setTimeout>|null=null;private port:DownloadPorts;
   constructor(port:Partial<DownloadPorts>={}){
-    this.port={workAllowed:()=>!wallpaperPowerBlocked(),invoke,enabled:()=>getUiSetting('steamWallpaperBackgroundDownload'),ready:uiSettingsLoaded,threshold:()=>getUiSetting('steamWallpaperDownloadCpuThreshold'),subscribePower:onSharedPowerLifecycle,listen:listener=>on<MediaDownloadState>('gameMedia.downloadsChanged',listener),schedule:(...args)=>globalThis.setTimeout(...args),cancel:timer=>globalThis.clearTimeout(timer),...port};
+    this.port={workAllowed:()=>!wallpaperPowerBlocked(),invoke,enabled:()=>getUiSetting('steamWallpaperBackgroundDownload'),ready:uiSettingsLoaded,threshold:()=>getUiSetting('steamWallpaperDownloadCpuThreshold'),subscribePower:onSharedPowerLifecycle,readPower:getSharedPowerLifecycle,listen:listener=>on<MediaDownloadState>('gameMedia.downloadsChanged',listener),schedule:(...args)=>globalThis.setTimeout(...args),cancel:timer=>globalThis.clearTimeout(timer),...port};
   }
   private display(state:MediaDownloadState){
     this.state=state;this.armStartupCheck();
@@ -138,19 +170,22 @@ export class MediaDownloads {
   }
   refresh(retryWakeRead=false):Promise<void>{
     if(!this.active||this.suspended)return Promise.resolve();
-    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
-    if(!this.port.ready()||!this.port.workAllowed()||!scope||power?.scopeReadbackPending||this.statusDeniedOperation===operation){
+    const power=this.port.readPower(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+    const statusAdmission=downloadStatusAdmission(power);
+    if(!this.port.ready()||!this.port.workAllowed()||!scope||power?.scopeReadbackPending||this.statusDeniedAdmission===statusAdmission){
       if(retryWakeRead)this.wakeReadDeferred=true;
       return Promise.resolve();
     }
     if(this.reading)return this.reading;
+    this.statusDeniedAdmission=undefined;
     const deferred=this.wakeReadDeferred;
     this.wakeReadDeferred=null;
     if(retryWakeRead||deferred!==null)this.wakeStatusPending=true;
     retryWakeRead ||= deferred===true;
+    this.wakeProgressRevision=0;
     const read=this.readAbort=new AbortController();
     const current=()=>{
-      const live=getSharedPowerLifecycle();
+      const live=this.port.readPower();
       return this.readAbort===read&&this.active&&!this.suspended&&this.port.workAllowed()&&!live?.scopeReadbackPending&&sharedPowerOperationKey(live)===operation;
     };
     const readStatus=async(retry:boolean):Promise<void>=>{
@@ -164,8 +199,13 @@ export class MediaDownloads {
       try{state=await this.port.invoke<MediaDownloadState>('gameMedia.downloads',{powerScope:scope}, {signal:read.signal,timeoutMs:5000});}
       catch(error){
         if(error instanceof IpcRemoteError&&error.message==='media-power-transition'){
-          if(current())this.statusDeniedOperation=operation;
-          preserveReadNeed();return;
+          preserveReadNeed();
+          if(current()){
+            this.statusDeniedAdmission=statusAdmission;
+            if(this.wakeStatusPending&&downloadStatusAdmission(this.port.readPower())!==statusAdmission)
+              this.wakeStatusFollowup=true;
+          }
+          return;
         }
         if(!current()){
           preserveReadNeed();return;
@@ -179,7 +219,14 @@ export class MediaDownloads {
       // An explicit Native checkpoint result owns its existing recovery rules.
       // Only an unresolved transport read can be repaired by the next notice.
       if(downloadReadUnavailable(state)&&!(state.reason==='queue-unreadable'&&mayRetry()))this.wakeStatusPending=false;
+      const progressOvertookReply=mayRetry()&&!downloadReadUnavailable(state)&&
+        this.wakeProgressRevision>Math.max(Number(state.statusRevision)||0,this.authoritativeRevision);
       this.accept(state,observation,true);
+      if(progressOvertookReply&&current()){
+        this.wakeStatusPending=true;
+        await retryStatus();
+        return;
+      }
       // Native can report a transient checkpoint failure in a successful IPC response.
       if(state.phase==='deferred'&&state.reason==='queue-unreadable'&&mayRetry()){
         await retryStatus();
@@ -189,7 +236,7 @@ export class MediaDownloads {
     };
     const pending=readStatus(retryWakeRead).catch(()=>{/* Keep the last actual native reason. */}).finally(()=>{
       if(this.readAbort!==read)return;
-      const currentAtSettlement=current()&&this.statusDeniedOperation!==operation;
+      const currentAtSettlement=current()&&this.statusDeniedAdmission!==downloadStatusAdmission(this.port.readPower());
       const followup=this.wakeStatusPending&&this.wakeStatusFollowup;
       this.readAbort=null;this.reading=null;this.wakeStatusFollowup=false;
       if(followup)void this.refresh();
@@ -243,7 +290,7 @@ export class MediaDownloads {
   }
   sync(){
     if(!this.active||!this.port.ready())return;
-    const power=getSharedPowerLifecycle();
+    const power=this.port.readPower();
     if(power&&!isSharedPowerLifecycleAdmitted(power)){
       this.configurationDeferredByPower=true;
       return;
@@ -275,12 +322,12 @@ export class MediaDownloads {
   }
   recheck():Promise<void>{
     if(!this.active||this.suspended||!this.port.ready()||!this.port.workAllowed()||!this.port.enabled()&&!(Number(this.state.manualUntil||0)>Date.now()))return Promise.resolve();
-    const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
+    const power=this.port.readPower(),scope=sharedPowerWriteScope(power),operation=sharedPowerOperationKey(power);
     if(!scope||!operation||power?.scopeReadbackPending)return Promise.resolve();
     if(this.checking)return this.checking;
     const epoch=this.epoch,generation=this.commandGeneration,observation=this.acceptedNativeStates;
     const isCurrent=()=>{
-      const live=getSharedPowerLifecycle();
+      const live=this.port.readPower();
       return this.active&&!this.suspended&&epoch===this.epoch&&generation===this.commandGeneration&&
         !live?.scopeReadbackPending&&sharedPowerOperationKey(live)===operation;
     };
@@ -299,7 +346,7 @@ export class MediaDownloads {
   private async manualCommand(args:{manual?:boolean;cancelManual?:boolean;expectedManualRequestId?:string}){
     if(!this.port.workAllowed()&&!args.cancelManual)throw Error(wallpaperPowerReason()||'wallpaper-power-paused');
     // The public cache can revoke admission before this owner's callback runs.
-    const power=args.manual?getSharedPowerLifecycle():null;
+    const power=args.manual?this.port.readPower():null;
     const powerScope=sharedPowerWriteScope(power),powerKey=sharedPowerOperationKey(power),revision=power?.publicationRevision;
     if(args.manual&&(!this.active||this.suspended||!powerScope||!powerKey||power?.scopeReadbackPending||
         typeof revision!=='number'||!Number.isSafeInteger(revision)||revision<0))
@@ -308,7 +355,7 @@ export class MediaDownloads {
     const value=await this.port.invoke<ManualDownloadReply>('gameMedia.background',args.manual?
       {...args,powerScope,powerPublicationRevision:revision}:args,{timeoutMs:8000});
     if(args.manual){
-      const live=getSharedPowerLifecycle();
+      const live=this.port.readPower();
       if(!this.active||this.suspended||epoch!==this.epoch||generation!==this.commandGeneration||live?.scopeReadbackPending||
           sharedPowerOperationKey(live)!==powerKey||live?.publicationRevision!==revision)return value;
     }
@@ -324,8 +371,37 @@ export class MediaDownloads {
   cancelManual(expectedManualRequestId:string){return this.manualCommand({cancelManual:true,expectedManualRequestId});}
   start(){
     if(this.active)return()=>{};
-    this.active=true;this.statusDeniedOperation=undefined;this.configurationInterrupted=this.configurationDeferredByPower=false;this.suspended=true;const epoch=++this.epoch;this.applied='';this.submitted='';this.failures=0;
-    const off=this.port.listen(state=>{if(this.active&&epoch===this.epoch)this.accept(state);});
+    this.active=true;this.statusDeniedAdmission=undefined;this.configurationInterrupted=this.configurationDeferredByPower=false;this.suspended=true;const epoch=++this.epoch;this.applied='';this.submitted='';this.failures=0;
+    let observedOperation:string|undefined;
+    let lastReusedProgressHint=0;
+    const off=this.port.listen(state=>{
+      const live=this.port.readPower();
+      if(!this.active||epoch!==this.epoch||this.suspended||!observedOperation||
+        sharedPowerOperationKey(live)!==observedOperation||live?.scopeReadbackPending)return;
+      // Progress pushes have no sleep stamp. Even a higher revision can have
+      // been queued before suspend while the current status read is still owed.
+      if(this.wakeStatusPending||this.wakeReadDeferred!==null){
+        const revision=state.statusRevision;
+        // A progress notification can arrive ahead of a reply that sampled
+        // earlier. Retain its revision only as a hint for the existing retry.
+        if(this.readAbort&&Number.isSafeInteger(revision)&&typeof revision==='number'&&revision>this.wakeProgressRevision)
+          this.wakeProgressRevision=revision;
+        return;
+      }
+      if(live?.publicationAdmissionReused){
+        // An unstamped push cannot identify which admission produced it.
+        // Its revision can request a bounded read without publishing its payload.
+        const revision=state.statusRevision;
+        if(typeof revision==='number'&&Number.isSafeInteger(revision)&&
+          revision>Math.max(lastReusedProgressHint,this.authoritativeRevision,Number(this.state.statusRevision)||0)&&
+          !this.readAbort&&this.port.ready()&&this.port.workAllowed()&&this.statusDeniedAdmission!==downloadStatusAdmission(live)){
+          lastReusedProgressHint=revision;
+          void this.refresh(true);
+        }
+        return;
+      }
+      this.accept(state);
+    });
     const power=subscribeWallpaperPowerChanged(blocked=>{
       const deferredWakeRead=this.wakeReadDeferred??(this.wakeStatusPending?this.readAbort!==null&&this.wakeReadCanRetry:null);
       const wakeStatusFollowup=this.wakeStatusFollowup;
@@ -348,12 +424,22 @@ export class MediaDownloads {
     const lifecycle=this.port.subscribePower(state=>{
       const admitted=!state.scopeReadbackPending&&isSharedPowerLifecycleAdmitted(state);
       const admissionRevision=state.admissionRevision??0,admissionChanged=admissionRevision!==powerAdmissionRevision;
-      if(!this.active||epoch!==this.epoch||!admissionChanged&&powerPhase===state.phase&&powerGeneration===state.generation&&powerKnown===state.known&&powerAdmitted===admitted&&powerNotificationSequence===state.observedNotificationSequence&&powerSuspendSerial===state.suspendSerial)return;
+      if(!this.active||epoch!==this.epoch)return;
+      if(!admissionChanged&&powerPhase===state.phase&&powerGeneration===state.generation&&powerKnown===state.known&&powerAdmitted===admitted&&powerNotificationSequence===state.observedNotificationSequence&&powerSuspendSerial===state.suspendSerial){
+        // A newer Ready can release a Native rejection without moving the operation scope.
+        if(admitted&&this.wakeStatusPending&&!this.reading&&this.statusDeniedAdmission!==undefined&&
+          this.statusDeniedAdmission!==downloadStatusAdmission(state))void this.refresh();
+        return;
+      }
       const readScopeChanged=admissionChanged||powerGeneration!==state.generation||powerAdmitted!==admitted||powerSuspendSerial!==state.suspendSerial;
-      if(readScopeChanged)wakeReadyRecheckUsed=false;
+      if(readScopeChanged){
+        wakeReadyRecheckUsed=false;
+        lastReusedProgressHint=0;
+      }
       const notificationAdvanced=powerNotificationSequence!==undefined&&state.observedNotificationSequence!==undefined&&state.observedNotificationSequence>powerNotificationSequence;
       powerAdmissionRevision=admissionRevision;
       powerPhase=state.phase;powerGeneration=state.generation;powerKnown=state.known;powerAdmitted=admitted;powerNotificationSequence=state.observedNotificationSequence;powerSuspendSerial=state.suspendSerial;
+      observedOperation=admitted?sharedPowerOperationKey(state):undefined;
       this.suspended=!admitted;
       const old=readScopeChanged?this.detachReadScope():null;
       try{
@@ -372,7 +458,7 @@ export class MediaDownloads {
         // Abort listeners can synchronously deliver newer power facts.
         old?.abort();
       }
-    },{observeNotificationSequence:true,observeSuspendSerial:true,onReadyRecheck:state=>{
+    },{observeNotificationSequence:true,observeSuspendSerial:true,observePublicationRevision:true,onReadyRecheck:state=>{
       if(!this.active||epoch!==this.epoch||this.suspended||!this.wakeStatusPending||wakeReadyRecheckUsed||
         !this.port.ready()||!this.port.workAllowed()||state.scopeReadbackPending||!isSharedPowerLifecycleAdmitted(state)||
         state.generation!==powerGeneration||state.suspendSerial!==powerSuspendSerial||
@@ -408,6 +494,3 @@ export class MediaDownloads {
 }
 export const gameMediaDownloads=new MediaDownloads();
 export const backgroundDownloadEnabled=()=>getUiSetting('steamWallpaperBackgroundDownload');
-export async function setBackgroundDownloadEnabled(enabled:boolean){await setUiSettings({steamWallpaperBackgroundDownload:enabled});}
-
-export async function setDownloadCpuThreshold(threshold:number){await setUiSettings({steamWallpaperDownloadCpuThreshold:threshold});}

@@ -10,7 +10,7 @@ if(process.argv.includes('--repair-reply-only')){
  const detail=descriptor.template.content.match(/class="decky-connection-detail">\{\{([^}]+)\}\}/)?.[1];
  assert.ok(start>=0&&end>start&&detail,'production Decky state/repair/view binding must exist');
  const actual=transformSync(
-  '(ports=>{const {ref,computed,steamUiState,deckySidebar,deckySidebarCanRepair,deckyConnectionSummary,deckySidebarDescription,showNotice}=ports;'+'const captureKeyFeedbackPopupActivation=()=>null;let steamSectionFeedbackEpoch=0;'+source.slice(start,end)+
+  '(ports=>{const {ref,computed,steamUiState,deckySidebar,deckySidebarCanRepair,deckyConnectionSummary,deckySidebarDescription,showNotice,captureSharedPowerPublicationPermit}=ports;'+'const captureKeyFeedbackPopupActivation=()=>null;let steamSectionFeedbackEpoch=0;'+source.slice(start,end)+
   ';return {acceptDeckyState,repairDeckyConnection,detail:()=>('+detail.replace(/\b(decky[A-Z][A-Za-z]+)\b(?!\.value)/g,'$1.value')+'),busy:()=>deckyBusy.value};})',
   {loader:'ts'}).code;
  // Vue template refs unwrap identifiers, not properties. Preserve the direct
@@ -22,13 +22,15 @@ if(process.argv.includes('--repair-reply-only')){
  const identity={known:true,running:true,mode:'bigpicture',pid:124,birth:'456'};
  const cases=[];
  for(const edge of ['stable-success','stable-rejection','stable-power-refusal','stable-power-uncertain','new-connected','same-native-wire-connected','launch-blocked','new-repairable','new-power-state','steam-identity-changed','steam-mode-changed','old-state-rejected',
-  'retained-official-accepted','retained-official-refused','retained-official-cleared','retained-official-new-revision','retained-official-power-lost']){
-  let release,reject;const calls=[],notices=[],steamUiState=ref({...identity});
-  const api=mount({ref,computed,...module.exports,steamUiState,showNotice:msg=>notices.push(msg),deckySidebar:{repairConnection(...args){calls.push(args);return new Promise((yes,no)=>{release=yes;reject=no;});}}});
+  'retained-official-accepted','retained-official-refused','retained-official-cleared','retained-official-new-revision','retained-official-power-lost','publication-only']){
+  let release,reject,publication=10;const calls=[],notices=[],steamUiState=ref({...identity});
+  const permit={wire:{powerScope:[4,2,9],powerPublicationRevision:10},current:()=>publication===10};
+  const api=mount({ref,computed,...module.exports,steamUiState,captureSharedPowerPublicationPermit:()=>permit,showNotice:msg=>notices.push(msg),deckySidebar:{repairConnection(...args){calls.push(args);return new Promise((yes,no)=>{release=yes;reject=no;});}}});
   try{
    const initial=edge.startsWith('retained-official-')?retainedOutage:baselineState;
    api.acceptDeckyState(initial);assert.equal(calls.length,0);
-   const request=api.repairDeckyConnection();assert.equal(api.busy(),true);assert.deepEqual(calls,[[124,'456',21]]);
+   const request=api.repairDeckyConnection();assert.equal(api.busy(),true);assert.deepEqual(calls[0].slice(0,3),[124,'456',21]);
+   assert.equal(calls[0][3],permit);
    const initialDetail=api.detail();
    let phase=initial;
    if(edge==='new-connected'||edge==='same-native-wire-connected')phase={...phase,revision:edge==='new-connected'?22:21,connectionRevision:2,pid:98,phase:'loader-started',mirrorConnected:true};
@@ -42,11 +44,12 @@ if(process.argv.includes('--repair-reply-only')){
    if(edge==='old-state-rejected')api.acceptDeckyState({...baselineState,revision:20,enabled:false,phase:'disabled'});
    if(edge==='steam-identity-changed')steamUiState.value={...identity,birth:'457'};
    if(edge==='steam-mode-changed')steamUiState.value={...identity,mode:'desktop'};
+   if(edge==='publication-only')publication++;
    const pending=api.detail();
    if(edge==='stable-rejection'||edge==='same-native-wire-connected')reject(Error('simulated timeout'));
    else if(edge==='stable-power-refusal')release({ok:false,mutated:false,requestDispatched:false,reason:'decky-repair-power-expired'});
    else if(edge==='stable-power-uncertain')release({ok:false,mutated:true,uncertain:true,reason:'decky-repair-result-unconfirmed'});
-   else release({ok:edge==='stable-success'||edge==='old-state-rejected'||edge==='launch-blocked'||edge.startsWith('retained-official-')&&edge!=='retained-official-refused',mutated:false,requestDispatched:true});
+   else release({ok:edge==='publication-only'||edge==='stable-success'||edge==='old-state-rejected'||edge==='launch-blocked'||edge.startsWith('retained-official-')&&edge!=='retained-official-refused',mutated:false,requestDispatched:true});
    await request;
    assert.equal(api.busy(),false);assert.equal(calls.length,1);
    const after=api.detail();
@@ -56,6 +59,7 @@ if(process.argv.includes('--repair-reply-only')){
    else if(edge==='stable-success'||edge==='old-state-rejected')assert.match(after,/已请求恢复，等待连接/);
    else if(edge==='retained-official-accepted')assert.match(after,/已请求恢复，等待连接/);
    else if(edge==='retained-official-refused')assert.match(after,/暂时无法修复/);
+   else if(edge==='publication-only')assert.equal(after,module.exports.deckyConnectionSummary(initial).detail,'old repair reply must not own the new publication');
    else{
     const authoritative=module.exports.deckyConnectionSummary(phase).detail;
     assert.equal(after,authoritative,'late repair reply must not hide the current status');

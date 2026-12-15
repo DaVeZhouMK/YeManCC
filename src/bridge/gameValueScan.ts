@@ -2,6 +2,7 @@ import { app, fs, shell } from './api';
 import { getLockedGameTarget, validateLockedGameTarget, type LockedGameTarget } from './gameQuickSession';
 import { getSettingsGeneration } from './settingsRepository';
 import { assertTrainerPowerReady, getTrainerLifecycleEpoch, subscribeTrainerLifecycle } from './trainerLifecycle';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, sharedPowerOperationKey } from './powerLifecycleState';
 import { reportFrontendError } from '@/robust/frontendDiagnostics';
 
 export type GameValueType = 'int32' | 'int64' | 'float' | 'double';
@@ -72,15 +73,18 @@ async function readSessionDocument(path: string, maximum: number): Promise<Recor
   if (exists !== true) throw new ScanSessionFileError('数值会话文件存在性未知');
   return parseSessionDocument(await sessionIO(fs.readTextFile(path, maximum, { bounded: true, timeoutMs: SESSION_IO_MS })), maximum);
 }
-async function writeSessionDocument(path: string, value: Record<string, unknown>): Promise<void> {
+type SessionPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+
+async function writeSessionDocument(path: string, value: Record<string, unknown>, permit: SessionPermit): Promise<void> {
+  assertPermit(permit);
   const text = JSON.stringify({ ...value, schemaVersion: 1 });
-  await sessionIO(fs.writeTextFileAtomic(path, text, SESSION_IO_MS));
+  await sessionIO(fs.writeTextFileAtomic(path, text, SESSION_IO_MS, { ...permit.wire, requireExactPowerPublication: true }));
   const readback = await sessionIO(fs.readTextFile(path, 16384, { bounded: true, timeoutMs: SESSION_IO_MS }));
   if (readback !== text) throw new ScanSessionFileError('数值会话写入未确认，未授权后续操作');
 }
 
 const freshDraft = (): GameValueDraft => ({ firstValue: '', nextValue: '', desiredValue: '99999' });
-interface Session { root: string; token: string; target: LockedGameTarget; generation: number; lifecycleEpoch: number; powerGeneration: number; stopLifecycle: () => void; dispatched: boolean; pendingCommands: number; terminalReason: string | null; state: GameValueState | null; draft: GameValueDraft; lastSeen: number; pollBusy: boolean; leasing?: Promise<void>; timer: ReturnType<typeof setInterval> | null; queue: Promise<unknown> }
+interface Session { root: string; token: string; target: LockedGameTarget; generation: number; lifecycleEpoch: number; powerGeneration: number; powerKey: string; stopLifecycle: () => void; dispatched: boolean; pendingCommands: number; terminalReason: string | null; state: GameValueState | null; draft: GameValueDraft; lastSeen: number; pollBusy: boolean; leasing?: Promise<void>; timer: ReturnType<typeof setInterval> | null; queue: Promise<unknown> }
 let current: Session | null = null;
 let starting: { target: LockedGameTarget; generation: number; epoch: number; restart: boolean; promise: Promise<GameValueState> } | null = null;
 let startEpoch = 0;
@@ -91,9 +95,26 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 function randomHex(bytes: number): string { const value = crypto.getRandomValues(new Uint8Array(bytes)); return [...value].map(n => n.toString(16).padStart(2, '0')).join(''); }
 function sameTarget(a: Pick<LockedGameTarget, 'pid' | 'processCreated' | 'path'> | null, b: Session['target']): boolean { return validTarget(a) && validTarget(b) && a.pid === b.pid && a.processCreated === b.processCreated && a.path.replace(/\//g, '\\').toLowerCase() === b.path.replace(/\//g, '\\').toLowerCase(); }
 function copy(state: GameValueState | null): GameValueState | null { return state ? { ...state, rows: state.rows.map(row => ({ ...row })) } : null; }
-function notify(session: Session): void { if (session !== current) return; for (const listener of [...listeners]) { try { listener(copy(session.state)); } catch { /* Observers cannot interrupt the helper. */ } } }
+function sessionPowerCurrent(session: Session): boolean {
+  return session.powerKey === sharedPowerOperationKey(getSharedPowerLifecycle());
+}
+function sessionOwnerCurrent(session: Session): boolean {
+  return session === current && session.lifecycleEpoch === getTrainerLifecycleEpoch() &&
+    session.generation === getSettingsGeneration();
+}
+function notify(session: Session): void {
+  for (const listener of [...listeners]) {
+    if (!sessionOwnerCurrent(session) || !sessionPowerCurrent(session)) return;
+    if (!listeners.has(listener)) continue;
+    try { listener(copy(session.state)); } catch { /* Observers cannot interrupt the helper. */ }
+  }
+}
 function assertSession(session: Session): void {
-  if (session !== current || session.lifecycleEpoch !== getTrainerLifecycleEpoch() || session.generation !== getSettingsGeneration()) throw new Error('YMCC锁定游戏已改变，请重新打开数值搜索');
+  if (!sessionOwnerCurrent(session)) throw new Error('YMCC锁定游戏已改变，请重新打开数值搜索');
+  if (!sessionPowerCurrent(session)) throw new Error('电源状态已改变，请重新打开数值搜索');
+}
+function assertPermit(permit: SessionPermit | null): asserts permit is SessionPermit {
+  if (!permit?.current()) throw new Error('电源状态已改变，本次数值请求已取消');
 }
 function assertOpenSession(session: Session): void {
   assertSession(session);
@@ -117,12 +138,17 @@ function accept(session: Session, value: unknown): GameValueState {
   if (state.count < state.rows.length || state.rows.some(row => !object(row) || typeof row.address !== 'string' || !/^[0-9A-F]{16}$/.test(row.address) || (row.value !== null && typeof row.value !== 'string'))) throw new Error('数值搜索结果无效');
   if (!Number.isFinite(state.at) || Date.now() - state.at > 6000 || state.at - Date.now() > 1000 || !['int32','int64','float','double'].includes(state.dataType)) throw new Error('数值搜索状态已过期');
   session.lastSeen = Date.now(); if (state.stage === 'closed') session.terminalReason = state.message;
-  session.state = state.stage === 'closed' ? closedObservation(state, state.message) : copy(state); notify(session); return copy(session.state)!;
+  session.state = state.stage === 'closed' ? closedObservation(state, state.message) : copy(state);
+  notify(session);
+  assertSession(session);
+  return copy(session.state)!;
 }
-async function lease(session: Session): Promise<void> {
-  assertOpenSession(session); if (session.leasing) return session.leasing;
+async function lease(session: Session, permit = captureSharedPowerPublicationPermit()): Promise<void> {
+  assertOpenSession(session);
+  assertPermit(permit);
+  if (session.leasing) return session.leasing;
   if (session.state && Date.now() - session.lastSeen > 6000) throw new Error('数值会话连接已中断，请重新打开');
-  const operation = writeSessionDocument(session.root + '\\lease.json', { token: session.token, at: Date.now() }).then(() => assertSession(session));
+  const operation = writeSessionDocument(session.root + '\\lease.json', { token: session.token, at: Date.now() }, permit).then(() => assertSession(session));
   session.leasing = operation;
   try { await operation; } finally { if (session.leasing === operation) session.leasing = undefined; }
 }
@@ -144,14 +170,18 @@ async function poll(session: Session): Promise<void> {
     notify(session); await sessionIO(fs.writeTextFileAtomic(session.root + '\\stop', 'stop', SESSION_IO_MS)).catch(() => {});
   } finally { session.pollBusy = false; }
 }
-export function getGameValueState(): GameValueState | null { return copy(current?.state || null); }
+function observableSession(): Session | null {
+  return current && sessionOwnerCurrent(current) && sessionPowerCurrent(current) ? current : null;
+}
+export function getGameValueState(): GameValueState | null { return copy(observableSession()?.state ?? null); }
 export function getGameValueSessionTarget(): LockedGameTarget | null {
-  return current && current.terminalReason === null && current.state?.stage !== 'closed' ? { ...current.target } : null;
+  const session = observableSession();
+  return session && session.terminalReason === null && session.state?.stage !== 'closed' ? { ...session.target } : null;
 }
 function draftSession(target: LockedGameTarget): Session | null {
-  return current && sameTarget(target, current.target)
-    && target.lockGeneration === current.target.lockGeneration
-    && current.generation === getSettingsGeneration() && current.lifecycleEpoch === getTrainerLifecycleEpoch() && current.terminalReason === null && current.state?.stage !== 'closed' ? current : null;
+  const session = observableSession();
+  return session && sameTarget(target, session.target) && target.lockGeneration === session.target.lockGeneration &&
+    session.terminalReason === null && session.state?.stage !== 'closed' ? session : null;
 }
 export function getGameValueDraft(target: LockedGameTarget): GameValueDraft {
   const session = draftSession(target); return session ? { ...session.draft } : freshDraft();
@@ -241,17 +271,24 @@ function unavailable(result: GameValueScanAvailability): GameValueScanAvailabili
   reportCeFailure('game-value-scan.probe', 'discovery', result.message, result.code);
   return result;
 }
-export async function probeGameValueScanAvailability(): Promise<GameValueScanAvailability> {
+const retiredProbe: GameValueScanAvailability = { available: false, code: 'power-retired', message: '电源或页面状态已改变，本次CE检测已取消' };
+async function probeWithPower(power: SessionPermit, isCurrent: () => boolean): Promise<GameValueScanAvailability> {
   let resultPath = '', confirmed = false;
   try {
-  const [directory, data] = await sessionIO(Promise.all([app.powerControlDir(SESSION_IO_MS), app.dataDir(SESSION_IO_MS)]));
-  const program = directory.replace(/[\\/]+$/, '') + '\\MemoryScan\\MemoryScanHost.exe';
-  if (!(await sessionIO(fs.exists(program, SESSION_IO_MS)))) return unavailable({ available: false, code: 'adapter-missing', message: '缺少数值搜索组件，请安装完整更新' });
-  resultPath = data.replace(/[\\/]+$/, '') + '\\ce-availability-' + randomHex(16) + '.json';
-    if (!(await sessionIO(shell.hidden(program, ['--probe', resultPath], SESSION_IO_MS))).ok) throw new Error('无法启动CE检测组件，请检查权限');
+    if (!isCurrent()) return retiredProbe;
+    const [directory, data] = await sessionIO(Promise.all([app.powerControlDir(SESSION_IO_MS), app.dataDir(SESSION_IO_MS)]));
+    if (!isCurrent()) return retiredProbe;
+    const program = directory.replace(/[\\/]+$/, '') + '\\MemoryScan\\MemoryScanHost.exe';
+    const exists = await sessionIO(fs.exists(program, SESSION_IO_MS));
+    if (!isCurrent()) return retiredProbe;
+    if (!exists) return unavailable({ available: false, code: 'adapter-missing', message: '缺少数值搜索组件，请安装完整更新' });
+    resultPath = data.replace(/[\\/]+$/, '') + '\\ce-availability-' + randomHex(16) + '.json';
+    if (!(await sessionIO(shell.hidden(program, ['--probe', resultPath], SESSION_IO_MS, false, power.wire))).ok) throw new Error('无法启动CE检测组件，请检查权限');
     const until = Date.now() + 5000;
     while (Date.now() < until) {
+      if (!isCurrent()) return retiredProbe;
       const result = await readSessionDocument(resultPath, 4096);
+      if (!isCurrent()) { confirmed = result !== null; return retiredProbe; }
       if (result !== null) {
         if (result.engine !== 'cheat-engine' || typeof result.available !== 'boolean' || (result.code !== undefined && typeof result.code !== 'string') || (result.message !== undefined && typeof result.message !== 'string')) throw new Error('CE检测回执无效，请更新数值搜索组件');
         confirmed = true;
@@ -260,9 +297,24 @@ export async function probeGameValueScanAvailability(): Promise<GameValueScanAva
       }
       await delay(100);
     }
-    return unavailable({ available: false, code: 'probe-timeout', message: 'CE检测超时，请稍后重试' });
-  } catch (error) { return unavailable({ available: false, code: 'probe-failed', message: '无法确认CE状态：' + String((error as Error).message || error) }); }
+    return isCurrent() ? unavailable({ available: false, code: 'probe-timeout', message: 'CE检测超时，请稍后重试' }) : retiredProbe;
+  } catch (error) { return isCurrent() ? unavailable({ available: false, code: 'probe-failed', message: '无法确认CE状态：' + String((error as Error).message || error) }) : retiredProbe; }
   finally { if (confirmed && resultPath) await sessionIO(fs.remove(resultPath)).catch(() => {}); }
+}
+export async function probeGameValueScanAvailability(): Promise<GameValueScanAvailability> {
+  let power = captureSharedPowerPublicationPermit();
+  let retired = false;
+  const epoch = getTrainerLifecycleEpoch();
+  const stop = subscribeTrainerLifecycle(() => { retired = true; });
+  const isCurrent = () => !retired && epoch === getTrainerLifecycleEpoch() && power?.current() === true;
+  try {
+    await assertTrainerPowerReady(epoch);
+    power ??= captureSharedPowerPublicationPermit();
+    if (!power || !isCurrent()) return { ...retiredProbe };
+    const result = await probeWithPower(power, isCurrent);
+    return isCurrent() ? result : { ...retiredProbe };
+  } catch { return { ...retiredProbe }; }
+  finally { stop(); }
 }
 export async function isGameValueScanAvailable(): Promise<boolean> { return (await probeGameValueScanAvailability()).available; }
 export function startGameValueSession(target: LockedGameTarget, options: { restart?: boolean } = {}): Promise<GameValueState> {
@@ -280,15 +332,21 @@ export function startGameValueSession(target: LockedGameTarget, options: { resta
   if (starting && starting.restart === restart && starting.epoch === epoch && starting.generation === generation && sameTarget(target, starting.target) && target.lockGeneration === starting.target.lockGeneration) return starting.promise;
   if (starting) return Promise.reject(new Error('旧数值会话正在结束，请关闭后重新打开'));
   let transferred = false, phase = 'admission';
+  let power = captureSharedPowerPublicationPermit();
   const stopLifecycle = subscribeTrainerLifecycle(() => { void stopGameValueSession().catch(() => {}); });
   const check = () => {
     if (epoch !== startEpoch || lifecycleEpoch !== getTrainerLifecycleEpoch() || generation !== getSettingsGeneration() || (!resumePinnedSession && (!sameTarget(getLockedGameTarget(), target) || getLockedGameTarget()?.lockGeneration !== target.lockGeneration))) throw new Error('锁定游戏或页面已改变，本次数值会话已取消');
+    if (power) assertPermit(power);
   };
   const action = (async () => {
     check();
     const powerGeneration = await assertTrainerPowerReady(lifecycleEpoch, undefined, true); check();
+    power ??= captureSharedPowerPublicationPermit();
+    assertPermit(power);
     phase = 'discovery';
-    const availability = await probeGameValueScanAvailability();
+    const availability = await probeWithPower(power, () => {
+      try { check(); return true; } catch { return false; }
+    });
     check();
     if (!availability.available) throw new Error(availability.message);
     phase = 'target';
@@ -299,7 +357,10 @@ export function startGameValueSession(target: LockedGameTarget, options: { resta
       if (!sameTarget(observed, target) || observed?.lockGeneration !== target.lockGeneration) throw new Error('锁定游戏已退出或改变，请重新获取游戏');
       targetConfirmed = true;
     }
-    if (!restart && current && sameTarget(target, current.target) && current.target.lockGeneration === target.lockGeneration && current.generation === getSettingsGeneration() && current.state && current.state.stage !== 'closed') return copy(current.state)!;
+    if (!restart && current && sameTarget(target, current.target) && current.target.lockGeneration === target.lockGeneration && current.generation === getSettingsGeneration() && current.state && current.state.stage !== 'closed') {
+      assertOpenSession(current);
+      return copy(current.state)!;
+    }
     phase = 'previous-session';
     try { await retireCurrentSession(); }
     catch (error) { check(); if (!(error instanceof CeReleasePendingError)) throw error; await reconcileRetiredSession(check); }
@@ -308,18 +369,19 @@ export function startGameValueSession(target: LockedGameTarget, options: { resta
     if (!Number.isSafeInteger(ownerId) || ownerId <= 4 || !ownerDirectory) throw new Error('无法核验YMCC会话身份');
     const program = directory.replace(/[\\/]+$/, '') + '\\MemoryScan\\MemoryScanHost.exe';
     if (!(await sessionIO(fs.exists(program, SESSION_IO_MS)))) throw new Error('缺少数值搜索组件，请安装完整更新');
-    const session: Session = { root: data.replace(/[\\/]+$/, '') + '\\memory-scan\\' + randomHex(16), token: randomHex(32), target: { ...target }, generation, lifecycleEpoch, powerGeneration, stopLifecycle, dispatched: false, pendingCommands: 0, terminalReason: null, state: null, draft: freshDraft(), lastSeen: Date.now(), timer: null, pollBusy: false, queue: Promise.resolve() };
+    const session: Session = { root: data.replace(/[\\/]+$/, '') + '\\memory-scan\\' + randomHex(16), token: randomHex(32), target: { ...target }, generation, lifecycleEpoch, powerGeneration, powerKey: power.operationKey, stopLifecycle, dispatched: false, pendingCommands: 0, terminalReason: null, state: null, draft: freshDraft(), lastSeen: Date.now(), timer: null, pollBusy: false, queue: Promise.resolve() };
     check();
     current = session;
     transferred = true;
     try {
-      await sessionIO(fs.mkdir(session.root + '\\requests', SESSION_IO_MS)); await sessionIO(fs.mkdir(session.root + '\\responses', SESSION_IO_MS));
-      await writeSessionDocument(session.root + '\\config.json', { token: session.token, pid: target.pid, processCreated: target.processCreated, path: target.path, ownerPid: ownerId, ownerDirectory });
-      await lease(session); assertSession(session);
+      await sessionIO(fs.mkdir(session.root + '\\requests', SESSION_IO_MS, power.wire)); check();
+      await sessionIO(fs.mkdir(session.root + '\\responses', SESSION_IO_MS, power.wire)); check();
+      await writeSessionDocument(session.root + '\\config.json', { token: session.token, pid: target.pid, processCreated: target.processCreated, path: target.path, ownerPid: ownerId, ownerDirectory }, power);
+      await lease(session, power); assertSession(session);
       await assertTrainerPowerReady(lifecycleEpoch, powerGeneration); check(); assertSession(session);
       phase = 'helper-launch';
       session.dispatched = true; // An unacknowledged dispatch cannot authorize a second CE.
-      const launch = await sessionIO(shell.hidden(program, [session.root], SESSION_IO_MS, true));
+      const launch = await sessionIO(shell.hidden(program, [session.root], SESSION_IO_MS, true, power.wire));
       if (launch?.ok !== true) {
         if (launch?.ok === false && launch.creationReceipt === 1 && launch.processCreated === false
           && launch.errorCode === 'CREATE_PROCESS_FAILED' && Number.isSafeInteger(launch.win32Error) && Number(launch.win32Error) > 0) session.dispatched = false;
@@ -331,9 +393,9 @@ export function startGameValueSession(target: LockedGameTarget, options: { resta
       session.timer = setInterval(() => { void poll(session); }, 1000);
       const until = Date.now() + 25000;
       while (Date.now() < until) {
-        assertSession(session);
+        check(); assertSession(session);
         let state: GameValueState | null = null;
-        const raw = await readSessionDocument(session.root + '\\status.json', 131072); assertSession(session);
+        const raw = await readSessionDocument(session.root + '\\status.json', 131072); check(); assertSession(session);
         if (raw !== null) state = accept(session, raw);
         if (state) { if (state.stage === 'closed') throw new Error(state.message); return state; }
         await delay(200);
@@ -347,9 +409,11 @@ export function startGameValueSession(target: LockedGameTarget, options: { resta
 export function gameValueCommand(action: 'first'|'next'|'list'|'select'|'write'|'writeAll'|'freeze'|'unfreeze', values: { value?: string; dataType?: GameValueType; address?: string; offset?: number } = {}): Promise<GameValueState> {
   const session = current;
   if (!session) return Promise.reject(new Error('请先锁定游戏并打开数值搜索'));
+  const power = captureSharedPowerPublicationPermit();
+  const check = () => { assertOpenSession(session); assertPermit(power); };
   ++session.pendingCommands;
   const operation = session.queue.catch(() => {}).then(async () => {
-    assertOpenSession(session);
+    check();
     try { await assertTrainerPowerReady(session.lifecycleEpoch, session.powerGeneration); }
     catch (error) { if (current === session) await stopGameValueSession().catch(() => {}); throw error; }
     assertOpenSession(session);
@@ -359,25 +423,26 @@ export function gameValueCommand(action: 'first'|'next'|'list'|'select'|'write'|
     assertOpenSession(session);
     if (!session.state || session.state.stage === 'closed') throw new Error('数值会话未激活，请重新打开');
     if (!['first','next','writeAll'].includes(action) || typeof values.value !== 'string' || !/^[+-]?\d{1,11}$/.test(values.value) || !Number.isInteger(Number(values.value)) || Number(values.value) < -2147483648 || Number(values.value) > 2147483647 || (values.dataType !== undefined && values.dataType !== 'int32') || values.address !== undefined || values.offset !== undefined) throw new Error('数值请求未授权或格式无效');
-    await lease(session);
+    assertPermit(power);
+    await lease(session, power);
     const id = randomHex(16), resultPath = session.root + '\\responses\\' + id + '.json';
     const request = { ...values, id, token: session.token, action, revision: session.state.revision, schemaVersion: 1 };
     const pendingPath = session.root + '\\' + id + '.pending';
-    assertOpenSession(session);
-    await writeSessionDocument(pendingPath, request);
-    assertOpenSession(session);
+    check();
+    await writeSessionDocument(pendingPath, request, power);
+    check();
     // Verify an unenumerated preimage before publishing. The host may claim a
     // committed request immediately, so confirmation comes from its exact response.
-    await sessionIO(fs.writeTextFileAtomic(session.root + '\\requests\\' + id + '.json', JSON.stringify(request), SESSION_IO_MS));
-    assertOpenSession(session);
+    await sessionIO(fs.writeTextFileAtomic(session.root + '\\requests\\' + id + '.json', JSON.stringify(request), SESSION_IO_MS, { ...power.wire, requireExactPowerPublication: true }));
+    check();
     const until = Date.now() + 615000;
     let confirmed = false;
     try {
       while (Date.now() < until) {
-        assertOpenSession(session);
+        check();
         let receipt: { id: string; token: string; ok: boolean; error: string; state: unknown } | null = null;
         receipt = await readSessionDocument(resultPath, 131072) as typeof receipt;
-        assertOpenSession(session);
+        check();
         if (receipt) {
           if (receipt.id !== id || receipt.token !== session.token) throw new Error('数值搜索回执不匹配');
           if (typeof receipt.ok !== 'boolean' || typeof receipt.error !== 'string') throw new ScanSessionFileError('数值搜索确认类型无效');
@@ -388,13 +453,16 @@ export function gameValueCommand(action: 'first'|'next'|'list'|'select'|'write'|
         if (latestState?.stage === 'closed') throw new Error(latestState.message);
         await delay(250);
       }
-      await stopGameValueSession(); throw new Error('未收到操作确认，会话已停止，请先核对游戏内数值');
+      // The last polling delay can end after sleep has retired this session.
+      if (current !== session) throw new Error('数值会话已结束，请先核对游戏内数值');
+      await stopGameValueSession();
+      throw new Error('未收到操作确认，会话已停止，请先核对游戏内数值');
     } finally { if (confirmed) { await sessionIO(fs.remove(resultPath)).catch(() => {}); await sessionIO(fs.remove(pendingPath)).catch(() => {}); } }
-  }).finally(() => { --session.pendingCommands; });
+  }).then(result => { check(); return result; }).finally(() => { --session.pendingCommands; });
   session.queue = operation; return operation;
 }
 export async function cancelGameValueScan(): Promise<void> {
   const session = current; if (!session) return;
   await sessionIO(fs.writeTextFileAtomic(session.root + '\\cancel', 'cancel', SESSION_IO_MS));
-  await stopGameValueSession();
+  if (current === session) await stopGameValueSession();
 }

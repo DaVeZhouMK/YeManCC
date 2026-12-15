@@ -22,7 +22,1160 @@ def fixture_directory(*, prefix='ymcc-lane-audit-'):
     return fixture_temporary_directory(Path(__file__).absolute().parents[1], prefix=prefix)
 
 
+class StreamBirthTests(unittest.TestCase):
+    birth = '116444736010000001'  # Unix second one plus a single 100 ns tick
+
+    def view(self,name,data,writer=True):
+        from log_lane_audit import stream_birth_evidence
+        rows, quality = load_rows(data,compact_quality=True)
+        view = stream_birth_evidence(name,data,rows,quality,('37',self.birth) if writer else None)
+        self.assertEqual(len(data),sum(v['bytes'] for v in view['byTime'].values())+view['nonObjectOrBlank']['bytes'])
+        self.assertEqual(len(rows),sum(v['rows'] for v in view['byTime'].values()))
+        return view
+
+    def test_time_domains_precision_and_raw_span_accounting(self):
+        bad = b'\n42\n{bad}\n'
+        prefix = b'\xef\xbb\xbf{"t":999}\r\n'
+        data = prefix + bad + b'{"t":1000}\n{"t":1001}\n{"t":true}\n{"t":1.5}\n{"t":-1}\n{"t":null}'
+        view = self.view('input-host-cost.log.1',data)
+        self.assertEqual(view['nonObjectOrBlank'],dict(lines=3,bytes=len(bad),invalidLines=1,nonObjectLines=1))
+        self.assertEqual(view['byTime']['before-birth'],dict(rows=1,bytes=len(prefix)))
+        self.assertEqual(view['byTime']['at-or-after-birth']['rows'],1)
+        self.assertEqual(view['byTime']['overlaps-birth']['rows'],1)
+        self.assertEqual(view['byTime']['time-unavailable']['rows'],4)
+        self.assertEqual(view['latestLabel'],dict(fileTimeUtc='116444736010010000',line=6))
+        self.assertEqual(self.view('input-host-cost.log',data,False)['byTime']['birth-unavailable']['rows'],3)
+        self.assertEqual(self.view('virtual-adaptation.log',data)['byTime']['time-unavailable']['rows'],7)
+
+    def test_cost_retention_markers_require_consistent_local_pair(self):
+        data = AuditTests.cost_compaction_fixture(b'{"t":999}\n',marker_newline=b'\r\n')
+        name = 'input-host-cost.log.1'
+        view = self.view(name,data)
+        self.assertEqual(view['physicalLinesByTime']['retention-marker']['lastRanges'],
+                         [dict(firstLine=n,lastLine=n) for n in (1,3)])
+        self.assertEqual(view['byTime']['time-unavailable']['rows'],1)
+        for broken in (data.split(b'\n',1)[1], data+data, data.replace(b'999',b'1001')):
+            self.assertNotIn('retention-marker',self.view(name,broken)['byTime'])
+        malformed = data.replace(b'{"event"',b'{"t":null,"event"')
+        self.assertNotIn('retention-marker',self.view(name,malformed)['byTime'])
+
+    def test_cost_marker_versioned_zip_replay(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts, stream_birth_evidence
+        from verify_log_decision_summary import verify_stream_birth
+        name = 'input-host-cost.log'
+        data = AuditTests.cost_compaction_fixture()
+        with fixture_directory() as folder:
+            path = Path(folder)/'markers.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr(name,data)
+            archive = audit_zip(path,{'baseEvents':[]})
+            entry = archive['files'][0]
+            self.assertEqual(entry['streamBirthV1']['byTime']['retention-marker']['rows'],2)
+            for version in (3,2,1):
+                if version == 2:
+                    rows,quality = load_rows(data,compact_quality=True)
+                    entry['streamBirthV1'] = stream_birth_evidence(name,data,rows,quality,None,projection_version=2)
+                    self.assertEqual(entry['streamBirthV1']['byTime']['time-unavailable']['rows'],4)
+                if version == 1:
+                    del entry['streamBirthV1']['physicalLinesByTime']
+                decision = lane_audit_decision_summary([archive],audit_input_counts([archive]))
+                report = dict(archives=[archive],streamBirthProjectionVersion=version,laneAuditDecisionSummary=decision)
+                self.assertEqual(verify_stream_birth(report,[path])['state'],'verified')
+                report['streamBirthProjectionVersion'] = 2 if version == 3 else 3
+                self.assertEqual(verify_stream_birth(report,[path])['state'],'incomplete-or-mismatch')
+
+    def test_physical_ranges_split_and_bound_in_file_order(self):
+        data = b'{"t":1001}\n{"t":999}\n' * 8 + b'{"t":1002}\n\n{"t":1001}\n{bad}\n{"t":1001}\r\n{"t":1001}'
+        view = self.view('input-host-cost.log',data)
+        location = view['physicalLinesByTime']['at-or-after-birth']
+        self.assertEqual(location['omittedRanges'],3)
+        self.assertEqual(location['lastRanges'],[dict(firstLine=n,lastLine=n) for n in range(7,21,2)]
+                         + [dict(firstLine=21,lastLine=22)])
+        self.assertEqual(view['latestLabel']['line'],17)
+
+    def test_seventh_digit_and_fan_conflicts(self):
+        def stamp(fraction):
+            return '1970-01-01T00:00:01.'+fraction+'Z'
+        rows = [dict(timestampUtc=stamp(f)) for f in ('0000000','0000001','000','00000000')]
+        rows.extend([dict(timestampUtc=stamp('0000001'),atUtc=stamp('0000002')),
+                     dict(timestampUtc='1970-13-01T00:00:01Z'),dict(timestampUtc='1970-01-01T00:00:01'),
+                     dict(timestampLocal=stamp('001'))])
+        data = b'\n'.join(json.dumps(r).encode() for r in rows)
+        view = self.view('fan-host-fault.log',data)
+        self.assertEqual({k:v['rows'] for k,v in view['byTime'].items()},
+            {'before-birth':1,'at-or-after-birth':1,'overlaps-birth':1,'time-unavailable':5})
+        self.assertEqual(view['latestLabel'],dict(fileTimeUtc=self.birth,line=2))
+
+    def test_replay_rotations_duplicates_and_summary_omission(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_stream_birth
+        operation = dict(schema=1,id='37-200-1',ordinal='1',startedTickMs='200',
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only',
+                         writerPid=37,writerProcessCreation100ns=self.birth)
+        with fixture_directory() as folder:
+            path = Path(folder)/'birth.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(operation)+'\n')
+                z.writestr('input-host-cost.log',b'{"t":999}\n')
+                z.writestr('input-host-cost.log',b'{"t":1001}\n')
+                z.writestr('input-host-cost.previous.log',b'{"t":1000}\n')
+                z.writestr('nested/input-host-cost.log',b'{"t":1001}\n')
+                z.writestr('input-capture.log',b'{"t":1001}\n')
+                z.writestr('fan-host-fault.log',b'')
+            archive = audit_zip(path,{'baseEvents':[]})
+            files = [f for f in archive['files'] if 'streamBirthV1' in f]
+            self.assertEqual([f['archiveEntryOccurrence'] for f in files],[0,1,0,0])
+            decision = lane_audit_decision_summary([archive],audit_input_counts([archive]))
+            report = dict(archives=[archive],streamBirthProjectionVersion=2,laneAuditDecisionSummary=decision)
+            summary = decision['inputs'][0]['streamBirthV1']
+            self.assertEqual(summary['streams']['input-host-cost']['members'],3)
+            self.assertEqual(summary['streams']['fan-host-fault']['bytes'],0)
+            self.assertEqual(verify_stream_birth(report,[path])['state'],'verified')
+            self.assertEqual(verify_stream_birth(report,[])['state'],'incomplete-or-mismatch')
+            span = files[1]['streamBirthV1']['physicalLinesByTime']['at-or-after-birth']['lastRanges'][0]
+            span['firstLine'] = True
+            self.assertEqual(verify_stream_birth(report,[path])['countsByState'],{'stream-birth-member-mismatch':1})
+            for f in files:
+                del f['streamBirthV1']['physicalLinesByTime']
+            self.assertEqual(verify_stream_birth(report,[path])['state'],'incomplete-or-mismatch')
+            report['streamBirthProjectionVersion']=1
+            self.assertEqual(verify_stream_birth(report,[path])['state'],'verified')
+            del report['streamBirthProjectionVersion']
+            self.assertEqual(verify_stream_birth(report,[path])['countsByState'],{'missing-stream-birth-version':1})
+            report['streamBirthProjectionVersion']=1
+            files[1]['streamBirthV1']['latestLabel']['line'] = True
+            self.assertEqual(verify_stream_birth(report,[path])['countsByState'],{'stream-birth-member-mismatch':1})
+            files[1]['streamBirthV1']['latestLabel']['line'] = 1
+            del decision['inputs'][0]['streamBirthV1']
+            missing = verify_stream_birth(report,[path])
+            self.assertEqual(missing['state'],'incomplete-or-mismatch')
+            self.assertEqual(missing['countsByState'],{'stream-birth-summary-mismatch':1,'verified':1})
+            for f in files:
+                del f['streamBirthV1']
+            self.assertEqual(verify_stream_birth(report,[path])['countsByState'],{'stream-birth-member-mismatch':1})
+            report['streamBirthProjectionVersion']=True
+            self.assertEqual(verify_stream_birth(report,[path])['state'],'incomplete-or-mismatch')
+            del report['streamBirthProjectionVersion']
+            self.assertEqual(verify_stream_birth(report,[path])['state'],'not-versioned')
+
+
+class ControllerVetoContextTests(unittest.TestCase):
+    def test_target_label_precision_and_pid_reuse(self):
+        from log_lane_audit import _veto_target_times
+        epoch=116444736000000000
+        target=dict(pid=37,processCreated=str(epoch+10001))
+        snapshot=dict(identityPolicy='ymcc-original-game-identity-v2',selectedAt=2,lastSeen=4,ts=5)
+        rows=[dict(pid=37,ticks=epoch+t) for t in (10000,10001,29999,30000,40000,50000)]
+        rows.append(dict(pid=38,ticks=epoch+30001))
+        result=_veto_target_times(rows,target,snapshot)
+        self.assertEqual(result['counts'],{'before-target-birth':1,'before-selection':1,'selection-ms':1,
+                                           'between-labels':1,'last-seen-ms':1,'after-last-seen':1})
+        self.assertEqual(result['samePidRecords'],6)
+        self.assertFalse(result['sameExportOperationProven'] or result['continuousObservationProven'])
+        shared=_veto_target_times(rows,target,dict(snapshot,lastSeen=2))
+        self.assertEqual(shared['counts']['shared-boundary-ms'],1)
+        for changes in (dict(ts=True),dict(ts=3),dict(lastSeen=1),dict(selectedAt=0),dict(identityPolicy='other')):
+            self.assertNotIn('counts',_veto_target_times(rows,target,dict(snapshot,**changes)))
+
+    def test_zero_kept_timeout_is_visible_without_any_correlation(self):
+        counts=dict(nextCalls=1,readAttempts=0,kept=0,queryFailures=0,nextFailures=1,nextTimeouts=1,
+                    renderBytesAttempted=0,retainedXmlUtf8Bytes=0,totalBudgetSkipped=0,unretainedReads=0,
+                    omissionDetails=0,closeFailures=0,failures=1)
+        snap=dict(self.snapshot,events=[],counts=counts,status='unknown',stopReason='next-failed-or-timed-out',
+                  queryExhausted=False,checkpointBudgetReached=False,truncated=False)
+        view=self.read(snapshot=snap)
+        self.assertEqual(view['captureStopV1']['category'],'read-timeout')
+        self.assertEqual(view['observations'],[])
+        self.assertFalse(view['noVetoProven'])
+        for changes in (dict(queryExhausted=True),dict(counts=dict(counts,nextTimeouts=True)),
+                        dict(counts=dict(counts,kept=1)),dict(stopReason='event-limit'),dict(stopReason=[])):
+            self.assertEqual(self.read(snapshot=dict(snap,**changes))['captureStopV1']['state'],
+                             'inconsistent-or-incomplete')
+
+    def test_pnp_sidecar_operation_must_match_before_comparing(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_controller_veto_copies
+        operation=dict(schema=1,id='37-200-1',ordinal='1',startedTickMs='200',writerPid=37,
+                       writerProcessCreation100ns='100',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        for stamp,expected in (
+                (operation,'compared'),
+                (dict(operation,id='37-201-2',ordinal='2',startedTickMs='201'),'export-operation-mismatch'),
+                (dict(operation,writerProcessCreation100ns='101'),'export-operation-mismatch'),
+                (dict(operation,writerProcessCreation100ns=None),'export-operation-unqualified'),
+                (dict(operation,schema=True),'export-operation-unqualified'),
+                (None,'export-operation-unqualified')):
+            with self.subTest(stamp=stamp),fixture_directory() as folder:
+                path=Path(folder)/'veto-operation.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt','processId=37\ntimeZoneBiasMinutes=-480\nexportOperation='+
+                               json.dumps(operation)+'\n')
+                    z.writestr('controller-pnp-veto-evidence.json',json.dumps(dict(self.snapshot,exportOperation=stamp)))
+                    z.writestr('sleep-facts.log',json.dumps(dict(self.clock,event='clock'))+'\n')
+                    z.writestr('native-lifecycle.log.1',json.dumps(self.terminal)+'\n')
+                archive=audit_zip(path,{'baseEvents':[]})
+                context=archive['commonEvidence']['controllerVetoContextV1']
+                self.assertEqual(context['state'],expected)
+                if expected!='compared':
+                    self.assertNotIn('retainedXmlIndexV1',context)
+                    self.assertEqual(context['observations'],[])
+                    continue
+                self.assertTrue(context['reportedExportOperationMatchV1'])
+                self.assertEqual(len(context['observations']),1)
+                report=dict(archives=[archive],controllerVetoProjectionVersion=4,
+                            laneAuditDecisionSummary=lane_audit_decision_summary([archive],audit_input_counts([archive])))
+                self.assertEqual(verify_controller_veto_copies(report,[path])['countsByState'],{'verified':1})
+                context['reportedExportOperationMatchV1']=False
+                self.assertEqual(verify_controller_veto_copies(report,[path])['state'],'incomplete-or-mismatch')
+
+    def test_veto_original_replay_does_not_require_a_cross_archive_summary(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_controller_veto_copies
+        operation = dict(schema=1,id='37-200-1',ordinal='1',startedTickMs='200',
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only',
+                         writerPid=37,writerProcessCreation100ns='100')
+        with fixture_directory() as folder:
+            path = Path(folder)/'veto-single.zip'
+            with zipfile.ZipFile(path,'w') as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt','processId=37\ntimeZoneBiasMinutes=-480\nexportOperation='+
+                                json.dumps(operation)+'\n')
+                bundle.writestr('controller-pnp-veto-evidence.json',json.dumps(self.snapshot))
+                bundle.writestr('sleep-facts.log',json.dumps(dict(self.clock,event='clock'))+'\n')
+                bundle.writestr('native-lifecycle.log.1',json.dumps(self.terminal)+'\n')
+                bundle.writestr('game-target.json',json.dumps(dict(pid=8116,processCreated='200',valid=True,
+                               observationState='complete',path='C:/fixture/game.exe')))
+            archive = audit_zip(path,{'baseEvents':[]})
+            decision = lane_audit_decision_summary([archive],audit_input_counts([archive]))
+            self.assertNotIn('controllerVetoCopiesV1',decision)
+            report = dict(archives=[archive],controllerVetoProjectionVersion=5,laneAuditDecisionSummary=decision)
+            context = archive['commonEvidence']['controllerVetoContextV1']
+            self.assertEqual(context['targetObservationTimesV1']['state'],'clock-contract-unavailable')
+            item, = context['observations']
+            self.assertTrue(item['targetImageBasenameMatches'])
+            self.assertEqual(verify_controller_veto_copies(report,[path])['countsByState'],{'verified':1})
+            self.assertEqual(verify_controller_veto_copies(report,[])['state'],'incomplete-or-mismatch')
+            for key,changed in (('role','isolation'),('line',True),('eventToTerminalLabel100ns',0),
+                                ('nodeReadback',{}),('reportedProcessId',1),('targetImageBasenameMatches',False)):
+                saved=item[key]
+                item[key]=changed
+                self.assertEqual(verify_controller_veto_copies(report,[path])['countsByState'],
+                                 {'controller-veto-context-mismatch':1})
+                item[key]=saved
+            index = context.pop('retainedXmlIndexV1')
+            self.assertEqual(verify_controller_veto_copies(report,[path])['state'],'incomplete-or-mismatch')
+            del archive['commonEvidence']['controllerVetoContextV1']
+            self.assertEqual(verify_controller_veto_copies(report,[path])['state'],'incomplete-or-mismatch')
+            archive['commonEvidence']['controllerVetoContextV1']=dict(retainedXmlIndexV1=index)
+            report.pop('controllerVetoProjectionVersion')
+            self.assertEqual(verify_controller_veto_copies(report,[path])['countsByState'],{'verified':1})
+            index.clear()
+            self.assertEqual(verify_controller_veto_copies(report,[path])['countsByState'],
+                             {'controller-veto-xml-index-mismatch':1})
+            report['controllerVetoProjectionVersion']=True
+            self.assertEqual(verify_controller_veto_copies(report,[path])['state'],'incomplete-or-mismatch')
+
+    def test_xml_copy_cohort_recounts_archives_and_checks_unlisted_records(self):
+        from log_lane_audit import audit_input_counts, lane_audit_decision_summary, controller_veto_copy_cohort
+        from verify_log_decision_summary import verify_controller_veto_copies
+        operation = dict(schema=1,id='37-200-1',ordinal='1',startedTickMs='200',
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only',
+                         writerPid=37,writerProcessCreation100ns='100')
+        with fixture_directory() as folder:
+            paths = []
+            for index in range(3):
+                path = Path(folder)/f'pnp-{index}.zip'
+                paths.append(path)
+                events = [self.entry(self.xml.replace('29747',str(29747-n))) for n in range(12)]
+                if index == 1:
+                    events.reverse()
+                if index == 2:
+                    events = [events[0],self.entry(self.xml.replace('29747','29746').replace('Game.exe','Other.exe'))]
+                with zipfile.ZipFile(path,'w') as bundle:
+                    bundle.writestr('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(operation)+'\n')
+                    bundle.writestr('controller-pnp-veto-evidence.json',json.dumps(dict(self.snapshot,events=events),
+                                                                                 indent=index))
+            entries = [audit_zip(path,{'baseEvents':[]}) for path in paths]
+            self.assertTrue(all(a['commonEvidence']['controllerVetoContextV1']['state']=='clock-unqualified' for a in entries))
+            entries.append(entries[0])
+            decision = lane_audit_decision_summary(entries, audit_input_counts(entries))
+            report = dict(archives=entries,laneAuditDecisionSummary=decision)
+            summary = decision['controllerVetoCopiesV1']
+            self.assertEqual((summary['indexedArchives'],summary['duplicateArchiveInputs']),(3,1))
+            self.assertEqual((summary['retainedEventRows'],summary['distinctXmlRecords'],summary['extraArchiveCopies']),
+                             (26,13,13))
+            self.assertEqual(summary['distinctXmlByArchiveCount'],{'1':1,'2':11,'3':1})
+            self.assertEqual((len(summary['examples']),summary['repeatedGroupsOmitted']),(8,4))
+            self.assertEqual([r['eventIndex'] for r in summary['examples'][0]['locations']],[0,11,0])
+            self.assertNotIn('private',json.dumps(summary).lower())
+            self.assertEqual(verify_controller_veto_copies(report,paths)['countsByState'],{'verified':3})
+            self.assertEqual(verify_controller_veto_copies(report,paths[:2])['state'],'incomplete-or-mismatch')
+            summary['distinctXmlRecords'] = 12
+            self.assertIn('controller-veto-copy-summary-mismatch',verify_controller_veto_copies(report,paths)['countsByState'])
+            # Change a hash outside the sample budget and recompute the entire summary.
+            entries[1]['commonEvidence']['controllerVetoContextV1']['retainedXmlIndexV1'][0]['xmlSha256']='a'*64
+            decision['controllerVetoCopiesV1']=controller_veto_copy_cohort(entries)
+            self.assertIn('controller-veto-xml-index-mismatch',verify_controller_veto_copies(report,paths)['countsByState'])
+            excluded = controller_veto_copy_cohort([entries[0],dict(entries[1],memberReadCoverageComplete=False),
+                                                    dict(entries[2],crcFirstBadEntry='tdp.log'),entries[0]])
+            self.assertEqual((excluded['incompleteInputsExcluded'],excluded['retainedEventRows']),(2,12))
+
+    def setUp(self):
+        self.writer = ('37','100')
+        self.clock = dict(writerPid=37, writerProcessCreation100ns='100',
+                          timestampLocal='2026-12-14T02:00:00.000+08:00', timestampUtc='2026-12-13T18:00:00.000Z')
+        self.node = dict(State='observed', LocateResult=0, SameNode=True, StatusResult=0, Status=8, Problem=0,
+                         PostLocateResult=0, PostSameNode=True)
+        self.facts = dict(Schema=1,Kind='ymcc.gameRefresh.failure',Stage='disable',Result=6,DisableResult=23,
+                          PrepareLocateResult=0,CurrentLocateResult=0,SameNode=True,DisableCallEntered=True,
+                          EnableCallEntered=False,Xusb=False,DisableFailureStatus=self.node,
+                          TimingClock='monotonic',DisableCallElapsedMs=5324)
+        self.terminal = dict(event='native-foreground-isolation',pid=37,writerProcessCreation100ns='100',
+            phase='refresh-failed',reason='same-helper-terminal-receipt',helperOperation='game-interface-refresh',
+            helperGameTarget=r'HID\VID_045E&PID_028E\PRIVATE',powerGeneration=4,edge=32,refreshAttemptEdge=34,
+            time='2026-12-14T02:30:37.535',cycleForRestore=True,helperExitCode=6,helperPending=False,
+            helperFailure='helper-terminal-nonzero-exit',
+            helperExitQuery=dict(schema=1,api='GetExitCodeProcess',attempted=True,succeeded=True,errorDomain=None,error=None),
+            nativeRefreshWriter=dict(attemptId='refresh-37-1',jobNameFromAttemptV1=1,parentPid=37,childPid=38,
+                phase='durably-settled',reserved=True,settled=True,writerFence='inherited-exclusive-owner-file-v1'),
+            helperDiagnostic=dict(state='record-accepted',hardwareSuccessProven=False,
+                                  scope='helper-self-reported-existing-call-facts',reportedFacts=self.facts))
+        self.xml = ("<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+                    "<Provider Name='Microsoft-Windows-Kernel-PnP'/><EventID>225</EventID><EventRecordID>29747</EventRecordID>"
+                    "<TimeCreated SystemTime='2026-12-13T18:30:37.3289648Z'/><Channel>System</Channel></System>"
+                    "<EventData><Data Name='ProcessId'>8116</Data><Data Name='CommandLine'>not-for-export</Data>"
+                    "<Data Name='ProcessName'>\\Device\\private\\Game.exe</Data>"
+                    "<Data Name='VetoingDevices'>HID\\VID_045E&amp;PID_028E\\PRIVATE\r\n</Data>"
+                    "<Data Name='DeviceInstance'>HID\\VID_045E&amp;PID_028E\\private</Data></EventData></Event>")
+        self.snapshot = dict(schemaVersion=1,exportPid=37,channel='System',provider='Microsoft-Windows-Kernel-PnP',
+                             eventId=225,readOnly=True,captureInvoked=True,status='partial',truncated=True,
+                             events=[self.entry(self.xml)])
+
+    @staticmethod
+    def entry(xml):
+        return dict(status='raw-system-record',xml=xml,xmlUtf8Bytes=len(xml.encode()))
+
+    def read(self, *, snapshot=None, terminals=None, clocks=None, bias='-480', selection='selected', birth='200'):
+        from log_lane_audit import controller_veto_context
+        native = [self.terminal] if terminals is None else terminals
+        times = [self.clock] if clocks is None else clocks
+        members = [('native-lifecycle.log',list(enumerate(native,1)),dict(archiveEntryOccurrence=0)),
+                   ('sleep-facts.log',list(enumerate(times,1)),{})]
+        return controller_veto_context(snapshot or self.snapshot,dict(status=selection),members,self.writer,bias,
+                                       dict(pid=8116,processCreated=birth),'game.exe')
+
+    event_tick = 134416602373289648  # 2026-12-13T18:30:37.3289648Z
+
+    def test_pid_groups_distinguish_reuse_instances_and_candidate_roles(self):
+        older=self.xml.replace('29747','29746').replace('37.3289648','37.3289647').replace('private</Data>','other</Data>')
+        different=self.xml.replace('29747','29745').replace('8116','8120').replace('Game.exe','other.exe')
+        snapshot=dict(self.snapshot,events=[self.entry(x) for x in (older,different,self.xml)])
+        view=self.read(snapshot=snapshot,birth=str(self.event_tick))['reportedPidGroupsV1']
+        first,second=view['groups']
+        self.assertEqual((first['retainedRecords'],first['eventsBeforeTargetBirth'],first['distinctDeviceInstances']),(2,1,2))
+        self.assertEqual(first['targetBasenameMatches'],2)
+        self.assertFalse(second['targetPidMatches'])
+        self.assertIsNone(second['eventsBeforeTargetBirth'])
+        self.assertEqual(first['withoutUniqueCandidate'],2)
+        self.assertFalse(view['processIdentityProven'] or view['disableCausalityProven'])
+        for text in ('private','not-for-export','Game.exe','HID','other.exe'):
+            self.assertNotIn(text,json.dumps(view))
+        only=self.read()['reportedPidGroupsV1']['groups'][0]
+        self.assertEqual((only['returnCandidates'],only['isolationCandidates'],only['withoutUniqueCandidate']),(1,0,0))
+
+    def timed_terminal(self, end=event_tick, **changes):
+        bounds = dict(BeforeFileTime=str(end-53240000),AfterFileTime=str(end))
+        facts = dict(self.facts,DisableCallUtc=bounds)
+        facts.update(changes)
+        return dict(self.terminal,helperDiagnostic=dict(self.terminal['helperDiagnostic'],reportedFacts=facts))
+
+    def test_missing_candidate_distinguishes_retained_label_boundaries(self):
+        for delta,relation in ((-1,'before-retained-labels'),(53240001,'after-retained-labels')):
+            item,=self.read(terminals=[self.timed_terminal(self.event_tick+delta)],clocks=[],bias=None)['observations']
+            self.assertEqual(item['state'],'no-retained-candidate')
+            span=item['retainedWindowV1']
+            self.assertEqual((span['state'],span['gap100ns']),(relation,'1'))
+            self.assertFalse(span['continuousCoverageProven'] or span['omissionCauseProven'])
+            self.assertNotIn('recordId',item)
+        for delta in (0,53240000):
+            item,=self.read(terminals=[self.timed_terminal(self.event_tick+delta)],clocks=[],bias=None)['observations']
+            self.assertNotIn('retainedWindowV1',item)
+        other=self.entry(self.xml.replace('private</Data>','other</Data>'))
+        earlier=self.entry(self.xml.replace('18:30:37','18:30:30').replace('29747','29746'))
+        later=self.entry(self.xml.replace('18:30:37','18:30:38').replace('29747','29748'))
+        for entries,state in (([],'no-retained-events'),([other],'other-instance-in-window'),
+                              ([later,earlier],'between-retained-labels'),([earlier,later],'between-retained-labels')):
+            item,=self.read(snapshot=dict(self.snapshot,events=entries))['observations']
+            self.assertEqual(item['retainedWindowV1']['state'],state)
+            self.assertNotIn('private',json.dumps(item['retainedWindowV1']))
+
+    def test_disable_utc_boundaries_do_not_need_sleep_or_fast_terminal(self):
+        from log_lane_audit import native_foreground_helper_record
+        timed = self.timed_terminal()
+        view = native_foreground_helper_record(timed)['helperDiagnostic']['reportedFacts']
+        self.assertEqual(view['disableCallUtc']['reported'],timed['helperDiagnostic']['reportedFacts']['DisableCallUtc'])
+        for delta, count in ((-1,0),(0,1),(1,1),(53240000,1),(53240001,0)):
+            terminal = self.timed_terminal(self.event_tick+delta)
+            out = self.read(terminals=[terminal],bias=None,clocks=[])
+            self.assertNotIn('windowBeforeTerminalMs',out)
+            item, = out['observations']
+            self.assertEqual(item['clockBasis'],'helper-disable-utc')
+            self.assertEqual(item['state'],'unique-retained-candidate' if count else 'no-retained-candidate')
+            self.assertNotIn('eventToTerminalLabel100ns',item)
+            self.assertEqual(item.get('eventToCallEndLabel100ns'),delta if count else None)
+            self.assertFalse(out['gameProcessIdentityProven'] or out['disableCausalityProven'])
+        slow = dict(timed,time='2026-12-14T02:30:40.001')
+        item, = self.read(terminals=[slow])['observations']
+        self.assertEqual(item['eventToTerminalLabel100ns'],26720352)
+        self.assertEqual(item['eventToCallEndLabel100ns'],0)
+        # A retained 225 after the end, even if within the old 1s, is not a candidate.
+        self.assertEqual(self.read(terminals=[self.timed_terminal(self.event_tick-1)])['countsByState'],
+                         {'no-retained-candidate':1})
+
+    def test_disable_utc_rejects_partial_bad_or_contradictory_labels_without_fallback(self):
+        start, end = self.event_tick-53240000,self.event_tick
+        def bounds(a,b):
+            return dict(BeforeFileTime=a,AfterFileTime=b)
+        invalid = [None, [], {}, dict(BeforeFileTime=str(start)),bounds(str(start),None),
+                   bounds(str(start),end),bounds(True,str(end)),bounds(str(start),'0'+str(end)),
+                   bounds(str(start),'2650467744000000000'),bounds(str(end),str(start)),
+                   bounds('99','53240099'),bounds(str(start-320001),str(end))]
+        for changes in ([dict(DisableCallUtc=value) for value in invalid] +
+                        [dict(DisableCallElapsedMs=v) for v in (None,True,0,2000)] + [dict(TimingClock='wall')]):
+            with self.subTest(changes=changes):
+                item, = self.read(terminals=[self.timed_terminal(**changes)])['observations']
+                self.assertEqual(item['state'],'call-clock-unqualified')
+                self.assertNotIn('recordId',item)
+                self.assertNotIn('retainedWindowV1',item)
+        for delta, expected in ((2060352+9999,'consistent-labels'),(2060352+10000,'terminal-before-call-end')):
+            item, = self.read(terminals=[self.timed_terminal(end+delta)])['observations']
+            self.assertEqual(item['callClockState'],expected)
+
+    def test_disable_utc_and_legacy_cannot_share_a_unique_record(self):
+        timed = self.timed_terminal()
+        other = dict(self.terminal,nativeRefreshWriter=dict(self.terminal['nativeRefreshWriter'],attemptId='refresh-37-2'))
+        out = self.read(terminals=[timed,other])
+        self.assertEqual(out['countsByState'],{'ambiguous-candidates':2})
+        self.assertEqual(out['observations'][1]['windowBeforeTerminalMs'],1000)
+        self.assertEqual(self.read(terminals=[timed,timed])['countsByState'],{'repeated-terminal':2})
+        more = self.entry(self.xml.replace('29747','29748').replace('37.3289648','33.3289648'))
+        self.assertEqual(self.read(snapshot=dict(self.snapshot,events=self.snapshot['events']+[more]),
+                                   terminals=[timed])['countsByState'],{'ambiguous-candidates':1})
+
+    def test_exact_instance_and_seventh_digit_are_only_candidates(self):
+        out = self.read()
+        row, = out['observations']
+        self.assertEqual(row['eventToTerminalLabel100ns'],2060352)
+        self.assertEqual(row['exportTargetRelation'],'same-pid-birth-not-proven')
+        self.assertIs(row['targetImageBasenameMatches'],True)
+        self.assertEqual(row['vetoingDevicesRelation'],'same-instance')
+        different = self.entry(self.xml.replace('Game.exe','Other.exe').replace('PRIVATE\r\n','PRIVATE\r\nOTHER\r\n'))
+        changed, = self.read(snapshot=dict(self.snapshot,events=[different]))['observations']
+        self.assertIs(changed['targetImageBasenameMatches'],False)
+        self.assertEqual(changed['vetoingDevicesRelation'],'multiple')
+        self.assertNotIn('Game.exe',json.dumps(out))
+        self.assertEqual(row['nodeReadback'],dict(state='observed-same-node',status=8,problem=0,started=True,hasProblem=False))
+        self.assertTrue(out['truncated'])
+        self.assertFalse(out['disableCausalityProven'] or out['gameProcessIdentityProven'] or out['noVetoProven'])
+        self.assertNotIn('private',json.dumps(out).lower())
+        self.assertNotIn('not-for-export',json.dumps(out))
+        later, = self.read(birth='134416610000000000')['observations']
+        self.assertEqual(later['exportTargetRelation'],'event-before-target-birth')
+        for event_time,state in (('36.5350000','unique-retained-candidate'),('36.5349999','no-retained-candidate'),
+                                 ('37.5350001','no-retained-candidate')):
+            entry = self.entry(self.xml.replace('37.3289648',event_time))
+            self.assertEqual(self.read(snapshot=dict(self.snapshot,events=[entry]))['countsByState'],{state:1})
+        other = dict(self.terminal,helperGameTarget='OTHER')
+        self.assertEqual(self.read(terminals=[other])['countsByState'],{'no-retained-candidate':1})
+
+    def test_ambiguous_or_wrong_lifetime_cannot_assign_a_record(self):
+        different = dict(self.terminal,cycleForRestore=False,nativeRefreshWriter=dict(
+            self.terminal['nativeRefreshWriter'],attemptId='refresh-37-2'))
+        self.assertEqual(self.read(terminals=[different,self.terminal])['countsByState'],{'ambiguous-candidates':2})
+        self.assertEqual(self.read(terminals=[self.terminal]*2)['countsByState'],{'repeated-terminal':2})
+        entries = [self.entry(self.xml),self.entry(self.xml.replace('29747','29748'))]
+        self.assertEqual(self.read(snapshot=dict(self.snapshot,events=entries))['countsByState'],{'ambiguous-candidates':1})
+        self.assertEqual(self.read(selection='ambiguous-repeated-entry')['state'],'snapshot-unavailable')
+        self.assertEqual(self.read(snapshot=dict(self.snapshot,exportPid=38))['state'],'export-writer-unqualified')
+        for change in (dict(writerProcessCreation100ns='101'),dict(helperExitQuery=None),
+                       dict(phase='restore-refresh-unverified'),dict(cycleForRestore=1)):
+            self.assertEqual(self.read(terminals=[dict(self.terminal,**change)])['observations'],[])
+        for bias in ('-480 (daylight)','-420',None):
+            self.assertEqual(self.read(bias=bias)['state'],'clock-unqualified')
+        self.assertEqual(self.read(clocks=[dict(self.clock,writerProcessCreation100ns='101')])['state'],'clock-unqualified')
+        self.assertEqual(self.read(clocks=[self.clock,dict(self.clock,timestampUtc='2026-12-13T18:01:00Z')])['state'],
+                         'clock-unqualified')
+
+    def test_xml_shape_and_query_failures_never_promote_node_status(self):
+        for xml in (self.xml.replace('225','226'),self.xml.replace('System</Channel>','Other</Channel>'),
+                    self.xml.replace('Kernel-PnP','Other'),self.xml.replace('CommandLine','DeviceInstance'),
+                    '<!DOCTYPE Event>'+self.xml,self.xml[:-1]):
+            out = self.read(snapshot=dict(self.snapshot,events=[self.entry(xml)]))
+            self.assertEqual(out['state'],'invalid-or-repeated-system-record')
+        self.assertEqual(self.read(snapshot=dict(self.snapshot,events=self.snapshot['events']*2))['state'],
+                         'invalid-or-repeated-system-record')
+        from log_lane_audit import _disable_node_readback
+        for changes in (dict(SameNode=False),dict(PostSameNode=1),dict(Status=True),dict(Problem=-1),
+                        dict(LocateResult=False),dict(StatusResult=1),dict(PostLocateResult=1),dict(State='unknown')):
+            view = _disable_node_readback(dict(self.facts,DisableFailureStatus=dict(self.node,**changes)))
+            self.assertEqual(view,dict(state='unqualified'))
+        self.assertEqual(_disable_node_readback({}),dict(state='unavailable'))
+
+    def test_extended_veto_retention_requires_consistent_writer_budgets(self):
+        def make(count):
+            events = []
+            for i in range(count):
+                xml = self.xml.replace('29747',str(29747-i))
+                if i != 17:
+                    xml = xml.replace('private</Data>', 'other</Data>')
+                events.append(dict(self.entry(xml), readAttempt=i+1, renderedUtf16Bytes=len(xml.encode('utf-16-le'))+2))
+            full = count == 24
+            rendered = sum(e['renderedUtf16Bytes'] for e in events)
+            return dict(self.snapshot, events=events, truncated=full, queryExhausted=not full,
+                        status='partial' if full else 'captured', stopReason='event-limit' if full else 'no-more-items',
+                        limits=dict(events=24,readAttempts=64,xmlBytesPerEvent=32768,totalXmlBytes=65536,checkpointBudgetUs=250000),
+                        counts=dict(readAttempts=count,nextCalls=count+int(not full),kept=count,
+                                    renderBytesAttempted=rendered,renderedUtf16Bytes=rendered,
+                                    retainedXmlUtf8Bytes=sum(e['xmlUtf8Bytes'] for e in events)))
+        for count in (18,24):
+            sample = make(count)
+            view = self.read(snapshot=sample)
+            self.assertEqual(view['state'],'compared')
+            self.assertEqual(view['keptBeyondLegacyLimit'],count-16)
+            self.assertEqual(view['queryExhausted'],count!=24)
+            self.assertEqual(view['observations'][0]['recordId'],'29730')
+            self.assertFalse(view['disableCausalityProven'])
+        full = make(24)
+        for bad in (make(25),dict(full,queryExhausted=True),dict(full,truncated=False),
+                    dict(full,limits={}),dict(full,limits=dict(full['limits'],events=16)),
+                    dict(full,limits=dict(full['limits'],totalXmlBytes=65537)),
+                    dict(full,limits=dict(full['limits'],checkpointBudgetUs=250001)),
+                    *(dict(full,counts=dict(full['counts'],**{key:value})) for key,value in
+                      (('nextCalls',65),('readAttempts',False),('kept',23),('renderBytesAttempted',65537),
+                       ('retainedXmlUtf8Bytes',0),('renderedUtf16Bytes',0))),
+                    *(dict(full,events=[dict(full['events'][0],**{key:value}),*full['events'][1:]])
+                      for key,value in (('readAttempt',2),('renderedUtf16Bytes',1),('xmlUtf8Bytes',True)))):
+            self.assertEqual(self.read(snapshot=bad)['state'],'retention-unqualified')
+        self.assertEqual(self.read()['eventLimit'],16)
+        self.assertEqual(self.read()['keptBeyondLegacyLimit'],0)
+
+
+class ForegroundCloseSlotContextTests(unittest.TestCase):
+    owner = dict(pid=7296, writerProcessCreation100ns='100', powerLifecycle='ready', powerGeneration=7)
+    close = dict(owner, event='native-foreground-isolation', edge=24, phase='restored-old-config',
+                 time='2026-12-14T02:15:26.779')
+    down = dict(owner, event='xinput-slot-devices', time='2026-12-14T02:15:26.716', connectedMask=0,
+                admittedMask=0, prevMask=1, prevAdmittedMask=1, virtualEndpointMask=0)
+    up = dict(owner, event='xinput-slot-devices', time='2026-12-14T02:15:26.982', connectedMask=1,
+              admittedMask=1, prevMask=0, prevAdmittedMask=0, virtualEndpointMask=0, pendingDelete=True)
+    system = dict(owner, event='system-xinput-readback', time='2026-12-14T02:15:26.787',
+                  source='system32-xinput1_4', connectedMask=0, virtualTargetEnabled=False)
+
+    def read(self, *rows):
+        from log_lane_audit import foreground_close_slot_context
+        raw = b''.join((json.dumps(row)+'\r\n').encode() for row in rows)
+        events = {}
+        for line,row in enumerate(rows,1):
+            events.setdefault(row['event'],[]).append((line,row))
+        progress = dict(reportedExportWriter=dict(writerPid=7296,writerProcessCreation100ns='100'),
+                        rows=[dict(reportedClose=dict(line=rows.index(self.close)+1),edge=24,powerGeneration=7,
+                                   state='old-root-no-longer-current')])
+        view = foreground_close_slot_context(raw, events, progress, ('7296','100'))
+        self.assertFalse(view['gameConsumptionProven'] or view['samePhysicalDeviceProven'] or view['continuousPresenceProven'])
+        observed, = view['observations']
+        for key in ('slot','system'):
+            for item in observed[key].values():
+                start = item['byteOffset']
+                section = raw[start:start+item['byteLength']]
+                self.assertEqual(hashlib.sha256(section).hexdigest(),item['rawLineSha256'])
+                self.assertEqual(json.loads(section),rows[item['line']-1])
+        return observed
+
+    def test_slot_and_independent_system_are_not_the_same_clock_observation(self):
+        changed = dict(self.system,time='2026-12-14T02:15:27.788',connectedMask=1)
+        observed = self.read(self.down,self.close,self.system,self.up,changed)
+        slot,system = observed['slot'],observed['system']
+        self.assertEqual([slot[k]['relativeLocalMs'] for k in ('before','after')],[-63,203])
+        self.assertTrue(slot['after']['pendingDelete'])
+        self.assertEqual([(system[k]['relativeLocalMs'],system[k]['connectedMask']) for k in ('after','nextChange')],
+                         [(8,0),(1009,1)])
+        self.assertIs(system['after']['virtualTargetEnabled'],False)
+
+    def test_invalid_first_neighbor_cannot_be_replaced_by_later_success(self):
+        for change,state in ((dict(powerGeneration=8),'power-unqualified'),(dict(powerLifecycle='suspended'),'power-unqualified'),
+                             (dict(connectedMask=True),'mask-unqualified'),(dict(prevMask=16),'mask-unqualified'),
+                             (dict(time=self.down['time']),'inconsistent-local-order'),(dict(time=None),'time-unqualified'),
+                             (dict(time='2026-12-14T02:15:31.780'),'outside-window')):
+            slot = self.read(self.close,dict(self.up,**change),self.up)['slot']
+            self.assertEqual(slot['after']['state'],state)
+            self.assertNotIn('nextChange',slot)
+            self.assertNotIn('relativeLocalMs',slot['after'])
+        system=self.read(self.close,dict(self.system,source='unknown'),self.system)['system']
+        self.assertEqual(system['after']['state'],'source-unqualified')
+
+    def test_another_return_or_birth_is_not_a_neighbor(self):
+        other = dict(self.close,edge=25,phase='config-returned')
+        self.assertEqual(self.read(self.down,other,self.close,other,self.up)['slot'],{})
+        self.assertEqual(self.read(dict(self.down,pid=555),self.close,dict(self.up,writerProcessCreation100ns='200'))['slot'],{})
+
+
+class QuickPauseMenuTests(unittest.TestCase):
+    def test_native_submission_lifetime_totals_are_writer_bound(self):
+        from log_lane_audit import quick_game_submission_evidence
+        birth = '134415604140080546'
+        writer = ('8980',birth)
+        op = dict(state='reported-process-operation', reported=dict(writerPid=8980,writerProcessCreation100ns=birth))
+        snap = dict(schema=1,scope='native-quick-menu-submission-rejections;process-lifetime',
+                    writerPid=8980,writerProcessCreation100ns=birth,observedTickMs=100,
+                    failures=dict(resumeQueue=dict(count=7,lastTickMs=92)))
+        def read(value=snap, status='selected', manifest=writer, operation=op):
+            return quick_game_submission_evidence(dict(quickGameSubmissions=value),dict(status=status),operation,manifest)
+        observed = read()
+        self.assertEqual(observed['failures']['resumeQueue'],dict(count=7,lastTickMs=92,lastAgeAtSnapshotMs=8,saturated=False))
+        self.assertFalse(observed['perActionMatchProven'])
+        self.assertEqual(read(dict(snap,failures={}))['failures'],{})
+        self.assertEqual(read(status='ambiguous')['state'],'receipt-unavailable')
+        self.assertEqual(read(manifest=('8980','2'))['state'],'writer-conflict')
+        self.assertEqual(read(dict(snap,writerPid=123))['state'],'writer-conflict')
+        self.assertEqual(read(operation=dict(state='missing'))['state'],'export-writer-unavailable')
+        self.assertEqual(quick_game_submission_evidence({},dict(status='selected'),op,writer)['state'],'missing')
+        for bad in [dict(schema=True),dict(observedTickMs=True),dict(writerProcessCreation100ns='0'),
+                    dict(failures={'other':dict(count=1,lastTickMs=1)}),
+                    *(dict(failures=dict(pauseQueue=dict(count=n,lastTickMs=t))) for n,t in
+                      [(True,2),(1,False),(1,101),(0,0),(-1,0),(1<<64,0)])]:
+            self.assertIsNone(read(dict(snap,**bad))['failures'])
+
+    def test_worker_reply_identity_rotation_and_conflicts(self):
+        from log_lane_audit import quick_pause_worker_evidence
+        birth = '134415604140080546'
+        game = dict(pid=15512, processCreated='134416495125061798')
+        common = dict(pid=8980, writerProcessCreation100ns=birth, presentation=17, resume=False)
+        worker = dict(common, event='manual-game-worker-result', schema=1, observedTickMs=2244, queueWaitMs=2,
+                      workerElapsedMs=15, outcome='returned', requestedGame=game, paused=True, pauseRecordPublished=False)
+        window = dict(common, event='manual-game-window-handoff', gamePid=game['pid'], processCreated=game['processCreated'],
+                      ymccHidden=True, gameWindow='minimized')
+        def read(receipts, events, duplicate=False):
+            members = [('native-lifecycle.log', list(enumerate(events, 1)), {}),
+                       ('native-lifecycle.log.1', list(enumerate(receipts, 1)), {})]
+            if duplicate:
+                members.append(members[0])
+            return quick_pause_worker_evidence(members, ('8980', birth))
+        def one(receipt, handoff):
+            return read([receipt], [handoff])['examples'][0]
+        good = one(worker, window)
+        self.assertEqual(good['handoffState'], 'same-game-presentation')
+        self.assertIs(good['pauseRecordPublished'], False)
+        self.assertEqual(good['handoff']['member'], 'native-lifecycle.log')
+        for field, value, state in [('gamePid',None,'identity-unavailable'),('processCreated','1','identity-conflict'),
+                                    ('resume',True,'direction-conflict'),('writerProcessCreation100ns','1','not-observed'),
+                                    ('presentation',18,'not-observed')]:
+            self.assertEqual(one(worker, dict(window, **{field:value}))['handoffState'],state)
+        self.assertEqual(read([worker,worker],[window])['examples'][0]['handoffState'],'ambiguous')
+        self.assertEqual(read([worker],[window,window])['examples'][0]['handoffState'],'ambiguous')
+        self.assertEqual(read([worker],[window],True)['examples'][0]['handoffState'],'ambiguous')
+        self.assertEqual(read([dict(worker,writerProcessCreation100ns='1')],[window])['retainedWorkerRows'],0)
+        self.assertEqual(one(dict(worker,presentation=0),window)['handoffState'],'no-presentation')
+        self.assertEqual(one(dict(worker,paused=False),window)['handoffState'],'outcome-conflict')
+        resume = dict(worker,resume=True,requestedCount=0,resumed=1,singleResumedGame=game,recoveryPending=False,failedPidCount=0)
+        resumed = dict(window,resume=True,gameWindow='resumed')
+        self.assertEqual(one(resume,resumed)['handoffState'],'same-game-presentation')
+        for issue in [dict(recoveryPending=True), dict(failedPidCount=1), dict(confirmationPendingCount=1), dict(resumed=2)]:
+            self.assertEqual(one(dict(resume,**issue),resumed)['handoffState'],'outcome-conflict')
+        self.assertNotIn('resumed',one(dict(resume,outcome='worker-error'),resumed))
+        refused=one(dict(resume,outcome='resume-start-rejected'),resumed)
+        self.assertNotIn('resumed',refused)
+        self.assertEqual(refused['handoffState'],'outcome-conflict')
+        self.assertEqual(read([dict(worker,outcome='resume-start-rejected')],[])['retainedWorkerRows'],0)
+        cap = read([dict(worker,presentation=i,observedTickMs=i) for i in range(40)],[])
+        self.assertEqual((len(cap['examples']), cap['omittedExamples'], cap['examples'][0]['presentation']), (32,8,39))
+
+    def test_filename_is_not_owner_and_no_legacy_backfill(self):
+        from log_lane_audit import quick_pause_menu_evidence
+        row = dict(targetReady=True, targetPid=15512, targetCreated='134416495125061798', source='marker',
+                   firstMarkerPid=15512, lastReadUnixMs=1797180000000)
+        snapshot = dict(schema=1, status='projected', rows=[row],
+                        scope='renderer-accepted-menu-reads-only;first-marker-filename-not-owner-or-pause-proof')
+        def read(rows, status='selected'):
+            return quick_pause_menu_evidence(dict(rendererQuickPauseReads=dict(snapshot, rows=rows)), dict(status=status))
+        out = read([row, dict(row, source='resume-journal', firstMarkerPid=777),
+                    dict(row, source='legacy-active', firstMarkerPid=None), dict(row, source='busy', firstMarkerPid=None)])
+        self.assertEqual([r['filenameRelation'] for r in out['rows']],
+                         ['same-pid-only','different-pid','not-comparable','not-comparable'])
+        self.assertEqual([r['readDirection'] for r in out['rows']], ['resume','resume','resume','unconfirmed'])
+        self.assertFalse(out['gameSuspensionProven'] or out['markerOwnerConfirmed'])
+        self.assertEqual(read([dict(row, source='clear', firstMarkerPid=None)])['rows'][0]['readDirection'], 'pause')
+        self.assertEqual(quick_pause_menu_evidence({}, dict(status='selected'))['state'], 'missing')
+        self.assertEqual(read([], 'duplicate')['state'], 'receipt-unavailable')
+        self.assertEqual(read([])['state'], 'no-retained-reads')
+        for bad in [dict(row, source='clear'), dict(row, firstMarkerPid=True), dict(row, targetCreated=str(1<<64)),
+                    dict(row, targetReady=False), dict(row, lastReadUnixMs=1<<53), dict(row, source=[])]:
+            self.assertEqual(read([row, bad])['rows'], [])
+        self.assertEqual(read([row]*5)['state'], 'invalid-or-unsupported')
+
+
+class InputCaptureWriterEvidenceTests(unittest.TestCase):
+    def test_writer_birth_and_lf_boundary(self):
+        from log_lane_audit import input_capture_sample_writer_evidence
+
+        sample = dict(kind='sample', writerPid=37, writerProcessCreation100ns='100')
+        rows = [sample, dict(sample, writerProcessCreation100ns='101'),
+                dict(sample, writerPid=38), dict(sample, writerProcessCreation100ns=None),
+                dict(sample, kind='marker'), sample]
+        data = b'\n'.join(json.dumps(row).encode() for row in rows)
+        result = input_capture_sample_writer_evidence(data, list(enumerate(rows, 1)), ('37', '100'))
+        self.assertEqual(result['completeSampleRowsByWriterRelation'], {
+            'export-writer': 1, 'same-pid-other-birth': 1, 'other-writer': 1, 'writer-unresolved': 1})
+
+
+    def test_zip_replay_rejects_changed_counts_and_omitted_rotation(self):
+        from copy import deepcopy
+        from verify_log_decision_summary import verify_input_capture_sample_writers
+
+        sample = dict(kind='sample', writerPid=37, writerProcessCreation100ns='100')
+        operation = dict(schema=1, id='37-1234-1', writerPid=37, writerProcessCreation100ns='100',
+                         startedTickMs='1234', ordinal='1', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        field = 'inputCaptureSampleWriterEvidenceV1'
+        with fixture_directory() as directory:
+            path = Path(directory) / 'capture.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation) + '\n')
+                archive.writestr('input-capture.jsonl', json.dumps(sample) + '\n{"partial":')
+                archive.writestr('input-capture.jsonl.prev', json.dumps(dict(sample, writerPid=38)) + '\n')
+            item = audit_zip(path, {'baseEvents': []})
+            self.assertEqual(verify_input_capture_sample_writers({'archives': [item]}, [path])['countsByState'], {'verified': 1})
+            for change in ('count', 'tail', 'rotation'):
+                tampered = deepcopy(item)
+                member = next(entry for entry in tampered['files'] if entry['file'] == 'input-capture.jsonl')
+                if change == 'count':
+                    member[field]['completeSampleRowsByWriterRelation']['export-writer'] += 1
+                elif change == 'tail':
+                    member[field]['parseCoverage']['invalidUnterminatedEofRows'] = 0
+                else:
+                    del next(entry for entry in tampered['files'] if entry['file'] == 'input-capture.jsonl.prev')[field]
+                self.assertEqual(verify_input_capture_sample_writers({'archives': [tampered]}, [path])['countsByState'],
+                                 {'input-capture-projection-mismatch': 1})
+
+
+class MousePendingRequestGroupingTests(unittest.TestCase):
+    def test_groups_export_writer_rows_by_power_and_sequence_with_raw_endpoints(self):
+        from log_lane_audit import mouse_pending_request_evidence, mouse_pending_request_summary
+
+        base = dict(event='mouse-mode-context', pid=37, writerProcessCreation100ns='100',
+                    reason='desktop_exclusive_input_pending', desktopInputPending=True,
+                    provider='ymcc', backend='ymcc', ok=True, on=False, stateKnown=False)
+
+        def pending(stage, sequence=1, power=4, **changes):
+            return dict(base, desktopMousePendingRequestV1=dict(
+                stage=stage, requestSequence=sequence, requestPowerGeneration=power), **changes)
+
+        rows = [pending('submitted'), pending('waiting'), pending('waiting', power=5),
+                pending('waiting', writerProcessCreation100ns='200'),
+                pending('waiting', cachedWindowSample=True), pending('topology-proof'), base,
+                *[pending('waiting', sequence=i) for i in range(2, 66)], pending('waiting')]
+        lines = [json.dumps(row).encode() + b'\n' for row in rows]
+        raw = b''.join(lines)
+        evidence = mouse_pending_request_evidence(raw, list(enumerate(rows, 1)), ('37', '100'),
+                                                 'native-lifecycle.log', 0, 'a' * 64)
+        grouping = evidence['exportWriterRequestGroupsV1']
+        self.assertEqual((grouping['groupsCounted'], grouping['examplesOmitted'],
+                          grouping['rowsOutsideGroupBudget']), (64, 56, 2))
+        self.assertEqual(evidence['countsByWriterRelation']['same-pid-other-birth'], {'waiting': 1})
+        self.assertEqual(evidence['countsByWriterRelation']['export-writer']['invalid-request-identity'], 1)
+        group = mouse_pending_request_evidence(raw, list(enumerate(rows[:7], 1)), ('37', '100'),
+                                               'native-lifecycle.log', 0, 'a' * 64)['exportWriterRequestGroupsV1']
+        self.assertEqual(group['groupsCounted'], 2)
+        first = group['examples'][0]
+        self.assertEqual(first['rowsByStage'], {'submitted': 1, 'waiting': 1, 'topology-proof': 1})
+        for name, line in (('first', 1), ('last', 6)):
+            loc = first[name + 'RawLineLocationV1']
+            self.assertEqual((loc['line'], loc['rawLineSha256']), (line, hashlib.sha256(lines[line - 1]).hexdigest()))
+        summary = mouse_pending_request_summary({'files': [{'mousePendingRequestEvidenceV1': evidence}]})
+        self.assertEqual(summary['exportWriterRequestGroupTotalsV1'],
+                         {'groupsCounted': 64, 'rowsOutsideGroupBudget': 2})
+
+
+    def test_verifier_replays_group_endpoints_and_rejects_an_omitted_member(self):
+        from copy import deepcopy
+        from log_lane_audit import mouse_pending_request_summary
+        from verify_log_decision_summary import verify_mouse_pending_requests
+
+        row = dict(event='mouse-mode-context', pid=37, writerProcessCreation100ns='100',
+                   reason='desktop_exclusive_input_pending', desktopInputPending=True,
+                   provider='ymcc', backend='ymcc', ok=True, on=False, stateKnown=False,
+                   desktopMousePendingRequestV1=dict(stage='waiting', requestSequence=1, requestPowerGeneration=4))
+        operation = dict(schema=1, id='37-1234-1', writerPid=37, writerProcessCreation100ns='100',
+                         startedTickMs='1234', ordinal='1', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        field = 'mousePendingRequestEvidenceV1'
+        with fixture_directory() as directory:
+            path = Path(directory) / 'requests.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation) + '\n')
+                waiting = [dict(row, sequence=1, time='old'), dict(row, sequence=2, time='new'),
+                           dict(row, sequence=3, backendReadbackFresh=True), dict(row, sequence=5)]
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(entry) + '\n' for entry in waiting))
+                stamp = row['desktopMousePendingRequestV1']
+                rotated = [dict(row, desktopMousePendingRequestV1=dict(stamp, stage=stage))
+                           for stage in ('submitted', 'topology-proof')]
+                rotated.append(dict(row, desktopMousePendingRequestV1=dict(stamp, requestPowerGeneration=5)))
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(entry) + '\n' for entry in rotated))
+                legacy = {key: value for key, value in row.items() if key != 'desktopMousePendingRequestV1'}
+                archive.writestr('native-lifecycle.log.2', json.dumps(legacy) + '\n' +
+                    json.dumps(dict(row, desktopMousePendingRequestV1=None)) + '\n')
+            item = audit_zip(path, {'baseEvents': ['mouse-mode-context']})
+            report = dict(archives=[item], laneAuditDecisionSummary=dict(inputs=[{
+                'archiveSha256': item['zipSha256'], field: mouse_pending_request_summary(item)}]))
+            replay = verify_mouse_pending_requests(report, [path])
+            self.assertEqual(replay['countsByState'], {'verified': 1})
+            cross = replay['crossRotationByArchiveSha256'][item['zipSha256']]
+            self.assertEqual((cross['requestsAcrossRotation'], cross['requestsWithAllThreeStages']), (1, 1))
+            self.assertEqual(cross['exportWriterRequestIdentityCoverageV1'], dict(
+                state='partial-request-identity', retainedRows=9, identifiedRows=7, unreportedRows=1, invalidRows=1))
+            self.assertEqual(cross['indexedWaitingMultiplicityV1'], dict(
+                requestsWithWaiting=2, requestsWithMultipleWaitingRows=1, waitingRowsBeyondOnePerRequest=3))
+            density = cross['sameRequestWaitingPublicationComparisonsV1']
+            self.assertEqual(density['consecutivePairs'], 2)
+            self.assertEqual(density['sameOtherFieldsPairs'], 1)
+            self.assertEqual(density['changedOtherFieldsPairs'], 1)
+            example, = cross['examples']
+            self.assertEqual(example['rowsByStage'], {'waiting': 4, 'submitted': 1, 'topology-proof': 1})
+            self.assertEqual(example['firstObservedByStage']['submitted']['member'], 'native-lifecycle.log.1')
+            self.assertEqual(example['firstObservedByStage']['topology-proof']['rawLineSha256'],
+                             hashlib.sha256((json.dumps(rotated[1]) + '\n').encode()).hexdigest())
+            tampered = deepcopy(report)
+            member = next(entry for entry in tampered['archives'][0]['files'] if field in entry)
+            groups = member[field]['exportWriterRequestGroupsV1']['examples']
+            self.assertEqual(groups[0]['rowsByStage'], {'waiting': 4})
+            groups[0]['lastRawLineLocationV1']['byteOffset'] += 1
+            self.assertEqual(verify_mouse_pending_requests(tampered, [path])['countsByState'],
+                             {'request-member-projection-mismatch': 1})
+            tampered = deepcopy(item)
+            del next(entry for entry in tampered['files'] if field in entry)[field]
+            self.assertEqual(verify_mouse_pending_requests({'archives': [tampered]}, [path])['countsByState'],
+                             {'request-member-projection-mismatch': 1})
+
+
+class SteamShortcutQamAssociationTests(unittest.TestCase):
+    def test_refusal_evidence_uses_root_low_lane_and_exact_writer_and_game_lifetime(self):
+        birth = '134414228369616282'
+        operation = dict(schema=1, id='37-400-1', ordinal='1', startedTickMs='400', writerPid=37,
+                         writerProcessCreation100ns=birth,
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        association = dict(gamePid=3832, gameCreated='134415214283417863', kind='ObservedNegative',
+                           reason='association-source-unconfirmed', requestId='254')
+        refusal = dict(event='shortcut-frontend-button', pid=37, writerProcessCreation100ns=birth,
+                       powerGeneration=12317, button=5, ok=False, mutated=False, signal='steam-native-button',
+                       reason='steam-menu-unavailable', liveReason='steam-menu-game-not-tracked',
+                       stage='menu-game-existing-receiver-selection', menuGameAssociation=association)
+
+        def encode(row):
+            return json.dumps(row).encode() + b'\r\n'
+
+        rows = [refusal, dict(refusal, writerProcessCreation100ns='10'), dict(refusal, pid=39),
+                dict(refusal, menuGameAssociation=dict(association, gameCreated='134415214283417864')),
+                dict(refusal, powerGeneration=12318),
+                dict(refusal, menuGameAssociation=dict(association, requestId='0')),
+                dict(refusal, mutated=True),
+                dict(refusal, menuGameAssociation=dict(association, requestId='260'))]
+        raw_rows = list(map(encode, rows))
+        with fixture_directory() as directory:
+            path = Path(directory) / 'steam-qam.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt',
+                                 f'processId=37\nexportOperation={json.dumps(operation)}\n')
+                tracker = dict(refusal, stage='menu-game-tracker-association')
+                sent = dict(tracker, reason='steam-native-button-sent', ok=True)
+                marked = dict(tracker, menuGameAssociation=dict(association, parserOutcomeV1='unknown-binding'))
+                archive.writestr('native-lifecycle.log',
+                                 b''.join(raw_rows) + encode(tracker) + encode(sent) + encode(marked))
+                archive.writestr('native-detail.log', raw_rows[0] + encode(tracker))
+                archive.writestr('nested/native-lifecycle.log', raw_rows[0] + encode(tracker))
+            report = audit_zip(path, {'baseEvents': []})
+        field = 'steamShortcutQamAssociationEvidenceV1'
+        evidence, = [row[field] for row in report['files'] if field in row]
+        self.assertEqual(evidence['coverage'], {'indexed': 4, 'same-pid-other-birth': 1,
+                                               'other-writer': 1, 'unverified-receipt-shape': 2})
+        original, recycled, newer_power = evidence['groups']
+        self.assertEqual([group['retainedRows'] for group in evidence['groups']], [2, 1, 1])
+        self.assertNotEqual(recycled['gameCreated'], original['gameCreated'])
+        self.assertNotEqual(newer_power['powerGeneration'], original['powerGeneration'])
+        self.assertEqual(original['first']['reportedRequestId'], '254')
+        self.assertEqual(original['last']['reportedRequestId'], '260')
+        where = original['last']['rawLineLocationV1']
+        self.assertEqual((where['member'], where['line'], where['byteOffset'], where['byteLength'],
+                          where['rawLineSha256']),
+                         ('native-lifecycle.log', 8, sum(map(len, raw_rows[:-1])), len(raw_rows[-1]),
+                          hashlib.sha256(raw_rows[-1]).hexdigest()))
+        self.assertFalse(evidence['physicalPressesInferred'] or evidence['crossMemberPairingPerformed'])
+        tracker_field = 'steamShortcutQamTrackerAssociationEvidenceV1'
+        tracker_only, = [row[tracker_field] for row in report['files'] if tracker_field in row]
+        self.assertEqual(tracker_only['coverage'], {'indexed': 2})
+        self.assertEqual(tracker_only['reportedStage'], 'menu-game-tracker-association')
+        self.assertEqual(tracker_only['groups'][0]['first']['line'], 9)
+        self.assertNotIn('reportedParserOutcomeV1', tracker_only['groups'][0])
+        self.assertEqual(tracker_only['groups'][1]['reportedParserOutcomeV1'], 'unknown-binding')
+        from log_lane_audit import lane_audit_decision_summary
+        summary = lane_audit_decision_summary([report], {})['inputs'][0]['steamShortcutQamRefusalEvidenceV1']
+        self.assertEqual(summary['state'], 'retained-refusal-rows-reviewed')
+        self.assertEqual({stage: data['countsByState']['indexed'] for stage, data in summary['stages'].items()},
+                         {'menu-game-existing-receiver-selection': 4, 'menu-game-tracker-association': 2})
+        tracker_summary, marked_summary = summary['stages']['menu-game-tracker-association']['groups']
+        self.assertEqual((tracker_summary['member'], tracker_summary['archiveEntryOccurrence'],
+                          tracker_summary['first']['line']), ('native-lifecycle.log', 0, 9))
+        self.assertEqual(marked_summary['reportedParserOutcomeV1'], 'unknown-binding')
+        self.assertFalse(summary['physicalPressesInferred'])
+        report['commonEvidence']['nativeLowParseCoverage']['duplicateRootMembers'] = {'distinctNames': 1}
+        incomplete = lane_audit_decision_summary([report], {})['inputs'][0]['steamShortcutQamRefusalEvidenceV1']
+        self.assertEqual(incomplete['state'], 'root-parse-coverage-incomplete')
+
+    def test_parser_outcome_count_survives_witness_group_limits(self):
+        from copy import deepcopy
+        from log_lane_audit import lane_audit_decision_summary, steam_shortcut_qam_refusal_summary
+        from verify_log_decision_summary import verify_steam_shortcut_qam_refusals
+
+        birth = '134414228369616282'
+        operation = dict(schema=1, id='37-400-1', ordinal='1', startedTickMs='400', writerPid=37,
+                         writerProcessCreation100ns=birth,
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        association = dict(gamePid=3832, gameCreated='134415214283417863', kind='ObservedNegative',
+                           reason='association-source-unconfirmed', requestId='254')
+        stage = 'menu-game-existing-receiver-selection'
+        refusal = dict(event='shortcut-frontend-button', pid=37, writerProcessCreation100ns=birth,
+                       powerGeneration=1, button=5, ok=False, mutated=False, signal='steam-native-button',
+                       reason='steam-menu-unavailable', liveReason='steam-menu-game-not-tracked',
+                       stage=stage, menuGameAssociation=association)
+        marked = dict(refusal, powerGeneration=25,
+                      menuGameAssociation=dict(association, parserOutcomeV1='unknown-binding'))
+        unqualified = dict(marked, menuGameAssociation=dict(association, parserOutcomeV1=None))
+        with fixture_directory() as directory:
+            path = Path(directory) / 'steam-qam-parser-outcome.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt',
+                                 f'processId=37\nexportOperation={json.dumps(operation)}\n')
+                rows = [dict(refusal, powerGeneration=i) for i in range(1, 25)]
+                rows.extend([marked, unqualified, dict(marked, writerProcessCreation100ns='10')])
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(marked) + '\n')
+                tracker = dict(marked, stage='menu-game-tracker-association')
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in (
+                    tracker, dict(tracker, menuGameAssociation=dict(tracker['menuGameAssociation'],
+                                                                  gameCreated='134415214283417864')))))
+            report = audit_zip(path, {'baseEvents': []})
+            summary_field = 'steamShortcutQamRefusalEvidenceV1'
+            full_report = dict(archives=[report], laneAuditDecisionSummary=lane_audit_decision_summary([report], {}))
+            replay = verify_steam_shortcut_qam_refusals(full_report, [path])
+            self.assertEqual(replay['countsByState'], {'verified': 1})
+            overlap = replay['requestStageOverlapByArchiveSha256'][report['zipSha256']]
+            self.assertEqual(overlap['state'], 'inspected')
+            self.assertEqual(overlap['indexedRequestKeysByStage'], {
+                'menu-game-existing-receiver-selection': 25, 'menu-game-tracker-association': 2})
+            self.assertEqual(overlap['keysObservedAtBothStages'], 1)
+
+            for change in ('drop-rotation', 'drop-all-projections', 'replace-byte-offset', 'drop-summary'):
+                with self.subTest(change=change):
+                    modified = deepcopy(full_report)
+                    item = modified['archives'][0]
+                    for entry in item['files']:
+                        if ((change == 'drop-rotation' and entry['file'] == 'native-lifecycle.log.1') or
+                                change == 'drop-all-projections'):
+                            for field in ('steamShortcutQamAssociationEvidenceV1',
+                                          'steamShortcutQamTrackerAssociationEvidenceV1'):
+                                entry.pop(field, None)
+                        if change == 'replace-byte-offset' and entry['file'] == 'native-lifecycle.log':
+                            witness = entry['steamShortcutQamAssociationEvidenceV1']['parserOutcomeWitnessesV1']
+                            witness['first']['rawLineLocationV1']['byteOffset'] += 1
+                    modified['laneAuditDecisionSummary'] = lane_audit_decision_summary([item], {})
+                    if change == 'drop-summary':
+                        del modified['laneAuditDecisionSummary']['inputs'][0][summary_field]
+                    expected = ('qam-summary-projection-mismatch' if change == 'drop-summary' else
+                                'qam-member-projection-mismatch')
+                    self.assertEqual(verify_steam_shortcut_qam_refusals(modified, [path])['countsByState'][expected], 1)
+            for change in ('missing-input', 'duplicate-input'):
+                with self.subTest(change=change):
+                    modified = deepcopy(full_report)
+                    inputs = modified['laneAuditDecisionSummary']['inputs']
+                    if change == 'missing-input':
+                        inputs.clear()
+                    else:
+                        inputs.append(deepcopy(inputs[0]))
+                    self.assertEqual(verify_steam_shortcut_qam_refusals(modified, [path])['countsByState'],
+                                     {'qam-summary-projection-mismatch': 1, 'verified': 1})
+            legacy = deepcopy(full_report)
+            del legacy['archives'][0]['steamShortcutQamRefusalReplayVersion']
+            self.assertEqual(verify_steam_shortcut_qam_refusals(legacy, [path])['state'], 'no-listed-qam-replay-version')
+        summary = steam_shortcut_qam_refusal_summary(report)['stages'][stage]
+        self.assertEqual(summary['countsByState'], {'indexed': 24, 'group-limit': 2, 'same-pid-other-birth': 1})
+        self.assertEqual(summary['parserOutcomeCountsV1'], {'missing': 24, 'unknown-binding': 1, 'unqualified': 1})
+        self.assertEqual(summary['groupsOmitted'], 20)
+        self.assertEqual(len(summary['groups']), 4)
+        self.assertTrue(all('reportedParserOutcomeV1' not in group for group in summary['groups']))
+        self.assertEqual(summary['parserOutcomeWitnessesV1']['membersOmitted'], 0)
+        member, = summary['parserOutcomeWitnessesV1']['members']
+        self.assertEqual(member['member'], 'native-lifecycle.log')
+        self.assertEqual(member['first'], member['last'])
+        locator = member['first']['rawLineLocationV1']
+        raw = (json.dumps(marked) + '\n').encode()
+        self.assertEqual((locator['line'], locator['byteLength'], locator['rawLineSha256']),
+                         (25, len(raw), hashlib.sha256(raw).hexdigest()))
+
+
+class FanKeepaliveSuccessScopeTests(unittest.TestCase):
+    def test_miss_selection_across_rotated_low_members(self):
+        from log_lane_audit import lane_audit_decision_summary
+
+        birth = '134415316341744125'
+        operation = dict(schema=1, id='37-400-1', ordinal='1', startedTickMs='400', writerPid=37,
+                         writerProcessCreation100ns=birth,
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        row = dict(event='native-lease-keepalive-miss', pid=37, writerProcessCreation100ns=birth, rejected=False)
+        first = dict(row, missLogSelection='first-failure')
+        rejected = dict(row, missLogSelection='rejection', rejected=True)
+        def payload(*items):
+            return b''.join((json.dumps(item) + '\n').encode() for item in items)
+
+        with fixture_directory() as directory:
+            path = Path(directory) / 'fan-miss-selection.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt',
+                                 f'processId=37\nexportOperation={json.dumps(operation)}\n')
+                archive.writestr('fan-lifecycle.log.1', payload(row, first, dict(row, missLogSelection='rejection')))
+                archive.writestr('fan-lifecycle.log', payload(rejected, dict(first, writerProcessCreation100ns='42'),
+                                                             dict(row, missLogSelection=[])))
+                archive.writestr('nested/fan-lifecycle.log', payload(rejected))
+            audited = audit_zip(path, {'baseEvents': []})
+            summary = lane_audit_decision_summary([audited], {})['inputs'][0]['fanKeepaliveMissSelectionV1']
+            self.assertTrue(summary['memberReadCoverageComplete'])
+            self.assertEqual(summary['countsByWriterRelation'], {
+                'export-writer': {'unreported': 1, 'first-failure': 1, 'invalid': 2, 'rejection': 1},
+                'same-pid-other-birth': {'first-failure': 1}})
+            location = summary['firstExportWriterExampleByState']['first-failure']['rawLineLocationV1']
+            self.assertEqual((location['member'], location['byteOffset'], location['rawLineSha256']),
+                             ('fan-lifecycle.log.1', len(payload(row)), hashlib.sha256(payload(first)).hexdigest()))
+
+    def test_summary_keeps_legacy_invalid_and_other_writer_scope_separate(self):
+        from copy import deepcopy
+        from log_lane_audit import lane_audit_decision_summary
+        from verify_log_decision_summary import verify_fan_keepalive_success_scope
+
+        birth = '134415316341744125'
+        operation = dict(schema=1, id='37-400-1', ordinal='1', startedTickMs='400', writerPid=37,
+                         writerProcessCreation100ns=birth,
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        row = dict(event='native-lease-keepalive-success', pid=37, writerProcessCreation100ns=birth)
+        scoped = dict(row, requestLeaseSequence=2, requestFanPowerGeneration=7)
+        rows = [row, dict(scoped, requestLeaseSequence=True), scoped,
+                dict(scoped, writerProcessCreation100ns='134415316341744126')]
+        lines = [(json.dumps(item) + '\r\n').encode() for item in rows]
+        with fixture_directory() as directory:
+            path = Path(directory) / 'fan-scope.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt',
+                                 f'processId=37\nexportOperation={json.dumps(operation)}\n')
+                archive.writestr('fan-lifecycle.log.1', b''.join(lines))
+                archive.writestr('nested/fan-lifecycle.log', lines[2])
+            audited = audit_zip(path, {'baseEvents': []})
+            field = 'fanKeepaliveSuccessScopeV1'
+            report = dict(archives=[audited], laneAuditDecisionSummary=lane_audit_decision_summary([audited], {}))
+            scope = report['laneAuditDecisionSummary']['inputs'][0][field]
+            self.assertTrue(scope['memberReadCoverageComplete'])
+            self.assertEqual(scope['countsByWriterRelation'], {
+                'export-writer': {'unreported-or-zero': 1, 'invalid': 1, 'reported': 1},
+                'same-pid-other-birth': {'reported': 1}})
+            example = scope['firstExportWriterExampleByState']['reported']
+            self.assertEqual((example['requestLeaseSequence'], example['requestFanPowerGeneration']), (2, 7))
+            locator = example['rawLineLocationV1']
+            self.assertEqual((locator['member'], locator['byteOffset'], locator['rawLineSha256']),
+                             ('fan-lifecycle.log.1', len(lines[0] + lines[1]), hashlib.sha256(lines[2]).hexdigest()))
+            self.assertEqual(verify_fan_keepalive_success_scope(report, [path])['countsByState'], {'verified': 1})
+            forged = deepcopy(report)
+            forged_archive = forged['archives'][0]
+            member, = [entry for entry in forged_archive['files'] if field in entry]
+            member[field]['firstExportWriterExampleByState']['reported']['requestLeaseSequence'] = True
+            forged['laneAuditDecisionSummary'] = lane_audit_decision_summary([forged_archive], {})
+            self.assertEqual(verify_fan_keepalive_success_scope(forged, [path])['countsByState'],
+                             {'fan-keepalive-member-projection-mismatch': 1})
+            changed = deepcopy(report)
+            changed['laneAuditDecisionSummary']['inputs'].clear()
+            self.assertEqual(verify_fan_keepalive_success_scope(changed, [path])['countsByState'],
+                             {'fan-keepalive-summary-projection-mismatch': 1, 'verified': 1})
+            for member in changed['archives'][0]['files']:
+                member.pop(field, None)
+            self.assertEqual(verify_fan_keepalive_success_scope(changed, [path])['countsByState'],
+                             {'fan-keepalive-member-projection-mismatch': 1})
+
+
+class FanHeartbeatFailureWindowReplayTests(unittest.TestCase):
+    def test_omitted_heartbeat_window_is_replayed_from_rotation(self):
+        from log_lane_audit import lane_audit_decision_summary
+        from verify_log_decision_summary import verify_fan_heartbeat_failure_windows
+
+        event = 'lifecycle.heartbeat-failure-window'
+        field = 'fanHeartbeatFailureWindowEvidenceV1'
+        row = dict(event=event, time='2026-12-12T12:00:00.000', pid=37, writerProcessCreation100ns='10',
+                   action='first', reason='busy', generation=2, controlScope=1, heartbeatEpoch=1,
+                   intentRevision=1, windowNumber=1, viewTimeOriginMs=1796000000000, failureCount=1, elapsedMs=0)
+        with fixture_directory() as directory:
+            path = Path(directory) / 'fan-window.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('fan-lifecycle.log.1', json.dumps(row) + '\n')
+            item = audit_zip(path, {'baseEvents': []})
+            report = dict(archives=[item], laneAuditDecisionSummary=lane_audit_decision_summary([item], {}))
+            self.assertEqual(verify_fan_heartbeat_failure_windows(report, [path])['countsByState'], {'verified': 1})
+            del report['laneAuditDecisionSummary']['inputs'][0][field]
+            self.assertEqual(verify_fan_heartbeat_failure_windows(report, [path])['countsByState'],
+                             {'window-summary-projection-mismatch': 1, 'verified': 1})
+            item['files'] = []
+            item['commonEvidence'].pop('fanDeviceGateRefusalParseCoverageV1')
+            self.assertEqual(verify_fan_heartbeat_failure_windows(report, [path])['countsByState'],
+                             {'window-member-projection-mismatch': 1})
+
+
+    def test_window_outcomes_do_not_borrow_terminal_from_other_scope_or_writer(self):
+        from log_lane_audit import lane_audit_decision_summary
+        from verify_log_decision_summary import verify_fan_heartbeat_failure_windows
+
+        row = dict(event='lifecycle.heartbeat-failure-window', time='2026-12-12T12:00:00.000',
+                   pid=37, writerProcessCreation100ns='10', action='first', reason='busy', generation=2,
+                   controlScope=1, heartbeatEpoch=1, intentRevision=1, windowNumber=1,
+                   viewTimeOriginMs=1796000000000, failureCount=1, elapsedMs=0)
+        terminal = dict(row, action='renewed', elapsedMs=200)
+        operation = dict(schema=1, id='37-1234-1', writerPid=37, writerProcessCreation100ns='10',
+                         startedTickMs='1234', ordinal='1', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        with fixture_directory() as directory:
+            path = Path(directory) / 'window-outcomes.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation) + '\n')
+                archive.writestr('fan-lifecycle.log', ''.join(json.dumps(entry) + '\n' for entry in (
+                    terminal, dict(terminal, generation=3), dict(terminal, windowNumber=2, writerProcessCreation100ns='11'),
+                    dict(terminal, windowNumber=3, action='stopped'), dict(terminal, windowNumber=4, action='scope-changed'),
+                    dict(terminal, windowNumber=4))))
+                archive.writestr('fan-lifecycle.log.1', ''.join(json.dumps(dict(row, windowNumber=index)) + '\n'
+                                                            for index in (1, 2, 3, 4)))
+            item = audit_zip(path, {'baseEvents': []})
+            report = dict(archives=[item], laneAuditDecisionSummary=lane_audit_decision_summary([item], {}))
+            replay = verify_fan_heartbeat_failure_windows(report, [path])
+            self.assertEqual(replay['countsByState'], {'verified': 1})
+            outcomes = replay['exportWriterWindowOutcomesByArchiveSha256'][item['zipSha256']]
+            self.assertEqual(outcomes['state'], 'inspected')
+            self.assertEqual(outcomes['indexedWindows'], 5)
+            self.assertEqual(outcomes['outcomeCounts'], dict.fromkeys((
+                'renewed-reported-with-first', 'stopped-reported-with-first', 'terminal-unobserved',
+                'first-unobserved', 'ambiguous-window'), 1))
+
+
 class ShortZipReadTests(unittest.TestCase):
+    def test_fixture_cleanup_cannot_delete_replacement_directory(self):
+        with fixture_directory(prefix='ymcc-scratch-ownership-') as root:
+            inner = fixture_temporary_directory(Path(root), prefix='owned-')
+            self.addCleanup(inner.cleanup)
+            original = Path(inner.name)
+            retired = original.with_name('retired')
+            original.rename(retired)
+            original.mkdir()
+            sentinel = original / 'replacement.txt'
+            sentinel.write_text('not owned by inner fixture', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'replaced scratch'):
+                inner.cleanup()
+            self.assertEqual(sentinel.read_text(encoding='utf-8'), 'not owned by inner fixture')
+            self.assertTrue(retired.is_dir())
+
     def test_short_read_is_not_coverage_or_manifest_identity(self):
         manifest, ledger = 'YeManCC-export-manifest.txt', 'fan-host-fault.log'
         unaffected = 'native-lifecycle.log'
@@ -65,6 +1218,75 @@ class ShortZipReadTests(unittest.TestCase):
                     with zipfile.ZipFile(path) as archive, self.assertRaises(zipfile.BadZipFile):
                         list(iter_log_members(archive))
         self.assertFalse(Path(root).exists())
+
+
+class FanDeviceGateRefusalReceiptTests(unittest.TestCase):
+    def test_parse_coverage_keeps_positive_rows_and_never_reports_absence_for_gaps(self):
+        from log_lane_audit import lane_audit_decision_summary
+        root = 'fan-lifecycle.log'
+        row = json.dumps(dict(event='lifecycle.start-device-gate-refused', caller='fanHost-lifecycle',
+                             reason='FAN_DEVICE_GATE_DENIED', generation=1, pid=37,
+                             writerProcessCreation100ns='10')).encode() + b'\n'
+        with fixture_directory(prefix='fan-gate-coverage-') as directory:
+            path = Path(directory) / 'fixture.zip'
+            for payload, rotated, expected, counts in (
+                    (b'{invalid}\n', False, 'root-parse-coverage-incomplete', {}),
+                    (b'{invalid}\n' + row, False, 'root-parse-coverage-incomplete', {'export-writer-unresolved': 1}),
+                    (b'\n', True, 'root-parse-coverage-incomplete', {}),
+                    (b'{"event":"unrelated"}\n', False, 'no-retained-gate-refusal-rows', {})):
+                with self.subTest(payload=payload, duplicate=rotated):
+                    with zipfile.ZipFile(path, 'w') as z:
+                        z.writestr(root, payload)
+                        if rotated:
+                            with self.assertWarns(UserWarning):
+                                z.writestr(root, b'')
+                    report = audit_zip(path, {'baseEvents': []})
+                    summary = lane_audit_decision_summary([report], {})['inputs'][0]['fanDeviceGateRefusalEvidenceV1']
+                    self.assertTrue(summary['memberReadCoverageComplete'])
+                    self.assertEqual((summary['state'], summary['countsByState']), (expected, counts))
+                    coverage = summary['rootParseCoverageV1']
+                    self.assertEqual(coverage['uninterpretedPhysicalLines'], int(payload.startswith(b'{invalid}')))
+                    self.assertEqual('duplicateRootMembers' in coverage, rotated)
+
+    def test_current_writer_scope_and_raw_witness_in_full_zip(self):
+        from log_lane_audit import lane_audit_decision_summary
+        row = dict(event='lifecycle.start-device-gate-refused', caller='fanHost-lifecycle',
+                   reason='FAN_DEVICE_GATE_DENIED', generation=1, pid=37, writerProcessCreation100ns='10')
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        encode = lambda row: (json.dumps(row) + '\n').encode()
+        observed = encode(row)
+        root = 'fan-lifecycle.log'
+        with fixture_directory(prefix='fan-device-gate-') as directory:
+            path = Path(directory) / 'fixture.zip'
+            for has_manifest in (True, False):
+                with self.subTest(has_manifest=has_manifest), zipfile.ZipFile(path, 'w') as z:
+                    if has_manifest:
+                        z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(op)}\n')
+                    z.writestr(root, observed * 5 + encode(dict(row, generation=True)) +
+                               encode(dict(row, caller='other')) + encode(dict(row, reason='arbitrary')) +
+                               encode(dict(row, writerProcessCreation100ns=None, producerWriterProcessCreation100ns='10')))
+                    z.writestr(root + '.1', encode(dict(row, writerProcessCreation100ns='11')))
+                    z.writestr('nested/' + root, observed)
+                    z.writestr('fan-api.log', observed)
+                report = audit_zip(path, {'baseEvents': []})
+                self.assertTrue(report['memberReadCoverageComplete'])
+                members = {m['file']: m['fanDeviceGateRefusalEvidenceV1'] for m in report['files']
+                           if 'fanDeviceGateRefusalEvidenceV1' in m}
+                self.assertEqual(set(members), {root, root + '.1'})
+                counts = {'invalid-receipt': 3, 'row-writer-unresolved': 1}
+                counts.update({'export-writer': 5, 'other-writer': 1} if has_manifest else {'export-writer-unresolved': 6})
+                summary = lane_audit_decision_summary([report], {})['inputs'][0]['fanDeviceGateRefusalEvidenceV1']
+                self.assertEqual((summary['rootMembersRead'], summary['countsByState']), (2, counts))
+                witnesses = members[root]['exportWriterWitnesses']
+                self.assertEqual([w['line'] for w in witnesses], [2, 3, 4, 5] if has_manifest else [])
+                self.assertEqual(members[root]['exportWriterWitnessesOmitted'], int(has_manifest))
+                for witness in witnesses:
+                    loc = witness['rawLineLocationV1']
+                    self.assertEqual((loc['archiveSha256'], loc['member'], loc['byteOffset'], loc['byteLength'],
+                                      loc['rawLineSha256'], loc['spanIncludesLf']),
+                                     (report['zipSha256'], root, len(observed) * (witness['line'] - 1), len(observed),
+                                      hashlib.sha256(observed).hexdigest(), True))
 
 
 class FanAclRefusalReceiptTests(unittest.TestCase):
@@ -155,9 +1377,35 @@ class FanAclRefusalReceiptTests(unittest.TestCase):
                     rejected = verify_fan_acl_refusals(changed, [path])
                     self.assertEqual(rejected['state'], 'incomplete-or-mismatch', rejected)
                     self.assertEqual(rejected['byArchiveSha256'], {})
+            undeclared = verify_fan_acl_refusals({'archives': [{'zipSha256': original['zipSha256']}]}, [path])
+            self.assertEqual(undeclared['countsByState'], {'fan-acl-receipt-projection-mismatch': 1})
+            self.assertEqual(undeclared['byArchiveSha256'], {})
             missing = verify_fan_acl_refusals(report, [])
             self.assertEqual(missing['countsByState'], {'matching-zip-not-provided': 1})
             self.assertEqual(missing['byArchiveSha256'], {})
+
+    def test_replay_distinguishes_missing_root_carrier_from_no_retained_receipts(self):
+        from verify_log_decision_summary import verify_fan_acl_refusals
+
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        with fixture_directory(prefix='fan-acl-negative-coverage-') as directory:
+            for name, carrier, state, members in (
+                    ('nested/fan-lifecycle.log', 'not-retained', 'verified-no-root-fan-lifecycle-member', 0),
+                    ('fan-lifecycle.log.1', 'read-no-retained-receipts', 'verified-no-retained-fan-acl-receipts', 1)):
+                with self.subTest(name=name):
+                    path = Path(directory) / f'fixture-{members}.zip'
+                    with zipfile.ZipFile(path, 'w') as z:
+                        z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(op)}\n')
+                        z.writestr(name, '{"event":"fan-activity-boot"}\n')
+                    original = audit_zip(path, {'baseEvents': []})
+                    replay = verify_fan_acl_refusals({'archives': [original]}, [path])
+                    self.assertEqual(replay['state'], 'verified')
+                    self.assertEqual(replay['countsByState'], {state: 1})
+                    view = replay['byArchiveSha256'][original['zipSha256']]
+                    self.assertEqual((view['carrierState'], view['rootMembersRead'], view['receiptMembers']),
+                                     (carrier, members, 0))
+                    self.assertEqual(view['members'], [])
 
     def test_bounded_and_noncanonical_inputs_are_not_copied(self):
         from log_lane_audit import fan_acl_refusal_evidence
@@ -340,7 +1588,9 @@ class PeriodicKeyboardModifiersTests(unittest.TestCase):
         self.assertEqual(periodic_keyboard_modifiers_projection(row), expected)
         raw = (json.dumps(row) + '\n').encode()
         for name in ('virtual-gamepad.log', 'virtual-gamepad.log.1', 'virtual-gamepad-samples.log',
-                     'virtual-gamepad-samples.log.1', 'nested/virtual-gamepad.log', 'focus-trace.log'):
+                     'virtual-gamepad-samples.log.1', 'virtual-gamepad-samples.previous.log',
+                     'virtual-gamepad-samples.log.prev', 'virtual-gamepad-samples.3.log',
+                     'nested/virtual-gamepad-samples.previous.log','nested/virtual-gamepad.log', 'focus-trace.log'):
             result = next(payload_records(name, raw, 1, 'json-lines'))
             self.assertEqual(result.get('periodicKeyboardModifiers'), expected if name.startswith('virtual') else None)
             self.assertEqual(result['value'], row)
@@ -396,6 +1646,40 @@ class VirtualSamplingLaneTests(unittest.TestCase):
                              [path])['countsByState'], {'lane-rule-mismatch': 1})
 
 
+class NativeDetailShortCaptureTests(unittest.TestCase):
+    def test_gate_labels_require_export_writer_and_unambiguous_archive_boundaries(self):
+        from log_lane_audit import native_detail_short_capture_evidence
+        writer = ('37', '134405220742060456')
+        low, detail = 'native-lifecycle.log', 'native-detail.log'
+        base = dict(pid=37, writerProcessCreation100ns=writer[1])
+        stamp = '2026-11-30T23:32:'
+        edges = [(i, dict(base, event='domain-log-gate', source='logs.domainSetEnabled',
+                          enabled=enabled, time=stamp + second))
+                 for i, enabled, second in ((4, True, '46.123'), (8, False, '48.116'))]
+        rows = [(1, dict(base, time=stamp + '46.123')),
+                (2, dict(base, time=stamp + '47.000')),
+                (3, dict(base, time=stamp + '48.116')),
+                (4, dict(base, writerProcessCreation100ns='10', time=stamp + '47.000'))]
+        members = [(low, edges, {}), (detail, rows, {})]
+        fields = dict(detailedLogging='off', exportedAtLocal=stamp + '59')
+        report = native_detail_short_capture_evidence(members, [low, detail], writer, fields, {})
+        self.assertEqual(report['members'][detail]['parsedRowsByWriter'],
+                         {'export-writer': 3, 'same-pid-other-birth': 1})
+        self.assertEqual(report['members'][detail]['exportWriterRowsByClosedGateWindowV1'],
+                         {'at-on': 1, 'between-on-and-off': 1, 'at-off': 1})
+        self.assertFalse(report['captureCoverageProven'])
+        duplicate = native_detail_short_capture_evidence(members, [low, detail, detail], writer, fields, {})
+        self.assertEqual(duplicate['members'], {})
+        self.assertEqual(duplicate['membersNotCompared'], [detail])
+        for blocked in (
+                native_detail_short_capture_evidence(members, [low, low, detail], writer, fields, {}),
+                native_detail_short_capture_evidence(members, [low, detail], writer,
+                                                     dict(fields, exportedAtLocal=stamp + '48'), {}),
+                native_detail_short_capture_evidence(members, [low, detail], writer, fields,
+                    {'ambiguousFieldOccurrences': {'domainLogsVirtual': 2}})):
+            self.assertNotIn('lastClosedGateWindowV1', blocked)
+
+
 class IdleEmptyChannelsTests(unittest.TestCase):
     def test_roundtrip_and_reverse_audit_mixed_channel_states(self):
         from ai_log_reader import IDLE_CHANNEL_FIELDS, IDLE_EMPTY_CHANNEL, idle_empty_channels_projection, payload_records
@@ -412,6 +1696,9 @@ class IdleEmptyChannelsTests(unittest.TestCase):
         self.assertIn('physical-active-no-submit-observed-in-window', window_check(compact)['tags'])
         raw = (json.dumps(compact) + '\n').encode()
         self.assertEqual(next(payload_records('virtual-gamepad.log.1', raw, 1, 'json-lines'))['idleEmptyChannels'], expected)
+        for name in ('virtual-gamepad-samples.previous.log','virtual-gamepad-samples.log.prev',
+                     'virtual-gamepad-samples.2.log'):
+            self.assertEqual(next(payload_records(name, raw, 1, 'json-lines'))['idleEmptyChannels'], expected)
         self.assertNotIn('idleEmptyChannels', next(payload_records('nested/virtual-gamepad.log', raw, 1, 'json-lines')))
 
     def test_invalid_compact_or_wrong_frequency_cannot_create_empty_evidence(self):
@@ -461,6 +1748,89 @@ class IdleCounterMetadataTests(unittest.TestCase):
 
 
 class BackendCostV3Tests(unittest.TestCase):
+    def test_audit_distinguishes_invalid_missing_and_other_schemas(self):
+        name = 'virtual-gamepad-samples.log.1'
+        row = self.row()
+        raw = dict(event=row['event'])
+        rows = [row,raw,dict(raw,gpBackendCost={'schema':'vNext'}),
+                dict(raw,gpBackendCost=None),dict(raw,gpBackendCost={'schema':row['gpBackendCost']['schema']})]
+        rows += [dict(raw,gpBackendCost=False)]*10
+        with fixture_directory() as folder:
+            path = Path(folder)/'mixed-backends.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr(name,'\n'.join(map(json.dumps,rows)))
+            view = audit_zip(path,{'baseEvents':[]})['commonEvidence']['domainWriterEnvelopeEvidence']
+        item = view['virtualPeriodicVolumeV1']['virtual-gamepad-samples.log']['row-writer-unavailable'][row['event']]
+        self.assertEqual(item['backendCostStatesV1'],{'valid-v3':1,'missing':1,'unsupported-schema':1,
+                                                     'invalid-block':11,'invalid-v3-shape':1})
+        examples = item['backendCostInvalidExamplesV1']
+        self.assertEqual([e['line'] for e in examples],list(range(4,12)))
+        self.assertEqual(examples[1],dict(file=name,archiveEntryOccurrence=0,line=5,state='invalid-v3-shape',
+                                        issue=dict(path='gpBackendCost',reason='block-fields')))
+        self.assertEqual(item['backendCostFirstIssueCountsV1'],{'invalid-block':11,'block-fields':1})
+
+    def test_backend_first_issue_uses_only_known_paths(self):
+        from ai_log_reader import backend_cost_routes_projection
+        row = self.row()
+        wrappers = row['gpBackendCost']['xinputWrappers']
+        wrappers['private-source'] = {}
+        def issue():
+            return backend_cost_routes_projection(row,validate_only=True)['issue']
+        self.assertEqual(issue(),dict(path='xinputWrappers',reason='invalid-sources'))
+        wrappers.clear()
+        route = dict(n=1,sumUs=7,meanUs=7,maxUs=7,success=1,nonSuccess=0,
+                     resultCodes=[],otherCodeCount=0,lastOtherCodeU32=None)
+        for change,field,reason in (
+                (dict(meanUs=8),'meanUs','mean-mismatch'),
+                (dict(otherCodeCount=1),'lastOtherCodeU32','overflow-mismatch'),
+                (dict(n=False),'n','invalid-counter'),
+                (dict(resultCodes=[dict(codeU32=0,n=1)]*2),'resultCodes[1].codeU32','duplicate-code')):
+            wrappers['bus'] = {'guard':{'canonical':{**route,**change}}}
+            self.assertEqual(issue(),dict(path='xinputWrappers.bus.guard.canonical.'+field,reason=reason))
+
+    def test_code_uniqueness_is_per_route_not_per_window(self):
+        from ai_log_reader import backend_cost_routes_projection
+        route = dict(n=2,sumUs=4,maxUs=2,meanUs=2,success=1,nonSuccess=1,
+                     otherCodeCount=0,lastOtherCodeU32=None,
+                     resultCodes=[dict(codeU32=0,n=1),dict(codeU32=0xffffffff,n=1)])
+        row = self.row()
+        block = row['gpBackendCost']
+        block['system32Diagnostic'] = route
+        block['xinputWrappers'] = {'bus':{'discovery':{'canonical':route,'ordinal100':route}}}
+        self.assertEqual(backend_cost_routes_projection(row)['state'],'restored')
+        for code in (0,0xffffffff,[],False):
+            with self.subTest(code=code):
+                bad = dict(route,resultCodes=[dict(codeU32=code,n=1),dict(codeU32=code,n=2)])
+                block['msiPoll'] = bad
+                self.assertEqual(backend_cost_routes_projection(row),{'state':'invalid-v3-shape'})
+                block['msiPoll'] = 0
+                block['xinputWrappers']['bus']['discovery']['canonical'] = bad
+                self.assertEqual(backend_cost_routes_projection(row),{'state':'invalid-v3-shape'})
+                block['xinputWrappers']['bus']['discovery']['canonical'] = route
+
+    def test_snapshot_derived_fields_reject_conflicts_but_allow_counter_skew(self):
+        from ai_log_reader import backend_cost_routes_projection
+        route = dict(n=2, sumUs=7, meanUs=3, maxUs=5, success=0, nonSuccess=1,
+                     resultCodes=[], otherCodeCount=0, lastOtherCodeU32=None)
+        for change,valid in (({},True),({'otherCodeCount':1,'lastOtherCodeU32':0},True),
+                             ({'otherCodeCount':1,'lastOtherCodeU32':0xffffffff},True),
+                             ({'otherCodeCount':1},False),({'lastOtherCodeU32':0},False),
+                             ({'meanUs':None},False),({'meanUs':4},False),
+                             ({'n':0,'meanUs':0},False),({'n':0,'meanUs':None},True),
+                             ({'n':2,'sumUs':2,'meanUs':True},False)):
+            for standalone in (True,False):
+                with self.subTest(change=change,standalone=standalone):
+                    row = self.row()
+                    snapshot = {**route,**change}
+                    if standalone:
+                        row['gpBackendCost']['msiPoll'] = snapshot
+                    else:
+                        row['gpBackendCost']['xinputWrappers'] = {'bus':{'guard':{'canonical':snapshot}}}
+                    result = backend_cost_routes_projection(row)
+                    self.assertEqual(result['state'],'restored' if valid else 'invalid-v3-shape')
+                    if not valid:
+                        self.assertNotIn('fields',result)
+
     def row(self):
         from ai_log_reader import BACKEND_COST_V3
         return dict(event='input-capture-tick-cost', gpBackendCost=dict(schema=BACKEND_COST_V3,
@@ -1152,6 +2522,45 @@ class GamepadRawMaskLaneTests(unittest.TestCase):
                               [(name, event, 'known-detail-in-native-low', [1, 2, 3]) for name in low])
 
 
+class NativeColdReturnDeferredTests(unittest.TestCase):
+    def test_only_root_low_rows_with_exact_writer_and_configuration_scope(self):
+        row = dict(event='native-foreground-isolation', phase='cold-return-deferred',
+                   policy='VC-GPD-NATIVE-VISIBILITY-20261111', family='gpd', reason='owned-path-readback-not-returned',
+                   transactionId='nv-fixture', configurationOnly=True, physicalInputObserved=False,
+                   externalAccess='unverified', pid=37, writerProcessCreation100ns='10')
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        def raw(value):
+            return (json.dumps(value) + '\r\n').encode()
+
+        older = raw(dict(row, writerProcessCreation100ns='9'))
+        payload = older * 6 + raw(row) + raw(dict(row, physicalInputObserved=0)) + raw(dict(row, reason=[]))
+        with fixture_directory() as folder:
+            path = Path(folder) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(op)}\n')
+                z.writestr('native-lifecycle.log.1', payload)
+                z.writestr('native-lifecycle.log', raw(dict(row, transactionId='', writerProcessCreation100ns=None)))
+                z.writestr('native-detail.log', raw(row))
+                z.writestr('nested/native-lifecycle.log', raw(row))
+            report = audit_zip(path, {'baseEvents': []})
+        field = 'nativeColdReturnDeferredEvidenceV1'
+        views = {f['file']: f[field] for f in report['files'] if field in f}
+        self.assertEqual(set(views), {'native-lifecycle.log.1', 'native-lifecycle.log'})
+        self.assertEqual(views['native-lifecycle.log']['byReportedWriter']['writer-unresolved']['rows'], 1)
+        rotation = views['native-lifecycle.log.1']
+        self.assertEqual(rotation['rowsWithUnverifiedShape'], 2)
+        self.assertEqual(rotation['byReportedWriter']['same-pid-other-birth']['examplesOmitted'], 2)
+        current = rotation['byReportedWriter']['export-writer']
+        self.assertEqual(current['rows'], 1)
+        witness, = current['examples']
+        self.assertTrue(witness['transactionIdReported'])
+        location = witness['rawLineLocationV1']
+        self.assertEqual(location['byteOffset'], 6 * len(older))
+        self.assertEqual(location['rawLineSha256'], hashlib.sha256(raw(row)).hexdigest())
+        self.assertTrue(location['spanIncludesLf'])
+
+
 class MsiReturnDebtLaneTests(unittest.TestCase):
     def test_qualified_repeat_violates_only_root_resident_members(self):
         retained = dict(event='msi-claw-return-debt', action='retained', basis='release-unproven',
@@ -1468,6 +2877,126 @@ class FocusResumeCompletionEvidenceTests(unittest.TestCase):
 
 
 class DeckyModePublicationEvidenceTests(unittest.TestCase):
+    def test_recovery_finish_field_coverage_keeps_missing_and_invalid_separate(self):
+        from log_lane_audit import decky_recovery_episode_evidence
+        base = dict(event='steam-recovery-trace', processPid=37, writerProcessCreation100ns='10',
+                    diagnosticSchema=2, steamPid=55, steamBirth='12', nativePowerGeneration=4,
+                    recoveryEpisode=1, schema=1, writerPowerGeneration=4, generation=3,
+                    actionPhase='finished', actionOperation='binding', actionId='2')
+        rows = [dict(base, ok=False, actionPhase='started'), dict(base, ok=True, requestDispatched=True),
+                dict(base, ok=False, requestDispatched=False), dict(base, ok=1, requestDispatched=None),
+                base, dict(base, ok=False, writerProcessCreation100ns='11'),
+                dict(base, ok=False, writerPowerGeneration=5)]
+        group, = decky_recovery_episode_evidence(enumerate(rows, 1), ('37', '10'))['groups']
+        self.assertEqual(group['actionFinishReceiptFieldsV1'], {
+            field: dict.fromkeys(('reported-true', 'reported-false', 'missing', 'invalid'), 1)
+            for field in ('ok', 'requestDispatched')})
+        self.assertEqual(group['actionReceiptPairingV1']['actionsByState'], {'ambiguous-repeated-phase': 1})
+
+    def test_recovery_action_pairing_does_not_balance_unrelated_phases(self):
+        from log_lane_audit import decky_recovery_episode_evidence
+        start = dict(event='steam-recovery-trace', processPid=37, writerProcessCreation100ns='10',
+                     diagnosticSchema=2, steamPid=55, steamBirth='12', nativePowerGeneration=4,
+                     recoveryEpisode=1, schema=1, writerPowerGeneration=4, generation=3,
+                     actionPhase='started', actionOperation='rebuild-ui-document', actionId='2')
+        finish = dict(start, actionPhase='finished')
+        rows = [start, finish, dict(start, actionId='3'), dict(finish, actionId='3', generation=4),
+                dict(start, actionId='4'), dict(start, actionId='4'), dict(finish, actionId='4'),
+                dict(finish, actionId='5'), dict(start, actionId='5')]
+        group, = decky_recovery_episode_evidence(enumerate(rows, 1), ('37', '10'))['groups']
+        self.assertEqual(group['actionReceiptPairingV1']['actionsByState'],
+                         {'paired-retained': 1, 'start-only': 1, 'finish-only': 1,
+                          'ambiguous-repeated-phase': 1, 'paired-reversed-member-order': 1})
+        pair = group['actionReceiptPairingV1']['examples'][0]
+        self.assertEqual((pair['firstStartLine'], pair['firstFinishLine']), (1, 2))
+        capped = [dict(start, actionId=str(i)) for i in range(1, 34)] + [dict(finish, actionId='1')]
+        group, = decky_recovery_episode_evidence(enumerate(capped, 1), ('37', '10'))['groups']
+        self.assertEqual(group['actionRowsBeyondIndexLimitV1'], 1)
+        self.assertEqual(group['actionReceiptPairingV1']['actionsByState'], {'paired-retained': 1, 'start-only': 31})
+
+    def test_recovery_episode_groups_exact_keys_without_joining_manual_repair(self):
+        from log_lane_audit import lane_audit_decision_summary
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        base = dict(processPid=37, writerProcessCreation100ns='10', diagnosticSchema=2, steamPid=55,
+                    steamBirth='12', nativePowerGeneration=4, recoveryEpisode=1)
+        started = dict(base, event='steam-recovery-trace', schema=1, writerPowerGeneration=4,
+                       generation=3, actionPhase='started', actionOperation='rebuild-ui-document', actionId='2')
+        finished = dict(started, actionPhase='finished', ok=True, requestDispatched=True)
+        connected = dict(base, event='connection-recovery', reason='decky-channels-connected', connected=True)
+        manual = dict(event='manual-repair', processPid=37, writerProcessCreation100ns='10', ok=True)
+        entries = [started, finished, connected, manual, dict(connected, recoveryEpisode=2),
+                   dict(connected, steamBirth='13'), dict(connected, nativePowerGeneration=5),
+                   dict(finished, writerPowerGeneration=5), dict(connected, connected=1),
+                   dict(connected, writerProcessCreation100ns='9')]
+        encode = lambda rows: ''.join(json.dumps(row) + '\n' for row in rows).encode()
+        with fixture_directory() as directory:
+            path = Path(directory) / 'decky-episodes.zip'
+            with zipfile.ZipFile(path, 'x') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(op))
+                archive.writestr('decky-sidebar.log', encode(entries))
+                archive.writestr('decky-sidebar.log.1', encode([connected]))
+                archive.writestr('nested/decky-sidebar.log', encode([connected]))
+                archive.writestr('native-detail.log', encode([connected]))
+            report = audit_zip(path, {'baseEvents': []})
+        summary = lane_audit_decision_summary([report], {})['inputs'][0]
+        primary, rotation = summary['deckyRecoveryEpisodeEvidenceV1']['members']
+        self.assertEqual((primary['member'], rotation['member']), ('decky-sidebar.log', 'decky-sidebar.log.1'))
+        self.assertEqual(primary['unqualifiedRows'], 2)
+        self.assertEqual(len(primary['groups']), 4)
+        group = primary['groups'][0]
+        self.assertEqual(group['rowsByKind'], {'action-started': 1, 'action-finished': 1, 'channels-connected': 1})
+        self.assertEqual(group['actionReceiptPairingV1']['actionsByState'], {'paired-retained': 1})
+        a, b, c = group['examples']
+        self.assertEqual((a['actionGeneration'], b['actionId'], b['requestDispatched']), (3, '2', True))
+        self.assertEqual(c['rawLocation']['rawLineSha256'], hashlib.sha256(encode([connected])).hexdigest())
+        self.assertEqual(rotation['groups'][0]['rowsByKind'], {'channels-connected': 1})
+        self.assertEqual(summary['deckyManualRepairEvidenceV1']['members'][0]['rowsByResult'], {'reported-ok': 1})
+
+    def test_manual_repair_is_exact_writer_low_member_evidence_not_an_episode(self):
+        from log_lane_audit import lane_audit_decision_summary
+        row = dict(event='manual-repair', processPid=37, writerProcessCreation100ns='10', ok=True)
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        encode = lambda item: (json.dumps(item) + '\n').encode()
+        first = encode(row)
+        with fixture_directory() as directory:
+            path = Path(directory) / 'decky-manual.zip'
+            with zipfile.ZipFile(path, 'x') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(op))
+                archive.writestr('decky-sidebar.log', first + encode(dict(row, ok=False)) +
+                    encode(dict(row, ok=1)) + encode(dict(row, writerProcessCreation100ns='9')) +
+                    encode(dict(row, event='steam-recovery-trace')))
+                archive.writestr('nested/decky-sidebar.log', first)
+                archive.writestr('native-detail.log', first)
+            report = audit_zip(path, {'baseEvents': []})
+        summary = lane_audit_decision_summary([report], {})['inputs'][0]['deckyManualRepairEvidenceV1']
+        member, = summary['members']
+        self.assertEqual(member['member'], 'decky-sidebar.log')
+        self.assertEqual(member['rowsByResult'], {'reported-ok': 1, 'reported-failure': 1, 'unverified-result': 1})
+        location = member['examples'][0]['rawLocation']
+        self.assertEqual((location['byteOffset'], location['byteLength'], location['rawLineSha256']),
+                         (0, len(first), hashlib.sha256(first).hexdigest()))
+
+    def test_missing_only_panel_field_is_visible_without_a_last_qualified_row(self):
+        from log_lane_audit import lane_audit_decision_summary
+        row = dict(event='steam-mode-read', diagnosticSchema=2, launchMode='bigpicture', modeKnown=True,
+                   modeRunning=True, modeIdentityConfirmed=True, modeReadPath='live-path',
+                   processPid=37, writerProcessCreation100ns='10')
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        rows = [row, dict(row, launchMode='desktop'), dict(row, writerProcessCreation100ns='9')]
+        with fixture_directory() as directory:
+            path = Path(directory) / 'decky-missing.zip'
+            with zipfile.ZipFile(path, 'x') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(op))
+                archive.writestr('decky-sidebar.log', ''.join(json.dumps(item) + '\n' for item in rows))
+            report = audit_zip(path, {'baseEvents': []})
+        summary = lane_audit_decision_summary([report], {})['inputs'][0]['deckyQamPanelEvidence']
+        self.assertEqual(summary['counts'], {})
+        self.assertEqual(summary['exportWriterLiveBigPicturePanelFieldCoverageV1'], {'missing-field': 1})
+        self.assertNotIn('exportWriterLastQualifiedRootRow', summary)
+
     def test_panel_receipts_require_live_bigpicture_and_exact_export_writer(self):
         seed = dict(event='steam-mode-read', diagnosticSchema=2, launchMode='bigpicture', modeKnown=True,
                     modeRunning=True, modeIdentityConfirmed=True, modeReadPath='live-path',
@@ -1479,6 +3008,14 @@ class DeckyModePublicationEvidenceTests(unittest.TestCase):
                              dict(seed, modeReadPath='budget-cache'), dict(seed, modeKnown=1),
                              dict(seed, deckyQamPanelState='private-unknown'),
                              {k: v for k, v in seed.items() if k != 'deckyQamPanelState'}]
+        rows += [dict(seed, deckyQamPanelState='native-ready-commit', writerProcessCreation100ns='9')] * 4
+        rows += [dict(seed, deckyQamPanelState='native-ready-commit', deckyClientVerifiedKnown=True, deckyClientVerified=True)]
+        rows[0] = dict(seed, deckyClientVerifiedKnown=True, deckyClientVerified=True)
+        rows[1] = dict(seed, deckyClientVerifiedKnown=True, deckyClientVerified=False)
+        rows[2] = dict(seed, deckyClientVerifiedKnown=False, deckyClientVerified=True)
+        rows[3] = dict(seed, deckyClientVerified=True)
+        rows[4] = dict(seed, deckyClientVerifiedKnown=False)
+        rows[6] = dict(rows[6], deckyClientVerifiedKnown=True, deckyClientVerified=True)  # earlier writer must not contribute
         with fixture_directory() as directory:
             path = Path(directory) / 'decky.zip'
             with zipfile.ZipFile(path, 'x') as archive:
@@ -1489,10 +3026,34 @@ class DeckyModePublicationEvidenceTests(unittest.TestCase):
         [(name, view)] = [(row['file'], row['deckyQamPanelEvidenceV1']) for row in report['files']
                           if 'deckyQamPanelEvidenceV1' in row]
         self.assertEqual(name, 'decky-sidebar.log')
-        self.assertEqual(view['counts'], {'unobserved': 6, 'native-ready-commit': 1, 'committed': 1, 'unqualified': 3})
-        self.assertEqual(view['exportWriterCounts'], {'unobserved': 6})
+        self.assertEqual(view['counts'], {'unobserved': 6, 'native-ready-commit': 6, 'committed': 1, 'unqualified': 3})
+        self.assertEqual(view['exportWriterCounts'], {'unobserved': 6, 'native-ready-commit': 1})
+        self.assertEqual(view['exportWriterLiveBigPicturePanelFieldCoverageV1'],
+                         {'unobserved': 6, 'native-ready-commit': 1, 'missing-field': 1, 'unqualified-field': 1})
         self.assertEqual(view['exampleLines']['unobserved'], [1, 2, 3, 4])
+        self.assertEqual(view['exampleLines']['native-ready-commit'], [7, 13, 14, 15])
+        self.assertEqual(view['exportWriterExampleLines'], {'unobserved': [1, 2, 3, 4], 'native-ready-commit': [17]})
+        self.assertEqual(view['exportWriterLastLines'], {'unobserved': 6, 'native-ready-commit': 17})
+        last = dict(line=17, panelState='native-ready-commit', clientVerification='reported-verified')
+        self.assertEqual(view['exportWriterLastQualifiedRow'], last)
+        self.assertEqual(view['exportWriterPanelClientVerificationCounts'], {
+            'unobserved': {'reported-verified': 1, 'reported-not-verified': 1, 'unverified-field': 2,
+                           'reported-unknown': 1, 'missing': 1},
+            'native-ready-commit': {'reported-verified': 1},
+        })
         self.assertNotIn('private-unknown', json.dumps(view))
+        from log_lane_audit import lane_audit_decision_summary
+        summary = lane_audit_decision_summary([report], {})['inputs'][0]['deckyQamPanelEvidence']
+        self.assertEqual(summary, dict(
+            scope='audited-root-decky-sidebar-rows;not-screen-presentation-or-recovery-outcome',
+            counts=view['counts'], exportWriterKnown=True, exportWriterCounts=view['exportWriterCounts'],
+            exportWriterLiveBigPicturePanelFieldCoverageV1=view['exportWriterLiveBigPicturePanelFieldCoverageV1'],
+            exportWriterPanelClientVerificationCounts=view['exportWriterPanelClientVerificationCounts'],
+            exportWriterLastQualifiedRootRow=dict(member='decky-sidebar.log', **last)))
+        # Two occurrences cannot nominate one final root-file row.
+        duplicate = dict(report, files=[*report['files'], dict(file='decky-sidebar.log')])
+        summary = lane_audit_decision_summary([duplicate], {})['inputs'][0]['deckyQamPanelEvidence']
+        self.assertNotIn('exportWriterLastQualifiedRootRow', summary)
 
     def test_mode_signals_keep_reported_missing_and_unverified_separate(self):
         import warnings
@@ -2957,6 +4518,195 @@ class GyroReceiptAgeEvidenceTests(unittest.TestCase):
                                  [('134393820000419716', 2), ('17', 3)])
 
 
+class VirtualLaneComparisonTests(unittest.TestCase):
+    def test_zip_recount_rejects_consistent_but_wrong_counts(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts, verify_periodic_sample_counts
+        fixture = GyroSampleLaneComparisonTests()
+        with fixture_directory() as folder:
+            path = Path(folder)/'recount.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',fixture.manifest())
+                z.writestr(fixture.SAMPLE,json.dumps(fixture.row()))
+                z.writestr('gyro-motion-samples.previous.log',json.dumps(dict(fixture.row(),writerPid=42)))
+                z.writestr('virtual-gamepad-samples.log',b'{}\n{bad}\n')
+            archive = audit_zip(path,{'baseEvents':[]})
+            counts = audit_input_counts([archive])
+            report = dict(archives=[archive],auditInputCounts=counts,periodicSampleProjectionVersion=1,
+                          laneAuditDecisionSummary=lane_audit_decision_summary([archive],counts))
+            self.assertEqual(verify_periodic_sample_counts(report,[path])['state'],'verified')
+            self.assertNotEqual(verify_periodic_sample_counts(report,[])['state'],'verified')
+            for section in (archive['commonEvidence']['sampleSinkActivityV1'],
+                            report['laneAuditDecisionSummary']['inputs'][0]['periodicSamplesV1']):
+                section['sinks'][fixture.SAMPLE].update(observedExportWriterRows=0,retainedExportWriterRows=0)
+            self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+            self.assertEqual(verify_periodic_sample_counts(report,[path])['countsByState'],
+                             {'sample-zip-count-mismatch':1})
+
+    def test_periodic_summary_recomputed_and_legacy_omission_allowed(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts
+        with fixture_directory() as folder:
+            path = Path(folder)/'periodic-summary.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',GyroSampleLaneComparisonTests().manifest())
+                z.writestr('gyro-motion-samples.log',json.dumps(GyroSampleLaneComparisonTests().row()))
+            archive = audit_zip(path,{'baseEvents':[]})
+        counts = audit_input_counts([archive])
+        summary = lane_audit_decision_summary([archive],counts)
+        report = dict(archives=[archive],auditInputCounts=counts,laneAuditDecisionSummary=summary,
+                      periodicSampleProjectionVersion=1)
+        entry = summary['inputs'][0]
+        self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+        slot = entry['periodicSamplesV1']['sinks']['gyro-motion-samples.log']
+        for bad in (0,True,None):
+            slot['retainedExportWriterRows'] = bad
+            self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+        del entry['periodicSamplesV1']
+        self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+        activity = archive['commonEvidence'].pop('sampleSinkActivityV1')
+        self.assertEqual(verify_report_lane_counts(report)['state'],'invalid-report-structure')
+        archive['commonEvidence']['sampleSinkActivityV1'] = activity
+        slot = activity['sinks']['virtual-gamepad-samples.log']
+        self.assertIsNone(slot.pop('retainedExportWriterRows'))
+        self.assertEqual(verify_report_lane_counts(report)['state'],'invalid-report-structure')
+        slot['retainedExportWriterRows'] = None
+        del report['periodicSampleProjectionVersion']
+        self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+
+    def test_periodic_slots_required_beyond_summary_limit(self):
+        from copy import deepcopy
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts
+        with fixture_directory() as folder:
+            path = Path(folder)/'empty.zip'
+            with zipfile.ZipFile(path,'x'):
+                pass
+            archive = audit_zip(path,{'baseEvents':[]})
+        archives = [archive]*16 + [deepcopy(archive)]
+        counts = audit_input_counts(archives)
+        report = dict(archives=archives,auditInputCounts=counts,periodicSampleProjectionVersion=1,
+                      laneAuditDecisionSummary=lane_audit_decision_summary(archives,counts))
+        self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+        del archives[-1]['commonEvidence']['sampleSinkActivityV1']['sinks']['gyro-motion-samples.log']
+        self.assertEqual(verify_report_lane_counts(report)['field'],
+                         'archives[16].commonEvidence.sampleSinkActivityV1.sinks')
+
+    def test_summary_limits_backend_errors_to_matching_writer(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        manifest = GyroSampleLaneComparisonTests().manifest()
+        row = dict(event='input-capture-tick-cost',writerPid=37,writerEnvelopeSchema=1,
+                   writerProcessCreation100ns='134393820000419716',gpBackendCost=None)
+        with fixture_directory() as folder:
+            path = Path(folder)/'summary.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',manifest)
+                z.writestr('virtual-gamepad-samples.log','\n'.join(map(json.dumps,[
+                    row,dict(row,writerPid=99),dict(row,writerProcessCreation100ns=None)])))
+            report = audit_zip(path,{'baseEvents':[]})
+            summary = lane_audit_decision_summary([report],audit_input_counts([report]))
+        view = summary['inputs'][0]['periodicSamplesV1']
+        self.assertEqual(view['backendFirstIssues'],{'invalid-block':1})
+        slot = view['sinks']['virtual-gamepad-samples.log']
+        self.assertEqual(slot['observedExportWriterRows'],1)
+        self.assertIsNone(slot['retainedExportWriterRows'])
+        event = view['events']['input-capture-tick-cost']
+        self.assertIn('no-readable-event-member',event['comparisonGaps'])
+        self.assertIsNone(event['confirmedMixedRows'])
+
+    def test_wrong_sample_locations_separate_reported_writer_relations(self):
+        from verify_log_decision_summary import verify_lane_finding_locations
+        manifest = GyroSampleLaneComparisonTests().manifest()
+        row = dict(event='input-idle-window',ok=False,writerEnvelopeSchema=1,writerPid=37,
+                   writerProcessCreation100ns='134393820000419716')
+        rows = [dict(row,writerProcessCreation100ns='17'),row,dict(row,writerPid=42),
+                dict(row,writerProcessCreation100ns=None),dict(row,ok=True),row]
+        with fixture_directory() as folder:
+            path = Path(folder)/'wrong-lane.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',manifest)
+                z.writestr('virtual-gamepad-samples.previous.log','\n'.join(map(json.dumps,rows)))
+            report = audit_zip(path,{'baseEvents':[]})
+            findings = [v for v in report['violations'] if v['kind']=='virtual-event-in-periodic-samples']
+            self.assertEqual([(f['reportedWriterRelation'],f['count'],f['exampleLines']) for f in findings],
+                [('other-writer',2,[1,3]),('export-writer',2,[2,6]),('writer-unresolved',1,[4])])
+            self.assertEqual(verify_lane_finding_locations({'archives':[report]},[path])['countsByState'],
+                             {'verified-rule-and-bytes':5})
+            for incorrect in ('export-writer',None,False):
+                findings[0]['reportedWriterRelation'] = incorrect
+                self.assertEqual(verify_lane_finding_locations({'archives':[report]},[path])['countsByState'],
+                                 {'lane-writer-relation-mismatch':2,'verified-rule-and-bytes':3})
+            del findings[0]['reportedWriterRelation']
+            checked = verify_lane_finding_locations({'archives':[report]},[path])
+            self.assertNotEqual(checked['state'],'verified')
+            self.assertEqual(checked['countsByState']['missing-virtual-writer-relation'],1)
+            witnesses = findings[0].pop('rawLineWitnesses')
+            checked = verify_lane_finding_locations({'archives':[report]},[path])
+            self.assertEqual(checked['countsByState']['missing-virtual-writer-witnesses'],1)
+            findings[0]['rawLineWitnesses'] = witnesses
+            report['virtualSampleWriterRelationVersion'] = True
+            checked = verify_lane_finding_locations({'archives':[report]},[path])
+            self.assertEqual(checked['countsByState']['unsupported-virtual-writer-version'],1)
+            del report['virtualSampleWriterRelationVersion']
+            self.assertEqual(verify_lane_finding_locations({'archives':[report]},[path])['countsByState'],
+                             {'verified-rule-and-bytes':5})
+
+    def test_single_pass_keeps_legacy_names_out_of_virtual_counts(self):
+        from log_lane_audit import periodic_member_evidence, VIRTUAL_PERIODIC_EVENTS
+        writer = ('37','134393820000419716')
+        row = dict(writerPid=37,writerEnvelopeSchema=1,writerProcessCreation100ns=writer[1])
+        class Once:
+            def __iter__(self):
+                if getattr(self,'used',False):
+                    raise AssertionError('second traversal')
+                self.used = True
+                yield 1, dict(row,event={},kind='input-idle-window')
+                yield 2, dict(row,eventName='gyro-status-second')
+                for i,event in enumerate(sorted(VIRTUAL_PERIODIC_EVENTS),3):
+                    yield i, dict(row,event=event)
+        coverage, events = periodic_member_evidence(Once(),{},writer,VIRTUAL_PERIODIC_EVENTS)
+        self.assertEqual((coverage['exportWriterRows'],coverage['unnamedRows']),(6,2))
+        for i,event in enumerate(sorted(VIRTUAL_PERIODIC_EVENTS),3):
+            self.assertEqual(events[event]['exportWriterExampleLines'],{'periodic-sample':[i]})
+        _, gyro = periodic_member_evidence(Once(),{},writer,('gyro-status-second',),legacy_names=True)
+        self.assertEqual(gyro['gyro-status-second']['exportWriterExampleLines'],{'periodic-sample':[2]})
+
+    def test_only_same_event_same_writer_has_cross_lane_evidence(self):
+        import warnings
+        manifest = GyroSampleLaneComparisonTests().manifest()
+        tick = dict(event='input-capture-tick-cost', writerPid=37,writerEnvelopeSchema=1,
+                    writerProcessCreation100ns='134393820000419716')
+        idle = dict(tick,event='input-idle-window')
+        event = 'virtual-gamepad.previous.log'
+        samples = 'virtual-gamepad-samples.log.2'
+        duplicate = 'virtual-gamepad-samples.3.log'
+        with fixture_directory() as temp:
+            path = Path(temp)/'virtual.zip'
+            with warnings.catch_warnings(),zipfile.ZipFile(path,'x') as z:
+                warnings.filterwarnings('ignore',message='Duplicate name:', category=UserWarning)
+                z.writestr('YeManCC-export-manifest.txt',manifest)
+                z.writestr(event,'\n'.join(map(json.dumps,[
+                    dict(tick,writerProcessCreation100ns='17'),dict(tick,success=False),
+                    dict(tick,ok=0),dict(tick,writerProcessCreation100ns=None),idle,tick])))
+                z.writestr(samples,json.dumps(tick))
+                for name in (duplicate,duplicate,'nested/'+samples):
+                    z.writestr(name,json.dumps(idle))
+            report = audit_zip(path,{'baseEvents':[]})
+        comparisons = report['commonEvidence']['virtualSampleLaneComparison']
+        view = comparisons[tick['event']]
+        self.assertEqual(view['dedicatedSampleWitnessMembers'],[samples])
+        self.assertEqual(view['excludedRepeatedMembers'],{duplicate:2})
+        self.assertEqual(view['confirmedEventCarrierSampleRows'],1)
+        self.assertIn('unresolved-periodic-rows',view['comparisonGaps'])
+        self.assertIsNone(comparisons[idle['event']]['confirmedEventCarrierSampleRows'])
+        pending = comparisons[idle['event']]['unconfirmedEventCarrierEvidence']
+        self.assertEqual(pending['observedRows'],1)
+        self.assertEqual(pending['members'],[dict(file=event,rows=1,exampleLines=[5])])
+        self.assertEqual(view['unconfirmedEventCarrierEvidence']['members'],[])
+        flagged = [v for v in report['violations'] if v['kind']=='virtual-periodic-sample-in-event-carrier']
+        self.assertEqual([(v['file'],v['event'],v['exampleLines']) for v in flagged],[(event,tick['event'],[6])])
+
+
 class GyroSampleLaneComparisonTests(unittest.TestCase):
     BIRTH = '134393820000419716'
     EVENT = 'gyro-motion.log'
@@ -2988,6 +4738,17 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
         return (report['commonEvidence']['gyroSampleLaneComparison'],
                 [finding for finding in report['violations'] if finding['kind'] == self.KIND], report['files'])
+
+    def test_extension_preserving_gyro_rotation_and_duplicate_exclusion(self):
+        event = 'gyro-motion.1.log'
+        sample = 'gyro-motion-samples.previous.log'
+        duplicate = 'gyro-motion-samples.3.log'
+        view, findings, _ = self.audit([(event,[self.row()]), (sample,[self.row()]),
+            (duplicate,[self.row()]), (duplicate,[self.row()]), ('nested/'+event,[self.row()])])
+        self.assertEqual(view['eligibleReadMembers'],[event,sample])
+        self.assertEqual(view['dedicatedSampleWitnessMembers'],[sample])
+        self.assertEqual(view['excludedRepeatedMembers'],{duplicate:2})
+        self.assertEqual([item['file'] for item in findings],[event])
 
     def test_mixed_event_rotation_only_flags_periodic_rows_by_the_exact_writer(self):
         old = {**self.row(), 'writerProcessCreation100ns': '134393820000419715'}
@@ -3045,7 +4806,123 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 self.assertEqual(view['excludedRepeatedMembers'], {name: 2})
                 self.assertEqual([entry['archiveEntryOccurrence'] for entry in entries if entry['file'] == name], [0, 1])
                 self.assertEqual(findings, [])
-                self.assertEqual(view['confirmedEventCarrierSampleRows'], 0 if name == self.EVENT else None)
+                self.assertIsNone(view['confirmedEventCarrierSampleRows'])
+                if name == self.EVENT:
+                    self.assertIn('excluded-or-unread-event-member',view['comparisonGaps'])
+
+    def test_gyro_availability_gate_requires_same_operation_and_boolean(self):
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        other = dict(op,id='37-401-1',startedTickMs='401')
+        for suffix,operation,flag,expected,receipt in (
+                ('',op,True,'reported-on','reported-on'),
+                ('',op,False,'reported-off','reported-off'),
+                ('',op,1,'missing','invalid'),
+                ('',other,True,'missing','operation-mismatch'),
+                ('',None,True,'missing','operation-unverified'),
+                ('domainLogsGyro=0\n',op,True,'snapshots-disagree','reported-on'),
+                ('domainLogsGyro=1\n',op,True,'reported-on','reported-on'),
+                ('domainLogsGyro=1\ndomainLogsGyro=0\n',op,True,'ambiguous','reported-on')):
+            with self.subTest(suffix=suffix,expected=expected),fixture_directory() as folder:
+                path = Path(folder)/'gyro-gate.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest()+suffix)
+                    z.writestr('log-export-availability.json',json.dumps(dict(
+                        exportOperation=operation,gyroDetailEnabled=flag)))
+                    z.writestr(self.SAMPLE,b'')
+                result = audit_zip(path,{'baseEvents':[]})
+                gate = result['gyroLogGateAtExport']
+                self.assertEqual((gate['state'],gate['availabilityState']),(expected,receipt))
+                self.assertEqual(result['commonEvidence']['gyroSampleLaneComparison']['logGateAtExport'],gate)
+
+    def test_gyro_gate_rows_keep_identity_and_export_snapshot_separate(self):
+        gate = dict(event='domain-log-gate',pid=37,writerProcessCreation100ns=self.BIRTH,
+                    enabled=True,virtual=True,gyro=True,source='settings-load')
+        missing = gate.copy()
+        del missing['gyro']
+        rows = [gate,dict(gate,gyro=False),dict(gate,gyro=1),missing,
+                dict(gate,writerProcessCreation100ns='17'),dict(gate,pid=42)]
+        with fixture_directory() as folder:
+            path = Path(folder)/'gate.zip'
+            with zipfile.ZipFile(path,'x') as archive:
+                archive.writestr('YeManCC-export-manifest.txt',self.manifest()+'domainLogsGyro=0\n')
+                archive.writestr('native-lifecycle.log.1','\n'.join(map(json.dumps,rows)))
+                archive.writestr('nested/native-lifecycle.log',json.dumps(gate))
+                archive.writestr('native-lifecycle.log','\n'.join([json.dumps(gate)]*7))
+            report = audit_zip(path,{'baseEvents':[]})
+        view = report['commonEvidence']['gyroGateObservationsV1']
+        self.assertEqual(view['countsByState'],{'on':8,'off':1,'invalid':1,'missing':1})
+        self.assertEqual(view['omittedExamples'],3)
+        self.assertEqual([item['line'] for item in view['examples']],[1,2,3,4,4,5,6,7])
+        self.assertEqual(report['gyroLogGateAtExport']['state'],'reported-off')
+
+    def test_gyro_gate_is_not_virtual_gate_or_historical_coverage(self):
+        for suffix, expected in (('', 'missing'), ('domainLogsGyro=1\n','reported-on'),
+                                 ('domainLogsGyro=0\n','reported-off'),('domainLogsGyro=true\n','invalid'),
+                                 ('domainLogsGyro=0\ndomainLogsGyro=1\n','ambiguous')):
+            with self.subTest(expected=expected):
+                manifest = self.manifest()+'detailedLogging=on\ndomainLogsVirtual=1\n'+suffix
+                view, _, _ = self.audit([(self.SAMPLE,[self.row()])],manifests=[manifest])
+                self.assertEqual(view['logGateAtExport']['state'],expected)
+                self.assertEqual(view['dedicatedSampleWitnessMembers'],[self.SAMPLE])
+        view, _, _ = self.audit([(self.SAMPLE,[])],manifests=[])
+        self.assertEqual(view['logGateAtExport']['state'],'manifest-unavailable')
+
+    def test_dedicated_coverage_distinguishes_missing_other_writer_and_partial_read(self):
+        other = dict(self.row(), writerProcessCreation100ns='17')
+        for rows,state in ((None,'no-member'), ([], 'event-not-observed'),
+                           ([other], 'other-writers-only'), ([other,42], 'incomplete-read'),
+                           ([self.row(success=False)],'no-qualified-sample'),
+                           ([self.row()], 'export-writer-sample-observed')):
+            with self.subTest(state=state):
+                items = [(self.EVENT,[self.row()])]
+                if rows is not None:
+                    items.append((self.SAMPLE,rows))
+                view, findings, _ = self.audit(items)
+                sample = view['dedicatedSampleCoverage']
+                self.assertEqual(sample['state'],state)
+                self.assertEqual(bool(findings),state=='export-writer-sample-observed')
+                if state == 'other-writers-only':
+                    self.assertEqual(sample['eventRowsByWriterAndShape'],{'other-writer':{'periodic-sample':1}})
+        view, findings, _ = self.audit([(self.EVENT,[self.row()]),(self.SAMPLE,[self.row()]),
+            (self.SAMPLE,[self.row()]),(self.SAMPLE+'.1',[self.row()])])
+        sample = view['dedicatedSampleCoverage']
+        self.assertEqual((sample['state'],sample['memberOccurrences'],sample['uniqueMembersRead']),
+                         ('incomplete-read',3,1))
+        self.assertEqual(len(findings),1)
+
+    def test_event_only_witnesses_bounded_and_never_promoted(self):
+        rows = [self.row(ok=False), self.row(success='false'), dict(self.row(),writerPid=42),
+                dict(self.row(),writerProcessCreation100ns='99'), None] + [self.row() for _ in range(10)]
+        items = [(self.EVENT+'.'+str(i),rows) for i in range(11)]
+        view, findings, _ = self.audit(items)
+        self.assertEqual(findings,[])
+        self.assertIsNone(view['confirmedEventCarrierSampleRows'])
+        pending = view['unconfirmedEventCarrierEvidence']
+        self.assertEqual(pending['observedRows'],110)
+        self.assertEqual(pending['omittedMembers'],3)
+        self.assertEqual(pending['members'],[
+            dict(file=name,rows=10,exampleLines=list(range(6,14))) for name,_ in items[:8]])
+
+    def test_zero_requires_current_event_coverage(self):
+        other = {**self.row(), 'event':'gyro-start'}
+        for rows,gap in ((None,'no-readable-event-member'),([], 'no-export-writer-event-rows'),
+                         ([dict(other,writerPid=42)],'no-export-writer-event-rows'),
+                         ([other,{}],'unclassified-event-lines'),([other,42],'unclassified-event-lines'),
+                         ([other,self.row(ok=0)],'unresolved-periodic-rows'),
+                         ([other,{'event':'gyro-status-second'}],'unresolved-periodic-rows'),
+                         ([other,self.row(ok=False)],None)):
+            with self.subTest(rows=rows):
+                items = [(self.SAMPLE,[self.row()])]
+                if rows is not None:
+                    items.append((self.EVENT,rows))
+                view, findings, _ = self.audit(items)
+                self.assertFalse(findings)
+                if gap:
+                    self.assertIn(gap,view['comparisonGaps'])
+                    self.assertIsNone(view['confirmedEventCarrierSampleRows'])
+                else:
+                    self.assertEqual(view['comparisonGaps'],[])
+                    self.assertEqual(view['confirmedEventCarrierSampleRows'],0)
 
 
 class SleepSteamInspectionLaneTests(unittest.TestCase):
@@ -3362,7 +5239,7 @@ class FanKeepaliveLeaseBoundaryTests(unittest.TestCase):
 
         armed = row('armed', leaseSequence=7)
         stopped = row('stopped', leaseSequence=7)
-        active = (stopped + armed + row('miss', requestLeaseSequence=7) + row('stopped') +
+        active = (stopped + armed + row('miss', requestLeaseSequence=7, requestFanPowerGeneration=5) + row('stopped') +
                   row('armed', leaseSequence=True) + row('armed', leaseSequence=8) +
                   row('miss', requestLeaseSequence=8, writerProcessCreation100ns='134401550065218554'))
         with fixture_directory() as temp:
@@ -3370,16 +5247,29 @@ class FanKeepaliveLeaseBoundaryTests(unittest.TestCase):
             with zipfile.ZipFile(path, 'w') as bundle:
                 bundle.writestr('fan-lifecycle.log', active)
                 bundle.writestr('fan-lifecycle.log.1', row('armed', leaseSequence=8))
-                bundle.writestr('native-detail.log', armed)
+                scoped_success = row('success', requestLeaseSequence=7, requestFanPowerGeneration=5)
+                bundle.writestr('fan-lifecycle.log.2', scoped_success +
+                    row('success', requestLeaseSequence=7, requestFanPowerGeneration=6) +
+                    row('success', requestLeaseSequence=7, requestFanPowerGeneration=True) + row('success'))
+                bundle.writestr('native-detail.log', armed + scoped_success)
                 bundle.writestr('nested/fan-lifecycle.log', armed)
             sha = hashlib.sha256(path.read_bytes()).hexdigest()
             verified = verify_fan_keepalive_lease_boundaries({'archives': [{'zipSha256': sha}]}, [path])
         self.assertEqual(verified['state'], 'verified')
         evidence = verified['byArchiveSha256'][sha]
         self.assertEqual(evidence['groupsByState'], {'start-and-stop-retained': 1, 'ambiguous-boundary': 1, 'miss-only': 1})
-        self.assertEqual(evidence['unresolvedRowsByState'], {'sequence-not-reported': 1, 'sequence-unusable': 1})
+        self.assertEqual(evidence['unresolvedRowsByState'], {'sequence-not-reported': 2, 'sequence-unusable': 1})
         group, = evidence['groupExamplesByState']['start-and-stop-retained']
         self.assertEqual(group['leaseSequence'], '7')
+        request_scopes = evidence['requestScopesV1']
+        self.assertEqual(request_scopes['groupsByState'], {'miss-and-success-retained': 1, 'success-only': 1})
+        self.assertEqual(request_scopes['rowsWithoutUsablePowerByEvent'], {prefix+'miss': 1, prefix+'success': 1})
+        matched, = request_scopes['groupExamplesByState']['miss-and-success-retained']
+        self.assertEqual(matched['requestFanPowerGeneration'], '5')
+        renewal = matched['events'][prefix+'success']
+        self.assertEqual(renewal['rows'], 1)
+        self.assertEqual(renewal['example']['member'], 'fan-lifecycle.log.2')
+        self.assertEqual(renewal['example']['rawLineSha256'], hashlib.sha256(scoped_success).hexdigest())
         self.assertEqual(group['events'][prefix + 'armed'], dict(rows=1, example=dict(member='fan-lifecycle.log',
             archiveEntryOccurrence=0, line=2, byteOffset=len(stopped), byteLength=len(armed),
             rawLineSha256=hashlib.sha256(armed).hexdigest())))
@@ -3797,7 +5687,165 @@ class NativeLowWriterFootprintTests(unittest.TestCase):
         self.assertEqual(footprint['buckets']['writer-unresolved'], {'rows': 1, 'bytes': len(missing)})
 
 
+class TickReasonCodecTests(unittest.TestCase):
+    def test_both_rotation_spellings_match_reader_and_writer_counts(self):
+        import tick_reason_codec as codec
+        small = dict(event=codec.EVENT,callbackProvenance=dict(scopeSchema=1),
+                     legacyCycleProvenance={},zeroTickReasonsV1=1)
+        data = json.dumps(small).encode()+b'\r\n'
+        with fixture_directory() as folder:
+            path = Path(folder)/'rotation.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                for stem in ('virtual-gamepad-samples','virtual-gamepad'):
+                    for suffix in ('.log','.log.2','.2.log','.log.prev','.prev.log',
+                                   '.log.previous','.previous.log','.log.pending','.1.log.1'):
+                        z.writestr(stem+suffix,data)
+                for stem in ('gyro-motion','gyro-motion-samples','focus-trace'):
+                    z.writestr(stem+'.previous.log',b'{}\n')
+                z.writestr('hardware-coordinator.previous.log',b'{"pid":37}\n')
+                z.writestr('fan-api.previous.log',json.dumps(dict(writerEnvelopeSchema=1,writerPid=37,
+                    writerProcessCreation100ns='134393820000419716')))
+            records = [r for r in iter_ai_records(path) if 'tickReasonMaps' in r]
+            self.assertEqual(len(records),14)
+            evidence = audit_zip(path,{'baseEvents':[]})['commonEvidence']
+            domain = evidence['domainWriterEnvelopeEvidence']
+            self.assertEqual(domain['rowsByCarrier'],{'virtual-gamepad-samples.log':7,'virtual-gamepad.log':7,
+                'gyro-motion.log':1,'gyro-motion-samples.log':1,'focus-trace.log':1})
+            self.assertEqual(evidence['fanNativeWriterEnvelopeEvidence']['rowsByCarrier'],
+                             {'fan-api.log':1,'hardware-coordinator.log':1})
+            self.assertEqual(evidence['fanNativeWriterEnvelopeEvidence']['countsByState'],
+                             {'legacy-pid-only':1,'reported-pid-and-birth':1})
+            for carrier in ('virtual-gamepad.log','virtual-gamepad-samples.log'):
+                item = domain['virtualPeriodicVolumeV1'][carrier]['row-writer-unavailable'][codec.EVENT]
+                self.assertEqual(item['physicalLineBytes'],7*len(data))
+                self.assertEqual(item['reasonMapStatesV1'],{'restorable':7})
+
+    def test_reader_keeps_raw_row_and_projects_only_unambiguous_root_members(self):
+        import tick_reason_codec as codec
+        small = dict(event=codec.EVENT,callbackProvenance=dict(scopeSchema=1,sumCycles=23),
+                     legacyCycleProvenance={},zeroTickReasonsV1=1)
+        full = codec.restore(small)
+        conflict = dict(small,legacyCycleProvenance={'preHostCpuUs':None})
+        rows = [small, full, conflict, dict(small,success=False), dict(small,zeroTickReasonsV1=True)]
+        with fixture_directory() as folder:
+            path = Path(folder)/'mixed-ticks.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                for name in ('virtual-gamepad-samples.log','virtual-gamepad.log.1',
+                             'virtual-gamepad-samples.log.previous','focus-trace.log',
+                             'nested/virtual-gamepad-samples.log'):
+                    z.writestr(name,'\n'.join(map(json.dumps,rows)))
+            records = [r for r in iter_ai_records(path) if 'tickReasonMaps' in r]
+            self.assertEqual(len(records),12)
+            for record in records:
+                projection = record['tickReasonMaps']
+                if record['value'] == small and type(record['value'][codec.MARKER]) is int:
+                    self.assertEqual(projection['state'],'restorable')
+                    self.assertEqual(record['value']['legacyCycleProvenance'],{})
+                    for field,names in codec.GROUPS.items():
+                        for name in names:
+                            self.assertEqual(projection['omittedFields'][field][name],full[field][name])
+                else:
+                    self.assertEqual(projection,{'state':'invalid-or-conflicting-marker'})
+                    self.assertIs(codec.restore(record['value']),record['value'])
+
+    def test_mixed_tick_archive(self):
+        import tick_reason_codec as codec
+        small = dict(event=codec.EVENT,callbackProvenance=dict(scopeSchema=1),
+                     legacyCycleProvenance={},zeroTickReasonsV1=1)
+        rows = [small,codec.restore(small),dict(small,zeroTickReasonsV1=False),
+                dict(codec.restore(small),ok=False)]
+        name = 'virtual-gamepad-samples.log'
+        with fixture_directory() as folder:
+            path = Path(folder)/'ticks.zip'
+            with zipfile.ZipFile(path,'x') as archive:
+                archive.writestr(name,'\n'.join(map(json.dumps,rows)))
+            view = audit_zip(path,{'baseEvents':[]})['commonEvidence']['domainWriterEnvelopeEvidence']
+            item = view['virtualPeriodicVolumeV1'][name]['row-writer-unavailable'][codec.EVENT]
+            self.assertEqual(item['reasonMapStatesV1'],{'all-zero-candidate':1,'restorable':1,
+                             'invalid-or-conflicting-marker':1,'keep-inline':1})
+            self.assertEqual(item['explicitFailureRows'],1)
+
+    def test_all_maps_exact_and_independent(self):
+        import tick_reason_codec as codec
+        small = dict(event=codec.EVENT,callbackProvenance=dict(scopeSchema=1,sumCycles=12),
+                     legacyCycleProvenance={},zeroTickReasonsV1=1)
+        full = codec.restore(small)
+        self.assertEqual(codec.compact(full),small)
+        self.assertIs(codec.restore(full),full)
+        self.assertIs(codec.compact(small),small)
+        for field,names in codec.GROUPS.items():
+            for name in names:
+                for reason in codec.REASONS:
+                    for value in (False,0.0,None,1,-1):
+                        changed = codec.restore(small)
+                        changed[field][name][reason] = value
+                        self.assertIs(codec.compact(changed),changed)
+                changed = codec.restore(small)
+                del changed[field][name]['valid']
+                self.assertIs(codec.compact(changed),changed)
+                changed[field][name]['future'] = 0
+                self.assertIs(codec.compact(changed),changed)
+        self.assertEqual(codec.compact(full),small)
+        for key in ('ok','success'):
+            bad = {**full,key:False}
+            self.assertIs(codec.compact(bad),bad)
+
+    def test_no_implicit_or_partial_restore(self):
+        import tick_reason_codec as codec
+        small = dict(event=codec.EVENT,callbackProvenance=dict(scopeSchema=1),
+                     legacyCycleProvenance={},zeroTickReasonsV1=1)
+        for key in small:
+            bad = small.copy()
+            del bad[key]
+            self.assertIs(codec.restore(bad),bad)
+        for update in (dict(event='other'),dict(callbackProvenance=dict(scopeSchema=True)),
+                       dict(legacyCycleProvenance=dict(sampleLogCpuUs=None)),
+                       dict(zeroTickReasonsV1=True),dict(zeroTickReasonsV1=2)):
+            bad = {**small,**update}
+            self.assertIs(codec.restore(bad),bad)
+
+
 class DomainWriterEnvelopeTests(unittest.TestCase):
+    def test_periodic_volume_raw_bytes_failure_subset_and_unknown_names(self):
+        from log_lane_audit import DomainWriterEnvelopeEvidence
+        name = 'virtual-gamepad.log'
+        ev = DomainWriterEnvelopeEvidence(37,export_writer=('37','134393820000419716'))
+        row = dict(self.row(),event='input-idle-window')
+        normal = b'\xef\xbb\xbf'+json.dumps(row).encode()+b'\r\n'
+        failure = json.dumps(dict(row,ok=False,success=False)).encode()+b'\n'
+        other = json.dumps(dict(row,writerProcessCreation100ns='4')).encode()+b'\n'
+        unknown = b'{"event":["private-value"]}'
+        data = normal+b'\n{bad}\n'+failure+other+unknown
+        rows,_ = load_rows(data,compact_quality=True)
+        ev.observe(name+'.1',rows,{},data=data)
+        view = ev.evidence()['virtualPeriodicVolumeV1'][name]
+        self.assertEqual(view['reported-tuple-match']['input-idle-window'],
+            dict(rows=2,physicalLineBytes=len(normal)+len(failure),explicitFailureRows=1,explicitFailureBytes=len(failure)))
+        self.assertEqual(view['same-pid-other-birth']['input-idle-window']['physicalLineBytes'],len(other))
+        self.assertEqual(view['row-writer-unavailable']['other-or-unknown']['physicalLineBytes'],len(unknown))
+        self.assertNotIn('private-value',json.dumps(view))
+
+    def test_virtual_sample_carrier_writer_birth_and_rotation(self):
+        birth = '134393820000419716'
+        op = dict(schema=1,id='37-200-1',ordinal='1',startedTickMs='200',
+                  scope='admitted-ordinary-log-export;diagnostic-correlation-only',
+                  writerPid=37,writerProcessCreation100ns=birth)
+        name = 'virtual-gamepad-samples.log'
+        with fixture_directory() as folder:
+            path = Path(folder)/'sample.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(op)+'\n')
+                z.writestr(name,json.dumps(self.row()))
+                z.writestr(name+'.1','\n'.join(map(json.dumps,[self.row(birth='4'),self.row(pid=12),self.row(birth=None)])))
+                z.writestr('nested/'+name,json.dumps(self.row()))
+                z.writestr('virtual-gamepad.log',json.dumps(self.row()))
+            result = audit_zip(path,{'baseEvents':[]})['commonEvidence']['domainWriterEnvelopeEvidence']
+            self.assertEqual(result['rowsObserved'],5)
+            self.assertEqual(result['virtualPeriodicVolumeV1'][name]['reported-tuple-match']['other-or-unknown']['rows'],1)
+            self.assertEqual(result['exportWriterRelationByCarrier'],{
+                name:{'reported-tuple-match':1,'same-pid-other-birth':1,'other-pid':1,'row-writer-unavailable':1},
+                'virtual-gamepad.log':{'reported-tuple-match':1}})
+
     @staticmethod
     def row(pid=37,birth='134393820000419716'):
         return dict(event='gyro-status-second',writerEnvelopeSchema=1,writerPid=pid,writerProcessCreation100ns=birth,pid=991,hostPid=992)
@@ -5545,6 +7593,43 @@ class MenuInputTraceTests(unittest.TestCase):
         self.assertNotIn('treeContinuation',old['reported'])
 
     def test_qam_callback_activation_keeps_unknown_distinct_from_observed(self):
+        # The initial no-submit flag belongs to the opening, not its continuation.
+        initial = MenuCompositionTests.composition(status='per-browser-composition-awaiting-popup',
+            nativeRequestSubmitted=False, sourceTupleMatchesSelected=True, sameTupleInputReassert=True)
+        def sample(state, **changes):
+            leaf = dict(schema=1, scope='held-active-qam-popup-original-activation',
+                status='original-popup-tree-activation-submitted', activationPhase='native-followup',
+                callbackSubmitted=True, inputCapabilityGranted=False, physicalInputProven=False,
+                compositionHandoff=state)
+            leaf.update(changes)
+            return dict(event='screen-standalone-special', phase='completed', pid=37, action=2, keyDelivered=True,
+                menuTarget=dict(buttonDispatch='returned', inputTrace=self.trace(),
+                    previousInputTrace=dict(self.trace(),history=True,current=False),
+                    composition=initial,windowFocus=dict(menuTreeActivation=leaf)))
+        rows = [sample(state) for state in ('submitted','skipped','uncertain')]
+        rows[1].update(event='shortcut-frontend-button',button=5)
+        del rows[1]['phase']
+        rows.extend([sample('submitted',callbackSubmitted=1),sample('submitted',physicalInputProven=True),
+                     sample('submitted',activationPhase='native-pending'),sample('submitted',status='followup-unconfirmed'),
+                     sample('submitted',inputCapabilityGranted=True),sample('private'),sample({}),
+                     dict(sample('submitted'),phase='queued'),dict(sample('submitted'),keyDelivered=False)])
+        ordinary = sample('submitted')
+        ordinary['menuTarget']['composition']=MenuCompositionTests.composition()
+        rows.append(ordinary)
+        members=[('native-lifecycle.log',list(enumerate(rows,1)),{})]
+        detail=menu_composition_evidence(members,'37')
+        self.assertEqual([o.get('reportedPopupHandoff') for o in detail['observations']],
+            ['submitted','skipped','uncertain']+[None]*(len(rows)-3))
+        self.assertTrue(all(o['nativeCompletion']=='UNKNOWN' for o in detail['observations']))
+        self.assertIs(detail['observations'][0]['reported']['nativeRequestSubmitted'],False)
+        many=[(i,rows[2] if i==150 else rows[0]) for i in range(1,301)]
+        bounded=menu_composition_evidence([('native-lifecycle.log',many,{})],'37')
+        self.assertEqual([o['line'] for o in bounded['observations'] if o.get('reportedPopupHandoff')=='uncertain'],[150])
+        self.assertEqual(bounded['typeCoverage']['retainedTypes'],2)
+        snapshots=menu_input_trace_evidence(members,'37')['snapshots']
+        self.assertEqual([(s['line'],s['slot'],s['reported']['treeContinuation']['compositionHandoff'])
+            for s in snapshots if 'compositionHandoff' in s['reported'].get('treeContinuation',{})],
+            [(1,'inputTrace','submitted'),(2,'inputTrace','skipped'),(3,'inputTrace','uncertain')])
         leaf = {'schema':1,'scope':'held-active-qam-popup-original-activation',
                 'callbackSubmitted':True,'inputCapabilityGranted':False,'physicalInputProven':False}
         def observed(mark, **overrides):
@@ -13747,6 +15832,67 @@ class AuditTests(unittest.TestCase):
             self.assertEqual((data[offset:offset+size], sample['rawLineSha256']),
                              (original, hashlib.sha256(original).hexdigest()))
 
+    def test_mouse_fresh_pending_policy_receipt_preserves_lane_and_separate_readback(self):
+        from log_lane_audit import mouse_mode_context_freshness, mouse_mode_context_projection
+        row = dict(event='mouse-mode-context', provider='ymcc', backendReadbackFresh=True,
+                   backendObservedAt=12, requestedOn=True, on=False, stateKnown=False,
+                   controlAllowed=True, ok=True, reason='desktop_exclusive_input_pending',
+                   desktopInputPending=True)
+        classify = lambda sample: mouse_mode_context_projection(sample, mouse_mode_context_freshness(sample))
+        pending = classify(row)
+        self.assertEqual(pending['freshness'], 'reported-fresh-readback')
+        self.assertEqual(pending['readback'], 'fresh-policy-receipt-desktop-input-pending')
+        self.assertEqual(pending['disposition'], 'other-or-unresolved-policy-state')
+        for changes in (dict(desktopInputPending=1), dict(reason='backend_stopped'),
+                        dict(requestedOn=False), dict(backendObservedAt=True), dict(verification=None),
+                        dict(cachedWindowSample=True), dict(backendReadbackFresh=False)):
+            with self.subTest(changes=changes):
+                self.assertNotEqual(classify(dict(row, **changes))['readback'], pending['readback'])
+
+    def test_mouse_pending_receipts_retain_byte_boundaries_beyond_recent_examples(self):
+        from log_lane_audit import lane_audit_decision_summary
+        from verify_log_decision_summary import _verify_mouse_stage_archive
+
+        birth = '134393820000419716'
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=birth,
+            ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        row = dict(event='mouse-mode-context', pid=37, writerProcessCreation100ns=birth, provider='ymcc',
+                   backendReadbackFresh=True, backendObservedAt=12, requestedOn=True, on=False,
+                   stateKnown=False, controlAllowed=True, ok=True, reason='desktop_exclusive_input_pending',
+                   desktopInputPending=True)
+        older = dict(row, writerProcessCreation100ns='55')
+        later = dict(row, desktopInputPending=False)
+        physical = [(json.dumps(sample) + '\r\n').encode() for sample in (row, older, row, *([later] * 17))]
+        with fixture_directory() as directory:
+            path = Path(directory) / 'mouse-pending.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
+                archive.writestr('native-lifecycle.log', b''.join(physical))
+            report = audit_zip(path, {'baseEvents': [row['event']]})
+            decision = lane_audit_decision_summary([report], {})
+            mouse = decision['inputs'][0]['mouseShortcutEvidence']
+            compact = mouse['desktopInputPendingV1']
+            self.assertEqual((compact['rows'], compact['bytes'], compact['membersOmitted']),
+                             (2, len(physical[0]) + len(physical[2]), 0))
+            with zipfile.ZipFile(path) as archive:
+                self.assertEqual(_verify_mouse_stage_archive(archive, None, mouse), 'verified')
+                pending_only = {'desktopInputPendingV1': compact}
+                self.assertEqual(_verify_mouse_stage_archive(archive, None, pending_only), 'verified')
+                altered = dict(desktopInputPendingV1=dict(compact, bytes=compact['bytes'] + 1))
+                self.assertEqual(_verify_mouse_stage_archive(archive, None, altered),
+                                 'mouse-desktop-input-pending-mismatch')
+                bad = dict(mouse, desktopInputPendingV1=dict(compact, bytes=compact['bytes']+1))
+                self.assertEqual(_verify_mouse_stage_archive(archive, None, bad),
+                                 'mouse-desktop-input-pending-mismatch')
+        evidence, = [f['mouseModeContextEvidence'] for f in report['files'] if 'mouseModeContextEvidence' in f]
+        self.assertTrue(all(w['line'] > 3 for w in evidence['lastExportWriterRows']))
+        pending = evidence['exportWriterDesktopInputPendingV1']
+        self.assertEqual((pending['rows'], pending['bytes']), (2, len(physical[0]) + len(physical[2])))
+        for witness, index in ((pending['first'], 0), (pending['last'], 2)):
+            self.assertEqual((witness['line'], witness['byteOffset'], witness['byteLength'], witness['rawLineSha256']),
+                             (index + 1, sum(map(len, physical[:index])), len(physical[index]),
+                              hashlib.sha256(physical[index]).hexdigest()))
+
     def test_input_host_switch_outcomes_and_waits_have_distinct_lanes(self):
         event = 'input-host-switch-audit'
         settled = dict(event=event, beat='settled', outcome='started', builtPersona='a',
@@ -14760,9 +16906,30 @@ class AuditTests(unittest.TestCase):
             'mask-evidence-unavailable': [6], 'lists-unavailable': [7]})
         self.assertEqual(sum(v['bytes'] for v in states.values()), sum(map(len, raw)))
 
+    def test_xinput_gate_window_excludes_other_birth_and_bad_cause(self):
+        from datetime import datetime
+        from log_lane_audit import xinput_slot_gate_window
+        row = dict(event='xinput-slot-devices', pid=37, writerProcessCreation100ns='123',
+                   time='2026-12-12T14:51:36.000', connectedMask=3, prevMask=3,
+                   admittedMask=2, prevAdmittedMask=3, slotGateCauseV1=4)
+        records = [row, dict(row, writerProcessCreation100ns='124'),
+                   dict(row, slotGateCauseV1=6), dict(row, time='2026-12-12T14:52:00.000'),
+                   dict(row, time=None)]
+        lines = [json.dumps(r).encode() + b'\r\n' for r in records]
+        view = xinput_slot_gate_window(b'{bad\n'+b''.join(lines), enumerate(records, 2), ('37', '123'),
+                                      (datetime(2026,12,12,14,51,36), datetime(2026,12,12,14,52)))
+        self.assertEqual(view['countsByKind'], {'admission-only':1})
+        self.assertEqual(view['exportWriterRowsWithoutComparableTime'], 1)
+        self.assertEqual(view['inWindowRowsWithUnqualifiedCause'], 1)
+        witness, = view['admissionChangeWitnesses']
+        self.assertEqual((witness['line'], witness['byteOffset'], witness['byteLength']), (2,5,len(lines[0])))
+        self.assertEqual(witness['rawLineSha256'], hashlib.sha256(lines[0]).hexdigest())
+
     def test_xinput_slot_gate_uses_root_native_lanes_and_exact_reported_writer(self):
+        from datetime import datetime
         row = {'event':'xinput-slot-devices', 'connectedMask':1, 'prevMask':1, 'admittedMask':1,
-               'prevAdmittedMask':0, 'pid':37, 'writerProcessCreation100ns':'123'}
+               'prevAdmittedMask':0, 'pid':37, 'writerProcessCreation100ns':'123',
+               'time':'2026-12-12T14:51:36.000'}
         op = {'schema':1,'id':'37-8-1','writerPid':37,'writerProcessCreation100ns':'123',
               'ordinal':'1','startedTickMs':'8','scope':'admitted-ordinary-log-export;diagnostic-correlation-only'}
         rows = [row, dict(row, writerProcessCreation100ns='124'), dict(row, writerProcessCreation100ns=None)]
@@ -14773,7 +16940,16 @@ class AuditTests(unittest.TestCase):
                 archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation='+json.dumps(op)+'\n')
                 for name in ('native-lifecycle.1.log', 'native-detail.log', 'nested/native-lifecycle.log'):
                     archive.writestr(name, b'{bad\n'+b''.join(lines))
-            report = audit_zip(path, {'baseEvents':['xinput-slot-devices']})
+            report = audit_zip(path, {'baseEvents':['xinput-slot-devices']},
+                               admission_action_window=(datetime(2026,12,12,14,51,36), datetime(2026,12,12,14,52)))
+        windows = {item['file']:item['xinputSlotGateWindowV1'] for item in report['files'] if 'xinputSlotGateWindowV1' in item}
+        self.assertEqual(set(windows), {'native-lifecycle.1.log'})
+        window = windows['native-lifecycle.1.log']
+        self.assertEqual(window['reportedExportWriter'], {'writerPid':37, 'writerProcessCreation100ns':'123'})
+        self.assertEqual((window['startLocal'], window['endLocalExclusive']),
+                         ('2026-12-12T14:51:36', '2026-12-12T14:52:00'))
+        self.assertEqual(window['countsByKind'], {'admission-only':1})
+        self.assertEqual([w['line'] for w in window['admissionChangeWitnesses']], [2])
         views = {item['file']:item['xinputSlotGateEvidence'] for item in report['files'] if 'xinputSlotGateEvidence' in item}
         self.assertEqual(set(views), {'native-lifecycle.1.log', 'native-detail.log'})
         group = views['native-lifecycle.1.log']['groups']['admission-only']
@@ -15142,7 +17318,8 @@ class AuditTests(unittest.TestCase):
                 result = self.capture_queue_view(value);self.assertNotIn(field, result['reported'])
                 self.assertEqual(result['queueObservationStatus'], 'unknown')
         for field, invalid, status in [('pendingSignal', 1, 'invalid-fields'), ('capacityRows', 0, 'invalid-fields'),
-            ('schema', 'ymcc.input-capture-queue-export/2', 'unsupported-schema'), ('detachedRowsKnown', True, 'invalid-fields'),
+            ('schema', 'ymcc.input-capture-queue-export/2', 'invalid-fields'),
+            ('schema', 'ymcc.input-capture-queue-export/3', 'unsupported-schema'), ('detachedRowsKnown', True, 'invalid-fields'),
             ('detachedRows', 0, 'invalid-fields'), ('queueDrainedByExport', True, 'invalid-fields')]:
             value = self.capture_queue_receipt();value['inputCaptureQueueEvidence'][field] = invalid
             self.assertEqual(self.capture_queue_view(value)['wrapperState'], status)
@@ -15153,6 +17330,78 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(result['queueObservationStatus'], 'unknown')
         value = self.capture_queue_receipt();value['inputCaptureQueueEvidence']['evictionsSinceLastDrainOrReset'] = (1 << 64) - 1
         self.assertEqual(self.capture_queue_view(value)['reported']['evictionsSinceLastDrainOrReset'], (1 << 64) - 1)
+
+    def test_capture_queue_v2_active_empty_and_retirement_are_not_delivery(self):
+        fields = self.capture_queue_receipt(0)['inputCaptureQueueEvidence']
+        fields.update(schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
+                      writerProcessCreation100ns='1234',snapshotTickKnown=True,snapshotTickMs=0,
+                      activeDrainBatches=1,drainBatchesStarted=1,rowsTakenByDrains=256,
+                      evictionsTakenByDrains=1,evictionsSinceLastDrainOrReset=0,
+                      drainCounterLimit=(1<<53)-1,drainCounterSaturated=False,
+                      scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
+        def view(**changes):
+            return input_capture_queue_evidence(dict(inputCaptureQueueEvidence=dict(fields,**changes)),
+                dict(status='selected',selectedOccurrence=0),'37',('37','1234'))
+        active = view()
+        self.assertEqual(active['drainObservationStatus'],'active-batches-observed')
+        self.assertEqual(active['queueObservationStatus'],'no-queued-rows-observed')
+        self.assertEqual(active['exportWriterRelation'],'export-writer')
+        self.assertEqual(active['snapshotTickMs'],0)
+        self.assertNotIn('appendReturnedWithoutErrorRows',active)
+        self.assertFalse(active['completeDeliveryProven'] or active['detachedRowsKnown'])
+        self.assertEqual(view(writerProcessCreation100ns='1235')['exportWriterRelation'],'same-pid-other-birth')
+        self.assertEqual(view(writerLifetimeKnown=False,writerProcessCreation100ns=None)['exportWriterRelation'],'writer-unresolved')
+        retired = view(activeDrainBatches=0)
+        self.assertEqual(retired['drainObservationStatus'],'no-active-batches-observed')
+        self.assertFalse(retired['zeroQueuedRowsProvesWriterIdleOrDelivery'])
+        self.assertEqual(view(drainCounterSaturated=True,evictionsTakenByDrains=(1<<53)-1)['drainObservationStatus'],
+                         'active-batches-observed')
+        for change in (dict(activeDrainBatches=2),dict(rowsTakenByDrains=257),dict(drainCounterSaturated=True),
+                       dict(rowsTakenByDrains=0,evictionsTakenByDrains=0),dict(writerLifetimeKnown=False),
+                       dict(activeDrainBatches=True),dict(snapshotTickMs=-1),dict(writerProcessCreation100ns=1234),
+                       dict(drainCounterLimit=123),dict(drainBatchesStarted=0)):
+            with self.subTest(change=change):
+                bad=view(**change)
+                self.assertEqual(bad['drainObservationStatus'],'unknown')
+                self.assertEqual(bad['queueObservationStatus'],'unknown')
+                self.assertFalse(bad['completeDeliveryProven'])
+
+    def test_capture_queue_append_failure_categories_and_incomplete_outcomes(self):
+        from log_lane_audit import CAPTURE_DRAIN_FAILURE_KEYS
+        failures=dict.fromkeys(CAPTURE_DRAIN_FAILURE_KEYS,1)
+        failures['not-attempted']=2
+        fields=self.capture_queue_receipt(0)['inputCaptureQueueEvidence']
+        fields.update(schema='ymcc.input-capture-queue-export/2',writerLifetimeKnown=True,
+                      writerProcessCreation100ns='1234',snapshotTickKnown=True,snapshotTickMs=2222,
+                      activeDrainBatches=0,drainBatchesStarted=9,rowsTakenByDrains=266,
+                      evictionsTakenByDrains=1,evictionsSinceLastDrainOrReset=0,
+                      drainCounterLimit=(1<<53)-1,drainCounterSaturated=False,
+                      scope='current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery')
+        def view(counts=failures,**changes):
+            return self.capture_queue_view(dict(inputCaptureQueueEvidence=dict(fields,drainFailuresV1=counts,**changes)))
+        self.assertEqual(view()['appendReturnedWithoutErrorRows'],258)
+        self.assertNotIn('queueClearState',view())
+        clear=dict(clears=1,queuedRowsRemoved=256,queuedEvictionsRemoved=1,takenRowsSkipped=2,takenDropNoticesSkipped=1)
+        skipped=view(queueClearV1=clear)
+        self.assertEqual(skipped['queueClearState'],'clear-observed')
+        self.assertEqual(skipped['appendReturnedWithoutErrorRows'],258)
+        self.assertEqual(view(queueClearV1=dict(clear,takenRowsSkipped=3),activeDrainBatches=1)['queueClearState'],
+                         'active-batches-unsettled')
+        for invalid in (dict(clear,clears=0),dict(clear,takenRowsSkipped=3),dict(clear,queuedRowsRemoved=257),
+                        dict(clear,takenDropNoticesSkipped=2),dict(clear,clears=True),dict(clear,unexpected=1),None):
+            bad=view(queueClearV1=invalid)
+            self.assertEqual(bad['queueClearState'],'unqualified')
+            self.assertIsNone(bad['appendReturnedWithoutErrorRows'])
+        self.assertFalse(view()['completeDeliveryProven'])
+        self.assertEqual(view(activeDrainBatches=1)['drainOutcomeState'],'active-batches-unsettled')
+        self.assertIsNone(view(activeDrainBatches=1)['appendReturnedWithoutErrorRows'])
+        self.assertEqual(view(evictionsTakenByDrains=(1<<53)-1,drainCounterSaturated=True)['drainOutcomeState'],'saturated')
+        for invalid in (None,{},dict(failures,unknown=1),dict(failures,**{'stream-write':True}),
+                        dict(failures,**{'not-attempted':-1}),dict(failures,**{'append-threw':10}),
+                        dict(failures,**{'stream-flush':266})):
+            bad=view(invalid)
+            self.assertEqual(bad['drainOutcomeState'],'unqualified')
+            self.assertIsNone(bad['appendReturnedWithoutErrorRows'])
 
     def test_capture_queue_reader_full_zip_duplicate_receipt_and_pid_scope(self):
         for duplicate in (False, True):
@@ -15196,6 +17445,125 @@ class AuditTests(unittest.TestCase):
     def capture_failure_view(self, receipt=None, current_pid='37'):
         return input_capture_log_failure_evidence(self.capture_failure_receipt() if receipt is None else receipt,
             {'status': 'selected', 'selectedOccurrence': 0}, current_pid)
+
+    def test_capture_failure_rotation_is_independent_and_retains_last_error(self):
+        receipt = self.capture_failure_receipt()
+        self.assertNotIn('rotationV1',self.capture_failure_view(receipt))
+        def view(**edits):
+            r=dict(replaced=0,closeFailures=0,replaceFailures=0,lastAttemptFailed=False,lastFailure=None)
+            r.update(edits)
+            receipt['inputCaptureLogFailureEvidence']['rotationV1']=r
+            result=self.capture_failure_view(receipt)
+            self.assertEqual(result['reported']['failureObservations'],3)
+            self.assertEqual(result['unknownRootFields'],0)
+            return result['rotationV1']
+        self.assertEqual(view()['state'],'no-attempt-observed')
+        self.assertEqual(view(replaced=1)['state'],'replacement-observed')
+        blocked=dict(stage='replace',tickMs=0,win32Error=32)
+        self.assertEqual(view(lastFailure=blocked,lastAttemptFailed=True,replaceFailures=1)['state'],'last-attempt-failed')
+        recovered=view(replaced=1,replaceFailures=1,lastFailure=blocked)
+        self.assertEqual(recovered['state'],'replacement-after-failure')
+        self.assertEqual(recovered['reported']['lastFailure'],blocked)
+        close=dict(stage='close',tickMs=10,win32Error=None)
+        self.assertEqual(view(closeFailures=1,lastAttemptFailed=True,lastFailure=close)['state'],'last-attempt-failed')
+        for invalid in (dict(lastAttemptFailed=True),dict(lastFailure=blocked),dict(replaced=True),
+                        dict(replaced=1<<53),dict(lastFailure=blocked,replaceFailures=1),
+                        dict(lastFailure=dict(close,win32Error=32),closeFailures=1,lastAttemptFailed=True),
+                        dict(lastFailure=dict(blocked,tickMs=False),replaceFailures=1,lastAttemptFailed=True)):
+            self.assertEqual(view(**invalid),{'state':'unqualified'})
+
+    def test_capture_failure_reset_and_clear_are_independent(self):
+        receipt = self.capture_failure_receipt()
+        self.assertNotIn('maintenanceV1',self.capture_failure_view(receipt))
+        failure=dict(tickMs=10,observedBytes=25)
+        partial=dict(tickMs=11,closeFailed=False,active='error',previous='deleted')
+        def view(**changes):
+            m=dict(resets=2,resetFailures=1,lastReset=dict(ok=True,tickMs=10),
+                   lastResetFailure=failure,lastClear=partial)
+            m.update(changes)
+            receipt['inputCaptureLogFailureEvidence']['maintenanceV1']=m
+            result=self.capture_failure_view(receipt)
+            self.assertEqual(result['unknownRootFields'],0)
+            self.assertEqual(result['reported']['failureObservations'],3)
+            return result['maintenanceV1']
+        self.assertEqual(view()['resetState'],'reset-after-failure')
+        self.assertEqual(view()['clearState'],'partial-clear')
+        self.assertNotIn('queueBoundaryApplied',view())
+        self.assertEqual(view(lastClear=dict(partial,queueBoundaryApplied=True)),{'state':'unqualified'})
+        for applied in (True,False):
+            result=view(lastClear=dict(partial,active='missing',queueBoundaryApplied=applied))
+            self.assertIs(result['queueBoundaryApplied'],applied)
+        self.assertEqual(view(lastClear=dict(partial,active='deleted',previous='error'))['clearState'],'partial-clear')
+        self.assertEqual(view(lastClear=dict(partial,active='deleted',previous='missing'))['clearState'],'both-cleared-or-missing')
+        self.assertEqual(view(lastClear=dict(partial,active='not-attempted',previous='not-attempted',
+                                            closeFailed=True))['clearState'],'close-failed')
+        self.assertEqual(view(lastReset=dict(ok=False,tickMs=10),
+                              lastResetFailure=dict(failure,observedBytes=None))['resetState'],'last-reset-failed')
+        for bad in (dict(lastReset=None),dict(resets=True),dict(resets=1),dict(resetFailures=3),
+                    dict(lastResetFailure=dict(failure,tickMs=12)),dict(lastResetFailure=dict(failure,observedBytes=-1)),
+                    dict(lastClear=dict(partial,active='unknown')),dict(lastClear=dict(partial,closeFailed=True)),
+                    dict(lastClear=dict(partial,active='not-attempted'))):
+            self.assertEqual(view(**bad),{'state':'unqualified'})
+
+    def test_capture_failure_restart_uses_only_unique_previous_member_and_bounded_digest(self):
+        payload = b'{"data":"'+b'a'*600+b'"}\n'
+        receipt=self.capture_failure_receipt()
+        failure=receipt['inputCaptureLogFailureEvidence']
+        self.assertNotIn('restartV1',self.capture_failure_view(receipt))
+        failure['maintenanceV1']=dict(resets=1,resetFailures=0,lastReset=dict(ok=True,tickMs=20),
+                                      lastResetFailure=None,lastClear=None)
+        restart=dict(state='moved-to-previous',tickMs=20,priorBytes=len(payload),
+                     movedTailSha256=hashlib.sha256(payload[-512:]).hexdigest())
+        failure['restartV1']=restart
+        for members,expected in (([payload],'size-and-tail-match'),([b' '+payload[1:]],'size-and-tail-match'),
+                                 ([payload[:-1]+b' '],'tail-different'),([payload[:-1]],'size-different'),
+                                 ([], 'missing'),([payload,payload],'duplicate-member')):
+            with self.subTest(state=expected),fixture_directory() as directory:
+                archive=Path(directory)/'restart.zip'
+                with zipfile.ZipFile(archive,'x') as z:
+                    z.writestr('log-export-availability.json',json.dumps(receipt))
+                    z.writestr('nested/input-capture.jsonl.prev',payload)
+                    for i,data in enumerate(members):
+                        if i:
+                            with self.assertWarns(UserWarning):z.writestr('input-capture.jsonl.prev',data)
+                        else:z.writestr('input-capture.jsonl.prev',data)
+                view=audit_zip(archive,{'baseEvents':[]})['commonEvidence']['inputCaptureLogFailureEvidence']['restartV1']
+                self.assertEqual(view['previousComparison'],expected)
+                self.assertEqual(view['comparedTailBytes'],512 if expected in ('size-and-tail-match','tail-different') else 0)
+        for invalid in (dict(tickMs=True),dict(tickMs=21),dict(priorBytes=False),dict(state='replace-failed'),
+                        dict(state='empty'),dict(movedTailSha256='not-a-hash'),dict(extra='unrecognized')):
+            failure['restartV1']=dict(restart,**invalid)
+            self.assertEqual(self.capture_failure_view(receipt)['restartV1'],dict(state='unqualified'))
+        failure['restartV1']=dict(restart,movedTailSha256=None)
+        self.assertEqual(self.capture_failure_view(receipt)['restartV1']['previousComparison'],'digest-unavailable')
+
+    def test_capture_failure_restart_window_validation_and_stale_previous(self):
+        from log_lane_audit import capture_restart_window
+        sample=dict(writerPid=11,writerProcessCreation100ns='12345',t=3,busTick=7,connected=False)
+        line=json.dumps(dict(sample,kind='sample',buttons=123),separators=(',',':'),sort_keys=True).encode()+b'\n'
+        data=b'x'*33000+b'\n'+line+b'incomplete'
+        tail=data[-32768:]
+        row=dict(sample,offset=33001,bytes=len(line),state='sample')
+        restart=dict(state='recognized',reported=dict(state='moved-to-previous',priorBytes=len(data),
+                     movedTailSha256=hashlib.sha256(tail[-512:]).hexdigest()))
+        observed=dict(state='read',bytes=len(data),window=tail)
+        receipt=dict(windowBytes=len(tail),sha256=hashlib.sha256(tail).hexdigest(),tailStartKnown=True,
+                     trailingBytes=10,rows=[row])
+        def view(previous=observed,**edits):
+            return capture_restart_window(dict(receipt,**edits),restart,previous)
+        self.assertEqual(view()['state'],'corroborated')
+        self.assertNotIn('buttons',json.dumps(view()))
+        for change in (dict(t=4),dict(writerPid=12),dict(connected=True),dict(busTick=8)):
+            self.assertEqual(view(rows=[dict(row,**change)])['state'],'contradictory-window')
+        for change in (dict(t=True),dict(writerPid=0),dict(connected=0),dict(bytes=1),dict(buttons=123)):
+            self.assertEqual(view(rows=[dict(row,**change)])['state'],'unqualified')
+        for previous in (dict(state='missing'),dict(state='duplicate-member'),dict(observed,bytes=len(data)+1),
+                         dict(observed,window=b'z'+tail[1:])):
+            self.assertEqual(view(previous)['state'],'receipt-only')
+        self.assertEqual(view(rows=[])['state'],'contradictory-window')
+        self.assertEqual(view(trailingBytes=0)['state'],'unqualified')
+        self.assertEqual(view(tailStartKnown=False)['state'],'unqualified')
+        self.assertEqual(view(sha256='broken')['state'],'unqualified')
 
     def test_capture_failure_reader_good_stream_keeps_prior_failure_history(self):
         result = self.capture_failure_view()
@@ -16392,6 +18760,251 @@ class AuditTests(unittest.TestCase):
     def buffered_sink_view(value):
         return buffered_native_sink_evidence({'bufferedNativeLogEvidence': value},
             {'status': 'selected', 'selectedOccurrence': 0}, '37')
+
+    def test_sample_writer_unknown_or_partial_read_is_not_exact_zero(self):
+        manifest = GyroSampleLaneComparisonTests().manifest()
+        name = 'gyro-motion-samples.log'
+        current = GyroSampleLaneComparisonTests().row()
+        old = dict(current,writerProcessCreation100ns='17')
+        unknown = dict(current,writerProcessCreation100ns=None)
+        for rows, exact, observed, unresolved, incomplete in (
+                ([old],0,0,0,False), ([unknown],None,0,1,False),
+                ([current,unknown],None,1,1,False), ([current,42],None,1,0,True),
+                ([old,42],None,0,0,True), ([current,old],1,1,0,False)):
+            with self.subTest(rows=rows),fixture_directory() as folder:
+                path = Path(folder)/'identity.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr(name,'\n'.join(map(json.dumps,rows)))
+                item = audit_zip(path,{'baseEvents':[]})['commonEvidence']['sampleSinkActivityV1']['sinks'][name]
+                self.assertEqual((item['retainedExportWriterRows'],item['observedExportWriterRows'],
+                                  item['unresolvedWriterRows'],item['incompleteRead']),
+                                 (exact,observed,unresolved,incomplete))
+
+    def test_virtual_sample_open_delta_requires_matching_source_and_clock(self):
+        from log_lane_audit import virtual_sample_open_delta
+        op = json.loads(GyroSampleLaneComparisonTests().manifest().split('exportOperation=')[1])
+        context = dict(schema=1,attempt=1,maxAttempts=2,exportOperation=op,
+                       scope='ordinary-export-staging-attempt;diagnostic-only')
+        file = dict(entry='virtual-gamepad-samples.log',listIndex=63,copyObservation=dict(
+            copyComplete=True,virtualGamepadSamplesWriterBoundary='captured-under-writer-lock'))
+        record = dict(schema=1,listIndex=63,calls=359,streamAcceptedLines=359,tickMs='109046',flushReturned=True,
+                      scope='virtual-gamepad-samples.log;writer-cumulative-after-source-open;not-durability')
+        snapshot = dict(archiveAttemptContext=context,files=[file],virtualSampleOpenV1=record)
+        availability = dict(bufferedNativeLogEvidence=dict(domainSnapshotTickMs='99421'))
+        slot = dict(state='reported',appendActivity=dict(calls=317,streamAcceptedLines=317,counterSaturated=False))
+        def view(s):
+            return virtual_sample_open_delta(s,op,availability,slot)
+        self.assertEqual(view(snapshot)['additionalStreamAcceptedLines'],42)
+        self.assertEqual(view(None)['state'],'unreported')
+        for update in (dict(tickMs='99420'),dict(listIndex=True),dict(flushReturned=False),
+                       dict(calls=358),dict(calls=1<<53),dict(streamAcceptedLines=316)):
+            self.assertNotIn('additionalStreamAcceptedLines',view(dict(snapshot,virtualSampleOpenV1={**record,**update})))
+        self.assertEqual(view(dict(snapshot,files=[file,file]))['state'],'unbound-file')
+        other = dict(file,entry='gyro-motion-samples.log')
+        self.assertEqual(view(dict(snapshot,files=[other,file])),{'state':'unbound-file'})
+        self.assertEqual(view(dict(snapshot,files=[file,dict(other,listIndex=64)])),view(snapshot))
+        self.assertEqual(view(dict(snapshot,archiveAttemptContext={}))['state'],'unbound')
+        from verify_log_decision_summary import verify_periodic_sample_counts
+        name = file['entry']
+        activity = dict(calls=317,streamAcceptedLines=317,
+                        scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows')
+        receipt = dict(exportOperation=op,bufferedNativeLogEvidence=self.buffered_sink_wrapper(
+            [self.buffered_sink_slot(name,appendActivityV1=activity)],domainSnapshotTickMs='99421'))
+        with fixture_directory() as folder:
+            path = Path(folder)/'open-clock.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',GyroSampleLaneComparisonTests().manifest())
+                z.writestr('log-export-availability.json',json.dumps(receipt))
+                z.writestr('log-export-snapshot.json',json.dumps(snapshot))
+                z.writestr(name,b'')
+            archive = audit_zip(path,{'baseEvents':[]})
+            report = dict(archives=[archive],periodicSampleProjectionVersion=2)
+            from log_lane_audit import sample_open_delta, audit_input_counts, lane_audit_decision_summary
+            from verify_log_decision_summary import verify_report_lane_counts
+            gyro = 'gyro-motion-samples.log'
+            gyro_file = dict(entry=gyro,listIndex=64,copyObservation=dict(
+                copyComplete=True,gyroMotionSamplesWriterBoundary='captured-under-writer-lock'))
+            gyro_record = dict(record,listIndex=64,calls=328,streamAcceptedLines=328,
+                               scope=gyro+';writer-cumulative-after-source-open;not-durability')
+            both = dict(snapshot,files=[file,gyro_file],gyroSampleOpenV1=gyro_record)
+            def check_gyro(s):
+                return sample_open_delta(s,op,availability,slot,gyro=True)
+            self.assertEqual(check_gyro(snapshot),{'state':'unreported'})
+            self.assertEqual(check_gyro(dict(both,gyroSampleOpenV1=record)),{'state':'invalid-fields'})
+            self.assertEqual(check_gyro(dict(both,files=[file,dict(gyro_file,copyObservation=file['copyObservation'])])),
+                             {'state':'unconfirmed-boundary'})
+            dual = Path(folder)/'dual.zip'
+            dual_receipt = dict(exportOperation=op,bufferedNativeLogEvidence=self.buffered_sink_wrapper(
+                [self.buffered_sink_slot(n,appendActivityV1=activity) for n in (gyro,name)],domainSnapshotTickMs='99421'))
+            with zipfile.ZipFile(dual,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',GyroSampleLaneComparisonTests().manifest())
+                z.writestr('log-export-availability.json',json.dumps(dual_receipt))
+                z.writestr('log-export-snapshot.json',json.dumps(both))
+                for n in (gyro,name):
+                    z.writestr(n,b'')
+            item = audit_zip(dual,{'baseEvents':[]})
+            totals = audit_input_counts([item])
+            summary = lane_audit_decision_summary([item],totals,include_sample_activity=True,include_gyro_delta=True)
+            dual_report = dict(archives=[item],auditInputCounts=totals,laneAuditDecisionSummary=summary,
+                               periodicSampleProjectionVersion=4)
+            streams = summary['inputs'][0]['periodicSamplesV1']['sinks']
+            self.assertEqual([streams[n]['openDeltaV1']['additionalStreamAcceptedLines'] for n in (gyro,name)],[11,42])
+            self.assertEqual(verify_report_lane_counts(dual_report)['state'],'verified')
+            self.assertEqual(verify_periodic_sample_counts(dual_report,[dual])['state'],'verified')
+            for target in (gyro,name):
+                for copies, reason in ((0,'missing'),(2,'ambiguous')):
+                    with self.subTest(target=target,copies=copies):
+                        changed = Path(folder)/f'{target}-{copies}.zip'
+                        with zipfile.ZipFile(dual) as source, zipfile.ZipFile(changed,'x') as out:
+                            for member in source.namelist():
+                                if member != target:
+                                    out.writestr(member,source.read(member))
+                            out.writestr(target+'.1',b'')
+                            for _ in range(copies):
+                                out.writestr(target,b'')
+                        changed_report = dict(archives=[audit_zip(changed,{'baseEvents':[]})],
+                                              periodicSampleProjectionVersion=4)
+                        result = verify_periodic_sample_counts(changed_report,[changed])
+                        self.assertEqual(result['countsByState'],{f'sample-open-member-{reason}':1})
+            item['commonEvidence']['sampleSinkActivityV1']['sinks'][gyro]['openDeltaV1']['additionalCalls']=12
+            self.assertNotEqual(verify_report_lane_counts(dual_report)['state'],'verified')
+            self.assertEqual(verify_periodic_sample_counts(dual_report,[dual])['countsByState'],{'gyro-open-delta-mismatch':1})
+            sink = archive['commonEvidence']['sampleSinkActivityV1']['sinks'][name]
+            self.assertEqual(sink['openDeltaV1']['additionalStreamAcceptedLines'],42)
+            from log_lane_audit import audit_input_counts, lane_audit_decision_summary
+            from verify_log_decision_summary import verify_report_lane_counts
+            counts = audit_input_counts([archive])
+            lane = lane_audit_decision_summary([archive], counts, include_sample_activity=True)
+            current = dict(archives=[archive], periodicSampleProjectionVersion=3,
+                           auditInputCounts=counts, laneAuditDecisionSummary=lane)
+            projected = lane['inputs'][0]['periodicSamplesV1']['sinks'][name]
+            self.assertEqual(projected['appendActivity']['streamAcceptedLines'],317)
+            self.assertEqual(projected['openDeltaV1']['additionalStreamAcceptedLines'],42)
+            self.assertEqual(verify_report_lane_counts(current)['state'],'verified')
+            self.assertEqual(verify_periodic_sample_counts(current,[path])['state'],'verified')
+            projected['openDeltaV1']['additionalStreamAcceptedLines'] = 41
+            self.assertNotEqual(verify_report_lane_counts(current)['state'],'verified')
+            projected['openDeltaV1']['additionalStreamAcceptedLines'] = 42
+            projected['appendActivity']['streamAcceptedLines'] = 316
+            self.assertNotEqual(verify_report_lane_counts(current)['state'],'verified')
+            conflict = Path(folder)/'conflicting-index.zip'
+            with zipfile.ZipFile(path) as source, zipfile.ZipFile(conflict,'x') as out:
+                for member in source.namelist():
+                    data = source.read(member)
+                    if member == 'log-export-snapshot.json':
+                        data = json.dumps(dict(snapshot,files=[file,other]))
+                    out.writestr(member,data)
+            ambiguous = audit_zip(conflict,{'baseEvents':[]})
+            delta = ambiguous['commonEvidence']['sampleSinkActivityV1']['sinks'][name]['openDeltaV1']
+            self.assertEqual(delta,{'state':'unbound-file'})
+            ambiguous_report = dict(archives=[ambiguous],periodicSampleProjectionVersion=3)
+            self.assertEqual(verify_periodic_sample_counts(ambiguous_report,[conflict])['state'],'verified')
+            delta.update(sink['openDeltaV1'])
+            self.assertEqual(verify_periodic_sample_counts(ambiguous_report,[conflict])['countsByState'],
+                             {'sample-open-delta-mismatch':1})
+            self.assertEqual(verify_periodic_sample_counts(report,[path])['state'],'verified')
+            sink['openDeltaV1']['additionalStreamAcceptedLines'] = 41
+            self.assertEqual(verify_periodic_sample_counts(report,[path])['countsByState'],
+                             {'sample-open-delta-mismatch':1})
+            del sink['openDeltaV1']
+            self.assertEqual(verify_periodic_sample_counts(report,[path])['countsByState'],
+                             {'sample-open-delta-missing':1})
+            report['periodicSampleProjectionVersion'] = 1
+            self.assertEqual(verify_periodic_sample_counts(report,[path])['state'],'verified')
+
+    def test_sample_activity_idle_end_clock_is_bound_to_writer_and_duration(self):
+        manifest = GyroSampleLaneComparisonTests().manifest()
+        op = json.loads(manifest.split('exportOperation=')[1])
+        name = 'virtual-gamepad-samples.log'
+        activity = dict(calls=1,streamAcceptedLines=1,
+                        scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows')
+        slot = self.buffered_sink_slot(name,appendActivityV1=activity)
+        row = dict(event='input-idle-window',writerPid=37,writerEnvelopeSchema=1,
+                   writerProcessCreation100ns=op['writerProcessCreation100ns'],
+                   windowStartTick=410,windowEndTick=420,windowMs=10)
+        for tick,expected in (('400',20),('420',0),('430',-10),('0400',None),(True,None)):
+            with self.subTest(tick=tick),fixture_directory() as folder:
+                path = Path(folder)/'clock.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=op,
+                        bufferedNativeLogEvidence=self.buffered_sink_wrapper([slot],domainSnapshotTickMs=tick))))
+                    z.writestr(name,'\n'.join(map(json.dumps,[row,dict(row,windowEndTick=600),
+                        dict(row,writerPid=38,windowEndTick=800,windowMs=390)])))
+                view = audit_zip(path,{'baseEvents':[]})['commonEvidence']['sampleSinkActivityV1']['sinks'][name]
+                self.assertEqual(view.get('idleWindowVsSnapshotV1',{}).get('deltaMs'),expected)
+
+    def test_sample_activity_binds_operation_and_counts_each_file_once(self):
+        manifest = GyroSampleLaneComparisonTests().manifest()
+        op = json.loads(manifest.split('exportOperation=')[1])
+        name = 'virtual-gamepad-samples.log'
+        activity = dict(calls=8,streamAcceptedLines=7,
+                        scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows')
+        slot = self.buffered_sink_slot(name,appendActivityV1=activity)
+        for pid,operation,slots,state in (
+                (37,op,[slot],'reported'), (42,op,[slot],'writer-pid-mismatch'),
+                (37,dict(op,id='37-401-1',startedTickMs='401'),[slot],'operation-mismatch'),
+                (37,op,[slot,slot],'ambiguous-slot'),(37,op,[self.buffered_sink_slot(name)],'counters-unreported')):
+            with self.subTest(state=state),fixture_directory() as folder:
+                path = Path(folder)/'activity.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=operation,
+                        bufferedNativeLogEvidence=self.buffered_sink_wrapper(slots,writerPid=pid))))
+                    for suffix,event in (('', 'input-capture-tick-cost'),('.1','system-xinput-heartbeat')):
+                        z.writestr(name+suffix,json.dumps(dict(event=event,writerEnvelopeSchema=1,writerPid=37,
+                            writerProcessCreation100ns=op['writerProcessCreation100ns'])))
+                from verify_log_decision_summary import verify_periodic_sample_counts
+                archive = audit_zip(path,{'baseEvents':[]})
+                report = dict(archives=[archive],periodicSampleProjectionVersion=1)
+                self.assertEqual(verify_periodic_sample_counts(report,[path])['state'],'verified')
+                sinks = archive['commonEvidence']['sampleSinkActivityV1']['sinks']
+                self.assertEqual(sinks[name]['state'],state)
+                self.assertEqual(sinks[name]['retainedExportWriterRows'],2)
+                self.assertIsNone(sinks['gyro-motion-samples.log']['retainedExportWriterRows'])
+                if state == 'reported':
+                    self.assertEqual(sinks[name]['appendActivity']['streamAcceptedLines'],7)
+                    sinks[name]['appendActivity']['streamAcceptedLines'] = 6
+                    self.assertEqual(verify_periodic_sample_counts(report,[path])['countsByState'],
+                                     {'sample-append-receipt-mismatch':1})
+                else:
+                    self.assertIsNone(sinks[name]['appendActivity'])
+
+    def test_buffered_append_activity_is_not_durability(self):
+        def slot(**fields):
+            return self.buffered_sink_view(self.buffered_sink_wrapper([self.buffered_sink_slot(**fields)]))['sinks'][3]
+        self.assertNotIn('appendActivityV1',slot())
+        activity = dict(calls=5,streamAcceptedLines=4,
+                        scope='writer-instance-cumulative;before-flush;not-durability-or-retained-rows')
+        def view(pending=0,**fields):
+            return slot(pendingRows=pending,appendActivityV1={**activity,**fields})['appendActivityV1']
+        self.assertEqual(view(),dict(activity,state='reported',counterSaturated=False))
+        self.assertTrue(view(calls=9007199254740991)['counterSaturated'])
+        for invalid in (view(pending=5),view(calls=True),view(streamAcceptedLines=False),
+                        view(streamAcceptedLines=6),view(calls=1<<53),view(scope='durable')):
+            self.assertEqual(invalid,{'state':'invalid-fields'})
+
+    def test_buffered_sink_rotation_calls_are_independent_of_reopen(self):
+        counts=dict(attempts=4,reopenedBelowLimit=1,reopenedAtOrAboveLimit=3)
+        error=dict(stage='replace',attemptTickMs=0,code=32)
+        calls=dict(replaced=1,belowLimit=0,sizeErrors=0,replaceErrors=3,lastError=error)
+        def slot(**fields):
+            return self.buffered_sink_view(self.buffered_sink_wrapper([self.buffered_sink_slot(**fields)]))['sinks'][3]
+        def view(value,observed=counts):
+            return slot(rotationObservationsV1=observed,rotationCallsV1=value)['rotationCallsV1']
+        self.assertNotIn('rotationCallsV1',slot(rotationObservationsV1=counts))
+        self.assertEqual(view(calls)['lastErrorDomain'],'win32')
+        self.assertEqual(view(calls)['unclassifiedAttempts'],0)
+        self.assertEqual(view(dict(calls,replaceErrors=2))['unclassifiedAttempts'],1)
+        self.assertEqual(view(dict(calls,sizeErrors=1,replaceErrors=2,lastError=dict(error,stage='file-size')))['lastErrorDomain'],
+                         'filesystem-error-code')
+        self.assertIsNone(view(calls,dict(counts,attempts=(1<<53)-1))['unclassifiedAttempts'])
+        self.assertEqual(view(calls,None),{'state':'invalid-fields'})
+        for bad in (dict(calls,lastError=None),dict(calls,lastError=dict(error,stage='file-size')),
+                    dict(calls,replaceErrors=4),dict(calls,replaced=True),dict(calls,lastError=dict(error,code=0)),
+                    dict(calls,lastError=dict(error,attemptTickMs=False)),dict(calls,extra='private')):
+            self.assertEqual(view(bad),{'state':'invalid-fields'})
 
     def test_buffered_sink_reader_failed_flush_survives_empty_good_stream(self):
         witness = self.buffered_sink_witness()
@@ -20731,6 +23344,22 @@ class AuditTests(unittest.TestCase):
     def test_native_lifecycle_writer_boundary_does_not_apply_to_detail_rotated_or_steam(self):
         self.assert_native_writer_boundary('nativeLifecycleWriterBoundary', 'native-lifecycle.log', 'native-detail.log')
 
+    def test_native_active_copy_reports_incomplete_stage_after_writer_lock_capture(self):
+        key, member = 'nativeLifecycleWriterBoundary', 'native-lifecycle.log'
+        row = dict(self.copy_observation_row(stage='destination-write', copyComplete=False,
+                   successfulWriteBytes=7, **{key: 'captured-under-writer-lock'}), entry=member)
+        complete = dict(self.copy_observation_row(**{key: 'captured-under-writer-lock'}), entry=member)
+        rotated = dict(row, entry=member + '.1')
+        receipt = 'log-export-snapshot.json'
+        with fixture_directory() as folder:
+            path = Path(folder) / 'active-copy.zip'
+            self.receipt_selection_write(path, [(receipt, json.dumps({'files': [complete, rotated, row]}))])
+            report = audit_zip(path, {'baseEvents': []})
+        boundary = report['commonEvidence']['copyObservationEvidence']['ordinaryNativeActiveWriterBoundariesV1'][key]
+        self.assertEqual(boundary['countsByState'], {'captured-under-writer-lock': 2})
+        self.assertEqual(boundary['incompleteCopyStagesV1'], dict(countsByStage={'destination-write': 1},
+            firstLocationByStage={'destination-write': dict(receipt=receipt, fileRowIndex=2, entry=member)}))
+
     def test_snapshot_flush_failure_count_reconciles_all_ordinary_copy_rows(self):
         from log_lane_audit import copy_observation_evidence
 
@@ -21229,6 +23858,65 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(duplicate['offsetMatchState'], 'no-unique-candidate-member')
         self.assertEqual(duplicate['offsetMatches'], [])
 
+    def test_separator_offset_and_suffix_share_one_reread_even_on_error(self):
+        from log_lane_audit import tail_separator_offset_evidence
+        name = 'virtual-gamepad-samples.log'
+        data = b'{"broken":'
+        receipt = dict(schemaVersion=1,accepted=1,last=dict(tick=20,offsetBytes=len(data),
+            precedingBytes=dict(length=len(data),sha256=hashlib.sha256(data).hexdigest())))
+        warning = dict(file=name,invalidLineByteEvidence=dict(rowsNotListed=1))
+        for fail in (False,True):
+            calls = []
+            def read(file):
+                calls.append(file)
+                if fail:
+                    raise OSError('fixture read failure')
+                return data+b'\n'
+            view = tail_separator_offset_evidence(receipt,(name,),[name],[warning],read_member=read)
+            self.assertEqual(calls,[name])
+            expected = 'comparison-incomplete' if fail else 'one-candidate-match'
+            self.assertEqual(view['offsetMatchState'],expected)
+            self.assertEqual(view['precedingBytesComparison']['matchState'],expected)
+
+    def test_separator_offset_cannot_claim_unique_when_other_member_unresolved(self):
+        from log_lane_audit import tail_separator_offset_evidence
+        active = 'virtual-gamepad-samples.log'
+        rotated = active+'.1'
+        receipt = dict(schemaVersion=1,accepted=1,last=dict(tick=20,offsetBytes=3))
+        hit = dict(file=active,invalidLineByteEvidence=dict(observations=[dict(
+            kind='invalid-json-row',terminatedByLf=True,byteOffset=0,byteLength=3,
+            line=1,rawLineSha256='a'*64)]))
+        omitted = dict(file=rotated,invalidLineByteEvidence=dict(rowsNotListed=1))
+        def failed(_):
+            raise OSError('fixture read failure')
+        for members, warnings, options in (
+                ([active,rotated,rotated],[hit],{}),
+                ([active,rotated],[hit],dict(unread_members={rotated})),
+                ([active,rotated],[hit,omitted],{}),
+                ([active,rotated],[hit,omitted],dict(read_member=failed))):
+            view = tail_separator_offset_evidence(receipt,(active,rotated),members,warnings,**options)
+            self.assertEqual(view['offsetMatchState'],'comparison-incomplete')
+            self.assertEqual(view['unresolvedOffsetMemberNames'],1)
+            self.assertEqual(view['offsetMatches'][0]['file'],active)
+
+    def test_sample_separator_checks_all_root_rotations_without_crossing_lanes(self):
+        for name in ('virtual-gamepad-samples.log','gyro-motion-samples.log'):
+            with self.subTest(name=name),fixture_directory() as folder:
+                path = Path(folder)/'rotated-tail.zip'
+                prefix = b'{"unfinished":'
+                receipt = dict(schemaVersion=1,accepted=1,last=dict(tick=10,offsetBytes=len(prefix),
+                    precedingBytes=dict(length=len(prefix),sha256=hashlib.sha256(prefix).hexdigest())))
+                slot = self.buffered_sink_slot(name,tailSeparatorEvidence=receipt)
+                value = dict(bufferedNativeLogEvidence=self.buffered_sink_wrapper([slot]))
+                rotated = name[:-4]+'.previous.log'
+                entries = [(f,prefix+b'\n') for f in (name,rotated,name+'.2','nested/'+name,name.replace('-samples',''))]
+                self.receipt_selection_write(path,entries+[('log-export-availability.json',json.dumps(value))])
+                sinks = audit_zip(path,{'baseEvents':[]})['commonEvidence']['bufferedNativeSinkEvidence']['sinks']
+                view = next(s['tailSeparatorEvidence'] for s in sinks if s['file']==name)
+                self.assertEqual({m['file'] for m in view['offsetMatches']},{name,rotated,name+'.2'})
+                self.assertEqual(view['precedingBytesComparison']['matchingCandidates'],3)
+                self.assertEqual(view['precedingBytesComparison']['matchState'],'multiple-candidate-matches')
+
     def test_separator_suffix_compares_parseable_rows_independently_of_bad_lines(self):
         import hashlib
         from log_lane_audit import native_lane_coverage_cohort
@@ -21688,6 +24376,115 @@ class AuditTests(unittest.TestCase):
 
 
 class FanHostPowerBoundaryLaneTests(unittest.TestCase):
+    def test_repeat_scope_across_runtime_rotations(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        import warnings
+        from log_lane_audit import lane_audit_decision_summary
+
+        first = 'yeman-fan-host-runtime.384.log'
+        second = 'yeman-fan-host-runtime.385.log'
+        a = dict(eventName='oem.power-boundary-sample', schemaVersion=2, diagnosticSchemaVersion=1,
+                 processId=71, hostInstanceId='b'*32, runId='fan-host:71:'+'b'*32,
+                 details=dict(state='entered', repeatCount=2, monotonicTick=100,
+                              metadata=dict(fanScope='fan:71:3', operationId='fan:71:3',
+                                            powerObservationScopeSchema=1, callSite='ApplyPowerProfile/Background')))
+        b = deepcopy(a)
+        b['details'].update(state='scope-ended', monotonicTick=100, durationMs=0)
+        foreign = dict(b, hostInstanceId='c'*32, runId='fan-host:71:'+'c'*32)
+        wrong_duration = dict(b, details=dict(b['details'], durationMs=1))
+        wrong_count = dict(b, details=dict(b['details'], repeatCount=3))
+        def other_scope(row):
+            other = deepcopy(row)
+            other['details']['metadata'].update(fanScope='fan:71:4', operationId='fan:71:4')
+            return other
+
+        fault = 'fan-host-fault.log'
+        raw = lambda *rows: ''.join(json.dumps(row)+'\n' for row in rows).encode()
+        for case, members, limit, expected in (
+                ('actual-order-independent', [(second, raw(b)), (first, raw(a))], 8, 1),
+                ('summary-example-limit', [(second, raw(b, other_scope(b))),
+                                           (first, raw(a, other_scope(a)))], 8, 2),
+                ('instance', [(first, raw(a)), (second, raw(foreign))], 8, 0),
+                ('duration', [(first, raw(a)), (second, raw(wrong_duration))], 8, 0),
+                ('count', [(first, raw(a)), (second, raw(wrong_count))], 8, 0),
+                ('third-row', [(first, raw(a, a)), (second, raw(b))], 8, 0),
+                ('same-member', [(first, raw(a, b))], 8, 0),
+                ('fault-and-nested', [(first, raw(a)), (fault, raw(b)), ('nested/'+second, raw(b))], 8, 0),
+                ('duplicate-member', [(first, raw(a)), (first, b''), (second, raw(b))], 8, None),
+                ('over-limit', [(first, raw(a)), (second, raw(b))], 1, None)):
+            with self.subTest(case=case), fixture_directory() as directory:
+                path = Path(directory)/'fan.zip'
+                with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as archive:
+                    warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
+                    for name, value in members:
+                        archive.writestr(name, value)
+                with patch('log_lane_audit.FanHostRepeatAcrossRotation.MAX_ROWS', limit):
+                    report = audit_zip(path, {'baseEvents': []})
+                result = report['fanHostRepeatAcrossRotationV1']
+                self.assertEqual(result['crossMemberPairs'], expected)
+                summary = lane_audit_decision_summary([report], {})['inputs'][0]['fanHostRepeatAcrossRotationV1']
+                self.assertEqual(summary['crossMemberPairs'], expected)
+                self.assertEqual(summary['state'], result['state'])
+                self.assertEqual(summary['examples'], result['examples'][:1])
+                self.assertEqual(summary['examplesOmitted'], None if expected is None else max(0, expected - 1))
+                if expected:
+                    example = result['examples'][0]
+                    self.assertEqual(example['operationId'], 'fan:71:3')
+                    for phase, member, row in (('entered', first, a), ('scopeEnded', second, b)):
+                        loc = example[phase]
+                        self.assertEqual((loc['member'], loc['line'], loc['byteOffset']), (member, 1, 0))
+                        self.assertEqual(loc['rawLineSha256'], hashlib.sha256(raw(row)).hexdigest())
+                else:
+                    self.assertEqual(result['examples'], [])
+
+    def test_retained_host_pid_is_never_an_instance_join(self):
+        sample = dict(eventName='oem.power-boundary-sample', schemaVersion=2, diagnosticSchemaVersion=1,
+                      processId=71, hostInstanceId='b'*32, runId='fan-host:71:'+'b'*32)
+        observed = dict(event='fan-host-instance-observed', pid=37, writerProcessCreation100ns='10',
+                        hostProcessPid=72, hostProcessStartMs=123,
+                        source='fanHostExactProcessRunning', hostInstanceSource='native-observed-pid+creation-time',
+                        gates=dict(process=True, image=True, port=True))
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        raw = lambda *rows: ''.join(json.dumps(row)+'\n' for row in rows).encode()
+        cases = [
+            ('different-pid-from-retained-observation', [observed], True),
+            ('same-pid-instance-unverified', [dict(observed, hostProcessPid=71)], True),
+            ('multiple-retained-observations', [observed, dict(observed, hostProcessStartMs=124)], True),
+            ('no-qualified-retained-observation', [dict(observed, hostProcessStartMs=0)], True),
+            ('export-writer-unresolved', [observed], False),
+        ]
+        ignored = [dict(observed, writerProcessCreation100ns='9'), dict(observed, pid=38),
+                   dict(observed, writerProcessCreation100ns=None, producerWriterProcessCreation100ns='10'),
+                   dict(observed, gates=dict(process=True, image=True, port=1))]
+        for expected, observations, writer_known in cases:
+            with self.subTest(relation=expected), fixture_directory() as directory:
+                path = Path(directory)/'fan.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('yeman-fan-host-runtime.log', raw(sample, dict(sample, runId='bad')))
+                    archive.writestr('yeman-fan-host-runtime.log.1', raw(sample))
+                    archive.writestr('nested/yeman-fan-host-runtime.log', raw(sample))
+                    archive.writestr('fan-lifecycle.log', raw(*ignored))
+                    archive.writestr('fan-lifecycle.log.1', raw(*observations))
+                    archive.writestr('nested/fan-lifecycle.log', raw(dict(observed, hostProcessPid=99)))
+                    archive.writestr('YeManCC-export-manifest.txt', 'processId=37\n'+(
+                        f'exportOperation={json.dumps(op)}\n' if writer_known else ''))
+                report = audit_zip(path, {'baseEvents': []})
+                comparisons = {entry['file']: entry['fanHostPowerBoundaryLaneEvidence']['retainedHostPidComparisonV1']
+                               for entry in report['files'] if 'fanHostPowerBoundaryLaneEvidence' in entry}
+                self.assertEqual(comparisons, {
+                    'yeman-fan-host-runtime.log': {expected: {'explicit-repeat-sample': 1},
+                                                 'host-envelope-unverified': {'explicit-repeat-sample': 1}},
+                    'yeman-fan-host-runtime.log.1': {expected: {'explicit-repeat-sample': 1}}})
+                witnesses = report['commonEvidence']['fanHostBoundaryPidContextV1']['retainedObservationWitnesses']
+                count = 0 if expected in ('no-qualified-retained-observation', 'export-writer-unresolved') else len(observations)
+                self.assertEqual(len(witnesses), count)
+                for witness, row in zip(witnesses, observations):
+                    location = witness['rawLineLocationV1']
+                    self.assertEqual(location['member'], 'fan-lifecycle.log.1')
+                    self.assertEqual(location['rawLineSha256'], hashlib.sha256(raw(row)).hexdigest())
+
     def test_fault_ledger_flags_only_explicit_repeat_evidence(self):
         from copy import deepcopy
         from verify_log_decision_summary import verify_lane_finding_locations
@@ -22066,6 +24863,66 @@ class TdpHelperStartContextTests(unittest.TestCase):
                 self.assertEqual((view['state'], view.get('reason')), expected)
                 if expected[0] == 'counts-agree':
                     self.assertEqual((view['staged']['invalidRows'], view['retained']['invalidRows']), (1, 1))
+
+    def test_native_detail_staged_parse_excludes_rotated_member(self):
+        name = 'native-detail.log'
+        payload = b'{"event":"first"}\n{"event":"broken\n{"event":"last"}\n'
+        staged = dict(entry=name, evidenceScope='actual-staged-bytes-not-live-source',
+                      originalBytesRetained=True, format='json-lines', status='inspected',
+                      inspectionScope='retained-file-only', bytes=len(payload), earlierBytesNotInspected=0,
+                      validJsonRows=2, invalidJsonRows=1, oversizeRowsNotParsed=0, endsWithNewline=True)
+        for changes, state, reason in (
+                ({}, 'counts-agree', None),
+                ({'validJsonRows': 3, 'invalidJsonRows': 0}, 'counts-differ', None),
+                ({'earlierBytesNotInspected': 1}, 'not-comparable', 'staged-full-parse-not-reported')):
+            with self.subTest(state=state), fixture_directory() as root:
+                path = Path(root) / 'native-detail-staged.zip'
+                rotated_name = name + '.1'
+                rotated_payload = b'{"event":"broken\n'
+                rotated = dict(staged, entry=rotated_name, bytes=len(rotated_payload), validJsonRows=0)
+                snapshot = dict(schemaVersion=1, evidenceScope='actual-staged-files', tailBytesRetained=True,
+                                files=[staged | changes, rotated])
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, payload)
+                    archive.writestr(rotated_name, rotated_payload)
+                    archive.writestr('log-export-snapshot.json', json.dumps(snapshot))
+                common = audit_zip(path, {'baseEvents': []})['commonEvidence']
+                rotated_view = common['nativeDetailRotatedStagedParseComparisonsV1'][rotated_name]
+                self.assertEqual(rotated_view['state'], 'counts-agree')
+                self.assertEqual(rotated_view['retained'], {'validObjectRows': 0, 'invalidRows': 1})
+                view = common['nativeDetailStagedParseComparisonV1']
+                self.assertEqual((view['state'], view.get('reason')), (state, reason))
+                if state == 'counts-agree':
+                    self.assertEqual(view['retained'], {'validObjectRows': 2, 'invalidRows': 1})
+
+    def test_native_lifecycle_staged_parse_keeps_members_separate(self):
+        name = 'native-lifecycle.log'
+        payload = b'{"event":"last"}\n'
+        staged = dict(entry=name, evidenceScope='actual-staged-bytes-not-live-source',
+                      originalBytesRetained=True, format='json-lines', status='inspected',
+                      inspectionScope='retained-file-only', bytes=len(payload), earlierBytesNotInspected=0,
+                      validJsonRows=1, invalidJsonRows=0, oversizeRowsNotParsed=0, endsWithNewline=True)
+        snapshot = dict(schemaVersion=1, evidenceScope='actual-staged-files', tailBytesRetained=True,
+                        files=[staged, dict(staged, entry=name + '.1'),
+                               dict(staged, entry=name + '.2', earlierBytesNotInspected=1),
+                               dict(staged, entry=name + '.3')])
+        with fixture_directory() as root:
+            path = Path(root) / 'native-low-staged.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(name, payload)
+                archive.writestr(name + '.1', payload)
+                with self.assertWarnsRegex(UserWarning, 'Duplicate name'):
+                    archive.writestr(name + '.1', payload)
+                archive.writestr(name + '.2', payload)
+                archive.writestr('nested/' + name + '.3', payload)
+                archive.writestr('log-export-snapshot.json', json.dumps(snapshot))
+            common = audit_zip(path, {'baseEvents': []})['commonEvidence']
+        self.assertEqual(common['nativeLifecycleStagedParseComparisonV1']['state'], 'counts-agree')
+        rotated = common['nativeLifecycleRotatedStagedParseComparisonsV1']
+        self.assertEqual({member: view['reason'] for member, view in rotated.items()}, {
+            name + '.1': 'not-unique-on-both-sides', name + '.2': 'staged-full-parse-not-reported',
+            name + '.3': 'not-unique-on-both-sides'})
+        self.assertTrue(all(view['state'] == 'not-comparable' for view in rotated.values()))
 
     def test_tdp_unavailable_digest_requires_consistent_copy_receipt(self):
         from log_lane_audit import tdp_detail_source_digest_evidence
@@ -23595,6 +26452,8 @@ class TdpHelperStartContextTests(unittest.TestCase):
     def test_workspace_output_scope_fails_before_reading_inputs(self):
         import contextlib
         import os
+        import stat
+        from types import SimpleNamespace
         from unittest import mock
         from log_lane_audit import main
 
@@ -23608,23 +26467,37 @@ class TdpHelperStartContextTests(unittest.TestCase):
             linked = root / 'linked.json'
             os.link(outside, linked)
             redirected = root / 'redirected' / 'report.json'
+            reparse = root / 'same-resolved-name'
+            reparse.mkdir()
             resolve = Path.resolve
+            lstat = Path.lstat
 
             def resolve_with_redirect(value, *args, **kwargs):
                 return outside if value == redirected else resolve(value, *args, **kwargs)
 
+            def lstat_with_reparse(value, *args, **kwargs):
+                if value == reparse:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                return lstat(value, *args, **kwargs)
+
             base = ['log_lane_audit', '--source', str(root / 'missing.cpp'),
                     '--zip', str(root / 'missing.zip'), '--workspace-output-root', str(root)]
-            for target, summary, message in (
+            cases = [
                     (parent / 'missing' / 'report.json', None, 'within the workspace output root'),
                     (full, outside, 'within the workspace output root'),
                     (redirected, None, 'without redirection'),
-                    (linked, None, 'singly linked regular file')):
+                    (reparse / 'report.json', None, 'without redirection'),
+                    (linked, None, 'singly linked regular file')]
+            if os.name == 'nt':
+                cases += [(root / name, None, 'unsupported Windows audit output path spelling')
+                          for name in ('NUL.json', 'report.json:stream', 'report.json.')]
+            for target, summary, message in cases:
                 with self.subTest(target=target, summary=summary):
                     argv = base + ['--output', str(target)]
                     if summary is not None:
                         argv += ['--decision-summary-output', str(summary)]
-                    with mock.patch.object(Path, 'resolve', resolve_with_redirect), mock.patch('sys.argv', argv), \
+                    with mock.patch.object(Path, 'resolve', resolve_with_redirect), \
+                            mock.patch.object(Path, 'lstat', lstat_with_reparse), mock.patch('sys.argv', argv), \
                             contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
                         main()
                     self.assertEqual(error.exception.code, 2)
@@ -23666,19 +26539,79 @@ class TdpHelperStartContextTests(unittest.TestCase):
                 audit.main()
             self.assertIn('cannot create full audit output', stderr.getvalue())
             self.assertEqual(output.read_bytes(), b'other writer won')
+            for fail_on in (1, 2):
+                with self.subTest(fail_on=fail_on):
+                    failed_full = root / f'failed-full-{fail_on}.json'
+                    failed_summary = root / f'failed-summary-{fail_on}.json'
+                    before = set(root.iterdir())
+                    sync_file = audit.os.fsync
+                    syncs = []
+
+                    def injected_sync(fd):
+                        syncs.append(fd)
+                        if len(syncs) == fail_on:
+                            raise OSError('injected report sync failure')
+                        return sync_file(fd)
+
+                    argv = base + ['--output', str(failed_full), '--decision-summary-output', str(failed_summary)]
+                    with mock.patch('sys.argv', argv), mock.patch.object(audit.os, 'fsync', injected_sync), \
+                            contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                        audit.main()
+                    self.assertIn('injected report sync failure', stderr.getvalue())
+                    self.assertEqual(set(root.iterdir()) - before, {failed_full} if fail_on == 2 else set())
+                    if fail_on == 2:
+                        self.assertIn('laneAuditDecisionSummary', json.loads(failed_full.read_bytes()))
             fresh = root / 'fresh.json'
             with mock.patch('sys.argv', base + ['--output', str(fresh)]), contextlib.redirect_stdout(io.StringIO()):
                 audit.main()
-            full = json.loads(fresh.read_bytes())
-            paths = sorted(root.iterdir())
-            with mock.patch('sys.argv', base + ['--stdout-summary']), contextlib.redirect_stdout(io.StringIO()) as stream:
+            compact = fresh.read_bytes()
+            full = json.loads(compact)
+            self.assertEqual(len(compact.splitlines()), 1)
+            pretty = root / 'pretty.json'
+            with mock.patch('sys.argv', base + ['--output', str(pretty), '--pretty-output']), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 audit.main()
-            receipt = json.loads(stream.getvalue())
-            self.assertFalse(receipt['fullReportRetained'])
-            self.assertEqual(receipt['mode'], 'stdout-decision-summary')
-            self.assertEqual(receipt['laneAuditDecisionSummary'], full['laneAuditDecisionSummary'])
+            pretty_bytes = pretty.read_bytes()
+            self.assertEqual({k: v for k, v in json.loads(pretty_bytes).items() if k != 'generatedAt'},
+                             {k: v for k, v in full.items() if k != 'generatedAt'})
+            self.assertGreater(len(pretty_bytes), len(compact))
+            paths = sorted(root.iterdir())
+            for flags in ([], ['--stdout-summary']):
+                with mock.patch('sys.argv', base + flags), contextlib.redirect_stdout(io.StringIO()) as stream:
+                    audit.main()
+                receipt = json.loads(stream.getvalue())
+                self.assertFalse(receipt['fullReportRetained'])
+                self.assertEqual(receipt['mode'], 'stdout-decision-summary')
+                self.assertEqual(receipt['laneAuditDecisionSummary'], full['laneAuditDecisionSummary'])
+            with mock.patch('sys.argv', base + ['--decision-summary-output', str(root / 'sidecar.json')]), \
+                    mock.patch.object(audit, 'audit_zip') as unused, contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit):
+                audit.main()
+            unused.assert_not_called()
+            self.assertIn('requires --output', stderr.getvalue())
             self.assertEqual(sorted(root.iterdir()), paths)
             self.assertEqual(output.read_bytes(), b'other writer won')
+
+    def test_unreadable_zip_refuses_before_hashing_or_creating_reports(self):
+        import contextlib
+        from unittest import mock
+        import log_lane_audit as audit
+
+        with fixture_directory() as folder:
+            root = Path(folder)
+            source, archive, output = (root / name for name in ('main.cpp', 'capture.zip', 'report.json'))
+            source.write_text('const char* kBaseEvents[] = {"fixture"};\n', encoding='utf-8')
+            archive.write_bytes(bytes(256))
+            argv = ['log_lane_audit', '--source', str(source), '--zip', str(archive), '--output', str(output)]
+            before = set(root.iterdir())
+            with mock.patch('sys.argv', argv), mock.patch.object(audit.hashlib, 'file_digest') as unused, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as stopped:
+                audit.main()
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn('re-export and resend the original', stderr.getvalue())
+            unused.assert_not_called()
+            self.assertEqual(set(root.iterdir()), before)
+            self.assertEqual(archive.read_bytes(), bytes(256))
 
     def test_tdp_summary_output_binds_full_report_and_refuses_overwrites(self):
         import contextlib
@@ -23707,7 +26640,7 @@ class TdpHelperStartContextTests(unittest.TestCase):
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                     run(target, verify)
                 self.assertFalse(output.exists())
-            run(sidecar)
+            run(sidecar, extra=('--pretty-output',))
             full = output.read_bytes()
             small = sidecar.read_bytes()
             report, summary = json.loads(full), json.loads(small)
@@ -24707,7 +27640,15 @@ class TdpHelperStartContextTests(unittest.TestCase):
             self.assertEqual(result['auditedZipInputs']['countsByState'], {'verified': 2})
             self.assertEqual(result['auditedZipInputs']['unverifiedInputs'], dict(examples=[], omitted=0))
             states = result['originalEvidenceCheckStates']
-            self.assertEqual(len(states), 32)
+            self.assertEqual(len(states), 40)
+            self.assertEqual(states['controllerVetoCopyWitnesses'], 'no-listed-veto-copy-cohort')
+            self.assertEqual(states['steamShortcutQamRefusalWitnesses'], 'no-listed-qam-replay-version')
+            self.assertEqual(states['inputCaptureSampleWriterWitnesses'], 'no-listed-input-capture-inspection')
+            self.assertEqual(states['mousePendingRequestWitnesses'], 'no-listed-request-inspection')
+            self.assertEqual(states['fanHeartbeatFailureWindowWitnesses'], 'no-listed-window-inspection')
+            self.assertEqual(states['fanAclRefusalWitnesses'], 'verified')
+            self.assertEqual(result['fanAclRefusalWitnesses']['countsByState'],
+                             {'verified-no-root-fan-lifecycle-member': 2})
             self.assertEqual(states['gamepadFallbackEdgeWitnesses'], 'coverage-not-declared')
             self.assertEqual(states['monitorInventoryFallbackFlagsEncodingWitnesses'], 'coverage-not-declared')
             self.assertEqual(states['sleepDeviceTreeIdleEncodingWitnesses'], 'coverage-not-declared')
@@ -26108,6 +29049,50 @@ class FanHeartbeatReceiptTests(unittest.TestCase):
 
 
 class TdpTimeOffsetTests(unittest.TestCase):
+    def test_schedule_defaults_are_limited_to_resident_preparation(self):
+        from ai_log_reader import iter_ai_records, tdp_schedule_preparation_projection as project
+        request = dict(event='tdp.request', schemaVersion=1, source='schedule', apply=True, schedulePrepV1=1)
+        stage = dict(request,event='tdp.lifecycle',lifecycleStep='power-write-gate',rangeLimited=False)
+        defaults = dict(processStarted=False,hardwareCommandReturned='not-observed',readbackMatched='not-observed')
+        self.assertEqual(project(request)['restoredFields'],defaults)
+        self.assertEqual(project(stage)['restoredFields'],dict(defaults,policy='existing-target-in-device-range'))
+        for key in (*defaults,'policy'):
+            self.assertEqual(project(dict(stage,**{key:None})),dict(state='conflicting-inline-fields',fields=[key]))
+        for change in (dict(schedulePrepV1=True),dict(schedulePrepV1=1.0),dict(schemaVersion=True),dict(apply=1),
+                       dict(rangeLimited=0),dict(source='autofloat'),dict(event='tdp.completed'),dict(event='tdp.failed'),
+                       dict(error='backoff'),dict(noProbeV1=1),dict(lifecycleStep='unknown')):
+            self.assertEqual(project(dict(stage,**change)),dict(state='invalid-envelope'))
+        with fixture_directory() as folder:
+            path=Path(folder)/'schedule.zip'
+            with zipfile.ZipFile(path,'w') as bundle:
+                for name in ('tdp.log','tdp.log.1','tdp-detail.log','nested/tdp.log','native-lifecycle.log'):
+                    bundle.writestr(name,json.dumps(request)+'\n')
+            found=[item for item in iter_ai_records(path) if 'tdpSchedulePreparation' in item]
+            self.assertEqual(len(found),2)
+            self.assertTrue(all(item['tdpSchedulePreparation']['restoredFields']==defaults for item in found))
+
+    def test_no_probe_defaults_only_for_qualified_detail_rows(self):
+        from ai_log_reader import iter_ai_records, tdp_floating_no_probe_projection as project
+        row = dict(event='tdp.completed', source='autofloat', schemaVersion=1, noProbeV1=1)
+        expected = dict(processStarted=False, hardwareCommandReturned='not-observed', readbackMatched='not-observed')
+        self.assertEqual(project(row),dict(state='restorable', restoredFields=expected))
+        for field in expected:
+            self.assertEqual(project(dict(row,**{field:None})),dict(state='conflicting-inline-fields',fields=[field]))
+        for override in (dict(source='schedule'),dict(noProbeV1=True),dict(noProbeV1=1.0),dict(schemaVersion=2),
+                         dict(event='tdp.failed'),dict(event='tdp.helper-start')):
+            self.assertEqual(project(dict(row,**override)),dict(state='invalid-envelope'))
+        self.assertIsNone(project(expected))
+        with fixture_directory() as folder:
+            path=Path(folder)/'no-probe.zip'
+            with zipfile.ZipFile(path,'w') as bundle:
+                for member in ('tdp-detail.log','tdp-detail.log.1','tdp.log','native-detail.log'):
+                    bundle.writestr(member,json.dumps(row)+'\n')
+            found=[r for r in iter_ai_records(path) if 'tdpFloatingNoProbe' in r]
+            self.assertEqual(len(found),2)
+            for item in found:
+                self.assertEqual(item['tdpFloatingNoProbe']['restoredFields'],expected)
+                self.assertNotIn('processStarted',item['value'])
+
     def test_root_detail_times_round_trip_without_mutating_source_fields(self):
         from ai_log_reader import tdp_time_offset_projection as project
         packed = dict(event='tdp.lifecycle', source='autofloat', schemaVersion=1, timeOffsetV1=1,
@@ -26139,6 +29124,112 @@ class TdpTimeOffsetTests(unittest.TestCase):
 
 
 class TdpAmdFailureReceiptTests(unittest.TestCase):
+    def test_limit_patterns_cover_late_pairs_and_separate_export_lifetimes(self):
+        from log_lane_audit import tdp_amd_failure_receipt_evidence
+        rows = []
+        for i in range(21):
+            result, failed, echo = self.sample()
+            for row in (result, failed, echo):
+                row['operationId'] = f'tdp:1795456714627:{i+1}'
+                if i >= 14:
+                    row['writerProcessCreation100ns'] = '101' if i < 19 else '102'
+                if 'requestId' in row:
+                    row['requestId'] = row['responseRequestId'] = f'37-{i+1}'
+            rows.extend((result,failed,echo))
+        view = tdp_amd_failure_receipt_evidence(enumerate(rows,1),('37','102'))
+        self.assertEqual((view['textEchoCandidates'],len(view['requestGroupExamples']),view['requestGroupExamplesOmitted']),
+                         (21,16,5))
+        patterns = view['pairedLimitPatternsV1']
+        self.assertEqual(patterns['pairsByWriter'],{'writer-unresolved':14,'same-pid-other-birth':5,'export-writer':2})
+        self.assertEqual([g['pairs'] for g in patterns['groups']],[14,5,2])
+        self.assertEqual(patterns['groups'][-1]['firstRetained']['helperLine'],58)
+        self.assertEqual(patterns['groups'][-1]['lastRetained']['failureLine'],62)
+        self.assertEqual(patterns['pairsBeyondGroupLimit'],0)
+
+    def test_limit_patterns_preserve_precision_bounds_and_exclude_unpaired(self):
+        from log_lane_audit import tdp_amd_failure_receipt_evidence
+        rows = []
+        for i in range(19):
+            result, failed, _ = self.sample()
+            for row in (result,failed):
+                row['operationId'] = f'tdp:1795456714627:{i+1}'
+                row['requestId'] = row['responseRequestId'] = f'37-{i+1}'
+                row['helperResult']['amdObservation']['observedLimitsW']['fast'] = 86.0 + i/1000000
+            rows.extend((result,failed))
+        rows.pop()
+        rows.append(rows[0])
+        view = tdp_amd_failure_receipt_evidence(enumerate(rows,1))
+        self.assertEqual(view['requestGroupsByClass'],{'same-request-pair':17,'single-structured-receipt':1,
+                                                      'ambiguous-or-conflicting':1})
+        patterns = view['pairedLimitPatternsV1']
+        self.assertEqual(len(patterns['groups']),16)
+        self.assertEqual(patterns['pairsBeyondGroupLimit'],1)
+        self.assertEqual(patterns['pairsByWriter'],{'writer-unresolved':17})
+        self.assertEqual(patterns['groups'][0]['observedLimitsW']['fast'],86.000001)
+
+    def test_pair_patterns_do_not_merge_power_source_run_or_requested_limit_changes(self):
+        from log_lane_audit import tdp_amd_failure_receipt_evidence
+        rows=[]
+        for i in range(5):
+            result,failed,_ = self.sample()
+            for row in (result,failed):
+                row['operationId'] = f'tdp:1795456714627:{i+1}'
+                row['requestId'] = row['responseRequestId'] = f'37-{i+1}'
+                if i==1:row['powerGeneration']=row['requestPowerGeneration']=9
+                if i==2:row['source']='autofloat'
+                if i==3:row['runId']='ymcc:37:124'
+                if i==4:row['helperResult']['amdObservation']['requestedLimitsW']['slow']=119
+            rows.extend((result,failed))
+        patterns=tdp_amd_failure_receipt_evidence(enumerate(rows,1))['pairedLimitPatternsV1']
+        self.assertEqual([g['pairs'] for g in patterns['groups']],[1]*5)
+
+    def test_writer_birth_separates_reused_pid_run_operation_and_daemon_ids(self):
+        from log_lane_audit import tdp_amd_failure_receipt_evidence
+        result, failed, echo = self.sample()
+        def with_birth(row, value):
+            return dict(row, writerProcessCreation100ns=value)
+        def read(*rows):
+            return tdp_amd_failure_receipt_evidence(list(enumerate(rows,1)))
+        a, b = '134416408947948105', '134416408947948106'
+        pair = [with_birth(result,a),with_birth(failed,a)]
+        view = read(*pair,with_birth(result,b),with_birth(failed,b),with_birth(echo,b))
+        self.assertEqual(view['requestGroupsByClass'],{'same-request-pair':2})
+        self.assertEqual(view['textEchoCandidates'],1)
+        self.assertEqual([v['writerProcessCreation100ns'] for v in view['requestGroupExamples']],[a,b])
+        self.assertEqual(read(*pair,echo)['textEchoCandidates'],0)
+        self.assertEqual(read(*pair,with_birth(echo,b))['textEchoCandidates'],0)
+        for other in (failed,with_birth(failed,b)):
+            self.assertEqual(read(pair[0],other)['requestGroupsByClass'],{'single-structured-receipt':2})
+        for malformed in (None,0,True,'0','01',str(1<<64),[]):
+            rows = [with_birth(row,malformed) for row in (result,failed,echo)]
+            self.assertEqual(read(*rows)['requestGroupsByClass'],{'single-structured-receipt':2})
+
+    def test_tdp_schedule_only_counts_exact_export_writer_in_each_member(self):
+        operation=dict(schema=1,id='37-450-1',writerPid=37,writerProcessCreation100ns='100',
+                       ordinal='1',startedTickMs='450',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        base=dict(event='tdp.completed',schemaVersion=1,pid=37,runId='ymcc:37:123',source='schedule',
+                  operationId='tdp:1795456714627:92',effectiveW=32,readbackMatched=True,hardwareCommandReturned=True)
+        current=dict(base,writerProcessCreation100ns='100')
+        rows=[base,dict(base,writerProcessCreation100ns='101'),current,dict(current,readbackMatched='not-observed'),
+              dict(current,readbackMatched=1),dict(current,readbackMatched=False),dict(current,runId='ymcc:38:123'),
+              dict(current,pid=38),dict(current,event='tdp.autofloat-summary')]
+        with fixture_directory() as folder:
+            path=Path(folder)/'tdp-writers.zip'
+            with zipfile.ZipFile(path,'w') as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(operation)+'\n')
+                for name in ('tdp.log','tdp-detail.log.1','nested/tdp.log'):
+                    bundle.writestr(name,''.join(json.dumps(row)+'\n' for row in rows))
+            results=audit_zip(path,{'baseEvents':[]})
+        views={f['file']:f['tdpWriterEvidenceV1'] for f in results['files'] if 'tdpWriterEvidenceV1' in f}
+        self.assertEqual(set(views),{'tdp.log','tdp-detail.log.1'})
+        for view in views.values():
+            self.assertEqual(view['rowsByWriter'],{'writer-unresolved':1,'same-pid-other-birth':1,'export-writer':6,'other-writer':1})
+            self.assertEqual(view['scheduleCompletionsByWriter']['export-writer'],5)
+            self.assertEqual(view['exportWriterScheduleReadbacks'],{'matched':1,'mismatch':1,'not-observed':1,
+                                                                  'unknown':1,'unqualified-operation':1})
+            self.assertEqual([r['line'] for r in view['lastQualifiedScheduleRows']],[3,4,5,6])
+            self.assertFalse(view['physicalPowerVerified'])
+
     @staticmethod
     def sample():
         scope = 'StrixHalo_PM_table_limit_fields_only'
@@ -26690,6 +29781,44 @@ class AiReaderTests(unittest.TestCase):
         self.assertEqual(view['documentFocusCounts'], {'false': 1, 'missing': 1, 'invalid': 1})
         self.assertEqual(view['activeElementFocusedClassCounts'], {'no-active-element': 1, 'missing': 1, 'false': 1})
         self.assertEqual([item['line'] for item in view['lastVisibleWitnesses']], [1, 2, 4])
+
+    def test_compact_frontend_visibility_uses_writer_envelope_and_only_low_carrier(self):
+        birth = '134414228369616282'
+        operation = dict(schema=1, id='37-400-1', ordinal='1', startedTickMs='400', writerPid=37,
+                         writerProcessCreation100ns=birth, scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        trace = dict(stage='ui-visible-change', visible=False, action='', owner='game-consumer', epoch=1, qSeq=1)
+        row = dict(event='frontend-trace', where='gamepad-admission', lane='event', severity='trace',
+                   traceParseStatus='parsed', messageTruncated=False, frontendTraceFromMessageV1=True,
+                   writerEnvelopeSchema=1, writerPid=37, writerProcessCreation100ns=birth,
+                   time='2026-12-12T12:27:55.729', powerGeneration=9797, message=json.dumps(trace))
+        records = [row, dict(row, writerProcessCreation100ns='10'), dict(row, writerEnvelopeSchema=True),
+                   dict(row, time='2026-12-12T12:27:55.700'),
+                   dict(row, time='2026-12-12T12:27:55.700')]
+        raw = b''.join(json.dumps(record).encode() + b'\n' for record in records)
+        with fixture_directory() as root:
+            path = Path(root) / 'writer-visibility.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', f'processId=37\nexportOperation={json.dumps(operation)}\n')
+                archive.writestr('frontend-trace.log', raw)
+                archive.writestr('frontend-trace-detail.log', raw)
+                archive.writestr('nested/frontend-trace.log', raw)
+            report = audit_zip(path, {'baseEvents': []})
+        key = 'frontendExportWriterVisibilityEvidenceV1'
+        member, = [item for item in report['files'] if key in item]
+        self.assertEqual(member['file'], 'frontend-trace.log')
+        view = member[key]
+        self.assertEqual(view['countsByState'], {'ui-hidden': 3, 'same-pid-other-birth': 1, 'unqualified-envelope': 1})
+        witness = view['lastByState']['ui-hidden']
+        self.assertEqual((witness['line'], witness['timeLocal'], witness['reportedPowerGeneration']),
+                         (5, records[4]['time'], 9797))
+        location = witness['rawLineLocationV1']
+        offset, length = location['byteOffset'], location['byteLength']
+        self.assertEqual(hashlib.sha256(raw[offset:offset + length]).hexdigest(), location['rawLineSha256'])
+        clock = view['samePowerLocalLabelOrderV1']
+        self.assertEqual(clock['comparisonsByRelation'], {'backward': 1, 'equal': 1})
+        backward = clock['firstBackwardPair']
+        self.assertEqual([backward[k]['rawLineLocationV1']['line'] for k in ('previous', 'current')], [1, 4])
+        self.assertFalse(view['overlaySessionJoinProven'] or view['physicalInputReturnProven'])
 
     def test_frontend_trace_from_message_restores_audit_without_overwriting_raw_value(self):
         owner = FrontendOwnerTransitionTests.row()['trace']
@@ -28042,14 +31171,15 @@ class AiReaderTests(unittest.TestCase):
 
     def test_frontend_detail_capture_evidence_keeps_gate_counter_and_coverage_separate(self):
         samples = (
-            ('detailedLogging=off\ndomainLogsVirtual=0\n', {'frontendTraceDetailSuppressed': 10}, 'reported-off', 'reported', 10),
-            ('detailedLogging=on\ndomainLogsVirtual=0\n', {'frontendTraceDetailSuppressed': True}, 'conflicting', 'invalid', None),
-            ('detailedLogging=off\ndetailedLogging=on\ndomainLogsVirtual=1\n', {}, 'unverified', 'missing', None),
-            ('domainLogsVirtual=1\n', {'frontendTraceDetailSuppressed': 0}, 'reported-on', 'reported', 0),
-            ('', None, 'unverified', 'receipt-unavailable', None),
+            ('detailedLogging=off\ndomainLogsVirtual=0\n', {'frontendTraceDetailSuppressed': 10}, 'reported-off', 'reported', 10, True),
+            ('detailedLogging=on\ndomainLogsVirtual=1\n', {'frontendTraceDetailSuppressed': 0}, 'reported-on', 'reported', 0, True),
+            ('detailedLogging=on\ndomainLogsVirtual=0\n', {'frontendTraceDetailSuppressed': True}, 'conflicting', 'invalid', None, False),
+            ('detailedLogging=off\ndetailedLogging=on\ndomainLogsVirtual=1\n', {}, 'unverified', 'missing', None, False),
+            ('domainLogsVirtual=1\n', {'frontendTraceDetailSuppressed': 0}, 'reported-on', 'reported', 0, False),
+            ('', None, 'unverified', 'receipt-unavailable', None, False),
         )
-        for manifest, availability, gate, state, count in samples:
-            with self.subTest(gate=gate, state=state), fixture_directory() as root:
+        for manifest, availability, gate, state, count, both_agree in samples:
+            with self.subTest(gate=gate, state=state, both_agree=both_agree), fixture_directory() as root:
                 path = Path(root) / 'capture.zip'
                 with zipfile.ZipFile(path, 'w') as archive:
                     archive.writestr('YeManCC-export-manifest.txt', manifest)
@@ -28057,6 +31187,9 @@ class AiReaderTests(unittest.TestCase):
                         archive.writestr('log-export-availability.json', json.dumps(availability))
                 view = audit_zip(path, {'baseEvents': []})['commonEvidence']['frontendDetailCaptureEvidence']
             self.assertEqual((view['gateState'], view['suppressionCounterState'], view['suppressedRows']), (gate, state, count))
+            self.assertEqual(view['gateSource'], 'domainLogs.virtual')
+            self.assertEqual(view['gateBothFieldsAgree'], both_agree)
+            self.assertFalse(view['relevantSampleCoverageProven'])
             self.assertEqual(view['retainedDetailCoverageState'], 'no-root-frontend-detail-member')
 
     def test_frontend_detail_export_members_separate_discovery_snapshot_and_zip(self):
@@ -30197,6 +33330,35 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
             'adjacent-matching-terminal': {'rows': 1, 'bytes': len(wire[0])},
             'without-verified-adjacent-match': {'rows': 3, 'bytes': 3 * len(wire[0])}})
 
+    def test_return_diagnostic_copies_require_same_writer_attempt_and_diagnostic(self):
+        from log_lane_audit import foreground_return_diagnostic_copies
+
+        birth = '134401866149618551'
+        writer = ('37', birth)
+        settlement = dict(attemptId='a', parentPid=37, childPid=100, jobName='Local\\YMCC.Native.Refresh.a',
+                          phase='durably-settled', reserved=True, settled=True,
+                          writerFence='inherited-exclusive-owner-file-v1')
+        terminal = dict(pid=37, writerProcessCreation100ns=birth, cycleForRestore=True, helperPending=False,
+                        powerGeneration=2, edge=35, refreshAttemptEdge=39, helperExitCode=6,
+                        helperFailure='helper-terminal-nonzero-exit', sourceRoot='root', helperGameTarget='target',
+                        family='gpd', nativeRefreshWriter=settlement, phase='refresh-failed',
+                        reason='same-helper-terminal-receipt',
+                        helperDiagnostic=dict(state='record-accepted', reportedFacts=dict(Result=6)))
+        close = dict(terminal, phase='restore-refresh-unverified', reason='foreground-or-config-transition')
+        rows = [(1, terminal), (2, close)]
+        result = foreground_return_diagnostic_copies(rows, writer)
+        self.assertEqual(result['matchedPairs'], 1)
+        self.assertEqual(result['examplePairs'], [dict(terminalLine=1, returnStateLine=2, leaseEdge=35,
+                                                       refreshAttemptEdge=39)])
+        for mutation in (dict(writerProcessCreation100ns='134401866149618552'), dict(powerGeneration=3),
+                         dict(edge=39), dict(refreshAttemptEdge=42), dict(helperPending=True),
+                         dict(nativeRefreshWriter=dict(settlement, childPid=101)),
+                         dict(helperDiagnostic=dict(state='record-accepted', reportedFacts=dict(Result=6.0)))):
+            with self.subTest(mutation=mutation):
+                self.assertIsNone(foreground_return_diagnostic_copies([(1, terminal), (2, dict(close, **mutation))], writer))
+        self.assertIsNone(foreground_return_diagnostic_copies([(1, terminal), (3, close)], writer))
+        self.assertIsNone(foreground_return_diagnostic_copies(rows, None))
+
     def test_foreground_refresh_attempt_volume_distinguishes_copies_from_attempts(self):
         from log_lane_audit import ForegroundRefreshAttemptVolume
         from verify_log_line_locator import verify_line
@@ -30518,6 +33680,24 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
         self.assertEqual(item['isolationRefreshAttemptEdge'],35)
         self.assertEqual(item['returnRefreshAttemptEdge'],39)
         self.assertEqual(item['isolationExitCode'],6)
+        live = dict(returned, phase='restore-wait', reason='same-cycle-helper-still-live',
+                    refreshSeriesActive=True)
+        live_item, live_raw = view(returned, live, end, wait)
+        self.assertEqual(live_item['pendingIsolationWaitV1']['line'], 2)
+        self.assertEqual(live_item['pendingIsolationWaitV1']['rawLineSha256'],
+                         hashlib.sha256(live_raw[1]).hexdigest())
+        for unmatched in (dict(live, refreshAttemptEdge=36), dict(live, cycleForRestore=True)):
+            self.assertNotIn('pendingIsolationWaitV1', view(returned, unmatched, end, wait)[0])
+        self.assertNotIn('pendingIsolationWaitV1', view(returned, end, live, wait)[0])
+        unverified = dict(end, phase='restore-refresh-unverified', reason='foreground-or-config-transition',
+                          refreshFailed=True, refreshSeriesActive=False)
+        failed_item, failed_raw = view(returned, end, unverified, wait)
+        self.assertEqual(failed_item['isolationReturnUnverifiedV1']['line'], 3)
+        self.assertEqual(failed_item['isolationReturnUnverifiedV1']['rawLineSha256'],
+                         hashlib.sha256(failed_raw[2]).hexdigest())
+        for inconsistent in (dict(helperExitCode=0), dict(refreshAttemptEdge=36), dict(cycleForRestore=True)):
+            self.assertNotIn('isolationReturnUnverifiedV1', view(returned, end, dict(unverified, **inconsistent), wait)[0])
+        self.assertNotIn('isolationReturnUnverifiedV1', view(returned, end, live, unverified, wait)[0])
         idle=dict(schema=1,api='GetExitCodeProcess',attempted=False,succeeded=None,errorDomain=None,error=None)
         self.assertIsNotNone(view(dict(returned,helperExitQueryIdleV1=1),end,dict(wait,helperExitQuery=idle))[0])
         for invalid in (dict(cycleForRestore=False),dict(cycleForRestore=None),dict(configurationReturned=False),
@@ -30552,6 +33732,68 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
                      (returned,end,malformed,retry), (returned,end,dict(wait,refreshTargetIndex=2),retry),
                      (returned,malformed,end,wait), (returned,end,dict(wait,helperExitCode=259.0),retry)):
             with self.subTest(rows=rows):self.assertIsNone(view(*rows)[0])
+
+    def test_return_disable_failure_summary_includes_attempts_beyond_first_eight(self):
+        from log_lane_audit import foreground_configuration_return_progress
+        from check_win5_isolation_field import isolation_return_handoff_archive_context
+        event, birth = 'native-foreground-isolation', '134401866149618551'
+        returned = dict(event=event, pid=37, writerProcessCreation100ns=birth, powerGeneration=4, edge=32,
+                        sourceRoot='source', configurationReturned=True, phase='config-returned')
+        def pair(index):
+            attempt = 'refresh-37-' + str(index)
+            writer = dict(attemptId=attempt, jobName='Local\\YMCC.Native.Refresh.'+attempt,
+                          parentPid=37, childPid=38+index, phase='created-in-exact-job', reserved=True,
+                          settled=False, writerFence='inherited-exclusive-owner-file-v1')
+            wait = dict(returned, phase='restore-wait', reason='port-refresh-pending', cycleForRestore=True,
+                        refreshSeriesActive=True, refreshTargetIndex=1, refreshTargetCount=2, nativeRefreshWriter=writer,
+                        refreshAttemptEdge=32+index, helperOperation='game-interface-refresh',
+                        helperPending=True, helperExitCode=259)
+            facts = dict(Schema=1, Kind='ymcc.gameRefresh.failure', Stage='disable', Result=6,
+                         DisableCallEntered=True, EnableCallEntered=False, DisableResult=23,
+                         TimingClock='monotonic', DisableCallElapsedMs=5300+index)
+            terminal = dict(wait, phase='refresh-failed', reason='same-helper-terminal-receipt',
+                            helperPending=False, helperExitCode=6, helperFailure='helper-terminal-nonzero-exit',
+                            nativeRefreshWriter=dict(writer, phase='durably-settled', settled=True),
+                            helperExitQuery=dict(schema=1,api='GetExitCodeProcess',attempted=True,
+                                                 succeeded=True,errorDomain=None,error=None),
+                            helperDiagnostic=dict(state='record-accepted', hardwareSuccessProven=False,
+                                                  scope='helper-self-reported-existing-call-facts', reportedFacts=facts))
+            return wait, terminal
+        def view(values):
+            raw = b''.join((json.dumps(row)+'\n').encode() for row in values)
+            progress = foreground_configuration_return_progress(raw,event,enumerate(values,1),('37',birth))
+            return progress['rows'][0]['portRefreshSeriesEvidence'], progress
+        rows = [returned] + [row for i in range(1,16) for row in pair(i)]
+        rows.append(dict(rows[-1],phase='restore-refresh-unverified',reason='foreground-or-config-transition'))
+        series,progress = view(rows)
+        self.assertEqual((len(series['attempts']),series['attemptsOmitted']),(8,7))
+        evidence = series['returnDisableFailuresV1']
+        self.assertEqual((evidence['qualifiedAttempts'],evidence['otherNonzeroAttempts']),(15,0))
+        group, = evidence['groups']
+        self.assertEqual((group['first']['terminal']['line'],group['last']['terminal']['line']),(3,31))
+        self.assertEqual((group['timedCalls'],group['minDisableCallMs'],group['maxDisableCallMs']),(15,5301,5315))
+        context = isolation_return_handoff_archive_context(dict(zipSha256='test',memberReadCoverageComplete=True,
+            files=[dict(file='native-lifecycle.log',archiveEntryOccurrence=0,
+                        nativeForegroundConfigurationReturnProgress={event:progress})]),
+            dict(writerPid=37,writerProcessCreation100ns=birth))
+        single, = context['returnSeriesWithoutHandoffV1']
+        self.assertEqual(single['returnRefreshSeriesV1']['returnDisableFailuresV1'],evidence)
+        wait,end = pair(1)
+        for bad in (dict(end,cycleForRestore=False),dict(end,writerProcessCreation100ns='1')):
+            self.assertNotIn('returnDisableFailuresV1',view([returned,wait,bad])[0])
+        self.assertNotIn('returnDisableFailuresV1',view([returned,wait,end,end])[0])
+        diagnostic = end['helperDiagnostic']
+        def amended(**changes):
+            return dict(end,helperDiagnostic=dict(diagnostic,reportedFacts=dict(diagnostic['reportedFacts'],**changes)))
+        for bad in (amended(DisableResult=True),amended(Result=5),amended(EnableCallEntered=True),
+                    amended(Stage='other'),dict(end,refreshAttemptEdge=123),dict(end,helperExitQuery=None),
+                    dict(end,helperOperation='xusb-game-interface-refresh')):
+            failures = view([returned,wait,bad])[0].get('returnDisableFailuresV1',{})
+            self.assertEqual(failures.get('qualifiedAttempts',0),0)
+        for bad in (amended(DisableCallElapsedMs=True),amended(TimingClock='wall')):
+            unclocked, = view([returned,wait,bad])[0]['returnDisableFailuresV1']['groups']
+            self.assertEqual(unclocked['timedCalls'],0)
+            self.assertNotIn('minDisableCallMs',unclocked)
 
     def test_return_cache_only_compares_exact_terminal_and_wait_observations(self):
         from log_lane_audit import foreground_configuration_return_progress
@@ -30726,6 +33968,27 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
         self.assertNotIn('canonicalCacheComparison',view(returned,dict(wait,inputBoundary=sample),
             dict(end,inputBoundary=later),dict(end,inputBoundary=later)))
 
+    def test_configuration_return_expanded_listing_preserves_index_limit(self):
+        from log_lane_audit import foreground_configuration_return_progress
+
+        event, birth = 'native-foreground-isolation', '134401866149618551'
+        rows = [dict(event=event, pid=37, writerProcessCreation100ns=birth, powerGeneration=4, edge=edge,
+                     sourceRoot='source', configurationReturned=True, phase='config-returned')
+                for edge in range(1, 1026)]
+        raw = b''.join((json.dumps(row) + '\n').encode() for row in rows)
+        default = foreground_configuration_return_progress(raw, event, enumerate(rows, 1), ('37', birth))
+        expanded = foreground_configuration_return_progress(raw, event, enumerate(rows, 1), ('37', birth),
+                                                           expand_return_edges=True)
+        self.assertEqual(default['edgesOmitted'], 1008)
+        self.assertEqual(expanded['edgesOmitted'], 0)
+        self.assertEqual(expanded['returnRowsBeyondEdgeLimit'], 1)
+        self.assertEqual(default['returnRowsBeyondEdgeLimit'], 1)
+        self.assertEqual(expanded['states'], default['states'])
+        self.assertEqual(expanded['rows'][-16:], default['rows'])
+        self.assertEqual([row['edge'] for row in expanded['rows']], list(range(1, 1025)))
+        locator = expanded['rows'][0]['configurationReturn']
+        self.assertEqual(locator['rawLineSha256'], hashlib.sha256(raw.splitlines(keepends=True)[0]).hexdigest())
+
     def test_configuration_return_separates_last_wait_helper_and_old_root_close(self):
         from log_lane_audit import foreground_configuration_return_progress
 
@@ -30770,6 +34033,83 @@ class ForegroundRefreshProgressTests(unittest.TestCase):
         self.assertEqual((series['state'], series['matchedAttemptOutcomes'], series['reportedTargetCount']),
                          ('all-reported-targets-have-matched-terminals', {'reported-zero-exit': 2}, 2))
         self.assertEqual([item['terminal']['line'] for item in series['attempts']], [3, 5])
+        hid_wait = dict(wait, refreshAttemptEdge=9, helperOperation='game-interface-refresh')
+        hid_end = dict(helper, refreshAttemptEdge=9, helperOperation='game-interface-refresh')
+        xusb_wait = dict(wait2, refreshAttemptEdge=10, helperOperation='xusb-game-interface-refresh')
+        xusb_end = dict(helper2, refreshAttemptEdge=10, helperOperation='xusb-game-interface-refresh')
+        series = view([returned, hid_wait, hid_end, xusb_wait, xusb_end, close])['portRefreshSeriesEvidence']
+        self.assertEqual([(item['targetIndex'], item['refreshAttemptEdge'], item['helperOperation'])
+                          for item in series['attempts']],
+                         [(1, 9, 'game-interface-refresh'), (2, 10, 'xusb-game-interface-refresh')])
+        for altered in (helper2, dict(xusb_end, helperOperation='game-interface-refresh'),
+                        dict(xusb_end, helperOperation=['xusb-game-interface-refresh'])):
+            with self.subTest(terminal=altered):
+                series = view([returned, hid_wait, hid_end, xusb_wait, altered, close])['portRefreshSeriesEvidence']
+                self.assertNotIn('helperOperation', series['attempts'][1])
+                self.assertEqual(series['attempts'][1]['outcome'], 'reported-zero-exit')
+        timed_hid_wait = dict(hid_wait, inputBoundary=dict(captured=True, captureBeginTick=100, captureEndTick=100))
+        timed_hid_end = dict(hid_end, helperTerminalObservedTick=120, helperTerminalPollPathV1='maintenance',
+                             inputBoundary=dict(captured=True, captureBeginTick=120, captureEndTick=120),
+                             helperExitQuery=dict(schema=1, api='GetExitCodeProcess', attempted=True,
+                                                  succeeded=True, errorDomain=None, error=None))
+        pending_xusb = dict(xusb_wait, helperPending=True, helperExitCode=259,
+                            inputBoundary=dict(captured=True, captureBeginTick=200, captureEndTick=205))
+        prefix = [returned, timed_hid_wait, timed_hid_end]
+        partial = view([*prefix, pending_xusb])['portRefreshSeriesEvidence']
+        self.assertEqual(partial['state'], 'incomplete-target-evidence')
+        gap, = partial['interTargetReceiptGapsV1']['gaps']
+        self.assertEqual((gap['elapsedMs'], gap['nextTerminalState'], gap['previousTerminalPollPathV1']),
+                         (85, 'terminal-not-observed', 'maintenance'))
+        queue = dict(returned, phase='return-continuation-queue', previousHelperAttemptId=writer['attemptId'],
+                     refreshAttemptEdge=9, refreshTargetIndex=1, refreshTargetCount=2,
+                     returnContinuationObservedTick=130, queueSubmission='coalesced')
+        queue['time'] = '2026-12-12T14:51:35.900'
+        work = dict(queue, phase='return-continuation-work-entry', returnContinuationObservedTick=180,
+                    time='2026-12-12T14:51:36.000')
+        del work['queueSubmission']
+        def continuation(*receipts):
+            series = view([*prefix, *receipts, pending_xusb])['portRefreshSeriesEvidence']
+            return series['interTargetReceiptGapsV1']['gaps'][0].get('returnContinuationV1')
+        stages = continuation(queue, work)
+        self.assertEqual((stages['queueSubmission'], stages['terminalToQueueMs'], stages['queueReceiptToWorkEntryMs']),
+                         ('coalesced', 10, 50))
+        self.assertEqual((stages['queueReceipt']['line'], stages['workEntry']['line']), (4, 5))
+        self.assertEqual((stages['queueTimeLocal'], stages['workEntryTimeLocal']),
+                         ('2026-12-12T14:51:35.900', '2026-12-12T14:51:36.000'))
+        self.assertFalse(stages['sameQueuedItemProven'])
+        early = view([*prefix, queue, work])['portRefreshSeriesEvidence']
+        self.assertEqual(early['state'], 'incomplete-target-evidence')
+        self.assertNotIn('interTargetReceiptGapsV1', early)
+        early_stage = early['returnContinuationWithoutNextWaitV1']
+        self.assertEqual((early_stage['previousTargetIndex'], early_stage['nextWaitState']), (1, 'not-observed'))
+        self.assertEqual(early_stage['queueReceiptToWorkEntryMs'], 50)
+        queue_only = view([*prefix, dict(queue, queueSubmission='refused')])['portRefreshSeriesEvidence']
+        self.assertEqual(queue_only['returnContinuationWithoutNextWaitV1']['queueSubmission'], 'refused')
+        self.assertNotIn('workEntry', queue_only['returnContinuationWithoutNextWaitV1'])
+        for invalid in ([queue, queue, work], [work, queue], [close, queue, work]):
+            with self.subTest(early_receipts=invalid):
+                early = view([*prefix, *invalid])['portRefreshSeriesEvidence']
+                if invalid[0] is work:
+                    self.assertNotIn('workEntry', early['returnContinuationWithoutNextWaitV1'])
+                else:
+                    self.assertNotIn('returnContinuationWithoutNextWaitV1', early)
+        reached = view([*prefix, queue, work, pending_xusb])['portRefreshSeriesEvidence']
+        self.assertNotIn('returnContinuationWithoutNextWaitV1', reached)
+        self.assertEqual(continuation(dict(queue, queueSubmission='refused'))['queueSubmission'], 'refused')
+        self.assertNotIn('workEntry', continuation(queue, dict(work, returnContinuationObservedTick=206)))
+        self.assertNotIn('workEntry', continuation(queue, work, work))
+        for rejected in ((queue, queue, work), (work,), (dict(queue, writerProcessCreation100ns='55'), work),
+                         (dict(queue, previousHelperAttemptId='other'), work),
+                         (dict(queue, refreshAttemptEdge=11), work),
+                         (dict(queue, returnContinuationObservedTick=119), work)):
+            with self.subTest(rejected=rejected):
+                self.assertIsNone(continuation(*rejected))
+        for tail in ([xusb_wait], [dict(pending_xusb, refreshAttemptEdge=None)],
+                     [pending_xusb, dict(pending_xusb, helperPending=False)], [pending_xusb, close],
+                     [pending_xusb, dict(pending_xusb, refreshAttemptEdge=11)]):
+            with self.subTest(tail=tail):
+                partial = view([*prefix, *tail])['portRefreshSeriesEvidence']
+                self.assertNotIn('interTargetReceiptGapsV1', partial)
         extra = view([returned, wait, helper, wait2, helper2, dict(helper2,
             nativeRefreshWriter=dict(helper2['nativeRefreshWriter'], childPid=40)), close])['portRefreshSeriesEvidence']
         self.assertTrue(extra['unpairedTerminalObserved'])
@@ -36124,6 +39464,168 @@ class NativePreselectionStageTests(unittest.TestCase):
 
 
 class CriticalDiagnosticQueueReaderTests(unittest.TestCase):
+    def test_cross_archive_queue_uses_export_order_and_distinct_cumulative_counters(self):
+        def make_zip(folder,ordinal,*,tick=None,birth=700,**counters):
+            tick=ordinal*100 if tick is None else tick
+            impl=self.implementation()
+            impl['processCreationFileTime']=birth
+            impl['criticalDiagnostics'].update(counters)
+            op=dict(schema=1,id=f'37-{tick}-{ordinal}',ordinal=str(ordinal),writerPid=37,
+                    writerProcessCreation100ns=str(birth),startedTickMs=str(tick),
+                    scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+            data=self.manifest(impl)+('exportOperation='+json.dumps(op)+'\n').encode()
+            path=Path(folder)/(hashlib.sha256(data).hexdigest()+'.zip')
+            self.write_zip(path,[('YeManCC-export-manifest.txt',data)])
+            return audit_zip(path,{'baseEvents':[]})
+        with fixture_directory() as folder:
+            first=make_zip(folder,1,offered=1000,rejectedCooldown=30,retiredSinkWritesV1=2)
+            second=make_zip(folder,2,offered=1100,rejectedCooldown=33,retiredSinkWritesV1=5)
+            compare=self.module().critical_queue_snapshot_comparisons
+            view=self.module().lane_audit_decision_summary([second,first,first],{})['criticalQueueSnapshotComparisonsV1']
+            self.assertEqual(view['duplicateZipInputs'],1)
+            row,=view['comparisons']
+            self.assertEqual((row['fromInput'],row['toInput']),(1,0))
+            self.assertEqual(row['delta']['offered'],100)
+            self.assertEqual(row['delta']['rejectedCooldown'],3)
+            self.assertEqual(row['delta']['retiredSinkWritesV1'],3)
+            self.assertNotIn('pendingRows',row['delta'])
+            self.assertIsNone(compare([first,make_zip(folder,2,birth=701)]))
+            conflict=make_zip(folder,2,offered=1101)
+            self.assertEqual(compare([second,conflict])['ambiguousOrdinals'],1)
+            for inputs,state in (([first,second,conflict],'ambiguous-ordinal'),
+                                 ([first,make_zip(folder,3)],'ordinal-gap'),
+                                 ([first,make_zip(folder,2,tick=100)],'start-order-unresolved'),
+                                 ([first,make_zip(folder,2,offered=999)],'counter-regression')):
+                item,=compare(inputs)['comparisons']
+                self.assertEqual(item['state'],state)
+                self.assertNotIn('delta',item)
+            third=make_zip(folder,3,offered=1200)
+            self.assertNotIn('retiredSinkWritesV1',compare([second,third])['comparisons'][0]['delta'])
+            cell=dict(reason='cooldown',recordKind='native-resident',count=2)
+            lanes=dict.fromkeys(('gyro','virtual','focus','gyro-sampling','virtual-sampling','native-resident','native-detail','app'),0)
+            start=make_zip(folder,1,postRejectionsByKindV1=[],retiredSinkWritesByLaneV1=lanes)
+            end=make_zip(folder,2,postRejectionsByKindV1=[cell],retiredSinkWritesByLaneV1=dict(lanes,focus=3))
+            row,=compare([start,end])['comparisons']
+            self.assertEqual(row['delta']['postRejectionsByKindV1.cooldown.native-resident'],2)
+            self.assertEqual(row['delta']['retiredSinkWritesByLaneV1.focus'],3)
+            self.assertNotIn('retiredSinkWritesByLaneV1.app',row['delta'])
+            self.assertEqual(compare([end,third])['comparisons'][0]['comparableBreakdowns'],[])
+            regressed=make_zip(folder,3,postRejectionsByKindV1=[])
+            self.assertEqual(compare([end,regressed])['comparisons'][0]['state'],'counter-regression')
+
+    def test_manifest_queue_identity_requires_export_birth_even_when_pid_matches(self):
+        implementation=self.implementation()
+        implementation['lastSwitchWaitV1']=dict(state='busy')
+        birth=str(implementation['processCreationFileTime'])
+        def line(stamp):
+            op=dict(schema=1,id='37-100-1',ordinal='1',writerPid=37,writerProcessCreation100ns=stamp,
+                    startedTickMs='100',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+            return ('exportOperation='+json.dumps(op)+'\n').encode()
+        for suffix,relation in ((line(birth),'export-writer'),(line(str(int(birth)+1)),'same-pid-other-birth'),
+                                (line(None),'export-writer-unresolved'),(b'','export-writer-unresolved'),
+                                (line(birth)*2,'export-writer-unresolved')):
+            with self.subTest(relation=relation),fixture_directory() as folder:
+                path=Path(folder)/'queue.zip'
+                self.write_zip(path,[('YeManCC-export-manifest.txt',self.manifest(implementation)+suffix)])
+                view=audit_zip(path,{'baseEvents':[]})['commonEvidence']['criticalDiagnosticQueueEvidence']
+                self.assertTrue(view['currentPidMatch'])
+                self.assertEqual(view['exportWriterRelation'],relation)
+                self.assertEqual(view['state'],'reported-with-issues' if relation=='same-pid-other-birth' else 'reported')
+                self.assertEqual(view['reported']['offered'],966)
+                self.assertEqual(view['lastSwitchWaitV1'],dict(state='busy'))
+
+    def test_last_switch_wait_is_not_a_delivery_or_current_wait_claim(self):
+        value=self.implementation()
+        name='lastSwitchWaitV1'
+        self.assertNotIn(name,self.view(value))
+        wait=dict(state='last-observed',reason='initial-target-admission',powerGeneration=7,
+                  firstDecisionTickMs=100,lastDecisionTickMs=180,deadlineTickMs=200,decisionCount=4,
+                  requeueProven=False,deliveryProven=False,currentlyWaitingProven=False)
+        for good in (wait,dict(state='busy'),dict(state='not-observed'),dict(wait,decisionCount=1,lastDecisionTickMs=100)):
+            value[name]=good
+            self.assertEqual(self.view(value)[name],good)
+            self.assertNotIn('switchWaitReadBoundaryV1',self.view(value))
+        for tick,power in ((180,7),(199,8),(200,7),(201,8)):
+            value[name]=dict(wait,readTickMs=tick,readPowerGeneration=power)
+            self.assertEqual(self.view(value)['switchWaitReadBoundaryV1'],dict(
+                ageSinceLastDecisionMs=tick-180,deadlineElapsed=tick>=200,powerGenerationChanged=power!=7,
+                currentlyWaitingProven=False,completionProven=False))
+        for changes in (dict(readTickMs=180),dict(readPowerGeneration=7),dict(readTickMs=179,readPowerGeneration=7),
+                        dict(readTickMs=200,readPowerGeneration=True),dict(readTickMs=1<<64,readPowerGeneration=7)):
+            value[name]=dict(wait,**changes)
+            self.assertNotIn('switchWaitReadBoundaryV1',self.view(value))
+            self.assertNotIn(name,self.view(value))
+        for bad in (None,dict(wait,state='busy'),dict(wait,reason='do-not-emit'),dict(wait,decisionCount=1),
+                    dict(wait,firstDecisionTickMs=190),dict(wait,deadlineTickMs=180),dict(wait,decisionCount=True),
+                    dict(wait,decisionCount=0),dict(wait,deliveryProven=True),dict(wait,powerGeneration=1<<64)):
+            value[name]=bad
+            view=self.view(value)
+            self.assertNotIn(name,view)
+            self.assertIn('lastSwitchWaitV1:invalid-or-unavailable',view['fieldIssues'])
+            self.assertNotIn('do-not-emit',json.dumps(view))
+        value[name]=wait
+        del value['criticalDiagnostics']
+        self.assertEqual(self.view(value)[name],wait)
+
+    def test_rejection_kind_counts_are_sparse_bounded_and_distinct_from_witnesses(self):
+        value=self.implementation()
+        legacy=self.view(value)
+        name='postRejectionsByKindV1'
+        self.assertNotIn(name,legacy['reported'])
+        cell=dict(reason='cooldown',recordKind='native-detail',count=50)
+        queue=value['criticalDiagnostics']
+        for rows in ([],[cell,dict(cell,recordKind='native-resident',count=3)],
+                     [dict(reason=r,recordKind=k,count=(1<<64)-1)
+                      for r in self.module().CRITICAL_POST_REASONS for k in self.module().CRITICAL_POST_KINDS]):
+            queue[name]=rows
+            result=self.view(value)
+            self.assertEqual(result['state'],'reported')
+            self.assertEqual(result['reported'][name],rows)
+            self.assertEqual(result['nonzeroFailureObservations'],legacy['nonzeroFailureObservations'])
+        for bad in (None,{},[None],[cell]*37,[cell,dict(cell,count=2)],[dict(cell,count=0)],
+                    [dict(cell,count=True)],[dict(cell,count=1<<64)],[dict(cell,count=1.2)],
+                    [dict(cell,reason='not-a-reason')],[dict(cell,recordKind=[])],[dict(cell,extra='do-not-emit')]):
+            queue[name]=bad
+            result=self.view(value)
+            self.assertIn(name+':invalid',result['fieldIssues'])
+            self.assertNotIn(name,result['reported'])
+            self.assertNotIn('do-not-emit',json.dumps(result))
+
+    def test_deferred_retirement_lane_counts_are_not_extra_failures(self):
+        value=self.implementation()
+        legacy=self.view(value)
+        key='retiredSinkWritesByLaneV1'
+        self.assertNotIn(key,legacy['reported'])
+        lanes={'gyro':0,'virtual':1,'focus':6,'gyro-sampling':1,'virtual-sampling':0,
+               'native-resident':2,'native-detail':0,'app':3}
+        queue=value['criticalDiagnostics']
+        queue['retiredSinkWritesV1']=14  # Independently sampled; no atomic sum check.
+        queue[key]=lanes
+        result=self.view(value)
+        self.assertEqual(result['state'],'reported')
+        self.assertEqual(result['reported'][key],lanes)
+        self.assertEqual(result['nonzeroFailureObservations'],legacy['nonzeroFailureObservations'])
+        for bad in (None,{},dict(lanes,extra=1),dict(lanes,app=True),dict(lanes,gyro=-1),dict(lanes,focus=1<<64)):
+            queue[key]=bad
+            result=self.view(value)
+            self.assertIn(key+':invalid',result['fieldIssues'])
+            self.assertNotIn(key,result['reported'])
+            self.assertEqual(result['reported']['retiredSinkWritesV1'],14)
+
+    def test_deferred_sink_retirement_is_optional_and_separate_from_queue_failures(self):
+        value=self.implementation()
+        legacy=self.view(value)
+        self.assertNotIn('retiredSinkWritesV1',legacy['reported'])
+        for n in (0,9,(1<<64)-1):
+            value['criticalDiagnostics']['retiredSinkWritesV1']=n
+            result=self.view(value)
+            self.assertEqual(result['reported']['retiredSinkWritesV1'],n)
+            self.assertEqual(result['nonzeroFailureObservations'],legacy['nonzeroFailureObservations'])
+            self.assertFalse(result['fileFailureProven'])
+        for n in (True,-1,1<<64,'1',None):
+            value['criticalDiagnostics']['retiredSinkWritesV1']=n
+            self.assertIn('retiredSinkWritesV1:invalid',self.view(value)['fieldIssues'])
+
     @staticmethod
     def module():
         import log_lane_audit
@@ -36295,6 +39797,27 @@ class CriticalDiagnosticPostWitnessTests(unittest.TestCase):
 
 
 class CriticalDiagnosticSubmissionKindTests(unittest.TestCase):
+    def test_optional_clocks_only_bind_published_claims(self):
+        value=self.report()
+        self.assertNotIn('sampleClocksV1',self.view(value))
+        key='submission-not-accepted'
+        for time in ('2026-12-13T16:05:27.431','2026-12-13 16:05:27.431',None):
+            value['sampleClocksV1']={key:dict(offerTickMs=0,producerLocalTime=time)}
+            parsed=self.view(value)
+            self.assertEqual(parsed['sampleClocksV1'],value['sampleClocksV1'])
+            self.assertFalse(parsed['chronologicalFirstProven'])
+        sample=dict(offerTickMs=123,producerLocalTime=None)
+        for bad in (None,{},dict(busy=sample),{key:dict(sample,offerTickMs=True)},
+                    {key:dict(sample,offerTickMs=1<<64)},{key:dict(sample,offerTickMs=-1)},
+                    {key:dict(sample,producerLocalTime='2026-02-30T00:00:00.000')},
+                    {key:dict(sample,producerLocalTime='do-not-emit')},{key:dict(sample,extra='do-not-emit')}):
+            value['sampleClocksV1']=bad
+            parsed=self.view(value)
+            self.assertEqual(parsed['state'],'reported-with-issues')
+            self.assertEqual(parsed['rows'][-1]['submissionFailureKind'],'returned-false')
+            self.assertNotIn('sampleClocksV1',parsed)
+            self.assertNotIn('do-not-emit',json.dumps(parsed))
+
     @staticmethod
     def module():
         import log_lane_audit
@@ -38365,6 +41888,178 @@ class PhysicalSelectionVolumeTests(unittest.TestCase):
         self.assertFalse(result['violations'])
 
 
+class MonitorFpsExportTests(unittest.TestCase):
+    def test_exact_key_hit_does_not_override_reported_export_pid_conflict(self):
+        from log_lane_audit import lane_audit_decision_summary
+
+        key = dict(session=1, generation=2, relayEpoch=3, seq=4, collectedAt=6000)
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='10', ordinal='1',
+                  startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        row = dict(event='monitor-data-snapshot', lane='high-frequency',
+                   evidenceScope='existing-uniform-cache-not-new-measurements', snapshot=dict(key, fps='{"fps":24}'))
+        with fixture_directory() as folder:
+            path = Path(folder) / 'fps-writer.zip'
+            for pid, relation, session, derivation, birth, birth_relation in (
+                    (37, 'same-reported-pid', 1, 'does-not-match-current-writer-formula', None, 'not-reported'),
+                    (37, 'same-reported-pid', 1292816928206595, 'consistent-with-export-writer-formula', '10', 'same-reported-birth'),
+                    (37, 'same-reported-pid', 1292816928206595, 'consistent-with-export-writer-formula', '11', 'reported-birth-conflict'),
+                    (37, 'same-reported-pid', 1292816928206601, 'consistent-with-zero-birth-fallback', True, 'invalid'),
+                    (38, 'reported-pid-conflict', 1, None, '10', None), (None, 'detail-pid-unreported', 1, None, None, None)):
+                with self.subTest(pid=pid, session=session, birth=birth):
+                    sample = dict(key, session=session)
+                    current = dict(row, snapshot=dict(sample, fps='{"fps":24}'))
+                    if pid is not None:
+                        current['writerPid'] = pid
+                    if birth is not None:
+                        current['writerProcessCreation100ns'] = birth
+                    with zipfile.ZipFile(path, 'w') as z:
+                        z.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(op))
+                        z.writestr('monitor-export-state.json', json.dumps(dict(schemaVersion=2,
+                            snapshot=dict(sample, fpsPresent=True, fpsBytes=10),
+                            evidenceScope='bounded-export-metadata-only-raw-snapshots-in-detailed-log',
+                            hardwareProbes=False, newCollectionDemand=False, historicalSamplesIncluded=False,
+                            rawSnapshotIncluded=False)))
+                        z.writestr('monitor-detail.log.1', json.dumps(current) + '\n')
+                    report = audit_zip(path, {'baseEvents': []})
+                    view = report['commonEvidence']['monitorExportSnapshotLink']
+                    self.assertEqual(view['state'], 'unique-match')
+                    self.assertEqual(view['detailWriterPidRelationV1'], relation)
+                    self.assertEqual(view.get('detailSessionDerivationV1'), derivation)
+                    self.assertEqual(view.get('detailWriterBirthRelationV1'), birth_relation)
+                    self.assertEqual(view['examples'][0]['file'], 'monitor-detail.log.1')
+                    self.assertEqual('linkedFpsCacheContextV1' in view,
+                                     pid != 38 and birth_relation not in ('reported-birth-conflict', 'invalid'))
+                    intake = lane_audit_decision_summary([report], {})['inputs'][0]['monitorFpsExportEvidenceV1']
+                    link = intake['retainedDetailLinkV1']
+                    self.assertEqual(link['detailWriterPidRelationV1'], relation)
+                    self.assertEqual(link.get('detailWriterBirthRelationV1'), birth_relation)
+                    self.assertEqual(link.get('linkedFpsCacheContextV1'), view.get('linkedFpsCacheContextV1'))
+                    expected_comparison = (dict(state='byte-count-agrees', summaryBytes=10, detailBytes=10,
+                                                detailByteSource='retained-utf8-payload')
+                                           if 'linkedFpsCacheContextV1' in view else None)
+                    self.assertEqual(view.get('fpsPayloadByteComparisonV1'), expected_comparison)
+                    self.assertEqual(link.get('fpsPayloadByteComparisonV1'), expected_comparison)
+                    self.assertNotIn('examples', link)
+
+    def test_linked_fps_payload_bytes_are_compared_without_changing_low_frequency_state(self):
+        from log_lane_audit import lane_audit_decision_summary
+
+        key = dict(session=1, generation=2, relayEpoch=3, seq=4, collectedAt=6000)
+        payload = '{"fps":24,"label":"\u6e2c"}'
+        byte_count = len(payload.encode('utf-8'))
+        omitted = dict(rawPayloadOmitted=True, omissionReason='raw-snapshot-byte-limit', fpsBytes=123)
+        cases = (
+            ('utf8', dict(fps=payload), True, byte_count, 'payload-present', 'byte-count-agrees', byte_count, 'retained-utf8-payload', True),
+            ('conflict', dict(fps=payload), True, len(payload), 'payload-present', 'byte-count-conflict', byte_count, 'retained-utf8-payload', False),
+            ('null', dict(fps=None), False, 0, 'payload-absent', 'byte-count-agrees', 0, 'explicit-null', False),
+            ('omitted', omitted, True, 123, 'payload-present', 'byte-count-agrees', 123, 'reported-omitted-payload-size', False),
+            ('omitted conflict', omitted, True, 124, 'payload-present', 'byte-count-conflict', 123, 'reported-omitted-payload-size', False),
+            ('unknown omission', dict(omitted, omissionReason='unknown'), True, 123, 'payload-present', None, None, None, False),
+            ('missing detail', {}, False, 0, 'payload-absent', None, None, None, False),
+            ('invalid detail', dict(omitted, fpsBytes=True), True, 1, 'payload-present', None, None, None, False),
+            ('missing summary', dict(fps=payload), True, None, 'presence-unverified', None, None, None, True),
+            ('invalid summary', dict(fps=payload), False, byte_count, 'presence-byte-conflict', None, None, None, True),
+        )
+        with fixture_directory() as folder:
+            path = Path(folder) / 'fps-payload-bytes.zip'
+            for label, detail, present, size, low, comparison, detail_bytes, source, context in cases:
+                with self.subTest(label=label):
+                    meta = dict(key, fpsPresent=present)
+                    if size is not None:
+                        meta['fpsBytes'] = size
+                    summary = dict(schemaVersion=2, snapshot=meta,
+                                   evidenceScope='bounded-export-metadata-only-raw-snapshots-in-detailed-log',
+                                   hardwareProbes=False, newCollectionDemand=False, historicalSamplesIncluded=False,
+                                   rawSnapshotIncluded=False)
+                    row = dict(event='monitor-data-snapshot', lane='high-frequency', snapshot=dict(key, **detail),
+                               evidenceScope='existing-uniform-cache-not-new-measurements')
+                    with zipfile.ZipFile(path, 'w') as z:
+                        z.writestr('monitor-export-state.json', json.dumps(summary))
+                        z.writestr('monitor-detail.log', json.dumps(row) + '\n')
+                    report = audit_zip(path, {'baseEvents': []})
+                    view = report['commonEvidence']['monitorExportSnapshotLink']
+                    intake = lane_audit_decision_summary([report], {})['inputs'][0]['monitorFpsExportEvidenceV1']
+                    self.assertEqual(intake['state'], low)
+                    expected = (dict(state=comparison, summaryBytes=size, detailBytes=detail_bytes,
+                                     detailByteSource=source) if comparison else None)
+                    self.assertEqual(view['examples'][0]['file'], 'monitor-detail.log')
+                    for link in (view, intake['retainedDetailLinkV1']):
+                        self.assertEqual(link['state'], 'unique-match')
+                        self.assertEqual(link.get('fpsPayloadByteComparisonV1'), expected)
+                        self.assertEqual('linkedFpsCacheContextV1' in link, context)
+
+    def test_linked_fps_requires_one_exact_key_with_complete_retained_coverage(self):
+        key = dict(session=1, generation=2, relayEpoch=3, seq=4, collectedAt=6000)
+        fps = dict(fps=0, fpsSource='rtss', fpsObservedAt=5999, fpsValidUntil=6001,
+                   fps1=-1, fps1Source='hwinfo-presented-1percent-low', fps1ObservedAt=5000, fps1ValidUntil=6000)
+        row = dict(event='monitor-data-snapshot', lane='high-frequency',
+                   evidenceScope='existing-uniform-cache-not-new-measurements', snapshot=dict(key, fps=json.dumps(fps)))
+        encode = lambda value: json.dumps(value).encode() + b'\n'
+        with fixture_directory() as folder:
+            path = Path(folder) / 'linked-fps.zip'
+            for detail, state in ((encode(row), 'unique-match'),
+                                  (encode(row)*2, 'multiple-matches'),
+                                  (encode(row)+b'{bad}\n', 'coverage-incomplete'),
+                                  (encode(dict(row, snapshot=dict(row['snapshot'], seq=3, collectedAt=5999))), 'no-match')):
+                with self.subTest(state=state):
+                    with zipfile.ZipFile(path, 'w') as z:
+                        z.writestr('monitor-export-state.json', json.dumps(dict(schemaVersion=2, snapshot=key)))
+                        z.writestr('monitor-detail.log', detail)
+                    view = audit_zip(path, {'baseEvents': []})['commonEvidence']['monitorExportSnapshotLink']
+                    self.assertEqual(view['state'], state)
+                    context = view.get('linkedFpsCacheContextV1')
+                    if state == 'unique-match':
+                        self.assertEqual(context['fps'], dict(source='rtss', reportedWindowState='within-reported-window',
+                                                              reportedValueState='reported-numeric'))
+                        self.assertEqual(context['fps1'], dict(source='hwinfo-presented-1percent-low',
+                                                               reportedWindowState='expired-at-snapshot',
+                                                               reportedValueState='unavailable-sentinel'))
+                    else:
+                        self.assertIsNone(context)
+
+    def test_fps_value_state_does_not_follow_timestamp_or_source(self):
+        from log_lane_audit import monitor_linked_fps_context
+
+        payload = dict(fps=-1, fpsObservedAt=10, fpsValidUntil=30, fps1=True)
+        row = dict(evidenceScope='existing-uniform-cache-not-new-measurements',
+                   snapshot=dict(collectedAt=20, fps=json.dumps(payload)))
+        context = monitor_linked_fps_context(row)
+        self.assertEqual(context['fps'], dict(source=None, reportedWindowState='within-reported-window',
+                                              reportedValueState='unavailable-sentinel'))
+        self.assertEqual(context['fps1']['reportedValueState'], 'unverified')
+        row['snapshot']['fps'] = '{}'
+        self.assertEqual(monitor_linked_fps_context(row)['fps']['reportedValueState'], 'not-reported')
+
+    def test_export_cache_presence_is_independent_of_active_flag_and_read_coverage(self):
+        from log_lane_audit import lane_audit_decision_summary
+
+        base = dict(schemaVersion=2, evidenceScope='bounded-export-metadata-only-raw-snapshots-in-detailed-log',
+                    hardwareProbes=False, newCollectionDemand=False, historicalSamplesIncluded=False,
+                    rawSnapshotIncluded=False, cacheAgeMs=129)
+        with fixture_directory() as folder:
+            path = Path(folder) / 'fps.zip'
+            for present, count, active, demand, state in (
+                    (True, 15, False, False, 'payload-present'),
+                    (False, 0, True, False, 'payload-absent'),
+                    (False, 15, False, False, 'presence-byte-conflict'),
+                    (True, False, False, False, 'presence-unverified'),
+                    (False, 0, False, True, 'unverified-summary')):
+                with self.subTest(present=present, count=count, active=active, demand=demand):
+                    doc = dict(base, newCollectionDemand=demand,
+                               snapshot=dict(fpsPresent=present, fpsBytes=count, fpsActive=active, fps='not projected'))
+                    with zipfile.ZipFile(path, 'w') as z:
+                        z.writestr('monitor-export-state.json', json.dumps(doc))
+                    report = audit_zip(path, {'baseEvents': []})
+                    evidence = report['commonEvidence']['monitorFpsExportEvidenceV1']
+                    self.assertEqual(evidence['state'], state)
+                    if not demand:
+                        self.assertIs(evidence['reportedFpsActive'], active)
+                        self.assertEqual(evidence['reportedCacheAgeMs'], 129)
+                    summary = lane_audit_decision_summary([report], {})['inputs'][0]
+                    self.assertEqual(summary['monitorFpsExportEvidenceV1'], dict(evidence, memberReadCoverageComplete=True))
+                    self.assertNotIn('not projected', json.dumps(evidence))
+
+
 class MonitorTemperatureExportTests(unittest.TestCase):
     def test_pre_summary_append_matches_retained_rows_independently(self):
         import hashlib
@@ -38603,6 +42298,45 @@ class MonitorTemperatureExportTests(unittest.TestCase):
 
 
 class MonitorGamepadStatusExportTests(unittest.TestCase):
+    def test_native_display_receipts_require_export_writer_and_unique_root_member(self):
+        name = 'native-lifecycle.log'
+        birth = '134393820000419716'
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=birth,
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        base = dict(event='monitor-gamepad-display', pid=37, writerProcessCreation100ns=birth,
+                    carrier='composition', scope=[9, 0, 0], time='2026-12-09T18:23:55.031', secret='private')
+        rows = [dict(base, stage='admitted'), dict(base, stage='first-frame'),
+                dict(base, stage='first-frame', writerProcessCreation100ns='134393820000419717'),
+                dict(base, stage='withdrawn', scope=[9, True, 0]),
+                dict(base, stage='desktop-retry', pid=38), dict(base, stage='unknown')]
+        payload = ''.join(json.dumps(row) + '\n' for row in rows)
+        key = 'monitorGamepadDisplayEvidence'
+        with fixture_directory() as directory:
+            for i, (with_writer, duplicate) in enumerate(((True, False), (False, False), (True, True))):
+                with self.subTest(writer=with_writer, duplicate=duplicate):
+                    path = Path(directory) / f'{i}.zip'
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        manifest = 'processId=37\n'
+                        if with_writer:
+                            manifest += 'exportOperation=' + json.dumps(op) + '\n'
+                        archive.writestr('YeManCC-export-manifest.txt', manifest)
+                        archive.writestr(name, payload)
+                        archive.writestr('other/' + name, payload)
+                        archive.writestr('native-detail.log', payload)
+                        if duplicate:
+                            with self.assertWarns(UserWarning):
+                                archive.writestr(name, payload)
+                    view = audit_zip(path, {'baseEvents': []})['commonEvidence'].get(key)
+                    if not with_writer or duplicate:
+                        self.assertIsNone(view)
+                        continue
+                    self.assertEqual(view['countsByStage'], {'admitted': 1, 'first-frame': 1})
+                    self.assertEqual(view['reportedWriter'], dict(writerPid=37, writerProcessCreation100ns=birth))
+                    self.assertEqual(view['observations'], [
+                        dict(file=name, line=line, archiveEntryOccurrence=0, stage=stage, carrier='composition',
+                             scope=[9, 0, 0], time=base['time'])
+                        for line, stage in ((1, 'admitted'), (2, 'first-frame'))])
+
     def test_zip_projects_only_saved_gamepad_status_preferences(self):
         name = 'monitor-export-state.json'
         key = 'monitorGamepadStatusPreferences'
@@ -39714,6 +43448,47 @@ class UiPresentationReaderTests(unittest.TestCase):
 
 
 class RtssConfigExportTests(unittest.TestCase):
+    def test_saved_limit_and_request_are_compared_as_numeric_labels_only(self):
+        import base64
+        from log_lane_audit import lane_audit_decision_summary, rtss_config_export_evidence
+
+        field = 'frameLimitSavedRequestComparisonV1'
+        for denominator, requested, expected in (
+                (1, 80, 'numeric-labels-equal'), (1, 90, 'numeric-labels-differ'),
+                (1, 0, 'numeric-labels-differ'), (2, 80, 'saved-denominator-not-one'),
+                (None, 80, 'saved-denominator-not-one'), (1, None, 'requested-fps-not-reported')):
+            with self.subTest(denominator=denominator, requested=requested):
+                raw = b'[Framerate]\nLimit=80\n'
+                if denominator is not None:
+                    raw += f'LimitDenominator={denominator}\n'.encode('ascii')
+                size = len(raw)
+                saved = dict(entry='Profiles/Global', encoding='base64-original-bytes',
+                             bytesBase64=base64.b64encode(raw).decode('ascii'), capturedBytes=size,
+                             captureComplete=True, metadataStable=True, status='captured',
+                             sourceBytesBefore=size, sourceBytesAfter=size)
+                reply = dict(stage='profile-reload', ok=True, observedAtMonotonicMs=10,
+                             profileReloadRequest='frame-limit-explicit', profileDispatchCompleted=True)
+                if requested is not None:
+                    reply['requestedFrameLimitFps'] = requested
+                value = dict(schemaVersion=2, pathSource='existing-validated-directory-cache', status='observed',
+                             evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
+                             discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
+                             activeProcessMatchChecked=False, files=[saved, dict(entry='Plugins/Client/OverlayEditor.cfg'),
+                                                                    dict(entry='Profiles/Config')],
+                             nativeReplyScope='last-reply-per-stage-this-ymcc-process;not-one-switch',
+                             nativeReplies=[reply], latestFrameLimitReply=reply)
+                evidence = rtss_config_export_evidence(value)
+                comparison = evidence[field]
+                self.assertEqual(comparison['state'], expected)
+                self.assertEqual(comparison.get('requestedFps'), requested)
+                self.assertEqual(evidence['frameLimitObservation']['effectiveLimit'], 'not-verified')
+                audit = dict(zipPath='rtss.zip', violations=[], coverageWarnings=[], rtssConfigurationEvidence=evidence)
+                summary = lane_audit_decision_summary([audit], {})['inputs'][0]['rtssFrameLimitEvidence']
+                self.assertEqual(summary[field], comparison)
+                unverified = rtss_config_export_evidence(dict(value, latestFrameLimitReply=dict(reply, ok=1)))
+                self.assertEqual(unverified[field]['state'], 'validated-request-not-observed')
+                self.assertNotIn('requestedFps', unverified[field])
+
     def test_global_export_projects_only_unambiguous_stable_frame_limit_fields(self):
         import base64
         from log_lane_audit import rtss_config_export_evidence
@@ -39729,7 +43504,12 @@ class RtssConfigExportTests(unittest.TestCase):
                          status='observed', evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
                          discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
                          activeProcessMatchChecked=False, files=[row, dict(entry='Plugins/Client/OverlayEditor.cfg')])
-            return rtss_config_export_evidence(value)['files'][0]
+            evidence = rtss_config_export_evidence(value)
+            view = evidence['files'][0]
+            self.assertEqual(evidence['frameLimitObservation'], dict(
+                savedProfile='fields-observed' if 'savedFrameLimitFields' in view else 'not-observed',
+                dedicatedDispatch='not-observed', effectiveLimit='not-verified'))
+            return view
 
         profile = b'[Other]\nLimit=149\nPrivate=value\n[Framerate]\nLimit=80\nLimitDenominator=1\n'
         indented = b'[Other]\r\nLimit=149\r\n  [Framerate]\r\n\tLimit=80\r\n  LimitDenominator=1\r\n'
@@ -39744,6 +43524,8 @@ class RtssConfigExportTests(unittest.TestCase):
         self.assertEqual(inspect(b'[Framerate]\nLimit=0')['savedFrameLimitFields'], dict(limit=0))
         self.assertEqual(inspect(b'[Framerate]\nLimit=161\nLimitDenominator=2')['savedFrameLimitFields'],
                          dict(limit=161, limitDenominator=2))
+        self.assertEqual(inspect(profile + b'[Other2]\nLimit=65\n')['savedFrameLimitFields'],
+                         dict(limit=80, limitDenominator=1))
         for raw in (profile + b'limit=65\n', profile + b'[FRAMERATE]\nLimit=65\n',
                     profile + b'[ Framerate ]\nLimit=65\n',
                     b'[\tFRAMERATE\t]\r\nLimit=65\r\n' + profile,
@@ -39751,6 +43533,9 @@ class RtssConfigExportTests(unittest.TestCase):
                     profile + b'[\xe2\x80\x82FRAMERATE\xe2\x80\x82]\nLimit=65\n',
                     profile + b'[ ]\nLimit=65\n',
                     profile + b'[\xc2\xa0]\nLimit=65\n',
+                    b'[Framerate]\n[other=ignored\nLimit=80\n',
+                    b'[Framerate]\n  [Other] trailing=ignored\nLimit=80\n',
+                    profile + b'\xef\xbb\xbf[Other] trailing=ignored\n',
                     b'[ Framerate ]\nLimit=80\n',
                     profile + b'Other=keep\n  Limit=65\n',
                     profile + b'Other=keep\n  [FRAMERATE]\n  Limit=65\n',
@@ -39762,6 +43547,8 @@ class RtssConfigExportTests(unittest.TestCase):
                     profile.replace(b'Limit=80', b'Limit=80\x1c'),
                     profile.replace(b'Limit=80', b'\x1fLimit=80'),
                     profile.replace(b'LimitDenominator=1', b'LimitDenominator=1\xc2\x85'),
+                    profile.replace(b'Limit=80', b'Limit=\xe2\x80\xa880'),
+                    profile.replace(b'LimitDenominator=1', b'LimitDenominator=\xe2\x80\xa91'),
                     profile + b'\x1e[FRAMERATE]\nLimit=65\n',
                     profile + b'\xef\xbb\xbfLimit=65\n',
                     profile + b'Limit\xef\xbb\xbf=65\n',
@@ -39832,18 +43619,141 @@ class RtssConfigExportTests(unittest.TestCase):
                      nativeReplies=[ordinary])
         read = rtss_config_export_evidence
         self.assertNotIn('latestFrameLimitReply', read(value))
+        self.assertEqual(read(value)['frameLimitReplySlotV1']['state'], 'absent')
+        self.assertNotIn('cacheMarker', read(value)['frameLimitReplySlotV1'])
+        marked = read(dict(value, frameLimitReplyCacheV1=1))
+        self.assertEqual(marked['frameLimitReplySlotV1']['state'], 'absent')
+        self.assertEqual(marked['frameLimitReplySlotV1']['cacheMarker'], 'reported-supported')
+        self.assertNotIn('consistency', marked['frameLimitReplySlotV1'])
+        self.assertEqual(marked['frameLimitObservation']['dedicatedDispatch'], 'not-observed')
+        for invalid_marker in (True, 0, 2, '1', None):
+            with self.subTest(invalid_marker=invalid_marker):
+                marked = read(dict(value, frameLimitReplyCacheV1=invalid_marker))
+                self.assertEqual(marked['frameLimitReplySlotV1']['cacheMarker'], 'present-unverified')
+        self.assertEqual(read(value)['frameLimitObservation'], dict(
+            savedProfile='not-observed', dedicatedDispatch='not-observed', effectiveLimit='not-verified'))
         projected = read(dict(value, latestFrameLimitReply=dict(frame, fpsMeasured=119, path='private')))
         self.assertEqual(projected['latestFrameLimitReply'], frame)
+        self.assertEqual(projected['latestFrameLimitReplySource'], 'dedicated-slot')
+        self.assertEqual(projected['frameLimitReplySlotV1']['state'], 'present-validated')
         self.assertEqual(projected['nativeReplies'], [ordinary])
+        self.assertEqual(projected['frameLimitObservation']['dedicatedDispatch'], 'reply-without-dispatch-flag')
+        from log_lane_audit import lane_audit_decision_summary
+        audit = dict(zipPath='rtss.zip', violations=[], coverageWarnings=[], rtssConfigurationEvidence=projected)
+        summary = lane_audit_decision_summary([audit], {})['inputs'][0]['rtssFrameLimitEvidence']
+        self.assertEqual(summary, dict(exportState='directory-unregistered', savedProfile='not-observed',
+            dedicatedDispatch='reply-without-dispatch-flag', effectiveLimit='not-verified',
+            frameLimitReplySlotV1=projected['frameLimitReplySlotV1'],
+            latestDedicatedReply=dict(ok=False, requestedFrameLimitFps=80, profileReloadRequest='frame-limit-explicit'),
+            latestDedicatedReplySource='dedicated-slot'))
+        for tick, relation in ((110, 'before-capture-tick'), (100, 'equal-capture-tick'),
+                               (99, 'after-capture-tick'), (False, 'capture-tick-unverified')):
+            with self.subTest(capture_tick=tick):
+                timed = read(dict(value, latestFrameLimitReply=frame, observedAtMonotonicMs=tick))
+                context = timed['frameLimitReplyClockContextV1']
+                expected = dict(state=relation)
+                if type(tick) is int:
+                    expected['captureTickMinusReplyTickMs'] = tick - 100
+                self.assertEqual(context['replies'], {'dedicated': expected})
+                self.assertEqual(timed['frameLimitReplySlotV1']['state'], 'present-validated')
+                self.assertEqual(timed['frameLimitObservation']['effectiveLimit'], 'not-verified')
+                timed_audit = dict(audit, rtssConfigurationEvidence=timed)
+                timed_summary = lane_audit_decision_summary([timed_audit], {})['inputs'][0]['rtssFrameLimitEvidence']
+                self.assertEqual(timed_summary['frameLimitReplyClockContextV1'], context)
+        untyped = read(dict(value, nativeReplies=[dict(stage='profile-reload', ok=True, observedAtMonotonicMs=60)],
+                            observedAtMonotonicMs=110))
+        self.assertEqual(untyped['frameLimitReplyClockContextV1']['replies'],
+                         {'untypedProfileReload': dict(state='before-capture-tick', captureTickMinusReplyTickMs=50)})
+        self.assertEqual(untyped['frameLimitObservation']['dedicatedDispatch'], 'not-observed')
+        for dispatched, state in ((True, 'reported-completed'), (False, 'reported-not-completed')):
+            projected = read(dict(value, latestFrameLimitReply=dict(frame, profileDispatchCompleted=dispatched,
+                frameLimitUiRefreshed=False, frameLimitUiNotificationCompleted=False, fpsMeasured=119)))
+            audit['rtssConfigurationEvidence'] = projected
+            summary = lane_audit_decision_summary([audit], {})['inputs'][0]['rtssFrameLimitEvidence']
+            self.assertEqual(summary, dict(exportState='directory-unregistered', savedProfile='not-observed',
+                dedicatedDispatch=state, effectiveLimit='not-verified', latestDedicatedReplySource='dedicated-slot',
+                frameLimitReplySlotV1=projected['frameLimitReplySlotV1'],
+                latestDedicatedReply=dict(ok=False, requestedFrameLimitFps=80, profileReloadRequest='frame-limit-explicit',
+                    profileDispatchCompleted=dispatched, frameLimitUiRefreshed=False, frameLimitUiNotificationCompleted=False)))
+        # The 20261210-205308 feedback has an untyped stage success, not a limiter receipt.
+        untyped = dict(stage='profile-reload', ok=True, observedAtMonotonicMs=513468)
+        for raw in (untyped, dict(untyped, profileReloadRequest=None),
+                    dict(untyped, profileDispatchCompleted=True), dict(untyped, requestedFrameLimitFps=80)):
+            with self.subTest(raw=raw):
+                legacy_value = {k: v for k, v in value.items() if k != 'latestFrameLimitReply'}
+                audit['rtssConfigurationEvidence'] = read(dict(legacy_value, nativeReplies=[raw]))
+                summary = lane_audit_decision_summary([audit], {})['inputs'][0]['rtssFrameLimitEvidence']
+                self.assertEqual(summary['dedicatedDispatch'], 'not-observed')
+                self.assertEqual(summary['frameLimitReplySlotV1']['state'], 'absent')
+                self.assertEqual(summary['effectiveLimit'], 'not-verified')
+                self.assertNotIn('latestDedicatedReply', summary)
+                self.assertEqual(summary.get('untypedProfileReloadReply'),
+                                 dict(ok=True, observedAtMonotonicMs=513468) if raw is untyped else None)
         for invalid in (None, [], dict(frame, observedAtMonotonicMs=102),
                         dict(frame, profileReloadRequest='profile-only'), dict(frame, ok=0)):
             with self.subTest(invalid=invalid):
                 projected = read(dict(value, latestFrameLimitReply=invalid))
                 self.assertNotIn('latestFrameLimitReply', projected)
+                self.assertEqual(projected['frameLimitReplySlotV1']['state'], 'present-unverified')
                 self.assertEqual(projected['nativeReplies'], [ordinary])
         self.assertEqual(read(dict(value, nativeReplies=[frame], latestFrameLimitReply=frame))['latestFrameLimitReply'], frame)
+        # Earlier exports could carry a typed dedicated reply only in the stage slot.
+        for mode in ('frame-limit', 'frame-limit-explicit'):
+            legacy = dict(frame, profileReloadRequest=mode, profileDispatchCompleted=True)
+            projection = read(dict(value, nativeReplies=[legacy]))
+            self.assertEqual(projection['latestFrameLimitReply'], legacy)
+            self.assertEqual(projection['latestFrameLimitReplySource'], 'typed-profile-stage')
+            self.assertEqual(projection['frameLimitReplySlotV1']['state'], 'absent')
+            self.assertEqual(projection['frameLimitObservation']['dedicatedDispatch'], 'reported-completed')
+            self.assertEqual(projection['frameLimitObservation']['effectiveLimit'], 'not-verified')
+            self.assertNotIn('latestFrameLimitReply', read(dict(value, nativeReplies=[legacy], latestFrameLimitReply=None)))
+            marked_conflict = read(dict(value, nativeReplies=[legacy], frameLimitReplyCacheV1=1))
+            self.assertEqual(marked_conflict['nativeReplies'], [legacy])
+            self.assertEqual(marked_conflict['frameLimitReplySlotV1']['state'], 'absent')
+            self.assertEqual(marked_conflict['frameLimitReplySlotV1']['consistency'],
+                             'typed-stage-without-required-dedicated-slot')
+            self.assertNotIn('latestFrameLimitReply', marked_conflict)
+            self.assertEqual(marked_conflict['frameLimitObservation']['dedicatedDispatch'], 'not-observed')
+            conflict_audit = dict(audit, rtssConfigurationEvidence=marked_conflict)
+            conflict_summary = lane_audit_decision_summary([conflict_audit], {})['inputs'][0]['rtssFrameLimitEvidence']
+            self.assertEqual(conflict_summary['frameLimitReplySlotV1'], marked_conflict['frameLimitReplySlotV1'])
+            self.assertNotIn('latestDedicatedReply', conflict_summary)
+            repaired = read(dict(value, nativeReplies=[legacy], latestFrameLimitReply=legacy, frameLimitReplyCacheV1=1))
+            self.assertEqual(repaired['latestFrameLimitReplySource'], 'dedicated-slot')
+            self.assertNotIn('consistency', repaired['frameLimitReplySlotV1'])
+            for incompatible in (None, dict(legacy, observedAtMonotonicMs=legacy['observedAtMonotonicMs'] - 1),
+                                 dict(legacy, requestedFrameLimitFps=60), dict(legacy, bridgeState=False)):
+                with self.subTest(mode=mode, incompatible=incompatible):
+                    conflict = read(dict(value, nativeReplies=[legacy], latestFrameLimitReply=incompatible,
+                                         frameLimitReplyCacheV1=1))
+                    self.assertEqual(conflict['nativeReplies'], [legacy])
+                    self.assertEqual(conflict['frameLimitReplySlotV1']['state'], 'present-unverified')
+                    self.assertEqual(conflict['frameLimitReplySlotV1']['consistency'],
+                                     'typed-stage-and-dedicated-slot-disagree')
+                    self.assertEqual(conflict['frameLimitObservation']['dedicatedDispatch'], 'not-observed')
+                    self.assertNotIn('latestFrameLimitReply', conflict)
+                    summary = lane_audit_decision_summary([dict(audit, rtssConfigurationEvidence=conflict)], {})
+                    self.assertEqual(summary['inputs'][0]['rtssFrameLimitEvidence']['frameLimitReplySlotV1'],
+                                     conflict['frameLimitReplySlotV1'])
+            retained = read(dict(value, nativeReplies=[ordinary], latestFrameLimitReply=legacy,
+                                 frameLimitReplyCacheV1=1))
+            self.assertEqual(retained['latestFrameLimitReply'], legacy)
+            self.assertNotIn('consistency', retained['frameLimitReplySlotV1'])
+        self.assertNotIn('latestFrameLimitReply', read(dict(value, nativeReplies=[dict(frame, profileDispatchCompleted=1)])))
         self.assertNotIn('latestFrameLimitReply', read(dict(value, nativeReplies=[frame],
                          latestFrameLimitReply=dict(frame, requestedFrameLimitFps=60))))
+        # Scrubbing must not turn corrupt optional fields into an apparent
+        # agreement between two copies of the dedicated reply.
+        omitted = {k: v for k, v in frame.items() if k != 'requestedFrameLimitFps'}
+        self.assertEqual(read(dict(value, nativeReplies=[omitted], latestFrameLimitReply=omitted))['latestFrameLimitReply'], omitted)
+        for invalid in (dict(omitted, requestedFrameLimitFps=True), dict(omitted, requestedFrameLimitFps='80'),
+                        dict(omitted, profileDispatchCompleted=1), dict(omitted, frameLimitUiRefreshed='false'),
+                        dict(omitted, frameLimitUiNotificationCompleted=None)):
+            for stage, dedicated in ((ordinary, invalid), (omitted, invalid), (invalid, omitted), (invalid, invalid)):
+                with self.subTest(stage=stage, dedicated=dedicated):
+                    projection = read(dict(value, nativeReplies=[stage], latestFrameLimitReply=dedicated))
+                    self.assertIn('nativeReplies', projection)
+                    self.assertNotIn('latestFrameLimitReply', projection)
 
     def test_unique_member_validates_bytes_without_projecting_content(self):
         name = 'rtss-config-export.json'
@@ -39869,6 +43779,11 @@ class RtssConfigExportTests(unittest.TestCase):
                                      reportedStable=True, captureConsistency='reported-captured'),
                                 dict(entry=second['entry'], state='invalid-byte-receipt')])
         self.assertNotIn('rtssConfigurationEvidence', ambiguous)
+        from log_lane_audit import lane_audit_decision_summary
+        summary = lane_audit_decision_summary([report, ambiguous], {})['inputs']
+        self.assertEqual(summary[0]['rtssFrameLimitEvidence'], dict(exportState='observed',
+            savedProfile='not-observed', dedicatedDispatch='not-observed', effectiveLimit='not-verified'))
+        self.assertNotIn('rtssFrameLimitEvidence', summary[1])
 
     def test_redacted_shared_visibility_is_not_live_or_raw_byte_evidence(self):
         from log_lane_audit import rtss_config_export_evidence
@@ -40058,6 +43973,33 @@ class WebViewPostShowNudgeReaderTests(unittest.TestCase):
 
 
 class VirtualSwitchRequestReaderTests(unittest.TestCase):
+    def test_loaded_target_return_history_is_not_a_current_switch(self):
+        from log_lane_audit import lane_audit_decision_summary
+
+        # Win5 20261210-124337 carries this detail receipt without a keyed native switch.
+        writer = dict(pid=89, writerPid=89, writerProcessCreation100ns='100')
+        loaded = dict(writer, event='input-host-target-return-record', epoch=0, powerGeneration=3,
+                      phase='loaded', reason='historical-duties-loaded', returnRecordScopeV1=1)
+        operation = dict(schema=1, id='89-310-1', writerPid=89, writerProcessCreation100ns='100',
+                         ordinal='1', startedTickMs='310', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        with fixture_directory() as directory:
+            path = Path(directory) / 'win5-return-history.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=89\nexportOperation=' + json.dumps(operation))
+                archive.writestr('native-lifecycle.log', json.dumps(dict(writer, event='other')) + '\n')
+                archive.writestr('virtual-gamepad.log', json.dumps(loaded) + '\n')
+            report = audit_zip(path, {'baseEvents': []})
+            [projection] = [row['targetReturnRecordScope'] for row in iter_ai_records(path)
+                            if 'targetReturnRecordScope' in row]
+        fields = projection['restoredFields']
+        self.assertEqual((fields['historyOnly'], fields['currentAdmission'], fields['gameInputVerified']),
+                         (True, False, False))
+        summary = lane_audit_decision_summary([report], {})['inputs'][0]
+        coverage = summary['virtualSwitchRequestCoverageV1']
+        self.assertEqual((coverage['observation'], coverage['gaps'], coverage['indexedRequestKeys']),
+                         ('no-retained-request-evidence', [], 0))
+        self.assertNotIn('virtualSwitchRequestOutcomesV1', summary)
+
     def test_field_shaped_hidhide_timeout_no_attempt_and_local_off_stay_separate(self):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary
 
@@ -41214,6 +45156,41 @@ class VirtualSwitchRequestReaderTests(unittest.TestCase):
         self.assertEqual(legacy[2]['rows'], 4)
         self.assertNotIn('historicalWriterProbesV1', legacy[2]['firstRetained'])
 
+    def test_cold_target_family_rule_is_not_an_owner_or_exact_instance(self):
+        from log_lane_audit import audit_input_counts, lane_audit_decision_summary
+        from verify_log_decision_summary import verify_virtual_switch_requests
+        owner = dict(pid=89, writerProcessCreation100ns='100', powerGeneration=3, requestId=1)
+        final = dict(owner, event='input-host-switch-verification', stage='final', resultScope='local-switch-verification',
+                     outcome='failure', finalReason='candidate-failure')
+        scan = dict(owner, event='input-host-cold-return', stage='execution-deferred',
+                    reason='complete-target-absence-unproven', targetAbsenceObserved=True, targetAbsenceState='present',
+                    targetAbsenceReason='supported-target-family-present', targetAbsenceScannedNodes=58)
+        rows = [final, scan, dict(scan, targetAbsenceFamilyMatchV1='hidmaestro-xusb'),
+                dict(scan, targetAbsenceFamilyMatchV1='steam-deck-composite'),
+                dict(scan, targetAbsenceFamilyMatchV1='private-instance'),
+                dict(scan, targetAbsenceFamilyMatchV1='hidmaestro-root', targetAbsenceReason='exact-historical-id-present')]
+        operation = dict(schema=1, id='89-310-1', writerPid=89, writerProcessCreation100ns='100',
+                         ordinal='1', startedTickMs='310', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        with fixture_directory() as folder:
+            path = Path(folder) / 'family.zip'
+            with zipfile.ZipFile(path,'w') as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt','processId=89\nexportOperation='+json.dumps(operation))
+                bundle.writestr('native-lifecycle.log',''.join(json.dumps(r)+'\n' for r in rows))
+            archive = audit_zip(path, {'baseEvents': []})
+            decision = lane_audit_decision_summary([archive], audit_input_counts([archive]))
+            view = decision['inputs'][0]['virtualSwitchRequestOutcomesV1']['examples'][0]['coldReturnExecution']
+            entries = view['observations']['byStage']['cold-return-execution-deferred']['bySignature']
+            scans = {v['firstRetained']['line']:v['firstRetained']['targetAbsenceScanV1'] for v in entries.values()}
+            self.assertNotIn('familyMatchV1',scans[2])
+            self.assertEqual(scans[3]['familyMatchV1'],'hidmaestro-xusb')
+            self.assertEqual(scans[4]['familyMatchV1'],'steam-deck-composite')
+            self.assertNotIn('familyMatchV1',scans[6])
+            self.assertNotIn('private-instance',json.dumps(view))
+            report = dict(archives=[archive],virtualSwitchRequestProjectionVersion=49,laneAuditDecisionSummary=decision)
+            self.assertEqual(verify_virtual_switch_requests(report,[path])['state'],'verified')
+            scans[3]['familyMatchV1']='ps-instance'
+            self.assertEqual(verify_virtual_switch_requests(report,[path])['countsByState'],{'virtual-switch-projection-mismatch':1})
+
     def test_cold_return_target_scan_retains_safe_numeric_facts_and_legacy_projection(self):
         from unittest.mock import patch
 
@@ -42197,6 +46174,21 @@ class FanHostOutcomeEvidenceTests(unittest.TestCase):
             'unattributed': {'pairs': 2, 'maxMs': 620, 'maxLines': [11, 12]}})
         self.assertNotIn('hostile-metadata', json.dumps(ordinary))
         self.assertEqual(pairs[event+'-sample']['pairedTiming']['matchingByCallSite']['OpenHcDevice']['maxLines'], [15, 16])
+
+    def test_boundary_timing_uses_agreed_background_submitted_modes_only(self):
+        rows = []
+        for seq, (modes, duration, tick_delta) in enumerate((
+                (('Hardware', 'Hardware'), 73, 73), (('Software', 'Software'), 11, 11),
+                (('Hardware', 'Software'), 900, 900), (('unknown', 'unknown'), 800, 800),
+                (('Hardware', 'Hardware'), 700, 699)), 1):
+            pair = self.timed_pair(seq, duration, site='ApplyPowerProfile/Background', tick_delta=tick_delta)
+            for row, mode in zip(pair, modes):
+                row['details']['metadata'].update(owner='FanHost.HC.ProfileCallback', fanMode=mode)
+            rows.extend(pair)
+        timing = self.view(*rows)['boundaryPairing']['oem.power-boundary']['pairedTiming']
+        self.assertEqual(timing['matchingByBackgroundSubmittedMode'], {
+            'Hardware': {'pairs': 1, 'maxMs': 73, 'maxLines': [1, 2]},
+            'Software': {'pairs': 1, 'maxMs': 11, 'maxLines': [3, 4]}})
 
     def test_boundary_timing_malformed_values_and_disagreement_do_not_set_maximum(self):
         event = 'oem.power-boundary'

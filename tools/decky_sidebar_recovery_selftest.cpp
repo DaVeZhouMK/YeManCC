@@ -352,6 +352,20 @@ static int rebuildChildWindowCase(){
  need(ordinaryDenial.observe(child+1,owned)==Action::reopen,"ordinary denial still escalates");
  Window recovered;refuse(recovered);recovered.serviceStarted(child);
  need(recovered.observe(child+1,healthy)==Action::recovered,"complete health stops the refused rebuild episode");
+ for(const bool lost:{false,true}){
+  Window busy;refuse(busy);
+  unsigned commands=0;
+  const auto claim=[&](Action next){need(next==Action::reopen,"unexpected busy recovery action");return ++commands>1;};
+  const auto refusedAt=child-1000,retryAt=refusedAt+Window::evidenceIntervalMs;
+  need(busy.observe(refusedAt,missing,claim)==Action::none&&commands==1,"reopen slot refused");
+  busy.serviceStarted(child);
+  need(busy.observe(child,owned,claim)==Action::none&&busy.timeout(child)==retryAt-child,"preserve scheduled health observation");
+  need(busy.observe(retryAt,owned,claim)==Action::none&&commands==1,"live replacement retains its original budget");
+  std::cout<<"REBUILD_BUSY_CHILD wait="<<busy.timeout(retryAt)<<"ms\n";
+  need(busy.timeout(retryAt)==Window::evidenceIntervalMs,"expired reopen retry must not spin while a replacement is live");
+  if(lost)need(busy.observe(retryAt+1,missing,claim)==Action::reopen&&commands==2,"a lost child releases the original hold");
+  else need(busy.observe(retryAt+1,healthy,claim)==Action::recovered&&commands==1,"no reopen after verified recovery");
+ }
  Window disabled;refuse(disabled);disabled.serviceStarted(child);
  need(disabled.observe(child+1,{false,false,"off"})==Action::stopped,"OFF retires refusal protection");
  Window changed;refuse(changed);changed.serviceStarted(child);
@@ -534,7 +548,7 @@ static int bindingIdentityWaitCases(bool oldBindingDecision){
     const ConnectionHealth missing{true,false,"authenticated-peer-missing",false,"win5-same-session-and-power"};
     auto pending=missing;pending.paused=true;pending.identity.clear();
     auto healthy=missing;healthy.connected=true;healthy.transportConnected=true;
-    for(const std::string_view scenario:{"recovered","timeout","transport-failure","retry-revoked","off","identity-changed"}){
+    for(const std::string_view scenario:{"recovered","timeout","paused-past-deadline","transport-failure","retry-revoked","off","steam-unavailable","identity-changed"}){
         ConnectionRecoveryWindow window;
         need(window.observe(1000,missing)==Action::reconnect,"missing peer starts the original rebind");
         window.started(Action::reconnect,1000);
@@ -548,6 +562,19 @@ static int bindingIdentityWaitCases(bool oldBindingDecision){
             else window.bindingFailed(now,"steam-session-unconfirmed",true);
             need(window.observe(now,pending)==Action::none&&window.attempts()==1,"temporary account loss spends no automatic step");
         }
+        if(scenario=="paused-past-deadline"){
+            window.bindingFailed(8100,"steam-session-unconfirmed",true);
+            need(window.observe(8100,pending)==Action::none&&window.attempts()==1,"expired wait still has no authority while identity is uncertain");
+            need(window.observe(8200,missing)==Action::recycle&&window.trigger()=="observation-budget-expired","returning identity does not refill an expired reconnect window");
+            continue;
+        }
+        if(scenario=="steam-unavailable"){
+            const ConnectionHealth absent{false,false,"steam-absent"};
+            need(window.observe(5500,absent)==Action::stopped,"observed Steam absence ends the reconnect episode");
+            need(window.observe(8000,absent)==Action::none,"a retired reconnect cannot recycle at its old deadline");
+            need(window.observe(8100,missing)==Action::reconnect&&window.episode()==2&&window.attempts()==1,"later eligible Steam starts a fresh episode");
+            continue;
+        }
         need(window.observe(6648,missing)==Action::none&&window.remaining(6648)==1352,"verified account returns before the original deadline without early recycle");
         if(scenario=="recovered")need(window.observe(7000,healthy)==Action::recovered&&window.attempts()<=1,"healthy rebind wins without a service or page action");
         if(scenario=="timeout")need(window.observe(8000,missing)==Action::recycle&&window.trigger()=="observation-budget-expired","the original seven-second limit still escalates once");
@@ -557,7 +584,7 @@ static int bindingIdentityWaitCases(bool oldBindingDecision){
             need(window.observe(7000,changed)==Action::reconnect&&window.episode()==2,"replacement identity cannot inherit the previous observation cap");
         }
     }
-    std::cout<<"BINDING_IDENTITY_WAIT 6 PASS\n";return 0;
+    std::cout<<"BINDING_IDENTITY_WAIT 8 PASS\n";return 0;
 }
 static int retainedLoaderHandoffCases(){
     using namespace ymcc::deckysidebar;
@@ -607,7 +634,55 @@ static int retainedLoaderHandoffCases(){
             expect(certified(8126,health)==Action::rebuild&&pageReservations==1,"one page step at original deadline");
         }
     }
-    std::cout<<"RETAINED_LOADER_HANDOFF 7 PASS\n";return 0;
+    for(const std::string_view outcome:{"verified","timeout","lost-early","lost-late"}){
+        ConnectionRecoveryWindow window;
+        unsigned claims=0;
+        const auto reserve=[&](Action action){expect(action==Action::rebuild,"unexpected recovery rung");return ++claims>1;};
+        expect(window.observe(1000,missing,reserve)==Action::reconnect,"missing peer");
+        window.failed(Action::reconnect,1100);
+        expect(window.observe(1100,missing,reserve)==Action::recycle,"empty recycle");
+        window.noOwnedLoader(1100,true);
+        expect(window.observe(1100,missing,reserve)==Action::none&&claims==1,"command busy");
+        window.retainedBindingReady(2000);
+        if(outcome=="lost-early"){
+            window.failed(Action::recycle,3000);
+            expect(window.observe(3000,missing,reserve)==Action::none&&window.timeout(3000)==3100,"keep command backoff on early loss");
+            expect(window.observe(6100,missing,reserve)==Action::rebuild&&claims==2,"retry after early loss");
+            continue;
+        }
+        expect(window.observe(6100,missing,reserve)==Action::none&&claims==1,"handshake still pending");
+        const auto wait=window.timeout(6100);
+        std::cout<<"retained after busy: "<<outcome<<" wait="<<wait<<"ms\n";
+        expect(wait==2900,"expired command retry must not spin during the retained handshake");
+        if(outcome=="verified")expect(window.observe(6500,returned,reserve)==Action::recovered&&claims==1,"verified peer cancels page recovery");
+        if(outcome=="lost-late"){
+            window.failed(Action::recycle,6500);
+            expect(window.observe(6500,missing,reserve)==Action::rebuild&&claims==2,"late loss is immediately actionable");
+        }
+        if(outcome=="timeout")expect(window.observe(9000,missing,reserve)==Action::rebuild&&claims==2,"one rebuild at the original deadline");
+    }
+    for(const auto resumed:{6099ULL,6100ULL,6101ULL,8999ULL,9000ULL,14000ULL}){
+        ConnectionRecoveryWindow window;
+        unsigned claims=0;
+        const auto reserve=[&](Action action){expect(action==Action::rebuild,"unexpected page action");return ++claims>1;};
+        window.observe(1000,missing,reserve);
+        window.failed(Action::reconnect,1100);
+        window.observe(1100,missing,reserve);
+        window.noOwnedLoader(1100,true);
+        window.observe(1100,missing,reserve);
+        window.retainedBindingReady(2000);
+        auto paused=missing;
+        paused.paused=true;
+        for(const auto now:{3000ULL,3001ULL,resumed-1}){
+            expect(window.observe(now,paused,reserve)==Action::none&&claims==1&&window.timeout(now)>0,
+                "uncertain power cannot cause a retry or spin");
+        }
+        if(resumed<9000){
+            expect(window.observe(resumed,missing,reserve)==Action::none&&window.timeout(resumed)>0,"resume still respects handshake");
+            expect(window.observe(9000,missing,reserve)==Action::rebuild&&claims==2,"resume never extends handshake");
+        }else expect(window.observe(resumed,missing,reserve)==Action::rebuild&&claims==2,"resume after deadline takes exactly one step");
+    }
+    std::cout<<"RETAINED_BUSY_PAUSE 6 PASS\nRETAINED_AFTER_BUSY 4 PASS\nRETAINED_LOADER_HANDOFF 7 PASS\n";return 0;
 }
 int main(int argc,char** argv){
 if(argc==2&&(std::string_view(argv[1])=="--binding-identity-wait"||std::string_view(argv[1])=="--binding-identity-wait-before")){
@@ -734,7 +809,11 @@ if(argc==2&&std::string(argv[1])=="--budget-final-readback-only"){try{return rec
 if(argc==2&&std::string(argv[1])=="--budget-reservation"){try{return recoveryBudgetReservationCase();}catch(const std::exception& error){std::cerr<<error.what()<<"\n";return 1;}}
 #endif
 if(argc==2&&std::string(argv[1])=="--health-observation-timer"){try{return healthObservationTimerCase();}catch(const std::exception& error){std::cerr<<error.what()<<"\n";return 1;}}if(argc==2&&std::string(argv[1])=="--health-observation-fault"){try{return healthObservationFaultCase();}catch(const std::exception& error){std::cerr<<error.what()<<"\n";return 1;}}if(argc!=1){std::cerr<<"Unknown recovery selftest selection\n";return 2;}using ymcc::deckysidebar::ConnectionRetryWindow;
- try{if(const int result=rebuildChildWindowCase())return result;busyCommandRecoveryCase();pageAttemptCooldownCase();}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+ try{
+  if(const int result=rebuildChildWindowCase())return result;
+  if(const int result=retainedLoaderHandoffCases())return result;
+  busyCommandRecoveryCase();pageAttemptCooldownCase();
+ }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
  assert(ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-async-error"));assert(ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-deadline"));
  assert(ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-ws-closed"));assert(ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-ws-receive-failed"));assert(!ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-ws-invalid"));
  assert(!ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-owner-mismatch"));assert(!ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-readback-failed"));assert(!ymcc::deckysidebar::recoverableWatchFailure("mirror-bootstrap-canceled"));
@@ -905,7 +984,102 @@ static void rebuildModePreflightCases(){
  }
  std::cout<<"REBUILD_MODE_PREFLIGHT_PASS cases=12 logControls=5 singleReadControls=2 realSteamActions=0\n";
 }
+static void connectionWakePowerCases(){
+ using namespace ymcc::sleeppower;
+ using ymcc::deckysidebar::ConnectionCheckNudge;
+ static SharedPowerV1 live;
+ const Reader read=+[](SharedPowerV1* out,std::uint32_t bytes){
+  if(bytes!=sizeof(live))return 0;
+  *out=live;return 1;
+ };
+ const auto require=[](bool ok,const char* message){if(!ok)throw std::runtime_error(message);};
+ for(auto field:{&SharedPowerV1::generation,&SharedPowerV1::suspendSerial,&SharedPowerV1::observedNotificationSequence}){
+  live={};live.generation=7;live.suspendSerial=8;live.observedNotificationSequence=9;
+  live.flags=kKnown|kHardwareAllowed;live.publicationRevision=10;
+  ConnectionCheckNudge queue;
+  SharedPowerV1 consumed;
+  bool changed=false;
+  const auto first=live;
+  require(queue.request(1,read,&first,&changed)&&changed,"missing initial wake");
+  ++live.publicationRevision;
+  require(queue.request(1,read,nullptr,&changed)&&!changed,"duplicate wake on publication only");
+  auto stale=queue;
+  ++(live.*field);
+  require(!stale.take(1,read,consumed),"revoked wake survived power change");
+  live.flags|=kNotificationPending;
+  require(!queue.request(1,read,nullptr,&changed)&&!changed,"pending power accepted a wake");
+  live.flags&=~kNotificationPending;
+  require(queue.request(1,read,nullptr,&changed)&&changed,"fresh wake merged into stale request");
+  require(!queue.request(1,read,&first,&changed)&&!changed,"late old wake displaced fresh request");
+  for(unsigned i=0;i<16;++i)
+   require(queue.request(1,read,&live,&changed)&&!changed,"repeated current wake");
+  require(queue.take(1,read,consumed)&&samePowerRevocation(consumed,live),"current wake not delivered");
+  require(!queue.take(1,read,consumed),"current wake delivered twice");
+ }
+ std::cout<<"CONNECTION_WAKE_POWER_PASS transitions=3 duplicatesPerTransition=16 realSleep=0\n";
+}
+static void officialBackendReconnectCases(){
+ connectionWakePowerCases();
+ using Backend=ymcc::deckysidebar::OfficialBackendRecoveryWindow;
+ using Result=Backend::Observation;
+ {
+  using Window=ymcc::deckysidebar::ConnectionRecoveryWindow;
+  Backend backend;
+  Window worker;
+  ymcc::deckysidebar::ConnectionHealth health;
+  health.paused=true;
+  assert(backend.observe("steam","doc",10000,true,false,true,1,10000)==Result::pending);
+  health.pausedReadDue=backend.pendingCloseReadDue(10000,10000);
+  assert(health.pausedReadDue==17000);
+  worker.observe(10000,health);
+  assert(worker.timeout(10000)==7000);
+  health.pausedReadDue=backend.pendingCloseReadDue(15000,10000);
+  worker.observe(15000,health);
+  assert(worker.timeout(15000)==2000);
+  assert(backend.pendingCloseReadDue(15500,14500)==19500);
+  // An independent refresh inside grace cannot prove failure. The existing
+  // wake at 17s must preserve the 5s read floor, not start another 5s wait.
+  auto interleaved=backend;
+  auto scheduled=worker;
+  auto paused=health;
+  assert(interleaved.observe("steam","doc",15500,true,false,true,2,14500)==Result::pending);
+  paused.pausedReadDue=interleaved.pendingCloseReadDue(15500,14500);
+  scheduled.observe(15500,paused);
+  assert(scheduled.timeout(15500)==1500);
+  assert(interleaved.observe("steam","doc",17000,true,false,true,2,14500)==Result::awaitingPublication);
+  paused.pausedReadDue=14500+Window::evidenceIntervalMs;
+  scheduled.observe(17000,paused);
+  assert(scheduled.timeout(17000)==2500);
+  assert(interleaved.observe("steam","doc",19500,true,false,true,3,16999)==Result::awaitingPublication);
+  assert(interleaved.observe("steam","doc",19501,true,false,true,4,19500)==Result::failed);
+  auto restored=backend;
+  assert(restored.observe("steam","doc",16000,true,true,false,2,16000)==Result::none);
+  assert(!restored.pendingCloseReadDue(16000,10000));
+  auto replaced=backend;
+  assert(replaced.observe("steam","next",16000,true,false,false,2,16000)==Result::none);
+  assert(!replaced.pendingCloseReadDue(16000,10000));
+  assert(!backend.pendingCloseReadDue(17000,10000));
+  assert(backend.observe("steam","doc",17000,true,false,true,1,10000)==Result::awaitingPublication);
+  assert(backend.observe("steam","doc",17001,true,false,false,2,17001)==Result::failed);
+ }
+ // Win5 16:05:39.974: the mirror verified while the official socket kept retrying.
+ Backend outage;
+ assert(outage.observe("steam","doc",10000,true,false,true,1,10000)==Result::pending);
+ assert(outage.observe("steam","doc",10703,true,false,true,2,10703)==Result::pending);
+ assert(outage.observe("steam","doc",14988,true,false,true,3,14988)==Result::pending);
+ auto recovered=outage;
+ assert(recovered.observe("steam","doc",16000,true,true,false,4,16000)==Result::none);
+ assert(recovered.observe("steam","doc",19992,true,false,false,5,19992,7)==Result::none);
+ // A late delivery, a missing probe and a replacement document cannot prove failure.
+ auto delayed=outage;
+ assert(delayed.observe("steam","doc",19992,true,false,false,4,16999,7)==Result::awaitingPublication);
+ assert(delayed.observe("steam","doc",19993,false,false,false,5,19993)==Result::unconfirmed);
+ assert(delayed.observe("steam","new",19994,true,false,false,6,19994,7)==Result::none);
+ assert(outage.observe("steam","doc",19992,true,false,false,4,19992,7)==Result::failed);
+ assert(outage.observe("steam","doc",20000,true,true,false,5,20000)==Result::none);
+}
 static void bigPictureRecoveryCases(){
+ officialBackendReconnectCases();
  rebuildModePreflightCases();
  using Json=nlohmann::json;ymcc::steamsession::Session session;session.pid=77;session.created=88;session.root=L"C:\\inert";session.account=99;
  const auto ready=[](Json& mode){

@@ -14,8 +14,8 @@ export type { FanDeviceGateResult } from './fanHost/capabilityAdmission';
 import { setFanNavigationControl } from './fanFeature';
 import { captureBootPreferenceWrite, type BootPreferenceWrite, type BootPreferenceContext } from './bootModeGlobalPreferences';
 import { app as nativeApp, fs as nativeFs, http, proc as nativeProc, shell as nativeShell, powerLifecycle, type PowerLifecycleState, type FanActivitySnapshot, type FanManualWakeResult, type FanStartupOffRequest } from './api';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, isUiPowerReady, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
-import { hasRetiredSourceFanResources, hasSafeSourceFanRelease, resolveFanSnapshotGenerationValues, isNoPowerOperationReceipt, isColdUnopenedFanHost, isCompleteAdmissibleHcSession, hasBlockingFanTransition, hasFailedFanOperation, awaitsPublicFanResumeGrant, type FanSnapshotGenerationEvidence } from './fanSessionEvidence';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, isUiPowerReady, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
+import { hasRetiredSourceFanResources, hasSafeSourceFanRelease, resolveFanSnapshotGenerationValues, isNoPowerOperationReceipt, isColdUnopenedFanHost, isCompleteAdmissibleHcSession, hasBlockingFanTransition, hasFailedFanOperation, awaitsPublicFanResumeGrant, supersededPublicFanResumeAttempt, type FanSnapshotGenerationEvidence } from './fanSessionEvidence';
 import { ensureFanHostInstaller } from './fanHostInstallerRepair';
 import {
   createFanApiAdapter,
@@ -1520,9 +1520,21 @@ function win4ResumeOpenError(remote: FanState, generation: number): FanApiError 
   }
 }
 
+function isColdMetadataTimeout(handshake: FanHandshake, protocolVersion: number): boolean {
+  return handshake.initializationTimedOut === true && handshake.ok === true &&
+    handshake.protocolVersion === protocolVersion && handshake.hostMode === 'real-hc-unavailable' &&
+    handshake.supported === false && handshake.hardwareCapable === false &&
+    handshake.hardwareWritesEnabled === false && handshake.hardwareWritesObserved === false;
+}
+
+class FanWakeMetadataTimeout extends Error {
+  constructor(readonly assertOwner: () => void) { super('FAN_INITIALIZATION_TIMEOUT'); }
+}
+
 function isNonRetryableControlError(error: unknown): boolean {
 
   if (!(error instanceof FanApiError)) return false;
+  if (error.errorCode === 'FAN_INITIALIZATION_TIMEOUT') return true;
   // A server/HC failure can follow a submitted write. Never immediately replay it.
   if (isFanResourceObservationFailure(error)) return true;
   if (error.errorCode === WIN4_OPEN_FAILED) return true;
@@ -1538,6 +1550,11 @@ function isNonRetryableControlError(error: unknown): boolean {
 function isLeaseInvalidError(error: unknown): boolean {
   if (error instanceof FanApiError && error.errorCode === 'LEASE_INVALID') return true;
   return /\bLEASE_INVALID\b/.test(error instanceof Error ? error.message : String(error));
+}
+
+function isDeclaredFanSessionFault(error: unknown): boolean {
+  return error instanceof FanApiError && error.status === 409
+    && (error.errorCode === 'FAULT_LOCKED' || error.errorCode === 'HC_SESSION_UNAVAILABLE');
 }
 
 /**
@@ -1596,6 +1613,7 @@ interface FanControlSelfHeal {
 
 function controlSelfHealMode(error: unknown): 'retry-safe' | 'observe-only' | null {
   if (isTerminalFanControlRefusal(error)) return null;
+  if (error instanceof FanSupersededRearm) return 'observe-only';
   if (isFanResourceObservationFailure(error)) return 'observe-only';
   if (error instanceof FanApiError) {
     // A locally validated malformed state reply is still a read failure. It
@@ -1646,6 +1664,7 @@ function terminalFanHttpRefusal(status: number, payload?: unknown): FanApiError 
 function isTerminalFanControlRefusal(error: unknown): boolean {
   if (isExternalFanControlConflict(error)) return true;
   if (!(error instanceof FanApiError)) return false;
+  if (error.errorCode === 'FAN_INITIALIZATION_TIMEOUT') return true;
   return error.status === 401 || error.status === 403
     // A malformed state GET is an observation failure, never a write grant.
     // Invalid handshake/unknown routes retain the declared refusal boundary.
@@ -1660,6 +1679,13 @@ interface FanHostPowerReceipt {
   session: number;
   process: FanHostProcess | null;
   epoch: number;
+}
+
+/** Local read evidence only. An HTTP error code alone cannot supply an attempt. */
+class FanSupersededRearm extends FanApiError {
+  constructor(readonly receipt: FanHostPowerReceipt, readonly intentRevision: number) {
+    super('HC_RESUME_SUPERSEDED: automatic rearm has no pending public grant', 409, 'HC_RESUME_SUPERSEDED');
+  }
 }
 
 /**
@@ -1689,6 +1715,8 @@ interface FanAdmissionContext {
   hostPid: number;
   /** A crossed automatic write can resume only after this HC power attempt retires. */
   supersededPowerAttempt?: number;
+  /** No control submitted: only a completed successor may restart automatic admission. */
+  endedRearmAttempt?: number;
   /** A refused automatic write still needs the current published wake to reconcile. */
   requirePublishedWake?: boolean;
   /** Exact local process owner captured at admission, never just a reusable PID. */
@@ -1744,12 +1772,25 @@ type PendingFanCrashWake = FanIdleIntentObservation & {
  * G8（执行单 §4）：一次心跳请求捕获的身份——心跳代次（睡眠边界 +1 使在途回包失效）、
  * 自己认领的 lease、当时的电源代次与 Host 实例。
  */
+type FanHeartbeatFailureCategory = 'power-superseded' | 'result-unknown' | 'busy' | 'lease-refused' | 'other';
+type FanHeartbeatFailureStage = 'first' | 'category-changed' | 'continuing' | 'renewed' | 'scope-changed' | 'stopped';
+
+interface FanHeartbeatFailureWindow {
+  attempt: FanHeartbeatAttempt;
+  number: number;
+  category: FanHeartbeatFailureCategory;
+  count: number;
+  started: number;
+  lastOffered: number;
+}
+
 interface FanHeartbeatAttempt {
   intentRevision: number;
   epoch: number;
   session: number;
   hostProcess: FanHostProcess | null;
   leaseId: string;
+  leaseGeneration: FanLease['generation'];
   generation: number;
   hostPid: number;
 }
@@ -1898,6 +1939,7 @@ export class FanHostLifecycle {
   private closedHostAwaitingExit = false;
   private lease: FanLease | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTick: (() => void) | null = null;
   /** One timer renewal may be queued/in-flight; never accumulate maintenance behind user work. */
   private timerHeartbeatPending: Promise<void> | null = null;
   /** Manual renewal receipts stay individual. The timer tracks one diagnostic window. */
@@ -1906,6 +1948,8 @@ export class FanHostLifecycle {
     attempt: FanHeartbeatAttempt; loggingEpoch: number; state: FanHostLifecycleState;
     leaseGeneration: FanLease['generation']; count: number;
   } | null = null;
+  private heartbeatFailureWindow: FanHeartbeatFailureWindow | null = null;
+  private heartbeatFailureWindowNumber = 0;
   private opened = false;
   private eventsOpened = false;
   private operation: Promise<unknown> = Promise.resolve();
@@ -1943,6 +1987,7 @@ export class FanHostLifecycle {
   private resumePromiseGeneration: number | null = null;
   private desiredCurve: FanNode[] | null = null;
   private nativeReattachedCurve: FanNode[] | null = null;
+  private canRenewReattachedLease: (() => boolean) | null = null;
   private sessionGeneration = 0;
   private powerGeneration = 0;
   /** Native starts awake with an opaque positive identity; Host receipts start at 0.
@@ -2789,6 +2834,7 @@ export class FanHostLifecycle {
   }
 
   private advanceSessionGeneration(): number {
+    this.finishHeartbeatFailure('scope-changed');
     this.explicitOpenBinding = null;
     this.explicitOpenOrigin = null;
     this.coldOpenAdmission = null;
@@ -2902,6 +2948,8 @@ export class FanHostLifecycle {
     }
     const remoteLease = remote.lease;
     if (remoteLease && typeof remoteLease.leaseId === 'string' && remoteLease.leaseId.length > 0) {
+      if (remoteLease.leaseId !== this.lease?.leaseId || remoteLease.generation !== this.lease?.generation)
+        this.finishHeartbeatFailure('scope-changed');
       this.lease = { ...remoteLease };
       return;
     }
@@ -2929,12 +2977,17 @@ export class FanHostLifecycle {
    * 成功路径各自已有 syncRemoteSessionState，故这里只覆盖失败路径。
    */
   private async resyncSessionFromHost(intentRevision: number, generation: number,
-    hostProcess: FanHostProcess | null, epoch: number): Promise<void> {
+    hostProcess: FanHostProcess | null, epoch: number, mutationFailure?: unknown): Promise<void> {
     // A failed request can outlive OFF, a new curve or a power edge. Its
     // readback cannot become a snapshot owned by that later request.
     if (intentRevision !== this.controlIntentRevisionValue || generation !== this.powerGeneration
         || hostProcess !== this.process || epoch !== this.heartbeatEpoch || !this.enabled) return;
-    const session = this.sessionGeneration;
+    // A declared session fault cannot renew the previous lease.
+    if (this.lease && isDeclaredFanSessionFault(mutationFailure)) {
+      this.retireFaultedHeartbeat();
+      epoch = this.heartbeatEpoch;
+    }
+    const session = this.sessionGeneration, lease = this.lease;
     let remote: FanState | null = null;
     // Preserve the normal 5s HTTP + 1s IPC budget, but retire obsolete reads.
     try { remote = await this.observeAdmissionRead(() => this.adapter.getState(undefined, 'session-resync'), 6000); }
@@ -2947,7 +3000,14 @@ export class FanHostLifecycle {
     }
     if (remote && intentRevision === this.controlIntentRevisionValue && generation === this.powerGeneration
         && hostProcess === this.process && epoch === this.heartbeatEpoch
-        && session === this.sessionGeneration && this.enabled) {
+        && session === this.sessionGeneration && lease === this.lease && this.enabled) {
+      // A server error alone is inconclusive. The same authenticated Host
+      // can explicitly report a fault with no lease and no power receipt.
+      // Stop maintenance only; this cannot prove cleanup or authorize replay.
+      if (this.lease && (remote.state === 'FaultLocked' || remote.state === 'ListenerFaultLocked')
+          && remote.controlAccepting === false && remote.hardwareWritesEnabled === false
+          && remote.lease === null && remote.leaseGeneration === null && isNoPowerOperationReceipt(remote))
+        this.retireFaultedHeartbeat();
       const origin = this.explicitOpenOrigin;
       // A failed original Open sets a cleanup placeholder before its RPC. Only
       // this exact unacknowledged attempt plus proven source retirement may
@@ -3090,6 +3150,25 @@ export class FanHostLifecycle {
     // advanceSessionGeneration invalidates this binding as soon as Open enters.
   }
 
+  private checkEndedRearm(context: FanAdmissionContext, remote: FanState): void {
+    if (context.manualRecovery || (context.action !== 'resume' && context.action !== 'rearm-after-wake')) return;
+    const heal = this.recoveryIntent?.selfHeal;
+    const ended = heal?.context.endedRearmAttempt;
+    if (!heal?.observeOnly || ended === undefined || heal.context.generation !== context.generation ||
+        heal.session !== this.sessionGeneration || heal.context.hostProcess !== this.process ||
+        heal.context.intentRevision !== context.intentRevision) return;
+    // A repeated wake cannot revive an ended attempt. A newer worker may
+    // finish during the existing bounded wait; check every read, including replay.
+    const attempt = remote.powerOperationAttempt;
+    if (remote.powerOperationGeneration === context.generation && remote.resumePhaseGeneration === context.generation &&
+        typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt > ended &&
+        (remote.powerOperationStatus === 'completed' ||
+          (remote.state === 'Resuming' && remote.resumePhase === 'Resuming' && remote.controlAccepting === false &&
+            (remote.powerOperationStatus === 'pending' || remote.powerOperationStatus === 'executing')))) return;
+    if (unsupportedFanControlError(remote)) return;
+    throw new Error('FAN_CONTROL_INTENT_SUPERSEDED:ended-rearm-attempt');
+  }
+
   /**
    * G7（§3.2）：准入结果**穷尽**处理——只有 `accepting` 才进入后续控制；`waiting` 进入
    * 共用等待；`superseded`/`terminal` 与探测失败/null 都**终止本请求且不写**（后两者过去
@@ -3116,14 +3195,24 @@ export class FanHostLifecycle {
       const process = this.process, session = this.sessionGeneration, epoch = this.heartbeatEpoch;
       let remote: FanState | null = null, failure: unknown = null;
       const budget = Math.max(1, Math.floor(Math.min(timeoutMs, remaining)));
-      try { remote = await this.observeAdmissionRead(() => this.adapter.getState(budget, 'recovery-admission'),
-        Math.max(1, Math.min(observationDeadlineAt - monotonicNowMs(), Math.max(250, budget) + 1000))); }
+      try {
+        const current = () => this.isAdmissionContextCurrent(context) && process === this.process
+          && session === this.sessionGeneration && epoch === this.heartbeatEpoch;
+        if (this.hasActiveControlIntent() && !await this.bindResidentSessionCredential(current, observationDeadlineAt)) {
+          if (current()) throw new FanApiError('FAN_SESSION_CREDENTIAL_UNAVAILABLE', 401, 'API_SESSION_REQUIRED');
+        } else if (current() && monotonicNowMs() < observationDeadlineAt) {
+          remote = await this.observeAdmissionRead(() => this.adapter.getState(
+            Math.max(1, Math.min(budget, Math.floor(deadlineAt - monotonicNowMs()))), 'recovery-admission'),
+            Math.max(1, Math.min(observationDeadlineAt - monotonicNowMs(), Math.max(250, budget) + 1000)));
+        }
+      }
       catch (error) { failure = error; }
       probes += 1;
       this.assertAdmissionContextCurrent(context, 'recovery-read-return');
       if (process !== this.process || session !== this.sessionGeneration)
         throw new Error('FAN_CONTROL_INTENT_SUPERSEDED:recovery-read');
       if (epoch === this.heartbeatEpoch) {
+        if (remote) this.checkEndedRearm(context, remote);
         if (remote && project) {
           project(remote);
           this.assertAdmissionContextCurrent(context, 'recovery-read-projection');
@@ -3146,6 +3235,31 @@ export class FanHostLifecycle {
     return read.epoch === this.heartbeatEpoch ? 'current' : 'wake-changed';
   }
 
+  private rearmReadRefusal(context: FanAdmissionContext, failure: unknown): FanApiError | undefined {
+    // Preserve an automatic owner's definitive refusal across both wait exits.
+    return context.action === 'rearm-after-wake' && !context.manualRecovery
+      && failure instanceof FanApiError && isTerminalFanControlRefusal(failure) ? failure : undefined;
+  }
+
+  private supersededRearmFailure(context: FanAdmissionContext, remote: FanState): FanSupersededRearm | undefined {
+    const attempt = supersededPublicFanResumeAttempt(remote, context.generation);
+    if (context.action !== 'rearm-after-wake' || context.manualRecovery || !context.hostProcess
+        || context.hostProcess !== this.process || remote.resumeAwaitingPublicGrant === true
+        || attempt === undefined
+        || remote.openCalled !== true || remote.openEventsCalled !== false || remote.hardwareWritesEnabled !== false
+        || this.snapshotGenerationEvidence(remote).freshness !== 'current') return;
+    // Both callers have checked the exact read owner. Never borrow the last
+    // projected receipt: another observation may have already replaced it.
+    return new FanSupersededRearm({ generation: context.generation, attempt,
+      process: context.hostProcess, session: this.sessionGeneration, epoch: this.heartbeatEpoch }, context.intentRevision);
+  }
+
+  private currentSupersededRearm(error: FanSupersededRearm): boolean {
+    const r = error.receipt;
+    return r.process === this.process && r.session === this.sessionGeneration && r.epoch === this.heartbeatEpoch
+      && r.generation === this.powerGeneration && error.intentRevision === this.controlIntentRevisionValue;
+  }
+
   private async runResumeAdmissionWait(action: string, context: FanAdmissionContext): Promise<FanState | undefined> {
     // §3.3.4：截止从**第一次准入探测**起算；探测/协调等待/队列内重入共用同一绝对截止。
     const deadlineAt = context.deadlineAt ?? (context.deadlineAt = monotonicNowMs() + this.resumeWaitDeadlineMs);
@@ -3166,7 +3280,8 @@ export class FanHostLifecycle {
       // §3.2：探测失败/null 不得当作恢复准入成功。401/403/故障/认证失败是**终态**证据，
       // 无论有没有唤醒依据都不得写；其余探测不可用则只有本代唤醒依据才允许只读等待。
       if (probeFailure && isNonRetryableControlError(probeFailure)) {
-        this.rejectResumeAdmission(action, 'terminal-failed', describeUnknownError(probeFailure), context);
+        this.rejectResumeAdmission(action, 'terminal-failed', describeUnknownError(probeFailure), context,
+          this.rearmReadRefusal(context, probeFailure));
       }
       if (!this.hasWakeContext(context.generation)) {
         this.rejectResumeAdmission(action, 'probe-unavailable', 'no-credible-wake-context', context);
@@ -3219,7 +3334,8 @@ export class FanHostLifecycle {
       return;
     }
     if (verdict === 'terminal') {
-      this.rejectResumeAdmission(action, 'terminal-failed', `${remote.state ?? 'unknown'}/${remote.resumePhase ?? 'unknown'}`, context);
+      this.rejectResumeAdmission(action, 'terminal-failed', `${remote.state ?? 'unknown'}/${remote.resumePhase ?? 'unknown'}`, context,
+        this.supersededRearmFailure(context, remote));
     }
     if (verdict === 'superseded') {
       this.rejectResumeAdmission(action, 'superseded', String(remote.state ?? remote.powerState ?? 'superseded'), context);
@@ -3349,7 +3465,7 @@ export class FanHostLifecycle {
       if (failure) {
         // §4.1：401/403、故障锁定、待清理、路由冲突……不是"恢复中"，不得继续等。
         if (isNonRetryableControlError(failure)) {
-          return failed('terminal-failed', describeUnknownError(failure));
+          return failed('terminal-failed', describeUnknownError(failure), this.rearmReadRefusal(context, failure));
         }
         lastDetail = describeUnknownError(failure);
       } else if (remote) {
@@ -3373,7 +3489,8 @@ export class FanHostLifecycle {
             return failed('superseded', String(remote.state ?? remote.powerState ?? 'superseded'));
           }
           if (verdict === 'terminal') {
-            return failed('terminal-failed', `${remote.state ?? 'unknown'}/${remote.resumePhase ?? 'unknown'}`);
+            return failed('terminal-failed', `${remote.state ?? 'unknown'}/${remote.resumePhase ?? 'unknown'}`,
+              this.supersededRearmFailure(context, remote));
           }
           // §4.2：宿主建议间隔经校验后限于 250–1000 ms；非法/缺失一律 250 ms（不忙轮询）。
           const suggested = Number(remote.retryAfterMs);
@@ -4229,6 +4346,11 @@ export class FanHostLifecycle {
    * 耗尽进入 needs-attention，停自动重试并保留新手动请求；新显式意图的预算由 refreshSelfHealForExplicitIntent 管理。 */
   private retainControlForSelfHeal(context: FanAdmissionContext, nodes: readonly FanNode[] | undefined, error: unknown,
     forceObserveOnly = false): void {
+    if (error instanceof FanSupersededRearm) {
+      if (!this.currentSupersededRearm(error) || context.intentRevision !== error.intentRevision
+          || context.generation !== error.receipt.generation || context.hostProcess !== error.receipt.process) return;
+      context = { ...context, endedRearmAttempt: error.receipt.attempt, requirePublishedWake: true };
+    }
     const failureMode = controlSelfHealMode(error);
     const mode = forceObserveOnly && failureMode ? 'observe-only' : failureMode;
     const existing = this.recoveryIntent?.selfHeal;
@@ -4261,7 +4383,8 @@ export class FanHostLifecycle {
     this.recoveryIntent = { generation: context.generation, reason: 'control-failure-self-heal', manual: false,
       selfHeal: { context: { ...context }, session: this.sessionGeneration,
         deadlineAt: monotonicNowMs() + 30_000, probesLeft: startupRequired ? 10 : 5,
-        probeLimit: startupRequired ? 10 : 5, writesLeft: 2, observeOnly: mode === 'observe-only', startupRequired, observeReadyWake,
+        probeLimit: startupRequired ? 10 : 5, writesLeft: context.endedRearmAttempt !== undefined ? 0 : 2,
+        observeOnly: mode === 'observe-only', startupRequired, observeReadyWake,
         preparationPath: unconfirmedFanPreparationPath(error),
         acquireOfferFinalized: error instanceof FanApiError && error.acquireOfferFinalized } };
     this.recoveryAttempts = 0;
@@ -4565,18 +4688,20 @@ export class FanHostLifecycle {
       }
       // A completed newer HC wake retires the old uncertain write's scope.
       // A wake notification alone, or the same attempt, cannot authorize replay.
-      const previousAttempt = heal.context.supersededPowerAttempt;
+      const endedRearm = heal.context.endedRearmAttempt !== undefined;
+      const previousAttempt = heal.context.endedRearmAttempt ?? heal.context.supersededPowerAttempt;
       if (heal.observeOnly && previousAttempt !== undefined && heal.context.generation > 0
           && remote.powerOperationGeneration === heal.context.generation
           && remote.resumePhaseGeneration === heal.context.generation
           && remote.powerOperationStatus === 'completed' && typeof remote.powerOperationAttempt === 'number' && Number.isSafeInteger(remote.powerOperationAttempt)
           && remote.powerOperationAttempt > previousAttempt && remote.lease === null
           && ((remote.state === 'AwaitingControl' && remote.hardwareWritesEnabled === false)
-            || (remote.state === 'Ready' && remote.hardwareWritesEnabled === true))
+            || (remote.state === 'Ready' && (remote.hardwareWritesEnabled === true
+              || (endedRearm && remote.hardwareWritesEnabled === false && remote.controlAccepting === true))))
           && this.remoteControlAdmissible(remote, evidence)) {
-        this.noteRecoveryIntentPending('self-heal-newer-host-wake', this.powerGeneration);
-        if (heal.context.requirePublishedWake && this.recoveryIntent?.generation === heal.context.generation)
-          this.recoveryIntent.requirePublishedWake = true;
+        const startup = endedRearm ? { isCurrent: heal.context.requestCurrent, bootContext: heal.context.requestBootContext } : undefined;
+        this.noteRecoveryIntentPending('self-heal-newer-host-wake', this.powerGeneration, false, startup,
+          heal.context.requirePublishedWake ? { requirePublishedWake: true } : undefined);
         return;
       }
       // A lost or definitively refused acquire is not an uncertain curve write. Only the
@@ -4914,7 +5039,8 @@ export class FanHostLifecycle {
       if (token !== this.recoveryToken || !this.recoveryIntent) return;
       if (error instanceof FanControlRequestExpired) { this.cancelRecovery('startup-owner-retired'); return; }
       // A declared refusal belongs to its old wake; uncertain writes still reconcile.
-      const oldRefusal = recoveryEpoch !== this.heartbeatEpoch && isTerminalFanControlRefusal(error);
+      const oldRefusal = (recoveryEpoch !== this.heartbeatEpoch && isTerminalFanControlRefusal(error))
+        || (error instanceof FanSupersededRearm && !this.currentSupersededRearm(error));
       const newerStagedIntent = recoveryEpoch === this.heartbeatEpoch && generation === this.powerGeneration
         && recoveryIntentRevision !== this.controlIntentRevisionValue
         && this.stagedControlIntentRevision === this.controlIntentRevisionValue;
@@ -4926,6 +5052,10 @@ export class FanHostLifecycle {
           generation, error: describeUnknownError(error),
         });
         const failureContext = this.admissionContext('recovery-self-heal', recoveryIntentRevision, generation);
+        if (error instanceof FanSupersededRearm) {
+          failureContext.requestCurrent = intent.startup?.isCurrent;
+          failureContext.requestBootContext = intent.startup?.bootContext;
+        }
         failureContext.requirePublishedWake = !intent.manual && intent.requirePublishedWake;
         // A Host refusal can be the first evidence of public retirement. The
         // old authenticated attempt is still needed even before a local edge.
@@ -5499,8 +5629,13 @@ export class FanHostLifecycle {
       }
       this.setState('handshaking');
       let handshake: FanHandshake;
+      let metadataTimeout = false;
       try {
         handshake = await this.adapter.handshake();
+        // A timed-out read returns HTTP 200. Share the one existing retry
+        // with transport errors; never repeat a hardware session or a refusal.
+        metadataTimeout = isColdMetadataTimeout(handshake, this.config.protocolVersion);
+        if (metadataTimeout) throw new Error('FAN_INITIALIZATION_TIMEOUT');
       } catch (firstError) {
         if (options.isCurrent) await this.requireStartupRequestCurrent(options);
       this.assertStartupReadCurrent(handshakeGeneration, handshakeProcess, handshakeSession, handshakeEpoch, startupCancellationRevision);
@@ -5512,7 +5647,7 @@ export class FanHostLifecycle {
         });
         if (!('setSessionToken' in this.adapter) || typeof this.adapter.setSessionToken !== 'function') throw firstError;
         this.adapter.setSessionToken(this.config.sessionToken);
-        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+        await new Promise<void>((resolve) => setTimeout(resolve, metadataTimeout ? 1000 : 50));
         if (options.isCurrent) await this.requireStartupRequestCurrent(options);
       this.assertStartupReadCurrent(handshakeGeneration, handshakeProcess, handshakeSession, handshakeEpoch, startupCancellationRevision);
         try { handshake = await this.adapter.handshake(); }
@@ -5524,8 +5659,21 @@ export class FanHostLifecycle {
       }
       if (options.isCurrent) await this.requireStartupRequestCurrent(options);
       this.assertStartupReadCurrent(handshakeGeneration, handshakeProcess, handshakeSession, handshakeEpoch, startupCancellationRevision);
+      if (isColdMetadataTimeout(handshake, this.config.protocolVersion)) {
+        this.writeReady = false;
+        // Adopted processes survive startup failure. End the pending UI phase
+        // without claiming this resident is stopped or ready for writes.
+        if (handshakeProcess.adopted && this.state === 'handshaking') this.setState('unknown');
+        fanLifecycleEvidence('lifecycle.start-initialization-timeout', {
+          reason: 'FAN_INITIALIZATION_TIMEOUT', generation: handshakeGeneration,
+        });
+        throw new FanApiError('FAN_INITIALIZATION_TIMEOUT: 风扇初始化超时', 409, 'FAN_INITIALIZATION_TIMEOUT', '/api/handshake');
+      }
       const gate = this.acceptCurrentHandshake(handshake);
       if (!gate.allowed) {
+        fanLifecycleEvidence('lifecycle.start-device-gate-refused', {
+          reason: 'FAN_DEVICE_GATE_DENIED', generation: handshakeGeneration,
+        });
         this.writeReady = false;
         if (!this.process?.adopted) await this.stopProcessOnly();
         // E9（六十八批 T0 删减，HC 锚点：IDevice.cs:410-423 事件驱动 SetFanControl；
@@ -6195,6 +6343,7 @@ export class FanHostLifecycle {
         const result = await this.enqueue(async () => {
           if (context.requestCurrent) await this.requireControlRequestCurrent(context);
           if (attempt > 0) this.assertIntentStillCurrent(context.intentRevision, 'control-retry-queue');
+          if (lastError instanceof FanWakeMetadataTimeout) lastError.assertOwner();
           const recovered = this.completedRecoveryWrite;
           if ((context.action === 'apply' || context.action === 'apply-preset' || context.action === 'resume')
               && recovered && recovered.generation === context.generation
@@ -6256,6 +6405,13 @@ export class FanHostLifecycle {
         // 不再进入 conflict/fault-lock：保持当前状态 + 抛错。
         if (isExternalFanControlConflict(error) || isNonRetryableControlError(error)) throw error;
         if (attempt === 1) throw error;
+        if (error instanceof FanWakeMetadataTimeout) {
+          // Release the queue while the timed-out STA call retires. Reuse
+          // the existing second attempt, including wake admission.
+          await new Promise<void>(resolve => setTimeout(resolve, 1000));
+          error.assertOwner();
+          continue;
+        }
         // §3.3.6：只有合法 `POWER_RESUMING` 才允许释放队列、回到协调等待后重入一次；
         // 其余瞬态失败沿用 R2 的单次重试（不再用队列内 500 ms 延时充当慢恢复兜底）。
         if (isPowerResumingError(error)) {
@@ -6279,7 +6435,7 @@ export class FanHostLifecycle {
 
   private async applyMutation(nodes: readonly FanNode[], intentRevision = this.controlIntentRevisionValue,
     requestContext?: FanAdmissionContext, assertWakeWriteCurrent?: () => Promise<void>,
-    assertReadbackCurrent?: () => void): Promise<FanState> {
+    assertReadbackCurrent?: () => void, temperatureReplay?: Parameters<FanApiAdapter['enable']>[2]): Promise<FanState> {
     if (requestContext?.requestCurrent) await this.requireControlRequestCurrent(requestContext);
     assertReadbackCurrent?.();
     if (this.closedHostAwaitingExit) throw new Error('Fan Host 旧实例退出尚未确认，请明确重试');
@@ -6300,6 +6456,7 @@ export class FanHostLifecycle {
     const failureGeneration = this.powerGeneration;
     const failureProcess = this.process;
     const failureEpoch = this.heartbeatEpoch;
+    let submittedSession: number | undefined, submittedLease: FanLease | null | undefined;
     try {
       if (!this.opened) {
         this.advanceSessionGeneration();
@@ -6348,7 +6505,9 @@ export class FanHostLifecycle {
       assertReadbackCurrent?.();
       this.admitCoordinatorWrite('enable');
       const writePowerLineRevision = this.powerLineReplayRevision;
-      const applied = await this.adapter.enable(nodes, this.lease?.leaseId);
+      submittedSession = writeSession;
+      submittedLease = this.lease;
+      const applied = await this.adapter.enable(nodes, submittedLease?.leaseId, temperatureReplay);
         if (requestContext?.requestCurrent) await this.requireControlRequestCurrent(requestContext);
       // A successful hardware reply belongs to the submitted old request.
       // OFF/new sleep/new curve may have retired it while the reply was in flight.
@@ -6372,6 +6531,9 @@ export class FanHostLifecycle {
       // let this retired reply resync over its power or control state.
       if (error instanceof FanAutomaticNativeWakePending) throw error;
       if (error instanceof Error && error.message.startsWith('FAN_CONTROL_INTENT_SUPERSEDED:')) throw error;
+      if (temperatureReplay && error instanceof FanApiError && error.errorCode === 'FAN_TEMPERATURE_HANDOFF_RETIRED') throw error;
+      if (submittedSession !== undefined && (submittedSession !== this.sessionGeneration || submittedLease !== this.lease))
+        throw new Error('FAN_CONTROL_INTENT_SUPERSEDED:enable-failure-owner');
       if (isTerminalFanControlRefusal(error)) {
         this.parkTerminalControlRefusal(admittedIntentRevision, failureGeneration, failureProcess, failureEpoch, error);
         throw error;
@@ -6388,7 +6550,7 @@ export class FanHostLifecycle {
       // 保持当前状态 + 抛错；不再 recoverAfterMutationFailure。
       // 920 F-3：但 Host 可能已在本次失败中关闭了 HC 会话，必须按权威快照回灌
       // 会话标志，否则 apply()/applyPreset() 的那次重试会跳过 Open/OpenEvents。
-      await this.resyncSessionFromHost(admittedIntentRevision, failureGeneration, failureProcess, failureEpoch);
+      await this.resyncSessionFromHost(admittedIntentRevision, failureGeneration, failureProcess, failureEpoch, error);
       throw error;
     }
   }
@@ -6412,6 +6574,7 @@ export class FanHostLifecycle {
     const failureGeneration = this.powerGeneration;
     const failureProcess = this.process;
     const failureEpoch = this.heartbeatEpoch;
+    let submittedSession: number | undefined, submittedLease: FanLease | null | undefined;
     try {
       if (!this.opened) {
         this.advanceSessionGeneration();
@@ -6446,7 +6609,9 @@ export class FanHostLifecycle {
       this.assertControlWriteAdmissionCurrent(admittedIntentRevision, writeSession, writeProcess, writeEpoch, writeRecoveryToken);
       this.admitCoordinatorWrite('preset');
       const writePowerLineRevision = this.powerLineReplayRevision;
-      const applied = await this.adapter.applyPreset(name, this.lease?.leaseId, nodes);
+      submittedSession = writeSession;
+      submittedLease = this.lease;
+      const applied = await this.adapter.applyPreset(name, submittedLease?.leaseId, nodes);
         if (requestContext?.requestCurrent) await this.requireControlRequestCurrent(requestContext);
       this.assertIntentStillCurrent(admittedIntentRevision, 'preset-after-write');
       this.assertControlWriteReceiptCurrent(writeSession, writeProcess, writeEpoch, writeRecoveryToken);
@@ -6470,6 +6635,8 @@ export class FanHostLifecycle {
       // The later queued owner owns cleanup/session reconciliation. Do not
       // let this retired reply resync over its power or control state.
       if (error instanceof Error && error.message.startsWith('FAN_CONTROL_INTENT_SUPERSEDED:')) throw error;
+      if (submittedSession !== undefined && (submittedSession !== this.sessionGeneration || submittedLease !== this.lease))
+        throw new Error('FAN_CONTROL_INTENT_SUPERSEDED:preset-failure-owner');
       if (isTerminalFanControlRefusal(error)) {
         this.parkTerminalControlRefusal(admittedIntentRevision, failureGeneration, failureProcess, failureEpoch, error);
         throw error;
@@ -6485,7 +6652,7 @@ export class FanHostLifecycle {
       // 保持当前状态 + 抛错；不再 recoverAfterMutationFailure。
       // 920 F-3：但 Host 可能已在本次失败中关闭了 HC 会话，必须按权威快照回灌
       // 会话标志，否则 apply()/applyPreset() 的那次重试会跳过 Open/OpenEvents。
-      await this.resyncSessionFromHost(admittedIntentRevision, failureGeneration, failureProcess, failureEpoch);
+      await this.resyncSessionFromHost(admittedIntentRevision, failureGeneration, failureProcess, failureEpoch, error);
       throw error;
     }
   }
@@ -6593,7 +6760,9 @@ export class FanHostLifecycle {
     return this.renewHeartbeat(false);
   }
 
-  private async renewHeartbeat(fromTimer: boolean): Promise<FanLease> {
+  private renewHeartbeat(fromTimer: false): Promise<FanLease>;
+  private renewHeartbeat(fromTimer: true): Promise<void>;
+  private renewHeartbeat(fromTimer: boolean): Promise<FanLease | void> {
     // Capture before enqueue: off/new intent can arrive while this renewal
     // waits behind a hardware operation, not only while its HTTP reply waits.
     const attempt: FanHeartbeatAttempt = {
@@ -6602,6 +6771,7 @@ export class FanHostLifecycle {
       session: this.sessionGeneration,
       hostProcess: this.process,
       leaseId: this.lease?.leaseId ?? '',
+      leaseGeneration: this.lease?.generation,
       generation: Math.max(0, Math.floor(this.powerGeneration)),
       hostPid: this.process?.pid ?? 0,
     };
@@ -6617,16 +6787,23 @@ export class FanHostLifecycle {
     return this.enqueue(async () => {
       // Retire the queued predecessor before any cleanup of current maintenance.
       // A current missing lease still takes its original unavailable/stop path.
-      if (!this.isHeartbeatIntentCurrent(attempt)
-          || (this.lease !== null && this.lease.leaseId !== attempt.leaseId))
+      if (this.lease ? !this.isHeartbeatResultCurrent(attempt) : !this.isHeartbeatIntentCurrent(attempt))
         throw new Error('FAN_HEARTBEAT_SUPERSEDED');
-      if (this.state !== 'ready' || !this.lease) {
+      // A fresh renderer can maintain a verified resident lease before it owns HC startup.
+      const residentLease = this.state === 'stopped' && this.canRenewReattachedLease?.() === true;
+      if ((this.state !== 'ready' && !residentLease) || !this.lease) {
         this.stopHeartbeat();
         throw new Error('Fan lease 不可用');
       }
       let renewed: FanLease;
       try {
         renewed = await this.adapter.heartbeat(attempt.leaseId);
+        // The Host extends the expiry; it does not issue a new lease here.
+        // A legacy lease may lack a generation, but a known one must survive.
+        if (renewed.leaseId !== attempt.leaseId ||
+            (attempt.leaseGeneration !== undefined && renewed.generation !== attempt.leaseGeneration)) {
+          throw new FanApiError('风扇续租回执与当前租约不一致', 0, 'FAN_HTTP_RESULT_UNKNOWN', '/api/heartbeat');
+        }
       } catch (error) {
         this.heartbeatTimerEvidence = null;
         // G8：**迟到**失败（睡眠/关闭边界或新代次已作废本代心跳）不得清新 lease，
@@ -6639,7 +6816,8 @@ export class FanHostLifecycle {
           });
           throw error;
         }
-        fanDiagnosticLog('lifecycle.heartbeat-failure', { state: this.state, error: describeUnknownError(error) });
+        this.noteHeartbeatFailure(attempt, error);
+        fanDiagnosticLogLazy('lifecycle.heartbeat-failure', () => ({ state: this.state, error: describeUnknownError(error) }));
         // A missing acknowledgement does not invalidate the issued token.
         // Keep its unchanged receipt and the existing cadence; the next Host
         // request still validates the token/expiry before any device operation.
@@ -6651,12 +6829,9 @@ export class FanHostLifecycle {
         // A declared current session fault cannot renew this issued lease.
         // Retire its cadence and let the one bounded owner inspect HC retirement;
         // an unknown transport/server result still preserves its lease below.
-        if (error instanceof FanApiError && error.status === 409
-            && (error.errorCode === 'FAULT_LOCKED' || error.errorCode === 'HC_SESSION_UNAVAILABLE')) {
-          this.invalidateHeartbeatEpoch();
+        if (isDeclaredFanSessionFault(error)) {
+          this.retireFaultedHeartbeat();
           attempt.epoch = this.heartbeatEpoch;
-          this.lease = null;
-          this.stopHeartbeat();
           this.publishControlDisplay();
           this.retainControlForSelfHeal({
             action: 'heartbeat-self-heal', intentRevision: attempt.intentRevision, generation: attempt.generation,
@@ -6717,7 +6892,7 @@ export class FanHostLifecycle {
             const applied = await this.applyMutation(curve);
             this.assertControlWriteCompletionCurrent(applied);
             fanDiagnosticLog('lifecycle.lease-reacquired', { state: this.state });
-            if (this.lease) return { ...this.lease };
+            if (this.lease) return fromTimer ? undefined : { ...this.lease };
           } catch (reacquireError) {
             if (this.isHeartbeatIntentCurrent(attempt, repairSession)) this.retainControlForSelfHeal({
               action: 'heartbeat-self-heal', intentRevision: attempt.intentRevision, generation: attempt.generation,
@@ -6740,11 +6915,16 @@ export class FanHostLifecycle {
           leaseId: attempt.leaseId,
           renewedLeaseId: renewed.leaseId,
         });
+        if (fromTimer) return;
         return this.lease ? { ...this.lease } : { ...renewed };
       }
+      const failed = this.heartbeatFailureWindow;
+      const sameFailedScope = failed !== null && this.isHeartbeatResultCurrent(failed.attempt) &&
+        renewed.leaseId === attempt.leaseId;
       this.lease = renewed;
-      if (fromTimer) this.logTimerHeartbeatSuccess(attempt, renewed.generation);
-      else fanDiagnosticLogLazy('lifecycle.heartbeat-success', this.heartbeatSuccessDetails);
+      this.finishHeartbeatFailure(sameFailedScope ? 'renewed' : 'scope-changed');
+      if (fromTimer) return this.logTimerHeartbeatSuccess(attempt, renewed.generation);
+      fanDiagnosticLogLazy('lifecycle.heartbeat-success', this.heartbeatSuccessDetails);
       return { ...this.lease };
     });
   }
@@ -6774,8 +6954,51 @@ export class FanHostLifecycle {
     }
   }
 
+  // Diagnostic only. Drive the summary from existing current results, not a new timer.
+  private noteHeartbeatFailure(attempt: FanHeartbeatAttempt, error: unknown): void {
+    if (!isNativeRuntime) return;
+    const code = error instanceof FanApiError ? error.errorCode : undefined;
+    const category: FanHeartbeatFailureCategory = code === 'FAN_PUBLIC_POWER_SUPERSEDED' ? 'power-superseded'
+      : code === 'FAN_HTTP_RESULT_UNKNOWN' ? 'result-unknown' : code === 'HC_OPERATION_BUSY' ? 'busy'
+      : code === 'LEASE_INVALID' || code === 'LEASE_REQUIRED' ? 'lease-refused' : 'other';
+    const now = performance.now();
+    const previous = this.heartbeatFailureWindow;
+    if (previous === null || !this.isHeartbeatResultCurrent(previous.attempt)) {
+      this.finishHeartbeatFailure('scope-changed');
+      const current = { attempt: { ...attempt }, number: ++this.heartbeatFailureWindowNumber,
+        category, count: 1, started: now, lastOffered: now };
+      this.heartbeatFailureWindow = current;
+      this.emitHeartbeatFailure(current, 'first', now);
+      return;
+    }
+    previous.count += 1;
+    const changed = previous.category !== category;
+    previous.category = category;
+    if (!changed && now - previous.lastOffered < 60_000) return;
+    previous.lastOffered = now;
+    this.emitHeartbeatFailure(previous, changed ? 'category-changed' : 'continuing', now);
+  }
+
+  private finishHeartbeatFailure(stage: 'renewed' | 'scope-changed' | 'stopped'): void {
+    const window = this.heartbeatFailureWindow;
+    if (window === null) return;
+    this.heartbeatFailureWindow = null;
+    this.emitHeartbeatFailure(window, stage, performance.now());
+  }
+
+  private emitHeartbeatFailure(window: FanHeartbeatFailureWindow, action: FanHeartbeatFailureStage, now: number): void {
+    fanLifecycleEvidence('lifecycle.heartbeat-failure-window', {
+      action, reason: window.category, generation: window.attempt.generation,
+      controlScope: window.attempt.session, heartbeatEpoch: window.attempt.epoch,
+      intentRevision: window.attempt.intentRevision, windowNumber: window.number,
+      viewTimeOriginMs: Math.floor(performance.timeOrigin),
+      failureCount: window.count, elapsedMs: Math.max(0, Math.floor(now - window.started)),
+    });
+  }
+
   /** G8（§4）：使所有**在途**心跳回包失效（不停止未来的 tick）。 */
   private invalidateHeartbeatEpoch(retainPendingAcquisitionForCleanup = false): void {
+    this.finishHeartbeatFailure('scope-changed');
     this.heartbeatEpoch += 1;
     if (!retainPendingAcquisitionForCleanup) this.acquisitionBoundaryEpoch = this.heartbeatEpoch;
   }
@@ -6791,7 +7014,8 @@ export class FanHostLifecycle {
   }
 
   private isHeartbeatResultCurrent(attempt: FanHeartbeatAttempt): boolean {
-    return this.isHeartbeatIntentCurrent(attempt) && this.lease?.leaseId === attempt.leaseId;
+    return this.isHeartbeatIntentCurrent(attempt) && this.lease?.leaseId === attempt.leaseId
+      && this.lease.generation === attempt.leaseGeneration;
   }
 
   /** 协调层协议完整性：lease 存活期间 5s 周期续租（TTL=15s 的续租侧义务）。 */
@@ -6799,21 +7023,35 @@ export class FanHostLifecycle {
     // Curve updates do not renew the Host TTL. Preserve the existing cadence
     // so frequent manual work cannot postpone its next heartbeat indefinitely.
     if (this.heartbeatTimer !== null) return;
-    this.heartbeatTimer = setInterval(() => {
-      if (this.timerHeartbeatPending) return;
-      const pending = this.renewHeartbeat(true).then(() => undefined, () => undefined);
-      this.timerHeartbeatPending = pending;
-      void pending.then(() => {
+    const tick = () => {
+      // A retired callback must not capture a successor's lease, even if
+      // the runtime reused its numeric interval handle.
+      if (this.heartbeatTick !== tick || this.timerHeartbeatPending) return;
+      const finish = () => {
         if (this.timerHeartbeatPending === pending) this.timerHeartbeatPending = null;
-      });
-    }, this.heartbeatIntervalMs);
+      };
+      const pending = this.renewHeartbeat(true).then(finish, finish);
+      this.timerHeartbeatPending = pending;
+    };
+    this.heartbeatTimer = setInterval(tick, this.heartbeatIntervalMs);
+    this.heartbeatTick = tick;
+  }
+
+  private retireFaultedHeartbeat(): void {
+    this.invalidateHeartbeatEpoch();
+    this.lease = null;
+    this.stopHeartbeat();
   }
 
   private stopHeartbeat(): void {
+    this.canRenewReattachedLease = null;
+    this.finishHeartbeatFailure('stopped');
     this.heartbeatTimerEvidence = null;
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
+    if (this.heartbeatTimer !== null) {
+      const handle = this.heartbeatTimer;
+      this.heartbeatTick = null;
       this.heartbeatTimer = null;
+      clearInterval(handle);
     }
   }
 
@@ -6960,6 +7198,47 @@ export class FanHostLifecycle {
     return true;
   }
 
+  async recheckTemperatureSafetyHandoff(
+    permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>,
+    viewCurrent: () => boolean,
+  ): Promise<boolean> {
+    const { process, sessionGeneration, powerGeneration, heartbeatEpoch } = this;
+    const revision = this.controlIntentRevisionValue;
+    const lease = this.lease;
+    const current = () => viewCurrent() && permit.current() && !!process && process === this.process &&
+      sessionGeneration === this.sessionGeneration && powerGeneration === this.powerGeneration &&
+      heartbeatEpoch === this.heartbeatEpoch && revision === this.controlIntentRevisionValue &&
+      !!lease?.leaseId && lease.leaseId === this.lease?.leaseId && lease.generation === this.lease?.generation &&
+      this.opened && this.eventsOpened && this.writeReady && this.state === 'ready' &&
+      this.hasActiveControlIntent() && !this.recoveryIntent;
+    if (!current()) return false;
+    try {
+      return await this.enqueue(async () => {
+        if (!current()) return false;
+        const remote = await this.adapter.getState(1500);
+        const handoff = remote.temperatureSafetyHandoff;
+        const curve = this.activeCurve;
+        if (!current() || !curve?.length || !handoff ||
+            typeof handoff.receiptId !== 'string' || !/^[a-f0-9]{32}$/.test(handoff.receiptId) ||
+            !Number.isSafeInteger(handoff.leaseGeneration) || handoff.leaseGeneration <= 0 ||
+            handoff.leaseGeneration !== lease?.generation || handoff.leaseGeneration !== remote.leaseGeneration ||
+            remote.lease?.leaseId !== lease?.leaseId || remote.lease?.generation !== handoff.leaseGeneration ||
+            !Number.isSafeInteger(handoff.powerOperationGeneration) || handoff.powerOperationGeneration < 0 ||
+            handoff.powerOperationGeneration !== remote.powerOperationGeneration) return false;
+        const requireCurrent = () => {
+          if (!current()) throw new Error('FAN_CONTROL_INTENT_SUPERSEDED:temperature-safety-handoff');
+        };
+        await this.applyMutation(cloneFanNodes(curve), revision, undefined, undefined, requireCurrent,
+          { receiptId: handoff.receiptId, power: permit.wire });
+        fanDiagnosticLog('lifecycle.temperature-handoff-reapplied', { powerGeneration, leaseGeneration: handoff.leaseGeneration });
+        return true;
+      });
+    } catch (error) {
+      if (current()) fanDiagnosticLog('lifecycle.temperature-handoff-refused', { error: describeUnknownError(error) });
+      return false;
+    }
+  }
+
   /**
    * FAN-929（2026-09-27 用户裁决）：AC/DC 电源档变化的**事件驱动重放**。
    *
@@ -7078,40 +7357,61 @@ export class FanHostLifecycle {
     const sameHostBoundary = () => generation === this.powerGeneration && sessionGeneration === this.sessionGeneration
       && hostProcess === this.process && boundaryEpoch === this.acquisitionBoundaryEpoch;
     const stillCurrent = () => revision === this.controlIntentRevisionValue && sameHostBoundary() && !this.isDisabledState();
-    const canMaintainLease = async () => {
-      if (this.publishedWakeAdmissionGeneration === generation) {
-        try { await this.requirePublishedWakeForWrite(generation, revision); }
-        catch (error) {
-          if (!stillCurrent() || error instanceof FanAutomaticNativeWakePending) return false;
-          throw error;
-        }
-      }
-      return stillCurrent();
-    };
-    // A cached token proves neither current Host readiness nor current ownership.
-    // Lease acquisition and its stale-result release are ownership mutations.
-    // Keep them on the same queue as manual apply/OFF/Close so a late
-    // reattach cannot release a lease already adopted by a newer control.
+    // Keep lease acquisition and stale-result release ordered with manual apply/OFF/Close.
     return this.enqueue(async () => {
       if (!stillCurrent()) return false;
       const readEpoch = this.heartbeatEpoch;
+      const current = () => stillCurrent() && readEpoch === this.heartbeatEpoch;
+      const ownsLease = (lease: FanLease) => current() && this.lease?.leaseId === lease.leaseId
+        && this.lease.generation === lease.generation;
+      const canMaintainLease = async () => {
+        if (this.publishedWakeAdmissionGeneration === generation) {
+          try { await this.requirePublishedWakeForWrite(generation, revision); }
+          catch (error) {
+            if (!current() || error instanceof FanAutomaticNativeWakePending) return false;
+            throw error;
+          }
+        }
+        return current();
+      };
+      const maintainLease = (lease: FanLease) => {
+        this.canRenewReattachedLease = () => ownsLease(lease)
+          && this.nativeReattachedCurve !== null && this.desiredCurve === this.nativeReattachedCurve;
+        this.startHeartbeat();
+      };
       let remote: FanState | null = null;
-      try { remote = await this.adapter.getState(undefined, 'reattach-readback'); }
+      try {
+        if (!await this.bindResidentSessionCredential(current, monotonicNowMs() + 5000) || !current()) return false;
+        remote = await this.adapter.getState(undefined, 'reattach-readback');
+      }
       catch (error) {
         if (isTerminalFanControlRefusal(error)) {
-          if (stillCurrent()) this.parkTerminalControlRefusal(revision, generation, hostProcess, readEpoch, error);
+          if (current()) this.parkTerminalControlRefusal(revision, generation, hostProcess, readEpoch, error);
           throw error;
         }
       }
-      const generationEvidence = remote ? this.snapshotGenerationEvidence(remote) : null;
-      if (!remote || !stillCurrent() || unsupportedFanControlError(remote)
-          || this.classifyControlAdmission(remote, true, false, generationEvidence ?? undefined) !== 'accepting') return false;
-      this.syncRemoteSessionState(remote, generationEvidence ?? undefined);
-      if (!stillCurrent()) return false;
+      if (!remote || !current() || unsupportedFanControlError(remote)) return false;
+      const generationEvidence = this.snapshotGenerationEvidence(remote);
+      const accepting = this.classifyControlAdmission(remote, true, false, generationEvidence) === 'accepting';
+      if (accepting) {
+        this.syncRemoteSessionState(remote, generationEvidence);
+        if (!current()) return false;
+      }
+      // A current OEM return ends maintenance even when Host admission
+      // has closed. Never adopt a denied snapshot or retire a newer wake.
+      if (remote.oemRestoreConfirmed === true) {
+        if (!accepting && generationEvidence.freshness !== 'current') return false;
+        this.stopHeartbeat();
+        if (this.state === 'ready') this.setState('awaiting-control');
+        return false;
+      }
+      if (!accepting) return false;
       if (this.lease) {
-        if (!this.remoteFanControlHealthy(remote, generationEvidence ?? undefined)) return false;
-        if (!await canMaintainLease()) return false;
-        this.startHeartbeat(); return true;
+        if (!this.remoteFanControlHealthy(remote, generationEvidence)) return false;
+        const lease = this.lease;
+        if (!await canMaintainLease() || !ownsLease(lease)) return false;
+        maintainLease(lease);
+        return true;
       }
       const state = String(remote.state ?? '').toLowerCase();
       const sessionReady = state === 'ready' && String(remote.protocolVersion ?? '') === '2'
@@ -7124,12 +7424,12 @@ export class FanHostLifecycle {
         // A new client lease still needs the current public wake grant.
         if (this.publishedWakeAdmissionGeneration === generation) {
           await this.requirePublishedWakeForWrite(generation, revision);
-          if (!stillCurrent()) return false;
+          if (!current()) return false;
         } else {
           // The first public notification may still be in flight after the
           // Host has opened the device. Its Ready cannot authorise a lease.
           const power = await this.readPowerSnapshotForSynchronization(1);
-          if (!stillCurrent() || acquireEpoch !== this.heartbeatEpoch) return false;
+          if (!current()) return false;
           if (power && power.generation > generation) return false;
           if (this.publishedWakeAdmissionGeneration === generation || this.isSleepWindow()
               || (power && (power.known === false || power.notificationPending === true || power.phase !== 'ready'
@@ -7140,7 +7440,7 @@ export class FanHostLifecycle {
           }
         }
         const acquired = await this.adapter.acquireControl();
-        if (!stillCurrent()) {
+        if (!current()) {
           // Only the same Host/power boundary can retire this new acquisition
           // before a queued newer intent. A wake/owner change owns its cleanup.
           if (sameHostBoundary()) await this.adapter.releaseControl(acquired.leaseId).catch(() => undefined);
@@ -7148,12 +7448,12 @@ export class FanHostLifecycle {
         }
         this.lease = acquired;
         // Keep the token for ordered cleanup, but do not renew it on an old grant.
-        if (!await canMaintainLease()) return false;
+        if (!await canMaintainLease() || !ownsLease(acquired)) return false;
         // Existing control was proved by the authenticated read above; acquire
         // returns only a lease, so mirror that lease into this display receipt.
         this.observeControlDisplay({ ...remote, lease: acquired, leaseGeneration: acquired.generation });
-        if (!stillCurrent()) return false;
-        this.startHeartbeat();
+        if (!ownsLease(acquired)) return false;
+        maintainLease(acquired);
         fanLifecycleEvidence('lifecycle.renderer-lease-acquired', {
           state: this.state,
           generation: this.powerGeneration,
@@ -7161,13 +7461,13 @@ export class FanHostLifecycle {
         return true;
       } catch (error) {
         if (error instanceof FanAutomaticNativeWakePending) {
-          if (stillCurrent() && !this.recoveryIntent)
+          if (current() && !this.recoveryIntent)
             this.noteRecoveryIntentPending('renderer-lease-public-wake', generation, false, undefined,
               { requirePublishedWake: true });
           return false;
         }
         if (isTerminalFanControlRefusal(error)) {
-          if (stillCurrent()) this.parkTerminalControlRefusal(revision, generation, hostProcess, acquireEpoch, error);
+          if (current()) this.parkTerminalControlRefusal(revision, generation, hostProcess, acquireEpoch, error);
           throw error;
         }
         fanDiagnosticLog('lifecycle.renderer-lease-acquire-failed', {
@@ -7492,7 +7792,8 @@ export class FanHostLifecycle {
     return async <T>(submit: () => Promise<T | undefined>): Promise<T | undefined> => {
       for (const retry of [false, true]) {
         if (!await waitForGrant()) return;
-        if (retry && !await preferenceStillOn()) return;
+        // The first grant may also have waited through a preference change.
+        if ((retry || !retainedCurve) && (!current() || !await preferenceStillOn())) return;
         if (!current() || monotonicNowMs() >= deadline) return;
         try { return await submit(); }
         catch (error) {
@@ -7785,7 +8086,7 @@ export class FanHostLifecycle {
     }
     // An initial ON can reach sleep before its first handshake completes. The
     // retired reply cannot authorize this wake; refresh the current owner's
-    // handshake once, without another launcher or a manual-rescue permission.
+    // handshake without another launcher or a manual-rescue permission.
     if (this.process && !this.writeReady) {
       const process = this.process, session = this.sessionGeneration, epoch = this.heartbeatEpoch;
       const cancellationRevision = this.controlCancellationRevisionValue;
@@ -7799,6 +8100,14 @@ export class FanHostLifecycle {
       if (!this.isResumeReplayCurrent(generation, intentRevision)) {
         this.logResumeReplaySuperseded(generation, intentRevision);
         return;
+      }
+      if (isColdMetadataTimeout(handshake, this.config.protocolVersion)) {
+        throw new FanWakeMetadataTimeout(() => {
+          this.assertStartupReadCurrent(generation, process, session, epoch, cancellationRevision);
+          this.assertAdmissionContextCurrent(context, 'wake-metadata-retry');
+          if (!this.coordinator.isWakeReady(generation))
+            throw new Error('FAN_CONTROL_INTENT_SUPERSEDED:wake-metadata-retry');
+        });
       }
       const gate = this.acceptCurrentHandshake(handshake);
       if (!gate.allowed || !gate.writeReady)
@@ -8177,6 +8486,35 @@ export class FanHostLifecycle {
   private isSleepWindow(): boolean {
     const phase = this.coordinator.currentPhase;
     return phase === 'suspending' || phase === 'suspended' || phase === 'resuming';
+  }
+
+  /** Load the existing resident credential after WebView recreation. */
+  private async bindResidentSessionCredential(current: () => boolean, deadline: number): Promise<boolean> {
+    const adapter = this.adapter;
+    const config = this.config;
+    if (!(adapter instanceof HttpFanApiAdapter) || !isNativeRuntime || config.aiMockSession) return true;
+    const bound = () => current() && this.config === config && monotonicNowMs() < deadline;
+    if (!bound()) return false;
+    if (isSessionToken(config.sessionToken)) {
+      adapter.setSessionToken(config.sessionToken);
+      return true;
+    }
+    const credential = await this.observeAdmissionRead(async () => {
+      const directory = await app.fanStateDir();
+      if (typeof directory !== 'string' || !directory || !bound()) return null;
+      const path = joinWindowsPath(directory, 'YeManFanHost.session');
+      const token = (await fs.readTextFile(path, 4096)).trim();
+      return isSessionToken(token) ? { path, token } : null;
+    }, Math.max(1, deadline - monotonicNowMs())).catch(() => null);
+    if (!bound()) return false;
+    // Startup or another read can bind a successor while the sidecar read waits.
+    if (!isSessionToken(config.sessionToken)) {
+      if (!credential) return false;
+      config.sessionTokenPath = credential.path;
+      config.sessionToken = credential.token;
+    }
+    adapter.setSessionToken(config.sessionToken);
+    return true;
   }
 
   /**

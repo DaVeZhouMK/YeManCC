@@ -1,12 +1,16 @@
 // Deterministic production data-link failure injection. No native/device IO.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_LINK_AUDIT_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/data-link-robustness-20261012');fs.mkdirSync(out,{recursive:true});
+import {importMonitorBundle,monitorMemoryTemp,resolveHwinfoOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const root=process.cwd();
+monitorMemoryTemp();
+const requested=process.argv.includes('--receipt-only')?null:process.env.YMCC_LINK_AUDIT_OUT;
+const out=requested?resolveHwinfoOutput(requested):null;
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const extras=fs.existsSync('src/bridge/monitorTopProjection.ts')?"export * from './src/bridge/monitorTopProjection.ts';":'';
 const aging=fs.existsSync('src/bridge/monitorHudFreshness.ts')?"export * from './src/bridge/monitorHudFreshness.ts';":'';
 const mocks={'./ipc':'export class IpcRemoteError extends Error {} export async function invoke(){throw Error("no native IPC in audit")}export const isNativeRuntime=false;export function on(){return()=>{}}', './api':'export const windowApi={};export const fs={};','./monitorAppliedTdp':'export function subscribeMonitorTdpState(){return()=>{}}export function advanceMonitorTdpDisplay(){}'};
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorData.ts';export * from './src/bridge/monitorHudPreview.ts';export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/desktopHudProtocol.ts';export * from './src/bridge/monitorHudProtocol.ts';${extras}${aging}`},bundle:true,format:'esm',platform:'node',write:false,alias:{'@':path.join(root,'src')},plugins:[{name:'no-runtime',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:null);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}))}}]});
-const file=path.join(out,'links-under-test.mjs');fs.writeFileSync(file,result.outputFiles[0].text);const m=await import('file:///'+file.replaceAll('\\','/')+'?'+Date.now());
+const m=await importMonitorBundle(result,'monitor-data-link');
 const cases=[];async function test(name,fn){try{await fn();cases.push({name,ok:true});}catch(e){cases.push({name,ok:false,error:String(e.message)});}}
 const flush=async()=>{for(let i=0;i<10;i++)await Promise.resolve()};
 function battery(now,patch={}){return {ts:now,tdpW:20,hwDown:false,hasBattery:true,batteryPercent:75,batteryStatusTs:now,ac:0,chargeW:-24,batteryPowerValid:true,batteryPowerEstimated:true,batteryPowerSource:'energy-delta',batteryPowerTs:now,batteryPowerWindowMs:30000,remainMin:150,batteryTimeValid:true,batteryTimeEstimated:true,batteryTimeTs:now,batteryTimeSource:'energy-power',coreUsage:[20,30],coreUsageTs:now,...patch};}
@@ -97,4 +101,11 @@ await test('HW grace never holds independent channels and each real deadline exp
 await test('late expiry callbacks after repeated dispose cannot publish or rearm retained hardware',()=>{const h=hardwareGapHarness();h.owner.accept(hardwareGapData());h.set(104000);h.owner.accept(missingHardware());const queued=[...h.timers.values()].map(t=>t.fn);const before=h.last();h.owner.dispose();h.owner.dispose();for(const callback of queued)callback();h.owner.accept(hardwareGapData(9));assert.equal(h.last(),before);assert.equal(h.timers.size,0)});
 await test('a synchronous newer acceptance inside display callbacks keeps its own deadline',()=>{let now=100000,id=0,last,reenter=false;const timers=new Map();let owner;owner=m.createHudAgeLease({now:()=>now,emit:v=>{last=v;if(reenter){reenter=false;now=105000;owner.accept({...hardwareGapData(),freshUntil:{hardware:111000,gpu:111000}})}},setTimer:(fn,ms)=>{timers.set(++id,{fn,at:now+ms});return id},clearTimer:id=>timers.delete(id)});owner.accept(hardwareGapData());now=104000;reenter=true;owner.accept(missingHardware());assert.equal(owner.pending(),true);assert.equal(timers.size,1);assert.equal([...timers.values()][0].at,111000);now=111000;for(const [key,t] of [...timers]){timers.delete(key);t.fn()}assert.equal(last.values.cpuPower,null);owner.dispose();assert.equal(timers.size,0)});
 await test('HW display session survives bounded wire normalization and input equality',()=>{const data=hardwareGapData();assert.equal(m.boundedHudData(data).hardwareSession,8);assert(!m.sameHudData(data,{...data,hardwareSession:9}));assert.equal(m.boundedHudData({...data,hardwareSession:'8'}).hardwareSession,undefined)});
-const report={ok:cases.every(c=>c.ok),passed:cases.filter(c=>c.ok).length,failed:cases.filter(c=>!c.ok).length,cases,scope:'Production TS/hub/preview owner and wire-contract logic; virtual time, synthetic replies, no hardware/native/game/CPU test.'};fs.writeFileSync(path.join(out,process.env.YMCC_AUDIT_EXPECT_BUGS?'BEFORE.json':'SELFTEST.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({...report,cases:cases.map(c=>({...c,error:c.error?.slice(0,300)}))},null,2));if(!report.ok&&!process.env.YMCC_AUDIT_EXPECT_BUGS)process.exitCode=1;
+const report={ok:cases.every(c=>c.ok),passed:cases.filter(c=>c.ok).length,failed:cases.filter(c=>!c.ok).length,cases,scope:'Production TS/hub/preview owner and wire-contract logic; virtual time, synthetic replies, no hardware/native/game/CPU test.'};
+if(out)await withHwinfoFixtureOutput(out,'data-link',dir=>{
+ const file=path.join(dir,process.env.YMCC_AUDIT_EXPECT_BUGS?'BEFORE.json':'SELFTEST.json');
+ assert(!fs.lstatSync(file,{throwIfNoEntry:false}),'Data link receipt already exists');
+ fs.writeFileSync(path.join(dir,'links-under-test.mjs'),result.outputFiles[0].contents,{flag:'wx'});
+ fs.writeFileSync(file,JSON.stringify(report,null,2),{flag:'wx'});
+});
+console.log(JSON.stringify({...report,cases:cases.map(c=>({...c,error:c.error?.slice(0,300)}))},null,2));if(!report.ok&&!process.env.YMCC_AUDIT_EXPECT_BUGS)process.exitCode=1;

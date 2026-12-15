@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {createRequire} from 'node:module';import {createServer} from 'node:http';import {build} from 'esbuild';
-const root=process.cwd(),require=createRequire(path.join(root,'package.json'));const {parse,compileScript,compileStyle}=require('vue/compiler-sfc');const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_mode-test.cjs')('playwright');
+const root=process.cwd(),require=createRequire(path.join(root,'package.json'));const {parse,compileScript,compileStyle}=require('vue/compiler-sfc');const {chromium}=createRequire(process.env.YMCC_BROWSER_DEPENDENCIES ? path.join(process.env.YMCC_BROWSER_DEPENDENCIES,'_mode-test.cjs') : 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_mode-test.cjs')('playwright');
 const out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Deliverables/Steam-Mode-Switch-20261011/validation/browser');fs.mkdirSync(out,{recursive:true});
+const summaryOnly=process.argv[3]==='--library-summary-only';
 const wakeOnly=process.argv[3]==='--wake-only';
 const linkedRecoveryOnly=process.argv[3]==='--linked-recovery-only';
 const linkedIpc=`
@@ -35,15 +36,15 @@ const ipc=`export async function invoke(cmd,args,{signal,timeoutMs}={}){const f=
  return receipt;
 }if(cmd==='steam.ui.showBigPicture'){f.shows=(f.shows||0)+1;f.showArgs=args;return {ok:true}}if(cmd==='steam.uiMode.set'){f.requests.push(args);if(f.holdSwitch)await new Promise(resolve=>window.releaseSwitch=resolve);if(f.switchFail)throw Error('fixture switch failed');if(!f.unconfirmed){f.mode=args.mode;window.dispatchEvent(new Event('ipc:steam.uiStateChanged'));}return {ok:true}}throw Error('unexpected IPC '+cmd)}export function on(event,handler){const notify=e=>handler(e.detail,e);window.addEventListener('ipc:'+event,notify);return()=>window.removeEventListener('ipc:'+event,notify)}`;
 const mocks={
- '@/bridge/yeman':`export const STEAM_ADDONS=[];export const steamAddonExists=async()=>false,steamAddonSet=async()=>{},steamCustomAddonAdd=async()=>({}),steamCustomAddonRemove=async()=>{},steamCustomAddonSet=async()=>{},steamCustomAddons=async()=>[],steamExeExists=async()=>true,steamRunning=async()=>window.fixture.running;export async function launchSteam(){window.fixture.launches++;window.fixture.running=true;window.fixture.mode=window.fixture.launchMode};export async function launchSteamAddon(){window.fixture.launches++};export async function steamStop(){window.fixture.stops++}`,
+ '@/bridge/yeman':`export const captureTaskBatchPower=()=>{throw Error("Unexpected task write")};export const STEAM_ADDONS=[];export const steamAddonExists=async()=>false,steamAddonSet=async()=>{},steamCustomAddonAdd=async()=>({}),steamCustomAddonRemove=async()=>{},steamCustomAddonSet=async()=>{},steamCustomAddons=async()=>[],steamExeExists=async()=>true,steamRunning=async()=>window.fixture.running;export async function launchSteam(){window.fixture.launches++;window.fixture.running=true;window.fixture.mode=window.fixture.launchMode};export async function launchSteamAddon(){window.fixture.launches++};export async function steamStop(){window.fixture.stops++}`,
  '@/bridge/api':`export const dialog={openFile:async()=>window.fixture.picked??null},shell={execute:async()=>{throw Error('unexpected shell')}}`,
  '@/bridge/uiLifecycle':`export const isUiVisible=()=>window.fixture.visible!==false&&window.fixture.inputReady!==false;export const getUiVisibilityState=()=>({documentVisible:window.fixture.visible!==false,nativeWindowVisible:true,powerReady:window.fixture.inputReady!==false});export const onUiVisibilityChange=()=>()=>{}`,
  '@/bridge/deckySidebar':`export const deckySidebar={get:async()=>({enabled:true,revision:1,phase:'ready'}),subscribe:()=>()=>{},setEnabled:async()=>({enabled:true,revision:2,phase:'ready'})};export const deckySidebarCanRepair=()=>false,deckyConnectionSummary=()=>'',deckySidebarDescription=()=>'',deckySidebarSetupFailure=()=>''`,
  '@/bridge/steamAppearance':`export const steamAppearance={start:async()=>({backendReady:true})}`,
- '@/bridge/customSteamLibrary':`export const readCustomSteamLibrarySummary=async()=>({waiting:0,joined:0,needs:0,excluded:0}),launchCustomSteamLibrary=async()=>({ok:true})`,
+ '@/bridge/customSteamLibrary':`export const readCustomSteamLibrarySummary=async signal=>{const f=window.fixture;if(!f.trackSummary)return {waiting:0,joined:0,needs:0,excluded:0};const joined=++f.summaryReads;if(f.holdSummary){f.holdSummary=false;signal?.addEventListener("abort",()=>f.summaryRetired=true,{once:true});await new Promise(resolve=>f.releaseSummary=resolve)}return {waiting:0,joined,needs:0,excluded:0}},launchCustomSteamLibrary=async()=>({ok:true})`,
  '@/bridge/sharedGameMedia':`export const sharedGameMedia={preparationDescription:()=>'',subscribe:()=>()=>{}};export const steamWallpaperEnabled=()=>false,setSteamWallpaperEnabled=async()=>{}`,
  '@/bridge/gameMediaDownloads':`export const gameMediaDownloads={state:{},subscribe:()=>()=>{},cancelManual:async()=>{},requestNow:async()=>{}};export const backgroundDownloadEnabled=()=>false,setBackgroundDownloadEnabled=async()=>{},downloadDescription=()=>'',setDownloadCpuThreshold=async()=>{}`,
- '@/bridge/uiSettings':`export const getUiSetting=()=>30;export const setUiSettings=async()=>{}`,
+ '@/bridge/uiSettings':`export const getUiSetting=()=>30;export const setUiSettings=async()=>{},setUiScopedSwitch=async()=>{},refreshUiScopedSwitch=async()=>{},setUiWallpaperDownloadCpuThreshold=async()=>{},refreshUiWallpaperDownloadCpuThreshold=async()=>{}`,
  '@/components/SteamWallpaperPlaybackToggle.vue':`export default {render:()=>null}`,
  '@/components/SteamAppearanceCard.vue':`export default {template:'<div></div>'}`,
  '@/components/SteamQuickAccessMapping.vue':`export default {render:()=>null}`,
@@ -55,8 +56,43 @@ const result=await build({stdin:{contents:entry,loader:'ts',resolveDir:root},bun
  b.onLoad({filter:/\.vue$/},a=>{const {descriptor,errors}=parse(fs.readFileSync(a.path,'utf8'),{filename:a.path});assert.equal(errors.length,0);const id='data-v-mode',code=compileScript(descriptor,{id,inlineTemplate:true});for(const style of descriptor.styles){styles.push(compileStyle({source:style.content,filename:a.path,id,scoped:style.scoped}).code)}return {contents:code.content.replace('export default','const c=')+`;c.__scopeId=${JSON.stringify(id)};export default c;`,loader:'ts',resolveDir:path.dirname(a.path)}})
  }}]});
 const css=fs.readFileSync('src/styles/tokens.css','utf8')+'\n'+fs.readFileSync('src/styles/integratedConsole.css','utf8')+'\n'+styles.join('\n')+'\nbody{margin:0;padding:12px;background:#0b0e13;color:#f2f4fa;font-family:Segoe UI,sans-serif}button{font-family:inherit}.page{display:grid;gap:12px}.card{padding:14px;border-radius:14px;background:#141b26}.card-title{margin:0 0 10px}';
-const html=`<!doctype html><html><head><meta charset='utf-8'><style>${css}</style></head><body><div id='app'></div><script>window.fixture={running:true,mode:'desktop',launchMode:'desktop',reads:0,requests:[],launches:0,stops:0,fail:false,switchFail:false,power:{generation:2,phase:'ready',known:true,hardwareWritesAllowed:true,resumeReady:false,publicationRevision:1,suspendSerial:0,observedNotificationSequence:0}};</script><script src='/fixture.js'></script></body></html>`;
+const html=`<!doctype html><html><head><meta charset='utf-8'><style>${css}</style></head><body><div id='app'></div><script>window.fixture={trackSummary:${summaryOnly},holdSummary:${summaryOnly},summaryReads:0,running:true,mode:'desktop',launchMode:'desktop',reads:0,requests:[],launches:0,stops:0,fail:false,switchFail:false,power:{generation:2,phase:'ready',known:true,hardwareWritesAllowed:true,resumeReady:false,publicationRevision:1,suspendSerial:0,observedNotificationSequence:0}};</script><script src='/fixture.js'></script></body></html>`;
 const server=createServer((req,res)=>{res.setHeader('Content-Type',req.url==='/fixture.js'?'text/javascript':'text/html;charset=utf-8');res.end(req.url==='/fixture.js'?result.outputFiles[0].text:html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));
+if(summaryOnly){
+ let browser;
+ try{
+  browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+  const page=await browser.newPage();
+  const errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  await page.goto('http://127.0.0.1:'+server.address().port);
+  await page.waitForFunction(()=>typeof window.fixture.releaseSummary==='function');
+  const publish=(patch)=>page.evaluate(patch=>{
+   const f=window.fixture;
+   f.power={...f.power,...patch};
+   window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:f.power}));
+  },patch);
+  await publish({notificationPending:true});
+  assert.equal(await page.evaluate(()=>window.fixture.summaryReads),1);
+  await publish({notificationPending:false,suspendSerial:1,observedNotificationSequence:1,publicationRevision:2});
+  await page.waitForFunction(()=>document.querySelector('.custom-library-summary div:nth-child(2) strong')?.textContent==='2',null,{timeout:3500});
+  assert.equal(await page.evaluate(()=>window.fixture.summaryRetired),true);
+  await page.evaluate(()=>window.fixture.releaseSummary());
+  await publish({});
+  await publish({publicationRevision:3});
+  assert.equal(await page.locator('.custom-library-summary div:nth-child(2) strong').textContent(),'2');
+  assert.equal(await page.evaluate(()=>window.fixture.summaryReads),2);
+  await publish({notificationPending:true});
+  assert.equal(await page.evaluate(()=>window.fixture.summaryReads),2);
+  await publish({notificationPending:false,publicationRevision:4});
+  await page.waitForFunction(()=>document.querySelector('.custom-library-summary div:nth-child(2) strong')?.textContent==='3');
+  await page.evaluate(()=>window.dispatchEvent(new CustomEvent('customSteamLibrary:closed')));
+  await page.waitForFunction(()=>document.querySelector('.custom-library-summary div:nth-child(2) strong')?.textContent==='4');
+  assert.deepEqual(errors,[]);
+  console.log('Library summary passed: pending notification, successor Ready, late reply, duplicate and metadata publications, same-scope Ready, explicit cache refresh');
+ }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}
+ process.exit(0);
+}
 if(linkedRecoveryOnly){
  let browser;const cases=[];
  try{

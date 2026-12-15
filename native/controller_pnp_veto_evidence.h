@@ -20,7 +20,9 @@
 
 namespace ymcc::controller::pnpVeto {
 using Json = nlohmann::json;
-inline constexpr std::size_t maxEvents = 16;
+// Keep enough headroom for the preceding failure when a burst fills 16
+// records. The same read, render, retained-byte and checkpoint caps still apply.
+inline constexpr std::size_t maxEvents = 24;
 inline constexpr std::size_t maxReadAttempts = 64;
 inline constexpr std::size_t maxXmlBytes = 32 * 1024;
 inline constexpr std::size_t maxTotalXmlBytes = 64 * 1024;

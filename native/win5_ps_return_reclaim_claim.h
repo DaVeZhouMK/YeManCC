@@ -114,7 +114,12 @@ public:
         if(!current()||!detail::psBootIdentity(currentBoot))return {};
         const auto* proof=matchingEliteWitness(ledger,oldOwner,sidecar);
         if(!proof||detail::fold(proof->boot)!=detail::fold(currentBoot))return {};
-        const auto& endpoint=proof->fingerprint.endpoint;
+        return acquireEliteEndpoint(port,proof->fingerprint.endpoint,current);
+    }
+    template<class Current> static std::unique_ptr<Lease> acquireEliteEndpoint(Port& port,
+            const eliteWitness::Scope& endpoint,Current&& current) {
+        const auto canonical=eliteWitness::scope(endpoint.root,endpoint.token,endpoint.index);
+        if(!canonical||*canonical!=endpoint)return {};
         return acquireNames(port,claimDetail::namesForEndpoint(
             std::wstring(endpoint.token.begin(),endpoint.token.end()),endpoint.index),current);
     }

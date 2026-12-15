@@ -100,19 +100,21 @@ async function refresh(): Promise<void> {
   const power = getSharedPowerLifecycle();
   if (isNativeRuntime && power && !sliderPower(power)) return;
   const ticket = ++generation;
+  const publication = statusPowerKey(power);
+  const current = () => !disposed && ticket === generation && statusPowerKey() === publication;
   const owner = statusRead = new AbortController();
   statusReadFailed = false;
   try {
     const next = await screenTouchpadsGet(profile, owner.signal);
     if (next?.persona !== profile) throw new Error('触摸板档位未确认');
-    if (!disposed && ticket === generation) {
+    if (current()) {
       state.value = next;
       loading.value = false;
       if (!failedSaveReadback) error.value = '';
       failedSaveReadback = false;
     }
   }
-  catch (e) { if (!disposed && ticket === generation) {
+  catch (e) { if (current()) {
     statusReadFailed = true;
     if (!failedSaveReadback) error.value = e instanceof Error ? e.message : String(e);
   } }
@@ -213,6 +215,10 @@ function sliderPower(power = getSharedPowerLifecycle()) {
   if (!power && !isNativeRuntime) return 'browser';
   return isUiPowerReady(power) ? sharedPowerOperationKey(power) : undefined;
 }
+function statusPowerKey(power = getSharedPowerLifecycle()) {
+  const scope = sliderPower(power);
+  return scope === undefined ? undefined : JSON.stringify([scope, power?.publicationRevision]);
+}
 function ownsSlider(input: HTMLInputElement) {
   if (!isUiVisible() || !isControlAvailable(input)) return false;
   const modal = topGamepadModal(document);
@@ -293,20 +299,25 @@ onMounted(() => {
   });
   if (!isNativeRuntime) return;
   let powerKey = sliderPower();
+  let publication = statusPowerKey();
   const requestStatus = () => {
     if (saving.value) statusReadDeferred = true;
     else void refresh();
   };
   stopStatusPower = onSharedPowerLifecycle(power => {
     const next = sliderPower(power);
-    if (next === powerKey) return;
+    const nextPublication = statusPowerKey(power);
+    const scopeChanged = next !== powerKey;
+    if (!scopeChanged && nextPublication === publication) return;
     powerKey = next;
+    publication = nextPublication;
+    if (!scopeChanged && !statusRead && !statusReadFailed) return;
     retireStatusRead();
     statusRecheckUsed = false;
     statusReadDeferred = false;
     if (next) requestStatus();
-  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck(power) {
-    if (!powerKey || sliderPower(power) !== powerKey || statusRecheckUsed || (!statusRead && !statusReadFailed)) return;
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true, onReadyRecheck(power) {
+    if (!powerKey || statusPowerKey(power) !== publication || statusRecheckUsed || (!statusRead && !statusReadFailed)) return;
     statusRecheckPending = true;
     if (!statusRead && statusReadFailed) retryConfirmedStatusRead();
   } });

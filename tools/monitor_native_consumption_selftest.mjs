@@ -1,13 +1,26 @@
 // Complete before/current native parsers, snapshot serves and cache pulses.
 // Only synthetic mapped rows/cache state; no live mappings, APIs or CPU timing.
 import fs from 'node:fs';import path from 'node:path';import cp from 'node:child_process';import assert from 'node:assert/strict';import crypto from 'node:crypto';
-const root=process.cwd(),task=path.resolve(process.env.YMCC_MONITOR_NATIVE_CONSUMPTION_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/native-consumption-20261015'),baseline=path.resolve(process.env.YMCC_MONITOR_NATIVE_CONSUMPTION_BASELINE||path.join(task,'before/native/main.cpp'));fs.mkdirSync(task,{recursive:true});
-const old=fs.readFileSync(baseline,'utf8'),current=fs.readFileSync('native/main.cpp','utf8'),r=root.replaceAll('\\','/');
+import { resolveHwinfoInput, withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+import { calibrationToolchainPreamble } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+
+const root = process.cwd();
+const r = root.replaceAll('\\', '/');
+const historicalOutput = path.resolve('../../../Build/Tasks/YMCC-Steam-HUD-Probe/native-consumption-20261015');
+const requestedOutput = process.env.YMCC_MONITOR_NATIVE_CONSUMPTION_OUT;
+const requestedBaseline = process.env.YMCC_MONITOR_NATIVE_CONSUMPTION_BASELINE ??
+    path.join(requestedOutput || historicalOutput, 'before/native/main.cpp');
+const baseline = resolveHwinfoInput(requestedBaseline);
+const currentPath = path.join(root, 'native/main.cpp');
+const old = fs.readFileSync(baseline, 'utf8');
+const current = fs.readFileSync(currentPath, 'utf8');
+assert.notEqual(old, current, 'Historical parser comparison requires independent before and current sources');
+
 function cut(s,a,b){const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i,a);return s.slice(i,j);}
 const structure=cut(current,'struct NativeMonitorHw {','\n};')+'\n};';
 const state=cut(current,'struct MonitorSnapshotState {','\n};')+'\n};';
 const publisher=cut(current,'static std::string nativeMonitorTopPayloadText(','\nstatic ymcc::monitorgpu::StickySelection g_monitorGpuSelection');
-const blocks=s=>({parser:cut(s,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO('),serve:cut(s,'static json monitorSnapshotServeFn()','static bool nativeMonitorOutputsExist();'),pulse:cut(s,'static void monitorHudPulseTick()','static ymcc::desktophud::Carrier g_desktopMonitorHud;')});
+const blocks=s=>({parser:cut(s,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO('),serve:cut(s,'static json monitorSnapshotServeFn(','static bool nativeMonitorOutputsExist();'),pulse:cut(s,'static void monitorHudPulseTick()','static ymcc::desktophud::Carrier g_desktopMonitorHud;')});
 const before=blocks(old),after=blocks(current),sourcePins={before:{},after:{}};
 const scalar=[];for(const line of structure.split('\n')){const m=line.match(/^\s*(?:double|bool|uint32_t|unsigned long long)\s+([^;]+);/);if(m)for(const declaration of m[1].split(',')){const name=declaration.trim().match(/^(\w+)\s*(?:=|$)/)?.[1];if(name)scalar.push(name)}}assert(scalar.length>30);assert.equal(new Set(scalar).size,scalar.length);
 function parserWork(s){s=s.replace('for (uint32_t i = 0; i < before.readingCount; ++i) {','for (uint32_t i = 0; i < before.readingCount; ++i) { ++primaryRows;');s=s.replaceAll('for(uint32_t i=0;i<before.readingCount;++i){','for(uint32_t i=0;i<before.readingCount;++i){ ++secondaryRows;');assert(s.includes('++primaryRows')&&s.includes('++secondaryRows'));return s;}
@@ -92,7 +105,61 @@ int main(int argc,char** argv){check(argc==2,"report path required");json cases=
  json result={{"ok",true},{"checks",checks},{"cases",cases},{"parserComparisons",parserComparisons},{"serveComparisons",serveComparisons},{"pulseComparisons",pulseComparisons},{"operations",work},{"scope","Actual complete current/baseline native functions with synthetic buffers/cache/lease. Work/allocation counts only; no live mappings, process or hardware APIs, CPU percentages or timing benchmark."}};std::ofstream(argv[1])<<result.dump(2);std::cout<<result.dump(2)<<"\n";
 }
 `;
-fs.writeFileSync(path.join(task,'native-consumption.cpp'),code);const cmd=path.join(task,'build-and-run.cmd');fs.writeFileSync(cmd,`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /MT /O2 "${task}/native-consumption.cpp" /Fo"${task}/native-consumption.obj" /Fe"${task}/native-consumption.exe"\r\nif errorlevel 1 exit /b 1\r\n"${task}/native-consumption.exe" "${task}/RESULT.json"\r\nexit /b %errorlevel%\r\n`);
-try{const text=cp.execFileSync('cmd.exe',['/d','/c',cmd],{cwd:root,windowsHide:true,encoding:'utf8',stdio:'pipe'});fs.writeFileSync(path.join(task,'COMPILE-RUN.log'),text);}catch(error){fs.writeFileSync(path.join(task,'COMPILE-RUN.log'),String(error.stdout??'')+String(error.stderr??''));console.error(String(error.stdout??'').slice(-5000),String(error.stderr??''));throw error;}
-for(const [side,parts]of Object.entries({before,after}))for(const [key,value]of Object.entries(parts))sourcePins[side][key]=crypto.createHash('sha256').update(value).digest('hex');fs.writeFileSync(path.join(task,'TEST-SOURCE-PINS.json'),JSON.stringify({functions:sourcePins,header:crypto.createHash('sha256').update(fs.readFileSync('native/monitor_low_slots.h')).digest('hex'),primitiveFields:scalar},null,2));
-const result=JSON.parse(fs.readFileSync(path.join(task,'RESULT.json'),'utf8'));assert(result.ok);console.log(JSON.stringify({ok:result.ok,cases:result.cases.length,parserComparisons:result.parserComparisons,serveComparisons:result.serveComparisons,pulseComparisons:result.pulseComparisons,operations:result.operations},null,2));
+const receiptNames = ['RESULT.json', 'TEST-SOURCE-PINS.json', 'COMPILE-RUN.log'];
+const sha = text => crypto.createHash('sha256').update(text).digest('hex');
+
+function runFixture(receiptDir) {
+    if (receiptDir) {
+        for (const name of receiptNames) {
+            assert(!fs.existsSync(path.join(receiptDir, name)), `Refusing to overwrite native consumption receipt: ${name}`);
+        }
+    }
+    return withHwinfoFixtureOutput(undefined, 'native-consumption', (task, env) => {
+        for (const key of Object.keys(env)) {
+            if (/^(CL|_CL_|LINK|_LINK_|LIBPATH|VSCMD_DEBUG)$/i.test(key)) delete env[key];
+        }
+        env.VSCMD_SKIP_SENDTELEMETRY = '1';
+        const local = name => path.join(task, name);
+        fs.writeFileSync(local('native-consumption.cpp'), code);
+        const preamble = calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
+        fs.writeFileSync(local('build-and-run.cmd'), preamble + [
+            'cl /nologo /std:c++20 /utf-8 /EHsc /W4 /MT /O2 native-consumption.cpp /Fe:native-consumption.exe',
+            'if errorlevel 1 exit /b %ERRORLEVEL%',
+            'native-consumption.exe RESULT.json',
+            'exit /b %ERRORLEVEL%',
+            '',
+        ].join('\r\n'));
+        const run = cp.spawnSync('cmd.exe', ['/d', '/c', 'build-and-run.cmd'], {
+            cwd: task, env, windowsHide: true, encoding: 'utf8', timeout: 90000, maxBuffer: 3e6,
+        });
+        if (run.error) throw run.error;
+        const diagnostic = (run.stdout ?? '') + (run.stderr ?? '');
+        if (receiptDir) fs.writeFileSync(path.join(receiptDir, 'COMPILE-RUN.log'), diagnostic, { flag: 'wx' });
+        assert.equal(run.status, 0, diagnostic);
+        const result = JSON.parse(fs.readFileSync(local('RESULT.json'), 'utf8'));
+        assert(result.ok);
+        assert.equal(fs.readFileSync(baseline, 'utf8'), old, 'Historical baseline changed during replay');
+        assert.equal(fs.readFileSync(currentPath, 'utf8'), current, 'Current main.cpp changed during replay');
+        if (receiptDir) {
+            for (const [side, parts] of Object.entries({ before, after })) {
+                sourcePins[side] = Object.fromEntries(Object.entries(parts).map(([key, value]) => [key, sha(value)]));
+            }
+            const pins = {
+                functions: sourcePins,
+                baseline: sha(old),
+                current: sha(current),
+                header: sha(fs.readFileSync('native/monitor_low_slots.h')),
+                primitiveFields: scalar,
+            };
+            fs.writeFileSync(path.join(receiptDir, 'TEST-SOURCE-PINS.json'), JSON.stringify(pins, null, 2), { flag: 'wx' });
+            fs.copyFileSync(local('RESULT.json'), path.join(receiptDir, 'RESULT.json'), fs.constants.COPYFILE_EXCL);
+        }
+        console.log(JSON.stringify({
+            ok: result.ok, cases: result.cases.length, parserComparisons: result.parserComparisons,
+            serveComparisons: result.serveComparisons, pulseComparisons: result.pulseComparisons, operations: result.operations,
+        }, null, 2));
+    });
+}
+
+if (requestedOutput) withHwinfoFixtureOutput(requestedOutput, 'native-consumption-receipt', runFixture);
+else runFixture(null);

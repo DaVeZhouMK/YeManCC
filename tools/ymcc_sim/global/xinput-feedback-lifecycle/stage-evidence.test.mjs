@@ -1,10 +1,15 @@
 import vm from 'node:vm';import crypto from 'node:crypto';
-import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {fileURLToPath} from 'node:url';
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} from 'node:url';
 import {inspectCurrentStage,requireCurrentStageRecorded} from './stage-evidence.mjs';
 import {productSources} from './adapter.mjs';
 import {currentFeedbackHeaders,currentFeedbackSupport,CURRENT_GAME_FUNCTIONS} from '../../../fixtures/xinput_identity_feedback_context.mjs';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
-function fixture(t){const parent=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(parent,'xinput-stage-'));t.after(()=>{const resolved=fs.realpathSync(root);assert.equal(path.dirname(resolved),parent);assert(path.basename(resolved).startsWith('xinput-stage-'));fs.rmSync(resolved,{recursive:true,force:true});});return root;}
+function fixture(t){
+ const scratch=createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace');
+ t.after(()=>scratch.remove());
+ return scratch.root;
+}
 const write=(root,name,data)=>fs.writeFileSync(path.join(root,name+'.command.json'),JSON.stringify(data));
 const good={status:0,error:null,signal:null,timedOut:false};
 function oldStages(root){for(const label of ['old-off','old-on']){write(root,label+'-build',good);write(root,label+'-execute',{...good,status:1});}}

@@ -495,10 +495,10 @@ class Runtime {
         try { return (!powerGeneration_ || usePowerGeneration_ == powerGeneration_()) &&
             (!powerReader_ || sleeppower::powerCurrent(powerReader_, usePower_)); } catch (...) { return false; }
     }
-    void setRequestLocked(const std::function<bool()>& current, bool activeIdentity = true) {
+    void setRequestLocked(const std::function<bool()>& current, bool activeIdentity = true, bool wakeOnSettings = true) {
         requestCurrent_ = current;
         std::lock_guard wakeLock(requestWakeMutex_);
-        requestScoped_ = static_cast<bool>(requestCurrent_);
+        requestScoped_ = wakeOnSettings && static_cast<bool>(requestCurrent_);
         requestIdentity_ = activeIdentity ? useIdentity_ : SharedIdentity{}; identityWakePending_ = false;
     }
     void closeWakeLocked() {
@@ -569,7 +569,7 @@ class Runtime {
         return copy;
     }
     Ticket beginLocked(const steamsession::Session& session, bool manual, const std::function<bool()>& current = {},
-                       const sleeppower::SharedPowerV1* expectedPower = nullptr) {
+                       const sleeppower::SharedPowerV1* expectedPower = nullptr, bool wakeOnSettings = true) {
         requireRequest(current);
         const auto identity=sharedIdentity(session);
         if (expectedPower && !sleeppower::powerCurrent(powerReader_, *expectedPower))
@@ -598,7 +598,7 @@ class Runtime {
                 try { cancelAutomaticLocked(); } catch (...) { emitHelperFailure("automatic-cancel-failed"); clearLocked(true); throw; }
             }
             requireRequest(current);
-            if (manual) { cancelEnsureNoticeLocked(); setRequestLocked(current); token_ = ++generation_; manualCompletion_ = false; } // Stale completion cannot end the next click.
+            if (manual) { cancelEnsureNoticeLocked(); setRequestLocked(current, true, wakeOnSettings); token_ = ++generation_; manualCompletion_ = false; } // Stale completion cannot end the next click.
             if (manual) {
                 idlePending_ = releasePending_ = false;
                 if (completed_) { SetEvent(completed_); CloseHandle(completed_); completed_ = nullptr; }
@@ -615,7 +615,7 @@ class Runtime {
             requireRequest(current);
             verifyFile(script_, L"steam-appearance.ps1");requireRequest(current);
             group_.open();requireRequest(current);group_.adopt(backend);requireRequest(current);
-            useIdentity_=identity;setRequestLocked(current);session_ = session; backend_ = backend; token_ = ++generation_;
+            useIdentity_=identity;setRequestLocked(current, true, wakeOnSettings);session_ = session; backend_ = backend; token_ = ++generation_;
             usePowerGeneration_ = powerGeneration_ ? powerGeneration_() : 0;
             // Borrow the public owner scope, including same-generation suspend
             // and notification revocation. Metadata-only publications remain valid.
@@ -902,10 +902,10 @@ public:
         catch (...) { closeWakeLocked(); CloseHandle(stop_); stop_ = nullptr; return false; }
         return true;
     }
-    Ticket begin(const steamsession::Session& session, const std::function<bool()>& current = {}) {
+    Ticket begin(const steamsession::Session& session, const std::function<bool()>& current = {}, bool wakeOnSettings = true) {
         requireRequest(current);std::lock_guard lock(mutex_);requireRequest(current);
         const auto previousToken=token_;
-        try { const auto ticket=beginLocked(session,true,current);requireRequest(current);return ticket; }
+        try { const auto ticket=beginLocked(session,true,current,nullptr,wakeOnSettings);requireRequest(current);return ticket; }
         catch (...) { if(token_&&token_!=previousToken)clearLocked(false,false);throw; }
     }
     bool invalidateForResume(const steamsession::Session& session, bool preserveCurrentManual = true,
@@ -958,22 +958,23 @@ public:
         const auto applied = session.pid == automaticAppliedPid_ && session.created == automaticAppliedBirth_ ? automaticAppliedRevision_ : 0;
         return {ready, repairing, inventory_.name(), applied};
     }
-    bool ensure(uint64_t token, const std::function<bool()>& current = {}) {
+    bool ensure(uint64_t token, const std::function<bool()>& current = {}, bool notifyScoped = false) {
         requireRequest(current);std::lock_guard lock(mutex_);requireRequest(current);
         if (!token || token != token_) throw std::runtime_error("CSS use expired");
         if(!currentUseRequest()){clearLocked(false,false);throw std::runtime_error("BOOT_CSS_REQUEST_EXPIRED");}
-        if(current)setRequestLocked(current);
+        if(current)setRequestLocked(current, true, !notifyScoped);
+        const bool notifyCompletion = !current || notifyScoped;
         // A signaled helper still belongs to the worker until it consumes the
         // exit receipt. Do not replace it while a completion can be delivered.
-        if (ensure_ && (WaitForSingleObject(ensure_, 0) == WAIT_TIMEOUT || (!current && ensureNoticeToken_ == token))) {
-            if (!current) ensureNoticeToken_ = token;
+        if (ensure_ && (WaitForSingleObject(ensure_, 0) == WAIT_TIMEOUT || (notifyCompletion && ensureNoticeToken_ == token))) {
+            if (notifyCompletion) ensureNoticeToken_ = token;
             SetEvent(wake_); return true;
         }
         if (ensure_) { cancelEnsureNoticeLocked(); CloseHandle(ensure_); ensure_ = nullptr; }
         try { ensure_ = launchLocked(token, false); }
         catch (...) { emitHelperFailure("ensure-helper-failed");if(!currentUseRequest())clearLocked(false,false);throw; }
         if(!currentUseRequest()){clearLocked(false,false);throw std::runtime_error("BOOT_CSS_REQUEST_EXPIRED");}
-        if (!current) ensureNoticeToken_ = token;
+        if (notifyCompletion) ensureNoticeToken_ = token;
         SetEvent(wake_); return true;
     }
     HANDLE confirmAndIdle(const steamsession::Session& session, bool startBackend = false, bool renewForMode = false,

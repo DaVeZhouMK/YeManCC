@@ -16,6 +16,21 @@ extern "C" __declspec(dllimport) void __stdcall SetLastError(DWORD);
 extern "C" __declspec(dllimport) int __stdcall WideCharToMultiByte(UINT,DWORD,const wchar_t*,int,char*,int,const char*,int*);
 constexpr WORD XINPUT_GAMEPAD_A=0x1000,XINPUT_GAMEPAD_B=0x2000,XINPUT_GAMEPAD_X=0x4000,XINPUT_GAMEPAD_Y=0x8000,XINPUT_GAMEPAD_LEFT_SHOULDER=0x100,XINPUT_GAMEPAD_RIGHT_SHOULDER=0x200,XINPUT_GAMEPAD_BACK=0x20,XINPUT_GAMEPAD_START=0x10,XINPUT_GAMEPAD_LEFT_THUMB=0x40,XINPUT_GAMEPAD_RIGHT_THUMB=0x80,XINPUT_GAMEPAD_DPAD_UP=1,XINPUT_GAMEPAD_DPAD_DOWN=2,XINPUT_GAMEPAD_DPAD_LEFT=4,XINPUT_GAMEPAD_DPAD_RIGHT=8;
 constexpr unsigned XINPUT_GAMEPAD_TRIGGER_THRESHOLD=30;
+#include "PadView.inc"
+// The accessory overlay consumes a separate window. It is off in the wire test.
+static bool accessoryTick=false;
+static std::array<bool,4> g_xinputSpecialButtons{};
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return true;}
+static XINPUT_GAMEPAD inputCanonicalizeGamepad(const XINPUT_GAMEPAD& p){return p;}
+static bool xinputPadHasMeaningfulInput(const XINPUT_GAMEPAD& p){return p.wButtons!=0;}
+static struct {
+ bool enabled() const {return false;}
+ void offer(void*,ymcc::monitorgamepad::Frame,ymcc::monitorgamepad::PowerScope,ymcc::monitorgamepad::InputEpoch){}
+} g_gamepadStatusOverlay;
+static void gamepadStatusRefreshAccessories(void*,ymcc::monitorgamepad::PowerScope){}
+namespace ymcc::hidHideInstalledVersion {
+ static const std::string& unsupportedVersion(){static const std::string value;return value;}
+}
 #include "baseline.inc"
 #include "candidate.inc"
 #include "oldControl.inc"
@@ -29,8 +44,31 @@ struct Trace {std::vector<std::pair<int,std::wstring>> posts;std::vector<int> re
 static Trace call(unsigned arm,bool pub,bool live,const XINPUT_GAMEPAD&pad,const std::string&source,unsigned mask){Trace t;if(arm==0)TAKE_TRACE(baseline)else if(arm==1)TAKE_TRACE(candidate)else TAKE_TRACE(negative)return t;}
 static void same(const Trace&a,const Trace&b){extra(a.posts==b.posts,"entire UTF16 event wire and receiver order");extra(a.resolutions==b.resolutions,"current renderer resolution order");extra(a.reads==b.reads,"fresh getter call order");extra(a.scopes==b.scopes&&a.diagnostics==b.diagnostics,"original diagnostic event order");extra(a.calls==b.calls&&a.conversions==b.conversions,"same post/conversion attempts");extra(a.committed==b.committed&&a.connected==b.connected&&!memcmp(&a.pad,&b.pad,sizeof(a.pad)),"published ownership state");extra(a.error==b.error,"same nonallocation exception result");}
 #define CLEAR_TRACE(N) N::posts.clear();N::resolutions.clear();N::reads.clear();N::scopeEvents.clear();N::diagnosticEvents.clear();N::postCalls=N::conversionApiCalls=0
-#define SET_PORT(N) N::oem=n%256;N::driverState=static_cast<int>(n%5);N::driverNotice=static_cast<int>(n%3);N::driverResult=wide?std::string("驱动😀/\\\"\n")+std::string(257,'x'):std::to_string(n%7);N::driverSession=n%9?"session":std::string("nul\0tail",8);N::g_externalPriorityRevision.store(n);N::g_backendInstallPrompt=n%2!=0;N::g_xinputConnectedMask=n%16;N::g_xinputPrimarySlot=n%4;N::g_xinputSpecialButton=n%2!=0;N::rumble=n%3!=0;N::lighting=n%3==0;N::externalPriority={{"active",n%2!=0},{"label",wide?"外设😀":"pad"}};for(unsigned k=0;k<4;++k)N::g_xinputPads[k]=n%2?pad:makePad(n+k)
+#define SET_PORT(N) N::oem=n%256;N::driverState=static_cast<int>(n%5);N::driverNotice=static_cast<int>(n%3);N::driverResult=wide?std::string("驱动😀/\\\"\n")+std::string(257,'x'):std::to_string(n%7);N::driverSession=n%9?"session":std::string("nul\0tail",8);N::g_externalPriorityRevision.store(n);N::g_backendInstallPrompt=n%2!=0;N::g_xinputConnectedMask=n%16;N::g_xinputPrimarySlot=n%4;N::g_xinputSpecialButton=n%2!=0;N::rumble=n%3!=0;N::lighting=n%3==0;N::mockExternalPriority={{"active",n%2!=0},{"label",wide?"外设😀":"pad"}};for(unsigned k=0;k<4;++k)N::g_xinputPads[k]=n%2?pad:makePad(n+k)
+static void reentrantRetry(){
+ baseline::reset(3,false);
+ candidate::reset(3,false);
+ baseline::failConversionAt=candidate::failConversionAt=1;
+ const json outer={{"mode","old"}},inner={{"mode","new"}};
+ const auto full=[](const json& value){
+  baseline::ipc_emit_owned_gamepad_state({{"virtualOutput",value}});
+ };
+ const auto versioned=[](const json& value,std::uint64_t version){
+  candidate::ipc_emit_versioned_gamepad_state({{"virtualOutput",nullptr}},value,version);
+ };
+ bool enteredOld=false,enteredNew=false;
+ baseline::postHook=[&](int){if(!enteredOld){enteredOld=true;full(inner);}};
+ candidate::postHook=[&](int){if(!enteredNew){enteredNew=true;versioned(inner,UINT64_MAX);}};
+ full(outer);versioned(outer,UINT64_MAX-1);
+ extra(enteredOld&&enteredNew&&baseline::posts.size()==6&&baseline::posts==candidate::posts,
+       "a nested renderer post cannot replace the field of a retried outer message");
+ extra(baseline::resolutions==candidate::resolutions&&baseline::conversionApiCalls==candidate::conversionApiCalls,
+       "same retry receivers and conversions");
+ baseline::postHook=nullptr;
+ candidate::postHook=nullptr;
+}
 static void differential(){
+ reentrantRetry();
  reset();baseline::portReset(4);candidate::portReset(4);
  for(unsigned n=0;n<6000;++n){
   if(n%101==0){reset();baseline::portReset(1+static_cast<int>(n%4));candidate::portReset(1+static_cast<int>(n%4));}

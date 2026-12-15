@@ -10,9 +10,74 @@ internal static class FanPublicPowerStaCases
     private static string Code(Exception? error) => error?.GetType().GetProperty("Code", Flags)?.GetValue(error)?.ToString() ?? "none";
     private static void Need(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
 
+    private static void HeartbeatWait(Assembly host, object backend, Action<object, Action, string> legacy,
+        Action<string, bool, string> check, Action<object> scenario)
+    {
+        var verify = backend.GetType().GetMethod("VerifyActiveCurveSession", Flags)!.CreateDelegate<Action>(backend);
+        IDisposable Bind(FanPublicPowerScopePort port) => (IDisposable)backend.GetType()
+            .GetMethod("BindImportedPowerForRequest", Flags)!.Invoke(backend, [port, port.Purpose])!;
+        var waits = new List<ManualResetEventSlim>();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var posted = new ManualResetEventSlim();
+        Task<Exception?>? caller = null;
+        Dispatcher? dispatcher = null;
+        void Observe(object? sender, DispatcherHookEventArgs args)
+        {
+            if (Field(backend, "activeStaWorkItem") is not { } item) return;
+            if (item.GetType().GetProperty("Completed", Flags)?.GetValue(item) is not ManualResetEventSlim wait) return;
+            lock (waits) waits.Add(wait);
+            posted.Set();
+        }
+        void C(string name, bool ok) => check("heartbeat-wait: " + name, ok, "");
+        try
+        {
+            legacy(backend, () => { }, "warmup");
+            dispatcher = (Dispatcher)Field(backend, "staDispatcher")!;
+            dispatcher.Hooks.OperationPosted += Observe;
+            legacy(backend, () => { }, "heartbeat-session-verify");
+            using var normal = new ManualResetEventSlim();
+            C("same label alone keeps normal wait", waits.Count == 1 && waits[0].SpinCount == normal.SpinCount);
+            posted.Reset();
+            _ = dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() => { entered.Set(); release.Wait(); }));
+            Need(entered.Wait(2000), "STA did not enter barrier");
+            using var source = FanPublicPowerScopePort.Create(host);
+            using (Bind(source))
+            {
+                caller = Task.Run(() => Failure(verify));
+                Need(posted.Wait(2000), "verification never queued");
+            }
+            C("queued heartbeat parks without spinning", waits.Count == 2 && waits[1].SpinCount == 0);
+            C("caller still blocked on private completion", !waits[1].IsSet && !caller.IsCompleted && source.Disposals == 0);
+            source.Revoke();
+            release.Set();
+            Need(caller.Wait(2000), "revoked heartbeat stalled");
+            C("revoked work wakes only after retirement", waits[1].IsSet && Code(caller.Result) == "FAN_PUBLIC_POWER_SUPERSEDED"
+                && source.Disposals == 1 && source.HandlesClosed && Field(backend, "activeStaWorkItem") is null);
+            using var next = FanPublicPowerScopePort.Create(host);
+            using (Bind(next)) verify();
+            C("next heartbeat has a fresh independent completion", waits.Count == 3 && waits[2].SpinCount == 0
+                && waits[2].IsSet && !ReferenceEquals(waits[1], waits[2]) && next.Disposals == 1 && next.HandlesClosed);
+            C("no inferred public settlement", source.Settlements == 0 && next.Settlements == 0);
+            scenario(new { name = "heartbeat-wait", spins = waits.Select(w => w.SpinCount).ToArray() });
+        }
+        finally
+        {
+            release.Set();
+            caller?.Wait(2000);
+            if (dispatcher is not null) dispatcher.Hooks.OperationPosted -= Observe;
+            ((IDisposable)backend).Dispose();
+        }
+    }
+
     internal static void Run(Assembly host, Func<object> createBackend, Action<object, Action, string> legacy,
         Action<string, bool, string> check, Action<object> scenario, string? selection)
     {
+        if (selection == "heartbeat-wait")
+        {
+            HeartbeatWait(host, createBackend(), legacy, check, scenario);
+            return;
+        }
         if (selection?.StartsWith("resume-live-", StringComparison.Ordinal) == true)
         {
             FanLiveResumeCases.Run(host, check, scenario, selection);
@@ -195,13 +260,13 @@ public class FanPublicPowerScopePort : DispatchProxy, IDisposable
         return result;
     }
     public void Revoke() => revoked!.Set();
-    public FanPublicPowerScopePort WriteChild(bool differentRequest = false)
+    public FanPublicPowerScopePort WriteChild(bool differentRequest = false, ulong scopeLow = 131UL)
     {
         var child = Create(host!, 3);
         foreach (var name in new[] { "Captured", "Request", "Provider", "Consumer" })
             child.binding!.GetType().GetField(name)!.SetValue(child.binding, binding!.GetType().GetField(name)!.GetValue(binding));
         var scope = child.binding!.GetType().GetField("Scope")!.GetValue(child.binding)!;
-        scope.GetType().GetField("Low")!.SetValue(scope, 131UL);
+        scope.GetType().GetField("Low")!.SetValue(scope, scopeLow);
         child.binding.GetType().GetField("Scope")!.SetValue(child.binding, scope);
         if (differentRequest)
         {

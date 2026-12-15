@@ -16,6 +16,21 @@ export async function frontendBootTests(root,out,onlyCase=null,excludeCase=null)
  const report=(passed,failure=null)=>({passed,cases:results.length+(failure?1:0),negativeDetected:!onlyCase,results:failure?[...results,failure.name]:results,onlyCase,excludeCase,omitted,readCancellationObservations,readCancellationFacts,ownerBoundaryFacts,officialLockFacts,revocationFacts,retainedUpdateFacts,win5Window,probeObservationAdapter:'two original void probe caller sites retain returned promises only; exact inverse checked; original probe body unchanged',actualSteam:false,productionSource:true,...(failure?{failure}:{} )});
  const write=value=>{if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'frontend-boot.json'),JSON.stringify(value,null,2),{flag:'wx'});}};
  const run=async(name,fn)=>{if(onlyCase!==null&&name!==onlyCase||name===excludeCase){omitted.push(name);return;}try{await fn();results.push(name);}catch(error){write(report(false,{name,error:String(error.stack||error)}));throw error;}};
+ await run('official startup publishes its row after the ready event',async()=>{
+  for(const edge of ['current','other-tab','retired','replaced']){
+   const f=fixture();let active={name:'ymcc-sidebar'},updates=0;
+   f.loader.deckyState.publicState=()=>({activePlugin:active});
+   f.loader.deckyState.setActivePlugin=()=>{updates++;active=f.loader.plugins[0];};
+   f.inject();f.ready();
+   if(edge==='other-tab')active={name:'another-plugin'};
+   if(edge==='retired')f.cancel();
+   if(edge==='replaced')f.host.DeckyPluginLoader={...f.loader};
+   f.loader.plugins.push({name:'ymcc-sidebar'});
+   await flush();
+   assert.equal(updates,edge==='current'?1:0,edge);
+   assert.equal(f.timers.size,0);assert.equal(f.reads(),0);assert.equal(f.calls.length,0);
+  }
+ });
  await run('canceled first load cannot reselect its panel from a late official completion',async()=>{
   const f=fixture();let complete,sets=0;
   f.loader.deckyState.publicState=()=>({versionInfo:{current:f.value.loaderVersion},activePlugin:{name:'ymcc-sidebar'}});

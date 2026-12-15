@@ -10,8 +10,10 @@ const sourceFile=path.resolve(positional[1]||path.join(root,'native/main.cpp')),
 const sourceOriginCaseNames=['generation-zero-backup-keeps-existing-semantics','generation-zero-primary-latches-source','generation-zero-after-primary-rejects-source-downgrade','read-failure-cannot-claim-required','old-backup-cannot-claim-required','primary-read-restores-required-and-new-admission','applied-generation-backup-cannot-replace-current-rules','valid-primary-missing-input-is-authoritative'];
 function extract(name){const regex=new RegExp(String.raw`^static [^\n;]*\b${name}\([^;{]*\)\s*\{[^]*?\n\}`,'m'),match=regex.exec(source);assert(match,'Missing '+name);return match[0]}
 const structure=source.match(/struct NativeKeyboardShortcutRule \{[\s\S]*?\n\};/)[0];
+const windowKeySourceType=source.match(/^struct WindowKeySource \{[\s\S]*?^\};/m)?.[0] ?? "";
+const win5MenuPolicy=source.includes("#include \"win5_menu_shortcut_policy.h\"");
 const inventoryDeclaration=source.match(/^static bool g_nativeShortcutInventoryDirty[^;\n]*;/m)?.[0]||'';
-const funcs=['nativeKeyboardShortcutMaskBit','nativeKeyboardShortcutDuration','nativeKeyboardShortcutRequiredMask','nativeInputShortcutDesktopKey','nativeInputShortcutDesktopKeys','nativeKeyboardShortcutVirtualKey','nativeKeyboardShortcutInputFlags','nativeKeyboardShortcutAllInputs','nativeYmccShortcutAction','nativeYmccShortcutDelta','nativeShortcutLegacyDefaultSlot','nativeShortcutLegacyTemplateMatches','nativeShortcutLegacyDefaultAllowed','nativeKeyboardShortcutsRefresh'].map(extract);
+const funcs=[...(source.includes("static bool nativeDesktopChordInputKey(") ? ["nativeDesktopMouseKey","nativeDesktopChordInputKey"] : []),'nativeKeyboardShortcutMaskBit','nativeKeyboardShortcutDuration','nativeKeyboardShortcutRequiredMask','nativeInputShortcutDesktopKey','nativeInputShortcutDesktopKeys','nativeKeyboardShortcutVirtualKey','nativeKeyboardShortcutInputFlags','nativeKeyboardShortcutAllInputs','nativeYmccSliderShortcut','nativeYmccShortcutAction','nativeYmccShortcutDelta','nativeShortcutLegacyDefaultSlot','nativeShortcutLegacyTemplateMatches','nativeShortcutLegacyDefaultAllowed','nativeKeyboardShortcutsRefresh'].map(extract);
 
 // The actual refresh may publish configuration revisions. Keep that type-level
 // fence exact; keyboard sequence engine, clocks and mock action ports stay intact.
@@ -69,6 +71,10 @@ using json=nlohmann::json;
 ${serialActionType}
 namespace ymcc::radial{static bool userAvailable(){return false;}static bool userActionAvailable(const std::string& s){return s!="radial.summon";}}
 static constexpr int kOemProducerCount=8;
+${windowKeySourceType ? '#include "touch_haptic_dispatch.h"' : ""}
+${windowKeySourceType}
+${win5MenuPolicy ? '#include "win5_menu_shortcut_policy.h"' : ""}
+${win5MenuPolicy ? "static bool win5MenuBoard(){return false;} static std::atomic<bool> g_win5MenuRuleDemand{false};" : ""}
 ${structure}
 static std::vector<NativeKeyboardShortcutRule> g_nativeKeyboardShortcuts;
 ${source.match(/^static bool g_nativeShortcutNeedsLiveOem.*?;/m)?.[0]||''}
@@ -177,6 +183,7 @@ static ULONGLONG g_summonGeneration=0;
 static bool nativeDefaultSummonTry(const FocusTargetSnapshot&){++legacyCounts[0];++g_summonGeneration;return true;}
 static void focusBeginReturnToPreviousWindow(ULONGLONG){++legacyCounts[1];}
 static void nativeAdjustTdp(int){++legacyCounts[2];}
+template<class Power>static void nativeAdjustTdp(int,const Power&){++legacyCounts[2];}
 static void nativeAdjustBrightness(int){++legacyCounts[3];}
 static std::function<void()> nativeCaptureGameCloseShortcut(){return []{++legacyCounts[4];};}
 static void openTouchKeyboard(){++legacyCounts[5];}
@@ -198,6 +205,7 @@ static ULONGLONG gpLastBPress=0,g_bClosePendingSince=0,g_bCloseReadyAt=0,s_dpHel
 static bool gpPrevB=false,g_bClosePending=false,gpKbArmed=true,gpKxArmed=true,gpKyArmed=true;
 static void allLegacyTick(WORD w,ULONGLONG now){fixtureNow=now;constexpr ULONGLONG HOLD_MS=500,B_DOUBLE_MS=500;
 const bool both=(w&(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER))==(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER),startHeld=w&XINPUT_GAMEPAD_START,selectHeld=w&XINPUT_GAMEPAD_BACK,bPressed=w&XINPUT_GAMEPAD_B,xPressed=w&XINPUT_GAMEPAD_X,yPressed=w&XINPUT_GAMEPAD_Y,aPressed=w&XINPUT_GAMEPAD_A,dpUp=w&XINPUT_GAMEPAD_DPAD_UP,dpDown=w&XINPUT_GAMEPAD_DPAD_DOWN,dpLeft=w&XINPUT_GAMEPAD_DPAD_LEFT,dpRight=w&XINPUT_GAMEPAD_DPAD_RIGHT;
+${allLegacyCore.includes("nativeAdjustTdp(delta, navigationPower)") ? "const int navigationPower=0;" : ""}
 ${allLegacyCore}
 g_prevW=w;
 }

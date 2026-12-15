@@ -497,7 +497,8 @@ static bool createProcess(const wchar_t*,wchar_t*,void*,void*,BOOL,DWORD flags,v
 static void msiNativeForegroundSettleHelperDiagnosticLocked(DWORD){++settles;}
 enum class MsiNativeForegroundHelperReceipt { LeaseOwner, NoAttempt };
 static void msiNativeForegroundReceipt(const char*,const char*,const char* = nullptr,
-        MsiNativeForegroundHelperReceipt = MsiNativeForegroundHelperReceipt::LeaseOwner){++receipts;}
+        MsiNativeForegroundHelperReceipt = MsiNativeForegroundHelperReceipt::LeaseOwner,
+        std::optional<bool> = std::nullopt,const char* = nullptr){++receipts;}
 static bool msiNativeForegroundSummonTerminalVeto(const MsiNativeForegroundLease&){return unexercisedDependency<bool>("summon terminal veto");}
 static bool msiNativeForegroundStartupReturnCurrentLocked(){return unexercisedDependency<bool>("startup return context");}
 static bool msiNativeForegroundStartupVirtualWorkHasPriorityLocked(){return unexercisedDependency<bool>("startup virtual priority");}
@@ -522,7 +523,7 @@ static std::optional<Identity> capture(HANDLE){return unexercisedDependency<std:
 struct SECURITY_ATTRIBUTES {DWORD nLength;void* lpSecurityDescriptor;BOOL bInheritHandle;};
 static HANDLE GetCurrentProcess(){return unexercisedDependency<HANDLE>("parent handle");}
 static HANDLE CreateEventW(SECURITY_ATTRIBUTES*,BOOL,BOOL,const wchar_t*){return unexercisedDependency<HANDLE>("cancellation event");}
-static int msiNativeForegroundPollCycleLocked();
+static int msiNativeForegroundPollCycleLocked(bool maintenancePoll=false);
 @@CYCLE@@
 @@POLL@@
 int main(int argc,char** argv){

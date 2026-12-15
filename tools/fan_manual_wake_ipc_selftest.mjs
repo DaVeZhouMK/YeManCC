@@ -74,8 +74,10 @@ const observerModule=`export function makeFanWakeApp(fanHostLifecycle: any, curv
  const resumeRetryCounts=new Map(),resumeQueue={invalidate(){}},tdpRuntimeStore={invalidatePower(){}};
  const suspendBackgroundVideo=()=>{};
  const {getSharedPowerLifecycle,isSharedFanSuspendSuperseded,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,invoke}=sharedPower;
+ const getSettingsGeneration=()=>1, getSettingsRecoveryState=()=>({status:'ready',reason:null});
  const readSettingsSection=async<T>()=>{if(settings.readBarrier)await settings.readBarrier;return {fanControl:settings.on};}, readBootModeFanIntent=async()=>null;
  const getFanFeatureSettings=()=>({featureEnabled:true,preset:'balanced'}),getFanPresetCurve=()=>curve;
+ const isFanFeatureRequested=()=>getFanFeatureSettings().featureEnabled===true;
  const fanDiagnosticLog=()=>{};
  const setFanControlActive=()=>{};
  ${autoStartSource}
@@ -105,10 +107,10 @@ export function makeFanPage(fanHostLifecycle:any, curve:any[], {isSharedFanSuspe
  return {onFanPowerSuspending,begin(){fanHostLifecycle.stagePendingControlCurve(curve);return commitControlCurve(controlCommitEpoch,fanHostLifecycle.controlCancellationRevision);},snapshot(){return {controlCommitEpoch,controlActive:controlActive.value,recovering:recovering.value,statusMessage:statusMessage.value,hardwareControlConfirmed:hardwareControlConfirmed.value,fanSuspendBoundary,fanWakeProtectionDeadline,fanControlSwitchProtectionDeadline};}};
 }`;
 const observerBundle=await build({stdin:{contents:observerModule,loader:'ts'},bundle:true,write:false,format:'iife',globalName:'FanRootObserver',platform:'browser',target:'es2022'});
-const files=['src/App.vue','src/views/FanView.vue','src/bridge/api.ts','src/bridge/fanHost.ts','src/bridge/ipc.ts','src/bridge/hardwareCoordinator.ts','src/bridge/powerLifecycleState.ts','tools/fixtures/fan_no_io_host.ts','tools/fan_manual_wake_ipc_selftest.mjs'];
+const files=['src/App.vue','src/views/FanView.vue','src/bridge/api.ts','src/bridge/fanHost.ts','src/bridge/fanApi.ts','src/bridge/fanDiagnostics.ts','src/bridge/ipc.ts','src/bridge/hardwareCoordinator.ts','src/bridge/powerLifecycleState.ts','tools/fixtures/fan_no_io_host.ts','tools/fan_manual_wake_ipc_selftest.mjs'];
 const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const binding=files.map(p=>({path:p==='src/views/FanView.vue'?viewPath:selected(p),sha256:hash(p==='src/views/FanView.vue'?viewPath:selected(p))}));
-const bundle=await build({stdin:{contents:"export {powerLifecycle} from './src/bridge/api';export {FanApiError,HttpFanApiAdapter} from './src/bridge/fanApi';export {FanHostLifecycle} from './src/bridge/fanHost';export {NoIoHost} from './tools/fixtures/fan_no_io_host';export {invoke,rejectAllPending} from './src/bridge/ipc';export {onSharedPowerLifecycle,getSharedPowerLifecycle,isSharedFanSuspendSuperseded,isSharedPowerLifecycleAdmitted} from './src/bridge/powerLifecycleState';",resolveDir:project,sourcefile:'fan-manual-wake-ipc-entry.ts'},bundle:true,write:false,format:'iife',globalName:'FanTest',platform:'browser',target:'es2022',define:{'import.meta.env':'{}'},plugins:beforeRoot?[{name:'bound-before-image',setup(b){b.onLoad({filter:/[\\/]src[\\/]bridge[\\/](?:api|fanHost)\.ts$/},a=>({contents:fs.readFileSync(selected(path.relative(project,a.path)),'utf8'),loader:'ts',resolveDir:path.dirname(a.path)}));}}]:[]});
+const bundle=await build({stdin:{contents:"export {powerLifecycle} from './src/bridge/api';export {FanApiError,HttpFanApiAdapter} from './src/bridge/fanApi';export {FanHostLifecycle} from './src/bridge/fanHost';export {fanDiagnosticLoggingEnabled} from './src/bridge/fanDiagnostics';export {NoIoHost} from './tools/fixtures/fan_no_io_host';export {invoke,rejectAllPending} from './src/bridge/ipc';export {onSharedPowerLifecycle,getSharedPowerLifecycle,isSharedFanSuspendSuperseded,isSharedPowerLifecycleAdmitted} from './src/bridge/powerLifecycleState';",resolveDir:project,sourcefile:'fan-manual-wake-ipc-entry.ts'},bundle:true,write:false,format:'iife',globalName:'FanTest',platform:'browser',target:'es2022',define:{'import.meta.env':'{}'},plugins:beforeRoot?[{name:'bound-before-image',setup(b){b.onLoad({filter:/[\\/]src[\\/]bridge[\\/](?:api|fanHost)\.ts$/},a=>({contents:fs.readFileSync(selected(path.relative(project,a.path)),'utf8'),loader:'ts',resolveDir:path.dirname(a.path)}));}}]:[]});
 const code=bundle.outputFiles[0].text;
 function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1Mini',qualifiedReceipts=false,readActivity=async()=>null){
  let now=0,id=0,listener,manuals=0,heldReply,rootObserver,releaseCleanup,appWake,pageApi,pageVisible=false;
@@ -230,7 +232,8 @@ function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1M
    const names={'/api/state':'getState','/api/open':'open','/api/open-events':'openEvents','/api/acquire-control':'acquireControl','/api/enable':'enable','/api/preset':'applyPreset','/api/heartbeat':'heartbeat','/api/disable':'disable','/api/restore':'restoreOem','/api/release-control':'releaseControl','/api/close':'close','/api/shutdown':'shutdown'};
    const fn=names[route];if(!fn)throw Error('unexpected inert HTTP route '+route);
    void Promise.resolve(host[fn](body)).then(value=>{if(route==='/api/acquire-control'){value.leaseId='safe-'+String(value.generation).padStart(32,'0');host.lease={...value};}return deliver(msg,{status:200,body:JSON.stringify({ok:true,...(route==='/api/acquire-control'||route==='/api/heartbeat'?{lease:value}:{state:value})}),headers:''});},error=>{
-    if(error?.code!=='FAN_PUBLIC_POWER_SUPERSEDED'&&!(route==='/api/heartbeat'&&error?.code==='LEASE_INVALID'))throw error;
+    if(error?.code!=='FAN_PUBLIC_POWER_SUPERSEDED'&&
+       !(route==='/api/heartbeat'&&['LEASE_INVALID','HC_OPERATION_BUSY'].includes(error?.code)))throw error;
     deliver(msg,{status:409,body:JSON.stringify({ok:false,error:{code:error.code,message:error.message,details:error.details}}),headers:'',bodyComplete:error.bodyComplete});
    });
    return;
@@ -296,7 +299,7 @@ function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1M
  }}};
  const context=vm.createContext({window:win,document:Object.assign(new EventTarget(),{hidden:false,visibilityState:'visible',createElement:()=>({style:{},content:{}}),querySelector:()=>null}),console,Event,EventTarget,
   CustomEvent:class extends Event{constructor(t,i){super(t);this.detail=i?.detail;}},setTimeout:win.setTimeout,clearTimeout:clear,setInterval:win.setInterval,clearInterval:clear,
-   URL,TextEncoder,TextDecoder,AbortController,crypto:webcrypto,performance:{now:()=>now},structuredClone,queueMicrotask});
+   URL,TextEncoder,TextDecoder,AbortController,crypto:webcrypto,performance:{now:()=>now,timeOrigin:1_796_000_000_000},structuredClone,queueMicrotask});
  vm.runInContext(code,context,{timeout:5000});vm.runInContext(observerBundle.outputFiles[0].text,context,{timeout:5000});const api=context.FanTest;
  const notifySuspend=(detail,type='ipc:fan.suspending')=>{rootObserver(detail);if(pageVisible)pageApi.onFanPowerSuspending(new context.CustomEvent(type,{detail}));};
  const observe=p=>{const result={status:'pending',value:undefined,error:null};void p.then(v=>{result.status='fulfilled';result.value=v;},e=>{result.status='rejected';result.error=String(e);});return result;};
@@ -1739,9 +1742,15 @@ if(nativeStartupWire?.commitWithoutNewNotification)for(const off of [false,true]
 });
 
 async function nativeDone(f){const p=f.observe(f.done());for(let n=0;n<800&&p.status==='pending';n++)await f.advance(100);if(p.status==='pending')console.log(JSON.stringify({diagnostic:'cleanup',state:f.life.state,host:f.host.calls,ipc:f.calls.map(x=>({cmd:x.cmd,url:x.args?.url}))}));assert.equal(p.status,'fulfilled',p.error??'cleanup pending');}
+// The mock resident and its HTTP adapter must describe the same synthetic session.
+function attachResidentHttp(f) {
+  const fixtureSession = '0123456789abcdef'.repeat(4);
+  f.life.config.sessionToken = fixtureSession;
+  f.life.adapter = new f.api.HttpFanApiAdapter('http://127.0.0.1:8765', fixtureSession);
+}
 await check('native-owner real HTTP current sleep read vetoes a delayed old manual wake ACK',async()=>{
  const f=fixture('native-owner-ack-before-new-sleep');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   const click=await f.begin();await f.flush();
   assert.equal(f.manuals,1);
   assert.equal(f.native.generation,5);
@@ -1754,7 +1763,7 @@ await check('native-owner real HTTP current sleep read vetoes a delayed old manu
 });
 await check('native-owner real HTTP rearm uses one original Native command and no renderer resume',async()=>{
  const f=fixture('native-owner');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   const pending=f.begin();let p=await pending;for(let n=0;n<160&&p.status==='pending';n++){await f.advance(100);await f.flush();}
   if(p.status!=='fulfilled')console.log(JSON.stringify({diagnostic:'rearm',status:p.status,error:p.error,state:f.life.state,native:f.native,host:f.host.calls,ipc:f.calls.map(x=>({cmd:x.cmd,url:x.args?.url}))}));assert.equal(p.status,'fulfilled',p.error??'real rearm did not finish');
   assert.equal(f.manuals,1);
@@ -1766,7 +1775,7 @@ await check('native-owner real HTTP rearm uses one original Native command and n
 });
 for(const terminal of ['continue','new-sleep','off','deadline'])await check('native-owner real HTTP missing wake evidence: '+terminal,async()=>{
  const f=fixture('native-owner-wait-evidence');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   const click=await f.begin();await f.advance(600);
   assert.equal(click.status,'pending','same-generation Suspended must keep the click pending');
   assert.equal(f.manuals,1);
@@ -1808,7 +1817,7 @@ for(const terminal of ['continue','new-sleep','off','deadline'])await check('nat
 });
 await check('native-owner real HTTP first click continues after native Close and Ready',async()=>{
  const f=fixture('native-owner-deferred-close');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   const click=await f.begin();await f.advance(400);
   assert.equal(f.manuals,1);assert.equal(click.status,'pending');
   assert(!f.host.calls.some(call=>['resume','acquire','enable'].includes(call)),'pending Native cleanup started Host work');
@@ -1824,7 +1833,7 @@ await check('native-owner real HTTP first click continues after native Close and
 });
  for (const point of ['gate','resuming','pending-suspended','settled-suspended','capture','held','lost','new-sleep','suspending-cleared','suspending-held']) await check('native-owner real HTTP first click handles second Ready '+point,async()=>{
  const f=fixture('native-owner-deferred-close-'+point);try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   const click=await f.begin();await f.advance(400);
   assert.equal(f.manuals,1);assert.equal(click.status,'pending');
   f.releaseCleanup();
@@ -1890,7 +1899,7 @@ await check('native-owner real HTTP first click continues after native Close and
 });
 await check('native-owner real HTTP new sleep cancels the first click waiting for Native Close',async()=>{
  const f=fixture('native-owner-deferred-close');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   const click=await f.begin();await f.advance(400);
   assert.equal(click.status,'pending');assert.equal(f.manuals,1);
   f.setNative({generation:5,phase:'suspending',resumeReady:false,hardwareWritesAllowed:false});
@@ -1902,7 +1911,7 @@ await check('native-owner real HTTP new sleep cancels the first click waiting fo
 });
 await check('native-owner real HTTP committed wake offers observation only and preserves manual rescue',async()=>{
  const f=fixture('native-owner');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   f.setNative({phase:'ready',resumeReady:true,hardwareWritesAllowed:true});
   const p=f.observe(f.life.resumeAfterCommittedPowerWake(4));
   for(let n=0;n<160&&p.status==='pending';n++)await f.advance(100);
@@ -1920,7 +1929,7 @@ await check('native-owner real HTTP committed wake offers observation only and p
 });
 for(const boundary of ['republish','off','republish-without-physical-pair','committed-without-physical-pair'])await check('native-owner real HTTP wake loses its public grant during the Host read: '+boundary,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');let release;try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   const getState=f.host.getState.bind(f.host);
   f.host.getState=async(...args)=>{
@@ -1948,7 +1957,7 @@ for(const boundary of ['republish','off','republish-without-physical-pair','comm
 });
 await check('native-owner real HTTP ordinary wake loses its public grant while acquiring the lease',async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');let release;try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   const acquire=f.host.acquireControl.bind(f.host);
   f.host.acquireControl=async (...args)=>{
@@ -1971,7 +1980,7 @@ await check('native-owner real HTTP ordinary wake loses its public grant while a
 });
 for(const outcome of ['sealed','regrant','generic','truncated','off','new-sleep'])await check('native-owner real HTTP sealed acquire stays in the same bounded recovery: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.lease=null;f.host.calls=[];
   const attempt=f.host.attempt, acquire=f.host.acquireControl.bind(f.host);
   let refused=false;
@@ -2008,7 +2017,7 @@ for(const outcome of ['sealed','regrant','generic','truncated','off','new-sleep'
 });
 for(const outcome of ['republish','off','new-sleep'])await check('native-owner real HTTP telemetry recovery rechecks its public grant after acquisition: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');let release;try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   const acquire=f.host.acquireControl.bind(f.host);
   f.host.acquireControl=async (...args)=>{
@@ -2061,7 +2070,7 @@ await check('ordinary wake loses its public grant just before launching a replac
 });
 for(const entry of ['notification','telemetry'])for(const boundary of ['newer-host-attempt','same-attempt','off'])await check('native-owner real HTTP revoked enable reconciles before recovery: '+entry+' '+boundary,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5',true);try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   const enable=f.host.enable.bind(f.host);let refused=false;
   f.host.enable=async(...args)=>{
@@ -2094,7 +2103,7 @@ for(const entry of ['notification','telemetry'])for(const boundary of ['newer-ho
 });
 for(const outcome of ['regrant','off','new-sleep'])await check('native-owner real HTTP self-heal handoff waits for a newer public wake: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5',true);try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   const enable=f.host.enable.bind(f.host);let refused=false;
   f.host.enable=async(...args)=>{
@@ -2146,7 +2155,7 @@ for(const outcome of ['regrant','off','new-sleep'])await check('native-owner rea
 });
 for(const boundary of ['ready','off','new-sleep','unpublished-physical','unpublished-without-pair'])await check('native-owner real HTTP committed wake retains a curve across delayed native permission: '+boundary,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   f.setNative({phase:'resuming',resumeReady:true,hardwareWritesAllowed:false});
   const p=f.observe(f.life.resumeAfterCommittedPowerWake(4));await f.advance(100);
@@ -2181,7 +2190,7 @@ for(const boundary of ['ready','off','new-sleep','unpublished-physical','unpubli
 });
 for(const [route,outcome] of [['idle','regrant'],['idle','off'],['idle','new-sleep'],['half-open','regrant'],['source','regrant']])await check('native-owner real HTTP committed wake rechecks after '+route+' Host Open: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');let release;try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.opened=f.host.events=false;f.host.calls=[];
   const snapshot=f.host.snapshot.bind(f.host),open=f.host.open.bind(f.host),events=f.host.openEvents.bind(f.host);
   const sourceReceipt=(sourceFanGeneration,sourceFanClosed)=>({sourceFanMode:true,sourceFanOwnerEntered:true,
@@ -2219,7 +2228,7 @@ for(const [route,outcome] of [['idle','regrant'],['idle','off'],['idle','new-sle
 });
 for(const step of ['open','events'])for(const retire of [false,true])await check('native-owner real HTTP AC replay public read after '+step+': '+(retire?'retired':'current'),async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5',true);try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});
   f.setNative({known:true,phase:'ready',resumeReady:true,hardwareWritesAllowed:true,physicalWakeObserved:true});f.rootReady();
   await f.advance(1800);assert.equal(f.host.calls.filter(c=>c==='enable').length,1);
@@ -2238,9 +2247,67 @@ for(const step of ['open','events'])for(const retire of [false,true])await check
   return {step,calls:f.host.calls};
  }finally{await nativeDone(f);}
 });
+if (!beforeRoot) for (const detail of [false, true]) await check('native-owner real HTTP heartbeat failure window, detail='+detail, async()=>{
+ const f=fixture('native-owner-heartbeat-evidence');
+ try {
+  await nativeBoot(f);
+  const acquire=f.host.acquireControl.bind(f.host);
+  f.host.acquireControl=async()=>{
+   const value=await acquire();
+   const lease={...value,leaseId:'safe-'+String(value.generation).padStart(32,'0')};
+   f.host.lease={...lease};
+   return lease;
+  };
+  const applied=await f.begin();
+  await f.flush();
+  assert.equal(applied.status,'fulfilled',applied.error);
+  const lease=f.host.lease.leaseId;
+  attachResidentHttp(f);
+  f.api.fanDiagnosticLoggingEnabled.value=detail;
+  const renew=f.host.heartbeat.bind(f.host);
+  let refusal='FAN_PUBLIC_POWER_SUPERSEDED', rejected=0;
+  f.host.heartbeat=async()=>{
+   if (refusal===null) return renew();
+   rejected++;
+   throw Object.assign(new Error('controlled heartbeat refusal'),{code:refusal});
+  };
+  const offers=event=>f.calls.filter(row=>row.cmd==='fanLog.write'&&row.args.event===event).map(row=>row.args.details);
+  const windows=()=>offers('lifecycle.heartbeat-failure-window');
+  const stages=()=>windows().map(row=>[row.action,row.reason,row.failureCount,row.elapsedMs]);
+  await f.advance(60_000);
+  assert.equal(rejected,12);
+  assert.deepEqual(stages(),[['first','power-superseded',1,0]]);
+  await f.advance(5_000);
+  refusal='HC_OPERATION_BUSY';
+  await f.advance(5_000);
+  refusal=null;
+  await f.advance(5_000);
+  assert.equal(rejected,14);
+  assert.equal(f.host.lease.leaseId,lease);
+  assert.deepEqual(stages(),[
+   ['first','power-superseded',1,0],['continuing','power-superseded',13,60000],
+   ['category-changed','busy',14,65000],['renewed','busy',14,70000],
+  ]);
+  const receipts=windows();
+  for (const key of ['generation','controlScope','heartbeatEpoch','intentRevision','windowNumber','viewTimeOriginMs']) {
+   assert(Number.isSafeInteger(receipts[0][key]),key);
+   assert(receipts.every(row=>row[key]===receipts[0][key]),key);
+  }
+  assert.equal(receipts[0].viewTimeOriginMs,1_796_000_000_000);
+  assert(!JSON.stringify(receipts).includes(lease));
+  const detailedFailures=offers('lifecycle.heartbeat-failure').length;
+  assert.equal(detailedFailures,detail?14:0);
+  refusal='FAN_PUBLIC_POWER_SUPERSEDED';
+  await f.advance(5_000);
+  f.life.stopHeartbeat();
+  assert.deepEqual(stages().slice(-2),[['first','power-superseded',1,0],['stopped','power-superseded',1,0]]);
+  assert.equal(windows().at(-1).windowNumber,receipts[0].windowNumber+1);
+  return {detail,detailedFailures,rejected,windowOffers:stages()};
+ } finally {await nativeDone(f);}
+});
 for(const outcome of ['awake','regrant','off','new-sleep','scope-replaced'])await check('native-owner real HTTP AC replay behind heartbeat keeps public wake authority: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5',true);let release;try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});
   f.setNative({known:true,phase:'ready',resumeReady:true,hardwareWritesAllowed:true,physicalWakeObserved:true});f.rootReady();
   await f.advance(1800);assert.equal(f.host.calls.filter(c=>c==='enable').length,1,'initial wake did not apply');
@@ -2557,7 +2624,7 @@ for(const boundary of ['ordinary','duplicate','off','new-sleep','native-held','s
 });
 for(const outcome of ['awake','regrant','off','new-sleep'])await check('native-owner real HTTP renderer lease handoff keeps public wake authority: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5',true);let release;try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});
   f.setNative({known:true,phase:'ready',resumeReady:true,hardwareWritesAllowed:true,physicalWakeObserved:true});f.rootReady();
   await f.advance(1800);assert.equal(f.host.calls.filter(c=>c==='enable').length,1,'initial wake did not apply');
@@ -2593,7 +2660,7 @@ for(const outcome of ['grant','off','new-sleep'])await check('native-owner real 
  let stop, getState;
  try{
   await nativeBoot(f); f.setPreference(false);
-  f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  attachResidentHttp(f);
   await f.host.resume({generation:4});
   // A resident Host may have completed its HC handshake with the curve
   // retained while the renderer still has to recover its client lease.
@@ -2623,7 +2690,7 @@ for(const outcome of ['grant','off','new-sleep'])await check('native-owner real 
 });
 for(const outcome of ['awake','regrant','off','new-sleep'])await check('native-owner real HTTP expired lease respects current public wake: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});
   f.setNative({known:true,phase:'ready',resumeReady:true,hardwareWritesAllowed:true,physicalWakeObserved:true});f.rootCommittedReady();
   await f.advance(1800);assert.equal(f.host.calls.filter(c=>c==='enable').length,1,'original wake did not establish control');
@@ -2659,7 +2726,7 @@ for(const outcome of ['awake','regrant','off','new-sleep'])await check('native-o
 });
 await check('native-owner real HTTP delayed native permission preserves the newest explicit curve',async()=>{
  const f=fixture('native-owner-deferred-close','HandheldCompanion.Devices.GPD.GPDWin5');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   const writes=[],enable=f.host.enable.bind(f.host);
   f.host.enable=async request=>{writes.push(request.nodes);return enable();};
@@ -2682,7 +2749,7 @@ await check('native-owner real HTTP delayed native permission preserves the newe
 });
 for(const boundary of ['ready','off','new-sleep','expired'])await check('native-owner real HTTP committed wake survives an unavailable Native write fact: '+boundary,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   f.setNative({known:false,reason:'power-context-changing',generation:undefined,phase:undefined,resumeReady:false,hardwareWritesAllowed:false});
   const wake=f.observe(f.life.resumeAfterCommittedPowerWake(4));
@@ -2713,7 +2780,7 @@ for(const boundary of ['ready','off','new-sleep','expired'])await check('native-
 });
 for(const boundary of ['ready','off'])await check('native-owner real HTTP public Ready joins an in-flight Fan hint: '+boundary,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');let stop;try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   stop=f.watchSharedWake();await f.flush();
   f.setNative({known:false,reason:'power-context-changing',generation:undefined,phase:undefined,resumeReady:false,hardwareWritesAllowed:false});
@@ -2740,7 +2807,7 @@ for(const boundary of ['ready','off'])await check('native-owner real HTTP public
 });
 for(const hold of ['native unavailable','public pending'])await check('native-owner real HTTP first manual curve waits during '+hold,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5');let stop;try{
-  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await nativeBoot(f);attachResidentHttp(f);
   await f.host.resume({generation:4});f.host.calls=[];
   const localReady=f.life.observePowerBoundary.bind(f.life);
   localReady('resume-ready',4);

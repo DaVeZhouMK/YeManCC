@@ -1,6 +1,15 @@
 // Bounded export metadata evidence; raw periodic snapshots belong to the detailed log.
-import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'node:child_process';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_EXPORT_TEST_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/cross-machine-audit-20261015/export');fs.mkdirSync(out,{recursive:true});
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { withHwinfoFixtureOutput } from './fixtures/hwinfo_fixture_output.mjs';
+import { calibrationToolchainPreamble } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+
+const root = process.cwd();
+const explicitOutput = process.env.YMCC_MONITOR_EXPORT_TEST_OUT;
+const logName = 'EXPORT-STATE-BUILD.log';
+const resultName = 'EXPORT-STATE-RESULT.json';
 const code=`#include <iostream>
 #include "${root.replaceAll('\\','/')}/native/monitor_export_state.h"
 int main(){using json=nlohmann::json;int n=0,bad=0;auto check=[&](const char*name,bool ok){++n;if(!ok)++bad;std::cout<<(ok?"PASS ":"FAIL ")<<name<<"\\n";};const auto make=[](const json& c,const json& s,long long now=10000){return ymcc::monitorexport::snapshot(c,{{"processor","test-CPU"},{"deviceClass","test-device"}},s,now,"parsed");};
@@ -34,7 +43,68 @@ int main(){using json=nlohmann::json;int n=0,bad=0;auto check=[&](const char*nam
  check("missing top is not a parsed sample",make(json::object(),saved)["snapshot"]["cpuTemperatureEvidenceV1"]["topState"]=="not-present");
  check("malformed top is rejected",make({{"top","{bad"}},saved)["snapshot"]["cpuTemperatureEvidenceV1"]["topState"]=="not-a-json-object");
  check("oversized top is skipped",make({{"top",std::string(65537,' ')}},saved)["snapshot"]["cpuTemperatureEvidenceV1"]["topState"]=="byte-limit");
+ const auto frames=[&](const std::string& raw){return make({{"fps",raw}},saved)["snapshot"]["frameEvidenceV1"];};
+ json packet={{"fps",180},{"fpsSource","hwinfo-lossless-displayed"},{"fpsObservedAt",9000},{"fpsValidUntil",14000},
+    {"fps1",0},{"fps1Source","hwinfo-presented-1percent-low"},{"fps1ObservedAt",5000},{"fps1ValidUntil",10000},{"game","PRIVATE_GAME"}};
+ const auto active=frames(packet.dump());
+ check("LS average and zero Low have independent deadlines",active["avg"]["window"]=="within"&&active["avg"]["source"]=="hwinfo-lossless-displayed"&&
+    active["low"]["source"]=="hwinfo-presented-1percent-low"&&active["low"]["hasValue"]==true&&active["low"]["window"]=="expired");
+ packet["fpsSource"]="PRIVATE_SOURCE";packet["fpsObservedAt"]=11000;packet["fps1"]=-1;packet["fps1ValidUntil"]=0;
+ const auto unknown=frames(packet.dump());
+ check("no game, raw reading or arbitrary source exported",unknown.dump().find("PRIVATE")==std::string::npos&&unknown["avg"]["source"]=="unknown"&&!unknown["avg"].contains("fps")&&unknown.dump().find("180")==std::string::npos);
+ check("future sample and missing Low are not current",unknown["avg"]["window"]=="future"&&unknown["low"]["hasValue"]==false&&unknown["low"]["window"]=="unknown");
+ check("missing, malformed and oversized frame packets distinguished",frames("")["packet"]=="not-present"&&frames("{")["packet"]=="not-a-json-object"&&frames(std::string(65537,' '))["packet"]=="byte-limit");
  std::cout<<"TOTAL "<<n<<" FAILED "<<bad<<"\\n";return bad?2:0;}
 `;
-fs.writeFileSync(out+'/export-state.cpp',code);const command=`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "${out}/export-state.cpp" /Fo"${out}/export-state.obj" /Fe"${out}/export-state.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/export-state.exe"\r\nexit /b %errorlevel%\r\n`;fs.writeFileSync(out+'/build-export-state.cmd',command);const run=spawnSync('cmd.exe',['/d','/c',out+'/build-export-state.cmd'],{cwd:out,encoding:'utf8',maxBuffer:2e6});fs.writeFileSync(out+'/EXPORT-STATE-BUILD.log',(run.stdout||'')+(run.stderr||''));const cases=(run.stdout||'').split(/\r?\n/).filter(s=>/^(PASS|FAIL) /.test(s)).map(s=>({name:s.slice(5),ok:s.startsWith('PASS')}));
-const main=fs.readFileSync('native/main.cpp','utf8'),start=main.indexOf('        // Export the sole publisher'),end=main.indexOf('        // Static export-time summaries',start),integration=main.slice(start,end);const wiring=integration.includes('monitorSnapshotServeFn()')&&integration.includes('monitorSnapshotSaved)addFile(')&&!/(?:monitorReadHWiNFO|nativeBatteryStatus|Pdh|monitor\.start|CreateThread|SetTimer)/.test(integration);const result={ok:run.status===0&&cases.length===28&&wiring,cases,exportWiringUsesOnlyExistingCache:wiring,exitCode:run.status,scope:'Actual pure native snapshot builder plus export wiring inspection; full native build checks the integration, no installed export invoked.'};fs.writeFileSync(out+'/EXPORT-STATE-RESULT.json',JSON.stringify(result,null,2));console.log(JSON.stringify({ok:result.ok,cases:cases.length,wiring}));if(!result.ok){console.log(((run.stdout||'')+(run.stderr||'')).slice(-2500));process.exitCode=2;}
+function runFixture(evidence) {
+  if (evidence) {
+    for (const name of [logName, resultName]) {
+      assert(!fs.lstatSync(path.join(evidence, name), {throwIfNoEntry: false}), `Existing monitor export receipt: ${name}`);
+    }
+  }
+  return withHwinfoFixtureOutput(undefined, 'monitor-export-state', (out, env) => {
+    for (const name of Object.keys(env)) {
+      if (/^(CL|_CL_|LINK|_LINK_|LIBPATH|VSCMD_DEBUG)$/i.test(name)) delete env[name];
+    }
+    const source = path.join(out, 'export-state.cpp');
+    const executable = path.join(out, 'export-state.exe');
+    const batch = path.join(out, 'build-export-state.cmd');
+    const vcvars = 'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
+    fs.writeFileSync(source, code, {flag: 'wx'});
+    fs.writeFileSync(batch, calibrationToolchainPreamble(vcvars)
+      + `cl /nologo /std:c++20 /utf-8 /EHsc /W4 "${source}" /Fo"${path.join(out, 'export-state.obj')}" /Fe"${executable}"\r\nexit /b %ERRORLEVEL%\r\n`, {flag: 'wx'});
+    const childOptions = {cwd: out, env, windowsHide: true, encoding: 'utf8', maxBuffer: 2e6};
+    const build = spawnSync('cmd.exe', ['/d', '/s', '/c', `""${batch}""`],
+      {...childOptions, timeout: 60000, windowsVerbatimArguments: true});
+    const native = build.status === 0 ? spawnSync(executable, [], {...childOptions, timeout: 10000}) : undefined;
+    const diagnostics = [build, native].filter(Boolean).flatMap(child =>
+      [child.stdout, child.stderr, child.error?.message]).filter(Boolean).join('\n');
+    const cases = (native?.stdout ?? '').split(/\r?\n/).filter(line => /^(PASS|FAIL) /.test(line))
+      .map(line => ({name: line.slice(5), ok: line.startsWith('PASS ')}));
+    const main = fs.readFileSync('native/main.cpp', 'utf8');
+    const start = main.indexOf('        // Export the sole publisher');
+    const end = main.indexOf('        // Static export-time summaries', start);
+    const integration = main.slice(start, end);
+    const wiring = start >= 0 && end > start && integration.includes('monitorSnapshotServeFn()') &&
+      integration.includes('monitorSnapshotSaved)addFile(') &&
+      !/(?:monitorReadHWiNFO|nativeBatteryStatus|Pdh|monitor\.start|CreateThread|SetTimer)/.test(integration);
+    const result = {
+      ok: native?.status === 0 && cases.length === 32 && cases.every(test => test.ok) && wiring,
+      cases, exportWiringUsesOnlyExistingCache: wiring, buildExitCode: build.status,
+      exitCode: native?.status ?? null,
+      scope: 'Native snapshot builder simulation and export wiring inspection.',
+    };
+    if (evidence) {
+      fs.writeFileSync(path.join(evidence, logName), diagnostics, {flag: 'wx'});
+      fs.writeFileSync(path.join(evidence, resultName), JSON.stringify(result, null, 2), {flag: 'wx'});
+    }
+    console.log(JSON.stringify({ok: result.ok, cases: cases.length, wiring}));
+    if (!result.ok) {
+      console.error(diagnostics.slice(-2500));
+      process.exitCode = 2;
+    }
+  });
+}
+
+if (explicitOutput) withHwinfoFixtureOutput(explicitOutput, 'monitor-export-receipt', runFixture);
+else runFixture(null);

@@ -14,7 +14,8 @@ import struct
 import pathlib
 import re
 import zipfile
-from ai_log_reader import COMMON_FRAME_COPIES_MARKER, common_frame_copies_projection, evidence_json_loads, idle_empty_channels_projection
+from ai_log_reader import (COMMON_FRAME_COPIES_MARKER, _reader_manifest_export_operation,
+                           common_frame_copies_projection, evidence_json_loads, idle_empty_channels_projection)
 
 FILES = re.compile(r"^(?:virtual-gamepad(?:-samples)?|input-host-signal)\.log(?:\.(?:\d+|prev))?$", re.I)
 NATIVE_FILES = re.compile(r"^native-(?:lifecycle|detail)(?:\.log(?:\.(?:\d+|prev|previous))?|\.(?:\d+|prev|previous)\.log)$", re.I)
@@ -364,6 +365,43 @@ def host_reason(reason):
     return "other-or-unknown"
 
 
+def mapped_trigger_byte(value, start, full):
+    # Mirror applyRaw -> mapTrigger -> encodeTrigger, including saturation and half-up rounding.
+    scaled = (value / 255.0 * 100.0 - start) / (full - start)
+    return math.floor(max(0.0, min(1.0, scaled)) * 255.0 + 0.5)
+
+
+def trigger_calibration_projection(row, composition):
+    receipt = composition.get("triggerCalibrationV1")
+    invalid = {"state": "invalid-receipt"}
+    if (not isinstance(receipt, dict) or not set(receipt) <= {"inputRevision", "lt", "rt"} or
+            not integer(receipt.get("inputRevision")) or receipt["inputRevision"] > 2**53 - 1 or
+            not ({"lt", "rt"} & receipt.keys())):
+        return invalid
+    channels = {}
+    for name, raw_field in (("lt", "bLeftTrigger"), ("rt", "bRightTrigger")):
+        if name not in receipt:
+            continue
+        data = object_value(receipt[name])
+        before, after = data.get("beforeByte"), data.get("afterByte")
+        start, full = data.get("startDeadzonePct"), data.get("fullScalePct")
+        if (set(data) != {"beforeByte", "afterByte", "startDeadzonePct", "fullScalePct"} or
+                not control_valid(before, "byte") or not before or not control_valid(after, "byte") or
+                not integer(start) or not integer(full) or not start < full <= 100 or (start, full) == (0, 100)):
+            return invalid
+        computed = mapped_trigger_byte(before, start, full)
+        final = nested(row, "nativeFinalFrame.raw." + raw_field)
+        channels[name] = dict(data, computedByte=computed,
+            calculation="MATCH" if computed == after else "DIFFERENT",
+            finalRawComparison=("UNKNOWN" if not control_valid(final, "byte") else
+                                "MATCH" if after == final else "DIFFERENT"))
+    override = composition.get("finalOverride")
+    if not ((override == "none" and row.get("semanticNeutral") is False) or
+            (override == "semantic-neutral" and row.get("semanticNeutral") is True)):
+        override = "unverified"
+    return dict(state="reported", inputRevision=receipt["inputRevision"], channels=channels, finalOverride=override)
+
+
 def signal_analysis(records):
     summary = collections.Counter({name: 0 for name in [
         "nativeSignalRows", "hostSignalRows", "exactRequestMatches", "unmatchedNativeSignalRows",
@@ -404,11 +442,24 @@ def signal_analysis(records):
             hosts.append(item)
         else:
             source = object_value(row.get("source"))
+            composition = object_value(row.get("composition"))
+            # native_signal_window_log_scope.h v1 omits fixed text only. Never replace an explicit scope.
+            default_scope = "post-focus-release-barrier-input;outputPad-is-actual-pre-blend-pad"
+            compact = all(type(row.get(k)) is int and row[k] == 1 for k in ("formatVersion", "nativeSignalScopeSchema"))
+            scoped_pads = (type(composition.get("version")) is int and composition["version"] == 1 and
+                           composition.get("padScope", default_scope if compact else None) == default_scope)
+            if "triggerCalibrationV1" in composition:
+                item["triggerCalibrationV1"] = (trigger_calibration_projection(row, composition)
+                    if scoped_pads and type(row.get("formatVersion")) is int and row["formatVersion"] == 1
+                    else {"state": "unverified-scope"})
             pad_mapping = [(a, b, "byte" if a.endswith("Byte") else "short" if a.endswith("Short") else "int") for a,b in PAD_MAP]
             item.update({"nativeWriter": native_signal_writer(row), "foregroundObservation": native_foreground_observation(row),
                          "request": row.get("request"), "protocolPowerGeneration": row.get("protocolPowerGeneration"),
                          "wireMonotonicTick": row.get("wireMonotonicTick"), "wireSampleSequence": row.get("wireSampleSequence"),
                          "source": source, "sourcePadScope": "selected-native-source;not-raw-DInput",
+                         "compositionPadsV1": {stage: {k: object_value(composition.get(stage)).get(k)
+                                                       for k in ("ltByte", "rtByte")}
+                                               for stage in ("inputPad", "outputPad")} if scoped_pads else {},
                          "sampleBucket": row.get("sampleBucket"),
                          "nativeFinalFrame": row.get("nativeFinalFrame"),
                          "selectedPadToNativeRaw": compare_controls(source.get("pad"), object_value(row.get("nativeFinalFrame")).get("raw"), pad_mapping),
@@ -556,6 +607,11 @@ def read_archive(archive):
     seen = collections.defaultdict(collections.Counter)
     member_counts = collections.Counter()
     with zipfile.ZipFile(archive) as bundle:
+        state, operation = _reader_manifest_export_operation(bundle, None, require_index_entry=False)
+        coverage["exportWriterState"] = state
+        if operation:
+            coverage["exportWriter"] = {"pid": operation["writerPid"],
+                                        "processCreation100ns": operation["writerProcessCreation100ns"]}
         for info in sorted(bundle.infolist(), key=lambda x: x.filename):
             occurrence = member_counts[info.filename]
             member_counts[info.filename] += 1
@@ -736,9 +792,80 @@ def analyze_records(records):
                 "Actual encoded-report observation bound to the same request, separate from an API-return receipt.",
                 "External Steam/game observation to prove consumption; current local logs cannot prove it."]}
 
+def export_writer_trigger_stages(signals, writer):
+    """Compare the trigger bytes at the three boundaries of a single wire request."""
+    def pair(data, left, right):
+        values = [data.get(left), data.get(right)]
+        return values if all(control_valid(v, "byte") for v in values) else None
+
+    def compare(left, right):
+        if left is None or right is None:
+            return "UNKNOWN"
+        return "MATCH" if left == right else "DIFFERENT"
+
+    hosts = {tuple(h["key"].values()): h for h in signals["hostEvidence"]
+             if h["join"] == "exact-request-tuple-and-wire"}
+    assembly, transport = collections.Counter(), collections.Counter()
+    calibration_counts = collections.Counter()
+    nonzero_rows = 0
+    segments = {k: collections.Counter() for k in ("selectedToInput", "inputToOutput", "outputToNativeRaw")}
+    examples = []
+    interesting = 0
+    for record in signals["nativeEvidence"]:
+        if record["nativeWriter"] != writer:
+            continue
+        selected = pair(object_value(record["source"].get("pad")), "ltByte", "rtByte")
+        pads = record.get("compositionPadsV1", {})
+        before = pair(pads.get("inputPad", {}), "ltByte", "rtByte")
+        after = pair(pads.get("outputPad", {}), "ltByte", "rtByte")
+        raw = pair(object_value(nested(record["nativeFinalFrame"], "raw")), "bLeftTrigger", "bRightTrigger")
+        host = (hosts.get(tuple(record["key"].values()))
+                if record["join"] == "exact-request-tuple-and-wire" else None)
+        canonical = object_value(host["canonical"]) if host else {}
+        received = (pair(canonical, "rawLeftTrigger", "rawRightTrigger")
+                    if canonical.get("hasRawDomain") is True else None)
+        first = compare(selected, raw)
+        second = compare(raw, received) if host else "UNMATCHED"
+        assembly[first] += 1
+        transport[second] += 1
+        segments["selectedToInput"][compare(selected, before)] += 1
+        segments["inputToOutput"][compare(before, after)] += 1
+        segments["outputToNativeRaw"][compare(after, raw)] += 1
+        calibration = record.get("triggerCalibrationV1")
+        if calibration:
+            label = calibration["state"]
+            if label == "reported":
+                label = ("calculation-mismatch" if any(c["calculation"] == "DIFFERENT"
+                         for c in calibration["channels"].values()) else "calculation-matched")
+            calibration_counts[label] += 1
+        nonzero = any(any(values) for values in (selected, before, after, raw, received) if values)
+        nonzero_rows += int(nonzero)
+        if not calibration and not nonzero:
+            continue
+        interesting += 1
+        if len(examples) < 8:
+            def ref(entry):
+                return {k: entry[k] for k in ("file", "archiveEntryOccurrence", "line", "time") if k in entry}
+            examples.append(dict(native=ref(record), host=ref(host) if host else None,
+                                 **({"triggerCalibrationV1": calibration} if calibration else {}),
+                                 selected=selected, inputPad=before, outputPad=after, nativeRaw=raw, hostRaw=received,
+                                 selectedToNative=first, nativeToHost=second,
+                                 semanticNeutral=record["semanticNeutral"], join=record["join"]))
+    return dict(writer=writer, nativeRows=assembly.total(), exactMatches=transport.total()-transport["UNMATCHED"],
+                selectedToNative=dict(assembly), nativeToHost=dict(transport), nonzeroWitnessRows=nonzero_rows,
+                triggerCalibrationRowsV1=dict(calibration_counts),
+                compositionComparisonsV1={key: dict(counts) for key, counts in segments.items()},
+                examples=examples, examplesOmitted=interesting-len(examples),
+                scope="Retained export-writer signal witnesses only; pairs are [LT, RT]. No input-capture join, "
+                      "physical press, SDK encoding, driver delivery or game consumption inferred.")
+
+
 def audit_archive(archive):
     records, counts, coverage = read_archive(archive)
     result = analyze_records(records)
+    if writer := coverage.get("exportWriter"):
+        signals = result["signalEvidence"]
+        signals["exportWriterTriggerStagesV1"] = export_writer_trigger_stages(signals, writer)
     if coverage["malformedRows"] or coverage["oversizedRows"] or coverage["skippedFiles"]:
         result["signalEvidence"]["gaps"].append("archive-log-read-gaps;capture-completeness-UNKNOWN")
     identities = sorted({row["data"]["deviceClass"] for row in records if row["data"].get("event") == "machine-identity" and isinstance(row["data"].get("deviceClass"), str)})
@@ -764,6 +891,8 @@ def main():
         (output / filename).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         compact = {k: result[k] for k in ["archive", "archiveSha256", "identities", "verdict", "summary", "coverage", "proof"]}
         compact["signalEvidence"] = {k: result["signalEvidence"][k] for k in ["status", "summary", "gaps", "encodedControls", "hostEncodedNeutral", "sdkCoverage", "hostReasonCounts"]}
+        if "exportWriterTriggerStagesV1" in result["signalEvidence"]:
+            compact["signalEvidence"]["exportWriterTriggerStagesV1"] = result["signalEvidence"]["exportWriterTriggerStagesV1"]
         compact["detailFile"] = filename
         results.append(compact)
         log_rows.append({"event": "controller-signal-reverse-result", **compact})

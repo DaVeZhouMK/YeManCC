@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import childProcess,{spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {syncBuiltinESMExports} from 'node:module';
 import {parseOptions,selectCases} from '../../optimization/cli.mjs';
 import {getControllerForegroundLatencyAdapters} from './adapter.mjs';
 import {PREHOST_ID,verifyPreHostCacheReference} from './prehost-cache-contract.mjs';
 import {assertPreHostBatchSelection} from './prehost-output-provenance.mjs';
 import {makeFreshCalibrationFixtureOutput,reclaimWin5ForegroundFixtureScratch} from '../../../fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {bootFixtureChildEnvironment,createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
 
 const win5='win5-return-exit2', flag='--'+win5, envKey='YMCC_FOREGROUND_SHIELD_MODE';
 const expectedArgs=['--output','{outDir}/foreground-field',flag];
@@ -41,6 +43,78 @@ test('Win5 rejects missing output, duplicate flag and old-batch flag before prep
         assert.ifError(r.error);
         assert.equal(r.status,1);
         assert.match(r.stderr,/Win5 selection requires its own explicit output and no other scope/);
+    }
+});
+test('directed cold visibility rejects ambiguous arguments and reused output before allocating a build copy',t=>{
+    const parent='G:/YeManCC-Work/Testing/YMCC/Workspace';
+    const scratch=createFixtureCaseScratch(parent);
+    t.after(scratch.remove);
+    const output=path.join(scratch.root,'previous'), result=path.join(output,'result.json');
+    fs.mkdirSync(output);
+    fs.writeFileSync(result,'previous result',{flag:'wx'});
+    const buildCopies=()=>fs.readdirSync(parent).filter(name=>name.startsWith('W5Empty-')).sort();
+    const before=buildCopies();
+    const worker=fileURLToPath(new URL('../../../shield_foreground_field_selftest.mjs',import.meta.url));
+    const env=bootFixtureChildEnvironment(scratch.root);
+    const cold=['--cold-visibility','empty-tail'], other=path.join(scratch.root,'not-created');
+    for(const [args,reason] of [
+        [cold,/exactly one selection and one explicit output/],
+        [['--output',other,...cold,'--cold-visibility','baseline-empty-tail'],/exactly one selection and one explicit output/],
+        [['--output',other,...cold,'--output',output],/exactly one selection and one explicit output/],
+        [['--output',output,...cold],/Fresh fixture output required/],
+        [[...cold,'--output',output],/Fresh fixture output required/],
+    ]){
+        const r=spawnSync(process.execPath,[worker,...args],{env,encoding:'utf8',timeout:4000,windowsHide:true});
+        assert.ifError(r.error);
+        assert.equal(r.status,1);
+        assert.match(r.stderr,reason);
+    }
+    assert.deepEqual(buildCopies(),before);
+    assert.equal(fs.existsSync(other),false);
+    assert.deepEqual(fs.readdirSync(output),['result.json']);
+    assert.equal(fs.readFileSync(result,'utf8'),'previous result');
+});
+test('directed cold visibility reclaims preparation failures but keeps attempted-build evidence',async t=>{
+    const scratch=createFixtureCaseScratch('G:/YeManCC-Work/Testing/YMCC/Workspace');
+    t.after(scratch.remove);
+    const {cpSync,mkdtempSync}=fs, argv=process.argv;
+    let work, beforeLaunch=true;
+    const tempMock=t.mock.method(fs,'mkdtempSync',(prefix,...args)=>{
+        assert.equal(path.basename(prefix),'W5Empty-');
+        return work=mkdtempSync(path.join(scratch.root,'W5Empty-'),...args);
+    });
+    const copyMock=t.mock.method(fs,'cpSync',(src,dest,...args)=>{
+        assert.equal(path.basename(src),'native');
+        fs.mkdirSync(dest);
+        const header='native_visibility_cold_runtime.h';
+        cpSync(path.join(src,header),path.join(dest,header),{force:false,errorOnExist:true});
+        if(beforeLaunch)throw Error('injected cold preparation failure');
+    });
+    const spawnMock=t.mock.method(childProcess,'spawnSync',()=>({status:9,stdout:'synthetic build failure',stderr:''}));
+    const run=(output,phase)=>{
+        process.argv=[process.execPath,'shield_foreground_field_selftest.mjs','--output',output,'--cold-visibility','empty-tail'];
+        return import('../../../shield_foreground_field_selftest.mjs?cold-cleanup='+phase);
+    };
+    try{
+        syncBuiltinESMExports();
+        const prep=path.join(scratch.root,'prep');
+        await assert.rejects(run(prep,'prep'),/injected cold preparation failure/);
+        assert.equal(spawnMock.mock.callCount(),0);
+        assert.equal(fs.existsSync(work),false);
+        assert.equal(fs.existsSync(prep),false);
+        beforeLaunch=false;
+        const build=path.join(scratch.root,'build');
+        await assert.rejects(run(build,'build'),/Actual selected cold consumer compile/);
+        assert.equal(spawnMock.mock.callCount(),1);
+        assert.equal(fs.existsSync(work),true);
+        assert.equal(fs.readFileSync(path.join(build,'cold-empty-tail-build.log'),'utf8'),'synthetic build failure');
+        const receipt=JSON.parse(fs.readFileSync(path.join(build,'cold-empty-tail-build-process.json'),'utf8'));
+        assert.equal(receipt.exitCode,9);
+        assert.equal(fs.existsSync(path.join(build,'result.json')),false);
+    }finally{
+        process.argv=argv;
+        for(const mock of [spawnMock,copyMock,tempMock])mock.mock.restore();
+        syncBuiltinESMExports();
     }
 });
 test('nested receipt requires exact selection and refuses missing or extra execution',()=>{

@@ -1,18 +1,24 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import assert from 'node:assert/strict';import test from 'node:test';import{fileURLToPath}from'node:url';
 import{forwardCssRequiredReceipts}from'./css-required-forwarding.mjs';
 import{checkStructuredEvidence}from'../runner.mjs';
+import{createFixtureCaseScratch,displayOwnerDirectory}from'../../../boot_modes_fixture/harness.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
 const core='G:\\YeManCC-Work\\Testing\\YMCC';
 const evidenceRoot=path.join(core,'Evidence');
-const base=process.env.YMCC_CSS_FORWARDING_EVIDENCE_PARENT||evidenceRoot;
-assert(path.isAbsolute(base),'CSS control evidence parent must be absolute');
-const basePath=path.resolve(base),relativeBase=path.relative(evidenceRoot,basePath);
-assert(basePath===evidenceRoot||relativeBase&&!relativeBase.startsWith('..'+path.sep)&&relativeBase!=='..'&&!path.isAbsolute(relativeBase),'CSS control evidence parent must stay in core Evidence');
-assert.equal(fs.realpathSync(basePath),basePath,'CSS control evidence parent must be canonical');
-const root=fs.mkdtempSync(path.join(basePath,'CssRequiredForwarding-'));let serial=0;
 const capturedCase=process.env.YMCC_CSS_CAPTURED_CASE;
 const capturedMapSha=process.env.YMCC_CSS_CAPTURED_MAP_SHA256;
 const capturedRequested=capturedCase!==undefined||capturedMapSha!==undefined;
+const explicitParent=process.env.YMCC_CSS_FORWARDING_EVIDENCE_PARENT;
+const retain=capturedRequested||explicitParent!==undefined;
+const scratch=retain?null:createFixtureCaseScratch(path.join(core,'Workspace'));
+function retainedRoot(base){
+ assert(path.isAbsolute(base),'CSS control evidence parent must be absolute');
+ const basePath=displayOwnerDirectory(base),relativeBase=path.relative(evidenceRoot,basePath);
+ assert(!relativeBase||!relativeBase.startsWith('..'+path.sep)&&relativeBase!=='..'&&!path.isAbsolute(relativeBase),'CSS control evidence parent must stay in core Evidence');
+ assert.equal(fs.realpathSync(basePath),basePath,'CSS control evidence parent must be canonical');
+ return fs.mkdtempSync(path.join(basePath,'CssRequiredForwarding-'));
+}
+const root=scratch?.root??retainedRoot(explicitParent??evidenceRoot);let serial=0;
 const captureSkip=capturedRequested?false:'NOT_RUN: explicit absolute YMCC_CSS_CAPTURED_CASE and YMCC_CSS_CAPTURED_MAP_SHA256 were not supplied';
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
 const required=['appearance-retired-ui.json','appearance-observe-only-validation.json','appearance-refresh/result.json','appearance-native/result.json'];
@@ -72,7 +78,7 @@ test('out-of-case mapping refuses',()=>{const f=fixture();f.map.files[0].path=pa
 test('authoritative map and in-memory files cannot disagree',()=>{const f=fixture();f.cssRaw.files[0].sha256='0'.repeat(64);assert.throws(()=>run(f),/FILES_MAP_MISMATCH/);});
 test('duplicate JSON map keys refuse rather than last-value wins',()=>{const f=fixture();const s=fs.readFileSync(f.mapPath,'utf8').replace('"schemaVersion": 1','"schemaVersion": 1, "schemaVersion": 1');write(f.mapPath,s);f.cssRaw.map.sha256=hash(Buffer.from(s));assert.throws(()=>run(f),/DUPLICATE_JSON_KEY/);});
 test('existing output is preserved and all destinations preflight before publication',()=>{const f=fixture();const p=path.join(f.out,required[3]);write(p,'sentinel');assert.throws(()=>run(f),/OUTPUT_EXISTS/);assert.equal(fs.readFileSync(p,'utf8'),'sentinel');assert(!fs.existsSync(path.join(f.out,required[0])));});
-test('real junction outside exact case refuses',()=>{const f=fixture(),own=path.join(f.canonical,'appearance-observe-only-result'),foreign=path.join(root,'foreign-'+serial);fs.mkdirSync(foreign);fs.copyFileSync(path.join(own,'observe-only-business-failure.json'),path.join(foreign,'observe-only-business-failure.json'));fs.unlinkSync(path.join(own,'observe-only-business-failure.json'));fs.rmdirSync(own);fs.symlinkSync(foreign,own,'junction');assert.throws(()=>run(f),/REALPATH_ALIAS_OR_ESCAPE|REPARSE_ALIAS_OR_ESCAPE/);});
+test('real junction outside exact case refuses',()=>{const f=fixture(),own=path.join(f.canonical,'appearance-observe-only-result'),foreign=path.join(root,'foreign-'+serial);fs.mkdirSync(foreign);fs.copyFileSync(path.join(own,'observe-only-business-failure.json'),path.join(foreign,'observe-only-business-failure.json'));fs.unlinkSync(path.join(own,'observe-only-business-failure.json'));fs.rmdirSync(own);fs.symlinkSync(foreign,own,'junction');try{assert.throws(()=>run(f),/REALPATH_ALIAS_OR_ESCAPE|REPARSE_ALIAS_OR_ESCAPE/);}finally{if(scratch)fs.unlinkSync(own);}});
 test('captured real receipts retain original bytes and negative while unmodified public gate accepts derived transfer',{skip:captureSkip},()=>{
  const f=fixture(true),originals=new Map([...f.contents].map(([rel])=>{const p=path.join(f.originalMap.canonical,rel);return[p,hash(fs.readFileSync(p))];}));
  const originalMapPath=path.join(f.originalCase,'css-appearance-worker','CSS-RAW-MAP.json');
@@ -87,4 +93,7 @@ test('captured real receipts retain original bytes and negative while unmodified
  assert.equal(hash(fs.readFileSync(originalMapPath)),capturedMapSha,'Original captured map must remain unchanged');
  fs.writeFileSync(path.join(root,'CAPTURED-TRANSFER-CONTROL.json'),JSON.stringify({schemaVersion:1,status:'TRANSFER_CONTROL_PASSED',ownedCase:f.caseDir,scope:'Seven genuine captured raw receipts/dependencies in a private derived seven-row map; original source read only; no CSS business/native/parent rerun.',originalMap:{path:originalMapPath,sha256:capturedMapSha,bytes:fs.statSync(originalMapPath).size},priorGate:prior,expectedSourceMismatches:expectedMismatches,derivedGate:next,forwarding:rows,rawBusinessStatus:raw.status,originalInputs:[...originals].map(([path,sha256])=>({path,sha256,bytes:fs.statSync(path).size})),newPublicRunExecuted:false},null,2)+'\n',{flag:'wx'});
 });
-test.after(()=>fs.writeFileSync(path.join(root,'CONTROL-SCOPE.json'),JSON.stringify({schemaVersion:1,root,syntheticRegistered:13,capturedRegistered:1,capturedRequested,capturedSource:capturedRequested?{case:capturedCase,mapSha256:capturedMapSha}:null,capturedSelectionAvailability:capturedRequested?'EXPLICIT_SOURCE_SUPPLIED':'NOT_RUN',noBusinessProducerExecuted:true},null,2)+'\n',{flag:'wx'}));
+test.after(()=>{
+ if(scratch){scratch.remove();return;}
+ fs.writeFileSync(path.join(root,'CONTROL-SCOPE.json'),JSON.stringify({schemaVersion:1,root,syntheticRegistered:13,capturedRegistered:1,capturedRequested,capturedSource:capturedRequested?{case:capturedCase,mapSha256:capturedMapSha}:null,capturedSelectionAvailability:capturedRequested?'EXPLICIT_SOURCE_SUPPLIED':'NOT_RUN',noBusinessProducerExecuted:true},null,2)+'\n',{flag:'wx'});
+});

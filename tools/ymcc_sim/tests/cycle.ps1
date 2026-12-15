@@ -20,7 +20,7 @@ $D = Get-SimDefaults
 $testPowerShell = Join-Path $PSHOME 'pwsh.exe'
 if(-not (Test-Path -LiteralPath $testPowerShell -PathType Leaf)){throw 'This test suite requires the current PowerShell 7 runtime'}
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'cycle' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = New-SimSuiteOutputDirectory $OutDir
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $script:Cases = New-Object System.Collections.ArrayList
 $script:MockChangeCalls=0
@@ -118,9 +118,8 @@ if ($hostReady.ready) { $null = Invoke-CycleFanApi -Method POST -Path '/api/hand
 Add-Case 'C0' '沙箱宿主就绪（真 FanHost，mock，无 real-backend）' ([bool]$hostReady.ready) ("ready=" + $hostReady.ready)
 
 function Start-Stub2([int]$Port, [string]$State) {
-  $log = Join-Path $OutDir "stub-$State-$stamp.jsonl"
-  if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
-  $p = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', (Join-Path $testsDir 'stub_host.ps1'), '-Port', "$Port", '-State', $State, '-LogPath', $log) -PassThru -WindowStyle Hidden
+  $log = Join-Path $OutDir "stub-$State-$Port-$stamp.jsonl"
+  $p = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', ('"{0}"' -f (Join-Path $testsDir 'stub_host.ps1')), '-Port', "$Port", '-State', $State, '-LogPath', ('"{0}"' -f $log)) -PassThru -WindowStyle Hidden
   $ready = $false
   for ($i = 0; $i -lt 40; $i++) {
     if ($p.HasExited) { break }
@@ -130,7 +129,23 @@ function Start-Stub2([int]$Port, [string]$State) {
     }
     Start-Sleep -Milliseconds 250
   }
-  return [ordered]@{ proc = $p; log = $log; port = $Port; ready = $ready }
+  return [ordered]@{ proc = $p; log = $log; port = $Port; state = $State; ready = $ready }
+}
+
+# Successful cycle logs are scratch. Keep anything failed, still live, or not owned by this stub.
+function Remove-SuccessfulCycleStubLog($Stub) {
+  try {
+    if (-not $Stub.proc.WaitForExit(2000)) { return }
+    $logRoot = Resolve-SimEvidenceDirectory $OutDir
+    $expected = Join-Path $logRoot "stub-$($Stub.state)-$($Stub.port)-$stamp.jsonl"
+    if ($Stub.log -ine $expected -or -not (Test-Path -LiteralPath $expected -PathType Leaf)) { return }
+    $item = Get-Item -LiteralPath $expected -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    $head = Get-Content -LiteralPath $expected -Encoding UTF8 -TotalCount 1 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($head.ev -eq 'stub-listening' -and $head.pid -eq $Stub.proc.Id -and $head.port -eq $Stub.port -and $head.state -eq $Stub.state) {
+      Remove-Item -LiteralPath $expected -ErrorAction Stop
+    }
+  } catch { Write-Warning "Cycle stub log retained: $($_.Exception.Message)" }
 }
 
 # ---------- 3) 执行精简组合集 ----------
@@ -185,6 +200,7 @@ foreach ($c in $suite) {
       'garbage' { $ok = ($null -eq $st.json) -and (-not $gate.allowed); $detail = ("jsonNull={0} allowed={1}" -f ($null -eq $st.json), $gate.allowed) }
     }
     Add-Case ('C-' + $id) ("{0} 型/{1} 故障/{2} 时序：{3}" -f $c.type, $c.fault, $c.timing, $c.fault) $ok $detail
+    if ($ok) { Remove-SuccessfulCycleStubLog $stub }
   }
   $rows += [ordered]@{ combo = $id; type = $c.type; fault = $c.fault; timing = $c.timing; resume = $c.resume; delayMs = $delayMs }
 }
@@ -238,7 +254,7 @@ $report = [ordered]@{
   boundaries = 'no real sleep; sandbox host (mock) + stub host only; product untouched; sandbox host shut down at the end'
 }
 $jf = Join-Path $OutDir ("cycle-$stamp.json")
-[IO.File]::WriteAllText($jf, ($report | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $jf ($report | ConvertTo-Json -Depth 10)
 Write-Host ''
 Write-Host ("组合周期：suite={0} 条，cases={1}，failed={2} -> {3}" -f @($suite).Count, @($script:Cases).Count, $failed.Count, $verdict) -ForegroundColor $(if ($failed.Count) { 'Red' } else { 'Green' })
 Write-Host ("report=" + $jf)

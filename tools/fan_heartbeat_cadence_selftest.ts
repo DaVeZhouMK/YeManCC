@@ -40,6 +40,26 @@ async function fixture(family='ClawCG3EM'){
  return{clock,h,life,setGen:(n:number)=>{gen=n;},counts:()=>({starts,stops}),async done(){try{await life.close();}finally{h.cancelExpiry();globalThis.setInterval=oldSet;globalThis.clearInterval=oldClear;}}};
 }
 const cases:{name:string,ok:boolean,error?:string,evidence?:unknown}[]=[];let failureEvidence:unknown;async function check(name:string,fn:()=>Promise<unknown>){failureEvidence=undefined;try{const evidence=await fn();cases.push({name,ok:true,evidence});}catch(e){cases.push({name,ok:false,error:String(e),evidence:failureEvidence});}}
+await check('manual renewal returns an independent receipt; rejected timer work settles before next tick',async()=>{
+ const f=await fixture('GPDWin5');
+ try{
+   const receipt=await f.life.heartbeat();
+   const expected=f.life.currentLease;
+   Object.assign(receipt,{leaseId:'mutated',generation:-1});
+   assert.deepEqual(f.life.currentLease,expected);
+   const beat=f.h.heartbeat.bind(f.h);
+   let rejected=0;
+   f.h.heartbeat=async()=>{rejected++;throw new FanApiError('unknown',0,'FAN_HTTP_RESULT_UNKNOWN','/api/heartbeat');};
+   await f.clock.advance(5000);
+   assert.equal(rejected,1);
+   assert.equal((f.life as any).timerHeartbeatPending,null);
+   f.h.heartbeat=beat;
+   await f.clock.advance(5000);
+   assert.deepEqual(f.h.heartbeatAt,[0,10000]);
+   assert.equal(f.life.currentLease?.expiresAtMonoMs,25000);
+   assert.equal(f.h.expirations,0);
+ }finally{await f.done();}
+});
 for(const family of ['ROGAlly','ClawCG3EM','GPDWin5'])for(const action of ['apply','preset','reattach','read'])await check(family+': 2s '+action+' cannot postpone the existing 5s renewal',async()=>{const f=await fixture(family);try{const lease=f.life.currentLease!.leaseId;for(let i=1;i<=7;i++){await f.clock.advance(2000);if(action==='apply')await f.life.apply(curve.map(n=>({...n,dutyPercent:Math.min(100,n.dutyPercent+i)})));else if(action==='preset')await f.life.applyPreset('aggressive',curve);else if(action==='reattach')assert.equal(await f.life.reattachExistingControlSession(),true);else await f.life.getState();}await f.clock.advance(2000);failureEvidence={heartbeatAt:[...f.h.heartbeatAt],expirations:f.h.expirations,writes:f.h.writes,intervalsCreated:f.clock.intervalsCreated,intervalsCleared:f.clock.intervalsCleared};assert.equal(f.h.expirations,0,'frequent control work starved heartbeat and caused an OEM handoff');assert.equal(f.h.writes,true);assert.equal(f.life.currentLease?.leaseId,lease,'normal work must not expire/reacquire the lease');assert.deepEqual(f.h.heartbeatAt,[5000,10000,15000]);assert.equal(f.clock.intervalsCreated,1,'same live lease repeatedly recreated its renewal timer');assert.equal(f.clock.maxIntervals,1);return{heartbeatAt:f.h.heartbeatAt,expirations:f.h.expirations,intervalsCreated:f.clock.intervalsCreated,counts:f.counts()};}finally{await f.done();}});
 for(const action of ['off','close','sleep'])await check(action+' stops future timer renewal and does not manufacture control',async()=>{const f=await fixture();try{await f.clock.advance(2000);if(action==='off')await f.life.disable();else if(action==='close')await f.life.close();else{f.setGen(4);f.life.setPowerGeneration(4);f.life.observePowerBoundary('suspending',4);await f.h.suspend();await f.life.suspend();}const calls=f.h.calls.length;await f.clock.advance(30000);assert.equal(f.h.heartbeatAt.length,0);assert.equal(f.clock.intervals(),0);assert.equal(f.h.writes,false);assert.equal(f.h.calls.length,calls,'stopped owner performed new maintenance');if(action!=='sleep')assert.equal(f.life.hasControlIntent,false);}finally{await f.done();}});
 await check('quiet established control keeps the same 5s cadence',async()=>{const f=await fixture();try{await f.clock.advance(16000);assert.deepEqual(f.h.heartbeatAt,[5000,10000,15000]);assert.equal(f.h.expirations,0);assert.equal(f.clock.intervalsCreated,1);}finally{await f.done();}});
@@ -47,7 +67,60 @@ await check('one held renewal does not accumulate maintenance requests',async()=
 await check('OFF then manual ON creates a fresh timer only after the new lease',async()=>{const f=await fixture();try{await f.clock.advance(4000);await f.life.disable();await f.clock.advance(5000);await f.life.apply(curve);await f.clock.advance(10000);assert.deepEqual(f.h.heartbeatAt,[14000,19000]);assert.equal(f.clock.intervalsCreated,2);assert.equal(f.clock.maxIntervals,1);assert.equal(f.h.expirations,0);assert.equal(f.h.writes,true);}finally{await f.done();}});
 await check('failed renewal follows original reacquire/write recovery and restarts once',async()=>{const f=await fixture();try{f.h.failHeartbeatOnce=true;await f.clock.advance(11000);assert.deepEqual(f.h.heartbeatAt,[5000,10000]);assert.equal(f.h.calls.filter(c=>c==='acquire').length,2);assert.equal(f.h.enabledAt.length,2);assert.equal(f.h.writes,true);assert.equal(f.clock.intervalsCreated,2);assert.equal(f.clock.maxIntervals,1);}finally{await f.done();}});
 await check('sleep then confirmed wake starts a new cadence after actual control recovery',async()=>{const f=await fixture();try{await f.clock.advance(2000);f.setGen(4);f.life.setPowerGeneration(4);f.life.observePowerBoundary('suspending',4);await f.h.suspend();await f.life.suspend();await f.clock.advance(20000);await f.h.resume({generation:4});f.life.observePowerBoundary('resuming',4);f.life.observePowerBoundary('resume-ready',4);await f.life.resume();await f.clock.advance(6000);assert.deepEqual(f.h.heartbeatAt,[27000]);assert.equal(f.clock.intervalsCreated,2);assert.equal(f.clock.maxIntervals,1);assert.equal(f.h.expirations,0);assert.equal(f.h.writes,true);}finally{await f.done();}});
+for (const generation of [undefined,2]) {
+ await check('renewal cannot replace a confirmed lease generation with '+generation, async () => {
+  const f=await fixture('GPDWin5'), original=f.h.heartbeat;
+  try {
+   const lease=f.life.currentLease!;
+   const writes=f.h.enabledAt.length;
+   assert.equal(lease.generation,1);
+   f.h.heartbeat=async()=>({...lease,generation,expiresAtMonoMs:50000});
+   await assert.rejects(f.life.heartbeat(),e=>e instanceof FanApiError && e.errorCode==='FAN_HTTP_RESULT_UNKNOWN');
+   assert.deepEqual(f.life.currentLease,lease);
+   f.h.heartbeat=original;
+   await f.clock.advance(16000);
+   assert.deepEqual(f.h.heartbeatAt,[5000,10000,15000]);
+   assert.equal(f.h.expirations,0);
+   assert.equal(f.h.enabledAt.length,writes);
+  } finally { f.h.heartbeat=original;await f.done(); }
+ });
+}
 function deferred<T>() { let resolve!: (value: T | PromiseLike<T>) => void; const promise = new Promise<T>(r => { resolve = r; }); return {promise, resolve}; }
+for (const stage of ['queued','late-success','late-rejection'] as const) {
+ await check('same ID with a newer lease generation retires '+stage, async () => {
+  const f=await fixture('GPDWin5'), owner=f.life as any;
+  const entered=deferred<void>(), release=deferred<void>();
+  const original=f.h.heartbeat, previous={...f.h.lease!};
+  const hold=async()=>{entered.resolve();await release.promise;};
+  let sent=0;
+  try {
+   if (stage==='queued') void owner.enqueue(hold);
+   f.h.heartbeat=async()=>{
+    sent++;
+    await hold();
+    if (stage==='late-rejection') throw new FanApiError('LEASE_INVALID',409,'LEASE_INVALID');
+    return previous;
+   };
+   const old=f.life.heartbeat().then(()=>null, e=>String(e));
+   await entered.promise;
+   const next={...previous,generation:previous.generation!+1};
+   f.h.lease=next;
+   f.h.arm();
+   owner.syncRemoteSessionState(f.h.snapshot());
+   const before=f.h.calls.length;
+   release.resolve();
+   await old;
+   f.h.heartbeat=original;
+   assert.equal(sent,stage==='queued'?0:1);
+   assert.deepEqual(f.life.currentLease,next);
+   assert.deepEqual(f.h.calls.slice(before),[],'an old rejection must not trigger reacquire or replay');
+   await f.clock.advance(16_000);
+   assert.equal(f.h.expirations,0);
+   assert.deepEqual(f.h.heartbeatAt,[5000,10000,15000]);
+   return {stage,sent,renewals:[...f.h.heartbeatAt]};
+  } finally { release.resolve();f.h.heartbeat=original;await f.done(); }
+ });
+}
 for (const family of ['ROGAlly','ClawCG3EM','GPDWin5']) {
   for (const outcome of ['success','transport-failure','lease-rejected']) {
     for (const action of ['off','close','off-on','sleep-wake','new-curve']) {

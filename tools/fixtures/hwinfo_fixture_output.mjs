@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
+import {AsyncLocalStorage} from 'node:async_hooks';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import {createFixtureCaseScratch,displayOwnerDirectory,fixtureScratchParent,requestedBootOutput} from '../boot_modes_fixture/harness.mjs';
 
 const workspace = 'G:\\YeManCC-Work';
 const mainline = path.join(workspace, 'Mainline', 'YeManCC-source', 'YeManCC');
-const tempRoot = path.join(workspace, 'Temp');
-const admitted = [tempRoot, path.join(workspace, 'Build'), path.join(workspace, 'Testing', 'YMCC', 'Evidence')];
+const storage = path.join(workspace, 'Testing', 'YMCC', 'Evidence', 'Build', 'Sim');
+const admitted = ['Runs','Temp'].map(name => path.join(storage,name));
 
 function isChild(parent, candidate) {
     const relative = path.relative(parent, candidate);
@@ -18,6 +21,7 @@ function checkEntry(entry, directory) {
         path.relative(entry, fs.realpathSync.native(entry)) !== '') {
         throw new Error(`HWiNFO fixture refuses redirected or unexpected output: ${entry}`);
     }
+    return info;
 }
 
 function checkDirectory(dir) {
@@ -26,12 +30,99 @@ function checkDirectory(dir) {
     checkEntry(dir, true);
 }
 
-function checkContents(dir) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const filename = path.join(dir, entry.name);
-        checkEntry(filename, entry.isDirectory());
-        if (entry.isDirectory()) checkContents(filename);
+export function checkContents(root, limits) {
+    let bytes = 0, entries = 1, files = 0;
+    const pending = [root];
+    while (pending.length) {
+        const dir = pending.pop();
+        checkEntry(dir, true);
+        const handle = fs.opendirSync(dir);
+        try {
+            for (let entry; (entry = handle.readSync());) {
+                entries++;
+                if (limits && entries > limits.runEntries) throw Error('FIXTURE_STORAGE_RUN_ENTRIES');
+                const filename = path.join(dir, entry.name);
+                const info = checkEntry(filename, entry.isDirectory());
+                if (entry.isDirectory()) pending.push(filename);
+                else {
+                    files++;
+                    bytes += info.size;
+                    if (limits && bytes > limits.runBytes) throw Error('FIXTURE_STORAGE_RUN_BYTES');
+                }
+            }
+        } finally {
+            handle.closeSync();
+        }
     }
+    return {bytes,files,entries};
+}
+
+// Standalone writers share the managed storage reservation policy.
+// Run.ps1 already reserves space and watches its managed descendants.
+function standaloneLimits(temp) {
+    const powershell=path.join(workspace,'Environment/Toolchains/PowerShell/7.4.6/pwsh.exe');
+    const query = childProcess.spawnSync(powershell, [
+        '-NoLogo','-NoProfile','-NonInteractive','-Command',
+        "$ErrorActionPreference='Stop'\n. ./tools/ymcc_sim/optimization/fixture-storage.ps1\nGet-FixtureStorageStatus -CheckWriters | ConvertTo-Json -Compress -Depth 4",
+    ], {
+        cwd: mainline, windowsHide: true, timeout: 15000, maxBuffer: 65536, encoding: 'utf8',
+        env: {...process.env, TEMP: temp, TMP: temp, TMPDIR: temp, PSModuleAnalysisCachePath: 'NUL', POWERSHELL_TELEMETRY_OPTOUT: '1'},
+    });
+    if (query.error) throw query.error;
+    if (query.status !== 0) throw Error('FIXTURE_STORAGE_QUERY_FAILED: ' + query.stderr.slice(-500));
+    const {policy, canReserveRun, blockedBy, writerMutex, standaloneWriter} = JSON.parse(query.stdout);
+    if (writerMutex !== 'absent') throw Error('FIXTURE_STORAGE_BUSY: managed writer');
+    if (standaloneWriter !== 'present') throw Error('FIXTURE_STORAGE_WRITER_NOT_VISIBLE');
+    if (canReserveRun !== true) throw Error('FIXTURE_STORAGE_RESERVATION_DENIED: ' + blockedBy);
+    if (policy?.root !== storage || ![policy.runBytes,policy.runEntries,policy.minimumFreeBytes].every(n => Number.isSafeInteger(n) && n > 0)) {
+        throw Error('FIXTURE_STORAGE_INVALID_POLICY');
+    }
+    return policy;
+}
+
+const standaloneScope = new AsyncLocalStorage();
+export function withStandaloneWriter(action) {
+    const temp = fixtureScratchParent();
+    const file = path.join(storage,'.monitor-writer.lock');
+    // Same tested Windows _O_TEMPORARY and UV_FS_O_EXLOCK ABI as openCacheLock.
+    const owned = process.platform === 'win32' && process.version === 'v22.14.0' && process.versions.uv === '1.49.2';
+    const flags = owned ? fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | 0x40 | 0x10000000 : 'wx';
+    let fd;
+    try { fd = fs.openSync(file,flags); }
+    catch (cause) {
+        if (['EEXIST','EPERM','EACCES','EBUSY'].includes(cause.code)) throw Error('FIXTURE_STORAGE_BUSY: standalone monitor writer',{cause});
+        throw cause;
+    }
+    let identity, reservation;
+    function release() {
+        if (reservation) reservation.active = false;
+        fs.closeSync(fd);
+        if (owned || !identity) return;
+        checkDirectory(storage);
+        const current = fs.lstatSync(file,{bigint:true});
+        if (!current.isFile() || current.nlink !== 1n || current.dev !== identity.dev ||
+            current.ino !== identity.ino || current.birthtimeNs !== identity.birthtimeNs || current.size !== 0n) {
+            throw Error('FIXTURE_STORAGE_WRITER_CHANGED');
+        }
+        fs.unlinkSync(file);
+    }
+    return withFinalCheck(() => {
+        identity = fs.fstatSync(fd,{bigint:true});
+        reservation = {limits:standaloneLimits(temp), active:true};
+        return standaloneScope.run(reservation, action, reservation.limits, fd);
+    },release);
+}
+
+export function resolveHwinfoOutput(explicit) {
+    const output = displayOwnerDirectory(explicit);
+    // Generated PowerShell uses these paths in single-quoted literals.
+    if (output.includes("'") || !admitted.some(base => isChild(base, output))) throw Error('FIXTURE_STORAGE_OUTPUT_ESCAPE');
+    if (process.env.YMCC_SIM_MANAGED_RUN) {
+        const parent = fixtureScratchParent();
+        if (!isChild(parent, output)) throw Error('FIXTURE_STORAGE_OUTPUT_ESCAPE');
+        checkDirectory(parent);
+    }
+    return output;
 }
 
 export function resolveHwinfoInput(source) {
@@ -52,50 +143,226 @@ export function resolveHwinfoBaseline(source, expectedSha256) {
     return baseline;
 }
 
-export function withHwinfoFixtureOutput(explicit, prefix, run) {
+function archiveBootFailure(scratch,owner,{writeFailureArchive,archivePowerShell,archiveEnvironment}) {
+    const remaining=Number(process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS??Infinity)-Date.now();
+    if(!(remaining>3000))throw Error('Insufficient archive time');
+    const work=scratch.root;
+    const packer=path.join(mainline,'tools/ymcc_sim/global/decky-update-recovery/pack-failure.ps1');
+    const child=childProcess.spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-File',packer,'-Run',work,'-Boot'],
+        {cwd:owner,env:archiveEnvironment(owner),encoding:'utf8',windowsHide:true,timeout:Math.min(15000,remaining-2000),maxBuffer:24*1024*1024});
+    if(child.error||child.status!==0)throw Error('Boot failure packer unavailable');
+    const {archive,files,sha256}=JSON.parse(child.stdout);
+    const data=Buffer.from(archive,'base64');
+    const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
+    if(data.length>16*1024*1024||hash(data)!==sha256||!files['boot-modes-runtime.json'])throw Error('Invalid boot archive');
+    const dest=path.join(owner,'failure.zip');
+    checkDirectory(owner);
+    writeFailureArchive(dest,data);
+    const identity=file=>{
+        const stat=fs.lstatSync(file,{bigint:true});
+        return [stat.dev,stat.ino,stat.birthtimeNs,stat.ctimeNs,stat.mtimeNs,stat.size,stat.nlink].join(':');
+    };
+    const saved=identity(dest);
+    const verified=new Map();
+    const verify=(dir,prefix='')=>{
+        checkDirectory(dir);
+        verified.set(dir,identity(dir));
+        let count=0;
+        for(const name of fs.readdirSync(dir)){
+            const file=path.join(dir,name);
+            const stat=fs.lstatSync(file);
+            if(stat.isDirectory()&&!stat.isSymbolicLink())count+=verify(file,prefix+name+'/');
+            else {
+                checkEntry(file,false);
+                const id=identity(file);
+                if(!files[prefix+name]||stat.size>64*1024*1024||hash(fs.readFileSync(file))!==files[prefix+name])
+                    throw Error('Boot evidence changed');
+                verified.set(file,id);
+                count++;
+            }
+        }
+        return count;
+    };
+    if(verify(work)!==Object.keys(files).length)throw Error('Boot member count changed');
+    checkEntry(dest,false);
+    if(hash(fs.readFileSync(dest))!==sha256)throw Error('Boot archive readback failed');
+    scratch.remove(()=>{
+        for(const [file,id] of verified){
+            if(identity(file)!==id)throw Error('Boot evidence replaced before cleanup');
+        }
+        if(identity(dest)!==saved)throw Error('Boot archive replaced before cleanup');
+    });
+    return dest;
+}
+
+// Parse first, without creating the requested directory. Keep the native
+// Windows spelling used by the original boot receipts and child arguments.
+export function withBootFixtureOutput(args,run,{ephemeral=false}={}) {
+    const requested=ephemeral?null:requestedBootOutput(args);
+    let retain=false;
+    return withHwinfoFixtureOutput(requested,'boot',async (dir,_env,_measure,writer) => {
+        const owner=requested??path.resolve(dir);
+        let scratch,budget;
+        if(ephemeral){
+            budget=await import('./fixture_failure_budget.mjs');
+            budget.checkScratchBudget(owner,'boot');
+            scratch=createFixtureCaseScratch(owner);
+            retain=true;
+        }
+        const output=scratch?.root??owner;
+        const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+        const prior=keys.map(key=>process.env[key]);
+        try {
+            for(const key of keys) process.env[key]=output;
+            const result=await run(output,writer,ephemeral?()=>archiveBootFailure(scratch,owner,budget):undefined);
+            retain=ephemeral&&result!==true;
+            return result;
+        } finally {
+            keys.forEach((key,i)=>{
+                if(prior[i]===undefined) delete process.env[key];
+                else process.env[key]=prior[i];
+            });
+        }
+    },{retainScratch:()=>retain});
+}
+
+export function monitorReportJson(report, {trailingNewline = false} = {}) {
+    const json = JSON.stringify(report, null, 2);
+    if (json === undefined) throw Error('FIXTURE_STORAGE_INVALID_REPORT');
+    const text = trailingNewline ? json + '\n' : json;
+    if (Buffer.byteLength(text, 'utf8') > 1024 * 1024) throw Error('FIXTURE_STORAGE_FILE_BYTES: monitor report');
+    return text;
+}
+
+// Keep a data URL's entire encoded bundle out of Node error stacks.
+export function importMonitorBundle(result, name) {
+    if (!/^[a-z0-9-]{1,64}$/.test(name)) throw Error('Invalid monitor bundle name');
+    const source = result.outputFiles[0].text + '\n//# sourceURL=' + name + '.mjs\n';
+    return import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+}
+
+// For write:false builds with in-memory imports only. Never allocate a scratch
+// directory or silently recreate a deleted managed run for a read-only check.
+export function monitorMemoryTemp() {
+    if (path.relative(mainline, process.cwd()) !== '') throw new Error('Run from the sole workspace mainline');
+    checkDirectory(mainline);
+    // A standalone memory build only needs the path, not an existing Sim tree.
+    // Managed builds must still validate their live run before importing code.
+    return process.env.YMCC_SIM_MANAGED_RUN ? fixtureScratchParent() : displayOwnerDirectory(storage);
+}
+
+export function withHwinfoFixtureOutput(explicit, prefix, run, { logCleanup = console.log, retainScratch } = {}) {
     if (path.relative(mainline, process.cwd()) !== '') throw new Error('Run the HWiNFO fixture from the sole workspace mainline');
     checkDirectory(mainline);
-    let output;
     if (explicit) {
-        output = path.resolve(explicit);
-        // Generated PowerShell uses these output paths in single-quoted literals.
-        if (!admitted.some(base => isChild(base, output)) || /['<>|?*\x00-\x1f]/.test(output) ||
-            output.slice(3).split(path.sep).some(segment => /[ .]$|:|^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(segment))) {
-            throw new Error('HWiNFO fixture output must be a plain path under workspace Temp, Build or Evidence');
+        const output = resolveHwinfoOutput(explicit);
+        if (!process.env.YMCC_SIM_MANAGED_RUN) {
+            return withStandaloneWriter((limits,writer) => runFixture(output,prefix,run,logCleanup,limits,writer));
         }
+        return runFixture(output,prefix,run,logCleanup);
+    }
+    if (process.env.YMCC_SIM_MANAGED_RUN) return runFixture(null,prefix,run,logCleanup,undefined,undefined,retainScratch);
+    // Receipt writers may await an inner scratch build. Do not reacquire their
+    // lock or let a deferred callback reuse an already released reservation.
+    const owner = standaloneScope.getStore();
+    const scratch = (limits,writer) => runFixture(null,prefix,run,logCleanup,limits,writer,retainScratch);
+    return owner?.active ? scratch(owner.limits) : withStandaloneWriter(scratch);
+}
+
+export function withFreshFixtureOutput(explicit,run) {
+    const output=resolveHwinfoOutput(explicit);
+    const start=(limits,writer)=>{
+        checkDirectory(mainline);
+        resolveHwinfoOutput(explicit);
+        fs.mkdirSync(path.dirname(output),{recursive:true});
+        checkDirectory(path.dirname(output));
+        fs.mkdirSync(output);
+        return runFixture(output,null,run,null,limits,writer);
+    };
+    return process.env.YMCC_SIM_MANAGED_RUN ? start() : withStandaloneWriter(start);
+}
+
+export function withPerformanceOutput(output,run) {
+    const dir=resolveHwinfoOutput(output);
+    if (!process.env.YMCC_SIM_MANAGED_RUN && path.basename(dir)==='performance-preferences-owner') {
+        const lock=fs.lstatSync(path.join(storage,'.monitor-writer.lock'),{bigint:true,throwIfNoEntry:false});
+        if (lock) {
+            const input=fs.fstatSync(0,{bigint:true});
+            // Windows can return dev=0 for path metadata on the exclusively open lock.
+            const reference=fs.openSync(new URL(import.meta.url),'r');
+            let volume;
+            try { volume=fs.fstatSync(reference,{bigint:true}).dev; }
+            finally { fs.closeSync(reference); }
+            if (!lock.isFile() || !input.isFile() || !input.ino || input.ino!==lock.ino || input.dev!==volume ||
+                input.birthtimeNs!==lock.birthtimeNs) throw Error('FIXTURE_STORAGE_BUSY: unrelated writer');
+            return runFixture(dir,'performance',run);
+        }
+    }
+    return withHwinfoFixtureOutput(output,'performance',run);
+}
+
+function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) {
+    let output, tempRoot;
+    if (explicit) {
+        output = explicit;
         if (!fs.existsSync(output)) {
             checkDirectory(path.dirname(output));
             fs.mkdirSync(output);
         }
         checkDirectory(output);
-        checkContents(output);
+        checkContents(output, limits);
     } else {
+        if (!/^[a-z0-9_.-]+$/i.test(prefix)) throw new Error('Invalid HWiNFO scratch prefix');
+        tempRoot = fixtureScratchParent();
         checkDirectory(tempRoot);
         output = fs.mkdtempSync(path.join(tempRoot, `hwinfo-${prefix}-`));
     }
-    const created = fs.statSync(output);
+    const created = fs.lstatSync(output, {bigint:true});
     const childEnv = { ...process.env, TEMP: output, TMP: output, TMPDIR: output };
-    const cleanup = () => {
-        if (!explicit) {
-            checkDirectory(output);
-            const current = fs.statSync(output);
-            if (path.relative(tempRoot, path.dirname(output)) !== '' || current.ino !== created.ino || current.birthtimeMs !== created.birthtimeMs) {
-                throw new Error(`HWiNFO fixture refuses to remove replaced scratch: ${output}`);
-            }
-            checkContents(output);
+    const finish = () => {
+        checkDirectory(output);
+        const current = fs.lstatSync(output, {bigint:true});
+        if (current.ino !== created.ino || current.dev !== created.dev || current.birthtimeNs !== created.birthtimeNs ||
+            (!explicit && path.relative(tempRoot, path.dirname(output)) !== '')) {
+            throw new Error('HWiNFO fixture refuses replaced output: ' + output);
+        }
+        checkContents(output, limits);
+        if (!explicit && retainScratch?.() === true) {
+            console.error('YMCC_FIXTURE_FAILURE_RETAINED: ' + output);
+        } else if (!explicit) {
             fs.rmSync(output, { recursive: true });
             if (fs.existsSync(output)) throw new Error(`HWiNFO fixture scratch remains: ${output}`);
-            console.log(`YMCC_FIXTURE_CLEANUP_OK: ${output}`);
+            logCleanup(`YMCC_FIXTURE_CLEANUP_OK: ${output}`);
+        } else if (limits) {
+            const {bavail,bsize} = fs.statfsSync(storage,{bigint:true});
+            if (bavail*bsize < BigInt(limits.minimumFreeBytes)) throw Error('FIXTURE_STORAGE_FREE_SPACE');
         }
+    };
+    const measure = directory => {
+        const dir = displayOwnerDirectory(directory);
+        if (!isChild(output,dir)) throw Error('FIXTURE_STORAGE_OUTPUT_ESCAPE');
+        return checkContents(dir,limits);
+    };
+    return withFinalCheck(() => run(output.split(path.sep).join('/'), childEnv, measure,writer), finish);
+}
+
+function withFinalCheck(action, finish) {
+    const failed = error => {
+        try { finish(); }
+        catch (finalError) {
+            throw new AggregateError([error, finalError], 'Fixture and output verification failed', {cause:error});
+        }
+        throw error;
     };
     let result;
     try {
-        result = run(output.split(path.sep).join('/'), childEnv);
+        result = action();
+        if (result && typeof result.then === 'function') {
+            return Promise.resolve(result).then(value => { finish(); return value; }, failed);
+        }
     } catch (error) {
-        cleanup();
-        throw error;
+        return failed(error);
     }
-    if (result && typeof result.then === 'function') return Promise.resolve(result).finally(cleanup);
-    cleanup();
+    finish();
     return result;
 }

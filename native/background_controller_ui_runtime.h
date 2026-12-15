@@ -1,5 +1,6 @@
 #pragma once
 #include "background_controller_ui.h"
+#include "presentation_power_scope.h"
 #include <algorithm>
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -23,12 +24,13 @@ struct Device {
     ULONG maxData=0;
 };
 static Epoch cacheEpoch;
+static ymcc::sleeppower::SharedPowerV1 reportPower;
 static ULONGLONG epochStarted=0;
 static ULONGLONG registrationFloor=0;
 static std::unordered_map<HANDLE,Device> devices;
 static HANDLE boundDevice=nullptr;
 
-static bool context(Epoch& e,std::wstring* path=nullptr) {
+static bool physicalContext(Epoch& e,std::wstring* path=nullptr) {
     if(g_exitRequested.load(std::memory_order_acquire) ||
        g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready ||
        !g_padConnected || (g_inputCaptureGamepadSnapshot.inputSource!="xinput" &&
@@ -51,6 +53,14 @@ static bool context(Epoch& e,std::wstring* path=nullptr) {
     if(path)*path=U2W(*g_axisCalibrationXinputKeys[slot]);
     return e.power==currentPowerGeneration() && e.identity==g_xinputSlotIdentityEpoch.load(std::memory_order_acquire) &&
         e.topology==g_xinputTopologyEpoch.load(std::memory_order_acquire);
+}
+static bool context(Epoch& e,std::wstring* path=nullptr) {
+    if (!physicalContext(e,path)) return false;
+    const auto& snapshotPower=g_inputCaptureGamepadSnapshot.sharedPower;
+    if (snapshotPower.generation!=e.power || !ymcc::presentationpower::current(&readSharedSystemPower,snapshotPower)) return false;
+    e.suspendSerial=snapshotPower.suspendSerial;
+    e.notificationSequence=snapshotPower.observedNotificationSequence;
+    return true;
 }
 static bool propertyString(DEVINST node,const DEVPROPKEY& key,std::wstring& out) {
     std::array<wchar_t,512> text{};DEVPROPTYPE type=0;ULONG bytes=sizeof(text);
@@ -140,8 +150,9 @@ static bool fseActive() {
     const auto now=GetTickCount64();
     if(!last || now<last || now-last>=fseCacheMs) {
         knownInactiveFseAt.store(0,std::memory_order_release);
-        const auto state=ymcc::bootmode::readPlatform();active=state.activeKnown && state.active;last=now;
-        if(state.activeKnown && !state.active)knownInactiveFseAt.store(now,std::memory_order_release);
+        const auto observed=ymcc::bootmode::readInputActive();
+        active=observed.value_or(false);last=now;
+        if(observed.has_value() && !active)knownInactiveFseAt.store(now,std::memory_order_release);
     }
     return active;
 }
@@ -151,7 +162,7 @@ static bool eligible() {
     if(freshInactiveFse(GetTickCount64()) && !g_gameOverlay.active())return false;
     return gameOverlayEnabled() && (g_gameOverlay.active() || fseActive());
 }
-static void invalidate() {lane.clear();devices.clear();boundDevice=nullptr;cacheEpoch={};epochStarted=0;registrationFloor=GetTickCount64();}
+static void invalidate() {lane.clear();devices.clear();boundDevice=nullptr;cacheEpoch={};reportPower={};epochStarted=0;registrationFloor=GetTickCount64();}
 } // namespace ymccBackgroundUi
 
 // Scoped UI view: the original reader, source receipt and BUS snapshot remain
@@ -161,15 +172,18 @@ class BackgroundControllerUiScope {
     XINPUT_GAMEPAD originalPad_=g_curPad;
     WORD originalButtons_=g_curW;
     bool substituted_=false;
+    ymcc::sleeppower::SharedPowerV1 power_;
 public:
     explicit BackgroundControllerUiScope(bool allow=true) {
         using namespace ymccBackgroundUi;
         Epoch e;XINPUT_GAMEPAD ui{};
         const bool current=allow && lane.hasSample() && context(e);
-        const bool routeAllowed=current && eligible();
+        // The current read verifies the original report's scope before substitution.
+        const bool routeAllowed=current && ymcc::presentationpower::current(reportPower,
+            g_inputCaptureGamepadSnapshot.sharedPower) && eligible();
         const bool used=lane.apply(e,routeAllowed,g_curPad,ui);
         substituted_=used;
-        if(used){g_curPad=inputCanonicalizeGamepad(ui);g_curW=g_curPad.wButtons;}
+        if(used){power_=reportPower;g_curPad=inputCanonicalizeGamepad(ui);g_curW=g_curPad.wButtons;}
         static bool previous=false;static WORD previousButtons=0;
         if(previous!=used || (used && previousButtons!=g_curW)) {
             appendNativeLifecycleLog("gamepad-background-ui",{{"source",used?"xusb-hid-ui":"original"},
@@ -187,6 +201,7 @@ public:
     }
     ~BackgroundControllerUiScope(){g_curPad=originalPad_;g_curW=originalButtons_;}
     bool substituted() const { return substituted_; }
+    const ymcc::sleeppower::SharedPowerV1& power() const { return power_; }
     BackgroundControllerUiScope(const BackgroundControllerUiScope&)=delete;
     BackgroundControllerUiScope& operator=(const BackgroundControllerUiScope&)=delete;
 };
@@ -204,13 +219,19 @@ static bool backgroundControllerUiCapture(RAWINPUT* raw,UINT packetBytes) {
     const auto now=GetTickCount64();
     const DWORD queueAge=static_cast<DWORD>(now)-static_cast<DWORD>(GetMessageTime());
     Epoch e;
-    {std::lock_guard<std::mutex> lock(g_gamepadReadMx);if(!context(e)){lane.clear();return false;}}
+    ymcc::sleeppower::SharedPowerV1 capturePower;
+    {
+        std::lock_guard<std::mutex> lock(g_gamepadReadMx);
+        if(!context(e)){lane.clear();return false;}
+        capturePower=g_inputCaptureGamepadSnapshot.sharedPower;
+    }
     if(!(cacheEpoch==e)) {
         const bool replaced=cacheEpoch.power!=0;
         lane.clear();devices.clear();boundDevice=nullptr;cacheEpoch=e;
         epochStarted=replaced?now:registrationFloor;
     }
     if(boundDevice && raw->header.hDevice!=boundDevice)return false;
+    if(queueAge>250 || now<epochStarted || queueAge>now-epochStarted){lane.clear();return false;}
     auto it=devices.find(raw->header.hDevice);
     if(it==devices.end() || (!it->second.ready && now>=it->second.retryAt)) {
         if(it==devices.end() && devices.size()>=8) {
@@ -230,7 +251,6 @@ static bool backgroundControllerUiCapture(RAWINPUT* raw,UINT packetBytes) {
             {"descriptor","win5-xusb-15-byte-report"},{"busChanged",false}});
     }
     auto& device=it->second;if(!device.ready)return false;
-    if(queueAge>250 || now<epochStarted || queueAge>now-epochStarted){lane.clear();return false;}
     if(!eligible()){lane.clear();return false;}
     std::array<HIDP_DATA,64> data{};std::array<ymcc::backgroundui::Datum,64> decoded{};
     std::array<XINPUT_GAMEPAD,256> pads{};std::array<bool,256> validReports{};
@@ -252,7 +272,11 @@ static bool backgroundControllerUiCapture(RAWINPUT* raw,UINT packetBytes) {
         {std::lock_guard<std::mutex> lock(g_gamepadReadMx);same=context(current) && current==e;}
         if(same && validReports[report]) {
             if(!boundDevice)boundDevice=raw->header.hDevice;
-            if(boundDevice==raw->header.hDevice){lane.observe(e,pads[report]);++sequence;}
+            if(boundDevice==raw->header.hDevice){
+                reportPower=capturePower;
+                lane.observe(e,pads[report]);
+                ++sequence;
+            }
             else lane.clear();
         }else lane.clear();
         // Preserve every report edge, including a press and release bundled

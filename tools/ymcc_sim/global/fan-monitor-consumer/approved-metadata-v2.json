@@ -23,7 +23,7 @@
     {
       "id": "fps",
       "group": "帧率",
-      "label": "FPS",
+      "label": "FPS帧数",
       "unit": "FPS",
       "digits": 0,
       "ready": true
@@ -99,14 +99,6 @@
       "unit": "%",
       "digits": 0,
       "ready": true
-    },
-    {
-      "id": "cpuPeakBar",
-      "group": "CPU",
-      "label": "最高核心负载图形",
-      "unit": "%",
-      "digits": 0,
-      "ready": false
     },
     {
       "id": "cpuClock",
@@ -357,7 +349,6 @@
     ],
     "simple": [
       "fps",
-      "fpsLimit",
       "fps1",
       "frametimeGraph",
       "tdpLimit",
@@ -380,7 +371,6 @@
     ],
     "standard": [
       "fps",
-      "fpsLimit",
       "fps1",
       "frametimeGraph",
       "tdpLimit",
@@ -447,14 +437,14 @@
     ]
   },
   "excludedDetailed": [
-    "cpuPeakBar",
     "clock"
   ],
   "provenance": {
     "modelPath": "src/bridge/monitorHudModel.ts",
-    "modelSha256": "e1e1fd1c4eb8be5dcf5a69d14e11d2c6efe343d409f9be30767d1e6396759df0",
+    "modelSha256": "26c71e3d0d79c89e6fd7c3493e2414fa147aa860ad541740d1efa014199b3953",
     "approvedGuardPath": "tools/ymcc_sim/global/monitor-output-signals/preset-contract.mjs",
-    "approvedGuardSha256": "b03382b7dd5da30b2990208941aa96e22a689992a6b01ea8f33df19a07d782a9",
-    "meaning": "Reviewed source metadata under existing default/order/ready-only contract. Policy frozen once; never derived from observed runtime output during acceptance."
+    "approvedGuardSha256": "dc3e00540900e16908f4cdcd4136fd967d8a7e2f872b80b8bdf64357c85c55e0",
+    "revision": "2026-12-14",
+    "meaning": "Reviewed v2 revision: retired cpuPeakBar, updated FPS label and made fpsLimit opt-in below detailed. Never derived from runtime output during acceptance."
   }
 }

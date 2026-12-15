@@ -6,13 +6,14 @@ import {
   isValidSha256,
   installUpdate,
   updateState as readNativeUpdateState,
+  withFirstTaskPower,
   updatePackageUrl,
   type UpdateInfo,
   type UpdateProgressState,
   UPDATE_MANIFEST_URL,
 } from './yeman';
 import { on, invoke, IpcRemoteError, IpcPostError } from './ipc';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerPublicationKey, sharedPowerWriteScope } from './powerLifecycleState';
 import { APP_VERSION } from '@/version';
 import type { PredownloadWritePermit } from './updatePredownloadScheduler';
 
@@ -125,7 +126,7 @@ function matchesUpdateTarget(state: UpdateProgressState, target: UpdateInfo): bo
 async function reconcileDisplacedRepair(current: () => boolean, successor?: UpdateInfo): Promise<boolean> {
   const prior = displacedRepair;
   if (!prior) return false;
-  const saved = await readNativeUpdateState().catch(() => null);
+  const saved = await observeNativeUpdateState().catch(() => null);
   if (!saved || !current() || displacedRepair !== prior) return false;
   if (saved.repairAuthorized === false && saved.installerActive === false) displacedRepair = null;
   if (!saved.operationId || saved.stage !== 'install' || saved.repairAuthorized !== true ||
@@ -140,33 +141,48 @@ async function reconcileDisplacedRepair(current: () => boolean, successor?: Upda
 
 export async function ensureUpdateManager(): Promise<boolean> {
   if (!offProgress) {
-    offProgress = on<UpdateProgressState>('update.progress', merge);
+    offProgress = on<UpdateProgressState>('update.progress', next => {
+      const receipt = downloadReceipt;
+      // Native may have queued the event before the power boundary. Unlike a
+      // scoped state read, it cannot publish progress for a retired download.
+      if (receipt && next.operationId === receipt.operationId && !receipt.current()) return;
+      merge(next);
+    });
     // The update manager is process-lifetime, as is its progress listener.
     // Keep its cached authority in the existing shared observer's lifetime.
     onSharedPowerLifecycle(() => {});
   }
   if (initialized) return true;
   if (initialization) return initialization.task;
-  let power = getSharedPowerLifecycle();
-  if (power && !isSharedPowerLifecycleAdmitted(power)) return false;
+  const power = getSharedPowerLifecycle();
+  let powerKey = sharedPowerPublicationKey(power);
+  if (power && powerKey === undefined) return false;
   const generation = maintenanceGeneration;
   const controller = new AbortController();
-  const currentPower = (state: ReturnType<typeof getSharedPowerLifecycle>) =>
-    !state ? power === null : isSharedPowerLifecycleAdmitted(state) && (!power || (
-      state.generation === power.generation && state.suspendSerial === power.suspendSerial &&
-      state.observedNotificationSequence === power.observedNotificationSequence &&
-      (state.admissionRevision ?? 0) === (power.admissionRevision ?? 0)));
   const stopPower = onSharedPowerLifecycle(state => {
-    if (controller.signal.aborted) return;
-    if (currentPower(state)) { power ??= state; return; }
+    if (controller.signal.aborted || (!state && powerKey === undefined)) return;
+    const nextKey = sharedPowerPublicationKey(state);
+    if (nextKey !== undefined && (powerKey === undefined || nextKey === powerKey)) {
+      powerKey = nextKey;
+      return;
+    }
     // Retire only the state read; submitted transfers keep their owner.
     if (initialization?.controller === controller) initialization = null;
     controller.abort();
-  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+  }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
   const task = (async () => {
     try {
-      const saved = await readNativeUpdateState(controller.signal);
-      if (controller.signal.aborted || !currentPower(getSharedPowerLifecycle()) ||
+      let permit = captureUpdatePermit();
+      if (!permit && !power) {
+        const deadline = setTimeout(() => controller.abort(), 5000);
+        try {
+          await withFirstTaskPower(controller.signal, async () => { permit = captureUpdatePermit(); });
+        } finally {
+          clearTimeout(deadline);
+        }
+      }
+      const saved = await observeNativeUpdateState(controller.signal, undefined, permit);
+      if (controller.signal.aborted || !permit?.publicationCurrent() ||
           generation !== maintenanceGeneration || updateCacheState.busy) return false;
       restoreSavedUpdateInfo(saved);
       if (saved.downloadActive && saved.activeDownloadOperation === saved.operationId) {
@@ -206,9 +222,14 @@ export function checkForUpdate(appVersion: string, background?: boolean, admissi
 export function checkForUpdate(appVersion: string, background: true, admissionCurrent: () => boolean, signal: AbortSignal): Promise<boolean | 'busy'>;
 export async function checkForUpdate(appVersion: string, background = false, admissionCurrent?: () => boolean, signal?: AbortSignal): Promise<boolean | 'busy'> {
   const backgroundTicket = backgroundGeneration;
-  const backgroundCurrent = () => !background || (!signal?.aborted && !backgroundGamePaused && backgroundTicket === backgroundGeneration && (admissionCurrent?.() ?? true));
+  const manifestPermit = captureUpdatePermit();
+  if (!manifestPermit) return false;
+  const checkCurrent = () => background
+    ? manifestPermit.current() && !signal?.aborted && !backgroundGamePaused && backgroundTicket === backgroundGeneration && (admissionCurrent?.() ?? true)
+    : manifestPermit.publicationCurrent();
+  if (!checkCurrent()) return false;
   await ensureUpdateManager();
-  if (!backgroundCurrent() || downloadTask || installRequested || updateCacheState.busy || updateSnapshot.installerActive === true ||
+  if (!checkCurrent() || downloadTask || installRequested || updateCacheState.busy || updateSnapshot.installerActive === true ||
       background && updateSnapshot.stage === 'install' && updateSnapshot.repairAuthorized === true) return false;
   if (['checking', 'downloading', 'validating', 'installing'].includes(updateSnapshot.phase)) return false;
   const priorInfo = updateInfo.value;
@@ -234,13 +255,18 @@ export async function checkForUpdate(appVersion: string, background = false, adm
   };
   const acceptCheckResult = () => {
     if (!ownsCheck()) return false;
-    if (backgroundCurrent()) return true;
+    if (checkCurrent()) return true;
     // Retire the display without publishing an old manifest or failure.
     restoreCheckDisplay();
     return false;
   };
   try {
-    const info = await checkUpdate(UPDATE_MANIFEST_URL, background, signal);
+    if (!acceptCheckResult()) return false;
+    if (!manifestPermit.publicationCurrent()) {
+      restoreCheckDisplay();
+      return false;
+    }
+    const info = await checkUpdate(UPDATE_MANIFEST_URL, background, signal, manifestPermit.wire);
     if (!acceptCheckResult()) return false;
     if (compareVersions(info.version, appVersion) > 0) {
       if (priorRepair && matchesUpdateTarget(info, priorRepair)) {
@@ -265,7 +291,7 @@ export async function checkForUpdate(appVersion: string, background = false, adm
     } else if (priorRepair) {
       restoreCheckDisplay();
     } else {
-      if (displacedRepair && await reconcileDisplacedRepair(() => ownsCheck() && backgroundCurrent(), priorInfo ?? undefined)) return true;
+      if (displacedRepair && await reconcileDisplacedRepair(() => ownsCheck() && checkCurrent(), priorInfo ?? undefined)) return true;
       if (!acceptCheckResult()) return false;
       updateInfo.value = null;
       updateSnapshot.phase = 'latest';
@@ -279,7 +305,7 @@ export async function checkForUpdate(appVersion: string, background = false, adm
       restoreCheckDisplay();
       return false;
     }
-    if (displacedRepair && await reconcileDisplacedRepair(() => ownsCheck() && backgroundCurrent(), priorInfo ?? undefined)) return false;
+    if (displacedRepair && await reconcileDisplacedRepair(() => ownsCheck() && checkCurrent(), priorInfo ?? undefined)) return false;
     if (!acceptCheckResult()) return false;
     // The old Native read may still be releasing its mutex after local abort.
     if (background && signal && error instanceof IpcRemoteError && error.message === 'Update manifest check already running') {
@@ -304,6 +330,13 @@ function captureUpdatePermit() {
   };
   return { wire: { powerScope, powerPublicationRevision }, current,
     publicationCurrent: () => current() && getSharedPowerLifecycle()?.publicationRevision === powerPublicationRevision };
+}
+
+async function observeNativeUpdateState(signal?: AbortSignal, operationId?: string, permit = captureUpdatePermit()) {
+  if (signal?.aborted || !permit?.publicationCurrent()) throw new Error('UPDATE_STATE_POWER_EXPIRED');
+  const saved = await readNativeUpdateState(permit.wire, signal, operationId);
+  if (signal?.aborted || !permit.current()) throw new Error('UPDATE_STATE_POWER_EXPIRED');
+  return saved;
 }
 
 /** A verified package is an end state here; only downloadAndInstall may install. */
@@ -371,7 +404,7 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
         retireDownload = retire;
         const poll = async () => {
           try {
-            const saved = await readNativeUpdateState(controller.signal, operationId);
+            const saved = await observeNativeUpdateState(controller.signal, operationId);
             if (!settled && saved.operationId === operationId) {
               observed = true;
               const nextSignature = [saved.phase, saved.downloadedBytes, saved.attempt, saved.resumedBytes].join(':');
@@ -500,9 +533,9 @@ export function probeBackgroundSuccessor(
   const generation = backgroundGeneration;
   const current = () => !updateCacheState.busy && !backgroundGamePaused && !installRequested &&
     generation === backgroundGeneration && backgroundAllowed && (admissionCurrent?.() ?? true);
-  if (!current() || !updateInfo.value || !['downloading', 'validating'].includes(updateSnapshot.phase)) return Promise.resolve();
+  if (!current() || !permit.current() || !updateInfo.value || !['downloading', 'validating'].includes(updateSnapshot.phase)) return Promise.resolve();
   const task = (async () => {
-    const next = await checkUpdate(UPDATE_MANIFEST_URL, true, manifestSignal);
+    const next = await checkUpdate(UPDATE_MANIFEST_URL, true, manifestSignal, permit.wire);
     if (manifestSignal?.aborted || !current() || !permit.current() || !updateInfo.value || !isSuccessor(next, updateInfo.value) || (pendingTarget && !isSuccessor(next, pendingTarget))) return;
     const saved = await invoke<boolean>('app.updatePredownloadTarget', { version: next.version, sha256: next.sha256, ...permit.wire }, { timeoutMs: 5000 });
     // Saving the hint must precede cancellation: a crash in the handoff may not
@@ -528,7 +561,7 @@ export async function refreshAdoptedUpdate(admissionCurrent?: () => boolean, sig
   // downloads are disabled or paused for a game. This never launches an install.
   if (installerActive === true || observingHandoff) {
     const target = updateInfo.value;
-    const saved = await readNativeUpdateState(signal);
+    const saved = await observeNativeUpdateState(signal);
     if (!current() || updateInfo.value !== target) return;
     const differentOperation = !!saved.operationId && saved.operationId !== operationId;
     const restoredPrior = differentOperation && saved.restoredFromOperationId === operationId && saved.repairAuthorized === true &&
@@ -548,7 +581,7 @@ export async function refreshAdoptedUpdate(admissionCurrent?: () => boolean, sig
     return;
   }
   if (downloadTask || !['downloading', 'validating'].includes(phase)) return;
-  const saved = await readNativeUpdateState(signal, operation);
+  const saved = await observeNativeUpdateState(signal, operation);
   if (!current() || downloadTask || saved.operationId !== operation) return;
   merge(saved);
   if (saved.downloadActive === false && saved.phase !== 'downloaded' && updateSnapshot.backgroundPaused) { updateSnapshot.phase='interrupted';updateSnapshot.stage='download'; }
@@ -689,7 +722,7 @@ export async function clearUpdateCache(): Promise<boolean> {
     if (receipt.powerInterrupted || !permit.publicationCurrent() || activeOperation !== operationId) {
       updateCacheState.message = updateCacheState.error = receipt.ok
         ? '更新缓存已清理，电源状态已变化，请重新检查更新状态' : expired;
-      return receipt.ok && !receipt.powerInterrupted;
+      return false;
     }
     if (!receipt.busy) {
       updateInfo.value = null;

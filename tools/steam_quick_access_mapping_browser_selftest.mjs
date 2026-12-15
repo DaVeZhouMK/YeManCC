@@ -23,6 +23,7 @@ const entry=String.raw`
  const f=window.fixture,session='steam-qam-fixture';let uiSeq=0;
  bindKeyFeedbackDocument(session,{sound:!window.fixtureMuted,volume:100,vibration:false,intensity:1});
  f.scope=()=>sharedPowerWriteScope(getSharedPowerLifecycle());
+ f.publicationRevision=()=>getSharedPowerLifecycle()?.publicationRevision;
  f.pad=async(action,keyFeedbackPower)=>{
    f.sounds.length=0;
    window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++uiSeq,repeat:false,provenance:{session,keyFeedbackPower}}}));
@@ -73,9 +74,9 @@ try{
    await page.evaluate(()=>{window.fixture.hold=false;window.fixture.release()});
    await page.waitForFunction(()=>document.querySelector('.mapping-value').textContent.includes('LB'));
    assert.equal(await reads(),before+2);
-   await page.evaluate(()=>{for(const detail of [{button:5,ok:true},{button:5,ok:true,powerScope:[3,2,10]}])window.dispatchEvent(new CustomEvent('ipc:input.frontendButton',{detail}));});
+   await page.evaluate(()=>{for(const detail of [{button:5,ok:true},{button:5,ok:true,powerScope:[3,2,10],powerPublicationRevision:3},{button:5,ok:true,powerScope:[4,3,11],powerPublicationRevision:2}])window.dispatchEvent(new CustomEvent('ipc:input.frontendButton',{detail}));});
    assert.equal(await page.locator('.mapping-receipt').count(),0);
-   await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:input.frontendButton',{detail:{button:5,ok:true,powerScope:[4,3,11]}})));
+   await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:input.frontendButton',{detail:{button:5,ok:true,powerScope:[4,3,11],powerPublicationRevision:3}})));
    assert.equal(await page.locator('.mapping-receipt').textContent(),'已发送 Steam 三点键指令');
    await page.reload();
    await page.waitForFunction(()=>document.querySelector('.mapping-value')?.textContent.includes('尚未映射'));
@@ -83,7 +84,7 @@ try{
  await check('one thousand queued change events cannot become one thousand reads',async()=>{const before=await reads();await page.evaluate(()=>{window.fixture.hold=true;for(let i=0;i<1000;i++)window.dispatchEvent(new Event('ipc:controller-shortcuts.updated'))});assert.equal(await reads(),before+1);await page.evaluate(()=>{window.fixture.hold=false;window.fixture.release()});await page.waitForTimeout(100);assert((await reads())<=before+2)});
  await check('idle does not poll rules or Steam',async()=>{const before=await reads();await page.waitForTimeout(400);assert.equal(await reads(),before)});
  await check('read failures are visible and retry requires a new user/event request',async()=>{await page.evaluate(()=>{window.fixture.fail=true;window.dispatchEvent(new Event('global:refresh'))});await page.getByRole('button',{name:'重试',exact:true}).waitFor();const before=await reads();await page.waitForTimeout(150);assert.equal(await reads(),before);await page.evaluate(()=>window.fixture.fail=false);await page.getByRole('button',{name:'重试',exact:true}).click();await page.waitForFunction(()=>document.querySelector('.mapping-value').textContent.includes('尚未映射'));assert.equal(await reads(),before+1)});
- const emitReceipt=receipt=>page.evaluate(detail=>window.dispatchEvent(new CustomEvent('ipc:input.frontendButton',{detail:{powerScope:window.fixture.scope(),...detail}})),receipt);
+ const emitReceipt=receipt=>page.evaluate(detail=>window.dispatchEvent(new CustomEvent('ipc:input.frontendButton',{detail:{powerScope:window.fixture.scope(),powerPublicationRevision:window.fixture.publicationRevision(),...detail}})),receipt);
  await check('only a matching three-dot receipt is displayed, and sent does not imply an open menu',async()=>{await emitReceipt({button:1,ok:true});assert.equal(await page.locator('.mapping-receipt').count(),0);await emitReceipt({button:5,ok:true,reason:'steam-native-button-sent'});assert.equal(await page.locator('.mapping-receipt').textContent(),'已发送 Steam 三点键指令')});
  await check('failed receipts retain a useful reason and malformed ones cannot overwrite it',async()=>{await emitReceipt({button:5,ok:false,reason:'matching-virtual-gamepad-not-ready'});assert.match(await page.locator('.mapping-receipt').textContent(),/尚未就绪/);await emitReceipt({button:5,ok:'true'});assert.match(await page.locator('.mapping-receipt').textContent(),/尚未就绪/)});
  for(const [reason,text] of [['steam-menu-unavailable','Steam 菜单通道暂不可用'],['steam-menu-result-uncertain','Steam 接收结果未确认']])await check('native Steam channel receipt '+reason,async()=>{await emitReceipt({button:5,ok:false,reason});assert.match(await page.locator('.mapping-receipt').textContent(),new RegExp(text))});

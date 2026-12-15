@@ -1,5 +1,4 @@
 import { normalizeShortcutActionFeedback, type ShortcutActionFeedback } from './shortcutActionFeedback';
-import { FRAME_RATE_CEILINGS } from './frameRateModel';
 export interface NoticeRange {min:number;max:number;value:number;unit:string;}
 export interface NoticeAppearance {opacity:number;theme:'blue-black'|'red-black'|'cyberpunk';}
 export function noticeAppearance(raw:unknown):NoticeAppearance {
@@ -9,11 +8,12 @@ export function noticeAppearance(raw:unknown):NoticeAppearance {
 }
 export function confirmedNoticeRange(value:ShortcutActionFeedback):NoticeRange|null {
  const n=value.value?.number;if(value.state!=='applied'||typeof n!=='number'||!Number.isFinite(n))return null;
- if(value.actionId==='display.brightnessAdjust'&&value.value?.unit==='%'&&n>=0&&n<=100)return {min:0,max:100,value:n,unit:'%'};
- // Same software range as frameRateSetting(), not a claim about panel refresh.
- const max=Math.max(...FRAME_RATE_CEILINGS);
- if(value.actionId==='display.frameRateControl'&&value.value?.unit==='FPS'&&n>=0&&n<=max)return {min:0,max,value:n,unit:'FPS'};
- // TDP v1 carries no effective per-side bounds. Preserve the confirmed text.
+ if ((value.actionId === 'display.brightnessAdjust' || value.actionId === 'audio.volumeAdjust') &&
+     value.value?.unit === '%' && n >= 0 && n <= 100) return {min:0,max:100,value:n,unit:'%'};
+ const bounds = value.value;
+ if (value.actionId === 'power.tdpAdjust' && bounds?.unit === 'W' && typeof bounds.min === 'number' &&
+     typeof bounds.max === 'number' && bounds.min >= 0 && bounds.min < bounds.max && bounds.max <= 150 &&
+     n >= bounds.min && n <= bounds.max) return {min:bounds.min,max:bounds.max,value:n,unit:'W'};
  return null;
 }
 export function createMonitorNoticeState(deps:{now():number;setTimer(fn:()=>void,ms:number):unknown;clearTimer(id:unknown):void;changed(value:ShortcutActionFeedback|null):void}) {

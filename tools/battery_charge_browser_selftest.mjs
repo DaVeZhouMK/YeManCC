@@ -15,7 +15,9 @@ const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const { chromium } = createRequire(path.join(runtime,'_battery-charge-tests.cjs'))('playwright');
 const out = path.resolve(process.env.YMCC_BATTERY_TEST_OUT || path.join(root,'../../../Build/Validation/BatteryCharge-20261013/browser'));
-fs.mkdirSync(out,{recursive:true});
+const receiptOnly = process.argv.includes('--receipt-only');
+assert(!receiptOnly || !process.env.YMCC_BATTERY_BRIDGE_DLL, '--receipt-only requires offline browser IPC');
+if (!receiptOnly) fs.mkdirSync(out,{recursive:true});
 const usedSourceHashes={};
 const recordSource=(file,bytes)=>{const relative=path.relative(root,file).replaceAll('\\','/');if(relative.startsWith('src/'))usedSourceHashes[relative]=createHash('sha256').update(bytes).digest('hex');};
 const tokenBytes=fs.readFileSync(path.join(root,'src/styles/tokens.css'));recordSource(path.join(root,'src/styles/tokens.css'),tokenBytes);
@@ -40,18 +42,18 @@ const stopReentry=onSharedPowerLifecycle(power=>{
 const fixtureApp=createApp({setup(){const shown=ref(true),version=ref(0);window.__show=v=>shown.value=v;window.__reset=v=>{window.__fixture.state=v;shown.value=true;version.value++};return()=>h(KeepAlive,{key:version.value},{default:()=>shown.value?h(Component):null})}});window.__destroy=()=>{fixtureApp.unmount();stopReentry()};fixtureApp.mount('#app');
 `;
 const ipcMock = `export const isNativeRuntime=true;export class IpcTimeoutError extends Error {} export function emitNativeEvent(event,data){window.__fixture.calls.push({event,data});} export function on(name,handler){const listener=event=>handler(event.detail);window.addEventListener('ipc:'+name,listener);return()=>window.removeEventListener('ipc:'+name,listener);}export async function invoke(cmd,args,options){const f=window.__fixture;f.calls.push({cmd,args,options});
-if(cmd==='power.lifecycle')return structuredClone(f.power);
+if(cmd==='power.lifecycle'){const fact=f.nextPowerRead??f.power;f.nextPowerRead=undefined;return structuredClone(fact);}
 if(cmd==='diagnostics.frontendError')return {ok:true};
 if(f.actualController){const response=await fetch('/controller',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command:cmd,args:args??{}})});if(!response.ok)throw Error('controller bridge rejected request');return await response.json();}
 if(cmd==='battery.charge.refresh'&&f.state.verification==='unconfirmed'&&!f.fail){f.state={...f.state,ok:true,supported:true,verification:'readback',fence:'b'.repeat(64),reason:''}}
  if(cmd==='battery.charge.get'||cmd==='battery.charge.refresh'){if(f.fail)throw Error('fixture read failure');if(f.defer)return new Promise((resolve,reject)=>{const signal=options?.signal;const abort=()=>reject(Error('IPC request retired'));if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});f.pending.push(value=>{signal?.removeEventListener('abort',abort);resolve(value)});});return structuredClone(f.state)}
 if(cmd==='battery.charge.set'){
  if(f.failSet)throw Error('fixture lost acknowledgement');
- if(f.deferSet)return new Promise(resolve=>{f.pendingSet=resolve;});
+ if(f.deferSet)return new Promise((resolve,reject)=>{f.pendingSet=resolve;f.rejectPendingSet=reject;});
  const software=f.state.kind==='software-bypass-threshold',ack=f.state.family==='ASUS';
  f.state={...f.state,requestedLimit:args.target,currentLimit:software||ack?null:args.target,managed:!software||args.target<100,verification:software?(args.target===100?'unmanaged':'software-active'):ack?'acknowledged':'readback',preferenceSaved:!f.failPreference,preferenceReason:f.failPreference?'开机全局充电偏好未保存':''};return structuredClone(f.state);
 }
-if(cmd==='battery.charge.release'){f.state={...f.state,ok:true,supported:true,managed:false,requestedLimit:100,reason:'',verification:'unmanaged'};return structuredClone(f.state)}
+if(cmd==='battery.charge.release'){if(f.deferRelease)return new Promise(resolve=>{f.pendingRelease=resolve;});f.state={...f.state,ok:true,supported:true,managed:false,requestedLimit:100,reason:'',verification:'unmanaged'};return structuredClone(f.state)}
 throw Error('unexpected command '+cmd)}`;
 const output = await build({metafile:true,absWorkingDir:root,stdin:{contents:fixture,resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'iife',define:{'process.env.NODE_ENV':'"production"'},plugins:[{
  name:'battery-charge-offline',setup(b){
@@ -132,7 +134,7 @@ try{
  await page.evaluate(async()=>{await window.__model.batteryCharge.set('a'.repeat(64),80,{origin:'boot-mode'});await window.__model.batteryCharge.release({origin:'boot-mode'});});
  const originCalls=await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd.endsWith('.set')||c.cmd.endsWith('.release')).slice(-2));
  assert.deepEqual(originCalls.map(c=>c.args),[{fence:'a'.repeat(64),target:80,origin:'boot-mode'},{origin:'boot-mode'}]);
- assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.find(c=>c.cmd.endsWith('.set')).args),{fence:'a'.repeat(64),target:80});
+ assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.find(c=>c.cmd.endsWith('.set')).args),{fence:'a'.repeat(64),target:80,powerScope:[1,0,1],powerPublicationRevision:1});
  cases.push('ordinary bridge arguments remain compatible and explicit boot origin reaches both write commands');
  assert.equal(await panel.locator('.description').textContent(),'部分厂家理解的[旁路供电]');assert.equal(await page.getByRole('button',{name:'重新读取',exact:true}).count(),0);assert.equal(await panel.getByRole('button').count(),2);cases.push('compact card has requested caption, dropdown and Apply only');
  const staleChoices=await page.evaluate(s=>window.__model.batteryChargeOptions({...s,kind:'firmware-percent',choices:[20,40,50,80,100],currentLimit:40}),state);
@@ -169,6 +171,25 @@ try{
  await page.getByRole('button',{name:'应用',exact:true}).click();await page.waitForTimeout(60);
  const recoveryCalls=await page.evaluate(n=>window.__fixture.calls.slice(n).filter(x=>x.cmd.endsWith('.refresh')||x.cmd.endsWith('.set')),recoveryStart);
  assert.deepEqual(recoveryCalls.map(x=>x.cmd),['battery.charge.refresh','battery.charge.set']);assert.equal(recoveryCalls[1].args.fence,'b'.repeat(64));cases.push('explicit Apply rereads uncertain firmware result and uses the fresh fence');
+ await refresh({...percent,ok:false,supported:false,currentLimit:null,verification:'unconfirmed'});
+ await choose('80%');
+ const beforeLatePreflight=await page.evaluate(()=>{
+   const fixture=window.__fixture;
+   fixture.defer=true;
+   return fixture.calls.filter(call=>call.cmd==='battery.charge.set').length;
+ });
+ await page.getByRole('button',{name:'应用',exact:true}).click();
+ await page.waitForFunction(()=>window.__fixture.pending.length===1);
+ await page.evaluate(()=>{
+   const fixture=window.__fixture;
+   fixture.defer=false;
+   fixture.power={...fixture.power,publicationRevision:fixture.power.publicationRevision+1};
+   fixture.pending.shift()(structuredClone(fixture.state));
+ });
+ await page.getByRole('button',{name:'应用',exact:true}).waitFor();
+ assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(call=>call.cmd==='battery.charge.set').length),beforeLatePreflight,
+   'a recovery preflight with a retired power publication must not dispatch set');
+ cases.push('late recovery preflight cannot submit a charge write');
  await refresh({...percent,ok:false,supported:false,currentLimit:null,verification:'unconfirmed'});await choose('80%');await page.evaluate(()=>window.__fixture.fail=true);
  const blockedStart=await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd.endsWith('.set')).length);await page.getByRole('button',{name:'应用',exact:true}).click();await page.waitForTimeout(60);
  assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(x=>x.cmd.endsWith('.set')).length),blockedStart);await page.evaluate(()=>window.__fixture.fail=false);cases.push('failed recovery read never sends a setting');
@@ -185,9 +206,97 @@ try{
  const parser=await page.evaluate(s=>{
   const m=window.__model;let rejected=0;for(const bad of [{...s,choices:[75,100]},{...s,currentLimit:101},{...s,fence:''},{...s,choices:[80,80]},{...s,managed:'yes'}]){try{m.parseBatteryChargeState(bad)}catch{rejected++}}return rejected;
  },state);assert.equal(parser,5);cases.push('malformed IPC schemas rejected');
- await refresh({...percent,currentLimit:80});await page.setViewportSize({width:420,height:720});await page.screenshot({path:path.join(out,'battery-charge-settings.png'),fullPage:true});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);cases.push('compact settings card fits handheld layout');
+ await refresh({...percent,currentLimit:80});await page.setViewportSize({width:420,height:720});if(!receiptOnly)await page.screenshot({path:path.join(out,'battery-charge-settings.png'),fullPage:true});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);cases.push('compact settings card fits handheld layout');
  await refresh({...soft,managed:true,requestedLimit:80,verification:'software-active'});
  const released=await page.evaluate(()=>window.__model.batteryCharge.release());assert.equal(released.managed,false);cases.push('production release bridge consumes an unmanaged receipt');
+ for (const operation of ['set','release']) {
+  const previous=operation==='set'?{...percent,currentLimit:77}:{...soft,managed:true,requestedLimit:80,verification:'software-active'};
+  await refresh(previous);
+  await choose(operation==='set'?'80%':'100%');
+  const [deferKey,pendingKey]=operation==='set'?['deferSet','pendingSet']:['deferRelease','pendingRelease'];
+  await page.evaluate(key=>{window.__fixture[key]=true;},deferKey);
+  await panel.getByRole('button',{name:'应用',exact:true}).click();
+  await page.waitForFunction(key=>typeof window.__fixture[key]==='function',pendingKey);
+  await page.evaluate(([deferKey,pendingKey,operation])=>{
+   const f=window.__fixture;
+   f[deferKey]=false;
+   f.power={...f.power,publicationRevision:f.power.publicationRevision+1};
+   f[pendingKey](operation==='set'?{...f.state,currentLimit:80,requestedLimit:80}:
+    {...f.state,managed:false,requestedLimit:100,verification:'unmanaged'});
+   f[pendingKey]=undefined;
+  },[deferKey,pendingKey,operation]);
+  await panel.getByRole('button',{name:'应用',exact:true}).waitFor();
+  const expected=operation==='set'?/当前：77%/:/当前目标：80%/;
+  assert.match(await panel.textContent(),expected,`late ${operation} acknowledgement must not settle the card`);
+  cases.push(`late charge ${operation} acknowledgement preserves current display`);
+ }
+ await refresh({...percent,currentLimit:77});
+ await choose('80%');
+ await page.evaluate(()=>{window.__fixture.deferSet=true;});
+ await panel.getByRole('button',{name:'应用',exact:true}).click();
+ await page.waitForFunction(()=>typeof window.__fixture.rejectPendingSet==='function');
+ await page.evaluate(()=>{
+  const f=window.__fixture;
+  f.deferSet=false;
+  f.power={...f.power,notificationPending:true,hardwareWritesAllowed:false,
+   observedNotificationSequence:f.power.observedNotificationSequence+1,publicationRevision:f.power.publicationRevision+1};
+  f.rejectPendingSet(Error('fixture lost acknowledgement after Native suspend ingress'));
+  f.pendingSet=f.rejectPendingSet=undefined;
+ });
+ await panel.getByRole('button',{name:'应用',exact:true}).waitFor();
+ assert.match(await panel.textContent(),/当前：77%/,'late write failure must preserve the last observed charge state');
+ await page.evaluate(()=>{const p=window.__fixture.power;window.__publishPower(p.generation,'ready',false,p.suspendSerial,p.observedNotificationSequence);});
+ await refresh({...percent,currentLimit:77});
+ cases.push('late charge failure waits for shared admission without changing the displayed observation');
+ await choose('80%');
+ assert.equal(await panel.getByRole('button',{name:'应用',exact:true}).isEnabled(),true,'the fixture starts with a valid draft');
+ const lateReadStart=await page.evaluate(()=>({
+  calls:window.__fixture.calls.length,
+  publication:window.__fixture.power.publicationRevision,
+ }));
+ await page.evaluate(()=>{window.__fixture.defer=true;window.dispatchEvent(new Event('focus'));});
+ await page.waitForFunction(()=>window.__fixture.pending.length===1);
+ await page.evaluate(()=>{
+  const f=window.__fixture;
+  f.nextPowerRead={...f.power,publicationRevision:f.power.publicationRevision+1};
+  f.pending.shift()({...f.state,currentLimit:80});
+ });
+ await page.waitForTimeout(40);
+ assert.match(await panel.textContent(),/当前：77%/,'a read received before the power notice cannot replace the display');
+ const attemptsWhileRetired=await page.evaluate(()=>{
+  const f=window.__fixture;
+  const button=document.querySelector('.charge-controls > button');
+  const disabled=button.disabled;
+  const start=f.calls.length;
+  button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  window.dispatchEvent(new Event('focus'));
+  window.dispatchEvent(new CustomEvent('ipc:window.hidden'));
+  window.dispatchEvent(new CustomEvent('ipc:window.shown'));
+  return {disabled, operations:f.calls.slice(start).filter(call=>call.cmd.startsWith('battery.charge.')).map(call=>call.cmd)};
+ });
+ assert.deepEqual(attemptsWhileRetired,{disabled:true,operations:[]},'a retired publication cannot admit reads or writes, even after hide/show');
+ await page.clock.runFor(31000);
+ assert.equal(await panel.getByRole('button',{name:'应用',exact:true}).isDisabled(),true,'the old publication does not regain admission when polling time elapses');
+ assert.match(await panel.textContent(),/当前：77%/,'timer expiry preserves the last confirmed value');
+ await page.evaluate(()=>{
+  const f=window.__fixture;
+  f.power={...f.power,publicationRevision:f.power.publicationRevision+1};
+  window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:structuredClone(f.power)}));
+ });
+ await page.waitForFunction(()=>window.__fixture.pending.length===1);
+ assert.equal(await panel.getByRole('button',{name:'应用',exact:true}).isDisabled(),true,'Apply waits for the new battery read');
+ await page.evaluate(()=>{const f=window.__fixture;f.defer=false;f.pending.shift()({...f.state,currentLimit:95});});
+ await page.waitForFunction(()=>document.querySelector('.charge-status')?.textContent.includes('当前：95%'));
+ assert.equal(await panel.getByRole('button',{name:'应用',exact:true}).isEnabled(),true,'the current read restores Apply for the preserved draft');
+ assert.match(await panel.getByRole('button',{name:'充电上限档位',exact:true}).textContent(),/80%/,'the current read preserves the draft selection');
+ const lateReadCalls=await page.evaluate(start=>window.__fixture.calls.slice(start)
+  .filter(call=>call.cmd?.startsWith('battery.charge.'))
+  .map(call=>[call.cmd,call.args?.powerPublicationRevision]),lateReadStart.calls);
+ assert.deepEqual(lateReadCalls,[
+  ['battery.charge.get',lateReadStart.publication],
+  ['battery.charge.get',lateReadStart.publication+1],
+ ],'the stale read and its replacement use separate publications without replaying a write');
+ cases.push('late charge read preserves the displayed value until a current read settles');
  const transfer=await page.evaluate(()=>window.__fixture.calls.filter(call=>call.cmd.startsWith('battery.charge.')).map(call=>({operation:call.cmd,target:call.args?.target??null,hasFence:typeof call.args?.fence==='string',timeoutMs:call.options?.timeoutMs??null})));
  const executedOperations=[...new Set(transfer.map(call=>call.operation))].sort();
  assert.deepEqual(executedOperations,['battery.charge.get','battery.charge.refresh','battery.charge.release','battery.charge.set']);assert(transfer.every(call=>call.timeoutMs===35000));cases.push('all four production bridge commands carry the bounded request budget');
@@ -258,7 +367,7 @@ try{
   await page.evaluate(()=>{const f=window.__fixture;f.pending.shift()({...f.state,currentLimit:100});});
  assert.match(await panel.textContent(),/当前：80%/,'coalesced same-generation Ready must discard the old read');
   assert.equal(await reads(),coalescedReads+1,'coalesced Ready must request one fresh read before the old reply arrives');
- await page.evaluate(()=>{const f=window.__fixture;window.__publishPower(9,'ready',false,1);window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{...f.power,suspendSerial:0,publicationRevision:f.power.publicationRevision+1}}));f.defer=false;f.pending.shift()({...f.state,currentLimit:100});});
+ await page.evaluate(()=>{const f=window.__fixture;window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:structuredClone(f.power)}));window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{...f.power,suspendSerial:0,publicationRevision:f.power.publicationRevision+1}}));f.defer=false;f.pending.shift()({...f.state,currentLimit:100});});
  await page.waitForFunction(()=>document.querySelector('.charge-status')?.textContent.includes('当前：100%'));
  assert.equal(await reads(),coalescedReads+1,'duplicate or delayed Ready must not start another read');
  assert.equal(await writes(),coalescedWrites,'coalesced Ready must not replay a write');
@@ -272,7 +381,7 @@ try{
  const replacementRequested=await page.evaluate(()=>{const f=window.__fixture;window.__publishPower(9,'ready',false,1,3);const requested=f.pending.length===2;f.pending.shift()({...f.state,currentLimit:50});return requested;});
  assert.match(await panel.textContent(),/当前：100%/,'the earlier notification reply must not publish');
  assert.equal(replacementRequested,true,'a new notification must replace the read without waiting for its old result');
- await page.evaluate(()=>{const f=window.__fixture;window.__publishPower(9,'ready',false,1,3);window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{...f.power,observedNotificationSequence:2,publicationRevision:f.power.publicationRevision+1}}));f.defer=false;f.pending.shift()({...f.state,currentLimit:80});});
+ await page.evaluate(()=>{const f=window.__fixture;window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:structuredClone(f.power)}));window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{...f.power,observedNotificationSequence:2,publicationRevision:f.power.publicationRevision+1}}));f.defer=false;f.pending.shift()({...f.state,currentLimit:80});});
  await page.waitForFunction(()=>document.querySelector('.charge-status')?.textContent.includes('当前：80%'));
  assert.equal(await reads(),notificationReads+1,'duplicate or older notification must not start another read');
  assert.equal(await writes(),notificationWrites,'nothing replays a charge write');
@@ -310,12 +419,20 @@ try{
  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));await page.clock.runFor(3500);
  assert.equal(await reads(),scopedReads,'focus cannot start a replacement before public confirmation');
  assert.equal(await writes(),scopedWrites);
- // A matching public snapshot can arrive through the existing readback alone.
+ // The readback can identify the new scope before it grants hardware admission.
  await page.evaluate(()=>{const f=window.__fixture;f.state={...f.state,currentLimit:80,requestedLimit:80};f.power={...f.power,suspendSerial:2,observedNotificationSequence:5,publicationRevision:f.power.publicationRevision+1,inputReady:false,hardwareWritesAllowed:false};});
  await page.clock.runFor(10000);
+ assert.equal(await reads(),scopedReads,'Ready without shared hardware admission cannot start a battery read');
+ assert.equal(await pendingApply.isDisabled(),true,'Apply stays disabled until shared admission opens');
+ await page.evaluate(()=>{
+  const f=window.__fixture;
+  f.power={...f.power,publicationRevision:f.power.publicationRevision+1,hardwareWritesAllowed:true};
+  window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:structuredClone(f.power)}));
+ });
  await page.waitForFunction(()=>document.querySelector('.charge-status')?.textContent.includes('当前：80%'));
- assert.equal(await reads(),scopedReads+1,'the matched Ready starts one read without the fan/input write gate');
- assert.equal(await pendingApply.isEnabled(),true,'the battery host retains its independent admission');
+ assert.equal(await reads(),scopedReads+1,'opening shared admission starts one read while input remains unready');
+ assert.equal(await pendingApply.isEnabled(),true);
+ cases.push('battery reads wait for shared hardware admission and resume independently of input readiness');
  const acdcReads=await reads();
  await page.evaluate(()=>{
   window.__stopPowerSource=window.__startPowerSource();
@@ -416,8 +533,12 @@ try{
  assert.ok(reentered.revision>0,'the production source must observe loss of admission');
  assert.equal(reentered.aborted,true,'same-scope Ready must retire the old battery read before it replies');
  await page.waitForFunction(()=>document.querySelector('.charge-status')?.textContent.includes('当前：80%'));
- await page.evaluate(()=>{const f=window.__fixture;f.pending.shift()({...f.state,currentLimit:50});
-  window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{...f.power,publicationRevision:f.power.publicationRevision+1}}));});
+ await page.evaluate(()=>{
+  const f=window.__fixture;
+  f.pending.shift()({...f.state,currentLimit:50});
+  f.power={...f.power,publicationRevision:f.power.publicationRevision+1};
+  window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:structuredClone(f.power)}));
+ });
  await page.waitForTimeout(40);
  assert.match(await panel.textContent(),/当前：80%/,'a late read cannot overwrite the replacement');
  assert.equal(await reads(),reentryReads+1,'readmission replaces the read once; publication revision alone does not refresh');
@@ -490,6 +611,6 @@ finally{
  receipt.ownServerClosed=!server.listening;
  receipt.sourceChanges=Object.entries(sourceHashes).filter(([file,before])=>hash(file)!==before).map(([file])=>file);
  if(!receipt.ownServerClosed||receipt.sourceChanges.length){receipt.ok=false;receipt.status='FAIL';process.exitCode=2;}
- fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(receipt,null,2));
+ if (!receiptOnly) fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(receipt,null,2));
 }
-console.log(JSON.stringify({ok:receipt.ok,groups:cases.length,cases,out},null,2));
+console.log(JSON.stringify(receiptOnly ? receipt : {ok:receipt.ok,groups:cases.length,cases,out},null,2));

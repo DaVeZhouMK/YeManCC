@@ -645,7 +645,7 @@ class WindowsOps final : public Ops {
     std::wstring root_; std::string deviceClass_; Json* diagnostics_ = nullptr;
     Json* dispatch_ = nullptr; std::string writeBinding_;
     std::function<bool()> powerCurrent_;
-    // A foreground read may stop early; the write transaction must still settle a submitted effect.
+    // Reads and write preflight may stop early. A submitted write must still settle.
     bool interruptRead_;
     bool readRetired() const { return interruptRead_ && powerCurrent_ && !powerCurrent_(); }
     enum class JournalKind { missing, valid, damaged, future, unreadable };
@@ -744,7 +744,9 @@ public:
             ~Temporary() { if (owned) { std::error_code ec; std::filesystem::remove(path,ec); } }
         } temporary;
         try {
-            const auto path=journalPath(); JournalLock lock(path); if (!lock.held || !observed_) return false;
+            if (readRetired()) return false;
+            const auto path=journalPath(); JournalLock lock(path);
+            if (!lock.held || !observed_ || readRetired()) return false;
             const auto current=loadImage(path);
             if (!sameImage(current,*observed_) || (current.kind!=JournalKind::missing && current.kind!=JournalKind::valid)) return false;
             Json document=current.kind==JournalKind::valid ? current.document : Json::object();
@@ -754,6 +756,7 @@ public:
                 {"beforeBytes",j.beforeBytes},{"target",std::move(target)}});
             if (!journalDocument(document)) return false;
             const auto text=document.dump(2); if (text.size()>65536) return false;
+            if (readRetired()) return false;
             temporary.path=path.wstring()+L".tmp-"+uniqueSuffix();
             Handle file; file.value=CreateFileW(temporary.path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
             if (file.value==INVALID_HANDLE_VALUE) return false;
@@ -775,7 +778,13 @@ public:
         const auto current = probe();
         if (!admitted(current) || fence(current) != fence(expected)) return false;
         if (current.provider == "intel-gmm") { writeBinding_ = bindingFence(current); return writeIntelSetting(current,option,dispatch_); }
-        writeBinding_ = bindingFence(current); return writeRogSetting(current,option,dispatch_,powerCurrent_);
+        writeBinding_ = bindingFence(current);
+        const bool acknowledged = writeRogSetting(current,option,dispatch_,powerCurrent_);
+        if (acknowledged || (dispatch_ && dispatch_->value("valueWriteAttempted",false))) {
+            // Even an unacknowledged call may have taken effect. Finish its readback.
+            interruptRead_ = false;
+        }
+        return acknowledged;
     }
 };
 inline Json resultJson(const Result& r) {
@@ -860,8 +869,9 @@ inline Json runtimeApply(const std::wstring& root,const std::string& deviceClass
         !args["option"].is_string() || !args.contains("confirmed") || !args["confirmed"].is_boolean())
         return Json{{"schema",1},{"readerRevision",readerRevision},{"ok",false},{"available",false},{"reason","显存设置参数无效"}};
     Json dispatch;
-    WindowsOps ops(root,deviceClass,nullptr,&dispatch,powerCurrent);
+    WindowsOps ops(root,deviceClass,nullptr,&dispatch,powerCurrent,true);
     auto before = read(ops);
+    if (powerCurrent && !powerCurrent()) return powerRetired();
     if (!before.ok || !knownSettingRoute(before.snapshot)) {
         auto out = knownSettingResult(resultJson(before),before.snapshot); out["ok"] = false;
         out["writeDiagnostics"] = Json{{"stage","setting.route.validate"},{"valueWriteAttempted",false},

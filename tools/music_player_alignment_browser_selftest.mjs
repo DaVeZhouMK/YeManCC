@@ -13,9 +13,9 @@ const require = createRequire(path.join(root, 'package.json'));
 const { build } = require('esbuild');
 const { parse, compileScript, compileStyle } = require('vue/compiler-sfc');
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
 const { chromium } = createRequire(path.join(runtime, '_music-alignment-test.cjs'))('playwright');
-const out = process.env.YMCC_UI_BROWSER_OUT || path.resolve(root, '../../Build/Validation/music-player-alignment-20261006');
-fs.mkdirSync(out, { recursive: true });
 const source = fs.readFileSync(path.join(root, 'src/views/QuickAppView.vue'), 'utf8');
 const title = source.indexOf('<h3 class="card-title"><InlineIcon name="music"');
 assert(title >= 0, 'Music card was not found');
@@ -108,3 +108,4 @@ try {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));
 }
+});

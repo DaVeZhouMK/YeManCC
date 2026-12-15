@@ -87,7 +87,10 @@ function extract(name,from=0){
 function between(name,a,b,from=0){const begin=main.indexOf(a,from),end=main.indexOf(b,begin);return record(name,begin,end);}
 const snapshot=extract('virtualOutputRuntimeSnapshot');
 const applicationSnapshot=extract('inputApplicationSnapshot');
-const applicationView=between('actual application view declaration','struct InputApplicationView {','// Existing UI publication lane only.');
+const applicationViewAt=main.indexOf('struct InputApplicationView {');
+const applicationViewEnd=endBrace(masked.indexOf('{',applicationViewAt));
+assert.equal(main[applicationViewEnd],';');
+const applicationView=record('actual application view declaration',applicationViewAt,applicationViewEnd+1);
 const snapshotVersion=snapshotVersionEnabled?between('actual snapshot version','#include "virtual_output_publication_cache.h"','static const json& virtualOutputRuntimeSnapshot('):'';
 const inactiveOwner=extract('inputCaptureInactiveHostFrameOwner');
 const inactiveFrame=extract('inputCaptureInactiveHostFrame');
@@ -96,13 +99,19 @@ const protectionJson=main.includes('static json inputHostStartProtectionJson(')?
 // Exact disjoint presentation slices. Independent recovery-health continuity
 // producer is executed by its own source-exact verifier, not stubbed here.
 const producerAt=main.indexOf('static void gamepadReadStateUnlocked(');
-const readWindowTail='        if(inputSource=="msi-dinput")msiDinputApplyCanonicalReadProof(';
+const readWindowTails=['        if(inputSource=="msi-dinput")msiDinputApplyCanonicalReadProof(',
+                      '        if(msiInputSource)msiDinputApplyCanonicalReadProof('];
 const fallbackReadWrite='        g_inputHostFallbackXinputRead=';
-const readWindowStart=main.indexOf('        g_inputCaptureGamepadSnapshot.readAttemptSequence=++diagnosticReadSequence;',producerAt);
-const fallbackReadAt=main.indexOf(fallbackReadWrite,readWindowStart);
-const sourceCapture=between('existing canonical read-window metadata',
- '        g_inputCaptureGamepadSnapshot.readAttemptSequence=++diagnosticReadSequence;',
- fallbackReadAt>=0&&fallbackReadAt<main.indexOf(readWindowTail,readWindowStart)?fallbackReadWrite:readWindowTail,producerAt)+
+const splitReadSequence='        g_inputCaptureGamepadSnapshot.readAttemptSequence=diagnosticReadSequence;';
+const inlineReadSequence='        g_inputCaptureGamepadSnapshot.readAttemptSequence=++diagnosticReadSequence;';
+const sequenceAssignment=main.indexOf(splitReadSequence,producerAt)>=0?splitReadSequence:inlineReadSequence;
+const readWindowStart=main.indexOf(sequenceAssignment,producerAt);
+const splitSequenceCapture=sequenceAssignment===splitReadSequence
+  ?record('canonical attempt sequence advance', main.indexOf('    const auto diagnosticReadSequence=++nextDiagnosticReadSequence;',producerAt),main.indexOf('    const auto diagnosticReadSequence=++nextDiagnosticReadSequence;',producerAt)+'    const auto diagnosticReadSequence=++nextDiagnosticReadSequence;'.length):'';
+const readWindowEnd=[fallbackReadWrite,...readWindowTails]
+  .map(marker=>main.indexOf(marker,readWindowStart)).filter(at=>at>readWindowStart);
+assert(readWindowStart>=0&&readWindowEnd.length,'Missing canonical read-window boundaries');
+const sourceCapture=record('existing canonical read-window metadata',readWindowStart,Math.min(...readWindowEnd))+
  between('existing presentation read-window copy','        statusSourceWindow =',
  '\n#ifdef YMCC_MSI_REPORT_CHAIN_DIAGNOSTIC',producerAt);
 const sourceCheck=between('display-only source confidence assignment',
@@ -145,10 +154,11 @@ const decisionStart=main.indexOf('            const auto admissionStatusRequest 
 const decisionIf=main.indexOf('            if (!inputHostAdmitSelectedPhysicalSource() &&',decisionStart);
 const firstEnd=endBrace(masked.indexOf('{',decisionIf));const elseStart=masked.indexOf('{',firstEnd);assert(/^\s*else\s*$/.test(masked.slice(firstEnd,elseStart)));
 const decision=record('source deferred and queue handoff',decisionStart,endBrace(elseStart));
-const protectionEdge=between('actual state-feed protection edge','    // Event-only protection edges.','    const bool steamDeckSelfOutputBlocked =',main.indexOf('virtualOutputRuntimeSnapshot(live, statusSourceWindow);'));
+const protectionEdgeVersioned=main.includes('static std::uint64_t observedProtectionVersion = 0;');
+const protectionEdge=between('actual state-feed protection edge',protectionEdgeVersioned?'    const bool protectionLocked = [&] {':'    const auto& protection = virtualOutput.at("startProtection");','    const bool steamDeckSelfOutputBlocked =',main.indexOf('virtualOutputRuntimeSnapshot(live, statusSourceWindow);'));
 const publicationAt=main.indexOf('    if (g_gamepadStatePublished && externalPriorityRevision == publishedExternalPriorityRevision');
 const publicationStart=main.indexOf('(protectionLocked ? ymcc::virtualOutputPublicationEquivalent(',publicationAt);
-const publicationTail=/^\(protectionLocked \? ymcc::virtualOutputPublicationEquivalent\(virtualOutput,publishedVirtualOutput\)\s*:\s*virtualOutput == publishedVirtualOutput\)/.exec(main.slice(publicationStart));
+const publicationTail=/^\(protectionLocked \? ymcc::virtualOutputPublicationEquivalent\(virtualOutput,publishedVirtualOutput\)\s*:\s*(?:publishedVirtualOutputCache\.equivalent\(g_virtualOutputSnapshotVersion\.value\(\),\s*\[&\]\s*\{\s*return virtualOutput == publishedVirtualOutput;\s*\}\)|virtualOutput == publishedVirtualOutput)\)/.exec(main.slice(publicationStart));
 assert(publicationAt>=0&&publicationStart>publicationAt&&publicationTail,'Missing virtual-output publication comparison');
 const publicationEnd=publicationStart+publicationTail[0].length;
 const publicationCompare=record('actual virtual-output publication comparison',publicationStart,publicationEnd);
@@ -161,7 +171,7 @@ const inputReceiptAfter=inputReceiptScopeTest?between('input receipt revalidatio
 const scopeWireAt=main.indexOf('    if (inputReceiptScope[0]) state["inputReceiptPowerScope"] = inputReceiptScope;',publicationAt);
 const inputReceiptWire=inputReceiptScopeTest?record('input receipt wire scope',scopeWireAt,main.indexOf('\n',scopeWireAt)):'';
 fs.writeFileSync(path.join(out,'source-ranges.json'),JSON.stringify(ranges,null,2)+'\n');
-const allocationBody=fs.readFileSync(path.join(frozen,'tools/controller_snapshot_wire_selftest.cpp'),'utf8').split('static thread_local bool trackAlloc=false;')[1]?.split('#include "baseline.inc"')[0];
+const allocationBody=fs.readFileSync(path.join(frozen,'tools/controller_snapshot_wire_selftest.cpp'),'utf8').split('static thread_local bool trackAlloc=false;')[1]?.split(/#ifndef YMCC_F5_FOCUSED|#include "baseline.inc"/)[0];
 assert(allocationBody,'Original allocation counter body missing');
 const allocationCounter='static thread_local bool trackAlloc=false;'+allocationBody;
 const cpp=`#include "sleep_power_observation.h"
@@ -217,6 +227,7 @@ static std::atomic<unsigned long long> g_msiMainSourceRevision{1};
 static ymcc::VirtualOutputSourceWindow mockSourceWindow;
 static bool mockAlive=true,g_inputHostPrepared=true,g_inputHostNeutralized=true,g_inputHostActive=true,g_inputHostTransportFault=false,g_inputHostReleaseQuarantined=false,mockMsi=false;
 static ULONGLONG mockTick=10000;
+namespace ymcc::neptune_source { static bool chassis(){return false;} }
 static std::string mockBound="elite";
 static std::string& g_inputHostBoundPersona=mockBound;
 static std::atomic<bool> g_inputHostRequestedPersonaMatchesBound{false};
@@ -240,6 +251,7 @@ ${machineBlock}
 ${machineRejection}
 ${getPersona}
 ${matchedDeckState}
+${setter.includes('gamepadStatusPersonaChanged')?'namespace ymcc::monitorgamepad { constexpr unsigned kPaintMessage=1; static unsigned personaAppearance(std::string_view,bool){return 0;} }\nstatic std::atomic<unsigned> g_gamepadStatusPersonaAppearance{0};\nstatic void* g_hwnd=nullptr;\nstatic void PostMessageW(void*,unsigned,unsigned,unsigned) {} // Overlay paint is outside this fixture.':''}
 ${refreshMatch}
 ${protectionJson}
 ${protectionSnapshot}
@@ -269,14 +281,16 @@ static ymcc::VirtualOutputSourceWindow captureProduction(){
     ymcc::sleeppower::SharedPowerV1 diagnosticReadSharedPower;
     const bool diagnosticReadPowerKnown=ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,diagnosticReadSharedPower);
     ymcc::VirtualOutputSourceWindow statusSourceWindow;
-    static unsigned long long diagnosticReadSequence=0;
+${splitSequenceCapture?'    static unsigned long long nextDiagnosticReadSequence=0;\n'+splitSequenceCapture:'    static unsigned long long diagnosticReadSequence=0;'}
     const auto probeNow=mockReadStarted;
     const auto diagnosticReadPower=mockReadPower;
     const auto diagnosticReadTopology=mockReadTopology;
     const auto diagnosticReadIdentity=g_xinputSlotIdentityEpoch.load();
     const auto diagnosticReadMsiSourceRevision=g_msiMainSourceRevision.load();
-    const std::string inputSource="xinput";
+    [[maybe_unused]] const std::string inputSource="xinput";
+    [[maybe_unused]] const bool msiInputSource=false;
     const bool usedPhysicalReader=false; // This existing fixture exercises only the canonical XInput branch.
+    [[maybe_unused]] const struct {ULONGLONG tick=0;} deckRead;
     const struct {ULONGLONG tick=0;unsigned readerPid=0,packet=0,actualSlot=4;unsigned long long sequence=0;XINPUT_GAMEPAD pad{};} physicalReaderSample;
 ${sourceCapture}
     return statusSourceWindow;
@@ -300,12 +314,13 @@ static bool g_hidHideStartDeferredLogged=false;static ULONGLONG g_hidHideStartDe
 static json lifecycleNotes=json::array(),queueReasons=json::array(),protectionEdgeReceipts=json::array();
 static bool throwNextLifecycleLog=false;
 static bool inputHostAdmitSelectedPhysicalSource(){++admissionCalls;return mockSourceAdmitted;}
-static bool inputHostTargetReturnMayQueueMsiColdStart(){return false;} // No cold-return owner/IO is present in this display fixture.
+static bool inputHostTargetReturnMayQueueColdStart(){return false;} // No cold-return owner/IO is present in this display fixture.
 static void xinputSlotsEnsurePreTargetBoundaryDiscovery(){++boundaryCalls;}
 static void appendNativeLifecycleLog(const char* event,const json& fields){lifecycleNotes.push_back({{"event",event},{"fields",fields}});if(throwNextLifecycleLog){throwNextLifecycleLog=false;throw std::runtime_error("inert log-port write failure");}}
-static void protectionEdgeProduction(const json& virtualOutput){
+static bool protectionEdgeProduction(const json& virtualOutput){
+static json publishedStartProtectionEdge;
 ${protectionEdge}
- (void)protectionLocked; // also consumed by the adjacent real publication gate below
+ return protectionLocked;
 }
 static void inputHostSwitchAuditThrottled(const char*,ULONGLONG,ULONGLONG){}
 // Exact production bind/queue/fence code. Only unrelated MSI IO and timeout logging are inert ports.
@@ -655,7 +670,35 @@ int main(){
   protection["requestId"]=102ULL;protectionEdgeProduction(feed);require(lifecycleNotes.size()==++count,"same prior request after zero is a new edge");
   protection["requestId"]=103ULL;throwNextLifecycleLog=true;protectionEdgeProduction(feed);require(lifecycleNotes.size()==++count&&!throwNextLifecycleLog,"log port failure is contained");protectionEdgeProduction(feed);require(lifecycleNotes.size()==count,"failed log edge is not retried on each sample");
  });
- test("physical-steamdeck-self-output-publishes-protection-contract",[]{g_machineIdentity.resolved=true;g_machineIdentity.family=YmccFamily::ValveSteamDeck;configureProduction("steamdeck",true);const auto value=snap();require(value["state"]=="disabled","physical SteamDeck self-emulation remains blocked");protectionEdgeProduction(value);require(value["startProtection"]["settleMs"]==10000,"actual feed consumes the real protection snapshot for a blocked persona");});
+${protectionEdgeVersioned?` test("protection-edge-follows-snapshot-version",[]{
+  auto feed=snap();auto& protection=feed["startProtection"];
+  g_virtualOutputSnapshotVersion.invalidate();
+  protection["requestId"]=200ULL;protection["phase"]="completed";protection["locked"]=false;
+  g_virtualOutputSnapshotVersion.publish();
+  require(!protectionEdgeProduction(feed)&&lifecycleNotes.size()==1,"first immutable version records the edge");
+  require(!protectionEdgeProduction(feed)&&lifecycleNotes.size()==1,"same immutable version preserves the unlocked result");
+  g_virtualOutputSnapshotVersion.invalidate();
+  protection["locked"]=true;
+  require(protectionEdgeProduction(feed)&&lifecycleNotes.size()==2,"unversioned lock transition remains visible");
+  protection["phase"]="verifying";
+  require(protectionEdgeProduction(feed)&&lifecycleNotes.size()==3,"unversioned phase change remains visible");
+  protection["locked"]=false;g_virtualOutputSnapshotVersion.publish();
+  require(!protectionEdgeProduction(feed)&&lifecycleNotes.size()==4,"next immutable version records unlock");
+  g_virtualOutputSnapshotVersion.invalidate();
+ });`:''}
+ test("physical-steamdeck-self-output-publishes-protection-contract",[]{g_machineIdentity.resolved=true;g_machineIdentity.family=YmccFamily::ValveSteamDeck;configureProduction("steamdeck",true);const auto value=snap();require(value["state"]=="disabled","physical SteamDeck self-emulation remains blocked");protectionEdgeProduction(value);require(value["startProtection"]["settleMs"]==10000,"actual feed consumes the real protection snapshot for a blocked persona");
+  allocationRequests=allocationBytes=0;trackAlloc=true;
+  bool stable=true;
+  for(unsigned i=0;i<100;++i)stable=stable&&(virtualOutputRuntimeSnapshot(true,mockSourceWindow)==value);
+  trackAlloc=false;
+  require(stable&&allocationRequests==0,"stable rejected output reuses its complete JSON without allocation");
+  require(snap(false)["sourceLive"]==false,"rejected output still publishes source disconnect");
+  g_externalPriorityVirtualSuspended.store(true);
+  g_machineIdentity.resolved=false;
+  require(snap()["state"]=="external-priority","leaving rejection updates presentation");
+  g_machineIdentity.resolved=true;
+  require(snap()==value,"re-entering rejection restores the rejected payload");
+});
  for(const char* outcome:{"success","failure"})test((std::string("completed-lifecycle-status-stable-")+outcome).c_str(),[&]{
   const auto request=g_virtualStartProtection.admit("elite",mockTick);require(request.accepted,"actual R3 request admitted");
   require(g_virtualStartProtection.beginVerification(request.requestId,outcome,mockTick),"actual R3 execution candidate starts inspection");mockTick+=10000;
@@ -689,9 +732,19 @@ for(const profile of selectedProfiles){
   if(variant==='old-handoff'){const old=`    if (!g_inputHostLifecycleWorkRequested.exchange(false, std::memory_order_acq_rel)) return;\n    if (g_inputHostLifecycleWorkInFlight.exchange(true, std::memory_order_acq_rel)) {\n        g_inputHostLifecycleWorkRequested.store(true, std::memory_order_release);\n        return;\n    }\n    g_inputHostPresentationWorkGeneration.fetch_add(1, std::memory_order_acq_rel);\n`;assert(source.includes(claim));source=source.replace(claim,old);}
   if(variant==='omit-deferred-pending'){assert(source.includes('|| admissionDeferred)'));source=source.replace('|| admissionDeferred)','|| (admissionDeferred && false))');}
   if(variant==='ignore-source-window'){assert(source.includes(sourceCheck));source=source.replace(sourceCheck,'    facts.sourceCurrent = true; (void)sourceWindow;\n');}
-  if(variant==='raw-cycle-clock'){assert(source.includes('{"cycleElapsedMs",view.locked ? (view.elapsedMs/1000)*1000 : 0}'));source=source.replace('{"cycleElapsedMs",view.locked ? (view.elapsedMs/1000)*1000 : 0}','{"cycleElapsedMs",view.elapsedMs}');}
-  if(variant==='omit-early-protection'){const line='            {"startProtection",inputHostStartProtectionSnapshot()},';assert(source.split(line).length===3);source=source.replaceAll(line,'');}
-  if(variant==='raw-inspection-clock'){const from='{"verificationRemainingMs",view.locked ? ((view.verificationRemainingMs+999)/1000)*1000 : 0}';assert(source.includes(from));source=source.replace(from,'{"verificationRemainingMs",view.verificationRemainingMs}');}
+  if(variant==='raw-cycle-clock'){
+   const term='view.locked ? (view.elapsedMs/1000)*1000 : 0';
+   const clock=new RegExp('(?:result\\["cycleElapsedMs"\\] = |\\{"cycleElapsedMs",)'+term.replace(/[.*+?^${}()|[\[\]\\]/g,'\\$&'));
+   assert(clock.test(source));source=source.replace(clock,line=>line.replace(term,'view.elapsedMs'));
+  }
+  if(variant==='omit-early-protection'){
+   const field=/\{"startProtection",inputHostStartProtection(?:Snapshot\(\)|Json\(protection\))\},/g;
+   assert.equal([...source.matchAll(field)].length,2);source=source.replace(field,'');
+  }
+  if(variant==='raw-inspection-clock'){
+   const term='view.locked ? ((view.verificationRemainingMs+999)/1000)*1000 : 0';
+   assert.equal(source.split(term).length,2);source=source.replace(term,'view.verificationRemainingMs');
+  }
   if(variant==='raw-publication-equality'){assert(source.includes(publicationCompare));source=source.replace(publicationCompare,'(virtualOutput == publishedVirtualOutput)');}
   if(variant==='omit-ps-return-status'){const from='(!facts.enabled && current && previous.psReturnPending)';assert(source.includes(from));source=source.replace(from,'(false && !facts.enabled && current && previous.psReturnPending)');}
   if(variant==='cache-ignores-source'){const from='    const SnapshotState state{current ? previous.epoch : 0, facts, steamPresence,';assert(source.includes(from));source=source.replace(from,'    facts.sourceCurrent = true;\n'+from);}

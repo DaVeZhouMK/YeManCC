@@ -39,6 +39,7 @@ internal static partial class Program
     {
         if(!_screenPadOwnsReport)
         {
+            if (!isNeutralCommand) signalSession?.RequireFramePowerBeforeEffect();
             _screenPadPacketCounter=TakeScreenPadReportOwnership(controller);
             _screenPadOwnsReport=true;
         }
@@ -288,7 +289,7 @@ internal static partial class Program
         for(uint i=1;i<=512;i++)
         {
             float Axis()=>(float)(random.NextDouble()*2-1);
-            var test=e with {Buttons=random.Next(65536),BackButtons=random.Next(4),Lx=Axis(),Ly=Axis(),Rx=Axis(),Ry=Axis(),
+            var test=e with {Buttons=random.Next(65536),BackButtons=random.Next(16),Lx=Axis(),Ly=Axis(),Rx=Axis(),Ry=Axis(),
                 LtRaw=(float)random.NextDouble(),RtRaw=(float)random.NextDouble(),ImuAdmitted=(i&1)!=0,ImuQuaternionPresent=(i&2)!=0,
                 ImuAccelX=Axis(),ImuAccelY=Axis(),ImuAccelZ=Axis(),ImuGyroX=Axis()*100,ImuGyroY=Axis()*100,ImuGyroZ=Axis()*100};
             var st=BuildSteamDeckState(profile,test);var stAxes=st.Axes!;Array.Clear(golden);

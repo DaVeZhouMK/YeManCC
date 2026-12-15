@@ -66,7 +66,9 @@ public:
     // Called only from the IPC IO pool on explicit page/foreground demand.
     // Cached snapshots remain lock-free while this bounded read-only child runs.
     bool refreshUsbipObservation(const std::function<nlohmann::json(const std::wstring&)>& read,
-                                 const std::function<bool()>& current, const nlohmann::json& observationPower) {
+                                 const std::function<bool()>& current, const nlohmann::json& observationPower,
+                                 nlohmann::json* sampled = nullptr) {
+        if (sampled) *sampled = nullptr;
         if (!current || !current() || state()==NotStarted || active()) return false;
         std::unique_lock<std::mutex> observation(observationMutex_,std::try_to_lock);
         if (!observation.owns_lock()) return false;
@@ -100,13 +102,17 @@ public:
             next["observationOnly"]=true;
             next["observationPower"]=observationPower;
             next["sequence"]=usbipUpgrade_.value("sequence",0u);
-            if (next==usbipUpgrade_) return false;
+            if (next==usbipUpgrade_) {
+                if (sampled) *sampled = {{"driverSetupSession",session},{"usbipUpgrade",next}};
+                return false;
+            }
             // Keep the startup attempt intact as history, separate from current inventory.
             std::shared_ptr<const nlohmann::json> previous;
             if (!usbipUpgrade_.value("observationOnly",false)) previous=std::make_shared<const nlohmann::json>(usbipUpgrade_);
             next["sequence"]=usbipUpgrade_.value("sequence",0u)+1u;
             if (!current()) return false;
             if (previous) std::atomic_store_explicit(&usbipMaintenancePublished_,std::move(previous),std::memory_order_release);
+            if (sampled) *sampled = {{"driverSetupSession",session},{"usbipUpgrade",next}};
             usbipUpgrade_=std::move(next);publishUsbipLocked();return true;
         } catch (...) { return false; }
     }

@@ -36,9 +36,16 @@ export const hasFolder = computed(() => folder.value !== '' && baseUrl.value !==
 
 let brokenStreak = 0;
 let initialized = false;
-let initialization: {controller: AbortController; scope: string; done: Promise<void>; recheck: boolean} | null = null;
+let initialization: {
+  controller: AbortController;
+  scope: string;
+  publicationCurrent: () => boolean;
+  done: Promise<void>;
+  recheck: boolean;
+} | null = null;
 let stopInitializationPower: (() => void) | undefined;
 let lastInitializationScope: string | undefined;
+let lastInitializationPublication: number | undefined;
 let initializationRecheckUsed = false;
 let choosingFolder: AbortController | undefined;
 let folderRevision = 0;
@@ -129,10 +136,68 @@ export function captureMusicWritePower() {
       !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
   return { wire: { powerScope, powerPublicationRevision }, current: () => {
     const live = getSharedPowerLifecycle();
-    return live?.known === true && musicPowerKey(live) === key;
+    return live?.known === true && musicPowerKey(live) === key && live.publicationRevision === powerPublicationRevision;
   } };
 }
 export type MusicWritePermit = NonNullable<ReturnType<typeof captureMusicWritePower>>;
+
+type MusicSetting = 'mode' | 'volume';
+const musicSettingEpoch = { mode: 0, volume: 0 };
+const musicSettingReadback: Partial<Record<MusicSetting, () => void>> = {};
+let volumePresentation = 0;
+
+function beginMusicSetting(field: MusicSetting) {
+  const epoch = ++musicSettingEpoch[field];
+  musicSettingReadback[field]?.();
+  return epoch;
+}
+
+function reconcileMusicSetting(field: MusicSetting, epoch: number) {
+  if (musicSettingEpoch[field] !== epoch) return;
+  musicSettingReadback[field]?.();
+  let stopped = false;
+  let unsubscribe: (() => void) | undefined;
+  let reading: { power: MusicWritePermit; controller: AbortController } | undefined;
+  const presentation = volumePresentation;
+  const current = () => !stopped && musicSettingEpoch[field] === epoch &&
+    (field !== 'volume' || presentation === volumePresentation);
+  const stop = () => {
+    stopped = true;
+    if (musicSettingReadback[field] === stop) delete musicSettingReadback[field];
+    unsubscribe?.();
+    reading?.controller.abort();
+  };
+  const read = () => {
+    if (!current()) { stop(); return; }
+    if (reading?.power.current()) return;
+    const retired = reading;
+    const power = captureMusicWritePower();
+    const request = power ? { power, controller: new AbortController() } : undefined;
+    reading = request;
+    retired?.controller.abort();
+    if (!power || !request || reading !== request || !current() || !power.current()) return;
+    // This is a fresh read of the saved value after the original write settled.
+    void musicApi.get(power.wire, request.controller.signal).then(state => {
+      if (reading !== request || !current() || !power.current()) return;
+      if (field === 'mode') {
+        if (state.mode === 'random' || state.mode === 'sequential') mode.value = state.mode;
+      } else if (typeof state.volume === 'number' && state.volume >= 0 && state.volume <= 1) {
+        setVolume(state.volume, false);
+      }
+    }).catch(() => {}).finally(() => {
+      if (reading !== request) return;
+      reading = undefined;
+      if (!current() || power.current()) stop();
+      else read();
+    });
+  };
+  musicSettingReadback[field] = stop;
+  unsubscribe = onSharedPowerLifecycle(read, {
+    observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true,
+  });
+  if (stopped) unsubscribe();
+  else read();
+}
 
 function startInitialization(scope: string): Promise<void> {
   const permit = captureMusicWritePower();
@@ -140,11 +205,14 @@ function startInitialization(scope: string): Promise<void> {
   const controller = new AbortController();
   const { signal } = controller;
   const revision = folderRevision;
-  const owner = {controller, scope, done: Promise.resolve(), recheck: false};
+  const publicationCurrent = permit?.current ?? (() => !isNativeRuntime);
+  const owner = { controller, scope, publicationCurrent, done: Promise.resolve(), recheck: false };
   initialization = owner;
   if (lastInitializationScope !== scope) initializationRecheckUsed = false;
   lastInitializationScope = scope;
-  const current = () => initialization === owner && !signal.aborted && revision === folderRevision && musicPowerKey() === scope;
+  lastInitializationPublication = permit?.wire.powerPublicationRevision;
+  const current = () => initialization === owner && !signal.aborted && revision === folderRevision &&
+    musicPowerKey() === scope && publicationCurrent();
   let retire!: () => void;
   const retired = new Promise<void>(resolve => { retire = () => resolve(); });
   signal.addEventListener('abort', retire, {once: true});
@@ -154,7 +222,9 @@ function startInitialization(scope: string): Promise<void> {
       const st = await musicApi.get(permit?.wire, signal);
       if (!current()) return;
       const configured = st.enabled && st.folder && st.baseUrl;
-      const names = configured ? await readMusicNames(st.folder, permit?.wire.powerScope, signal) : null;
+      const names = configured
+        ? await readMusicNames(st.folder, permit?.wire.powerScope, signal, permit?.wire.powerPublicationRevision)
+        : null;
       if (!current()) return;
       if (names) {
         folder.value = st.folder;
@@ -202,17 +272,20 @@ export function initMusic(): Promise<void> {
   if (!stopInitializationPower && isNativeRuntime) {
     stopInitializationPower = onSharedPowerLifecycle(power => {
       const scope = musicPowerKey(power);
-      if (initialization && initialization.scope !== scope) {
+      if (initialization && (initialization.scope !== scope || !initialization.publicationCurrent())) {
         const retired = initialization;
         initialization = null;
         retired.controller.abort();
         // An abort listener can synchronously deliver a newer power receipt.
-        if (musicPowerKey() !== scope) return;
+        const live = getSharedPowerLifecycle();
+        if (musicPowerKey(live) !== scope || live?.publicationRevision !== power.publicationRevision) return;
       }
       if (!scope) lastInitializationScope = undefined;
-      else if (!initialized && scope !== lastInitializationScope) void startInitialization(scope);
+      else if (!initialized && (scope !== lastInitializationScope || power.publicationRevision !== lastInitializationPublication)) {
+        void startInitialization(scope);
+      }
     }, {
-      observeNotificationSequence: true, observeSuspendSerial: true,
+      observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true,
       onReadyRecheck: power => recheckInitialization(musicPowerKey(power)),
     });
   }
@@ -230,17 +303,18 @@ export async function chooseFolder(onAccepted?: MusicAccepted): Promise<void> {
   const request = new AbortController();
   const { signal } = request;
   choosingFolder = request;
-  const current = () => choosingFolder === request && !signal.aborted && permit.current();
+  const powerCurrent = permit.current;
+  const current = () => choosingFolder === request && !signal.aborted && powerCurrent();
   const release = () => {
     if (choosingFolder === request) choosingFolder = undefined;
     request.abort();
   };
-  const unsubscribe = onSharedPowerLifecycle(power => {
-    if (powerKey(power) !== scope) release();
-  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+  const unsubscribe = onSharedPowerLifecycle(() => {
+    if (!powerCurrent()) release();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
   try {
     if (!current()) return;
-    const picked = await dialog.openFolder(signal);
+    const picked = await dialog.openFolder(signal, permit.wire);
     if (!picked || !current()) return;
     if (initialization) {
       let cancel!: () => void;
@@ -267,7 +341,7 @@ export async function chooseFolder(onAccepted?: MusicAccepted): Promise<void> {
       window.location.reload();
       return;
     }
-    await scanFolder(signal);
+    await scanFolder(signal, permit);
   } catch (e) {
     if (current()) error.value = '无法设置音乐目录：' + (e as Error).message;
   } finally {
@@ -277,8 +351,9 @@ export async function chooseFolder(onAccepted?: MusicAccepted): Promise<void> {
 }
 
 let folderScanRevision = 0;
-async function readMusicNames(directory: string, powerScope: import('./powerLifecycleState').SharedPowerWriteScope | undefined, signal?: AbortSignal): Promise<string[]> {
-  const entries = await fs.readDir(directory, { timeoutMs: 5000, signal, powerScope });
+async function readMusicNames(directory: string, powerScope: import('./powerLifecycleState').SharedPowerWriteScope | undefined,
+  signal?: AbortSignal, powerPublicationRevision?: number): Promise<string[]> {
+  const entries = await fs.readDir(directory, { timeoutMs: 5000, signal, powerScope, powerPublicationRevision });
   if (!Array.isArray(entries) || entries.some(entry => !entry || typeof entry.name !== 'string' || typeof entry.isFile !== 'boolean'))
     throw new Error('目录列表未确认');
   return entries.filter(entry => entry.isFile && AUDIO_EXT.has(extOf(entry.name))).map(entry => entry.name);
@@ -291,16 +366,16 @@ function applyMusicNames(names: string[]): void {
   stop();
 }
 
-export async function scanFolder(signal?: AbortSignal): Promise<boolean> {
+export async function scanFolder(signal?: AbortSignal, permit = captureMusicWritePower()): Promise<boolean> {
   const directory = folder.value, url = baseUrl.value, selection = folderRevision;
   const scope = musicPowerKey();
-  const powerScope = sharedPowerWriteScope(getSharedPowerLifecycle());
-  if (!directory || !scope || (isNativeRuntime && !powerScope)) return false;
+  if (!directory || !scope || signal?.aborted || (permit ? !permit.current() : isNativeRuntime)) return false;
   const revision = ++folderScanRevision;
-  const current = () => !signal?.aborted && musicPowerKey() === scope && revision === folderScanRevision && selection === folderRevision && directory === folder.value && url === baseUrl.value;
+  const current = () => !signal?.aborted && (!permit || permit.current()) && musicPowerKey() === scope &&
+    revision === folderScanRevision && selection === folderRevision && directory === folder.value && url === baseUrl.value;
   let names: string[];
   try {
-    names = await readMusicNames(directory, powerScope ?? undefined, signal);
+    names = await readMusicNames(directory, permit?.wire.powerScope, signal, permit?.wire.powerPublicationRevision);
   } catch (e) {
     if (current()) error.value = '无法扫描音乐目录：' + (e as Error).message;
     return false;
@@ -415,11 +490,13 @@ export async function setMode(m: MusicMode): Promise<boolean> {
   const power = captureMusicWritePower();
   if (!power) return false;
   modeSaving.value = true;
+  let epoch: number | undefined;
   try {
     // An older startup read must finish before a new write is accepted.
     if (initialization) await initialization.done;
     if (!power.current()) return false;
     if (mode.value === m) return false;
+    epoch = beginMusicSetting('mode');
     const reply = await musicApi.setMode(m, power.wire);
     if (!power.current()) return false;
     if (reply?.mode !== m) throw new Error('Music mode receipt mismatch');
@@ -431,6 +508,7 @@ export async function setMode(m: MusicMode): Promise<boolean> {
     return false;
   } finally {
     modeSaving.value = false;
+    if (epoch !== undefined && !power.current()) reconcileMusicSetting('mode', epoch);
   }
 }
 
@@ -451,6 +529,7 @@ function skipBroken(scope: string): void {
 // ── 音量控制 ──
 // setVolume：实时调音量（拖动 input 事件高频调用，不写盘）。
 export function setVolume(v: number, unmute = true): void {
+  ++volumePresentation;
   const c = Math.max(0, Math.min(1, v));
   volume.value = c;
   if (audio) audio.volume = c;
@@ -464,14 +543,17 @@ export function setVolume(v: number, unmute = true): void {
 // persistVolume：拖动结束（change 事件）落盘到 native 配置，避免高频同步写盘。
 export async function persistVolume(requested: number, power: MusicWritePermit): Promise<boolean> {
   if (!power.current()) return false;
+  const epoch = beginMusicSetting('volume');
   try {
     const reply = await musicApi.setVolume(requested, power.wire);
-    if (!power.current()) return false;
+    if (!power.current() || epoch !== musicSettingEpoch.volume) return false;
     if (reply?.volume !== requested) throw new Error('音量保存回执不匹配');
     return true;
   } catch (failure) {
-    if (power.current()) error.value = `音量保存失败：${(failure as Error).message}`;
+    if (power.current() && epoch === musicSettingEpoch.volume) error.value = `音量保存失败：${(failure as Error).message}`;
     return false;
+  } finally {
+    if (!power.current()) reconcileMusicSetting('volume', epoch);
   }
 }
 

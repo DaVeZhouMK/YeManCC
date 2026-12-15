@@ -31,7 +31,7 @@ accept => requestSharedPowerLifecycleReadyConfirmation(state => {
     accept(state.generation, state.suspendSerial, state.observedNotificationSequence);
 }));
 import { startUndervoltRuntime, stopUndervoltRuntime, undervoltPresentationAllowed } from '@/bridge/undervoltRuntime';
-import { restoreRememberedCcdMode } from '@/bridge/ccdRuntime';
+import { restoreRememberedCcdMode, watchRememberedCcdStartup } from '@/bridge/ccdRuntime';
 import { applyCpuAutostart } from '@/bridge/autostart';
 import { LEGACY_CCD_UNDERVOLT_ACTIVE } from '@/bridge/legacyCpuFeaturePolicy';
 import { applyTrayResident } from '@/bridge/trayResident';
@@ -42,7 +42,7 @@ import { restoreSelectedBootMode, observeBootModeRuntimeReceipts, migrateBootTra
 import { getFloatInfo, setAutofloatPowerControlDir, invalidateFloatPowerSource } from '@/bridge/autofloat';
 import { app, fs, powerLifecycle, windowApi } from '@/bridge/api';
 import { initMusic } from '@/bridge/music';
-import { toggleTask, taskExists, detectPowerMode, detectPowerModeReliable, detectPowerModeStable, reconcileRememberedPowerScheme, reconcilePowerSchemeAfterWake, resumeTdpDaemonAfterWake, primeTdpSession, getSleepPowerPlanOptimizationEnabled, optimizeSleepPowerPlans, type WakeSchemeResult } from '@/bridge/yeman';
+import { toggleTask, taskExists, detectPowerMode, detectPowerModeReliable, reconcileRememberedPowerScheme, reconcilePowerSchemeAfterWake, resumeTdpDaemonAfterWake, primeTdpSession, getSleepPowerPlanOptimizationEnabled, optimizeSleepPowerPlans, type WakeSchemeResult } from '@/bridge/yeman';
 import TopMonitorBar from '@/components/TopMonitorBar.vue';
 import { applyTheme } from '@/bridge/theme';
 import { adjustContinuousPerformanceTdp, getPerformanceScheduleOwnership, refreshPerformanceScheduleCoreMode, restorePerformanceScheduleAfterWake, restorePerformanceScheduleIfConfigured, onContinuousPerformanceApplied, SkipApplyError, type WakePerformanceResult } from '@/bridge/performanceSchedule';
@@ -84,7 +84,7 @@ import {applyGameMediaRange} from '@/bridge/gameMediaPlayback';
 import {gameMediaRevisions as sharedMediaRevisions} from '@/bridge/gameMediaRevisionFence';
 import {sharedGameMedia,startSharedGameMedia} from '@/bridge/sharedGameMedia';
 import {startSteamWallpaperHost} from '@/bridge/steamWallpaperHost';
-import {wallpaperPowerBlocked,subscribeWallpaperPowerChanged} from '@/bridge/wallpaperPowerPolicy';
+import {wallpaperPowerBlocked,subscribeWallpaperPowerChanged,startWallpaperBatteryPreferenceRecovery} from '@/bridge/wallpaperPowerPolicy';
 let stopWallpaperPower:(()=>void)|null=null;
 const wallpaperPowerPaused=ref(wallpaperPowerBlocked());
 function dynamicBackgroundAllowed(){return getDynamicBackgroundConfig().enabled&&!wallpaperPowerPaused.value;}
@@ -107,18 +107,20 @@ let stopSpeedCleanupReadback: (() => void) | undefined;
 let controllerShortcutRuntime: ReturnType<typeof startControllerShortcutRuntime> | null = null;
 import { startGameProfileAutoMemory, stopGameProfileAutoMemory } from '@/bridge/gameProfileAutoMemory';
 import { healBootMirror, ensureRtssOverlayInstalled, setPowerControlDir } from '@/bridge/yeman';
+import { withStartupTaskPower } from '@/bridge/startupTaskPower';
 import { getUiSetting, loadUiSettings } from '@/bridge/uiSettings';
 import { topMonitorData, type TopMonData } from '@/bridge/topmon';
 import { controllerEditorBackgroundHoldKey, nextLowBatteryStatic, shouldSkipVideoReconcile, videoPreviewBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { createPowerResumeQueue, runPowerResumeTransaction } from '@/bridge/powerResume';
-import { readSettingsSection } from '@/bridge/settingsRepository';
+import { getSettingsGeneration, getSettingsRecoveryState, readSettingsSection } from '@/bridge/settingsRepository';
 import { isUiVisible, onUiVisibilityChange, setNativeWindowVisible, startUiPowerReconciliation } from '@/bridge/uiLifecycle';
-import { onSharedPowerLifecycle, getSharedPowerLifecycle, captureSharedPowerPublicationPermit, requestSharedPowerLifecycleReadyConfirmation, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, isSharedPowerLifecycleAdmitted, beginSharedPowerLifecycleReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { onSharedPowerLifecycle, getSharedPowerLifecycle, captureSharedPowerPublicationPermit, confirmSharedPowerPublication, requestSharedPowerLifecycleReadyConfirmation, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, isSharedPowerLifecycleAdmitted, beginSharedPowerLifecycleReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { isSharedFanSuspendSuperseded, isUiPowerReady, gyroTelemetryReceiptCurrent } from '@/bridge/powerLifecycleState';
 import { powerSourceMode, rememberPowerSourceMode, onPowerSourceNotification, startForegroundPowerSourceRefresh } from '@/bridge/powerSource';
 import { tdpRuntimeStore } from '@/bridge/tdpRuntimeState';
 import {
   getFanFeatureSettings,
+  isFanFeatureRequested,
   getFanPresetCurve,
   initializeFanFeature,
   rememberFanDevice,
@@ -147,6 +149,7 @@ const uiVisible = ref(isUiVisible());
 const decorativeWindowForeground = ref<boolean | null>(null);
 let uiPowerReconciliation: ReturnType<typeof startUiPowerReconciliation> | null = null;
 let stopSharedPowerWatch: (() => void) | null = null;
+let stopCcdStartupWatch: (() => void) | null = null;
 let stopSharedFanWakeWatch: (() => void) | null = null;
 
 // ── FAN-932：风扇「开机/休眠唤醒启动风扇」偏好（startupDesired.fanControl）的唯一自动启动编排入口 ──
@@ -214,10 +217,12 @@ function ensureFanAutoStart(reason: 'boot' | 'resume', generation = 0): Promise<
     : transitionGenerationAtRequest === latestResumeGeneration;
   // This automatic request cannot inherit authority after a newer explicit OFF/Close.
   const cancellationRevision = fanHostLifecycle.controlCancellationRevision;
+  const settingsGeneration = getSettingsGeneration();
   const mayProceed = () => cancellationRevision === fanHostLifecycle.controlCancellationRevision
+    && settingsGeneration === getSettingsGeneration()
     && currentTransition()
     && !fanHostLifecycle.hasControlIntent && !fanHostLifecycle.hasDeferredCrashRecovery;
-  const readStartupPreference = () => readSettingsSection<{ fanControl?: boolean }>('startupDesired');
+  const readStartupPreference = fanStartupPreferenceReader(mayProceed);
   const runWakeStep = fanHostLifecycle.publishedStartupWakeAdmission(reason === 'resume' ? generation : undefined,
     mayProceed, async () => (await readStartupPreference()).fanControl === true);
   const run = predecessor.then(async () => {
@@ -226,7 +231,8 @@ function ensureFanAutoStart(reason: 'boot' | 'resume', generation = 0): Promise<
       const startup = await readStartupPreference();
       if (startup.fanControl !== true || !mayProceed()) return;
       const gate = await runWakeStep(async () => {
-        if (!mayProceed()) return;
+        // The feature can be disabled while preference or wake admission waits.
+        if (!mayProceed() || !isFanFeatureRequested()) return;
         return fanHostLifecycle.start({ manualRecovery: true, reason: 'authorized-auto-' + reason,
           publishedWakeGeneration: reason === 'resume' ? generation : undefined });
       });
@@ -244,8 +250,12 @@ function ensureFanAutoStart(reason: 'boot' | 'resume', generation = 0): Promise<
         return;
       }
       if (!mayProceed()) return;
-      const stillOn = await readStartupPreference();
-      if (stillOn.fanControl !== true || !mayProceed()) return;
+      // Boot has no Native wake grant. Resume rechecks inside runWakeStep,
+      // after permission arrives and before handing the curve to the Host.
+      if (reason === 'boot') {
+        const stillOn = await readStartupPreference();
+        if (stillOn.fanControl !== true || !mayProceed()) return;
+      }
       const preset = await runWakeStep(async () => {
         if (!mayProceed()) return;
         const fanSettings = getFanFeatureSettings();
@@ -263,6 +273,22 @@ function ensureFanAutoStart(reason: 'boot' | 'resume', generation = 0): Promise<
   });
   fanAutoStartChain = run.catch(() => {});
   return run;
+}
+
+function fanStartupPreferenceReader(current: () => boolean) {
+  const read = () => readSettingsSection<{ fanControl?: boolean }>('startupDesired', { retryTransientRead: true });
+  // A failed read can otherwise look like OFF at cold boot or a cached ON at wake.
+  // One extra read per request, never a retry of a Host or device operation.
+  let retried = false;
+  return async () => {
+    try {
+      return await read();
+    } catch (error) {
+      if (retried || !current() || getSettingsRecoveryState().reason !== 'read-failed') throw error;
+      retried = true;
+      return read();
+    }
+  };
 }
 
 const router = useRouter();
@@ -302,14 +328,31 @@ const backgroundVideoSuspended = ref(false);
 const backgroundEditorPaused = ref(false);
 const backgroundEditorHolds = new Set<symbol>();
 let backgroundEditorPauseRevision = 0;
+let backgroundPlayAttempt = 0;
+let backgroundPauseRepair: { epoch: number; position: number; attempts: number } | null = null;
+let dynamicPauseTimer: number | null = null;
+function cancelDynamicPauseTimer(): void {
+  if (dynamicPauseTimer === null) return;
+  window.clearTimeout(dynamicPauseTimer);
+  dynamicPauseTimer = null;
+}
 let backgroundPresentationDisposed = false;
+let deferredBackgroundRecovery: { epoch: number; localOnly: boolean; originalEditorRevision?: number } | null = null;
 function resumeAfterBackgroundHold(): void {
-  if (backgroundPresentationDisposed) return;
+  if (backgroundPresentationDisposed || backgroundEditorPaused.value || playingWallpaperPreviews > 0) return;
+  backgroundPauseRepair = null;
+  if (backgroundFocusDeferred && backgroundSource.value === 'dynamic') onBackgroundFocusChanged();
   const video = backgroundVideo.value;
-  if (backgroundSource.value === 'dynamic' && activeDynamicMediaAsset && video &&
-      backgroundVideoShouldPlay(video) &&
+  // A read failure before the hold can still fall back to the original on focus.
+  if (deferredBackgroundRecovery?.epoch !== backgroundMediaEpoch &&
+      backgroundSource.value === 'dynamic' && activeDynamicMediaAsset && video &&
       (video.error || (!isHlsUrl(backgroundUrl.value) && !video.getAttribute('src')))) {
     // A covered error or a cancelled local retry is not a new decode failure.
+    if (!backgroundVideoShouldPlay(video)) {
+      deferredBackgroundRecovery = { epoch: backgroundMediaEpoch, localOnly: true };
+      return;
+    }
+    deferredBackgroundRecovery = null;
     onBackgroundVideoError(undefined, video, true);
     return;
   }
@@ -321,6 +364,8 @@ function acquireControllerEditorBackgroundHold(): () => void {
   if (!backgroundEditorPaused.value) {
     backgroundEditorPaused.value = true;
     ++backgroundEditorPauseRevision;
+    // The editor retires outstanding reads; a wallpaper preview only covers them.
+    if (deferredBackgroundRecovery?.originalEditorRevision !== undefined) deferredBackgroundRecovery = null;
     if (backgroundSource.value === 'dynamic') clearBackgroundRetry();
     // Keep the current frame/source. A covered editor needs no video decoder work.
     videoDesired.value = false;
@@ -338,6 +383,7 @@ let playingWallpaperPreviews = 0;
 provide(videoPreviewBackgroundHoldKey, () => {
   if (++playingWallpaperPreviews === 1) {
     // Keep the full-window frame visible while the settings preview plays.
+    ++backgroundPlayAttempt;
     cancelFactoryVideoStart();
     if (backgroundSource.value === 'dynamic') clearBackgroundRetry();
     videoDesired.value = false;
@@ -377,10 +423,11 @@ const backgroundFallbackUrls = ref<string[]>([]);
 const backgroundPlayback=ref<MediaPlayback|null>(null);
 let activeDynamicMediaKey='';
 let sharedMediaDirty=false;
+let activeDynamicFailurePermit: ReturnType<typeof captureSharedPowerPublicationPermit> = null;
 let activeDynamicMediaAsset:{key:string;assetId:string;bindingRevision:number;kind?:string;reducedPlayback?:true;pid?:number;processCreated?:string}|null=null;
 let dynamicOriginalFallback:DynamicBackgroundFallback|null=null;
 let sharedMediaRefreshOwner:SharedPowerLifecycleSnapshot|null=null;
-let sharedMediaPending:{notificationSequence:number|undefined;admissionRevision:number}|null=null;
+let sharedMediaPending:{notificationSequence:number|undefined;admissionRevision:number;current:()=>boolean;joinedRefresh:boolean}|null=null;
 let waitingDynamicPlayback:{key:string;pid:number;processCreated:string}|null=null;
 function requestSharedBackgroundRefresh(){
   if(!dynamicBackgroundAllowed())return;
@@ -405,10 +452,16 @@ function queueSharedBackgroundRefresh(){
       sharedMediaDirty=false;
       const game=await detectGame();
       if(!current())return;
-      if(sharedMediaPending||!isUiVisible()){sharedMediaDirty=true;return;}
+      if(!isUiVisible()){sharedMediaDirty=true;return;}
+      // detectGame can publish the selection and start its read before returning.
+      // Leave any newer media notification queued, but don't repeat this one.
+      if(sharedMediaPending){
+        if(!game||!isCurrentGameTarget(game)||!sharedMediaPending.current())sharedMediaDirty=true;
+        else sharedMediaPending.joinedRefresh=true;
+        return;
+      }
       if(game&&!isCurrentGameTarget(game))return;
-      lastDynamicGameIdentity=null;
-      onDynamicGameStatus(game);
+      onDynamicGameStatus(game, { refresh: true });
     }catch{/* The next actual game/media event can refresh the background. */}
     finally{if(sharedMediaRefreshOwner===owner){sharedMediaRefreshOwner=null;queueSharedBackgroundRefresh();}}
   });
@@ -417,11 +470,25 @@ async function readDynamicGameBackground(game:DetectedGame,intentCurrent?:()=>bo
   if(intentCurrent&&!intentCurrent())return null;
   waitingDynamicPlayback=null;
   const power=getSharedPowerLifecycle();
-  const pending={notificationSequence:power?.observedNotificationSequence,admissionRevision:power?.admissionRevision??0};
+  const generation=dynamicBackgroundGeneration;
+  const pending={notificationSequence:power?.observedNotificationSequence,admissionRevision:power?.admissionRevision??0,joinedRefresh:false,
+    current:()=>generation===dynamicBackgroundGeneration&&!!power&&sameBackgroundSleep(power,getSharedPowerLifecycle())&&
+      (!intentCurrent||intentCurrent())&&isCurrentGameTarget(game)};
   sharedMediaPending=pending;
-  try{const result=await refreshDynamicBackground(game,dynamicOriginalFallback??undefined,intentCurrent);return isFailedDynamicVariant(result?.state,dynamicOriginalFallback)?null:result;}
+  try{
+    if(!intentCurrent&&!dynamicBackgroundActive.value)
+      window.dispatchEvent(new CustomEvent('dynamic-background:progress'));
+    const result=await refreshDynamicBackground(game,dynamicOriginalFallback??undefined,intentCurrent);
+    if(!result||isFailedDynamicVariant(result.state,dynamicOriginalFallback))return null;
+    pending.joinedRefresh=false;
+    return result;
+  }
   finally{
-    if(sharedMediaPending===pending){sharedMediaPending=null;queueSharedBackgroundRefresh();}
+    if(sharedMediaPending===pending){
+      if(pending.joinedRefresh&&pending.current())sharedMediaDirty=true;
+      sharedMediaPending=null;
+      queueSharedBackgroundRefresh();
+    }
   }
 }
 function onDynamicBackgroundWaiting(event:Event){
@@ -440,12 +507,21 @@ function onSharedMediaChanged(event:Event){
     if(!activeDynamicMediaKey&&sharedMediaPending){requestSharedBackgroundRefresh();return;}
   }else sharedMediaRevisions.observe(detail?.key,detail?.revision,detail?.canonicalKey);
   if(detail?.key===activeDynamicMediaKey&&activeDynamicMediaKey){requestSharedBackgroundRefresh();return;}
-  // A game with no bound media still needs its first successful publication.
-  if(activeDynamicMediaKey||detail?.ready!==true||typeof detail.executable!=='string'||!detail.executable)return;
+  // A provisional EXE image can precede the verified game's video. Let the
+  // existing exact lookup decide whether the new binding may replace it.
+  if((activeDynamicMediaKey&&activeDynamicMediaAsset?.kind!=='image')||detail?.ready!==true||typeof detail.executable!=='string'||!detail.executable)return;
   const game=getCurrentGame();
   if(game?.processCreated&&game.path.replace(/\//g,'\\').toLowerCase()===detail.executable.replace(/\//g,'\\').toLowerCase())requestSharedBackgroundRefresh();
 }
-function onBackgroundVideoTimeUpdate(){const video=backgroundVideo.value,range=backgroundPlayback.value;if(video&&range)applyGameMediaRange(video,range);}
+function currentBackgroundVideoEvent(event: Event): boolean {
+  // Vue can retain the old ref until the keyed replacement is flushed.
+  const video = backgroundVideo.value;
+  return !!video && event.target === video && video.dataset.backgroundGeneration === String(backgroundVideoGeneration.value);
+}
+function onBackgroundVideoTimeUpdate(event: Event) {
+  const range = backgroundPlayback.value;
+  if (range && currentBackgroundVideoEvent(event)) applyGameMediaRange(backgroundVideo.value!, range);
+}
 const backgroundFallbackIndex = ref(0);
 // 只有图片或未被暂停的视频真正作为背景层显示时，才隐藏默认黑底。
 // 视频在电池保护/窗口隐藏时会暂时卸载，此时仍需要黑底托住半透明界面。
@@ -458,7 +534,7 @@ const hasVisibleBackgroundMedia = computed(() => Boolean(
 let appliedBackgroundIdentity: string | null = null;
 let lastDynamicGameIdentity: string | null = null;
 let dynamicBackgroundGeneration = 0;
-let dynamicBackgroundFollowup: { generation: number; power: SharedPowerLifecycleSnapshot } | null = null;
+let dynamicBackgroundFollowup: { generation: number; power: SharedPowerLifecycleSnapshot; exitGrace: boolean; onGameReady?: () => void } | null = null;
 let lastFixedBackgroundState: BackgroundState | null = null;
 const BACKGROUND_RETRY_WINDOW_MS = 2 * 60 * 1000;
 const BACKGROUND_RETRY_INTERVAL_MS = 5000;
@@ -491,6 +567,8 @@ function destroyHls(): void {
   retired?.destroy();
 }
 function invalidateBackgroundMedia(): number {
+  deferredBackgroundRecovery = null;
+  cancelDynamicPauseTimer();
   cancelFactoryVideoStart();
   factoryWindowForeground = null;
   backgroundMediaEpoch += 1;
@@ -498,6 +576,7 @@ function invalidateBackgroundMedia(): number {
   return backgroundMediaEpoch;
 }
 function clearBackgroundRetry(): void {
+  cancelDynamicPauseTimer();
   if (backgroundRetryTimer !== null) {
     window.clearTimeout(backgroundRetryTimer);
     backgroundRetryTimer = null;
@@ -538,13 +617,14 @@ function scheduleBackgroundRetry(message: string): void {
     }
     const urls = backgroundFallbackUrls.value;
     backgroundFallbackIndex.value = 0;
-    backgroundVideoGeneration.value++;
+    const epoch = backgroundMediaEpoch;
+    const generation = ++backgroundVideoGeneration.value;
     backgroundUrl.value = urls[0] || backgroundUrl.value;
     window.dispatchEvent(new CustomEvent('dynamic-background:progress', {
       detail: `正在重试 Steam 在线视频（剩余 ${formatRetryRemaining(backgroundRetryUntil - Date.now())}）`,
     }));
     void nextTick(async () => {
-      if (backgroundVideoSuspended.value) return;
+      if (epoch !== backgroundMediaEpoch || generation !== backgroundVideoGeneration.value || backgroundVideoSuspended.value) return;
       const video = backgroundVideo.value;
       if (!video || backgroundKind.value !== 'video') return;
       if (!factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
@@ -622,10 +702,10 @@ const backgroundStyle = computed(() =>
     : undefined,
 );
 function applyBackgroundState(state: BackgroundState | null | undefined, source: 'fixed' | 'dynamic' = 'fixed'): void {
-  if(source==='dynamic'&&sharedMediaRevisions.outdated(state)){requestSharedBackgroundRefresh();return;}
   if(source==='dynamic'&&isFailedDynamicVariant(state,dynamicOriginalFallback))return;
   const previousPlayback=backgroundPlayback.value;
   backgroundPlayback.value=source==='dynamic'?state?.playback||null:null;
+  const previousAsset = activeDynamicMediaAsset;
   activeDynamicMediaKey=source==='dynamic'?state?.mediaKey||'':'';
   activeDynamicMediaAsset=source==='dynamic'&&state?.mediaAssetId&&state.mediaBindingRevision!==undefined?{key:state.mediaKey||'',assetId:state.mediaAssetId,bindingRevision:state.mediaBindingRevision,kind:state.kind,reducedPlayback:state.mediaReducedPlayback,pid:state.pid,processCreated:state.processCreated}:null;
   const kind = state?.kind === 'video' ? 'video' : 'image';
@@ -642,18 +722,45 @@ function applyBackgroundState(state: BackgroundState | null | undefined, source:
     urls,
   ]);
   if (identity === appliedBackgroundIdentity) {
-    const video=backgroundVideo.value;
+    // Metadata-only updates do not replace the decoder or renew its mutation permit.
+    const asset = activeDynamicMediaAsset;
+    const video = backgroundVideo.value;
+    const bindingChanged = !asset || !previousAsset || previousAsset.key !== asset.key ||
+      previousAsset.assetId !== asset.assetId || previousAsset.bindingRevision !== asset.bindingRevision ||
+      previousAsset.kind !== asset.kind || previousAsset.pid !== asset.pid || previousAsset.processCreated !== asset.processCreated;
+    if (bindingChanged) activeDynamicFailurePermit = null;
+    const selectionChanged = bindingChanged || previousAsset.reducedPlayback !== asset.reducedPlayback;
+    if (!selectionChanged) activeDynamicMediaAsset = previousAsset;
+    // A late original belongs to the previous binding even when its URL is unchanged.
+    if (selectionChanged && deferredBackgroundRecovery?.originalEditorRevision !== undefined) {
+      dynamicOriginalFallback = null;
+      deferredBackgroundRecovery = null;
+      if (asset && video && (video.error?.code === 2 || video.error?.code === 4)) {
+        deferredBackgroundRecovery = { epoch: backgroundMediaEpoch, localOnly: false };
+        void reconcileBackgroundVideo();
+        return;
+      }
+    }
+    // The pending retry checks the old binding and cannot reattach a stripped source.
+    if (selectionChanged && asset && previousAsset && video && backgroundRetryTimer !== null && kind === 'video' &&
+        !video.getAttribute('src') && !isHlsUrl(effectiveUrl)) {
+      clearBackgroundRetry();
+      resumeAfterBackgroundHold();
+      return;
+    }
     if(video&&video.readyState>=1&&backgroundPlayback.value?.startMode==='from-start'&&previousPlayback?.startMode!=='from-start')video.currentTime=0;
     return;
   }
   appliedBackgroundIdentity = identity;
+  activeDynamicFailurePermit = activeDynamicMediaAsset?.kind === 'video' && state?.enabled && effectiveUrl
+    ? captureSharedPowerPublicationPermit() : null;
   clearBackgroundRetry();
   // Stop the old element before changing source/state. The pause handler is
   // intent-aware, so this cannot enqueue an unwanted auto-resume.
   videoDesired.value = false;
   backgroundVideo.value?.pause();
-  invalidateBackgroundMedia();
-  backgroundVideoGeneration.value++;
+  const epoch = invalidateBackgroundMedia();
+  const generation = ++backgroundVideoGeneration.value;
   backgroundSource.value = source;
   backgroundKind.value = kind;
   backgroundVideoSuspended.value = backgroundKind.value === 'video' &&
@@ -663,7 +770,14 @@ function applyBackgroundState(state: BackgroundState | null | undefined, source:
   const index = requestedUrl && urls.length ? Math.max(0, urls.indexOf(requestedUrl)) : 0;
   backgroundFallbackIndex.value = index;
   backgroundUrl.value = effectiveUrl;
+  if (source === 'dynamic' && effectiveUrl) {
+    window.dispatchEvent(new CustomEvent('dynamic-background:progress', {
+      detail: kind === 'video' ? '已载入游戏视频' : '已使用游戏背景图',
+    }));
+  }
   void nextTick(async () => {
+    // Vue can mount only the last selection while retaining every queued callback.
+    if (epoch !== backgroundMediaEpoch || generation !== backgroundVideoGeneration.value || backgroundVideoSuspended.value) return;
     const video = backgroundVideo.value;
     if (video && backgroundKind.value === 'video' && !factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
     await setupBackgroundVideo();
@@ -712,13 +826,17 @@ function backgroundVideoPlaybackEligible(video = backgroundVideo.value): boolean
 
 function backgroundVideoShouldPlay(video = backgroundVideo.value): boolean {
   return backgroundVideoPlaybackEligible(video) &&
+    !(backgroundSource.value === 'dynamic' && (backgroundFocusDeferred || backgroundFocusProbe?.holdStart)) &&
     (factoryBackgroundPoster.value ? factoryWindowForeground === true :
       (decorativeWindowForeground.value ?? document.hasFocus()));
 }
 
-async function reconcileBackgroundVideo(): Promise<void> {
+async function reconcileBackgroundVideo(readiness?: Event): Promise<void> {
+  // Source recovery can retire a decoder before Vue replaces its element.
+  const readyEpoch = readiness ? backgroundMediaEpoch : undefined;
   await nextTick();
-  if (backgroundPresentationDisposed) return;
+  if (backgroundPresentationDisposed || (readiness &&
+      (readyEpoch !== backgroundMediaEpoch || !currentBackgroundVideoEvent(readiness)))) return;
   const video = backgroundVideo.value;
   const epoch = backgroundMediaEpoch;
   const editorRevision = backgroundEditorPauseRevision;
@@ -745,7 +863,36 @@ async function reconcileBackgroundVideo(): Promise<void> {
     }, video.hasAttribute('src') ? 0 : 300);
     factoryVideoStartTimer = timer;
   }
+  if (shouldPlay && deferredBackgroundRecovery?.epoch === epoch) {
+    const { localOnly, originalEditorRevision } = deferredBackgroundRecovery;
+    if (originalEditorRevision === editorRevision && dynamicOriginalFallback &&
+        (video.error?.code === 2 || video.error?.code === 4)) return;
+    deferredBackgroundRecovery = null;
+    if (backgroundSource.value === 'dynamic' && activeDynamicMediaAsset &&
+        (video.error || (!isHlsUrl(backgroundUrl.value) && !video.getAttribute('src')))) {
+      const readError = video.error?.code === 2 || video.error?.code === 4;
+      onBackgroundVideoError(undefined, video, localOnly || !readError);
+      return;
+    }
+  }
   if (shouldPlay && factoryPoster && !video.hasAttribute('src')) video.src = backgroundUrl.value;
+  // Losing playback eligibility ends the retry budget even if already paused.
+  if (!shouldPlay && backgroundPauseRepair) {
+    cancelDynamicPauseTimer();
+    const hadStalledNotice = backgroundPauseRepair.epoch === epoch &&
+      backgroundPauseRepair.attempts >= 2 && video.paused && !videoDesired.value &&
+      backgroundSource.value === 'dynamic';
+    backgroundPauseRepair = null;
+    // An already paused element won't emit another pause event on focus loss.
+    if (hadStalledNotice) window.dispatchEvent(new CustomEvent('dynamic-background:progress'));
+  }
+  // A self-resumed video may emit canplay before playing confirms the restart.
+  if (dynamicPauseTimer !== null && shouldPlay && backgroundSource.value === 'dynamic' &&
+      !video.paused && !video.ended && !video.error) {
+    cancelDynamicPauseTimer();
+    videoDesired.value = true;
+    return;
+  }
   // Autoplay can leave the element playing while the remembered intent is
   // still false; do not skip the pause operation in that state.
   if (shouldSkipVideoReconcile(
@@ -758,6 +905,15 @@ async function reconcileBackgroundVideo(): Promise<void> {
     video.pause();
     return;
   }
+  // The original may have arrived while unfocused. A failed derivative
+  // cannot emit another metadata event to restart recovery on its own.
+  if (backgroundSource.value === 'dynamic' && activeDynamicMediaAsset?.reducedPlayback &&
+      backgroundRetryTimer === null && (video.error?.code === 2 || video.error?.code === 4) &&
+      video.dataset.backgroundGeneration === String(backgroundVideoGeneration.value) &&
+      recoverDynamicBackgroundOriginal(video, '游戏背景视频加载失败')) {
+    videoDesired.value = false;
+    return;
+  }
   // The element is intentionally not marked autoplay. Wait for metadata so
   // the explicit play() below cannot turn a newly mounted or HLS-backed video
   // into a false playback failure while its source is still being attached.
@@ -765,31 +921,129 @@ async function reconcileBackgroundVideo(): Promise<void> {
     videoDesired.value = false;
     return;
   }
+  // A range seek can still be in flight after metadata or foreground return.
+  // Let seeked resume a paused node without spending a pause repair.
+  if (backgroundSource.value === 'dynamic' && video.paused && video.seeking && !video.error) {
+    videoDesired.value = false;
+    return;
+  }
+  // Readiness events can beat the pause timer. Count the actual restart
+  // here so both paths share the same stalled-frame budget.
+  if (backgroundSource.value === 'dynamic' && backgroundPauseRepair) {
+    if (backgroundPauseRepair.epoch !== epoch || !samePausePosition(backgroundPauseRepair.position, video.currentTime)) {
+      backgroundPauseRepair = null;
+    } else if (video.paused) {
+      if (backgroundPauseRepair.attempts >= 2) {
+        videoDesired.value = false;
+        return;
+      }
+      backgroundPauseRepair.attempts++;
+    }
+  }
   video.muted = true;
+  // Refocus can restart the same node before the interrupted play rejects.
+  cancelDynamicPauseTimer();
+  const attempt = ++backgroundPlayAttempt;
   try {
     await video.play();
     if (epoch !== backgroundMediaEpoch || video !== backgroundVideo.value || !backgroundVideoShouldPlay(video)) {
       video.pause();
     }
-  } catch {
-    if (epoch !== backgroundMediaEpoch || video !== backgroundVideo.value ||
+  } catch (error) {
+    if (attempt !== backgroundPlayAttempt || epoch !== backgroundMediaEpoch || video !== backgroundVideo.value ||
         editorRevision !== backgroundEditorPauseRevision || !backgroundVideoShouldPlay(video)) return;
+    // play() can reject before the queued pause event. Reuse its bounded
+    // recovery while this decoder still has data for the current frame.
+    if (backgroundSource.value === 'dynamic' && (error as Error | null)?.name === 'AbortError' &&
+        video.paused && !video.ended && !video.error && video.readyState >= 2 && videoDesired.value &&
+        video.dataset.backgroundGeneration === String(backgroundVideoGeneration.value)) {
+      onBackgroundVideoPause();
+      return;
+    }
+    // A pause can abort the pending play promise. Keep its existing retry budget.
+    if (backgroundSource.value === 'dynamic' && (error as Error | null)?.name === 'AbortError' &&
+        video.paused && !video.error && !videoDesired.value && backgroundPauseRepair?.epoch === epoch &&
+        (dynamicPauseTimer !== null || backgroundPauseRepair.attempts >= 2)) return;
     videoDesired.value = false;
     onBackgroundVideoError(undefined, video);
   }
 }
 
-function onBackgroundVideoLoaded(): void {
-  onBackgroundVideoTimeUpdate();
-  void reconcileBackgroundVideo();
+function onBackgroundVideoLoaded(event?: Event): void {
+  if (event && !currentBackgroundVideoEvent(event)) return;
+  const video = backgroundVideo.value, range = backgroundPlayback.value;
+  if (video && range) applyGameMediaRange(video, range);
+  if (backgroundFocusDeferred && backgroundSource.value === 'dynamic') onBackgroundFocusChanged();
+  void reconcileBackgroundVideo(event);
 }
 
-function onBackgroundVideoCanPlay(): void {
-  // Readiness can fire again after a seek while the same play is in flight.
-  void reconcileBackgroundVideo();
+function onBackgroundVideoCanPlay(event?: Event): void {
+  if (event?.type === 'seeked' && (backgroundSource.value !== 'dynamic' || !backgroundVideo.value?.paused)) return;
+  if (event && !currentBackgroundVideoEvent(event)) return;
+  if (backgroundFocusDeferred && backgroundSource.value === 'dynamic') onBackgroundFocusChanged();
+  // The keyed game video may change during Vue's next tick.
+  void reconcileBackgroundVideo(event);
 }
 
-function onBackgroundFocusChanged(): void {
+let backgroundFocusProbe: { focused: boolean; holdStart: boolean } | null = null;
+let backgroundFocusDeferred = false;
+let startupBackgroundFocus: boolean | null = null;
+function onBackgroundFocusChanged(event?: Event): void {
+  const focused = event?.type !== 'blur' && document.hasFocus();
+  if (event && decorativeWindowForeground.value === null) startupBackgroundFocus = focused;
+  if (backgroundFocusProbe && backgroundFocusProbe.focused !== focused) {
+    const resume = focused && backgroundFocusProbe.holdStart;
+    backgroundFocusProbe = null;
+    if (resume) void reconcileBackgroundVideo();
+  }
+  // A covered video or poster needs no IPC until it can actually play.
+  const covered = backgroundEditorPaused.value || playingWallpaperPreviews > 0;
+  const deferred = backgroundFocusDeferred && !event && backgroundKind.value === 'video';
+  backgroundFocusDeferred = decorativeWindowForeground.value === !focused &&
+    (covered || backgroundKind.value !== 'video') && nativeWindowVisible.value && documentVisible.value;
+  if (covered && backgroundSource.value === 'dynamic') return;
+  // Confirm a conflict in either direction. WebView focus alone cannot tell
+  // an internal focus transfer from a switch back to the game.
+  if (decorativeWindowForeground.value === !focused &&
+      (focused || deferred || (event?.type === 'blur' && !document.hasFocus() &&
+        (videoDesired.value || dynamicPauseTimer !== null || backgroundVideo.value?.readyState === 0))) &&
+      backgroundSource.value === 'dynamic' && backgroundKind.value === 'video' &&
+      nativeWindowVisible.value && documentVisible.value &&
+      !backgroundFocusProbe && !backgroundPresentationDisposed && !isVideoPlaybackBlockedByPower() &&
+      !lowBatteryStatic.value && dynamicBackgroundAllowed()) {
+    const probe = backgroundFocusProbe = { focused, holdStart: !focused && (deferred || !videoDesired.value) };
+    if (probe.holdStart) cancelDynamicPauseTimer();
+    // Let synchronous hide, activation or refocus retire the probe before IPC.
+    void Promise.resolve().then(() => {
+      if (backgroundFocusProbe !== probe || backgroundPresentationDisposed) return null;
+      return windowApi.getState();
+    }).then(state => {
+      if (backgroundFocusProbe === probe && !focused && state?.foreground === true &&
+          state.visible && !state.minimized) {
+        backgroundFocusProbe = null;
+        if (probe.holdStart) void reconcileBackgroundVideo();
+        return;
+      }
+      if (backgroundFocusProbe !== probe || state?.foreground !== focused ||
+          (focused && (!state.visible || state.minimized)) ||
+          backgroundPresentationDisposed || !documentVisible.value || !nativeWindowVisible.value ||
+          lowBatteryStatic.value || isVideoPlaybackBlockedByPower() || !dynamicBackgroundAllowed() ||
+          document.hasFocus() !== focused || decorativeWindowForeground.value !== !focused) return;
+      decorativeWindowForeground.value = focused;
+      backgroundFocusProbe = null;
+      void reconcileBackgroundVideo();
+    }).catch(() => {}).finally(() => {
+      if (backgroundFocusProbe !== probe) return;
+      // A failed blur check must not leave the decoder running in the background.
+      if (!focused && !document.hasFocus()) {
+        probe.holdStart = true;
+        void reconcileBackgroundVideo();
+        return;
+      }
+      backgroundFocusProbe = null;
+      if (probe.holdStart) void reconcileBackgroundVideo();
+    });
+  }
   if (!factoryBackgroundVideo.value && decorativeWindowForeground.value !== null) return;
   // A DOM focus edge is a hint to recheck, never a foreground grant.
   if (factoryBackgroundPoster.value && factoryWindowForeground !== true) {
@@ -805,6 +1059,11 @@ function onBackgroundFocusChanged(): void {
 function onBackgroundWindowActivation(event: Event): void {
   const active = (event as CustomEvent<{ active: boolean }>).detail?.active;
   if (typeof active !== 'boolean') return;
+  backgroundFocusProbe = null;
+  backgroundFocusDeferred = false;
+  // Both activation edges can arrive before the next Vue tick observes the blur.
+  if (active && decorativeWindowForeground.value === false && backgroundSource.value === 'dynamic')
+    backgroundPauseRepair = null;
   decorativeWindowForeground.value = active;
   if (factoryBackgroundPoster.value) {
     cancelFactoryVideoStart();
@@ -814,13 +1073,51 @@ function onBackgroundWindowActivation(event: Event): void {
   void reconcileBackgroundVideo();
 }
 
-function onBackgroundVideoPause(): void {
-  if (!videoDesired.value) return;
-  const shouldResume = backgroundVideoShouldPlay();
-  if (shouldResume) {
+function onBackgroundVideoPause(event?: Event): void {
+  if (event && !currentBackgroundVideoEvent(event)) return;
+  const video = backgroundVideo.value;
+  if (!video?.paused) return;
+  // A blur check that began during playback now owns the restart decision.
+  if (backgroundSource.value === 'dynamic' && backgroundFocusProbe?.focused === false) {
+    backgroundFocusProbe.holdStart = true;
     videoDesired.value = false;
-    window.setTimeout(() => void reconcileBackgroundVideo(), 100);
+    cancelDynamicPauseTimer();
   }
+  if (!videoDesired.value || !backgroundVideoShouldPlay(video)) {
+    if (event && !video.error && !backgroundPresentationDisposed &&
+        dynamicBackgroundActive.value && backgroundSource.value === 'dynamic')
+      window.dispatchEvent(new CustomEvent('dynamic-background:progress'));
+    return;
+  }
+  const epoch = backgroundMediaEpoch;
+  const attempt = backgroundPlayAttempt;
+  videoDesired.value = false;
+  // A decoder can report play/pause repeatedly without advancing a frame.
+  if (backgroundSource.value === 'dynamic') {
+    const position = video.currentTime;
+    if (backgroundPauseRepair?.epoch !== epoch || !samePausePosition(backgroundPauseRepair.position, position))
+      backgroundPauseRepair = { epoch, position, attempts: 0 };
+    else if (backgroundPauseRepair.attempts >= 2) {
+      window.dispatchEvent(new CustomEvent('dynamic-background:progress'));
+      return;
+    }
+  }
+  const dynamic = backgroundSource.value === 'dynamic';
+  if (dynamic) cancelDynamicPauseTimer();
+  const timer = window.setTimeout(() => {
+    if (dynamic) {
+      if (dynamicPauseTimer !== timer) return;
+      dynamicPauseTimer = null;
+    }
+    if (epoch !== backgroundMediaEpoch || video !== backgroundVideo.value ||
+        attempt !== backgroundPlayAttempt) return;
+    if (!video.paused && !video.ended && !video.error && backgroundVideoShouldPlay(video)) {
+      videoDesired.value = true;
+      return;
+    }
+    void reconcileBackgroundVideo();
+  }, 100);
+  if (dynamic) dynamicPauseTimer = timer;
 }
 
 function classifyVideoPower(data: TopMonData): Exclude<VideoPowerState, 'unknown'> | null {
@@ -861,6 +1158,8 @@ function reconcileBackgroundLifecycle(): void {
 }
 
 function suspendBackgroundVideo(): void {
+  backgroundFocusProbe = null;
+  backgroundFocusDeferred = false;
   if (backgroundKind.value !== 'video') return;
   if (dynamicOriginalFallback) { dynamicOriginalFallback = null; sharedMediaDirty = true; }
   clearBackgroundRetry();
@@ -892,6 +1191,8 @@ function resumeBackgroundVideo(): void {
     return;
   }
   const epoch = backgroundMediaEpoch;
+  // Vue may batch hide/show without unmounting the node whose src we cleared.
+  if (backgroundVideo.value) backgroundVideoGeneration.value++;
   backgroundVideoSuspended.value = false;
   void nextTick(async () => {
     // A newer suspension may already have queued its own Ready callback.
@@ -1017,11 +1318,11 @@ function scheduleSharedBackgroundRetry(message: string): void {
 
 function onBackgroundVideoMediaError(event: Event): void {
   const video = backgroundVideo.value;
-  if (!video || event.target !== video) return;
+  if (!video || !currentBackgroundVideoEvent(event)) return;
   onBackgroundVideoError(undefined, video);
 }
 
-function recoverDynamicBackgroundOriginal(video: HTMLVideoElement, message: string): boolean {
+function recoverDynamicBackgroundOriginal(video: HTMLVideoElement, message: string, readmitted = false): boolean {
   const failed = activeDynamicMediaAsset;
   const game = getCurrentGame();
   if (!failed?.key || !game?.processCreated || failed.pid !== game.pid || failed.processCreated !== game.processCreated ||
@@ -1036,13 +1337,25 @@ function recoverDynamicBackgroundOriginal(video: HTMLVideoElement, message: stri
   const epoch = invalidateBackgroundMedia();
   const generation = dynamicBackgroundGeneration;
   const editorRevision = backgroundEditorPauseRevision;
+  const requestPower = getSharedPowerLifecycle();
+  deferredBackgroundRecovery = { epoch, localOnly: false, originalEditorRevision: editorRevision };
   video.pause();
   void readDynamicBackgroundOriginal(game, fallback).catch(() => null).then(state => {
     if (dynamicOriginalFallback !== fallback) return;
-    if (epoch !== backgroundMediaEpoch || generation !== dynamicBackgroundGeneration || editorRevision !== backgroundEditorPauseRevision ||
-        video !== backgroundVideo.value || failed !== activeDynamicMediaAsset || !isCurrentGameTarget(game) || !backgroundVideoShouldPlay(video)) {
+    const samePlayer = () => epoch === backgroundMediaEpoch && generation === dynamicBackgroundGeneration &&
+      editorRevision === backgroundEditorPauseRevision && video === backgroundVideo.value && failed === activeDynamicMediaAsset;
+    if (!samePlayer() || !isCurrentGameTarget(game) || !backgroundVideoShouldPlay(video)) {
       // A concurrent ordinary refresh already carries the same selection override.
       if (failed === activeDynamicMediaAsset) dynamicOriginalFallback = null;
+      // Revalidation of an unchanged game won't publish another status event.
+      if (!readmitted && samePlayer() && !isGameStatusCurrent() && backgroundVideoShouldPlay(video) &&
+          dynamicBackgroundFollowup?.generation !== generation) {
+        const followup = captureDynamicBackgroundFollowup(generation, requestPower);
+        followup?.waitForGame(() => {
+          if (followup.current() && samePlayer() && !dynamicOriginalFallback && isCurrentGameTarget(game) &&
+              backgroundVideoShouldPlay(video)) recoverDynamicBackgroundOriginal(video, message, true);
+        });
+      }
       return;
     }
     if (state && !sharedMediaRevisions.outdated(state)) { applyBackgroundState(state, 'dynamic'); return; }
@@ -1063,15 +1376,22 @@ function onBackgroundVideoError(message = 'Steam 在线视频播放失败', fail
     if (!activeDynamicMediaAsset) return;
     const video = failedVideo || backgroundVideo.value;
     const code = video?.error?.code;
+    // A pending retry may finish after blur. Don't chain reloads while the
+    // game owns focus. Reduced videos already retry the original on activation.
+    if (!localRecoveryOnly && video && (code === 2 || code === 4) && !backgroundVideoShouldPlay(video)) {
+      deferredBackgroundRecovery = { epoch: backgroundMediaEpoch, localOnly: false };
+      return;
+    }
     if (!localRecoveryOnly && (code === 2 || code === 4) && video && activeDynamicMediaAsset.reducedPlayback === true &&
         recoverDynamicBackgroundOriginal(video, message)) return;
     // A read/source error cannot establish that the shared bytes are corrupt.
-    if (!localRecoveryOnly && code === 3) {
+    const permit = activeDynamicFailurePermit;
+    if (!localRecoveryOnly && code === 3 && permit?.current()) {
       invalidateBackgroundMedia();
       clearBackgroundRetry();
       const failed = activeDynamicMediaAsset;
       activeDynamicMediaAsset = null;
-      void sharedGameMedia.playbackFailed(failed).catch(() => {});
+      void sharedGameMedia.playbackFailed(failed, undefined, permit).catch(() => {});
     } else if (backgroundRetryTimer === null) {
       invalidateBackgroundMedia();
       scheduleSharedBackgroundRetry(message);
@@ -1081,7 +1401,7 @@ function onBackgroundVideoError(message = 'Steam 在线视频播放失败', fail
     }
     return;
   }
-  invalidateBackgroundMedia();
+  const epoch = invalidateBackgroundMedia();
   const urls = backgroundFallbackUrls.value;
   const nextIndex = backgroundFallbackIndex.value + 1;
   if (nextIndex >= urls.length) {
@@ -1093,11 +1413,11 @@ function onBackgroundVideoError(message = 'Steam 在线视频播放失败', fail
     detail: `视频线路失败，正在切换 ${nextIndex + 1}/${urls.length}`,
   }));
   backgroundFallbackIndex.value = nextIndex;
-  backgroundVideoGeneration.value++;
+  const generation = ++backgroundVideoGeneration.value;
   backgroundUrl.value = urls[nextIndex];
-    void nextTick(async () => {
-      if (backgroundVideoSuspended.value) return;
-      const video = backgroundVideo.value;
+  void nextTick(async () => {
+    if (epoch !== backgroundMediaEpoch || generation !== backgroundVideoGeneration.value || backgroundVideoSuspended.value) return;
+    const video = backgroundVideo.value;
     if (!video || backgroundKind.value !== 'video') return;
     if (!factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
     await setupBackgroundVideo();
@@ -1106,11 +1426,24 @@ function onBackgroundVideoError(message = 'Steam 在线视频播放失败', fail
 }
 
 function onBackgroundVideoPlaying(event?: Event): void {
-  if (event && event.target !== backgroundVideo.value) return;
+  if (event && !currentBackgroundVideoEvent(event)) return;
+  // A queued playing event can outlive a pause or decoder failure on this node.
+  const video = backgroundVideo.value;
+  if (!video || video.paused || video.ended || video.error) return;
+  if (backgroundSource.value === 'dynamic' && !backgroundVideoShouldPlay(video)) {
+    videoDesired.value = false;
+    video.pause();
+    return;
+  }
+  if (backgroundSource.value === 'dynamic') {
+    // Confirmed playback supersedes any outstanding play() rejection on this node.
+    ++backgroundPlayAttempt;
+    videoDesired.value = true;
+  }
   clearBackgroundRetry();
-  if (dynamicBackgroundActive.value && isHlsUrl(backgroundUrl.value)) {
+  if (dynamicBackgroundActive.value && backgroundSource.value === 'dynamic') {
     window.dispatchEvent(new CustomEvent('dynamic-background:progress', {
-      detail: '正在播放 Steam 在线视频',
+      detail: isHlsUrl(backgroundUrl.value) ? '正在播放 Steam 在线视频' : '正在播放游戏视频',
     }));
   }
 }
@@ -1121,18 +1454,78 @@ const APP_START = performance.now();
 // ── 全局刷新触发器：支持页刷新按钮触发所有已挂载页面 refresh() ──
 const globalRefreshKey = ref(0);
 provide('globalRefreshKey', globalRefreshKey);
+// Anchor to the first pause so small clock changes accumulate instead of sliding the budget.
+function samePausePosition(anchor: number, current: number): boolean {
+  return Math.abs(current - anchor) < 1 / 30;
+}
+// Settings can mount after the player's last progress event. Only inspect existing state.
+function dynamicBackgroundSnapshot(): string {
+  const game = getCurrentGame();
+  if (!game) return '等待识别当前游戏';
+  const title = cleanGameTitle(game.title || game.name);
+  if (!isCurrentGameTarget(game)) return '正在核验当前游戏：' + title;
+  if (wallpaperPowerPaused.value) return '已暂停游戏背景：' + title;
+  if (sharedMediaPending?.current()) return '正在读取游戏背景：' + title;
+  if (!dynamicBackgroundActive.value || backgroundSource.value !== 'dynamic' ||
+      lastDynamicGameIdentity !== `${game.pid}:${game.processCreated}:${game.path || game.name}`)
+    return '已识别游戏：' + title + '，等待可用背景';
+  if (backgroundKind.value !== 'video') return '正在显示游戏图片：' + title;
+  const video = backgroundVideo.value;
+  if (video?.error) return '游戏背景视频加载失败';
+  if (!video || video.ended || video.readyState < 3) return '正在准备游戏视频：' + title;
+  if (!backgroundVideoShouldPlay(video)) return '游戏视频已暂停：' + title;
+  if (video.paused) {
+    if (backgroundPauseRepair?.epoch === backgroundMediaEpoch && backgroundPauseRepair.attempts >= 2 &&
+        samePausePosition(backgroundPauseRepair.position, video.currentTime) && !videoDesired.value)
+      return '游戏视频重试后仍暂停：' + title;
+    return '游戏视频已暂停：' + title;
+  }
+  return '正在播放游戏视频：' + title;
+}
+provide('dynamicBackgroundSnapshot', dynamicBackgroundSnapshot);
 
 // ── 模拟鼠标内页锁定 ──
 // 不再进行 JoyXoff 5 秒后台轮询。程序启动只同步一次；之后仅由真实开/关操作事件更新。
 async function syncMouseModeAtStartup(): Promise<void> {
+  const signal = startupTaskLifetime.signal;
+  const publish = (state: MouseModeState, permit?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>) => {
+    if (!acceptMouseModeState(state, permit)) return;
+    window.dispatchEvent(new CustomEvent('gp:mouse-mode', { detail: { ...state } }));
+  };
   try {
-    const state = await getMouseModeState();
-    if (!acceptMouseModeState(state)) return;
-    window.dispatchEvent(new CustomEvent('gp:mouse-mode', {
-      detail: { ...state },
-    }));
+    if (!isNativeRuntime) {
+      const state = await getMouseModeState(signal);
+      if (!signal.aborted) publish(state);
+      return;
+    }
+    await withStartupTaskPower(signal, async power => {
+      power.check();
+      const permit = captureSharedPowerPublicationPermit();
+      if (!permit) return;
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        const stop = onSharedPowerLifecycle(() => {
+          if (!permit.current()) cancel();
+        }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
+        try {
+          const state = await getMouseModeState(controller.signal);
+          power.check();
+          publish(state, permit);
+        } finally {
+          stop();
+        }
+      } catch (error) {
+        // A retired publication can hand this read to the next Ready.
+        power.check();
+        throw error;
+      } finally {
+        signal.removeEventListener('abort', cancel);
+      }
+    });
   } catch {
-    // 启动同步失败保持默认未锁定；不生成后台重试或错误轮询。
+    // A Native read failure ends this startup sync. Mouse mode events remain active.
   }
 }
 function onBackgroundVisibilityChange(): void {
@@ -1141,13 +1534,18 @@ function onBackgroundVisibilityChange(): void {
   // WebView2 controller reload. Never turn a tray-hidden window "visible"
   // merely because Chromium restored the document.
   if (!documentVisible.value) {
+    backgroundFocusProbe = null;
+    backgroundFocusDeferred = false;
     pauseBackgroundVideoForWindow();
     return;
   }
   queueSharedBackgroundRefresh();
   resumeBackgroundVideo();
+  if (decorativeWindowForeground.value === false && backgroundSource.value === 'dynamic') onBackgroundFocusChanged();
 }
 function onBackgroundWindowHidden(): void {
+  backgroundFocusProbe = null;
+  backgroundFocusDeferred = false;
   ++nativeWindowVisibilityRevision;
   nativeWindowVisible.value = false;
   undervoltWindowVisible.value = false;
@@ -1163,6 +1561,7 @@ function onBackgroundWindowShown(): void {
   setNativeWindowVisible(true);
   queueSharedBackgroundRefresh();
   resumeBackgroundVideo();
+  if (decorativeWindowForeground.value === false && backgroundSource.value === 'dynamic') onBackgroundFocusChanged();
   requestVideoPowerCheck();
 }
 function powerEventGeneration(e: Event): number {
@@ -1184,6 +1583,8 @@ function notePowerTransitionGeneration(e: Event): number {
   return generation;
 }
 function onPowerSuspending(e: Event, videoAlreadyRetired = false): void {
+  backgroundFocusProbe = null;
+  backgroundFocusDeferred = false;
   tdpRuntimeStore.invalidatePower();
   const generation = notePowerTransitionGeneration(e);
   if (Number.isSafeInteger(generation) && generation > 0 && generation >= fanHostLifecycle.coordinatorSnapshot.powerGeneration) {
@@ -1260,14 +1661,17 @@ function onSharedFanWake(state: SharedPowerLifecycleSnapshot): void {
     power.generation === state.generation && power.suspendSerial === state.suspendSerial &&
     power.fanStartupWakeGeneration === generation && power.observedNotificationSequence !== undefined &&
     (!startupBoundary || power.fanStartupWakeBoundary === startupBoundary);
-  const stillCurrent = () => resumeLifecycleActive && !fanHostLifecycle.hasControlIntent && !fanHostLifecycle.hasDeferredCrashRecovery &&
+  const settingsGeneration = getSettingsGeneration();
+  const stillCurrent = () => resumeLifecycleActive && settingsGeneration === getSettingsGeneration() &&
+    !fanHostLifecycle.hasControlIntent && !fanHostLifecycle.hasDeferredCrashRecovery &&
     request.cancellationRevision === fanHostLifecycle.controlCancellationRevision &&
     generation >= fanHostLifecycle.coordinatorSnapshot.powerGeneration && fanWakeRequests.get(generation) === request;
   request.startupClaimInFlight = true;
   let preferenceReadFailed = false;
   let offReadDenied = false;
   void (async () => {
-    const optIn = async () => (await readSettingsSection<{ fanControl?: boolean }>('startupDesired')).fanControl === true;
+    const readStartupPreference = fanStartupPreferenceReader(stillCurrent);
+    const optIn = async () => (await readStartupPreference()).fanControl === true && isFanFeatureRequested();
     if (!await optIn() || !stillCurrent()) return;
     if (!matchesOffer(getSharedPowerLifecycle())) return;
     const off = startupBoundary ? await fanHostLifecycle.confirmStartupWakeCancellation() : true;
@@ -1537,6 +1941,7 @@ function onUiSettingsLoaded(): void {
 const layoutBaseWidth = computed(() => ymccDesignWidth(router.currentRoute.value.path));
 const BASE_H = YMCC_SHELL_BASE_HEIGHT;
 const SCALE_BOOST = YMCC_SHELL_SCALE_BOOST; // "再放大 30%"
+import { gameBaseWidth,gameContentWidth,gameClientWidth,checkGameLayout } from '@/bridge/gameMenuLayout';
 const viewportWidth = ref(window.innerWidth);
 const viewportHeight = ref(window.innerHeight);
 const uiScale = ref(scaleForViewport(viewportWidth.value, viewportHeight.value));
@@ -1589,6 +1994,7 @@ function resetViewportScrollTail() {
   document.querySelector<HTMLElement>('.app-content')?.style.removeProperty('--gamepad-clip-bottom');
 }
 function updateScale() {
+  checkGameLayout();
   const { w, h } = viewportSize();
   const changed = w !== viewportWidth.value || h !== viewportHeight.value;
   if (w !== viewportWidth.value || h !== viewportHeight.value) resetViewportScrollTail();
@@ -1600,7 +2006,7 @@ function updateScale() {
 // One scale for the initial shell and later viewport corrections.
 function scaleForViewport(w: number, h: number): number {
   if (h <= 0 || w <= 0) return 1;
-  return Math.min((h / BASE_H) * SCALE_BOOST, w / YMCC_SHELL_BASE_WIDTH);
+  return Math.min((h / BASE_H) * SCALE_BOOST, gameClientWidth(w) / YMCC_SHELL_BASE_WIDTH);
 }
 // 呼出/尺寸变化后视口读数可能分多帧才稳定（WebView2 隐藏→恢复、DWM 合成延迟）。
 // 按「帧数」而非墙钟时间收尾：窗口隐藏时 rAF 会被暂停，墙钟计时会提前结束。
@@ -1665,7 +2071,7 @@ const scalerStyle = computed(() => {
   // precision so rounding up does not create a clipped tail at high DPI.
   const stageHeight = viewportHeight.value / scale;
   return {
-    width: ymccStageWidth(layoutBaseWidth.value, viewportWidth.value, scale) + 'px',
+    width: ymccStageWidth(layoutBaseWidth.value, gameClientWidth(viewportWidth.value), scale) + 'px',
     height: stageHeight + 'px',
     // zoom 同时参与布局和命中测试；transform 只放大绘制层，会让 WebView2
     // 看到的坐标与鼠标点击坐标分离，表现为内容区"看得到但点不到"。
@@ -1792,13 +2198,13 @@ async function applyGamepadTdp(delta: number, feedbackId: string, origin: Shared
     const result = await adjustContinuousPerformanceTdp(delta, { admit, read, confirm });
     if (!admit()) return;
     if (result.applied) {
-      if (!await complete({state:'applied',title:'TDP',message:Number.isFinite(result.tdp)?'TDP 已调整为 '+result.tdp+' W。':'TDP 已调整。',...(Number.isFinite(result.tdp)?{value:{text:result.tdp+' W',number:result.tdp,unit:'W'}}:{})}) || !admit()) return;
+      if (!await complete({state:'applied',sliderDirection:delta > 0 ? 1 : -1,title:'TDP',message:Number.isFinite(result.tdp)?'TDP 已调整为 '+result.tdp+' W。':'TDP 已调整。',...(Number.isFinite(result.tdp)?{value:{text:result.tdp+' W',number:result.tdp,unit:'W',...result.bounds}}:{})}) || !admit()) return;
       globalRefreshKey.value++;
       window.dispatchEvent(new CustomEvent('gamepad:performance-mode-changed', {
         detail: { side: result.side },
       }));
     } else {
-      await complete({state:'failed',title:'TDP',message:result.noWriteReason ?? (result.blocked==='boundary'?'已到 TDP 调节边界，本次未更改。':'TDP 本次未调整，请稍后重试。'),silent:result.blocked==='cooldown'});
+      await complete({state:'failed',title:'TDP',message:result.noWriteReason ?? (result.blocked==='boundary'?'已到 TDP 调节边界，本次未更改。':'TDP 本次未调整，请稍后重试。'),silent:result.blocked==='cooldown'||result.blocked==='boundary'});
     }
   } catch (e) {
     if (signal.aborted || e instanceof SkipApplyError) return;
@@ -1817,16 +2223,82 @@ function onGamepadBrightness(e: Event) {
   }
   globalRefreshKey.value++;
 }
-function onGamepadMouseToggle(e: Event) {
-  const detail = (e as CustomEvent<Partial<MouseModeState>>).detail || {};
+type ScopedMouseModeEvent = Partial<MouseModeState> & { noticePowerScope?: unknown };
+let pendingMouseModeEvent: { detail: ScopedMouseModeEvent; scope: SharedPowerWriteScope } | undefined;
+
+function mouseModeEventPowerFloor(power: SharedPowerLifecycleSnapshot | null): SharedPowerWriteScope {
+  return [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
+}
+
+function publishMouseModeEvent(detail: ScopedMouseModeEvent) {
   const previous = mouseModeState.value;
-  if (!acceptMouseModeState(detail)) return;
-  if (mouseModeState.value === previous) return;
-  if (detail.ok === false) {
-    window.dispatchEvent(new CustomEvent('mouse-mode:error', { detail }));
-  }
+  if (!acceptMouseModeState(detail) || mouseModeState.value === previous) return;
+  if (detail.ok === false) window.dispatchEvent(new CustomEvent('mouse-mode:error', { detail }));
   if (typeof detail.on !== 'boolean' || detail.stateKnown === false) return;
   window.dispatchEvent(new CustomEvent('gp:mouse-mode', { detail: { ...detail } }));
+}
+
+let mouseModeReadmissionKey: string | undefined;
+
+async function refreshMouseModeAfterReadmission(): Promise<void> {
+  const signal = startupTaskLifetime.signal;
+  const permit = captureSharedPowerPublicationPermit();
+  if (signal.aborted || !permit) return;
+  const key = `${permit.operationKey}:${permit.wire.powerPublicationRevision}`;
+  if (mouseModeReadmissionKey === key) return;
+  mouseModeReadmissionKey = key;
+  try {
+    const state = await getMouseModeState(signal);
+    if (signal.aborted || !permit.current()) return;
+    const previous = mouseModeState.value;
+    if (acceptMouseModeState(state, permit) && mouseModeState.value !== previous && state.stateKnown === true) {
+      window.dispatchEvent(new CustomEvent('gp:mouse-mode', { detail: { ...state } }));
+    }
+  } catch {
+    // A later admission can request a new readback.
+  }
+}
+
+function continueMouseModeEvent(power: SharedPowerLifecycleSnapshot) {
+  const pending = pendingMouseModeEvent;
+  if (!pending) return;
+  const floor = mouseModeEventPowerFloor(power);
+  if (pending.scope.some((value, index) => value < floor[index])) {
+    pendingMouseModeEvent = undefined;
+    return;
+  }
+  if (!isUiPowerReady(power) || !pending.scope.every((value, index) => value === floor[index])) return;
+  pendingMouseModeEvent = undefined;
+  if (power.publicationAdmissionReused) void refreshMouseModeAfterReadmission();
+  else publishMouseModeEvent(pending.detail);
+}
+
+function onGamepadMouseToggle(e: Event) {
+  const detail = (e as CustomEvent<ScopedMouseModeEvent>).detail || {};
+  const scope = detail.noticePowerScope;
+  if (scope === undefined) {
+    publishMouseModeEvent(detail);
+    return;
+  }
+  if (!Array.isArray(scope) || scope.length !== 3 || scope[0] <= 0 ||
+    !scope.every(value => Number.isSafeInteger(value) && value >= 0)) return;
+  const origin: SharedPowerWriteScope = [scope[0], scope[1], scope[2]];
+  const power = getSharedPowerLifecycle();
+  const floor = mouseModeEventPowerFloor(power);
+  if (origin.some((value, index) => value < floor[index])) return;
+  const pending = pendingMouseModeEvent;
+  if (pending && origin.some((value, index) => value < pending.scope[index])) return;
+  const samePendingScope = pending?.scope.every((value, index) => value === origin[index]) === true;
+  if (samePendingScope && (detail.sequence ?? 0) <= (pending?.detail.sequence ?? 0)) return;
+  const ahead = origin.some((value, index) => value > floor[index]);
+  if (!ahead && isUiPowerReady(power)) {
+    pendingMouseModeEvent = undefined;
+    if (power?.publicationAdmissionReused) void refreshMouseModeAfterReadmission();
+    else publishMouseModeEvent(detail);
+    return;
+  }
+  pendingMouseModeEvent = { detail, scope: origin };
+  if (ahead && !samePendingScope) requestSharedPowerLifecycleScopedReadback(origin);
 }
 function onFanGuardState(e: Event): void {
   const detail = (e as CustomEvent<{ active?: boolean }>).detail ?? {};
@@ -1978,7 +2450,7 @@ let committedResumeGeneration = 0;
 // This consumer retains only the exact stages of its already committed wake.
 // Shared Native admission and the original queue still own every continuation.
 let resumeFollowup: {
-  generation: number; mode: 'ac' | 'dc'; completed: boolean;
+  generation: number; mode: 'ac' | 'dc' | null; completed: boolean;
   transaction?: ReturnType<typeof runPowerResumeTransaction>;
   scheme?: Promise<WakeSchemeResult>;
   performance?: Promise<WakePerformanceResult>;
@@ -2032,6 +2504,57 @@ async function powerLifecycleReadyForWrites(scope = sharedPowerWriteScope(getSha
   if (!current()) return false;
   accept(state);
   return matchesOrdinaryPowerScope(scope, state) && current();
+}
+
+function waitForBootModePower(signal: AbortSignal, rejectedPublication?: number): Promise<ReturnType<typeof captureSharedPowerPublicationPermit>> {
+  if (signal.aborted || !resumeLifecycleActive) return Promise.resolve(null);
+  return new Promise(resolve => {
+    const attempted = new Set<string>();
+    let finished = false;
+    let checking: { permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>; controller: AbortController } | undefined;
+    let stop: (() => void) | undefined;
+    const finish = (permit: ReturnType<typeof captureSharedPowerPublicationPermit> = null) => {
+      if (finished) return;
+      finished = true;
+      stop?.();
+      clearTimeout(deadline);
+      signal.removeEventListener('abort', cancel);
+      checking?.controller.abort();
+      resolve(permit);
+    };
+    const cancel = () => finish();
+    const check = () => {
+      if (finished) return;
+      if (signal.aborted || !resumeLifecycleActive) { finish(); return; }
+      if (checking) {
+        if (!checking.permit.current()) checking.controller.abort();
+        return;
+      }
+      const candidate = captureSharedPowerPublicationPermit();
+      if (!candidate) return;
+      if (rejectedPublication !== undefined && candidate.wire.powerPublicationRevision <= rejectedPublication) return;
+      const key = `${candidate.operationKey}:${candidate.wire.powerPublicationRevision}`;
+      if (attempted.has(key)) return;
+      attempted.add(key);
+      const controller = new AbortController();
+      checking = { permit: candidate, controller };
+      void confirmSharedPowerPublication(candidate, controller.signal).then(ready => {
+        if (!finished && !controller.signal.aborted && ready && candidate.current()) finish(candidate);
+      }).catch(() => {}).finally(() => {
+        checking = undefined;
+        // A newer Ready may have arrived before the old confirmation returned.
+        check();
+      });
+    };
+    const deadline = setTimeout(cancel, 3000);
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      stop = onSharedPowerLifecycle(check, { observeSuspendSerial: true, observeNotificationSequence: true,
+        observePublicationRevision: true, onReadyRecheck: check });
+      if (finished) stop();
+      else check();
+    } catch { finish(); }
+  });
 }
 
 async function runOrdinaryPowerRestore(work: (scope: SharedPowerWriteScope, current: () => boolean, signal: AbortSignal) => Promise<void>): Promise<void> {
@@ -2174,11 +2697,12 @@ function scheduleResumeTransaction(generation: number): void {
         abort: new AbortController(),
       };
       resumePreparation = preparation;
-      let mode: 'ac' | 'dc', daemonRequired: boolean;
+      let mode: 'ac' | 'dc' | null, daemonRequired: boolean;
       try {
-        mode = await detectPowerModeStable().catch(() => 'ac' as const);
+        // Unknown before Ready must not veto a confirmed battery bank after Ready.
+        mode = await detectPowerModeReliable().catch(() => null);
         if (!isCurrent()) return;
-        onAcPower.value = mode === 'ac';
+        if (mode !== null) onAcPower.value = mode === 'ac';
         // Do not let a stalled media decoder delay the native wake commit.
         void reconcileBackgroundVideo();
 
@@ -2307,6 +2831,10 @@ function onResumeGameTargetReadiness(current: boolean): void {
   if (current === resumeGameReady) return;
   resumeGameReady = current;
   if (current) ++resumeGameReadinessRevision;
+  if (current && dynamicBackgroundFollowup?.onGameReady) {
+    try { dynamicBackgroundFollowup.onGameReady(); }
+    catch (error) { console.warn('[dynamic background]', error); }
+  }
   if (!current || !resumeFollowup?.waitingForGame) return;
   if (!isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())) return;
   scheduleResumeTransaction(resumeFollowup.generation);
@@ -2346,23 +2874,15 @@ function onDynamicBackgroundSettingChanged(event: Event): void {
   let detecting = true;
   const current = () => intent.current?.() === true && generation === dynamicBackgroundGeneration && dynamicBackgroundAllowed() && isUiVisible();
   startDynamicBackgroundWatch(false, () => !detecting);
-  void detectGame().then(async (game) => {
+  void detectGame().then((game) => {
+    detecting = false;
     if (!current()) return;
     if (!game) {
       window.dispatchEvent(new CustomEvent('dynamic-background:progress', { detail: '未识别到当前游戏' }));
       return;
     }
-    window.dispatchEvent(new CustomEvent('dynamic-background:progress', { detail: `正在访问 Steam：${cleanGameTitle(game.title || game.name)}` }));
-    const result = await readDynamicGameBackground(game, current);
-    if (!current() || !result) return;
-    lastDynamicGameIdentity = `${game.pid}:${game.processCreated || ''}:${game.path || game.name}`;
-    dynamicBackgroundActive.value = true;
-    applyBackgroundState(result.state as BackgroundState, 'dynamic');
-    window.dispatchEvent(new CustomEvent('dynamic-background:progress', {
-      detail: result.source === 'video'
-        ? `正在缓冲在线视频：${result.gameName}`
-        : `已使用 Steam 背景图：${result.gameName}`,
-    }));
+    window.dispatchEvent(new CustomEvent('dynamic-background:progress', { detail: `正在读取游戏背景：${cleanGameTitle(game.title || game.name)}` }));
+    onDynamicGameStatus(game, { intent: intent.current });
   }).catch((error) => {
     if (!current()) return;
     window.dispatchEvent(new CustomEvent('dynamic-background:progress', { detail: `失败：${(error as Error).message || 'Steam 连接失败'}` }));
@@ -2402,35 +2922,55 @@ function onGameRulesChanged(): void {
 
 function scheduleDynamicBackgroundNoGameClear(generation: number, power: SharedPowerLifecycleSnapshot | null): void {
   if (dynamicBackgroundNoGameTimer !== null) return;
-  const followup = captureDynamicBackgroundFollowup(generation, power);
+  const followup = captureDynamicBackgroundFollowup(generation, power, true);
   if (!followup) return;
   const current = () => followup.current() && dynamicBackgroundAllowed();
-  dynamicBackgroundNoGameTimer = window.setTimeout(() => {
+  const timer = window.setTimeout(() => {
+    if (dynamicBackgroundNoGameTimer !== timer) return;
     dynamicBackgroundNoGameTimer = null;
     if (!current()) { followup.finish(); return; }
-    void detectGame(true).then((game) => {
-      if (!current() || !isGameStatusCurrent()) return;
-      if (game) {
-        if (isCurrentGameTarget(game)) onDynamicGameStatus(game);
-        return;
-      }
-      if (getCurrentGame()) return;
+    const confirmExit = () => {
+      if (!current() || !isGameStatusCurrent() || getCurrentGame()) return;
       dynamicBackgroundGeneration++;
       lastDynamicGameIdentity = null;
       dynamicBackgroundActive.value = false;
       applyBackgroundState(lastFixedBackgroundState, 'fixed');
-    }).catch(() => {
-      // Keep the current media during a transient valve/IPC failure. The next
-      // scheduled game-status poll will make the authoritative decision.
+      window.dispatchEvent(new CustomEvent('dynamic-background:progress'));
+    };
+    void detectGame(true).then((game) => {
+      if (!current()) return;
+      if (!isGameStatusCurrent()) { followup.waitForGame(confirmExit); return; }
+      if (game) {
+        if (isCurrentGameTarget(game)) onDynamicGameStatus(game);
+        return;
+      }
+      confirmExit();
+    }, () => {
+      // A recovered null -> null observation publishes readiness, not a game change.
+      if (current() && !isGameStatusCurrent()) followup.waitForGame(confirmExit);
     }).finally(followup.finish);
   }, DYNAMIC_BACKGROUND_NO_GAME_GRACE_MS);
+  dynamicBackgroundNoGameTimer = timer;
 }
 
-function onDynamicGameStatus(game: DetectedGame | null): void {
+function onDynamicGameStatus(game: DetectedGame | null, options: { refresh?: boolean; intent?: () => boolean; readmitted?: boolean } = {}): void {
   if (backgroundPresentationDisposed) return;
+  // Keep the first exit deadline, including while its confirmation read is pending.
+  const inExitGrace = dynamicBackgroundFollowup?.exitGrace && dynamicBackgroundActive.value &&
+      dynamicBackgroundFollowup.generation === dynamicBackgroundGeneration && dynamicBackgroundAllowed() &&
+      sameBackgroundSleep(dynamicBackgroundFollowup.power, getSharedPowerLifecycle());
+  if (!game && inExitGrace) return;
+  const gameIdentity = game ? `${game.pid}:${game.processCreated}:${game.path || game.name}` : null;
+  const sameGame = !!game && gameIdentity === lastDynamicGameIdentity && dynamicBackgroundActive.value;
+  // A title-only notification during validation must not retire the shared
+  // read or an original-video fallback. A returning game still cancels exit grace.
+  if (game && !options.refresh && !options.intent && dynamicBackgroundAllowed() &&
+      (sharedMediaPending?.current() || (sameGame && !inExitGrace &&
+        dynamicBackgroundNoGameTimer === null)) && isCurrentGameTarget(game)) return;
   const generation = ++dynamicBackgroundGeneration;
   const power = getSharedPowerLifecycle();
   const current = () => generation === dynamicBackgroundGeneration && !backgroundPresentationDisposed &&
+    (!options.intent || (options.intent() && isUiVisible() && dynamicBackgroundAllowed())) &&
     !!power && !power.scopeReadbackPending && isSharedPowerLifecycleAdmitted(power) &&
     sameBackgroundSleep(power, getSharedPowerLifecycle());
   void (async () => {
@@ -2451,7 +2991,10 @@ function onDynamicGameStatus(game: DetectedGame | null): void {
       if (!followup) return;
       try {
         const state = await backgroundGet().catch(() => null);
-        if (followup.current()) applyBackgroundState(state, 'fixed');
+        if (followup.current()) {
+          applyBackgroundState(state, 'fixed');
+          if (!game && dynamicBackgroundAllowed()) window.dispatchEvent(new CustomEvent('dynamic-background:progress'));
+        }
       } finally { followup.finish(); }
       return;
     }
@@ -2459,43 +3002,95 @@ function onDynamicGameStatus(game: DetectedGame | null): void {
       window.clearTimeout(dynamicBackgroundNoGameTimer);
       dynamicBackgroundNoGameTimer = null;
     }
-    if (!game.processCreated || !current() || !isCurrentGameTarget(game)) return;
+    // A cached replay may precede validation. An unchanged game only signals readiness.
+    if (!game.processCreated || !acceptRead(false)) return;
     if (dynamicOriginalFallback && (dynamicOriginalFallback.pid !== game.pid ||
         dynamicOriginalFallback.processCreated !== game.processCreated)) dynamicOriginalFallback = null;
-    const gameIdentity = `${game.pid}:${game.processCreated}:${game.path || game.name}`;
-    if (gameIdentity === lastDynamicGameIdentity) return;
+    if (sameGame && !options.refresh) {
+      // Losing the game retired the original read, but the failed node remains mounted.
+      if (inExitGrace && activeDynamicMediaAsset?.reducedPlayback) {
+        const video = backgroundVideo.value;
+        const code = video?.error?.code;
+        if (video && (code === 2 || code === 4) && backgroundVideoShouldPlay(video)) {
+          dynamicOriginalFallback = null;
+          recoverDynamicBackgroundOriginal(video, '游戏背景视频加载失败');
+        }
+      }
+      return;
+    }
     // The old media belongs to a different valve target. Do not display it
     // while Steam data for the new target is still being resolved.
-    lastDynamicGameIdentity = null;
-    dynamicBackgroundActive.value = false;
-    applyBackgroundState(lastFixedBackgroundState, 'fixed');
+    if (!sameGame) {
+      lastDynamicGameIdentity = null;
+      dynamicBackgroundActive.value = false;
+      applyBackgroundState(lastFixedBackgroundState, 'fixed');
+    }
+    function acceptRead(started = true) {
+      if (!game) return false;
+      if (!current() || !dynamicBackgroundAllowed()) return false;
+      if (isCurrentGameTarget(game)) return true;
+      // An interrupted validation can recover without a new game-status event.
+      // Re-read once under the same selection; never install the old result.
+      if (!options.readmitted && !isGameStatusCurrent() && isUiVisible()) {
+        const followup = captureDynamicBackgroundFollowup(generation, power);
+        followup?.waitForGame(() => {
+          if (!followup.current() || !current() || !dynamicBackgroundAllowed() || !isUiVisible() || !isCurrentGameTarget(game)) return;
+          // Readiness precedes title notifications. Use the just-confirmed snapshot of this process.
+          const confirmed = getCurrentGame();
+          // Waiting for the initial target does not spend the one interrupted-read retry.
+          if (confirmed) onDynamicGameStatus(confirmed, { ...options, refresh: started || options.refresh, readmitted: started });
+        });
+      }
+      return false;
+    }
     try {
-      const result = await readDynamicGameBackground(game);
-      if (result && current() && dynamicBackgroundAllowed() && isCurrentGameTarget(game)) {
-        lastDynamicGameIdentity = gameIdentity;
-        dynamicBackgroundActive.value = true;
-        applyBackgroundState(result.state as BackgroundState, 'dynamic');
+      const result = await readDynamicGameBackground(game, options.intent ? current : undefined);
+      if (!acceptRead()) return;
+      if (result) {
+        commitDynamicGameBackground(result.state as BackgroundState, gameIdentity, 'read');
+      } else {
+        if (sameGame) {
+          lastDynamicGameIdentity = null;
+          dynamicBackgroundActive.value = false;
+          applyBackgroundState(lastFixedBackgroundState, 'fixed');
+        }
+        window.dispatchEvent(new CustomEvent('dynamic-background:progress'));
       }
     } catch (error) {
-      if (!current() || !dynamicBackgroundAllowed() || !isCurrentGameTarget(game)) return;
+      if (!acceptRead()) return;
       const message = (error as Error).message || 'Steam 连接失败';
       window.dispatchEvent(new CustomEvent('dynamic-background:progress', { detail: `失败：${message}` }));
       console.warn('[dynamic background]', error);
     }
   })();
 }
+function commitDynamicGameBackground(state: BackgroundState, identity: string, source: 'read' | 'event') {
+  // Reject obsolete bindings before claiming the game or retiring its pending read.
+  if (sharedMediaRevisions.outdated(state)) { requestSharedBackgroundRefresh(); return; }
+  if (source === 'event') ++dynamicBackgroundGeneration;
+  lastDynamicGameIdentity = identity;
+  dynamicBackgroundActive.value = true;
+  applyBackgroundState(state, 'dynamic');
+}
 // The fixed fallback and game-grace reads are presentation follow-ups, not new Ready owners.
-function captureDynamicBackgroundFollowup(generation: number, power: SharedPowerLifecycleSnapshot | null) {
+function captureDynamicBackgroundFollowup(generation: number, power: SharedPowerLifecycleSnapshot | null, exitGrace = false) {
   if (!power || power.scopeReadbackPending || !isSharedPowerLifecycleAdmitted(power) ||
       !sameBackgroundSleep(power, getSharedPowerLifecycle()) || backgroundPresentationDisposed ||
       generation !== dynamicBackgroundGeneration) return null;
-  const owner = { generation, power };
+  const owner: NonNullable<typeof dynamicBackgroundFollowup> = { generation, power, exitGrace };
   dynamicBackgroundFollowup = owner;
   return {
+    waitForGame: (confirm: () => void) => {
+      owner.onGameReady = () => {
+        owner.onGameReady = undefined;
+        try { confirm(); }
+        finally { if (dynamicBackgroundFollowup === owner) dynamicBackgroundFollowup = null; }
+      };
+    },
     current: () => dynamicBackgroundFollowup === owner && owner.generation === dynamicBackgroundGeneration &&
       !backgroundPresentationDisposed && sameBackgroundSleep(owner.power, getSharedPowerLifecycle()),
     finish: () => {
-      if (dynamicBackgroundFollowup !== owner) return;
+      if (dynamicBackgroundFollowup !== owner || owner.onGameReady) return;
       dynamicBackgroundFollowup = null;
       // Completion can observe revocation before its fanout reaches this owner.
       if (!backgroundPresentationDisposed && owner.generation === dynamicBackgroundGeneration &&
@@ -2511,6 +3106,7 @@ function stopDynamicBackgroundWatch(): void {
   stopDynamicBackground?.();
   stopDynamicBackground = null;
 }
+let backgroundValidationSequence = 0;
 function onDynamicBackgroundLoaded(e: Event): void {
   const state = (e as CustomEvent<DynamicBackgroundLoadedDetail>).detail;
   const scope = state?.backgroundPowerScope;
@@ -2522,10 +3118,7 @@ function onDynamicBackgroundLoaded(e: Event): void {
     // never received the intermediate denial. Do not borrow the next Ready.
     if (!current() || !game?.processCreated || Number(state.pid) !== game.pid ||
         String(state.processCreated || '') !== game.processCreated || !isCurrentGameTarget(game)) return;
-    ++dynamicBackgroundGeneration;
-    lastDynamicGameIdentity = `${game.pid}:${game.processCreated}:${game.path || game.name}`;
-    dynamicBackgroundActive.value = true;
-    applyBackgroundState(state, 'dynamic');
+    commitDynamicGameBackground(state, `${game.pid}:${game.processCreated}:${game.path || game.name}`, 'event');
   };
   // The media producer already validated the native target. Reuse its
   // observation while current, including a confirmed switch or game exit.
@@ -2533,9 +3126,11 @@ function onDynamicBackgroundLoaded(e: Event): void {
     accept(getCurrentGame());
     return;
   }
-  const generation = ++dynamicBackgroundGeneration;
+  // Pending validations supersede each other, not a live game read or exit timer.
+  const generation = dynamicBackgroundGeneration;
+  const validation = ++backgroundValidationSequence;
   void detectGame().then((game) => {
-    if (generation === dynamicBackgroundGeneration) accept(game);
+    if (generation === dynamicBackgroundGeneration && validation === backgroundValidationSequence) accept(game);
   }).catch(() => {});
 }
 // Only the main renderer owns placement listeners; unrelated UI settings do not move it.
@@ -2571,7 +3166,16 @@ function onWindowPlacementSummoned(): void {
   void applyWindowPlacement().catch(reportWindowPlacementError);
 }
 const startupTaskLifetime = new AbortController();
+import { startSleepHistory } from '@/bridge/sleepHistoryStore';
+import { startDisplay } from '@/bridge/menuDisplay';
+let stopGameDisplay:(()=>void)|undefined;
+onUnmounted(()=>stopGameDisplay?.());
+let stopHistory:(()=>void)|undefined;
+onUnmounted(()=>{stopHistory?.();window.removeEventListener('ymcc-game-layout',updateScale);});
 onMounted(async () => {
+  window.addEventListener('ymcc-game-layout',updateScale);
+  if(isNativeRuntime&&!isStandaloneEditor.value&&!/[?&]__ymccChild=/.test(location.hash))stopHistory=startSleepHistory();
+  if(stopHistory)stopGameDisplay=startDisplay();
   // A shortcut editor popup is another renderer owned by the same native
   // process, not a second YMCC application instance. Do not start the main
   // renderer's gamepad engine, FanHost lifecycle, tray/autostart jobs,
@@ -2589,13 +3193,15 @@ onMounted(async () => {
   monitorHudHost = startMonitorHudHost();
   stopBootModeReceipts = observeBootModeRuntimeReceipts();
   radialHost = startRadialTestingHost(router);
-  stopWallpaperPower=subscribeWallpaperPowerChanged(blocked=>{
+  const stopWallpaperPreferenceRecovery=startWallpaperBatteryPreferenceRecovery();
+  const stopWallpaperPolicy=subscribeWallpaperPowerChanged(blocked=>{
     wallpaperPowerPaused.value=blocked;
     // Revoke all pre-unplug background/target callbacks before removing the decoder.
     ++dynamicBackgroundGeneration;lastDynamicGameIdentity=null;
     if(blocked){stopDynamicBackgroundWatch();clearBackgroundRetry();if(dynamicBackgroundNoGameTimer!==null){clearTimeout(dynamicBackgroundNoGameTimer);dynamicBackgroundNoGameTimer=null;}suspendBackgroundVideo();}
     else {reconcileBackgroundLifecycle();startDynamicBackgroundWatch();}
   });
+  stopWallpaperPower=()=>{stopWallpaperPreferenceRecovery();stopWallpaperPolicy();};
   wallpaperPowerPaused.value=wallpaperPowerBlocked();
   stopSharedGameMedia = startSharedGameMedia();
   window.addEventListener('game-media:changed',onSharedMediaChanged);
@@ -2658,6 +3264,7 @@ onMounted(async () => {
     if (!resumeLifecycleActive) return;
     ensureStartupPcie(state);
     continueGamepadTdp(state);
+    continueMouseModeEvent(state);
     observePowerChangePerformanceRestore(state);
     const scopePending = state.scopeReadbackPending === true;
     const videoScopeRestored = sharedVideoScopePending && !scopePending;
@@ -2677,8 +3284,6 @@ onMounted(async () => {
     const videoSleepCoalesced = sharedVideoReady && videoReady && suspendScopeChanged;
     sharedVideoReady = videoReady;
     if (admitted) for (const request of fanWakeRequests.values()) request.retryAfterPublicReady?.(state);
-    if (admitted && ccdStartupArmed)
-      void restoreRememberedCcdMode(() => resumeLifecycleActive).catch(() => {});
     if (!admitted || suspendScopeChanged) sleepPlanOptimizationQueue.invalidate();
     retireSleepPowerPlanRead();
     if (!admitted && sleepPlanOptimizationConfirmation) sleepPlanOptimizationConfirmation.denied = true;
@@ -2734,10 +3339,14 @@ onMounted(async () => {
     const nextNetworkRevision = state.admissionRevision ?? 0;
     const networkReadmitted = nextNetworkRevision > networkWakeAdmissionRevision;
     networkWakeAdmissionRevision = nextNetworkRevision;
-    if (!admitted) networkAccelerationWake.cancel(state.generation, state.suspendSerial);
-    else if ((sharedPowerSeen || confirmedF5) && (admissionRestored || networkReadmitted || f5Restored || key !== sharedPowerKey || suspendScopeChanged))
+    if (!admitted) networkAccelerationWake.cancel(state.generation, state.suspendSerial, state.observedNotificationSequence);
+    else if ((sharedPowerSeen || confirmedF5) && (admissionRestored || networkReadmitted || f5Restored || key !== sharedPowerKey || suspendScopeChanged)) {
+      // An intervening denial can be overtaken before this listener sees it.
+      // Retire its timer even if both Ready publications carry the same Native scope.
+      if (networkReadmitted)
+        networkAccelerationWake.cancel(state.generation, state.suspendSerial, state.observedNotificationSequence);
       networkAccelerationWake.schedule(state.generation, state.suspendSerial, state.observedNotificationSequence);
-    else networkAccelerationWake.observe(state.generation, state.suspendSerial, state.observedNotificationSequence);
+    } else networkAccelerationWake.observe(state.generation, state.suspendSerial, state.observedNotificationSequence);
     // The local revision exposes revocation even when a nested Ready overtakes its delivery.
     // Only replace speculative reads: preparation ends before the acknowledgement is sent.
     const preparationRetired = resumePreparation !== null &&
@@ -2793,14 +3402,25 @@ onMounted(async () => {
     else if (!first || confirmedF5) onPowerResumed(event);
     else if (backgroundVideoSuspended.value) resumeBackgroundVideo();
   }, { observeSuspendSerial: true, observeNotificationSequence: true, onFanWakeRepublished: state => state.fanWakeGeneration && fanWakeRequests.get(state.fanWakeGeneration)?.retryAfterPublicReady?.(state) });
+  stopCcdStartupWatch = watchRememberedCcdStartup(() => ccdStartupArmed && resumeLifecycleActive);
   const stopPlacementPowerWatch = onSharedPowerLifecycle(() => {
     if (pendingWindowPlacement && resumeLifecycleActive) void reconcileWindowPlacement().catch(reportWindowPlacementError);
   }, { observePublicationRevision: true });
   startupTaskLifetime.signal.addEventListener('abort', () => { pendingWindowPlacement = null; stopPlacementPowerWatch(); }, { once: true });
+  startupTaskLifetime.signal.addEventListener('abort', () => { pendingMouseModeEvent = undefined; }, { once: true });
   stopSharedFanWakeWatch = onSharedPowerLifecycle(onSharedFanWake, { observeFanWakeGeneration: true, observeSuspendSerial: true, observeNotificationSequence: true, onFanSuspending: onFanPhysicalSuspending });
   stopResumeGameReadinessWatch = subscribeGameTargetReadiness(onResumeGameTargetReadiness);
   window.addEventListener('fan:guard-state', onFanGuardState as EventListener);
   uiPowerReconciliation = startUiPowerReconciliation();
+  const stopFanTemperatureRecheck = on<{ powerScope?: unknown; powerPublicationRevision?: unknown }>('fan.temperature-recheck', data => {
+    if (!resumeLifecycleActive || !data) return;
+    const permit = captureSharedPowerPublicationPermit();
+    if (!permit || data.powerPublicationRevision !== permit.wire.powerPublicationRevision ||
+        !Array.isArray(data.powerScope) || data.powerScope.length !== 3 ||
+        !permit.wire.powerScope.every((value, index) => value === (data.powerScope as unknown[])[index])) return;
+    void fanHostLifecycle.recheckTemperatureSafetyHandoff(permit, () => resumeLifecycleActive);
+  });
+  startupTaskLifetime.signal.addEventListener('abort', stopFanTemperatureRecheck, { once: true });
   const fanLifecycleAtMountPromise = powerLifecycle.getForFan().catch(() => null);
   try {
     const isolation = await app.aiCpuIsolatedSession() as any;
@@ -2905,8 +3525,13 @@ onMounted(async () => {
   const initialVisibilityRevision = nativeWindowVisibilityRevision;
   const initialWindowState = await windowApi.getState().catch(() => null);
   if (initialWindowState) {
-    if (decorativeWindowForeground.value === null && typeof initialWindowState.foreground === 'boolean') {
+    if (initialVisibilityRevision === nativeWindowVisibilityRevision &&
+        decorativeWindowForeground.value === null && typeof initialWindowState.foreground === 'boolean') {
       decorativeWindowForeground.value = initialWindowState.foreground;
+      // A focus edge can overtake the startup read before video is mounted.
+      backgroundFocusDeferred = startupBackgroundFocus !== null &&
+        startupBackgroundFocus !== initialWindowState.foreground &&
+        initialWindowState.visible === true && !initialWindowState.minimized;
     }
     softwareWebViewRendering = initialWindowState.softwareRendering === true;
     // A summon or hide delivered during this read is newer than the startup seed.
@@ -2916,6 +3541,7 @@ onMounted(async () => {
       setNativeWindowVisible(nativeWindowVisible.value);
     }
   }
+  startupBackgroundFocus = null;
   const initialBackgroundState = await backgroundGet().catch(() => null);
   lastFixedBackgroundState = initialBackgroundState;
   applyBackgroundState(initialBackgroundState, 'fixed');
@@ -3042,10 +3668,34 @@ onMounted(async () => {
   // The original Fan resume ownership decision completes before any scene curve can be requested.
   await fanReattach;
   deckyMirrorHost?.startupPhase('boot-mode');
-  if (!aiFanMockActive && !aiCpuIsolated && await powerLifecycleReadyForWrites()) {
-    await restoreSelectedBootMode().catch((error) => {
+  const bootModeSignal = startupTaskLifetime.signal;
+  let rejectedPublication: number | undefined;
+  while (!aiFanMockActive && !aiCpuIsolated && !bootModeSignal.aborted && resumeLifecycleActive) {
+    const permit = await waitForBootModePower(bootModeSignal, rejectedPublication);
+    if (!permit || bootModeSignal.aborted || !resumeLifecycleActive) break;
+    const read = new AbortController();
+    const current = () => !bootModeSignal.aborted && resumeLifecycleActive && permit.current();
+    const cancel = () => read.abort();
+    bootModeSignal.addEventListener('abort', cancel, { once: true });
+    let stop: (() => void) | undefined;
+    try {
+      stop = onSharedPowerLifecycle(() => {
+        if (!current()) cancel();
+      }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
+      const result = await restoreSelectedBootMode({ wire: permit.wire, current }, read.signal);
+      if (result === 'retry-rejected-claim' && rejectedPublication === undefined) {
+        rejectedPublication = permit.wire.powerPublicationRevision;
+        if (current()) requestSharedPowerLifecycleReconcile('boot-claim-rejected');
+        continue;
+      }
+      if (result !== 'retry-before-claim') break;
+    } catch (error) {
       console.warn('开机模式部分配置未完成，请在开机模式页检查：', error instanceof Error ? error.message : String(error));
-    });
+      break;
+    } finally {
+      stop?.();
+      bootModeSignal.removeEventListener('abort', cancel);
+    }
   }
   void ensureFanAutoStart('boot');
   // 性能调度统一负责自动模式 CPU/TDP 应用；不再加载或回刷 AC/DC CPU 锁定配置。
@@ -3102,8 +3752,25 @@ onMounted(async () => {
 
   // ── 任务栏常驻偏好：启动期按持久化套用（默认不常驻，由设置/总闸驱动）──
   deckyMirrorHost?.startupPhase('tray');
-  if (!aiFanMockActive && !aiCpuIsolated) await migrateBootTrayPreference().catch(() => {});
-  applyTrayResident().catch(() => {});
+  void (async () => {
+    await withStartupTaskPower(startupTaskLifetime.signal, async (power, beforeWrite) => {
+      if (power.publicationRevision === undefined) return;
+      const permit = {
+        wire: { powerScope: power.powerScope, powerPublicationRevision: power.publicationRevision },
+        current: () => {
+          try { power.check(); return true; } catch { return false; }
+        },
+      };
+      try {
+        if (!aiFanMockActive && !aiCpuIsolated) await migrateBootTrayPreference(permit, beforeWrite).catch(() => {});
+        power.check();
+        await applyTrayResident(permit, beforeWrite);
+      } catch (error) {
+        power.check();
+        throw error;
+      }
+    }).catch(() => {});
+  })();
   // ── 音乐播放：启动期恢复已配置的音乐目录（不自动播放）──
   void initMusic();
   // ── 开机启动自愈：若用户曾开启但计划任务被误删，自动重建 ──
@@ -3135,6 +3802,7 @@ onUnmounted(() => {
   uiPowerReconciliation?.stop();
   uiPowerReconciliation = null;
   stopSharedPowerWatch?.(); stopSharedPowerWatch = null;
+  stopCcdStartupWatch?.(); stopCcdStartupWatch = null;
   stopSharedFanWakeWatch?.(); stopSharedFanWakeWatch = null;
   updatePredownloadHost?.stop(); updatePredownloadHost = null;
   controllerShortcutRuntime?.stop(); controllerShortcutRuntime = null;
@@ -3277,11 +3945,14 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="app-root">
+  <div class="app-root" :data-dock="windowPlacement" :class="{'game-pinned':gameBaseWidth}"
+       :style="gameBaseWidth?{'--game-base':gameBaseWidth+'px','--game-content':gameContentWidth+'px','--drawer-scale':Math.max(.5,Math.min(Math.max(viewportHeight/800,Math.min(1,viewportHeight/700)),Math.min(gameContentWidth,viewportWidth-gameBaseWidth)/475))}:undefined">
+    <div id="ymcc-game-dock"></div>
     <video
       v-if="backgroundUrl && backgroundKind === 'video' && !backgroundVideoSuspended"
       v-show="!backgroundEditorPaused"
       :key="backgroundVideoGeneration"
+      :data-background-generation="backgroundVideoGeneration"
       ref="backgroundVideo"
       class="user-background-video"
       :src="factoryBackgroundPoster || isHlsUrl(backgroundUrl) ? undefined : backgroundUrl"
@@ -3297,6 +3968,7 @@ onUnmounted(() => {
       @loadedmetadata="onBackgroundVideoLoaded"
       @timeupdate="onBackgroundVideoTimeUpdate"
       @canplay="onBackgroundVideoCanPlay"
+      @seeked="onBackgroundVideoCanPlay"
       @playing="onBackgroundVideoPlaying"
       @pause="onBackgroundVideoPause"
       @error="onBackgroundVideoMediaError"
@@ -3307,7 +3979,7 @@ onUnmounted(() => {
       :style="backgroundStyle"
       aria-hidden="true"
     />
-    <div class="app-backdrop" aria-hidden="true" />
+    <div class="app-backdrop" :class="{ 'app-backdrop--image': backgroundStyle }" aria-hidden="true" />
     <div class="app-stage" :data-ui-visible="uiVisible" :data-ui-foreground="decorativeWindowForeground" :style="scalerStyle">
       <div v-if="!hasVisibleBackgroundMedia" class="empty-background" aria-hidden="true" />
       <div v-if="!isStandaloneEditor" class="app-body" :class="{ 'app-body--nav-right': windowPlacement === 'left' }">
@@ -3389,6 +4061,11 @@ onUnmounted(() => {
   z-index: 1;
   background: color-mix(in srgb, var(--bg-solid) 62%, transparent);
   pointer-events: none;
+}
+/* Keep foreground repaints from decoding the unchanged wallpaper again.
+   Promote the tint, leaving image filtering and UI coordinates untouched. */
+.app-backdrop--image {
+  will-change: transform;
 }
 .empty-background {
   position: absolute;

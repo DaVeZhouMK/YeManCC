@@ -26,14 +26,12 @@ let ready = false;
 let mounted = false;
 let stateRevision = 0;
 let previousFocus: HTMLElement | null = null;
-let stopState: (() => void) | undefined;
 let stopSetup: (() => void) | undefined;
 let stopVisibility: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
 type PromptPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
 let statusRead: { controller: AbortController; permit: PromptPermit } | undefined;
 let lastReadPublication: string | undefined;
-let readArmed = false;
 let readSettled = false;
 
 function hasStartupReceipt(): boolean {
@@ -71,7 +69,7 @@ function retireStatusRead(): void {
   read?.controller.abort();
 }
 function readCachedStatus(permit: PromptPermit): void {
-  if (!readArmed || readSettled || statusRead) return;
+  if (readSettled || statusRead) return;
   const publication = `${sharedPowerOperationKey(getSharedPowerLifecycle())}:${permit.wire.powerPublicationRevision}`;
   if (lastReadPublication === publication) return;
   lastReadPublication = publication;
@@ -136,7 +134,8 @@ onMounted(() => {
   mounted = true;
   window.addEventListener('app-startup-ready', onStartupReady);
   window.addEventListener('ipc:gamepad-back', onBack);
-  stopState = on<HidHideSetupSnapshot>('gamepad.state', acceptState);
+  // Setup status comes from the setup owner. A queued controller frame can
+  // still carry the pre-suspend status after the current Ready is published.
   stopSetup = on<HidHideSetupSnapshot>('gamepad.driverSetup', acceptState);
   stopVisibility = onUiVisibilityChange(({ visible }) => {
     if (!visible && statusRead) {
@@ -150,17 +149,12 @@ onMounted(() => {
     if (statusRead && !statusRead.permit.current()) retireStatusRead();
     showWhenReady();
   }, { observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true });
-  // The cached replay queued by on() establishes the baseline BEFORE the one current-state read.
-  queueMicrotask(() => {
-    if (!mounted) return;
-    readArmed = true;
-    showWhenReady();
-  });
+  showWhenReady();
 });
 onUnmounted(() => {
   mounted = false;
   retireStatusRead();
-  stopState?.(); stopSetup?.(); stopVisibility?.(); stopPower?.();
+  stopSetup?.(); stopVisibility?.(); stopPower?.();
   window.removeEventListener('app-startup-ready', onStartupReady);
   window.removeEventListener('ipc:gamepad-back', onBack);
 });

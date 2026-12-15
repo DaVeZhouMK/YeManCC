@@ -267,6 +267,10 @@ static bool networkAccelerationWakeRunCoordinated(unsigned slot, const ymcc::sle
                         if (!ymcc::rtsslogon::continuous(started,now)) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                         else if (now.tickMs-started.tickMs>=DemandHandoffs::lifetimeMs||
                             (originDeadline&&now.tickMs>=originDeadline)) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                        else if ((originCurrent && !(*originCurrent)()) || !originalCurrent()) {
+                            powerDeferred = true;
+                            hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                        }
                         else {
                             runAttempted = true;
                             hr = task->RunEx(params,TASK_RUN_USE_SESSION_ID,static_cast<LONG>(session),nullptr,&running);
@@ -465,6 +469,8 @@ static json recheckNetworkAccelerationAfterWake(NetworkAccelerationWakeScope sco
         nullptr, 0, &migrationRequired);
     if (!runAttempted && blockedBeforeRun) return deferBeforeLaunch();
     if (migrationRequired) return result(false, "startup-migration-required", false, ERROR_NOT_SUPPORTED);
+    if (accepted && runAttempted && !current())
+        return result(false, "power-changed-after-launch", true, ERROR_CANCELLED);
     // An ambiguous or failed RunEx is terminal: the submission boundary was crossed.
     return result(accepted, accepted ? "launch-request-accepted" : "launch-request-failed", runAttempted, accepted ? ERROR_SUCCESS : GetLastError());
 }

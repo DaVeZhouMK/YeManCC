@@ -2,29 +2,44 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {createSourceSnapshot,createCapturedSourceSnapshot,compareSourceSnapshot,verifyCapturedSourceSnapshot,verifyCapturedSourceSnapshotParallel,SNAPSHOT_METADATA,SNAPSHOT_MANIFEST,SNAPSHOT_POLICY} from './source-snapshot.mjs';
 import {parseSnapshotArguments,SOURCE_SNAPSHOT_HELP} from './create-source-snapshot.mjs';
+import {createFixtureCaseScratch,displayOwnerDirectory,fixturePowerShellJobEnvironment} from '../../boot_modes_fixture/harness.mjs';
+import {simulationCorePath} from './release-host-environment.mjs';
 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const readJson=file=>JSON.parse(fs.readFileSync(file,'utf8'));
 function fixture(t,coreTemp){
- const temp=path.resolve(coreTemp??process.env.YMCC_CORE_LAYOUT_TEST_TEMP??os.tmpdir()),base=fs.mkdtempSync(path.join(temp,'ymcc-source-snapshot-test-'));
- t.after(()=>{
-  const absolute=path.resolve(base);assert.equal(path.dirname(absolute),temp);assert(path.basename(absolute).startsWith('ymcc-source-snapshot-test-'));
-  if(coreTemp){
-   const stat=fs.lstatSync(absolute);assert(stat.isDirectory()&&!stat.isSymbolicLink());
-   assert.equal(fs.realpathSync.native(absolute).toLowerCase(),absolute.toLowerCase());
+ const scratch=createFixtureCaseScratch(coreTemp??process.env.YMCC_CORE_LAYOUT_TEST_TEMP??simulationCorePath('Workspace')),base=scratch.root;
+ const links=new Map(),stat=file=>fs.lstatSync(file,{bigint:true}),identity=(a,b)=>a.dev===b.dev&&a.ino===b.ino&&a.birthtimeNs===b.birthtimeNs;
+ const owned=stat(base);
+ function link(target,alias,type){
+  for(const file of [target,alias]){
+   const rel=path.relative(base,file);
+   assert(rel&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep));
+   displayOwnerDirectory(path.dirname(file));
   }
-  fs.rmSync(absolute,{recursive:true,force:true});
+  if(type)fs.symlinkSync(target,alias,type);else fs.linkSync(target,alias);
+  links.set(alias,{stat:stat(alias),reference:type?fs.readlinkSync(alias):null});
+ }
+ t.after(()=>{
+  assert(identity(stat(displayOwnerDirectory(base)),owned));
+  for(const [alias,record] of links){
+   displayOwnerDirectory(path.dirname(alias));
+   const current=stat(alias);
+   assert(identity(current,record.stat),`Replaced fixture link: ${alias}`);
+   assert(record.reference===null?current.isFile()&&current.nlink===2n:current.isSymbolicLink()&&fs.readlinkSync(alias)===record.reference);
+  }
+  for(const alias of links.keys())fs.unlinkSync(alias);
+  scratch.remove();
  });
  const parent=path.join(base,'workspace','Mainline','YeManCC-source'),repo=path.join(parent,'YeManCC'),out=path.join(parent,'Frozen');fs.mkdirSync(repo,{recursive:true});
  const write=(rel,bytes)=>{const file=path.join(repo,...rel.split('/'));fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,bytes);return file;};
  write('native/main.cpp',Buffer.from('// uncommitted main\r\nint notRun=7;\r\n'));write('tools/fixture.mjs','// never execute fixture\n');write('src/view.txt','source');fs.mkdirSync(path.join(repo,'empty'),{recursive:true});
- return {base,parent,repo,out,write,create(options={}){return createSourceSnapshot({repoRoot:repo,outDir:out,...options});},compare(manifestFile=path.join(out,...SNAPSHOT_MANIFEST.split('/'))){return compareSourceSnapshot({manifestFile,repoRoot:repo});}};
+ return {base,parent,repo,out,write,link,create(options={}){return createSourceSnapshot({repoRoot:repo,outDir:out,...options});},compare(manifestFile=path.join(out,...SNAPSHOT_MANIFEST.split('/'))){return compareSourceSnapshot({manifestFile,repoRoot:repo});}};
 }
 function captured(f){const r=f.create();assert.equal(r.status,'PASS',JSON.stringify(r.failure));assert.equal(r.isCurrent,true);return r;}
 const paths=value=>value.files.map(row=>row.path);
@@ -53,7 +68,7 @@ test('guarded capture readback rejects a late junction before traversal',t=>{
  const f=fixture(t),outside=path.join(f.base,'outside');fs.mkdirSync(outside);
  fs.writeFileSync(path.join(outside,'sentinel.txt'),'original');
  const value=createCapturedSourceSnapshot({repoRoot:f.repo,outDir:f.out,guardedReadback:true,onProgress(e){
-  if(e.phase==='before-source-after')fs.symlinkSync(outside,path.join(f.repo,'redirect'),process.platform==='win32'?'junction':'dir');
+  if(e.phase==='before-source-after')f.link(outside,path.join(f.repo,'redirect'),process.platform==='win32'?'junction':'dir');
  }});
  assert.equal(value.status,'FAIL');assert.match(value.failure.code,/SNAPSHOT_REPARSE/);assert.equal(value.isCurrent,false);
  assert.deepEqual(fs.readdirSync(outside),['sentinel.txt']);assert.equal(fs.readFileSync(path.join(outside,'sentinel.txt'),'utf8'),'original');
@@ -72,7 +87,7 @@ test('parallel provenance matches serial current and stale source proofs without
 });
 test('parallel provenance keeps snapshot tampering a hard error and primary redirection non-current',async t=>{
  const f=fixture(t),r=captured(f),options=provenanceOptions(f,r),outside=path.join(f.base,'outside');
- fs.mkdirSync(outside);fs.symlinkSync(outside,path.join(f.repo,'foreign'),'junction');
+ fs.mkdirSync(outside);f.link(outside,path.join(f.repo,'foreign'),'junction');
  const redirected=await verifyCapturedSourceSnapshotParallel(options);
  assert.deepEqual(proofContent(redirected),proofContent(verifyCapturedSourceSnapshot(options)));
  assert.equal(redirected.isCurrent,false);assert.equal(redirected.currentComparisonFailure.code,'SNAPSHOT_REPARSE_PATH');
@@ -100,12 +115,12 @@ test('fresh destination cannot be overwritten or reused, even when empty',t=>{co
 test('a successful snapshot cannot be reused and its old evidence stays intact',t=>{const f=fixture(t),value=captured(f),bytes=fs.readFileSync(value.manifestFile);assert.throws(()=>f.create(),/FRESH_DESTINATION_REQUIRED/);assert(fs.readFileSync(value.manifestFile).equals(bytes));});
 for(const name of ['same','inside','contains','nonsibling'])test('destination rejects '+name+' source relation before creating it',t=>{const f=fixture(t),target=name==='same'?f.repo:name==='inside'?path.join(f.repo,'copy'):name==='contains'?f.parent:path.join(f.base,'elsewhere');assert.throws(()=>createSourceSnapshot({repoRoot:f.repo,outDir:target}),/ROOTS_OVERLAP|SIBLING_DESTINATION_REQUIRED/);assert(!fs.existsSync(path.join(f.repo,'copy')));assert(!fs.existsSync(path.join(f.base,'elsewhere')));});
 test('relative root arguments are rejected',t=>{const f=fixture(t);assert.throws(()=>createSourceSnapshot({repoRoot:'.',outDir:f.out}),/ABSOLUTE_PATH_REQUIRED/);assert.throws(()=>createSourceSnapshot({repoRoot:f.repo,outDir:'copy'}),/ABSOLUTE_PATH_REQUIRED/);});
-test('a source directory junction is refused without traversal and keeps FAIL evidence',t=>{const f=fixture(t),outside=path.join(f.base,'outside');fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,'secret.txt'),'not to be copied');fs.symlinkSync(outside,path.join(f.repo,'linked'),'junction');const value=f.create();assert.equal(value.status,'FAIL');assert.match(value.failure.code,/REPARSE/);assert(!fs.existsSync(path.join(f.out,'linked')));assert(!fs.existsSync(path.join(f.out,'secret.txt')));assert(fs.existsSync(value.manifestFile));});
-test('source-root and destination-root reparse aliases are refused before traversal',t=>{const f=fixture(t),alias=path.join(f.parent,'alias'),target=path.join(f.parent,'destination-target');fs.symlinkSync(f.repo,alias,'junction');assert.throws(()=>createSourceSnapshot({repoRoot:alias,outDir:f.out}),/REPARSE/);fs.mkdirSync(target);fs.symlinkSync(target,f.out,'junction');assert.throws(()=>f.create(),/REPARSE/);assert.equal(fs.readdirSync(target).length,0);});
+test('a source directory junction is refused without traversal and keeps FAIL evidence',t=>{const f=fixture(t),outside=path.join(f.base,'outside');fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,'secret.txt'),'not to be copied');f.link(outside,path.join(f.repo,'linked'),'junction');const value=f.create();assert.equal(value.status,'FAIL');assert.match(value.failure.code,/REPARSE/);assert(!fs.existsSync(path.join(f.out,'linked')));assert(!fs.existsSync(path.join(f.out,'secret.txt')));assert(fs.existsSync(value.manifestFile));});
+test('source-root and destination-root reparse aliases are refused before traversal',t=>{const f=fixture(t),alias=path.join(f.parent,'alias'),target=path.join(f.parent,'destination-target');f.link(f.repo,alias,'junction');assert.throws(()=>createSourceSnapshot({repoRoot:alias,outDir:f.out}),/REPARSE/);fs.mkdirSync(target);f.link(target,f.out,'junction');assert.throws(()=>f.create(),/REPARSE/);assert.equal(fs.readdirSync(target).length,0);});
 test('even an excluded root entry cannot be a reparse traversal',t=>{
  assert.deepEqual(SNAPSHOT_POLICY.opaqueExcludedRootLinks,['node_modules']);assert.equal(SNAPSHOT_POLICY.version,10);
  for(const capture of [createSourceSnapshot,createCapturedSourceSnapshot]){
-  const f=fixture(t),outside=path.join(f.base,'packages'),alias=path.join(f.repo,'node_modules');fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,'secret.txt'),'EXCLUDED TOOL BYTES MUST NOT BE OPENED');fs.symlinkSync(outside,alias,'junction');
+  const f=fixture(t),outside=path.join(f.base,'packages'),alias=path.join(f.repo,'node_modules');fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,'secret.txt'),'EXCLUDED TOOL BYTES MUST NOT BE OPENED');f.link(outside,alias,'junction');
   const r=withoutExcludedContent([outside,alias],()=>capture({repoRoot:f.repo,outDir:f.out}));assert.equal(r.status,'PASS',JSON.stringify(r.failure));
   assert(r.excluded.some(row=>row.path==='node_modules'&&row.rule==='node-dependencies'));assert(!r.files.some(row=>row.path==='node_modules'||row.path.startsWith('node_modules/')));assert(!fs.existsSync(path.join(f.out,'node_modules')));
   assert.equal(r.installationPayloadFrozen,false);assert.equal(r.snapshotPassApprovesChangedSource,false);
@@ -121,7 +136,7 @@ for(const [name,change,field,rel] of [
  ['already copied file changed',f=>f.write('native/main.cpp','changed after copy'),'changed','native/main.cpp'],
 ])test('complete after enumeration detects '+name,t=>{const f=fixture(t);const r=f.create({onProgress:e=>{if(e.phase==='copy-complete')change(f);}});assert.equal(r.status,'FAIL');assert.equal(r.failure.code,'SNAPSHOT_SOURCE_OR_COPY_DRIFT');if(field==='changed')assert(r.sourceDiff.changed.some(p=>p.path===rel));else assert(r.sourceDiff[field].includes(rel));assert(fs.existsSync(path.join(f.out,'native/main.cpp')));assert(fs.existsSync(path.join(f.out,r.sourceAfter.path)));});
 test('copy verification detects a tampered destination without deleting its evidence',t=>{const f=fixture(t);const r=f.create({onProgress:e=>{if(e.phase==='copy-complete')fs.writeFileSync(path.join(f.out,'native/main.cpp'),'tampered copy');}});assert.equal(r.status,'FAIL');assert(r.snapshotDiff.changed.some(p=>p.path==='native/main.cpp'));assert.equal(fs.readFileSync(path.join(f.out,'native/main.cpp'),'utf8'),'tampered copy');});
-test('included symlink introduced during copy fails closed',t=>{const f=fixture(t),outside=path.join(f.base,'elsewhere');fs.mkdirSync(outside);const r=f.create({onProgress:e=>{if(e.phase==='copy-complete')fs.symlinkSync(outside,path.join(f.repo,'new-link'),'junction');}});assert.equal(r.status,'FAIL');assert.match(r.failure.code,/REPARSE/);});
+test('included symlink introduced during copy fails closed',t=>{const f=fixture(t),outside=path.join(f.base,'elsewhere');fs.mkdirSync(outside);const r=f.create({onProgress:e=>{if(e.phase==='copy-complete')f.link(outside,path.join(f.repo,'new-link'),'junction');}});assert.equal(r.status,'FAIL');assert.match(r.failure.code,/REPARSE/);});
 test('compare verifies the snapshot tree too; changing its main is stale',t=>{const f=fixture(t);captured(f);fs.writeFileSync(path.join(f.out,'native/main.cpp'),'changed snapshot');const r=f.compare();assert.equal(r.status,'STALE');assert(r.snapshotDiff.changed.some(p=>p.path==='native/main.cpp'));assert.equal(r.sourceDiff.equal,true);});
 test('compare detects unexpected included snapshot files',t=>{const f=fixture(t);captured(f);fs.writeFileSync(path.join(f.out,'new.exe'),'not executed');assert(f.compare().snapshotDiff.added.includes('new.exe'));});
 test('compare rejects a different source root and never rewrites manifest bytes',t=>{const f=fixture(t),value=captured(f),manifest=fs.readFileSync(value.manifestFile),other=path.join(f.parent,'Other');fs.mkdirSync(other);assert.throws(()=>compareSourceSnapshot({repoRoot:other,manifestFile:value.manifestFile}),/MANIFEST_ROOT_DIFFERS/);assert(fs.readFileSync(value.manifestFile).equals(manifest));});
@@ -133,15 +148,15 @@ for(const [name,mutate] of [
  ['success changed to failed',m=>m.status='FAIL'],
 ])test('compare rejects manifest '+name,t=>{const f=fixture(t),value=captured(f),m=readJson(value.manifestFile);mutate(m);fs.writeFileSync(value.manifestFile,JSON.stringify(m));assert.throws(()=>f.compare());});
 test('compare rejects changed source-before receipt hash',t=>{const f=fixture(t),value=captured(f);fs.appendFileSync(path.join(f.out,value.sourceBefore.path),'\n');assert.throws(()=>f.compare(),/EVIDENCE_HASH_CHANGED/);});
-test('current source junction introduced after capture yields FAIL rather than current',t=>{const f=fixture(t);captured(f);const outside=path.join(f.base,'outside');fs.mkdirSync(outside);fs.symlinkSync(outside,path.join(f.repo,'new-junction'),'junction');const r=f.compare();assert.equal(r.status,'FAIL');assert.equal(r.isCurrent,false);assert.match(r.failure.code,/REPARSE/);});
+test('current source junction introduced after capture yields FAIL rather than current',t=>{const f=fixture(t);captured(f);const outside=path.join(f.base,'outside');fs.mkdirSync(outside);f.link(outside,path.join(f.repo,'new-junction'),'junction');const r=f.compare();assert.equal(r.status,'FAIL');assert.equal(r.isCurrent,false);assert.match(r.failure.code,/REPARSE/);});
 test('CLI accepts only create/compare and rejects duplicate/unknown/mixed options',()=>{assert.equal(parseSnapshotArguments(['--help']).mode,'help');assert.equal(parseSnapshotArguments(['--repo','R','--out','O']).mode,'create');assert.equal(parseSnapshotArguments(['--compare','M','--repo','R']).mode,'compare');for(const args of [[],['--repo'],['--out','X'],['--repo','R','--out','A','--out','B'],['--repo','R','--out','O','--compare','M'],['--repo','R','--execute','X'],['--compare','M'],['--repo','R','--out','--compare']])assert.throws(()=>parseSnapshotArguments(args));assert(SOURCE_SNAPSHOT_HELP.includes('never launch'));});
-test('actual CLI runs only the snapshot tool on a tiny fixture, compares read-only and reports stale main',t=>{const f=fixture(t),cli=path.join(path.dirname(fileURLToPath(import.meta.url)),'create-source-snapshot.mjs');const run=args=>spawnSync(process.execPath,[cli,...args],{encoding:'utf8',windowsHide:true,timeout:10000});const created=run(['--repo',f.repo,'--out',f.out]);assert.equal(created.status,0,created.stderr);const value=JSON.parse(created.stdout);assert.equal(value.status,'PASS');assert.equal(value.executionPerformed,false);const manifestBytes=fs.readFileSync(value.manifestFile);assert.equal(run(['--compare',value.manifestFile,'--repo',f.repo]).status,0);f.write('native/main.cpp','changed after mock test');const compared=run(['--compare',value.manifestFile,'--repo',f.repo]);assert.equal(compared.status,2);assert.equal(JSON.parse(compared.stdout).isCurrent,false);assert(fs.readFileSync(value.manifestFile).equals(manifestBytes));assert.equal(run(['--repo',f.repo,'--out',f.out]).status,3);});
+test('actual CLI runs only the snapshot tool on a tiny fixture, compares read-only and reports stale main',t=>{const f=fixture(t),cli=path.join(path.dirname(fileURLToPath(import.meta.url)),'create-source-snapshot.mjs');const run=args=>spawnSync(process.execPath,[cli,...args],{env:fixturePowerShellJobEnvironment(f.base),encoding:'utf8',windowsHide:true,timeout:10000});const created=run(['--repo',f.repo,'--out',f.out]);assert.equal(created.status,0,created.stderr);const value=JSON.parse(created.stdout);assert.equal(value.status,'PASS');assert.equal(value.executionPerformed,false);const manifestBytes=fs.readFileSync(value.manifestFile);assert.equal(run(['--compare',value.manifestFile,'--repo',f.repo]).status,0);f.write('native/main.cpp','changed after mock test');const compared=run(['--compare',value.manifestFile,'--repo',f.repo]);assert.equal(compared.status,2);assert.equal(JSON.parse(compared.stdout).isCurrent,false);assert(fs.readFileSync(value.manifestFile).equals(manifestBytes));assert.equal(run(['--repo',f.repo,'--out',f.out]).status,3);});
 test('source gitignore rules cannot omit tracked or uncommitted source from this explicit policy',t=>{const f=fixture(t);f.write('.gitignore','native/main.cpp\nsrc/**\ndeps/**\n*.obj\n');f.write('deps/locked/resource.obj','original locked mesh');const r=captured(f);assert(paths(r).includes('.gitignore'));assert(paths(r).includes('native/main.cpp'));assert(paths(r).includes('deps/locked/resource.obj'));assert(paths(r).includes('src/view.txt'));});
 test('deps bin and obj remain included even beside real .NET project filenames',t=>{const f=fixture(t);f.write('deps/Locked/Locked.csproj','<Project/>');f.write('deps/Locked/bin/runtime.dll','locked dependency');f.write('deps/Locked/obj/immutable.obj','locked resource');f.write('tools/fixtures/deps/Locked/Locked.csproj','<Project/>');f.write('tools/fixtures/deps/Locked/bin/runtime.dll','locked nested fixture');const r=captured(f);for(const rel of ['deps/Locked/bin/runtime.dll','deps/Locked/obj/immutable.obj','tools/fixtures/deps/Locked/bin/runtime.dll'])assert(paths(r).includes(rel));});
 test('source excludes may change during copy without hiding an included main change',t=>{const f=fixture(t);f.write('Build/only-generated.txt','before');const r=f.create({onProgress:e=>{if(e.phase==='copy-complete')f.write('Build/only-generated.txt','after');}});assert.equal(r.status,'PASS');assert.equal(f.compare().status,'CURRENT');assert.equal(fs.readFileSync(path.join(f.repo,'native/main.cpp'),'utf8'),'// uncommitted main\r\nint notRun=7;\r\n');});
 test('a new destination file cannot be overwritten during copy',t=>{const f=fixture(t);let injected=false;const r=f.create({onProgress:e=>{if(e.phase==='before-copy-file'&&e.path==='native/main.cpp'){injected=true;fs.writeFileSync(path.join(f.out,'native/main.cpp'),'preexisting output');}}});assert(injected);assert.equal(r.status,'FAIL');assert.equal(r.failure.code,'SNAPSHOT_COPY_OVERWRITE_REJECTED');assert.equal(fs.readFileSync(path.join(f.out,'native/main.cpp'),'utf8'),'preexisting output');assert.equal(fs.readFileSync(path.join(f.repo,'native/main.cpp'),'utf8'),'// uncommitted main\r\nint notRun=7;\r\n');});
-test('source hardlinks are copied as independent snapshot bytes without sharing live source ownership',t=>{const f=fixture(t);fs.linkSync(path.join(f.repo,'native/main.cpp'),path.join(f.repo,'native/alias.cpp'));captured(f);fs.writeFileSync(path.join(f.out,'native/main.cpp'),'snapshot-only mutation');assert.notEqual(fs.readFileSync(path.join(f.repo,'native/main.cpp'),'utf8'),'snapshot-only mutation');assert.notEqual(fs.readFileSync(path.join(f.out,'native/alias.cpp'),'utf8'),'snapshot-only mutation');assert.equal(f.compare().status,'STALE');});
-test('metadata receipts reject reparse replacement during read-only compare',t=>{const f=fixture(t),r=captured(f),target=path.join(f.base,'elsewhere');fs.mkdirSync(target);const before=fs.readFileSync(r.manifestFile);fs.renameSync(path.join(f.out,SNAPSHOT_METADATA),path.join(f.out,'metadata-original'));fs.symlinkSync(target,path.join(f.out,SNAPSHOT_METADATA),'junction');assert.throws(()=>f.compare(),/REPARSE/);assert.equal(fs.readdirSync(target).length,0);assert(fs.readFileSync(path.join(f.out,'metadata-original','manifest.json')).equals(before));});
+test('source hardlinks are copied as independent snapshot bytes without sharing live source ownership',t=>{const f=fixture(t);f.link(path.join(f.repo,'native/main.cpp'),path.join(f.repo,'native/alias.cpp'));captured(f);fs.writeFileSync(path.join(f.out,'native/main.cpp'),'snapshot-only mutation');assert.notEqual(fs.readFileSync(path.join(f.repo,'native/main.cpp'),'utf8'),'snapshot-only mutation');assert.notEqual(fs.readFileSync(path.join(f.out,'native/alias.cpp'),'utf8'),'snapshot-only mutation');assert.equal(f.compare().status,'STALE');});
+test('metadata receipts reject reparse replacement during read-only compare',t=>{const f=fixture(t),r=captured(f),target=path.join(f.base,'elsewhere');fs.mkdirSync(target);const before=fs.readFileSync(r.manifestFile);fs.renameSync(path.join(f.out,SNAPSHOT_METADATA),path.join(f.out,'metadata-original'));f.link(target,path.join(f.out,SNAPSHOT_METADATA),'junction');assert.throws(()=>f.compare(),/REPARSE/);assert.equal(fs.readdirSync(target).length,0);assert(fs.readFileSync(path.join(f.out,'metadata-original','manifest.json')).equals(before));});
 test('failed snapshots cannot be compared as successful current source',t=>{const f=fixture(t),r=f.create({onProgress:e=>{if(e.phase==='copy-complete')f.write('native/main.cpp','drift');}});assert.equal(r.status,'FAIL');assert.throws(()=>f.compare(),/SUCCESSFUL_MANIFEST_REQUIRED/);});
 // Revision 2 appends to the original 47 fixtures without changing their bytes.
 // Only synthetic temporary trees are opened by these boundary tests.
@@ -159,7 +174,7 @@ test('manifest declares every operational root, its reason and the limited sourc
 });
 for(const root of ['_scratch','work','System.Management.Automation.Internal.Host.InternalHost'])test('root '+root+' contents are never traversed, hashed or copied; excluded changes stay outside currentness',t=>{
  const f=fixture(t),rootPath=path.join(f.repo,root),outside=path.join(f.base,'fake-runtime-outside');
- f.write(root+'/runtime/settings.json','SYNTHETIC SETTINGS');f.write(root+'/runtime/session/token.fake','SYNTHETIC TOKEN');f.write(root+'/runtime/lease.fake','SYNTHETIC LEASE');fs.mkdirSync(outside);fs.symlinkSync(outside,path.join(rootPath,'not-traversed'),'junction');
+ f.write(root+'/runtime/settings.json','SYNTHETIC SETTINGS');f.write(root+'/runtime/session/token.fake','SYNTHETIC TOKEN');f.write(root+'/runtime/lease.fake','SYNTHETIC LEASE');fs.mkdirSync(outside);f.link(outside,path.join(rootPath,'not-traversed'),'junction');
  withoutExcludedContent([rootPath,path.join(f.out,root)],()=>{
   const r=captured(f),row=r.excluded.find(row=>row.path===root);assert(row);assert(row.reason.length>20);assert.equal(row.reason,SNAPSHOT_POLICY.rules.find(rule=>rule.id===row.rule).reason);assert(!paths(r).some(rel=>rel===root||rel.startsWith(root+'/')));assert(!fs.existsSync(path.join(f.out,root)));assert.equal(f.compare().status,'CURRENT');
  });
@@ -375,7 +390,7 @@ test('policy7: static release missing declared member fails closed',t=>{const f=
 test('policy7: static release assets cannot be captured without their manifest',t=>{const f=fixture(t),p=releaseFixture(f);fs.unlinkSync(path.join(f.repo,p.policy.manifest));const r=f.create();assert.equal(r.status,'FAIL');assert.equal(r.failure.code,'SNAPSHOT_STATIC_RELEASE_MANIFEST_REQUIRED');});
 test('policy7: static release oversized manifest fails before its bytes are opened',t=>{const f=fixture(t),p=releaseFixture(f);f.write(p.policy.manifest,' '.repeat(p.policy.maxManifestBytes+1));withoutExcludedContent([path.join(f.repo,p.policy.manifest)],()=>{const r=f.create();assert.equal(r.status,'FAIL');assert.equal(r.failure.code,'SNAPSHOT_STATIC_RELEASE_MANIFEST_LIMIT');});});
 for(const member of ['surprise.css','settings.json','cache/__pycache__/hidden.py'])test('policy7: unlisted static subtree resource '+member+' is rejected without reading it',t=>{const f=fixture(t),p=releaseFixture(f),rel=p.policy.assetRoot+'/'+p.policy.themeNames[0]+'/'+member;f.write(rel,'MUST NOT OPEN');const guarded=member.includes('/')?path.dirname(path.dirname(path.join(f.repo,rel))):path.join(f.repo,rel);withoutExcludedContent([guarded],()=>{const r=f.create();assert.equal(r.status,'FAIL');assert.equal(r.failure.code,'SNAPSHOT_STATIC_RELEASE_UNDECLARED_RESOURCE');});});
-test('policy7: static release member and ancestor reparse links are rejected before target reads',t=>{const f=fixture(t),p=releaseFixture(f),outside=path.join(f.base,'owned-external');fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,'shared.css'),'MUST NOT READ');const theme=path.join(f.repo,p.policy.assetRoot,p.policy.themeNames[0]);fs.symlinkSync(outside,path.join(theme,'linked'),'junction');withoutExcludedContent([outside],()=>{const r=f.create();assert.equal(r.status,'FAIL');assert.match(r.failure.code,/REPARSE/);});});
+test('policy7: static release member and ancestor reparse links are rejected before target reads',t=>{const f=fixture(t),p=releaseFixture(f),outside=path.join(f.base,'owned-external');fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,'shared.css'),'MUST NOT READ');const theme=path.join(f.repo,p.policy.assetRoot,p.policy.themeNames[0]);f.link(outside,path.join(theme,'linked'),'junction');withoutExcludedContent([outside],()=>{const r=f.create();assert.equal(r.status,'FAIL');assert.match(r.failure.code,/REPARSE/);});});
 test('policy7: release templates do not authorize operational configuration or traversal',t=>{
  const f=fixture(t),p=releaseFixture(f),operational=['PowerControl/steam-appearance/backend.path','PowerControl/steam-appearance/state.json','PowerControl/steam-appearance/settings/device.json','PowerControl/steam-appearance/logs/session.log','PowerControl/steam-appearance/runtime/session.json','PowerControl/settings.json'];for(const rel of operational)f.write(rel,'SYNTHETIC OPERATIONAL DO NOT READ');
  const denied=[operational[0],operational[1],...['settings','logs','runtime'].map(n=>'PowerControl/steam-appearance/'+n),operational.at(-1)].map(n=>path.join(f.repo,n));
@@ -407,14 +422,34 @@ test('policy8: changing the configuration contract makes an old frozen build sta
 // Default to the core workspace; an explicit caller may select a child root.
 function requireCoreLayoutTemp(){
  const requested=process.env.YMCC_CORE_LAYOUT_TEST_TEMP;
- const core=path.resolve('G:/YeManCC-Work/Testing/YMCC/Workspace');
+ const core=simulationCorePath('Workspace');
  assert(requested===undefined||path.isAbsolute(requested),'Explicit core-layout test temp must be absolute');
- const temp=requested===undefined?core:path.resolve(requested),rel=path.relative(core,temp);
+ const temp=displayOwnerDirectory(requested??core),rel=path.relative(core,temp);
  if(requested!==undefined)assert(rel&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep),'Core-layout test temp must be a strict child of the G-core workspace');
  assert(fs.lstatSync(temp).isDirectory()&&!fs.lstatSync(temp).isSymbolicLink());
  assert.equal(fs.realpathSync(temp).toLowerCase(),temp.toLowerCase(),'Core-layout temp ancestors cannot redirect');
  return temp;
 }
+
+test('explicit snapshot scratch rejects foreign and redirected roots before allocating',t=>{
+ const f=fixture(t),target=path.join(f.base,'temp-target'),alias=path.join(f.base,'temp-alias');
+ fs.mkdirSync(target);f.link(target,alias,'junction');
+ const old=process.env.YMCC_CORE_LAYOUT_TEST_TEMP;
+ const allocate=t.mock.method(fs,'mkdtempSync',()=>{throw Error('Unexpected scratch allocation');});
+ try{
+  process.env.YMCC_CORE_LAYOUT_TEST_TEMP='C:/never-allocate-snapshot-scratch';
+  assert.throws(()=>fixture(t),/inside G:/);
+  assert.throws(()=>requireCoreLayoutTemp(),/inside G:/);
+  process.env.YMCC_CORE_LAYOUT_TEST_TEMP=alias;
+  assert.throws(()=>fixture(t),/ordinary directories/);
+  assert.throws(()=>requireCoreLayoutTemp(),/ordinary directories/);
+  assert.equal(allocate.mock.callCount(),0);
+  assert.deepEqual(fs.readdirSync(target),[]);
+ }finally{
+  if(old===undefined)delete process.env.YMCC_CORE_LAYOUT_TEST_TEMP;
+  else process.env.YMCC_CORE_LAYOUT_TEST_TEMP=old;
+ }
+});
 
 function coreOwnerFixture(t){
  const f=fixture(t,requireCoreLayoutTemp()),workspace=path.resolve(f.repo,'../../..');
@@ -454,11 +489,11 @@ for(const [name,target]of[
 });
 test('core owner layout: capture rejects reparse owner ancestors before writing',t=>{
  const f=coreOwnerFixture(t),real=path.join(f.base,'owned-junction-target'),parent=path.join(real,'Mainline','YeManCC-source');fs.mkdirSync(parent,{recursive:true});const sentinel=path.join(real,'sentinel.txt');fs.writeFileSync(sentinel,'owned target must stay unchanged');
- const alias=path.join(f.coreWorkspace,'linked-owner');fs.symlinkSync(real,alias,'junction');const out=path.join(alias,'Mainline','YeManCC-source','YeManCC');
+ const alias=path.join(f.coreWorkspace,'linked-owner');f.link(real,alias,'junction');const out=path.join(alias,'Mainline','YeManCC-source','YeManCC');
  assert.throws(()=>createCapturedSourceSnapshot({repoRoot:f.repo,outDir:out}),/REPARSE/);assert(!fs.existsSync(path.join(parent,'YeManCC')));assert.equal(fs.readFileSync(sentinel,'utf8'),'owned target must stay unchanged');
 });
 test('core owner layout: capture rejects reparse destination roots before writing',t=>{
- const f=coreOwnerFixture(t),real=path.join(f.base,'owned-root-target');fs.mkdirSync(real);fs.symlinkSync(real,f.coreOut,'junction');
+ const f=coreOwnerFixture(t),real=path.join(f.base,'owned-root-target');fs.mkdirSync(real);f.link(real,f.coreOut,'junction');
  assert.throws(()=>createCapturedSourceSnapshot({repoRoot:f.repo,outDir:f.coreOut}),/REPARSE/);assert.deepEqual(fs.readdirSync(real),[]);
 });
 test('snapshot comparison and provenance parse the same descriptor bytes they identify',t=>{

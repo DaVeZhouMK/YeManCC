@@ -6,20 +6,75 @@ import {performance} from 'node:perf_hooks';
 import {fileURLToPath} from 'node:url';
 import {runProcess,makeRunDirectory} from '../global/runner.mjs';
 import {simulationCorePath} from '../global/release-host-environment.mjs';
+import {createFixtureCaseScratch,fixturePowerShellJobEnvironment} from '../../boot_modes_fixture/harness.mjs';
 export const MAX_WALL_BUDGET_MS=1_800_000;
+const localCore=path.resolve('G:/YeManCC-Work/Testing/YMCC');
+export function localDefaultCli(repoRoot,options){
+ return process.platform==='win32'&&!options.outDir&&!options.stdoutOnly&&!options.help&&
+  !process.env.YMCC_SIM_CORE_ROOT&&!process.env.YMCC_SIM_MANAGED_RUN&&
+  process.env.YMCC_RELEASE_HOSTED_ENVIRONMENT!=='1'&&
+  !path.relative('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC',repoRoot);
+}
+
+// Do not translate Node arguments into PowerShell switches or create a request file.
+export async function dispatchLocalCli(cli,args){
+ const {spawnSync}=await import('node:child_process');
+ const input=JSON.stringify({schemaVersion:1,cli,args});
+ if(Buffer.byteLength(input)>256*1024)throw Error('LOCAL_CLI_REQUEST_TOO_LARGE');
+ const entry=path.join(localCore,'Run.ps1');
+ const result=spawnSync('pwsh.exe',['-NoLogo','-NoProfile','-NonInteractive','-File',entry,'-LocalCliRequest'],{
+  input,stdio:['pipe','inherit','inherit'],windowsHide:true,
+  env:{...process.env,PSModuleAnalysisCachePath:'NUL',POWERSHELL_TELEMETRY_OPTOUT:'1'}
+ });
+ if(result.error)throw result.error;
+ if(result.status===null)throw Error('LOCAL_CLI_DISPATCH_INTERRUPTED');
+ return result.status;
+}
+
+async function runLocalCliRequest(request){
+ const repoRoot=path.resolve(import.meta.dirname,'../../..'),coreRoot=simulationCorePath(),run=process.env.YMCC_SIM_MANAGED_RUN;
+ const args=request?.args;
+ if(!run||path.relative(localCore,coreRoot)||path.relative(path.join(localCore,'Evidence/Build/Sim/Runs'),path.dirname(run))||
+    request?.schemaVersion!==1||!['global','optimization'].includes(request.cli)||!Array.isArray(args)||args.length>1024||
+    args.some(a=>typeof a!=='string'||a.includes('\0')))throw Error('INVALID_LOCAL_CLI_REQUEST');
+ const entry=path.join(repoRoot,'tools/ymcc_sim',request.cli,'cli.mjs');
+ const cli=await import(request.cli==='optimization'?'./cli.mjs':'../global/cli.mjs');
+ const options=request.cli==='optimization'?cli.parseOptions(args):cli.parseArgs(args);
+ if(options.help||options.stdoutOnly||options.outDir||args.includes('--out-dir'))throw Error('LOCAL_CLI_DEFAULT_OUTPUT_REQUIRED');
+ const forwarded=[...args,'--out-dir',run];
+ if(request.cli==='optimization'){
+  if(options.mode==='plan'&&!options.bugPlan)process.env.YMCC_SIM_DISPOSABLE_PLAN='1';
+  if(options.mode==='run'&&!options.bugPlan&&!options.rerun&&!options.fullAcceptance)process.env.YMCC_SIM_TRANSIENT_REFERENCES='1';
+  return cli.main(forwarded);
+ }
+ const command={executable:process.execPath,args:[entry,...forwarded],sourceInputs:[entry],legacyGlobalDispatch:true};
+ return (await runWithWallBudget(forwarded,{repoRoot,coreRoot,command,outDir:path.join(run,'budget')})).exitCode;
+}
 const inside=(root,file)=>{const r=path.relative(root,file);return r===''||(!path.isAbsolute(r)&&r!=='..'&&!r.startsWith('..'+path.sep));};
 // Publish new evidence only after the complete payload has been written and closed.
 // A failed write keeps its owned pending file; an existing final is never replaced.
 const writeBytes=(file,bytes)=>{
  const temporary=file+'.'+crypto.randomBytes(6).toString('hex')+'.pending';let fd,primaryError=null,stage='open-temporary';
+ const readIdentity=()=>fs.lstatSync(temporary,{bigint:true,throwIfNoEntry:false});
+ const changed=()=>Object.assign(new Error('Budget receipt staging file identity changed'),{code:'RECEIPT_STAGING_IDENTITY_CHANGED'});
  try{
-  fd=fs.openSync(temporary,'wx');stage='write-temporary';fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);
+  fd=fs.openSync(temporary,'wx');stage='identify-temporary';
+  const opened=fs.fstatSync(fd,{bigint:true}),named=readIdentity();
+  // Windows handle and path stats can report different device IDs.
+  if(!named?.isFile()||opened.ino!==named.ino||opened.birthtimeNs!==named.birthtimeNs||
+     (process.platform!=='win32'&&opened.dev!==named.dev))throw changed();
+  const checkIdentity=()=>{
+   const current=readIdentity();
+   if(!current?.isFile()||current.dev!==named.dev||current.ino!==named.ino||current.birthtimeNs!==named.birthtimeNs)throw changed();
+  };
+  stage='write-temporary';fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);
   stage='close-temporary';try{fs.closeSync(fd);}finally{fd=undefined;}
-  stage='publish-final';fs.linkSync(temporary,file);stage='remove-temporary';fs.unlinkSync(temporary);
+  // These checks reject observed replacement; path operations are not atomic with them.
+  stage='publish-final';checkIdentity();fs.linkSync(temporary,file);
+  stage='remove-temporary';checkIdentity();fs.unlinkSync(temporary);
  }catch(error){primaryError=error;error.recordingFile=file;error.recordingTemporary=temporary;error.recordingStage=stage;throw error;}
  finally{if(fd!==undefined){try{fs.closeSync(fd);}catch(error){if(primaryError)primaryError.recordingCleanupError={code:error.code??error.name,message:error.message};else throw error;}}}
 };
-const write=(file,value)=>writeBytes(file,JSON.stringify(value,null,2)+'\n');
 function readGuardRecordingDiagnostic(processResult){
  const prefix='YMCC_SIM_RECEIPT_WRITE_FAILED ';
  const rows=(processResult.stderr??'').split(/\r?\n/).filter(line=>line.startsWith(prefix));
@@ -96,10 +151,13 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
  const originalDomain=command!==undefined;
  if(originalDomain&&(!command||typeof command.executable!=='string'||!path.isAbsolute(command.executable)||!Array.isArray(command.args)||command.args.some(a=>typeof a!=='string'||a.includes('\0'))||!Array.isArray(command.sourceInputs)||command.sourceInputs.length===0))throw Error('OWNED_COMMAND_INVALID');
  const parent=path.resolve(outDir??path.join(coreRoot,'Evidence/Build/optimized'));
+ const managed=process.env.YMCC_SIM_MANAGED_RUN;
+ if(managed&&(!inside(managed,parent)||path.relative(path.join(coreRoot,'Evidence/Build/Sim/Runs'),path.dirname(managed))))throw Error('FIXTURE_STORAGE_OUTPUT_ESCAPE');
  if(!inside(coreRoot,parent))throw Error('OPTIMIZATION_EVIDENCE_MUST_STAY_IN_CORE');
  let cursor=parent;while(!fs.existsSync(cursor))cursor=path.dirname(cursor);
  if(!inside(fs.realpathSync(coreRoot),fs.realpathSync(cursor)))throw Error('OPTIMIZATION_EVIDENCE_ESCAPE');
  const {runDir}=makeRunDirectory(parent),cleanupReserveMs=Math.min(120000,Math.max(250,Math.floor(budgetMs/10)));
+ const createdRun=managed?fs.lstatSync(runDir,{bigint:true}):null;
  const context={schemaVersion:1,kind:'ymcc-fixture-wall-budget',nonce:crypto.randomBytes(24).toString('hex'),repoRoot,runDir,args,budgetMs,cleanupReserveMs,deadlineEpochMs:Date.now()+Math.max(1,Math.floor(budgetMs-(performance.now()-started)))};
  const childDeadline=context.deadlineEpochMs-cleanupReserveMs-Math.min(1000,cleanupReserveMs);
  const caseDeadlineName='YMCC_SIM_CASE_DEADLINE_EPOCH_MS';
@@ -111,11 +169,13 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
  }
  const contextFile=path.join(runDir,'budget-context.json'),argumentsFile=path.join(runDir,'budget-arguments.json'),guardReceipt=path.join(runDir,'owned-job.json');
  const helper=path.join(repoRoot,'tools/ymcc_sim/global/host-process.ps1');
- const sourceFiles=[...new Set([helper,...additionalInputs,...(originalDomain?command.sourceInputs:[workerEntry]),fileURLToPath(import.meta.url),path.join(repoRoot,'tools/ymcc_sim/global/runner.mjs')])];
+ const hosted=process.env.GITHUB_ACTIONS==='true'&&process.env.YMCC_RELEASE_HOSTED_ENVIRONMENT==='1';
+ const sourceFiles=[...new Set([helper,...additionalInputs,...(originalDomain?command.sourceInputs:[workerEntry]),fileURLToPath(import.meta.url),path.join(repoRoot,'tools/ymcc_sim/global/runner.mjs'),fileURLToPath(new URL('../../boot_modes_fixture/harness.mjs',import.meta.url))])];
+ if(managed)sourceFiles.push(path.join(repoRoot,'tools/ymcc_sim/optimization/fixture-storage.ps1'));
  const executable=originalDomain?command.executable:process.execPath;
  const recordingErrors=[],unpersistedRecords=[];
  const record=(file,value,phase,json=false)=>{
-  const bytes=json?JSON.stringify(value,null,2)+'\n':value;
+  const bytes=json?JSON.stringify(value)+'\n':value;
   try{writeBytes(file,bytes);return true;}
   catch(error){recordingErrors.push({file,phase,stage:error.recordingStage??null,temporary:error.recordingTemporary??null,code:error.code??error.name,message:error.message,cleanupError:error.recordingCleanupError??null});unpersistedRecords.push({file,phase,bytes});return false;}
  };
@@ -160,10 +220,20 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
  const guardedGlobal=originalDomain&&(command.legacyGlobalDispatch===true||
   (command.args[0]&&path.relative(globalEntry,path.resolve(repoRoot,command.args[0]))===''));
  const forwarding=context.caseDeadlineForwarding;
- const env=guardedGlobal||forwarding?{...process.env}:process.env;
- if(guardedGlobal)env.YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS=String(childDeadline);
- if(forwarding?.effectiveEpochMs!=null)env[caseDeadlineName]=String(forwarding.effectiveEpochMs);
- const processResult=await runProcess(powershell,['-NoLogo','-NoProfile','-NonInteractive','-File',helper,'-ProgramPath',executable,'-ArgumentsPath',argumentsFile,'-DeadlineEpochMs',String(context.deadlineEpochMs),'-CleanupReserveMs',String(cleanupReserveMs),'-DeadlineReceiptPath',guardReceipt],{cwd:repoRoot,env,timeoutMs:Math.max(1,Math.floor(budgetMs-(performance.now()-started))),boundTimedOutOutput:true});
+ const scratch=managed?createFixtureCaseScratch(runDir):null;
+ const launch=async()=>{
+  const env=hosted?{...process.env}:fixturePowerShellJobEnvironment(scratch?.root??runDir);
+  // Retention is a parent decision, not an adapter input.
+  if(managed){
+   delete env.YMCC_SIM_DISPOSABLE_PLAN;
+   delete env.YMCC_SIM_TRANSIENT_REFERENCES;
+  }
+  if(guardedGlobal)env.YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS=String(childDeadline);
+  if(forwarding?.effectiveEpochMs!=null)env[caseDeadlineName]=String(forwarding.effectiveEpochMs);
+  const watch=managed?['-WatchFixtureStorage']:[];
+  return runProcess(powershell,['-NoLogo','-NoProfile','-NonInteractive','-File',helper,'-ProgramPath',executable,'-ArgumentsPath',argumentsFile,'-DeadlineEpochMs',String(context.deadlineEpochMs),'-CleanupReserveMs',String(cleanupReserveMs),'-DeadlineReceiptPath',guardReceipt,...watch],{cwd:repoRoot,env,timeoutMs:Math.max(1,Math.floor(budgetMs-(performance.now()-started))),boundTimedOutOutput:true});
+ };
+ const processResult=await launch();
  record(path.join(runDir,'budget.stdout.log'),processResult.stdout??'','captured-stdout');record(path.join(runDir,'budget.stderr.log'),processResult.stderr??'','captured-stderr');
  const guardRecordingDiagnostic=readGuardRecordingDiagnostic(processResult);
  let worker=null,plan=null,guard=null,workerReadError=null;
@@ -173,6 +243,12 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
  const ownedJobVerified=object(guard)&&guard.schemaVersion===1&&guard.jobDisposed===true&&Number.isInteger(guard.childPid)&&guard.childPid>0&&guard.exitCode===processResult.exitCode&&guard.deadlineEpochMs===context.deadlineEpochMs&&guard.cleanupReserveMs===cleanupReserveMs&&typeof guard.deadlineExpired==='boolean'&&guard.status===(guard.deadlineExpired?'TIMEOUT':guard.exitCode===0?'EXITED':'FAILED');
  const resourceZeroVerified=ownedJobVerified&&guard.resourceObservationVersion===1&&guard.jobAssigned===true&&guard.childExitedBeforeReturn===true&&guard.zeroObservedBeforeDispose===true&&guard.activeProcessesFinal===0&&Number.isInteger(guard.jobQueryCount)&&guard.jobQueryCount>0&&guard.cleanupError===null;
  const resourceNaturalZeroVerified=resourceZeroVerified&&guard.activeProcessesBeforeCleanup===0&&guard.terminationRequested===false&&guard.terminationSucceeded===false;
+ if(scratch){
+  try{
+   if(!resourceZeroVerified)throw Error('FIXTURE_STORAGE_SCRATCH_RETAINED_JOB_ZERO_UNPROVEN');
+   scratch.remove();
+  }catch(error){recordingErrors.push({file:scratch.root,phase:'scratch-cleanup',message:error.message});}
+ }
  const forcedReclaim=ownedJobVerified&&guard.resourceObservationVersion===1&&(guard.terminationRequested===true||guard.activeProcessesBeforeCleanup>0);
  const processTimeout=processResult.timedOut||processResult.exitCode===124||guard?.deadlineExpired===true||(!originalDomain&&workerValid&&/^TIMEOUT(?:_|$)/.test(worker.status));
  const ended=Number.isInteger(processResult.exitCode)&&!processResult.signal&&!processResult.launchError&&ownedJobVerified;
@@ -203,6 +279,7 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
  if(forcedReclaim)result.actualPassedThisRun=null;
  result.resourceProofScope=resourceNaturalZeroVerified?'Current guard observed this owned Job naturally at activeProcesses=0; not product handles or device return.':resourceZeroVerified?'Current guard observed owned-Job zero before disposal without proof of natural exit; not product handles or device return.':'No complete current owned-Job zero observation; legacy disposal proof is not resource-return acceptance.';
  const completed=finishRecording(result,processResult);
+ if(createdRun)Object.defineProperty(completed,'createdRun',{value:createdRun});
  if(processResult.stdout)process.stdout.write(processResult.stdout);if(processResult.stderr)process.stderr.write(processResult.stderr);
  console.log(JSON.stringify({status:result.status,runDir,budgetMs,wallMs:result.wallMs,deadlineEnforced:ownedJobVerified}));
  return completed;
@@ -220,7 +297,8 @@ export function validateLegacyRequest(request,repoRoot){
 }
 export async function runLegacyRequest(request,{repoRoot=path.resolve(import.meta.dirname,'../../..'),coreRoot=simulationCorePath()}={}){
  const selected=validateLegacyRequest(request,repoRoot);
- return runWithWallBudget(request.arguments,{repoRoot,coreRoot,budgetMs:selected.budgetMs,powershell:'pwsh.exe',outDir:path.join(coreRoot,'Evidence/Build/budget-'+request.domain),command:selected.command});
+ const outDir=process.env.YMCC_SIM_MANAGED_RUN?path.join(process.env.YMCC_SIM_MANAGED_RUN,'budget'):path.join(coreRoot,'Evidence/Build/budget-'+request.domain);
+ return runWithWallBudget(request.arguments,{repoRoot,coreRoot,budgetMs:selected.budgetMs,powershell:'pwsh.exe',outDir,command:selected.command});
 }
 export async function readLegacyRequest(input,{timeoutMs=10000}={}){
  const chunks=[];let bytes=0,timer;
@@ -238,6 +316,7 @@ export async function readLegacyRequest(input,{timeoutMs=10000}={}){
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  Promise.resolve().then(async()=>{
+  if(process.argv.length===3&&process.argv[2]==='--local-cli-request-stdin')return runLocalCliRequest(await readLegacyRequest(process.stdin));
   if(process.argv.length!==3||process.argv[2]!=='--legacy-request-stdin')throw Error('LEGACY_BUDGET_STDIN_REQUEST_REQUIRED');
   return (await runLegacyRequest(await readLegacyRequest(process.stdin))).exitCode;
  }).then(code=>process.exitCode=code).catch(error=>{console.error('YMCC_EXECUTION_BUDGET_ERROR '+error.message);process.exitCode=3;});

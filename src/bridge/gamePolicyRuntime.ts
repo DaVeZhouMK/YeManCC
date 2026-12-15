@@ -13,7 +13,7 @@ import { loadGameCustomConfig, loadPerformanceSchedule, restorePerformanceSchedu
 import { applyGameCorePolicy, clearGameCorePolicy, detectGameCorePolicy, onForegroundSmtApplied } from './gameCorePolicy';
 import { registerScheduledTask } from '@/scheduler';
 import { powerLifecycle } from './api';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerWriteScope } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 import { isQuickActionBusy } from './quickActionLock';
 import { createPowerResumeQueue } from './powerResume';
 import { getSettingsGeneration } from './settingsRepository';
@@ -68,11 +68,15 @@ let stopRetry: (() => void) | null = null;
 let tdpPending = false, tdpNextCheck = 0, tdpChecksRemaining = 0, tdpCeiling = 0;
 let lastWakeGeneration = 0, tdpObservedAt = 0, tdpHighSince = 0, tdpCorrectionAfter = 0;
 let lastWakeSuspendSerial: number | undefined;
+let tdpObservationPowerKey: string | undefined;
+let tdpCorrectionPowerKey: string | undefined;
 function resetTdpChecks(): void {
   invalidTdpRecovery = null;
   tdpPending = true; tdpNextCheck = 0; tdpChecksRemaining = 2;
   tdpAppliedIntent = '';
   tdpCeiling = 0; tdpObservedAt = 0; tdpHighSince = 0;
+  tdpObservationPowerKey = undefined;
+  tdpCorrectionPowerKey = undefined;
 }
 // Two bounded settle checks cover OEM software that writes after wake. Reuse
 // the existing resident task; healthy owners have no periodic hardware probe.
@@ -95,6 +99,14 @@ export function requestGamePolicyTdpReconciliation(generation: number): boolean 
 }
 function observeTdp(snapshot: MonitorSnapshotView | null): void {
   if (!active || powerHeld || tdpCeiling <= 0 || invalidTdpRecovery) return;
+  const power = getSharedPowerLifecycle();
+  const powerKey = sharedPowerOperationKey(power);
+  if (!powerKey || power?.scopeReadbackPending) return;
+  if (powerKey !== tdpObservationPowerKey) {
+    tdpObservationPowerKey = powerKey;
+    tdpObservedAt = 0;
+    tdpHighSince = 0;
+  }
   const top = snapshot?.top, now = Date.now(), at = snapshot?.fps?.hardwareObservedAt || top?.ts;
   if (!top || snapshot?.hwDown || top.hwDown || top.cpuPowerValid === false ||
       !monitorProofFresh(top.ts, now, 6000) || !monitorProofFresh(at, now, 6000) || at! > top.ts ||
@@ -109,6 +121,7 @@ function observeTdp(snapshot: MonitorSnapshotView | null): void {
   if (!tdpHighSince || interrupted) tdpHighSince = at!;
   if (at! - tdpHighSince < 6000 || now < tdpCorrectionAfter) return;
   tdpCorrectionAfter = now + 30000; tdpHighSince = 0;
+  tdpCorrectionPowerKey = powerKey;
   tdpPending = true; tdpNextCheck = 0; tdpChecksRemaining = 0;
   ensureRetry(); void reconcile();
 }
@@ -193,19 +206,34 @@ async function reconcile(): Promise<void> {
     const tdpBank = enabledEntry ? continuousControlsForEntry(enabledEntry, schedule)[side] : continuousControlsFromSchedule(schedule)[side];
     const canOwnTdp = !schedule.suspended && (enabledEntry || schedule.configured);
     tdpCeiling = canOwnTdp ? tdpBank.tdp : 0;
-    if (!canOwnTdp) { tdpPending = false; tdpChecksRemaining = 0; invalidTdpRecovery = null; }
+    if (!canOwnTdp) {
+      tdpPending = false;
+      tdpChecksRemaining = 0;
+      tdpCorrectionPowerKey = undefined;
+      invalidTdpRecovery = null;
+    }
     else if (tdpBank.tdpValid === false) {
+      tdpCorrectionPowerKey = undefined;
       invalidTdpRecovery ??= beginInvalidTdpRecovery(Date.now());
       tdpPending = true; tdpNextCheck = invalidTdpRecovery.nextCheck;
     } else invalidTdpRecovery = null;
     const reconcileTdp = async (alreadyApplied = false) => {
       if (invalidTdpRecovery) { await reconcileInvalid(); return; }
       const now = Date.now();
-      if (!tdpPending || now < tdpNextCheck || !current()) return;
+      if (!tdpPending || !current()) return;
+      if (tdpCorrectionPowerKey && tdpCorrectionPowerKey !== sharedPowerOperationKey(admittedPower)) {
+        tdpPending = false;
+        tdpCorrectionPowerKey = undefined;
+        return;
+      }
+      if (now < tdpNextCheck) return;
       const applied = alreadyApplied || await reconcilePerformanceScheduleTdp(current).catch(() => false);
       if (!current()) return;
       if (!applied) { tdpNextCheck = now + 30000; return; }
-      if (tdpChecksRemaining <= 0) tdpPending = false;
+      if (tdpChecksRemaining <= 0) {
+        tdpPending = false;
+        tdpCorrectionPowerKey = undefined;
+      }
       else { tdpNextCheck = now + (tdpChecksRemaining === 2 ? 3000 : 7000); tdpChecksRemaining -= 1; }
     };
     if (!gameCurrent()) {
@@ -239,6 +267,7 @@ async function reconcile(): Promise<void> {
       : normalizeHyperThreadMode(schedule.hyperThreadPolicy);
     const coreSignature = JSON.stringify([identity, hyperIntent]);
     let performancePending = false;
+    let bankRestoreFailed = false;
     if (!gameCurrent()) return;
     let bankApplied = false;
     if (performanceSignature !== appliedPerformance && performanceSignature !== appliedCpuIntent) {
@@ -248,10 +277,11 @@ async function reconcile(): Promise<void> {
       if (!schedule.suspended && (enabledEntry || schedule.configured) && tdpBank.cpuValid !== false) {
         const restored = await withPolicyReadSignal(signal => restorePerformanceScheduleIfConfigured(undefined, {
           automaticOnly: true, restoreRemembered: true, withReceipt: true, ownsPowerRequest: gameCurrent, powerReadSignal: signal,
-        }));
+        })).catch(() => null);
         if (!gameCurrent()) return;
-        if (restored.applied) { appliedPerformance = performanceSignature; bankApplied = true; }
-        else if (restored.application && restored.application.cpu !== 'unconfirmed') appliedCpuIntent = performanceSignature;
+        bankRestoreFailed = restored === null;
+        if (restored?.applied) { appliedPerformance = performanceSignature; bankApplied = true; }
+        else if (restored?.application && restored.application.cpu !== 'unconfirmed') appliedCpuIntent = performanceSignature;
         else performancePending = true;
       }
       if (!gameCurrent()) return;
@@ -260,7 +290,8 @@ async function reconcile(): Promise<void> {
     // the resident was waiting. Consume that receipt once; later settle checks
     // still run, but the commit itself must not be written a second time.
     if (tdpAppliedIntent === performanceSignature) { bankApplied = true; tdpAppliedIntent = ''; }
-    await reconcileTdp(bankApplied);
+    // A failed bank remains due for retry; independent frame/SMT owners can proceed.
+    if (!bankRestoreFailed) await reconcileTdp(bankApplied);
     if (!gameCurrent()) return;
     const frameSignature=JSON.stringify([identity,side,!!enabledEntry,frameOwner?.enabled,frames[side].fps,frames[side].lastFps]);
     let framePending = false;
@@ -286,19 +317,23 @@ async function reconcile(): Promise<void> {
       const capabilities = await withPolicyReadSignal(detectGameCorePolicy);
       if (!capabilities) return; // failed probe is not permission to drop a lease.
       if (coreSignature === appliedCore && gameCurrent()) { dirty = retryPending; return; }
+      // Zero counts also come from an incomplete native topology read. Keep the
+      // saved SMT intent pending instead of clearing and acknowledging it.
+      if (game && hyperIntent === 'off' && !capabilities.smtAvailable &&
+          !(capabilities.smtPhysical > 0 && capabilities.smtLogical === capabilities.smtPhysical)) return;
       const mode = 'default';
       const hyper = capabilities.smtAvailable ? hyperIntent : 'default';
-      const powerScope = sharedPowerWriteScope(admittedPower);
-      if (!powerScope || !gameCurrent() || coreWritePending) return;
+      const power = captureSharedPowerPublicationPermit();
+      if (!power || !gameCurrent() || coreWritePending) return;
       coreWritePending = true;
       uncertainCore = '';
       // A new write may change the prior policy before the reply is received.
       appliedCore = '';
       try {
         if (game && (mode !== 'default' || hyper !== 'default')) {
-          const result = await applyGameCorePolicy(game, mode, hyper, powerScope, true);
+          const result = await applyGameCorePolicy(game, mode, hyper, power.wire, true);
           if (!result.ok || !result.applied) return;
-        } else if (!await clearGameCorePolicy(powerScope, undefined, true)) return;
+        } else if (!await clearGameCorePolicy(power.wire, undefined, true)) return;
         appliedCore = coreSignature;
       } catch (error) {
         uncertainCore = coreSignature;
@@ -412,6 +447,7 @@ export function stopGamePolicyRuntime(): void {
   invalidTdpRecovery = null;
   active = false; epoch += 1; retireWork(); powerHeld = true; powerGeneration = 0;
   tdpPending = false; tdpCeiling = 0; tdpHighSince = 0;
+  tdpCorrectionPowerKey = undefined;
   appliedPerformance = '';
   tdpAppliedIntent = '';
   appliedCpuIntent = '';

@@ -1,4 +1,5 @@
 import { APP_VERSION } from '@/version';
+import type { PauseRead } from '@/bridge/gameproc';
 import { invoke, isNativeRuntime, IpcTimeoutError } from '@/bridge/ipc';
 import { PersistentFrontendErrorLog, sanitizeFrontendError, type FrontendErrorRecord } from './repairModel';
 
@@ -79,6 +80,31 @@ const log = new PersistentFrontendErrorLog((() => {
   catch { recordDeliveryFailure('frontend-error', 'sender-exception'); return null; }
 })(), STORAGE_KEY);
 
+// Only committed menu reads, never a pending/retired read or a command outcome.
+// Keep the last four changes in this renderer; no logging IPC on the menu path.
+type QuickPauseRead = {
+  targetReady: boolean; targetPid: number | null; targetCreated: string | null;
+  source: NonNullable<PauseRead['markerSource']>; firstMarkerPid: number | null; lastReadUnixMs: number;
+};
+const quickPauseReads: QuickPauseRead[] = [];
+export function observeQuickPauseRead(ready: boolean, target: { pid: number; processCreated: string } | null, state: PauseRead): void {
+  try {
+    if (!state.markerSource) return;
+    const pid = ready && target ? target.pid : null;
+    const created = ready && target ? target.processCreated : null;
+    const marker = state.firstMarkerPid ?? null;
+    const last = quickPauseReads[quickPauseReads.length - 1];
+    if (last && last.targetReady === ready && last.targetPid === pid && last.targetCreated === created &&
+        last.source === state.markerSource && last.firstMarkerPid === marker) {
+      last.lastReadUnixMs = Date.now();
+      return;
+    }
+    quickPauseReads.push({ targetReady: ready, targetPid: pid, targetCreated: created,
+      source: state.markerSource, firstMarkerPid: marker, lastReadUnixMs: Date.now() });
+    if (quickPauseReads.length > 4) quickPauseReads.shift();
+  } catch { /* Diagnostics cannot change menu availability. */ }
+}
+
 export function frontendDiagnosticDeliveryEvidence() {
   return {
     schema: 1, scope: 'current-renderer-module-lifetime;not-native-write-proof',
@@ -87,6 +113,7 @@ export function frontendDiagnosticDeliveryEvidence() {
       counts: Object.fromEntries(deliveryOutcomes.map((outcome, j) => [outcome, deliveryCounts[i][j]])),
       capacityRejectedRequests: capacityRejectedByChannel[i],
     })),
+    quickPauseReads: { schema: 1, rows: quickPauseReads.map(row => ({ ...row })) },
     overlaySessionEntry: { schema: 1, counterLimit: Number.MAX_SAFE_INTEGER,
       scope: 'completed-renderer-native-ui-input-session-gate;module-lifetime',
       counts: { activePass: overlaySessionEntryCounts[0], activeReject: overlaySessionEntryCounts[1],

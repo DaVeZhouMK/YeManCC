@@ -103,6 +103,15 @@ int wmain(int argc,wchar_t** argv){try{
     store=std::make_unique<ymcc::media::Store>(data);
     snapshot.generation=7;snapshot.publicationRevision=19;snapshot.flags=power::kKnown|power::kHardwareAllowed;
     const auto inv="gameMedia.inventory",pol="gameMedia.preparationPolicy";
+    const auto rendererCapacity=[&](std::uint64_t revision){
+        return json{{"powerScope",json::array({snapshot.generation,snapshot.suspendSerial,snapshot.observedNotificationSequence})},
+                    {"powerPublicationRevision",revision}};
+    };
+    const auto staleCapacity=rendererCapacity(snapshot.publicationRevision);
+    ++snapshot.publicationRevision;
+    check(rejected([&]{prep(ingress(pol,staleCapacity));})&&calls==0,"stale renderer publication was re-stamped for capacity work");
+    const auto currentCapacity=ingress(pol,rendererCapacity(snapshot.publicationRevision));
+    check(currentCapacity.contains("_nativeMediaReadPower"),"current renderer publication did not earn a Native capacity proof");
     auto oldInventory=ingress(inv,nullptr),oldCapacity=ingress(pol,nullptr);revoke();
     check(rejected([&]{inventory(oldInventory);})&&calls==0,"old queued inventory entered old work in new Ready");
     check(rejected([&]{prep(oldCapacity);})&&calls==0,"old queued capacity entered old work in new Ready");

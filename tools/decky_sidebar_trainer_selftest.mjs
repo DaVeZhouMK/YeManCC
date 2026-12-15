@@ -10,20 +10,25 @@ const read=p=>fs.readFileSync(path.join(root,p),'utf8');
 const key=load(read('src/bridge/gamePolicyHysteresis.ts'));
 const gameModule=load(read('src/bridge/deckyGameActions.ts'),{'./gamePolicyHysteresis':key});
 const {gameMirrorIdentity}=gameModule;
-const {createTrainerMirrorActions,trainerMirrorSource}=load(read('src/bridge/deckyTrainerActions.ts'),{'./deckyGameActions':gameModule});
+const powerModule=load(read('src/bridge/powerLifecycleState.ts'),{'./ipc':{invoke:()=>{throw Error('Unexpected power read');}}});
+const readyPower={generation:1,phase:'ready',hardwareWritesAllowed:true,known:true,publicationRevision:1,observedNotificationSequence:0,suspendSerial:0};
+const {createTrainerMirrorActions,trainerMirrorSource}=load(read('src/bridge/deckyTrainerActions.ts'),{'./deckyGameActions':gameModule,'./powerLifecycleState':powerModule});
 const cases=[];const check=async(name,fn)=>{await fn();cases.push({name,status:'passed'});};
 const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();await new Promise(resolve=>setImmediate(resolve));};
 const defer=()=>{let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j;});return {promise,resolve,reject};};
 const installed={gameName:'Fixture Game',origin:'verified-fixture',folder:'C:\\Fixture\\Trainers\\Game',path:'C:\\Fixture\\Trainers\\Game\\Trainer.exe',sha256:'a'.repeat(64),modified:1};
 const game={pid:101,processCreated:'birth-A',path:'C:/Games/Game.exe',name:'Game.exe',title:'Fixture Game',ts:0};
 function adapterFixture(){
- const state={game:structuredClone(game),ready:structuredClone(installed),allowed:true,busy:false,expired:false,power:{generation:1,phase:'ready',hardwareWritesAllowed:true},powerHook:null,launchHook:null,launches:0,invalidations:0,lookups:0};
+ const state={game:structuredClone(game),ready:structuredClone(installed),allowed:true,busy:false,expired:false,power:{...readyPower},powerHook:null,launchHook:null,launches:0,invalidations:0,lookups:0};
  const adapter=createTrainerMirrorActions({allowed:()=>state.allowed,game:()=>state.game,label:detectedGameName,
   ready:()=>{state.lookups++;return state.ready?{...state.ready,modified:state.lookups}:null;},
   power:async()=>state.powerHook?await state.powerHook():structuredClone(state.power),busy:()=>state.busy,invalidate:()=>state.invalidations++,
-  launch:async(target,isCurrent)=>{state.launches++;assert.deepEqual(target,game);if(!await isCurrent())throw Error('Inert owner refuses changed target');return state.launchHook?state.launchHook(isCurrent):{action:'opened'};}});
+  launch:async(target,isCurrent,permit)=>{state.launches++;state.launchPermit=permit;assert.deepEqual(target,game);if(!await isCurrent())throw Error('Inert owner refuses changed target');return state.launchHook?state.launchHook(isCurrent):{action:'opened'};}});
  const context={generation:1,revision:1,gameIdentity:gameMirrorIdentity(game),controlAdmission:{trainer:trainerMirrorSource(installed)},checkpoint:()=>{if(state.expired)throw Error('Expired peer');}};
- return {state,adapter,context,view:()=>adapter.view(state.game,state.ready),run:(args={field:'trainer',value:'open'})=>adapter.execute(args,context)};
+ return {state,adapter,context,view:()=>adapter.view(state.game,state.ready),run:(args={field:'trainer',value:'open'})=>{
+  const gameActionPermit=powerModule.captureSharedPowerPublicationPermit(()=>state.power);
+  return adapter.execute(args,{...context,gameActionPermit});
+ }};
 }
 await check('stable admission ignores the owner lookup timestamp but includes filename and hash',()=>{
  assert.equal(trainerMirrorSource(installed),trainerMirrorSource({...installed,modified:Date.now()}));
@@ -55,8 +60,48 @@ await check('strict open intent accepts no path, title, URL, download or alterna
  for(const args of [{field:'trainer',value:'download'},{field:'trainer',value:'open',path:installed.path},{field:'trainer',value:'open',url:'https://invalid.test'},{field:'wrong',value:'open'}]){const f=adapterFixture();await assert.rejects(f.run(args),/INVALID_REQUEST/);assert.equal(f.state.launches,0);f.adapter.stop();}
 });
 await check('a game switch while awaiting power prevents the original launcher',async()=>{const f=adapterFixture(),done=defer();f.state.powerHook=()=>done.promise;const pending=f.run();f.state.game={...game,pid:202,processCreated:'birth-B'};done.resolve(f.state.power);await assert.rejects(pending,/CONTEXT_CHANGED/);assert.equal(f.state.launches,0);f.adapter.stop();});
+await check('a same-generation publication change during the first power read cannot launch',async()=>{
+ const f=adapterFixture(),done=defer();f.state.powerHook=()=>done.promise;const pending=f.run();
+ f.state.power.publicationRevision++;done.resolve({...f.state.power});await assert.rejects(pending,/CONTEXT_CHANGED/);
+ assert.equal(f.state.launches,0);assert.equal(f.view().pending,false);
+ f.state.powerHook=null;assert.equal((await f.run()).pending,true);await flush();
+ assert.equal(f.state.launchPermit.wire.powerPublicationRevision,2);assert.match(f.view().notice,/已启动/);f.adapter.stop();
+});
+await check('trainer terminal notices cannot cross an unbroadcast Native sleep',async()=>{
+ for(const success of [true,false]){
+  const f=adapterFixture(),done=defer();
+  f.state.launchHook=()=>done.promise;
+  try {
+   await f.run();await flush();assert.equal(f.state.launches,1);
+   f.state.powerHook=()=>({...readyPower,phase:'suspending',hardwareWritesAllowed:false,
+    notificationPending:true,publicationRevision:2,observedNotificationSequence:1,suspendSerial:1});
+   if(success)done.resolve({action:'opened',notice:'late launch'});else done.reject(Error('late failure'));
+   await flush();
+   assert.equal(f.view().pending,false);
+   assert.equal(f.view().notice,'');
+   assert.equal(f.state.launches,1);
+  } finally {f.adapter.stop();}
+ }
+});
+await check('a submitted launch holds the button but cannot display a retired receipt',async()=>{
+ for(const ok of [true,false]){
+  const f=adapterFixture(),done=defer();f.state.launchHook=()=>done.promise;await f.run();await flush();
+  f.state.power.publicationRevision++;assert.equal(f.view().pending,true);await assert.rejects(f.run(),/BUSY/);
+  if(ok)done.resolve({action:'opened',notice:'stale receipt'});else done.reject(Error('stale failure'));
+  await flush();assert.equal(f.view().pending,false);assert.equal(f.view().notice,'');assert.equal(f.state.launches,1);f.adapter.stop();
+ }
+});
 await check('owner callback rejects game, source, power and peer changes before file execution',async()=>{
- for(const mutate of [s=>s.game={...game,processCreated:'reused-PID'},s=>s.ready=null,s=>s.power.generation++,s=>s.expired=true]){const f=adapterFixture(),done=defer();let current;f.state.launchHook=check=>{current=check;return done.promise;};await f.run();await flush();mutate(f.state);assert.equal(await current(),false);done.reject(Error('Inert target revoked'));await flush();f.adapter.stop();}
+ for(const [boundary,mutate] of [['target',s=>s.game={...game,processCreated:'reused-PID'}],['source',s=>s.ready=null],['generation',s=>s.power.generation++],['peer',s=>s.expired=true],['publication only',s=>s.power.publicationRevision++],['pending notification',s=>s.power.notificationPending=true]]){const f=adapterFixture(),done=defer();let current;f.state.launchHook=check=>{current=check;return done.promise;};await f.run();await flush();mutate(f.state);assert.equal(await current(),false,boundary);done.reject(Error('Inert target revoked'));await flush();assert.equal(f.state.launches,1,'retired intent is not replayed');f.adapter.stop();}
+});
+await check('a retired click does not resume, but a new click uses the current Ready publication',async()=>{
+ const f=adapterFixture(),done=defer();let oldCheck;
+ f.state.launchHook=current=>{oldCheck=current;return done.promise;};
+ await f.run();await flush();f.state.power.publicationRevision++;
+ assert.equal(await oldCheck(),false);done.reject(Error('Inert old click retired'));await flush();
+ assert.equal(f.state.launches,1);assert.equal(f.view().pending,false);
+ f.state.launchHook=null;assert.equal((await f.run()).pending,true);await flush();
+ assert.equal(f.state.launches,2);assert.match(f.view().notice,/已启动/);f.adapter.stop();
 });
 await check('an old game launch outcome never appears on a new game or updated trainer source',async()=>{
  const f=adapterFixture();await f.run();await flush();assert.match(f.view().notice,/已启动/);f.state.game={...game,pid:202};assert.equal(f.view().notice,'');f.state.game=structuredClone(game);f.state.ready={...installed,sha256:'b'.repeat(64)};assert.equal(f.view().notice,'');f.adapter.stop();
@@ -73,16 +118,23 @@ function ownerFixture(){
   sha256File:async p=>{assert.equal(p,installed.path);return state.hash;},mkdir:async()=>{},remove:async()=>{},
   writeTextFileAtomic:async(p,text)=>{state.writes.push({p,text});state.documents.set(p,text);},readTextFile:async(p)=>{state.reads.push(p);assert(state.documents.has(p),'Original pending request must exist before launch');const pending=state.documents.get(p),sent=state.shellCalls.at(-1);if(!sent)return pending;assert.equal(sent.args[sent.args.indexOf('-ResultPath')+1],p);return JSON.stringify({...JSON.parse(pending),requestId:sent.args[sent.args.indexOf('-RequestId')+1],pending:false,ok:state.trainerExists&&state.hash===installed.sha256,error:'fixture backend rejects changed/missing file',code:'trainer-changed'});}},
   shell:{hidden:async(exe,args)=>{assert.equal(exe,'powershell.exe');assert(args[args.indexOf('-File')+1].endsWith('YeManTrainerLaunch.ps1'));assert.equal(args[args.indexOf('-Mode')+1],'Trainer');assert.equal(args[args.indexOf('-TrainerPath')+1],installed.path);state.shellCalls.push({exe,args});if(state.trainerExists&&state.hash===installed.sha256)state.externalLaunches++;return {ok:true};}}};
- api.powerLifecycle={get:async()=>({phase:'ready',generation:1,inputReady:true,hardwareWritesAllowed:true,known:true})};
+ const fact={...readyPower,inputReady:true};
+ api.powerLifecycle={get:async()=>({...fact})};
  const power=load(read('src/bridge/powerLifecycleState.ts'),{'./ipc':{on:()=>()=>{},invoke:async command=>{
   assert.equal(command,'power.lifecycle');return api.powerLifecycle.get();
- }}});
- const lifecycle=load(read('src/bridge/trainerLifecycle.ts'),{'./api':api,'./powerLifecycleState':power});
- const owner=load(read('src/bridge/gameTrainer.ts')+'\nexport function seedReadyForTest(name,path,state){states.set(trainerTaskKey(name,path),state);}',{'./api':api,'./trainerLifecycle':lifecycle,'./gamedetect':{cleanGameTitle:name=>name.trim()},'./settingsRepository':{getSettingsGeneration:()=>1},'@/robust/frontendDiagnostics':{reportFrontendError:()=>{}}},{TextEncoder,setTimeout:(fn,delay)=>{assert.equal(delay,5000,'Only current bounded config IO deadlines are allowed');return setTimeout(fn,delay);},clearTimeout});
+ }}},{AbortController});
+ const lifecycle=load(read('src/bridge/trainerLifecycle.ts'),{'./api':api,'./powerLifecycleState':power},{AbortController});
+ const owner=load(read('src/bridge/gameTrainer.ts')+'\nexport function seedReadyForTest(name,path,state){states.set(trainerTaskKey(name,path),state);}',{'./api':api,'./trainerLifecycle':lifecycle,'./powerLifecycleState':power,'./gamedetect':{cleanGameTitle:name=>name.trim()},'./settingsRepository':{getSettingsGeneration:()=>1},'@/robust/frontendDiagnostics':{reportFrontendError:()=>{}}},{TextEncoder,setTimeout:(fn,delay)=>{assert.equal(delay,5000,'Only current bounded config IO deadlines are allowed');return setTimeout(fn,delay);},clearTimeout});
  const ready={ok:true,state:'ready',gameName:game.title,trainerGameName:installed.gameName,trainerPath:installed.path,trainerFolder:installed.folder,sha256:installed.sha256,origin:installed.origin,identity:{method:'steam-manifest',steamAppId:'480',manifestPath:'C:/Fixture/steamapps/appmanifest_480.acf'}};
  owner.seedReadyForTest(game.title,game.path,ready);
  const options={isTargetCurrent:async()=>{state.targetChecks++;return state.current;}};
- return {state,owner,ready,options,run:()=>owner.launchReadyGameTrainer(game.title,game.path,options)};
+ return {state,owner,ready,options,run:()=>{
+  const stop=power.onSharedPowerLifecycle(()=>{});
+  power.beginSharedPowerLifecycleReadback()(fact);
+  const result=owner.launchReadyGameTrainer(game.title,game.path,options);
+  void result.then(stop,stop);
+  return result;
+ }};
 }
 await check('original ready query is exact by title and EXE path, needs a verified SHA and has zero IO',()=>{
  const f=ownerFixture();assert(f.owner.getReadyGameTrainer(game.title,game.path));assert.equal(f.owner.getReadyGameTrainer('Other Game',game.path),null);assert.equal(f.owner.getReadyGameTrainer(game.title,'C:/Other/Game.exe'),null);assert.equal(f.state.reads.length+f.state.writes.length+f.state.shellCalls.length,0);
@@ -100,7 +152,7 @@ await check('original owner treats downloading, unavailable and ambiguous ready 
 });
 
 const runId='a'.repeat(32),peer={connection:'1',runId,connected:true};
-async function hostFixture(initial){const f=await createMirrorHostFixture(initial?{initial}:{});f.ready();let sequence=0;
+async function hostFixture(initial){const f=await createMirrorHostFixture({initial,scopedAudioPower:true});f.ready();let sequence=0;
  f.requestSnapshot=async subscribe=>{f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId,...(subscribe===undefined?{}:{subscribe})}});await flush();return f.replies.filter(r=>r.message.type==='snapshot').at(-1)?.message.snapshot;};
  f.edit=async(snapshot,field='trainer',value='open')=>{const n=f.replies.length;sequence++;const request={command:'game.setField',runId,id:'trainer:'+sequence,clientId:'trainer',sequence,generation:snapshot.generation,revision:snapshot.revision,identity:snapshot.game.identity,args:{field,value}};f.emit('deckySidebar.mirrorRequest',{...peer,request});await flush();return {request,reply:f.replies.slice(n).find(r=>r.message.type==='reply')?.message};};
  f.seed=()=>{f.state.trainer={targetName:detectedGameName(f.state.game),targetPath:f.state.game.path,installed:structuredClone(installed)};f.trainerChanged();};return f;}
@@ -114,6 +166,40 @@ await check('production pending launch releases relay controls while retaining t
  f.emit('deckySidebar.mirrorRequest',{...peer,request:first.request});await flush();assert.equal(f.counts.trainerLaunches,1);
  done.resolve({action:'opened'});await flush();const latest=await f.requestSnapshot();assert.equal(latest.trainer.pending,false);assert.equal(latest.trainer.notice,'已启动当前游戏修改器');assert.equal(f.counts.inputSaves,1);assert.equal(f.counts.saves,0);
  }finally{done.resolve({});await flush();f.stop();}});
+await check('production Host reads Native power again after the pending trainer reply',async()=>{
+ for (const succeeds of [true, false]) {
+  const obsoleteNotice = succeeds ? 'obsolete trainer launch' : 'obsolete trainer failure';
+  const f=await hostFixture(seed()),done=defer();
+  try {
+   f.seed();f.state.trainerLaunchHook=()=>done.promise;
+   const {reply}=await f.edit(await f.requestSnapshot());
+   assert.equal(reply.result.pending,true);
+   assert.equal(f.counts.trainerLaunches,1);
+   const publicPower=f.getSharedPower();
+   assert.equal(publicPower.phase,'ready');
+   const reads=f.counts.power,n=f.replies.length;
+   Object.assign(f.state.power,{phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,
+    publicationRevision:publicPower.publicationRevision+1,observedNotificationSequence:publicPower.observedNotificationSequence+1,
+    suspendSerial:publicPower.suspendSerial+1});
+   assert.equal(f.getSharedPower().publicationRevision,publicPower.publicationRevision);
+   if (succeeds) done.resolve({notice: obsoleteNotice});
+   else done.reject(new Error(obsoleteNotice));
+   await flush();
+   assert(f.counts.power>reads,'pending relay reply must leave Native readback available');
+   // Snapshots can be withheld while power is unready. Check a fresh Ready
+   // snapshot rather than the last pending snapshot sent before sleep.
+   Object.assign(f.state.power,{phase:'ready',hardwareWritesAllowed:true,notificationPending:false,
+    generation:publicPower.generation+1,publicationRevision:publicPower.publicationRevision+2});
+   f.powerChanged();await flush();
+   const current=await f.requestSnapshot();
+   assert.equal(current.generation,f.state.power.generation);
+   assert.equal(current.trainer.pending,false);
+   assert.equal(current.trainer.notice,'');
+   assert(!JSON.stringify(f.replies.slice(n)).includes(obsoleteNotice));
+   assert.equal(f.counts.trainerLaunches,1);
+  } finally {done.resolve({});await flush();f.stop();}
+ }
+});
 await check('production launch intent cannot fall through to a profile write',async()=>{const f=await hostFixture();try{f.seed();const snap=await f.requestSnapshot(),result=await f.edit(snap);assert.equal(result.reply.ok,true);assert.equal(f.counts.trainerLaunches,1);assert.equal(f.counts.saves,0);assert.equal(f.counts.inputSaves,0);assert.equal(f.counts.monitorSaves,0);assert.equal(f.counts.fanSaves,0);}finally{f.stop();}});
 await check('production host loses trainer availability on current-game path change or no game',async()=>{const f=await hostFixture();try{f.seed();assert.equal((await f.requestSnapshot()).trainer.available,true);f.state.game={...f.state.game,path:'C:/Other/Game.exe'};f.gameChanged();await flush();assert.equal((await f.requestSnapshot()).trainer.available,false);f.state.game=null;f.gameChanged();await flush();assert.equal((await f.requestSnapshot()).trainer.available,false);}finally{f.stop();}});
 await check('a stale-game revision/identity never reaches the original ready launcher',async()=>{const f=await hostFixture();try{f.seed();const snap=await f.requestSnapshot();f.state.game={...f.state.game,pid:202,processCreated:'birth-B'};f.gameChanged();await flush();const result=await f.edit(snap);assert.equal(result.reply.ok,false);assert.equal(f.counts.trainerLaunches,0);}finally{f.stop();}});

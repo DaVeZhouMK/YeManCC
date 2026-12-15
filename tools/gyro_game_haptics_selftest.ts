@@ -26,8 +26,9 @@ await test('Late native receipt never emits an unowned zero after exit',async()=
 await test('Sleep denies writes, and late receipts do not renew admission or replay',async()=>{
  let power:ReturnType<NonNullable<import('../src/gyroSimulation/haptics').HapticDependencies['power']>>=null, now=0;
  const calls:Record<string,unknown>[]=[];
+ let reconciles=0;
  let resolvePulse!:(value:unknown)=>void, changed!:()=>void;
- const h=new GameHaptics({native:true,pad:()=>null,now:()=>now,power:()=>power,observePower:cb=>{changed=cb;return()=>{};},invoke:async(cmd,args={})=>{
+ const h=new GameHaptics({native:true,pad:()=>null,now:()=>now,power:()=>power,observePower:cb=>{changed=cb;return()=>{};},reconcilePower:()=>{reconciles++;},invoke:async(cmd,args={})=>{
   if(cmd==='gamepad.feedbackCapabilities')return{vibrationAvailable:true};calls.push(args);return new Promise(resolve=>{resolvePulse=resolve;});
  }});
  await h.start();h.pulse('shot');assert.equal(calls.length,0);
@@ -37,6 +38,18 @@ await test('Sleep denies writes, and late receipts do not renew admission or rep
  power={...ready,generation:3,suspendSerial:2,publicationRevision:10};changed();await tick();assert.equal(calls.length,1);
  h.pulse('collision');assert.equal(calls.length,2);assert.equal(calls[1].powerPublicationRevision,10);
  resolvePulse({ok:true});await tick();assert.equal(h.receipts[1].accepted,true);
+ // Native observes the next sleep edge before the shared Ready changes.
+ now+=500;h.pulse('shot');assert.equal(calls.length,3);
+ resolvePulse({ok:false,attempted:false,reason:'power-transition'});await tick();
+ assert.equal(reconciles,1,'request shared reconciliation after a Native power refusal');
+ now+=10000;power={...power,admissionRevision:1};changed();h.pulse('shot');await tick();
+ assert.equal(calls.length,3,'a delayed notice must not reopen the refused publication');
+ h.stop();await h.start();h.pulse('shot');await tick();
+ assert.equal(calls.length,3,'restarting the same preview must retain the refusal');
+ power={...power,publicationRevision:11};changed();await tick();
+ assert.equal(calls.length,3,'shared Ready must not replay skipped pulses');
+ h.pulse('collision');assert.equal(calls.length,4);assert.equal(calls[3].powerPublicationRevision,11);
+ resolvePulse({ok:true});await tick();assert.equal(h.receipts.at(-1)?.accepted,true);
 });
 await test('Late capability reply cannot overwrite fresh Ready or replay a skipped pulse',async()=>{
  let power={...ready}, changed!:()=>void;

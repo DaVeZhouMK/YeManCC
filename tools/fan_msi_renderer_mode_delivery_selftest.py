@@ -19,6 +19,8 @@ def main():
     signatures={'ArmExtract.inc':'static void fanLeaseKeepaliveArm(const std::string& leaseId,',
       'NoteExtract.inc':'static void fanHostNoteMsiModeWrite(unsigned long long generation) noexcept {',
       'ModeExtract.inc':'static void fanLeaseKeepaliveAddMsiMode(json& payload) {',
+      'PhaseDelay.inc':'static DWORD fanLeaseKeepalivePhaseDelay(ULONGLONG now, ULONGLONG last) noexcept {',
+      'Worker.inc':'static void fanLeaseKeepaliveThreadProc() {',
       'TickExtract.inc':'static void fanLeaseKeepaliveTick() {'}
     parts={name:extract(text,sig)for name,sig in signatures.items()}
     parts['DisarmExtract.inc']=extract_disarm(text)
@@ -29,7 +31,10 @@ def main():
     receiptHeader=(root/'native/fan_response_contract.h').read_bytes()
     hostRaw=(root/'FanLab/real-host/Program.cs').read_bytes();hostText=hostRaw.decode('utf-8-sig')
     heartbeat=extract(hostText,'public FanLease Heartbeat(')
-    ttlValues=re.findall(r'ExpiresAtMonoMs = MonoMs\(\) \+ (\d+)',heartbeat)
+    clock=heartbeat.index('var renewedAt = MonoMs();')
+    expiry=heartbeat.index('admittedLease.ExpiresAtMonoMs <= renewedAt',clock)
+    assert heartbeat.index('ExpiresAtMonoMs = renewedAt +',expiry)>expiry
+    ttlValues=re.findall(r'ExpiresAtMonoMs = renewedAt \+ (\d+)',heartbeat)
     assert ttlValues==['15000'],'review Host TTL before interpreting native clock proof'
     leaseTtl=int(ttlValues[0])
     optional='static void fanLeaseKeepaliveAddRendererMode(std::string& body, const json& headers, ULONGLONG receiptEpoch) noexcept {'
@@ -69,6 +74,14 @@ def main():
     if compiled.returncode:print((out/'compile.log').read_text(encoding='utf-8',errors='replace'));return compiled.returncode
     cases=['lease-clock-ownership','lease-clock-enable','lease-clock-preset','lease-clock-mixed','lease-clock-evidence','lease-clock-refused-boundaries','renderer-starvation','duplicate-for-deferred','native-backup','zero-edge','multiple-edges','authorization','lease-boundary','malformed','existing-field','stale-power','stale-epoch','off','sleep','large-body','routing','cold-generation','header-casing','stop-flags','metadata-failure','during-epoch','during-power','during-lease','during-off','canonical-body','fallback-bodies','canonical-invalid','canonical-build-failure','fallback-during-epoch','fallback-during-power','fallback-during-lease','fallback-during-off'];results=[]
     cases.extend(['renderer-expiry-rearm','acquire-grant-handoff','lease-log-sequence'])
+    cases.extend('phase-gap-'+str(gap) for gap in (1000,1999,2000,2500,3000,4000))
+    cases.extend('phase-model-'+str(gap) for gap in (1000,1999,2000,2500,3000,4000))
+    cases.extend(['worker-stop','worker-rearm','worker-late','worker-stall'])
+    cases.extend(['worker-off','worker-suspend','worker-rebuild','worker-grace-expired'])
+    cases.append('delayed-receipt-retry')
+    cases.append('slow-backup-retry')
+    cases.append('stalled-backup-retry')
+    cases.extend(f'jitter-{parity}-{omit}' for parity in range(2) for omit in range(7))
     for case in cases:
         run=subprocess.run([str(out/'fixture.exe'),case],capture_output=True,text=True,encoding='utf-8');value=json.loads(run.stdout)
         if run.returncode not in(0,1)or'fixtureError'in value:raise RuntimeError(case+' fixture failure: '+run.stdout+run.stderr)

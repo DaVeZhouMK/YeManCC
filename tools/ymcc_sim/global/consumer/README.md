@@ -1,5 +1,16 @@
 # Fan signal consumer
 
+The in-memory feedback and evidence aliases are preserved. In signal-result.json
+an identical fan array is stored once under evidence. The corresponding
+inputConsumerStateFeedbackReference gives its JSON pointer and count.
+
+Managed fan regression runs keep each scenario's complete evidence under
+cases[i].replay.evidence in signal-regressions.json. Repeated feedback and
+identical report metadata use local references. Use expandFanReport from
+../signal-regressions.mjs on parsed JSON to check and restore the complete
+record. Existing uncompressed reports remain readable. Storage hashes cover
+the expanded JSON, not the historical file's whitespace or its original hash.
+
 This module runs saved, reviewed fan signals through the current product `FanHostLifecycle` and `HttpFanApiAdapter` TypeScript. It reuses the existing `createFanLogFixture` and its VM-local `VirtualClock`. The server is the inert `NoIoHost`; all client operations, including Open, lease, curve, restore, release and Close, pass through the real HTTP serializer and receipt validator. No Host process, live network, settings, OS sleep, EC/OEM/HID/driver access or installation is performed.
 
 ## Public entrypoints

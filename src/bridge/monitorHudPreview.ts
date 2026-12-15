@@ -8,18 +8,20 @@ import { acquireMonitorDemand, readMonitorSnapshot, subscribeMonitorSnapshot, su
 import { hudFromUniformSnapshot, hudNativeDemand, normalizeMonitorOutput, type HudData, type HudNativeDemand, type MonitorOutputPreferences } from './monitorHudModel';
 import { createLatestDisplayFeed, monitorSnapshotDisplayKey } from './monitorDisplayFeed';
 import { monitorSnapshotHasFreshData } from './monitorHudFreshness';
+import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from './powerLifecycleState';
 export const HUD_PREVIEW_ROUTE = '/monitor/hud-preview';
 export const HUD_PREVIEW_MAX_MS = 5 * 60 * 1000;
 export const canOpenNativeHudPreview = isNativeRuntime && typeof BroadcastChannel !== 'undefined';
 export type HudPreviewPacket =
   | { kind: 'ymcc-hud-preview'; token: string; seq: number; data: HudData; expiresAt: number }
   | { kind: 'ymcc-hud-preview-appearance'; token: string; seq: number; preferences: MonitorOutputPreferences };
+type PreviewPowerWire = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>['wire'];
 export interface HudPreviewOwnerDeps {
   available: () => boolean;
   token: () => string;
   now: () => number;
   monotonicNow?: () => number;
-  createChild: (options: { title: string; width: number; height: number; url: string }) => Promise<number>;
+  createChild: (options: { title: string; width: number; height: number; url: string } & Partial<PreviewPowerWire>) => Promise<number>;
   closeChild: (id: number) => Promise<boolean>;
   channel: (name: string) => { postMessage(message: unknown): void; close(): void; onmessage: ((event: { data: any }) => void) | null };
   subscribe: (callback: (snapshot: MonitorSnapshotView | null) => void) => () => void;
@@ -31,6 +33,8 @@ export interface HudPreviewOwnerDeps {
   setTimer: (callback: () => void, ms: number) => any;
   clearTimer: (timer: any) => void;
   baseUrl: () => string;
+  capturePower?: () => { openingCurrent: () => boolean; activeCurrent: () => boolean; wire: PreviewPowerWire } | null;
+  watchPower?: (listener: () => void) => () => void;
 }
 type PreviewSample = { snapshot: MonitorSnapshotView | null; tdpState: TdpRuntimeSnapshot | null; invalidate: boolean; gameLogo?: string; logoRevision?: number };
 
@@ -39,8 +43,16 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
   let prefs = normalizeMonitorOutput();
   let current: { id: number | null; token: string; channel: ReturnType<HudPreviewOwnerDeps['channel']>; demand: HudNativeDemand | null; release: () => void; off: () => void; tdpOff: () => void; logoOff: (() => void) | null; setLogo: () => void; refreshData: () => void; closedOff: () => void; dataOff: () => void; feed: ReturnType<typeof createLatestDisplayFeed<PreviewSample>>; deadline: any; readyTimer: any; ready: boolean; resolve: (id: number) => void; reject: (error: Error) => void } | null = null;
   let disposed = false, seq = 0;
+  let currentPower: (() => boolean) | null = null;
+  let openingCommitted = false;
+  function previewCurrent(owned: NonNullable<typeof current>) {
+    if (current !== owned || disposed) return false;
+    if (!currentPower || currentPower()) return true;
+    release(owned, true);
+    return false;
+  }
   function publishData(sample: PreviewSample) {
-    const owned = current; if (!owned || !owned.ready || disposed) return;
+    const owned = current; if (!owned || !previewCurrent(owned) || !owned.ready) return;
     const now = deps.now(), value = sample.snapshot;
     const data = { ...hudFromUniformSnapshot(value, now, sample.tdpState, prefs.ymcc.fields.clock === true), gameLogo: sample.gameLogo || '' };
     const deadlines = Object.values(data.freshUntil ?? {}).filter((v): v is number => typeof v === 'number' && v > now && v <= now + 6000);
@@ -48,12 +60,12 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
       data, expiresAt: deadlines.length ? Math.max(...deadlines) : now } satisfies HudPreviewPacket);
   }
   function publishAppearance() {
-    const owned = current; if (!owned || !owned.ready || disposed) return;
+    const owned = current; if (!owned || !previewCurrent(owned) || !owned.ready) return;
     owned.channel.postMessage({ kind: 'ymcc-hud-preview-appearance', token: owned.token, seq: ++seq, preferences: prefs } satisfies HudPreviewPacket);
   }
   function updatePreferences(preferences: MonitorOutputPreferences) {
     const next = normalizeMonitorOutput(preferences), clockChanged = next.ymcc.fields.clock !== prefs.ymcc.fields.clock;
-    const owned = current, wanted = hudNativeDemand(next.ymcc.fields);
+    const owned = current && previewCurrent(current) ? current : null, wanted = hudNativeDemand(next.ymcc.fields);
     if (owned?.demand && (owned.demand.top !== wanted.top || owned.demand.fps !== wanted.fps || monitorFileSystemDemand(owned.demand) !== monitorFileSystemDemand(wanted))) {
       // Replace the same facade owner before retiring its old token. A failed
       // acquire leaves both the old fields and their existing demand intact.
@@ -69,7 +81,7 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
     if (clockChanged && !prefs.ymcc.fields.clock) current?.refreshData();
   }
   function release(owned: NonNullable<typeof current>, close: boolean) {
-    if (current === owned) current = null;
+    if (current === owned) { current = null; currentPower = null; openingCommitted = false; }
     owned.logoOff?.(); owned.logoOff = null;
     deps.clearTimer(owned.deadline); deps.clearTimer(owned.readyTimer);
     for (const cleanup of [owned.off, owned.tdpOff, owned.closedOff, owned.dataOff, () => owned.feed.dispose(), owned.release, () => owned.channel.close()]) { try { cleanup(); } catch { /* finish own-resource cleanup */ } }
@@ -81,7 +93,9 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
       if (disposed) throw Error('Preview owner disposed');
       if (!deps.available()) throw Error('当前浏览器没有 YMCC 原生窗口接口；不能以浏览器弹窗冒充真实预览。');
       updatePreferences(preferences);
-      if (current) { if (current.ready && current.id !== null) return current.id; throw Error('真实预览窗口正在创建，请稍候。'); }
+      if (current) { if (openingCommitted && current.id !== null) return current.id; throw Error('真实预览窗口正在创建，请稍候。'); }
+      const power = deps.capturePower?.() ?? null;
+      if (deps.capturePower && (!power || !power.openingCurrent())) throw Error('预览请求已因电源状态变化而失效。');
       const token = deps.token(); if (!/^[a-zA-Z0-9-]{16,80}$/.test(token)) throw Error('Invalid preview token');
       const channel = deps.channel('ymcc-hud-preview-' + token);
       let resolve!: (id: number) => void, reject!: (error: Error) => void;
@@ -110,54 +124,66 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
           sample = { ...sample, gameLogo: '', logoRevision: (sample.logoRevision ?? 0) + 1 }; feed.push(sample); }
       };
       current = owned;
+      currentPower = power && (() => openingCommitted ? power.activeCurrent() : power.openingCurrent());
       let initialReadDone = false;
       const finishOpening = () => {
-        if (current === owned && owned.ready && initialReadDone && owned.id !== null) owned.resolve(owned.id);
+        if (previewCurrent(owned) && owned.ready && initialReadDone && owned.id !== null) owned.resolve(owned.id);
       };
-      const acknowledge = () => { if (current !== owned || owned.ready || owned.id === null) return; owned.ready = true; deps.clearTimer(owned.readyTimer); publishAppearance(); owned.dataOff = feed.subscribe(publishData); finishOpening(); };
+      const acknowledge = () => { if (!previewCurrent(owned) || owned.ready || owned.id === null) return; owned.ready = true; deps.clearTimer(owned.readyTimer); publishAppearance(); if (current === owned) owned.dataOff = feed.subscribe(publishData); finishOpening(); };
       let childReady = false;
       const closedBeforeId = new Set<number>();
       channel.onmessage = event => {
-        const data = event.data; if (current !== owned || data?.token !== token || data?.kind !== 'ymcc-hud-preview-ready') return;
+        const data = event.data; if (data?.token !== token || data?.kind !== 'ymcc-hud-preview-ready' || !previewCurrent(owned)) return;
         childReady = true; acknowledge();
       };
       try {
-      owned.off = deps.subscribe(value => { if (current === owned) acceptSnapshot(value); });
+      const offPower = deps.watchPower?.(() => { previewCurrent(owned); });
+      if (!previewCurrent(owned)) { offPower?.(); return await ready; }
+      owned.off = offPower ?? (() => {});
+      const offSnapshot = deps.subscribe(value => { if (current === owned) acceptSnapshot(value); });
+      owned.off = () => { try { offPower?.(); } finally { offSnapshot(); } };
       owned.tdpOff = deps.subscribeTdpState?.(value => { if (current === owned) { sample = { ...sample, tdpState: value, invalidate: value.status !== 'applied' && sample.tdpState?.status === 'applied' }; feed.push(sample); } }) ?? (() => {});
       owned.closedOff = deps.childClosed(id => {
         if (current !== owned) return;
         if (owned.id === null) closedBeforeId.add(id);
         else if (owned.id === id) release(owned, false);
       });
+      if (!previewCurrent(owned)) return await ready;
       const wanted = hudNativeDemand(prefs.ymcc.fields);
       owned.release = deps.acquire(wanted); owned.demand = wanted;
       owned.deadline = deps.setTimer(() => { if (current === owned) release(owned, true); }, HUD_PREVIEW_MAX_MS);
       owned.readyTimer = deps.setTimer(() => { if (current === owned && !owned.ready) release(owned, true); }, 15000);
         const url = deps.baseUrl().split('#')[0] + '#' + HUD_PREVIEW_ROUTE + '?channel=' + encodeURIComponent(token);
-        const id = await deps.createChild({ title: 'YMCC 真实数据 · 桌面预览（非 Steam 叠加层）', width: 660, height: 680, url });
-        if (!Number.isSafeInteger(id) || id <= 0) throw Error('Native preview returned invalid child ID');
-        if (closedBeforeId.has(id)) throw Error('真实预览窗口已关闭。');
-        closedBeforeId.clear();
-        owned.id = id;
-        if (current !== owned || disposed) { await deps.closeChild(id); throw Error('Preview owner closed during creation'); }
+        if (!previewCurrent(owned)) return await ready;
+        const creation = deps.createChild({ title: 'YMCC 真实数据 · 桌面预览（非 Steam 叠加层）', width: 660, height: 680, url, ...power?.wire }).then(async id => {
+          if (!Number.isSafeInteger(id) || id <= 0) throw Error('Native preview returned invalid child ID');
+          if (closedBeforeId.has(id)) throw Error('真实预览窗口已关闭。');
+          closedBeforeId.clear();
+          if (current !== owned || disposed) { await deps.closeChild(id); throw Error('Preview owner closed during creation'); }
+          owned.id = id;
+          return id;
+        });
+        await Promise.race([creation, ready]);
+        if (!previewCurrent(owned)) return await ready;
         if (childReady) acknowledge();
         const readRevision = snapshotRevision;
         // Closing settles the opening even when the shared snapshot read is still in flight.
         void deps.readOnce().then(first => {
-          if (current !== owned) return;
+          if (!previewCurrent(owned)) return;
           if (snapshotRevision === readRevision) acceptSnapshot(first);
           initialReadDone = true;
           finishOpening();
         }).catch(owned.reject);
         const openedId = await ready;
-        if (current !== owned) throw Error('真实预览窗口已关闭。');
+        if (!previewCurrent(owned)) throw Error('真实预览窗口已关闭。');
+        openingCommitted = true;
         return openedId;
       } catch (error) { if (current === owned) release(owned, true); throw error; }
     },
     update: updatePreferences,
     close() { if (current) release(current, true); },
     dispose() { disposed = true; if (current) release(current, true); },
-    isOpen() { return current?.ready === true; },
+    isOpen() { return !!current && previewCurrent(current) && current.ready; },
   };
 }
 export function createNativeHudPreviewOwner() {
@@ -174,5 +200,10 @@ export function createNativeHudPreviewOwner() {
     childClosed: callback => on<{ id: number }>('window.childClosed', event => callback(event.id)),
     setTimer: (callback, ms) => window.setTimeout(callback, ms), clearTimer: timer => window.clearTimeout(timer),
     baseUrl: () => window.location.href,
+    capturePower: () => {
+      const permit = captureSharedPowerPublicationPermit();
+      return permit && { wire: permit.wire, openingCurrent: permit.current, activeCurrent: () => sharedPowerOperationKey(getSharedPowerLifecycle()) === permit.operationKey };
+    },
+    watchPower: listener => onSharedPowerLifecycle(listener, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true, onReadyRecheck: listener }),
   });
 }

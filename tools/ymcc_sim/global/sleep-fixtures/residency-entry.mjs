@@ -5,12 +5,48 @@ const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../.
 const activitySources=['native/sleep_activity_evidence.h','native/sleep_activity_evidence_native.inc','native/sleep_notification_evidence.h','tools/fixtures/sleep_residency/sleep_activity_native_harness.inc'];
 const timeoutSources=['native/sleep_timeout_policy.h','native/sleep_timeout_native.inc','native/sleep_kernel_cycle.h','native/sleep_kernel_cycle_native.inc','tools/fixtures/sleep_residency/sleep_timeout_native_harness.inc','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_dispatch.h'];
 const staticWakePowerSources=['native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h'];
-const lateSources=['tools/fixtures/sleep_residency/latewake_cases.inc','tools/fixtures/sleep_non_user_wake/amd_rog_late_spontaneous_ac.json','native/sleep_abnormal_resleep.h','native/sleep_cancel_ready.h'];
-const exportSupportSources=['native/log_ai_index.h','native/log_export_evidence.h','native/buffered_domain_log.h','native/log_jsonl_boundary.h','tools/input_pipe_test_allocation_fault.h',
+const rogPayload='tools/fixtures/sleep_non_user_wake/amd_rog_late_spontaneous_ac.json';
+const lateSources=['tools/fixtures/sleep_residency/latewake_cases.inc',
+ ...['win5_delayed_506_display_507','win5_continuing_507','win5_delayed_continuing_20261209',
+     'win5_delayed_s0_20261209','win5_long_display_20261209','win5_audio_display_20261211']
+  .map(name=>'tools/fixtures/sleep_residency/'+name+'.json'),
+ rogPayload,'native/sleep_abnormal_resleep.h','native/sleep_cancel_ready.h'];
+const exportSupportSources=['native/log_ai_index.h','native/log_export_evidence.h','native/buffered_domain_log.h','native/log_jsonl_boundary.h','native/diagnostic_log_epoch.h','tools/input_pipe_test_allocation_fault.h',
  ...['gamepad_backend_cost_json.h','gamepad_backend_cost.h','ui_gamepad_cycle_log.h','input_idle_scope.h','input_signal_activity_log_scope.h','input_edge_log_scope.h','input_source_readback_log_scope.h','virtual_adaptation_journal_scope.h','common_frame_log_scope.h','native_process_cost.h','monitor_detail_log.h','virtual_signal_evidence.h','native_signal_window_log_scope.h','input_capture_recipe_log.h','input_callback_cost.h'].map(name=>'native/'+name)];
 const sources=[...new Set(['native/input_host_diagnostic_dispatch.h','native/input_host_diagnostic_runtime.h','tools/fixtures/sleep_residency/static_wake_pool_harness.inc','tools/fixtures/sleep_residency/static_wake_pool_exit_harness.inc','tools/fixtures/sleep_residency/static_wake_pool_crt_harness.inc','tools/fixtures/sleep_residency/static_wake_schedule_admission.py',...activitySources,...timeoutSources,...lateSources,...staticWakePowerSources,'native/sleep_export_diagnostics.h','native/sleep_export_diagnostics_native.inc','tools/fixtures/sleep_residency/sleep_export_harness.inc','native/sleep_abnormal_etw_native.inc','native/sleep_static_wake_policy.h','native/sleep_static_wake_receipt.h','native/sleep_static_wake_native.inc','native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_harness.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','native/main.cpp','native/sleep_residency_evidence.h','native/sleep_abnormal_resleep.h','native/sleep_abnormal_resleep_native.inc','native/sleep_retry_budget.h','native/sleep_request_fallback.h','deps/json/json.hpp','tools/sleep_residency_evidence_selftest.cpp','tools/sleep_residency_evidence_selftest.py','tools/fixtures/sleep_residency/abnormal_native_harness.inc','tools/fixtures/sleep_residency/cases.json','tools/fixtures/sleep_residency/README.md','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/ymcc_sim/global/sleep.mjs','tools/ymcc_sim/global/sleep-fixtures/residency-entry.mjs','tools/ymcc_sim/global/sleep-non-user-wake-consumer/adapter.mjs','tools/ymcc_sim/global/sleep-non-user-wake-consumer/toolchain-inputs.json','tools/ymcc_sim/global/sleep-native-recovery-consumer/toolchain-inputs.json'])];
-sources.push(...exportSupportSources);
-export function getResidencyAdapter(root,{identityOnly=false,componentScope=process.env.YMCC_SLEEP_RESIDENCY_COMPONENT_SCOPE??'all'}={}){if(!['all','timeout','late-wake','static-wake-schedule'].includes(componentScope))throw Error('UNKNOWN_COMPONENT_SCOPE:'+componentScope);const spec=identityOnly?{files:[]}:toolchainSpec(root);return {...(identityOnly?{registrationIdentityOnly:true,blockedReason:'RESIDENCY_EXECUTION_IDENTITY_DEFERRED'}:{}),id:'sleep.residency-evidence-consumer',domain:'sleep',title:'Conservative sleep entries, completed507 evidence and bounded static scan costs with compiled faults',kind:'node',path:'tools/ymcc_sim/global/sleep-fixtures/residency-entry.mjs',args:['--output','{outDir}/residency',...(componentScope==='all'?[]:['--component-scope',componentScope])],profiles:['sleep','desktop','full'],scope:'behavioral-mock',timeoutMs:90000,resultFiles:['residency/result.json'],evidenceInputs:sources,artifactInputs:spec.files.map(row=>row.path),boundary:'Actual conservative production entries and completed507 capture; export-only WindowsSleepStudy helper and actual native adapter with inert command ports; staged engine/ETW retained as explicit historical regression; static query failure costs, exact localized empty-list parsing and one-minute cancellation. Mocked Windows APIs, no physical CPU/DRIPS acceptance. Existing compiler declaration and budgets reused; nineteen bounded executions; activity observer and actual timeout header/native/shared sender consumers compile/execute in none only; explicit component-scope late-wake runs current nonuser507/manual callback/sender and one monitor-only negative without other groups; explicit component-scope timeout selects the independent timeout group once with original ID/budget; elapsed policy requires original506Reason1 and makes no high-power claim; unchanged export companion executes in none only; eighteen explicit shared references each; static companions run in none and their three affected faults, fifteen scoped references; no parent duplication.'};}
+sources.push(...exportSupportSources,'tools/fixtures/sleep_residency/output_scope.py','tools/boot_modes_fixture/harness.mjs',
+ 'tools/fixtures/hwinfo_fixture_output.mjs','tools/ymcc_sim/optimization/fixture-storage.ps1',
+ 'tools/fixtures/sleep_residency/standalone.mjs');
+sources.push('native/screen_touchpad_log_scope.h','native/oem_key_catalog_log.h','native/hidhide_snapshot_target_log.h',
+ 'native/log_snapshot_state.h','native/log_frequency_policy.h','native/sleep_resume_classification_native.inc');
+function residencyTools(root){
+ const base=toolchainSpec(root);
+ if(path.relative('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC',root))return base;
+ // Bind the replacement to this exact predecessor, never to whichever files are missing.
+ const digest=rows=>createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+ const predecessor=digest(base.files.map(r=>[r.path,r.sha256]));
+ const retained=base.files.filter(r=>r.path!==base.powershellExecutable&&!r.path.startsWith(base.pythonRoot+path.sep));
+ if(predecessor!=='3ba4b81567ff6d1dc13adaf61ac01df6c1d59fbf703815be851c9404a01b20f5'||retained.length!==435)
+  throw Error('STATIC_SCHEDULE_TOOL_PREDECESSOR_CHANGED');
+ const tools=path.resolve(root,'../../../Environment/Toolchains');
+ const pythonRoot=path.join(tools,'python-embed/3.13.17');
+ const powershellExecutable=path.join(tools,'PowerShell/7.4.6/pwsh.exe');
+ const names=fs.readdirSync(pythonRoot).sort();
+ if(names.length!==34)throw Error('STATIC_SCHEDULE_PYTHON_CONTENTS_CHANGED');
+ const runtime=names.map(name=>{
+  const file=path.join(pythonRoot,name);
+  if(!fs.lstatSync(file).isFile())throw Error('STATIC_SCHEDULE_PYTHON_NOT_FILE');
+  return [name,createHash('sha256').update(fs.readFileSync(file)).digest('hex')];
+ });
+ const runtimeHash=digest(runtime);
+ if(runtimeHash!=='d9ba9b9e8a4bce720b5381cc139a36e91194c0f6f0207637e9ac207d59b85c79')
+  throw Error('STATIC_SCHEDULE_PYTHON_CONTENTS_CHANGED');
+ const files=[...retained,...runtime.map(([name,sha256])=>({path:path.join(pythonRoot,name),sha256})),
+  {path:powershellExecutable,sha256:'ea5596296a0b6f1261c84c7edee40f27879aefc63f005ed541c440b73e382503'}];
+ return {files,pythonExecutable:path.join(pythonRoot,'python.exe'),nodeExecutable:base.nodeExecutable,
+  cmdExecutable:base.cmdExecutable,powershellExecutable,identity:{predecessor,runtimeHash,manifest:digest(files.map(r=>[r.path,r.sha256]))}};
+}
+export function getResidencyAdapter(root,{identityOnly=false,componentScope=process.env.YMCC_SLEEP_RESIDENCY_COMPONENT_SCOPE??'all'}={}){if(!['all','timeout','late-wake','static-wake-schedule'].includes(componentScope))throw Error('UNKNOWN_COMPONENT_SCOPE:'+componentScope);const spec=identityOnly?{files:[]}:residencyTools(root);return {...(identityOnly?{registrationIdentityOnly:true,blockedReason:'RESIDENCY_EXECUTION_IDENTITY_DEFERRED'}:{}),id:'sleep.residency-evidence-consumer',domain:'sleep',title:'Conservative sleep entries, completed507 evidence and bounded static scan costs with compiled faults',kind:'node',path:'tools/ymcc_sim/global/sleep-fixtures/residency-entry.mjs',args:['--output','{outDir}/residency',...(componentScope==='all'?[]:['--component-scope',componentScope])],profiles:['sleep','desktop','full'],scope:'behavioral-mock',timeoutMs:90000,resultFiles:['residency/result.json'],evidenceInputs:sources,artifactInputs:spec.files.map(row=>row.path),boundary:'Actual conservative production entries and completed507 capture; export-only WindowsSleepStudy helper and actual native adapter with inert command ports; staged engine/ETW retained as explicit historical regression; static query failure costs, exact localized empty-list parsing and one-minute cancellation. Mocked Windows APIs, no physical CPU/DRIPS acceptance. Existing compiler declaration and budgets reused; nineteen bounded executions; activity observer and actual timeout header/native/shared sender consumers compile/execute in none only; explicit component-scope late-wake runs current nonuser507/manual callback/sender and one monitor-only negative without other groups; explicit component-scope timeout selects the independent timeout group once with original ID/budget; elapsed policy requires original506Reason1 and makes no high-power claim; unchanged export companion executes in none only; eighteen explicit shared references each; static companions run in none and their three affected faults, fifteen scoped references; no parent duplication.'};}
 
 // Re-read completed child artifacts without re-executing them. A caller which
 // only imports this verifier must report a reference, never a new business PASS.
@@ -30,19 +66,23 @@ export function verifyLateWakeReceipt({dest,inputs,exact=false}) {
  need(native&&native.executedThisRun===true&&native.actualPassedThisRun===!fault&&native.status===(fault?'EXPECTED_FAULT_CAUGHT':'EXECUTED'),'LATE_WAKE_COMPONENT_NOT_EXECUTED');
  need(JSON.stringify(native.inputs)===JSON.stringify(inputs.filter(row=>lateSources.includes(row.path))),'LATE_WAKE_INPUT_CLOSURE');
  const mainText=fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8').replace(/^\uFEFF/,'').replace(/\r\n/g,'\n');
- const bytes=Buffer.from(mainText,'utf8');
+ const mainBytes=Buffer.from(mainText,'utf8');
  const allowed=new Set(['production_timeout_types.inc','production_timeout_bindings.inc','production_timeout_s4_hook.inc','production_late_wake_types.inc','production_late_wake_bindings.inc','production_late_wake_message.inc','production_late_wake_manual_callback.inc']);
+ for(const part of ['resume_state','s4_state','s4_veto','publication_guard','publication'])allowed.add('production_late_wake_'+part+'.inc');
  const seen=new Set();
  for(const binding of [receipt.sleepTimeoutNative?.binding,native.binding]){
   need(binding?.sourcePath==='native/main.cpp'&&binding.sourceSha256===main.sha256&&binding.normalization==='utf8-sig-universal-newlines'&&Array.isArray(binding.artifacts),'LATE_WAKE_SOURCE_BINDING');
   for(const artifact of binding.artifacts){
    need(allowed.has(artifact.path)&&!seen.has(artifact.path)&&Array.isArray(artifact.slices)&&artifact.slices.length>0,'LATE_WAKE_BINDING_ARTIFACT');seen.add(artifact.path);
-   const chunks=artifact.slices.map(slice=>{need(Number.isInteger(slice.begin)&&Number.isInteger(slice.end)&&slice.begin>=0&&slice.end>slice.begin&&slice.end<=bytes.length,'LATE_WAKE_SLICE_RANGE');const text=bytes.subarray(slice.begin,slice.end).toString('utf8');need(digest(text)===slice.sha256,'LATE_WAKE_SOURCE_SLICE_CHANGED:'+slice.name);return text;});
-   let expected=artifact.prefix+chunks.join(artifact.separator)+artifact.suffix;
-   if(artifact.path==='production_late_wake_bindings.inc'){
-    const anchor='    const auto phase=g_powerLifecycle.load(std::memory_order_acquire);';need(expected.split(anchor).length===2,'LATE_WAKE_UNUSED_LOCAL_ANNOTATION_ANCHOR');
-    expected=expected.replace(anchor,'    [[maybe_unused]] const auto phase=g_powerLifecycle.load(std::memory_order_acquire);');
+   const resume=artifact.path==='production_late_wake_resume_state.inc';
+   let bytes=mainBytes;
+   if(resume){
+    const file='native/sleep_resume_classification_native.inc';
+    need(artifact.sourcePath===file&&artifact.sourceSha256===current.get(file)&&artifact.slices.length===1,'LATE_WAKE_RESUME_SOURCE');
+    bytes=Buffer.from(fs.readFileSync(path.join(repo,file),'utf8').replace(/^\uFEFF/,'').replace(/\r\n/g,'\n'));
    }
+   const chunks=artifact.slices.map(slice=>{need(Number.isInteger(slice.begin)&&Number.isInteger(slice.end)&&slice.begin>=0&&slice.end>slice.begin&&slice.end<=bytes.length,'LATE_WAKE_SLICE_RANGE');const text=bytes.subarray(slice.begin,slice.end).toString('utf8');need(digest(text)===slice.sha256,'LATE_WAKE_SOURCE_SLICE_CHANGED:'+slice.name);return text;});
+   let expected=resume?chunks[0]+'\n':artifact.prefix+chunks.join(artifact.separator)+artifact.suffix;
    need(digest(expected)===artifact.sha256,'LATE_WAKE_BINDING_RECONSTRUCTION');
    if(fault&&artifact.path==='production_timeout_bindings.inc'){
     const anchor='const BOOL accepted=SetSuspendState(FALSE,FALSE,FALSE);';need(expected.split(anchor).length===2,'LATE_WAKE_FAULT_ANCHOR');
@@ -55,10 +95,15 @@ export function verifyLateWakeReceipt({dest,inputs,exact=false}) {
  const exportLayout=['native/monitor_detail_log.h','deps/json/json.hpp'];
  for(const row of receipt.compiledInputs??[]){need(path.basename(row.path)===row.path||(!exact&&exportLayout.includes(row.path)&&row.sha256===current.get(row.path)),'LATE_WAKE_COMPILED_PATH');need(hash(path.join(dest,row.path))===row.sha256,'LATE_WAKE_COMPILED_INPUT_CHANGED:'+row.path);}
  for(const name of [...timeoutSources,...lateSources])need(hash(path.join(dest,path.basename(name)))===current.get(name),'LATE_WAKE_COMPILED_INPUT_UNBOUND:'+name);
- const fixture=read(path.join(repo,lateSources[1]));
- need(native.provenance?.payloadSha256===current.get(lateSources[1])&&native.provenance.factRecordsChecked===59&&native.provenance.cases.length===3,'LATE_WAKE_PROVENANCE');
- const literalNames=[...fs.readFileSync(path.join(repo,lateSources[0]),'utf8').matchAll(/lateScenario\("([^"\n]+)"/g)].map(match=>match[1]);
- const expectedNames=fault?['rog-stable-ac-20min-control']:[...fixture.cases.map(row=>row.id),...literalNames];
+ const fixture=read(path.join(repo,rogPayload));
+ need(native.provenance?.payloadSha256===current.get(rogPayload)&&native.provenance.factRecordsChecked===59&&native.provenance.cases.length===3,'LATE_WAKE_PROVENANCE');
+ const cycles=read(path.join(repo,'tools/fixtures/sleep_residency/win5_delayed_s0_20261209.json')).cycles;
+ const audio=read(path.join(repo,'tools/fixtures/sleep_residency/win5_audio_display_20261211.json'));
+ const groups={row:cycles,session:audio,c:fixture.cases};
+ const source=fs.readFileSync(path.join(repo,lateSources[0]),'utf8');
+ const calls=[...source.matchAll(/lateScenario\((?:"([^"\n]+)"|(row|session|c)\.at\("id"\))/g)];
+ need(calls.shift()?.[2]==='c'&&cycles.length===2&&audio.length===2,'LATE_WAKE_PAYLOAD_LAYOUT');
+ const expectedNames=fault?['rog-stable-ac-20min-control']:calls.flatMap(([,literal,key])=>literal?[literal]:groups[key].map(row=>row.id));
  const raw=read(path.join(dest,'result.json')),cases=native.scenarios;
  need(Array.isArray(cases)&&cases.length>0&&new Set(expectedNames).size===expectedNames.length&&JSON.stringify(cases.map(row=>row.name))===JSON.stringify(expectedNames),'LATE_WAKE_EXACT_CASE_SELECTION');
  const reportedCases=exact?raw.caseResults:raw.lateWakeNativeScenarios;
@@ -75,19 +120,38 @@ export function verifyLateWakeReceipt({dest,inputs,exact=false}) {
 }
 
 
-export function verifyStaticScheduleSelection({repo,dest,selected,inputs,tool}){
- const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
- const required=['native/main.cpp','native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','tools/fixtures/sleep_residency/static_wake_schedule_admission.py','tools/sleep_residency_evidence_selftest.py','deps/json/json.hpp',...staticWakePowerSources];
+function scheduleSources(selected){
+ const required=['native/main.cpp','native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','tools/fixtures/sleep_residency/static_wake_schedule_admission.py','tools/sleep_residency_evidence_selftest.py','tools/fixtures/sleep_residency/output_scope.py','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','deps/json/json.hpp',...staticWakePowerSources];
  if(selected.startsWith('schedule-pool-'))required.push('tools/fixtures/sleep_residency/static_wake_pool_harness.inc');
  if(selected.startsWith('schedule-pool-exit-'))required.push('tools/fixtures/sleep_residency/static_wake_pool_exit_harness.inc');
  if(selected.startsWith('schedule-pool-exit-crt-'))required.push('tools/fixtures/sleep_residency/static_wake_pool_crt_harness.inc');
  if(selected.startsWith('schedule-pool-exit-diag-'))required.push('native/input_host_diagnostic_dispatch.h','native/input_host_diagnostic_runtime.h');
+ return required;
+}
+
+export function verifyStaticScheduleSelection({repo,dest,selected,inputs,tool}){
+ const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+ const required=scheduleSources(selected);
  if(inputs.length!==required.length||new Set(inputs.map(r=>r.relative)).size!==required.length||required.some(relative=>!inputs.some(r=>r.relative===relative&&path.resolve(r.path)===path.resolve(repo,relative)&&hash(r.path)===r.sha256)))throw Error('STATIC_SCHEDULE_EXACT_CURRENT_INPUTS');
   const receipt=JSON.parse(fs.readFileSync(path.join(dest,'receipt.json'),'utf8'));
   if(receipt.status!=='passed'||receipt.componentScope!=='static-wake-schedule'||receipt.scenario!==selected||receipt.compileExit!==0||receipt.runExit!==0||!receipt.sourceIdentityStable||receipt.realSleepTriggered!==false||receipt.hardwareCalls!==0||receipt.selection.otherResidencyGroupsExecuted!==false)throw Error('STATIC_SCHEDULE_RECEIPT_INVALID');
   const binding=JSON.parse(fs.readFileSync(path.join(dest,'static-schedule-binding.json'),'utf8'));
-  if(binding.scenario!==selected||binding.sourceInputs.length!==inputs.length)throw Error('STATIC_SCHEDULE_SOURCE_SET');
-  for(const row of binding.sourceInputs){const current=inputs.find(r=>r.relative===row.relative);if(!current||current.sha256!==row.sha256||path.resolve(current.path)!==path.resolve(row.path))throw Error('STATIC_SCHEDULE_SOURCE_CHANGED');}
+  if(binding.scenario!==selected)throw Error('STATIC_SCHEDULE_SOURCE_SET');
+  for(const rows of [binding.sourceInputs,receipt.sourceInputs]){
+   if(!Array.isArray(rows)||rows.length!==inputs.length||new Set(rows.map(row=>row.relative)).size!==inputs.length)throw Error('STATIC_SCHEDULE_SOURCE_SET');
+   for(const row of rows){
+    const current=inputs.find(r=>r.relative===row.relative);
+    if(!current||current.sha256!==row.sha256||path.relative(current.path,row.path))throw Error('STATIC_SCHEDULE_SOURCE_CHANGED');
+   }
+  }
+  if(!path.relative('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC',repo)){
+   const shared=binding.sharedJsonHeader,source=inputs.find(r=>r.relative==='deps/json/json.hpp');
+   const dependencies=JSON.parse(fs.readFileSync(path.join(dest,'dependencies.json'),'utf8').replace(/^\uFEFF/,''));
+   const headers=dependencies.Data.Includes.filter(file=>path.basename(file).toLowerCase()==='json.hpp');
+   if(!shared||shared.sha256!==source.sha256||shared.bytes!==fs.statSync(source.path).size||
+      path.relative(source.path,shared.path)||headers.length!==1||path.relative(source.path,headers[0])||
+      fs.lstatSync(path.join(dest,'json.hpp'),{throwIfNoEntry:false}))throw Error('STATIC_SCHEDULE_JSON_DEPENDENCY_MISMATCH');
+  }
   for(const row of binding.generated)if(hash(row.path)!==row.sha256)throw Error('STATIC_SCHEDULE_GENERATED_CHANGED');
   const actual=JSON.parse(fs.readFileSync(path.join(dest,'native.stdout.raw'),'utf8').trim());
   if(actual.scenario!==selected||actual.failed||!Number.isInteger(actual.assertions)||actual.assertions<=0||(!selected.startsWith('schedule-pool-exit-')&&actual.actualPoolSubmit!==true)||actual.realSleep!==false||actual.hardwareCalls!==0)throw Error('STATIC_SCHEDULE_EXACT_CASE');
@@ -102,40 +166,50 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
  const at=process.argv.indexOf('--output');if(at<0||!process.argv[at+1])throw Error('EXPLICIT_OUTPUT_REQUIRED');
  const scopeAt=process.argv.indexOf('--component-scope'),requestedScope=scopeAt<0?(process.env.YMCC_SLEEP_RESIDENCY_COMPONENT_SCOPE??'all'):process.argv[scopeAt+1];
  if(!['all','timeout','late-wake','static-wake-schedule'].includes(requestedScope))throw Error('UNKNOWN_COMPONENT_SCOPE:'+requestedScope);
+ const local=!path.relative('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC',repo);
+ const out=local
+  ?(await import('../../../boot_modes_fixture/harness.mjs')).fixtureOutputDirectory(process.argv[at+1])
+  :path.resolve(process.argv[at+1]);
+ if(out===repo||out.startsWith(repo+path.sep)||fs.existsSync(out))throw Error('FRESH_EXTERNAL_EVIDENCE_REQUIRED');
+ const begin=Date.now(),hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex'),tool=residencyTools(repo);
+ for(const row of tool.files)if(hash(row.path)!==row.sha256)throw Error('TOOL_IDENTITY_CHANGED:'+row.path);
+ const publish=async run=>{
+  if(local){
+   const {withFreshFixtureOutput}=await import('../../../fixtures/hwinfo_fixture_output.mjs');
+   return withFreshFixtureOutput(out,(_dir,env,_measure,writer)=>run(env,writer));
+  }
+  fs.mkdirSync(path.dirname(out),{recursive:true});
+  fs.mkdirSync(out);
+  return run(process.env);
+ };
  if(requestedScope==='static-wake-schedule'){
   const caseAt=process.argv.indexOf('--schedule-case'),selected=caseAt<0?'schedule-original':process.argv[caseAt+1];
   if(!selected||process.argv.filter(x=>x==='--schedule-case').length>1)throw Error('STATIC_SCHEDULE_CASE_ARGUMENT');
-  const out=path.resolve(process.argv[at+1]);
-  if(out===repo||out.startsWith(repo+path.sep)||fs.existsSync(out))throw Error('FRESH_EXTERNAL_EVIDENCE_REQUIRED');
-  fs.mkdirSync(out,{recursive:true});
-  const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex'),tool=toolchainSpec(repo);
-  const selectedSources=['native/main.cpp','native/sleep_static_wake_schedule.h','native/sleep_static_wake_schedule_native.inc','tools/fixtures/sleep_residency/static_wake_schedule_harness.inc','tools/fixtures/sleep_residency/static_wake_schedule_admission.py','tools/sleep_residency_evidence_selftest.py','deps/json/json.hpp',...staticWakePowerSources];
-  if(selected.startsWith('schedule-pool-'))selectedSources.push('tools/fixtures/sleep_residency/static_wake_pool_harness.inc');
-  if(selected.startsWith('schedule-pool-exit-'))selectedSources.push('tools/fixtures/sleep_residency/static_wake_pool_exit_harness.inc');
-  if(selected.startsWith('schedule-pool-exit-crt-'))selectedSources.push('tools/fixtures/sleep_residency/static_wake_pool_crt_harness.inc');
-  if(selected.startsWith('schedule-pool-exit-diag-'))selectedSources.push('native/input_host_diagnostic_dispatch.h','native/input_host_diagnostic_runtime.h');
+  const selectedSources=scheduleSources(selected);
   const inputs=selectedSources.map(relative=>({relative,path:path.join(repo,relative),sha256:hash(path.join(repo,relative))}));
-  for(const row of tool.files)if(hash(row.path)!==row.sha256)throw Error('TOOL_IDENTITY_CHANGED:'+row.path);
+  await publish((childEnv,writer)=>{
   const dest=path.join(out,'selected');
-  const child=spawnSync(tool.pythonExecutable,['tools/sleep_residency_evidence_selftest.py','--output-dir',dest,'--component-scope','static-wake-schedule','--schedule-case',selected],{cwd:repo,env:{...process.env,COMSPEC:tool.cmdExecutable,PATH:path.dirname(tool.nodeExecutable)+';'+process.env.PATH},timeout:85000,maxBuffer:2*1024*1024,windowsHide:true});
+  const child=spawnSync(tool.pythonExecutable,['-B','tools/sleep_residency_evidence_selftest.py','--output-dir',dest,'--component-scope','static-wake-schedule','--schedule-case',selected],{cwd:repo,stdio:[writer??'ignore','pipe','pipe'],env:{...childEnv,COMSPEC:tool.cmdExecutable,PATH:path.dirname(tool.nodeExecutable)+';'+process.env.PATH},timeout:85000,maxBuffer:2*1024*1024,windowsHide:true});
   for(const [name,b]of [['stdout.raw',child.stdout??''],['stderr.raw',child.stderr??'']])fs.writeFileSync(path.join(out,name),b,{flag:'wx'});
   if(child.error||child.signal||child.status!==0)throw Error('STATIC_SCHEDULE_CHILD_FAILED:'+(child.error?.message??child.status));
   const verified=verifyStaticScheduleSelection({repo,dest,selected,inputs,tool});
+  if(tool.identity){
+   if(residencyTools(repo).identity.manifest!==tool.identity.manifest)throw Error('STATIC_SCHEDULE_TOOL_SET_CHANGED');
+   verified.toolIdentity=tool.identity;
+  }
   fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(verified,null,2)+'\n',{flag:'wx'});
-  console.log(JSON.stringify({status:'passed',componentScope:requestedScope,scenario:selected,assertions:verified.assertions,otherResidencyGroupsExecuted:false}));
-  process.exit(0);
- }
- const out=path.resolve(process.argv[at+1]);if(out===repo||out.startsWith(repo+path.sep)||fs.existsSync(out))throw Error('FRESH_EXTERNAL_EVIDENCE_REQUIRED');
- fs.mkdirSync(out,{recursive:true});const begin=Date.now(),hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex'),tool=toolchainSpec(repo);
+  return {status:'passed',componentScope:requestedScope,scenario:selected,assertions:verified.assertions,otherResidencyGroupsExecuted:false};
+  }).then(summary=>console.log(JSON.stringify(summary)));
+ }else{
  const inputs=sources.map(p=>({path:p,sha256:hash(path.join(repo,p))}));const rows=[];let failure=null;
+ await publish((childEnv,writer)=>{
  try{
-  for(const row of tool.files)if(hash(row.path)!==row.sha256)throw Error('TOOL_IDENTITY_CHANGED:'+row.path);
   for(const mutation of (requestedScope==='late-wake'?['none','late-wake-monitor-sender']:requestedScope==='timeout'?['none']:['none','hardware-zero-confirmed','missing-as-zero','callback-success-ignored','accepted-s4-shutdown','terminal-cleanup-removed','stale-evidence-permitted','previous-session-health-permitted','owned-intent-veto-lost','owned-budget-refilled','etw-loss-counters-ignored','etw-post-query-veto-ignored','etw-post-query-freshness-ignored','etw-terminal-health-dropped','stale-scan-start-accepted','conservative-arm-regressed','conservative-owned-regressed','global-snapshot-failure-retried','wake-armed-locale-regressed'])){
    const remaining=85000-(Date.now()-begin);if(remaining<1000)throw Error('CASE_BUDGET_EXHAUSTED');
    // The existing abnormal scope excludes unrelated static companions. Their
    // original positive and all three affected fault controls remain real runs.
    const componentScope=requestedScope==='late-wake'?'late-wake':requestedScope==='timeout'?'timeout':['none','stale-scan-start-accepted','global-snapshot-failure-retried','wake-armed-locale-regressed'].includes(mutation)?'all':'abnormal';
-   const dest=path.join(out,'c'+rows.length),run=spawnSync(tool.pythonExecutable,['tools/sleep_residency_evidence_selftest.py','--output-dir',dest,'--mutation',mutation,'--component-scope',componentScope],{cwd:repo,env:{...process.env,COMSPEC:tool.cmdExecutable,PATH:path.dirname(tool.nodeExecutable)+';'+process.env.PATH},timeout:remaining,maxBuffer:2*1024*1024});
+   const dest=path.join(out,'c'+rows.length),run=spawnSync(tool.pythonExecutable,['-B','tools/sleep_residency_evidence_selftest.py','--output-dir',dest,'--mutation',mutation,'--component-scope',componentScope],{cwd:repo,stdio:[writer??'ignore','pipe','pipe'],env:{...childEnv,COMSPEC:tool.cmdExecutable,PATH:path.dirname(tool.nodeExecutable)+';'+process.env.PATH},timeout:remaining,maxBuffer:2*1024*1024});
    fs.writeFileSync(path.join(out,mutation+'.stdout.log'),run.stdout??'');fs.writeFileSync(path.join(out,mutation+'.stderr.log'),run.stderr??'');
    if(run.error||run.signal||run.status!==0)throw Error('NATIVE_CONSUMER_FAILED:'+mutation+':'+(run.error?.message??run.status));
    const receiptPath=path.join(dest,'receipt.json'),receipt=JSON.parse(fs.readFileSync(receiptPath,'utf8'));
@@ -191,7 +265,13 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
   }
   for(const row of inputs)if(hash(path.join(repo,row.path))!==row.sha256)throw Error('SOURCE_CHANGED_DURING_RUN:'+row.path);
   for(const row of tool.files)if(hash(row.path)!==row.sha256)throw Error('TOOL_CHANGED_DURING_RUN:'+row.path);
+  if(tool.identity&&residencyTools(repo).identity.manifest!==tool.identity.manifest)throw Error('RESIDENCY_TOOL_SET_CHANGED');
  }catch(error){failure=String(error.message??error);}
  const passed=!failure,result={schemaVersion:1,id:'sleep.residency-evidence-consumer',status:passed?'PASS':'FAIL',passed,executedThisRun:true,elapsedMs:Date.now()-begin,componentScope:requestedScope,children:rows,sourceInputs:inputs,failure,realSleepTriggered:false,physicalAcceptance:false,scope:'Actual timeout policy/native include, current-plan action reader and shared sender/retry slices under inert Windows boundaries; timeout group executes only in none, exact timeout scope runs no other groups. Elapsed policy requires original506Reason1, not a physical high-power classifier. Conservative production entries and completed507 capture with mocked Windows boundaries; UI event-driven activity observer with inert OS accounting ports; staged ETW engine historical-only; static query/schedule costs bounded; physical CPU and sleep benefit unverified.'};
- fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({status:result.status,children:rows.length,elapsedMs:result.elapsedMs,failure}));if(!passed)process.exitCode=1;
+ if(tool.identity)result.toolIdentity=tool.identity;
+ fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
+ if(!passed)process.exitCode=1;
+ return {status:result.status,children:rows.length,elapsedMs:result.elapsedMs,failure};
+ }).then(summary=>console.log(JSON.stringify(summary)));
+ }
 }

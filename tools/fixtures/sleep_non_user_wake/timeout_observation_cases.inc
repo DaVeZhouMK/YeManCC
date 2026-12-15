@@ -158,6 +158,28 @@ static void originalWakeReadBudget(){
    check(!read.fact.at&&read.xml.empty(),"wake reader exposed partial or revoked history");
   }
  }
+ for(const int variant:{0,1,2,3,4,5}){
+  baseCycle(false,false);
+  const auto entry=nowFile,boundary=entry+334438ULL;
+  at(nowTick+1978);
+  const auto wake=nowFile;
+  const std::string boot="<Data Name=\"BootId\">1</Data>";
+  const std::string scenario="<Data Name=\"ScenarioInstanceIdV2\">10</Data>";
+  auto press=timeoutXml(506,1,entry),exit=timeoutXml(507,1,wake);
+  press.insert(press.find("</EventData>"),boot+scenario+(variant==2?scenario:""));
+  exit.insert(exit.find("</EventData>"),boot+(variant==3?"":scenario));
+  timeoutSourceEvents={exit,press};
+  if(variant==1)std::reverse(timeoutSourceEvents.begin(),timeoutSourceEvents.end());
+  if(variant==4)timeoutSourceEvents.push_back(timeoutXml(507,55,boundary-1));
+  if(variant==5)timeoutSourceAfterRender=[&]{at(nowTick+1001);};
+  const auto read=sgReadOriginalKernelWake(entry,boundary,[]{return true;});
+  check(timeoutSourceQueries==1&&timeoutSourceNextCalls==1&&timeoutSourceHandles.empty()&&!requestCount,
+        "button-pair query leaked handles, requested work or changed the batch budget");
+  if(variant==5)check(read.error==ERROR_TIMEOUT&&!read.fact.at&&!read.fact.exactButtonPair&&read.xml.empty(),
+        "a partial read exposed a strict button pair");
+  else check(!read.error&&read.xml==exit&&read.fact.at==wake&&read.fact.exactButtonPair==(variant<2),
+        "strict button identity must survive record order but reject missing, duplicate or intervening evidence");
+ }
  passed("original-wake-read-budget-distinguishes-timeout-from-cancel");
 }
 static void timeoutObservationSource(const std::string& kind){
@@ -201,6 +223,49 @@ static void timeoutObservationSystemWake(bool stale){
         "system wake following 506 but before PBT did not veto retry");
  }
  check(timeoutSourceQueries==1&&timeoutSourceHandles.empty(),"system wake case changed the bounded one-shot read");
+ if(!stale)for(unsigned stage:{0U,1U,2U,3U}){
+  baseCycle(false,false);
+  const auto origin=nowFile;
+  timeoutSourceEvents={timeoutXml(506,1,origin)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();
+  check(timeoutSourceWork.size()==1&&!timeoutSourceQueries,"missing queued source read");
+  const auto button=[&]{g_sgOriginalPowerButtonWakeFileTime=stage==3?origin-1:origin+1;};
+  if(stage==0||stage==3)button();
+  if(stage==1)timeoutSourceAfterQuery=button;
+  drainTimeoutSource();
+  if(stage==2)button();
+  sgSleepTimeoutTick();
+  std::cout<<"SOURCE_BUTTON "<<stage<<" queries="<<timeoutSourceQueries<<" batches="<<timeoutSourceNextCalls
+           <<" retry="<<sgSleepRetryActive()<<std::endl;
+  check(!timeoutSourceAfterQuery&&timeoutSourceHandles.empty(),"button source read leaked a query");
+  check(timeoutSourceQueries==(stage==0?0U:1U)&&timeoutSourceNextCalls==(stage<2?0U:1U),
+        "source read continued past original button publication");
+  if(stage==3){
+   check(sgSleepRetryActive(),"prior button suppressed current observation");
+   dispatch();check(requestCount==1,"prior button prevented legitimate send");
+  }else check(!sgSleepRetryActive()&&!timeoutTimerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+              "original button left timeout retry active");
+ }
+ if(!stale)for(int offset:{-1,0,1}){
+  baseCycle(false,false);
+  const auto observedAt=nowFile,original=observedAt-200000ULL;
+  timeoutSourceEvents={timeoutXml(506,1,original)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();
+  check(timeoutSourceQueries==1&&g_sgSleepTimeoutObservation.job&&
+        g_sgSleepTimeoutObservation.job->entry==original,"missing earlier 506 readback");
+  g_sgOriginalPowerButtonWakeFileTime=offset<0?original-1:original+offset;
+  sgSleepTimeoutTick();
+  std::cout<<"REFINED_BUTTON offset="<<offset<<" retry="<<sgSleepRetryActive()
+           <<" refined="<<(g_sgLastPowerButtonSleepIntentFileTime.load()==original)<<std::endl;
+  if(offset<0){
+   check(sgSleepRetryActive(),"prior button suppressed earlier original entry");
+   dispatch();check(requestCount==1,"prior button suppressed valid refined request");
+  }else{
+   check(!sgSleepRetryActive()&&!timeoutTimerDue&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+         "button after readback entry allowed retry");
+   check(g_sgLastPowerButtonSleepIntentFileTime.load()==observedAt,"revoked readback rewrote the provisional intent");
+  }
+ }
  passed(stale?"timeout-source-prior-107-keeps-current-506":"timeout-source-current-107-vetoes-current-506");
 }
 static void timeoutObservationDuplicate(){
@@ -373,6 +438,80 @@ static void timeoutObservationUnclassifiedWake(){
  at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
  if(timerDue)dispatch();
  check(!requestCount&&!sgSleepRetryActive(),"older button entry hid a newer non-button 506");
+ for(const int kind:{0,1,2,3,4,5,6})for(const bool reversed:{false,true}){
+  baseCycle(false,false);
+  const auto latest=nowFile-200000ULL;
+  const auto press=[](ULONGLONG at,int reason,int boot,int scenario){
+   auto xml=timeoutXml(506,reason,at);
+   if(boot)xml.insert(xml.find("</EventData>"),"<Data Name='BootId'>"+std::to_string(boot)+"</Data>");
+   if(scenario)xml.insert(xml.find("</EventData>"),"<Data Name='ScenarioInstanceIdV2'>"+std::to_string(scenario)+"</Data>");
+   return xml;
+  };
+  timeoutSourceEvents={press(latest,1,1,10),press(latest,kind==2?3:1,kind==0?2:1,kind==1||kind==3?11:10)};
+  if(kind==3)timeoutSourceEvents.insert(timeoutSourceEvents.begin()+1,press(latest,1,0,0));
+  if(kind==5)timeoutSourceEvents.push_back(press(latest,1,1,0));
+  if(kind==6){
+   timeoutSourceEvents.push_back(press(latest-1,1,2,11));
+   timeoutSourceEvents.push_back(press(latest-1,1,3,12));
+  }
+  if(reversed)std::reverse(timeoutSourceEvents.begin(),timeoutSourceEvents.end());
+  at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+  if(timerDue)dispatch();
+  const bool compatible=kind>=4;
+  check(requestCount==unsigned(compatible)&&g_sgAutomaticSleepBudget.requests()==requestCount,
+        ("timeout entry identity lost at tied 506: kind="+std::to_string(kind)+" reversed="+std::to_string(reversed)).c_str());
+  check(timeoutSourceQueries==1&&timeoutSourceHandles.empty(),"tied 506 repeated the query or retained a handle");
+ }
+ for(const int stage:{0,1,2})for(const int kind:{0,1,2,3,4,5}){
+  baseCycle(false,false);
+  const auto button=nowFile-200000ULL;
+  auto xml=timeoutXml(506,1,button);
+  xml.insert(xml.find("</EventData>"),"<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>10</Data>");
+  timeoutSourceEvents={xml};
+  const auto live=[&]{
+   const auto stamp=kind==5?button-1:button;
+   if(kind==3)sgSleepTimeoutRecordKernel(506,1,stamp,generation,false,false,{1,10});
+   sgSleepTimeoutRecordKernel(506,kind==0?3:1,stamp,generation,false,false,
+       {kind==1?2ULL:1ULL,kind==2||kind==3||kind==5?11ULL:10ULL});
+  };
+  at(timeoutTimerDue);sgSleepTimeoutTick();
+  if(stage==0)live();
+  drainTimeoutSource();
+  if(stage==1)live();
+  sgSleepTimeoutTick();
+  if(stage==2){
+   check(sgSleepRetryActive()&&timerDue,"live 506 conflict was not injected after timeout admission");
+   live();
+  }
+  if(timerDue)dispatch();
+  const bool compatible=kind>=4;
+  check(requestCount==unsigned(compatible)&&g_sgAutomaticSleepBudget.requests()==requestCount,
+        ("live 506 disagrees with timeout source: stage="+std::to_string(stage)+" kind="+std::to_string(kind)).c_str());
+  check(timeoutSourceQueries==1&&timeoutSourceHandles.empty(),"live 506 changed source read ownership");
+ }
+ for(const bool conflict:{false,true}){
+  baseCycle(false,false);
+  const auto button=nowFile-200000ULL;
+  auto xml=timeoutXml(506,1,button);
+  xml.insert(xml.find("</EventData>"),"<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>10</Data>");
+  timeoutSourceEvents={xml};
+  at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+  check(sgSleepRetryActive()&&timerDue&&!g_sgAutomaticSleepBudget.requests(),"final 506 test did not stage one request");
+  static ULONGLONG finalButton,finalScenario;
+  finalButton=button;finalScenario=conflict?11:10;
+  joinDispatchHook=[]{
+   ymcc::powerSource::joinSourceSnapshotsUntilHook=3;
+   ymcc::powerSource::joinFinalSourceSnapshotHook=[]{
+    sgSleepTimeoutRecordKernel(506,1,finalButton,generation,false,false,{1,finalScenario});
+   };
+  };
+  dispatch();
+  check(!joinDispatchHook&&!ymcc::powerSource::joinFinalSourceSnapshotHook&&
+        g_sgKernelCycles.latest().entry.at==button,"final 506 source injection missed sender");
+  check(requestCount==unsigned(!conflict)&&g_sgAutomaticSleepBudget.requests()==1,
+        "final 506 disagreement sent an automatic sleep or refunded the attempt");
+  check(timeoutSourceQueries==1&&timeoutSourceHandles.empty(),"final 506 check repeated the source read");
+ }
  baseCycle(false,false);const auto entry=nowFile;
  timeoutSourceEvents={timeoutXml(506,1,entry)};
  at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
@@ -592,12 +731,38 @@ static void receiptDelayed(bool query,ULONGLONG delay){
   check(generation==gen&&!requestCount&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&
         !timeoutTimerDue&&!g_sgAutomaticSleepBudget.requests(),"past-deadline source must retire without sending or charging");
   passed(std::string("public-receipt-")+(query?"query":"suspend")+"-expired"+std::to_string(delay));
+  for(const bool live:{false,true}){
+   receiptFresh();const auto delayed=receiptAdmit(query,delay);
+   check(timeoutTimerDue==nowTick+1,"expired observation must keep its one-shot tick");
+   ++nowTick;nowFile=delayed.fileTime100ns+245000ULL*10000;
+   timeoutSourceEvents={timeoutXml(506,1,delayed.fileTime100ns)};
+   if(live){originalEntry(delayed.fileTime100ns);sgSleepTimeoutArm(1,delayed.fileTime100ns);}
+   sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+   std::cout<<"EXPIRED_ROLLBACK live="<<live<<" retry="<<sgSleepRetryActive()<<" requests="<<requestCount<<std::endl;
+   check(!sgSleepRetryActive(),"clock rollback scheduled expired retry before dispatch");
+   check(!requestCount&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&
+         !timeoutTimerDue&&!g_sgAutomaticSleepBudget.requests(),"clock rollback revived expired observation");
+  }
   return;
  }
  check(generation==gen&&sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::SleepTimeout,"original elapsed deadline did not reach same Native retry");
  dispatch();check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"original source must dispatch and charge exactly once");
  sgSleepTimeoutTick();sgDispatchSameModeRetry();check(requestCount==1,"queued duplicate replayed original request");
  passed(std::string("public-receipt-")+(query?"query":"suspend")+"-delay"+std::to_string(delay));
+ for(const bool liveFirst:{false,true}){
+  receiptFresh();const auto receipt=receiptAdmit(query,delay);
+  const auto origin=receipt.fileTime100ns;
+  at(receipt.tick+270000);
+  if(liveFirst){originalEntry(origin);sgSleepTimeoutArm(1,origin);}
+  else sgSleepTimeoutTick();
+  check(!g_sgSleepTimeoutObservation.waiting&&!timeoutTimerDue&&!g_sgSleepTimeoutWindow.active(),
+        "observation must retire at the end of the grace period");
+  ++nowTick;nowFile=origin+245000ULL*10000;
+  originalEntry(origin);sgSleepTimeoutArm(1,origin);
+  std::cout<<"EXPIRED_REPLAY liveFirst="<<liveFirst<<" timer="<<timeoutTimerDue<<std::endl;
+  check(!timeoutTimerDue&&!g_sgSleepTimeoutWindow.active()&&!sgSleepRetryActive()&&
+        !requestCount&&!g_sgAutomaticSleepBudget.requests(),"late 506 reopened retired timeout after rollback");
+ }
 }
 static void receiptConfirmation(){
  receiptFresh();const auto original=receiptAdmit(true,230000);const auto due=timeoutTimerDue,gen=generation;
@@ -610,6 +775,102 @@ static void receiptOriginal(){
  receiptFresh();const auto original=receiptAdmit(false,230000);const auto due=timeoutTimerDue,gen=generation;
  originalEntry(original.fileTime100ns);handle506(1,original.fileTime100ns);
  check(timeoutTimerDue==due&&sgSleepTimeoutOriginalIntent()==original.fileTime100ns&&generation==gen,"late original506 restarted elapsed window or Native generation");
+ for(const int order:{0,1,2,3,4}){
+  receiptFresh();
+  const auto previous=nowFile;
+  if(order>=3){
+   originalEntry(previous);g_sgLatestSleepEntryFileTime=previous;
+   g_sgLastPowerButtonSleepIntentFileTime=previous;
+  }
+  at(nowTick+1000);
+  const auto completed=nowFile;
+  joinKernelXml=timeoutXml(107,0,completed);
+  joinKernelXml.insert(joinKernelXml.find("</EventData>"),"<Data Name='TargetState'>4</Data><Data Name='EffectiveState'>4</Data>");
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  check(sgSleepTimeoutSuccessfulExitTime()==completed,"previous S3 completion not recorded");
+  const auto stale=[&]{originalEntry(previous);g_sgLatestSleepEntryFileTime=previous;};
+  if(order==0)stale();
+  at(nowTick+1000);const auto fresh=nowFile;
+  at(nowTick+33);
+  const auto next=receiptAdmit(order==4,0);
+  const auto nextGeneration=generation;
+  check(g_sgLastPowerButtonSleepIntentFileTime.load()==next.fileTime100ns&&timeoutTimerDue==next.tick+240000,
+        order>=3?"old accepted intent survived 107 and replaced the next receipt":
+        "cached 506 before previous 107 replaced new Suspend origin");
+  if(order==4)handleSuspendAdmission();
+  if(order==1)stale();
+  at(nowTick+100);resumeAutomatic();
+  check(g_sgLastPowerButtonSleepIntentFileTime.load()==next.fileTime100ns&&classificationTimerDue,
+        "resume refresh borrowed 506 across previous 107");
+  const auto classificationDeadline=classificationTimerDue;
+  if(order==2)stale();
+  handle506(1,previous);
+  check(g_sgLastPowerButtonSleepIntentFileTime.load()==next.fileTime100ns&&
+        g_sgResumeClassification.origin==next.fileTime100ns&&classificationTimerDue==classificationDeadline&&
+        timeoutTimerDue==next.tick+240000&&!g_sgSleepTimeoutWindow.active(),
+        "delayed 506 before previous 107 changed pending classification");
+  originalEntry(fresh);g_sgLatestSleepEntryFileTime=fresh;handle506(1,fresh);
+  check(generation==nextGeneration&&g_sgLastPowerButtonSleepIntentFileTime.load()==fresh&&
+        sgSleepTimeoutOriginalIntent()==fresh&&timeoutTimerDue==next.tick+240000-33&&
+        classificationTimerDue==classificationDeadline&&!requestCount&&!g_sgAutomaticSleepBudget.requests(),
+        "current 506 after previous 107 lost its exact deadline or spent retry budget");
+ }
+ receiptFresh();
+ check(sgSleepTimeoutRecordSystemSuccess(nowFile),"prior system completion missing");
+ at(nowTick+1000);
+ const auto buttonTime=nowFile,buttonTick=nowTick;
+ originalEntry(buttonTime);g_sgLatestSleepEntryFileTime=buttonTime;
+ g_sgLastPowerButtonSleepIntentFileTime=buttonTime;
+ at(nowTick+33);
+ receiptAdmit(false,100);
+ check(g_sgLastPowerButtonSleepIntentFileTime.load()==buttonTime&&
+       g_sgSleepTimeoutObservation.origin==buttonTime&&timeoutTimerDue==buttonTick+240000&&
+       !requestCount&&!g_sgAutomaticSleepBudget.requests(),"new Suspend replaced the current post-107 button time");
+ for(const bool query:{false,true}){
+  receiptFresh();
+  const auto prior=nowFile;
+  originalEntry(prior);g_sgLatestSleepEntryFileTime=prior;
+  g_sgLastPowerButtonSleepIntentFileTime=prior;
+  sgSleepTimeoutArm(1,prior);
+  const auto oldDue=timeoutTimerDue;
+  check(oldDue==nowTick+240000&&g_sgSleepTimeoutWindow.waiting,"previous timeout was not waiting");
+  at(nowTick+1000);
+  joinKernelXml=timeoutXml(107,0,nowFile);
+  joinKernelXml.insert(joinKernelXml.find("</EventData>"),"<Data Name='TargetState'>4</Data><Data Name='EffectiveState'>4</Data>");
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  check(sgSleepTimeoutSuccessfulExitTime()==nowFile&&g_sgSleepTimeoutWindow.waiting,
+        "previous completion did not precede timer cleanup");
+  at(nowTick+1000);const auto nextButton=nowFile;
+  at(nowTick+33);const auto next=receiptAdmit(query,100);
+  if(query)handleSuspendAdmission();
+  const auto nextDue=next.tick+240000;
+  check(!g_sgSleepTimeoutWindow.active()&&g_sgSleepTimeoutObservation.waiting&&
+        g_sgSleepTimeoutObservation.generation==generation&&g_sgSleepTimeoutObservation.origin==next.fileTime100ns&&
+        timeoutTimerDue==nextDue,"completed timeout prevented the next receipt from owning its observation");
+  at(oldDue);sgSleepTimeoutTick();
+  check(timeoutTimerDue==nextDue&&!timeoutSourceQueries&&!requestCount&&!sgSleepRetryActive()&&
+        !g_sgAutomaticSleepBudget.requests(),"old queued timer changed the next deadline or authorized a send");
+  timeoutSourceEvents={timeoutXml(506,1,nextButton)};
+  at(nextDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+  check(g_sgSleepTimeoutWindow.origin==nextButton&&sgSleepRetryActive()&&timeoutSourceQueries==1,
+        "next timeout failed to verify its own original 506");
+  dispatch();check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"next timeout did not send exactly once");
+ }
+ receiptFresh();
+ const auto priorIntent=nowFile;
+ originalEntry(priorIntent);g_sgLatestSleepEntryFileTime=priorIntent;
+ g_sgLastPowerButtonSleepIntentFileTime=priorIntent;
+ sgSleepTimeoutArm(1,priorIntent);
+ at(timeoutTimerDue);
+ check(g_sgSleepTimeoutWindow.request(nowFile)&&g_sgAutomaticSleepBudget.consume(),
+       "old timeout did not reserve its request");
+ at(nowTick+1000);
+ check(sgSleepTimeoutRecordSystemSuccess(nowFile),"completion missing after reserved request");
+ at(nowTick+1000);
+ receiptAdmit(true,0);
+ check(g_sgSleepTimeoutWindow.requested&&g_sgSleepTimeoutWindow.origin==priorIntent&&
+       !g_sgSleepTimeoutObservation.waiting&&g_sgAutomaticSleepBudget.requests()==1&&!requestCount,
+       "new query replaced an issued timeout or refunded its reservation");
  passed("public-delayed-suspend-late506-same-deadline-and-generation");
 }
 static void receiptManual238(){
@@ -665,6 +926,20 @@ static void receiptSettled(bool originalCallback){
  at(due);sgSleepTimeoutTick();if(!originalCallback){drainTimeoutSource();sgSleepTimeoutTick();}
  check(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::SleepTimeout&&generation==gen,"settled original failed same-owner timeout admission");
  dispatch();check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"settled source did not use exactly one original sender/budget");
+ if(originalCallback)for(int offset:{-1,0,1}){
+  const auto receipt=receiptSettledSetup();
+  const auto entry=receipt.fileTime100ns-200000ULL,owner=currentPowerGeneration();
+  at(receipt.tick+230000);
+  g_sgKernelCycles.recordUnclassifiedClassicResume({offset<0?entry-1:entry+offset,owner});
+  originalEntry(entry);handle506(1,entry);
+  const bool refined=g_sgLastPowerButtonSleepIntentFileTime.load()==entry;
+  std::cout<<"LIVE_ENTRY_107 offset="<<offset<<" refined="<<refined<<" timer="<<timeoutTimerDue<<std::endl;
+  check(currentPowerGeneration()==owner&&!g_sgTask.generation&&!requestCount,
+        "late original after 107 reopened resource task");
+  if(offset<=0)check(refined&&timeoutTimerDue&&g_sgSleepTimeoutWindow.active(),"non-successor 107 blocked current entry");
+  else check(!refined&&!timeoutTimerDue&&!g_sgSleepTimeoutWindow.active()&&!g_sgSleepTimeoutObservation.waiting,
+             "unclassified resume after original entry revived settled intent");
+ }
  passed(originalCallback?"public-settled-resource-late506-keeps-original240s":"public-settled-resource-source-read-keeps-original240s");
 }
 static void receiptSettledCancel(){
@@ -685,10 +960,136 @@ static void receiptSettledCancel(){
   at(due);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
   check(!requestCount&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting&&!g_sgSleepTimeoutWindow.active(),"settled observation survived real veto");
  }
+ // Replace the observation while the previous timer is still on the UI stack.
+ for(const int stage:{0,1,2,3,4}){
+  const auto original=receiptSettledSetup();
+  const auto priorGeneration=generation;
+  timeoutSourceEvents=stage==3?std::vector<std::string>{}:std::vector<std::string>{timeoutXml(506,1,original.fileTime100ns)};
+  static ULONGLONG replacementTime,replacementDeadline;
+  replacementTime=replacementDeadline=0;
+  static const auto replace=[]{
+   check(sgSleepTimeoutRecordSystemSuccess(nowFile),"missing completion of outgoing observation");
+   at(nowTick+100);
+   const auto replacement=receiptAdmit(false,0);
+   replacementTime=replacement.fileTime100ns;
+   replacementDeadline=replacement.tick+240000;
+   check(g_sgSleepTimeoutObservation.origin==replacementTime&&timeoutTimerDue==replacementDeadline,
+         "replacement observation was never installed");
+  };
+  at(timeoutTimerDue);
+  if(stage==0)joinPowerReadHook=replace;
+  sgSleepTimeoutTick();
+  if(stage!=0){
+   check(timeoutSourceWork.size()==1,"missing prior observation job");
+   drainTimeoutSource();
+   if(stage==1)joinPowerReadHook=replace;
+   if(stage==2)joinPowerReadHook=[]{joinPowerReadHook=replace;};
+   if(stage==3||stage==4){
+    joinCleanupFactEvent=stage==3?"sleep-timeout-original-source-rejected":"sleep-timeout-armed";
+    joinCleanupFactSource.clear();joinCleanupFactHook=replace;
+   }
+   sgSleepTimeoutTick();
+  }
+  check(replacementTime&&generation>priorGeneration&&!joinPowerReadHook&&!joinCleanupFactHook,
+        "old timer did not encounter a replacement");
+  check(g_sgSleepTimeoutObservation.waiting&&g_sgSleepTimeoutObservation.origin==replacementTime&&
+        g_sgSleepTimeoutObservation.generation==generation&&!g_sgSleepTimeoutObservation.job&&
+        timeoutTimerDue==replacementDeadline&&!g_sgSleepTimeoutWindow.active()&&!requestCount&&
+        !g_sgAutomaticSleepBudget.requests(),"old observation stopped or changed its successor");
+  timeoutSourceEvents={timeoutXml(506,1,replacementTime)};
+  at(replacementDeadline);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+  check(sgSleepRetryActive()&&g_sgSleepTimeoutWindow.origin==replacementTime,"successor lost its source read");
+  dispatch();check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"successor did not send exactly once");
+ }
+ for(unsigned stage:{0U,1U,2U,3U,4U,5U,6U,7U}){
+  const auto original=receiptSettledSetup();
+  const auto oldGeneration=generation;
+  timeoutSourceEvents={timeoutXml(506,1,original.fileTime100ns)};
+  at(timeoutTimerDue);sgSleepTimeoutTick();
+  const auto old=g_sgSleepTimeoutObservation.job;
+  check(old&&timeoutSourceWork.size()==1,"missing outgoing worker");
+  ULONGLONG next=0,due=0;
+  const auto replace=[&]{
+   g_sgOriginalPowerButtonWakeFileTime=nowFile;
+   g_sgLastPowerButtonWakeEventFileTime=nowFile;
+   sgSleepTimeoutTick();
+   check(old->retired.load()&&!timeoutTimerDue,"button did not retire outgoing worker");
+   if(stage>=5)check(sgSleepTimeoutRecordSystemSuccess(nowFile),"missing prior completion");
+   at(nowTick+100);
+   originalEntry(nowFile);
+   if(stage==3)g_sgIgnoredEarlyWakeFileTime=nowFile;
+   if(stage>=4){
+    g_sgKernelCycles.record(506,{nowFile,generation,stage==6?3:1});
+    g_sgKernelCycles.record(506,{nowFile,generation,stage>=6?1:3});
+    check(g_sgKernelCycles.conflictsWithButton(nowFile,{})==(stage!=7),"wrong 506 conflict status");
+   }
+   const auto receipt=receiptAdmit(false,0);
+   next=receipt.fileTime100ns;due=receipt.tick+240000;
+   std::cout<<"HANDOVER "<<stage<<" next="<<next<<" intent="<<g_sgLastPowerButtonSleepIntentFileTime.load()
+            <<" origin="<<g_sgSleepTimeoutObservation.origin<<" due="<<due<<" timer="<<timeoutTimerDue
+            <<" waiting="<<g_sgSleepTimeoutObservation.waiting<<std::endl;
+  };
+  if(!stage||stage>=3)replace();
+  if(stage==1)timeoutSourceAfterQuery=replace;
+  if(stage==2)timeoutSourceAfterRender=replace;
+  drainTimeoutSource();
+  check(next&&generation>oldGeneration&&old->complete.load()&&!timeoutSourcePosts&&
+        timeoutSourceHandles.empty()&&!timeoutSourceAfterQuery&&!timeoutSourceAfterRender,
+        "outgoing worker posted into new cycle or retained query");
+  std::cout<<"HANDOVER_DONE timer="<<timeoutTimerDue<<" origin="<<g_sgSleepTimeoutObservation.origin<<std::endl;
+  if(stage>=3&&stage!=7){
+   check(!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting&&!requestCount,
+         "rejected same-time entry borrowed the provisional receipt");
+   continue;
+  }
+  check(g_sgSleepTimeoutObservation.origin==next&&timeoutTimerDue==due&&
+        !g_sgSleepTimeoutObservation.job&&!requestCount,"old worker displaced new observation");
+  timeoutSourceEvents={timeoutXml(506,1,next)};
+  at(due);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+  check(sgSleepRetryActive()&&g_sgSleepTimeoutWindow.origin==next,"replacement lost new button entry");
+  dispatch();check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"wrong replacement charge");
+ }
  passed("public-settled-observation-seven-real-cancellation-boundaries");
 }
 
 static void receiptSettledProof(){
+ // A queued live button can beat the timer that consumes the one-shot read.
+ for(const bool pending:{false,true})for(const std::string kind:{
+     "manual","classic","tie","newer","older","same","missing","only507","only107","next","identity"}){
+  const auto original=receiptSettledSetup();
+  const auto button=original.fileTime100ns-200000ULL,gen=generation;
+  timeoutSourceEvents={timeoutXml(506,1,button)};
+  if(kind=="manual"||kind=="older")timeoutSourceEvents.push_back(timeoutXml(507,1,kind=="older"?button-1:button+1));
+  if(kind=="classic")timeoutSourceEvents.push_back(timeoutXml(107,0,button+1));
+  if(kind=="tie"||kind=="newer")timeoutSourceEvents.push_back(timeoutXml(506,3,kind=="tie"?button:button+1));
+  if(kind=="missing")timeoutSourceEvents.clear();
+  if(kind=="only507"||kind=="only107")timeoutSourceEvents={timeoutXml(kind=="only507"?507:107,1,button+1)};
+  if(kind=="next")timeoutSourceEvents={timeoutXml(507,1,button-1),timeoutXml(506,1,button-2)};
+  if(kind=="identity"){
+   auto& xml=timeoutSourceEvents.front();
+   xml.insert(xml.find("</EventData>"),"<Data Name='BootId'>2</Data>");
+  }
+  at(timeoutTimerDue);sgSleepTimeoutTick();
+  const auto job=g_sgSleepTimeoutObservation.job;
+  check(job&&timeoutSourceWork.size()==1,"late live original lacked its pending read");
+  if(!pending)drainTimeoutSource();
+  if(!pending&&(kind=="manual"||kind=="classic"))
+   check(job->complete&&job->originalEvidence!=ymcc::sleeppower::KernelCycleResult::Unknown&&job->entry==button,
+         "missing historical wake veto before live callback");
+  originalEntry(button);g_sgLatestSleepEntryFileTime=button;
+  sgSleepTimeoutRecordKernel(506,1,button,generation,false,false,{1,10});
+  handle506(1,button);handle506(1,button);
+  check(g_sgSleepTimeoutObservation.job==job&&!job->retired&&!g_sgSleepTimeoutWindow.active()&&
+        !requestCount&&!g_sgAutomaticSleepBudget.requests(),"duplicate live 506 consumed the unresolved batch");
+  if(pending)drainTimeoutSource();
+  if(timeoutTimerDue){at(nowTick+1);sgSleepTimeoutTick();}
+  if(timerDue)dispatch();
+  const bool allowed=kind=="older"||kind=="same"||kind=="missing"||kind=="next";
+  check(requestCount==unsigned(allowed)&&g_sgAutomaticSleepBudget.requests()==requestCount,
+        ("live 506 bypassed the pending observation: "+kind+" pending="+std::to_string(pending)).c_str());
+  check(generation==gen&&job->retired&&!g_sgSleepTimeoutObservation.waiting&&!g_sgSleepTimeoutObservation.job&&
+        timeoutSourceQueries==1&&timeoutSourceHandles.empty(),"live button reopened resources or leaked read ownership");
+ }
  for(const auto kind:{"reason3","too-old","after-observation","closed","newer-original"}){
   const auto original=receiptSettledSetup();auto entry=original.fileTime100ns;int reason=1;
   if(std::string(kind)=="reason3")reason=3;

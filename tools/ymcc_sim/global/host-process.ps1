@@ -17,7 +17,8 @@ param(
  [long]$OwnerStartTicks=0,
  [long]$DeadlineEpochMs=0,
  [int]$CleanupReserveMs=0,
- [string]$DeadlineReceiptPath=''
+ [string]$DeadlineReceiptPath='',
+ [switch]$WatchFixtureStorage
 )
 $ErrorActionPreference='Stop'
 # Optional raw producer protocol. Legacy Script/Program cleanup is observed separately below.
@@ -462,6 +463,15 @@ function Complete-OwnedTestJob($OwnedJob,[uint32]$TerminateCode) {
  return [pscustomobject]$receipt
 }
 $eventName='Local\YMCC-Global-Owned-Test-'+[Guid]::NewGuid().ToString('N')
+$storageFailure=$null
+if($WatchFixtureStorage){
+ . (Join-Path $PSScriptRoot '..\optimization\fixture-storage.ps1')
+ $storageSampleMs=(Get-FixtureStoragePolicy).sampleMs
+ Assert-FixtureRunBudget $env:YMCC_SIM_MANAGED_RUN
+ if(!$DeadlineReceiptPath -or $DeadlineEpochMs -le 0 -or ![IO.Path]::GetFullPath($DeadlineReceiptPath).StartsWith($env:YMCC_SIM_MANAGED_RUN+'\',[StringComparison]::OrdinalIgnoreCase)){
+  throw 'FIXTURE_STORAGE_INVALID_GUARD'
+ }
+}
 $ready=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$eventName)
 $job=$null;$process=$null;$code=10;$deadlineExpired=$false;$jobDisposed=$false;$rootExitCode=$null;$cleanup=$null;$jobAssigned=$false;$childExitedBeforeReturn=$null
 # Only this helper owns the CreateNew stream; a failed staging file is retained, never published.
@@ -515,11 +525,24 @@ try {
  $jobAssigned=$true
  [void]$ready.Set()
  Write-Output ('YMCC_SIM_OWNED_JOB childPid='+$process.Id)
- if($DeadlineEpochMs -gt 0){
+ if($WatchFixtureStorage){
+  do{
+   $remaining=$DeadlineEpochMs-$CleanupReserveMs-[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+   if($remaining -le 0){$deadlineExpired=$true;$code=124;break}
+   $exited=$process.WaitForExit([int][Math]::Min([long]$storageSampleMs,$remaining))
+   try{Assert-FixtureRunBudget $env:YMCC_SIM_MANAGED_RUN}
+   catch{
+    $storageFailure=$_.Exception.Message
+    [Console]::Error.WriteLine("FIXTURE_STORAGE_STOP: $storageFailure")
+    $code=10
+    break
+   }
+  }until($exited)
+ }elseif($DeadlineEpochMs -gt 0){
   $remaining=[Math]::Max(1,[Math]::Min([int]::MaxValue,$DeadlineEpochMs-$CleanupReserveMs-[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
   if(-not $process.WaitForExit([int]$remaining)){$deadlineExpired=$true;$code=124}
  }else{$process.WaitForExit()}
- if(-not $deadlineExpired){$rootExitCode=$process.ExitCode;$code=$rootExitCode}
+ if(-not $deadlineExpired -and !$storageFailure){$rootExitCode=$process.ExitCode;$code=$rootExitCode}
  $cleanup=Complete-OwnedTestJob $job ([uint32]$(if($deadlineExpired){124}else{1}));$jobDisposed=$cleanup.jobDisposed;$job=$null
  if($cleanup.cleanupError -and $code -eq 0){$code=10}
  if($deadlineExpired){$waitMs=if($DeadlineEpochMs -gt 0){[Math]::Max(0,[Math]::Min([Math]::Max(0,$CleanupReserveMs),$DeadlineEpochMs-[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))}else{[Math]::Max(0,$CleanupReserveMs)};[void]$process.WaitForExit([int]$waitMs)}
@@ -545,6 +568,7 @@ try {
   $receiptOriginalExit=$code
   $receipt=[ordered]@{schemaVersion=1;status=if($deadlineExpired){'TIMEOUT'}elseif($code -eq 0){'EXITED'}else{'FAILED'};exitCode=$code;rootExitCode=$rootExitCode;deadlineExpired=$deadlineExpired;jobDisposed=$jobDisposed;jobAssigned=$jobAssigned;childExitedBeforeReturn=$childExitedBeforeReturn;childPid=if($process){$process.Id}else{$null};deadlineEpochMs=$DeadlineEpochMs;cleanupReserveMs=$CleanupReserveMs;finishedEpochMs=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()}
   if($cleanup){foreach($key in @('resourceObservationVersion','activeProcessesBeforeCleanup','activeProcessesFinal','zeroObservedBeforeDispose','jobQueryCount','terminationRequested','terminationSucceeded','cleanupError','memberObservationVersion','membersBeforeTermination','memberObservationStatus','memberObservationError','memberObservationComplete','memberObservationElapsedMs','memberObservationBudgetMs','memberListAssigned','memberListCount','memberObservationMatchesAccounting','memberObservationLimit')){$receipt[$key]=$cleanup.$key}}
+  if($storageFailure){$receipt.storageFailure=$storageFailure}
   if(-not $receiptWriteFailure){
    try {
     $receiptWriteStage='serialize'

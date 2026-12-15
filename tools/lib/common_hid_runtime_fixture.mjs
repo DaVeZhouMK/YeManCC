@@ -19,7 +19,7 @@ export const commonHidRuntimeProjection=Object.freeze({
   'tools/ymcc_sim/global/decky-persistent-lifecycle/raw-owned-producer.mjs','tools/ymcc_sim/global/host-process.ps1',
   'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json','native/main.cpp','deps/json/json.hpp'],
  headers:['background_controller_ui_runtime.h','background_controller_ui.h','xinput_identity_refresh_policy.h',
-  'controller_hid_source_runtime.h','controller_hid_source.h','controller_hid_source_lane.h','sleep_power_state.h','touch_haptic_dispatch.h','input_host_diagnostic_dispatch.h']
+  'controller_hid_source_runtime.h','controller_hid_source.h','controller_hid_source_lane.h','sleep_power_state.h','sleep_power_observation.h','presentation_power_scope.h','touch_haptic_dispatch.h','input_host_diagnostic_dispatch.h']
 });
 export const win5KeptWakeCase='win5-kept-wake';
 const win5Selector='--isolation-hid-win5-kept-wake';
@@ -31,7 +31,7 @@ const win5Inputs=Object.freeze({
   'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json'],
  headers:['background_controller_ui_runtime.h','background_controller_ui.h','xinput_identity_refresh_policy.h',
   'controller_hid_source_runtime.h','controller_hid_source.h','controller_hid_source_lane.h','controller_isolation_hid_reader.h',
-  'controller_isolation_hid_runtime.h','sleep_power_state.h','sleep_power_dispatch.h',
+  'controller_isolation_hid_runtime.h','sleep_power_state.h','sleep_power_observation.h','presentation_power_scope.h','sleep_power_dispatch.h',
   'virtual_wake_execution_runtime.h','virtual_recovery_intent.h','game_input_override.h']
 });
 export const commonHidRuntimeInputs=runtimeCase=>runtimeCase===win5KeptWakeCase?win5Inputs:commonHidRuntimeProjection;
@@ -144,7 +144,16 @@ export async function runCommonHidRuntime({repo,out,mainFile=path.join(repo,'nat
   const launcher=rawProgramLauncherDeclaration({...process.env,YMCC_SIM_RAW_PROGRAM_PWSH:powershell});
   const vc=process.env.YMCC_VCVARS64??'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
   const command=path.join(process.env.SystemRoot??'C:/Windows','System32/cmd.exe');
-  const toolFiles=[process.execPath,command,vc,...launcher.files,...native.files.map(r=>r.path)];
+  // The Win5 projection compiles and runs a native fixture with fake HID I/O.
+  // The shared manifest also lists browser packages for other consumers.
+  const browserPackages = ['playwright', 'playwright-core'].map(name =>
+    path.join(repo, 'tools', 'release-check-host', 'node_modules', name));
+  const nativeFiles = native.files.map(row => row.path).filter(file => !win5 ||
+    !browserPackages.some(root => {
+      const relative = path.relative(root, file);
+      return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep));
+    }));
+  const toolFiles=[process.execPath,command,vc,...launcher.files,...nativeFiles];
   const tools=[...new Map(toolFiles.map(p=>[path.resolve(p).toLowerCase(),pin(p)])).values()];
   write('TOOL-CLOSURE.json',tools);
   const ownerTimeout=win5&&inheritedDeadlineEpochMs!==undefined?Math.min(5000,commonHidProducerBudget(started,Date.now(),'compile',inheritedDeadlineEpochMs).parentRemainingBeforeMs-rawCleanupReserveMs):5000;

@@ -46,14 +46,15 @@ static void one(const Row& row,bool xbox,const std::string& variant,const std::s
  const bool powerDeferred=variant.starts_with("unbound-power-");
  const bool powerSuccessor=variant=="unbound-power-current";
  const bool sourceSettle=variant.starts_with("source-settle-");
+ const bool emptyDiscovery=variant.starts_with("empty-discovery-");
  const bool settleSuccessor=variant=="source-settle-current"||variant=="source-settle-xusb";
  const bool successor=variant=="return-retry-current";
  const bool queuedThenRetired=variant=="return-retry-queued-edge-retired"||variant=="return-retry-queued-power-retired";
- const bool history=variant!="ordinary"&&!returnRetry&&!powerDeferred&&!sourceSettle;
+ const bool history=variant!="ordinary"&&!returnRetry&&!powerDeferred&&!sourceSettle&&!emptyDiscovery;
  const bool leaveDuringHelper=variant=="leave-during-helper";
  const bool expectCold=(variant=="exact-return"||leaveDuringHelper)&&row.profile==Profile::Gpd;
  const bool expectHide=((expectCold&&!leaveDuringHelper)||!history)&&(!returnRetry||successor)&&
-     (!powerDeferred||powerSuccessor)&&(!sourceSettle||settleSuccessor)&&persona=="disabled"&&row.profile!=Profile::Unsupported;
+     (!powerDeferred||powerSuccessor)&&(!sourceSettle||settleSuccessor)&&!emptyDiscovery&&persona=="disabled"&&row.profile!=Profile::Unsupported;
  fse=xbox;clock+=2000;
  if(history)coldRepair::begin(std::string(row.name)+(xbox?"/xbox-fse/":"/desktop/")+variant+"/"+persona,false,row.root);
  else {seed();cases.push_back({{"name",std::string(row.name)+(xbox?"/xbox-fse/":"/desktop/")+variant+"/"+persona}});}
@@ -86,10 +87,12 @@ static void one(const Row& row,bool xbox,const std::string& variant,const std::s
  io.ui=[&]{return ui;};
  if(!returnRetry&&!powerDeferred&&!sourceSettle)io.queue=[&]{++queues;inputHostQueueLifecycleWork("msi-native-foreground");};
  if(returnRetry||sourceSettle)io.clock=[](){return clock;};
- io.candidates=[&]{++discoveries;if(!available)return std::vector<HidHidePhysicalIdentity>{};
+ io.candidates=[&]{++discoveries;if(!available||emptyDiscovery)return std::vector<HidHidePhysicalIdentity>{};
    auto peer=source;peer.baseContainerDeviceInstanceId+="-PEER";peer.deviceInstanceId+="-PEER";
    if(otherRoot)return std::vector<HidHidePhysicalIdentity>{peer};
    return variant=="multiple-physical"?std::vector<HidHidePhysicalIdentity>{source,peer}:std::vector<HidHidePhysicalIdentity>{source};};
+ if(emptyDiscovery&&variant!="empty-discovery-unreported")io.sourceDiscovery=[&](std::vector<HidHidePhysicalIdentity>& out){
+   out=io.candidates();return variant=="empty-discovery-complete";};
  io.coldForegroundSources=[&](std::vector<HidHidePhysicalIdentity>& out){
    out=io.candidates();
    if(variant=="inventory-retired"){++g_inputHostVirtualIntentRevision;}
@@ -163,7 +166,25 @@ static void one(const Row& row,bool xbox,const std::string& variant,const std::s
    if(variant=="unbound-power-observer-off")g_msiNativeForegroundObserverActive=false;
    if(variant=="unbound-power-isolation-off")g_controllerFrontendIsolationEnabled=false;
  }
+ const auto admissionEventStart=fixtureEvents.size();
  ui=true;msiNativeForegroundUiEvent(powerDeferred);cold131::pump();
+ if(emptyDiscovery){
+   json receipts=json::array();
+   for(auto index=admissionEventStart;index<fixtureEvents.size();++index){
+     const auto& e=fixtureEvents[index];const auto& detail=e["detail"];
+     if(e.value("event","")=="native-foreground-isolation"&&detail.value("phase","")=="deferred"&&
+        detail.value("admissionBlocker","")=="no-native-game-source")receipts.push_back(detail);
+   }
+   cases.back()["sourceDiscoveryReceipts"]=receipts;
+   need(discoveries==1&&receipts.size()==1&&writes.empty()&&refresh.empty(),"one empty discovery produces one ordinary deferral without hide or refresh");
+   if(receipts.size()==1){
+     const auto& receipt=receipts.front();
+     if(variant=="empty-discovery-unreported")need(!receipt.contains("nativeSourceDiscoveryCompleteV1"),"unreported source completeness stays absent");
+     else need(receipt.contains("nativeSourceDiscoveryCompleteV1")&&receipt["nativeSourceDiscoveryCompleteV1"].is_boolean()&&
+               receipt["nativeSourceDiscoveryCompleteV1"]==json(variant=="empty-discovery-complete"),
+               "ordinary deferral carries exact boolean source completeness");
+   }
+ }
  if(sourceSettle){
    const bool supported=row.profile!=Profile::Unsupported;
    const auto due=g_msiNativeForegroundSourceSettleDue.load();
@@ -305,7 +326,8 @@ static void one(const Row& row,bool xbox,const std::string& variant,const std::s
    need(!g_msiNativeForegroundLease.active&&hidden==std::vector<std::wstring>{other}&&writes.size()==4&&
         !writes[2].second&&!writes[3].second,"real restore returns only its two owned paths, preserving foreign pre-hide");
    if(row.profile==Profile::Rog)need(portCycles==std::vector<bool>{false,true}&&refresh.empty(),"ROG uses one port cycle per direction; no HID leaf restart");
-   else need(refresh.size()==4&&std::count(refresh.begin(),refresh.end(),row.game)==2&&std::count(refresh.begin(),refresh.end(),xusb)==2&&portCycles.empty(),"Win5 uses one exact game/XUSB refresh per direction");
+   else if(expectReader)need(refresh==std::vector<std::string>{xusb,xusb}&&portCycles.empty(),"Win5 FSE refreshes the exact XUSB root once per direction");
+   else need(refresh.size()==4&&std::count(refresh.begin(),refresh.end(),row.game)==2&&std::count(refresh.begin(),refresh.end(),xusb)==2&&portCycles.empty(),"Win5 ordinary foreground uses one exact game/XUSB refresh per direction");
  }
  need(!g_inputHostProcess&&(!history||cold131::creates()==0),"new cold/native work never creates a virtual Host");
  cases.back()["modeledNativeWrites"]=writes.size();cases.back()["modeledLeafRefreshes"]=refresh;
@@ -315,6 +337,7 @@ static void one(const Row& row,bool xbox,const std::string& variant,const std::s
  g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};coldRepairVisibility={};coldRepairCliHook={};
 }
 static void run(){
+ for(const auto* variant:{"empty-discovery-complete","empty-discovery-incomplete","empty-discovery-unreported"})one(rows[0],true,variant);
  one(rows[0],true,"multiple-physical");
  one(rows[0],true,"leave-during-helper");
  for(bool xbox:{false,true})for(const auto& row:rows){

@@ -122,6 +122,14 @@ try {
         $candidateVersion
     }
     $receipt.version = $version
+    if ($FullPackage) {
+        Invoke-RehearsalPhase 'offline-publication-gates' {
+            $receipt['offlineGates'] = & (Join-Path $source 'tools/test-local-release-gates.ps1') -EvidenceDir $ScratchRoot -ExpectedCommit $ExpectedCommit -Version $version
+            if ($receipt.offlineGates.status -cne 'PASS_OFFLINE_RELEASE_GATES') { throw 'Offline publication gates failed.' }
+            $receipt['readbackCases'] = & (Join-Path $source 'tools/test-release-readback-retry.ps1') -EvidenceDir $ScratchRoot
+            if ($receipt.readbackCases.status -cne 'PASS_READBACK_RETRY') { throw 'Published-asset fault checks failed.' }
+        }
+    }
 
     $msvc = Invoke-RehearsalPhase 'msvc' {
         $envFile = Join-Path $ScratchRoot 'local-msvc.env'
@@ -138,6 +146,13 @@ try {
     }
     $receipt.toolset = $msvc.toolset
     if ($FullPackage) {
+        Invoke-RehearsalPhase 'installer-inputs' {
+            $receipt['installerInputs'] = & (Join-Path $source 'tools/test-local-installer-inputs.ps1')
+            if ($receipt.installerInputs.status -cne 'INSTALLER_INPUTS_VERIFIED') { throw 'Local installer inputs were not verified.' }
+        }
+        Invoke-RehearsalPhase 'generated-inputs' {
+            & (Join-Path $source 'tools/test-release-generated-inputs.ps1') -EvidenceDir $ScratchRoot | Out-Host
+        }
         Invoke-RehearsalPhase 'managed-output-lane' {
             $properties = & dotnet msbuild InputHost/YeManInputHost.csproj -nologo -p:Configuration=Release -getProperty:Platform,PlatformTarget,OutputPath
             if ($LASTEXITCODE -ne 0) { throw 'InputHost output-lane evaluation failed.' }
@@ -156,6 +171,30 @@ try {
     }
     $receipt.frontend = 'PASS'
     if ($FullPackage) {
+        Invoke-RehearsalPhase 'updater-recovery' {
+            & (Join-Path $source 'tools/test-release-updater.ps1') -EvidenceDir $ScratchRoot | Out-Host
+            Assert-RehearsalCheckout
+        }
+        Invoke-RehearsalPhase 'updater-old-config' {
+            & (Join-Path $source 'tools/updater_resume_native_selftest.ps1') -ConfigStormOnly -OutputRoot (Join-Path $ScratchRoot 'updater-release/config') | Out-Host
+            Assert-RehearsalCheckout
+        }
+        Invoke-RehearsalPhase 'updater-relaunch-cycle' {
+            $cycleRoot = Join-Path $ScratchRoot 'updater-release/relaunch'
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $source 'tools/updater_relaunch_cycle_selftest.ps1') -OutputRoot $cycleRoot | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'Isolated upgrade rollback and relaunch failed.' }
+            $records = @(Get-ChildItem -LiteralPath $cycleRoot -Recurse -File -Filter 'cycle.json')
+            if ($records.Count -ne 1) { throw 'Expected exactly one relaunch record.' }
+            $cycle = Get-Content -LiteralPath $records[0].FullName -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($cycle.status -cne 'UPDATER_RELAUNCH_CYCLE_OK' -or $cycle.version -cne $version -or
+                $cycle.source -cne (Get-FileHash -LiteralPath (Join-Path $source 'native/main.cpp')).Hash -or
+                $cycle.rounds.Count -ne 2 -or $cycle.rounds[0].recovery -ne $cycle.rounds[1].parent -or
+                $cycle.rounds[0].state -cne 'rolled-back' -or $cycle.rounds[1].state -cne 'committed') {
+                throw 'Relaunch test is not bound to the current source, version and recovery process.'
+            }
+            $receipt['relaunchCycle'] = $cycle
+            Assert-RehearsalCheckout
+        }
         Invoke-RehearsalPhase 'fastrelease-build-and-package' {
             $receipt.nativeCompile = 'NOT_CONFIRMED'; $receipt.packageBuild = 'NOT_CONFIRMED'
             & (Join-Path $source 'tools/publish.ps1') -WorkspaceRoot $ScratchRoot -FastRelease -ExpectedVersion $version -ExpectedCommit $ExpectedCommit
@@ -165,6 +204,7 @@ try {
         Invoke-RehearsalPhase 'package-readback' {
             $receipt.packageReadback = 'NOT_CONFIRMED'
             Assert-RehearsalCheckout -AfterBuild
+            & (Join-Path $source 'tools/test-release-outputs.ps1') -WorkspaceRoot $ScratchRoot | Out-Host
             $manifest = Get-Content -LiteralPath (Join-Path $ScratchRoot 'Release/version.json') -Raw -Encoding utf8 | ConvertFrom-Json
             if ($manifest.version -cne $version -or $manifest.releaseMode -cne 'fast' -or $manifest.fixtureValidation -cne 'NOT_RUN') {
                 throw 'Local package does not declare the candidate version and FastRelease scope.'
@@ -181,6 +221,28 @@ try {
             $receipt['programZip'] = $zipPath
             $receipt['identity'] = $identity
             $receipt.packageReadback = 'PASS'
+        }
+        Invoke-RehearsalPhase 'package-install-rollback' {
+            $inputZip = $receipt.programZip
+            $log = Join-Path $ScratchRoot 'updater-release/package-install-rollback.log'
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $source 'tools/updater_install_chain_selftest.ps1') -PackagePath $inputZip -ManifestPath (Join-Path $ScratchRoot 'Release/version.json') | Tee-Object -FilePath $log | Out-Host
+            if ($LASTEXITCODE -ne 0 -or !(Select-String -LiteralPath $log -Pattern '^updater install chain self-test: PASS$' -Quiet) -or
+                (Get-FileHash -LiteralPath $inputZip).Hash -ine $receipt.identity.zipSha256) {
+                throw 'Candidate ZIP did not pass the isolated file transaction and rollback tests.'
+            }
+            $receipt['packageInstallRollback'] = [ordered]@{status='PASS';zipSha256=$receipt.identity.zipSha256;systemActions='NOT_RUN'}
+            Assert-RehearsalCheckout -AfterBuild
+        }
+        Invoke-RehearsalPhase 'release-attachments' {
+            & (Join-Path $source 'tools/new-release-attachments.ps1') -WorkspaceRoot $ScratchRoot -Version $version -ExpectedCommit $ExpectedCommit -Mode local
+            & (Join-Path $source 'tools/test-release-declaration.ps1') -WorkspaceRoot $ScratchRoot -Version $version | Out-Host
+            $receipt['attachments'] = & (Join-Path $source 'tools/test-release-attachments.ps1') -WorkspaceRoot $ScratchRoot -Version $version -ExpectedCommit $ExpectedCommit
+            Assert-RehearsalCheckout -AfterBuild
+        }
+        Invoke-RehearsalPhase 'isolated-delivery' {
+            $receipt['delivery'] = & (Join-Path $source 'tools/test-local-release-delivery.ps1') -ScratchRoot $ScratchRoot -Version $version -ExpectedCommit $ExpectedCommit
+            if ($receipt.delivery.status -cne 'LOCAL_DELIVERY_VERIFIED') { throw 'Isolated installer and quick export handoff failed.' }
+            Assert-RehearsalCheckout -AfterBuild
         }
         $receipt.status = 'PASS_LOCAL_FULL_PACKAGE'
     } else {

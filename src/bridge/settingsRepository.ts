@@ -1,5 +1,6 @@
 import { migrateControllerPersona } from './controllerPersona';
-import { rememberOrdinaryBootPreferences, captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, guardFirstBootPreferenceWrite, type BootPreferenceWrite } from './bootModeGlobalPreferences';
+import { effectiveMonitorOutput } from './monitorHudVisibility';
+import { rememberOrdinaryBootPreferences, captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, guardFirstBootPreferenceWrite, type BootPreferenceWrite, type MonitorBootEdit } from './bootModeGlobalPreferences';
 export { rememberOrdinaryPerformancePreferences } from './bootModeGlobalPreferences';
 import { fs, settingsStore, type InputRuntimePower } from './api';
 import { snapshotSettingsData } from './settingsSnapshot';
@@ -395,6 +396,7 @@ function runtimeSettings(candidate: UnifiedSettings = normalizeSettings(DEFAULTS
   const next = snapshotSettingsData(candidate);
   next.startupDesired = { ...next.startupDesired, virtualGamepadPersona: 'disabled', gyroPreset: 'off', steamOverlayOnBoot: false, fanControl: false, rtss: false, energyStar: false, memoryCleanup: false, steamCommunity: false };
   next.performanceSchedule.enabled = false;
+  next.performanceSchedule.suspended = true;
   next.tdp.autoApply = { ...next.tdp.autoApply, boot: false, wake: false };
   next.cpu.autoEnable = { ...next.cpu.autoEnable, mode: 'off' };
   next.cpu.autostart.ccd.enabled = false;
@@ -746,14 +748,19 @@ function exceedsSettingsTextLimit(text: string, maxBytes: number): boolean {
   return new TextEncoder().encode(text).byteLength > maxBytes;
 }
 
-async function readSettingsText(path: string, maxBytes: number, skipOversizedLegacy = false): Promise<string | null> {
+type ScopedSettingsRead = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>['wire'] & { check: () => void; signal?: AbortSignal };
+
+async function readSettingsText(path: string, maxBytes: number, skipOversizedLegacy = false, scope?: ScopedSettingsRead): Promise<string | null> {
   // Establish absence before reading. A failed/timed-out read must stay a fault,
   // even if a later exists check would report false (deletion/permission race).
-  const exists = await boundedSettingsIO(fs.exists(path), '配置存在性读取');
+  scope?.check();
+  const exists = await boundedSettingsIO(fs.exists(path, undefined, scope?.signal), '配置存在性读取');
+  scope?.check();
   if (exists !== true && exists !== false) throw new Error(`配置存在性读取回执无效：${path}`);
   if (!exists) return null;
   try {
-    const raw = await boundedSettingsIO(fs.readTextFile(path, maxBytes), '配置读取');
+    const power = scope && { powerScope: scope.powerScope, powerPublicationRevision: scope.powerPublicationRevision, signal: scope.signal };
+    const raw = await boundedSettingsIO(fs.readTextFile(path, maxBytes, power), '配置读取');
     if (typeof raw !== 'string') throw new Error('配置读取回执无效');
     if (exceedsSettingsTextLimit(raw, maxBytes)) {
       if (skipOversizedLegacy) return null;
@@ -788,8 +795,9 @@ function parseSettingsDocument(raw: string, depth = 0): JsonObject | null {
   } catch { return null; }
 }
 
-async function readJson(path: string, maxBytes = 4 * 1024 * 1024): Promise<JsonObject | null> {
-  const raw = await readSettingsText(path, maxBytes);
+async function readJson(path: string, maxBytes = 4 * 1024 * 1024, scope?: ScopedSettingsRead): Promise<JsonObject | null> {
+  const raw = await readSettingsText(path, maxBytes, false, scope);
+  scope?.check();
   if (raw === null) return null;
   // Only bounded JSON/document failures are corrupt; I/O faults stay separate.
   return parseSettingsDocument(raw);
@@ -952,7 +960,13 @@ function assertCompatibleSchema(document: JsonObject): void {
 
 /** Validate on explicit reads, not a timer: native checks a 100ns file stamp and
  * returns no JSON for an unchanged document. Never expose the shared document. */
-async function readSettings<T>(select: (document: UnifiedSettings) => T): Promise<T> {
+async function readSettings<T>(select: (document: UnifiedSettings) => T, afterPendingRead = false): Promise<T> {
+  if (afterPendingRead && loadPromise) {
+    // A commit hint can arrive after the active read sampled the old file.
+    const generation = settingsGeneration;
+    await loadPromise;
+    assertSettingsGeneration(generation);
+  }
   if (!loadPromise) {
     const generation = settingsGeneration;
     const cacheAtReadStart = cache;
@@ -1089,14 +1103,14 @@ async function readSettings<T>(select: (document: UnifiedSettings) => T): Promis
   finally { if (loadPromise === task) loadPromise = null; }
 }
 
-export function loadSettings(options?: { requireReady?: boolean }): Promise<UnifiedSettings> {
-  if (!options?.requireReady) return readSettings<UnifiedSettings>(snapshotSettingsData);
+export function loadSettings(options?: { requireReady?: boolean; afterPendingRead?: boolean }): Promise<UnifiedSettings> {
+  if (!options?.requireReady) return readSettings<UnifiedSettings>(snapshotSettingsData, options?.afterPendingRead);
   return readSettings<UnifiedSettings>(document => {
     if (recoveryState.status !== 'ready') {
       throw new Error(recoveryState.message || '尚未读取有效的配置文档');
     }
     return snapshotSettingsData(document);
-  });
+  }, options?.afterPendingRead);
 }
 
 /** Prepare a sibling-file read without copying settings. A runtime fallback
@@ -1116,7 +1130,9 @@ export class VirtualStartProtectionActive extends Error {
 }
 
 class InputRuntimePowerSuperseded extends Error {}
-class SettingsPowerSuperseded extends Error {}
+export class SettingsPowerSuperseded extends Error {
+  constructor(message: string, readonly nativeWriteNotStarted = false) { super(message); }
+}
 
 class InputSettingsCommitConflict extends Error {
   constructor(readonly document: UnifiedSettings) { super('输入配置在提交前已变更'); }
@@ -1181,6 +1197,9 @@ async function writeSettings(
   confirmMonitorEditor?: (document: UnifiedSettings) => boolean,
   powerScope?: import('./powerLifecycleState').SharedPowerWriteScope,
   powerPublicationRevision?: number,
+  onCommitted?: (document: UnifiedSettings) => void,
+  beforeSubmit?: () => void,
+  expectedCcdGeneration?: number,
 ): Promise<UnifiedSettings> {
   const validatedRead = typeof readValidation === 'function' ? readValidation : readValidation?.check;
   const readPreimage = typeof readValidation === 'object' ? readValidation.preimage : undefined;
@@ -1191,12 +1210,17 @@ async function writeSettings(
   }
   try {
     validatedRead?.();
+    if (controllerLightingWrite && (!powerScope || powerPublicationRevision === undefined))
+      throw new SettingsPowerSuperseded('电源状态未确认，未保存灯光设置');
     const content = JSON.stringify(next, null, 2);
+    beforeSubmit?.();
     const request = confirmMonitorEditor ? settingsStore.writeMonitorEditor(path, content, {
       baseline, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }), ...(guardBootMode ? { guardBootMode: true } : {}),
       ...(powerScope ? { powerScope, powerPublicationRevision } : {}),
     }) : confirmMonitorUnderlay ? settingsStore.writeMonitorUnderlay(path, content, baseline, powerScope ? { powerScope, powerPublicationRevision } : undefined)
-      : controllerLightingWrite ? settingsStore.writeControllerLighting(path, content, baseline, controllerLightingWrite)
+      : controllerLightingWrite ? settingsStore.writeControllerLighting(path, content, baseline, controllerLightingWrite, {
+        powerScope: powerScope!, powerPublicationRevision: powerPublicationRevision!,
+      })
       : fanPresetWrite ? settingsStore.writeFanPreset(path, content, baseline, fanPresetWrite)
       : guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline, {
         powerScope: powerScope!, powerPublicationRevision: powerPublicationRevision!,
@@ -1205,12 +1229,20 @@ async function writeSettings(
       ...(guardBootMode ? { guardBootMode: true } : {}),
       ...(inputRuntimePower === undefined ? {} : { inputRuntimePower: { ...inputRuntimePower } }),
       ...(readPreimage ? { readPreimage } : {}),
+      ...(expectedCcdGeneration === undefined ? {} : { expectedCcdLease: { generation: expectedCcdGeneration, mode: next.cpu.ccdMode } }),
       ...(powerScope ? { powerScope } : {}),
       ...(powerPublicationRevision !== undefined ? { powerPublicationRevision } : {}),
     });
     const result = await boundedSettingsIO<Awaited<ReturnType<typeof settingsStore.write>>>(request, '统一配置写入');
     assertSettingsGeneration(generation);
-    validatedRead?.();
+    // Preserve proof of non-submission even when the old power permit has
+    // already retired. No other rejection can prove the writer never ran.
+    if (guardBootMode && powerScope && beforeSubmit && result && typeof result === 'object' &&
+        result.ok === false && result.reason === 'settings-power-superseded' && result.writeStarted === false)
+      throw new SettingsPowerSuperseded('开机配置写入前电源状态已变化', true);
+    // A verified Native receipt can outlive the permission to publish it.
+    const reportCommit = onCommitted && typeof result === 'object' && result?.ok === true;
+    if (!reportCommit) validatedRead?.();
     if (powerScope && result && typeof result === 'object' && !result.ok && result.reason === 'settings-power-superseded')
       throw new SettingsPowerSuperseded('电源状态已变化，请恢复当前正式设置后重试');
     if (result && typeof result === 'object' && !result.ok && result.reason === 'read-preimage-changed')
@@ -1281,7 +1313,7 @@ async function writeSettings(
     // pre-commit frontend snapshot (native writers may have advanced it).
     const committed = typeof result === 'object' ? JSON.parse(result.content) : await readJson(path);
     assertSettingsGeneration(generation);
-    validatedRead?.();
+    if (!reportCommit) validatedRead?.();
     if (!isObject(committed) || (expectedInputRevision !== undefined && !isObject(committed.input))) {
       throw new Error("输入配置写入回执缺少可验证的实际文档");
     }
@@ -1303,6 +1335,10 @@ async function writeSettings(
     // Confirm the narrow mutation before updating either cache or stamp.
     if (confirmMonitorUnderlay && !confirmMonitorUnderlay(normalized)) throw Error('监控背景图片保存回读不一致');
     if (confirmMonitorEditor && !confirmMonitorEditor(normalized)) throw Error('监控设置保存回读不一致');
+    if (reportCommit) {
+      onCommitted?.(snapshotSettingsData(normalized));
+      validatedRead?.();
+    }
     const stamp = typeof result === 'object' ? result.stamp : undefined;
     if (typeof stamp === 'string' && /^\d{1,20}:\d{1,20}:\d{1,12}$/.test(stamp)) {
       verifiedVersion = { document: normalized, stamp };
@@ -1312,6 +1348,7 @@ async function writeSettings(
     return normalized;
   } catch (error) {
     assertSettingsGeneration(generation);
+    if (error instanceof SettingsPowerSuperseded && error.nativeWriteNotStarted) throw error;
     validatedRead?.();
     if (!(error instanceof MonitorEditorWriteConflict) && !(error instanceof MonitorUnderlayWriteConflict) && !(error instanceof ControllerLightingChanged) && !(error instanceof FanPresetChanged) && !(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded) && !(error instanceof SettingsPowerSuperseded)) {
       recoveryState = { status: 'runtime-fallback', reason: 'write-failed',
@@ -1329,18 +1366,41 @@ export function readSettingsSection<T extends JsonObject = JsonObject>(section: 
   return readSettings(settings => {
     if (options?.retryTransientRead && recoveryState.status === 'runtime-fallback' && recoveryState.reason === 'read-failed')
       throw new Error(recoveryState.message || 'Settings read did not complete');
-    return snapshotSettingsData((settings[section] || {}) as T);
+    let value: JsonObject = settings[section] || {};
+    if (section === 'rtss') {
+      const monitorOutput = effectiveMonitorOutput(settings);
+      if (monitorOutput !== value.monitorOutput) value = { ...value, monitorOutput };
+    }
+    return snapshotSettingsData(value as T);
   });
 }
 
 /** Read both feedback settings from the same validated document version. */
-export function readKeyFeedbackConfig(): Promise<{ policy: unknown; baseVibration?: number } | null> {
-  return readSettings(settings => {
-    if (recoveryState.status !== 'ready') return null;
+export async function readKeyFeedbackConfig(recovery?: { current: () => boolean; wire: ScopedSettingsPublication }): Promise<{ policy: unknown; baseVibration?: number } | null> {
+  const select = (settings: UnifiedSettings) => {
     const base = settings.gamepad.feedback?.vibrationStrength;
     return { policy: snapshotSettingsData(settings.ui.keyFeedback),
       baseVibration: typeof base === 'number' && Number.isInteger(base) && base >= 0 && base <= 100 ? base : undefined };
-  });
+  };
+  if (!recovery) return readSettings(settings => recoveryState.status === 'ready' ? select(settings) : null);
+  const generation = settingsGeneration;
+  const check = () => {
+    assertSettingsGeneration(generation);
+    if (!recovery.current()) throw new SettingsPowerSuperseded('按键反馈恢复读取的电源许可已失效');
+  };
+  if (!recovery.current()) return null;
+  // Wait for any migration and queued write before taking a fresh, scoped sample.
+  await loadPromise?.catch(() => {});
+  await writeQueue;
+  if (!recovery.current()) return null;
+  try {
+    const settings = await loadScopedSettings({ ...recovery.wire, check });
+    check();
+    return select(settings);
+  } catch (error) {
+    if (!recovery.current()) return null;
+    throw error;
+  }
 }
 
 /** Select the schedule and its owner from one validated settings read. */
@@ -1372,9 +1432,11 @@ async function writeBootPreference(next:UnifiedSettings,current:UnifiedSettings,
   confirmMonitorEditor?: (document: UnifiedSettings) => boolean, scoped?: Omit<ScopedSettingsWrite, 'confirm'>):Promise<UnifiedSettings> {
   if(!options.bootContext){
     const write=(revision?:number)=>confirmMonitorEditor
-      ? writeSettings(next,current,generation,path,false,revision,undefined,revision!==undefined,undefined,true,false,undefined,undefined,undefined,confirmMonitorEditor,scoped?.powerScope,scoped?.powerPublicationRevision)
+      ? writeSettings(next,current,generation,path,false,revision,scoped?.check,revision!==undefined,
+        undefined,true,false,undefined,undefined,undefined,confirmMonitorEditor,scoped?.powerScope,scoped?.powerPublicationRevision,scoped?.onCommitted)
       : writeSettings(next,current,generation,path,false,revision,scoped?.check,revision!==undefined,
-        undefined,true,false,undefined,undefined,undefined,undefined,scoped?.powerScope,scoped?.powerPublicationRevision);
+        undefined,true,false,undefined,undefined,undefined,undefined,scoped?.powerScope,scoped?.powerPublicationRevision,scoped?.onCommitted,
+        undefined,scoped?.expectedCcdGeneration);
     if(!guardFirstBootPreferenceWrite(current,next,options))return write();
     try {
       const committed=await write(current.input.revision);
@@ -1392,13 +1454,14 @@ async function writeBootPreference(next:UnifiedSettings,current:UnifiedSettings,
   assertBootPreferenceOwner(next,options);
   const revision=Number(options.bootContext.input.revision);
   const committed=await writeSettings(next,current,generation,path,false,revision,scoped?.check,true,
-    undefined,true,false,undefined,undefined,undefined,undefined,scoped?.powerScope,scoped?.powerPublicationRevision);
+    undefined,true,false,undefined,undefined,undefined,undefined,scoped?.powerScope,scoped?.powerPublicationRevision,scoped?.onCommitted);
   assertBootPreferenceOwner(committed,options);
   if(!settingsDeltaCommitted(current,next,committed))throw Error('开机偏好写入回执未确认请求的更改');
   return committed;
 }
 
-export async function saveSettingsSection(section: SettingsSection, value: JsonObject, expectedGeneration = settingsGeneration, options: BootPreferenceWrite = {}, beforeSubmit?: (current?: Readonly<UnifiedSettings>) => void, power?: ScopedSettingsPublication): Promise<void> {
+export async function saveSettingsSection(section: SettingsSection, value: JsonObject, expectedGeneration = settingsGeneration, options: BootPreferenceWrite = {}, beforeSubmit?: (current?: Readonly<UnifiedSettings>) => void,
+  power?: ScopedSettingsPublication & Pick<ScopedSettingsWrite, 'onCommitted'>): Promise<void> {
   const submittedOrigin = captureBootPreferenceWrite(options);
   assertSettingsGeneration(expectedGeneration);
   if (section === 'input') throw new Error('input section requires compareAndSwapInputSettings');
@@ -1406,8 +1469,12 @@ export async function saveSettingsSection(section: SettingsSection, value: JsonO
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
-    beforeSubmit?.();
-    const current = await (power ? loadScopedSettings() : loadSettings());
+    const checkRead = () => {
+      assertSettingsGeneration(generation);
+      beforeSubmit?.();
+    };
+    checkRead();
+    const current = await (power ? loadScopedSettings({ ...power, check: checkRead }) : loadSettings());
     assertSettingsGeneration(generation);
     beforeSubmit?.(current);
     const path = SETTINGS_FILE;
@@ -1499,7 +1566,8 @@ export function saveWallpaperTuning(channel: 'opacity' | 'blur', expected: numbe
 }
 
 /** Compare the displayed channel under the existing native lock, without a preflight read. */
-export function saveKeyFeedbackLevel(channel: KeyFeedbackChannel, prior: KeyFeedbackSettings, level: KeyFeedbackLevel) {
+export function saveKeyFeedbackLevel(channel: KeyFeedbackChannel, prior: KeyFeedbackSettings, level: KeyFeedbackLevel,
+  permit: { current: () => boolean; wire: ScopedSettingsPublication }) {
   const generation = settingsGeneration, expected = { ...prior, soundIntensity: prior.soundIntensity ?? 1 };
   const sameChannel = (policy: Required<KeyFeedbackSettings>) => channel === 'sound'
     ? policy.sound === expected.sound && policy.volume === expected.volume && policy.soundIntensity === expected.soundIntensity
@@ -1507,8 +1575,11 @@ export function saveKeyFeedbackLevel(channel: KeyFeedbackChannel, prior: KeyFeed
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
     try {
-      const result = await boundedSettingsIO(settingsStore.writeKeyFeedbackLevel(channel, expected, level), '按键反馈设置写入');
+      if (!permit.current()) throw new SettingsPowerSuperseded('电源状态已变化，未提交按键反馈设置');
+      const result = await boundedSettingsIO(settingsStore.writeKeyFeedbackLevel(channel, expected, level, permit.wire), '按键反馈设置写入');
       assertSettingsGeneration(generation);
+      if (isObject(result) && result.status === 'power-superseded')
+        throw new SettingsPowerSuperseded('电源状态已变化，未提交按键反馈设置');
       if (!isObject(result) || !isObject(result.policy)) throw Error('按键反馈保存未确认');
       const { sound, volume, soundIntensity, vibration, intensity } = result.policy;
       const tier = (value: unknown): value is 0 | 1 | 2 => value === 0 || value === 1 || value === 2;
@@ -1535,15 +1606,23 @@ export function saveKeyFeedbackLevel(channel: KeyFeedbackChannel, prior: KeyFeed
 }
 
 export async function saveControllerLightingTuning(field: 'brightness' | 'speed', value: number,
-  baseline: { value: number; mode: string }, isCurrent: () => boolean, power?: ScopedSettingsPublication): Promise<{ confirmed: boolean; lighting: JsonObject } | undefined> {
+  baseline: { value: number; mode: string }, isCurrent: () => boolean, power: ScopedSettingsPublication): Promise<{ confirmed: boolean; lighting: JsonObject } | undefined> {
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
     if (!isCurrent()) return;
-    const current = await loadSettings();
+    const check = () => {
+      assertSettingsGeneration(generation);
+      if (!isCurrent()) throw new SettingsPowerSuperseded('灯光设置的电源许可已失效');
+    };
+    let current: UnifiedSettings;
+    try { current = await loadScopedSettings({ ...power, check }); }
+    catch (error) {
+      if (!isCurrent()) return;
+      throw error;
+    }
     assertSettingsGeneration(generation);
     if (!isCurrent()) return;
-    if (!recoveryState.persisted) throw Error('灯光设置尚未确认');
     const lighting = current.gamepad.feedback.lighting;
     const number = Number(lighting[field]);
     const saved = Number.isFinite(number) ? Math.min(100, Math.max(0, Math.round(number))) : DEFAULTS.gamepad.feedback.lighting[field];
@@ -1556,8 +1635,9 @@ export async function saveControllerLightingTuning(field: 'brightness' | 'speed'
     next.gamepad.feedback.lighting[field] = value;
     let committed: UnifiedSettings;
     try {
+      check();
       committed = await writeSettings(next, current, generation, SETTINGS_FILE, false, undefined, undefined, false, undefined, true, false, undefined, field,
-        undefined, undefined, power?.powerScope, power?.powerPublicationRevision);
+        undefined, undefined, power.powerScope, power.powerPublicationRevision);
     } catch (error) {
       if (!(error instanceof ControllerLightingChanged)) throw error;
       cache = error.document;
@@ -1583,7 +1663,7 @@ export function captureQuickAppListPower() {
       typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
   return { powerScope, powerPublicationRevision, current: () => {
     const live = getSharedPowerLifecycle();
-    return live?.known === true && !live.scopeReadbackPending && sharedPowerOperationKey(live) === key;
+    return live?.known === true && !live.scopeReadbackPending && live.publicationRevision === powerPublicationRevision && sharedPowerOperationKey(live) === key;
   } };
 }
 export type QuickAppListPower = NonNullable<ReturnType<typeof captureQuickAppListPower>>;
@@ -1595,11 +1675,20 @@ export async function saveQuickAppList(expected: unknown, apps: unknown[], power
   const update = snapshotSettingsData(apps);
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
-    if (!power.current() || (isCurrent && !isCurrent())) return false;
-    const current = await loadSettings();
+    const currentRequest = () => power.current() && (!isCurrent || isCurrent());
+    const checkRead = () => {
+      assertSettingsGeneration(generation);
+      if (!currentRequest()) throw new SettingsPowerSuperseded('应用列表读取已失效');
+    };
+    if (!currentRequest()) return false;
+    let current: UnifiedSettings;
+    try { current = await loadScopedSettings({ ...power, check: checkRead }); }
+    catch (error) {
+      if (!currentRequest()) return false;
+      throw error;
+    }
     assertSettingsGeneration(generation);
-    if (!power.current() || (isCurrent && !isCurrent())) return false;
-    if (recoveryState.status !== 'ready') throw new Error(recoveryState.message || '尚未读取可写的应用列表');
+    if (!currentRequest()) return false;
     if (!equalSettingsDocuments(current.quickApps.apps, baseline)) throw new QuickAppListChanged();
     if (equalSettingsDocuments(baseline, update)) return false;
     const next = normalize(current);
@@ -1627,11 +1716,14 @@ export async function compareAndSwapInputSettings(
   value: JsonObject,
   isCurrent?: (settings?: UnifiedSettings) => boolean,
   options: BootPreferenceWrite & { globalShortcuts?: boolean; inputRuntimePower?: InputRuntimePower;
-    powerPublication?: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>> } = {},
+    powerPublication?: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'> } = {},
 ): Promise<SettingsCasResult> {
   const submittedOrigin: BootPreferenceWrite = { origin: options.origin };
   const inputRuntimePower = options.inputRuntimePower === undefined ? undefined : { ...options.inputRuntimePower };
   const powerPublication = options.powerPublication;
+  const checkPublication = powerPublication ? () => {
+    if (!powerPublication.current()) throw new SettingsPowerSuperseded('输入设置写入的电源许可已失效');
+  } : undefined;
   if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
     throw new Error('Invalid expected input revision');
   }
@@ -1641,18 +1733,30 @@ export async function compareAndSwapInputSettings(
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
     if (powerPublication && !powerPublication.current()) throw new SettingsPowerSuperseded('电源状态已变化，请重新操作');
-    if (!settingsLocationResolved) await loadSettings();
+    if (!settingsLocationResolved) await (powerPublication ? resolveSettingsLocation() : loadSettings());
     assertSettingsGeneration(generation);
+    const checkRead = () => {
+      assertSettingsGeneration(generation);
+      if (powerPublication && !powerPublication.current()) throw new SettingsPowerSuperseded('输入配置读取的电源许可已失效');
+    };
+    if (powerPublication) checkRead();
     const path = SETTINGS_FILE;
     // 裁决20 §3（2026-09-18）：CAS 必须对**磁盘现值**判定。native 侧（统一日志
     // 开关、测试命令、迁移）会推进 input.revision；只比对内存缓存会让缓存里的过期
     // 快照通过，随后的整文档写盘就把 input（persona/gyro 等）回退。磁盘不可读时
     // 才退回缓存。
-    let onDisk = await readJson(path).catch(() => null);
+    const readScope = powerPublication && { ...powerPublication.wire, check: checkRead };
+    let onDisk = await readJson(path, undefined, readScope).catch(error => {
+      if (!powerPublication) return null;
+      checkRead();
+      throw error;
+    });
+    if (powerPublication) checkRead();
     assertSettingsGeneration(generation);
     try { if (onDisk) assertCompatibleSchema(onDisk); } catch { onDisk = null; }
     // A first CAS must complete legacy import before it can publish the receipt.
     const diskReady = onDisk && hasCompletedSettingsBaseline(onDisk);
+    if (powerPublication && !diskReady) throw Error('输入设置缺少有效的主配置，未提交');
     const current = diskReady ? normalize(onDisk) : await loadSettings();
     assertSettingsGeneration(generation);
     const snapshot = current.input;
@@ -1691,7 +1795,7 @@ export async function compareAndSwapInputSettings(
       : current;
     try {
       const guardMode = submittedOrigin.origin === 'boot-mode' || guardFirstBootPreferenceWrite(current, next, submittedOrigin);
-      const committed = await writeSettings(next, commitBaseline, generation, path, false, expectedRevision, undefined, guardMode,
+      const committed = await writeSettings(next, commitBaseline, generation, path, false, expectedRevision, checkPublication, guardMode,
         inputRuntimePower, false, false, undefined, undefined, undefined, undefined,
         powerPublication?.wire.powerScope, powerPublication?.wire.powerPublicationRevision);
       // A native/legacy reply must prove this input transaction was committed.
@@ -1702,6 +1806,11 @@ export async function compareAndSwapInputSettings(
       }
       Object.assign(next, committed);
     } catch (error) {
+      if (powerPublication && error instanceof SettingsPowerSuperseded) {
+        // A retired result cannot establish whether the CAS committed.
+        verifiedVersion = null;
+        if (submittedOrigin.origin === 'boot-mode') throw error;
+      }
       if (error instanceof InputRuntimePowerSuperseded || error instanceof SettingsPowerSuperseded) {
         result = { ok: false, reason: 'cancelled', currentRevision: snapshot.revision, value: snapshotSettingsData(snapshot) };
       } else if (error instanceof InputSettingsCommitConflict || error instanceof VirtualStartProtectionActive) {
@@ -1817,20 +1926,33 @@ export async function recordInputActivationFailure(
  * a legacy section after a one-time migration. Normal feature saves continue
  * to use saveSettingsSection so unknown fields remain forward-compatible.
  */
-export async function replaceSettingsSection(section: SettingsSection, value: JsonObject, options: BootPreferenceWrite = {}): Promise<void> {
+export async function replaceSettingsSection(section: SettingsSection, value: JsonObject, options: BootPreferenceWrite = {}, expected?: JsonObject): Promise<void> {
   const submittedOrigin = captureBootPreferenceWrite(options);
   if (section === 'input') throw new Error('input section requires compareAndSwapInputSettings');
   const snapshot = snapshotSettingsData(value);
+  const baseline = expected === undefined ? undefined : snapshotSettingsData(expected);
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
-    const current = await loadSettings();
+    const { current, stamp } = await readSettings(document => ({
+      current: snapshotSettingsData(document), stamp: stampFor(document),
+    }));
     assertSettingsGeneration(generation);
+    if (baseline !== undefined && !equalSettingsDocuments(current[section], baseline))
+      throw new Error('迁移期间原配置已变化，已保留原数据');
     const path = SETTINGS_FILE;
     const next = normalize(current);
     (next as any)[section] = snapshot;
     rememberOrdinaryBootPreferences(current, next, submittedOrigin, { section, value: snapshot });
     // Compare the committed replacement in the same canonical form as reload.
+    if (baseline !== undefined && section === 'gameCustom') {
+      // The legacy source may change after the queue check but before Native locks the file.
+      if (stamp === null || recoveryState.status !== 'ready' || submittedOrigin.bootContext)
+        throw new Error('无法确认迁移来源，已保留原配置');
+      cache = await writeSettings(normalize(next), current, generation, path, false, undefined,
+        { check: () => assertSettingsGeneration(generation), preimage: { main: stamp } });
+      return;
+    }
     cache = await writeBootPreference(normalize(next), current, generation, path, submittedOrigin);
   });
   writeQueue = run.catch(() => {});
@@ -1845,66 +1967,120 @@ type ScopedSettingsPublication = {
 type ScopedSettingsWrite = {
   powerScope: import('./powerLifecycleState').SharedPowerWriteScope;
   powerPublicationRevision?: number;
+  expectedCcdGeneration?: number;
   check: () => void;
   confirm: () => Promise<void>;
+  onCommitted?: (document: UnifiedSettings) => void;
 };
 
-async function loadScopedSettings(): Promise<UnifiedSettings> {
+export async function loadScopedSettings(scope?: ScopedSettingsRead): Promise<UnifiedSettings> {
+  scope?.check();
   await resolveSettingsLocation();
-  const raw = await readJson(SETTINGS_FILE);
+  const raw = await readJson(SETTINGS_FILE, undefined, scope);
   if (!raw || !hasCompletedSettingsBaseline(raw)) throw Error('尚未读取有效的配置文档');
   assertCompatibleSchema(raw);
   return normalize(raw);
 }
 
-export async function readPersistedDynamicBackgroundEnabled(): Promise<boolean> {
-  return (await loadScopedSettings()).ui.dynamicBackgroundEnabled === true;
+export async function readPersistedDynamicBackgroundEnabled(check: () => void, power: ScopedSettingsPublication): Promise<boolean> {
+  return (await readScopedUiPreferences(check, power)).dynamicBackgroundEnabled === true;
 }
 
 /** Read only the runtime preferences, without recovery or cache publication. */
-async function readScopedUiPreferences(check: () => void): Promise<UnifiedSettings['ui']> {
+async function readScopedUiPreferences(check: () => void, power: ScopedSettingsPublication): Promise<UnifiedSettings['ui']> {
   const generation = settingsGeneration;
   await writeQueue;
   assertSettingsGeneration(generation);
   check();
-  const { ui } = await loadScopedSettings();
+  const { ui } = await loadScopedSettings({ ...power, check: () => { assertSettingsGeneration(generation); check(); } });
   assertSettingsGeneration(generation);
   check();
   return ui;
 }
 
-export async function readPersistedWindowPlacement(check: () => void): Promise<'left' | 'right'> {
-  return (await readScopedUiPreferences(check)).windowPlacement === 'left' ? 'left' : 'right';
-}
-
-export async function readPersistedUiScopedSwitch(key: import('./uiSettings').UiScopedSwitch, check: () => void): Promise<boolean> {
-  const ui = await readScopedUiPreferences(check);
-  if (key === 'radialTestingEnabled') return ui[key] === true;
-  return key === 'floatingSummonEnabled' || key === 'videoBatteryPause' || key === 'trainerAutoPrepare'
-    ? ui[key] !== false : ui[key] === undefined || ui[key] === true;
-}
-
-/** Read the monitor output without cache, migration, or default-file recovery. */
-export async function readPersistedMonitorOutput(check: () => void): Promise<unknown> {
+export async function readPersistedBootBackground(check: () => void, options: BootPreferenceWrite, power: ScopedSettingsPublication) {
   const generation = settingsGeneration;
   await writeQueue;
   assertSettingsGeneration(generation);
   check();
-  const settings = await loadScopedSettings();
+  const document = await loadScopedSettings({ ...power, check: () => { assertSettingsGeneration(generation); check(); } });
   assertSettingsGeneration(generation);
   check();
-  return settings.rtss.monitorOutput;
+  assertBootPreferenceOwner(document, options);
+  return document.ui;
+}
+
+export async function readPersistedWindowPlacement(check: () => void, power: ScopedSettingsPublication): Promise<'left' | 'right'> {
+  return (await readScopedUiPreferences(check, power)).windowPlacement === 'left' ? 'left' : 'right';
+}
+
+export async function readPersistedWallpaperDownloadCpuThreshold(check: () => void, power: ScopedSettingsPublication): Promise<unknown> {
+  return (await readScopedUiPreferences(check, power)).steamWallpaperDownloadCpuThreshold;
+}
+
+export async function readPersistedWallpaperDownloadSwitches(check: () => void, power: ScopedSettingsPublication) {
+  const ui = await readScopedUiPreferences(check, power);
+  return { steamWallpaperBackgroundDownload: ui.steamWallpaperBackgroundDownload !== false,
+    steamWallpaperPauseOnBattery: ui.steamWallpaperPauseOnBattery === true };
+}
+
+export async function readPersistedBootSteamWallpaper(check: () => void, power: ScopedSettingsPublication) {
+  const ui = await readScopedUiPreferences(check, power);
+  return { steamDynamicWallpaperEnabled: ui.steamDynamicWallpaperEnabled !== false,
+    steamWallpaperBackgroundDownload: ui.steamWallpaperBackgroundDownload !== false,
+    steamWallpaperDownloadCpuThreshold: ui.steamWallpaperDownloadCpuThreshold };
+}
+
+export async function readPersistedSteamOverlayBoot(check: () => void, power: ScopedSettingsPublication): Promise<boolean> {
+  const generation = settingsGeneration;
+  await writeQueue;
+  assertSettingsGeneration(generation);
+  check();
+  const value = (await loadScopedSettings({ ...power, check: () => { assertSettingsGeneration(generation); check(); } })).startupDesired.steamOverlayOnBoot;
+  assertSettingsGeneration(generation);
+  check();
+  return value === undefined || value === true;
+}
+
+export async function readPersistedUiScopedSwitch(key: import('./uiSettings').UiScopedSwitch, check: () => void, power: ScopedSettingsPublication): Promise<boolean> {
+  const ui = await readScopedUiPreferences(check, power);
+  if (key === 'radialTestingEnabled' || key === 'steamWallpaperPauseOnBattery') return ui[key] === true;
+  return key === 'floatingSummonEnabled' || key === 'videoBatteryPause' || key === 'trainerAutoPrepare' ||
+    key === 'steamControllerCursorHide' || key === 'steamMenuGameIdRepair' || key === 'steamWallpaperBackgroundDownload' || key === 'steamDynamicWallpaperEnabled'
+    ? ui[key] !== false : ui[key] === undefined || ui[key] === true;
+}
+
+/** Read the monitor output without cache, migration, or default-file recovery. */
+export async function readPersistedMonitorOutput(scope: ScopedSettingsRead): Promise<unknown> {
+  const generation = settingsGeneration;
+  const check = () => {
+    assertSettingsGeneration(generation);
+    scope.check();
+  };
+  await writeQueue;
+  const settings = await loadScopedSettings({ ...scope, check });
+  check();
+  return effectiveMonitorOutput(settings);
 }
 
 function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite,
   fanPresetWrite?: 'select' | 'edit', confirmMonitorUnderlay?: (document: UnifiedSettings) => boolean,
-  confirmMonitorEditor?: (document: UnifiedSettings) => boolean, scoped?: ScopedSettingsWrite): Promise<UnifiedSettings> {
+  monitorEditor?: { confirm: (document: UnifiedSettings) => boolean; project?: MonitorBootEdit },
+  scoped?: ScopedSettingsWrite): Promise<UnifiedSettings> {
   const submittedOrigin = captureBootPreferenceWrite(options);
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
     scoped?.check();
-    const current = await (scoped ? loadScopedSettings() : loadSettings());
+    const readScope = scoped?.powerPublicationRevision === undefined ? undefined : {
+      powerScope: scoped.powerScope,
+      powerPublicationRevision: scoped.powerPublicationRevision,
+      check: () => {
+        assertSettingsGeneration(generation);
+        scoped.check();
+      },
+    };
+    const current = await (scoped ? loadScopedSettings(readScope) : loadSettings());
     assertSettingsGeneration(generation);
     scoped?.check();
     const path = SETTINGS_FILE;
@@ -1917,14 +2093,16 @@ function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, optio
     if (fanPresetWrite) {
       return cache = await writeSettings(next, current, generation, path, false, undefined, undefined, false, undefined, true, false, fanPresetWrite);
     }
-    rememberOrdinaryBootPreferences(current, next, submittedOrigin);
+    rememberOrdinaryBootPreferences(current, next, submittedOrigin, undefined, monitorEditor?.project);
     const snapshot = normalize(next);
     if (scoped) {
       await scoped.confirm();
       assertSettingsGeneration(generation);
       scoped.check();
     }
-    const committed = await writeBootPreference(snapshot, current, generation, path, submittedOrigin, confirmMonitorEditor, scoped);
+    if (monitorEditor && recoveryState.status === 'ready' && equalSettingsDocuments(current, snapshot) &&
+        monitorEditor.confirm(current)) return current;
+    const committed = await writeBootPreference(snapshot, current, generation, path, submittedOrigin, monitorEditor?.confirm, scoped);
     if (scoped && !settingsDeltaCommitted(current, snapshot, committed)) throw Error('配置写入回执未确认请求的更改');
     cache = committed;
     return committed;
@@ -1939,8 +2117,8 @@ export async function updateSettings(mutator: (settings: UnifiedSettings) => voi
 
 /** Select only the needed fields from this write's actual receipt, without reading disk again. */
 export async function updateSettingsWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
-  select: (committed: UnifiedSettings) => T): Promise<T> {
-  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {})));
+  select: (committed: UnifiedSettings) => T, scoped?: ScopedSettingsWrite): Promise<T> {
+  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, undefined, undefined, scoped)));
 }
 
 export class MonitorUnderlayWriteConflict extends Error {
@@ -1953,8 +2131,8 @@ class MonitorEditorWriteConflict extends Error {
 
 export async function updateMonitorEditorWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
   select: (committed: UnifiedSettings) => T, confirm: (committed: T) => boolean,
-  power?: ScopedSettingsPublication & {check:()=>void}): Promise<T> {
-  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, undefined, settings => confirm(select(settings)),
+  power?: ScopedSettingsPublication & {check:()=>void}, project?: MonitorBootEdit): Promise<T> {
+  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, undefined, { confirm: settings => confirm(select(settings)), project },
     power ? {...power,confirm:async()=>power.check()} : undefined)));
 }
 
@@ -1981,28 +2159,59 @@ export async function updateSettingsForInputReceipt(
   identity: { revision: number; hash: string },
   mutator: (settings: UnifiedSettings) => boolean,
   isCurrent: (settings?: UnifiedSettings) => boolean = () => true,
-  options: BootPreferenceWrite = {},
+  options: BootPreferenceWrite & {
+    power?: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>;
+    beforeSubmit?: () => void;
+    preSubmitSignal?: AbortSignal;
+  } = {},
 ): Promise<boolean> {
   const guardBootMode = options.origin === 'boot-mode';
+  const { power, preSubmitSignal } = options;
   const revision = identity.revision, hash = identity.hash, generation = settingsGeneration;
   if (!Number.isSafeInteger(revision) || revision < 0 || !/^sha256:[0-9a-f]{64}$/.test(hash))
     throw new Error('Invalid input receipt identity');
+  if (preSubmitSignal?.aborted) return false;
   let accepted = false;
+  let retire: (() => void) | undefined;
+  const retired = preSubmitSignal && new Promise<void>(resolve => {
+    retire = resolve;
+    preSubmitSignal.addEventListener('abort', retire, { once: true });
+  });
+  const stopRetirement = () => {
+    if (retire) preSubmitSignal?.removeEventListener('abort', retire);
+  };
   const matches = (input: InputSettingsSnapshot) => input.revision === revision && computeInputConfigHash(input) === hash;
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
-    if (!isCurrent()) return;
-    const current = await loadSettings();
+    if (preSubmitSignal?.aborted || (power && !power.current()) || !isCurrent()) return;
+    const check = () => {
+      preSubmitSignal?.throwIfAborted();
+      assertSettingsGeneration(generation);
+      if (!power?.current()) throw new SettingsPowerSuperseded('开机领取的电源许可已失效');
+    };
+    let current: UnifiedSettings;
+    try { current = await (power ? loadScopedSettings({ ...power.wire, check, signal: preSubmitSignal }) : loadSettings()); }
+    catch (error) {
+      if (power && !power.current()) return;
+      throw error;
+    }
     assertSettingsGeneration(generation);
-    if (!isCurrent(current) || !matches(current.input)) return;
+    if (preSubmitSignal?.aborted || (power && !power.current()) || !isCurrent(current) || !matches(current.input)) return;
     const next = normalize(current);
     if (!mutator(next)) return;
     const snapshot = normalize(next);
     if (!matches(snapshot.input)) throw new Error('输入生效回执不得修改配置');
     try {
       const committed = await writeSettings(snapshot, current, generation, SETTINGS_FILE, false, revision, () => {
+        if (power && !power.current()) throw new SettingsPowerSuperseded('开机领取的电源许可已失效');
         if (!isCurrent()) throw new Error('输入回执所属观察已结束');
-      }, guardBootMode);
+      }, guardBootMode, undefined, true, false, undefined, undefined, undefined, undefined,
+      power?.wire.powerScope, power?.wire.powerPublicationRevision, undefined, () => {
+        preSubmitSignal?.throwIfAborted();
+        // Once Native receives the write, the queue owns it until settlement.
+        stopRetirement();
+        options.beforeSubmit?.();
+      });
       cache = committed;
       // Input CAS bypasses the ordinary delta check. Verify both the receipt
       // delta and input bookkeeping against the actual committed document.
@@ -2017,8 +2226,12 @@ export async function updateSettingsForInputReceipt(
     }
   });
   writeQueue = run.catch(() => {});
-  await run;
-  return accepted;
+  try {
+    await (retired ? Promise.race([run, retired]) : run);
+    return accepted;
+  } finally {
+    stopRetirement();
+  }
 }
 
 /** Only explicit recovery UI may call this; never reset on load/read failure. */
@@ -2036,6 +2249,12 @@ export async function resetApplicationSettings(beforeSubmit: () => import('./pow
   return result;
 }
 
+const settingsInvalidationListeners = new Set<() => void>();
+export function onSettingsCacheCleared(listener: () => void): () => void {
+  settingsInvalidationListeners.add(listener);
+  return () => { settingsInvalidationListeners.delete(listener); };
+}
+
 export function clearSettingsCache(): void {
   settingsGeneration++;
   cache = null;
@@ -2043,4 +2262,7 @@ export function clearSettingsCache(): void {
   loadPromise = null;
   settingsLocationPromise = null;
   recoveryState = { status: 'ready', reason: null, source: 'main', persisted: false, message: '' };
+  for (const listener of settingsInvalidationListeners) {
+    try { listener(); } catch { /* A consumer cannot interrupt the cache reset. */ }
+  }
 }

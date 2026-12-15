@@ -48,6 +48,8 @@ function extract(name, file = source, kind = 'method', record = true) {
 const clock = code => code.replaceAll('Environment.TickCount64', 'Fixture.Now').replaceAll('Thread.Sleep', 'Fixture.Sleep');
 const fields = ['BaseFields', 'FrameFields', 'HidHideFields'].map(n => extract(n, source, 'field'));
 const methods = ['TryParseEnvelope', ...(text.includes('private static string ReuseEnvelopeFieldName(') ? ['ReuseEnvelopeFieldName'] : []), 'AttachReportChainMetadata1410Safely', 'TryReadString', 'TryReadUInt64', 'TryReadInt32', 'TryReadShort', 'TryReadByte', 'TryReadAxis', 'TryReadTrigger', 'TryReadImuAxis', 'TryReadImuQuaternion', 'TryGetVirtualOutputProfile', 'IsSha256', 'CanonicalFrameHash', 'AppendFrameHashBits', 'SameTuple', 'DescribeEndpointCounts', 'DescribePrepareException', 'SanitizeReceiptField'].map(n => extract(n));
+if (text.includes('private static bool TryReadSha256(')) methods.push(extract('TryReadSha256'));
+if (text.includes('SearchValues<char> HexDigits =')) methods.push(extract('HexDigits', source, 'field'));
 for (const n of ['WaitForEndpointFamilyRemoval', 'WaitForVirtualEndpointArrival', 'WaitForVirtualEndpointRemoval']) methods.push(clock(extract(n)));
 for (const n of ['TryReadScreenPads', 'TryReadScreenPad']) methods.push(extract(n, path.join(host, 'ScreenTouchpadReport.cs')));
 methods.push(extract('TryReadScreenButtons', path.join(host, 'ScreenButtonReport.cs')));

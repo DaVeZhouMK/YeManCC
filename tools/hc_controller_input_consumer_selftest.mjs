@@ -78,7 +78,7 @@ const childEnv={...process.env,TEMP:temporary,TMP:temporary,TMPDIR:temporary,NOD
  NUGET_PLUGINS_CACHE_PATH:path.join(temporary,'plugins'),NUGET_SCRATCH:path.join(temporary,'nuget')};
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex'),inputs=controllerInputTestDefinition(repo),sources=[...new Set([...inputs.sources.map(f=>path.join(repo,f)),...inputs.artifacts])];
 // Pin the full frame projection, including the prepared envelope and restoration cases.
-const expectedFrame=Object.freeze({cases:338,assertions:5906});
+const expectedFrame=Object.freeze({cases:338+2,assertions:5906+14});
 const before=sources.map(file=>({path:file,sha256:sha(file)})),positives=[],faults=[];let failure=null;
 const mainInput=before.find(row=>row.path===path.join(repo,'native/main.cpp'));
 if(!mainInput)throw Error('CONTROLLER_INPUT_MAIN_PIN_MISSING');
@@ -105,7 +105,7 @@ try {
   ['xinput-mask-bypassed','}, true, true}', '}, false, true}'],
   ['msi-discriminator-lost','InputKind::MsiDInput, {"msi-dinput", ""}','InputKind::XInput, {"msi-dinput", ""}'],
   ['unknown-source-admitted','{"msi-dinput", ""}','{"msi-dinput", "unknown"}'],
-  ['msi-mask-required','}, false, true}', '}, true, true}'],
+  ['msi-mask-required','{"msi-dinput", ""}, false, true}', '{"msi-dinput", ""}, true, true}'],
  ];
  for(const [index,[id,marker,replacement]]of spec.entries()){
   const dir=path.join(out,'faults',String(index));fs.mkdirSync(dir,{recursive:true});const changed=header.replace(marker,()=>replacement);if(changed===header)throw Error('CONTROLLER_FAULT_MARKER_MISSING:'+id);

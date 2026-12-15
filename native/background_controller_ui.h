@@ -75,6 +75,7 @@ inline bool active(const XINPUT_GAMEPAD& p) noexcept {
 struct Epoch {
     std::uint64_t power=0,topology=0,identity=0,episode=0;
     unsigned slot=4;
+    std::uint64_t suspendSerial=0, notificationSequence=0;
     bool operator==(const Epoch&) const = default;
 };
 // Existing UI thread owns this state. Held HID state is event driven: its

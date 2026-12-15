@@ -245,8 +245,11 @@ static void inputHostStopLocked(const char* reason) {
     // SUBMIT transport loss clears publish health, not an accepted owned SD pin.
     // Other families/personas retain their existing prepared-flag semantics.
     const bool targetMayExist = hadPreparedTarget || msiSdPinnedOwnership || prepareCreationPossible;
+    // Either GPD source wait can spend the player deadline before PREPARE.
+    // The post-hide wait already owns the selected HID and USB keys.
     const bool helloPreTargetTimeout = hadProcess && g_inputHostHello && !targetMayExist &&
-        reason && std::string_view(reason)=="gpd-pre-hide-source-unproven" &&
+        (postHideCleanupReason=="gpd-pre-hide-source-unproven" ||
+         postHideCleanupReason=="gpd-post-hide-cycle-unproven") &&
         g_inputHostSwitchRecoveryStartDeadline && inputHostStartProtectionNow()>=g_inputHostSwitchRecoveryStartDeadline;
     const auto stopIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
     g_psEndpointOwnership.captureRetirement(targetMayExist);

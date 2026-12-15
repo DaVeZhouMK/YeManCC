@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { createSimulationEditorWidth } from '@/bridge/simulationEditorWidth';
 import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { equalSettingsDocuments } from '../bridge/settingsBaseline';
 import BootModePreview from './BootModePreview.vue';
@@ -24,7 +25,7 @@ const emit = defineEmits<{
   (event: 'save', document: BootModeDocument, origin: BootModeDocument): void;
   (event: 'category-change', category: BootModeCategory): void;
   (event: 'close'): void;
-  (event: 'minimize', draft: BootModeDocument): void;
+  (event: 'minimize'): void;
   (event: 'shared-apps', activation: MouseEvent): void;
 }>();
 const draft = ref(cloneBootValue(props.document));
@@ -36,6 +37,7 @@ const root = ref<HTMLElement | null>(null), dialog = ref<HTMLElement | null>(nul
 const initialGlobal = cloneBootValue(props.document.global);
 const initialUnresolvedGlobal = props.document.unresolvedGlobal ? [...props.document.unresolvedGlobal] : undefined;
 const snapshot = computed(() => previewBootMode(draft.value, selected.value, props.baseline || props.document.global));
+const editableModules = computed(() => selected.value === 'global' ? draft.value.global : draft.value.scenes[selected.value].overrides);
 const currentCategory = computed(() => BOOT_MODE_CATEGORIES.find(item => item.id === category.value)!);
 const dirty = computed(() => !equalSettingsDocuments(draft.value, props.document));
 const blocked = computed(() => props.saving || props.externalModal);
@@ -59,8 +61,7 @@ function warning(module: BootModeModule) {
 }
 function update(module: BootModeModule, value: BootConfig) {
   if (blocked.value || readOnly(module)) return;
-  if (selected.value === 'global') draft.value.global[module] = cloneBootValue(value);
-  else draft.value.scenes[selected.value].overrides[module] = cloneBootValue(value);
+  editableModules.value[module] = cloneBootValue(value);
 }
 function scope(module: BootModeModule, value: boolean) {
   if (!blocked.value) setBootModeModuleScope(draft.value, selected.value, module, value, props.baseline);
@@ -98,9 +99,13 @@ let saveOrigin: KeyFeedbackScope | null = null;
 watch(() => props.document, (value, previous) => {
   const savedByThisEditor = saveRequested && props.saveReceipt !== observedSaveReceipt;
   observedSaveReceipt = props.saveReceipt;
-  if (savedByThisEditor || equalSettingsDocuments(draft.value, previous)) {
+  // A second editor can commit exactly our draft with a newer revision or
+  // startup receipt. Only a full match of all editable fields settles it.
+  if (savedByThisEditor || equalSettingsDocuments(draft.value, previous) || sameBootModeEditableContent(value, draft.value)) {
+    if (!props.active) { emit('close'); return; }
     draft.value = cloneBootValue(value);
     draftSource = cloneBootValue(value);
+    notice.value = '';
     if (savedByThisEditor) {
       notice.value = draft.value.unresolvedGlobal?.length
         ? '预设已保存；待确认的全局栏目没有被当前模式值覆盖。'
@@ -123,7 +128,7 @@ watch(() => props.document, (value, previous) => {
     else delete updated.unresolvedGlobal;
     draft.value = { ...updated, global: draft.value.global, scenes: draft.value.scenes, presets: draft.value.presets };
     draftSource = cloneBootValue(value);
-  } else notice.value = '配置已在外部更新，草稿已保留；保存冲突时请收回并重新载入。';
+  } else notice.value = '配置已在外部更新，草稿已保留。要载入最新配置，请选择「返回」并放弃草稿，再打开编辑器。';
 });
 watch(() => props.saving, value => { if (!value && props.error) { saveRequested = false; saveOrigin = null; } });
 function save(event: MouseEvent) {
@@ -148,7 +153,9 @@ function clickClose(event: MouseEvent) {
 function minimize(event: MouseEvent) {
   if (blocked.value) return;
   workbenchFeedback.close(true, captureKeyFeedbackPopupActivation(event));
-  emit('minimize', cloneBootValue(draft.value));
+  // Only a pending draft should reopen on the previous editor tab.
+  if (dirty.value) emit('minimize');
+  else emit('close');
 }
 function showLocal(event: MouseEvent, kind: 'support' | 'baseline', reason = '') {
   if (blocked.value || localModal.value) return;
@@ -213,26 +220,40 @@ function confirmLocal(event: MouseEvent) {
   confirm();
 }
 let originalFocus: HTMLElement | null = null, modalFocus: HTMLElement | null = null, disposed = false;
-let widthHeld = false, widthQueue: Promise<void> = Promise.resolve();
 const widthOwner = 'boot-mode-editor-' + Date.now() + '-' + Math.random().toString(36).slice(2);
-function setWidth(expand: boolean) {
-  if (!isNativeRuntime || /[?&]__ymccChild=\d+/.test(window.location.hash)) return;
-  const permit = expand ? captureSharedPowerPublicationPermit() : null;
-  widthQueue = widthQueue.then(async () => {
-    const wanted = expand && !disposed && props.active;
-    if (widthHeld === wanted) return;
-    if (wanted && !permit?.current()) return;
-    const result = await windowApi.controllerEditorWidth(widthOwner, wanted, 2, permit);
-    if (result.ok) widthHeld = wanted;
-    else if (wanted) notice.value = '窗口未能加宽，仍可编辑。';
-  }).catch(() => { if (!disposed) notice.value = '窗口宽度调整失败，仍可编辑。'; });
+const ownsMainWidth = isNativeRuntime && !/[?&]__ymccChild=\d+/.test(window.location.hash);
+const widthWanted = () => ownsMainWidth && !disposed && props.active;
+let stopWidthPower: (() => void) | undefined;
+const reconcileWidth = createSimulationEditorWidth(
+  () => widthWanted() ? captureSharedPowerPublicationPermit() : null,
+  async permit => {
+    try {
+      const result = await windowApi.controllerEditorWidth(widthOwner, true, 2, permit);
+      if (!result.ok && widthWanted() && permit.current()) notice.value = '窗口未能加宽，仍可编辑。';
+      return result;
+    } catch {
+      if (widthWanted() && permit.current()) notice.value = '窗口宽度调整失败，仍可编辑。';
+      return { ok: false };
+    }
+  }, () => windowApi.controllerEditorWidth(widthOwner, false),
+);
+function syncWidth() {
+  if (widthWanted()) {
+    const reconcile = () => { void reconcileWidth(); };
+    stopWidthPower ??= onSharedPowerLifecycle(reconcile, { observeSuspendSerial: true, observeNotificationSequence: true,
+      observePublicationRevision: true, onReadyRecheck: reconcile });
+  } else {
+    stopWidthPower?.();
+    stopWidthPower = undefined;
+  }
+  void reconcileWidth();
 }
 const focusable = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]';
 function restoreFocus(target: HTMLElement | null) {
   void nextTick(() => { if (target?.isConnected && !target.closest('[inert]')) focusGamepadElement(target); });
 }
 watch(() => props.active, async value => {
-  setWidth(value);
+  syncWidth();
   if (value) {
     const origin = props.openFeedback ?? null;
     originalFocus = props.returnFocus || document.activeElement as HTMLElement;
@@ -374,7 +395,7 @@ window.addEventListener('keydown', keydown);
 onBeforeUnmount(() => {
   disposed = true; rememberedFields.clear(); window.removeEventListener('gp:page-command', categoryNavigation); window.removeEventListener('ipc:gamepad-back', back); window.removeEventListener('keydown', keydown);
   workbenchFeedback.close(false); dialogFeedback.close(false);
-  setWidth(false); if (props.active) restoreFocus(originalFocus);
+  syncWidth(); if (props.active) restoreFocus(originalFocus);
 });
 </script>
 
@@ -411,7 +432,9 @@ onBeforeUnmount(() => {
                   <span>{{ selected === 'global' ? '旧配置缺少此栏目的全局数据。当前显示值仅供参考，尚未保存为全局。' : '全局数据待确认；单独设置以当前显示值为起点，不会改写全局。' }}</span>
                   <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="module" data-key-feedback-own-cue :disabled="blocked" @click="adoptGlobal(module, $event)">采用当前显示值</button>
                 </div>
-                <BootModeFields :scene="selected !== 'global'" :module="module" :value="snapshot[module]" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps', $event)"/>
+                <BootModeFields :scene="selected !== 'global'" :module="module" :value="snapshot[module]"
+                  :performance-intent="module === 'performance' ? editableModules.performance : undefined"
+                  :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps', $event)"/>
               </article>
             </div>
           </main>

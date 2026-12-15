@@ -2,7 +2,7 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import Dropdown from './Dropdown.vue';
 import { ccdState as ccd, ccdControlAvailable as visible, ccdOptions as options,
-  retryCurrentCcd, refreshCcdRuntime, selectCcdMode } from '@/bridge/ccdRuntime';
+  retryCurrentCcd, selectCcdMode, watchCcdSettingsTopology } from '@/bridge/ccdRuntime';
 import { captureKeyFeedbackAction, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
@@ -12,6 +12,7 @@ const draft = ref<number | string>(''), baseline = ref<number | string>('');
 const receipt = computed(() => ccd.receipt);
 const busy = computed(() => ccd.busy);
 let active = false, generation = 0;
+let stopTopology: (() => void) | undefined;
 const dirty = computed(() => draft.value !== baseline.value);
 const canApply = computed(() => visible.value && !busy.value && typeof draft.value === 'number' &&
   options.value.some(option => option.value === draft.value) &&
@@ -33,22 +34,26 @@ const resultText = computed(() => {
   if (r.applicationState === 'pending') return '已接受请求，首轮目标尚未全部确认';
   return '已接受请求，应用状态未知';
 });
-async function activate() {
+function syncMode() {
+  if (!active || !visible.value) return;
+  if (!dirty.value) draft.value = ccd.mode;
+  baseline.value = ccd.mode;
+}
+function activate() {
   if (active) return;
   active = true;
-  const epoch = ++generation;
+  ++generation;
   draft.value = baseline.value = '';
-  try {
-    await refreshCcdRuntime();
-    if (active && epoch === generation && visible.value && !dirty.value) draft.value = baseline.value = ccd.mode;
-  } catch { /* An unknown capability has no Settings control. */ }
+  syncMode();
+  stopTopology = watchCcdSettingsTopology();
 }
-watch(() => ccd.mode, mode => {
-  if (!active) return;
-  if (!dirty.value) draft.value = mode;
-  baseline.value = mode;
-});
-function suspend() { active = false; ++generation; }
+watch([visible, () => ccd.mode], syncMode);
+function suspend() {
+  active = false;
+  ++generation;
+  stopTopology?.();
+  stopTopology = undefined;
+}
 function chooseDraft(value: string | number, accepted: () => void) {
   if (!active || busy.value || draft.value === value || !options.value.some(option => option.value === value)) return;
   draft.value = value;
@@ -90,9 +95,9 @@ async function apply(event: MouseEvent) {
 onMounted(() => {
   window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('keydown', back, true);
-  void activate();
+  activate();
 });
-onActivated(() => { void activate(); });
+onActivated(activate);
 onDeactivated(suspend);
 onBeforeUnmount(() => {
   suspend();

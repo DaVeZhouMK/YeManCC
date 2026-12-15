@@ -11,9 +11,12 @@ export class PerformanceIntentQueue<View> {
   private confirming=false;
   private confirmationTimer:ReturnType<typeof setTimeout>|null=null;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private releaseVersion=0;
   private listeners = new Set<() => void>();
   constructor(private deps: {
     current: () => View | null;
+    // Both current() and observe() transfer a private snapshot to this queue.
+    detachedViews?: boolean;
     sameSource: (expected: View, current: View) => boolean;
     allowed: (patch: PerformancePatch, view: View) => boolean;
     value: (field: string, view: View) => PerformanceValue | undefined;
@@ -33,6 +36,9 @@ export class PerformanceIntentQueue<View> {
   hasWork(): boolean { return this.pending!==null||this.applying!==null; }
   subscribe(listener: () => void) { if(this.disposed)return () => {}; this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private notify() { for (const listener of this.listeners) { try { listener(); } catch {} } }
+  private retain(view:View):View {
+    return this.deps.detachedViews ? view : structuredClone(view);
+  }
   private valid(expected: View, patch: PerformancePatch, current: View | null): current is View {
     return current !== null && this.deps.sameSource(expected, current) && this.deps.allowed(patch, current);
   }
@@ -43,7 +49,7 @@ export class PerformanceIntentQueue<View> {
     if(this.applying&&(!current||!this.deps.sameSource(this.applying.view,current)||this.confirming&&this.valuesConfirmed(this.applying,current)))this.finishApplying(this.applying);
     if(!this.pending)return;
     if(!this.valid(this.pending.view,this.pending.patch,current)){this.cancel();return;}
-    this.pending.view=structuredClone(current);
+    this.pending.view=this.retain(current);
   }
   private valuesConfirmed(intent:PendingPerformanceIntent<View>,current:View) {
     return Object.entries(intent.patch).every(([field,value])=>this.deps.value(field,current)===value);
@@ -65,18 +71,20 @@ export class PerformanceIntentQueue<View> {
     if(this.pending)this.arm(this.pending);
   }
   private arm(intent: PendingPerformanceIntent<View>) {
+    // Re-grabbing without a value change reuses the intent, not its deadline.
+    const version=++this.releaseVersion;
     this.timer = this.deps.schedule(() => {
-      if (this.pending !== intent || this.editing) return;
+      if (version!==this.releaseVersion || this.pending !== intent || this.editing) return;
       this.timer=null;
       const latest=this.deps.current();
       if(!this.valid(intent.view,intent.patch,latest)){this.pending=null;this.notify();return;}
-      intent.view=structuredClone(latest);
+      intent.view=this.retain(latest);
       this.pending=null;this.applying=intent;this.notify();
       // send is admitted once; failures roll back visually and are never replayed.
       if(this.applying!==intent)return;
       const admitted=this.deps.current();
       if(!this.valid(intent.view,intent.patch,admitted)){this.applying=null;this.notify();return;}
-      intent.view=structuredClone(admitted);
+      intent.view=this.retain(admitted);
       let result:Promise<unknown>;
       try{result=this.deps.send(intent);}catch(error){result=Promise.reject(error);}
       void Promise.resolve(result).then(()=>{
@@ -104,7 +112,7 @@ export class PerformanceIntentQueue<View> {
     this.timer = null;
     if (!Object.keys(patch).length) { this.pending = null; this.notify(); return; }
     if (!this.deps.allowed(patch, current)) { this.pending = null; this.notify(); return; }
-    const intent = { view: structuredClone(current), patch };
+    const intent = { view: this.retain(current), patch };
     this.pending = intent;
     if(!this.editing)this.arm(intent);
     this.notify();

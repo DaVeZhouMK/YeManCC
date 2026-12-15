@@ -66,8 +66,8 @@ const floating = find(settingsTemplate, n => n.tag === 'Toggle' && attr(n, 'data
 const personalVideo = find(settingsTemplate, n => n.tag === 'Toggle' && attr(n, 'label', '离电暂停视频')).loc.source;
 const steamSource = parse(fs.readFileSync(path.join(root, 'src/views/SteamView.vue'), 'utf8')).descriptor;
 const steamScript = ts.createSourceFile('steam.ts', steamSource.scriptSetup.content, ts.ScriptTarget.Latest, true);
-const steamNames = new Set(['changeWallpaper','changeWallpaperDownloads','changeWallpaperPauseOnBattery',
-  'changeControllerCursorHide','changeMenuGameIdRepair','setDeckyEnabled','recoverAddonConfig','runAddonEdit','onAddon','onCustomAddon']);
+const steamNames = new Set(['changeWallpaper','changeWallpaperDownloads','changeWallpaperPauseOnBattery','canUseWallpaperDownloadPreferences','reconcileWallpaperDownloadPreferences',
+  'changeControllerCursorHide','changeMenuGameIdRepair','changeSteamIntegrationPreference','reconcileSteamIntegrationPreferences','setDeckyEnabled','recoverAddonConfig','runAddonEdit','onAddon','onCustomAddon']);
 const steamHandlers = steamScript.statements.filter(n => ts.isFunctionDeclaration(n) && steamNames.has(n.name?.text));
 assert.equal(steamHandlers.length,steamNames.size);
 const steamRows = [n=>n.tag==='SteamWallpaperPlaybackToggle', ...['pause-on-battery','download'].map(key=>n=>attr(n,'data-steam-wallpaper-setting',key)),
@@ -91,7 +91,7 @@ const mocks = {
     export const monitorOutputCoordinator={async apply(){throw Error('Unexpected monitor output write')}};`,
   '@/bridge/monitorData': `export const subscribeMonitorSnapshot=()=>()=>{},subscribeMonitorTdpState=()=>()=>{};`,
   '@/bridge/monitorGameLogo': `export const subscribeMonitorGameLogo=()=>()=>{};`,
-  '@/bridge/monitorHardwareMetadata': `export const readMonitorCpuName=async()=>'';`,
+  '@/bridge/monitorHardwareMetadata': `export const readMonitorCpuName=async()=>'',subscribeMonitorCpuName=()=>()=>{};`,
   '@/bridge/monitorHudUnderlayPicker': `export async function pickNativeHudUnderlayFile(){throw Error('Unexpected native picker')}`,
   'settings-rows': `<script setup lang="ts">
     import { ref } from 'vue';
@@ -119,6 +119,12 @@ const mocks = {
     const wallpaperError=ref(''),wallpaperBatteryError=ref(''),wallpaperDownloadSettingError=ref('');
     const controllerCursorHide=ref(false),controllerCursorBusy=ref(false),controllerCursorError=ref('');
     const menuGameIdRepair=ref(false),menuGameIdBusy=ref(false),menuGameIdError=ref('');
+    let steamSettingsSection='integration';const steamActive=true,isUiVisible=()=>true;
+    const steamIntegrationPreferences={steamControllerCursorHide:{value:controllerCursorHide,busy:controllerCursorBusy,error:controllerCursorError,pending:false},steamMenuGameIdRepair:{value:menuGameIdRepair,busy:menuGameIdBusy,error:menuGameIdError,pending:false}};
+    const captureSharedPowerPublicationPermit=()=>({operationKey:'fixture-power',wire:{powerScope:[1,0,0],powerPublicationRevision:1},current:()=>true});
+    async function setWallpaperBatteryPreference(next){await setUiSettings({steamWallpaperPauseOnBattery:next});return getUiSetting('steamWallpaperPauseOnBattery');}
+    async function setUiScopedSwitch(key,next){await setUiSettings({[key]:next});return getUiSetting(key);}
+    async function refreshUiScopedSwitch(key){return getUiSetting(key);}
     const deckyState=ref({enabled:false,revision:0}),deckyBusy=ref(false);let deckyViewEpoch=1;
     const l={key:'steamscale',name:'联动固定项'},index=0,STEAM_ADDONS=[l];
     const addonConfig=shallowRef({fixed:{steamscale:{enabled:false,token:'fixed-0'}},custom:[{id:'custom',name:'联动自选项',enabled:false,token:'custom-0'}]});
@@ -127,7 +133,8 @@ const mocks = {
     let steamSectionFeedbackEpoch=0,addonViewEpoch=0,addonRecoveryPending=false;
     const getSharedPowerLifecycle=()=>({}),linkedPowerKey=()=>'fixture-power',sharedPowerWriteScope=()=>[1,0,0];
     const ownsSteamButtonPresentation=()=>true,retireAddonRead=()=>{},flushAddonRefresh=()=>{};
-    async function editSteamLinkedConfig(config,edit){
+    async function editSteamLinkedConfig(config,edit,powerScope,signal,requestId,publication){
+      if(powerScope.join(':')!=='1:0:0'||publication!==1)throw Error('original addon power permit required');
       const next=structuredClone(config),fixed=edit.op==='fixed';
       await f.effect(fixed?'fixed':'custom');
       const row=fixed?next.fixed[edit.key]:next.custom.find(item=>item.id===edit.id);
@@ -140,11 +147,11 @@ const mocks = {
     const deckySidebar={environment:async()=>null,async setEnabled(enabled){await f.effect('decky');return {enabled:f.mismatch?!enabled:enabled,revision:deckyState.value.revision+1};}};
     const getUiSetting=key=>f.settings[key]===true;
     async function setUiSettings(patch){await f.effect(Object.keys(patch)[0]);if(!f.mismatch)Object.assign(f.settings,patch);}
-    const steamWallpaperEnabled=()=>getUiSetting('steamDynamicWallpaperEnabled'),setSteamWallpaperEnabled=enabled=>setUiSettings({steamDynamicWallpaperEnabled:enabled});
-    const backgroundDownloadEnabled=()=>getUiSetting('steamWallpaperBackgroundDownload'),setBackgroundDownloadEnabled=enabled=>setUiSettings({steamWallpaperBackgroundDownload:enabled});
+    const setSteamWallpaperEnabled=enabled=>setUiScopedSwitch('steamDynamicWallpaperEnabled',enabled);
+    const wallpaperDownloadReadback=new Set(),downloadCpuBusy=ref(false),downloadCpuThreshold=ref(15);
     const failure=computed(()=>[errMsg.value, ...errors.value,wallpaperError.value,wallpaperBatteryError.value,wallpaperDownloadSettingError.value,controllerCursorError.value,menuGameIdError.value,addonConfigError.value].filter(Boolean).join(' '));
     ${steamHandlers.map(n=>n.getText(steamScript)).join('\n')}
-    </script><template><div><p role="status">{{failure}}</p>${steamRows.join('')}</div></template>`,
+    </script><template><div @click.capture="steamSettingsSection=$event.target.closest('[data-steam-wallpaper-setting]') ? 'wallpaper' : 'integration'"><p role="status">{{failure}}</p>${steamRows.join('')}</div></template>`,
   '@/bridge/ipc': `export const isNativeRuntime=false;export function emitNativeEvent(name,data){if(name==='keyFeedback.sound')window.fixture.sounds.push(data);if(name==='keyFeedback.settings')window.fixture.policies.push(data);}
     export async function invoke(cmd){if(cmd!=='window.gestureSummonStatus')throw Error('Unplanned IPC '+cmd);return {enabled:false,available:true};}
     export const on=()=>()=>{};`,
@@ -159,7 +166,8 @@ const mocks = {
   '@/bridge/fanFeature': `const curve=[{tempC:0,dutyPercent:0},{tempC:40,dutyPercent:20},{tempC:70,dutyPercent:45},{tempC:100,dutyPercent:90}];
     export const FAN_FORCE_PREVIEW=new URLSearchParams(location.search).has('fanReset'),getFanPresetCurve=()=>structuredClone(curve),getFanFeatureSettings=()=>({configured:true,preset:'balanced',nodes:getFanPresetCurve(),presetCurves:{balanced:getFanPresetCurve()},motionEnabled:false});
     export const recordFanHandshake=async()=>{},saveFanCurve=async()=>window.fixture.effect('curve'),saveFanPresetSelection=async()=>{await window.fixture.effect('preset');return curve.map(n=>({...n,dutyPercent:Math.max(15,n.dutyPercent)}));},setFanDiagnosticLoggingEnabled=()=>{},setFanControlActive=()=>{},setFanNavigationDuty=()=>{},setFanMotionEnabled=async()=>{};`,
-  '@/bridge/powerLifecycleState': `export function onSharedPowerLifecycle(callback,options){
+  '@/bridge/powerLifecycleState': `export const gyroTelemetryReceiptCurrent=()=>false;
+    export function onSharedPowerLifecycle(callback,options){
       if(['wallpaper','rtss','sleep-guard'].includes(new URLSearchParams(location.search).get('page'))){
         const listener=()=>callback(getSharedPowerLifecycle());
         window.addEventListener('fixture:power',listener);
@@ -188,7 +196,8 @@ const mocks = {
     const getSharedPowerLifecycle=()=>({...f().power,generation:f().power.gen,observedNotificationSequence:f().power.sequence});
     const isSharedPowerLifecycleAdmitted=state=>state.ready;
     ${staticWakeBridge}
-    export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({powerAdmission:captureStaticWakeAdmission()});
+    export const PW={YEMAN:'fixture'},captureSleepPowerWrite=(options={},bindPublication=false)=>({...options,powerAdmission:captureStaticWakeAdmission(),publicationBinding:bindPublication?{revision:f().power.publicationRevision}:undefined});
+    export const assertPowerButtonPolicy=async()=>{},assertPowerButtonBattery=async()=>{},readSleepTimeoutPolicyConflict=async()=>null;
     ${sleepGuardBridge}
     export const getPowerBtnIdx=async ac=>{f().buttonReads.push([ac,f().power.sequence]);const value=f().sleepButtons[ac?'ac':'dc'];if(f().buttonReadHold)await new Promise(resolve=>f().buttonReadReady.push(resolve));return value;};
     export async function setPowerBtnIdx(ac,value){await f().effect('power-button');if(f().mismatch)throw Error('fixture button write rejected');f().sleepButtons[ac?'ac':'dc']=value;if(f().lostButtonAck)throw Error('fixture timeout after commit');return {saved:true,applied:false};}
@@ -300,7 +309,7 @@ const mocks = {
     export function onUiVisibilityChange(fn){const cb=()=>fn(getUiVisibilityState());window.addEventListener('fixture:visibility',cb);return()=>window.removeEventListener('fixture:visibility',cb);}`,
   '@/bridge/gamedetect': `export const detectGame=async()=>window.fixture.game;export const getCurrentGame=()=>window.fixture.game;
     export const isGameStatusCurrent=()=>true;export const subscribeGameStatus=()=>()=>{};export const subscribeGameTargetReadiness=()=>()=>{};`,
-  '@/bridge/settingsRepository': `export const readSettingsSection=async()=>({...window.fixture.settings});
+  '@/bridge/settingsRepository': `export const readPersistedSteamOverlayBoot=async()=>null;export const readSettingsSection=async()=>({...window.fixture.settings});
     export const readKeyFeedbackConfig=async()=>({policy:window.fixture.settings.keyFeedback,baseVibration:70});
     export const getSettingsRecoveryState=()=>({status:'ready'});
     export async function updateSettings(update){await window.fixture.effect('settings');update({ui:window.fixture.settings});}
@@ -341,6 +350,7 @@ const mocks = {
       check();return {powerScope:[gen,serial,sequence],publicationRevision:epoch+1,check,async confirm(){check();}};
     }
     export const BOOT_RTSS_TASK='rtss',BOOT_MIRROR_CHANGED_EVENT='fixture:boot',RTSS_ZOOM_MIN=1,RTSS_ZOOM_MAX=12;
+    export const captureTaskBatchPower=()=>({}),bindScheduledTaskPower=power=>power;
     export async function taskExists(name){if(name==='节能-能源之星'){++f().taskReads;if(f().taskReadFail)throw Error('fixture task read failed');return f().task}return false;}
     export async function toggleTask(name,on){await f().effect('task');if(!f().mismatch)f().task=on;return on;}
     export const searchState=async()=>'full',readBootMirrorState=async()=>false,setBootMirrorPreference=async v=>v;
@@ -591,6 +601,7 @@ try {
     if (sleepPlanChoicesOnly && !name.startsWith('Eight sleep plan choices ')) return;
     if (sleepTimeoutReconcileOnly && !pageName.startsWith('sleep-guard&timeoutReconcile=')) return;
     if (sleepButtonReconcileOnly && !pageName.startsWith('sleep-guard&buttonReconcile=')) return;
+    if (process.argv.includes('--sleep-button-activation-retirement-only') && !/^sleep-guard&buttonReconcile=activation-(success|scope-before-dispatch|scope-before-receipt)$/.test(pageName)) return;
     if (hibernateReconcileOnly && !pageName.startsWith('sleep-guard&hibernateReconcile=')) return;
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
@@ -1878,9 +1889,16 @@ try {
       await page.waitForFunction(count=>window.fixture.buttonReads.length===count,expectedReads.length);
       await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
       assert.match(await opener.textContent(),mode==='not-saved'?/不操作/:seq===14?/睡眠/:/关闭屏幕/);
-      await power(true,seq===14?9:8,seq);
+      // Redelivery retains the original publication. A new publication with
+      // the same generation and sequence still requires a fresh AC/DC receipt.
+      await page.evaluate(()=>window.dispatchEvent(new Event('fixture:power')));
       if(mode==='ready-first') await page.evaluate(()=>new Promise(resolve=>setTimeout(resolve,2100)));
+      else await page.evaluate(()=>new Promise(requestAnimationFrame));
       assert.deepEqual(await reads(),expectedReads);
+      await power(true,seq===14?9:8,seq);
+      await page.waitForFunction(count=>window.fixture.buttonReads.length===count,expectedReads.length+2);
+      await opener.and(page.locator('.dd-trigger:enabled')).waitFor();
+      assert.deepEqual(await reads(),[...expectedReads,...pair(seq)]);
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['power-button']);
       assert.deepEqual(await sounds(),[]);
       assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),0);
@@ -1968,7 +1986,7 @@ try {
     await check('Power button scheme activation: '+mode,'sleep-guard&buttonReconcile=activation-'+mode,async()=>{
       await page.locator('[data-settings-section="power"]').click();
       const opener=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
-      const warning=page.getByText('电源键设置已读回，尚未确认当前方案已应用。',{exact:true});
+      const warning=page.getByText('尚未确认电源键设置已应用到当前方案。',{exact:true});
       const power=(ready,seq)=>page.evaluate(args=>window.fixture.sleepPower(...args),[ready,8,seq]);
       await set({failActivation:mode!=='success',holdActivation:mode==='scope-before-receipt'});
       await opener.click();
@@ -1978,6 +1996,9 @@ try {
       if(mode==='scope-before-receipt'){
         await page.waitForFunction(()=>typeof window.fixture.releaseActivation==='function');
         await power(false,11);await power(true,12);
+        const retry=page.getByRole('button',{name:'重新应用电源键设置',exact:true});
+        await retry.and(page.locator(':enabled')).waitFor({timeout:2000});
+        assert.equal(await page.evaluate(()=>window.fixture.schemeActivations),1);
         await page.evaluate(()=>window.fixture.releaseActivation());
       }
       if(mode==='failure'||mode==='success')await page.waitForFunction(()=>window.fixture.schemeActivations===1);
@@ -1995,7 +2016,7 @@ try {
       await page.locator('[data-settings-section="power"]').click();
       const ac=page.getByRole('button',{name:'插电时电源按钮操作',exact:true});
       const dc=page.getByRole('button',{name:'电池时电源按钮操作',exact:true});
-      const warning=page.getByText('电源键设置已读回，尚未确认当前方案已应用。',{exact:true});
+      const warning=page.getByText('尚未确认电源键设置已应用到当前方案。',{exact:true});
       const save=async(opener,label)=>{
         await opener.click();
         const menu=await opener.getAttribute('aria-controls');

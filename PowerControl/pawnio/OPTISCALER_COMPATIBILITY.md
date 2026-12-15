@@ -15,15 +15,17 @@
 | 组件 | 优先使用 | 可回退的旧版本 |
 | --- | --- | --- |
 | OptiScaler | `0.9.5` 正式版（内置 FSR 4.1.2） | `0.9.5-pre4`、`0.9.4` |
-| OptiPatcher | `0.41` | 无；缺失时提示并保持默认伪装 |
+| FSR DX12 Extras | `FSR_4.1.2.4555_SDK_INT8`（仅 FSR 模式、识别为 DX12、`0.9.5`） | 不完整或不匹配时使用基础包 |
+| OptiPatcher | 按 OPT 设置选择 `Auto` / 指定版本 / 不装；支持已校验的 `rolling`、`0.42`、`0.41` | 无匹配或不在缓存时跳过 |
 
-先在所有已知缓存根目录寻找固定新版本，缺失/校验不通过才尝试上述旧版本。
-忽略未来版本、Nightly、Rolling、FP8 和无版本目录，不自动追随 GitHub 最新版本。
+只读取当前用户 OPT 缓存；基础包缺失/校验不通过才尝试上述旧版本。
+不自动选用未知基础包、Nightly、其它 Extras 或无版本目录，不联网下载。
 DLL/ASI 必须通过 x64 PE/DLL 特征、Optional Header 和 section 文件边界检查；OptiScaler 基础包还必须有可解析的 INI 和核心运行库。
 任一已知可选 DLL 损坏、同名 DLL 内容冲突或缓存无法完整读取时，拒绝该候选版本并尝试固定旧版。
 这不是官方签名验证，也不能识别所有内容损坏。
 
-所有版本均只从选中的基础包部署运行库，不读取旧版 Extras 或第三方掌机性能包，也不按机型分流。
+旧版基础包不读取 Extras，且不读取第三方掌机性能包。
+`Auto` OptiPatcher 需要 OPT 游戏卡片、唯一的兼容列表肯定匹配及对应缓存。`rolling` 同标签换字节时拒用未经核对的新附件。
 使用旧基础包时，FSR 选项回退到基础包 FSR3.1 并显示警告；
 如果基础 OptiScaler 包缺失/不完整，则停止安装，不改游戏文件。
 
@@ -33,7 +35,7 @@ DLL/ASI 必须通过 x64 PE/DLL 特征、Optional Header 和 section 文件边�
 
 ## 本地缓存布局
 
-首选 `%APPDATA%\OptiscalerClient\Cache`，例如：
+只使用当前用户的 OPT 缓存，例如：
 
 ```text
 Cache\
@@ -45,12 +47,13 @@ Cache\
     0.41\OptiPatcher.asi
 ```
 
-也接受 `C:\SOFT\OptiscalerClient\Cache`，以及 `PowerControl` 下的
-`OptiScalerCache`、`OptiscalerClient\Cache`、`OptiScaler\Cache`。
+可选组件还可位于 `OptiPatcher/rolling`、`OptiPatcher/0.42` 和 `Extras/FSR_4.1.2.4555_SDK_INT8`。
+其它安装目录或 YMCC 随包缓存不再参与选择。
 基础包保持完整解压结构；不要把 `OptiScaler.dll` 单独放到版本目录。
-正式版仅使用基础包自带的 FSR 4.1.2 DLL。回退到旧基础包时也不会用 Extras 覆盖同名 DLL。
+Extras 全部通过固定摘要校验后，仅供与基础包内容相同的两个 DX12 超分/插帧文件使用。
+不会用 Extras 额外添加 loader、降噪、光照缓存组件，也不直接替换游戏原生 FSR。
 YMCC 按官方 OptiScaler v0.9.5 final 发行包内 AMD 4.1.2.4555 的 SHA-256 校验 `amd_fidelityfx_upscaler_dx12.dll`。
-遇到同名改版，跳过该缓存根并寻找另一份经过校验的正式版。若只找到旧基础包，沿原兼容路线并显示实际回退版本。
+遇到同名改版则跳过该版本。若只找到旧基础包，沿原兼容路线并显示实际回退版本。
 写入事务在修改游戏文件前复核源哈希。汉化界面可继续与官方 AMD 超分 DLL 配合。
 两个模式都部署完整 FSR / XeSS SR+FG 依赖，插帧输出不受超分模式的文件裁剪影响。
 

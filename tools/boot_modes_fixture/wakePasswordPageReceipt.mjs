@@ -16,7 +16,7 @@ const off={...ok,enabled:false,ac:0,dc:0};
 function rig(previous=false){
  let resolve,reject,cues=0,visible=true,power=ready();
  const calls=[];
- const state={staticWakeViewActive:true,busy:ref(false),wakePasswordOn:ref(previous),wakePasswordUnconfirmed:ref(null),
+ const state={staticWakeViewActive:true,busy:ref(false),wakePasswordOn:ref(previous),wakePasswordUnconfirmed:ref(null),wakePasswordApplyPending:ref(null),
   wakePasswordMixed:ref(null),staticWakeFeedbackEpoch:0,wakePasswordRevision:0,wakePasswordWriting:false,wakePasswordPairObserved:false,msg:ref(''),
   getSharedPowerLifecycle:()=>power,sharedPowerWriteScope:p=>p?[1,0,1]:null,staticWakeReadbackKey:p=>p?.key,
   ownsSleepProtectionFeedback:()=>visible,
@@ -58,6 +58,25 @@ await test('After an ambiguous enable, the user can explicitly choose OFF withou
  const v=rig();let p=v.perform(true);v.lost();await p;
  p=v.perform(false);assert.deepEqual(v.calls,[[true,17],[false,17]]);v.reply(off);await p;
  assert.equal(v.state.wakePasswordOn.value,false);assert.equal(v.state.wakePasswordUnconfirmed.value,null);
+});
+await test('Saved indexes without activation have no success cue and allow same-value retry',async()=>{
+ const v=rig();let p=v.perform(true);v.reply({...ok,reactivationError:5});await p;
+ assert.equal(v.state.wakePasswordOn.value,true);assert.equal(v.cues(),0);
+ assert.equal(v.state.wakePasswordApplyPending.value,true);assert.equal(v.state.wakePasswordUnconfirmed.value,null);
+ v.change('b',20);assert.deepEqual(v.calls,[[true,17]]);
+ p=v.perform(true);assert.deepEqual(v.calls,[[true,17],[true,20]]);v.reply(ok);await p;
+ assert.equal(v.state.wakePasswordApplyPending.value,null);assert.equal(v.cues(),1);
+});
+await test('A retired activation reply does not install a saved-apply retry for the new generation',async()=>{
+ const v=rig(true);const p=v.perform(false);v.change('b',20);v.reply({...off,reactivationError:5});await p;
+ assert.equal(v.state.wakePasswordOn.value,true);assert.equal(v.state.wakePasswordApplyPending.value,null);
+ assert.equal(v.state.wakePasswordUnconfirmed.value,false);assert.equal(v.cues(),0);assert.deepEqual(v.calls,[[false,17]]);
+});
+await test('A newer observed pair invalidates an older saved-apply retry for different indexes',async()=>{
+ const v=rig();let p=v.perform(true);v.reply({...ok,reactivationError:5});await p;
+ p=v.perform(false);v.reply({...off,ok:false,win32Error:5});await p;
+ assert.equal(v.state.wakePasswordOn.value,false);assert.equal(v.state.wakePasswordApplyPending.value,null);
+ await v.perform(false);assert.deepEqual(v.calls,[[true,17],[false,17]]);assert.equal(v.cues(),0);
 });
 const result={pass:cases.every(c=>c.pass),pageSha256:createHash('sha256').update(src).digest('hex'),realWindowsWrites:0,cases};
 console.log(JSON.stringify(result,null,2));process.exitCode=result.pass?0:1;

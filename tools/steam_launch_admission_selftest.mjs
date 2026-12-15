@@ -12,7 +12,7 @@ const source = fs.readFileSync('src/bridge/yeman.ts', 'utf8');
 const at = source.indexOf('let steamLaunchInFlight =');
 assert(at >= 0, 'manual launch bridge must be present');
 const code = transformSync(source.slice(at), { loader: 'ts', format: 'cjs' }).code;
-function fixture() {
+function fixture(expectedShellPower = {powerScope:[4,6,9],powerPublicationRevision:3}) {
   const f = { launches: 0, checks: 0, arguments: [], hold: null, failAck: false, failInvoke: false, shells: [], allowAddonShell: false, shellResult:true, powerReady:true, retireOnDispatch:false };
   const module = { exports: {} };
   vm.runInNewContext(code, {
@@ -21,22 +21,34 @@ function fixture() {
     captureTaskBatchPower: () => {const check=()=>{if(!f.powerReady)throw Error('fixture power retired');};check();return {powerScope:[4,6,9],publicationRevision:3,check,confirm:async()=>check()};},
     invoke: async (cmd, args, options) => {
       if(cmd==='shell.executeScoped'){
-        assert.equal(f.allowAddonShell,true);assert.equal(JSON.stringify(args),JSON.stringify({program:args.program,args:[],powerScope:[4,6,9],powerPublicationRevision:3}));
+        assert.equal(f.allowAddonShell,true);assert.equal(JSON.stringify(args),JSON.stringify({program:args.program,args:[],...expectedShellPower}));
         f.shells.push(args.program);if(f.retireOnDispatch)f.powerReady=false;return f.shellResult;
       }
       assert.equal(cmd, 'steam.ui.launch'); assert.equal(args.userInitiated, true);
-      assert.deepEqual(Object.keys(args), ['userInitiated', ...(args.selectedExecutable===undefined?[]:['selectedExecutable']), ...(args.powerScope===undefined?[]:['powerScope'])]);
+      assert.deepEqual(Object.keys(args), ['userInitiated', ...(args.selectedExecutable===undefined?[]:['selectedExecutable']), ...(args.powerScope===undefined?[]:['powerScope']), ...(args.powerPublicationRevision===undefined?[]:['powerPublicationRevision'])]);
       if(args.powerScope!==undefined){assert.equal(args.powerScope.length,3);assert(args.powerScope.every(value=>Number.isSafeInteger(value)&&value>=0));}
       assert.equal(options.timeoutMs, 10000);
       f.launches++; f.arguments.push({ cmd, args, options });
       if (f.hold) await f.hold;
       if (f.failInvoke) throw Error('ack timeout');
-      return { ok: !f.failAck, reason: 'fixture-refused' };
+      return { ok: !f.failAck, reason: 'fixture-refused', dispatched: !f.failAck, alreadyRunning: false };
     },
     fs: new Proxy({}, { get() { throw Error('launcher file dependency forbidden'); } }),
     shell: { execute: async () => { throw Error('unscoped shell fallback forbidden'); } },
   });
   f.launch = module.exports.launchSteam; f.pending = module.exports.steamLaunchPending; f.addon = module.exports.launchSteamAddon;
+  f.revision=3;
+  f.capturePermit=()=>{
+    if(!f.powerReady)return null;
+    const revision=f.revision;
+    return {wire:{powerScope:[4,6,9],powerPublicationRevision:revision},current:()=>f.powerReady&&f.revision===revision};
+  };
+  f.taskPower=(_signal,retired,original)=>{
+    assert(original);
+    const check=()=>{if(!original.current())throw retired();};
+    check();return {powerScope:original.wire.powerScope,publicationRevision:original.wire.powerPublicationRevision,
+      check,confirm:async()=>{check();if(f.failConfirmation)throw Error('confirmation lost');}};
+  };
   return f;
 }
 const flags=process.argv.slice(2).filter(v=>v.startsWith('--'));
@@ -183,6 +195,13 @@ function viewFixture() {
     getSharedPowerLifecycle: () => f.power,
     sharedPowerWriteScope: lifecycleModule.exports.sharedPowerWriteScope,
     sharedPowerOperationKey: lifecycleModule.exports.sharedPowerOperationKey,
+    captureSharedPowerPublicationPermit: () => lifecycleModule.exports.captureSharedPowerPublicationPermit(() => f.power),
+    captureTaskBatchPower: (_signal, _retired, permit) => {
+      const check = () => { if (!permit.current()) throw Error('fixture power retired'); };
+      check();
+      return { powerScope: permit.wire.powerScope, publicationRevision: permit.wire.powerPublicationRevision,
+        check, confirm: async () => { check(); if (f.failConfirmation) throw Error('confirmation lost'); } };
+    },
     // No device output; observe only action feedback admission.
     steamSectionFeedbackEpoch: 1,
     captureKeyFeedbackAction: () => f.feedbackForClick,
@@ -204,6 +223,9 @@ function viewFixture() {
       f.launches++; if (f.failLaunch) throw Error('fixture-refused');
       f.launchOptions = options;
       if (f.holdLaunch) await f.holdLaunch;
+      if (f.alreadyRunning) return false;
+      options.onNativeDispatch?.();
+      await options.power?.confirm();
       return true;
     }, Error, Math,
   });
@@ -218,15 +240,34 @@ await check('actual view cold launch has no preflight read and leaves the retry 
   assert.equal(s.action, '再次启动 Steam');
   assert.match(view, /class="steam-power-button"[\s\S]*?:disabled="busy"/);
 });
-await check('actual view cold launch binds the clicked scope before IPC and tolerates publication-only refresh', async () => {
+await check('actual view cold launch binds the clicked publication and retires a same-scope late receipt', async () => {
   const f = viewFixture(); let release; let feedback = 0;
   f.holdLaunch = new Promise(resolve => release = resolve);
   const pending = f.view.launch(() => feedback++);
-  assert.deepEqual(Array.from(f.launchOptions.powerScope), [9, 3, 4]);
   f.power = {...f.power, publicationRevision: 11};
-  assert.equal(f.launchOptions.isCurrent(), true);
+  const current = f.launchOptions.isCurrent();
   release(); await pending;
-  assert.equal(feedback, 1); assert.equal(f.view.snapshot().checking, true); assert.deepEqual(f.reads, []);
+  assert.equal(current, false);
+  assert.deepEqual(Array.from(f.launchOptions.power.powerScope), [9, 3, 4]);
+  assert.equal(f.launchOptions.power.publicationRevision, 10);
+  await f.advance(60000);
+  assert.equal(feedback, 0); assert.equal(f.view.snapshot().checking, false);
+  assert.equal(f.view.snapshot().busy, false);assert.equal(f.view.snapshot().notice, '');
+  assert.deepEqual(f.reads, []);assert.equal(f.launches, 1);
+});
+await check('actual view accepted cold launch with failed confirmation does not claim launch failure', async () => {
+  const f = viewFixture(); let feedback = 0; f.failConfirmation = true;
+  await f.view.launch(() => feedback++);
+  assert.match(f.view.snapshot().notice, /已发出，后续状态未确认/);
+  await f.advance(60000);
+  assert.equal(f.launches, 1); assert.equal(feedback, 0); assert.deepEqual(f.reads, []);
+  assert.equal(f.view.snapshot().busy, false);
+});
+await check('actual view already-running receipt starts bounded observation without launch feedback', async () => {
+  const f = viewFixture(); let feedback = 0; f.alreadyRunning = true; f.ready();
+  await f.view.launch(() => feedback++); await f.advance(5000);
+  assert.equal(f.launches, 1);assert.equal(feedback, 0);assert.deepEqual(f.reads, [5000]);
+  assert.equal(f.view.snapshot().running, true);assert.equal(f.view.snapshot().checking, false);
 });
 for (const [boundary, change] of Object.entries({generation: {generation: 10}, serial: {suspendSerial: 4},
   notice: {observedNotificationSequence: 5}, rendererReadback: {admissionRevision: 1}})) {
@@ -268,25 +309,35 @@ for (const action of ['switch', 'show']) {
     release(); await pending;
     assert.equal(submitted, 0); assert.equal(feedback(), 0); assert.equal(f.view.snapshot().busy, false);
   });
-  for (const outcome of ['publication-only', 'late-success', 'late-error']) {
+  await check('actual view ' + action + ' cannot submit after its read crosses a publication', async () => {
+    const {f, feedback, start} = await prepareAction(); let release; let submitted = 0;
+    f.holdRead = new Promise(resolve => release = resolve);
+    f.submitAction = async () => { submitted++; };
+    const pending = start();
+    f.power = {...f.power, publicationRevision: 11};
+    release(); await pending;
+    assert.equal(submitted, 0); assert.equal(feedback(), 0); assert.equal(f.view.snapshot().busy, false);
+  });
+  for (const outcome of ['current', 'publication-only', 'late-success', 'late-error']) {
     await check('actual view ' + action + ' handles ' + outcome + ' without rebinding the original scope', async () => {
       const {f, feedback, start} = await prepareAction(); let release; let submitted = 0;
       const held = new Promise(resolve => release = resolve);
       f.submitAction = async (cmd, state, target, intent) => {
         submitted++; assert.equal(cmd, action); assert.equal(state.pid, 123);
-        assert.equal(target, 'bigpicture'); assert.deepEqual(Array.from(intent.powerScope), [9, 3, 4]);
+        assert.equal(target, 'bigpicture'); assert.deepEqual(Array.from(intent.power.powerScope), [9, 3, 4]);
+        assert.equal(intent.power.publicationRevision, 10);
         await held;
         if (outcome === 'late-error') throw Error('old action failed');
         intent.onSubmitted();
       };
       const pending = start(); await flush();
       assert.equal(submitted, 1);
-      f.power = {...f.power, publicationRevision: 11, ...(outcome === 'publication-only' ? {} : {observedNotificationSequence: 5})};
+      if (outcome !== 'current') f.power = {...f.power, publicationRevision: 11, ...(outcome === 'publication-only' ? {} : {observedNotificationSequence: 5})};
       release(); await pending;
-      assert.equal(feedback(), outcome === 'publication-only' ? 1 : 0);
-      assert.equal(f.view.snapshot().checking, outcome === 'publication-only' && action === 'switch');
+      assert.equal(feedback(), outcome === 'current' ? 1 : 0);
+      assert.equal(f.view.snapshot().checking, outcome === 'current' && action === 'switch');
       assert.equal(f.view.snapshot().busy, false); assert.equal(f.view.snapshot().notice, '');
-      if (outcome !== 'publication-only') {
+      if (outcome !== 'current') {
         const reads = f.reads.length;
         await f.advance(60000);
         assert.equal(f.reads.length, reads); assert.equal(submitted, 1);
@@ -358,7 +409,8 @@ function addonView(f){
  vm.runInNewContext(addonCode,{module,exports:module.exports,errMsg,Error,addonConfig,
   addonControlsReady:{value:true},addonLaunchBusy:{value:false},addonEditBusy:{value:false},addonConfirmed:{value:true},
   steamSectionFeedbackEpoch:1,addonViewEpoch:1,getSharedPowerLifecycle:()=>1,linkedPowerKey:value=>value,
-  ownsSteamButtonPresentation:target=>target===event.currentTarget,captureSteamButtonFeedback:()=>undefined,launchSteamAddon:f.addon});
+  ownsSteamButtonPresentation:target=>target===event.currentTarget,captureSteamButtonFeedback:()=>undefined,launchSteamAddon:f.addon,
+  captureSharedPowerPublicationPermit:f.capturePermit,captureTaskBatchPower:f.taskPower});
  return {errMsg,launchCustomAddon({exe}){const row={id:'custom',exe,token:'fixture-custom'};addonConfig.value.custom=[row];return module.exports.launchLinkedAddon(event,exe,row);},
   launchFixedAddon(exe){addonConfig.value.fixed.fixture={token:'fixture-fixed'};return module.exports.launchLinkedAddon(event,exe,'fixture');}};
 }
@@ -369,6 +421,12 @@ await check('selected addon: actual custom and fixed buttons route literal Steam
 await check('selected addon: ordinary programs and opaque scripts retain the exact plain shell action',async()=>{
  const f=fixture(),v=addonView(f);f.allowAddonShell=true;for(const exe of ['X:\\helper.exe','X:\\steam.exe.bat','X:\\steam.lnk','X:\\steam-helper.exe'])await v.launchCustomAddon({exe});
  assert.deepEqual(f.shells,['X:\\helper.exe','X:\\steam.exe.bat','X:\\steam.lnk','X:\\steam-helper.exe']);assert.equal(f.launches,0);
+});
+await check('selected addon: accepted dispatch with failed confirmation is not reported as a failed launch',async()=>{
+ const f=fixture(),v=addonView(f);f.failConfirmation=true;
+ await v.launchFixedAddon('X:/Steam/steam.exe');
+ assert.equal(f.arguments[0].args.powerPublicationRevision,3);
+ assert.match(v.errMsg.value,/已发出，后续状态未确认/);assert.equal(f.launches,1);assert.equal(f.shells.length,0);
 });
 await check('selected addon: missing explicit intent or cancelled caller performs zero IO',async()=>{
  const f=fixture();for(const opts of [undefined,{}, {userInitiated:false}])await assert.rejects(f.addon('X:\\steam.exe',opts),/手动/);
@@ -404,7 +462,9 @@ if(quickOnly){
  const qCode=transformSync(qNodes[0].getText(qAst)+'\nexport {launchApp};',{loader:'ts',format:'cjs'}).code;
  function quickView(f,path='X:/Steam/steam.exe'){
   const module={exports:{}},launchBusy={value:false},launchAppsReady={value:true},errMsg={value:''},statusMsg={value:''},launchApps={value:[{path,name:'Chosen app'}]};
-  let closes=0;vm.runInNewContext(qCode,{module,exports:module.exports,launchBusy,launchAppsReady,launchApps,errMsg,statusMsg,Error,closeMenu:()=>closes++,launchSteamAddon:f.addon,ownsLaunchMenu:()=>true,quickPageEpoch:1,quickPageActive:true,captureKeyFeedbackPopupActivation:()=>null,confirmLaunchAction:()=>{}});
+  let closes=0;vm.runInNewContext(qCode,{module,exports:module.exports,launchBusy,launchAppsReady,launchApps,errMsg,statusMsg,Error,
+   closeMenu:()=>{closes++;if(f.retireOnClose)f.revision++;},launchSteamAddon:f.addon,ownsLaunchMenu:()=>true,quickPageEpoch:1,quickPageActive:true,captureKeyFeedbackPopupActivation:()=>null,confirmLaunchAction:()=>{},
+   captureSharedPowerPublicationPermit:f.capturePermit,captureTaskBatchPower:f.taskPower});
   return {...module.exports,launchApp:index=>module.exports.launchApp(index,{currentTarget:{}}),launchBusy,launchAppsReady,launchApps,errMsg,statusMsg,closes:()=>closes};
  }
  await check('quick app: actual literal Steam button reaches the shared typed owner with its selected path',async()=>{
@@ -415,6 +475,21 @@ if(quickOnly){
  });
  await check('quick app: busy unready and invalid index cannot dispatch',async()=>{
   const f=fixture(),v=quickView(f);v.launchBusy.value=true;await v.launchApp(0);v.launchBusy.value=false;v.launchAppsReady.value=false;await v.launchApp(0);v.launchAppsReady.value=true;await v.launchApp(-1);await v.launchApp(99);assert.equal(f.launches+f.shells.length,0);assert.equal(v.launchBusy.value,false);
+ });
+ await check('quick app: a publication change while closing the menu prevents dispatch',async()=>{
+  const f=fixture(),v=quickView(f);f.retireOnClose=true;await v.launchApp(0);assert.equal(f.launches+f.shells.length,0);
+ });
+ await check('quick app: a late dispatch receipt does not claim success or failure or replay',async()=>{
+  const f=fixture(),v=quickView(f);let release;f.hold=new Promise(r=>release=r);
+  const pending=v.launchApp(0);f.revision++;release();await pending;
+  assert.equal(v.errMsg.value,'');assert.equal(v.statusMsg.value,'');assert.equal(f.launches,1);assert.equal(f.shells.length,0);
+  assert.equal(f.arguments[0].args.powerPublicationRevision,3);
+ });
+ await check('quick app: accepted ordinary launch survives failed confirmation without replay',async()=>{
+  const f=fixture(),v=quickView(f,'X:/helper.exe');f.allowAddonShell=true;f.failConfirmation=true;
+  await v.launchApp(0);
+  assert.match(v.errMsg.value,/已发出，后续状态未确认/);assert.equal(v.statusMsg.value,'');
+  assert.deepEqual(f.shells,['X:/helper.exe']);assert.equal(f.launches,0);
  });
  await check('quick app: another Steam caller holding the same flight cannot trigger shell replay',async()=>{
   const f=fixture(),v=quickView(f);let release;f.hold=new Promise(r=>release=r);const first=f.launch({userInitiated:true});await v.launchApp(0);assert.match(v.errMsg.value,/尚未结束/);assert.equal(f.launches,1);assert.equal(f.shells.length,0);assert.equal(v.launchBusy.value,false);f.hold=null;release();await first;await v.launchApp(0);assert.equal(f.launches,2);assert.equal(v.errMsg.value,'');
@@ -433,6 +508,13 @@ if(shortcutOnly){
  shortcutSources=Object.fromEntries([runtimeRel,actionsRel,fanRel,powerRel].map(rel=>[rel,fs.readFileSync(rel,'utf8')]));
  const moduleCode=(rel)=>{const ast=ts.createSourceFile(rel,shortcutSources[rel],ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);return transformSync(ast.statements.filter(n=>!ts.isImportDeclaration(n)).map(n=>n.getText(ast)).join('\n'),{loader:'ts',format:'cjs'}).code;};
  const runtimeCode=moduleCode(runtimeRel),actionsCode=moduleCode(actionsRel);
+ const noticeRel='src/bridge/monitorShortcutNotice.ts',cardRel='src/bridge/monitorNoticeCard.ts';
+ for(const rel of [noticeRel,cardRel])shortcutSources[rel]=fs.readFileSync(rel,'utf8');
+ const notice={exports:{}};vm.runInNewContext(moduleCode(noticeRel),{module:notice,exports:notice.exports});
+ const element=()=>({children:[],style:{setProperty(){}},classList:{add(){}},dataset:{},attrs:{},
+  append(...nodes){this.children.push(...nodes);},setAttribute(key,value){this.attrs[key]=value;}});
+ const card={exports:{}};vm.runInNewContext(moduleCode(cardRel),{module:card,exports:card.exports,
+  ...notice.exports,document:{createElement:element,createElementNS:element}});
  const fan={exports:{}};vm.runInNewContext(moduleCode(fanRel),{module:fan,exports:fan.exports});
  const powerModule={exports:{}};vm.runInNewContext(moduleCode(powerRel),{module:powerModule,exports:powerModule.exports,queueMicrotask,setTimeout,clearTimeout,AbortController});
  function shortcutFixture(f,path='X:/Steam/steam.exe',realPower=false,observeEarlier,sharedClock){
@@ -449,9 +531,12 @@ if(shortcutOnly){
   class Clock extends Date {static now(){return h.now;}}
   const a={exports:{}};vm.runInNewContext(actionsCode,{module:a,exports:a.exports,Error,Promise,Date:Clock,Map,Set,AbortController});
   const module={exports:{}},shell={execute:async(file,args)=>{assert.equal(args.length,0);f.shells.push(file);return f.shellResult;}};
-  vm.runInNewContext(runtimeCode,{module,exports:module.exports,Error,Promise,Date:Clock,
+  vm.runInNewContext(runtimeCode,{module,exports:module.exports,Error,Promise,Date:Clock,AbortController,AbortSignal,
    createControllerShortcutActions:a.exports.createControllerShortcutActions,readShortcutActionRequest:a.exports.readShortcutActionRequest,
    SHORTCUT_ACTION_CAPACITY:a.exports.SHORTCUT_ACTION_CAPACITY,launchSteamAddon:f.addon,
+   createSavedMonitorOutputRecovery:()=>({stop(){}}),monitorOutputCoordinator:{},onMonitorOutputPreferencesChanged:()=>()=>{},
+   captureSharedPowerPublicationPermit:(read=h.getSharedPower)=>powerModule.exports.captureSharedPowerPublicationPermit(read),
+   loadScopedSettings:async scope=>{scope.check();h.settingsReads++;if(h.holdSettings)await h.holdSettings;scope.check();return {quickApps:{apps:h.apps}};},
    shell:{...shell,taskViewWithEvidence:async evidence=>{h.taskViews++;h.handover=evidence;return true;}},windowApi:{getState:async signal=>{h.windowReads++;h.windowSignal=signal;if(h.holdWindow)await h.holdWindow;return {visible:true,minimized:false};},minimizeWithEvidence:async evidence=>{assert.deepEqual(evidence,h.handover);assert.equal(evidence.diagnosticAction,'controller-shortcut-switch-program');h.minimizes++;return true;}},powerLifecycle:{get:async(_timeout,signal)=>{h.powerReads++;h.powerSignals.push(signal);const result={...h.power,...h.nativePower?.(h.powerReads)};if(h.holdPower&&h.powerReads===h.holdPowerAt)await h.holdPower;return result;}},
    on:(name,fn)=>{h.events.set(name,fn);return()=>h.events.delete(name);},onSharedPowerLifecycle:shared?.onSharedPowerLifecycle??((fn,options)=>{fn(h.power);h.publishPower=patch=>{const prior=h.power;h.power={...prior,...patch};if(Object.keys(patch).some(key=>prior[key]!==h.power[key]&&key!=='publicationRevision'&&(key!=='suspendSerial'||options?.observeSuspendSerial)&&(key!=='observedNotificationSequence'||options?.observeNotificationSequence)))fn(h.power);};return()=>{};}),
    beginSharedPowerLifecycleReadback:shared?.beginSharedPowerLifecycleReadback??(()=>()=>{}),getSharedPowerLifecycle:h.getSharedPower,
@@ -467,8 +552,10 @@ if(shortcutOnly){
    getPolicyGame:()=>null,powerSourceMode:{value:'ac'},frameRateSetting:value=>value,
    effectiveFrameRates:async(_current,access)=>{h.frameReads.push(['effective',access]);await h.holdFrameEffective;return {identity:'',dedicated:false};},
    getContinuousPerformanceSnapshot:async(scope,_side,_timing,access)=>{h.frameReads.push([scope,access]);await h.holdFrameSnapshot;return frames;},
-   updateContinuousPerformanceControls:async(identity,patch,admit)=>{
-    assert.equal(identity,frames.identity);h.frameWrites.push(patch.frameRate.fps);
+   updateContinuousPerformanceControls:async(identity,patch,admit,edit)=>{
+    assert.equal(identity,frames.identity);
+    if(h.holdFrameEditRead)await edit.read(async()=>{h.frameEditReadStarted=true;await h.holdFrameEditRead;});
+    h.frameWrites.push(patch.frameRate.fps);
     await h.holdFrameBeforeCommit;
     if(admit&&!admit())throw Error('outdated');
     h.frameApplied.push(patch.frameRate.fps);await h.holdFrameAfterCommit;
@@ -486,16 +573,16 @@ if(shortcutOnly){
   h.submitFan=(id,preset)=>submit(id,'fan.switchPreset',{preset});
   h.submitSwitch=(id,powerScope)=>submit(id,'os.switchProgram',{},powerScope);
  h.submitFrame=(id,fps='60',operation='set')=>submit(id,'display.frameRateControl',{operation,fps});
-  h.invalidate=()=>h.publishPower({notificationPending:true});h.stop=()=>{h.runtime.stop();offEarlier?.();};return h;
+  h.stop=()=>{h.runtime.stop();offEarlier?.();};return h;
  }
  await check('shortcut app: actual request routes selected Steam through the common owner and deduplicates',async()=>{
   const f=fixture(),h=shortcutFixture(f);try{assert.equal(h.submit(),true);for(let i=0;i<100;i++)assert.equal(h.submit(),false);await h.runtime.idle();assert.equal(f.launches,1);assert.equal(f.arguments[0].args.selectedExecutable,'X:/Steam/steam.exe');assert.equal(f.shells.length,0);assert.equal(f.checks,0);assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'applied');assert.equal(h.holds,1);assert.equal(h.releases,1);}finally{h.stop();}
  });
  await check('shortcut app: ordinary program and opaque script preserve their plain result',async()=>{
-  const f=fixture();f.allowAddonShell=true;for(const path of ['X:/helper.exe','X:/start.cmd']){const h=shortcutFixture(f,path);try{h.submit();await h.runtime.idle();assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'applied');assert.equal(h.releases,1);}finally{h.stop();}}assert.deepEqual(f.shells,['X:/helper.exe','X:/start.cmd']);assert.equal(f.launches,0);
+  const f=fixture({powerScope:[7,1,1],powerPublicationRevision:1});f.allowAddonShell=true;for(const path of ['X:/helper.exe','X:/start.cmd']){const h=shortcutFixture(f,path);try{h.submit();await h.runtime.idle();assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'applied');assert.equal(h.releases,1);}finally{h.stop();}}assert.deepEqual(f.shells,['X:/helper.exe','X:/start.cmd']);assert.equal(f.launches,0);
  });
  await check('shortcut app: false ordinary shell outcome still produces failure',async()=>{
-  const f=fixture();f.allowAddonShell=true;f.shellResult=false;const h=shortcutFixture(f,'X:/helper.exe');try{h.submit();await h.runtime.idle();assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'failed');assert.deepEqual(f.shells,['X:/helper.exe']);assert.equal(f.launches,0);assert.equal(h.releases,1);}finally{h.stop();}
+  const f=fixture({powerScope:[7,1,1],powerPublicationRevision:1});f.allowAddonShell=true;f.shellResult=false;const h=shortcutFixture(f,'X:/helper.exe');try{h.submit();await h.runtime.idle();assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'failed');assert.deepEqual(f.shells,['X:/helper.exe']);assert.equal(f.launches,0);assert.equal(h.releases,1);}finally{h.stop();}
  });
  await check('shortcut app: removed library member cannot dispatch',async()=>{
   const f=fixture(),h=shortcutFixture(f);h.apps=[];try{h.submit();await h.runtime.idle();assert.equal(f.launches+f.shells.length,0);assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'failed');assert.equal(h.releases,1);}finally{h.stop();}
@@ -504,15 +591,31 @@ if(shortcutOnly){
   const f=fixture(),h=shortcutFixture(f);h.power.generation=8;try{h.submit();await h.runtime.idle();assert.equal(f.launches+f.shells.length,0);assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'failed');assert.equal(h.holds,1);assert.equal(h.releases,1);}finally{h.stop();}
  });
  await check('shortcut app: invalidation during settings wait retires old request without replay',async()=>{
-  const f=fixture(),h=shortcutFixture(f);let release;h.holdSettings=new Promise(r=>release=r);try{h.submit();await new Promise(resolve=>setImmediate(resolve));assert.equal(h.settingsReads,1);h.invalidate();release();await h.runtime.idle();assert.equal(f.launches+f.shells.length,0);assert.equal(h.complete.length,0);assert.equal(h.releases,1);assert.equal(f.pending(),false);}finally{release();h.stop();}
+  const f=fixture(),h=shortcutFixture(f,undefined,true);
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  let release;
+  h.holdSettings=new Promise(resolve=>release=resolve);
+  try{
+   await flush();assert(h.submit());await flush();assert.equal(h.settingsReads,1);
+   h.publishPower({phase:'suspending',inputReady:false,hardwareWritesAllowed:false,notificationPending:true,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2});
+   await flush();assert.equal(h.releases,1,'the old read must release before its reply');
+   release();await h.runtime.idle();
+   assert.equal(f.launches+f.shells.length,0);assert.equal(h.complete.length,0);
+   assert.equal(h.releases,1);assert.equal(f.pending(),false);
+  }finally{release();h.stop();await h.runtime.idle();}
  });
  await check('shortcut app: merged Ready retires each old claim wait before its reply',async()=>{
   const flush=()=>new Promise(resolve=>setImmediate(resolve)),beforeReply=[];
-  for(const holdAt of [1,2,3]){
+  const claimStages=[1,2,3,4];
+  for(const holdAt of claimStages){
    const f=fixture(),h=shortcutFixture(f,undefined,true);
    let release,entered=false,signal;
+   const claimIds=[];
+   // The fourth claim confirms the Native launch acknowledgement after dispatch.
+   const oldLaunches=Number(holdAt===4);
    const oldReply=new Promise(resolve=>release=resolve);
    h.onClaim=(id,options,attempt)=>{
+    claimIds.push(id);
     if(id==='old'&&attempt===holdAt){entered=true;signal=options?.signal;return oldReply;}
     return {ok:true};
    };
@@ -521,17 +624,18 @@ if(shortcutOnly){
     assert(h.submit('queued-old'));
     h.publishPower({publicationRevision:2});await flush();
     assert.equal(signal?.aborted??false,false,'metadata alone must not retire the original claim');
-    assert.equal(h.claims,holdAt);assert.equal(f.launches,0);
+    assert.equal(h.claims,holdAt);assert.equal(f.launches,oldLaunches);
     h.publishPower({publicationRevision:3,suspendSerial:2,observedNotificationSequence:2});
     assert(h.submit('current'));await flush();
-    beforeReply.push({holdAt,aborted:signal?.aborted??false,launches:f.launches,results:h.complete.length,releases:h.releases,claims:h.claims-holdAt});
+    beforeReply.push({holdAt,aborted:signal?.aborted??false,launches:f.launches,results:h.complete.length,releases:h.releases,claims:claimIds.slice(holdAt)});
     release({ok:true});await h.runtime.idle();
-    assert.equal(f.launches,1,'late successful old claim cannot start a second launch');
+    assert.equal(f.launches,oldLaunches+1,'late successful old claim cannot add another launch');
     assert.equal(h.complete.length,1);
+    assert.deepEqual(claimIds,[...Array(holdAt).fill('old'),...Array(4).fill('current')]);
     assert.equal(h.holds,h.releases);
    }finally{release({ok:true});h.stop();await h.runtime.idle();}
   }
-  assert.deepEqual(beforeReply,[1,2,3].map(holdAt=>({holdAt,aborted:true,launches:1,results:1,releases:holdAt===1?1:2,claims:3})));
+  assert.deepEqual(beforeReply,claimStages.map(holdAt=>({holdAt,aborted:true,launches:1+Number(holdAt===4),results:1,releases:holdAt===1?1:2,claims:Array(4).fill('current')})));
  });
  await check('shortcut app: settled business action releases only its old feedback wait on merged Ready',async()=>{
   const flush=()=>new Promise(resolve=>setImmediate(resolve)),beforeReply=[];
@@ -557,13 +661,16 @@ if(shortcutOnly){
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
   const beforeReply={};
   for(const section of ['quickApps','fan']){
-   const f=fixture(),h=shortcutFixture(f);let release,settled=false;
+   const f=fixture(),h=shortcutFixture(f,undefined,true);let release,settled=false;
    h.holdSettings=new Promise(r=>release=r);
    try{
-    if(section==='quickApps')h.submit();else h.submitFan('one','aggressive');
+    await flush();
+    if(section==='quickApps')assert(h.submit());else assert(h.submitFan('one','aggressive'));
     await flush();assert.equal(h.settingsReads,1);
-    h.publishPower({publicationRevision:2});await flush();
-    assert.equal(h.releases,0,'a publication revision alone leaves the current settings read in place');
+    if(section==='fan'){
+     h.publishPower({publicationRevision:2});await flush();
+     assert.equal(h.releases,0,'the fan settings read stays with its current ticket');
+    }
     h.publishPower({publicationRevision:3,observedNotificationSequence:2});
     h.holdSettings=null;assert(h.submitSwitch('after'));
     void h.runtime.idle().then(()=>{settled=true;});await flush();
@@ -603,31 +710,34 @@ if(shortcutOnly){
    release();await h.runtime.idle();assert.equal(f.launches,1);assert.equal(h.complete.length,1);
   }finally{release();h.stop();await h.runtime.idle();}
  });
- await check('shortcut app: stale FPS preflight releases both reads before their replies',async()=>{
+ await check('shortcut app: stale FPS reads release the queue before their replies',async()=>{
   const flush=()=>new Promise(resolve=>setImmediate(resolve)),beforeReply={};
-  for(const stage of ['holdFrameEffective','holdFrameSnapshot']){
-   const h=shortcutFixture(fixture());let release;
+  for(const stage of ['holdFrameEffective','holdFrameSnapshot','holdFrameEditRead']){
+   const h=shortcutFixture(fixture(),undefined,true);let release;
    h[stage]=new Promise(resolve=>release=resolve);
    try{
+    await flush();
     assert(h.submitFrame('old'));await flush();
     assert.equal(h.frameReads.length,stage==='holdFrameEffective'?1:2);
-    h.publishPower({publicationRevision:2});await flush();assert.equal(h.releases,0);
-    h.publishPower({publicationRevision:3,observedNotificationSequence:2});
+    if(stage==='holdFrameEditRead')assert.equal(h.frameEditReadStarted,true);
+    h.publishPower({publicationRevision:2});await flush();
     h[stage]=null;assert(h.submitSwitch('fresh'));await flush();
     beforeReply[stage]={taskViews:h.taskViews,releases:h.releases};
     release();await h.runtime.idle();
     assert.deepEqual(h.frameWrites,[],'the late preflight must not reach the write owner');
-    assert.equal(h.taskViews,1);assert.equal(h.complete.length,1);
+    assert.equal(h.taskViews,1);
+    assert.equal(h.complete.filter(outcome=>outcome.state==='applied').length,1);
    }finally{release();h.stop();await h.runtime.idle();}
   }
-  assert.deepEqual(beforeReply,{holdFrameEffective:{taskViews:1,releases:2},holdFrameSnapshot:{taskViews:1,releases:2}});
+  assert.deepEqual(beforeReply,{holdFrameEffective:{taskViews:1,releases:2},holdFrameSnapshot:{taskViews:1,releases:2},holdFrameEditRead:{taskViews:1,releases:2}});
  });
  await check('shortcut app: queued FPS write rechecks scope while an issued write keeps its receipt',async()=>{
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
   for(const phase of ['holdFrameBeforeCommit','holdFrameAfterCommit']){
-   const h=shortcutFixture(fixture());let release;
+   const h=shortcutFixture(fixture(),undefined,true);let release;
    h[phase]=new Promise(resolve=>release=resolve);
    try{
+    await flush();
     assert(h.submitFrame('old'));await flush();assert.deepEqual(h.frameWrites,[60]);
     h.publishPower({suspendSerial:2,observedNotificationSequence:2});
     assert(h.submitFrame('fresh','45'));await flush();assert.deepEqual(h.frameWrites,[60]);assert.equal(h.releases,0);
@@ -645,23 +755,40 @@ if(shortcutOnly){
    {fps:90,saved:true,applied:true,state:'failed',value:undefined,message:/设置已变化/},
    {fps:60,saved:true,applied:false,state:'saved',value:60,message:/已保存.*尚未确认/},
    {fps:45,target:'45',saved:false,applied:false,state:'pending',value:45,message:/未变.*尚未确认/},
-   {fps:0,operation:'toggle',saved:true,applied:true,state:'applied',value:0,message:/已关闭锁帧/},
+   {fps:60,saved:true,applied:false,error:'RTSS transport rejected',state:'saved',value:60,message:/已保存.*下发失败/},
+   {fps:45,target:'45',saved:false,applied:false,error:'RTSS transport rejected',state:'pending',value:45,message:/未变.*下发失败/},
+   {fps:60,saved:true,applied:true,state:'applied',value:60,message:/已向 RTSS 下发 60 FPS 锁帧请求/},
+   {fps:0,operation:'toggle',saved:true,applied:true,state:'applied',value:0,message:/已向 RTSS 下发取消锁帧请求/},
   ]){
    const h=shortcutFixture(fixture());
-   h.frameReceipt={frameRateSaved:row.saved,frameRateApplied:row.applied,frameRates:{ac:{fps:row.fps}}};
+   h.frameReceipt={frameRateSaved:row.saved,frameRateApplied:row.applied,frameRateDispatchError:row.error,frameRates:{ac:{fps:row.fps}}};
    try{
     assert(h.submitFrame('rate',row.target,row.operation));await h.runtime.idle();
     assert.deepEqual(h.frameWrites,[row.operation==='toggle'?0:Number(row.target??60)]);
     assert.equal(h.complete.length,1);assert.equal(h.releases,1);
     const outcome=h.complete[0];
     assert.equal(outcome.state,row.state);assert.equal(outcome.value?.number,row.value);assert.match(outcome.message,row.message);
+    const rendered=card.exports.createMonitorNoticeCard({...outcome,actionId:'display.frameRateControl'},.8);
+    assert(!rendered.children.some(child=>child.attrs.role==='progressbar'));
+    if(row.applied&&row.state==='applied'){
+     assert.equal(rendered.children[0].children[2].textContent,'已下发');
+     assert.match(rendered.attrs['aria-label'],row.message);
+    }
    }finally{h.stop();await h.runtime.idle();}
   }
  });
+ await check('shortcut app: verified brightness feedback still shows its measured range',async()=>{
+  const rendered=card.exports.createMonitorNoticeCard({actionId:'display.brightnessAdjust',state:'applied',title:'亮度',value:{number:60,text:'60%',unit:'%'}},.8);
+  assert.equal(rendered.children[1].attrs.role,'progressbar');
+  assert.equal(rendered.children[1].attrs['aria-valuenow'],'60');
+ });
  await check('shortcut app: a committed launch keeps the queue across a merged suspend',async()=>{
-  const f=fixture(),h=shortcutFixture(f);let release;f.hold=new Promise(r=>release=r);
+  const f=fixture(),h=shortcutFixture(f,undefined,true);let release;f.hold=new Promise(r=>release=r);
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
-  try{h.submit();await flush();assert.equal(f.launches,1);h.publishPower({suspendSerial:2});h.submit('after');await flush();
+  try{
+   await flush();assert(h.submit());await flush();assert.equal(f.launches,1);
+   h.publishPower({suspendSerial:2,observedNotificationSequence:2,publicationRevision:2});
+   assert(h.submit('after'));await flush();
    assert.equal(f.launches,1);assert.equal(h.settingsReads,1);assert.equal(h.releases,0);
    f.hold=null;release();await h.runtime.idle();assert.equal(f.launches,2);assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'applied');
   }finally{release();h.stop();await h.runtime.idle();}

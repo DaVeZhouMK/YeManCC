@@ -19,7 +19,7 @@ static CompletedWake tuple(const WakeProjection& p,U epoch=9,U now=final507+1000
  p.readyCommit.generation,p.readyCommit.configEpoch,p.readyCommit.boundaryFileTime,
  p.interactiveResume.generation,p.interactiveResume.configEpoch,p.interactiveResume.boundaryFileTime,p.interactiveResume.eventFileTime,
  p.completedResume.generation,p.completedResume.configEpoch,p.completedResume.boundaryFileTime,p.completedResume.eventFileTime,
- p.kernelSleepEntry.eventFileTime,now,60000,p.completedResume.eventId,true,false,true};}
+ p.kernelSleepEntry.eventFileTime,now,60000,p.completedResume.eventId,true,false,true,p.interactiveResume.receiptTick,4000};}
 static void join(WakeFactsOwner& owner){owner.kernel(gen,506,1,-1,entry,final507);owner.interactive(gen,7,4000,4000,final507);owner.kernel(gen,507,1,-1,final507,final507);owner.ready(gen);}
 int main(int argc,char** argv){
  if(argc==2&&std::string(argv[1])=="--entry-join-only")entryJoinOnly=true;
@@ -47,6 +47,21 @@ int main(int argc,char** argv){
 
  test("prepared-boundary-transfer-preserves-native-source-and-current-request",[]{WakeFactsOwner owner;owner.kernel(gen,507,1,-1,final507,final507);owner.interactive(gen,7,4000,4000,final507);owner.ready(gen+1);std::lock_guard lock(owner.mutex);owner.requestedLocked(gen+1,gen);auto p=owner.snapshotForLocked(gen+1,9,boundary,gen);require(p.kernelWake.sourceGeneration==gen&&p.kernelWake.requestGeneration==gen+1&&p.kernelWake.uiWakeRequested,"native-source-confused-with-consumer-epoch");auto wrong=owner.snapshotForLocked(gen+2,9,boundary,gen);require(wrong.kernelWake.generation==0,"unrelated-transfer-admitted");});
 
+ test("entry-join-S4-retains-original-PBT-deadline",[]{
+   WakeFactsOwner owner;
+   const auto resume=old107+160000ULL*10000;
+   owner.kernel(gen,107,0,5,old107,resume);
+   owner.interactive(gen,7,4000,4000,resume,resume);
+   owner.ready(gen);
+   owner.interactive(gen,7,5000,5000,resume+1000ULL*10000);
+   auto v=tuple(projection(owner),9,resume+59000ULL*10000);
+   v.nowTick=63999;
+   require(v.interactiveReceiptTick==4000&&completedWake(v)==CompletedWakeResult::Allowed,"fresh PBT did not complete late S4");
+   ++v.nowTick;
+   require(completedWake(v)==CompletedWakeResult::Expired,"duplicate PBT refunded S4 lifetime");
+   v.nowTick=3999;
+   require(completedWake(v)==CompletedWakeResult::Window,"reversed PBT tick became a terminal allowance");
+ });
  // A previous interactive ingress is older than this original entry; it
  // cannot become a completed tuple by borrowing the following exit/Ready.
  const U e=boundary+10000000ULL,c=e+10000ULL,oldInteractive=e-10000ULL,validInteractive=e+20000ULL,now=e+10000000ULL;

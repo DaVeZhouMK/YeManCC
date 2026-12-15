@@ -75,10 +75,7 @@ private:
     std::uint64_t baseCommitOrder_ = 0;
 };
 
-inline Event eventKind(const nlohmann::json& request) {
-    const auto event=request.find("event");
-    if(event==request.end() || !event->is_string()) return Event::None;
-    const auto& name=event->get_ref<const std::string&>();
+inline Event eventKind(std::string_view name) {
     if(name=="keyFeedback.sound") return Event::Sound;
     if(name=="keyFeedback.settings") return Event::Settings;
     if(name=="keyFeedback.confirm") return Event::Confirm;

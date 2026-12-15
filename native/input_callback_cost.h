@@ -16,6 +16,41 @@ inline constexpr const char* reasonNames[] = {
 };
 inline constexpr char windowScopeField[] = "scopeSchema";
 inline constexpr unsigned windowScopeSchema = 1;
+inline constexpr char zeroTickReasons[] = "zeroTickReasonsV1";
+
+// Called on the completed input-capture-tick-cost detail, before the writer adds event.
+template<class Json>
+bool compactZeroTickReasons(Json& detail) {
+    static_assert(static_cast<unsigned>(Reason::count) == 9, "Version the zero map before adding reasons");
+    if (!detail.is_object() || detail.contains(zeroTickReasons)) return false;
+    for (const char* flag : {"ok", "success"}) {
+        auto it = detail.find(flag);
+        if (it != detail.end() && (!it->is_boolean() || !it->template get<bool>())) return false;
+    }
+    auto callback = detail.find("callbackProvenance");
+    auto legacy = detail.find("legacyCycleProvenance");
+    if (callback == detail.end() || legacy == detail.end() ||
+        !callback->is_object() || !legacy->is_object()) return false;
+    const auto schema = callback->find(windowScopeField);
+    if (schema == callback->end() || !schema->is_number_integer() || *schema != 1) return false;
+    auto allZero = [](const Json& group, const char* key) {
+        const auto counts = group.find(key);
+        if (counts == group.end() || !counts->is_object() || counts->size() != 9) return false;
+        for (const char* reason : reasonNames) {
+            const auto value = counts->find(reason);
+            if (value == counts->end() || !value->is_number_integer() || *value != 0) return false;
+        }
+        return true;
+    };
+    if (!allZero(*callback, "elapsedReasons") || !allZero(*callback, "cycleReasons") ||
+        !allZero(*legacy, "preHostCpuUs") || !allZero(*legacy, "sampleLogCpuUs")) return false;
+    detail[zeroTickReasons] = 1u;
+    callback->erase("elapsedReasons");
+    callback->erase("cycleReasons");
+    legacy->erase("preHostCpuUs");
+    legacy->erase("sampleLogCpuUs");
+    return true;
+}
 template<class Json>
 Json windowScopeGuide() {
     return {{"event", "input-capture-tick-cost"}, {"field", "callbackProvenance"},
@@ -26,7 +61,10 @@ Json windowScopeGuide() {
             {"gateProvenance", "start/end snapshots; intermediate off/on unobserved; disabled-end not recorded"},
             {"coverage", "preamble only; preHost/sampleLog validity in legacyCycleProvenance; calibration unchanged"},
             {"population", "preamble consumers with end gate enabled; not callback entries or tickCount"}}},
-        {"readRule", "Use the same bundle's descriptions only for missing fields in callbackProvenance with the exact integer scopeSchema and matching event. Preserve inline values; an absent object or unknown schema supplies no descriptions. Counts and cycle values remain inline."}};
+        {"zeroReasonMaps", {{"rowMarker", zeroTickReasons}, {"integerValue", 1},
+            {"reasonKeys", reasonNames},
+            {"rule", "Only for input-capture-tick-cost, callbackProvenance.scopeSchema integer 1, both objects present and all four maps absent: row marker integer 1 means every reason key is zero in callbackProvenance.elapsedReasons, callbackProvenance.cycleReasons, legacyCycleProvenance.preHostCpuUs and legacyCycleProvenance.sampleLogCpuUs. Never infer missing maps otherwise."}}},
+        {"readRule", "Use the same bundle's descriptions only for missing fields in callbackProvenance with the exact integer scopeSchema and matching event. Preserve inline values; an absent object or unknown schema supplies no descriptions. Other counts and cycle values remain inline."}};
 }
 struct CycleSample { bool known = false; Value value = 0; };
 struct Context {

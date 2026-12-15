@@ -2,7 +2,7 @@
 import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Slider from '@/components/Slider.vue';
 import { isNativeRuntime, on } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { STEAM_DECK_MOUSE_DEFAULT, steamDeckMouseGet, steamDeckMouseSet, steamDeckMouseMessage, type SteamDeckMouseState } from '@/bridge/steamDeckMouse';
 
 const props = withDefaults(defineProps<{ disabled?: boolean }>(), { disabled: false });
@@ -12,7 +12,7 @@ const loading = ref(true);
 const saving = ref(false);
 const failure = ref('');
 let generation = 0;
-let reading: { controller: AbortController; confirmed: boolean; canRetry: boolean } | undefined;
+let reading: { controller: AbortController; confirmed: boolean; canRetry: boolean; overtaken: boolean } | undefined;
 let writing: AbortController | undefined;
 let debounce: ReturnType<typeof window.setTimeout> | undefined;
 let queuedPercent: number | undefined;
@@ -21,7 +21,10 @@ let stopUpdated: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
 let powerScope: string | undefined;
 function currentPower(snapshot: SharedPowerLifecycleSnapshot | null = getSharedPowerLifecycle()) {
-  return isNativeRuntime === true ? (snapshot?.scopeReadbackPending ? undefined : sharedPowerOperationKey(snapshot)) : 'browser';
+  if (isNativeRuntime !== true) return 'browser';
+  const key = sharedPowerOperationKey(snapshot), revision = snapshot?.publicationRevision;
+  return key && snapshot?.known === true && !snapshot.scopeReadbackPending &&
+    typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0 ? `${key}:${revision}` : undefined;
 }
 function admitted() { return !disposed && powerScope !== undefined && powerScope === currentPower(); }
 function clearDraft() {
@@ -45,39 +48,54 @@ function accept(next: SteamDeckMouseState): void {
   if (!next.error) failure.value = ''; // A recovered native receipt replaces a stale local failure.
   if (queuedPercent === undefined && debounce === undefined) value.value = next.pending ? next.desiredPercent ?? next.percent : next.percent;
 }
+async function confirmReceipt(permit: ReturnType<typeof captureSharedPowerPublicationPermit>, signal: AbortSignal) {
+  if (isNativeRuntime !== true) return;
+  if (!permit || !await confirmSharedPowerPublication(permit, signal)) {
+    throw new Error(steamDeckMouseMessage('steam-mouse-power-expired'));
+  }
+}
 async function refresh(canRetry = true): Promise<void> {
   if (!admitted() || reading || saving.value) return;
-  const attempt = reading = { controller: new AbortController(), confirmed: false, canRetry };
+  const permit = captureSharedPowerPublicationPermit();
+  const attempt = reading = { controller: new AbortController(), confirmed: false, canRetry, overtaken: false };
   const ticket = ++generation;
   let retry = false;
   loading.value = true;
   try {
-    const next = await steamDeckMouseGet(attempt.controller.signal);
-    if (admitted() && ticket === generation) { accept(next); failure.value = ''; }
+    const next = await steamDeckMouseGet(attempt.controller.signal, permit);
+    if (admitted() && ticket === generation && !attempt.overtaken) {
+      await confirmReceipt(permit, attempt.controller.signal);
+      if (next.reason === 'steam-mouse-power-expired') throw new Error(steamDeckMouseMessage(next.reason));
+      if (admitted() && ticket === generation && !attempt.overtaken) { accept(next); failure.value = ''; }
+    }
   } catch (error) {
     if (admitted() && ticket === generation) {
       retry = attempt.confirmed;
-      if (!retry) { state.value = null; failure.value = `无法读取 Steam 桌面布局：${error instanceof Error ? error.message : String(error)}`; }
+      if (!retry && !attempt.overtaken) { state.value = null; failure.value = `无法读取 Steam 桌面布局：${error instanceof Error ? error.message : String(error)}`; }
     }
   } finally {
     if (reading === attempt) reading = undefined;
     if (admitted() && ticket === generation) {
-      if (retry) void refresh(false);
+      if (retry || attempt.overtaken) void refresh(retry ? false : canRetry);
       else loading.value = false;
     }
   }
 }
-async function commit(percent: number): Promise<void> {
+async function commit(percent: number, original = powerScope): Promise<void> {
+  if (original !== powerScope || !admitted()) return;
   if (debounce !== undefined) { window.clearTimeout(debounce); debounce = undefined; }
   if (!admitted() || props.disabled || loading.value || !state.value?.available) return;
   if (saving.value) { queuedPercent = percent; return; }
   queuedPercent = undefined;
   const ticket = ++generation;
+  const permit = captureSharedPowerPublicationPermit();
   const attempt = writing = new AbortController();
   saving.value = true;
   failure.value = '';
   try {
-    const next = await steamDeckMouseSet(percent, attempt.signal);
+    const next = await steamDeckMouseSet(percent, attempt.signal, permit);
+    if (!admitted() || ticket !== generation) return;
+    await confirmReceipt(permit, attempt.signal);
     if (!admitted() || ticket !== generation) return;
     if (!next.ok) {
       if (next.available) state.value = next; // Preserve actual file readback even on an uncertain/live-save error.
@@ -99,7 +117,7 @@ async function commit(percent: number): Promise<void> {
       saving.value = false;
       const next = queuedPercent;
       queuedPercent = undefined;
-      if (next !== undefined && next !== percent && !props.disabled) void commit(next);
+      if (next !== undefined && next !== percent && !props.disabled) void commit(next, original);
     }
   }
 }
@@ -107,7 +125,8 @@ function draft(percent: number): void {
   if (!admitted() || props.disabled || loading.value || !state.value?.available) return;
   value.value = percent;
   if (debounce !== undefined) window.clearTimeout(debounce);
-  debounce = window.setTimeout(() => { debounce = undefined; void commit(percent); }, 180);
+  const original = powerScope;
+  debounce = window.setTimeout(() => { if (original === powerScope) { debounce = undefined; void commit(percent, original); } }, 180);
 }
 watch(() => props.disabled, (disabled) => {
   if (disabled) clearDraft();
@@ -130,11 +149,16 @@ onMounted(() => {
   stopUpdated = on<SteamDeckMouseState>('steamDeckMouse.updated', (next) => {
     if (!admitted() || saving.value || debounce !== undefined || queuedPercent !== undefined) return;
     // A Native update has no power scope; read current state instead of applying its payload.
-    if (isNativeRuntime === true) void refresh();
+    if (isNativeRuntime === true) {
+      // A read may have sampled before the notification arrived. Coalesce the
+      // hint into one follow-up owned by that read, never by a successor scope.
+      if (reading) reading.overtaken = true;
+      else void refresh();
+    }
     else { ++generation; loading.value = false; accept(next); }
   });
   if (isNativeRuntime === true) stopPower = onSharedPowerLifecycle(updatePower, {
-    observeNotificationSequence: true, observeSuspendSerial: true,
+    observeNotificationSequence: true, observeSuspendSerial: true, observePublicationRevision: true,
     onReadyRecheck: snapshot => {
       if (state.value || !admitted() || currentPower(snapshot) !== powerScope) return;
       if (!reading) void refresh();

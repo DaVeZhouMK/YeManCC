@@ -37,7 +37,8 @@ def main():
    return src[start:scope['match_brace'](src,src.index('{',start))+1]
   return {'shell.taskView UI admission':span(dispatch,admission),
           'shell.taskView pool rejection':span(dispatch,rejection),
-          'shell.taskView worker registration':span(source,worker)+');'}
+          'shell.taskView worker registration':span(source,worker)+');',
+          'window.minimize registration':span(source,'    ipc_on("window.minimize", [](const json& args) -> json {')+');'}
  ipc=ipc_blocks(text)
  def handover_case(source):
   label='    case WM_TASK_VIEW_HANDOVER:\n'
@@ -60,6 +61,7 @@ def main():
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <optional>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -125,11 +127,13 @@ static std::atomic<std::uint64_t> g_taskViewHandoverSerial{0};
 static constexpr UINT WM_TASK_VIEW_HANDOVER=WM_APP+830;
 static std::atomic<bool> g_exitRequested{false};
 static ymcc::sleeppower::SharedPowerV1 g_taskViewFocusPower;
+static std::optional<std::uint64_t> g_taskViewFocusPublication;
 static std::uint64_t fixtureSuspendSerial=0;
+static std::uint64_t fixturePublication=1;
 static bool fixturePendingPower=false,fixturePowerKnown=true,fixturePowerAllowed=true;
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t size){
  if(!fixturePowerKnown||g_exitRequested||size!=sizeof(*out))return 0;
- *out={};out->generation=currentPowerGeneration();out->suspendSerial=fixtureSuspendSerial;
+ *out={};out->generation=currentPowerGeneration();out->suspendSerial=fixtureSuspendSerial;out->publicationRevision=fixturePublication;
  out->phase=g_powerLifecycle==PowerLifecycle::Ready?0u:2u;
  out->flags=ymcc::sleeppower::kKnown|(fixturePendingPower?ymcc::sleeppower::kNotificationPending:0u)|
      (fixturePowerAllowed&&!out->phase?ymcc::sleeppower::kHardwareAllowed:0u);
@@ -175,20 +179,22 @@ static void focusReleaseOwnedTopmost(){}
 static void fixtureQueueTaskView(json& args,bool queued){
  const std::string cmd="shell.taskView";
  const int targetChildId=0;
- const std::uint64_t resumeToken=0,libraryTicket=0;
- struct UnrelatedReceipt { void finish(std::uint64_t,json&,bool){throw std::logic_error("unrelated receipt in Task View");} };
- UnrelatedReceipt g_manualResumeReceipts,g_customLibraryMutation;
+ const std::uint64_t resumeToken=0,libraryTicket=0,linkedEditToken=0;
+ struct UnrelatedReceipt { void finish(std::uint64_t,const json&,bool){throw std::logic_error("unrelated receipt in Task View");} };
+ UnrelatedReceipt g_manualResumeReceipts,g_customLibraryMutation,g_steamLinkedEditReceipts;
  json resp=json::object();
  __IPC_ADMISSION__
  ++fixturePoolAttempts;
  __IPC_REJECTION__
 }
-static std::function<json(const json&)> fixtureTaskViewWorker;
+static std::function<json(const json&)> fixtureTaskViewWorker,fixtureMinimize;
 static void ipc_on(const char* cmd,std::function<json(const json&)> fn){
- fake::check(std::string(cmd)=="shell.taskView","wrong Task View registration");fixtureTaskViewWorker=std::move(fn);
+ if(std::string_view(cmd)=="window.minimize"){fixtureMinimize=std::move(fn);return;}
+ fake::check(std::string_view(cmd)=="shell.taskView","wrong Task View registration");fixtureTaskViewWorker=std::move(fn);
 }
 static struct {std::uint64_t sequence=77;} taskViewActionEvidenceBegin(const json&,const char*){return {};}
-static void taskViewActionEvidenceEnd(const json&,const auto&,const char*,DWORD){}
+static auto taskViewActionEvidenceBegin(const json& args,const char* name,bool){return taskViewActionEvidenceBegin(args,name);}
+static void taskViewActionEvidenceEnd(const json&,const auto&,const char*,DWORD,bool=false,bool=false){}
 static void fixtureRegisterTaskView(){
  __IPC_WORKER__
 }
@@ -196,7 +202,7 @@ static auto nativeSendTaskView(ULONGLONG deadline=0,std::uint64_t evidence=0,ULO
  return nativeSendTaskView(deadline,evidence,power,token,suspendSerial,0);
 }
 static auto taskViewWaitForPriorFocus(ULONGLONG deadline,ULONGLONG power,std::uint64_t token){
- return taskViewWaitForPriorFocus(deadline,power,token,0,0);
+ return taskViewWaitForPriorFocus(deadline,power,token,0,0,std::nullopt);
 }
 static void taskViewRememberHandover(const json& args,ULONGLONG deadline,ULONGLONG power,std::uint64_t token,std::uint64_t invocation,std::uint64_t suspendSerial=0){
  taskViewRememberHandover(args,deadline,power,token,invocation,suspendSerial,0);
@@ -220,6 +226,15 @@ static LRESULT fixtureSendMessage(HWND h,UINT message,WPARAM w,LPARAM l){
  return 0;
 }
 #define SendMessageW fixtureSendMessage
+struct PowerWriteAdmissionRejected {};
+struct PowerPolicyWriteScope {
+ explicit PowerPolicyWriteScope(const json&){throw std::logic_error("handover entered generic scoped minimize");}
+ bool publicationCurrent()const{return false;}
+};
+#define GetWindowThreadProcessId(h,p) DWORD(77)
+static void fixtureRegisterMinimize(){
+ __IPC_MINIMIZE__
+}
 static LRESULT fixtureTaskViewHandover(WPARAM w){
  const auto h=g_hwnd;
  switch(WM_TASK_VIEW_HANDOVER){
@@ -363,7 +378,7 @@ int main(){try{
  const auto freshReceipt=prepareHandover();
  check(taskViewSharedPowerChanged(stalePower)&&taskViewSharedPowerChanged(ready)&&freshReceipt&&taskViewHandoverCurrent(freshReceipt),"late Ready cleared a new Task View handover");
  check(taskViewConsumeHandover(freshReceipt->serial),"fresh handover did not run after sleep cleanup");
- taskViewInvalidateHandover();fixtureRegisterTaskView();
+ taskViewInvalidateHandover();fixtureRegisterTaskView();fixtureRegisterMinimize();
  auto staleArgs=handoverArgs;
  fixtureQueueTaskView(staleArgs,true);
  check(fixturePoolAttempts==1&&fixtureFocusRetires==1&&staleArgs.at("_nativeTaskViewSuspendSerial")==fixtureSuspendSerial,"UI queue did not pin the public power scope");
@@ -397,11 +412,53 @@ int main(){try{
  };
  taskViewRememberHandover(publishingArgs,fake::tick+500,1,publishingToken,publishingInvocation,publishingSerial);
  check(!g_taskViewHandoverReceipt.beforePublish&&!g_taskViewHandoverReceipt.load(),"late receipt publication left ownership after public retirement");
+ taskViewInvalidateHandover();
+ const auto shortcut=[&]{return json{{"diagnosticAction","controller-shortcut-switch-program"},{"diagnosticActionId","switch-program:shortcut"},
+     {"powerScope",json::array({currentPowerGeneration(),fixtureSuspendSerial,0})},{"powerPublicationRevision",fixturePublication}};};
+ for(unsigned edge=0;edge<3;++edge){
+   auto invalid=shortcut();auto attempts=fixturePoolAttempts;auto retires=fixtureFocusRetires;
+   if(edge==0)invalid.erase("powerPublicationRevision");
+   if(edge==1)invalid["powerPublicationRevision"]=fixturePublication+1;
+   if(edge==2)invalid["powerPublicationRevision"]=1.0;
+   fixtureQueueTaskView(invalid,true);
+   check(fixturePoolAttempts==attempts&&fixtureFocusRetires==retires&&!g_taskViewFocusToken,"invalid shortcut witness changed foreground ownership");
+ }
+ auto queuedShortcut=shortcut();fixtureQueueTaskView(queuedShortcut,true);
+ check(queuedShortcut.at("_nativeTaskViewPublicationRevision")==fixturePublication&&taskViewFocusHandoffPaused(),"shortcut did not pin the publication before queueing");
+ ++fixturePublication;
+ check(!taskViewFocusHandoffPaused(),"stale publication kept focus pause without a UI notification");
+ before=fake::calls;denied=false;
+ try{fixtureTaskViewWorker(queuedShortcut);}catch(const std::runtime_error&){denied=true;}
+ check(denied&&fake::calls==before&&!g_taskViewHandoverReceipt.load(),"same-generation replacement let queued shortcut dispatch");
+ auto duringDispatch=shortcut();fixtureQueueTaskView(duringDispatch,true);
+ planned.status=Status::Requested;fake::onDispatch=[] {++fixturePublication;};denied=false;
+ try{fixtureTaskViewWorker(duringDispatch);}catch(const std::runtime_error&){denied=true;}
+ fake::onDispatch={};
+ check(denied&&fake::calls==before+1&&!g_taskViewHandoverReceipt.load(),"late shortcut completion created a handover or replayed dispatch");
+ auto freshShortcut=shortcut();fixtureQueueTaskView(freshShortcut,true);
+ check(fixtureTaskViewWorker(freshShortcut)==true,"fresh publication failed to dispatch shortcut");
+ receipt=g_taskViewHandoverReceipt.load();auto forged=shortcut();forged["powerPublicationRevision"]=fixturePublication+1;
+ check(receipt&&fixtureMinimize(forged)==false&&fixtureMinimize(freshShortcut)==true,"minimize accepted a different witness or rejected the exact receipt");
+ ++fixturePublication;
+ check(fixtureMinimize(freshShortcut)==false&&!taskViewConsumeHandover(receipt->serial),"queued minimize consumed expired publication");
+ check(taskViewCapturePower(ready)&&taskViewSharedPowerChanged(ready)&&!g_taskViewFocusToken&&!g_taskViewHandoverReceipt.load(),"new publication did not retire exact focus ownership");
+ freshShortcut=shortcut();fixtureQueueTaskView(freshShortcut,true);
+ check(fixtureTaskViewWorker(freshShortcut)==true,"successor shortcut failed after retirement");
+ receipt=g_taskViewHandoverReceipt.load();
+ check(receipt&&taskViewQueueHandover(freshShortcut)&&taskViewConsumeHandover(receipt->serial)&&!taskViewConsumeHandover(receipt->serial),"fresh exact handover was not one-use");
+ auto radial=shortcut();radial.erase("diagnosticAction");radial.erase("diagnosticActionId");
+ fixtureQueueTaskView(radial,true);
+ check(radial.at("_nativeTaskViewPublicationRevision")==fixturePublication,"unnamed scoped Task View did not pin exact publication");
+ ++fixturePublication;before=fake::calls;denied=false;
+ try{fixtureTaskViewWorker(radial);}catch(const std::runtime_error&){denied=true;}
+ check(denied&&fake::calls==before,"radial Task View adopted a new publication in the worker");
+ radial["powerPublicationRevision"]=fixturePublication;fixtureQueueTaskView(radial,true);
+ check(fixtureTaskViewWorker(radial)==true&&!g_taskViewHandoverReceipt.load(),"current radial Task View failed or created an unrelated handover");
  fake::powerReady=true;g_exitRequested=false;g_taskViewFocusToken=0;
  check(fake::inputCalls==0&&fake::keyReads==0,"producer performed keyboard operations");
  std::cout<<json{{"pass",true},{"checks",fake::checks},{"realOSInput",false},{"realProcessOperations",false},{"scope","actual producer/queue-budget/async/handover routing with fake dispatcher and OS; not dispatcher or COM acceptance"}}.dump()<<'\n';return 0;
  }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
-""".replace('__HANDOVER_TYPES__',handover_types).replace('__RECEIPT__',receipt_types).replace('__STATUS__',status).replace('__FUNCTIONS__','\n\n'.join(blocks.values())).replace('__HANDOVER_CASE__',handover).replace('__IPC_ADMISSION__',ipc['shell.taskView UI admission']).replace('__IPC_REJECTION__',ipc['shell.taskView pool rejection']).replace('__IPC_WORKER__',ipc['shell.taskView worker registration'])
+""".replace('__HANDOVER_TYPES__',handover_types).replace('__RECEIPT__',receipt_types).replace('__STATUS__',status).replace('__FUNCTIONS__','\n\n'.join(blocks.values())).replace('__HANDOVER_CASE__',handover).replace('__IPC_ADMISSION__',ipc['shell.taskView UI admission']).replace('__IPC_REJECTION__',ipc['shell.taskView pool rejection']).replace('__IPC_WORKER__',ipc['shell.taskView worker registration']).replace('__IPC_MINIMIZE__',ipc['window.minimize registration'])
  sdk=Path('C:/Program Files (x86)/Windows Kits/10')
  versions=sorted((sdk/'Include').iterdir(),key=lambda x:tuple(int(v) for v in x.name.split('.')),reverse=True)
  sdk_version=next((v.name for v in versions if all((sdk/sub/v.name/part/file).exists() for sub,part,file in [('Include','um','Windows.h'),('Include','ucrt','crtdbg.h'),('Lib','um/x64','kernel32.lib'),('Lib','ucrt/x64','ucrt.lib')])),None)

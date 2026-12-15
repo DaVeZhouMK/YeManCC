@@ -7,7 +7,8 @@
 param(
   [Parameter(Mandatory=$true)][ValidateSet('forms','typeseries','rapidwake','sleeptypes')][string]$Mode,
   [Parameter(Mandatory=$true)][string]$EvidenceDir,
-  [ValidateSet(18874,18875,18876)][int]$Port = 18874
+  [ValidateSet(18874,18875,18876)][int]$Port = 18874,
+  [ValidateSet('all','software')][string]$TypingScope = 'software'
 )
 $ErrorActionPreference = 'Stop'
 $outcome = [ordered]@{
@@ -77,6 +78,7 @@ try {
   $env:TMP = $env:TEMP
   New-Item -ItemType Directory -Path $env:LOCALAPPDATA,$env:YEMANCC_SELFTEST_LOG_ROOT,$env:TEMP -Force | Out-Null
   $arguments = @('-Mode',$Mode,'-EvidenceDir',$EvidenceDir)
+  if ($Mode -eq 'sleeptypes') { $arguments += @('-TypingScope',$TypingScope) }
   if ($isHost) { $arguments += @('-HostExe',$exe,'-Port',"$Port",'-RequestTimeoutMs','5000') }
   # The reviewed domain appends --mock-handshake and never --real-backend.
   # Fixed arguments cannot select live, attach, app start or persistent modes.

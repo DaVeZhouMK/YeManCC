@@ -227,7 +227,11 @@ static void queuedInitAndRateLimit(){
  check(!g_onexBack.reinitRequested&&g_onexBack.reinitCount==0,"stale queued generation discarded");
  status(OnexInitProfile::X1Mini,false);status(OnexInitProfile::X1Mini,true);onexBackClose();
  check(!g_onexBack.reinitRequested&&!g_onexBack.reinitRequestGen&&!g_onexBack.reinitDue,"close clears pending request");
- fresh(OnexInitProfile::X1Mini);check(onexBackBind(),"identity queue setup");status(OnexInitProfile::X1Mini,true);onexBackApplyDescriptor("HandheldCompanion.Devices.OneXPlayerApex");
+ fresh(OnexInitProfile::X1Mini);check(onexBackBind(),"identity queue setup");status(OnexInitProfile::X1Mini,true);
+ const std::string apexClass="HandheldCompanion.Devices.OneXPlayerApex";
+ const auto apexDescriptor=onexCapDescriptorFor(apexClass);
+ check(apexDescriptor.valid,"valid replacement admitted");
+ onexBackApplyDescriptor(apexClass,apexDescriptor);
  check(!g_onexBack.reinitRequested&&!g_onexBack.bound&&g_onexBack.desc.role21Orange,"identity change cancels old request and role");
  // A later step is still in flight when status arrives, on a multi-step profile.
  fresh(OnexInitProfile::Apex);check(onexBackBind(),"Apex final-step setup");fixtureTick=g_onexBack.initStepDue;

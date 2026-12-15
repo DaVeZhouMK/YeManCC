@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
+import {bootFixtureChildEnvironment} from '../../../boot_modes_fixture/harness.mjs';
 import {sourcePath} from '../runner.mjs';
 import {BUNDLED_AUTHORITY_SOURCES,lockBundledNodeTools,verifyBundledImplementation,verifyBundledToolScope,classifyBundledInput} from '../bundled-node-tool-authority.mjs';
 import {authorizeInputFile,parseInputLibraries,fileKey} from './inputs.mjs';
@@ -10,7 +11,7 @@ import {runObservedInputTool,sourceDependenciesResponseArgument,linkerResponseAr
 import {startupToolchainEnvironment,verifyStartupToolchain} from '../controller-startup-return/toolchain.mjs';
 const modulePath='tools/ymcc_sim/global/input-signals';
 export const FOLLOWUP_IDENTITY_SOURCES=Object.freeze([...BUNDLED_AUTHORITY_SOURCES,
- 'src/radial/testingState.ts','src/radial/availability.ts','tools/ymcc_sim/global/controller-startup-return/toolchain.mjs',
+ 'src/radial/testingState.ts','src/radial/availability.ts','tools/ymcc_sim/global/controller-startup-return/toolchain.mjs','tools/boot_modes_fixture/harness.mjs',
  ...['input-followup-tool-scope.mjs','input-followup-native-additions.json','inputs.mjs','native-identity.mjs','identity.mjs'].map(name=>modulePath+'/'+name)]);
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const hashFile=file=>hash(fs.readFileSync(file));
@@ -131,7 +132,7 @@ export async function buildAuditedFollowupNative(scope,{fixture,generated}){
  const rsp=path.join(dir,'compile.rsp');
  const args=['/nologo','/std:c++20','/EHsc','/O1','/MT','/utf-8',`/I${quote(scope.repoRoot)}`,`/I${quote(dir)}`,quote(source),`/Fo:${quote(obj)}`,`/Fe:${quote(executable)}`,sourceDependenciesResponseArgument(deps),linkerResponseArguments()+' /INCREMENTAL:NO /NODEFAULTLIB:user32.lib'];
  writeOutput(scope,rsp,args.join('\r\n'),'actual unchanged compile options plus dependency/link trace');
- const env={...startupToolchainEnvironment(tool),TEMP:dir,TMP:dir};
+ const env=bootFixtureChildEnvironment(dir,startupToolchainEnvironment(tool));
  const environment=saveFollowupOutput(scope,'native-environment.json',JSON.stringify(env,null,2)+'\n','fixed native child environment');
  const result=await runObservedInputTool(scope,'native-compile',tool.compiler,['@compile.rsp'],{cwd:dir,env});adoptObserved(scope,'native-compile');
  need(result.record.exitCode===0&&!result.record.error&&!result.record.signal&&!result.record.killed,'NATIVE_COMPILE_FAILED');

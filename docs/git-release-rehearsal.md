@@ -2,6 +2,22 @@
 
 **模拟用来发现问题，不提供正式发货源码、ZIP 或安装器。** 唯一产品来源是本地新主线 `G:\YeManCC-Work\Mainline\YeManCC-source\YeManCC`（快速导出用的同一主线）。不把旧 GitHub `main`、旧工作树、历史模拟包或不属于新主线的功能补丁合回产品。远端 `main` 可用于检查正式候选能否快进，但不能补产品文件。
 
+### 完整模拟要提前发现的正式故障
+
+目标是减少正式发布时的返工。正式发布重新从最新本地主线冻结并独立构建，不复用模拟的源码快照、构建回执或安装包。
+
+1. 冻结前运行 `tools/ensure-fanhost-source-baseline.ps1 -DryRun` 并审查来源变化。用 `tools/test-release-generated-inputs.ps1` 在长编译前只读核对 FanLab 源基线、HC 能力目录、消费索引、电池契约和嵌入脚本。旧数据冲突先核对生产源，再按生成器更新对应文件。模拟目录不得手补缺失输入。
+2. 完整模拟在编译前用 `tools/test-local-release-gates.ps1` 替换只读 HTTP 响应，调用正式的预检及托管准备验收脚本。用当前候选核对正常分支、标签冲突、草稿、main 漂移、分支限制、错误提交、只跑前检、过期或异常附件等。模拟响应存入 `offline-release-gates`，不能作为线上授权、远端真实状态或同 SHA 托管准备通过的证明。
+   生成版本头后跑 `tools/test-release-updater.ps1`：版本及升级策略、旧断点和坏包、真实窗口消息循环、握手超时及回滚。新窗口须在同一页面连续两次响应；首次响应后卡死也不得发布启动成功标记。只操作夹具进程。保留旧失败记录，普通快速导出及完整产品夹具范围不变。
+3. 本地完整模拟与 GitHub 准备、正式作业共同调用 `test-release-outputs.ps1`、`new-release-attachments.ps1`、`test-release-declaration.ps1`、`test-release-attachments.ps1`。检查目录、根清单、程序 ZIP、冻结源码 ZIP、版本和校验表。按冻结提交重新导出 Git 树，逐项核对源码 ZIP 的路径、唯一性、长度及解压后 SHA-256，不以 ZIP 注释代替内容验证。只允许正式模式用真实版本标签生成源码包。
+4. 完整模拟在隔离根下新建 `delivery-*`，将四附件复制到独立目录后重新验证。从候选提交独立检出两份版本文件并移除远端；与正式流程共用 `tools/release-main-manifest.ps1`，回写前拒绝同版异提交，回写后核对提交、清单原始字节及 package.json 的 Git blob。隔离仓还要证明只改了 version.json、父提交等于候选，随后演练快速导出基线、安装器构建、`--validate` 及内嵌 ZIP 哈希验证。需要本机安装器原料。任何缺失均按该阶段失败记录；不触发正式发布、后台下载、安装或设备操作。
+   新发布清单的 `packageBytes` 由实际 ZIP 生成，发布前逐包核对。在线更新只有在新鲜官方清单的版本和 SHA 一致时，才用它识别未下载完的短文件；旧清单及离线恢复继续校验实际内容，最终验收始终以完整 SHA-256 为准。
+5. 安装器构建前，`tools/test-local-workspace-handoff.ps1` 在另一处临时目录演练日常快导同步。使用和工作区入口相同的 `tools/sync-workspace-quick-export.ps1`，只把 GitHub GET 换成隔离输入。覆盖旧版本、同步中断、基线损坏、并行改动、同版换包、旧快照、锁和降级。模拟不接触真实快导目录。
+6. 安装器解包验证完成后，`tools/test-release-installer-download.mjs` 使用当次生成的安装器和正式下载模块，在隔离目录校验附件标识、并行探测、失败回退、中文命名及已存在文件处理。只使用本地数据流，不连接外网。正式发布脚本把已核验的 Release ID、附件 ID、大小及 SHA-256 交给后台下载器；下载端读回不一致则在探测前拒绝。启动回执只代表进程已启动，完成须另看下载日志。
+7. 编译前用 `tools/test-release-readback-retry.ps1` 向正式附件回读脚本注入传输中断、短包、错误摘要及发布后换件等故障；组包后再用真实四附件作本地读回，校验通过后才演练正式清单回写。
+8. 编译前的 `updater-relaunch-cycle` 用 Windows PowerShell 5.1 执行当前助手的启动和回滚分支，测试专用进程经历旧窗口卡死、新窗口卡死、旧文件恢复、旧窗口重启和再次提交。核对恢复进程与下一轮父进程相同，并单独记录 journal 状态。仅测试自建文件和进程，不操作管理员 ACL、真实设备或现场程序。组包后的 `package-install-rollback` 使用本次 ZIP 演练文件替换、用户数据保留和两种健康检查失败，健康标记是模拟输入。两者不能相互替代。
+9. 本地结果不能证明 GitHub 上传权限、公开 CDN 可读、远端 main 回写、真实安装或驱动健康。仍需同 SHA 的托管完整准备及正式回读。
+
 ## 0.0.48 为什么拖长
 
 | 环节 | 实际发生的事 | 下次在哪拦截 |
@@ -15,6 +31,30 @@
 历史原件在 `G:\YeManCC-Work\Isolated\Rel048`：`GIT-PREPARE-POSTMORTEM.zh-CN.md`、`LOCAL-FULL-R4.json`、`HOSTED-FULL-PREPARE.json`、`WATCH-PREPARE-R4.log`、`WATCH-FORMAL-R4.log`、`PUBLIC-READBACK.json`、`FINAL-DELIVERY-READBACK.json`。成功准备 run `48314066879`，正式 run `48324300008`。这些是该候选的历史回执，不能给后续候选记通过。
 
 ## 1. 冻结：从新主线的实际文件造候选
+
+本地模拟使用 `tools/new-local-release-candidate.mjs`，目标版本必须高于主线当前版本。先加载发布环境，在复制前检查 Steam 子包、来源索引和生成文件。工具只预览 FanLab 差异，发现不一致就保留 `freeze.log` 并停止；核对来源后按项目生成器更新，使用新目录重试。工作区文件清单和哈希、删除项、排除项写入 `inputs.json`，成功提交记入 `freeze.json`。不得把此离线仓当成正式发货源码。
+
+在工作区根目录的 PowerShell 7 会话执行，先设置本次 `$targetVersion`。默认收录所有非忽略文件；如有确认不属于构建输入的本机临时文件，用 `--exclude=精确相对路径` 逐项指定，仅允许未跟踪文件。遇到前导双横线的异常文件名会要求先审查。
+
+```powershell
+$mainline = (Resolve-Path 'Mainline/YeManCC-source/YeManCC').Path
+. 'Environment/Bootstrap/Enter-YmccReleaseEnvironment.ps1' -ProjectRoot $mainline | Out-Null
+$id = [guid]::NewGuid().ToString('N').Substring(0,8)
+$freeze = "D:\YMF-$id"
+$scratch = "D:\YMC-$id"
+$excludeArgs = @() # 仅填本轮已审查的 --exclude=... 参数
+& node (Join-Path $mainline 'tools/new-local-release-candidate.mjs') $targetVersion $freeze @excludeArgs
+if ($LASTEXITCODE) { throw "冻结失败，检查 $freeze\freeze.log" }
+$pin = Get-Content -LiteralPath (Join-Path $freeze 'freeze.json') -Raw | ConvertFrom-Json
+if ($pin.status -cne 'LOCAL_CANDIDATE_FROZEN' -or $pin.version -cne $targetVersion) { throw '候选未确认' }
+$candidateRepo = $pin.candidate
+$sha = $pin.commit
+$logPath = Join-Path $freeze 'local-ci.log'
+```
+
+若冻结失败，先看 `freeze.json` 的 `stage` 和 `blockers`，再对照 `freeze.log`。工具会在复制前一起检查排除项、异常文件名、来源和生成文件；这些独立检查有一项失败就不会复制。版本不符、仓库身份异常、未解决的合并冲突等仍直接停止。修正后用新目录重试，不要放宽风扇来源、载荷或文件清单检查。
+
+随后执行第 2 节的完整模拟。冻结成功仅代表建立了候选，编译和发布均尚未执行。
 
 1. 先确定本次目标版本和范围。核对 `package.json`、`version.json`、对应 `docs/release-notes/v<版本>.md`。构建入口、安装器版本须随候选/已验 ZIP 派生，不把上一版写死在 `build.ps1` 或便捷脚本里。快导正式基线只在正式公开回读后写入；模拟只做只读比较或在隔离副本演练。
 2. 在主线记录 `HEAD`、索引及文件清单（`git ls-files -z --cached --others --exclude-standard`）；同时审查跟踪删除、非忽略新文件和任何被忽略但由发布清单引用的输入。对忽略的必需输入不得顺手借本机副本；应由来源方确认正本、许可证/归档和锁定哈希后纳入候选。不要把 `node_modules`、生成的版本文件、本机编译缓存、日志或旧 `Release` 带进去。
@@ -36,7 +76,7 @@
 ```powershell
 # 变量由本轮冻结步骤给出：$mainline、$candidateRepo、$sha、$scratch、$logPath。
 # $scratch 尚不存在；$logPath 的父目录已存在、且不在 $scratch 内。
-& (Join-Path $mainline 'tools/test-local-github-release.ps1') `
+& (Join-Path $candidateRepo 'tools/test-local-github-release.ps1') `
   -CandidateRepo $candidateRepo -ExpectedCommit $sha -ScratchRoot $scratch -FullPackage `
   *>&1 | Tee-Object -FilePath $logPath
 ```

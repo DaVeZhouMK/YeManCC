@@ -39,8 +39,8 @@ async function ownedLiveRoot(){
 
 // Shape-only rows. They exercise the receipt reader and make no execution claim.
 const cases=['scheduler.ready-once','scheduler.failure-backoff','scheduler.offline-and-resume','scheduler.concurrent-dedup','scheduler.disable-late-check','scheduler.stop-late-refresh','scheduler.initialize-retry','scheduler.bad-policy','scheduler.cancel-during-notice','scheduler.target-changed-in-notice','scheduler.fractional-backoff-policy','scheduler.schedule-write-failure','scheduler.pause-not-failure','provider.fresh-subscription-beats-old-read-error','provider.invalid-receipt','provider.replacement-late-read','provider.write-failure-feedback','service.rejected-activity-ack','service.idle-resync-preserves-transfer','manager.unknown-post-owner','manager.cancel-timeout-no-replay','manager.native-proof-recovers-unknown-post','manager.export-version-fence'];
-const stability={'missing-start':2,'active-stall':2,'transport-reset':2,'slow-progress':1,'cleanup-running':2,'cleanup-probe':2,'cleanup-no-proof':1,'cleanup-error':2,'cleanup-busy':2,'cleanup-idle':2,'late-check':1,'late-initialize':1,'manual-protection':3,'scheduler-quiet':2,'game-recovery':13};
-const originals={'scheduler-original':43,'integration-original':8,'service-original':8,'successor-original':11};
+const stability={'missing-start':2,'active-stall':2,'transport-reset':2,'slow-progress':1,'cleanup-running':2,'cleanup-probe':2,'cleanup-no-proof':1,'cleanup-error':2,'cleanup-busy':2,'cleanup-idle':2,'cleanup-power-reply':1,'cleanup-publication-reply':1,'late-check':1,'late-initialize':1,'manual-protection':3,'scheduler-quiet':2,'game-recovery':13};
+const originals={'scheduler-original':61,'integration-original':10,'service-original':8,'successor-original':24};
 const compatibility=['updateManager','updatePredownloadService','updatePredownloadScheduler','updatePredownload','yeman','ipc','gamePolicyHysteresis'].map(s=>'src/bridge/'+s+'.ts');
 function contractSample(){
  const terminal={
@@ -53,18 +53,21 @@ function contractSample(){
  const example={schemaVersion:1,status:'PASS',checks:cases.map(id=>({id,status:'PASS',inputConsumerStateFeedback:{source:'source-derived-fixture',state:terminal[id]??{},feedback:{calls:terminal[id]?.downloadRequests?[{cmd:'app.downloadUpdate'}]:[]}}})),
   stabilityTests:Object.entries(stability).map(([id,checks])=>({id,status:'PASS',exitCode:0,receipt:{status:'PASS',checks,records:Array.from({length:checks},()=>({}))}})),
   originalTests:Object.entries(originals).map(([id,checks])=>({id,status:'PASS',exitCode:0,checks})),
-  executedProductModules,compiledInputs:executedProductModules.map(path=>({path,sha256:'a'.repeat(64)})),compatibility:{schemaVersion:1,hcRuntimeRequired:false,requiredModules:compatibility},
-  ioGuards:Array.from({length:11},()=>({fetch:0,userStorage:0})),sharedPowerInputBoundary:{module:'powerLifecycleState',role:'inert snapshot/listener input',realSharedPowerSourceExecuted:false,sourceSha256:'b'.repeat(64)}};
+  executedProductModules,compiledInputs:[...executedProductModules,'src/bridge/powerLifecycleState.ts'].map(path=>({path,sha256:'a'.repeat(64)})),compatibility:{schemaVersion:1,hcRuntimeRequired:false,requiredModules:compatibility},
+  ioGuards:[...Array.from({length:10},()=>({fetch:0,userStorage:0})),{id:'stability',fetch:0,userStorage:0,sharedPowerInput:{realSharedPowerSourceExecuted:true,used:false}}],sharedPowerInputBoundary:{module:'powerLifecycleState',role:'inert snapshot/listener input',realSharedPowerSourceExecuted:false,sourceSha256:'b'.repeat(64)}};
  assert.deepEqual(validateUpdateDownloadReceipt(example),{status:'PASS',issues:[]});return example;
 }
 function refuses(mutate,issue){const value=contractSample();mutate(value);const actual=validateUpdateDownloadReceipt(value);assert.equal(actual.status,'FAIL');assert(actual.issues.includes(issue),JSON.stringify(actual));}
 
 test('actual formal consumers and all original assertions pass with exact compile hashes',live,async()=>{
  const evidenceDir=path.join(await ownedLiveRoot(),'valid'),result=await runUpdateDownloadRegressions({repoRoot,evidenceDir});
- assert.equal(result.status,'PASS',JSON.stringify(result.failure));assert.equal(result.checks.length,23);assert.equal(result.originalTests.reduce((n,item)=>n+item.checks,0),57);
+ assert.equal(result.status,'PASS',JSON.stringify(result.failure));assert.equal(result.checks.length,23);assert.equal(result.originalTests.reduce((n,item)=>n+item.checks,0),103);
  assert.deepEqual(result.validation,{status:'PASS',issues:[]});assert.equal(result.sourceVerification.status,'PASS');
  assert.ok(result.actualCompiledInputs.some(item=>item.path==='src/bridge/updateManager.ts'));assert.ok(result.actualCompiledInputs.some(item=>item.path==='src/bridge/ipc.ts'));assert.equal(result.ioGuards.length,11);
  await assert.rejects(runUpdateDownloadRegressions({repoRoot,evidenceDir}),error=>error.code==='EEXIST');
+});
+test('stability cannot claim shared power through the inert input',()=>{
+ refuses(copy=>{copy.ioGuards.find(item=>item.id==='stability').sharedPowerInput.used=true;},'ACTUAL_STABILITY_POWER_SOURCE_MISSING');
 });
 test('missing stability or game-recovery execution cannot pass',()=>{refuses(copy=>copy.stabilityTests.pop(),'STABILITY_OR_GAME_RECOVERY_RECEIPT_MISSING');});
 test('duplicated stability case or missing actual game policy cannot be accepted',()=>{

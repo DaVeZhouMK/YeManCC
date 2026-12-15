@@ -22,12 +22,14 @@ export function projectExitReceiver(mainText){
   omissions.push({label,sha256});
   receiver=receiver.replace(omitted,()=>typeof replacement==='function'?replacement(sha256):replacement);
  };
+ const sharedEventStart='        const auto eventField = req.find("event");';
  const feedbackStart='        using KeyFeedbackEvent=ymcc::keyfeedback::Event;';
- const gyroStart='        if (req.value("event", std::string{}) == "gyro.telemetry.interest") {';
- if(original.includes(feedbackStart))omit('unrelated key feedback events',feedbackStart,gyroStart,
-  '2d96af72aee61aa04c793446b06fe9d6a0dea06ec3e766063e45a82d734c4fc0','');
+ const sharedEvent=original.includes(sharedEventStart);
+ const gyroStart=sharedEvent?'        if (eventName == "gyro.telemetry.interest") {':'        if (req.value("event", std::string{}) == "gyro.telemetry.interest") {';
+ if(original.includes(feedbackStart))omit('unrelated key feedback events',sharedEvent?sharedEventStart:feedbackStart,gyroStart,
+  sharedEvent?'4416286bc34f91d09ac1c5948cb2257e2a89378efa25e45b07891b0a6d6f81cb':'2d96af72aee61aa04c793446b06fe9d6a0dea06ec3e766063e45a82d734c4fc0','');
  omit('unrelated renderer events',gyroStart,
-  '        const auto generation = fromChild ? 0 :','a285835ff5b91d7bd886b0a56408b985414d6a22b80c8ac25471f3480db6fb24','');
+  '        const auto generation = fromChild ? 0 :',sharedEvent?'ddb238f61c2eff49f0f5be3259c7ba1767bb3e74c0ae98d942d8db8831b84605':'a285835ff5b91d7bd886b0a56408b985414d6a22b80c8ac25471f3480db6fb24','');
  const libraryPreparation='bd31d1310fd7e0b48422a711c62bf4e3c8860c9806142ad08078b5d9ffb31ee0';
  const currentLibraryPreparation='00919181bf40724e7684c3b2738723e4ea264658de724e336b293d41369bcc69';
  omit('unrelated command preparation','        // ── 异步路径：白名单命令 offload 到 worker',

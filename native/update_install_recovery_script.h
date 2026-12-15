@@ -312,6 +312,8 @@ function Test-YmccUpdaterUserSettingsTarget([string]$Root,[string]$Relative,[swi
     }
     if ($null -eq $path) { return $false }
     if ($MemReductIniOnly) { return $path -ieq 'MG-AUTO\memreduct.ini' }
+    # These files belong to the local process recovery owner, including during rollback.
+    if ($path -match '\A(?:Sleep\\(?:manual-suspended|suspended)(?:\\|\z)|Sleep\\quickapp_suspended\.json\z)') { return $true }
     if ($ProtectContainers -and $path -match '\A(?:Sleep|ui-background)\z') { return $true }
     # Mirror PowerControl/settings-baseline.json and the package ownership
     # filter; incoming settings or manifests cannot expand this exclusion.
@@ -354,13 +356,13 @@ function Recover-YmccOrdinaryUndo([string]$Root) {
             }
         }
         # Preserve the complete remaining history for this exact blocked path.
-        $pending.Add($record)
+)YMCCRECOVERY"
+R"YMCCRECOVERY(        $pending.Add($record)
     }
     return [pscustomobject]@{conflicts=$conflicts;blocked=$blocked;pending=$pending}
 }
 function Copy-YmccPendingOrdinaryUndo($Result,[string]$NewRoot) {
-)YMCCRECOVERY"
-R"YMCCRECOVERY(    # Publish the new journal pointer only after the pending rows are complete.
+    # Publish the new journal pointer only after the pending rows are complete.
     # A killed copy therefore cannot strand the prior journal's evidence.
     for ($i=$Result.pending.Count-1; $i -ge 0; $i--) {
         $record=$Result.pending[$i]; $row=$record.row
@@ -477,10 +479,10 @@ function Copy-YmccManagedFile([string]$Source, [string]$Root, [string]$Relative,
                 $publishing=$true
                 throw $entry.backupIssue
             }
-            if ($entry.ordinal -gt 4096) { $script:ymccUnresolvedManagedLocks++; throw 'UPDATE_ORDINARY_UNDO_RECORD_LIMIT' }
-            if (!$entry.undoKey) { $entry.undoKey=('{0:D10}-{1}' -f $entry.ordinal,[guid]::NewGuid().ToString('N')) }
 )YMCCRECOVERY"
-R"YMCCRECOVERY(            try { Write-YmccOrdinaryUndoRecord $ordinaryUndoRoot $target $entry; $entry.undoReady=$true }
+R"YMCCRECOVERY(            if ($entry.ordinal -gt 4096) { $script:ymccUnresolvedManagedLocks++; throw 'UPDATE_ORDINARY_UNDO_RECORD_LIMIT' }
+            if (!$entry.undoKey) { $entry.undoKey=('{0:D10}-{1}' -f $entry.ordinal,[guid]::NewGuid().ToString('N')) }
+            try { Write-YmccOrdinaryUndoRecord $ordinaryUndoRoot $target $entry; $entry.undoReady=$true }
             catch { $script:ymccUnresolvedManagedLocks++; throw }
         }
         $publishing=$true
@@ -605,12 +607,12 @@ function Write-YmccPawnioSwapIntent([string]$Path,[string]$Id) {
         Write-YmccRecoveryFile $temp ([Text.Encoding]::ASCII.GetBytes($Id))
         if ((Read-YmccPawnioSwapIntent $temp) -cne $Id) { throw 'UPDATE_TDP_INTENT_READBACK_FAILED' }
         [IO.File]::Move($temp,$Path)
-        if ((Read-YmccPawnioSwapIntent $Path) -cne $Id) { throw 'UPDATE_TDP_INTENT_READBACK_FAILED' }
+)YMCCRECOVERY"
+R"YMCCRECOVERY(        if ((Read-YmccPawnioSwapIntent $Path) -cne $Id) { throw 'UPDATE_TDP_INTENT_READBACK_FAILED' }
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
 function Clear-YmccPawnioSwapIntent([string]$Path,[string]$Id) {
-)YMCCRECOVERY"
-R"YMCCRECOVERY(    if ((Read-YmccPawnioSwapIntent $Path) -cne $Id) { throw 'UPDATE_TDP_INTENT_CHANGED' }
+    if ((Read-YmccPawnioSwapIntent $Path) -cne $Id) { throw 'UPDATE_TDP_INTENT_CHANGED' }
     [IO.File]::Delete($Path)
 }
 function Recover-YmccPawnioInterruptedSwap([string]$Path,[string]$Root) {
@@ -749,12 +751,12 @@ function Recover-YmccReverseFileIntent([switch]$ForwardDirectory) {
             [IO.File]::Move($saved,$target)
         }
     }
-    # Both old-directory completion and a competing writer can occupy the name.
+)YMCCRECOVERY"
+R"YMCCRECOVERY(    # Both old-directory completion and a competing writer can occupy the name.
     # Do not overwrite it or delete a saved file on this cross-process path.
     Clear-YmccReverseFileIntent $record.id -ForwardDirectory:$ForwardDirectory
 }
-)YMCCRECOVERY"
-R"YMCCRECOVERY(function Restore-OrdinaryFiles {
+function Restore-OrdinaryFiles {
     # Compare each preimage with the digest recorded before publication.
     $pending=[Collections.Generic.List[object]]::new()
     for ($i=$ordinaryFileLedger.Count-1; $i -ge 0; $i--) {
@@ -880,12 +882,12 @@ function Write-YmccInstallTrace([string]$Outcome='running', $Failure=$null,
         if ($bytes.Length -gt 4096) { return }
         $parent=Split-Path -Parent $recoveryJournal
         Assert-YmccRecoveryAcl $parent
-        $path=Resolve-YmccDeckyPath $parent ((Split-Path -Leaf $recoveryJournal)+'.install-trace.json')
+)YMCCRECOVERY"
+R"YMCCRECOVERY(        $path=Resolve-YmccDeckyPath $parent ((Split-Path -Leaf $recoveryJournal)+'.install-trace.json')
         $temporary=$path+'.tmp-'+[guid]::NewGuid().ToString('N')
         try {
             Write-YmccRecoveryFile $temporary $bytes
-)YMCCRECOVERY"
-R"YMCCRECOVERY(            if ([IO.File]::Exists($path)) {
+            if ([IO.File]::Exists($path)) {
                 Assert-YmccRecoveryAcl $path
                 [IO.File]::Replace($temporary,$path,[NullString]::Value)
             } else { [IO.File]::Move($temporary,$path) }

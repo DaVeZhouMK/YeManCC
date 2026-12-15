@@ -42,8 +42,9 @@ static std::optional<unsigned long long> positiveDecimal(const json& value) {
     return result;
 }
 struct Expected {DWORD pid=0;unsigned long long birth=0,selection=0;std::wstring path;};
-static std::optional<Expected> expected(const json& args) {
-    if(!args.is_object()||args.size()!=1||!args.contains("expectedGame"))return {};
+static std::optional<Expected> expected(const json& args,bool rendererRequest) {
+    if(!args.is_object()||!args.contains("expectedGame")||args.size()!=(rendererRequest?2u:1u)||
+        (rendererRequest&&!args.contains("powerScope")))return {};
     const auto& game=args["expectedGame"];
     if(!game.is_object()||game.size()!=4||!game.contains("pid")||!game.contains("processCreated")||
         !game.contains("path")||!game.contains("identityGeneration")||!game["path"].is_string())return {};
@@ -69,19 +70,27 @@ static json response(const NativeGameSelectionReceipt* game,const char* reason) 
 }
 struct Capture {
     NativeGameSelectionReceipt game;
+    ymcc::sleeppower::SharedPowerV1 power;
     std::shared_ptr<const ymcc::steamsession::IdentitySnapshot> steam;
     TrackerObservationKey key;
 };
 static bool current(const Capture& capture) {
     return !g_exitRequested.load(std::memory_order_acquire)&&
-        g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready&&
+        capture.game.powerGeneration==capture.power.generation&&
+        sharedPowerLifecycleCurrent(capture.power)&&
         nativeValveSelectionCurrent(capture.game)&&capture.steam&&
-        g_steamSettingsObserver.sameIdentityEpoch(capture.steam);
+        g_steamSettingsObserver.sameIdentityEpoch(capture.steam)&&
+        sharedPowerLifecycleCurrent(capture.power);
 }
-static std::optional<Capture> capture(const json& args,json& result) {
-    const auto wanted=expected(args);
+static std::optional<Capture> capture(const json& args,json& result,bool rendererRequest) {
+    const auto wanted=expected(args,rendererRequest);
     if(!wanted){result=response(nullptr,"invalid-expected-game");return {};}
     Capture found;
+    const bool admitted=rendererRequest?captureTdpPowerScope(args["powerScope"],found.power):
+        captureSharedPowerLifecycle(found.power);
+    if(!admitted){
+        result=response(nullptr,"shared-power-unavailable");return {};
+    }
     if(!nativeValveReadCachedSelection(&found.game)){
         result=response(nullptr,"game-selection-unavailable");return {};
     }
@@ -101,7 +110,9 @@ static std::optional<Capture> capture(const json& args,json& result) {
     if(!found.key||!found.steam||trackerSteamReceipt(found.steam)!=found.key->facts().steam){
         result["steam"]=unknownSteam("steam-identity-unavailable");return {};
     }
-    if(!current(found)){result["steam"]=unknownSteam("joint-scope-changed");return {};}
+    if(!current(found)){
+        result["steam"]=unknownSteam("joint-scope-changed");return {};
+    }
     return found;
 }
 // One optional get observer, not a fact cache or an execution/source owner.
@@ -132,7 +143,8 @@ static bool sameCompletionCapture(const Capture& a,const Capture& b) noexcept {
     // The interned canonical key already includes exact game/Steam/rules/power.
     // Selection belongs to the subscriber, not the common canonical fact key.
     return a.key==b.key&&a.game.target.identityGeneration==b.game.target.identityGeneration&&
-        a.game.target.rulesEpoch==b.game.target.rulesEpoch&&a.game.powerGeneration==b.game.powerGeneration;
+        a.game.target.rulesEpoch==b.game.target.rulesEpoch&&a.game.powerGeneration==b.game.powerGeneration&&
+        ymcc::sleeppower::samePowerRevocation(a.power,b.power);
 }
 // Caller holds completionNoticeMx; retired objects are destroyed after unlocking.
 static void retireCompletionNoticeLocked(std::shared_ptr<CompletionNotice>& retired,
@@ -376,11 +388,11 @@ static const char* sourceReason(TrackerStatus status) {
     default:return "association-source-unconfirmed";
     }
 }
-static json read(const json& args) {
-    json result;const auto captured=capture(args,result);
+static json readCaptured(const Capture* captured,json result) {
     if(!captured){pruneCompletionNotice();return result;}
-    pruneCompletionNotice(&*captured);
+    pruneCompletionNotice(captured);
     const auto owned=[&]{return current(*captured);};
+    if(!owned()){result["steam"]=unknownSteam("joint-scope-changed");return result;}
     const auto cached=nativeSteamGameTrackerPeek(captured->key,owned);
     if(!owned()){pruneCompletionNotice();result["steam"]=unknownSteam("joint-scope-changed");return result;}
     watchPendingCompletion(*captured,cached);
@@ -415,6 +427,11 @@ static json read(const json& args) {
     // Cross-owner reads are a checked join, not an atomic simultaneous sample.
     if(!owned())result["steam"]=unknownSteam("joint-scope-changed");
     return result;
+}
+static json read(const json& args,bool rendererRequest) {
+    json result;
+    const auto captured=capture(args,result,rendererRequest);
+    return readCaptured(captured?&*captured:nullptr,std::move(result));
 }
 // Transient consumer outcomes, never action authority or another fact cache.
 enum class ConsumerStatus { CachedAssociation, ObservedAssociation, ObservedNegative, Unavailable, Timeout, Cancelled };
@@ -609,14 +626,15 @@ static const char* enqueueSubscriber(const TrackerObservationKey& key,
     return "association-refresh-queue-unavailable";
 }
 static json refresh(const json& args) {
-    json result;auto captured=capture(args,result);
+    json result;auto captured=capture(args,result,true);
     if(!captured)return result;
     const auto owned=[&]{return current(*captured);};
     std::unique_lock lock(refreshMx);
+    if(!owned()){result["steam"]=unknownSteam("joint-scope-changed");return result;}
     if(const auto pending=findWork(captured->key)){
         for(const auto& subscriber:pending->subscribers)
-            if(!subscriber->completion&&subscriber->captured.game.target.identityGeneration==captured->game.target.identityGeneration&&
-                current(subscriber->captured)){
+            if(!subscriber->completion&&sameCompletionCapture(subscriber->captured,*captured)&&
+                current(subscriber->captured)&&owned()){
                 result["steam"]=unknownSteam("association-refresh-queued","pending");return result;
             }
     }
@@ -624,7 +642,10 @@ static json refresh(const json& args) {
     auto issued=nativeSteamGameTrackerBeginDemand(captured->key,std::move(context),owned);
     if(!issued.demand){result["steam"]=unknownSteam("association-demand-unavailable");return result;}
     auto claim=nativeSteamGameTrackerClaim(std::move(issued.demand),owned,TrackerReadMode::AllowHistoricalBinding);
-    if(claim.status==TrackerClaimStatus::HistoricalAvailable){lock.unlock();return read(args);}
+    if(claim.status==TrackerClaimStatus::HistoricalAvailable){
+        lock.unlock();
+        return readCaptured(&*captured,std::move(result));
+    }
     auto subscriber=std::make_shared<RefreshSubscriber>(std::move(*captured),TrackerDemand{});
     const auto failed=enqueueSubscriber(subscriber->captured.key,subscriber->captured.steam,subscriber,std::move(claim));
     result["steam"]=failed?unknownSteam(failed):unknownSteam("association-refresh-queued","pending");return result;
@@ -698,5 +719,5 @@ static ConsumerResult observeForConsumer(const NativeGameFactScope& scope,Tracke
 }
 
 }
-static json nativeGameSteamContextGet(const json& args){return GameSteamContext::read(args);}
+static json nativeGameSteamContextGet(const json& args,bool rendererRequest=false){return GameSteamContext::read(args,rendererRequest);}
 static json nativeGameSteamContextRefresh(const json& args){return GameSteamContext::refresh(args);}

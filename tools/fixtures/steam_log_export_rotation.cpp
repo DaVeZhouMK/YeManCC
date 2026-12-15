@@ -6,7 +6,6 @@ static std::mutex g_nativeLifecycleLogMx;
 static std::ofstream g_nativeLifecycleLog;
 /* ACTUAL_NATIVE_LIFECYCLE_SOURCE_BOUNDARY */
 static std::mutex g_domainLogMx;
-static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
 /* ACTUAL_DOMAIN_LOG_SOURCE_BOUNDARY */
 static std::mutex g_inputCaptureMx;
 static std::ofstream g_inputCaptureLog;
@@ -81,6 +80,14 @@ int wmain(int argc,wchar_t** argv) {
         stream.append(gamepad.wstring(),pendingRow,2001,false,512000,noRotate)&&stream.pendingRows()==1);
     const ymcc::logexport::SnapshotSourceSync gamepadBoundary=/* ACTUAL_VIRTUAL_GAMEPAD_SOURCE_BOUNDARY */;
     const ymcc::logexport::SnapshotSourceSync samplesBoundary=/* ACTUAL_VIRTUAL_GAMEPAD_SAMPLES_SOURCE_BOUNDARY */;
+    const ymcc::logexport::SnapshotSourceSync gyroBoundary=/* ACTUAL_GYRO_SAMPLES_SOURCE_BOUNDARY */;
+    const auto gyroSamples=root/L"gyro-motion-samples.log";
+    auto& gyroStream=g_domainLogStreams[3];
+    const std::string gyroRow=R"({"event":"gyro-status-second"})";
+    for(unsigned i=0;i<3;++i)
+        check("gyro-sample-accepted",gyroStream.append(gyroSamples.wstring(),gyroRow,2000+i,false,512000,noRotate));
+    check("gyro-samples-pending-before-open",gyroStream.pendingRows()==2);
+    put(root/L"expected-gyro-samples.log",gyroRow+'\n'+gyroRow+'\n'+gyroRow+'\n');
     const auto samples=root/L"virtual-gamepad-samples.log", sampleHistory=root/L"virtual-gamepad-samples.log.1";
     const auto sampleRotated=root/L"fixture-samples-captured.log";
     const std::string sampleRow=R"({"time":"2026-11-18T15:59:00.002","event":"input-idle-window"})";
@@ -144,6 +151,7 @@ int wmain(int argc,wchar_t** argv) {
             }
             return flushed;
         },"virtualGamepadSamplesWriterBoundary"},
+        {gyroSamples.wstring(),gyroBoundary,"gyroMotionSamplesWriterBoundary"},
         {captureLog.wstring(),[&](const auto& capture){
             ++captureCalls;
             const bool flushed=inputCaptureExportSourceBoundary(capture);
@@ -188,7 +196,9 @@ int wmain(int argc,wchar_t** argv) {
     const auto boundaryZip=root/L"writer-boundary.zip";
     const auto boundaryArchive=createTarArchiveWithRetry(boundaryZip.wstring(),
         {gamepad.wstring(),previous.wstring(),samples.wstring(),sampleHistory.wstring(),monitor.wstring(),captureLog.wstring(),captureHistory.wstring(),
-         tdpLog.wstring(),tdpDetailLog.wstring(),tdpHistory.wstring()}, {}, {}, nullptr, nullptr, &writers);
+         tdpLog.wstring(),tdpDetailLog.wstring(),tdpHistory.wstring(),gyroSamples.wstring()}, {}, {}, nullptr, nullptr, &writers);
+    check("gyro-samples-flushed-at-open",gyroStream.pendingRows()==0);
+    gyroStream.close();
     check("active-callbacks-ran-once-and-virtual-writer-unlocked-before-copy",writerUnlocked&&gamepadCalls==1&&monitorCalls==1);
     check("sample and event flushes are independent and only active source is synchronized",
           sampleStillPending&&sampleWriterUnlocked&&sampleCalls==1&&fspath::exists(sampleRotated));

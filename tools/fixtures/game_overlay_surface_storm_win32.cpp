@@ -260,7 +260,7 @@ static std::atomic<bool> g_ayaLightingProjectionRecheck=false;
 static std::atomic<bool> g_sleepPowerRedeliveryArmed=false;
 static std::atomic<bool> g_powerResumeCommitRedelivery=false,g_powerInputRecoverRedelivery=false;
 static std::atomic<std::uint64_t> g_sharedPowerPublicationRevision=0;
-static std::atomic<std::uint64_t> g_gameWakeRecoveryRevision=0;
+static ymcc::sleeppower::GameWakeCompletion g_gameWakeRecoveryCompletion;
 static unsigned redeliveries=0,otherPowerConsumers=0,monitorInvalidations=0;
 static void sleepPowerArmRedelivery(HWND){++redeliveries;g_sleepPowerRedeliveryArmed=true;}
 static bool sleepPowerArmUnknownRedelivery(HWND window,unsigned long long){sleepPowerArmRedelivery(window);return true;}

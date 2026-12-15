@@ -10,7 +10,8 @@ export function installConsoleTab(dfl: any, host: any, content: any, icon: any):
     dfl.QuickAccessTab?.Decky!==999||dfl.QuickAccessTab?.Notifications!==0||typeof WeakRef!=='function')return {active:false,dispose(){}};
   const registration={id,title:'',content,icon};
   const owns=()=>hook.tabs.includes(registration);
-  const isConsole=(tab:any)=>String(tab?.key)===String(id)&&tab?.decky===true;
+  const consoleKey=String(id);
+  const isConsole=(tab:any,key=String(tab?.key))=>key===consoleKey&&tab?.decky===true;
   const providerProps=(tab:any)=>tab?.panel?.props?.children?.props;
   const panelContent=(tab:any)=>providerProps(tab)?.children;
   const isNativeTab=(tab:any)=>tab?.decky===true&&Number.isSafeInteger(tab.key)&&providerProps(tab)?.tab===tab;
@@ -73,9 +74,14 @@ export function installConsoleTab(dfl: any, host: any, content: any, icon: any):
     });
     patch=dfl.afterPatch(hook,'render',(args:any[],result:any)=>{
       const tabs=args[0];if(!isCurrent()||!Array.isArray(tabs)||Object.isFrozen(tabs))return result;
-      const consoles=tabs.filter(t=>isConsole(t)&&panelContent(t)===content);
-      if(consoles.length<1||tabs.filter(t=>String(t?.key)==='0').length!==1)return result;
       try {
+        let current:any,owned=0,notifications=0;
+        for(const tab of tabs){
+          const key=String(tab?.key);
+          if(key==='0')++notifications;
+          else if(isConsole(tab,key)&&panelContent(tab)===content){current=tab;++owned;}
+        }
+        if(!owned)return result;
         if(!seen.has(tabs)){for(let i=receipts.length-1;i>=0;i--)if(!receipts[i].deref())receipts.splice(i,1);
           if(receipts.length===32){
             // Retire only the oldest array receipt, never the live console.
@@ -85,8 +91,10 @@ export function installConsoleTab(dfl: any, host: any, content: any, icon: any):
             receipts.shift();
           }
           seen.add(tabs);receipts.push(new WeakRef(tabs));}
-        const current=consoles[consoles.length-1];
-        if(consoles.length!==1||tabs[0]!==current){remove(tabs);tabs.unshift(current);}
+        // A missing or duplicate notification anchor forbids reordering,
+        // but unloading must still detach our own panel from this array.
+        if(notifications!==1)return result;
+        if(owned!==1||tabs[0]!==current){remove(tabs);tabs.unshift(current);}
       }catch{/* Unknown Steam layout must not break native QAM. */}
       return result;
     });

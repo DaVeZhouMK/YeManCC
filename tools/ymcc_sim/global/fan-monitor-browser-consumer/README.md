@@ -16,7 +16,7 @@ Sixteen tool contracts now include borrowed same-name case members, negative-cas
 
 ```powershell
 node --test tools/ymcc_sim/global/fan-monitor-browser-consumer/runner.test.mjs tools/ymcc_sim/global/fan-monitor-browser-consumer/boundary.test.mjs
-node tools/ymcc_sim/global/fan-monitor-browser-consumer/run.mjs --evidence-dir D:/evidence/fresh-fan-browser
+node tools/ymcc_sim/global/fan-monitor-browser-consumer/run.mjs --evidence-dir G:/YeManCC-Work/Testing/YMCC/Evidence/fresh-fan-browser
 ```
 
 The run must reject a stale upstream before creating a browser. The real long-path boundary regression used a237-character evidence root (the old profile template would exceed260), successfully launched/closed one owned blank browser with a short profile, blocked a nonlocal request and verified scratch cleanup. It loaded no product and is not a renderer PASS. Final reusable execution, exact current positive/fault evidence, original evidence-reader mutation controls, coordinator import+spread, original global execution and registered audit remain required. No product/Main/CPU-TDP-GPU consumer/provider, actual installation, user settings, device, OS sleep or physical acceptance is changed or claimed.

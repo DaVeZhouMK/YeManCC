@@ -1,21 +1,40 @@
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import{createRequire}from'node:module';import{buildEditorPreview}from'./controller_shortcut_editor_preview.mjs';
-const{chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_task.cjs')('playwright');
-const out=process.env.YMCC_UI_BROWSER_OUT||'G:/YeManCC-Work/Build/Validation/ControllerEditorDeck-20261017/OutputActions-20261017';
-fs.mkdirSync(out,{recursive:true});
-const settingsPath=path.join(out,'memory-settings.json');
-fs.writeFileSync(settingsPath,JSON.stringify({input:{},gamepad:{enabled:true,bDoubleMinimize:true,startDoubleF7:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true,mouseBackend:'joyxoff'},quickApps:{apps:[]}},null,2));
-await buildEditorPreview({settingsPath,out:out+'/actual-editor',withGamepadEngine:true});
-const browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'}),checks=[],errors=[];
+import path from 'node:path';import assert from 'node:assert/strict';import{createRequire}from'node:module';import{buildEditorPreview}from'./controller_shortcut_editor_preview.mjs';
+import {launchBootBrowser,writeBootFixtureFile,captureBootFixturePng} from './boot_modes_fixture/harness.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
+const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR;
+assert(runtime,'Set YMCC_UI_BROWSER_MODULE_DIR to the workspace browser tools node_modules directory');
+const {chromium}=createRequire(path.join(runtime,'_task.cjs'))('playwright');
+const memorySettings={input:{},gamepad:{enabled:true,bDoubleMinimize:true,startDoubleF7:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true,mouseBackend:'joyxoff'},quickApps:{apps:[]}};
+const {html,manifest}=await buildEditorPreview({memorySettings,withGamepadEngine:true});
+const retain=!!process.env.YMCC_UI_BROWSER_OUT;
+const saveReport=(name,data)=>{if(retain)writeBootFixtureFile(out,name,data)};
+saveReport('source-manifest.json',JSON.stringify(manifest,null,2));
+const run=await launchBootBrowser(()=>chromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});
+const checks=[],errors=[];
+async function openEditor(){
+ const page=await run.browser.newPage({viewport:{width:1280,height:720},deviceScaleFactor:1});
+ page.on('pageerror',e=>errors.push(e.message));
+ const url='http://ymcc-fixture.invalid/editor';
+ await page.route('**/*',route=>route.request().url()===url?route.fulfill({contentType:'text/html; charset=utf-8',body:html}):route.abort());
+ await page.goto(url);
+ await page.locator('.rule-row').first().waitFor();
+ return page;
+}
 const check=(ok,name)=>{assert(ok,name);checks.push(name)};
 try{
- const page=await browser.newPage({viewport:{width:1280,height:720},deviceScaleFactor:1});page.on('pageerror',e=>errors.push(e.message));await page.goto('file:///'+out+'/actual-editor/editor.html');await page.locator('.rule-row').first().waitFor();
+ const page=await openEditor();
  await page.evaluate(()=>window.__editorPreview.setCatalog('two'));await page.locator('.new-action').click();
  check(await page.locator('.manual-key,.oem-back-slot,.combo-input-editor .seg').count()===0,'one recording entry replaces three source pickers and manual binding');
  const start=async()=>{await page.locator('.record-action').click();await page.waitForFunction(()=>window.__editorPreview.recording)};
  const keys=async codes=>page.evaluate(codes=>{for(const code of codes)window.dispatchEvent(new KeyboardEvent('keydown',{code,key:code,bubbles:true,cancelable:true}));for(const code of [...codes].reverse())window.dispatchEvent(new KeyboardEvent('keyup',{code,key:code,bubbles:true,cancelable:true}))},codes);
  const native=async(inputs,released)=>page.evaluate(({inputs,released})=>window.__editorPreview.emit('shortcut.recording.gamepad',{inputs,released}),{inputs,released});
  const finish=()=>page.waitForFunction(()=>document.querySelector('.combo-input-editor')?.dataset.recording==='false');
- const save=async()=>{if(await page.locator('.rule-row.creating').count()){if(await page.locator('.creation-next').isVisible())await page.locator('.creation-next').click();if(!await page.locator('.creation-finish').count()){await page.locator('.output-summary').click();await page.getByRole('button',{name:'键盘按键',exact:true}).click();await page.locator('.keyboard-hit-layer button[data-key-code="KeyK"]').click()}await page.locator('.creation-finish').click()}await page.locator('[data-editor-action="apply"]').click();return page.evaluate(()=>structuredClone(window.__editorPreview.settings.input.buttonMapping.rules.shortcutRules.filter(r=>r.origin!=='native-default').at(-1)))};
+ const openPicker=async editor=>{
+  if(!await editor.locator('.output-picker').isVisible())await editor.locator('.output-summary').click();
+  await editor.locator('.output-picker').waitFor();
+ };
+ const save=async()=>{if(await page.locator('.rule-row.creating').count()){if(await page.locator('.creation-next').isVisible())await page.locator('.creation-next').click();if(!await page.locator('.creation-finish').count()){await openPicker(page);await page.getByRole('button',{name:'键盘按键',exact:true}).click();await page.locator('.keyboard-hit-layer button[data-key-code="KeyK"]').click()}await page.locator('.creation-finish').click()}await page.locator('[data-editor-action="apply"]').click();return page.evaluate(()=>structuredClone(window.__editorPreview.settings.input.buttonMapping.rules.shortcutRules.filter(r=>r.origin!=='native-default').at(-1)))};
  await start();await native([{source:'controller',code:'a'},{source:'oem',code:'m1'}],false);await keys(['F14','KeyK']);await page.waitForTimeout(70);
  check(await page.locator('.combo-input-editor').getAttribute('data-recording')==='true','keyboard release cannot finish while controller/rear lane is still held');
  await native([{source:'controller',code:'a'},{source:'oem',code:'m1'}],true);await finish();
@@ -25,7 +44,7 @@ try{
  check((await page.locator('.handheld-key-bubbles').innerText()).includes('掌机扩展键 · F14'),'handheld extended code has a dedicated labeled capsule');
  let rule=await save();check(rule.inputs.length===4&&rule.inputs.some(i=>i.source==='keyboard'&&i.code==='F14')&&rule.inputs.some(i=>i.source==='oem'&&i.code==='m1'),'CAS saves original source/code identities without inventing OEM IDs');
  await start();await keys(['ControlLeft','KeyK']);await finish();check(await page.locator('.keyboard-preview').count()===1&&await page.locator('.device-diagram').count()===0,'ordinary keyboard-only capture switches to existing complete keyboard SVG');
- check(await page.locator('.keyboard-asset path').count()===349,'keyboard reuses all original W3C SVG paths');await page.screenshot({path:out+'/keyboard-1280x720.png'});
+ check(await page.locator('.keyboard-asset path').count()===349,'keyboard reuses all original W3C SVG paths');if(retain)await captureBootFixturePng(page,out,'keyboard-1280x720.png');
  await start();await keys(['F14']);await finish();check(await page.locator('.device-diagram').count()===1&&await page.locator('.mixed-notice').count()===0,'F14 alone is a handheld preview and does not falsely warn of mixed ordinary keyboard');
  rule=await save();if(rule.inputs[0]?.code!=='F14')console.log(JSON.stringify({saved:rule,display:await page.locator('.combo-chips').innerText(),applyDisabled:await page.locator('[data-editor-action="apply"]').isDisabled(),status:await page.locator('.status-bubble').allTextContents()}));check(rule.inputs[0].source==='keyboard'&&rule.inputs[0].code==='F14','extended function key keeps actual keyboard transport in saved data');
  // Cancel and over-limit captures preserve the previous F14 rule.
@@ -58,7 +77,7 @@ try{
    await page.locator('.keyboard-close').focus();
    check(await page.locator('.keyboard-output-dialog').evaluate(node=>{const event=new CustomEvent('gp:spatial-edit',{bubbles:true,cancelable:true,detail:{dx:1,dy:0}});node.dispatchEvent(event);return !event.defaultPrevented}),variant+' toolbar focus keeps normal controller navigation');
 
-   await page.screenshot({path:out+'/'+variant+'-keyboard-popup-1280x'+height+'.png'});
+   if(retain)await captureBootFixturePng(page,out,variant+'-keyboard-popup-1280x'+height+'.png');
    await page.locator('.keyboard-hit-layer button[data-key-code="KeyK"]').click();check((await page.locator('.output-summary').innerText()).includes('键盘 · K'),variant+' selection returns to prominent output summary');
    if(rule.actionId==='keyboard.letter'&&rule.params.key==='KeyK')check(await page.locator('[data-editor-action="apply"]').isDisabled(),variant+' reselecting K does not dirty the draft');
    else rule=await save();
@@ -78,17 +97,17 @@ try{
  // A callback's source cancellation also cancels keyboard-only sessions.
  await start();await page.evaluate(()=>window.__editorPreview.emit('shortcut.recording.stopped',{reason:'focus-lost'}));await finish();check(true,'native cancellation stops a unified capture regardless of last input preview');
  await page.locator('.new-action').click();await start();await keys(['KeyA']);await finish();await page.locator('.creation-next').click();
- await page.locator('.output-summary').click();await page.locator('.output-categories').getByRole('button',{name:'键盘按键',exact:true}).click();
+ await openPicker(page);await page.locator('.output-categories').getByRole('button',{name:'键盘按键',exact:true}).click();
  await page.locator('.keyboard-hit-layer button[data-key-code="KeyA"]').focus();const reached=new Set(['KeyA']);
  for(const direction of[[1,0],[0,1],[-1,0],[0,-1]]){for(let n=0;n<40;n++){const current=await page.evaluate(()=>document.activeElement?.getAttribute('data-key-code'));if(!current)break;await page.locator('.keyboard-hit-layer button[data-key-code="'+current+'"]').evaluate((node,d)=>node.dispatchEvent(new CustomEvent('gp:spatial-edit',{bubbles:true,cancelable:true,detail:{dx:d[0],dy:d[1]}})),direction);await page.waitForTimeout(1);{const next=await page.evaluate(()=>document.activeElement?.getAttribute('data-key-code'));if(next)reached.add(next);else check(await page.evaluate(()=>!!document.activeElement?.matches('.keyboard-output-dialog header button:not(:disabled)')),'top keyboard edge enters a visible enabled keyboard toolbar control')}}}
  check([...reached].every(Boolean)&&reached.size>15,'controller navigation stays on real keyboard targets across main/direction/numeric rows');
  await page.getByRole('button',{name:'B 返回',exact:true}).click();
  // The retired preset is absent; creating/editing custom F7 output is still supported.
- const defaultPage=await browser.newPage({viewport:{width:1280,height:720},deviceScaleFactor:1});defaultPage.on('pageerror',e=>errors.push(e.message));await defaultPage.goto('file:///'+out+'/actual-editor/editor.html');await defaultPage.locator('.rule-row').first().waitFor();
+ const defaultPage=await openEditor();
  check(await defaultPage.locator('.rule-row').count()===8&&await defaultPage.locator('.rule-row').filter({hasText:'键盘 · F7'}).count()===0,'legacy true flag cannot restore the retired default F7 row; eight other defaults remain');
  await defaultPage.locator('.new-action').click();await defaultPage.locator('.record-action').click();await defaultPage.waitForFunction(()=>window.__editorPreview.recording);
  await defaultPage.evaluate(()=>{const inputs=[{source:'controller',code:'start'}];window.__editorPreview.emit('shortcut.recording.gamepad',{inputs,released:false});window.__editorPreview.emit('shortcut.recording.gamepad',{inputs,released:true})});
- await defaultPage.waitForFunction(()=>document.querySelector('.combo-input-editor')?.dataset.recording==='false');await defaultPage.locator('.creation-next').click();await defaultPage.locator('.output-summary').click();await defaultPage.locator('.output-categories').getByRole('button',{name:'键盘按键',exact:true}).click();await defaultPage.locator('.keyboard-output-dialog').waitFor();
+ await defaultPage.waitForFunction(()=>document.querySelector('.combo-input-editor')?.dataset.recording==='false');await defaultPage.locator('.creation-next').click();await openPicker(defaultPage);await defaultPage.locator('.output-categories').getByRole('button',{name:'键盘按键',exact:true}).click();await defaultPage.locator('.keyboard-output-dialog').waitFor();
  check(await defaultPage.locator('.keyboard-hit-layer button:disabled').count()===0,'custom F7 output still opens the entire enabled keyboard');await defaultPage.locator('.keyboard-hit-layer button[data-key-code="F7"]').click();await defaultPage.locator('.creation-finish').click();await defaultPage.locator('[data-editor-action="apply"]').click();
  const customF7=await defaultPage.evaluate(()=>structuredClone(window.__editorPreview.settings.input.buttonMapping.rules.shortcutRules.find(r=>r.origin==='custom'&&r.params.key==='F7')));
  check(customF7?.actionId==='keyboard.numeric'&&customF7.inputs[0]?.code==='start'&&!customF7.defaultKey,'user can create and save Start to F7 without recreating a native default');
@@ -110,7 +129,7 @@ try{
  const receipt=await defaultPage.evaluate(()=>structuredClone(window.__editorPreview.settings.input)),macro=receipt.buttonMapping.rules.shortcutRules.find(r=>r.params.keySequence),seq=JSON.parse(macro.params.keySequence);
  check(seq.mode==='toggle'&&seq.steps[1].delayMs===2000&&seq.steps[0].keys.map(k=>k.code).join(',')==='ControlLeft,KeyS'&&seq.steps[2].keys.map(k=>k.code).join(',')==='ShiftLeft,KeyX','actual save retains Ctrl+S, two second wait, Shift+X and loop mode');
  check(macro.id===customF7.id&&JSON.stringify(macro.inputs)===JSON.stringify(customF7.inputs),'sequence upgrade keeps original input chord and identity');
- fs.writeFileSync(out+'/SEQUENCE-SAVED-INPUTS.json',JSON.stringify([{name:'actual editor combo sequence',input:receipt}],null,2));await defaultPage.evaluate(()=>window.__editorPreview.reopen());await defaultPage.locator('.rule-row').filter({hasText:'Ctrl + S'}).waitFor();await defaultPage.locator('.rule-row').filter({hasText:'Ctrl + S'}).click();await defaultPage.locator('.action-manage-cancel').click();check(await defaultPage.locator('.sequence-step').count()===4,'reopen restores all sequence rows without losing repeated keys');
+ saveReport('SEQUENCE-SAVED-INPUTS.json',JSON.stringify([{name:'actual editor combo sequence',input:receipt}],null,2));await defaultPage.evaluate(()=>window.__editorPreview.reopen());await defaultPage.locator('.rule-row').filter({hasText:'Ctrl + S'}).waitFor();await defaultPage.locator('.rule-row').filter({hasText:'Ctrl + S'}).click();await defaultPage.locator('.action-manage-cancel').click();check(await defaultPage.locator('.sequence-step').count()===4,'reopen restores all sequence rows without losing repeated keys');
  for(const height of [720,800]){
    await defaultPage.setViewportSize({width:1280,height});
    await defaultPage.locator('.sequence-key').first().click();
@@ -122,7 +141,18 @@ try{
    check(await key.getAttribute('aria-pressed')==='false','key click reaches the selected chord draft at 1280x'+height);
    await defaultPage.locator('.keyboard-close').click();
  }
- await defaultPage.locator('.sequence-key').first().click();await defaultPage.evaluate(()=>window.__editorPreview.controllerAction('nav-down'));check(await defaultPage.locator('.keyboard-combo-confirm').evaluate(el=>el===document.activeElement),'actual controller can leave keyboard grid for combo confirmation');await defaultPage.evaluate(()=>window.__editorPreview.controllerAction('confirm'));check(await defaultPage.locator('.keyboard-output-dialog').count()===0,'actual controller A confirms combo and closes popup');check(await defaultPage.evaluate(()=>document.activeElement?.matches('button:not(:disabled).focused')),'combo confirmation restores visible usable controller focus');
- await defaultPage.screenshot({path:out+'/keyboard-sequence-1280x800.png'});await defaultPage.close();
- check(errors.length===0,'no browser runtime errors');fs.writeFileSync(out+'/browser-acceptance.json',JSON.stringify({pass:true,boundary:"actual editor with explicit memory settings; no installed settings or physical input",checks,metrics,errors},null,2));console.log('PASS '+checks.length+' output/unified mixed recorder browser checks');
-}finally{await browser.close()}
+ await defaultPage.locator('.sequence-key').first().click();
+ const confirm=defaultPage.locator('.keyboard-combo-confirm');
+ await confirm.waitFor();
+ await defaultPage.evaluate(()=>window.__editorPreview.controllerAction('nav-down'));
+ check(await confirm.evaluate(el=>el===document.activeElement),'actual controller can leave keyboard grid for combo confirmation');
+ await defaultPage.evaluate(()=>window.__editorPreview.controllerAction('confirm'));
+ check(await defaultPage.locator('.keyboard-output-dialog').count()===0,'actual controller A confirms combo and closes popup');
+ check(await defaultPage.evaluate(()=>document.activeElement?.matches('button:not(:disabled).focused')),'combo confirmation restores visible usable controller focus');
+ if(retain)await captureBootFixturePng(defaultPage,out,'keyboard-sequence-1280x800.png');await defaultPage.close();
+ check(errors.length===0,'no browser runtime errors');saveReport('browser-acceptance.json',JSON.stringify({pass:true,boundary:"actual editor with explicit memory settings; no installed settings or physical input",checks,metrics,errors},null,2));console.log('PASS '+checks.length+' output/unified mixed recorder browser checks');
+}catch(error){
+ writeBootFixtureFile(out,'FAILED.json',JSON.stringify({pass:false,checks,errors,error:String(error)}));
+ throw error;
+}finally{await run.close()}
+});

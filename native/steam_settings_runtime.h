@@ -121,8 +121,12 @@ static bool steamSettingsIdentityTarget(const SteamSettingsIdentity& identity,st
     return identity->presence==0||(account&&*account==std::to_string(candidate));
 }
 static void steamClientSettingsAttemptLocked(json* monitorAck=nullptr,const SteamSettingsIdentity& expectedIdentity={});
-static json steamMonitorGetLocked(){
+static json steamMonitorGetLocked(const std::function<bool()>& requestPower = {}) {
+    const auto powerCurrent = [&] { return !requestPower || requestPower(); };
+    const auto powerExpired = [] { return steamMonitorUnknown("steam-monitor-power-expired"); };
+    if (!powerCurrent()) return powerExpired();
     auto state=steamMonitorStateLocked();
+    if (!powerCurrent()) return powerExpired();
     // GET never applies saved pending intent. Corruption cannot be promoted to
     // Live by a separate successful query; an explicit valid SET repairs it.
     state["liveConfirmed"]=false;
@@ -144,10 +148,13 @@ static json steamMonitorGetLocked(){
             const auto candidate=identity->accountReadError==ERROR_SUCCESS?identity->session.account:DWORD{0};
             if(identity->rootReadError!=ERROR_SUCCESS||identity->registryRoot.empty()||
                 !sofFindLocalConfigAt(identity->registryRoot,candidate,&path,&account)){state["reason"]="localconfig-not-found";return state;}
+            if (!powerCurrent()) return powerExpired();
             if(!sameIdentity()){state["reason"]="steam-session-changed";return state;}
             if(!steamMonitorAccountValid(account))return steamMonitorUnknown("invalid-steam-account");
             json keys=json::array();for(const auto& f:ymcc::steamsettings::fields)keys.push_back(f.client);
-            const auto live=steamLiveRequest(static_cast<DWORD>(std::stoul(account)),{{"operation","settings.get"},{"keys",keys}},sameIdentity,sameIdentity);
+            const auto currentOwner = [&] { return powerCurrent() && sameIdentity(); };
+            const auto live=steamLiveRequest(static_cast<DWORD>(std::stoul(account)),{{"operation","settings.get"},{"keys",keys}},currentOwner,currentOwner);
+            if (!powerCurrent()) return powerExpired();
             if(!steamMonitorLiveEnvelopeValid(live))return steamMonitorUnknown("invalid-steam-monitor-receipt");
             const auto afterIdentity=g_steamSettingsObserver.identitySnapshot();
             if(!sameIdentity()){
@@ -158,6 +165,7 @@ static json steamMonitorGetLocked(){
             }
             std::wstring afterPath;std::string afterAccount;
             if(!sofFindLocalConfigAt(identity->registryRoot,candidate,&afterPath,&afterAccount)||afterPath!=path||afterAccount!=account){state["reason"]="steam-account-changed";return state;}
+            if (!powerCurrent()) return powerExpired();
             if(!sameIdentity()){state["reason"]="steam-session-changed";return state;}
             if(live["ok"].get<bool>()&&live.contains("values")){
                 json values=json::object();
@@ -169,9 +177,12 @@ static json steamMonitorGetLocked(){
     }catch(const std::exception&){return steamMonitorUnknown("invalid-steam-monitor-receipt");}
     return state;
 }
-static json steamMonitorGet(){
+static json steamMonitorGet(const std::function<bool()>& requestPower = {}) {
+    if (requestPower && !requestPower()) return steamMonitorUnknown("steam-monitor-power-expired");
     std::lock_guard<std::mutex> lock(g_steamSettingsMx);
-    return steamMonitorGetLocked();
+    auto state = steamMonitorGetLocked(requestPower);
+    if (requestPower && !requestPower()) return steamMonitorUnknown("steam-monitor-power-expired");
+    return state;
 }
 static json steamMonitorSet(const json& patch,bool awaitApplied=false,const std::function<bool()>& requestPower=steamMonitorCapturePower()){
     if(!ymcc::steamsettings::valid(patch))return {{"ok",false},{"reason","invalid-monitor-settings"}};
@@ -433,11 +444,11 @@ static void steamSettingsQueue(const char* reason,bool prepareModuleProfile){
             {"moduleProfilePreparation",preparation}});
     })){g_sofQueued.store(false);g_steamSettingsQueued.store(false);}
 }
-static json steamSettingsGet(const json& args){
+static json steamSettingsGet(const json& args, const std::function<bool()>& readPower = {}) {
     if(!args.is_object()||(args.contains("scope")&&!args["scope"].is_string()))return steamMonitorUnknown("invalid-steam-scope");
     const auto scope=args.value("scope",std::string("monitor"));
-    if(scope=="monitor")return steamMonitorGet();
-    if(scope=="mouse")return steamDeckMouseGet();
+    if(scope=="monitor")return steamMonitorGet(readPower);
+    if(scope=="mouse")return steamDeckMouseGet(readPower);
     if(scope=="overlay")return steamOverlayFixGet();
     return {{"ok",false},{"reason","invalid-steam-scope"}};
 }

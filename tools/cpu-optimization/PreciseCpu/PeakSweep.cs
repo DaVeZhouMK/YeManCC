@@ -12,6 +12,13 @@ static class PeakSweep
     sealed record Slot(long A, long B, TraceProcess Process, int Tid, string ThreadInstance);
     sealed record Unbound(Run Run, string Reason);
     sealed record Peak(long A, long B, long Ticks);
+    // Thread names are untrusted trace data. Only retain known browser roles.
+    static string? BrowserThreadRole(string? name) => name switch
+    {
+        "CrRendererMain" or "CrBrowserMain" or "Chrome_IOThread" or "Compositor" or
+        "VideoFrameCompositor" or "ThreadPoolForegroundWorker" or "ThreadPoolBackgroundWorker" => name,
+        _ => null
+    };
     static readonly Integral NoExclusions = new(Array.Empty<(long, long)>());
     sealed class Integral
     {
@@ -120,8 +127,8 @@ static class PeakSweep
             k.ProcessStart += e => model.Process(e.ProcessID, e.ParentID, e.ImageFileName, T(e), true);
             k.ProcessDCStart += e => model.Process(e.ProcessID, e.ParentID, e.ImageFileName, T(e), false);
             k.ProcessStop += e => model.StopProcess(e.ProcessID, T(e), e.ImageFileName);
-            k.ThreadStart += e => model.Thread(e.ThreadID, e.ProcessID, T(e), true);
-            k.ThreadDCStart += e => model.Thread(e.ThreadID, e.ProcessID, T(e), false);
+            k.ThreadStart += e => model.Thread(e.ThreadID, e.ProcessID, T(e), true, BrowserThreadRole(e.ThreadName));
+            k.ThreadDCStart += e => model.Thread(e.ThreadID, e.ProcessID, T(e), false, BrowserThreadRole(e.ThreadName));
             k.ThreadStop += e => model.StopThread(e.ThreadID, T(e), e.ProcessID);
             k.ThreadCSwitch += e => model.Switch(e.ProcessorNumber, T(e), e.OldThreadID, e.OldProcessID, e.NewThreadID, e.NewProcessID, e.NewProcessName);
             source.Process();
@@ -225,6 +232,7 @@ static class PeakSweep
         var roles = family.ToDictionary(p => p, Role);
         if (focus != null) roles.TryAdd(focus, Role(focus));
         var slots = new List<Slot>(); var unknown = new List<Unbound>();
+        var rendererThreads = new Dictionary<(TraceProcess Process, int Tid, string Instance), (string? Name, long Ticks)>();
         int boundFinalSwitchOutRuns = 0;
         long boundFinalSwitchOutTicks = 0;
         foreach (var r in model.Runs)
@@ -250,7 +258,14 @@ static class PeakSweep
                     byPid.Contains(owner) ? "outside-process-lifetime" : "process-instance-missing"));
                 continue;
             }
-            if (roles.ContainsKey(matches[0])) slots.Add(new(r.A, r.B, matches[0], r.Thread.Tid, r.Thread.Key));
+            if (!roles.TryGetValue(matches[0], out var role)) continue;
+            slots.Add(new(r.A, r.B, matches[0], r.Thread.Tid, r.Thread.Key));
+            if (role == "renderer" && family.Contains(matches[0]))
+            {
+                var key = (matches[0], r.Thread.Tid, r.Thread.Key);
+                var ticks = rendererThreads.GetValueOrDefault(key).Ticks + (r.B - r.A);
+                rendererThreads[key] = (r.Thread.ObservedRole, ticks);
+            }
         }
         var gaps = new List<(long A, long B)>();
         var byCpu = model.Runs.ToLookup(r => r.Cpu);
@@ -389,6 +404,9 @@ static class PeakSweep
             hostPeakBounds, hostPeakBoundsStatus = overlappingRuns ? "UNAVAILABLE_OVERLAPPING_CPU_RUNS" : "LOWER_KNOWN_HOST_UPPER_ALL_UNRESOLVED",
             sampleStacksPresent = log.HasCallStacks, unjoinedSamples,
             rootImage = new { path = image, pdbGuid = rootModule.PdbSignature, pdbAge = rootModule.PdbAge },
+            leadingRendererThreads = rendererThreads.OrderByDescending(x => x.Value.Ticks).Take(32)
+                .Select(x => new { pid = x.Key.Process.ProcessID, tid = x.Key.Tid, threadInstance = x.Key.Instance,
+                    observedRole = x.Value.Name, observedScheduledMs = x.Value.Ticks/(decimal)Ms }),
             note = "Peaks require unbroken CSwitch coverage and bound running owners in the selected window. Partial intervals cannot prove the maximum over the capture. Duration is scheduled residency including possible interrupts; sample weight and RVAs are location evidence only. Parentage of pre-existing descendants is ETW rundown evidence; detached helpers are outside the tree.",
             processes = roles.Where(x => family.Contains(x.Key)).Select(x => new { pid = x.Key.ProcessID, parentPid = x.Key.ParentID, name = x.Key.Name, role = x.Value, startUtc = Program.Iso(Start(x.Key)), endUtc = Program.Iso(End(x.Key)), rundown = x.Key.StartTimeRelativeMsec == 0 }),
             focus = focus == null ? null : new { pid = focus.ProcessID, parentPid = focus.ParentID, name = focus.Name, inTree = family.Contains(focus),
@@ -428,6 +446,18 @@ static class PeakSweep
     public static int SelfTest()
     {
         static void Check(bool ok) { if (!ok) throw new InvalidDataException("Peak sweep control failed."); }
+        Check(BrowserThreadRole("unrecognized") == null && BrowserThreadRole(null) == null);
+        var names = new Model(0, 100, 1, 1, 99);
+        names.Switch(0, 1, 0, 0, 21, 12);
+        names.Thread(21, 12, 2, false, BrowserThreadRole("ThreadPoolForegroundWorker"));
+        names.Switch(0, 3, 21, 12, 0, 0);
+        names.StopThread(21, 4, 12);
+        names.Thread(21, 12, 5, true, BrowserThreadRole("CrRendererMain"));
+        names.Switch(0, 6, 0, 0, 21, 12);
+        names.Switch(0, 7, 21, 12, 0, 0);
+        var lives = names.Runs.Where(r => r.Thread.Tid == 21).Select(r => r.Thread).ToArray();
+        Check(lives.Length == 2 && lives[0].Key != lives[1].Key &&
+            lives[0].ObservedRole == "ThreadPoolForegroundWorker" && lives[1].ObservedRole == "CrRendererMain");
         var model = new Model(0, 100, 1, 1, 99);
         model.Process(12, 1, "fixture", 1, true);
         model.Switch(0, 5, 0, 0, 21, 12);

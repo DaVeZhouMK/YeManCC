@@ -6,11 +6,30 @@ using json=nlohmann::json;
 #define YMCC_FRAME_OUTPUT_HEADER "../native/monitor_frame_output.h"
 #endif
 #include YMCC_FRAME_OUTPUT_HEADER
+#ifdef YMCC_WORKER_FPS_EPOCH_REPLAY
+#include <cstdlib>
+#include <new>
+#include "../native/monitor_snapshot_contract.h"
+namespace {
+thread_local bool trackAllocations = false;
+thread_local unsigned allocationCount = 0;
+}
+void* operator new(std::size_t size) {
+ if (auto* memory = std::malloc(size ? size : 1)) {
+  if (trackAllocations) ++allocationCount;
+  return memory;
+ }
+ throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+#endif
 using namespace ymcc::monitorframe;
 int main(int argc,char**argv){
  if(argc!=2)return 2;json cases=json::array(),packets=json::object();
  auto check=[&](const char*name,bool ok){cases.push_back({{"name",name},{"ok",ok}});if(!ok)std::cerr<<name<<"\n";};
  constexpr std::uint64_t now=1700000000000ULL;
+#ifdef YMCC_BEFORE_PRIORITY
  Output rtss;rtss.bind(2077,99,now-10000);
  check("without either producer FPS family remains unavailable",rtss.packet(now).is_null());
  check("RTSS measurement alone is admitted through the existing output",rtss.observeRtss({true,8.3,120,now}));
@@ -33,13 +52,7 @@ int main(int argc,char**argv){
  Output mixed;mixed.bind(2077,99,now-10000);mixed.hardware(now/1000,180,101,70,30,"fixture",now,5.5,3000);
  mixed.observeRtss({true,11.1,90,now+100});mixed.observeRtss({true,11.2,89,now+200});
  auto priority=mixed.packet(now+201);
-#ifdef YMCC_BEFORE_PRIORITY
  check("frozen baseline lets RTSS replace genuine presented FPS",priority["fps"]==89&&priority["fpsSource"]=="rtss");
-#else
- check("genuine presented FPS including generated frames takes priority",priority["fps"]==180&&priority["fpsSource"]=="hwinfo-presented");
- check("prioritizing FPS does not discard fast real RTSS frame-time samples",priority["frameTimeSource"]=="rtss-current-frame"&&priority["frametime"]==11.2);
- check("prioritizing FPS retains genuine hardware LOW provenance",priority["fps1"]==101&&priority["fps1Source"]=="hwinfo-presented-1percent-low");
-#endif
  packets["dual-source"]=priority;
  const auto expires=priority["fpsValidUntil"].get<std::uint64_t>();
  mixed.observeRtss({true,11.3,88,expires+1});auto rescue=mixed.packet(expires+2);
@@ -47,14 +60,118 @@ int main(int argc,char**argv){
  const auto resumedPoll=(expires+2000)/1000;
  mixed.hardware(resumedPoll,200,110,70,30,"fixture",resumedPoll*1000,5,3000);mixed.observeRtss({true,12.5,80,resumedPoll*1000+50});
  auto recovered=mixed.packet(resumedPoll*1000+51);
-#ifdef YMCC_BEFORE_PRIORITY
  check("frozen baseline still prefers RTSS after hardware recovers",recovered["fps"]==80);
-#else
- check("fresh hardware FPS automatically resumes primary ownership",recovered["fps"]==200&&recovered["fpsSource"]=="hwinfo-presented");
-#endif
  Output zero;zero.bind(2077,99,now-10000);zero.hardware(now/1000,0,0,70,30,"fixture",now,0,3000);zero.observeRtss({true,8.3,120,now+100});
  check("below-one hardware FPS still permits genuine RTSS rescue",zero.packet(now+101)["fps"]==120);
+#else
+ Output presented;
+ presented.bind(2077,99,now-10000);
+ check("no producer receipt leaves FPS unavailable",presented.packet(now).is_null());
+ presented.hardwareMetrics(now/1000,60,30,"fixture",now,3000);
+ check("metrics-only receipt leaves FPS unavailable",presented.packet(now).is_null());
+ presented.hardware(now/1000,120,-1,60,30,"fixture",now,8.3,3000);
+ auto frame=presented.packet(now);
+ check("Presented packet carries the genuine FPS and source",frame.is_object()&&frame["fps"]==120&&frame["fpsSource"]=="hwinfo-presented");
+ check("Presented packet with missing LOW carries no LOW proof",frame["fps1"]==-1&&frame["fps1ObservedAt"]==0&&frame["fps1ValidUntil"]==0);
+ presented.hardware(now/1000+1,119,-1,60,30,"fixture",now+1000,8.4,3000);
+ frame=presented.packet(now+1000);
+ check("curve uses two genuine Presented duration samples",frame["frameTimeSource"]=="hwinfo-presented-avg"&&frame["frameTimes"].size()==2&&frame["frametime"]==8.4);
+ packets["presented-only"]=frame;
+ const auto deadline=now+7000;
+ const auto lastValid=presented.packet(deadline-1);
+ check("rereading a packet retains the original producer deadline",lastValid.is_object()&&lastValid["fpsValidUntil"]==deadline);
+ check("Presented packet expires at the original deadline",presented.packet(deadline).is_null());
+
+ Output mixed;
+ mixed.bind(2077,99,now-10000);
+ mixed.hardware(now/1000,180,101,70,30,"fixture",now,5.5,3000);
+ const auto original=mixed.packet(now);
+ check("genuine Presented LOW keeps its producer provenance",original["fps1"]==101&&original["fps1Source"]=="hwinfo-presented-1percent-low");
+ mixed.hardware(now/1000+1,190,65,71,31,"fixture",now+1000,-1,3000,true,true);
+ const auto displayed=mixed.packet(now+1000);
+ check("selected Displayed receipt replaces earlier Presented FPS",displayed["fps"]==190&&displayed["fpsSource"]=="hwinfo-displayed"&&displayed["fpsObservedAt"]==now+1000);
+ check("Displayed receipt updates independent metrics",displayed["gpu"]==71&&displayed["packagePower"]==31&&displayed["hardwareObservedAt"]==now+1000);
+ check("Displayed receipt carries its own LOW and retains the original curve",displayed["fps1"]==65&&displayed["fps1ObservedAt"]==now+1000&&displayed["frametime"]==5.5&&displayed["frameTimes"].size()==1);
+ packets["displayed-selected"]=displayed;
+ const auto handoff=now+7000;
+ mixed.hardwareMetrics(handoff/1000,72,32,"fixture",handoff,3000);
+ check("new metrics alone cannot renew expired FPS or LOW",mixed.packet(handoff).is_null());
+ mixed.hardware(handoff/1000,88,-1,72,32,"fixture",handoff,-1,3000,true,true);
+ const auto fallback=mixed.packet(handoff);
+ check("fresh Displayed FPS can resume after expiry without renewing old LOW",fallback["fps"]==88&&fallback["fpsSource"]=="hwinfo-displayed"&&fallback["fps1"]==-1&&fallback["fps1ValidUntil"]==handoff);
+ packets["displayed-fallback"]=fallback;
+ mixed.hardware(handoff/1000+1,200,110,70,30,"fixture",handoff+1000,5,3000);
+ const auto recovered=mixed.packet(handoff+1000);
+ check("fresh Presented FPS resumes with its own LOW",recovered["fps"]==200&&recovered["fpsSource"]=="hwinfo-presented"&&recovered["fps1"]==110&&recovered["fps1ObservedAt"]==handoff+1000);
+ mixed.bind(88,100,handoff+1100);
+ check("new game does not inherit the previous producer proof",mixed.packet(handoff+1100).is_null());
+ Output zero;
+ zero.bind(2077,99,now-10000);
+ zero.hardware(now/1000,0,0,70,30,"fixture",now,0,3000);
+ check("zero Presented FPS and LOW do not publish a frame",zero.packet(now).is_null());
+#endif
 #ifndef YMCC_BEFORE_PRIORITY
+#ifdef YMCC_WORKER_FPS_EPOCH_REPLAY
+ {
+  Output frameOutput;
+  struct Detection { unsigned resets=0; void reset(){++resets;} } gameDetection;
+  unsigned long long g_nativeMonitorFpsEpoch=0, lastFpsEpoch=0;
+  bool g_nativeMonitorFps=false;
+  const auto setFpsDemand=[&](bool enabled){
+   const bool wasFps=g_nativeMonitorFps;
+   g_nativeMonitorFps=enabled;
+#include "monitor_fps_epoch_update.inc"
+  };
+  std::string monitorFpsText;
+  const auto readEpoch=[&]{
+   const bool fps=g_nativeMonitorFps;
+   const auto iterFpsEpoch=g_nativeMonitorFpsEpoch;
+#include "monitor_fps_epoch_reset.inc"
+#include "monitor_fps_idle_discard.inc"
+  };
+  const auto countEpochReads = [&](unsigned iterations) {
+   allocationCount = 0;
+   trackAllocations = true;
+   for (unsigned i = 0; i < iterations; ++i) readEpoch();
+   trackAllocations = false;
+   return allocationCount;
+  };
+  constexpr unsigned steadyOffIterations = 120;
+  const auto steadyOffAllocations = countEpochReads(steadyOffIterations);
+  check("steady FPS-off epoch does not reset or allocate",steadyOffAllocations==0&&
+    gameDetection.resets==0&&lastFpsEpoch==0&&frameOutput.packet(now).is_null());
+  setFpsDemand(true);
+  const auto resetAllocations = countEpochReads(1);
+  check("allocation counter observes a real FPS epoch reset",resetAllocations>0);
+  check("first FPS demand resets game detection and frame output together",gameDetection.resets==1&&lastFpsEpoch==1);
+  frameOutput.bind(2077,99,now-10000);
+  frameOutput.hardware(now/1000,120,82,60,30,"fixture",now,8.3,3000);
+  const auto original=frameOutput.packet(now);
+  setFpsDemand(true);
+  readEpoch();
+  check("unchanged FPS demand retains all existing frame proofs",original.is_object()&&
+    gameDetection.resets==1&&lastFpsEpoch==1&&frameOutput.packet(now+1)==original);
+  setFpsDemand(false);
+  setFpsDemand(true);
+  readEpoch();
+  check("stop and restart between iterations retire FPS LOW and frame time",gameDetection.resets==2&&
+    lastFpsEpoch==3&&frameOutput.packet(now+1).is_null());
+  frameOutput.bind(2077,99,now+1);
+  frameOutput.hardware(now/1000+1,100,70,60,30,"fixture",now+1000,10,3000);
+  const auto restarted=frameOutput.packet(now+1000);
+  check("first sample after restart owns independent frame proofs",restarted["fps"]==100&&
+    restarted["fps1"]==70&&restarted["frameTimes"]==json::array({10})&&restarted["frameTimeTs"]==now+1000);
+  monitorFpsText = restarted.dump();
+  setFpsDemand(false);
+  readEpoch();
+  check("observed FPS stop clears frame proofs and cached text",gameDetection.resets==3&&
+    lastFpsEpoch==4&&monitorFpsText.empty()&&frameOutput.packet(now+1000).is_null());
+  const auto stoppedAllocations = countEpochReads(steadyOffIterations);
+  check("FPS remains allocation-free after the stop edge",stoppedAllocations==0&&gameDetection.resets==3);
+  packets["fps-epoch-allocations"] = {{"iterationsPerWindow",steadyOffIterations},
+    {"initialOff",steadyOffAllocations},{"reset",resetAllocations},{"afterStop",stoppedAllocations}};
+ }
+#endif
  Output correction;correction.bind(2077,99,now-10000);
  correction.hardware(now/1000,180,101,70,30,"fixture",now,5.5,2000);
  const auto initial=correction.packet(now+1);
@@ -67,9 +184,8 @@ int main(int argc,char**argv){
  corrected=correction.packet(now+201);
  check("same poll with shorter interval still keeps original FPS proof",corrected["fps"]==195&&corrected["fpsValidUntil"]==fpsEnd&&corrected["fpsPollPeriodMs"]==2000);
  correction.hardware(now/1000,195,103,72,32,"fixture",fpsEnd+1,5.7,60000);
- correction.observeRtss({true,11.3,88,fpsEnd+2});
  corrected=correction.packet(fpsEnd+3);
- check("late reread of expired hardware poll cannot block RTSS rescue",corrected["fps"]==88&&corrected["fpsSource"]=="rtss");
+ check("late reread of expired hardware poll cannot revive FPS",corrected.is_null());
  const auto fresh=((fpsEnd+2000)/1000)*1000;
  correction.hardware(fresh/1000,200,110,70,30,"fixture",fresh,5,60000);
  corrected=correction.packet(fresh+1);

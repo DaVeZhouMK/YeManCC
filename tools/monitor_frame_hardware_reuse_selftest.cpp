@@ -30,9 +30,11 @@ int main(int argc,char** argv){
     auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok)std::cerr<<name<<'\n';};
     auto record=[&](const char* label,Output& o,std::uint64_t at){
         auto p=o.packet(at);
-        trace.push_back({{"label",label},{"at",at},{"rescue",o.needsRtssRescue(at)},{"packet",p},{"packetBytes",p.dump()}});
+        trace.push_back({{"label",label},{"at",at},{"packet",p},{"packetBytes",p.dump()}});
 #ifdef YMCC_CURRENT_FRAME_CONTRACT
         trace.back()["wireBytes"]=o.packetTextView(at);
+#else
+        trace.back()["rescue"]=o.needsRtssRescue(at);
 #endif
         return p;
     };
@@ -80,13 +82,26 @@ int main(int argc,char** argv){
     o.hardware(0,999,999,99,99,"zero-poll",now+4000,1,3000);
     check("zero producer timestamp cannot overwrite a valid packet",fpsIs(record("zero-poll-rejected",o,now+4000),200));
     check("hardware packet expires at its original deadline",record("expired",o,nextExpiry).is_null());
+#ifdef YMCC_CURRENT_FRAME_CONTRACT
+    o.hardwareMetrics(nextExpiry/1000,75,33,title,nextExpiry,3000);
+    auto withoutFrame=record("metrics-without-frame",o,nextExpiry);
+    check("metrics alone cannot revive an expired frame packet",withoutFrame.is_null());
+#else
     o.observeRtss({true,8.3,120,nextExpiry});
     auto fallback=record("rescue",o,nextExpiry+1);
     check("expired hardware can still use genuine RTSS rescue",fpsIs(fallback,120)&&fallback["fpsSource"]=="rtss");
     check("rescue cannot freshen old LOW",fallback["fps1"]==-1&&fallback["fps1ValidUntil"]==nextExpiry);
+#endif
     o.hardware((now+9000)/1000,240,150,75,33,title,now+9000,4.2,3000);
     auto recover=record("recovery",o,now+9000);
+#ifdef YMCC_CURRENT_FRAME_CONTRACT
+    check("fresh producer poll restores FPS and establishes independent LOW proof",
+          fpsIs(recover,240)&&recover["fpsSource"]=="hwinfo-presented"&&
+          recover["fpsObservedAt"]==now+9000&&recover["fps1"]==150&&
+          recover["fps1ObservedAt"]==now+9000&&recover["fps1ValidUntil"]==now+9000+threeSecondLifetime);
+#else
     check("hardware resumes primary ownership after rescue",fpsIs(recover,240)&&recover["fpsSource"]=="hwinfo-presented"&&!o.needsRtssRescue(now+9000));
+#endif
     o.hardware((now+10000)/1000,0,-1,-1,-1,"",now+10000,0,3000);
     auto zero=record("zero",o,now+10000);
 #ifdef YMCC_CURRENT_FRAME_CONTRACT
@@ -126,7 +141,11 @@ int main(int argc,char** argv){
         const double power=i%19==0?std::numeric_limits<double>::quiet_NaN():double(i%80)+0.16;
         const auto& name=i%5==0?longTitle:title;
         varied.hardware(poll,fps,low,gpu,power,name,at,i%9==0?-1:4.25+(i%23),periods[i%7]);
+#ifdef YMCC_CURRENT_FRAME_CONTRACT
+        if(i%4==0)varied.hardwareMetrics((at+100)/1000,gpu,power,name,at+100,periods[i%7]);
+#else
         if(i%4==0)varied.observeRtss({true,7.5+(i%5),double(100+i%60),at+100});
+#endif
         record("varied-producer",varied,at+101);trace.back()["hardwareInput"]={{"gpu",gpu},{"power",power}};
         record("varied-aging",varied,at+900);trace.back()["hardwareInput"]={{"gpu",gpu},{"power",power}};
     }

@@ -36,7 +36,10 @@ static void cpuUvTrialStop(const char* reason) {
 }
 static bool cpuUvTrialRetireStale() {
     auto& s=g_cpuUvTrial;
-    if((!s.pending&&s.stage!="applying")||sharedPowerLifecycleCurrent(s.power))return false;
+    if(!s.pending&&s.stage!="applying")return false;
+    const bool current=s.pending ? sharedPowerLifecycleCurrent(s.power) :
+        ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,s.power);
+    if(current)return false;
     cpuUvTrialStop("suspended");return true;
 }
 static json cpuUvTrialSnapshot() {
@@ -48,13 +51,21 @@ static json cpuUvTrialSnapshot() {
     return {{"ok",true},{"token",s.token},{"pending",s.pending},{"remaining",s.pending?int((elapsed>=30000?0:30000-elapsed)+999)/1000:0},
         {"stage",s.stage},{"error",s.error},{"candidate",s.pending?s.candidate:json(nullptr)},{"saved",s.saved},{"excluded",cpuUvExcluded()}};
 }
-static void cpuUvTrialEmit(){try{ipc_emit("cpu.undervolt.state",cpuUvTrialSnapshot());}catch(...){}}
+static void cpuUvTrialEmit() {
+    try {
+        ymcc::sleeppower::SharedPowerV1 power;
+        if (!captureSharedPowerLifecycle(power)) return;
+        auto snapshot = cpuUvTrialSnapshot();
+        snapshot["powerScope"] = {power.generation, power.suspendSerial, power.observedNotificationSequence};
+        if (sharedPowerLifecycleCurrent(power)) ipc_emit("cpu.undervolt.state", std::move(snapshot));
+    } catch (...) {}
+}
 static bool cpuUvTrialPowerChanged() {
     if(!cpuUvTrialRetireStale())return false;
     cpuUvTrialEmit();return true;
 }
 static json cpuUvTrialBegin(const json& a) {
-    const auto scope=a.find("powerScope");
+    const auto scope=a.find("powerScope"), publication=a.find("powerPublicationRevision");
     const auto nonnegative=[](const json& value){
         return value.is_number_unsigned()||(value.is_number_integer()&&value.get<std::int64_t>()>=0);
     };
@@ -62,11 +73,13 @@ static json cpuUvTrialBegin(const json& a) {
     const auto rejected=[] { return json{{"ok",false},{"error","trial_superseded"}}; };
     if(scope==a.end()||!scope->is_array()||scope->size()!=3||
        !nonnegative((*scope)[0])||!nonnegative((*scope)[1])||!nonnegative((*scope)[2])||
-       !captureSharedPowerLifecycle(power)||power.generation!=(*scope)[0].get<std::uint64_t>()||
+       publication==a.end()||!nonnegative(*publication)||
+       !captureSharedPowerLifecycle(power)||power.publicationRevision!=publication->get<std::uint64_t>()||
+       power.generation!=(*scope)[0].get<std::uint64_t>()||
        power.suspendSerial!=(*scope)[1].get<std::uint64_t>()||
        power.observedNotificationSequence!=(*scope)[2].get<std::uint64_t>())return rejected();
     auto baseline=cpuUvDiskPreference(ymSettingsRead());
-    if(!sharedPowerLifecycleCurrent(power))return rejected();
+    if(!ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,power))return rejected();
     cpuUvTrialStop("applying");auto& s=g_cpuUvTrial;
     s.power=power;s.baseline=std::move(baseline);
     s.saved=cpuUvPreferenceValid(s.baseline)?s.baseline:json(nullptr);s.initialized=true;

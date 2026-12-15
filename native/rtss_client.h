@@ -4,9 +4,12 @@
 #include "rtss/profile_power.h"
 #include "sleep_power_revocation.h"
 #include "rtss_profile_text.h"
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 #include <functional>
 #include <tlhelp32.h>
 #include <stdexcept>
+#include <set>
 static std::mutex g_rtssBridgeMx;
 static void nativeRtssRequireCurrent(const std::function<bool()>& current) {
     if(current&&!current())throw std::runtime_error("BOOT_RTSS_REQUEST_EXPIRED");
@@ -205,15 +208,118 @@ static json nativeRtssProvisionBridgeLocked(const fspath::path& root,
         return json{{"ok",false},{"errorCode","RTSS_BRIDGE_ENABLE_UNCONFIRMED"},{"path",W2U(config)}};
     return json{{"ok", true}, {"bridgeState", "installed"}};
 }
+// Validate the saved layout structure while preserving valid user edits.
+static bool nativeRtssValidTemplate(const std::string& bytes, bool emptyLayout) {
+    using namespace ymcc::rtssprofiletext;
+    const auto kind = encoding(bytes);
+    // The bridge uses the Windows profile API to check the sections.
+    if (kind != Encoding::Unmarked && kind != Encoding::Utf16LE) return false;
+    std::wstring text;
+    if (!decode(bytes, text).ok) return false;
+    int layers = -1;
+    int sources = -1;
+    bool generalSeen = false;
+    // These synthetic readings have no sensor value without their formula.
+    bool sourceSection = false, frameFormulaRequired = false, formulaComplete = false;
+    std::set<std::wstring> populatedSections;
+    const bool complete = scanIni(text, [&](std::wstring section, const std::wstring& key, const std::wstring& value) {
+        for (auto& ch : section) if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
+        if (key.empty()) {
+            if (frameFormulaRequired && !formulaComplete) return false;
+            sourceSection = section.starts_with(L"source") && section.size() > 6 &&
+                section.find_first_not_of(L"0123456789", 6) == std::wstring::npos;
+            frameFormulaRequired = formulaComplete = false;
+            if (section != L"general") return true;
+            if (generalSeen) return false;
+            generalSeen = true;
+            return true;
+        }
+        populatedSections.insert(section);
+        if (sourceSection) {
+            if (equalAscii(key, L"ReadingName"))
+                frameFormulaRequired = value == L"YMCC FPS" || value == L"YMCC Low";
+            if (equalAscii(key, L"Formula")) {
+                int depth = 0;
+                for (const auto ch : value) {
+                    if (ch == L'(') ++depth;
+                    if (ch == L')' && --depth < 0) break;
+                }
+                formulaComplete = !value.empty() && depth == 0;
+            }
+        }
+        if (section != L"general") return true;
+        int* count = equalAscii(key, L"Layers") ? &layers : equalAscii(key, L"Sources") ? &sources : nullptr;
+        if (!count) return true;
+        if (*count != -1 || value.empty()) return false;
+        *count = 0;
+        for (const auto ch : value) {
+            if (ch < L'0' || ch > L'9') return false;
+            *count = *count * 10 + (ch - L'0');
+            if (*count > 4096) return false;
+        }
+        return true;
+    });
+    if (!complete || (frameFormulaRequired && !formulaComplete) || (emptyLayout ? layers != 0 : layers <= 0)) return false;
+    for (int i = 0; i < layers; ++i)
+        if (!populatedSections.contains(L"layer" + std::to_wstring(i))) return false;
+    for (int i = 0; i < sources; ++i)
+        if (!populatedSections.contains(L"source" + std::to_wstring(i))) return false;
+    return true;
+}
+// Only migrate the two shipped generations. Hash the snapshot, not a second
+// read of the path: replaceSnapshot rechecks these same bytes before commit.
+static bool nativeRtssPreviousFrameTemplate(const fspath::path& target, const std::string& bytes) {
+    struct Revision { const wchar_t* name; size_t size; const char* sha; };
+    static constexpr Revision revisions[] = {
+        {L"YeManOBS-W-1.ovl",23703,"b8558bc179c7f4383512c4ce86c266df0e9b117f9917311db85fe98999d88a6f"},
+        {L"YeManOBS-W-1.ovl",23692,"9de2286285da758d4186228f6ded8f066e21122b905a146d9ec1fcdd99c83904"},
+        {L"YeManOBS-L-1.ovl",23490,"85bba1d23b02bd5a5a1f7916dc07d0c4f392b7545964d5f29682f7fd2733e855"},
+        {L"YeManOBS-L-1.ovl",23499,"c2b2a3f7a829a4f2e11c37b2979e5a6b0e4bde23c5a2a8d6f1d285021a625648"},
+        {L"YeManOBS-JJ-1.ovl",6763,"33c32a66c4641b061cda22b8fe1794d2bd590afb13807ac4379d3517251cdc2f"},
+    };
+    for (const auto& revision : revisions) {
+        if (bytes.size() != revision.size || target.filename() != revision.name) continue;
+        UCHAR digest[32]{};
+        if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data())),
+                       static_cast<ULONG>(bytes.size()), digest, sizeof digest) < 0) return false;
+        constexpr char hex[] = "0123456789abcdef";
+        for (size_t i=0; i<sizeof digest; ++i)
+            if (revision.sha[2*i] != hex[digest[i]>>4] || revision.sha[2*i+1] != hex[digest[i]&15]) return false;
+        return true;
+    }
+    return false;
+}
+static ymcc::rtssprofiletext::Status nativeRtssRepairTemplate(const fspath::path& target,
+        const fspath::path& source, bool emptyLayout, const std::function<bool()>& current) {
+    using namespace ymcc::rtssprofiletext;
+    nativeRtssRequireCurrent(current);
+    Snapshot original;
+    auto result = read(target.wstring(), original);
+    if (!result.ok) return result;
+    const bool migrate = !original.missing && !emptyLayout && nativeRtssPreviousFrameTemplate(target, original.bytes);
+    if (!migrate && !original.missing && nativeRtssValidTemplate(original.bytes, emptyLayout)) return {};
+    Snapshot bundled;
+    result = read(source.wstring(), bundled);
+    if (!result.ok) return fail("RTSS_TEMPLATE_SOURCE_READ_FAILED", result.error);
+    if (bundled.missing) return fail("RTSS_TEMPLATE_SOURCE_MISSING", ERROR_FILE_NOT_FOUND);
+    if (!nativeRtssValidTemplate(bundled.bytes, emptyLayout)) return fail("RTSS_TEMPLATE_SOURCE_INVALID");
+    if (migrate && nativeRtssPreviousFrameTemplate(target, bundled.bytes)) return {};
+    return replaceSnapshot(target.wstring(), original, bundled.bytes,
+        migrate ? L".ymcc-before-hw-fps.bak" : L".ymcc-corrupt-original.bak",
+        [&](const auto& path, const auto& bytes) { return sgWriteFileAtomicFlags(path,bytes,true,nullptr,current); }, current);
+}
 // Installation/update is maintenance, not a prerequisite for a compatible
 // RTSS-owned bridge that is already running. Do not hash/replace a loaded DLL
 // or rewrite its enable flags on every layout click (locked/read-only installs
 // can still have a fully usable bridge). Always verify the host path and wire ABI.
 static json nativeRtssPrepareOverlay(const std::wstring& dir, const std::wstring& powerControlDir,
-        const std::function<bool()>& current = {},bool scoped=false) {
+        const std::function<bool()>& current = {}, bool scoped = false, const std::string& offlineLayout = {}) {
     nativeRtssRequireCurrent(current);
     std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
     nativeRtssRequireCurrent(current);
+    if (!offlineLayout.empty() && (offlineLayout.find('\0') != std::string::npos ||
+            !ymcc::rtss::allowedLayout(offlineLayout.c_str())))
+        return {{"ok", false}, {"errorCode", "RTSS_TEMPLATE_UNSUPPORTED"}, {"error", "不支持的 RTSS 模板"}};
     const auto root = fspath::path(dir);
     const auto assets = fspath::path(powerControlDir) / L"RTSS-Overlays";
     if (!root.is_absolute() || !fspath::path(powerControlDir).is_absolute() ||
@@ -225,6 +331,11 @@ static json nativeRtssPrepareOverlay(const std::wstring& dir, const std::wstring
     RtssBridgeSearch search{dir};
     EnumWindows(nativeRtssFindBridge, reinterpret_cast<LPARAM>(&search));
     const bool live = search.window != nullptr;
+    const auto hostChanged = []() -> json {
+        return {{"ok", false}, {"errorCode", "RTSS_OFFLINE_HOST_STARTED"},
+                {"error", "RTSS 已启动，未执行离线布局恢复"}};
+    };
+    if (live && !offlineLayout.empty()) return hostChanged();
     if (live) {
         ymcc::rtss::Packet ping{};
         DWORD_PTR reply = 0;
@@ -247,12 +358,39 @@ static json nativeRtssPrepareOverlay(const std::wstring& dir, const std::wstring
     if(!live){
         const auto host=nativeRtssStartupCensus((root/L"RTSS.exe").wstring());
         if(!host.known)return json{{"ok",false},{"errorCode","RTSS_START_HOST_UNCONFIRMED"}};
-        if(host.matched.pid)return json{{"ok",true},{"bridgeState","awaiting_restart"},{"bridgeMaintenanceDeferred",true}};
+        if (host.matched.pid) {
+            if (!offlineLayout.empty()) return hostChanged();
+            return {{"ok", true}, {"bridgeState", "awaiting_restart"}, {"bridgeMaintenanceDeferred", true}};
+        }
     }
     std::error_code ec;
     nativeRtssRequireCurrent(current);
     fspath::create_directories(root / L"Plugins/Client/Overlays", ec);
     if (ec) return json{{"ok", false}, {"error", "无法创建 RTSS 模板目录"}, {"win32Error", ec.value()}};
+    ymcc::rtssprofiletext::Status templateRecovery, configRecovery;
+    if (!offlineLayout.empty()) {
+        const std::function<bool()> stopped = [&] {
+            if (current && !current()) return false;
+            const auto host = nativeRtssStartupCensus((root / L"RTSS.exe").wstring());
+            return host.known && !host.matched.pid && (!current || current());
+        };
+        if (!stopped()) return hostChanged();
+        const std::wstring name(offlineLayout.begin(), offlineLayout.end());
+        const auto client = root / L"Plugins/Client";
+        const auto target = client / L"Overlays" / name;
+        templateRecovery = nativeRtssRepairTemplate(target, assets / name, offlineLayout == "Empty.ovl", stopped);
+        if (!templateRecovery.ok)
+            return {{"ok", false}, {"errorCode", templateRecovery.code}, {"win32Error", templateRecovery.error},
+                    {"error", "RTSS 模板校验或恢复失败"}, {"path", W2U(target.wstring())}};
+        const auto config = (client / L"OverlayEditor.cfg").wstring();
+        configRecovery = ymcc::rtssprofiletext::normalize(config,
+            [&](const auto& path, const auto& bytes) {
+                return sgWriteFileAtomicFlags(path, bytes, true, nullptr, stopped);
+            }, stopped, true);
+        if (!configRecovery.ok)
+            return {{"ok", false}, {"errorCode", configRecovery.code}, {"win32Error", configRecovery.error},
+                    {"error", "RTSS 模板配置准备失败"}, {"path", W2U(config)}};
+    }
     for (const auto* name : {L"YeManOBS-W-1.ovl", L"YeManOBS-L-1.ovl", L"YeManOBS-JJ-1.ovl", L"Empty.ovl"}) {
         nativeRtssRequireCurrent(current);
         const auto target = (root / L"Plugins/Client/Overlays" / name).wstring();
@@ -271,8 +409,17 @@ static json nativeRtssPrepareOverlay(const std::wstring& dir, const std::wstring
     }
     const auto host=nativeRtssStartupCensus((root/L"RTSS.exe").wstring());
     if(!host.known)return json{{"ok",false},{"errorCode","RTSS_START_HOST_UNCONFIRMED"}};
-    if(host.matched.pid)return json{{"ok",true},{"bridgeState","awaiting_restart"},{"bridgeMaintenanceDeferred",true}};
-    return nativeRtssProvisionBridgeLocked(root,current,scoped);
+    if (host.matched.pid) {
+        if (!offlineLayout.empty()) return hostChanged();
+        return {{"ok", true}, {"bridgeState", "awaiting_restart"}, {"bridgeMaintenanceDeferred", true}};
+    }
+    auto reply = nativeRtssProvisionBridgeLocked(root, current, scoped);
+    if (!offlineLayout.empty()) {
+        reply["configurationRestored"] = configRecovery.restored;
+        reply["configurationEncodingNormalized"] = configRecovery.changed;
+        reply["templateRestored"] = templateRecovery.changed;
+    }
+    return reply;
 }
 // Deployment/enabling on disk is not proof that a running RTSS has called
 // the plugin's Start(). Diagnose those separately; never force a reload.
@@ -570,12 +717,12 @@ static json nativeRtssSetOsdVisible(const std::wstring& dir,bool visible,const s
     return {{"ok",true},{"osdFlagsApplied",true}};
 }
 static json nativeRtssLoadOverlay(const std::wstring& dir,const std::string& layout,const std::function<bool()>& current={},
-        const NativeRtssOverlayPower* power=nullptr) {
+        const NativeRtssOverlayPower* power=nullptr,const std::wstring& powerControlDir={}) {
     nativeRtssRequireCurrent(current);
     using namespace ymcc::rtss;
     std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
     nativeRtssRequireCurrent(current);
-    if (layout.size() >= sizeof(Packet{}.layout))
+    if (layout.size() >= sizeof(Packet{}.layout) || layout.find('\0') != std::string::npos)
         return json{{"ok", false}, {"error", "无效的 RTSS 模板名称"}};
     Packet packet{};
     std::memcpy(packet.layout, layout.c_str(), layout.size() + 1);
@@ -611,9 +758,24 @@ static json nativeRtssLoadOverlay(const std::wstring& dir,const std::string& lay
     if(!power)return nativeRtssScopedBridgeRequired(capability);
     if(!host.bind(search.window,dir)||!nativeRtssScopedHandshake(host.window,capability)||!host.current())return nativeRtssBridgeTransportFailure(GetLastError());
     if(capability!=static_cast<DWORD_PTR>(Reply::ScopedSupported))return nativeRtssScopedBridgeRequired(capability);
-    const auto config=(fspath::path(dir)/L"Plugins/Client/OverlayEditor.cfg").wstring();
-    nativeRtssRequireCurrent(current);
-    const auto prepared=ymcc::rtssprofiletext::normalize(config,[&](const std::wstring&path,const std::string&bytes){return sgWriteFileAtomicFlags(path,bytes,true,nullptr,current);},current);
+    const auto client = fspath::path(dir) / L"Plugins/Client";
+    const auto config = (client / L"OverlayEditor.cfg").wstring();
+    const auto stillCurrent = [&] { return (!current || current()) && host.current(); };
+    nativeRtssRequireCurrent(stillCurrent);
+    ymcc::rtssprofiletext::Status templateRecovery;
+    if (!powerControlDir.empty()) {
+        const auto assets = fspath::path(powerControlDir) / L"RTSS-Overlays";
+        const auto name = std::wstring(layout.begin(), layout.end()); // allowlisted ASCII
+        const auto target = client / L"Overlays" / name;
+        templateRecovery = nativeRtssRepairTemplate(target, assets / name, layout == "Empty.ovl", stillCurrent);
+        if (!templateRecovery.ok)
+            return json{{"ok",false},{"error","RTSS 模板校验或恢复失败，未加载新模板"},
+                {"errorCode",templateRecovery.code},{"win32Error",templateRecovery.error},{"path",W2U(target.wstring())}};
+    }
+    const auto prepared = ymcc::rtssprofiletext::normalize(config,
+        [&](const std::wstring& path, const std::string& bytes) {
+            return sgWriteFileAtomicFlags(path,bytes,true,nullptr,stillCurrent);
+        },stillCurrent,true);
     if(!prepared.ok)return json{{"ok",false},{"error","RTSS 模板配置准备失败，未加载新模板"},{"errorCode",prepared.code},{"win32Error",prepared.error},{"path",W2U(config)}};
     packet.command=Command::Load;
     const auto result=nativeRtssRunScoped(host,packet,*power,current);
@@ -638,5 +800,7 @@ static json nativeRtssLoadOverlay(const std::wstring& dir,const std::string& lay
     if(current&&!current()){
         auto retired=result;retired.retired=true;return nativeRtssScopedFailure(retired,"RTSS 模板许可已结束");
     }
-    return json{{"ok", true}, {"layout", layout},{"overlaySdkReturned",true},{"bridgeConfigurationWritten",true},{"configurationConfirmed",true},{"configurationEncodingNormalized",prepared.changed},{"encodingBackupCreated",prepared.backupCreated}};
+    return json{{"ok", true}, {"layout", layout},{"overlaySdkReturned",true},{"bridgeConfigurationWritten",true},{"configurationConfirmed",true},{"configurationEncodingNormalized",prepared.changed},{"encodingBackupCreated",prepared.backupCreated},
+        {"configurationRestored",prepared.restored},{"templateRestored",templateRecovery.changed},
+        {"templateBackupCreated",templateRecovery.backupCreated}};
 }

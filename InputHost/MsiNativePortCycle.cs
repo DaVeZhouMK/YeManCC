@@ -184,6 +184,16 @@ internal static class MsiNativePortCycle
         public string TimingClock=>"monotonic";
         public long? DisableCallElapsedMs { get; set; }
         public long? DisableFailureObservationElapsedMs { get; private set; }
+        // Wall-clock labels for comparing System events, never for measuring elapsed time.
+        // Format only on failure, as decimal strings to preserve all FILETIME digits.
+        [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public DisableUtcBounds? DisableCallUtc { get; set; }
+        public readonly struct DisableUtcBounds(long? before,long? after)
+        {
+            public string? BeforeFileTime=>before?.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            public string? AfterFileTime=>after?.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        internal static long? UtcFileTime(){try{return DateTime.UtcNow.ToFileTimeUtc();}catch{return null;}}
         internal static long? MonotonicTimestamp(){try{return Stopwatch.GetTimestamp();}catch{return null;}}
         internal static long? MonotonicElapsedMs(long? started)
         {
@@ -257,6 +267,10 @@ internal static class MsiNativePortCycle
                 if(emitted)return;emitted=true;
                 ExceptionType=error?.GetType().FullName;ExceptionHResult=error?.HResult;
                 var record=GameAuthorityFacts.Prefix+System.Text.Json.JsonSerializer.Serialize(this);
+                if(DisableCallUtc.HasValue && Encoding.UTF8.GetByteCount(record)+2>GameAuthorityFacts.MaxRecordBytes){
+                    DisableCallUtc=null;
+                    record=GameAuthorityFacts.Prefix+System.Text.Json.JsonSerializer.Serialize(this);
+                }
                 if(Encoding.UTF8.GetByteCount(record)+2>GameAuthorityFacts.MaxRecordBytes)return;
                 Console.WriteLine(record);
             }catch{} // Evidence failure must preserve the original result and device calls.
@@ -681,9 +695,15 @@ internal static class MsiNativePortCycle
                 if(currentAuthority is not null && !currentAuthority())throw new HidAuthorityChangedException();
                 return true;
             },flags=>{
+                var beforeUtc=facts is null?null:GameRefreshFacts.UtcFileTime();
                 uint result;var disableStarted=GameRefreshFacts.MonotonicTimestamp();
                 try{result=Disable(node,flags);}
-                finally{if(facts is not null)facts.DisableCallElapsedMs=GameRefreshFacts.MonotonicElapsedMs(disableStarted);}
+                finally{
+                    if(facts is not null){
+                        facts.DisableCallElapsedMs=GameRefreshFacts.MonotonicElapsedMs(disableStarted);
+                        facts.DisableCallUtc=new GameRefreshFacts.DisableUtcBounds(beforeUtc,GameRefreshFacts.UtcFileTime());
+                    }
+                }
                 if(result!=0 && facts is not null)facts.ObserveDisableFailure(instance,node);
                 return result;
             },()=>Enable(node,0),facts,returnLocationCurrent is null?null:()=>{

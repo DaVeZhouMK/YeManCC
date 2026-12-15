@@ -51,9 +51,9 @@ $fixture=$fixture.Replace('//__PRODUCTION_INSTALL_ADMISSION__',(Slice 'static Ip
 $installLaunchGate=[regex]::Match($main,'(?m)^        PROCESS_INFORMATION process\{\};\r?\n        if \(!installCurrent\(\)\) failPreparedInstall\(powerExpired, powerInterrupted\);(?=\r?\n        if \(!ymcc::processEfficiency::createProcess\(powershell\.c_str\(\), psCommand\.data\(\))')
 if(!$installLaunchGate.Success){throw 'PRODUCTION_INSTALL_LAUNCH_GATE_MISSING'}
 $fixture=$fixture.Replace('//__PRODUCTION_INSTALL_LAUNCH_GATE__',$installLaunchGate.Value)
-$fixture=$fixture.Replace('//__PRODUCTION_PREDOWNLOAD_POLICY__',(Slice '// Dedicated updater policy;' 'static IpcFn bindUpdateManifestCheck() {').Replace('ymcc::updateconfig::read','countPredownloadPolicyRead'))
-$fixture=$fixture.Replace('//__PRODUCTION_MANIFEST_BINDER__',(Slice 'static IpcFn bindUpdateManifestCheck() {' 'static IpcFn bindUpdateDownload(const json& args) {'))
-$fixture=$fixture.Replace('//__PRODUCTION_ISOLATION_GUARD__',(Slice 'static IpcFn ipc_withIsolationGuard(' 'static void ipc_on('))
+$fixture=$fixture.Replace('//__PRODUCTION_PREDOWNLOAD_POLICY__',(Slice '// Dedicated updater policy;' 'static IpcFn bindUpdateManifestCheck(const json& args) {').Replace('ymcc::updateconfig::read','countPredownloadPolicyRead'))
+$fixture=$fixture.Replace('//__PRODUCTION_MANIFEST_BINDER__',(Slice 'static IpcFn bindUpdateManifestCheck(const json& args) {' 'static IpcFn bindUpdateDownload(const json& args) {'))
+$fixture=$fixture.Replace('//__PRODUCTION_ISOLATION_GUARD__',(Slice 'static IpcFn ipc_withIsolationGuard(' 'static IpcFn bindRtssInstallDiscovery('))
 # Same production file readers and state projection, independent of the normal
 # downloader's in-memory progress port. Only protected-journal IO is inert.
 $stateFunctions=Slice 'static json updateProgressRead(const std::function<void()>& check) {' 'static bool queueFileDialogRequest('
@@ -122,6 +122,34 @@ if($ManifestLoopbackOnly){$record['scope']='Actual WinHTTP, test-local 127.0.0.1
 if($toolchainLine){$record['toolchainPath']=$toolchain;$record['toolchainSha256']=(Get-FileHash -LiteralPath $toolchain -Algorithm SHA256).Hash}
 if($sourceDrift.Count){$record['status']='SOURCE_DRIFT';if(!$code){$code=1}}
 
+# Keep the build identities and preserve binaries from failed or drifting runs.
+if ($code -eq 0) {
+    try {
+        $probe = $run
+        while ($probe -and $probe.Length -gt 3) {
+            if ((Get-Item -LiteralPath $probe -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'REPARSE_BUILD_ARTIFACT_PARENT'
+            }
+            $probe = Split-Path -Parent $probe
+        }
+        $record['buildArtifacts'] = @(foreach ($name in 'updater-resume-selftest.exe', 'updater-resume-selftest.obj') {
+            $path = Join-Path $run $name
+            $file = Get-Item -LiteralPath $path -Force
+            if ($file.PSIsContainer -or $file.LinkType -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "UNEXPECTED_BUILD_ARTIFACT $name"
+            }
+            [ordered]@{name=$name;bytes=$file.Length;sha256=(Get-FileHash -LiteralPath $path).Hash;retired=$false}
+        })
+        foreach ($artifact in $record['buildArtifacts']) {
+            Remove-Item -LiteralPath (Join-Path $run $artifact.name) -ErrorAction Stop
+            $artifact.retired = $true
+        }
+    } catch {
+        $record['status'] = 'CLEANUP_FAILED'
+        $record['buildCleanupError'] = $_.Exception.Message
+        $code = 1
+    }
+}
 $record|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $run 'run.json') -Encoding UTF8
 Write-Output ('UPDATER_RESUME_TEST_EVIDENCE='+$run)
 if($code){throw ('UPDATER_RESUME_NATIVE_TEST_FAILED '+$code)}

@@ -208,6 +208,50 @@ inline bool mergeMonitorUnderlayWrite(const Json& disk, const Json& baseline, Js
     auto& target = next["rtss"]["monitorOutput"];
     if (field(live, "ymcc").is_object()) apply(target["ymcc"]);
     if (liveBank.is_object()) apply(target["ymccTemplates"][selected]);
+
+    // This scoped import bypasses the ordinary preference merge. Project only
+    // the selected image into the locked global document, never a whole scene.
+    const auto& modes = field(field(disk, "extensions"), "bootModes");
+    const auto& beforeModes = field(field(baseline, "extensions"), "bootModes");
+    if (modes.is_null() && beforeModes.is_null()) return true;
+    if (field(modes, "schema") != 1 || field(beforeModes, "schema") != 1) return false;
+    const auto globalPrefs = [&](const Json& doc) -> const Json& {
+        return field(field(field(doc, "global"), "monitor"), "preferences");
+    };
+    const auto& global = globalPrefs(modes);
+    const auto& beforeGlobal = globalPrefs(beforeModes);
+    if (global.is_null() && beforeGlobal.is_null()) return true;
+    if (!global.is_object() || !beforeGlobal.is_object() ||
+        field(global, "ymccTemplate") != field(beforeGlobal, "ymccTemplate") ||
+        field(field(global, "ymccTemplateResets"), selected) != field(field(beforeGlobal, "ymccTemplateResets"), selected)) return false;
+    const bool activeBank = std::string_view(bank(global)) == selected;
+    if (activeBank && global.contains("ymcc") != beforeGlobal.contains("ymcc")) return false;
+    auto& updatedModes = next["extensions"]["bootModes"];
+    auto& prefs = updatedModes["global"]["monitor"]["preferences"];
+    bool changed = false;
+    const auto updateImage = [&](const Json& actual, const Json& expected, Json& output) {
+        if (!actual.is_object() || !expected.is_object()) return false;
+        for (const auto* key : {"underlayPreset", "underlay", "underlayImage"})
+            if (field(actual, key) != field(expected, key)) return false;
+        if (field(actual, "underlayImage") != replacement) {
+            if (custom(actual)) apply(output);
+            else output["underlayImage"] = replacement;
+            changed = true;
+        }
+        return true;
+    };
+    if (activeBank && global.contains("ymcc") &&
+        !updateImage(global["ymcc"], field(beforeGlobal, "ymcc"), prefs["ymcc"])) return false;
+    const auto& banks = field(global, "ymccTemplates");
+    const auto& beforeBanks = field(beforeGlobal, "ymccTemplates");
+    if ((!banks.is_null() && !banks.is_object()) || (!beforeBanks.is_null() && !beforeBanks.is_object())) return false;
+    if (banks.contains(selected) != beforeBanks.contains(selected)) return false;
+    if (banks.contains(selected) &&
+        !updateImage(banks[selected], beforeBanks[selected], prefs["ymccTemplates"][selected])) return false;
+    if (!changed) return true;
+    const auto& revision = field(modes, "revision");
+    if (!revision.is_number_integer() || revision < 0 || revision >= 9007199254740991LL) return false;
+    updatedModes["revision"] = revision.get<long long>() + 1;
     return true;
 }
 // Compare only the preimages the regular recursive merge will publish. Missing
@@ -238,7 +282,45 @@ inline bool monitorEditorWriteMatches(const Json& disk, const Json& baseline, co
     const auto& live = monitor(disk);
     const auto& before = monitor(baseline);
     const auto& next = monitor(proposed);
-    if (!next.is_object() || before == next) return false;
+    if (!next.is_object()) return false;
+    if (before == next) {
+        // The user can reconfirm the live timing to repair a stale boot snapshot.
+        const auto& timing = field(next, "ymccVisibility");
+        if (live != before || field(next, "output") != "ymcc" ||
+            (timing != "always" && timing != "game-running" && timing != "game-focused") ||
+            field(field(next, "ymcc"), "visibility") != timing) return false;
+        const auto& modes = field(field(baseline, "extensions"), "bootModes");
+        const auto& revision = field(modes, "revision");
+        if (field(modes, "schema") != 1 || !revision.is_number_integer() ||
+            revision < 0 || revision >= 9007199254740991LL ||
+            field(field(disk, "extensions"), "bootModes") != modes) return false;
+        const auto& global = field(modes, "global");
+        const auto& monitorModule = field(global, "monitor");
+        const auto& prefs = field(monitorModule, "preferences");
+        if (!global.is_object() || (global.contains("monitor") && !monitorModule.is_object()) ||
+            (monitorModule.contains("preferences") && !prefs.is_object())) return false;
+        Json expected = baseline;
+        auto& updated = expected["extensions"]["bootModes"];
+        if (!global.contains("monitor")) {
+            // Match withGlobalEdits: a new partial module still inherits its appearance.
+            if (!updated.contains("unresolvedGlobal")) updated["unresolvedGlobal"] = Json::array();
+            auto& missing = updated["unresolvedGlobal"];
+            if (!missing.is_array()) return false;
+            bool listed = false;
+            for (const auto& key : missing) if (key == "monitor") listed = true;
+            if (!listed) missing.push_back("monitor");
+        }
+        auto& target = updated["global"]["monitor"]["preferences"];
+        target["ymccVisibility"] = timing;
+        if (field(target, "ymcc").is_object()) target["ymcc"]["visibility"] = timing;
+        if (field(target, "ymccTemplates").is_object()) {
+            for (const auto* id : {"A", "B"})
+                if (field(target["ymccTemplates"], id).is_object()) target["ymccTemplates"][id].erase("visibility");
+        }
+        if (target == prefs) return false;
+        updated["revision"] = revision.get<long long>() + 1;
+        return proposed == expected;
+    }
     for (const auto* key : {"output", "ymccCarrier", "ymccTemplate", "ymccTemplateRevision"})
         if (field(live, key) != field(before, key)) return false;
     // A passive gamepad drag consumes the entire prior position and the
@@ -383,9 +465,14 @@ inline void deactivateRecoveredState(Json& next) {
     auto& startup=recoveryObject(next,"startupDesired");
     startup["virtualGamepadPersona"]="disabled";startup["gyroPreset"]="off";
     for(const auto* key:{"steamOverlayOnBoot","fanControl","rtss","energyStar","memoryCleanup","steamCommunity"})startup[key]=false;
-    recoveryObject(next,"performanceSchedule")["enabled"]=false;
+    auto& schedule=recoveryObject(next,"performanceSchedule");
+    schedule["enabled"]=false;
+    // A configured manual bank can restore with enabled=false.
+    schedule["suspended"]=true;
     auto& tdp=recoveryObject(next,"tdp");recoveryObject(tdp,"autoApply")={{"boot",false},{"wake",false}};
     auto& cpu=recoveryObject(next,"cpu");recoveryObject(cpu,"autoEnable")["mode"]="off";
+    // Safe-stop recovery must disarm the current CCD startup preference too.
+    cpu.erase("ccdMode");
     auto& autostart=recoveryObject(cpu,"autostart");recoveryObject(autostart,"ccd")["enabled"]=false;recoveryObject(autostart,"uv")["enabled"]=false;
     auto& fan=recoveryObject(next,"fan");fan["featureEnabled"]=false;fan["motionEnabled"]=false;
     auto& sleep=recoveryObject(next,"sleep");for(const auto* key:{"autoWakeRecovery","staticWakeAutoScanEnabled","sleepPowerPlanOptimizationEnabled"})sleep[key]=false;

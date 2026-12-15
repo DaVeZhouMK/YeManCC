@@ -59,7 +59,10 @@ function fixture(options={}) {
  if(options.noOverlayHandler){delete overlay.OnHomeButtonPressed;delete overlay.OnQuickAccessButtonPressed;}
  if(options.noAPI){delete main.OnHomeButtonPressed;delete main.OnQuickAccessButtonPressed;}
  const client={};
- const fn=vm.runInNewContext(source,{window,SteamClient:client,Date:ClockDate,performance:{now:()=>monotonic},setTimeout:(cb,n)=>setTimeout(cb,Math.min(n,10)),clearTimeout,console});
+ const fn=vm.runInNewContext(source,{window,SteamClient:client,Date:ClockDate,performance:{now:()=>monotonic},setTimeout:(cb,n)=>{
+  if(window.fixtureTimeout)return window.fixtureTimeout(cb,n);
+  return setTimeout(cb,Math.min(n,10));
+ },clearTimeout,console});
  return{fn,window,client,calls,keyCalls,overlayLookups,overlay,main,advance:(ms,elapsed=ms)=>{now+=ms;monotonic+=elapsed;},get now(){return now;},setMenu:value=>{menu=value;},get menu(){return menu},setOverlayMenu:value=>{overlayMenu=value},get overlayMenu(){return overlayMenu}};
 }
 async function test(name,body){

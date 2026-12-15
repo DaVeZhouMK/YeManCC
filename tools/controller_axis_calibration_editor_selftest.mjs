@@ -1,6 +1,12 @@
 // Executes the real CalibrationEditor and contract against controlled event/Apply ports.
 import fs from'node:fs';import path from'node:path';import vm from'node:vm';import assert from'node:assert/strict';import{fileURLToPath}from'node:url';import{createRequire}from'node:module';import{webcrypto}from'node:crypto';
-const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..'),require=createRequire(path.join(repo,'package.json')),ts=require('typescript');const args=process.argv.slice(2);assert(args.length===2&&args[0]==='--out','Use --out <evidence directory>');const out=path.resolve(args[1]);fs.mkdirSync(out,{recursive:true});const traces=[],commits=[];
+const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..'),require=createRequire(path.join(repo,'package.json')),ts=require('typescript');
+const args = process.argv.slice(2);
+const noArtifacts = args.length === 1 && args[0] === '--no-artifacts';
+assert(noArtifacts || (args.length === 2 && args[0] === '--out' && args[1]),
+  'Use --no-artifacts or --out <evidence directory>');
+const out = noArtifacts ? null : path.resolve(args[1]);
+const traces=[],commits=[];
 const modules=new Map(),events=new Map();let transport=()=>{throw Error('Unexpected Native IPC');};
 const ipc={invoke:(...args)=>transport(...args),on:(name,fn)=>{if(!events.has(name))events.set(name,new Set());events.get(name).add(fn);return()=>events.get(name).delete(fn);}};
 const emit=(name,data)=>{for(const fn of events.get(name)??[])fn(data);};
@@ -109,6 +115,37 @@ await check('Native-first same-stamp revocation demotes Apply to saved-only befo
   const result=await f.port.apply(f.request);assert.equal(result.ok,false);assert.equal(result.saved,true);assert.equal(result.snapshot,null);
   assert.equal(getSharedPowerLifecycle()?.hardwareWritesAllowed,false);
 }));
+await check('Failed Apply only returns a conflict snapshot after confirming Ready',()=>bridgeFixture(async f=>{
+  f.intercept((cmd,body)=>cmd==='controller.axisCalibration.apply'
+    ? {ok:false,saved:false,requestId:body.requestId,reason:'revision-conflict',snapshot:f.snapshot}
+    : undefined);
+  const current=await f.port.apply(f.request);
+  assert.equal(current.reason,'revision-conflict');
+  assert.equal(current.snapshot.inputRevision,10);
+  f.setNative({...f.ready,hardwareWritesAllowed:false});
+  await assert.rejects(f.port.apply(f.request),/旧校对操作未确认/);
+  assert.equal(getSharedPowerLifecycle()?.hardwareWritesAllowed,false);
+}));
+await check('Apply failure without a snapshot also confirms the original power scope',()=>bridgeFixture(async f=>{
+  let saved=false;
+  f.intercept((cmd,body)=>cmd==='controller.axisCalibration.apply'
+    ? {ok:false,saved,requestId:body.requestId,reason:'write-failed',snapshot:null}
+    : undefined);
+  assert.equal((await f.port.apply(f.request)).reason,'write-failed');
+  f.setNative({...f.ready,hardwareWritesAllowed:false});
+  saved=true;
+  const committed=await f.port.apply(f.request);
+  assert.deepEqual(copy(committed),{ok:false,saved:true,requestId:f.request.requestId,reason:'calibration-power-expired',snapshot:null});
+  assert.equal(getSharedPowerLifecycle()?.hardwareWritesAllowed,false);
+}));
+await check('Unsaved Apply failure without a snapshot expires before the Native broadcast',()=>bridgeFixture(async f=>{
+  f.intercept((cmd,body)=>cmd==='controller.axisCalibration.apply'
+    ? {ok:false,saved:false,requestId:body.requestId,reason:'write-failed',snapshot:null}
+    : undefined);
+  f.setNative({...f.ready,hardwareWritesAllowed:false});
+  await assert.rejects(f.port.apply(f.request),/旧校对操作未确认/);
+  assert.equal(getSharedPowerLifecycle()?.hardwareWritesAllowed,false);
+}));
 await check('Same-scope publication advance cannot confirm an old Apply',()=>bridgeFixture(async f=>{
   let reply;
   f.intercept((cmd,body)=>cmd==='controller.axisCalibration.apply'?new Promise(resolve=>{reply=()=>resolve({ok:true,saved:true,requestId:body.requestId});}):undefined);
@@ -136,9 +173,51 @@ await check('Early Center event waits for proof and preserves exact session on l
   assert.equal(f.received.length,1);assert.equal(f.received[0].ok,true);
   ack();assert.equal((await starting).sessionId,'early-center');
 }));
+await check('Native-first revocation rejects a late Center start ACK',()=>bridgeFixture(async f=>{
+  let ack;
+  f.intercept((cmd,body)=>cmd==='controller.axisCalibration.center.start'?new Promise(resolve=>{ack=()=>resolve({sessionId:body.sessionId});}):undefined);
+  const starting=f.start();
+  f.setNative({...f.ready,publicationRevision:8,hardwareWritesAllowed:false});
+  ack();
+  await assert.rejects(starting);
+  assert.equal(getSharedPowerLifecycle()?.hardwareWritesAllowed,false);
+}));
+await check('Same-scope metadata preserves a late Center start ACK',()=>bridgeFixture(async f=>{
+  let ack;
+  f.intercept((cmd,body)=>cmd==='controller.axisCalibration.center.start'?new Promise(resolve=>{ack=()=>resolve({sessionId:body.sessionId});}):undefined);
+  const starting=f.start();
+  f.setNative({...f.ready,publicationRevision:8});
+  ack();
+  assert.equal((await starting).sessionId,'early-center');
+  await turn();
+  assert.equal(getSharedPowerLifecycle()?.publicationRevision,8);
+}));
 await check('Native-first revocation rejects a successful queued Center result',()=>bridgeFixture(async f=>{
   await f.start();f.setNative({...f.ready,hardwareWritesAllowed:false});f.center();await turn();
   assert.equal(f.received.length,1);assert.equal(f.received[0].ok,false);assert.equal(f.received[0].reason,'center-power-expired');
+}));
+await check('Queued Center failure uses the original power scope before reporting the cause',async()=>{
+  for(const revoke of [false,true])await bridgeFixture(async f=>{
+    await f.start();
+    if(revoke)f.setNative({...f.ready,publicationRevision:8,hardwareWritesAllowed:false});
+    emit('controller.axisCalibration.changed',{ok:false,sessionId:'early-center',reason:'insufficient-samples'});
+    assert.equal(f.received.length,0);
+    await turn();
+    assert.deepEqual(copy(f.received),[{ok:false,sessionId:'early-center',reason:revoke?'center-power-expired':'insufficient-samples'}]);
+  });
+});
+await check('Matching inactive frame waits behind Center terminal power confirmation',()=>bridgeFixture(async f=>{
+  await f.start();let reply;
+  f.intercept(cmd=>cmd==='power.lifecycle'?new Promise(resolve=>{reply=()=>resolve(f.ready);}):undefined);
+  f.center();
+  const watch=f.args.find(([cmd,body])=>cmd==='controller.axisCalibration.observe'&&body.active)[1];
+  const frame={...f.snapshot,observerId:watch.watchId,observerInstance:'1',centerSession:{active:false,sessionId:'early-center'}};
+  emit('controller.axisCalibration.changed',frame);
+  assert.equal(f.received.length,0);
+  reply();await turn();
+  assert.equal(f.received.length,2);
+  assert.equal(f.received[0].ok,true);
+  assert.equal(f.received[1],frame);
 }));
 await check('Same-scope metadata does not retire an admitted Center sample',()=>bridgeFixture(async f=>{
   await f.start();const latest={...f.ready,publicationRevision:8};
@@ -168,6 +247,24 @@ await check('Observation sends original power and matches early frame with Nativ
     publishPower(f,{...f.ready,publicationRevision:8});ack();await turn();assert.equal(f.received.length,1);
     emit(changedEvent,{...frame,observerInstance:'1'});assert.equal(f.received.length,1);
     emit(changedEvent,frame);assert.equal(f.received.length,2);
+  }finally{stop();}
+}));
+await check('Observation rechecks Native power before adopting a late ACK and its early frame',()=>bridgeFixture(async f=>{
+  f.unsubscribe();
+  let acknowledge;
+  f.intercept((cmd,body)=>cmd===observeCommand&&body.active?new Promise(resolve=>{
+    acknowledge=()=>resolve({watchId:body.watchId,observerInstance:'2'});
+  }):undefined);
+  const stop=f.port.subscribe(value=>f.received.push(value));
+  try{
+    const {watchId}=starts(f).at(-1);
+    const frame={...f.snapshot,observerId:watchId,observerInstance:'2'};
+    emit(changedEvent,frame);
+    f.setNative({...f.ready,observedNotificationSequence:6,publicationRevision:8,hardwareWritesAllowed:false});
+    acknowledge();await turn();
+    emit(changedEvent,frame);
+    assert.deepEqual(f.received.map(value=>value.observationUnavailable),[true]);
+    assert.equal(f.args.filter(([cmd,body])=>cmd===observeCommand&&!body.active&&body.watchId===watchId).length,1);
   }finally{stop();}
 }));
 await check('Notification ingress retires early frame and late ACK, and stop still uses original token',()=>bridgeFixture(async f=>{
@@ -212,4 +309,14 @@ await check('Editor retires old observation on power change, preserves draft and
     assert.equal(editor.value.draft.sticks.left.innerDeadzonePct,13);
   }finally{editor.dispose();}
 }));
-fs.writeFileSync(path.join(out,'editor-data-checks.json'),JSON.stringify({pass:true,checks:results,actualEditor:true,actualContract:true,actualProductionPort:true,actualFrontendPowerSource:true,actualIpc:false,actualHardware:false,traces:traces.length},null,2));
+const receipt = JSON.stringify({
+  pass: true, checks: results, actualEditor: true, actualContract: true,
+  actualProductionPort: true, actualFrontendPowerSource: true,
+  actualIpc: false, actualHardware: false, traces: traces.length,
+}, null, 2);
+if (out === null) {
+  console.log(receipt);
+} else {
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, 'editor-data-checks.json'), receipt, { flag: 'wx' });
+}

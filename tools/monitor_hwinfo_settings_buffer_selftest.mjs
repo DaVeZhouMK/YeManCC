@@ -1,7 +1,49 @@
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve('../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-settings-buffer-20261017').replaceAll('\\','/'),out=task+'/tests';fs.mkdirSync(out,{recursive:true});
-const body=p=>{const t=fs.readFileSync(p,'utf8'),a=t.indexOf('inline std::optional<bool> acquisition('),b=t.indexOf('inline std::wstring registryString(',a);assert(a>=0&&b>a);return t.slice(a,b);};const before=body(task+'/before/native/monitor_hwinfo_manager.h'),after=body(root+'/native/monitor_hwinfo_manager.h');assert(before.includes('auto text=*data;'));assert(after.includes('Json::parse(first,data->cend())'));
-let cpp=fs.readFileSync(root+'/tools/monitor_hwinfo_settings_buffer_selftest.cpp','utf8').replace('"../native/monitor_hwinfo_manager.h"','"'+root+'/native/monitor_hwinfo_manager.h"').replace('// YMCC_BEFORE_ACQUISITION',before).replace('// YMCC_AFTER_ACQUISITION',after);fs.writeFileSync(out+'/fixture.cpp',cpp);fs.writeFileSync(out+'/BEFORE-BODY.cpp',before);fs.writeFileSync(out+'/AFTER-BODY.cpp',after);
-const batch=out+'/compile.bat';fs.writeFileSync(batch,['@echo off','call "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul','if errorlevel 1 exit /b %ERRORLEVEL%',`cl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 /DUNICODE /D_UNICODE "${out}/fixture.cpp" /Fo"${out}/fixture.obj" /Fe"${out}/fixture.exe" /link advapi32.lib shell32.lib`,'exit /b %ERRORLEVEL%',''].join(String.fromCharCode(13,10)));
-const c=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c','""'+batch+'""'],{windowsHide:true,windowsVerbatimArguments:true,encoding:'utf8',timeout:60000,maxBuffer:2e6});fs.writeFileSync(out+'/COMPILE.log',(c.stdout||'')+(c.stderr||''));assert.equal(c.status,0,c.stdout+c.stderr);
-const run=spawnSync(out+'/fixture.exe',[task+'/ALLOCATION-RESULT.json'],{windowsHide:true,encoding:'utf8',timeout:45000,maxBuffer:2e6});fs.writeFileSync(out+'/RUN.log',(run.stdout||'')+(run.stderr||''));assert.equal(run.status,0,run.stdout+run.stderr);const result=JSON.parse(fs.readFileSync(task+'/ALLOCATION-RESULT.json'));assert(result.ok);const hash=t=>crypto.createHash('sha256').update(t).digest('hex');const summary={ok:true,cases:result.cases.length,savedAllocationCalls:result.savedAllocationCalls,savedAllocatedBytes:result.savedAllocatedBytes,beforeAcquisitionSha256:hash(before),afterAcquisitionSha256:hash(after),scope:result.scope};fs.writeFileSync(task+'/RESULT.json',JSON.stringify(summary,null,2));console.log(JSON.stringify(summary));
+// Historical allocation contract, not the current settings projection.
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {digest,manager,readSettingsResult,replaySettings} from './fixtures/monitor_settings_replay.mjs';
+
+assert.equal(process.argv.length,2);
+const template='tools/monitor_hwinfo_settings_buffer_selftest.cpp';
+const prior=resolveHwinfoInput(process.env.YMCC_HWINFO_BUFFER_BEFORE??
+  '../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-settings-buffer-20261017/before/native/monitor_hwinfo_manager.h');
+function acquisition(file){
+  const resolved=resolveHwinfoInput(file);
+  assert(fs.statSync(resolved).size<=1024*1024,'Oversized settings header');
+  const text=fs.readFileSync(resolved,'utf8'),start='inline std::optional<bool> acquisition(';
+  const a=text.indexOf(start),b=text.indexOf('inline std::wstring registryString(',a);
+  assert(a>=0&&a===text.lastIndexOf(start)&&b>a,'Missing or ambiguous acquisition body');
+  return text.slice(a,b);
+}
+// Reject lost archives or a different product contract before creating outputs.
+const before=acquisition(prior),after=acquisition(manager);
+assert(before.includes('auto text=*data;'),'Expected the original copying reader');
+assert.equal(digest(before),'a9d3768e49ba49fd3c0ec3d43bd1618fe19033c4be44c38969c01453c469e2cb',
+  'Unexpected historical acquisition body');
+assert(after.includes('Json::parse(first,data->cend())'),
+  'Current acquisition changed; use monitor_hwinfo_settings_projection_selftest.mjs for current behavior');
+const {allocationResult,build,...summary}=replaySettings({
+  name:'settings-buffer',explicit:process.env.YMCC_HWINFO_BUFFER_OUT,inputs:[prior,template],allocation:true,
+  source(){
+    assert.equal(acquisition(prior),before);
+    assert.equal(acquisition(manager),after);
+    let cpp=fs.readFileSync(template,'utf8');
+    for(const [marker,body] of [['// YMCC_BEFORE_ACQUISITION',before],['// YMCC_AFTER_ACQUISITION',after]]){
+      assert.equal(cpp.split(marker).length,2,'Ambiguous fixture marker: '+marker);
+      cpp=cpp.replace(marker,()=>body);
+    }
+    return cpp;
+  },
+  execute(out,run){
+    const file=path.join(out,'allocation.json');
+    run([file],45000);
+    const result=readSettingsResult(file);
+    assert(result.ok===true&&result.cases.length===274&&result.cases.every(c=>c.ok===true&&c.reads===1));
+    return {ok:true,cases:result.cases.length,savedAllocationCalls:result.savedAllocationCalls,
+      savedAllocatedBytes:result.savedAllocatedBytes,beforeAcquisitionSha256:digest(before),
+      afterAcquisitionSha256:digest(after),scope:result.scope,allocationResult:result};
+  },
+});
+console.log(JSON.stringify(summary));

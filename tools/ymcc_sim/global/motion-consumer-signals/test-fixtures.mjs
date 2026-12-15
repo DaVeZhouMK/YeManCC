@@ -1,4 +1,6 @@
-import fs from 'node:fs';import path from 'node:path';import os from 'node:os';import crypto from 'node:crypto';
+import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
+import {createFixtureCaseScratch} from '../../../boot_modes_fixture/harness.mjs';
+import {simulationCorePath} from '../release-host-environment.mjs';
 import {CONFIGURATIONS,EXPECTED_MUTATIONS,SOURCE_FINISH_FLAGS,needsCapabilityGrid} from './contracts.mjs';
 const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');const digest=hash('source');
 export const clone=value=>structuredClone(value);
@@ -8,9 +10,13 @@ export function reportFixture(){
  const report={schema:'hc-model-motion-consumer-evidence-v4',status:'pass',mode:'candidate',consumerOnlyControl:false,source:{path:'native/main.cpp',sha256:digest},sourceAtFinish,oracleSha256:digest,generatedCppSha256:digest,sourceChecks:{evidenceWriterChecks:{ordinaryUint64Pair:true,powerUsesCurrentGeneration:true,bindingUsesAtomicActiveGeneration:true,noNonatomicSensorGeneration:true,powerAssignments:2,bindingAssignments:2},cacheBoundHasOnlyCatalogFind:true,legacyCacheNoResolutionOrIO:true,capabilityControlChecks:controls(26),legacySourceChecks:controls(10)},boundaries:{fullBusExecuted:false,realSleepExecuted:false,realDevicesAccessed:false},configurations:CONFIGURATIONS.map(name=>({name,accepted:true,exitCode:0,executableSha256:digest,compileCommand:['cl.exe',name==='Release'?'/O2':'/Od'],report:assertionReport()})),mutations:EXPECTED_MUTATIONS.map(name=>({name,detected:true,childExitCode:1,evidence:'unused-in-pure-schema',configurations:CONFIGURATIONS.map(configuration=>({name:configuration,exitCode:1,checks:needsCapabilityGrid(name)?340255:114970,failedAssertions:1,groups:['expected-fault']}))}))};
  const rows=n=>Array.from({length:n},()=>({}));const expected={hcCommit:'a250b19a4b7e29dac3b383f2d1ac517d1af43e4e',models:rows(10),identities:rows(63),legacyIdentities:rows(181),legacy:{cases:rows(215),sourceChecks:rows(77)},reviewed:rows(19),genericFallbackPolicy:{machineIdentityMutable:false,physicalAcceptance:false}};return{report,expected};
 }
+export function motionContractScratch(t){
+ const {root,remove}=createFixtureCaseScratch(simulationCorePath('Workspace'));
+ t.after(remove);
+ return root;
+}
 export function fileFixture(t){
- const parent=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(parent,'ymcc-motion-report-'));
- t.after(()=>{const actual=fs.realpathSync(root),relative=path.relative(parent,actual);if(path.isAbsolute(relative)||relative.startsWith('..')||!path.basename(actual).startsWith('ymcc-motion-report-'))throw Error('UNSAFE_TEST_CLEANUP');fs.rmSync(actual,{recursive:true,force:true});});
+ const root=motionContractScratch(t);
  const {report,expected}=reportFixture(),raw=path.join(root,'raw');fs.mkdirSync(raw);report.out=raw;
  function write(relative,content){const file=path.join(raw,relative);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,content);return file;}
  const asJson=value=>JSON.stringify(value);

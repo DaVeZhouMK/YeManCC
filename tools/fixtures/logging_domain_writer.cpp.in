@@ -116,6 +116,41 @@ int wmain(int argc,wchar_t** argv){try{
     {ymcc::inputHost::diagnostics::Scope critical;appendDomainLog("gyro","oversized",{{"large",std::string(65536,'x')}});}
     check(inputHostCriticalDiagnosticsEvidence()["rejectedOversized"]==1&&inputHostCriticalDiagnosticsEvidence()["accepted"]==1,"new metadata remains charged to the original 65536-byte queue record limit");
     appendDomainLog("gyro","array-input",json::array({1}));flushDomainLogs(false);auto normalized=read(L"gyro-motion.log");check(normalized.back()["writerEnvelopeSchema"]==1&&!normalized.back().contains("0"),"original nonobject-to-empty normalization keeps only new writer metadata");
+    const auto samplePath=fspath::path(root)/L"virtual-gamepad-samples.log";
+    for(bool deferred : {false,true}){
+        const auto begin=fspath::file_size(samplePath);
+        const json large={{"large",std::string(5300,'x')}};
+        if(deferred){
+            {ymcc::inputHost::diagnostics::Scope critical;appendDomainLog("virtual","input-capture-tick-cost",large);}
+            pump();
+        }else appendDomainLog("virtual","input-capture-tick-cost",large);
+        std::ifstream reader(samplePath,std::ios::binary);
+        reader.seekg(static_cast<std::streamoff>(begin));
+        const std::string visible((std::istreambuf_iterator<char>(reader)),{});
+        const auto pending=g_domainLogStreams[4].evidenceSnapshot().pendingRows;
+        flushDomainLogs(false);
+        const auto complete=fspath::file_size(samplePath)-begin;
+        check(visible.size()==complete && !visible.empty() && visible.back()=='\n' && pending==0 &&
+              json::parse(visible).at("large")==large.at("large"),
+              deferred?"deferred long sample visible on return":"direct long sample visible on return");
+        checks.back()["visibleBytes"]=visible.size();
+        checks.back()["completeBytes"]=complete;
+        checks.back()["pendingRows"]=pending;
+    }
+    {
+        ymcc::logging::BufferedDomainLog batch;
+        const auto path=fspath::path(root)/L"bounded-samples.log";
+        const auto put=[&](std::size_t bytes){
+            return batch.append(path.wstring(),std::string(bytes-1,'1'),100,false,65536,
+                                ymcc::logging::rotateLogHistory,4096);
+        };
+        check(put(2048)&&put(2047)&&batch.evidenceSnapshot().pendingRows==2,
+              "two short rows remain buffered below limit");
+        check(put(128)&&batch.evidenceSnapshot().pendingRows==1&&fspath::file_size(path)==4095,
+              "crossing limit flushes only complete prior rows");
+        check(put(4096)&&batch.evidenceSnapshot().pendingRows==0&&fspath::file_size(path)==8319,
+              "exact limit including LF immediately flushes after short batch");
+    }
     inputHostCriticalDiagnosticsClose();pump();const auto finalQueue=inputHostCriticalDiagnosticsEvidence();auto* owner=inputHostCriticalDiagnostics::queue.exchange(nullptr);delete owner;
     check(finalQueue["pendingRows"]==0&&!finalQueue["sinkActive"].get<bool>()&&fixturePosted.empty(),"original diagnostic owner closes with pending callbacks and fixture owner returned");
     flushDomainLogs(true);check(std::none_of(std::begin(g_domainLogStreams),std::end(g_domainLogStreams),[](const auto& s){return s.isOpen();}),"all domain streams close after explicit flush");

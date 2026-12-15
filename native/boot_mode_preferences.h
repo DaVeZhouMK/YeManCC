@@ -48,6 +48,20 @@ inline bool delta(Json& target, const Json& before, const Json& next) {
     target = next;
     return true;
 }
+// A first ordinary patch can precede the editor's migration of a legacy bank.
+// Keep its missing origin until the user confirms the module in the editor.
+inline bool retainMissingModule(Json& mode, const char* module) {
+    if (mode.at("global").contains(module)) return true;
+    const auto missing = mode.find("unresolvedGlobal");
+    if (missing == mode.end()) {
+        mode["unresolvedGlobal"] = Json::array({module});
+        return true;
+    }
+    if (!missing->is_array()) return false;
+    for (const auto& name : *missing) if (name == module) return true;
+    missing->push_back(module);
+    return true;
+}
 /** Called inside the original settings lock, only for explicit ordinary saves.
  * Runtime/startup restoration never recaptures its effective scene as global. */
 inline bool rememberSection(Json& document, const std::string& section, const Json& next, const Json& intent = Json()) {
@@ -63,6 +77,18 @@ inline bool rememberSection(Json& document, const std::string& section, const Js
     if (section == "screenTouchpads") {
         const auto oldProfiles = before.value("profiles", Json::object());
         const auto profiles = next.value("profiles", Json::object());
+        // operator[] can silently turn a stored null into a new profile.
+        if (global.contains("touch")) {
+            const auto& touch = global.at("touch");
+            if (!touch.is_object()) return false;
+            if (touch.contains("profiles")) {
+                const auto& stored = touch.at("profiles");
+                if (!stored.is_object()) return false;
+                for (const auto& [name, value] : stored.items()) {
+                    if (!value.is_object() && (!intent.is_object() || intent.contains(name))) return false;
+                }
+            }
+        }
         if (intent.is_object()) {
             for (auto persona=intent.begin();persona!=intent.end();++persona) {
                 if (!safeKey(persona.key()) || !persona->is_object()) continue;
@@ -83,6 +109,7 @@ inline bool rememberSection(Json& document, const std::string& section, const Js
     if (!changed) return true;
     const auto revision = mode->find("revision");
     if (revision == mode->end() || !revision->is_number_integer() || *revision < 0 || *revision >= 9007199254740991LL) return false;
+    if (section == "screenTouchpads" && !retainMissingModule(*mode, "touch")) return false;
     (*mode)["global"] = std::move(global);
     (*mode)["revision"] = revision->get<long long>() + 1;
     return true;
@@ -123,6 +150,7 @@ inline bool rememberDisplay(Json& document, const Json& patch) {
     if(global.value("display",Json())==display)return true;
     const auto revision=mode.find("revision");
     if(revision==mode.end() || !revision->is_number_integer() || *revision<0 || *revision>=9007199254740991LL)return false;
+    if (!retainMissingModule(mode, "display")) return false;
     global["display"]=std::move(display);mode["global"]=std::move(global);mode["revision"]=revision->get<long long>()+1;
     return true;
 }

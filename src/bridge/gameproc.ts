@@ -1,7 +1,7 @@
 import { fs } from './api';
-import { invoke, IpcPostError, IpcRemoteError, isNativeRuntime, on } from './ipc';
+import { invoke, IpcPostError, IpcRemoteError, isNativeRuntime, on, type InvokeOptions } from './ipc';
 import { detectGame, getCurrentGame, isCurrentGameTarget, type GameTargetIdentity } from './gamedetect';
-import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 import type { TaskPower } from './yeman';
 
 export interface GameCtlResult {
@@ -57,6 +57,7 @@ function isResumeResult(value: ResumeResult | undefined): value is ResumeResult 
 type ResumeOwner = {
   id: string;
   powerRevision: number;
+  terminalCacheOptional: boolean;
   raw: string | undefined;
   settle: (result: ResumeResult) => ResumeSettlement;
   settlement?: ResumeSettlement;
@@ -212,9 +213,26 @@ async function readPendingResume(owner: ResumeOwner): Promise<GameCtlResult> {
 
 async function reconcileBeforeOtherGameControl(owner: ResumeOwner): Promise<GameCtlResult> {
   if (!resumePowerScope()) return unsettledResume();
-  // The menu can already show the new disk state while the old CAS reply is missing.
-  const result = await readPendingResume(owner);
+  // Give a lost cache write acknowledgement one last read on manual demand.
+  const result = await reconcileResumeForManualControl(owner);
   return unsettledResume(result.ok ? '上次继续游戏的结果已确认，请再次操作' : result.msgs.join('；'));
+}
+
+async function reconcileResumeForManualControl(owner: ResumeOwner): Promise<GameCtlResult> {
+  const scope = resumePowerScope();
+  const revision = owner.powerRevision;
+  const result = await readPendingResume(owner);
+  const cleanup = owner.settlement?.record;
+  if (pendingResume === owner && scope && scope === resumePowerScope() && revision === owner.powerRevision &&
+      owner.terminalCacheOptional && cleanup?.raw === null && !cleanup.suspended &&
+      (owner.settlementRetries ?? 0) >= RESUME_RECONCILE_DELAYS_MS.length) {
+    // Native completed the directory recovery. Its compatibility cache may
+    // be permanently unwritable. Stop holding subsequent game controls.
+    releaseResume(owner);
+    emitSuspendedState();
+    return owner.settlement!.result;
+  }
+  return result;
 }
 
 function reconcilePendingGameResume(owner: ResumeOwner): void {
@@ -234,9 +252,13 @@ function reconcilePendingGameResume(owner: ResumeOwner): void {
   });
 }
 
+type ResumeSubmissionPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
+
 async function submitGameResume(pids: SuspendedProcessIdentity[], raw: string | undefined,
-  settle: ResumeOwner['settle'], preserveUnsentFallback = false, quickMenu = false): Promise<GameCtlResult> {
-  const owner: ResumeOwner = { id: crypto.randomUUID(), powerRevision: 0, raw, settle, stop: () => {} };
+  settle: ResumeOwner['settle'], permit: ResumeSubmissionPermit, preserveUnsentFallback = false, quickMenu = false): Promise<GameCtlResult> {
+  if (!permit.current()) return staleGameControl();
+  const owner: ResumeOwner = { id: crypto.randomUUID(), powerRevision: 0,
+    terminalCacheOptional: quickMenu && pids.length === 0, raw, settle, stop: () => {} };
   pendingResume = owner;
   let commandReply: AbortController | undefined = new AbortController();
   let completionSeen = false;
@@ -311,7 +333,11 @@ async function submitGameResume(pids: SuspendedProcessIdentity[], raw: string | 
   const revision = owner.powerRevision;
   let result: ResumeResult;
   try {
-    result = await invoke<ResumeResult>('game.resume', { pids, requestId: owner.id, ...(quickMenu ? { quickMenu } : {}) }, { timeoutMs: 8000, signal: commandReply.signal });
+    if (!permit.current() || commandReply.signal.aborted) {
+      releaseResume(owner);
+      return staleGameControl();
+    }
+    result = await invoke<ResumeResult>('game.resume', { pids, requestId: owner.id, ...permit.wire, ...(quickMenu ? { quickMenu } : {}) }, { timeoutMs: 8000, signal: commandReply.signal });
   } catch (error) {
     if (error instanceof IpcPostError) {
       if (preserveUnsentFallback) {
@@ -343,18 +369,23 @@ export async function suspendGame(
   processCreated?: string,
   expectedTarget?: GameTargetIdentity,
   quickMenu = false,
+  originalPower?: TaskPower,
 ): Promise<GameCtlResult> {
   const captured = captureGameControlTarget(rootPid, processCreated, expectedTarget);
   const scope = resumePowerScope();
+  const powerCurrent = (power = getSharedPowerLifecycle()) => {
+    try { originalPower?.check(); } catch { return false; }
+    return !!scope && resumePowerScope(power) === scope;
+  };
   return withControlLock(async () => {
-    if (!captured || !scope || resumePowerScope() !== scope || !isCurrentGameTarget(captured)) return staleGameControl();
+    if (!captured || !powerCurrent() || !isCurrentGameTarget(captured)) return staleGameControl();
     if (pendingResume) return reconcileBeforeOtherGameControl(pendingResume);
     // A power change retires this reply wait; Native owns any posted pause.
     const reply = new AbortController();
     const stopPower = onSharedPowerLifecycle(power => {
-      if (resumePowerScope(power) !== scope) reply.abort();
-    }, { observeSuspendSerial: true, observeNotificationSequence: true });
-    if (reply.signal.aborted || resumePowerScope() !== scope) {
+      if (!powerCurrent(power)) reply.abort();
+    }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: !!originalPower });
+    if (reply.signal.aborted || !powerCurrent()) {
       stopPower();
       return staleGameControl();
     }
@@ -370,9 +401,10 @@ export async function suspendGame(
     }>('game.suspend', {
       pid: captured.pid, processCreated: captured.processCreated,
       path: captured.path, identityGeneration: captured.identityGeneration,
+      ...(originalPower ? { powerScope: originalPower.powerScope, powerPublicationRevision: originalPower.publicationRevision } : {}),
       ...(quickMenu ? { quickMenu } : {}),
     }, { timeoutMs: MANUAL_PAUSE_TIMEOUT_MS, signal: reply.signal }).catch(() => undefined).finally(stopPower);
-    if (reply.signal.aborted || resumePowerScope() !== scope || !isCurrentGameTarget(captured)) return staleGameControl();
+    if (reply.signal.aborted || !powerCurrent() || !isCurrentGameTarget(captured)) return staleGameControl();
     if (!nativeResult) return unsettledResume('暂停结果尚未确认，正在重新读取当前游戏状态');
     const nativeOkCount = Number(nativeResult?.okCount) || 0;
     const nativeFailCount = Number(nativeResult?.failCount) || 0;
@@ -408,38 +440,38 @@ export async function suspendGame(
 
 export async function resumeGame(preflight?: AbortSignal, expectedTarget?: GameTargetIdentity, quickMenu = false): Promise<GameCtlResult> {
   const target = expectedTarget && captureGameControlTarget(expectedTarget.pid, expectedTarget.processCreated, expectedTarget);
-  const scope = resumePowerScope();
+  const permit = captureSharedPowerPublicationPermit(getSharedPowerLifecycle);
   return withControlLock(async () => {
-    if (pendingResume) return readPendingResume(pendingResume);
+    if (pendingResume) return reconcileResumeForManualControl(pendingResume);
     if (expectedTarget && (!target || !isCurrentGameTarget(target))) return staleGameControl();
-    if (!scope || resumePowerScope() !== scope || preflight?.aborted) return staleGameControl();
+    if (!permit?.current() || preflight?.aborted) return staleGameControl();
     const read = new AbortController();
     const abortRead = () => read.abort();
-    const stopPower = onSharedPowerLifecycle(power => {
-      if (resumePowerScope(power) !== scope) abortRead();
-    }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    const stopPower = onSharedPowerLifecycle(() => {
+      if (!permit.current()) abortRead();
+    }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true });
     preflight?.addEventListener('abort', abortRead, { once: true });
-    if (preflight?.aborted || resumePowerScope() !== scope) abortRead();
+    if (preflight?.aborted || !permit.current()) abortRead();
     const stopPreflight = () => {
       stopPower();
       preflight?.removeEventListener('abort', abortRead);
     };
     try {
-      return await resumeGameFromRecord(read.signal, scope, target, stopPreflight, quickMenu);
+      return await resumeGameFromRecord(read.signal, permit, target, stopPreflight, quickMenu);
     } finally {
       stopPreflight();
     }
   });
 }
 
-async function resumeGameFromRecord(preflight: AbortSignal, scope: string,
+async function resumeGameFromRecord(preflight: AbortSignal, permit: ResumeSubmissionPermit,
   target: GameControlTarget | null | undefined, stopPreflight: () => void, quickMenu: boolean): Promise<GameCtlResult> {
-    const current = () => !preflight.aborted && resumePowerScope() === scope && (!target || isCurrentGameTarget(target));
+    const current = () => !preflight.aborted && permit.current() && (!target || isCurrentGameTarget(target));
     const submit = (pids: SuspendedProcessIdentity[], raw: string | undefined,
         settle: ResumeOwner['settle'], preserveUnsentFallback = false) => {
       if (!current()) return Promise.resolve(staleGameControl());
       stopPreflight();
-      return submitGameResume(pids, raw, settle, preserveUnsentFallback, quickMenu);
+      return submitGameResume(pids, raw, settle, permit, preserveUnsentFallback, quickMenu);
     };
     const resumeFromNativeMarkers = (savedRaw: string | undefined, corruptRaw?: string): Promise<GameCtlResult> =>
       submit([], savedRaw, fallback => {
@@ -480,6 +512,17 @@ async function resumeGameFromRecord(preflight: AbortSignal, scope: string,
     }
     catch (error) {
       if (!current()) return staleGameControl();
+      if (quickMenu && !target) {
+        // A denied, oversized or transiently locked cache must not prevent
+        // recovery. Leave bytes we could not observe entirely untouched.
+        return submit([], undefined, fallback => {
+          const resumed = Number(fallback.resumed) || 0;
+          const pending = fallback.recoveryPending === true || !!fallback.failedPids?.length || !!fallback.confirmationPendingPids?.length;
+          return { refreshSuspendedState: true,
+            result: { ok: !pending, okCount: resumed, failCount: Number(pending),
+              msgs: pending ? ['恢复尚未完成，已保留原记录，可重试'] : [] } };
+        });
+      }
       return { ok: false, okCount: 0, failCount: 1, msgs: [`暂停状态读取失败，已保留恢复记录：${(error as Error).message}`] };
     }
     if (!current()) return staleGameControl();
@@ -487,6 +530,7 @@ async function resumeGameFromRecord(preflight: AbortSignal, scope: string,
     let state: any;
     try {
       state = JSON.parse(raw);
+      if (!state || typeof state !== 'object' || Array.isArray(state)) return resumeFromNativeMarkers(raw, raw);
     } catch {
       return resumeFromNativeMarkers(raw, raw);
     }
@@ -541,7 +585,9 @@ async function resumeGameFromRecord(preflight: AbortSignal, scope: string,
     if (recordedValues.length === 0) {
       return resumeFromNativeMarkers(raw, typeof state.recoveryOriginalRaw === 'string' ? state.recoveryOriginalRaw : undefined);
     }
-    return submit(recordedValues, raw, nativeResult => {
+    // The global menu observes the manual marker directory, so recover that
+    // same owner set. Old JSON is still the exact compare-and-set input.
+    return submit(quickMenu && !target ? [] : recordedValues, raw, nativeResult => {
     const nativeOkCount = Number(nativeResult?.resumed) || 0;
     const nativeFailedPids = Array.isArray(nativeResult?.failedPids)
       ? nativeResult.failedPids.filter((pid) => Number.isInteger(pid) && pid > 0)
@@ -601,7 +647,7 @@ export async function closeGame(rootPid: number, name: string, processCreated?: 
     });
     const stopPower = onSharedPowerLifecycle(power => {
       if (!powerCurrent(power)) revoke();
-    }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: !!originalPower });
     // Release this click's wait without cancelling a read shared by other callers.
     if (!powerCurrent()) revoke();
     let valveTarget: Awaited<ReturnType<typeof detectGame>>;
@@ -624,7 +670,7 @@ export async function closeGame(rootPid: number, name: string, processCreated?: 
     const current = () => !reply.signal.aborted && powerCurrent();
     const stopReply = onSharedPowerLifecycle(power => {
       if (!powerCurrent(power)) reply.abort();
-    }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: !!originalPower });
     try {
       const powerPublicationRevision = originalPower ? originalPower.publicationRevision : getSharedPowerLifecycle()?.publicationRevision;
       if (powerPublicationRevision === undefined || !current()) return staleGameControl();
@@ -646,12 +692,15 @@ export async function closeGame(rootPid: number, name: string, processCreated?: 
           };
           if (Number(state.root) === rootPid) {
             if (Array.isArray(state.processes) && state.processes.length > 0) {
+              // This follow-up belongs to the original close, not a later Ready.
+              const permit = captureSharedPowerPublicationPermit(getSharedPowerLifecycle);
+              if (!permit || permit.wire.powerPublicationRevision !== powerPublicationRevision || !current()) return staleGameControl();
               await submitGameResume(state.processes, raw, recovery => {
                 // Closing the root does not prove the rest of the pause debt settled.
                 const settled = recovery.recoveryPending !== true && recovery.failedPids!.length === 0;
                 return { ...(settled ? { record: { raw: null, suspended: false } } : {}),
                   result: { ok: true, okCount: 1, failCount: 0, msgs: [] } };
-              });
+              }, permit);
             } else {
               if (await settlePauseRecord(raw, null) === 'committed' && current()) emitSuspendedState(false);
             }
@@ -696,8 +745,43 @@ function matchesManualPauseMarker(marker: string, pid: number, processCreated: s
   });
 }
 
-export async function hasSuspendedState(rootPid?: number, processCreated?: string, signal?: AbortSignal, anyRecorded = false): Promise<{ suspended: boolean; pid?: number; unconfirmed?: true }> {
+type MarkerKind = 'marker' | 'resume-journal' | 'suspend-pending';
+export interface PauseRead {
+  suspended: boolean;
+  pid?: number;
+  unconfirmed?: true;
+  markerSource?: MarkerKind | 'clear' | 'busy' | 'unavailable' | 'legacy-active' | 'legacy-clear' | 'unknown' | 'read-failed';
+  firstMarkerPid?: number;
+}
+
+export async function hasSuspendedState(rootPid?: number, processCreated?: string, signal?: AbortSignal, anyRecorded = false): Promise<PauseRead> {
   const timeoutMs = PAUSE_RECORD_READ_TIMEOUT_MS;
+  if (anyRecorded) {
+    // Only Native can observe the authoritative manual recovery directory.
+    // The saved JSON can outlive recovery, and the cached PID is only a hint.
+    try {
+      const reply = await invoke<boolean | null | { schema: number; active: boolean | null; busy: boolean;
+        firstMarkerPid: number | null; firstMarkerKind: MarkerKind | null }>(
+        'game.pauseRecord.active', { markerObservationV1: true }, { timeoutMs, signal });
+      signal?.throwIfAborted();
+      if (typeof reply === 'boolean') return { suspended: reply, markerSource: reply ? 'legacy-active' : 'legacy-clear' };
+      if (reply?.schema === 1) {
+        const { active, busy, firstMarkerPid, firstMarkerKind } = reply;
+        const noMarker = firstMarkerPid === null && firstMarkerKind === null;
+        if (active === null && typeof busy === 'boolean' && noMarker)
+          return { suspended: true, unconfirmed: true, markerSource: busy ? 'busy' : 'unavailable' };
+        if (busy === false && active === false && noMarker) return { suspended: false, markerSource: 'clear' };
+        if (busy === false && active === true && firstMarkerPid !== null &&
+            (firstMarkerKind === 'marker' || firstMarkerKind === 'resume-journal' || firstMarkerKind === 'suspend-pending') &&
+            Number.isInteger(firstMarkerPid) && firstMarkerPid > 0 && firstMarkerPid <= 0xffffffff)
+          return { suspended: true, markerSource: firstMarkerKind, firstMarkerPid };
+      }
+    } catch {
+      signal?.throwIfAborted();
+      return { suspended: true, unconfirmed: true, markerSource: 'read-failed' };
+    }
+    return { suspended: true, unconfirmed: true, markerSource: 'unknown' };
+  }
   const exists = (path: string) => fs.exists(path, timeoutMs, signal);
   const read = (path: string, maxBytes: number) => fs.readTextFile(path, maxBytes, { timeoutMs, signal });
   try {
@@ -707,7 +791,6 @@ export async function hasSuspendedState(rootPid?: number, processCreated?: strin
       };
       if (state.recoveryPending === true && (!Number.isInteger(Number(state.root)) || Number(state.root) <= 0))
         return { suspended: true };
-      if (anyRecorded && Number(state.root) > 0) return { suspended: true, pid: Number(state.root) };
       const matches = rootPid === undefined || Number(state.root) === rootPid;
       if (matches && !processCreated) return { suspended: true, pid: Number(state.root) || undefined };
       const owners = matches && Array.isArray(state.processes) ? state.processes.filter(value => value?.pid === rootPid) : [];
@@ -717,22 +800,13 @@ export async function hasSuspendedState(rootPid?: number, processCreated?: strin
       // An unrelated or PID-only record cannot hide a newer exact native pause.
     }
   } catch { signal?.throwIfAborted(); return { suspended: true, unconfirmed: true }; }
-  let nativeAbsenceConfirmed = !anyRecorded;
-  if (anyRecorded) {
-    try {
-      const active = await invoke<boolean>('game.pauseRecord.active', {}, { timeoutMs, signal });
-      if (active === true) return { suspended: true };
-      nativeAbsenceConfirmed = active === false;
-    } catch { signal?.throwIfAborted(); }
-  }
-  const absence = () => nativeAbsenceConfirmed ? { suspended: false } : { suspended: true, unconfirmed: true as const };
-  if (!rootPid) return absence();
+  if (!rootPid) return { suspended: false };
   const mark = manualPauseMarkerPath(rootPid);
   try {
-    if (!(await exists(mark))) return absence();
+    if (!(await exists(mark))) return { suspended: false };
     if (!processCreated) return { suspended: true, pid: rootPid };
     const confirmed = matchesManualPauseMarker(await read(mark, 4096), rootPid, processCreated);
-    return confirmed ? { suspended: true, pid: rootPid } : absence();
+    return confirmed ? { suspended: true, pid: rootPid } : { suspended: false };
   } catch { signal?.throwIfAborted(); return { suspended: true, unconfirmed: true }; } // Unknown transport keeps recovery reachable.
 }
 
@@ -791,8 +865,73 @@ export interface GameInputRedistInstallResult {
   error?: string;
 }
 
-export async function getMouseModeState(signal?: AbortSignal, includeSavedMode=false): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.get', includeSavedMode ? { includeSavedMode } : {}, { signal });
+type MouseModeReadSubscriber = {
+  resolve: (state: MouseModeState) => void;
+  reject: (error: unknown) => void;
+};
+type PendingMouseModeRead = {
+  controller: AbortController;
+  permit: ReturnType<typeof captureSharedPowerPublicationPermit>;
+  subscribers: Set<MouseModeReadSubscriber>;
+};
+const pendingMouseModeReads = new Map<boolean, PendingMouseModeRead>();
+
+export function getMouseModeState(signal?: AbortSignal, includeSavedMode = false): Promise<MouseModeState> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Mouse mode read cancelled'));
+  const expired = () => new Error('电源状态已变化，鼠标挡位读取已取消。');
+  const permit = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
+  if (isNativeRuntime && !permit) return Promise.reject(expired());
+  let entry = pendingMouseModeReads.get(includeSavedMode);
+  if (entry?.permit && !entry.permit.current()) {
+    pendingMouseModeReads.delete(includeSavedMode);
+    entry.controller.abort(expired());
+    entry = undefined;
+  }
+  if (!entry) {
+    const controller = new AbortController();
+    const pending: PendingMouseModeRead = { controller, permit, subscribers: new Set() };
+    entry = pending;
+    pendingMouseModeReads.set(includeSavedMode, pending);
+    const complete = (notify: (subscriber: MouseModeReadSubscriber) => void) => {
+      if (pendingMouseModeReads.get(includeSavedMode) === pending) pendingMouseModeReads.delete(includeSavedMode);
+      for (const subscriber of pending.subscribers) notify(subscriber);
+    };
+    void Promise.resolve().then(async () => {
+      controller.signal.throwIfAborted();
+      if (permit && !permit.current()) throw expired();
+      const state = await invoke<MouseModeState>('mouseMode.get', includeSavedMode ? { includeSavedMode } : {}, { signal: controller.signal });
+      if (permit && !await confirmSharedPowerPublication(permit, controller.signal)) throw expired();
+      controller.signal.throwIfAborted();
+      return state;
+    }).then(
+      state => {
+        if (permit && !permit.current()) complete(subscriber => subscriber.reject(expired()));
+        else complete(subscriber => subscriber.resolve(state));
+      },
+      error => complete(subscriber => subscriber.reject(permit && !permit.current() ? expired() : error)),
+    );
+  }
+  const current = entry;
+  return new Promise<MouseModeState>((resolve, reject) => {
+    const finish = () => {
+      current.subscribers.delete(subscriber);
+      signal?.removeEventListener('abort', abort);
+    };
+    const abort = () => {
+      finish();
+      if (!current.subscribers.size && pendingMouseModeReads.get(includeSavedMode) === current) {
+        pendingMouseModeReads.delete(includeSavedMode);
+        current.controller.abort();
+      }
+      reject(signal?.reason ?? new Error('Mouse mode read cancelled'));
+    };
+    const subscriber: MouseModeReadSubscriber = {
+      resolve: state => { finish(); resolve(state); },
+      reject: error => { finish(); reject(error); },
+    };
+    current.subscribers.add(subscriber);
+    signal?.addEventListener('abort', abort, { once: true });
+  });
 }
 
 export interface MouseBootContext {
@@ -800,28 +939,36 @@ export interface MouseBootContext {
   extensions: Record<string, unknown>;
 }
 
-function mouseControlPower() {
-  if (!isNativeRuntime) return {};
-  const permit = captureSharedPowerPublicationPermit();
-  if (!permit?.current()) throw new Error('电源状态已变化，请在唤醒后重试鼠标操作。');
-  return permit.wire;
+type MouseControlPermit = Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>;
+async function requestMouseControl(command: string, args: Record<string, unknown>, options?: InvokeOptions,
+  bootContext?: MouseBootContext, bootPower?: MouseControlPermit): Promise<MouseModeState> {
+  const permit = isNativeRuntime ? bootPower ?? captureSharedPowerPublicationPermit() : null;
+  const expired = () => new Error('电源状态已变化，请在唤醒后重试鼠标操作。');
+  if (isNativeRuntime && !permit?.current()) throw expired();
+  const result = await invoke<MouseModeState>(command, {
+    ...args, ...permit?.wire, ...(bootContext ? { bootContext } : {}),
+  }, options);
+  // The boot transaction consumes the native receipt to record which steps applied.
+  if (permit && !bootContext && !bootPower && !await confirmSharedPowerPublication(permit, options?.signal)) throw expired();
+  return result;
 }
 
-export async function setMouseBackend(backend: MouseBackend, bootContext?: MouseBootContext, signal?: AbortSignal): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.setBackend', { backend, ...mouseControlPower(), ...(bootContext ? { bootContext } : {}) }, { timeoutMs: 30000, signal });
+export async function setMouseBackend(backend: MouseBackend, bootContext?: MouseBootContext, signal?: AbortSignal, power?: MouseControlPermit): Promise<MouseModeState> {
+  return requestMouseControl('mouseMode.setBackend', { backend }, { timeoutMs: 30000, signal }, bootContext, power);
 }
 
-export async function setMouseModeEnabled(on: boolean, bootContext?: MouseBootContext): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.set', { on, ...mouseControlPower(), ...(bootContext ? { bootContext } : {}) });
+export async function setMouseModeEnabled(on: boolean, bootContext?: MouseBootContext, power?: MouseControlPermit): Promise<MouseModeState> {
+  return requestMouseControl('mouseMode.set', { on }, undefined, bootContext, power);
 }
 
-export async function setMouseModePolicy(mode: 'auto' | 'on' | 'off', bootContext?: MouseBootContext, signal?: AbortSignal, expectedMode?: MouseModeState['savedMode'], desktopMousePreset?: number): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.setPolicy', { mode, ...mouseControlPower(), ...(bootContext ? { bootContext } : {}),
-    ...(expectedMode === undefined ? {} : { expectedMode }), ...(desktopMousePreset === undefined ? {} : { desktopMousePreset }) }, { signal });
+export async function setMouseModePolicy(mode: 'auto' | 'on' | 'off', bootContext?: MouseBootContext, signal?: AbortSignal, expectedMode?: MouseModeState['savedMode'], desktopMousePreset?: number, power?: MouseControlPermit): Promise<MouseModeState> {
+  return requestMouseControl('mouseMode.setPolicy', { mode,
+    ...(expectedMode === undefined ? {} : { expectedMode }), ...(desktopMousePreset === undefined ? {} : { desktopMousePreset }) },
+  { signal }, bootContext, power);
 }
 
 export async function toggleMouseMode(): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.toggle', mouseControlPower());
+  return requestMouseControl('mouseMode.toggle', {});
 }
 
 export async function getGameInputRedistState(): Promise<GameInputRedistState> {

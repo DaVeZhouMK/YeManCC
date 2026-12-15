@@ -3,9 +3,9 @@ import {enterWallpaper,type WallpaperEntrance} from './wallpaperEntrance';
 export interface WallpaperVideoFrame {contextSeq:number;appId:string;opacity?:number;blur?:number;entry:{assetId:string;revision:string;bindingRevision:number;kind:string;url:string;reducedPlayback?:true;recoverOriginal?:true;playback?:typeof DEFAULT_GAME_MEDIA_PLAYBACK};}
 type StartupTiming={reducedPlayback:boolean;prepareMs:number;metadataMs:number|null;seekedMs:number|null;seekTargetS:number|null;};
 type StartupMediaState={seeking:boolean;networkState:number;seekableAtTarget:boolean|null;bufferedAtTarget:boolean|null;};
-interface PlayerOptions {entrance?:WallpaperEntrance;allowed?:()=>boolean;preparing?:(frame:WallpaperVideoFrame)=>void;presented?:(frame:WallpaperVideoFrame,detail:StartupTiming)=>void;observeComposition?:(renewed:boolean)=>boolean;composited?:(frame:WallpaperVideoFrame,detail:{sinceRevealMs:number;presentedFrames:number})=>void;recovering?:(frame:WallpaperVideoFrame,detail:{reason:string;inactiveMs:number;retryDelayMs:number;readyState:number;errorCode?:number;position?:number;startupMediaState?:StartupMediaState;fallbackReportSent?:boolean}&Partial<StartupTiming>)=>void;now?:()=>number;schedule?:(run:()=>void,delay:number)=>ReturnType<typeof setTimeout>;cancel?:(timer:ReturnType<typeof setTimeout>)=>void;}
+interface PlayerOptions {entrance?:WallpaperEntrance;allowed?:()=>boolean;preparing?:(frame:WallpaperVideoFrame)=>void;presented?:(frame:WallpaperVideoFrame,detail:StartupTiming)=>void;retryStaleComposition?:boolean;observeComposition?:(renewed:boolean)=>boolean;composited?:(frame:WallpaperVideoFrame,detail:{sinceRevealMs:number;presentedFrames:number})=>void;recovering?:(frame:WallpaperVideoFrame,detail:{reason:string;inactiveMs:number;retryDelayMs:number;readyState:number;errorCode?:number;position?:number;startupMediaState?:StartupMediaState;fallbackReportSent?:boolean}&Partial<StartupTiming>)=>void;now?:()=>number;schedule?:(run:()=>void,delay:number)=>ReturnType<typeof setTimeout>;cancel?:(timer:ReturnType<typeof setTimeout>)=>void;}
 type VideoAppearance=Pick<CSSStyleDeclaration,'objectFit'|'opacity'|'filter'>;
-type Slot={node:HTMLVideoElement;frame:WallpaperVideoFrame;key:string;ready:boolean;dead:boolean;presented:boolean;compositionRequest:{id:number}|null;animation:Animation|null;playRequested:boolean;appearance:VideoAppearance|null;playback:{start:number;end:number;initialStart:number}|null;loopRange:{duration:number;start:number;end:number}|null;position:number;startedAt:number;metadataAt:number|null;seekedAt:number|null;progressAt:number;stableAt:number|null;interruption:{at:number;reason:string}|null;};
+type Slot={node:HTMLVideoElement;frame:WallpaperVideoFrame;key:string;ready:boolean;dead:boolean;presented:boolean;firstProgressDue?:number;deferredReveal?:boolean;compositionRequest:{id:number}|null;animation:Animation|null;playRequested:boolean;appearance:VideoAppearance|null;playback:{start:number;end:number;initialStart:number}|null;loopRange:{duration:number;start:number;end:number}|null;position:number;startedAt:number;metadataAt:number|null;seekedAt:number|null;progressAt:number;stableAt:number|null;interruption:{at:number;reason:string}|null;};
 const identity=(frame:WallpaperVideoFrame)=>JSON.stringify([frame.appId,frame.entry.assetId,frame.entry.revision,frame.entry.bindingRevision,frame.entry.url,frame.entry.playback||DEFAULT_GAME_MEDIA_PLAYBACK]);
 const progressDeadlineMs=15000,interruptionDeadlineMs=2500,stablePlaybackMs=30000,foregroundRetryMs=60000;
 const derivativeStartupMs=900;
@@ -28,6 +28,10 @@ export class WallpaperPlayers {
   // promise cannot revive a background decoder while React is catching up.
   private admitted(){try{return this.doc.visibilityState!=='hidden'&&this.doc.hasFocus()&&(this.options.allowed?.()??false);}catch{return false;}}
   private active(slot:Slot){return !slot.dead&&this.current===slot;}
+  detachedVideo(container:HTMLElement){
+    const slot=this.current;
+    return slot&&!slot.dead&&this.container===container&&slot.node.parentNode!==container?slot.node:null;
+  }
   private release(slot:Slot|null){
     if(!slot||slot.dead)return;slot.dead=true;
     const compositionRequest=slot.compositionRequest;slot.compositionRequest=null;
@@ -52,7 +56,13 @@ export class WallpaperPlayers {
         }
         const presentationTime=metadata.presentationTime,presentedFrames=metadata.presentedFrames;
         // Chromium's two timestamps can round the same instant differently.
-        if(!Number.isFinite(presentationTime)||presentationTime-started<-.001||!Number.isSafeInteger(presentedFrames)||presentedFrames<1)return;
+        if(!Number.isFinite(presentationTime)||!Number.isSafeInteger(presentedFrames)||presentedFrames<1)return;
+        if(presentationTime-started<-.001){
+          // The first callback may describe a frame queued before reveal.
+          // Share the single renewal with context changes and recheck the recovery budget.
+          if(revealedAt===undefined&&this.options.retryStaleComposition)this.observeComposition(slot,started);
+          return;
+        }
         const sinceRevealMs=presentationTime-(revealedAt??started);
         try{this.options.composited?.(slot.frame,{sinceRevealMs:Math.round(Math.max(0,sinceRevealMs)),presentedFrames});}catch{}
       })};
@@ -75,7 +85,9 @@ export class WallpaperPlayers {
   // check. The callback rechecks real progress before taking recovery action.
   private confirmationDue(slot:Slot){
     if(!slot.ready&&!this.selectedPresented&&canRecoverOriginal(slot.frame))return slot.startedAt+derivativeStartupMs;
-    return Math.min(slot.progressAt+progressDeadlineMs,slot.interruption?slot.interruption.at+(slot.interruption.reason==='seek-timeout'?5000:interruptionDeadlineMs):Infinity);
+    const interruptionDue=slot.interruption?slot.interruption.at+(slot.interruption.reason==='seek-timeout'?5000:interruptionDeadlineMs):Infinity;
+    // A pre-play buffering deadline can also fall just after first reveal.
+    return Math.max(slot.firstProgressDue??0,Math.min(slot.progressAt+progressDeadlineMs,interruptionDue));
   }
   private watch(slot:Slot,due=this.confirmationDue(slot)){
     if(!this.active(slot))return;
@@ -107,6 +119,13 @@ export class WallpaperPlayers {
     if(!this.active(slot)||!slot.ready||slot.node.paused||slot.node.seeking)return;
     const position=observedPosition??slot.node.currentTime;
     if(!Number.isFinite(position)||Math.abs(position-slot.position)<.02)return;
+    // A surface can return without another canplay or seeked. Progress may
+    // finish an already confirmed play, but hidden media cannot renew its watch.
+    if(!slot.presented){
+      if(!slot.deferredReveal)return;
+      this.confirmPlaying(slot);
+      if(!this.active(slot)||!slot.presented)return;
+    }
     slot.position=position;slot.progressAt=this.now();
     // Real progress after an interruption starts a new stability window.
     if(slot.interruption||slot.stableAt===null)slot.stableAt=slot.progressAt;
@@ -114,6 +133,7 @@ export class WallpaperPlayers {
     if(slot.progressAt-slot.stableAt>=stablePlaybackMs)this.retries=0;
   }
   private interrupted(slot:Slot,reason:string){
+    if(reason==='pause')slot.deferredReveal=false;
     if(!this.active(slot)||!slot.ready||slot.node.seeking)return;
     if(!this.admitted()){this.stop();return;}
     this.progress(slot);if(slot.interruption)return;
@@ -129,11 +149,16 @@ export class WallpaperPlayers {
   private recover(slot:Slot,reason='media-error'){
     if(!this.active(slot))return;
     if(!this.admitted()){this.stop();return;}
+    // A playing event can confirm this node before an earlier play promise rejects.
+    if(reason==='play-rejected'&&slot.presented&&!slot.node.paused&&!slot.node.ended&&!slot.node.error&&
+       slot.node.readyState>=2&&slot.node.parentNode===this.container&&slot.node.isConnected!==false)return;
     // Read only the current node error before releasing its src/load state.
     // A timeout, abort, network failure or play() rejection does not prove bad bytes.
     const errorCode=slot.node.error?.code,readyState=slot.node.readyState,inactiveMs=Math.max(0,Math.round(this.now()-slot.progressAt));
     const frame=slot.frame,container=this.container,key=slot.key;
-    const position=slot.ready&&Number.isFinite(slot.node.currentTime)?slot.node.currentTime:undefined;
+    // During a seek currentTime can already point at the failed destination.
+    const resumeAt=slot.ready?(slot.node.seeking?slot.position:slot.node.currentTime):undefined;
+    const position=Number.isFinite(resumeAt)?resumeAt:undefined;
     const coldStartupTimeout=reason==='derivative-startup-timeout';
     // Releasing the source resets its network and seek state. Snapshot only
     // the existing timeout receipt, never sample these ranges during playback.
@@ -150,6 +175,7 @@ export class WallpaperPlayers {
     // sustained playback progress restores the quick budget; rerenders do not.
     const delay=terminal?0:this.retries>=2?foregroundRetryMs:quickRecoveryMs[this.retries++];
     const coldFallback=coldStartupTimeout&&temporary;
+    const version=this.mediaVersion;
     let fallbackReportSent:boolean|void=undefined;
     try{
       // Fold the local send result into the timeout receipt. The separate
@@ -159,6 +185,10 @@ export class WallpaperPlayers {
       try{this.options.recovering?.(frame,{reason,inactiveMs,retryDelayMs:delay,readyState,errorCode,position,...startup,
         ...(typeof fallbackReportSent==='boolean'?{fallbackReportSent}:{})});}catch{}
     }
+    // A recovery notification may synchronously retire or replace this selection.
+    if(this.selectedKey!==key)return;
+    if(!this.admitted()){this.stop();return;}
+    if(version!==this.mediaVersion)return;
     if(terminal){if(!coldFallback)this.reportFailure(key,frame,temporary);return;}
     const recovery={key,frame,container,position};this.recovery=recovery;
     this.mediaTimer=this.schedule(()=>{
@@ -208,12 +238,15 @@ export class WallpaperPlayers {
     const {node,playback:range}=slot;
     if(node.error||node.readyState<2||node.seeking||!range)return;
     if(!slot.ready){
-      if(node.currentTime<range.initialStart-.08)return;
+      const landed=node.currentTime;
+      if(!Number.isFinite(landed)||landed<range.initialStart-.08)return;
+      // Seek rounding is not playback progress at the first watchdog check.
+      slot.position=landed;
       slot.progressAt=this.now();slot.ready=true;node.dataset.ymccPrepared='true';
       // Retire the short cold watch; healthy derivatives use the normal watch.
       if(!this.selectedPresented&&canRecoverOriginal(slot.frame)){this.cancelMedia();this.watch(slot);}
     }
-    this.reveal(slot);
+    this.play(slot);
   }
   private create(frame:WallpaperVideoFrame,key:string,position?:number):Slot {
     const startedAt=this.now();
@@ -239,30 +272,63 @@ export class WallpaperPlayers {
       this.progress(slot,position);
     });
     node.addEventListener('error',()=>this.recover(slot));
+    node.addEventListener('playing',()=>this.confirmPlaying(slot));
     node.addEventListener('seeking',()=>this.seeking(slot));
     for(const event of ['waiting','stalled','pause'])node.addEventListener(event,()=>this.interrupted(slot,event));
     node.src=frame.entry.url;
-    try{this.options.preparing?.(frame);}catch{} // Diagnostics cannot veto startup.
     return slot;
   }
   private play(slot:Slot){
     if(!this.active(slot))return;
     if(!this.admitted()){this.stop();return;}
-    if(!slot.node.paused||slot.playRequested)return;
+    if(!slot.node.paused){
+      if(slot.deferredReveal)this.confirmPlaying(slot);
+      return;
+    }
+    slot.deferredReveal=false;
+    // show() can revisit an already prepared video during a loop seek.
+    // Let the existing seeked/canplay handlers resume the paused decoder.
+    if(slot.playRequested||slot.node.seeking)return;
     slot.playRequested=true;
     // A rejection and a never-settling play use the same bounded recovery as a
     // failed load. Ready-event storms cannot form a microtask retry loop.
-    try{void Promise.resolve(slot.node.play()).catch(()=>this.recover(slot,'play-rejected')).finally(()=>{slot.playRequested=false;});}catch{slot.playRequested=false;this.recover(slot,'play-threw');}
+    try{
+      void Promise.resolve(slot.node.play()).then(
+        ()=>this.confirmPlaying(slot),
+        ()=>this.recover(slot,'play-rejected')
+      ).finally(()=>{slot.playRequested=false;});
+    }catch{slot.playRequested=false;this.recover(slot,'play-threw');}
+  }
+  private confirmPlaying(slot:Slot){
+    // Decode readiness and paused=false can both precede a pending play().
+    // Keep Steam's image until the current source actually starts.
+    if(!this.active(slot)||!slot.ready||slot.presented)return;
+    if(!this.admitted()){this.stop();return;}
+    const node=slot.node;
+    if(node.paused||node.error){slot.deferredReveal=false;return;}
+    // A seek or surface move can overlap both playing and play fulfillment.
+    // Resume on the next ready event or show() without requesting play again.
+    slot.deferredReveal=node.seeking||node.readyState<2||node.parentNode!==this.container||node.isConnected===false;
+    if(slot.deferredReveal)return;
+    this.reveal(slot);
   }
   private reveal(slot:Slot){
     if(!this.active(slot)||!this.container)return;
     if(!this.admitted()){this.stop();return;}
     const node=slot.node;if(node.style.visibility!=='visible')node.style.visibility='visible';
-    if(!slot.presented){slot.presented=true;this.selectedPresented=true;slot.animation=enterWallpaper(node,this.options.entrance);node.dataset.ymccEntrance=this.options.entrance||'fade';this.options.presented?.(slot.frame,this.startupTiming(slot));this.observeComposition(slot);}
+    if(!slot.presented){
+      slot.presented=true;this.selectedPresented=true;
+      // Late play confirmation needs time to advance, but isn't itself progress.
+      slot.firstProgressDue=this.now()+interruptionDeadlineMs;
+      try{slot.animation=enterWallpaper(node,this.options.entrance);}catch{/* An unavailable transition must not block the ready marker. */}
+      node.dataset.ymccEntrance=this.options.entrance||'fade';
+      try{this.options.presented?.(slot.frame,this.startupTiming(slot));}catch{/* Diagnostics cannot veto playback. */}
+      if(!this.active(slot)||!this.container)return;
+      this.observeComposition(slot);
+    }
     const target=this.container.parentElement;
     if(target!==this.readyTarget){this.clearReadyTarget();this.readyTarget=target;}
     if(target&&target.getAttribute('data-ymcc-wallpaper-ready')!=='true')target.setAttribute('data-ymcc-wallpaper-ready','true');
-    this.play(slot);
   }
   show(container:HTMLElement,frame:WallpaperVideoFrame){
     if(!this.admitted()){this.stop();return;}
@@ -297,7 +363,16 @@ export class WallpaperPlayers {
   private display(container:HTMLElement,frame:WallpaperVideoFrame,key:string,position?:number){
     if(!this.admitted()){this.stop();return;}
     if(this.selectedKey!==key||this.failure?.key===key)return;
-    if(this.current?.key!==key){this.releaseCurrent();this.current=this.create(frame,key,position);this.watch(this.current);}
+    if(this.current?.key!==key){
+      this.releaseCurrent();
+      const created=this.current=this.create(frame,key,position);
+      this.container=container;
+      try{this.options.preparing?.(frame);}catch{} // Diagnostics cannot veto startup.
+      if(!this.active(created))return;
+      if(!this.admitted()){this.stop();return;}
+      this.watch(created);
+      if(created.frame!==frame||this.container!==container)return;
+    }
     const slot=this.current!;slot.frame=frame;this.container=container;
     const node=slot.node;
     const objectFit=frame.entry.playback?.fit||'cover',opacity=String(frame.opacity??.64),filter=(frame.blur??0)>0?`blur(${frame.blur}px)`:'none';
@@ -305,9 +380,10 @@ export class WallpaperPlayers {
     if(!appearance||appearance.objectFit!==objectFit||appearance.opacity!==opacity||appearance.filter!==filter){
       slot.appearance={objectFit,opacity,filter};Object.assign(node.style,slot.appearance);
     }
-    const visibility=slot.ready?'visible':'hidden';if(node.style.visibility!==visibility)node.style.visibility=visibility;
+    const visibility=slot.presented?'visible':'hidden';if(node.style.visibility!==visibility)node.style.visibility=visibility;
     if(node.parentNode!==container)container.appendChild(node);
     // Metadata and the selected random seek must be ready before play().
-    if(slot.ready)this.reveal(slot);
+    if(slot.presented)this.reveal(slot);
+    if(slot.ready)this.play(slot);
   }
 }

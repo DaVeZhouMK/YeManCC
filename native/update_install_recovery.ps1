@@ -307,6 +307,8 @@ function Test-YmccUpdaterUserSettingsTarget([string]$Root,[string]$Relative,[swi
     }
     if ($null -eq $path) { return $false }
     if ($MemReductIniOnly) { return $path -ieq 'MG-AUTO\memreduct.ini' }
+    # These files belong to the local process recovery owner, including during rollback.
+    if ($path -match '\A(?:Sleep\\(?:manual-suspended|suspended)(?:\\|\z)|Sleep\\quickapp_suspended\.json\z)') { return $true }
     if ($ProtectContainers -and $path -match '\A(?:Sleep|ui-background)\z') { return $true }
     # Mirror PowerControl/settings-baseline.json and the package ownership
     # filter; incoming settings or manifests cannot expand this exclusion.

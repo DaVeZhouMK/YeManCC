@@ -29,16 +29,19 @@ int main() {
         std::unique_lock lock(mutex);
         return changed.wait_for(lock, std::chrono::seconds(2), [&] { return runtime.snapshot().phase == phase; });
     };
-    check(!runtime.snapshot().enabled, "default must be disabled");
+    check(!runtime.snapshot().enabled, "default must be disabled");    check(!runtime.isEnabled(), "default Ready gate closed");
+
     runtime.observeSteam(1); check(attempts == 0, "Steam cannot start disabled loader");
-    runtime.observeSteam(0); check(runtime.setEnabled(true), "enable worker");
+    runtime.observeSteam(0); check(runtime.setEnabled(true), "enable worker");    check(runtime.isEnabled(), "Ready gate follows enabled worker");
+
     check(awaitPhase("waiting-steam"), "wait for Steam, no polling"); check(attempts == 0, "no preflight when Steam absent");
     runtime.observeSteam(1); check(awaitPhase("unavailable"), "explicit source preflight blocks startup");
     check(attempts == 1, "one startup attempt"); check(runtime.snapshot().pid == 0, "no external process started");
     runtime.observeSteam(1); check(attempts == 1, "duplicate Steam state no retry");
     runtime.observeSteam(0); check(awaitPhase("waiting-steam"), "Steam exit releases linked runtime");
     runtime.observeSteam(1); check(awaitPhase("unavailable"), "genuine next session retries once"); check(attempts == 2, "bounded session retry");
-    runtime.setEnabled(false); check(runtime.snapshot().phase == "disabled", "disable stops native worker synchronously");
+    runtime.setEnabled(false); check(runtime.snapshot().phase == "disabled", "disable stops native worker synchronously");    check(!runtime.isEnabled(), "Ready gate closes on disable");
+
     runtime.setEnabled(false,"decky-render-failed");
     check(runtime.snapshot().reason=="decky-render-failed","safety reason survives synchronous normal close");
     runtime.observeSteam(0);runtime.observeSteam(1,true);

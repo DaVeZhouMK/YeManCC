@@ -12,7 +12,7 @@ $D = Get-SimDefaults
 $testPowerShell = Join-Path $PSHOME 'pwsh.exe'
 if(-not (Test-Path -LiteralPath $testPowerShell -PathType Leaf)){throw 'This test suite requires the current PowerShell 7 runtime'}
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'invariants' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = New-SimSuiteOutputDirectory $OutDir
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $script:Cases = New-Object System.Collections.ArrayList
 function Inv([string]$id, [string]$name, [bool]$ok, [string]$actual) {
@@ -41,7 +41,7 @@ if (-not $p2.HasExited) { try { $p2.Kill() } catch { } }
 
 # I4：未知即拒绝且 changeCallCount==0（门未建立时）
 $stubLog = Join-Path $OutDir "stub-unknown-$stamp.jsonl"
-$stub = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', (Join-Path $testsDir 'stub_host.ps1'), '-Port', '8897', '-State', 'gate-unknown', '-LogPath', $stubLog) -PassThru -WindowStyle Hidden
+$stub = Start-Process -FilePath $testPowerShell -ArgumentList @('-NoLogo', '-NoProfile', '-File', ('"{0}"' -f (Join-Path $testsDir 'stub_host.ps1')), '-Port', '8897', '-State', 'gate-unknown', '-LogPath', ('"{0}"' -f $stubLog)) -PassThru -WindowStyle Hidden
 Start-Sleep -Seconds 2
 $gate = Test-SimActionGate -Base 'http://127.0.0.1:8897' -Token 'x' -Kind 'external'
 $posts = 0
@@ -166,7 +166,7 @@ $report = [ordered]@{ at = (Get-Date).ToString('o'); tool = Get-SimFileIdentity 
   cases = @($script:Cases); failed = $failed.Count; verdict = $verdict
   note = '14 条机器可判定不变量（睡眠/风扇侧，含 I13 真实Host有界退出/诚实失败回归、I14 唤醒恢复窗口对齐）；realSleepPerformed=false；沙箱宿主自启自清' }
 $jf = Join-Path $OutDir ("invariants-$stamp.json")
-[IO.File]::WriteAllText($jf, ($report | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $jf ($report | ConvertTo-Json -Depth 8)
 Write-Host ("invariants: cases={0} failed={1} -> {2}" -f @($script:Cases).Count, $failed.Count, $verdict) -ForegroundColor $(if ($failed.Count) { 'Red' } else { 'Green' })
 Write-Host ("report=" + $jf)
 if ($failed.Count -eq 0) { exit 0 } else { exit 2 }

@@ -23,10 +23,11 @@ export async function runAutomaticRecoveryTransport({root,dir,apiInputs,actualBr
  const socket=get(transport,'BoundedSocket','struct');
  assert.equal(socket.split('        if (h) WinHttpCloseHandle(h);').length,2);
  const leaky=socket.replaceAll('BoundedSocket','LeakyBoundedSocket').replace('        if (h) WinHttpCloseHandle(h);','        // Semantic negative: final owned socket close removed.');
- const run=get(transport,'run'),socketLine='        BoundedSocket bounded(socket, socketBudget);';assert.equal(run.split(socketLine).length,2);
- const observed=run.replace(socketLine,'        WatchdogWitness witness; BoundedSocket bounded(socket, socketBudget); witness.bind(bounded.watchdog);');
+ const run=get(transport,'run'),socketLine='        BoundedSocket bounded(socket, menuReadDeadline ? remaining() : socketBudget);';assert.equal(run.split(socketLine).length,2);
+ const witnessLine='        WatchdogWitness witness; '+socketLine.trimStart()+' witness.bind(bounded.watchdog);';
+ const observed=run.replace(socketLine,witnessLine);
  const negative=observed.replace('inline Json run(','inline Json runLeaky(').replace('BoundedSocket bounded(','LeakyBoundedSocket bounded(');
- assert.equal(observed.replace('        WatchdogWitness witness; BoundedSocket bounded(socket, socketBudget); witness.bind(bounded.watchdog);',socketLine),run);
+ assert.equal(observed.replace(witnessLine,socketLine),run);
  const sourceBlock=(name,first,last)=>{
   const a=transport.indexOf(first),b=transport.indexOf(last,a+first.length);
   assert(a>=0&&b>a&&transport.indexOf(first,a+first.length)<0,name);

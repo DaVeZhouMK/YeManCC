@@ -137,7 +137,7 @@ static void observationBoundaryCases(const ymccCommonHid::Device& seed,HANDLE ha
     fakeOs.tick+=10000;check(!read(false),"same unrelated source retains input");
     check(eventCount("gamepad-common-hid-observation")==count&&fakeOs.clockCalls==clock,"unallowed steady state has no periodic clock or log");
     Epoch e;check(context(e),"selected steady control retains actual context");
-    original.wButtons=0;lane.observe(e,{{XINPUT_GAMEPAD_A},++sequence,fakeOs.tick,false,true,32768});
+    original.wButtons=0;rawReportPower=g_inputCaptureGamepadSnapshot.sharedPower;lane.observe(e,{{XINPUT_GAMEPAD_A},++sequence,fakeOs.tick,false,true,32768});
     fakeOs.tick+=1000;check(read(true),"selected observation retains admitted production sample");
     eligibilityJson(15,true,true,true,true);
     const auto selectedClock=fakeOs.clockCalls,selectedLogs=eventCount("gamepad-common-hid-observation"),selectedPlatform=commonHidPlatformQueries;
@@ -180,7 +180,7 @@ static void observationBoundaryCases(const ymccCommonHid::Device& seed,HANDLE ha
     ++fakeOs.tick;
     check(!countedRead(true,2,0,1),"changed FSE value admits only at original diagnostic1000ms gate");
     eligibilityJson(15,true,true,true,true);
-    lane.observe(e,{{XINPUT_GAMEPAD_A},++sequence,fakeOs.tick,false,true,32768});fakeOs.tick+=1000;
+    rawReportPower=g_inputCaptureGamepadSnapshot.sharedPower;lane.observe(e,{{XINPUT_GAMEPAD_A},++sequence,fakeOs.tick,false,true,32768});fakeOs.tick+=1000;
     check(countedRead(true,2,1,1),"restore original selected baseline before original throw control");
     runtimeProjectionCases.push_back("observation/steady-selected-unallowed");
     const auto throwQueries=registrationQueries,throwWindows=windowQueries,throwOwners=windowOwnerQueries;

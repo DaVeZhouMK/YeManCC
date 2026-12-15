@@ -108,15 +108,26 @@ internal static class FanColdStartupChecks
             var timeoutClock = Stopwatch.StartNew();
             var missingHandshake = client.SendAsync(Request(HttpMethod.Post, "/api/handshake", token));
             check("missing initialization result enters only one capability call", await Task.Run(() => device.Entered.Wait(2000)));
-            using (var timeoutResponse = await missingHandshake.WaitAsync(TimeSpan.FromSeconds(16)))
-            using (var timeoutBody = JsonDocument.Parse(await timeoutResponse.Content.ReadAsStringAsync()))
-                check("unreturned metadata reaches bounded unavailable result", timeoutResponse.StatusCode == HttpStatusCode.OK && !timeoutBody.RootElement.GetProperty("supported").GetBoolean());
+            using var timeoutResponse = await missingHandshake.WaitAsync(TimeSpan.FromSeconds(16));
+            var timeoutJson = await timeoutResponse.Content.ReadAsStringAsync();
+            using (var timeoutBody = JsonDocument.Parse(timeoutJson))
+                check("unreturned metadata reaches bounded unavailable result", timeoutResponse.StatusCode == HttpStatusCode.OK &&
+                    !timeoutBody.RootElement.GetProperty("supported").GetBoolean() &&
+                    timeoutBody.RootElement.GetProperty("initializationTimedOut").GetBoolean());
             check("unreturned owner consumes the original finite HC timeout", timeoutClock.ElapsedMilliseconds >= 14000 && timeoutClock.ElapsedMilliseconds < 17000);
             using (var healthResponse = await client.SendAsync(Request(HttpMethod.Get, "/health", token)))
                 check("health still responds after the HC deadline", healthResponse.StatusCode == HttpStatusCode.OK);
-            using (var retryResponse = await client.SendAsync(Request(HttpMethod.Post, "/api/handshake", token)))
-            using (var retryBody = JsonDocument.Parse(await retryResponse.Content.ReadAsStringAsync()))
-                check("retry cannot create a second in-flight initialization owner", !retryBody.RootElement.GetProperty("supported").GetBoolean() && device.CapabilityCalls == beforeTimeoutCalls + 1);
+            await Task.Delay(1000);
+            using var retryResponse = await client.SendAsync(Request(HttpMethod.Post, "/api/handshake", token));
+            var retryJson = await retryResponse.Content.ReadAsStringAsync();
+            using (var retryBody = JsonDocument.Parse(retryJson))
+                check("retry cannot create a second in-flight initialization owner",
+                    retryResponse.StatusCode == HttpStatusCode.OK && retryBody.RootElement.GetProperty("initializationTimedOut").GetBoolean()
+                    && !retryBody.RootElement.GetProperty("supported").GetBoolean() && device.CapabilityCalls == beforeTimeoutCalls + 1);
+            File.WriteAllText(Path.Combine(evidence, "handshake-pending.json"), JsonSerializer.Serialize(new[] {
+                new { status = (int)timeoutResponse.StatusCode, body = timeoutJson },
+                new { status = (int)retryResponse.StatusCode, body = retryJson }
+            }));
             device.Release.Set();
             var settleClock = Stopwatch.StartNew();
             while ((bool)Field(backend, "operationTimedOut")! && settleClock.ElapsedMilliseconds < 2000) await Task.Delay(10);
@@ -129,6 +140,34 @@ internal static class FanColdStartupChecks
             var logged = File.ReadAllLines(logPath).Select(line => JsonDocument.Parse(line)).ToArray();
             try { check("only three explicit results are recorded, preserving unavailable retries", logged.Count(d => d.RootElement.GetProperty("eventName").GetString() == "startup.handshake") == 3); }
             finally { foreach (var document in logged) document.Dispose(); }
+            check("late metadata owner actually retired", !(bool)Field(backend, "operationTimedOut")!);
+            var recoveredClock = Stopwatch.StartNew();
+            using var recovered = await client.SendAsync(Request(HttpMethod.Post, "/api/handshake", token))
+                .WaitAsync(TimeSpan.FromSeconds(4));
+            var recoveredJson = await recovered.Content.ReadAsStringAsync();
+            using var recoveredBody = JsonDocument.Parse(recoveredJson);
+            File.WriteAllText(Path.Combine(evidence, "handshake-replay.json"), JsonSerializer.Serialize(new[] {
+                new { status = (int)timeoutResponse.StatusCode, body = timeoutJson },
+                new { status = (int)recovered.StatusCode, body = recoveredJson }
+            }));
+            check("next authenticated handshake recovers exactly once after timeout",
+                recovered.StatusCode == HttpStatusCode.OK && recoveredBody.RootElement.GetProperty("supported").GetBoolean()
+                && device.CapabilityCalls == beforeTimeoutCalls + 2);
+            check("recovered handshake still cannot grant control",
+                !recoveredBody.RootElement.GetProperty("hardwareWritesEnabled").GetBoolean());
+            rows.Add(new { name = "recovered-after-timeout", elapsedMs = recoveredClock.ElapsedMilliseconds,
+                capabilityCalls = device.CapabilityCalls, hardwareCalls = 0 });
+            using var readback = await client.SendAsync(Request(HttpMethod.Get, "/api/state", token))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            var stateJson = await readback.Content.ReadAsStringAsync();
+            File.WriteAllText(Path.Combine(evidence, "recovered-state.json"), JsonSerializer.Serialize(
+                new { status = (int)readback.StatusCode, body = stateJson }));
+            using var readbackBody = JsonDocument.Parse(stateJson);
+            var state = readbackBody.RootElement.GetProperty("state");
+            check("recovered readback has no lease or hardware writes",
+                readback.StatusCode == HttpStatusCode.OK && !state.GetProperty("hardwareWritesEnabled").GetBoolean()
+                && !state.GetProperty("hardwareWritesObserved").GetBoolean()
+                && (!state.TryGetProperty("lease", out var lease) || lease.ValueKind == JsonValueKind.Null));
         }
         finally
         {

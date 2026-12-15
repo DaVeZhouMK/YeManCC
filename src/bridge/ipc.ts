@@ -167,6 +167,9 @@ if (hasWebView) {
       if (typeof generation === 'number' && Number.isSafeInteger(generation) && generation > 0) {
         if (generation <= lastWebViewRecoveryGeneration) return;
         lastWebViewRecoveryGeneration = generation;
+      } else if (lastWebViewRecoveryGeneration > 0) {
+        // An untagged legacy notice cannot supersede an ordered recovery.
+        return;
       }
       rejectAllPending(
         typeof detail?.reason === 'string' ? detail.reason : 'WebView2 is recovering'

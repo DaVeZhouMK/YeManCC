@@ -55,7 +55,14 @@ internal sealed partial class RealHcBackend
             // Rebind only this existing producer when a real child arrives.
             // This is no polling loop and does not reset profile retry budgets.
             if (rearmExisting && activeCurveDuties is not null && powerProfileWatchdog is not null) EnsurePowerProfileWatchdog();
-            cpuTemperatureMonitor?.RequestSampleDelivery();
+            if (cpuTemperatureMonitor is { } monitor)
+            {
+                // A successful dispatch belongs to the previous grant. Poll
+                // resets its delivery flag on every new sample, so invalidate
+                // the backend's duplicate check as well as the in-flight poll.
+                lastDispatchedFanProfile = null;
+                monitor.RequestSampleDelivery();
+            }
             return true;
         }
     }

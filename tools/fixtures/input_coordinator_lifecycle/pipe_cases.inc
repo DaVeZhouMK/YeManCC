@@ -418,6 +418,7 @@ static InputCaptureGamepadSnapshot fullPipeReadNow(int family){
  const bool capturedBefore=ymcc::inputHost::sharedPower::capture(&readSharedSystemPower,sgShouldKeepInputDuringStandby(),before);
  InputCaptureGamepadSnapshot v;v.readStartedTick=GetTickCount64();
  v.live=true;v.inputSource=family?"xinput":"msi-dinput";v.connectedMask=family?1:0;
+ v.readBindingOrdinal=inputCaptureReadBindingOrdinal(inputCaptureBindStandardInput(&v));
  v.readAttemptSequence=++attempt;v.readPowerGeneration=capturedBefore?before.generation:0;
  v.readTopologyGeneration=g_xinputTopologyEpoch.load();v.readIdentityGeneration=g_xinputSlotIdentityEpoch.load();
  v.readMsiSourceRevision=g_msiMainSourceRevision.load();v.readMsiModeGeneration=g_msiFeedbackModeGeneration.load();

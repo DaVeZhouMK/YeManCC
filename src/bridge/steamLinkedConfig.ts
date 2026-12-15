@@ -71,9 +71,10 @@ export async function readSteamLinkedConfig(signal: AbortSignal, afterPowerScope
 
 export async function editSteamLinkedConfig(
   config: SteamLinkedConfig, edit: SteamLinkedEdit, powerScope: SharedPowerWriteScope, signal: AbortSignal, requestId: string,
+  powerPublicationRevision?: number,
 ): Promise<SteamLinkedEditResult> {
   // A renderer timeout would not cancel an edit still queued in Native.
-  const reply = object(await invoke('steam.links.config.edit', { ...edit, powerScope, requestId }, { signal, timeoutMs: readTimeoutMs }));
+  const reply = object(await invoke('steam.links.config.edit', { ...edit, powerScope, requestId, powerPublicationRevision }, { signal, timeoutMs: readTimeoutMs }));
   const status = reply?.status;
   if (status === 'conflict' || status === 'unavailable' || status === 'unconfirmed') return { status };
   const unconfirmed = { status: 'unconfirmed' } as const;

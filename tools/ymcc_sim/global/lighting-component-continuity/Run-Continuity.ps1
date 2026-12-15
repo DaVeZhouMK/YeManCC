@@ -2,17 +2,42 @@
 param([Parameter(Mandatory=$true)][string]$EvidenceDir,[Parameter(Mandatory=$true)][string]$ReviewedContractPath)
 $ErrorActionPreference='Stop'
 $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../..')).TrimEnd('\')
+$workspace='G:\YeManCC-Work'
+$tempBase=Join-Path $workspace 'Temp'
 $out=[IO.Path]::GetFullPath($EvidenceDir).TrimEnd('\')
+function Need([bool]$ok,[string]$code){if(-not $ok){throw $code}}
+function AssertWorkspaceDirectory([string]$path,[switch]$AllowMissing){
+ Need ($path.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase)) 'CONTINUITY_WORKSPACE_SCOPE'
+ $current=$workspace
+ foreach($part in @('')+@($path.Substring($workspace.Length+1).Split('\'))){
+  if($part){$current=Join-Path $current $part}
+  try{$item=Get-Item -LiteralPath $current -Force -ErrorAction Stop}
+  catch [System.Management.Automation.ItemNotFoundException]{if($AllowMissing -and $current -ine $workspace){return};throw}
+  Need ($item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'CONTINUITY_DIRECTORY_REPARSE_OR_NON_DIRECTORY'
+ }
+}
 if($out -ieq $repo -or $out.StartsWith($repo+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Use evidence outside the repository'}
+AssertWorkspaceDirectory $out -AllowMissing
 if(Test-Path -LiteralPath (Join-Path $out 'result.json')){throw 'Fresh continuity evidence required'}
 New-Item -ItemType Directory -Path $out -Force|Out-Null
+AssertWorkspaceDirectory $out
 $result=[ordered]@{schemaVersion=1;kind='lighting-component-continuity';status='BLOCKED';startedUtc=[DateTime]::UtcNow.ToString('o');cases=@();sourceHashes=@();sourceChanges=@();processes=@();claims=@{actualCWritten=$false;hardwareIo=$false;helperMainInvoked=$false;fullPackageExecuted=$false;physicalAcceptance=$false;fullProductAcceptance=$false}}
 $processes=[Collections.Generic.List[object]]::new();$outputMappings=[Collections.Generic.List[object]]::new();$scratch=$null;$success=$false;$inputs=@()
 function Hash([string]$p){(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()}
 function Save([string]$p,$value){[IO.File]::WriteAllText($p,($value|ConvertTo-Json -Depth 60),[Text.UTF8Encoding]::new($false))}
-function Need([bool]$ok,[string]$code){if(-not $ok){throw $code}}
+function RemoveContinuityScratch([string]$path,[DateTime]$createdUtc,[string]$ownerToken){
+ $resolved=[IO.Path]::GetFullPath($path)
+ Need ($resolved -ieq $path -and (Split-Path -Parent $resolved) -ieq $tempBase -and (Split-Path -Leaf $resolved) -cmatch '^ymcc-lc-[0-9a-f]{12}$') 'SCRATCH_CLEANUP_SCOPE'
+ AssertWorkspaceDirectory $resolved
+ Need (@(Get-ChildItem -LiteralPath $resolved -Recurse -Force|Where-Object {$_.Attributes -band [IO.FileAttributes]::ReparsePoint}).Count -eq 0) 'SCRATCH_CLEANUP_REPARSE'
+ AssertWorkspaceDirectory $resolved
+ $marker=Get-Item -LiteralPath (Join-Path $resolved '.owner') -Force
+ Need ((Get-Item -LiteralPath $resolved -Force).CreationTimeUtc -eq $createdUtc -and -not $marker.PSIsContainer -and -not ($marker.Attributes -band [IO.FileAttributes]::ReparsePoint) -and [IO.File]::ReadAllText($marker.FullName) -ceq $ownerToken) 'SCRATCH_CLEANUP_IDENTITY'
+ Remove-Item -LiteralPath $resolved -Recurse -Force
+}
 function RunChild([string]$name,[string]$exe,[string[]]$arguments,[int]$expected,[bool]$nonzero=$false){
  $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$exe;$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+ foreach($key in @('TEMP','TMP','TMPDIR','DOTNET_CLI_HOME','NUGET_PACKAGES','NUGET_HTTP_CACHE_PATH','NUGET_PLUGINS_CACHE_PATH')){$info.Environment[$key]=$scratch}
  $engineModules=$null
  if([IO.Path]::GetFileName($exe) -ieq 'powershell.exe'){
   $engineModules=Join-Path (Split-Path -Parent $exe) 'Modules';Need (Test-Path -LiteralPath $engineModules -PathType Container) 'WINDOWS_PS_MODULES_MISSING'
@@ -40,6 +65,7 @@ function ModuleFile($manifest,[string]$name,[string]$base){$module=@($manifest.m
 try{
  Need ($PSVersionTable.PSEdition -ceq 'Core') 'PWSH_REQUIRED'
  Need ($env:YMCC_SIM_GLOBAL_RUN -ceq '1') 'GLOBAL_OWNED_JOB_REQUIRED'
+ AssertWorkspaceDirectory $tempBase
  . (Join-Path $PSScriptRoot 'New-ReviewedPlan.ps1')
  . (Join-Path $PSScriptRoot 'Test-PortableContract.ps1')
  . (Join-Path $repo 'tools/hc-device-runtime/verify-lighting-catalog-evidence.ps1')
@@ -51,7 +77,13 @@ try{
  Need ([IO.Path]::GetFullPath($plan.installRoot) -ieq [IO.Path]::GetFullPath((Join-Path $bundle 'fixture/before'))) 'FROZEN_REFERENCE_REQUIRED'
  $inputFiles=@($review.requiredTools|ForEach-Object {Join-Path $repo $_})+@(Join-Path $PSScriptRoot 'Test-PortableContract.ps1')+@(Get-ChildItem -LiteralPath $bundle -Recurse -File|ForEach-Object FullName)+@(Get-ChildItem -LiteralPath $source -Recurse -File|ForEach-Object FullName)
  $inputs=@($inputFiles|Sort-Object -Unique|ForEach-Object {$full=[IO.Path]::GetFullPath($_);Need ($full.StartsWith($repo+'\',[StringComparison]::OrdinalIgnoreCase)) 'INPUT_OUTSIDE_REPO';[pscustomobject]@{path=$full.Substring($repo.Length+1).Replace('\','/');sha256=(Hash $full)}})
- $scratch=Join-Path ([IO.Path]::GetTempPath()) ('ymcc-lc-'+[guid]::NewGuid().ToString('N').Substring(0,12));New-Item -ItemType Directory -Path $scratch|Out-Null
+ $candidate=Join-Path $tempBase ('ymcc-lc-'+[guid]::NewGuid().ToString('N').Substring(0,12))
+ AssertWorkspaceDirectory $tempBase
+ $created=New-Item -ItemType Directory -Path $candidate
+ $scratch=$created.FullName;$scratchCreatedUtc=$created.CreationTimeUtc
+ AssertWorkspaceDirectory $scratch
+ $scratchOwner=[guid]::NewGuid().ToString('N')
+ New-Item -ItemType File -Path (Join-Path $scratch '.owner') -Value $scratchOwner|Out-Null
  # RUN_CONSUMERS
 
  $core=(Get-Process -Id $PID).Path;$desktop=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe';$dotnet=(Get-Command dotnet.exe -ErrorAction Stop).Source
@@ -126,10 +158,7 @@ try{
  $result.processes=@($processes)
  if($success -and $scratch){
   try{
-   $resolved=(Resolve-Path -LiteralPath $scratch).ProviderPath;$tempBase=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\');$leaf=Split-Path -Leaf $resolved
-   Need ($resolved -ieq [IO.Path]::GetFullPath($scratch) -and (Split-Path -Parent $resolved) -ieq $tempBase -and $leaf -match '^ymcc-lc-[0-9a-f]{12}$') 'SCRATCH_CLEANUP_SCOPE'
-   Need (@(Get-ChildItem -LiteralPath $resolved -Recurse -Force|Where-Object {$_.Attributes -band [IO.FileAttributes]::ReparsePoint}).Count -eq 0) 'SCRATCH_CLEANUP_REPARSE'
-   Remove-Item -LiteralPath $resolved -Recurse -Force
+   RemoveContinuityScratch $scratch $scratchCreatedUtc $scratchOwner
    $result.scratch=@{path=$scratch;removed=(-not (Test-Path -LiteralPath $scratch));generatedOutputsCopiedIntoCase=$true}
   }catch{$result.status='FAIL';$result.failure=@{message=$_.Exception.Message;phase='owned-scratch-cleanup'}}
  }elseif($scratch){$result.scratch=@{path=$scratch;removed=$false;retainedForFailure=$true}}

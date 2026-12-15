@@ -1,4 +1,5 @@
 import { admitGamepadStatusPosition, type GamepadStatusPosition } from './monitorHudDrag';
+import { HUD_VISIBILITIES, readMonitorHudVisibility, type HudVisibility } from './monitorHudVisibility';
 import { monitorFileSystemDemand } from './monitorNativeDemand';
 import {
   monitorHardwareFresh, monitorCoreFresh, monitorCpuHasProof, monitorCpuFresh,
@@ -200,12 +201,7 @@ export const HUD_CROSSHAIRS = [
   { value: 'ring', label: '圆环' }, { value: 'ring-dot', label: '圆环中心点' },
 ] as const;
 export type HudCrosshair = typeof HUD_CROSSHAIRS[number]['value'];
-export const HUD_VISIBILITIES = [
-  { value: 'always', label: '常驻显示' },
-  { value: 'game-running', label: '游戏开启显示' },
-  { value: 'game-focused', label: '游戏对焦显示' },
-] as const;
-export type HudVisibility = typeof HUD_VISIBILITIES[number]['value'];
+export { HUD_VISIBILITIES, readMonitorHudVisibility, type HudVisibility };
 // Text sizing changes glyph layout, independently from the panel's existing scale.
 export const HUD_TEXT_SCALE_MAX = 4;
 export const HUD_VALUE_SCALE_MAX = 3;
@@ -251,6 +247,8 @@ export interface MonitorOutputPreferences {
   gamepadStatusPosition?: GamepadStatusPosition;
   gamepadStatusScale: number;
   gamepadStatusAppearance: GamepadMappingAppearance;
+  // Display timing belongs to the output, independent of its appearance template.
+  ymccVisibility?: HudVisibility;
   ymccTemplate?: HudTemplateId; ymccTemplateRevision?: number;
   ymccTemplates?: Partial<Record<HudTemplateId, MonitorOutputPreferences['ymcc']>>;
   // Settings-only reset epochs protect each bank from writes queued before reset.
@@ -282,6 +280,9 @@ export function applyMonitorHudChoice(current: MonitorOutputPreferences, context
   }
   if (choice.key === 'underlayImage' && ((current.ymcc.underlayImage ?? '') !== choice.from || choice.value === choice.from)) {
     throw new MonitorUnderlayChanged(current.ymcc.underlayImage ?? '');
+  }
+  if (choice.key === 'visibility') {
+    return normalizeMonitorOutput({ ...current, ymccVisibility: choice.value });
   }
   if (choice.key === 'dataPreset') {
     const {ymcc} = current;
@@ -432,6 +433,11 @@ function normalizeActiveMonitorOutput<T extends HudDisplayPreferences>(raw: unkn
   const prefs=flat(raw,selected);
   // Start new configurations in minimal B; preserve explicit saved choices.
   if(!r.ymcc) prefs.ymcc=flat({ymcc:record(r.ymccTemplates)[selected]??(selected==='B'?{...HUD_DEFAULT_APPEARANCE,scale:HUD_DEFAULT_TEMPLATE_SCALES.B,dataPreset:'minimal',fields:hudDataPresetFields('minimal')}:undefined)},selected).ymcc;
+  // Legacy documents stored timing in the active appearance. Keep the flat
+  // visibility synchronized because the display protocol reads it there.
+  const visibility = readMonitorHudVisibility(raw) ?? 'always';
+  prefs.ymccVisibility = visibility;
+  prefs.ymcc.visibility = visibility;
   prefs.ymccTemplate=selected;
   prefs.ymccTemplateRevision=typeof r.ymccTemplateRevision==='number'&&Number.isSafeInteger(r.ymccTemplateRevision)&&r.ymccTemplateRevision>=0?r.ymccTemplateRevision:0;
   return prefs;
@@ -447,9 +453,16 @@ export function normalizeMonitorOutput(raw?: unknown, includeTemplates=true): Mo
   for(const bank of ['A','B'] as const){const value=resets[bank];if(typeof value==='number'&&Number.isSafeInteger(value)&&value>0)admittedResets[bank]=value;}
   if(Object.keys(admittedResets).length)prefs.ymccTemplateResets=admittedResets;
   const banks=record(r.ymccTemplates);
-  const a=normalizeFlatMonitorOutput({ymcc:banks.A??(selected==='A'||!r.ymccTemplate?record(r.ymcc):undefined)}).ymcc;
-  const b=normalizeFlatMonitorOutput({ymcc:banks.B??{...HUD_DEFAULT_APPEARANCE,scale:HUD_DEFAULT_TEMPLATE_SCALES.B,dataPreset:'minimal',fields:hudDataPresetFields('minimal')}},'B').ymcc;
-  prefs.ymccTemplates={A:a,B:b,[selected]:structuredClone(prefs.ymcc)};
+  // The active appearance is already normalized. Keep its saved copy independent.
+  const templates = {
+    A: selected==='A' ? structuredClone(prefs.ymcc) :
+      normalizeFlatMonitorOutput({ymcc:banks.A??(!r.ymccTemplate?record(r.ymcc):undefined)}).ymcc,
+    B: selected==='B' ? structuredClone(prefs.ymcc) :
+      normalizeFlatMonitorOutput({ymcc:banks.B??{...HUD_DEFAULT_APPEARANCE,scale:HUD_DEFAULT_TEMPLATE_SCALES.B,dataPreset:'minimal',fields:hudDataPresetFields('minimal')}},'B').ymcc,
+  };
+  delete templates.A.visibility;
+  delete templates.B.visibility;
+  prefs.ymccTemplates = templates;
   return prefs;
 }
 export function switchMonitorHudTemplate(raw:MonitorOutputPreferences,selected:HudTemplateId,revision=Date.now()):MonitorOutputPreferences {
@@ -560,11 +573,13 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
   values.diskRead=fileFresh?validNumber(top!.fileReadMBps):null;values.diskWrite=fileFresh?validNumber(top!.fileWriteMBps):null;
   const freshUntil: HudFreshUntil = {};
   // A down/expired HW packet cannot prove the selected GPU's freshness.
-  if (selectedGpu && topFresh) freshUntil.gpu = top!.ts + 6000;
+  if (topFresh) {
+    freshUntil.hardware = top!.ts + (top!.hwLifetimeMs ?? 6000);
+    if (selectedGpu) freshUntil.gpu = freshUntil.hardware;
+  }
   if(fileFresh&&(values.diskRead!==null||values.diskWrite!==null))freshUntil.fileSystem=top!.fileSystemTs!+6000;
   if (fanFresh) freshUntil.fan = top!.fanSpeedTs! + 6000;
   if (fpsLimitFresh) freshUntil.fpsLimit = top!.fpsLimitTs! + 6000;
-  if (topFresh) freshUntil.hardware = top!.ts + 6000;
   if (independentCpu && cpuUsageFresh) freshUntil.cpuUsage = top!.cpuUsageTs! + 6000;
   if (gameFpsFresh) freshUntil.fps = fps!.fpsValidUntil ?? (fps!.fpsObservedAt !== undefined ? fps!.fpsObservedAt + MONITOR_MISSING_GRACE_MS : fps!.ts + 6000);
   if (gameFpsFresh && values.fps1 !== null && fps!.fps1ValidUntil !== undefined) freshUntil.fps1 = fps!.fps1ValidUntil;
@@ -669,7 +684,8 @@ const hudDisplayInputKeys = ['textScale','showCpuName','showGpuName','visibility
   'hideUnavailable','fpsEmphasis','underlay','underlayPreset','underlayOpacity','underlayImage'] as const;
 export function sameHudDisplayInput(owned: HudDisplayAppearance, raw: unknown): boolean {
   const input = record(raw), fields = record(input.fields);
-  return HUD_METRICS.every(metric=>(owned.valueScales?.[metric.id]??1)===(record(input.valueScales)[metric.id]??1)) && input.dataPresetVersion === 1 && hudDisplayInputKeys.every(key => owned[key] === input[key]) &&
+  const valueScales = record(input.valueScales);
+  return HUD_METRICS.every(metric=>(owned.valueScales?.[metric.id]??1)===(valueScales[metric.id]??1)) && input.dataPresetVersion === 1 && hudDisplayInputKeys.every(key => owned[key] === input[key]) &&
     HUD_METRICS.every(metric => owned.fields[metric.id] === fields[metric.id]);
 }
 export function sameHudData(a: HudData, b: HudData, fields?: HudMetricToggles): boolean {

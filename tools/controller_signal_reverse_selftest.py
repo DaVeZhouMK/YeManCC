@@ -474,6 +474,84 @@ class VirtualSignalTests(unittest.TestCase):
         return self.archive({"native-detail.log": [n if native is None else native],
                              "input-host-signal.log": [h if host is None else host], **files})
 
+    def test_export_writer_trigger_comparisons_keep_assembly_and_transport_separate(self):
+        op = dict(schema=1, id="37-400-1", ordinal="1", startedTickMs="400", writerPid=37,
+                  writerProcessCreation100ns="10", scope="admitted-ordinary-log-export;diagnostic-correlation-only")
+        manifest = "processId=37\nexportOperation=" + json.dumps(op) + "\n"
+        n, h = signal_pair()
+        n.update(pid=37, writerProcessCreation100ns="10", writerPid=37)
+        n["source"]["pad"].update(ltByte=161, rtByte=137)
+        n["composition"] = dict(version=1, padScope="post-focus-release-barrier-input;outputPad-is-actual-pre-blend-pad",
+                                inputPad=dict(ltByte=161, rtByte=137), outputPad=dict(ltByte=161, rtByte=137))
+        n["nativeFinalFrame"]["raw"].update(bLeftTrigger=230, bRightTrigger=137)
+        h["canonical"].update(hasRawDomain=True, rawLeftTrigger=230, rawRightTrigger=137)
+        other = copy.deepcopy(n)
+        other["writerProcessCreation100ns"] = "11"
+        other["request"]["commandSequence"] += 1
+        def project(host):
+            return self.archive({"YeManCC-export-manifest.txt": manifest,
+                                 "native-detail.log": [other, n],
+                                 "input-host-signal.log.prev": [host]})["signalEvidence"]["exportWriterTriggerStagesV1"]
+        view = project(h)
+        self.assertEqual((view["nativeRows"], view["exactMatches"]), (1, 1))
+        self.assertEqual(view["selectedToNative"], {"DIFFERENT": 1})
+        self.assertEqual(view["compositionComparisonsV1"], {"selectedToInput": {"MATCH": 1},
+                         "inputToOutput": {"MATCH": 1}, "outputToNativeRaw": {"DIFFERENT": 1}})
+        n["composition"]["version"] = True
+        self.assertEqual(project(h)["compositionComparisonsV1"]["outputToNativeRaw"], {"UNKNOWN": 1})
+        n["composition"]["version"] = 1
+        del n["composition"]["padScope"]
+        n["nativeSignalScopeSchema"] = True
+        self.assertEqual(project(h)["compositionComparisonsV1"]["outputToNativeRaw"], {"UNKNOWN": 1})
+        n["nativeSignalScopeSchema"] = 1
+        self.assertEqual(project(h)["compositionComparisonsV1"]["outputToNativeRaw"], {"DIFFERENT": 1})
+        n["composition"]["padScope"] = "another-stage"
+        self.assertEqual(project(h)["compositionComparisonsV1"]["outputToNativeRaw"], {"UNKNOWN": 1})
+        self.assertEqual(view["nativeToHost"], {"MATCH": 1})
+        example, = view["examples"]
+        self.assertEqual((example["selected"], example["nativeRaw"], example["hostRaw"]),
+                         ([161, 137], [230, 137], [230, 137]))
+        self.assertEqual(example["native"]["line"], 2)
+        self.assertEqual(example["host"]["file"], "input-host-signal.log.prev")
+        h["canonical"]["rawRightTrigger"] = 0
+        self.assertEqual(project(h)["nativeToHost"], {"DIFFERENT": 1})
+        h["canonical"]["hasRawDomain"] = False
+        self.assertEqual(project(h)["nativeToHost"], {"UNKNOWN": 1})
+        h["request"]["commandSequence"] += 2
+        unpaired = project(h)
+        self.assertEqual(unpaired["nativeToHost"], {"UNMATCHED": 1})
+        self.assertEqual(unpaired["exactMatches"], 0)
+        self.assertNotIn("exportWriterTriggerStagesV1", self.audit_pair(n, h)["signalEvidence"])
+
+    def test_frame_calibration_is_distinct_from_the_final_override(self):
+        n, h = signal_pair()
+        n.update(pid=37, writerPid=37, writerProcessCreation100ns="10", nativeSignalScopeSchema=1)
+        op = dict(schema=1, id="37-400-1", ordinal="1", startedTickMs="400", writerPid=37,
+                  writerProcessCreation100ns="10", scope="admitted-ordinary-log-export;diagnostic-correlation-only")
+        n["composition"] = dict(version=1, finalOverride="semantic-neutral")
+        n["semanticNeutral"] = True
+        n["nativeFinalFrame"]["raw"]["bLeftTrigger"] = 0
+        def projection():
+            return self.archive({"YeManCC-export-manifest.txt": "processId=37\nexportOperation=" + json.dumps(op),
+                                 "native-detail.log": [n], "input-host-signal.log": [h]})[
+                                     "signalEvidence"]["exportWriterTriggerStagesV1"]
+        self.assertEqual(projection()["triggerCalibrationRowsV1"], {})
+        for before, after in ((161, 230), (167, 239), (255, 255)):
+            lt = dict(beforeByte=before, afterByte=after, startDeadzonePct=0, fullScalePct=70)
+            n["composition"]["triggerCalibrationV1"] = dict(inputRevision=367, lt=lt)
+            view = projection()
+            self.assertEqual(view["triggerCalibrationRowsV1"], {"calculation-matched": 1})
+            self.assertEqual(view["examples"][0]["triggerCalibrationV1"]["finalOverride"], "semantic-neutral")
+            channel = view["examples"][0]["triggerCalibrationV1"]["channels"]["lt"]
+            self.assertEqual(channel["computedByte"], after)
+            self.assertEqual(channel["finalRawComparison"], "DIFFERENT")
+        lt["afterByte"] = 1
+        self.assertEqual(projection()["triggerCalibrationRowsV1"], {"calculation-mismatch": 1})
+        for change in (dict(startDeadzonePct=70), dict(beforeByte=True), dict(afterByte=256),
+                       dict(fullScalePct=100), dict(fullScalePct=None)):
+            n["composition"]["triggerCalibrationV1"]["lt"] = dict(lt, **change)
+            self.assertEqual(projection()["triggerCalibrationRowsV1"], {"invalid-receipt": 1})
+
     def test_exact_tuple_and_wire_matches_actual_fields(self):
         result = self.audit_pair()
         signals = result["signalEvidence"]

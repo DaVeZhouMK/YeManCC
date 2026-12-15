@@ -26,7 +26,8 @@ static void inputHostNativeSignalEvidence(const FocusFrameContent& finalContent,
     const json& requestReceipt, bool attempted, bool accepted, bool semanticNeutral,
     unsigned long long wireTick, unsigned long long wireSample, unsigned long long requestPower, unsigned long long barrierMask,
     const XINPUT_GAMEPAD& inputPad, const XINPUT_GAMEPAD& outputPad,
-    const FocusStickBlend& blend, bool analogAdmitted) noexcept {
+    const FocusStickBlend& blend, bool analogAdmitted,
+    const XINPUT_GAMEPAD& calibrationPad, const auto& axisCalibration) noexcept {
     try {
         if(!domainLogEnabled("virtual")){nativeControlWindowDisabled();return;}
         const auto now=GetTickCount64();
@@ -79,6 +80,22 @@ static void inputHostNativeSignalEvidence(const FocusFrameContent& finalContent,
                 {"rxShort",blend.rxShort},{"ryShort",blend.ryShort}}},
             {"finalOverride",semanticNeutral ? "semantic-neutral" : "none"},
             {"finalUseMotion",blend.useMotion && !semanticNeutral}};
+        // Use the held computation, not the profile current at logging or export.
+        if(axisCalibration.applied && axisCalibration.config &&
+           ((axisCalibration.ltEdited && calibrationPad.bLeftTrigger) ||
+            (axisCalibration.rtEdited && calibrationPad.bRightTrigger))) {
+            const auto& profile=*axisCalibration.config;
+            const auto trigger=[](BYTE before,BYTE after,const auto& range) {
+                return json{{"beforeByte",before},{"afterByte",after},
+                    {"startDeadzonePct",range.startDeadzonePct},{"fullScalePct",range.fullScalePct}};
+            };
+            json applied={{"inputRevision",profile.revision}};
+            if(axisCalibration.ltEdited && calibrationPad.bLeftTrigger)
+                applied["lt"]=trigger(calibrationPad.bLeftTrigger,axisCalibration.pad.bLeftTrigger,profile.config.lt);
+            if(axisCalibration.rtEdited && calibrationPad.bRightTrigger)
+                applied["rt"]=trigger(calibrationPad.bRightTrigger,axisCalibration.pad.bRightTrigger,profile.config.rt);
+            composition["triggerCalibrationV1"]=std::move(applied);
+        }
         NativeControlWindowDrainTicket controlDrain;
         auto finalFrame=focusIsolationAssembleFrame(finalContent);
         // The transport omits zero; the diagnostic comparison needs an observed zero.

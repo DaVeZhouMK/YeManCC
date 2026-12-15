@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import {createBootFileScratch} from './boot_modes_fixture/harness.mjs';
 import {buildArtifactManifest,validateArtifactManifest,LEGACY_ARTIFACT_FLOOR,verifyBaseline,copyBaseline,
  INTEGRITY_CASES,applyIntegrityFault,auditVariant,expectedStaleTarget,classifyIntegrityRun} from './hc_capability_catalog_integrity.mjs';
 import {getCapabilityCatalogAdapters} from './ymcc_sim/global/capability-catalog/adapter.mjs';
 const clone=value=>JSON.parse(JSON.stringify(value));
 function fixture(t){
- const temp=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(temp,'ymcc-catalog-integrity-'));
- t.after(()=>{const actual=fs.realpathSync(root);assert.equal(path.dirname(actual),temp);assert(path.basename(actual).startsWith('ymcc-catalog-integrity-'));fs.rmSync(actual,{recursive:true,force:true});});
+ const scratch=createBootFileScratch(),root=scratch.root;
+ t.after(()=>scratch.remove());
  const repo=path.join(root,'repo');fs.mkdirSync(repo);
  const artifacts=Object.fromEntries(LEGACY_ARTIFACT_FLOOR.map(file=>[file,'baseline '+file+'\n']));
  artifacts['capabilities/hc-device-catalog.json']=JSON.stringify({scope:{factoryInstantiableClasses:88},domains:{controllerFeedback:{gameOutputCallbackBound:false}}});
@@ -79,8 +79,9 @@ test('reject added unmanifested scratch members',t=>{
 });
 test('real directory junction cannot redirect a manifest source',t=>{
  const f=fixture(t),outside=path.join(f.root,'outside');fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,'file.txt'),'x');
- fs.symlinkSync(outside,path.join(f.repo,'redirect'),'junction');
- const manifest=buildArtifactManifest({'redirect/file.txt':'x'});assert.throws(()=>verifyBaseline(f.repo,manifest),/CATALOG_ARTIFACT_LINK/);
+ const link=path.join(f.repo,'redirect');fs.symlinkSync(outside,link,'junction');
+ try{const manifest=buildArtifactManifest({'redirect/file.txt':'x'});assert.throws(()=>verifyBaseline(f.repo,manifest),/CATALOG_ARTIFACT_LINK/);}
+ finally{fs.unlinkSync(link);}
 });
 for(const spec of INTEGRITY_CASES.slice(1))test('exact target oracle rejects earlier unrelated failure: '+spec.id,t=>{
  const f=fixture(t),target=expectedStaleTarget(f.manifest,spec),stderr='Error: STALE_HC_CAPABILITY_CATALOG: '+target+'\n at generator';

@@ -112,6 +112,10 @@ static bool customSteamLibraryInputSuppressed(){return false;}
 static void nativeKeyboardShortcutsEvaluate(int,int,ULONGLONG,bool,const uint64_t*,bool,uint64_t,const OemProducerTokens* tokens){++actionEvaluations;evaluatedPower=tokens->queuedOemPower;}
 ${fn('oemProducerName')}
 ${fn('nativeOneXOemObserve')}
+struct OemProducerState {
+${block(/^    static bool scopedPreview\(OemProducerId source\) \{[\s\S]*?^    \}/m)}
+${block(/^    static bool scopedAction\(OemProducerId source\) \{[\s\S]*?^    \}/m)}
+};
 ${fn('nativeOemProducerDrain')}
 
 int main(){
@@ -162,7 +166,10 @@ int main(){
  check(events.empty(),"unscoped keyboard edge cannot borrow current Ready");
  const auto currentId=oemVirtualRetainKeyboardEdge(kOemBitM1,43);
  const auto currentEdge=oemVirtualTakeKeyboardEdge(kOemBitM1,currentId);
+ ++activePower.publicationRevision;
  nativeOneXOemObserve(currentEdge.mask,"keyboard-chord",&currentEdge.observationPower);
+ check(events.size()==1&&events[0]["value"]["inputReceiptPowerPublicationRevision"]==currentEdge.observationPower.publicationRevision&&
+       currentEdge.observationPower.publicationRevision<activePower.publicationRevision,"keyboard edge keeps its capture publication when delivery is late");
  check(events.size()==1&&events[0]["value"]["inputReceiptPowerScope"]==json::array({7,4,13})&&events[0]["value"]["actionExecutionProven"]==false,"current keyboard edge carries its original scope without claiming action");
  for(const auto& [family,route]:std::array{std::pair{YmccFamily::Gpd,"gpd-hid"},std::pair{YmccFamily::OneXPlayer,"onex-hid"}}){
   g_machineIdentity.family=family;events.clear();

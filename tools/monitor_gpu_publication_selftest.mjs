@@ -1,12 +1,14 @@
 // Extract the production parser/sole publisher without substitutions; synthetic
 // groups test the worker's exact selector call. Optional one-shot live read uses
 // the existing production reader only; never resident acquisition or GPU stress.
-import fs from 'node:fs';import path from 'node:path';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_GPU_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/sticky-gpu-selection-20261012');fs.mkdirSync(out,{recursive:true});
-const source=fs.readFileSync('native/main.cpp','utf8'),cut=(a,b)=>{const i=source.indexOf(a),j=source.indexOf(b,i);if(i<0||j<i)throw Error(a);return source.slice(i,j);};
-const structure=cut('struct NativeMonitorHw {','\n};')+'\n};',parser=cut('static bool monitorParseHWiNFOView(','// Remains the sole CPU sampling entry'),publisher=cut('static std::string nativeMonitorTopPayloadText(','\nstatic ymcc::monitorgpu::StickySelection g_monitorGpuSelection');
+import fs from 'node:fs';
+import {publicationParts, publishFixture} from './fixtures/monitor_native_publication.mjs';
+
+const root = process.cwd();
+const source = fs.readFileSync('native/main.cpp', 'utf8');
+const {structure, parser, publisher, clock} = publicationParts(source, {includeReader:true});
 if(!source.includes('const auto* selectedGpu=g_monitorGpuSelection.select(hw.gpuReadings,hwHealthy);')||!source.includes('hw.useGpu(selectedGpu);'))throw Error('worker call not matched');
-const r=root.replaceAll('\\','/');const header=`#include <windows.h>\n#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <vector>\n#include <limits>\n#include "${r}/deps/json/json.hpp"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_freshness.h"\n#include "${r}/native/monitor_low_slots.h"\n#include "${r}/native/monitor_frame_time.h"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_fan_receipt.h"\nusing json=nlohmann::json;\nstatic bool domainLogEnabled(const char*){return false;}\nstatic BYTE* barrierView=nullptr;static void monitorTestBarrierPause(int p){if(p==3&&barrierView){uint64_t v=1700000001ULL;memcpy(barrierView+12,&v,8);}}\n`;
+const r=root.replaceAll('\\','/');const header=`#include <windows.h>\n#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <vector>\n#include <limits>\n#include "${r}/deps/json/json.hpp"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_hw_text.h"\n#include "${r}/native/monitor_presented_target.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_freshness.h"\n#include "${r}/native/monitor_low_slots.h"\n#include "${r}/native/monitor_frame_time.h"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_fan_receipt.h"\nusing json=nlohmann::json;\nstatic bool domainLogEnabled(const char*){return false;}\nstatic BYTE* barrierView=nullptr;static void monitorTestBarrierPause(int p){if(p==3&&barrierView){uint64_t v=1700000001ULL;memcpy(barrierView+12,&v,8);}}\n`;
 const tests=String.raw`
 struct Group{uint32_t index,id,instance;std::string name;};
 struct Row{uint32_t group;std::string name,unit;double value;};
@@ -39,12 +41,31 @@ int main(int argc,char**argv){assert(argc>=2);json results=json::array(),frames=
  hw=select(parse({replug},{{20,"GPU Power","W",3},{20,"GPU Core Load","%",15},{20,"GPU Memory Usage","%",50},{20,"GPU Memory Allocated","MB",8192},{20,"GPU Memory Available","MB",8192}}));assert(hw.gpuLoad==15&&hw.gpuMemory.load==50&&hw.gpuMemory.used==8192&&hw.gpuMemory.total==16384);pass("GPU core utilization and VRAM percentage are distinct same-device fields");
  std::vector<Group>many;rows.clear();for(uint32_t i=0;i<70;++i){many.push_back({i,100+i,1,"GPU [#"+std::to_string(i)+"]: bounded-device"});rows.push_back({i,"GPU Power","W",double(i+1)});}hw=parse(many,rows);assert(hw.gpuReadings.size()==64&&hw.gpuPowerW==64);pass("candidate storage bounded at 64, no growth or row-label allocations");
  for(const std::string& unit:{std::string("C"),std::string("\xc2\xb0" "C"),std::string("\xb0" "C"),std::string("\xe2\x84\x83"),std::string("\xa1\xe6")}){auto temperature=parse({nvidia},{{2,"GPU Temperature",unit,63}});assert(temperature.gpuTempC==63);}assert(parse({nvidia},{{2,"GPU Temperature","rpm",63},{2,"GPU Power","W",5}}).gpuTempC<0);pass("C/UTF8 degree-C/ANSI degree-C/UTF8 Celsius/GBK Celsius units accepted; invalid unit rejected");
- Group nonUtf8{2,202,42,std::string("dGPU [#0]: NVIDIA ")+char(0xff)};hw=parse({nonUtf8},fields(2,5,300,0,30,200,16184,.6));p=top(hw);assert(p["gpuPowerW"]==5&&p["gpuName"].get<std::string>().find("\xef\xbf\xbd")!=std::string::npos);pass("ACP/non-UTF8 device label cannot throw while publishing the sole monitor packet");
+ // A trailing 0x81 is incomplete in each supported legacy code page.
+ const Group malformedLabel{2,202,42,"dGPU [#0]: NVIDIA \x81"};
+ for (UINT page : {932u, 936u, 949u, 950u}) {
+     wchar_t wide[128];
+     assert(ymcc::monitorhwtext::decode(malformedLabel.name, wide, page) == 0);
+ }
+ const auto labelRows = fields(2,5,300,0,30,200,16184,.6);
+ hw = parse({malformedLabel}, labelRows);
+ assert(std::string(hw.gpuName.data()) == malformedLabel.name);
+ p = top(hw);
+ assert(p["gpuPowerW"] == 5 && p["gpuName"].is_null());
+ pass("undecodable device label publishes null and preserves GPU power");
+
+ const Group utf8Label{2,202,42,"dGPU [#0]: NVIDIA \xe9\xa1\xaf\xe7\xa4\xba"};
+ p = top(parse({utf8Label}, labelRows));
+ assert(p["gpuPowerW"] == 5 && p["gpuName"] == utf8Label.name);
+ pass("valid UTF-8 device label and GPU power survive publication");
  json live={{"attempted",argc>2&&std::string(argv[2])=="--live"},{"available",false}};
  if(live["attempted"]==true){NativeMonitorHw now;if(monitorReadHWiNFO(now)){live["available"]=true;live["producerPollTime"]=now.producerPollTime;live["cards"]=json::array();for(size_t i=0;i<now.gpuReadings.size();++i){const auto&d=now.gpuReadings.at(i);live["cards"].push_back({{"sensorIndex",d.sensorIndex},{"sensorId",d.key.id},{"instance",d.key.instance},{"name",d.key.name.data()},{"powerW",d.power},{"clockMhz",d.clock},{"usagePct",d.load},{"tempC",d.temperature},{"usedMb",d.memory.used},{"voltageV",d.voltage.volts}});}StickySelection oneShot;now.useGpu(oneShot.select(now.gpuReadings,true));now.gpuPinned=oneShot.pinned();FILETIME ft{};GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER u{};u.LowPart=ft.dwLowDateTime;u.HighPart=ft.dwHighDateTime;const auto currentMs=static_cast<long long>((u.QuadPart-116444736000000000ULL)/10000ULL);const auto producerMs=now.producerPollTime*1000ULL;const auto age=static_cast<unsigned long long>(currentMs)>producerMs?static_cast<unsigned long long>(currentMs)-producerMs:0;MonitorFreshnessState proof;const bool healthy=monitorHwHealthyVerdict(true,now.sharedOk,now.producerPollTime,!monitorFreshnessTick(proof,now.producerPollTime,now.producerPeriodMs,GetTickCount64(),age));live["fresh"]=healthy;live["producerAgeMs"]=age;live["top"]=top(now,healthy,currentMs);}}
  json report={{"ok",true},{"cases",results},{"frames",frames},{"live",live},{"scope","Production native parser/publisher and process selector with synthetic sequences. Optional one-shot production-reader diagnostic only, no install/game/stress or permanent new reader."}};std::ofstream(argv[1])<<report.dump(2);std::cout<<json({{"ok",true},{"cases",results.size()},{"liveAvailable",live["available"]},{"live",live}}).dump(2)<<"\n";
 }
 `;
-fs.writeFileSync(path.join(out,'gpu-publication.cpp'),header+structure+'\n'+parser+'\n'+publisher+'\n'+tests);
-fs.writeFileSync(path.join(out,'build-gpu-test.cmd'),`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "${out}/gpu-publication.cpp" /Fo"${out}/gpu-publication.obj" /Fe"${out}/gpu-publication.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/gpu-publication.exe" "${out}/NATIVE-GPU-RESULT.json"${process.env.YMCC_MONITOR_GPU_LIVE==='1'?' --live':''}\r\nexit /b %errorlevel%\r\n`);
-console.log(path.join(out,'build-gpu-test.cmd'));
+publishFixture({
+  variable: 'YMCC_MONITOR_GPU_OUT', name: 'gpu', stem: 'gpu-publication', executable: 'gpu-publication',
+  receipt: 'NATIVE-GPU-RESULT.json', consumer: 'monitor_gpu_consumer_selftest.mjs',
+  cpp: [header, clock, structure, parser, publisher, tests].join('\n'),
+  live: process.env.YMCC_MONITOR_GPU_LIVE === '1',
+});

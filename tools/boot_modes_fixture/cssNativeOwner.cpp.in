@@ -40,6 +40,7 @@ static struct {steamsession::Session value;steamsession::Session sessionSnapshot
 static steamcssuse::Runtime g_steamCssUse(false,35821,[]{return steamcsseditor::State::Absent;});
 static std::map<std::string,std::function<json(const json&)>> handlers;
 static void ipc_on(const std::string& name,std::function<json(const json&)> callback){handlers[name]=std::move(callback);}
+// ORIGINAL_CSS_POWER
 // ORIGINAL_REGISTRATIONS
 static std::string selectedStage,change;
 static bool changed=false;
@@ -81,8 +82,8 @@ int main(int argc,char** argv){
   if(argc>1&&std::string(argv[1])=="--owned-idle"){Sleep(INFINITE);return 0;}
   need(argc==6,"defaults, wire, root, selection, raw required");json defaults,wire;std::ifstream(argv[1])>>defaults;std::ifstream(argv[2])>>wire;const auto root=std::filesystem::absolute(argv[3]);const bool before=std::string(argv[4])=="before",assignmentOnly=std::string(argv[4])=="assignment";std::filesystem::create_directories(root/L"steam-appearance");std::ofstream raw(argv[5],std::ios::app);
   const auto steamImage=root/L"steam.exe",backend=root/L"CssLoader-Standalone-Headless.exe",entry=root/L"steam-appearance.ps1",link=root/L"backend.path";std::filesystem::copy_file(self(),steamImage);std::filesystem::copy_file(self(),backend);
-  std::ofstream(entry)<<"# SharedProcessQueryProtocol=1 ResidentBackendPolicy=3 AutomaticResultProtocol=2 ManualObservationProtocol=1\nStart-Sleep -Seconds 10\n";
-  std::ofstream(root/L"steam-appearance/resident.ps1")<<"# AppearanceProcessQueryProtocol=2 function Start-ResidentAppearanceBackend\n";std::ofstream(root/L"steam-appearance/idle.ps1")<<"# AppearanceRenderProtocol=4 function Get-AppearanceVariableDefaults\n";std::ofstream(link)<<backend.string();
+  std::ofstream(entry)<<"# SharedProcessQueryProtocol=1 SharedSteamReadProtocol=1 ResidentBackendPolicy=3 AutomaticResultProtocol=2 ManualObservationProtocol=1\nStart-Sleep -Seconds 10\n";
+  std::ofstream(root/L"steam-appearance/resident.ps1")<<"# AppearanceProcessQueryProtocol=3 function Start-ResidentAppearanceBackend\n";std::ofstream(root/L"steam-appearance/idle.ps1")<<"# AppearanceRenderProtocol=4 AppearanceSharedSteamProtocol=1 function Get-AppearanceVariableDefaults\n";std::ofstream(link)<<backend.string();
   OwnedProcess steam,css;steam.handle=launchOwned(steamImage.wstring());css.handle=launchOwned(backend.wstring());FILETIME born{},exit{},kernel{},user{};need(GetProcessTimes(steam.handle,&born,&exit,&kernel,&user)!=FALSE,"Owned Steam exact birth unavailable");g_steamSettingsObserver.value={root.wstring(),GetProcessId(steam.handle),123,(ULONGLONG(born.dwHighDateTime)<<32)|born.dwLowDateTime};
   need(g_steamCssUse.initialize(entry.wstring(),link.wstring(),180000,4000,[](const std::string& stage,const auto&,const auto&,const auto&){
    {std::lock_guard lock(effectsMx);effects.push_back(stage);}if(selectedStage=="begin-publication"&&stage=="begin")mutate();
@@ -108,7 +109,25 @@ int main(int argc,char** argv){
    }
    if(!assignmentOnly){
    reset(defaults,wire["modes"][0]);auto invalid=wire["modes"][0]["beginRequest"];invalid["origin"]="ordinary";bool refused=false;try{handlers.at("steamAppearance.beginUse")(invalid);}catch(...){refused=true;}need(refused&&children.empty(),"Invalid origin reached a helper");controls.push_back({{"stage","invalid-origin-before-native-use"}});
-   reset(defaults,wire["modes"][0]);const auto ordinary=handlers.at("steamAppearance.beginUse")(json::object());const auto token=ordinary.at("token").get<std::string>();const auto ensured=handlers.at("steamAppearance.ensureUse")({{"token",token}});need(ordinary.value("ok",false)&&ensured.value("ok",false)&&ownerReads==0,"Ordinary native use gained boot owner reads");g_steamCssUse.shutdown();const auto observed=childRows();for(const auto& child:observed)need(child["signaled"]==true,"Owned helper survived native Runtime shutdown");need(!g_steamCssUse.worker_.joinable()&&!g_steamCssUse.wake_&&!g_steamCssUse.stop_&&!g_steamCssUse.ensure_&&!g_steamCssUse.helper_,"Native Runtime resources not returned");need(live(css.handle)&&live(steam.handle),"Native cleanup killed resident backend or Steam");controls.push_back({{"stage","ordinary-no-owner-reads-and-real-shutdown"},{"ownerReads",0},{"children",observed},{"runtimeWorkerAndHandlesReturned",true},{"residentAndSteamRetained",true}});
+#ifdef YMCC_CSS_LEASE_POWER_FIXTURE
+   reset(defaults,wire["modes"][0]);
+   const auto refusedRequest=[&](const char* command,const json& args){
+    try{handlers.at(command)(args);return false;}catch(const std::runtime_error&){return true;}
+   };
+   need(refusedRequest("steamAppearance.beginUse",json::object()),"Missing Ready permit acquired a CSS lease");
+   auto original=wire.at("ordinaryPowerBegin");
+   ++cssPublication;
+   need(refusedRequest("steamAppearance.beginUse",original)&&children.empty(),"Stale Ready permit acquired a CSS lease");
+   cssPublication=5;
+   const auto held=handlers.at("steamAppearance.beginUse")(original).at("token");
+   auto proposed=wire.at("ordinaryPowerEnsure");proposed["token"]=held;
+   ++cssPublication;
+   need(refusedRequest("steamAppearance.ensureUse",proposed),"Old publication launched a CSS helper");
+   proposed["powerPublicationRevision"]=cssPublication.load();
+   need(refusedRequest("steamAppearance.ensureUse",proposed)&&children.empty(),"New publication renewed an old CSS lease");
+   cssPublication=5;
+#endif
+   reset(defaults,wire["modes"][0]);const auto ordinary=handlers.at("steamAppearance.beginUse")(wire.at("ordinaryPowerBegin"));const auto token=ordinary.at("token").get<std::string>();auto ordinaryArgs=wire.at("ordinaryPowerEnsure");ordinaryArgs["token"]=token;const auto ensured=handlers.at("steamAppearance.ensureUse")(ordinaryArgs);need(ordinary.value("ok",false)&&ensured.value("ok",false)&&ensured.value("completionEvent",0)==1&&ownerReads==0,"Ordinary native use gained boot owner reads");need(!g_steamCssUse.notifyRequestChanged(),"Ordinary CSS lease gained a boot settings wake");g_steamCssUse.shutdown();const auto observed=childRows();for(const auto& child:observed)need(child["signaled"]==true,"Owned helper survived native Runtime shutdown");need(!g_steamCssUse.worker_.joinable()&&!g_steamCssUse.wake_&&!g_steamCssUse.stop_&&!g_steamCssUse.ensure_&&!g_steamCssUse.helper_,"Native Runtime resources not returned");need(live(css.handle)&&live(steam.handle),"Native cleanup killed resident backend or Steam");controls.push_back({{"stage","ordinary-no-owner-reads-and-real-shutdown"},{"ownerReads",0},{"children",observed},{"runtimeWorkerAndHandlesReturned",true},{"residentAndSteamRetained",true}});
    }else g_steamCssUse.shutdown();
   }else g_steamCssUse.shutdown();
   std::cout<<json{{"status","PASS"},{"rows",rows},{"controls",controls},{"realSteamBusinessOperations",0},{"ownedInertProcessesOnly",true}}.dump()<<'\n';return 0;

@@ -1,9 +1,9 @@
 /** Exact local tools; no PATH search, download or installation. */
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
+import {displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const hashFile = file => sha256(fs.readFileSync(file));
 export function toolRow(file,role) {
@@ -13,10 +13,12 @@ export function toolRow(file,role) {
 }
 export function discoverTools(repoRoot,pythonPath) {
  const require=createRequire(path.join(repoRoot,'package.json'));
- const python=pythonPath??process.env.YMCC_SIM_PYTHON??path.join(os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe');
+ const python=pythonPath??process.env.YMCC_SIM_PYTHON??'G:/YeManCC-Work/Environment/Toolchains/python-embed/3.13.17/python.exe';
  if(typeof python!=='string'||!path.isAbsolute(python)||/[\0\r\n]/.test(python)||/(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(python)||!/^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(path.basename(python)))throw Error('EXPLICIT_EXISTING_PYTHON_REQUIRED');
- if(/(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(fs.realpathSync(python)))throw Error('PYTHON_ALIAS_NOT_ALLOWED');
- const rows=[toolRow(process.execPath,'executed-node'),toolRow(python,'executed-python')];
+ const checkedPython=path.join(displayOwnerDirectory(path.dirname(python)),path.basename(python));
+ if(path.relative(checkedPython,fs.realpathSync.native(checkedPython)))throw Error('PYTHON_ALIAS_NOT_ALLOWED');
+ const pythonRow=toolRow(checkedPython,'executed-python');
+ const rows=[toolRow(process.execPath,'executed-node'),pythonRow];
  const packages={};
  for(const name of ['typescript','vue','esbuild']) {
   try {
@@ -32,7 +34,7 @@ export function discoverTools(repoRoot,pythonPath) {
    packages.esbuild={executed:false,available:false};
   }
  }
- return {node:fs.realpathSync(process.execPath),nodeVersion:process.version,python:fs.realpathSync(python),packages,rows};
+ return {node:rows[0].path,nodeVersion:process.version,python:pythonRow.path,packages,rows};
 }
 export function loadedCommonJsTools(repoRoot) {
  const require=createRequire(path.join(repoRoot,'package.json'));

@@ -14,7 +14,10 @@ inline HWND overlappingForeground(HWND display,HWND foreground) noexcept {
 }
 inline bool foregroundOccludes(HWND display,HWND foreground) noexcept {
     const HWND root=overlappingForeground(display,foreground);
-    if(!root||!(GetWindowLongPtrW(root,GWL_EXSTYLE)&WS_EX_TOPMOST))return false;
+    if(!root)return false;
+    // An ordinary foreground window can cover the HUD if it lost its topmost style.
+    if(!(GetWindowLongPtrW(root,GWL_EXSTYLE)&WS_EX_TOPMOST)&&
+        (GetWindowLongPtrW(display,GWL_EXSTYLE)&WS_EX_TOPMOST))return false;
     HWND before=GetWindow(display,GW_HWNDPREV);
     for(int count=0;before&&count<128;++count,before=GetWindow(before,GW_HWNDPREV))if(before==root)return true;
     return false;

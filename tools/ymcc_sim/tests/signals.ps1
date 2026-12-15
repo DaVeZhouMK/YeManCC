@@ -8,7 +8,7 @@ $simRoot = Split-Path -Parent $testsDir
 . (Join-Path $simRoot 'lib\sim_core.ps1')
 $D = Get-SimDefaults
 if (-not $OutDir) { $OutDir = Join-Path $D.evidenceDir 'signals' }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = New-SimSuiteOutputDirectory $OutDir
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $sigPath = Join-Path $simRoot 'domains\fan\hc_signals.json'
 if (-not (Test-Path -LiteralPath $sigPath)) { Write-Host "MISSING $sigPath" -ForegroundColor Red; exit 3 }
@@ -25,7 +25,7 @@ $report = [ordered]@{
   signals = $signals; policy = @($data.policy)
 }
 $jf = Join-Path $OutDir ("hc-signals-$stamp.json")
-[IO.File]::WriteAllText($jf, ($report | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+Write-SimNewEvidenceText $jf ($report | ConvertTo-Json -Depth 8)
 Write-Host ("signals total={0} spoofable={1} realOnly={2}" -f $report.total, $report.spoofable, $report.realOnly) -ForegroundColor Green
 foreach ($s in $signals) {
   $cls = if ($s.spoofable -eq $true) { 'SPOOFABLE' } else { 'REAL-ONLY' }

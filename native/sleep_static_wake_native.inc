@@ -8,6 +8,7 @@
 #include "sleep_static_wake_policy.h"
 #include "sleep_static_wake_receipt.h"
 #include "sleep_static_wake_schedule.h"
+#include "process_inventory.h"
 #include <windows.h>
 #include <tlhelp32.h>
 #include <winsvc.h>
@@ -21,7 +22,9 @@
 #include <ctime>
 #include <mutex>
 #include <map>
+#include <memory>
 #include <set>
+#include <unordered_set>
 #include <sstream>
 #pragma comment(lib,"advapi32.lib")
 #pragma comment(lib,"setupapi.lib")
@@ -31,15 +34,16 @@
 #pragma comment(lib,"ole32.lib")
 static bool sgAbnormalSourceReady(); // read-only; implemented by the parent
 
+// One automatic worker, from preflight status to the locked scan. No cross-run cache.
+struct SwScanJournal {
+    std::string bytes;
+    json document;
+};
+
 namespace ymcc { namespace staticwake { namespace native {
 static constexpr GUID sleepGroup={0x238c9fa8,0x0aad,0x41ed,{0x83,0xf4,0x97,0xbe,0x24,0x2c,0x8f,0x20}};
 static constexpr GUID rtcWake={0xbd3b718a,0x0680,0x4d9d,{0x8a,0xb2,0xe1,0xd2,0xb4,0xac,0x80,0x6d}};
 static constexpr GUID systemButton={0x4afa3d53,0x74a7,0x11d0,{0xbe,0x5e,0,0xa0,0xc9,0x06,0x28,0x57}};
-inline std::string trim(std::string s) {
-    const auto a=s.find_first_not_of(" \t\r\n");
-    if(a==std::string::npos)return {};
-    return s.substr(a,s.find_last_not_of(" \t\r\n")-a+1);
-}
 inline std::wstring lower(std::wstring s) {
     if(s.empty())return s;
     std::wstring out(s.size(),L'\0');
@@ -60,9 +64,22 @@ inline std::wstring quote(const std::wstring& arg) {
     }
     out.append(slashes*2,L'\\');out.push_back(L'"');return out;
 }
+inline std::string_view takeOutputLine(std::string_view& remaining) {
+    constexpr std::string_view whitespace=" \t\r\n";
+    const auto newline=remaining.find('\n');
+    const auto line=remaining.substr(0,newline);
+    remaining.remove_prefix(newline==std::string_view::npos?remaining.size():newline+1);
+    const auto first=line.find_first_not_of(whitespace);
+    if(first==std::string_view::npos)return {};
+    return line.substr(first,line.find_last_not_of(whitespace)-first+1);
+}
 inline std::vector<std::string> lines(const std::string& text) {
-    std::vector<std::string> out;std::istringstream in(text);std::string line;
-    while(std::getline(in,line)){line=trim(std::move(line));if(!line.empty())out.push_back(line);}
+    std::vector<std::string> out;
+    std::string_view remaining(text);
+    while(!remaining.empty()) {
+        const auto line=takeOutputLine(remaining);
+        if(!line.empty())out.emplace_back(line);
+    }
     return out;
 }
 inline bool decode(const std::string& bytes,std::string& out) {
@@ -74,9 +91,16 @@ inline bool decode(const std::string& bytes,std::string& out) {
         for(std::size_t i=offset;i+1<bytes.size();i+=2)w.push_back(static_cast<wchar_t>(static_cast<unsigned char>(bytes[i])|(static_cast<unsigned>(static_cast<unsigned char>(bytes[i+1]))<<8)));
         if(!w.empty()&&w.back()==0)w.pop_back();out=W2U(w);return true;
     }
-    UINT cp=CP_UTF8;
-    int n=MultiByteToWideChar(cp,MB_ERR_INVALID_CHARS,bytes.data(),static_cast<int>(bytes.size()),nullptr,0);
-    if(!n){cp=GetOEMCP();n=MultiByteToWideChar(cp,0,bytes.data(),static_cast<int>(bytes.size()),nullptr,0);}
+    const int byteCount=static_cast<int>(bytes.size());
+    if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),byteCount,nullptr,0)) {
+        // The validated UTF-8 is already in the output encoding. Preserve the
+        // leading-NUL behavior of W2U and the check for any remaining NUL.
+        if(bytes.front()=='\0')out.clear();
+        else out=bytes;
+        return out.find('\0')==std::string::npos;
+    }
+    const UINT cp=GetOEMCP();
+    const int n=MultiByteToWideChar(cp,0,bytes.data(),byteCount,nullptr,0);
     if(!n)return false;
     std::wstring w(static_cast<std::size_t>(n),L'\0');
     if(!MultiByteToWideChar(cp,cp==CP_UTF8?MB_ERR_INVALID_CHARS:0,bytes.data(),static_cast<int>(bytes.size()),w.data(),n))return false;
@@ -84,10 +108,19 @@ inline bool decode(const std::string& bytes,std::string& out) {
 }
 // Never decode undocumented registry bit masks. Token listing must be complete,
 // including all three invariant section names, or software mutation fails closed.
-inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& out,std::string& error,const std::map<std::string,std::string>* callerNames=nullptr) {
+inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& out,std::string& error,
+                           const std::unordered_set<std::string>* callerNames,
+                           const std::function<bool(std::string&)>& current) {
     if(!callerNames){error="override-caller-name-evidence-required";return false;}
     std::string section;std::set<std::string> sections;
-    for(const auto& line:lines(text)) {
+    std::map<std::string,Json> parsed;
+    std::string_view input(text);
+    unsigned rows=0;
+    while(!input.empty()) {
+        // Check revocation during parsing, including runs of empty lines.
+        if(rows++%32==0&&!current(error))return false;
+        const auto line=takeOutputLine(input);
+        if(line.empty())continue;
         if(line.front()=='['&&line.back()==']') {
             section=line.substr(1,line.size()-2);
             if((section!="PROCESS"&&section!="SERVICE"&&section!="DRIVER")||!sections.insert(section).second){error="override-sections-unsupported-or-duplicate";return false;}
@@ -96,41 +129,85 @@ inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& o
         if(section.empty()){error="override-preamble-unrecognized";return false;}
         // At most three possible token splits, resolved against independent
         // registry NAME evidence. A caller ending in SYSTEM is never guessed.
-        std::string remaining=line,match;std::set<std::string> flags;Json matchedFlags;unsigned matches=0;
+        // Keep the previous lexicographic order in the published JSON array.
+        constexpr const char* flagNames[]={"AWAYMODE","DISPLAY","SYSTEM"};
+        auto remaining=line;
+        std::string key,match;
+        bool ascii=true;
+        unsigned flags=0,matchedFlags=0,matches=0;
         for(unsigned split=0;split<3;++split) {
             const auto last=remaining.find_last_of(" \t");if(last==std::string::npos)break;
-            const auto token=remaining.substr(last+1);
-            if((token!="SYSTEM"&&token!="DISPLAY"&&token!="AWAYMODE")||!flags.insert(token).second)break;
-            remaining=trim(remaining.substr(0,last));
-            const auto key=section+"\n"+keyName(remaining);
+            unsigned flagBit=0;
+            for(unsigned i=0;i<3;++i) {
+                if(remaining.compare(last+1,std::string::npos,flagNames[i])==0) {
+                    flagBit=1u<<i;
+                    break;
+                }
+            }
+            if(!flagBit||(flags&flagBit))break;
+            flags|=flagBit;
+            // Each split shortens the same caller prefix.
+            const auto prefixEnd=last==0?std::string::npos:
+                remaining.find_last_not_of(" \t\r\n",last-1);
+            remaining=remaining.substr(0,prefixEnd==std::string::npos?0:prefixEnd+1);
+            if(split==0) {
+                // Match overrideNameKey's ASCII folding once. For Unicode,
+                // keep the exact Windows mapping of each candidate separately.
+                key.reserve(section.size()+1+remaining.size());
+                key.append(section).push_back('\n');
+                for(unsigned char c:remaining) {
+                    if(c>127||c==0){ascii=false;break;}
+                    key.push_back(static_cast<char>(c>='A'&&c<='Z'?c-'A'+'a':c));
+                }
+            }
+            if(!ascii)key=section+"\n"+keyName(std::string(remaining));
+            else key.resize(section.size()+1+remaining.size());
             if(!callerNames->count(key))continue;
-            ++matches;match=key;matchedFlags=Json::array();for(const auto& flag:flags)matchedFlags.push_back(flag);
+            ++matches;match=key;matchedFlags=flags;
         }
-        if(matches!=1||out.count(match)){error="override-name-evidence-ambiguous-or-mismatched";return false;}
-        out[match]=std::move(matchedFlags);
+        if(matches!=1){error="override-name-evidence-ambiguous-or-mismatched";return false;}
+        const auto insertion=parsed.lower_bound(match);
+        if(insertion!=parsed.end()&&insertion->first==match){error="override-name-evidence-ambiguous-or-mismatched";return false;}
+        Json parsedFlags=Json::array();
+        for(unsigned i=0;i<3;++i) {
+            if(matchedFlags&(1u<<i))parsedFlags.push_back(flagNames[i]);
+        }
+        parsed.emplace_hint(insertion,std::move(match),std::move(parsedFlags));
     }
+    if(!current(error))return false;
     if(sections!=std::set<std::string>{"PROCESS","SERVICE","DRIVER"}){error="override-snapshot-incomplete-or-localized";return false;}
-    if(out.size()!=callerNames->size()){error="override-registry-name-and-CLI-snapshot-differ";return false;}
+    if(parsed.size()!=callerNames->size()){error="override-registry-name-and-CLI-snapshot-differ";return false;}
+    out.swap(parsed);
     return true;
 }
 struct Node {DEVINST dn=0;std::wstring id,service,hardware;std::set<std::wstring> labels;};
 struct Inventory {std::vector<Node> nodes;std::set<DEVINST> protectedNodes;DEVINST root=0;bool protectionReady=false;};
-inline const Node* resolveDeviceLabel(const Inventory& inv,const std::string& name,const char** blocker=nullptr) {
-    const auto label=lower(U2W(name));const Node* match=nullptr;
+inline const Node* lookupDeviceLabel(const Inventory& inv,const std::wstring& label,const char** blocker,bool* known=nullptr) {
+    const Node* match=nullptr;
     for(const auto& n:inv.nodes)if(n.labels.count(label)){
         if(match){if(blocker)*blocker="device-label-not-unique";return nullptr;}
         match=&n;
+        if(known)*known=true;
     }
     if(!match&&blocker)*blocker="device-label-not-found";
     return match;
+}
+inline const Node* resolveDeviceLabel(const Inventory& inv,const std::string& name,const char** blocker=nullptr) {
+    return lookupDeviceLabel(inv,lower(U2W(name)),blocker);
 }
 // Report only the reason for rejection, never the name or instance ID. The
 // exact-one name match AND original ID still gate both the read and the write.
 inline const Node* confirmDeviceTarget(const Inventory& inv,const std::string& name,const std::string& instanceId,std::string& e) {
     const char* blocker=nullptr;
     const auto* node=resolveDeviceLabel(inv,name,&blocker);
-    if(!node){e=blocker;return nullptr;}
     const auto original=lower(U2W(instanceId));
+    if(!node){
+        e=blocker;
+        if(e=="device-label-not-found"&&!original.empty()&&
+           std::any_of(inv.nodes.begin(),inv.nodes.end(),[&](const Node& candidate){return lower(candidate.id)==original;}))
+            e="device-instance-present-original-label-missing";
+        return nullptr;
+    }
     if(original.empty()||lower(node->id)!=original){e="device-instance-id-mismatch";return nullptr;}
     return node;
 }
@@ -143,19 +220,89 @@ inline bool emptyArmedList(const std::vector<std::string>& ls,const Inventory& i
     const auto label=lower(U2W(ls.front()));
     return std::none_of(inv.nodes.begin(),inv.nodes.end(),[&](const Node& node){return node.labels.count(label)!=0;});
 }
-inline bool parseArmed(const std::string& text,const Inventory& inv,std::set<std::string>& names,std::string& e) {
-    const auto ls=lines(text);
+inline bool parseArmed(const std::string& text,const Inventory& inv,std::set<std::string>& names,std::string& e,
+                       std::vector<std::string>* validatedLines=nullptr,std::vector<const Node*>* validatedNodes=nullptr) {
+    auto ls=lines(text);
     if(ls.empty()){e="wake-armed-empty-output-unproven";return false;}
-    if(text.find('\0')!=std::string::npos){e="wake-armed-unrecognized-output";return false;}
-    if(emptyArmedList(ls,inv)){names.clear();return true;}
-    std::set<std::string> parsed;
-    for(const auto& name:ls) {
-        const auto key=keyName(name);const auto label=lower(U2W(name));
-        const bool known=std::any_of(inv.nodes.begin(),inv.nodes.end(),[&](const Node& node){return node.labels.count(label)!=0;});
-        if(!argValid(name)||key.empty()||!known||!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,name.data(),static_cast<int>(name.size()),nullptr,0)){e="wake-armed-unrecognized-output";return false;}
-        parsed.insert(key); // Unrelated duplicate labels are harmless; target resolution is unique.
+    if(text.find('\0')!=std::string::npos){e="wake-armed-embedded-nul";return false;}
+    if(emptyArmedList(ls,inv)){
+        names.clear();
+        if(validatedLines)validatedLines->clear();
+        if(validatedNodes)validatedNodes->clear();
+        return true;
     }
-    names=std::move(parsed);return true;
+    std::set<std::string> parsed;
+    std::vector<const Node*> resolved;
+    if(validatedNodes)resolved.reserve(ls.size());
+    for(const auto& name:ls) {
+        if(!argValid(name)){e="wake-armed-invalid-label-format";return false;}
+        const int inputLength=static_cast<int>(name.size());
+        const int wideLength=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,name.data(),inputLength,nullptr,0);
+        if(!wideLength){e="wake-armed-invalid-utf8";return false;}
+        std::wstring wide(static_cast<std::size_t>(wideLength),L'\0');
+        if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,name.data(),inputLength,wide.data(),wideLength)!=wideLength){
+            e="wake-armed-label-conversion-failed";return false;
+        }
+        const auto label=lower(std::move(wide));
+        auto key=W2U(label);
+        bool known=false;
+        if(validatedNodes)resolved.push_back(lookupDeviceLabel(inv,label,nullptr,&known));
+        else known=std::any_of(inv.nodes.begin(),inv.nodes.end(),[&](const Node& node){return node.labels.count(label)!=0;});
+        if(key.empty()){e="wake-armed-label-conversion-failed";return false;}
+        if(!known){e="wake-armed-label-not-in-inventory";return false;}
+        parsed.insert(std::move(key)); // Unrelated duplicate labels are harmless; target resolution is unique.
+    }
+    names=std::move(parsed);
+    if(validatedLines)*validatedLines=std::move(ls);
+    if(validatedNodes)*validatedNodes=std::move(resolved);
+    return true;
+}
+// Fresh write-boundary reads can reject a missing or replaced device using
+// inventory alone. Never let that target-specific failure seed the shared cache.
+struct DeviceObservation {Inventory inventory;std::set<std::string> armedNames;};
+inline bool readDeviceArmedState(const DeviceObservation& snapshot,const Node& target,
+                                 bool& armed,std::string& error) {
+    bool ambiguousAlias=false;
+    for(const auto& label:target.labels) {
+        const auto labelKey=W2U(label);
+        if(!snapshot.armedNames.contains(labelKey))continue;
+        if(resolveDeviceLabel(snapshot.inventory,labelKey)==&target) {
+            armed=true;
+            return true;
+        }
+        ambiguousAlias=true;
+    }
+    if(ambiguousAlias) {
+        error="wake-armed-target-alias-ambiguous";
+        return false;
+    }
+    armed=false;
+    return true;
+}
+inline bool readDeviceArmedState(const DeviceObservation& snapshot,const std::string& name,
+                                 const std::string& instanceId,bool& armed,std::string& error) {
+    const auto* target=confirmDeviceTarget(snapshot.inventory,name,instanceId,error);
+    return target&&readDeviceArmedState(snapshot,*target,armed,error);
+}
+template<class LoadInventory,class LoadArmed>
+const Node* refreshDeviceTarget(ObservationCache<DeviceObservation>& cache,std::uint64_t now,
+                                const std::string& name,const std::string& instanceId,
+                                LoadInventory loadInventory,LoadArmed loadArmed,std::string& error) {
+    bool rejectedTarget=false;
+    std::size_t targetIndex=0;
+    const bool ok=cache.refresh(now,[&](DeviceObservation& snapshot,std::string& why) {
+        if(!loadInventory(snapshot.inventory,why))return false;
+        const auto* target=confirmDeviceTarget(snapshot.inventory,name,instanceId,why);
+        if(!target) {
+            rejectedTarget=true;
+            return false;
+        }
+        // Use the same confirmed node after the cache takes the inventory.
+        targetIndex=static_cast<std::size_t>(target-snapshot.inventory.nodes.data());
+        return loadArmed(snapshot.inventory,snapshot.armedNames,why);
+    },error);
+    if(rejectedTarget)cache.invalidate();
+    return ok?&cache.value().inventory.nodes[targetIndex]:nullptr;
 }
 inline std::wstring property(HDEVINFO list,SP_DEVINFO_DATA& dev,DWORD prop) {
     ULONG cmProperty=0;
@@ -226,7 +373,25 @@ inline bool trustedJournalSecurity(PSECURITY_DESCRIPTOR sd) {
     }
     return true;
 }
-struct DeviceObservation {Inventory inventory;std::set<std::string> armedNames;};
+inline std::string overrideNameKey(const wchar_t* name,std::size_t length,const std::string& type) {
+    if(!length||length>=32700)return {};
+    std::string combined=type+"\n";
+    combined.reserve(combined.size()+length);
+    for(std::size_t i=0;i<length;++i) {
+        const auto c=name[i];
+        if(c<32)return {};
+        if(c>127) {
+            // Preserve the original UTF-8 validation and invariant case mapping.
+            const auto caller=W2U(std::wstring(name,length));
+            if(!argValid(caller))return {};
+            const auto normalized=keyName(caller);
+            if(normalized.empty())return {};
+            return type+"\n"+normalized;
+        }
+        combined.push_back(static_cast<char>((c>=L'A'&&c<=L'Z')?c-L'A'+L'a':c));
+    }
+    return combined;
+}
 inline constexpr wchar_t overrideRegistryPath[]=L"SYSTEM\\CurrentControlSet\\Control\\Power\\PowerRequestOverride";
 class OverrideChangeWatch {
     HKEY key_=nullptr;
@@ -265,32 +430,65 @@ struct Native {
         const std::uint64_t started=GetTickCount64();
         ~WorkSample() {++total.calls;total.elapsedMs+=GetTickCount64()-started;}
     };
-    WorkTiming snapshotWork,writeWork,journalWork;
+    WorkTiming planningSnapshots,strictSnapshots,writeWork,journalWork;
+    WorkTiming snapshotNames,snapshotCommand,snapshotParse;
     Json operationWorkTiming() const {
+        const WorkTiming total{planningSnapshots.calls+strictSnapshots.calls,
+            planningSnapshots.elapsedMs+strictSnapshots.elapsedMs};
+        auto snapshot=total.evidence();
+        snapshot["byPurpose"]={{"planning",planningSnapshots.evidence()},{"strict",strictSnapshots.evidence()}};
+        // Nested breakdown of the same snapshot time, not additional work.
+        snapshot["phases"]={{"callerNames",snapshotNames.evidence()},
+            {"command",snapshotCommand.evidence()},{"parse",snapshotParse.evidence()}};
         return {{"scope","disjoint-call-uptime;may-include-suspension;not-CPU-time"},
-            {"softwareSnapshot",snapshotWork.evidence()},{"write",writeWork.evidence()},{"journalPersist",journalWork.evidence()}};
+            {"softwareSnapshot",std::move(snapshot)},{"write",writeWork.evidence()},{"journalPersist",journalWork.evidence()}};
     }
     void invalidateObservations() {softwareWatch.reset();softwareObservation.invalidate();deviceObservation.invalidate();}
     CollectionReadPace collectionReadPace;
     bool pacingCollection=false;
     bool paceCollectionRead(std::string& e) {
         if(!pacingCollection)return time(e);
+        bool waitCurrent=true;
         return collectionReadPace.before([](){
             return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
-        },[this,&e](){return time(e);},[](std::uint64_t slice){
-            // <=16-ms waits recheck original cancellation and the 180-s deadline;
-            // no UI wait, new worker, timer, catch-up or deadline extension.
-            Sleep(static_cast<DWORD>(slice));
+        },[&](){return waitCurrent&&time(e);},[&](std::uint64_t slice){
+            const auto delay=static_cast<DWORD>(slice);
+            if(!revocationEvent) {Sleep(delay);return;}
+            // The scheduler keeps the borrowed registration alive through the scan.
+            const auto outcome=WaitForSingleObject(revocationEvent,delay);
+            waitCurrent=outcome==WAIT_TIMEOUT;
+            if(!waitCurrent)e=outcome==WAIT_OBJECT_0?"operation-canceled":"operation-revocation-wait-failed";
         });
     }
-    bool inventoryProperty(HDEVINFO list,SP_DEVINFO_DATA& dev,DWORD prop,std::wstring& out,std::string& e) {
-        if(!paceCollectionRead(e))return false;
-        out=property(list,dev,prop);return time(e);
+    bool inventoryDevice(HDEVINFO list,SP_DEVINFO_DATA& dev,Node& node,std::string& e) {
+        // Pace the instance ID and properties together for one enumerated device.
+        if (!paceCollectionRead(e)) return false;
+        wchar_t id[MAX_DEVICE_ID_LEN]{};
+        if (CM_Get_Device_IDW(dev.DevInst,id,MAX_DEVICE_ID_LEN,0)!=CR_SUCCESS) {
+            e="pnp-instance-id-unavailable";
+            return false;
+        }
+        if (!time(e)) return false;
+        node.dn=dev.DevInst;
+        node.id=id;
+        const auto read = [&](DWORD key, std::wstring& value) {
+            if (!time(e)) return false;
+            value=property(list,dev,key);
+            return time(e);
+        };
+        if (!read(SPDRP_SERVICE,node.service) || !read(SPDRP_HARDWAREID,node.hardware)) return false;
+        for (const auto key:{SPDRP_FRIENDLYNAME,SPDRP_DEVICEDESC}) {
+            std::wstring name;
+            if (!read(key,name)) return false;
+            if (!name.empty()) node.labels.insert(lower(name));
+        }
+        return true;
     }
 
     std::uint64_t deadline=GetTickCount64()+180000;
     std::function<bool()> canceled;
+    HANDLE revocationEvent=nullptr;
     std::wstring directory,path;
     Native() {
         PWSTR base=nullptr;
@@ -331,7 +529,7 @@ struct Native {
         if(!run.ran||run.exitCode!=0){e="powercfg-failed:"+std::to_string(run.exitCode)+failureDetail();return false;}
         if(!decode(run.out,out)){e="powercfg-output-encoding-unrecognized"+failureDetail();return false;}return true;
     }
-    bool overrideCallerNames(std::map<std::string,std::string>& names,std::string& e) {
+    bool overrideCallerNames(std::unordered_set<std::string>& names,std::string& e) {
         if(!time(e))return false;
         // Observed namespace used ONLY as corroborating caller-name evidence.
         // A changed/missing layout cannot grant permission: complete CLI/name
@@ -340,6 +538,8 @@ struct Native {
         const auto code=RegOpenKeyExW(HKEY_LOCAL_MACHINE,overrideRegistryPath,0,KEY_READ|KEY_WOW64_64KEY,&root);
         if(code==ERROR_FILE_NOT_FOUND||code==ERROR_PATH_NOT_FOUND)return true;
         if(code!=ERROR_SUCCESS){e="override-name-registry-open:"+std::to_string(code);return false;}
+        constexpr DWORD nameCapacity=32768;
+        std::unique_ptr<wchar_t[]> name;
         bool ok=true;
         for(DWORD index=0;;++index) {
             if(!time(e)){ok=false;break;}
@@ -353,25 +553,35 @@ struct Native {
             HKEY child=nullptr;
             const auto opened=RegOpenKeyExW(root,category,0,KEY_QUERY_VALUE|KEY_WOW64_64KEY,&child);
             if(opened!=ERROR_SUCCESS){e="override-name-class-open:"+std::to_string(opened);ok=false;break;}
-            // RegEnumValueW returns an explicit length; previous bytes outside it are never consumed.
-            std::vector<wchar_t> name(32768,0);
+            // RegEnumValueW returns an explicit length. Reuse the scratch buffer
+            // across categories and read only the characters returned for each value.
+            if(!name)name=std::make_unique_for_overwrite<wchar_t[]>(nameCapacity);
             for(DWORD valueIndex=0;;++valueIndex) {
                 if(!time(e)){ok=false;break;}
-                DWORD length=static_cast<DWORD>(name.size()),kind=0,bytes=0;
-                const auto value=RegEnumValueW(child,valueIndex,name.data(),&length,nullptr,&kind,nullptr,&bytes);
+                DWORD length=nameCapacity,kind=0,bytes=0;
+                const auto value=RegEnumValueW(child,valueIndex,name.get(),&length,nullptr,&kind,nullptr,&bytes);
                 if(value==ERROR_NO_MORE_ITEMS)break;
                 if(value!=ERROR_SUCCESS||kind!=REG_DWORD||bytes!=sizeof(DWORD)){e="override-name-value-layout-unsupported";ok=false;break;}
-                const auto caller=W2U(std::wstring(name.data(),length));
-                if(!argValid(caller)||keyName(caller).empty()||!names.emplace(type+"\n"+keyName(caller),caller).second){e="override-registry-caller-ambiguous";ok=false;break;}
+                auto key=overrideNameKey(name.get(),length,type);
+                if(key.empty()||!names.emplace(std::move(key)).second){e="override-registry-caller-ambiguous";ok=false;break;}
             }
             RegCloseKey(child);if(!ok)break;
         }
         RegCloseKey(root);return ok;
     }
-    bool overrides(std::map<std::string,Json>& map,std::string& e) {
-        const WorkSample sample{snapshotWork};
-        std::map<std::string,std::string> callers;std::string text;
-        return overrideCallerNames(callers,e)&&command({L"/requestsoverride"},text,e)&&parseOverrides(text,map,e,&callers);
+    bool overrides(std::map<std::string,Json>& map,std::string& e,bool observation) {
+        const WorkSample sample{observation?planningSnapshots:strictSnapshots};
+        std::unordered_set<std::string> callers;std::string text;
+        {
+            const WorkSample names{snapshotNames};
+            if(!overrideCallerNames(callers,e))return false;
+        }
+        {
+            const WorkSample query{snapshotCommand};
+            if(!command({L"/requestsoverride"},text,e))return false;
+        }
+        const WorkSample parse{snapshotParse};
+        return parseOverrides(text,map,e,&callers,[this](std::string& why){return time(why);});
     }
     bool inventory(Inventory& out,std::string& e) {
         if(!paceCollectionRead(e))return false;
@@ -382,22 +592,14 @@ struct Native {
             if(!paceCollectionRead(e)){ok=false;break;}
             SP_DEVINFO_DATA d{};d.cbSize=sizeof(d);
             if(!SetupDiEnumDeviceInfo(list,index,&d)){if(GetLastError()!=ERROR_NO_MORE_ITEMS){ok=false;e=winError("pnp-next");}break;}
-            wchar_t id[MAX_DEVICE_ID_LEN]{};
-            if(!paceCollectionRead(e)){ok=false;break;}
-            if(CM_Get_Device_IDW(d.DevInst,id,MAX_DEVICE_ID_LEN,0)!=CR_SUCCESS){ok=false;e="pnp-instance-id-unavailable";break;}
-            Node node;node.dn=d.DevInst;node.id=id;
-            if(!inventoryProperty(list,d,SPDRP_SERVICE,node.service,e)||!inventoryProperty(list,d,SPDRP_HARDWAREID,node.hardware,e)){ok=false;break;}
-            for(const auto prop:{SPDRP_FRIENDLYNAME,SPDRP_DEVICEDESC}) {
-                std::wstring name;if(!inventoryProperty(list,d,prop,name,e)){ok=false;break;}
-                if(!name.empty())node.labels.insert(lower(name));
-            }
-            if(!ok)break;
+            Node node;
+            if(!inventoryDevice(list,d,node,e)){ok=false;break;}
             const auto hardware=lower(node.hardware);
             if(hardware.find(L"pnp0c0c")!=std::wstring::npos||hardware.find(L"pnp0c0e")!=std::wstring::npos)seeds.insert(node.dn);
             out.nodes.push_back(std::move(node));
         }
         SetupDiDestroyDeviceInfoList(list);
-        if(!ok)return false;
+        if(!ok||!time(e))return false;
         // Protect ALL system button interfaces (power and sleep), without sending
         // IOCTLs or touching input state. Their ancestors are also immutable.
         const HDEVINFO buttons=SetupDiGetClassDevsW(&systemButton,nullptr,nullptr,DIGCF_PRESENT|DIGCF_DEVICEINTERFACE);
@@ -407,6 +609,7 @@ struct Native {
             if(!paceCollectionRead(e)){buttonsOk=false;break;}
             SP_DEVICE_INTERFACE_DATA iface{};iface.cbSize=sizeof(iface);
             if(!SetupDiEnumDeviceInterfaces(buttons,nullptr,&systemButton,index,&iface)){if(GetLastError()!=ERROR_NO_MORE_ITEMS){buttonsOk=false;e=winError("system-button-next");}break;}
+            if(!time(e)){buttonsOk=false;break;}
             DWORD bytes=0;SetupDiGetDeviceInterfaceDetailW(buttons,&iface,nullptr,0,&bytes,nullptr);
             if(!bytes||bytes>131072){buttonsOk=false;e="system-button-detail-size";break;}
             std::vector<BYTE> storage(bytes,0);auto* detail=reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(storage.data());detail->cbSize=sizeof(*detail);
@@ -416,6 +619,7 @@ struct Native {
             seeds.insert(d.DevInst);
         }
         SetupDiDestroyDeviceInfoList(buttons);
+        if(!time(e))return false;
         if(!buttonsOk||seeds.empty()){if(e.empty())e="human-power-button-path-unproven";return true;}
         DEVINST root=0;
         if(CM_Locate_DevNodeW(&root,nullptr,CM_LOCATE_DEVNODE_NORMAL)!=CR_SUCCESS){e="pnp-root-unavailable";return true;}
@@ -466,28 +670,68 @@ struct Native {
         struct CollectionScope {
             Native& owner;bool previous;
             explicit CollectionScope(Native& value):owner(value),previous(value.pacingCollection){owner.collectionReadPace.reset();owner.pacingCollection=true;}
-            ~CollectionScope(){owner.pacingCollection=previous;}
+            ~CollectionScope(){
+                owner.collectionReadPace.finishDiscovery();
+                owner.pacingCollection=previous;
+            }
         } collectionScope(*this);
         const auto problem=[&](const char* kind,const std::string& why){failures.push_back({{"kind",kind},{"error",why}});};
         // Running process snapshot plus ALL installed service names (including stopped).
         // This cannot enumerate arbitrary future executable names.
-        std::set<std::string> callers;std::set<DWORD> fanPids;
-        const auto add=[&](const std::string& type,const std::wstring& wide,bool fanService=false) {
-            const auto name=W2U(wide);if(!argValid(name)||keyName(name).empty()){problem("software","invalid-caller-name");return;}
-            const auto key=type+"\n"+keyName(name);if(!callers.insert(key).second)return;
-            if((type=="PROCESS"&&fanHostProcessName(name))||fanService) {
-                protect.push_back({{"kind","software"},{"name",name},{"type",type},{"reason",fanService?"ymcc-fanhost-service-pid-owner":"ymcc-fanhost-owner"}});return;
+        std::set<std::string> callers;
+        std::set<DWORD> fanPids;
+        const auto add=[&](const std::string& type,const std::string& name,const char* protectedReason) {
+            if(!argValid(name)){problem("software","invalid-caller-name");return;}
+            const auto normalized=keyName(name);
+            if(normalized.empty()){problem("software","invalid-caller-name");return;}
+            const auto key=type+"\n"+normalized;
+            if(!callers.insert(key).second)return;
+            if(protectedReason){
+                protect.push_back({{"kind","software"},{"name",name},{"type",type},{"reason",protectedReason}});
+                return;
             }
             items.push_back({{"key",key},{"kind","software"},{"name",name},{"target",{{"type",type},{"name",name}}},{"expected",Json::array({"AWAYMODE","DISPLAY","SYSTEM"})}});
         };
-        HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
-        if(snapshot==INVALID_HANDLE_VALUE)problem("software",winError("process-snapshot"));
-        else {
-            PROCESSENTRY32W process{};process.dwSize=sizeof(process);
-            if(!Process32FirstW(snapshot,&process))problem("software",winError("process-first"));
-            else do {if(!paceCollectionRead(e))break;if(process.th32ProcessID){if(fanHostProcessName(W2U(process.szExeFile)))fanPids.insert(process.th32ProcessID);add("PROCESS",process.szExeFile);}}while(Process32NextW(snapshot,&process));
-            if(GetLastError()!=ERROR_NO_MORE_FILES&&time(e))problem("software",winError("process-next"));CloseHandle(snapshot);
+        const auto addProcess=[&](DWORD pid,const wchar_t* image){
+            if(!pid)return;
+            const auto name=W2U(image);
+            const bool fanHost=fanHostProcessName(name);
+            if(fanHost)fanPids.insert(pid);
+            add("PROCESS",name,fanHost?"ymcc-fanhost-owner":nullptr);
+        };
+        // Only accept a whole table of names representable by the original
+        // Toolhelp fields. Validate before adding anything, preserving row order.
+        if(!paceCollectionRead(e))return false;
+        {
+            namespace inventory=ymcc::processInventory;
+            std::vector<inventory::Entry> rows;
+            const bool complete=inventory::owner().tryReadFreshNames(inventory::resolveQuery(),rows)&&
+                !rows.empty()&&std::all_of(rows.begin(),rows.end(),[](const auto& row){
+                    return !row.pid||(!row.name.empty()&&row.name.size()<MAX_PATH&&
+                        row.name.find_first_of(L"\\/:\0",0,4)==std::wstring::npos);
+                });
+            if(complete){
+                for(const auto& row:rows){
+                    if(!time(e))return false;
+                    addProcess(row.pid,row.name.c_str());
+                }
+            }else{
+                if(!time(e))return false;
+                HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+                if(snapshot==INVALID_HANDLE_VALUE)problem("software",winError("process-snapshot"));
+                else {
+                    PROCESSENTRY32W process{};process.dwSize=sizeof(process);
+                    if(!Process32FirstW(snapshot,&process))problem("software",winError("process-first"));
+                    else do {
+                        if(!time(e))break;
+                        addProcess(process.th32ProcessID,process.szExeFile);
+                    }while(Process32NextW(snapshot,&process));
+                    if(GetLastError()!=ERROR_NO_MORE_FILES&&time(e))problem("software",winError("process-next"));CloseHandle(snapshot);
+                }
+            }
         }
+        // Do not start another inventory phase after the power scope retires.
+        if(!time(e))return false;
         SC_HANDLE manager=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_ENUMERATE_SERVICE);
         if(!manager)problem("software",winError("service-manager"));
         else {
@@ -495,19 +739,23 @@ struct Native {
             do {
                 if(!paceCollectionRead(e))break;
                 std::vector<BYTE> buffer(256*1024);DWORD needed=0,count=0;
+                if(!time(e))break;
                 const BOOL done=EnumServicesStatusExW(manager,SC_ENUM_PROCESS_INFO,SERVICE_TYPE_ALL,SERVICE_STATE_ALL,buffer.data(),static_cast<DWORD>(buffer.size()),&needed,&count,&resume,nullptr);
                 const DWORD code=done?ERROR_SUCCESS:GetLastError();
                 if(!done&&code!=ERROR_MORE_DATA){problem("software","service-enumeration:"+std::to_string(code));break;}
                 const auto* values=reinterpret_cast<ENUM_SERVICE_STATUS_PROCESSW*>(buffer.data());
+                // Pace each SCM page request. Its returned rows are local data.
                 for(DWORD i=0;i<count;++i) {
-                    if(!paceCollectionRead(e))break;
-                    add("SERVICE",values[i].lpServiceName,fanPids.count(values[i].ServiceStatusProcess.dwProcessId)!=0);
+                    if(!time(e))break;
+                    const char* reason=fanPids.contains(values[i].ServiceStatusProcess.dwProcessId)?"ymcc-fanhost-service-pid-owner":nullptr;
+                    add("SERVICE",W2U(values[i].lpServiceName),reason);
                 }
                 if(done)break;
                 if(!count){problem("software","service-enumeration-no-progress");break;}
             }while(resume);
             CloseServiceHandle(manager);
         }
+        if(!time(e))return false;
         // Timers/devices are a separate collected subset; individual errors survive.
         GUID scheme{};
         if(active(scheme,e)) {
@@ -521,12 +769,23 @@ struct Native {
             if(!command({L"/devicequery",L"wake_armed"},text,deviceError))problem("devices",deviceError);
             else {
                 std::set<std::string> armedNames;
-                if(!parseArmed(text,inv,armedNames,deviceError))problem("devices",deviceError);
-                else if(!armedNames.empty())for(const auto& name:lines(text)) {
-                const auto* node=resolveDeviceLabel(inv,name);
-                const auto reason=!inv.protectionReady?"human-power-button-path-unproven":(!node?"ambiguous-device-name":(inv.protectedNodes.count(node->dn)?"human-power-button-or-ancestor":(excludedPath(inv,*node,deviceError)?"excluded-fan-or-virtual-device":"")));
-                if(*reason){protect.push_back({{"name",name},{"reason",reason}});continue;}
-                items.push_back({{"key","device\n"+W2U(lower(node->id))},{"kind","devices"},{"name",name},{"target",{{"instanceId",W2U(node->id)},{"name",name}}},{"expected",false}});
+                std::vector<std::string> armedLines;
+                // Both outputs refer to this unchanged local inventory.
+                std::vector<const Node*> armedNodes;
+                if(!parseArmed(text,inv,armedNames,deviceError,&armedLines,&armedNodes))problem("devices",deviceError);
+                else if(!armedNames.empty()) {
+                    // Keep the first eligible name for each confirmed instance.
+                    std::set<std::wstring> collectedInstances;
+                    for(std::size_t i=0;i<armedLines.size();++i) {
+                        if(!time(e))return false;
+                        const auto& name=armedLines[i];
+                        const auto* node=armedNodes[i];
+                        const auto reason=!inv.protectionReady?"human-power-button-path-unproven":(!node?"ambiguous-device-name":(inv.protectedNodes.count(node->dn)?"human-power-button-or-ancestor":(excludedPath(inv,*node,deviceError)?"excluded-fan-or-virtual-device":"")));
+                        if(*reason){protect.push_back({{"name",name},{"reason",reason}});continue;}
+                        const auto instanceKey=lower(node->id);
+                        if(!collectedInstances.insert(instanceKey).second)continue;
+                        items.push_back({{"key","device\n"+W2U(instanceKey)},{"kind","devices"},{"name",name},{"target",{{"instanceId",W2U(node->id)},{"name",name}}},{"expected",false}});
+                    }
                 }
             }
             if(!inv.protectionReady)problem("devices",deviceError.empty()?"human-power-button-path-unproven":deviceError);
@@ -545,7 +804,8 @@ struct Native {
             if(type=="PROCESS"&&fanHostProcessName(name)){e="protected-ymcc-fanhost-owner";return false;}
             SoftwareSnapshotFailure failure;
             if(softwareCircuit.failure(failure)){e=failure.error;return false;}
-            bool extend=false;
+            bool extend=false, searched=false;
+            const Json* observedValue=nullptr;
             if(observation&&softwareWatch.armed()) {
                 if(!softwareWatch.unchanged()) {
                     softwareWatch.reset();softwareObservation.invalidate();
@@ -554,20 +814,30 @@ struct Native {
                     // A missing or differing value cannot extend its baseline age.
                     const auto& prior=softwareObservation.value();
                     const auto found=prior.find(key);
-                    extend=found!=prior.end()&&found->second==item["expected"];
+                    searched=true;
+                    if(found!=prior.end()) {
+                        observedValue=&found->second;
+                        extend=*observedValue==item["expected"];
+                    }
                 }
             }
-            const auto load=[this,observation](Overrides& map,std::string& error) {
+            const auto load=[this,observation,&searched,&observedValue](Overrides& map,std::string& error) {
+                // A refresh replaces the map; never use the prior lookup after it.
+                searched=false;observedValue=nullptr;
                 if(observation)softwareWatch.arm();else softwareWatch.reset();
-                return softwareCircuit.query([&](std::string& why){return overrides(map,why);},error);
+                return softwareCircuit.query([&](std::string& why){return overrides(map,why,observation);},error);
             };
             const auto now=GetTickCount64();
             using Cache=ObservationCache<Overrides>;
             const bool ok=observation?softwareObservation.observe(now,load,e,extend?4000:Cache::maxAgeMs,
                 extend?256:Cache::maxUses):softwareObservation.refresh(now,load,e);
             if(!ok||!time(e))return false;
-            const auto& map=softwareObservation.value();
-            const auto it=map.find(key);value=it==map.end()?Json::array():it->second;return true;
+            if(!searched) {
+                const auto& map=softwareObservation.value();
+                const auto it=map.find(key);
+                if(it!=map.end())observedValue=&it->second;
+            }
+            value=observedValue?*observedValue:Json::array();return true;
         }
         if(kind=="timers") {
             GUID scheme{};const auto mode=target.value("mode",std::string{});
@@ -576,13 +846,26 @@ struct Native {
             if(code!=ERROR_SUCCESS){e="timer-read:"+std::to_string(code);return false;}value=index;return true;
         }
         if(kind=="devices") {
-            const auto load=[this](DeviceObservation& snapshot,std::string& error){return inventory(snapshot.inventory,error)&&armed(snapshot.inventory,snapshot.armedNames,error);};
+            const auto name=target.value("name",std::string{}),instanceId=target.value("instanceId",std::string{});
             const auto now=GetTickCount64();
-            const bool ok=observation?deviceObservation.observe(now,load,e):deviceObservation.refresh(now,load,e);
-            if(!ok||!time(e))return false;
-            const auto& snapshot=deviceObservation.value();
-            if(!confirmDeviceTarget(snapshot.inventory,target.value("name",std::string{}),target.value("instanceId",std::string{}),e))return false;
-            value=snapshot.armedNames.count(keyName(target["name"].get<std::string>()))!=0;return true;
+            const auto readInventory=[this](Inventory& snapshot,std::string& error){return inventory(snapshot,error);};
+            const auto readArmed=[this](const Inventory& snapshot,std::set<std::string>& names,std::string& error) {
+                return armed(snapshot,names,error);
+            };
+            bool isArmed=false;
+            if(observation) {
+                const auto load=[&](DeviceObservation& snapshot,std::string& error) {
+                    return readInventory(snapshot.inventory,error)&&readArmed(snapshot.inventory,snapshot.armedNames,error);
+                };
+                if(!deviceObservation.observe(now,load,e)||!time(e))return false;
+                if(!readDeviceArmedState(deviceObservation.value(),name,instanceId,isArmed,e))return false;
+            } else {
+                const auto* confirmed=refreshDeviceTarget(deviceObservation,now,name,instanceId,readInventory,readArmed,e);
+                if(!confirmed||!time(e))return false;
+                if(!readDeviceArmedState(deviceObservation.value(),*confirmed,isArmed,e))return false;
+            }
+            value=isArmed;
+            return true;
         }
         e="invalid-item-kind";return false;
     }
@@ -667,7 +950,12 @@ struct Native {
         else if(!ok)e="journal-file-security-rejected";
         return ok;
     }
+    std::string* statusBytes=nullptr;
+    SwScanJournal* scanJournal=nullptr;
+    static constexpr std::size_t reuseLimit=4*1024*1024;
+    bool smallJournal=false;
     bool load(Json& value,std::string& e) {
+        smallJournal=false;
         if(!time(e))return false;
         if(path.empty()){e="ProgramData-unavailable";return false;}
         const auto attr=GetFileAttributesW(directory.c_str());
@@ -678,17 +966,62 @@ struct Native {
         if(!fileSecurity(file,e)){CloseHandle(file);return false;}
         BY_HANDLE_FILE_INFORMATION info{};LARGE_INTEGER size{};
         if(!GetFileInformationByHandle(file,&info)||(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||info.nNumberOfLinks!=1||!GetFileSizeEx(file,&size)||size.QuadPart<=0||size.QuadPart>32*1024*1024){CloseHandle(file);e="journal-file-invalid-or-too-large";return false;}
+        if(!time(e)){CloseHandle(file);return false;}
         std::string bytes(static_cast<std::size_t>(size.QuadPart),'\0');DWORD got=0;
         const BOOL read=ReadFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&got,nullptr);CloseHandle(file);
         if(!read||got!=bytes.size()){e="journal-short-read";return false;}
-        value=Json::parse(bytes,nullptr,false);if(value.is_discarded()){e="journal-JSON-invalid";return false;}return true;
+        // A retired automatic read cannot reuse or decode the journal for a successor.
+        if(!time(e))return false;
+        // Even a hit requires the current file, security checks and a complete read.
+        smallJournal=bytes.size()<=reuseLimit;
+        if(scanJournal) {
+            auto prior=std::move(*scanJournal);
+            if(prior.document.is_object()&&prior.bytes==bytes) {
+                if(!time(e))return false;
+                value=std::move(prior.document);
+                return true;
+            }
+        }
+        value=Json::parse(bytes,nullptr,false);
+        if(!time(e))return false;
+        if(value.is_discarded()){e="journal-JSON-invalid";return false;}
+        if(statusBytes&&value.is_object()&&smallJournal)*statusBytes=std::move(bytes);
+        return true;
     }
-    bool persist(const Json& value,std::string& e) {
+    struct ProgressEncoding {
+        std::string entries,history;
+        std::string dump(const Json& value) {
+            // Same compact object order and escaping as Json::dump(), including
+            // unknown fields. Only these two arrays are invariant on progress saves.
+            if(entries.empty())entries=value.at("entries").dump();
+            if(history.empty())history=value.at("history").dump();
+            std::string bytes;
+            bytes.reserve(entries.size()+history.size()+512);
+            bytes.push_back('{');
+            for(const auto& [key,field]:value.items()) {
+                if(bytes.size()>1)bytes.push_back(',');
+                bytes+=Json(key).dump();
+                bytes.push_back(':');
+                if(key=="entries")bytes+=entries;
+                else if(key=="history")bytes+=history;
+                else bytes+=field.dump();
+            }
+            bytes.push_back('}');
+            return bytes;
+        }
+    } progressEncoding;
+    bool persist(const Json& value,std::string& e,bool progressOnly=false) {
         const WorkSample sample{journalWork};
+        // A normal write, failure or exception drops the previous encoding.
+        auto cached=std::exchange(progressEncoding,{});
+        if(!progressOnly)cached={};
         if(!time(e)||!secureDirectory(true,e))return false;
         // REQUIRED per-item write-ahead evidence. Atomic replace + disk flush is
         // intentionally independent of all high-frequency logging preferences.
-        const auto bytes=value.dump();if(bytes.size()>32*1024*1024){e="journal-size-budget";return false;}
+        const bool keep=progressOnly&&smallJournal&&value.value("scanInProgress",false);
+        const auto bytes=(keep||!cached.entries.empty())?cached.dump(value):value.dump();
+        if(bytes.size()>32*1024*1024){e="journal-size-budget";return false;}
+        if(!time(e))return false;
         const auto temp=path+L".tmp-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
         PSECURITY_DESCRIPTOR sd=nullptr;
         if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(journalSecuritySddl,SDDL_REVISION_1,&sd,nullptr)){e=winError("journal-file-security");return false;}
@@ -697,20 +1030,29 @@ struct Native {
         const auto openError=file==INVALID_HANDLE_VALUE?GetLastError():ERROR_SUCCESS;LocalFree(sd);
         if(file==INVALID_HANDLE_VALUE){e="journal-temp-create:"+std::to_string(openError);return false;}
         if(!fileSecurity(file,e)){CloseHandle(file);DeleteFileW(temp.c_str());return false;}
+        if(!time(e)){CloseHandle(file);DeleteFileW(temp.c_str());return false;}
         DWORD wrote=0,code=ERROR_SUCCESS;
         const char* failure=nullptr;
         if(!WriteFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&wrote,nullptr)) {
             code=GetLastError();failure="journal-write";
         }else if(wrote!=bytes.size()) {
             failure="journal-short-write";
+        }else if(!time(e)) {
+            CloseHandle(file);DeleteFileW(temp.c_str());return false;
         }else if(!FlushFileBuffers(file)) {
             code=GetLastError();failure="journal-flush";
         }
         CloseHandle(file);
+        // The temporary file is still private after flush. Preserve the
+        // previously committed journal if the power scope retired during I/O.
+        if(!failure&&!time(e)){DeleteFileW(temp.c_str());return false;}
         if(!failure&&!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
             code=GetLastError();failure="journal-replace";
         }
-        if(!failure)return true;
+        if(!failure) {
+            if(keep&&bytes.size()<=reuseLimit)progressEncoding=std::move(cached);
+            return true;
+        }
         DeleteFileW(temp.c_str());
         e=failure;if(code!=ERROR_SUCCESS)e+=":"+std::to_string(code);
         return false;
@@ -718,31 +1060,73 @@ struct Native {
     Ports ports() {
         Ports p;
         p.load=[this](Json& v,std::string& e){return load(v,e);};p.persist=[this](const Json& v,std::string& e){return persist(v,e);};
+        p.persistScanProgress=[this](const Json& v,std::string& e){return persist(v,e,true);};
         p.collect=[this](Json& a,Json& b,Json& c,std::string& e){return collect(a,b,c,e);};
         p.read=[this](const Json& a,Json& b,std::string& e){return read(a,b,e);};p.write=[this](const Json& a,const Json& b,std::string& e){return write(a,b,e);};
         p.monotonicMs=[](){return static_cast<std::uint64_t>(GetTickCount64());};p.epoch=[](){return static_cast<std::uint64_t>(std::time(nullptr));};
         p.sourceReady=[this](){return !isCanceled()&&sgAbnormalSourceReady();};
         p.canceled=[this](){return isCanceled();};
         p.observe=[this](const Json& a,Json& b,std::string& e){return observe(a,b,e);};
-        p.beginOperation=[this](){invalidateObservations();softwareCircuit.reset();};
+        p.beginOperation=[this](){progressEncoding={};invalidateObservations();softwareCircuit.reset();};
         p.softwareSnapshotFailure=[this](SoftwareSnapshotFailure& failure){return softwareCircuit.failure(failure);};return p;
     }
 };
+// This list is only a preference. Never replay targets, ownership or baseline
+// values from the user settings folder into the privileged wake policy.
+static std::wstring wakeListPath() {
+    return POWER_CONTROL_DIR+L"\\sleep-wake-sources.backup.json";
+}
+static bool exportWakeList(const Json& journal) {
+    if(!journal.value("enabled",false))return true;
+    Json sources=Json::array();
+    for(const auto& entry:journal.at("entries")) {
+        if(entry["stage"]!="applied" && entry["stage"]!="preexisting" && !entry.value("owned",false))continue;
+        sources.push_back({{"kind",entry["kind"]},{"key",entry["key"]},{"name",entry["name"]}});
+    }
+    if(sources.empty() && (journal.value("scanInProgress",false)||!journal.at("scanErrors").empty()))return true;
+    const Json backup={{"version",1},{"lastScanEpoch",journal.at("lastScanEpoch")},{"sources",std::move(sources)}};
+    return sgWriteFileAtomic(wakeListPath(),backup.dump(2));
+}
+static size_t preferWakeList(Json& items) {
+    const auto path=wakeListPath();
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info)||
+        (info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))||
+        info.nFileSizeHigh||info.nFileSizeLow>32*1024*1024)return 0;
+    const auto doc=Json::parse(sgReadFile(path),nullptr,false);
+    if(!doc.is_object()||!doc.contains("version")||doc["version"]!=1||
+       !doc.contains("sources")||!doc["sources"].is_array())return 0;
+    std::set<std::pair<std::string,std::string>> preferred;
+    for(const auto& row:doc["sources"]) {
+        if(!row.contains("kind")||!row["kind"].is_string()||!row.contains("key")||!row["key"].is_string())return 0;
+        preferred.emplace(row["kind"].get<std::string>(),row["key"].get<std::string>());
+    }
+    if(preferred.empty())return 0;
+    const auto boundary=std::stable_partition(items.begin(),items.end(),[&](const Json& item) {
+        return itemValid(item)&&preferred.contains({item["kind"].get<std::string>(),item["key"].get<std::string>()});
+    });
+    return static_cast<size_t>(boundary-items.begin());
+}
 static std::timed_mutex inProcess;
 struct MachineLock {
     HANDLE handle=nullptr;bool acquired=false;
-    explicit MachineLock(DWORD waitMs) {
+    MachineLock() {
         PSECURITY_DESCRIPTOR sd=nullptr;
         if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)",SDDL_REVISION_1,&sd,nullptr))return;
         SECURITY_ATTRIBUTES sa{sizeof(sa),sd,FALSE};handle=CreateMutexW(&sa,FALSE,L"Global\\YeManCC.StaticWakePolicy.v1");LocalFree(sd);
-        if(handle){const auto r=WaitForSingleObject(handle,waitMs);acquired=r==WAIT_OBJECT_0||r==WAIT_ABANDONED;}
+    }
+    DWORD wait(DWORD waitMs) {
+        if(!handle)return WAIT_FAILED;
+        const auto result=WaitForSingleObject(handle,waitMs);
+        acquired=result==WAIT_OBJECT_0||result==WAIT_ABANDONED;
+        return result;
     }
     ~MachineLock(){if(acquired)ReleaseMutex(handle);if(handle)CloseHandle(handle);}
     MachineLock(const MachineLock&)=delete;MachineLock& operator=(const MachineLock&)=delete;
 };
-inline Json run(bool restore,std::function<bool()> canceled) {
+inline Json run(bool restore,std::function<bool()> canceled,HANDLE revocationEvent=nullptr,SwScanJournal* prior=nullptr) {
     const auto started=GetTickCount64();
-    Native native;native.canceled=std::move(canceled);
+    Native native;native.canceled=std::move(canceled);native.revocationEvent=revocationEvent;
     // REQUIRED low-frequency receipt. Reuses existing counters; no new queries,
     // timers or per-item records. Elapsed includes sleep and is not CPU time.
     const auto completed=[&](Json result) {
@@ -753,26 +1137,62 @@ inline Json run(bool restore,std::function<bool()> canceled) {
             {"workTimingV1",native.operationWorkTiming()},
             {"collectionReadPacing",{{"minimumGapMs",ymcc::staticwake::CollectionReadPace::gapMs},
                 {"admittedReads",native.collectionReadPace.admitted},{"requestedWaitMs",native.collectionReadPace.requestedWaitMs},
+                {"phases",{
+                    {"discovery",{{"admittedReads",native.collectionReadPace.discoveryReads},
+                                  {"requestedWaitMs",native.collectionReadPace.discoveryWaitMs}}},
+                    {"betweenObservations",{{"admittedReads",native.collectionReadPace.admitted-native.collectionReadPace.discoveryReads},
+                                            {"requestedWaitMs",native.collectionReadPace.requestedWaitMs-native.collectionReadPace.discoveryWaitMs}}}}},
                 {"scope","discovery-collection-and-between-observations-only;snapshot-loads-unpaced;not-CPU-time;strict-readback-and-restore-unpaced"}}},
             {"diagnosticOnly",true},{"mandatoryEvidence",true},{"detailLogsRequired",false}};
         return result;
     };
-    // Worker only: OFF may wait for the canceled scan's bounded child command.
-    // This wait shares the operation deadline; the UI never waits on this lock.
+    const auto lockFailure=[&](const char* error) {
+        Policy policy(native.ports());
+        auto status=policy.status(false);
+        status["lastError"]=error;
+        status["failed"]=status["failed"].get<std::size_t>()+1;
+        return completed({{"ok",false},{"status",status}});
+    };
+    // Both locks share the original worker-only budget. Check revocation
+    // between waits while an earlier scan or another process owns the lock.
     const auto lockDeadline=GetTickCount64()+(restore?5000:1);
+    std::string lockError;
+    const auto waitForLock=[&](auto&& wait) {
+        for(;;) {
+            if(!native.time(lockError))return false;
+            const auto now=GetTickCount64();
+            const auto remaining=now<lockDeadline?lockDeadline-now:0;
+            const auto slice=static_cast<DWORD>(std::min<std::uint64_t>(remaining,50));
+            const DWORD outcome=wait(slice);
+            if(!native.time(lockError))return false;
+            if(outcome==WAIT_OBJECT_0||outcome==WAIT_ABANDONED)return true;
+            if(outcome!=WAIT_TIMEOUT||GetTickCount64()>=lockDeadline)return false;
+        }
+    };
     std::unique_lock<std::timed_mutex> local(inProcess,std::defer_lock);
-    if(!local.try_lock_for(std::chrono::milliseconds(restore?5000:1))) {
-        Policy policy(native.ports());auto status=policy.status(false);status["lastError"]="static-wake-operation-busy";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});
-    }
-    const auto lockNow=GetTickCount64();
-    const DWORD lockRemaining=lockNow<lockDeadline?static_cast<DWORD>(lockDeadline-lockNow):0;
-    MachineLock machine(lockRemaining);
-    if(!machine.acquired) {
-        Policy policy(native.ports());auto status=policy.status(false);status["lastError"]="machine-journal-owner-lock-unavailable";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});
-    }
-    Policy policy(native.ports());const auto now=GetTickCount64();
-    if(now>=native.deadline){auto status=policy.status(false);status["lastError"]="operation-deadline-180s";status["failed"]=status["failed"].get<std::size_t>()+1;return completed({{"ok",false},{"status",status}});}
-    return completed(restore?policy.restore(native.deadline-now,false):policy.scan(native.deadline-now,false));
+    if(!waitForLock([&](DWORD slice) {
+        return local.try_lock_for(std::chrono::milliseconds(slice))?WAIT_OBJECT_0:WAIT_TIMEOUT;
+    }))return lockFailure(lockError.empty()?"static-wake-operation-busy":lockError.c_str());
+    MachineLock machine;
+    if(!waitForLock([&](DWORD slice) {return machine.wait(slice);}))
+        return lockFailure(lockError.empty()?"machine-journal-owner-lock-unavailable":lockError.c_str());
+    if(!restore)native.scanJournal=prior;
+    auto ports=native.ports();
+    bool exported=true;
+    size_t matched=0;
+    ports.beforeRestore=[&](const Json& journal){
+        try{exported=exportWakeList(journal);}catch(...){exported=false;}
+    };
+    ports.prioritizeReopened=[&](Json& items){
+        matched=preferWakeList(items);
+    };
+    Policy policy(std::move(ports));
+    const auto now=GetTickCount64();
+    if(now>=native.deadline)return lockFailure("operation-deadline-180s");
+    auto result=restore?policy.restore(native.deadline-now,false):policy.scan(native.deadline-now,false);
+    result["wakeListBackupOk"]=exported;
+    result["wakeListMatched"]=matched;
+    return completed(std::move(result));
 }
 }}} // namespace ymcc::staticwake::native
 
@@ -794,9 +1214,13 @@ static json swStatusSummary(const json& input) {
     out["lastError"]=std::move(error);return out;
 }
 static ymcc::staticwake::OperationReceipts g_swOperationReceipts;
-static json swGetStatus(const std::string& requestId = {}) {
+static json swGetStatus(const std::string& requestId = {},SwScanJournal* prior=nullptr,std::function<bool()> canceled={}) {
     ymcc::staticwake::native::Native native;
-    auto status=swStatusSummary(ymcc::staticwake::Policy(native.ports()).status());
+    native.canceled=std::move(canceled);
+    if(prior){*prior={};native.statusBytes=&prior->bytes;}
+    ymcc::staticwake::Policy policy(native.ports());
+    auto status=swStatusSummary(policy.status(false));
+    if(prior&&!prior->bytes.empty())prior->document=std::move(policy).takeLoadedJournal();
     if(!requestId.empty())status["operation"]=g_swOperationReceipts.get(requestId);
     return status;
 }
@@ -821,8 +1245,8 @@ static json swManualOperation(bool restore,const std::string& requestId,const st
         throw;
     }
 }
-static json swPublicOperation(bool restore,std::function<bool()> canceled) {
-    try {auto result=ymcc::staticwake::native::run(restore,std::move(canceled));result["status"]=swStatusSummary(result["status"]);return result;}
+static json swPublicOperation(bool restore,std::function<bool()> canceled,HANDLE revocationEvent=nullptr,SwScanJournal* prior=nullptr) {
+    try {auto result=ymcc::staticwake::native::run(restore,std::move(canceled),revocationEvent,prior);result["status"]=swStatusSummary(result["status"]);return result;}
     catch(const std::exception& e) {
         auto status=ymcc::staticwake::emptyJournal();
         ymcc::staticwake::native::Native native;status=ymcc::staticwake::Policy(native.ports()).status();
@@ -831,5 +1255,7 @@ static json swPublicOperation(bool restore,std::function<bool()> canceled) {
         return {{"ok",false},{"status",swStatusSummary(status)}};
     }
 }
-static json swScan(std::function<bool()> canceled = {}) {return swPublicOperation(false,std::move(canceled));}
+static json swScan(std::function<bool()> canceled,HANDLE revocationEvent,SwScanJournal* prior=nullptr) {
+    return swPublicOperation(false,std::move(canceled),revocationEvent,prior);
+}
 static json swRestore(std::function<bool()> canceled = {}) {return swPublicOperation(true,std::move(canceled));}

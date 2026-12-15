@@ -1,7 +1,7 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const root=process.cwd();
-const {displayOwnerDirectory:boundedEvidenceDirectory}=await import(pathToFileURL(path.join(root,'tools/boot_modes_fixture/harness.mjs')).href);
+const {fixtureOutputDirectory:boundedEvidenceDirectory}=await import(pathToFileURL(path.join(root,'tools/boot_modes_fixture/harness.mjs')).href);
 if(!process.env.YMCC_BASELINE_EVIDENCE)throw Error('YMCC_BASELINE_EVIDENCE is required');
 const evidence=boundedEvidenceDirectory(process.env.YMCC_BASELINE_EVIDENCE);
 const config=path.join(root,'PowerControl').toLowerCase(),destination=evidence.toLowerCase();
@@ -176,6 +176,11 @@ if(sectionCacheOnly){
 }
 const settingsWriteAnchor='    const auto settingsWrite = [](const json& a, bool guardQuickAppList';
 const handler=slice(main.includes(settingsWriteAnchor)?settingsWriteAnchor:'    ipc_on("settings.write", [](const json& a) -> json {', '    // FAN-927');
+const ccdPreferenceGuard=handler.includes('ccdLockPreferenceWrite(')
+ ? slice('static std::mutex             g_ccdMutex;', 'static std::unordered_set<DWORD> g_ccdSeen;')+
+   slice('struct CcdLeaseState {','struct CcdRestoreRecord {')+
+   'static CcdLeaseState g_ccdLease;\n'+extractMainMember(main,'ccdLockPreferenceWrite').code+'\n'
+ : '';
 const resetHandler=slice('    ipc_on("settings.reset", [](const json& a) -> json {','    ipc_on("settings.read",');
 const policyScope=(main.includes('struct PowerWriteAdmissionRejected :')
  ? slice('struct PowerWriteAdmissionRejected :', 'struct HardwareWriteLease {') : '')+
@@ -185,12 +190,20 @@ if(ioBodies.includes(bodies[6]) && bodies[6].includes('std::optional<PowerPolicy
 const monitorUnderlayOnly=process.argv.includes('--monitor-underlay');
 const upgradeBoundariesOnly=process.argv.includes('--upgrade-boundaries');
 const omitChargeRegistration=monitorUnderlayOnly||upgradeBoundariesOnly;
-const chargeRegistration=sectionCacheOnly?'':omitChargeRegistration?'static void reg_battery_charge() { throw std::logic_error("Unselected battery charge fixture"); }':slice('static void reg_battery_charge() {','static void reg_secondary_display() {');
+const chargeBody=sectionCacheOnly?'':omitChargeRegistration?'static void reg_battery_charge() { throw std::logic_error("Unselected battery charge fixture"); }':slice('static void reg_battery_charge() {','static void reg_secondary_display() {');
+const chargeBinder=chargeBody.includes('g_batteryChargeRequest=')?extractMainMember(main,'bindBatteryChargeRequest'):null;
+const chargeRegistration=!chargeBinder?chargeBody:
+  '#define YMCC_SETTINGS_CHARGE_QUEUE_FIXTURE 1\nnamespace chargeQueueFixture { using IpcFn=std::function<json(const json&)>;\n'+policyScope+'\n'+
+  'static std::atomic<bool> g_exitRequested{false};\n'+slice('using BatteryChargeRequest =','static IpcFn bindBatteryChargeRequest')+
+  chargeBinder.code+'\n'+chargeBody+'\n}\nusing chargeQueueFixture::reg_battery_charge;\n';
+const chargeDispatch=chargeBinder?'return chargeQueueFixture::bindBatteryChargeRequest(op,args)(args);':
+  'return chargeHandlers.at(std::string("battery.charge.")+op)(args);';
 const displayMembers=sectionCacheOnly?'':slice('struct DisplayModeInfo {','// Resolution choices must follow')+
  slice('static std::string displayModeId(','static std::vector<DisplayModeInfo> enumerateCurrentDisplayModes(');
 const displayBody=sectionCacheOnly?'':slice('static void reg_display() {','static void reg_gyro() {');
 const displayRegistration=!displayBody.includes('ipc_on_queued_power(')?displayBody:
   'namespace displayQueueFixture { using IpcFn=std::function<json(const json&)>;\n'+policyScope+'\n'+
+  'namespace gameMenuDisplay { inline json request(const json&) { throw std::runtime_error("unexpected game.menuDisplay in settings fixture"); } }\n'+
   slice('using QueuedPowerRequest =','static void ipc_on(const')+
   extractMainMember(main,'ipc_on_queued_power').code+'\n'+displayBody+'\n}\nusing displayQueueFixture::reg_display;\n';
 const displayOwnerCheck=!sectionCacheOnly&&displayRegistration.includes('mouseModeBootOwnerCheck(')?extractMainMember(main,'mouseModeBootOwnerCheck').code:'';
@@ -198,13 +211,18 @@ const displayRemember=sectionCacheOnly||!main.includes('static bool nativeRememb
  slice('static bool nativeRememberDisplayPreference(','static const GUID YM_GUID_YEMAN_SCHEME');
 const displayPowerScope=displayRegistration.includes('DISPLAY_POWER_EXPIRED')?extractMainMember(main,'captureTdpPowerScope').code+'\n'+extractMainMember(main,'captureTdpPowerPublication').code+'\n':'';
 const brightnessGuids=sectionCacheOnly?'':slice('static const GUID YM_GUID_YEMAN_SCHEME','static void nativeApplyBrightness(int dir, bool enabled, int step) {');
-const brightnessBody=sectionCacheOnly?'':slice('static void nativeApplyBrightness(int dir, bool enabled, int step) {','// RTSS 锁帧：');
+const brightnessBody=sectionCacheOnly?'':extractMainMember(main,'nativeApplyBrightness').code;
 let chargeValidation='';
 if(!sectionCacheOnly){
  const charge=fs.readFileSync(path.join(root,'native/battery_charge_client.h'),'utf8').replace(/\r\n/g,'\n');
  const a=charge.indexOf('inline Json failure('),b=charge.indexOf('inline void trace(',a);
  if(a<0||b<=a)throw Error('original battery request validation anchor missing');
  chargeValidation=charge.slice(a,b);
+ if(chargeBinder){
+  const expiry=charge.match(/^inline Json powerRequestExpired\([^\n]*\}\s*$/m);
+  if(!expiry)throw Error('original battery expiry response anchor missing');
+  chargeValidation+='\n'+expiry[0]+'\n';
+ }
 }
 // Selected source-origin controls reuse the actual current-byte reader and its
 // existing owned Win32 ports; default/cleanup/section-cache selection is unchanged.
@@ -288,6 +306,7 @@ const source=fixtureWithSerialActionSupport
  .replace('// SETTINGS_BASELINE_PUBLISHED_SPENT_SLOT',publishedSpent?.code||'')
  .replace('// SETTINGS_BASELINE_CHARGE_VALIDATION',chargeValidation)
  .replace('// SETTINGS_BASELINE_CHARGE_REGISTRATION',chargeRegistration)
+ .replace('// SETTINGS_BASELINE_CHARGE_DISPATCH',sectionCacheOnly?'':chargeDispatch)
  .replace('// SETTINGS_BASELINE_DISPLAY_MEMBERS',displayMembers)
  .replace('// SETTINGS_BASELINE_DISPLAY_REMEMBER',displayRemember+displayOwnerCheck+displayPowerScope)
  .replace('// SETTINGS_BASELINE_DISPLAY_REGISTRATION',displayRegistration)
@@ -298,14 +317,15 @@ const source=fixtureWithSerialActionSupport
    (stampHelpers?'static bool ymSettingsReadPreimageMatches(const json&) { return false; }\n':'')+bodies.join('\n'))
  .replace('// SETTINGS_BASELINE_MONITOR_BOUNDED_CONSUMER',monitorRootWriteOnly?boundedMonitorConsumer:'')
  .replace('// SETTINGS_BASELINE_PRODUCTION_IO',ioBodies.join('\n'))
- .replace('// SETTINGS_BASELINE_PRODUCTION_POLICY_SCOPE',sectionCacheOnly?'':policyScope)
+ .replace('// SETTINGS_BASELINE_PRODUCTION_POLICY_SCOPE',sectionCacheOnly?'':policyScope+'\n'+ccdPreferenceGuard)
  .replace('// SETTINGS_BASELINE_PRODUCTION_HANDLER',sectionCacheOnly?'':handler+'\n'+resetHandler);
 fs.writeFileSync(path.join(evidence,'settings-baseline-native.cpp'),(virtualStartWriteFailure?'#define YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE 1\n':monitorRootWriteOnly?'#define YMCC_SETTINGS_MONITOR_ROOT_WRITE_SCOPE 1\n':sectionCacheOnly?'#define YMCC_SETTINGS_SECTION_CACHE_SCOPE 1\n':serialConfigOnly?'#define YMCC_SETTINGS_SERIAL_CONFIG_SCOPE 1\n':'')+'#include <fstream>\n'+source,{flag:'wx'});
 const inputs=['native/settings_upgrade_recovery.h','native/update_config_state.h','native/main.cpp','native/decky_sidebar_manual_repair.h','native/steam_command_coordinator.h','native/steam_command_disposition.h','native/decky_sidebar_session.h','native/decky_update_recovery.h','native/steam_session_observer.h','native/steam_window_event_budget.h','native/settings_baseline.h','native/boot_mode_shortcuts.h','native/controller_persona_settings.h','native/controller_persona.h','deps/json/json.hpp','tools/settings_baseline_native_prepare.mjs','tools/settings_baseline_native_selftest.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/boot_modes_fixture/harness.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/settings_baseline_native.cpp','PowerControl/settings-baseline.json','PowerControl/settings-defaults-v1.json'];
+inputs.push('tools/fixtures/baseline_build_storage.mjs','tools/fixtures/hwinfo_fixture_output.mjs','tools/fixtures/monitor_workspace_msvc.mjs');
 inputs.push('native/boot_mode_preferences.h','tools/lib/hc_controller_motion_fixture.mjs','native/decky_running_build_recovery.h','native/decky_build_recovery_contract.h');
 if(serialActionFenceNeeded)inputs.push('native/gyro_telemetry_record.h');
 if(virtualStartWriteFailure)inputs.push('native/input_shortcut_toggle.h','native/game_input_override.h','native/virtual_start_protection.h');
-if(!sectionCacheOnly)inputs.push('native/battery_charge_client.h','native/shortcut_feedback_native.h');
+if(!sectionCacheOnly)inputs.push('native/battery_charge_client.h','native/shortcut_action_protocol.h','native/shortcut_feedback_native.h');
 if(!sectionCacheOnly)inputs.push('native/decky_sidebar_bootstrap.h','native/decky_loader_identity.h');
 if(publishedSpent)inputs.push('native/decky_running_build_store.h');
 inputs.push('native/steam_settings_runtime.h','native/steam_monitor_settings.h');
@@ -333,6 +353,7 @@ if(!sectionCacheOnly){
  if(!omitChargeRegistration){ segments.charge={actualRegistration:true,operations:['get','refresh','set','release'],registeredHandlers:4,extractedFragments:3,externalDeviceOwner:'memory-only',registrationSha256:hash(chargeRegistration),validationSha256:hash(chargeValidation)};
  segments.ipcHandlers+=4;segments.total+=3; }
  if(upgradeBoundariesOnly)segments.unselectedBatteryRegistration='THROWS_IF_CALLED';
+ if(chargeBinder)segments.batteryChargeQueue={actualBinder:true,binderSha256:chargeBinder.sha256,registrationSha256:hash(chargeBody),device:'explicit memory port'};
  segments.display={actualRegistration:true,operations:['display.getModes','display.setMode','display.setTopology'],registeredHandlers:3,extractedFragments:displayRemember?6:5,displaySha256:hash(displayRegistration),brightnessSha256:hash(brightnessBody),rememberSha256:displayRemember?hash(displayRemember):null,feedbackHeader:'native/shortcut_feedback_native.h',deviceAndPowerApis:'explicit memory ports only'};
  segments.ipcHandlers+=2;segments.total+=segments.display.extractedFragments;
  if(displayOwnerCheck){segments.display.ownerGuardSha256=hash(displayOwnerCheck);segments.display.extractedFragments++;segments.total++;}
@@ -357,7 +378,11 @@ const privateTools={
  'tools/settings_baseline_native_selftest.mjs':path.join(toolDirectory,'settings_baseline_native_selftest.mjs'),
  ...(sourceMainArgument?{'native/main.cpp':sourceMainPath}:{}),
 };
-const inputIdentities=inputs.map(file=>privateTools[file]?{path:path.resolve(privateTools[file]),declaredPath:file,sha256:hash(fs.readFileSync(privateTools[file]))}:{path:file,sha256:hash(sectionCacheOnly&&file==='native/main.cpp'?mainBytes:fs.readFileSync(path.join(root,file)))});
+const inputIdentities=inputs.map(file=>{
+ const selected=privateTools[file];
+ const bytes=file==='native/main.cpp'?mainBytes:fs.readFileSync(selected??path.join(root,file));
+ return {path:selected?path.resolve(selected):file,...(selected?{declaredPath:file}:{}),sha256:hash(bytes)};
+});
 if(sectionCacheOnly){
  fs.writeFileSync(compiledFragmentPath,compiledSectionFragments,{flag:'wx'});
  if(candidateIdentity)inputIdentities.push({...candidateIdentity,compiledFragmentsSha256:hash(compiledSectionFragments)});

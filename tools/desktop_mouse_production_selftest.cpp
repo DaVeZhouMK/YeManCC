@@ -53,7 +53,8 @@ static std::shared_ptr<const NativeGameRulesSnapshot> g_gameRulesSnapshot;
 static bool nativeMonitorExcluded(const std::wstring& name){return name==L"system-excluded";}
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{true};
-static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
+static std::atomic<std::uint64_t> g_desktopMouseSafety{1},g_desktopMouseFseScope{1};
+static void desktopMouseBoundary(bool preserveFseObservation=false) noexcept;
 struct DesktopMouseFocusResume {
     std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
     std::uint64_t safety=0,inventory=0,rules=0,deckToken=0,retiredAt=0;
@@ -361,9 +362,10 @@ static struct OverlayPort {
 } g_gameOverlay;
 #include "desktop_mouse_production.inc"
 
-static int sampleCost(){
+static int sampleCost(bool routes=false){
     constexpr unsigned samples=1000000,rounds=9;
     constexpr const char* groups[]{"disabled","enabled_no_source","enabled_neutral_xbox"};
+    constexpr const char* routeGroups[]{"neutral_unrestricted","neutral_route_miss","neutral_route_hit"};
     const std::string xinput="xinput";
     auto& slot=g_xinputFeedbackIdentity[1];
     (void)slot.observe({true,true,false,false,L"fixture-xbox",ymcc::input::identityRefresh::Kind::Physical,81,81,21,21});
@@ -376,13 +378,25 @@ static int sampleCost(){
     for(unsigned round=0;round<rounds;++round){
         for(unsigned n=0;n<3;++n){
             const unsigned group=(round+n)%3;
-            const DWORD mask=group==2?2u:0u;
+            const bool connected=routes||group==2;
+            const DWORD mask=connected?2u:0u;
+            if(routes){
+                std::shared_ptr<NativeDesktopMouseRequest> request;
+                if(group){
+                    request=std::make_shared<NativeDesktopMouseRequest>();
+                    request->power=21;
+                    request->route=group==2?L"FIXTURE-XBOX":L"fixture-miss";
+                }
+                g_nativeDesktopMouseRequest.store(request);
+            }
             g_desktopMouseFeedSession.fetch_add(2);
-            g_desktopMouseFeeding=group!=0;
-            const auto sample=[&]{desktopMouseSampleCostBoundary(mask,group==2,xinput,{}, {},tick++,true,21,71,81);};
+            g_desktopMouseFeeding=routes||group!=0;
+            const auto sample=[&]{desktopMouseSampleCostBoundary(mask,connected,xinput,{}, {},tick++,true,21,71,81);};
             sample();
             const auto warm=g_desktopMouseInbox.take();
-            if(warm.size!=(group?1u:0u)||warm.interrupted||(group&&warm.frames[0].live!=(group==2)))return 1;
+            const bool expectedLive=routes?group!=1:group==2;
+            if(warm.size!=((routes||group)?1u:0u)||warm.interrupted||(warm.size&&warm.frames[0].live!=expectedLive))return 1;
+            if(routes&&expectedLive&&(warm.frames[0].source.slot!=1||warm.frames[0].source.binding!=slot.capture(81,21).episode))return 1;
             for(unsigned i=0;i<512;++i)sample();
             const auto beforeWakes=g_mousePolicy.samples;
             LARGE_INTEGER begin{},end{};ULONG64 cyclesBefore=0,cyclesAfter=0;
@@ -392,7 +406,7 @@ static int sampleCost(){
                cyclesAfter<cyclesBefore||end.QuadPart<=begin.QuadPart)return 1;
             if(g_mousePolicy.samples!=beforeWakes||g_desktopMouseInbox.take().size||!injected.empty())return 1;
             const auto elapsed=static_cast<double>(end.QuadPart-begin.QuadPart)*1e9/static_cast<double>(frequency.QuadPart);
-            std::cout<<"{\"group\":\""<<groups[group]<<"\",\"round\":"<<round<<",\"samples\":"<<samples
+            std::cout<<"{\"group\":\""<<(routes?routeGroups[group]:groups[group])<<"\",\"round\":"<<round<<",\"samples\":"<<samples
                 <<",\"threadCycles\":"<<cyclesAfter-cyclesBefore<<",\"wallNs\":"<<elapsed<<",\"extraWakes\":0}\n";
         }
     }
@@ -469,6 +483,7 @@ static int sharedPowerBoundaryTest(){
 
 int main(int argc,char** argv){
     if(argc==2&&std::string_view(argv[1])=="--sample-cost")return sampleCost();
+    if(argc==2&&std::string_view(argv[1])=="--route-sample-cost")return sampleCost(true);
     if(argc==2&&std::string_view(argv[1])=="--shared-power-boundary")return sharedPowerBoundaryTest();
     if(argc!=1&&(argc!=2||std::string_view(argv[1])!="--virtual-handoff"))return 2;
     unsigned checks=0;
@@ -1094,6 +1109,59 @@ int main(int argc,char** argv){
     desktopMouseDisarm();
     g_desktopMouseGameProofAfterLaunch=0;
     publish(noGame);
+
+    armFocusCase(false);
+    publishDeckClear(modeledTick);
+    hit=hwnd(30);capture=nullptr;cursor={-200,30};
+    g_desktopMouseContext.exclusiveDesktop=true;
+    auto dualRequest=std::make_shared<NativeDesktopMouseRequest>();
+    dualRequest->route=L"known-endpoint";dualRequest->power=21;dualRequest->input=2;
+    g_nativeDesktopMouseRequest.store(dualRequest);
+    slot(0,Kind::Physical,true);
+    auto& outsidePad=g_xinputFeedbackIdentity[1];outsidePad.disconnect();
+    (void)outsidePad.observe({true,true,false,false,L"external-endpoint",Kind::Physical,81,81,21,21});
+    g_xinputPads={};
+    const auto dualSample=[&](DWORD mask=3,bool priority=false,DWORD unbound=0){
+        modeledTick+=16;
+        desktopMouseOfferInput(mask,false,{}, {},modeledTick,true,21,71,81,
+            g_desktopMouseFeedSession.load(),unbound,priority);
+        desktopMousePump();
+    };
+    const auto dualEvents=injected.size();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;dualSample();
+    verify(injected.size()==dualEvents,"already-held external button cannot arm on a new feed");
+    g_xinputPads[1]={};dualSample();
+    const auto idleWakes=g_mousePolicy.samples;
+    const auto idleClock=motionClockReads;
+    for(unsigned i=0;i<10000;++i)read(3);
+    verify(g_mousePolicy.samples==idleWakes&&motionClockReads==idleClock,"dual neutral has no repeated worker wake or motion-clock read");
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;dualSample();
+    verify(injected.size()==dualEvents+1&&injected.back().kind==Event::Down&&injected.back().action==LeftClick,
+        "external pad sends its first click while the isolated pad remains neutral");
+    g_xinputPads[0].wButtons=XINPUT_GAMEPAD_X;dualSample();
+    verify(injected.size()==dualEvents+1,"the active external drag retains ownership when the other pad presses");
+    g_xinputPads[1]={};dualSample();
+    verify(injected.size()==dualEvents+3&&injected[dualEvents+1].kind==Event::Up&&
+        injected.back().kind==Event::Down&&injected.back().action==RightClick,
+        "handoff releases the old pad before applying the new pad's button");
+    g_xinputPads[0]={};dualSample();
+    const auto beforeExternalMove=moves;
+    g_xinputPads[1].sThumbLY=-25000;dualSample();dualSample();dualSample();
+    verify(moves>beforeExternalMove,"external stick moves the pointer via the canonical sampler");
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;dualSample();
+    const auto beforeUnplug=injected.size();
+    dualSample(1);
+    verify(injected.size()==beforeUnplug+1&&injected.back().kind==Event::Up,"external unplug releases the owned button");
+    g_xinputPads[0].wButtons=XINPUT_GAMEPAD_A;dualSample(1);
+    verify(injected.back().kind==Event::Down,"built-in pad continues after external unplug");
+    g_xinputPads={};dualSample();
+    const auto beforeRestrict=injected.size();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;dualSample(3,true);dualSample(3,false,2);
+    verify(injected.size()==beforeRestrict,"external priority and unbound reads cannot bypass source admission");
+    dualRequest->reader=L"joyxoff.exe";dualSample();
+    verify(injected.size()==beforeRestrict,"JoyXoff request remains tied to its original pad");
+    g_nativeDesktopMouseRequest.store({});g_xinputPads={};
+    desktopMouseDisarm();
 
     auto refreshContext=g_desktopMouseContext;
     refreshContext.desktopOnly=true;refreshContext.desktop=false;

@@ -166,6 +166,7 @@ static void modelAdaptationCatalog() noexcept {
         for(int i=0;i<binding.catalog.count;++i){const auto& key=binding.catalog.keys[i];
             json item={{"keyId",key.keyId},{"backIndex",key.backIndex},{"clickOnly",key.clickOnly},
                 {"physicalForm",key.form==OemKeyForm::KeyboardVk?"keyboard-vk":key.form==OemKeyForm::HidButton?"hid-button":key.form==OemKeyForm::WmiEvent?"wmi-event":"embedded"}};
+            if(const auto route=ymcc::onex_x2::specialCaptureRoute(cls,key.keyId))item["captureRoute"]=route;
             if(ymcc::capabilities::oem::onex::descriptorFor(cls).valid){
                 item["captureRoute"]=ymcc::capabilities::oem::onex::captureRoute(cls,key.keyId);
                 const auto physical=ymcc::capabilities::oem::onex::physicalKeyIds(cls,key.keyId);

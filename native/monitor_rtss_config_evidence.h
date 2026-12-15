@@ -185,7 +185,8 @@ inline Json capture(const std::wstring& registeredGlobalPath,std::uint64_t obser
             {"pathSource","existing-validated-directory-cache"},{"discoveryPerformed",false},
             {"configurationWrites",false},{"sdkCalls",false},{"activeProcessMatchChecked",false},
             {"maxBytesPerFile",maxFileBytes},{"maxTotalInputBytes",3*maxFileBytes},{"files",Json::array()},
-            {"nativeReplyScope","last-reply-per-stage-this-ymcc-process;not-one-switch"}};
+            {"nativeReplyScope","last-reply-per-stage-this-ymcc-process;not-one-switch"},
+            {"frameLimitReplyCacheV1",1}};
         Json latestFrameLimit;
         result["nativeReplies"]=replies().snapshot(&latestFrameLimit);
         if(!latestFrameLimit.is_null())result["latestFrameLimitReply"]=std::move(latestFrameLimit);

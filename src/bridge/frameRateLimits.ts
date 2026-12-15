@@ -6,7 +6,7 @@ import { powerSourceMode } from './powerSource';
 import { readSettingsSection,saveSettingsSection,updateSettings,rememberOrdinaryPerformancePreferences,getSettingsGeneration,assertSettingsGeneration, type UnifiedSettings } from './settingsRepository';
 import { detectPerformanceTemplate, detectPowerModeReliable,reconcileRtssFrameLimit } from './yeman';
 import { getPolicyGame,gamePolicyKey,isPolicyGameInitialized } from './gamePolicyTarget';
-import { FRAME_RATE_DEFAULTS,frameRatePair,frameRateSetting,dedicatedFrameRatePair,type FrameRatePair,type FrameRateSide } from './frameRateModel';
+import { frameRatePair,frameRateSetting,dedicatedFrameRatePair,legacyFrameRatePair,templateFrameRatePair,type FrameRatePair,type FrameRateSide } from './frameRateModel';
 import { loadGameCustomConfig } from './performanceSchedule';
 import { getFloatInfo,setFloatTarget,setFloatRtssLinked } from './autofloat';
 export * from './frameRateModel';
@@ -14,15 +14,6 @@ const listeners=new Set<(pair:FrameRatePair)=>void>();
 let writeQueue:Promise<void>=Promise.resolve();
 const frameTargetCurrent=(target:DetectedGame|null)=>isGameStatusCurrent() && (target ? isCurrentGameTarget(target) : getPolicyGame()===null);
 export function onFrameRatesChanged(listener:(pair:FrameRatePair)=>void):()=>void {listeners.add(listener);return ()=>listeners.delete(listener);}
-function legacyFrameRatePair(rates:UnifiedSettings['rtss']['frameRates'],tdp:UnifiedSettings['tdp'],schedule:UnifiedSettings['performanceSchedule']):FrameRatePair {
-  const legacy=(side:FrameRateSide)=>{
-    const active=schedule.active?.[side];
-    const profile=active===undefined?undefined:schedule.profiles?.[side]?.[active];
-    if((schedule.enabled===true || (schedule.configured===true && schedule.enabled===undefined)) && typeof profile?.fpsTarget==='number')return profile.fpsTarget;
-    return typeof tdp.fpsLimit==='number'?tdp.fpsLimit:FRAME_RATE_DEFAULTS[side];
-  };
-  return frameRatePair(rates,legacy('ac'),legacy('dc'));
-}
 // A display transaction may supply its own current RTSS read. Ordinary callers
 // keep the original fresh reader; no resolved section is retained here.
 export async function loadGlobalFrameRates(readRtss:()=>Promise<UnifiedSettings['rtss']>=()=>readSettingsSection('rtss'),isCurrent:()=>boolean=()=>true,readTemplate=detectPerformanceTemplate):Promise<FrameRatePair> {
@@ -39,7 +30,7 @@ export async function loadGlobalFrameRates(readRtss:()=>Promise<UnifiedSettings[
     if(current.templateDefaults===true && typeof readTemplate==='function'){
       const template=await readTemplate();
       if(!checkRead())return frameRatePair(current.frameRates);
-      return frameRatePair(null,template==='desktop'?200:120,60);
+      return templateFrameRatePair(template);
     }
     return frameRatePair(current.frameRates);
   }
@@ -212,14 +203,14 @@ export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true, reloa
     if(!current())return false;
     setFloatRtssLinked(false);
     const settled=await reconcileRtssFrameLimit(value.fps,current,retiredRead,powerScope,confirmedPublication,!!submittedEdit || reloadAfterWake);
-    // Offline settles the automatic preference without a perpetual retry.
-    // Explicit callers must never expose this as a live SDK receipt.
-    if(settled==='unconfirmed' || (settled==='offline' && submittedEdit) || !current())return false;
-    if(!current() || (await readCurrent(detectPowerModeReliable()))!==side)return false;
+    if(settled==='unconfirmed' || !current())return false;
+    if((await readCurrent(detectPowerModeReliable()))!==side)return false;
     if(!current())return false;
     const optimizer=getFloatInfo();
     if(optimizer.enabled && optimizer.target!==value.fps)await setFloatTarget(value.fps,'runtime');
-    return current();
+    // A settled offline preference can guide the optimizer without a live
+    // RTSS dispatch. Only the automatic caller treats offline as settled.
+    return current() && (settled==='confirmed' || !submittedEdit);
   }).finally(()=>{stopSource?.();stopTarget();stopPower();});applyQueue=run.then(()=>{},()=>{});return run;
 }
 

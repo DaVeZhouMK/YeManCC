@@ -28,7 +28,7 @@ inline constexpr const char* reasonName(Reason r) noexcept {
     case Reason::Throttled:return "throttled";case Reason::QueueFull:return "queue-full";
     case Reason::StopUnavailable:return "pulse-stop-unavailable";default:return "unknown";}
 }
-enum class Backend : unsigned { None, XInput, Msi };
+enum class Backend : unsigned { None, XInput, Msi, Neptune };
 struct SourceToken {
     Backend backend=Backend::None;std::uint64_t generation=0,identity=0,power=0;unsigned slot=4;std::uint64_t topology=0;
     bool ready()const noexcept{return backend!=Backend::None;}

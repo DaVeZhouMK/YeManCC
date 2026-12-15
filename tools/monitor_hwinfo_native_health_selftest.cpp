@@ -15,6 +15,30 @@ int main(int argc,char**argv){if(argc!=4)return 2;Json cases;std::ifstream(argv[
  check("small bounded clock skew retains existing recovery compatibility",bool(proof(1699999999000ULL)));
  check("explicit matching period is proved",bool(proof(1700000000000ULL,3000)));
  check("explicit different period is rejected",!proof(1700000000000ULL,1500));
+ for(const auto offset : {0u, 44u}){
+    put(b,32,offset);
+    check("readings before the sensor table cannot cancel automatic recovery", !proof(1700000000000ULL));
+    check("readings before the sensor table cannot prove a settings restart", !proof(1700000000000ULL,3000));
+ }
+ for(const auto offset : {48u, 439u}) {
+    put(b,32,offset);
+    check("a sensor table overlapping the readings cannot confirm recovery", !proof(1700000000000ULL));
+    check("a sensor table overlapping the readings cannot confirm a preset", !proof(1700000000000ULL,3000));
+ }
+ put(b,32,440);put(b,24,0);
+ check("a nonempty sensor table must have nonzero record size", !proof(1700000000000ULL));
+ put(b,24,392);
+ put(b,32,48);put(b,28,0);
+ check("a basic layout with no sensor entries may begin readings at the sensor offset",bool(proof(1700000000000ULL)));
+ put(b,28,1);put(b,32,440);
+ put(b,444,1);
+ check("a table with no valid reading slot cannot confirm recovery",!proof(1700000000000ULL));
+ check("a table with no valid reading slot cannot confirm the configured period",!proof(1700000000000ULL,3000));
+ put(b,40,2);
+ check("a later valid reading qualifies basic health despite a bad row",bool(proof(1700000000000ULL,3000)));
+ put(b,904,UINT32_MAX);
+ check("multiple invalid slots cannot qualify basic health",!proof(1700000000000ULL));
+ put(b,40,1);put(b,444,0);
  put(b,4,3);check("unknown layout can retain basic health",bool(proof(1700000000000ULL)));
  check("unknown layout cannot prove an explicit period",!proof(1700000000000ULL,3000));put(b,4,2);
  put(b,12,0,8);check("zero producer time is never healthy",!proof(1700000000000ULL));put(b,12,UINT64_MAX,8);check("overflowing producer time is never healthy",!proof(1700000000000ULL));put(b,12,1700000000ULL,8);

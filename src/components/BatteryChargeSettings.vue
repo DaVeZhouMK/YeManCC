@@ -2,27 +2,27 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import Dropdown from './Dropdown.vue';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { confirmSharedPowerPublication, getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { onPowerSourceNotification } from '@/bridge/powerSource';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import InlineIcon from './InlineIcon.vue';
-import { batteryCharge, batteryChargeOptions, batteryChargeStatus, captureBatteryChargePublication, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
+import { BatteryChargeReadRetired, batteryCharge, batteryChargeOptions, batteryChargeStatus, captureBatteryChargePublication, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
 const state = ref<BatteryChargeState | null>(null);
 const selected = ref<number | string>('');
 const busy = ref(false), loading = ref(false), dirty = ref(false), error = ref('');
 const preferenceWarning = ref('');
 const mayRunSoftware = ref(false);
 let active = false, inPage = true, generation = 0;
-// BatteryHost admits its own device work; the fan/input write gate is independent.
-const batteryPowerPaused = (power: SharedPowerLifecycleSnapshot | null) =>
-  power?.phase !== 'ready' || power.known === false || power.notificationPending === true || power.scopeReadbackPending === true;
+// Battery IPC requires the same published power scope before BatteryHost can check device availability.
+const batteryPowerPaused = (power: SharedPowerLifecycleSnapshot | null) => !captureBatteryChargePublication(power);
 const powerPaused = ref(batteryPowerPaused(getSharedPowerLifecycle()));
 let readFailures = 0, refreshQueued = false, powerGeneration = 0;
 let readyReadRepairSpent = false;
 let powerSuspendSerial: number | undefined, powerNotificationSequence: number | undefined;
 let pendingRead: { controller: AbortController; confirmed?: SharedPowerLifecycleSnapshot } | undefined;
 let applyPreflightEpoch: number | undefined;
+const retiredPublication = ref<number>();
 let stopVisibility: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
 const stopSource: (() => void)[] = [];
@@ -39,7 +39,7 @@ const options = computed(() => {
 const software = computed(() => state.value?.kind === 'software-bypass-threshold');
 const canRecover = computed(() => state.value?.verification === 'unconfirmed' && !software.value && Boolean(state.value.choices.length));
 const canSelect = computed(() => Boolean(state.value?.supported || canRecover.value || mayRunSoftware.value));
-const canApply = computed(() => !powerPaused.value && !busy.value && !loading.value && typeof selected.value === 'number' && selected.value >= 50 &&
+const canApply = computed(() => !powerPaused.value && retiredPublication.value === undefined && !busy.value && !loading.value && typeof selected.value === 'number' && selected.value >= 50 &&
   Boolean((mayRunSoftware.value && selected.value === 100) ||
     ((state.value?.supported || canRecover.value) && state.value?.choices.includes(selected.value))));
 function accept(next: BatteryChargeState) {
@@ -64,7 +64,7 @@ function confirmedApply(next: BatteryChargeState, submitted: BatteryChargeState 
 function stopTimer() { if (timer) clearTimeout(timer); timer = undefined; }
 function scheduleRead() {
   stopTimer();
-  if (!active || loading.value || busy.value) return;
+  if (!active || retiredPublication.value !== undefined || loading.value || busy.value) return;
   if (refreshQueued) { refreshQueued = false; void refresh(); return; }
   // Temporary failures get three bounded read-only attempts. Exhaustion stays
   // idle until a real foreground/power/route edge renews the budget.
@@ -78,19 +78,24 @@ function scheduleRead() {
 function applyBlocksRead() {
   return busy.value && (applyPreflightEpoch === undefined || applyPreflightEpoch === generation);
 }
+function canReadCurrentPublication() {
+  const live = captureBatteryChargePublication();
+  const retired = retiredPublication.value;
+  return !!live && (retired === undefined || live.stamp.powerPublicationRevision > retired);
+}
 function requestRead() {
-  if (!active) return;
+  if (!active || !canReadCurrentPublication()) return;
   readFailures = 0;
   readyReadRepairSpent = false;
   if (loading.value || applyBlocksRead()) { refreshQueued = true; return; }
   void refresh();
 }
 async function refresh(source: Extract<BatteryChargeReadSource, `settings-${string}`> = 'settings-edge') {
-  if (!active || loading.value || applyBlocksRead()) return;
+  if (!active || loading.value || applyBlocksRead() || !canReadCurrentPublication()) return;
   const epoch = generation;
   const owner: NonNullable<typeof pendingRead> = { controller: new AbortController() };
   pendingRead = owner;
-  refreshQueued = false; loading.value = true; stopTimer();
+  refreshQueued = false; loading.value = true; retiredPublication.value = undefined; stopTimer();
   try {
     const next = await batteryCharge.get(owner.controller.signal, source);
     if (active && generation === epoch) {
@@ -101,6 +106,10 @@ async function refresh(source: Extract<BatteryChargeReadSource, `settings-${stri
     }
   } catch (e) {
     if (active && generation === epoch) {
+      if (e instanceof BatteryChargeReadRetired) {
+        retiredPublication.value = e.publication;
+        return;
+      }
       readFailures++;
       error.value = '当前读取失败';
       if (state.value) state.value = { ...state.value, supported: false, currentLimit: null };
@@ -110,6 +119,7 @@ async function refresh(source: Extract<BatteryChargeReadSource, `settings-${stri
       pendingRead = undefined;
       loading.value = false;
       if (active && generation !== epoch) requestRead();
+      else if (retiredPublication.value !== undefined) requestRead();
       else if (!owner.confirmed || refreshQueued || !repairExhaustedRead(owner.confirmed)) scheduleRead();
     }
   }
@@ -123,8 +133,14 @@ async function apply(event: MouseEvent) {
   const release = mayRunSoftware.value && target === 100;
   const submitted = state.value;
   const recovering = !release && canRecover.value;
-  const recoveryOrigin = recovering ? captureBatteryChargePublication() : null;
-  if (recovering && !recoveryOrigin) { error.value = '电源状态未确认，请稍后应用'; return; }
+  const origin = captureBatteryChargePublication();
+  if (!origin) { error.value = '电源状态未确认，请稍后应用'; return; }
+  const current = () => {
+    const live = captureBatteryChargePublication();
+    return active && generation === epoch && live?.key === origin.key &&
+      live.stamp.powerPublicationRevision === origin.stamp.powerPublicationRevision;
+  };
+  const confirm = () => confirmSharedPowerPublication({ wire: origin.stamp, current }).catch(() => false);
   let fence = state.value?.fence ?? '';
   busy.value = true; stopTimer(); error.value = '';
   // Keep recovery available even if navigation hides the page before the write reply.
@@ -132,21 +148,19 @@ async function apply(event: MouseEvent) {
   try {
     // The explicit Apply also acknowledges an uncertain firmware result with
     // a fresh read. Background reads never clear recovery or replay a write.
-    if (recoveryOrigin) {
+    if (recovering) {
       applyPreflightEpoch = epoch;
-      const fresh = await batteryCharge.refresh(recoveryOrigin.stamp);
+      const fresh = await batteryCharge.refresh(origin.stamp);
+      if (!await confirm() || !current() || !gamepadTargetInCurrentLayer(trigger)) return;
       applyPreflightEpoch = undefined;
-      const current = captureBatteryChargePublication();
-      if (!active || generation !== epoch || !gamepadTargetInCurrentLayer(trigger) || current?.key !== recoveryOrigin.key ||
-          current.stamp.powerPublicationRevision !== recoveryOrigin.stamp.powerPublicationRevision) return;
       const sameDevice = sameChargeDevice(submitted, fresh);
       if (!sameDevice) dirty.value = false;
       accept(fresh);
       if (!sameDevice || !fresh.ok || !fresh.supported || !fresh.choices.includes(target)) { error.value = '当前设置未确认'; return; }
       fence = fresh.fence;
     }
-    const next = await (release ? batteryCharge.release() : batteryCharge.set(fence, target, {}, recoveryOrigin?.stamp));
-    if (active && generation === epoch) {
+    const next = await (release ? batteryCharge.release({}, origin.stamp) : batteryCharge.set(fence, target, {}, origin.stamp));
+    if (await confirm() && current()) {
       dirty.value = !next.ok || next.preferenceSaved === false; accept(next);
       if (release && next.ok) mayRunSoftware.value = false;
       if (!next.ok) error.value = batteryChargeStatus(next);
@@ -155,9 +169,13 @@ async function apply(event: MouseEvent) {
         error.value = preferenceWarning.value;
       } else preferenceWarning.value = '';
       if (feedback && confirmedApply(next, submitted, target, release)) feedback();
+    } else if (active && generation === epoch) {
+      retiredPublication.value = origin.stamp.powerPublicationRevision;
     }
-  } catch (e) {
-    if (active && generation === epoch) {
+  } catch {
+    if (!current() || !await confirm() || !current()) {
+      if (active && generation === epoch) retiredPublication.value = origin.stamp.powerPublicationRevision;
+    } else {
       error.value = '当前设置未确认';
       if (software.value && target < 100) mayRunSoftware.value = true;
       if (state.value) state.value = { ...state.value, ok: false, supported: false, currentLimit: null, verification: 'unconfirmed' };
@@ -166,13 +184,12 @@ async function apply(event: MouseEvent) {
     applyPreflightEpoch = undefined;
     busy.value = false;
     if (active && generation !== epoch) requestRead();
+    else if (retiredPublication.value !== undefined) requestRead();
     else scheduleRead();
   }
 }
 function activate() {
   const visibility = getUiVisibilityState();
-  // BatteryHost owns availability. A separate fan/input recovery gate must not
-  // leave a visible, independently readable charging card permanently stale.
   if (!inPage || !visibility.documentVisible || !visibility.nativeWindowVisible || powerPaused.value || active) return;
   active = true; generation++; requestRead();
 }
@@ -186,7 +203,7 @@ function retireRead() {
 }
 function appeared() { if (!active) activate(); else if (!loading.value && !busy.value) requestRead(); }
 function repairExhaustedRead(snapshot: SharedPowerLifecycleSnapshot) {
-  if (!active || powerPaused.value || batteryPowerPaused(snapshot) || busy.value || readyReadRepairSpent ||
+  if (!active || powerPaused.value || batteryPowerPaused(snapshot) || retiredPublication.value !== undefined || busy.value || readyReadRepairSpent ||
       snapshot.generation !== powerGeneration || snapshot.suspendSerial !== powerSuspendSerial ||
       snapshot.observedNotificationSequence !== powerNotificationSequence) return false;
   if (pendingRead) {
@@ -202,8 +219,8 @@ onMounted(() => {
   let observedPower='';
   let observedAdmissionRevision: number | undefined;
   stopPower = onSharedPowerLifecycle(snapshot => {
-    const next=JSON.stringify([snapshot.generation,snapshot.suspendSerial,snapshot.phase,snapshot.known!==false,
-      snapshot.notificationPending===true,snapshot.scopeReadbackPending===true]);
+    const paused = batteryPowerPaused(snapshot);
+    const next=JSON.stringify([snapshot.generation,snapshot.suspendSerial,paused]);
     // Ready can overtake a pause during another subscriber's callback.
     const admissionRevision=snapshot.admissionRevision??0;
     const admissionChanged=observedAdmissionRevision!==undefined&&admissionRevision!==observedAdmissionRevision;
@@ -215,7 +232,8 @@ onMounted(() => {
       (pendingRead !== undefined || busy.value);
     powerNotificationSequence = sequence;
     if(next===observedPower&&!admissionChanged&&!retireNotificationWork){
-      if(notificationAdvanced)repairExhaustedRead(snapshot);
+      if(retiredPublication.value !== undefined) requestRead();
+      else if(notificationAdvanced)repairExhaustedRead(snapshot);
       return;
     }
     observedPower=next;
@@ -223,10 +241,10 @@ onMounted(() => {
     const scopeChanged=powerGeneration!==0&&(snapshot.generation!==powerGeneration||snapshot.suspendSerial!==powerSuspendSerial);
     powerGeneration=snapshot.generation;
     powerSuspendSerial=snapshot.suspendSerial;
-    powerPaused.value=batteryPowerPaused(snapshot);
+    powerPaused.value=paused;
     if(powerPaused.value||scopeChanged||admissionChanged||retireNotificationWork){suspend();retireRead();}
     if(!powerPaused.value)appeared();
-  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck: repairExhaustedRead });
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, observePublicationRevision: true, onReadyRecheck: repairExhaustedRead });
   stopVisibility = onUiVisibilityChange(({ documentVisible, nativeWindowVisible }) => {
     if (documentVisible && nativeWindowVisible) activate(); else suspend();
   });

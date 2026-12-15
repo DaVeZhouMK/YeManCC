@@ -5,6 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import {createRequire} from 'node:module';
 import {root,task,validation} from './fixtures/decky_task_paths.mjs';
+import {performanceModelModule} from './fixtures/decky_game_memory_store.mjs';
 const require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild');
 const runId='a'.repeat(32),peer={connection:'1',runId,connected:true};
 const cases=[],check=async(name,fn)=>{await fn();cases.push(name);};
@@ -13,7 +14,12 @@ const data=(revision=1)=>({runId,generation:1,revision,ready:true,game:{label:'M
 function load(file,{clone=structuredClone,backup=false}={}){
  const source=fs.readFileSync(path.join(backup?path.join(task,'backup'):root,file),'utf8');
  const module={exports:{}};vm.runInNewContext(transformSync(source,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone:clone,queueMicrotask,
-  require:name=>{if(name==='./steamRunningContext'||name==='../../decky-plugin/src/steamRunningContext')return load('decky-plugin/src/steamRunningContext.ts');throw Error('Unexpected dependency: '+name);}});
+  require:name=>{
+   if(name==='./performanceModel')return performanceModelModule;
+   if(name==='../../src/bridge/gameSteamContextModel')return load('src/bridge/gameSteamContextModel.ts');
+   if(name==='./steamRunningContext'||name==='../../decky-plugin/src/steamRunningContext')return load('decky-plugin/src/steamRunningContext.ts');
+   throw Error('Unexpected dependency: '+name);
+  }});
  return module.exports;
 }
 function clientFixture(backup=false){
@@ -60,8 +66,14 @@ await check('actual host pauses every business observer and refreshes the global
   const request=subscribe=>f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId,...(subscribe===undefined?{}:{subscribe})}});
   request();await flush();assert.equal(f.observerStats().schedule,1);assert.equal(f.observerStats().watchers,1);const initial=f.replies.filter(r=>r.message.type==='snapshot').at(-1).message.snapshot;
   request(false);await flush();assert.equal(f.observerStats().watchers,0);assert.equal(f.observerStats().game,0);assert.equal(f.observerStats().schedule,0);const before={...f.counts};
-  f.state.schedule.active.ac='extreme';for(let i=0;i<1000;i++){f.scheduleChanged();f.powerChanged();}await flush();assert.equal(f.counts.schedule,before.schedule);assert.equal(f.counts.power,before.power);
-  request();await flush();const latest=f.replies.filter(r=>r.message.type==='snapshot').at(-1).message.snapshot;assert.equal(latest.game.fields.acMode.value,'extreme');assert.notEqual(initial.game.fields.acMode.value,latest.game.fields.acMode.value);assert.equal(f.counts.schedule,before.schedule+1);assert.equal(f.observerStats().schedule,1);
+  const tdp=view=>view.performance.controls.find(control=>control.key==='tdp').value;
+  const target=tdp(initial)===23?24:23;
+  f.state.schedule.controls={ac:{tdp:target}};
+  for(let i=0;i<1000;i++){f.scheduleChanged();f.powerChanged();}
+  await flush();assert.equal(f.counts.schedule,before.schedule);assert.equal(f.counts.power,before.power);
+  request();await flush();const latest=f.replies.filter(r=>r.message.type==='snapshot').at(-1).message.snapshot;
+  assert.equal(tdp(latest),target);assert.notEqual(tdp(initial),tdp(latest));
+  assert.equal(f.counts.schedule,before.schedule+1);assert.equal(f.observerStats().schedule,1);
  }finally{f.stop()}assert.deepEqual(f.observerStats(),{ipc:0,game:0,schedule:0,fan:0,watchers:0});
 });
 const report={status:'passed',checks:cases.length,cases,baseline,optimized,scope:'Executed production client and relay against in-memory sockets/store events/clock. Counts measure eliminated callbacks and structuredClone calls; no measured CPU percentage, Steam, native hardware, deployment or physical button input.'};

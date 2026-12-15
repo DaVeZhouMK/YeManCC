@@ -1,19 +1,12 @@
 import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';
-import {verifyOriginalExecution,parseArgs} from './run.mjs';import {createIoBoundary,executeOriginalBundle} from './vm-io.mjs';import {getTdpScheduleConsumerAdapters,CASE_ID} from './adapter.mjs';
+import {verifyOriginalExecution,parseArgs,runTdpConsumer} from './run.mjs';import {createIoBoundary,executeOriginalBundle} from './vm-io.mjs';import {getTdpScheduleConsumerAdapters,CASE_ID} from './adapter.mjs';
 import {simulationCorePath} from '../release-host-environment.mjs';
+import {createFixtureCaseScratch,displayOwnerDirectory} from '../../../boot_modes_fixture/harness.mjs';
 const spec=JSON.parse(fs.readFileSync(new URL('./spec.json',import.meta.url),'utf8'));
 const raw=()=>({exitCode:0,processExitObserved:true,thrown:null,boundary:{denied:[],processAttempts:0,networkAttempts:0,virtualizedCalls:0},logs:[...spec.expectedMarkers]});
-const samePath=(a,b)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;
 function fixture(t){
- const workspace=simulationCorePath('Workspace'),parent=fs.realpathSync.native(workspace);
- assert(samePath(parent,workspace)&&!fs.lstatSync(workspace).isSymbolicLink());
- const root=fs.mkdtempSync(path.join(parent,'ymcc-tdp-schedule-contract-')),identity=fs.lstatSync(root,{bigint:true});
- t.after(()=>{
-  const actual=fs.realpathSync.native(root),current=fs.lstatSync(root,{bigint:true});
-  assert(samePath(actual,root)&&samePath(path.dirname(actual),parent));
-  assert(current.isDirectory()&&!current.isSymbolicLink()&&current.dev===identity.dev&&current.ino===identity.ino);
-  fs.rmSync(actual,{recursive:true,force:true});
- });
+ const {root,remove}=createFixtureCaseScratch(simulationCorePath('Workspace'));
+ t.after(remove);
  return root;
 }
 test('descriptor covers the original full scheduler consumer rather than only setTdp',()=>{const[a]=getTdpScheduleConsumerAdapters();assert.equal(a.id,CASE_ID);assert(a.evidenceInputs.includes('tools/performance_schedule_tdp_selftest.ts'));assert(a.evidenceInputs.includes('src/bridge/performanceSchedule.ts'));assert(a.evidenceInputs.includes('src/bridge/autofloat.ts'));assert.deepEqual(a.resultFiles,['tdp-schedule/result.json','tdp-schedule/output-evidence.json']);});
@@ -49,4 +42,25 @@ test('default installation namespace is served only by private scratch storage',
 test('private temporary cleanup is contained and the scratch root cannot be deleted',t=>{const root=fixture(t),{safeFs}=createIoBoundary(root);const temporary=safeFs.mkdtempSync(path.join(root,'test-'));safeFs.writeFileSync(path.join(temporary,'data.txt'),'fixture');safeFs.rmSync(temporary,{recursive:true,force:true});assert.equal(fs.existsSync(temporary),false);assert.throws(()=>safeFs.rmSync(root,{recursive:true,force:true}),/ROOT_DELETE_FORBIDDEN/);assert.equal(fs.existsSync(root),true);});
 test('void main observes its own exit and leaves no resident fixture timers',async t=>{const root=fixture(t),file=path.join(root,'void-main.cjs');fs.writeFileSync(file,'void Promise.resolve().then(()=>process.exit(0));');const result=await executeOriginalBundle(file,path.join(root,'scratch'),{timeoutMs:100});assert.equal(result.processExitObserved,true);assert.equal(result.exitCode,0);assert.equal(result.thrown,null);assert.throws(()=>verifyOriginalExecution(result,spec),/ORIGINAL_NOT_PASS/);});
 test('an isolated suite that never signals exit cannot silently complete',async t=>{const root=fixture(t),file=path.join(root,'hang.cjs');fs.writeFileSync(file,'void Promise.resolve();');const result=await executeOriginalBundle(file,path.join(root,'scratch'),{timeoutMs:50});assert.equal(result.processExitObserved,false);assert.equal(result.thrown,'TDP_ORIGINAL_TIMEOUT');});
-test('CLI cannot reuse evidence or turn unknown arguments into default execution',t=>{const root=fixture(t);for(const args of [[],['--bad',root],['--evidence-dir','relative'],['--evidence-dir',root],['--evidence-dir',root,'extra']])assert.throws(()=>parseArgs(args));});
+test('CLI and direct runner accept only fresh workspace evidence',async t=>{
+ const root=fixture(t),fresh=path.join(root,'fresh'),outside='C:/never-create-'+path.basename(root);
+ for(const args of [[],['--bad',root],['--evidence-dir','relative'],['--evidence-dir',root],['--evidence-dir',root,'extra']])assert.throws(()=>parseArgs(args));
+ assert.deepEqual(parseArgs(['--evidence-dir',fresh]),{root:fresh});
+ assert.throws(()=>parseArgs(['--evidence-dir',outside]),/inside G:/);
+ await assert.rejects(runTdpConsumer(outside),/inside G:/);
+ await assert.rejects(runTdpConsumer(fresh,{repoRoot:root}),/TDP_EVIDENCE_IN_SOURCE/);
+ const target=path.join(root,'target'),alias=path.join(root,'alias');fs.mkdirSync(target);fs.symlinkSync(target,alias,'junction');
+ const identity=fs.lstatSync(alias,{bigint:true}),linkTarget=fs.readlinkSync(alias);
+ try{
+  const redirected=path.join(alias,'fresh');
+  assert.throws(()=>parseArgs(['--evidence-dir',redirected]),/ordinary directories/);
+  await assert.rejects(runTdpConsumer(redirected),/ordinary directories/);
+  assert.deepEqual(fs.readdirSync(target),[]);
+  assert(!fs.existsSync(fresh));
+ }finally{
+  displayOwnerDirectory(path.dirname(alias));
+  const current=fs.lstatSync(alias,{bigint:true});
+  assert(current.isSymbolicLink()&&current.dev===identity.dev&&current.ino===identity.ino&&current.birthtimeNs===identity.birthtimeNs&&fs.readlinkSync(alias)===linkTarget);
+  fs.unlinkSync(alias);
+ }
+});

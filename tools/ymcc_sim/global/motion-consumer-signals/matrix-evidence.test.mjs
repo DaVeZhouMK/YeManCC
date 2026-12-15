@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {motionContractScratch} from './test-fixtures.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -32,10 +33,25 @@ test('process schema samples reject absent guards, launch failure and signal eve
 test('positive invocation reuses this producer r; faults cannot borrow its generated C++',()=>{const options={repo:REPO_ROOT,out:path.join(os.tmpdir(),'schema-matrix-out'),source:sampleSource,generated:path.join(os.tmpdir(),'schema-producer-r')};const positive=matrixCheckerArguments(options);assert.equal(positive[0],path.join(REPO_ROOT,MATRIX_CHECKER));assert.equal(positive[positive.indexOf('--generated')+1],options.generated);assert.equal(positive[positive.indexOf('--profiles')+1],'Release,Checked');for(const fault of MATRIX_FAULTS){assert.throws(()=>matrixCheckerArguments({...options,fault}),/MATRIX_FAULT_INVOCATION_INVALID/);const args=matrixCheckerArguments({...options,generated:undefined,fault});assert(!args.includes('--generated'));assert.equal(args[args.indexOf('--profiles')+1],'Release');assert.equal(args[args.indexOf('--expect-failure')+1],fault.expected);}});
 test('current main byte controls change one function and reverse to the exact captured input',()=>{const bytes=fs.readFileSync(sampleSource),fixture=fs.readFileSync(path.join(REPO_ROOT,MATRIX_PROBE));const controls=createMatrixFaults(bytes,fixture);assert.deepEqual(controls.map(c=>c.id),MATRIX_FAULTS.map(c=>c.id));for(const c of controls){assert.equal(c.proof.sourceBeforeSha256,sha(bytes));assert.equal(c.proof.sourceAfterSha256,sha(c.bytes));assert.equal(c.proof.reverseSha256,sha(bytes));assert.notEqual(c.proof.sourceAfterSha256,c.proof.sourceBeforeSha256);const start=c.proof.startUtf8Byte,end=c.proof.endUtf8ByteExclusive;assert(c.bytes.subarray(0,start).equals(bytes.subarray(0,start)));assert(c.bytes.subarray(c.bytes.length-(bytes.length-end)).equals(bytes.subarray(end)));}assert.equal(hashFile(sampleSource),sha(bytes));});
 test('fault generation rejects stale, duplicated or missing unique method hunks',()=>{const bytes=fs.readFileSync(sampleSource),fixture=fs.readFileSync(path.join(REPO_ROOT,MATRIX_PROBE));for(const text of [bytes.toString('utf8').replace(' && inputCaptureNewHcMotionSelectorBound()',''),bytes.toString('utf8').replace('if (!gyroId.empty())','if (false && !gyroId.empty())')])assert.throws(()=>createMatrixFaults(Buffer.from(text),fixture));assert.throws(()=>createMatrixFaults(bytes,Buffer.from(fixture.toString('utf8').replace('Baseline function SHA256: ','Baseline function SHA256: 0'))));});
-test('LF and CRLF fault controls retain exact surrounding bytes including UTF8 text',()=>{const fixture=fs.readFileSync(path.join(REPO_ROOT,MATRIX_PROBE)),source=fs.readFileSync(sampleSource,'utf8').replaceAll('\r\n','\n');for(const text of [source,source.replaceAll('\n','\r\n')]){const bytes=Buffer.from('// schema-source 字节\n'+text),controls=createMatrixFaults(bytes,fixture);assert(controls.every(c=>c.proof.reverseSha256===sha(bytes)));}});
+test('LF and CRLF fault controls retain exact surrounding bytes including UTF8 text',()=>{
+ const fixture=fs.readFileSync(path.join(REPO_ROOT,MATRIX_PROBE)),source=fs.readFileSync(sampleSource,'utf8').replaceAll('\r\n','\n');
+ for(const text of [source,source.replaceAll('\n','\r\n')]){
+  const bytes=Buffer.from('// schema-source 字节\n'+text),controls=createMatrixFaults(bytes,fixture);
+  assert(controls.every(c=>c.proof.reverseSha256===sha(bytes)));
+  const [{bytes:mutated,proof}]=controls;
+  assert.equal(proof.rollbackBodyProfile,'win5-reviewed-and-msi-legacy-early-out');
+  const {startUtf8Byte:start,endUtf8ByteExclusive:end}=proof;
+  const body=bytes.subarray(start,end).toString('utf8');
+  const actual=mutated.subarray(start,mutated.length-(bytes.length-end)).toString('utf8');
+  assert.equal(actual,body.replace(/ymcc::capabilities::motion::consume\(g_hcMotionSelector\.unifiedBinding,\r?\n        ymcc::capabilities::motion::Kind::Reviewed, ymcc::hc_model_motion::recipes\)/,'ymcc::hc_model_motion::find(g_machineIdentity.deviceClass)'));
+  const drifted=body.replace('outGx = gx;','outGx = -gx;');
+  assert.notEqual(drifted,body);
+  assert.throws(()=>createMatrixFaults(Buffer.concat([bytes.subarray(0,start),Buffer.from(drifted),bytes.subarray(end)]),fixture),/MATRIX_ROLLBACK_NOT_FROZEN_BODY/);
+ }
+});
 
 function includeSchemaFiles(t){
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'matrix-schema-not-execution-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const root=motionContractScratch(t);
  const source=path.join(root,'source.cpp'),header=path.join(root,'known.h'),other=path.join(root,'unlisted.h');fs.writeFileSync(source,'// schema sample');fs.writeFileSync(header,'// known header');fs.writeFileSync(other,'// unlisted header');
  const rows=[source,header].map(file=>({file,sha256:hashFile(file)})),dependency={Data:{Source:source,Includes:[header]}},options={sourceFile:source,sourceInputs:[],toolInputs:[{path:header,sha256:hashFile(header)}],ownedInputs:[{path:source,sha256:hashFile(source)}]};
  return{root,source,header,other,rows,dependency,options};

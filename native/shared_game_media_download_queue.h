@@ -1,7 +1,13 @@
 #pragma once
 #include "shared_game_media_shortcut.h"
+#include <algorithm>
 #include <array>
+#include <cstdio>
+#include <memory>
+#include <share.h>
 #include <optional>
+#include <string_view>
+#include <vector>
 
 namespace ymcc::media::downloads {
 // The queue outlives either UI. Only the short-lived library worker owns a
@@ -11,17 +17,38 @@ inline constexpr uint64_t stallMs = 90000, taskMs = 240000, sessionMs = 900000;
 inline constexpr const char* sharedSleepPause="media-shared-power-paused";
 inline constexpr int maxRecoveryAttempts = 2, automaticAttemptLimit = 3, maximumParallel = 10;
 inline constexpr int64_t retryMs = 20000, automaticAttemptMs = 180000, automaticGameMs = 360000;
+inline constexpr int64_t networkRecoveryCooldownMs = 5 * 60 * 1000;
 // Explicit video choice may use the existing six-minute game budget in one
 // serial transfer; automatic attempts retain their original three-minute cap.
 inline constexpr int64_t manualVideoAttemptMs = automaticGameMs;
+// A bound manual selection has room for a second attempt with its checkpoints.
+inline constexpr int64_t manualSelectedVideoTotalMs = 2 * manualVideoAttemptMs;
 // Only the established, numeric built-in tool ID is excluded here. Preserve
 // historical records and any still-owned activity until its owner settles it.
 inline bool excludedQueueTool(const Json& job){const auto id=job.find("appId");return id!=job.end()&&id->is_number_integer()&&custom_steam_library::builtinExcludedSteamAppId(*id);}
 inline bool inactiveExcludedQueueTool(const Json& state,const std::string& key,const Json& job){
   const auto active=state.find("active");return excludedQueueTool(job)&&(active==state.end()||(active->is_object()&&!active->contains(key)));
 }
+inline bool sameQueuePath(const std::string& left, const std::string& right) {
+  if (left != right) return normalized(left) == normalized(right);
+  // Identical bytes only need the same UTF-8 validation as wide().
+  if (!left.empty() && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+      left.data(), static_cast<int>(left.size()), nullptr, 0) <= 0)
+    throw std::runtime_error("media-invalid-utf8");
+  return true;
+}
 inline bool itemStopped(const Json& job){return excludedQueueTool(job)||job.value("autoStopped",false)||job.value("retiredPopular",false);}
-inline void resetAutomaticBudget(Json& job){job.erase("sharedSleepWindow");job.erase("lastTimeoutObservation");job["autoStopped"]=false;job["automaticElapsedMs"]=0;job["attempts"]=0;job["retryAt"]=0;job.erase("stopReason");if(job.value("state",std::string{})=="unavailable")job["state"]="pending";}
+inline void clearLoopbackRetry(Json& job){
+  job.erase("loopbackRetryAfter");job.erase("waitForVideoAlias");
+  job.erase("storeLoopbackRetry");job.erase("waitForStoreAlias");
+  job.erase("loopbackCacheDueAt");
+}
+inline void resetAutomaticBudget(Json& job){
+  job.erase("sharedSleepWindow");job.erase("lastTimeoutObservation");job.erase("networkRecoveryUsed");
+  clearLoopbackRetry(job);
+  job["autoStopped"]=false;job["automaticElapsedMs"]=0;job["attempts"]=0;job["retryAt"]=0;
+  job.erase("stopReason");if(job.value("state",std::string{})=="unavailable")job["state"]="pending";
+}
 
 // Durable continuation of an already admitted attempt,not a new allowance.
 // Identity is business provenance only;Native public current is still required.
@@ -30,14 +57,15 @@ inline bool sameSleepWork(const Json& job,const Json& window){
   for(const auto* f:{"requestBindingRevision","provenanceRevision","selectedVideo"})if(window.value(f,Json{})!=job.value(f,Json{}))return false;
   return true;
 }
-inline void chargeSleepWall(Json& job,Json& window,int64_t time){
+inline int64_t downloadGameBudget(const Json& state,const std::string& key,const Json& job);
+inline void chargeSleepWall(Json& job,Json& window,int64_t time,int64_t gameBudget){
   const auto issued=window.value("attemptIssuedAt",int64_t{0}),deadline=window.value("attemptDeadlineAt",int64_t{0}),charged=window.value("chargedAt",int64_t{0});
   const auto sessionStart=window.value("sessionIssuedAt",int64_t{0}),sessionEnd=window.value("sessionDeadlineAt",int64_t{0});
   if(issued<=0||deadline<issued||deadline-issued>manualVideoAttemptMs||charged<issued||charged>deadline||sessionStart<=0||sessionEnd<sessionStart||sessionEnd-sessionStart>int64_t(sessionMs)||time<charged)throw std::runtime_error("media-sleep-continuation-unconfirmed");
   // A historical checkpoint may already carry a charge beyond the session end.
   // Keep that debt, but never extend it beyond the earlier deadline.
   const auto until=(std::max)(charged,(std::min)({time,deadline,sessionEnd})),elapsed=until-charged;
-  job["automaticElapsedMs"]=(std::min)(automaticGameMs,job.value("automaticElapsedMs",int64_t{0})+elapsed);window["chargedAt"]=until;
+  job["automaticElapsedMs"]=(std::min)(gameBudget,job.value("automaticElapsedMs",int64_t{0})+elapsed);window["chargedAt"]=until;
 }
 inline Json sleepWindowFor(const Json& state,const Json& active){
   Json w=active.value("sharedSleepWindow",Json::object());
@@ -59,7 +87,7 @@ inline void markSleepActive(Json& state,const std::string& token,int64_t time){
     if(!state["jobs"].contains(it.key()))continue;auto& job=state["jobs"][it.key()];auto& active=it.value();
     if(stringField(active,"session")!=token)continue;bool same=true;
     for(const auto* field:{"requestBindingRevision","provenanceRevision","selectedVideo"})if(job.value(field,Json{})!=active.value(field,Json{}))same=false;
-    if(!same)continue;auto window=sleepWindowFor(state,active);chargeSleepWall(job,window,time);job["sharedSleepWindow"]=window;active["sharedSleepWindow"]=std::move(window);
+    if(!same)continue;auto window=sleepWindowFor(state,active);chargeSleepWall(job,window,time,downloadGameBudget(state,it.key(),job));job["sharedSleepWindow"]=window;active["sharedSleepWindow"]=std::move(window);
   }
 }
 
@@ -94,11 +122,23 @@ inline void notifyOwner(const fs::path &root) {
   HANDLE event=OpenEventW(EVENT_MODIFY_STATE,FALSE,eventName(root,L"owner").c_str());
   if(event){SetEvent(event);CloseHandle(event);}
 }
+inline std::wstring appendEventName(const fs::path& root,const std::string& session){
+  return eventName(root,L"video-append-"+wide(digestKey(session)));
+}
+inline void notifyVideoAppend(const fs::path& root,const std::string& session) noexcept {
+  try{
+    HANDLE event=OpenEventW(EVENT_MODIFY_STATE,FALSE,appendEventName(root,session).c_str());
+    if(event){SetEvent(event);CloseHandle(event);}
+  }catch(...){/* Already committed. The next progress report also checks demand. */}
+}
 // Preserve the saved 0/1/2/3 tiers. Shortcut provenance splits tier 2
 // without reinterpreting a pre-upgrade confirmed-game queue.
+inline int sourcePriority(int tier, std::string_view catalogSource) {
+  return tier < 2 ? tier : catalogSource == "steam-shortcut" ? 2 : tier == 2 ? 3 : 4;
+}
 inline int sourcePriority(const Json &target) {
   const auto tier=(std::clamp)(target.value("sourceTier",3),0,3);
-  return tier<2?tier:stringField(target,"catalogSource")=="steam-shortcut"?2:tier==2?3:4;
+  return tier < 2 ? tier : sourcePriority(tier, stringField(target,"catalogSource"));
 }
 inline bool pendingShortcut(const Json &target) {
   if(stringField(target,"catalogSource")!="steam-shortcut")return false;
@@ -121,14 +161,18 @@ inline bool unavailableResult(const std::string& reason){return reason=="no-dyna
 inline constexpr std::array<const char*,2> mediaSlots{"static","dynamic"};
 inline bool complete(const Json &e, int64_t time,const std::array<bool,2>* observed=nullptr) {
   if(pendingMediaRefresh(e,"dynamic")||pendingMediaRefresh(e,"static"))return false;
+  constexpr std::array<const char*,2> readyFields{"staticReady","dynamicReady"};
+  constexpr std::array<const char*,2> unavailableFields{"staticUnavailableUntil","videoUnavailableUntil"};
+  const auto slotSet=[&](const char* field,const char* slot){
+    const auto flags=e.find(field);
+    return flags!=e.end()&&flags->value(slot,false);
+  };
   for (size_t i=0;i<mediaSlots.size();++i){
     const auto* slot=mediaSlots[i];
-    if (!(observed?(*observed)[i]:e.value(std::string(slot) + "Ready", false)) &&
-        !e.value("deletedSlots", Json::object()).value(slot, false) &&
-        !e.value("manualSlots", Json::object()).value(slot, false) &&
-        e.value(std::string(slot) == "dynamic" ? "videoUnavailableUntil"
-                                               : "staticUnavailableUntil",
-                int64_t{0}) <= time)
+    if (!(observed?(*observed)[i]:e.value(readyFields[i], false)) &&
+        !slotSet("deletedSlots",slot) &&
+        !slotSet("manualSlots",slot) &&
+        e.value(unavailableFields[i], int64_t{0}) <= time)
       return false;
   }
   return true;
@@ -137,7 +181,37 @@ inline bool complete(const Json &e, int64_t time,const std::array<bool,2>* obser
 // Only CPU/game soft gates may be bypassed; power/startup/storage stay intact.
 inline bool manualRun(const Json& j){const auto until=j.value("manualUntil",int64_t{0});return until>now()&&until<=now()+int64_t(sessionMs);}
 inline bool currentManualInventory(const Json& j,const std::string& id){return manualRun(j)&&stringField(j,"inventoryRequestId")==id&&stringField(j,"inventoryReadyId")!=id;}
-inline bool policyBlocked(const Json& j){if(powerPolicy::blocked())return true;const auto pause=stringField(j,"pauseReason");return !pause.empty()&&!(manualRun(j)&&pause=="game-running");}
+inline bool automaticCachePause(std::string_view reason){return reason=="media-cache-budget-full"||reason=="media-cache-budget-unknown";}
+inline bool boundManualVideo(const Json& revisions,const std::string& key,const Json& row){
+  if(!revisions.is_object()||!row.is_object()||!row.value("verified",false)||row.value("identityPending",false))return false;
+  const auto id=row.value("appId",int64_t{0});const auto revision=row.value("requestBindingRevision",uint64_t{0});
+  const auto selected=row.value("selectedVideo",Json::object());
+  return id>0&&id<=2147483647&&key=="steam-"+std::to_string(id)&&revision&&revisions.value(key,uint64_t{0})==revision&&
+    selected.is_object()&&selected.value("appId",int64_t{0})==id&&!stringField(selected,"selectionToken").empty();
+}
+inline bool selectedCacheScope(const Json& j,const Json& jobs){
+  const auto targets=j.find("manualTargets"),revisions=j.find("manualTargetRevisions");
+  if(!manualRun(j)||stringField(j,"manualRequestId").empty()||targets==j.end()||!targets->is_array()||targets->empty()||targets->size()>24||revisions==j.end()||!revisions->is_object())return false;
+  for(const auto& target:*targets){
+    if(!target.is_string())return false;
+    const auto& key=target.get_ref<const std::string&>();const auto row=jobs.find(key);
+    if(row==jobs.end()||!boundManualVideo(*revisions,key,*row))return false;
+  }
+  if(const auto active=j.find("active");active!=j.end()&&active->is_object())
+    for(auto it=active->begin();it!=active->end();++it)
+      if(std::find(targets->begin(),targets->end(),it.key())==targets->end())return false;
+  return true;
+}
+inline bool policyBlocked(const Json& j){
+  if(powerPolicy::blocked())return true;
+  const auto pause=stringField(j,"pauseReason");
+  if(pause.empty()||(pause=="game-running"&&manualRun(j)))return false;
+  if(!automaticCachePause(pause)||!manualRun(j))return true;
+  // Only a scoped choice can pass the automatic quota; the worker still
+  // proves the live binding and checks disk space before transfer/publication.
+  const auto jobs=j.find("jobs");
+  return jobs==j.end()?j.value("manualSelectedCacheOverride",Json{})!=Json(true):!selectedCacheScope(j,*jobs);
+}
 inline bool downloadsEnabled(const Json& j){return j.value("enabled",true)||manualRun(j);}
 inline bool runnable(const Json &job, int64_t time) {
   return !job.value("recoveryUnconfirmed",false) && !itemStopped(job) && job.value("state", std::string{"pending"}) != "done" &&
@@ -153,11 +227,43 @@ inline int permittedDownloadLanes(const Json& j,const std::string& token){
   return scopedManual(j)?static_cast<int>((std::min)(size_t(configured),j["manualTargets"].size())):configured;
 }
 inline bool manualTarget(const Json& j,const std::string& key){return !scopedManual(j)||std::find(j["manualTargets"].begin(),j["manualTargets"].end(),key)!=j["manualTargets"].end();}
+inline int64_t downloadGameBudget(const Json& state,const std::string& key,const Json& job){
+  const auto revisions=state.find("manualTargetRevisions");
+  if(!scopedManual(state)||!manualTarget(state,key)||stringField(state,"manualRequestId").empty()||
+     revisions==state.end()||!boundManualVideo(*revisions,key,job))return automaticGameMs;
+  return manualSelectedVideoTotalMs;
+}
+// A read-only scope is shared by multiple membership checks in one pass.
+// Keep small scopes allocation-free. The JSON array remains the source of truth.
+class ManualTargetLookup {
+  const Json& targets_;
+  std::vector<std::string_view> sorted_;
+
+public:
+  ManualTargetLookup(const Json& targets, size_t jobCount) : targets_(targets) {
+    if (targets.size() < 32 || jobCount < 32) return;
+    sorted_.reserve(targets.size());
+    for (const auto& target : targets) {
+      if (const auto* key = target.get_ptr<const std::string*>()) sorted_.emplace_back(*key);
+    }
+    std::sort(sorted_.begin(), sorted_.end());
+  }
+
+  bool contains(std::string_view key) const {
+    if (!sorted_.empty()) return std::binary_search(sorted_.begin(), sorted_.end(), key);
+    return std::any_of(targets_.begin(), targets_.end(), [&](const Json& target) {
+      const auto* stored = target.get_ptr<const std::string*>();
+      return stored && *stored == key;
+    });
+  }
+};
 inline std::string nextKey(const Json &jobs, int64_t time, const Json *active = nullptr,const Json *scope = nullptr,const std::string& preferred = {}) {
   std::string best;
   int64_t played = -1, added = INT64_MAX;
   const bool identifying=active&&std::any_of(active->begin(),active->end(),[](const auto& row){return row.value("identityPending",false);});
-  const auto included=[&](const std::string& key){return !scope||std::find(scope->begin(),scope->end(),key)!=scope->end();};
+  std::optional<ManualTargetLookup> targets;
+  if (scope) targets.emplace(*scope, jobs.size());
+  const auto included = [&](const std::string& key) { return !targets || targets->contains(key); };
   if(!preferred.empty()&&included(preferred)&&jobs.contains(preferred)&&runnable(jobs[preferred],time)&&(!active||!active->contains(preferred)))return preferred;
   // One recency order for native Steam, added shortcuts and confirmed games.
   // Source provenance remains available for identity checks, never admission.
@@ -195,8 +301,158 @@ inline const char *expiry(uint64_t time, uint64_t started, uint64_t activity,
   return "";
 }
 enum class TimeoutStage { unreported, metadata, transfer, assembly, validation, publication, supervisor };
+// Per claim. The serialized diagnostic summary is not a scheduling input.
+struct MediaNetworkObservation {
+  enum Route { storeLocal,storeNative,artLocal,artNative,videoLocal,videoNative,videoAlternate,probe,count };
+  struct Totals {
+    uint64_t requests=0,loopbackPeers=0,otherPeers=0,bytes=0,waitMs=0,firstAtMs=0;
+    uint64_t aheadSent=0,aheadReceived=0;
+    DWORD lastStatus=0,lastWin32=0;
+    uint64_t recoveredAliasTimeouts=0;
+  };
+  std::array<Totals,count> routes{};
+  int64_t taskStartedAt=0;
+  uint64_t elapsedMs=0;
+  // Monotonic offsets for the last dynamic install in this claim. Missing
+  // stages were not reached (direct MP4, for example, has no assembly).
+  struct VideoStages {
+    std::optional<uint64_t> start,transfer,assembly,validation,publication,committed;
+  } videoStages;
+  bool probeAccepted=false,videoAliasAbsent=false,storeAliasAbsent=false;
+  bool deliveredLoopbackStore() const {
+    const auto& local=routes[storeLocal];
+    return local.requests&&local.loopbackPeers==local.requests&&!local.otherPeers&&
+        local.bytes&&local.lastStatus==200&&!local.lastWin32&&!routes[storeNative].requests;
+  }
+  bool missedLoopbackStore() const {
+    // Only the initial metadata request. Artwork, streams and their playlists
+    // can fail later in the same task and need their own recovery evidence.
+    return routes[storeNative].requests&&!routes[storeLocal].loopbackPeers&&!routes[storeNative].loopbackPeers&&
+        std::none_of(routes.begin()+artLocal,routes.end(),[](const auto& route){return route.requests;});
+  }
+  bool deliveredLoopbackVideo() const {
+    const auto& local=routes[videoLocal];
+    // A timed-out header has no peer receipt. Only a verified local replay of
+    // that same HLS request can account for it, never a missing peer alone.
+    return local.loopbackPeers&&local.loopbackPeers<=local.requests&&
+        local.requests-local.loopbackPeers==local.recoveredAliasTimeouts&&
+        local.recoveredAliasTimeouts<=local.loopbackPeers&&!local.otherPeers&&local.bytes&&
+        (local.lastStatus==200||local.lastStatus==206)&&!routes[videoNative].bytes&&
+        !routes[videoAlternate].bytes&&!probeAccepted;
+  }
+  bool missedLoopbackVideo() const {
+    return (routes[videoNative].requests||routes[videoAlternate].requests)&&
+        !routes[videoLocal].loopbackPeers&&!routes[videoNative].loopbackPeers&&
+        !routes[videoAlternate].loopbackPeers&&!routes[probe].loopbackPeers;
+  }
+  Json summary() const {
+    constexpr std::array<const char*,count> names={"storeLocal","storeNative","artLocal","artNative",
+        "videoLocal","videoNative","videoAlternate","probe"};
+    Json detail=Json::object();
+    for(size_t i=0;i<routes.size();++i){
+      const auto& r=routes[i];
+      if(!r.requests)continue;
+      auto& entry=detail[names[i]];
+      entry={{"requests",r.requests},{"firstAtMs",r.firstAtMs},{"waitMs",r.waitMs},{"readBytes",r.bytes},
+             {"loopbackPeers",r.loopbackPeers},{"otherPeers",r.otherPeers}};
+      if(r.lastStatus)entry["lastHttp"]=r.lastStatus;
+      if(r.lastWin32)entry["lastWin32"]=r.lastWin32;
+      if(r.recoveredAliasTimeouts)entry["recoveredAliasTimeouts"]=r.recoveredAliasTimeouts;
+      if(r.aheadSent){entry["aheadSent"]=r.aheadSent;entry["aheadReceived"]=r.aheadReceived;}
+      if(i==probe)entry["accepted"]=probeAccepted;
+    }
+    if(detail.empty())return {};
+    Json result={{"taskStartedAt",taskStartedAt},{"elapsedMs",elapsedMs},{"routes",std::move(detail)}};
+    const auto& v=videoStages;
+    if(v.start){
+      auto& stages=result["videoStageAtMs"];
+      stages["start"]=*v.start;
+      if(v.transfer)stages["transfer"]=*v.transfer;
+      if(v.assembly)stages["assembly"]=*v.assembly;
+      if(v.validation)stages["validation"]=*v.validation;
+      if(v.publication)stages["publication"]=*v.publication;
+      if(v.committed)stages["committed"]=*v.committed;
+    }
+    return result;
+  }
+};
 inline bool workerTaskTimeout(std::string_view reason) {
   return reason=="media-task-time-budget" || reason=="media-task-timeout";
+}
+inline bool retryableVideoTransferFailure(std::string_view error, const Json& observation) {
+  const auto stage = stringField(observation, "workerStage");
+  const bool downloading = stringField(observation, "lastReportedPhase") == "downloading";
+  if (error == "task-timeout" || error == "worker-stalled" || error == "session-timeout")
+    return downloading && observation.value("lastReportedBytes", uint64_t{0}) > 0;
+  if (workerTaskTimeout(error))
+    return (stage.empty() || stage == "metadata" || stage == "transfer") &&
+        stringField(observation, "source") != "continuation";
+  return error.starts_with("media-network-") || error == "media-download-truncated" ||
+      error == "media-download-empty" || error == "media-http-408" || error == "media-http-425" ||
+      error == "media-http-429" ||
+      (error.size() == 14 && error.starts_with("media-http-5") &&
+       error[12] >= '0' && error[12] <= '9' && error[13] >= '0' && error[13] <= '9');
+}
+inline bool exhaustedNetworkTransfer(const std::string& key,const Json& job) {
+  if (stringField(job, "state") != "unavailable" || !job.value("autoStopped", false) ||
+      job.value("recoveryUnconfirmed", false) ||
+      job.value("retiredPopular", false) || excludedQueueTool(job) ||
+      !job.value("verified", false) || job.value("identityPending", false) ||
+      !job.value("selectedVideo", Json::object()).empty()) return false;
+  const auto id = job.value("appId", int64_t{0});
+  if (id <= 0 || key != "steam-" + std::to_string(id)) return false;
+  const auto stop = stringField(job, "stopReason");
+  if (stop != "automatic-time-budget-exhausted" && stop != "automatic-attempt-budget-exhausted") return false;
+  const auto error = stringField(job, "lastError");
+  const auto observation = job.value("lastTimeoutObservation", Json::object());
+  return retryableVideoTransferFailure(error, observation);
+}
+// Recover one exhausted automatic network window, including old queue receipts.
+// A selected video requires its original live manual scope and binding checks.
+inline bool rearmAutomaticNetworkFailure(const std::string& key, Json& job, int64_t due) {
+  if(job.value("networkRecoveryUsed",false)||!exhaustedNetworkTransfer(key,job))return false;
+  job["networkRecoveryUsed"] = true;
+  job["state"] = "pending";
+  job["autoStopped"] = false;
+  job["attempts"] = 0;
+  job["automaticElapsedMs"] = 0;
+  job["retryAt"] = due;
+  job.erase("stopReason");
+  return true;
+}
+inline bool waitingForLoopback(const std::string& key,const Json& job) {
+  return job.value("loopbackRetryAfter",int64_t{0})>0&&!job.contains("sharedSleepWindow")&&
+      job.value("networkRecoveryUsed",false)&&stringField(job,"lastError")!="media-http-429"&&
+      exhaustedNetworkTransfer(key,job);
+}
+inline void retryOnLoopback(Json& job) {
+  // A stopped row has retryAt=0, but Store::fail still owns its original
+  // deadline. An early worker would be denied and start another full backoff.
+  job["retryAt"]=(std::max)(job.value("retryAt",int64_t{0}),job.value("loopbackCacheDueAt",int64_t{0}));
+  // Zero consumes this opportunity until success or an explicit budget reset.
+  clearLoopbackRetry(job);
+  job["loopbackRetryAfter"]=0;
+  job["state"]="pending";
+  job["autoStopped"]=false;
+  job["attempts"]=automaticAttemptLimit-1;
+  job["automaticElapsedMs"]=0;
+  job.erase("stopReason");
+}
+// A different, later claim proved that the accelerator is now usable.
+inline void wakeAfterLoopback(Json& queue,const std::string& completed,int64_t started,const MediaNetworkObservation& receipt) {
+  const bool store=receipt.deliveredLoopbackStore(),video=receipt.deliveredLoopbackVideo();
+  if(!store&&!video)return;
+  if(!queue.value("enabled",true)||queue.value("recoveryRequired",false)||
+     (manualRun(queue)&&!scopedManual(queue)))return;
+  for(auto it=queue["jobs"].begin();it!=queue["jobs"].end();++it) {
+    auto& job=it.value();
+    const auto failedAt=job.value("loopbackRetryAfter",int64_t{0});
+    if(failedAt<=0||failedAt>=started||it.key()==completed||queue["active"].contains(it.key())||
+       !(job.value("storeLoopbackRetry",false)?store:video)||
+       (scopedManual(queue)&&manualTarget(queue,it.key()))||
+       !waitingForLoopback(it.key(),job))continue;
+    retryOnLoopback(job);
+  }
 }
 inline const char* timeoutStageName(TimeoutStage stage) {
   switch (stage) {
@@ -207,6 +463,42 @@ inline const char* timeoutStageName(TimeoutStage stage) {
   case TimeoutStage::publication: return "publication";
   default: return nullptr;
   }
+}
+// An expired manual window can leave a pending Store selection over the
+// automatic budget. Only a new inventory with the exact live selection may
+// give it one ordinary attempt. Never recreate manual scope or its overrides.
+inline bool recoverPendingSelection(const std::string& key, Json& job, const Json& entry, int64_t time) {
+  if(stringField(job,"state")!="unavailable"||!job.value("autoStopped",false)||
+     job.value("networkRecoveryUsed",false)||job.value("recoveryUnconfirmed",false)||
+     job.value("retiredPopular",false)||excludedQueueTool(job)||job.contains("sharedSleepWindow")||
+     !job.value("verified",false)||job.value("identityPending",false)||job.value("attempts",0)<1)return false;
+  const auto id=job.value("appId",int64_t{0});
+  const auto revision=job.value("requestBindingRevision",uint64_t{0});
+  const auto selected=job.find("selectedVideo");
+  if(id<=0||id>2147483647||key!="steam-"+std::to_string(id)||!revision||
+     selected==job.end()||!selected->is_object()||selected->value("appId",int64_t{0})!=id||
+     stringField(*selected,"selectionToken").empty()||stringField(*selected,"url").empty()||
+     !entry.value("identityVerified",false)||entry.value("appId",int64_t{0})!=id||
+     entry.value("bindingRevision",uint64_t{0})!=revision||entry.value("selectedVideo",Json{})!=*selected||
+     !entry.value("refreshRequested",false)||!pendingMediaRefresh(entry,"dynamic")||
+     entry.value("manualSlots",Json::object()).value("dynamic",false)||
+     entry.value("leaseUntil",int64_t{0})>time||entry.value("videoUnavailableUntil",int64_t{0})>time)return false;
+  const auto reason=stringField(job,"lastError"),stop=stringField(job,"stopReason");
+  if(stop!=reason&&stop!="automatic-attempt-budget-exhausted"&&stop!="automatic-time-budget-exhausted")return false;
+  const auto error=stringField(entry,"error");
+  const auto observation=job.value("lastTimeoutObservation",Json::object());
+  // A process exit alone cannot establish that a transfer failed.
+  if(!retryableVideoTransferFailure(error,observation)||
+     (!retryableVideoTransferFailure(reason,observation)&&!reason.starts_with("download-worker-exited-")))return false;
+  const auto updated=entry.value("updatedAt",int64_t{0});
+  if(updated<=0||updated>time)return false;
+  job["networkRecoveryUsed"]=true;
+  job["state"]="pending";job["autoStopped"]=false;
+  job["automaticElapsedMs"]=0;job["attempts"]=automaticAttemptLimit-1;
+  job["retryAt"]=(std::max)({job.value("retryAt",int64_t{0}),entry.value("retryAt",int64_t{0}),
+                             updated+networkRecoveryCooldownMs});
+  job.erase("stopReason");
+  return true;
 }
 // These files are independent checkpoints. Never turn a failed read into
 // evidence that work completed or a failed replacement into a saved request.
@@ -246,9 +538,12 @@ inline std::optional<std::string> readBytes(const fs::path& path,size_t limit) {
   if(!fs::is_regular_file(status)||fs::is_symlink(status))throw std::runtime_error("media-cache-file-unsafe");
   const auto size=fs::file_size(disk,ec);if(ec)throw ReadUnavailable("media-checkpoint-size-invalid");
   if(size>limit)throw std::runtime_error("media-checkpoint-size-invalid");
-  std::ifstream in(disk,std::ios::binary);if(!in)throw ReadUnavailable("media-checkpoint-unreadable");
-  std::string text(static_cast<size_t>(size),'\0');in.read(text.data(),text.size());
-  if(!in||in.peek()!=std::char_traits<char>::eof()||in.bad())throw ReadUnavailable("media-checkpoint-unreadable");
+  std::unique_ptr<FILE,decltype(&std::fclose)> in(_wfsopen(disk.c_str(),L"rb",_SH_DENYNO),std::fclose);
+  if(!in)throw ReadUnavailable("media-checkpoint-unreadable");
+  std::string text(static_cast<size_t>(size),'\0');
+  if(std::fread(text.data(),1,text.size(),in.get())!=text.size() ||
+     std::fgetc(in.get())!=EOF || std::ferror(in.get()))
+    throw ReadUnavailable("media-checkpoint-unreadable");
   return text;
 }
 inline Json parseBytes(const std::string& text,int version,const char* field) {
@@ -302,7 +597,8 @@ consteval auto makeFieldRules(const std::pair<FieldCheck,std::array<std::string_
 }
 inline constexpr auto fieldRules=makeFieldRules(
   std::pair{FieldCheck::boolean,std::to_array<std::string_view>({"enabled","wallpaperPauseOnBattery","sessionClaimed","resourceChecked","catalogPending","identityPending","verified","retiredPopular","refreshRequested","recoveryRequired","recoveryUnconfirmed"})},
-  std::pair{FieldCheck::rowBoolean,std::to_array<std::string_view>({"autoStopped"})},
+  std::pair{FieldCheck::rowBoolean,std::to_array<std::string_view>({"autoStopped","networkRecoveryUsed","waitForVideoAlias","storeLoopbackRetry","waitForStoreAlias"})},
+  std::pair{FieldCheck::number,std::to_array<std::string_view>({"loopbackRetryAfter","loopbackCacheDueAt"})},
   std::pair{FieldCheck::text,std::to_array<std::string_view>({"sharedSleepCancelledSession","wallpaperPowerCancelledSession","session","phase","reason","pauseReason","resourcePauseReason","workerBirth","ownerProtocolSession","launchTarget","inventoryReadyId","inventoryRequestId","manualRequestId","manualSession","manualSessionRequest","manualState","manualPriorityKey","catalogStatus","catalogError","queuePolicy","pendingReason","key","name","state","lastError","stopReason","identityPrerequisiteStamp","identityRecoveryReason","catalogSource","localCatalogSource","executable","steamAccount","shortcutAppId","recoveryReason"})},
   std::pair{FieldCheck::number,std::to_array<std::string_view>({"sessionIssuedAt","sessionDeadlineAt","statusRevision","queueRevision","updatedAt","workerPid","ownerProtocol","maxParallel","parallelSlots","cpuThreshold","startupProtectionUntil","heartbeatAt","taskStartedAt","manualUntil","inventoryAwaitUntil","inventoryRequestedAt","cooldownUntil","catalogRetryAt","progressNotifiedAt","bytes","totalBytes","resumedBytes","sessionResumedBytes","activeCount","appId","addedAt","lastPlayed","attempts","automaticElapsedMs","retryAt","requestBindingRevision","provenanceRevision","admissionRevision","qualityUpgradeRevision","videoQualityPolicy","sourceTier","localSourceTier","chartRank","attemptBudgetMs","total","completed","remaining","failed","unavailable","manualTotal","manualCompleted","nextDueAt"})},
   std::pair{FieldCheck::intMax,std::to_array<std::string_view>({"attempts","maxParallel","parallelSlots","cpuThreshold","ownerProtocol","videoQualityPolicy","sourceTier","localSourceTier","chartRank"})},
@@ -379,7 +675,17 @@ inline Json durableQueue(const fs::path& path,QueueValidation* proof=nullptr) {
   auto text=readBytes(path,16*1024*1024);
   if(!text)return Json::object();
   const auto parse=[](const std::string& bytes){auto j=parseBytes(bytes,1,"schemaVersion");validateQueue(j);return j;};
-  if(text->size()>64*1024)return parse(*text);
+  // A hundred-game queue with network receipts can exceed 64 KiB. Keep
+  // repeated segment checks on the single-entry, byte-exact path.
+  constexpr size_t cacheLimit = 128 * 1024;
+  constexpr size_t saveProofLimit = 1024 * 1024;
+  if (text->size() > cacheLimit) {
+    auto parsed = parse(*text);
+    // Keep bytes for this transaction only. The write guard still reopens and
+    // compares the entire file before reusing validation.
+    if (proof && text->size() <= saveProofLimit) proof->bytes = std::move(*text);
+    return parsed;
+  }
   // A complete fresh read is still required. Only the validated DOM is shared;
   // manual deadlines, progress and normalization are evaluated by the caller.
   struct Entry{std::string bytes;std::shared_ptr<const Json> document;};
@@ -471,9 +777,10 @@ class Queue {
         else if(!j["active"].contains(it.key())){changed();it=j["jobs"].erase(it);continue;}
         else { if(!job.value("retiredPopular",false))changed();job["retiredPopular"]=true; }
       }
-      if(job.value("state",std::string{})=="unavailable"||job.value("attempts",0)>=automaticAttemptLimit||job.value("automaticElapsedMs",int64_t{0})>=automaticGameMs){
+      if(job.value("state",std::string{})=="unavailable"||job.value("attempts",0)>=automaticAttemptLimit||job.value("automaticElapsedMs",int64_t{0})>=downloadGameBudget(j,it.key(),job)){
         if(invalidatesStatus&&!(*invalidatesStatus)&&(!job.value("autoStopped",false)||job.value("state",std::string{})!="unavailable"||job.value("retryAt",int64_t{0})!=0||!job.contains("stopReason")))changed();
         job["autoStopped"]=true;job["state"]="unavailable";job["retryAt"]=0;if(!job.contains("stopReason"))job["stopReason"]=stringField(job,"lastError","automatic-budget-exhausted");}
+      if (!j["active"].contains(it.key()) && rearmAutomaticNetworkFailure(it.key(), job, manualCheckedAt)) changed();
       ++it;
     }
     const auto session=j.value("session",std::string{});
@@ -538,19 +845,29 @@ class Queue {
     if(status.empty()||stringField(status,"session")!=stringField(durable,"session")||
       status.value("statusRevision",uint64_t{0})<durable.value("statusRevision",uint64_t{0})||
       (status.contains("queueRevision")&&status["queueRevision"]!=durable.value("statusRevision",uint64_t{0})))return false;
-    for(const auto* key:{"enabled","pauseReason","resourcePauseReason","cpuThreshold","startupProtectionUntil","workerPid","workerBirth","manualUntil","manualRequestId","ownerProtocolSession"})
-      if(status.value(key,Json{})!=durable.value(key,Json{}))return false;
-    const auto active=durable.value("active",Json::object()),progress=status.value("active",Json::object());
-    if(active.size()!=progress.size())return false;
-    for(auto it=active.begin();it!=active.end();++it)
-      if(!progress.contains(it.key())||progress[it.key()].value("taskStartedAt",int64_t{0})!=it.value().value("taskStartedAt",int64_t{0}))return false;
+    const Json null;
+    for(const auto* key:{"enabled","pauseReason","resourcePauseReason","cpuThreshold","startupProtectionUntil","workerPid","workerBirth","manualUntil","manualRequestId","ownerProtocolSession"}) {
+      const auto observed = status.find(key), expected = durable.find(key);
+      if ((observed == status.end() ? null : *observed) !=
+          (expected == durable.end() ? null : *expected)) return false;
+    }
+    const Json empty = Json::object();
+    const auto durableActive = durable.find("active"), statusActive = status.find("active");
+    const auto& active = durableActive == durable.end() ? empty : *durableActive;
+    const auto& progress = statusActive == status.end() ? empty : *statusActive;
+    if (active.size() != progress.size()) return false;
+    for (auto it = active.begin(); it != active.end(); ++it) {
+      const auto observed = progress.find(it.key());
+      if (observed == progress.end() ||
+          observed->value("taskStartedAt", int64_t{0}) != it.value().value("taskStartedAt", int64_t{0})) return false;
+    }
     return true;
   }
   static bool currentSummaryPolicy(const Json& status) {
-    return status.value("summaryPolicyVersion",Json{})==Json(1);
+    return status.value("summaryPolicyVersion",Json{})==Json(3);
   }
   Json liveStatus(const Json& durable, bool invalidated = false) const {
-    const auto status=readStatus();
+    auto status=readStatus();
     if(!statusMatches(status,durable))return summary(durable);
     if(!invalidated&&currentSummaryPolicy(status))return status;
     // Normalization or summary policy changes scheduling, not owned progress. Rebuild
@@ -592,6 +909,10 @@ class Queue {
     }
     const auto key = j.value("current",Json::object()).value("key",std::string{});
     j["current"] = active.contains(key) ? active[key] : active.begin().value();
+    if(active.size()==1){
+      const auto lanePhase=stringField(j["current"],"phase");
+      if(lanePhase=="retrying"||lanePhase=="requesting")phase=lanePhase;
+    }
     j["bytes"] = bytes; j["totalBytes"] = known ? total : 0;j["resumedBytes"]=j.value("sessionResumedBytes",resumed);
     j["taskStartedAt"] = oldest == INT64_MAX ? 0 : oldest;
     j["heartbeatAt"] = heartbeat;
@@ -618,27 +939,44 @@ class Queue {
     return summary(summaryFields(durable),durable.at("jobs"));
   }
   static Json summary(Json j,const Json& jobs) {
-    j["summaryPolicyVersion"]=1;
+    j["summaryPolicyVersion"]=3;
+    j["manualSelectedCacheOverride"]=automaticCachePause(stringField(j,"pauseReason"))&&selectedCacheScope(j,jobs);
     size_t done = 0, waiting = 0, failed = 0, unavailable = 0, stopped = 0, excluded = 0;
     std::array<size_t,5> sources{};size_t identifying=0;std::string pendingReason;
     int64_t nextDue = -1;
+    bool waitForAlias=false,waitForStore=false;
+    size_t waitingForAcceleration=0;
+    std::optional<ManualTargetLookup> targets;
+    const auto included = [&](const std::string& key) {
+      // Scope can expire during this pass, so recheck its time as before.
+      if (!scopedManual(j)) return true;
+      if (!targets) targets.emplace(j.at("manualTargets"), jobs.size());
+      return targets->contains(key);
+    };
     for (auto item=jobs.begin();item!=jobs.end();++item) {
       const auto& job=item.value();
       if(inactiveExcludedQueueTool(j,item.key(),job)){++excluded;continue;}
       if(job.value("autoStopped",false))++stopped;
       ++sources[sourcePriority(job)];if(job.value("identityPending",false))++identifying;
-      if (manualTarget(j,item.key()) && !itemStopped(job) && job.value("state", std::string{}) != "done" &&
-          job.value("state", std::string{}) != "running") {
+      const auto state = job.value("state", std::string{});
+      if (included(item.key()) && !itemStopped(job) && state != "done" && state != "running") {
         const auto due =
             (std::max)(int64_t{0}, job.value("retryAt", int64_t{0}));
         if (nextDue < 0 || due < nextDue)
           nextDue = due;
       }
-      if (job.value("state", std::string{}) == "done" ||
-          job.value("state", std::string{}) == "unavailable") {
+      if (state == "done" || state == "unavailable") {
         ++done;
-        if (job.value("state", std::string{}) == "unavailable")
+        if (state == "unavailable") {
           ++unavailable;
+          if(waitingForLoopback(item.key(),job)){
+            // No work is due until a route recovers. Keep scheduling counters
+            // unchanged while distinguishing these jobs from permanent skips.
+            ++waitingForAcceleration;
+            if(job.value("storeLoopbackRetry",false))waitForStore|=job.value("waitForStoreAlias",false);
+            else waitForAlias|=job.value("waitForVideoAlias",false);
+          }
+        }
       } else {
         ++waiting;if(pendingReason.empty())pendingReason=stringField(job,"lastError");
         if (job.value("attempts", 0) > 0)
@@ -651,17 +989,34 @@ class Queue {
       if(nextDue<0||catalogDue<nextDue)nextDue=catalogDue;
     }
     if(nextDue>=0) nextDue=(std::max)(nextDue,j.value("cooldownUntil",int64_t{0}));
-    size_t manualTotal=0,manualCompleted=0;
-    if(j.contains("manualTargets")&&j["manualTargets"].is_array())for(const auto& value:j["manualTargets"]){const auto job=jobs.value(value.get<std::string>(),Json::object());if(inactiveExcludedQueueTool(j,value.get<std::string>(),job))continue;++manualTotal;const auto state=stringField(job,"state");if(state=="done"||state=="unavailable")++manualCompleted;}
-    Json manualItems=Json::object();
-    if(j.contains("manualTargets")&&j["manualTargets"].is_array())for(const auto& key:j["manualTargets"]){
-      if(manualItems.size()>=24)break;const auto job=jobs.value(key.get<std::string>(),Json::object());Json item=Json::object();
-      for(const auto* field:{"state","lastError","retryAt","requestBindingRevision","autoStopped","stopReason"})if(job.contains(field))item[field]=job[field];
-      manualItems[key.get<std::string>()]=std::move(item);
+    size_t manualTotal = 0, manualCompleted = 0;
+    Json manualItems = Json::object();
+    if (const auto targets = j.find("manualTargets"); targets != j.end() && targets->is_array()) {
+      const auto emptyJob = Json::object();
+      for (const auto& value : *targets) {
+        const auto& key = value.get_ref<const std::string&>();
+        const auto found = jobs.find(key);
+        const auto& job = found == jobs.end() ? emptyJob : *found;
+        if (!inactiveExcludedQueueTool(j, key, job)) {
+          ++manualTotal;
+          const auto state = stringField(job, "state");
+          if (state == "done" || state == "unavailable") ++manualCompleted;
+        }
+        if (manualItems.size() >= 24) continue;
+        Json item = Json::object();
+        for (const auto* field : {"state", "lastError", "retryAt", "requestBindingRevision", "autoStopped", "stopReason"}) {
+          const auto member = job.find(field);
+          if (member != job.end()) item[field] = *member;
+        }
+        manualItems[key] = std::move(item);
+      }
     }
     j["manualItems"]=std::move(manualItems);
     j["manualTotal"]=manualTotal;j["manualCompleted"]=manualCompleted;
     j["nextDueAt"] = nextDue;
+    if(waitForAlias)j["waitingVideoAlias"]=true;else j.erase("waitingVideoAlias");
+    if(waitForStore)j["waitingStoreAlias"]=true;else j.erase("waitingStoreAlias");
+    if(waitingForAcceleration)j["waitingForAcceleration"]=waitingForAcceleration;else j.erase("waitingForAcceleration");
     j["completed"] = done;
     j["remaining"] = waiting;
     j["failed"] = failed;j["pendingReason"]=pendingReason;
@@ -673,12 +1028,14 @@ class Queue {
   void save(Json &j, bool wakeOwner = true,
             const Json *validatedPrevious = nullptr,
             checkpoint::QueueValidation* durableProof = nullptr, const Json* unchangedDurable = nullptr,
-            const std::function<bool()>& current = {}) const {
+            const std::function<bool()>& current = {},
+            checkpoint::QueueValidation* validatedStatusProof = nullptr) const {
     // The optional status was validated under this same root lock. Resource
     // publication does not yield or invoke callbacks before this save; guards
     // still validate both files immediately before their atomic replacements.
-    checkpoint::QueueValidation statusProof;
-    auto previous = validatedPrevious ? *validatedPrevious : readStatus(&statusProof);
+    checkpoint::QueueValidation localStatusProof;
+    auto* statusProof = validatedStatusProof ? validatedStatusProof : &localStatusProof;
+    auto previous = validatedPrevious ? *validatedPrevious : readStatus(statusProof);
     if(!validatedPrevious){
       bool same=false;
       if(unchangedDurable&&durableProof&&durableProof->bytes){
@@ -731,10 +1088,10 @@ class Queue {
     j["updatedAt"] = now();
     j["schemaVersion"] = 1;
     const auto path=root_/L"config"/L"game-media-downloads.json";
-    checkpoint::guardQueue(path,durableProof);checkpoint::guardQueue(statusPath(),&statusProof);
+    checkpoint::guardQueue(path,durableProof);checkpoint::guardQueue(statusPath(),statusProof);
     if(current&&!current())throw std::runtime_error("media-power-transition");
     checkpoint::write(path,j,current);
-    auto status=summary(j);status["queueRevision"]=j["statusRevision"];writeStatus(status,&statusProof);
+    auto status=summary(j);status["queueRevision"]=j["statusRevision"];writeStatus(status,statusProof);
     notify(root_, wakeOwner);
   }
 
@@ -779,12 +1136,28 @@ public:
     return progress(token,"",phase,bytes,total);
   }
   bool progress(const std::string &token,const std::string &key,const std::string &phase,
-                uint64_t bytes,uint64_t total) {
-    Lock lock(root_);auto j=liveStatus();
+                uint64_t bytes,uint64_t total,int* requestedLanes=nullptr) {
+    Lock lock(root_);bool invalidated=false;const auto durable=load(&invalidated);
+    auto j=liveStatus(durable,invalidated);
     if (!policyAllowed(j,token) || !j.value("resourcePauseReason",std::string{}).empty()) return false;
     const auto priorPhase=j.value("phase",std::string{});
     const auto selected=key.empty()?j.value("current",Json::object()).value("key",std::string{}):key;
     if (!key.empty() && !j.value("active",Json::object()).contains(key)) return false;
+    // Check the existing progress read, not every network chunk. A different
+    // game joining the manual batch must not interrupt a current transfer.
+    if(!key.empty()&&manualRun(durable)&&manualTarget(durable,key)&&
+       durable.contains("manualTargetRevisions")&&durable.at("jobs").contains(key)&&durable.at("active").contains(key)){
+      const auto& job=durable.at("jobs").at(key);
+      const auto& claim=durable.at("active").at(key);
+      if(stringField(claim,"session")==token&&stringField(claim,"key")==key&&
+         job.value("requestBindingRevision",uint64_t{0})>claim.value("requestBindingRevision",uint64_t{0})&&
+         boundManualVideo(durable.at("manualTargetRevisions"),key,job))
+        throw std::runtime_error("media-stale-video-choice");
+      if(requestedLanes&&scopedManual(durable)&&durable.value("workerPid",DWORD{})==GetCurrentProcessId()&&
+         stringField(claim,"session")==token&&durable["manualTargets"].size()>size_t(durable.value("parallelSlots",1))&&
+         selectedCacheScope(durable,durable.at("jobs")))
+        *requestedLanes=permittedDownloadLanes(durable,token);
+    }
     if (j.value("active",Json::object()).contains(selected)) {
       auto &item=j["active"][selected];item["phase"]=phase;item["bytes"]=bytes;item["totalBytes"]=total;item["heartbeatAt"]=now();
       activeSummary(j);
@@ -806,6 +1179,49 @@ public:
   Json document() const {
     Lock lock(root_);
     return load();
+  }
+  // A new Hosts mapping is only a hint. Admit one ordinary job and leave all
+  // others stopped until an actual transfer proves the corresponding route.
+  enum class Alias { video, store };
+  bool tryNewAlias(Alias alias,const std::function<bool()>& current) {
+    Lock lock(root_);requireCommitCurrent(current);
+    bool readable=false;
+    auto j=load(nullptr,&readable);
+    // This only queues work. Preserve the cooldown in nextDueAt and let
+    // start() enforce it; the Hosts change may be the only notification.
+    if(!readable||!j.value("enabled",true)||manualRun(j)||policyBlocked(j)||
+       j.value("recoveryRequired",false)||j.value("workerPid",DWORD{})||
+       !j["active"].empty()||!stringField(j,"resourcePauseReason").empty())return false;
+    Json* candidate=nullptr;
+    // A single probe gates all other waiters. Prefer the earliest usable
+    // slot, retaining recency when both would start at the same time.
+    const auto earliest=(std::max)(now(),j.value("cooldownUntil",int64_t{}));
+    int64_t candidateDue=0;
+    int64_t ordinaryDue=INT64_MAX;
+    const auto* waiting=alias==Alias::store?"waitForStoreAlias":"waitForVideoAlias";
+    for(auto it=j["jobs"].begin();it!=j["jobs"].end();++it){
+      auto& job=it.value();
+      if(!itemStopped(job)&&stringField(job,"state")!="done"){
+        const auto due=job.value("retryAt",int64_t{});
+        if(stringField(job,"state")!="pending"||due<=earliest||job.contains("sharedSleepWindow")||
+           job.value("recoveryUnconfirmed",false)||stringField(job,"lastError")=="media-http-429")return false;
+        ordinaryDue=(std::min)(ordinaryDue,due);
+        continue;
+      }
+      if(job.value("storeLoopbackRetry",false)!=(alias==Alias::store)||
+         !job.value(waiting,false)||!waitingForLoopback(it.key(),job))continue;
+      job.erase(waiting);
+      const auto due=(std::max)({earliest,job.value("retryAt",int64_t{}),job.value("loopbackCacheDueAt",int64_t{})});
+      if(!candidate||due<candidateDue||
+         (due==candidateDue&&job.value("lastPlayed",int64_t{})>candidate->value("lastPlayed",int64_t{}))){
+        candidate=&job;
+        candidateDue=due;
+      }
+    }
+    if(!candidate||candidateDue>=ordinaryDue)return false;
+    retryOnLoopback(*candidate);
+    save(j,false,nullptr,nullptr,nullptr,current);
+    return true;
   }
   bool recheck(const std::function<bool()>& current={}) {
     Lock lock(root_);const auto stored=storedQueue();auto j=normalizedDocument(stored);
@@ -831,7 +1247,7 @@ public:
     const bool normalizedUnchanged=j==stored;
     const bool migrated=!normalizedUnchanged||!statusMatches(status,j)||!currentSummaryPolicy(status);
     // A timed normalization or preference observation cannot be replayed from prior data.
-    const bool canReuse=normalizedUnchanged&&durableProof.bytes&&
+    const bool canReuse=normalizedUnchanged&&durableProof.bytes&&durableProof.bytes->size()<=64*1024&&
         j.value("manualUntil",int64_t{0})<=0&&!j.contains("wallpaperPauseOnBattery");
     const bool reclaimed = reclaimExited(j);
     if (!reclaimed && !migrated && j.value("enabled", true) == enabled &&
@@ -848,7 +1264,9 @@ public:
                 int64_t startupUntil = 0, const std::string &requiredSession = {},
                 const Json *observedAdmission = nullptr) {
     Lock lock(root_);
-    bool invalidated=false;auto durable = load(&invalidated);
+    checkpoint::QueueValidation durableProof, statusProof;
+    bool invalidated = false;
+    auto durable = normalizedDocument(storedQueue(nullptr, &durableProof), &invalidated);
     if (observedAdmission && !sameResourceAdmission(durable, *observedAdmission))
       return false;
     // Resource observations made during work cannot reopen a handed-back
@@ -856,14 +1274,13 @@ public:
     if (!requiredSession.empty() &&
         (!policyAllowed(durable, requiredSession) || terminalReceipt(durable, requiredSession)))
       return false;
-    auto previous = readStatus();
+    auto previous = readStatus(&statusProof);
     if (!statusMatches(previous, durable)) previous = Json::object();
-    const auto status = previous.empty() ? summary(durable) : previous;
-    // A fallback summary can describe the right resource state while the
-    // published progress file is still missing/stale after a partial save.
-    if (!invalidated && !previous.empty() && currentSummaryPolicy(previous) && status.value("resourcePauseReason", std::string{}) == reason &&
-        status.value("resourceChecked", false) &&
-        status.value("startupProtectionUntil", int64_t{0}) == startupUntil)
+    // Only a matching persisted progress record can suppress publication.
+    if (!invalidated && !previous.empty() && currentSummaryPolicy(previous) &&
+        previous.value("resourcePauseReason", std::string{}) == reason &&
+        previous.value("resourceChecked", false) &&
+        previous.value("startupProtectionUntil", int64_t{0}) == startupUntil)
       return true;
     auto &j = durable;
     j["resourceChecked"] = true;
@@ -876,7 +1293,7 @@ public:
     else if (j.value("phase", std::string{}) == "paused")
       j["phase"] = j["jobs"].empty() ? "idle" : "pending";
     recordAdmission(j);
-    save(j, false, &previous);
+    save(j, false, &previous, &durableProof, nullptr, {}, &statusProof);
     return true;
   }
   // Existing owner/inventory wakes only. No timer, hashing or game launch.
@@ -1000,6 +1417,16 @@ public:
       if(proof.contains("stamp")){
         const auto current=identityPrerequisites(helper,stringField(job,"executable"));
         if(!current.ready||current.stamp!=stringField(proof,"stamp"))continue;
+        // A helper upgrade alone need not repeat a failed Steam search for
+        // a console shortcut whose owner already supplied the video. Check
+        // under the commit lock: an editor can publish during membership I/O.
+        if(stringField(job,"lastError")=="media-identity-unconfirmed"&&pendingShortcut(job)&&localConsoleOffer(job)){
+          const auto exe=stringField(job,"executable");
+          const auto media=store.resolve({{"executable",exe}});
+          if(stringField(media,"key")=="exe-"+digestKey(normalized(exe))&&media.value("appId",int64_t{0})==0&&
+             media.value("dynamicReady",false)&&media.value("manualSlots",Json::object()).value("dynamic",false)&&
+             !pendingMediaRefresh(media,"dynamic")&&!pendingMediaRefresh(media,"static"))continue;
+        }
       }
       job["identityRecoveryReason"]=stringField(job,"lastError");
       if(proof.contains("stamp"))job["identityPrerequisiteStamp"]=proof["stamp"];
@@ -1017,14 +1444,25 @@ public:
       if(manual){
         if(manualRun(j)){
           if(onlyKey.empty())return {};
-          if(scopedManual(j)&&std::find(j["manualTargets"].begin(),j["manualTargets"].end(),onlyKey)==j["manualTargets"].end()){
+          const bool appended=scopedManual(j)&&!manualTarget(j,onlyKey);
+          const auto session=stringField(j,"session");
+          const bool extend=appended&&!session.empty()&&j.value("workerPid",DWORD{})&&
+              stringField(j,"manualSession")==session&&stringField(j,"manualSessionRequest")==stringField(j,"manualRequestId")&&
+              selectedCacheScope(j,j["jobs"]);
+          if(appended){
             if(j["manualTargets"].size()>=24)throw std::runtime_error("media-download-selection-limit");j["manualTargets"].push_back(onlyKey);
           }
           const auto revision=j["jobs"][onlyKey].value("requestBindingRevision",uint64_t{0});
           if(!j.contains("manualTargetRevisions")||!j["manualTargetRevisions"].is_object())j["manualTargetRevisions"]=Json::object();
           if(j["manualTargetRevisions"].contains(onlyKey)&&j["manualTargetRevisions"][onlyKey]==revision)return {};
           j["manualTargetRevisions"][onlyKey]=revision;j["manualRequestId"]=randomId();
-          j["manualPriorityKey"]=onlyKey;resetAutomaticBudget(j["jobs"][onlyKey]);save(j,true,nullptr,nullptr,nullptr,current);return {};
+          // Only a new game in the same verified batch can grow its live pool.
+          // Replacements, bulk requests and automatic sessions keep their fences.
+          const bool grow=extend&&selectedCacheScope(j,j["jobs"]);
+          if(grow)j["manualSessionRequest"]=j["manualRequestId"];
+          j["manualPriorityKey"]=onlyKey;resetAutomaticBudget(j["jobs"][onlyKey]);save(j,true,nullptr,nullptr,nullptr,current);
+          if(grow)notifyVideoAppend(root_,session);
+          return {};
         }
         j["manualUntil"]=now()+sessionMs;j["manualRequestId"]=randomId();j["manualState"]="requested";j["reason"]="";
         j.erase("manualTargets");j.erase("manualPriorityKey");j.erase("manualTargetRevisions");
@@ -1094,7 +1532,7 @@ public:
     std::vector<PreparedTarget> pending;
     Store store(root_);
     // Admission uses binding fields, so it does not need the UI lease projection.
-    const auto entries = store.queueAdmissionEntries();
+    const auto entries = [&] { Lock lock(root_); return store.queueAdmissionEntriesLocked(); }();
     const Json empty=Json::object();
     const auto lookup=[&](const Json& rows,const std::string& key)->const Json&{
       const auto it=rows.find(key);
@@ -1125,11 +1563,16 @@ public:
     };
     // Share scan bytes only during preparation. The locked pass must read current identity.
     std::shared_ptr<const Json> admissionScan;
+    // Candidate addresses are stable only within this batch's immutable scan.
+    std::optional<Store::InventoryAliasPaths> aliasPaths;
+    if (targets.size() >= 8) aliasPaths.emplace();
     for (auto target : targets) {
       if(excludedQueueTool(target)||stringField(target,"catalogSource")=="popular")continue;
       const auto exe = target.value("executable", std::string{});
       if (!exe.empty()) {
-        auto identity = pendingShortcut(target)?store.shortcutWallpaperIdentity(exe,nullptr,nullptr,&admissionScan):store.identity(exe);
+        auto identity = pendingShortcut(target)
+            ? store.shortcutWallpaperIdentity(exe, nullptr, nullptr, &admissionScan, {}, aliasPaths ? &*aliasPaths : nullptr)
+            : store.identity(exe);
         if (!identity.value("verified", false)) {
           if(!pendingShortcut(target)&&!pendingLocalConsole(target))continue;
           target["appId"]=0;target["verified"]=false;target["identityPending"]=true;
@@ -1175,7 +1618,8 @@ public:
     // Store and Queue share this recursive mutex. A concurrent editor may have
     // finished or changed a slot while the inventory was checking identities.
     // Validate one fresh media snapshot for the whole batch before mutating it.
-    const auto currentEntries=store.queueAdmissionEntries();
+    const auto currentDocument=store.readOnlyDocument();
+    const auto& currentEntries=currentDocument->at("entries");
     const auto admissionRevision=j.value("statusRevision",uint64_t{0})+1;
     bool changed = false;
     for (auto& prepared : pending) {
@@ -1190,11 +1634,12 @@ public:
         if(!identity.value("verified",false)||identity.value("appId",int64_t{0})!=target.value("appId",int64_t{0}))continue;
       }
       auto key = targetKey(target);
+      if(Store::foreignWallpaperAlias(*currentDocument,key,key,executable,stringField(target,"catalogSource")))continue;
       const bool localConsole=target.value("identityPending",false)&&pendingLocalConsole(target);
       if(localConsole&&j["jobs"].contains(key)&&pendingShortcut(j["jobs"][key]))continue;
       if(localConsole||(target.value("identityPending",false)&&j["jobs"].contains(key)&&
          stringField(j["jobs"][key],"lastError")=="console-video-installed")){
-        const auto& local=lookup(*currentEntries,"exe-"+digestKey(normalized(executable)));
+        const auto& local=lookup(currentEntries,"exe-"+digestKey(normalized(executable)));
         if(local.value("deleted",false)||
            local.value("manualSlots",Json::object()).value("dynamic",false)||
            local.value("deletedSlots",Json::object()).value("dynamic",false)||
@@ -1213,7 +1658,7 @@ public:
         }
       }
       if(localConsole&&!store.consoleOwnerCurrent(target))continue;
-      const auto& current=lookup(*currentEntries,key);
+      const auto& current=lookup(currentEntries,key);
       if(current.value("bindingRevision",uint64_t{0})!=prepared.revision){
         if(current.empty())continue; // A retired binding cannot be recreated.
         target.erase("selectedVideo");
@@ -1234,7 +1679,7 @@ public:
               source.value("provenanceRevision",uint64_t{0})!=revision||active.value("provenanceRevision",uint64_t{0})!=revision||
               stringField(active,"session")!=requiredSession||stringField(active,"key")!=retiring||
               active.value("taskStartedAt",int64_t{0})!=replacementClaim.value("taskStartedAt",int64_t{0})||
-              normalized(stringField(source,"executable"))!=normalized(stringField(target,"executable")))continue;
+              !sameQueuePath(stringField(source,"executable"),stringField(target,"executable")))continue;
           j["jobs"].erase(retiring);j["active"].erase(retiring);
           if(stringField(j["current"],"key")==retiring)j["current"]=Json::object();
         }
@@ -1242,20 +1687,56 @@ public:
         target["addedAt"] = now();
         target["attempts"] = 0;
         target.erase("provenanceRevision"); // Internal ownership never comes from caller metadata.
+        clearLoopbackRetry(target);
         if(stringField(target,"catalogSource")=="steam-shortcut"){target["localShortcut"]=Json::object();for(const auto* field:{"executable","steamAccount","shortcutAppId"})target["localShortcut"][field]=stringField(target,field);}
         j["jobs"][key] = target;
         itemChanged = true;
       } else {
         auto &job = j["jobs"][key];
+        // Repair a pre-upgrade scan only when the verified replacement also
+        // owns the saved Steam entry. The retry budget belongs to the AppID.
+        if(!executable.empty()&&target.value("verified",false)&&
+           stringField(target,"catalogSource")=="ymcc-confirmed"&&stringField(job,"catalogSource")=="ymcc-confirmed"&&
+           stringField(job,"state")=="pending"&&!j["active"].contains(key)&&!manualRun(j)&&
+           !job.contains("selectedVideo")&&!job.contains("sharedSleepWindow")&&
+           current.value("identityVerified",false)&&current.value("appId",int64_t{})==target.value("appId",int64_t{})&&
+           sameQueuePath(executable,stringField(current,"executable"))&&
+           Store::foreignWallpaperAlias(*currentDocument,key,key,stringField(job,"executable"),"ymcc-confirmed")){
+          const auto revision=job.value("provenanceRevision",uint64_t{0});
+          if(revision>=INT64_MAX)throw std::runtime_error("media-provenance-revision-exhausted");
+          job["executable"]=executable;
+          job["gameDirectory"]=stringField(target,"gameDirectory");
+          job["name"]=stringField(target,"name");
+          job["provenanceRevision"]=revision+1;
+          itemChanged=true;
+        }
+        if(requiredSession.empty()&&j.value("enabled",true)&&!manualRun(j)&&!j["active"].contains(key)&&
+           target.contains("selectedVideo")&&target["selectedVideo"]==job.value("selectedVideo",Json{})&&
+           recoverPendingSelection(key,job,current,now()))itemChanged=true;
         if(job.value("recoveryUnconfirmed",false)){job.erase("recoveryUnconfirmed");itemChanged=true;}
         if(target.contains("sourceTier")) {
-          const auto incoming=(std::clamp)(target.value("sourceTier",3),0,3),previous=(std::clamp)(job.value("sourceTier",3),0,3);
-          Json local={{"sourceTier",job.value("localSourceTier",previous==0?3:previous)},{"catalogSource",stringField(job,"localCatalogSource",previous==0?"remembered":stringField(job,"catalogSource"))}};
-          if(incoming>0&&sourcePriority(target)<sourcePriority(local)){job["localSourceTier"]=incoming;job["localCatalogSource"]=stringField(target,"catalogSource");itemChanged=true;}
-          if(incoming==0&&previous>0){job["localSourceTier"]=previous;job["localCatalogSource"]=stringField(job,"catalogSource");}
-          if(sourcePriority(target)<sourcePriority(job)||(incoming==0&&previous==0&&target.value("chartRank",1000)!=job.value("chartRank",1000))) {
-            job["sourceTier"]=incoming;job["catalogSource"]=stringField(target,"catalogSource");
-            if(incoming==0)job["chartRank"]=(std::clamp)(target.value("chartRank",1000),1,1000);itemChanged=true;
+          const auto incoming = (std::clamp)(target.value("sourceTier", 3), 0, 3);
+          const auto previous = (std::clamp)(job.value("sourceTier", 3), 0, 3);
+          const auto localTier = (std::clamp)(job.value("localSourceTier", previous == 0 ? 3 : previous), 0, 3);
+          const auto targetSource = stringField(target, "catalogSource");
+          const auto jobSource = stringField(job, "catalogSource");
+          const auto localSource = stringField(job, "localCatalogSource", previous == 0 ? "remembered" : jobSource);
+          const auto incomingPriority = sourcePriority(incoming, targetSource);
+          if(incoming > 0 && incomingPriority < sourcePriority(localTier, localSource)) {
+            job["localSourceTier"] = incoming;
+            job["localCatalogSource"] = targetSource;
+            itemChanged = true;
+          }
+          if(incoming == 0 && previous > 0) {
+            job["localSourceTier"] = previous;
+            job["localCatalogSource"] = jobSource;
+          }
+          if(incomingPriority < sourcePriority(previous, jobSource) ||
+             (incoming == 0 && previous == 0 && target.value("chartRank", 1000) != job.value("chartRank", 1000))) {
+            job["sourceTier"] = incoming;
+            job["catalogSource"] = targetSource;
+            if(incoming == 0) job["chartRank"] = (std::clamp)(target.value("chartRank", 1000), 1, 1000);
+            itemChanged = true;
           }
         }
         if(stringField(target,"catalogSource")=="steam-shortcut") {
@@ -1263,26 +1744,33 @@ public:
           const auto previous=job.value("localShortcut",Json::object());
           // File job keys already use this path normalization. Retain its
           // representative spelling; a cosmetic path change is no new retry.
-          if(previous.is_object()&&previous.contains("executable")&&previous["executable"].is_string()&&normalized(previous["executable"].get<std::string>())==normalized(stringField(provenance,"executable")))provenance["executable"]=previous["executable"];
+          if(previous.is_object()&&previous.contains("executable")&&previous["executable"].is_string()&&sameQueuePath(previous["executable"].get_ref<const std::string&>(),stringField(provenance,"executable")))provenance["executable"]=previous["executable"];
           if(previous!=provenance){job["localShortcut"]=provenance;itemChanged=true;}
           if(stringField(job,"catalogSource")=="steam-shortcut"){
             bool ownerChanged=false;
             for(const auto* field:{"executable","steamAccount","shortcutAppId"}){
               const auto incoming=stringField(target,field),old=stringField(job,field);
-              const bool differs=std::string_view(field)=="executable"?normalized(incoming)!=normalized(old):incoming!=old;
+              const bool differs=std::string_view(field)=="executable"?!sameQueuePath(incoming,old):incoming!=old;
               if(differs){job[field]=incoming;resetAutomaticBudget(job);ownerChanged=true;itemChanged=true;}
+            }
+            if(!ownerChanged&&pendingShortcut(target)&&pendingShortcut(job)){
+              const auto incoming=stringField(target,"name"),old=stringField(job,"name");
+              if(!incoming.empty()&&old!=incoming&&mediaDisplayTitle(old)==incoming){
+                // A cosmetic correction must not advance the job's admission revision.
+                job["name"]=incoming;changed=true;
+              }
             }
             // Retire stale claims when inventory supplies a different directory,
             // but keep retry debt for the same shortcut and executable.
             if(pendingShortcut(target)&&target.contains("gameDirectory")&&
-                normalized(stringField(target,"gameDirectory"))!=normalized(stringField(job,"gameDirectory"))){
+                !sameQueuePath(stringField(target,"gameDirectory"),stringField(job,"gameDirectory"))){
               job["gameDirectory"]=stringField(target,"gameDirectory");ownerChanged=true;itemChanged=true;
             }
             if(ownerChanged){const auto revision=job.value("provenanceRevision",uint64_t{0});if(revision>=INT64_MAX)throw std::runtime_error("media-provenance-revision-exhausted");job["provenanceRevision"]=revision+1;}
           }
         }
         if(pendingLocalConsole(target)&&pendingLocalConsole(job)&&
-           normalized(stringField(target,"gameDirectory"))!=normalized(stringField(job,"gameDirectory"))){
+           !sameQueuePath(stringField(target,"gameDirectory"),stringField(job,"gameDirectory"))){
           const auto revision=job.value("provenanceRevision",uint64_t{0});
           if(revision>=INT64_MAX)throw std::runtime_error("media-provenance-revision-exhausted");
           job["gameDirectory"]=target["gameDirectory"];job["provenanceRevision"]=revision+1;itemChanged=true;
@@ -1536,9 +2024,36 @@ public:
     if(stringField(j["current"],"key")==key)j["current"]["requestBindingRevision"]=to;
     save(j,false);return true;
   }
+  // A source-free launch is only an optimization. The child must still
+  // prove the exact manual claim before bypassing shortcut membership.
+  bool canLaunchSelectedVideoWithoutSteamSource(const std::string& token) const {
+    Lock lock(root_);const auto j=load();
+    if(!allowed(j,token)||!selectedCacheScope(j,j["jobs"])||
+       stringField(j,"manualSession")!=token||stringField(j,"manualSessionRequest")!=stringField(j,"manualRequestId")||
+       j.value("workerPid",DWORD{0})||j.value("sessionClaimed",false))return false;
+    const auto launch=stringField(j,"launchTarget");
+    if(launch.empty()||!manualTarget(j,launch))return false;
+    // A retry can share its original window with already published choices.
+    // Check every accepted binding against one fresh index under the queue lock.
+    const Store store(root_);const auto document=store.readOnlyDocument();
+    for(const auto& target:j["manualTargets"]){
+      const auto& key=target.get_ref<const std::string&>();const auto& job=j["jobs"].at(key);
+      const auto entry=store.resolveDocument(*document,{{"key",key}});
+      if(stringField(entry,"key")!=key||!entry.value("identityVerified",false)||
+         entry.value("appId",int64_t{0})!=job.at("appId").get<int64_t>()||
+         entry.value("bindingRevision",uint64_t{0})!=job.at("requestBindingRevision").get<uint64_t>()||
+         entry.value("selectedVideo",Json::object())!=job.at("selectedVideo"))return false;
+      const bool pending=pendingMediaRefresh(entry,"dynamic");
+      if(stringField(job,"state")=="done"){
+        if(key==launch||pending||!entry.value("dynamicReady",false))return false;
+      }else if(!pending)return false;
+    }
+    return scopedManual(j);
+  }
   // A current official video selection owns only its accepted manual claim.
   // Retained shortcut provenance continues to govern ordinary automatic work.
-  bool currentManualVideoSelection(const std::string& token,const Json& target) const {
+  bool currentManualVideoSelection(const std::string& token,const Json& target,bool* cancelled=nullptr) const {
+    if(cancelled)*cancelled=false;
     const auto key=stringField(target,"key");const auto id=target.value("appId",int64_t{0});
     const auto revision=target.value("requestBindingRevision",uint64_t{0});
     const auto selected=target.value("selectedVideo",Json::object());
@@ -1546,7 +2061,7 @@ public:
         key!="steam-"+std::to_string(id)||!revision||selected.empty()||
         selected.value("appId",int64_t{0})!=id||stringField(selected,"selectionToken").empty())return false;
     Lock lock(root_);const auto j=load();
-    if(!policyAllowed(j,token)||!manualRun(j)||!manualTarget(j,key)||
+    if(token.empty()||stringField(j,"session")!=token||
         j.value("workerPid",DWORD{0})!=GetCurrentProcessId()||
         j.value("manualTargetRevisions",Json::object()).value(key,uint64_t{0})!=revision||
         !j["jobs"].contains(key)||!j["active"].contains(key))return false;
@@ -1556,6 +2071,17 @@ public:
         job.value("provenanceRevision",uint64_t{0})!=target.value("provenanceRevision",uint64_t{0})||
         job.value("requestBindingRevision",uint64_t{0})!=revision||
         job.value("selectedVideo",Json::object())!=selected||active.value("selectedVideo",Json::object())!=selected)return false;
+    // Appending another selection rotates the request ID used by cancelManual,
+    // but does not retire an already running claim in this scoped batch.
+    const auto manualTargets=j.find("manualTargets");
+    if(j.value("manualUntil",int64_t{0})==0&&stringField(j,"manualState")=="cancelled"&&
+       stringField(j,"manualSession")==token&&!stringField(j,"manualRequestId").empty()&&
+       manualTargets!=j.end()&&manualTargets->is_array()&&
+       std::find(manualTargets->begin(),manualTargets->end(),key)!=manualTargets->end()){
+      if(cancelled)*cancelled=true;
+      return false;
+    }
+    if(!policyAllowed(j,token)||!manualRun(j)||!manualTarget(j,key))return false;
     const auto entry=Store(root_).resolve({{"key",key}});
     return entry.value("identityVerified",false)&&entry.value("appId",int64_t{0})==id&&
         entry.value("bindingRevision",uint64_t{0})==revision&&pendingMediaRefresh(entry,"dynamic")&&
@@ -1568,16 +2094,17 @@ public:
     const auto time=now();
     const auto key=nextQueueKey(j,time,&j["active"]);if (key.empty()) return nullptr;
     auto& queued=j["jobs"][key];
+    const auto gameBudget=downloadGameBudget(j,key,queued);
     int64_t continuationDeadline=0;
     if(queued.contains("sharedSleepWindow")){
       auto window=queued["sharedSleepWindow"];
       if(!sameSleepWork(queued,window))queued.erase("sharedSleepWindow");
       else{
-        chargeSleepWall(queued,window,time);
+        chargeSleepWall(queued,window,time,gameBudget);
         const auto attemptEnd=window.value("attemptDeadlineAt",int64_t{0});
         const auto sessionEnd=window.value("sessionDeadlineAt",int64_t{0});
         continuationDeadline=(std::min)(attemptEnd,sessionEnd);
-        const bool exhausted=queued.value("automaticElapsedMs",int64_t{0})>=automaticGameMs;
+        const bool exhausted=queued.value("automaticElapsedMs",int64_t{0})>=gameBudget;
         if(time>=continuationDeadline||exhausted){
           const auto attempts=(std::min)(automaticAttemptLimit,queued.value("attempts",0)+1);
           queued["attempts"]=attempts;
@@ -1596,9 +2123,10 @@ public:
         queued["sharedSleepWindow"]=std::move(window);
       }
     }
+    queued.erase("lastNetworkObservation");
     auto target=queued;target.erase("lastTimeoutObservation");target["key"]=key;target["session"]=token;target["state"]="running";target["taskStartedAt"]=time;
     const auto attemptLimit=manualRun(j)&&manualTarget(j,key)&&!target.value("selectedVideo",Json::object()).empty()?manualVideoAttemptMs:automaticAttemptMs;
-    target["attemptBudgetMs"]=(std::max)(int64_t{1},(std::min)(attemptLimit,automaticGameMs-target.value("automaticElapsedMs",int64_t{0})));
+    target["attemptBudgetMs"]=(std::max)(int64_t{1},(std::min)(attemptLimit,gameBudget-target.value("automaticElapsedMs",int64_t{0})));
     target["sessionIssuedAt"]=j.value("sessionIssuedAt",now());target["sessionDeadlineAt"]=j.value("sessionDeadlineAt",now()+int64_t(sessionMs));
     if(continuationDeadline){const auto& w=target["sharedSleepWindow"];target["attemptBudgetMs"]=(std::min)(target.value("attemptBudgetMs",automaticAttemptMs),continuationDeadline-time);target["sessionIssuedAt"]=w["sessionIssuedAt"];target["sessionDeadlineAt"]=w["sessionDeadlineAt"];}
     target["heartbeatAt"]=now();target["bytes"]=0;target["totalBytes"]=0;target["phase"]="resolving";
@@ -1607,7 +2135,8 @@ public:
     j["heartbeatAt"]=now();save(j,false,nullptr,nullptr,nullptr,current);return target;
   }
   void result(const std::string &token, const std::string &key, bool ok,
-              const std::string &reason = {}, int64_t retryAt = 0, const std::string& identityStamp = {}, const Json& shortcutObservation = Json{}, const Json& identityObservation = Json{}, TimeoutStage timeoutStage = TimeoutStage::unreported, const Json* expiredClaim = nullptr, const std::function<bool()>& commitCurrent = {}) {
+              const std::string &reason = {}, int64_t retryAt = 0, const std::string& identityStamp = {}, const Json& shortcutObservation = Json{}, const Json& identityObservation = Json{}, TimeoutStage timeoutStage = TimeoutStage::unreported, const Json* expiredClaim = nullptr, const std::function<bool()>& commitCurrent = {},
+              const MediaNetworkObservation* network=nullptr) {
     update(token, [&](Json &j) {
       if (powerPolicy::blocked()||j.value("wallpaperPowerCancelledSession",std::string{})==token||j.value("sharedSleepCancelledSession",std::string{})==token)return;
       if (!j["jobs"].contains(key))
@@ -1639,6 +2168,11 @@ public:
       job["lastError"]=reason.substr(0,120);
       job.erase("lastTimeoutObservation");
       const auto started=current.value("taskStartedAt",int64_t{0});
+      const bool observed=network&&started>0&&network->taskStartedAt==started&&j["active"].contains(key)&&sameClaim(current);
+      if(observed){
+        auto detail=network->summary();
+        if(!detail.empty())job["lastNetworkObservation"]=std::move(detail);
+      }
       if (!ok && started>0 && j["active"].contains(key) && stringField(current,"session")==token && stringField(current,"key")==key &&
           (workerTaskTimeout(reason) ||
            reason=="task-timeout" || reason=="session-timeout" || reason=="worker-stalled")) {
@@ -1654,7 +2188,7 @@ public:
           const auto phase=stringField(report,"phase");
           if(sameClaim(report) &&
              heartbeat>=started && (heartbeat>started || phase!="resolving" || bytes>0) &&
-             (phase=="resolving" || phase=="identifying" || phase=="downloading" || phase=="retrying" || phase=="publishing")) {
+             (phase=="resolving" || phase=="identifying" || phase=="downloading" || phase=="retrying" || phase=="requesting" || phase=="publishing")) {
             observation["lastReportedPhase"]=phase;
             observation["lastReportedAt"]=heartbeat;
             observation["lastReportedBytes"]=bytes;
@@ -1706,6 +2240,9 @@ public:
       if(reason!=sharedSleepPause)job.erase("sharedSleepWindow");
       if(ok){
         job["attempts"]=0;job["retryAt"]=0;job["automaticElapsedMs"]=0;
+        job.erase("networkRecoveryUsed");
+        clearLoopbackRetry(job);
+        if(observed&&reason.empty())wakeAfterLoopback(j,key,started,*network);
         job["autoStopped"]=unavailableResult(reason);
         if(unavailableResult(reason))job["stopReason"]=reason;else job.erase("stopReason");
       }else if(reason=="cache-owned-or-deferred"){
@@ -1716,7 +2253,8 @@ public:
         const auto attempt=(std::min)(automaticAttemptLimit,job.value("attempts",0)+1);
         const auto chargedLimit=(std::clamp)(current.value("attemptBudgetMs",automaticAttemptMs),int64_t{1},manualVideoAttemptMs);
         const auto elapsed=(std::clamp)(now()-current.value("taskStartedAt",now()),int64_t{0},chargedLimit);
-        const auto spent=(std::min)(automaticGameMs,job.value("automaticElapsedMs",int64_t{0})+elapsed);
+        const auto gameBudget=downloadGameBudget(j,key,job);
+        const auto spent=(std::min)(gameBudget,job.value("automaticElapsedMs",int64_t{0})+elapsed);
         job["attempts"]=attempt;job["automaticElapsedMs"]=spent;
         // Retrying a confirmed absent prerequisite cannot produce a different
         // result. The existing recovery path checks the repaired files and membership.
@@ -1726,8 +2264,24 @@ public:
         const bool changedTarget=current.value("identityPending",false)&&
           reason=="media-shortcut-no-longer-current"&&j["active"].contains(key)&&sameClaim(current)&&
           stringField(shortcutObservation,"reason")=="shortcut-target-changed";
-        if(missingPrerequisite||changedTarget||attempt>=automaticAttemptLimit||spent>=automaticGameMs){job["state"]="unavailable";job["autoStopped"]=true;job["stopReason"]=(missingPrerequisite||changedTarget)?reason:spent>=automaticGameMs?"automatic-time-budget-exhausted":"automatic-attempt-budget-exhausted";job["retryAt"]=0;}
+        if(missingPrerequisite||changedTarget||attempt>=automaticAttemptLimit||spent>=gameBudget){job["state"]="unavailable";job["autoStopped"]=true;job["stopReason"]=(missingPrerequisite||changedTarget)?reason:spent>=gameBudget?"automatic-time-budget-exhausted":"automatic-attempt-budget-exhausted";job["retryAt"]=0;}
         else job["retryAt"]=(std::max)(retryAt,now()+retryMs);
+        if(!rearmAutomaticNetworkFailure(key,job,(std::max)(retryAt,now()+networkRecoveryCooldownMs))&&
+           observed&&reason!="media-http-429"&&
+           job.value("networkRecoveryUsed",false)&&!job.contains("loopbackRetryAfter")&&
+           exhaustedNetworkTransfer(key,job)){
+          if(network->missedLoopbackVideo()){
+            job["loopbackRetryAfter"]=now();
+            if(network->videoAliasAbsent&&!network->routes[MediaNetworkObservation::videoLocal].requests)
+              job["waitForVideoAlias"]=true;
+          }else if(timeoutStage==TimeoutStage::metadata&&network->missedLoopbackStore()){
+            job["loopbackRetryAfter"]=now();
+            job["storeLoopbackRetry"]=true;
+            if(network->storeAliasAbsent&&!network->routes[MediaNetworkObservation::storeLocal].requests)
+              job["waitForStoreAlias"]=true;
+          }
+          if(job.contains("loopbackRetryAfter")&&retryAt>0)job["loopbackCacheDueAt"]=retryAt;
+        }
       }
       j["active"].erase(key);
       j["activeCount"] = j["active"].size();
@@ -1770,7 +2324,7 @@ public:
   void deferUnsupportedIdentities(const std::string& token,const std::function<bool()>& current={}){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("identityPending",false)){job["retryAt"]=now()+3600000;job["lastError"]="download-identity-worker-upgrade-required";}},current);}
   void end(const std::string &token, std::string phase,
            std::string reason = {}, bool invalidatePowerSession = false,
-           HANDLE workerCancellation = nullptr) {
+           HANDLE workerCancellation = nullptr,const std::string& watchdogKey = {}) {
     update(token, [&](Json &j) {
       // The worker's remote check precedes the file lock. Check its borrowed,
       // one-way cancellation event here without waiting on the remote owner.
@@ -1780,31 +2334,52 @@ public:
       }
       if(phase=="paused"&&reason=="download-paused"&&(invalidatePowerSession||powerPolicy::blocked()))j["wallpaperPowerCancelledSession"]=token;
       if(phase=="paused"&&reason==sharedSleepPause)markSleepActive(j,token,now());
+      // The supervisor stops the whole process for a single expired lane.
+      // Only the settled lane has spent an attempt. Preserve the exact claims
+      // it interrupted, without giving a metadata stall another manual retry.
+      Json interrupted;
+      if(!watchdogKey.empty()&&phase=="deferred"&&scopedManual(j)&&manualTarget(j,watchdogKey)&&
+         !j["active"].empty()&&!j["active"].contains(watchdogKey)&&selectedCacheScope(j,j["jobs"])){
+        const auto& failed=j["jobs"].at(watchdogKey);
+        if(stringField(failed,"lastError")==reason&&
+           stringField(failed.value("lastTimeoutObservation",Json::object()),"source")=="supervisor")
+          interrupted=std::move(j["active"]);
+      }
       for (auto &job:j["jobs"]) if (job.value("state",std::string{})=="running") job["state"]="pending";
       j["active"]=Json::object();j["activeCount"]=0;
       if(reason.find("media-disk-")==0||reason.find("media-cache-")==0||
           reason.find("media-staging-")==0||reason=="media-storage-unavailable")
         j["cooldownUntil"]=now()+retryMs;
       bool keepManualRetry=phase=="paused"&&reason==sharedSleepPause&&manualRun(j)&&!policyBlocked(j)&&!manualWorkComplete(j)&&stringField(j,"manualSession")==token&&stringField(j,"manualSessionRequest")==stringField(j,"manualRequestId");
-      if(phase=="deferred"&&reason.empty()&&scopedManual(j)&&!policyBlocked(j)&&
+      if(phase=="deferred"&&scopedManual(j)&&!policyBlocked(j)&&
          j.value("resourcePauseReason",std::string{}).empty()&&stringField(j,"manualSession")==token&&
          stringField(j,"manualSessionRequest")==stringField(j,"manualRequestId")){
         std::vector<std::string> retryKeys;const auto time=now(),until=j.value("manualUntil",int64_t{0});
         for(const auto& value:j["manualTargets"]){const auto key=value.get<std::string>();
           if(!j["jobs"].contains(key))continue;const auto& job=j["jobs"][key];
           const auto error=stringField(job,"lastError");
-          const bool transient=error.rfind("media-network-",0)==0||error=="media-download-truncated"||
-              error=="media-http-408"||error=="media-http-429"||
-              (error.size()==14&&error.rfind("media-http-5",0)==0&&error[12]>='0'&&error[12]<='9'&&error[13]>='0'&&error[13]<='9');
+          const bool transient = retryableVideoTransferFailure(error, job.value("lastTimeoutObservation", Json::object()));
           const auto revision=job.value("requestBindingRevision",uint64_t{0});const auto due=job.value("retryAt",int64_t{0});
           const auto selected=job.value("selectedVideo",Json::object());
-          if(transient&&!itemStopped(job)&&stringField(job,"state")=="pending"&&
+          if(transient&&(reason.empty()||reason==error)&&!itemStopped(job)&&stringField(job,"state")=="pending"&&
              !job.value("identityPending",false)&&job.value("verified",false)&&revision>0&&
              due>0&&due<until&&job.value("attempts",0)>0&&job.value("attempts",0)<automaticAttemptLimit&&
-             job.value("automaticElapsedMs",int64_t{0})<automaticGameMs&&
+             job.value("automaticElapsedMs",int64_t{0})<downloadGameBudget(j,key,job)&&
              j.value("manualTargetRevisions",Json::object()).value(key,uint64_t{0})==revision&&
              selected.value("appId",int64_t{0})==job.value("appId",int64_t{0})&&
              !stringField(selected,"selectionToken").empty())retryKeys.push_back(key);
+        }
+        if(!interrupted.empty()&&retryKeys.empty()){
+          for(const auto& [key,claim]:interrupted.items()){
+            const auto& job=j["jobs"].at(key);
+            if(stringField(claim,"session")==token&&stringField(claim,"key")==key&&
+               claim.value("provenanceRevision",uint64_t{})==job.value("provenanceRevision",uint64_t{})&&
+               claim.value("requestBindingRevision",uint64_t{})==job.at("requestBindingRevision")&&
+               claim.value("selectedVideo",Json{})==job.at("selectedVideo")&&
+               !itemStopped(job)&&stringField(job,"state")=="pending"&&job.value("retryAt",int64_t{})<until&&
+               job.value("attempts",0)<automaticAttemptLimit&&
+               job.value("automaticElapsedMs",int64_t{})<downloadGameBudget(j,key,job))retryKeys.push_back(key);
+          }
         }
         if(!retryKeys.empty())try{const auto entries=std::move(Store(root_).snapshot()["entries"]);
           for(const auto& key:retryKeys){const auto current=entries.value(key,Json::object());const auto& job=j["jobs"][key];
@@ -1812,6 +2387,12 @@ public:
                current.value("bindingRevision",uint64_t{0})==job.value("requestBindingRevision",uint64_t{0})&&
                pendingMediaRefresh(current,"dynamic")&&current.value("selectedVideo",Json::object())==job.value("selectedVideo",Json::object())){keepManualRetry=true;break;}}
         }catch(...){/* Unknown current selection does not authorize continuation. */}
+        if(keepManualRetry&&!interrupted.empty()&&std::find(retryKeys.begin(),retryKeys.end(),watchdogKey)==retryKeys.end()){
+          auto& targets=j["manualTargets"];
+          targets.erase(std::remove(targets.begin(),targets.end(),watchdogKey),targets.end());
+          j["manualTargetRevisions"].erase(watchdogKey);
+          if(stringField(j,"manualPriorityKey")==watchdogKey)j.erase("manualPriorityKey");
+        }
       }
       if(keepManualRetry)j["manualState"]=phase;
       if(!keepManualRetry&&j.value("manualUntil",int64_t{0})>0&&j.value("manualSession",std::string{})==token&&
@@ -1858,7 +2439,7 @@ public:
       if (key.empty()&&!j.value("sessionClaimed",false)) key=j.value("launchTarget",std::string{});
       if (!key.empty()) result(token,key,false,reason);
     }
-    end(token, "deferred", reason);
+    end(token,"deferred",reason,false,nullptr,expiredClaim?failedKey:std::string{});
   }
   int64_t delay() const {
     auto j = snapshot();

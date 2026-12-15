@@ -33,6 +33,11 @@ internal sealed class FanRemotePowerContext
     internal IDisposable Enter(FanRemotePowerScope scope) =>
         new Frame(this, scope.Retain() ?? throw Superseded());
 
+    // The queued heartbeat owns its retained scope until after Execute returns.
+    // The caller still checks Current immediately before and after the device read.
+    internal IDisposable EnterQueuedHeartbeat(FanRemotePowerScope retained) =>
+        new Frame(this, retained, ownsScope: false);
+
     internal IDisposable EnterImportedRoot(FanRemotePowerScope scope)
     {
         Interlocked.Exchange(ref required, 1);
@@ -48,8 +53,10 @@ internal sealed class FanRemotePowerContext
         private readonly FanRemotePowerContext context;
         private readonly FanRemotePowerScope? previous;
         private FanRemotePowerScope? scope;
-        internal Frame(FanRemotePowerContext context, FanRemotePowerScope scope)
+        private readonly bool ownsScope;
+        internal Frame(FanRemotePowerContext context, FanRemotePowerScope scope, bool ownsScope = true)
         {
+            this.ownsScope = ownsScope;
             this.context = context;
             this.scope = scope;
             previous = context.request.Value;
@@ -60,7 +67,7 @@ internal sealed class FanRemotePowerContext
             var captured = Interlocked.Exchange(ref scope, null);
             if (captured is null) return;
             if (ReferenceEquals(context.request.Value, captured)) context.request.Value = previous;
-            captured.Dispose();
+            if (ownsScope) captured.Dispose();
         }
     }
 }
@@ -76,7 +83,7 @@ internal sealed partial class RealHcBackend
     private T OnStaPowerBounded<T>(Func<T> action, string operationName = "hc-operation")
     {
         using var scope = SharedPowerContext.Capture();
-        return OnStaBoundedCore(() => TrackPublicDeviceCall(scope, action, operationName), operationName, scope);
+        return OnStaBoundedCore(action, operationName, scope);
     }
 
     private void OnStaPowerBounded(Action action, string operationName = "hc-operation") =>

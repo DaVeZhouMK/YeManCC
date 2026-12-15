@@ -57,10 +57,14 @@ const boot=`
  }}};
  window.__release=()=>{f.held.shift()?.()};
  window.__native=(event,data)=>deliver({event,data:{...stamp(),known:true,...data}});
+ window.__republishReady=()=>{
+   power={...power,publicationRevision:power.publicationRevision+1};
+   deliver({event:'power.lifecycleChanged',data:power});
+ };
  window.__power=(phase,newBoundary=false)=>{
    if(newBoundary)++suspendSerial;
    ++sequence;
-   power={...power,phase,suspendSerial,observedNotificationSequence:sequence,publicationRevision:sequence,inputReady:phase==='ready',hardwareWritesAllowed:phase==='ready'};
+   power={...power,phase,suspendSerial,observedNotificationSequence:sequence,publicationRevision:power.publicationRevision+1,inputReady:phase==='ready',hardwareWritesAllowed:phase==='ready'};
    deliver({event:'power.lifecycleChanged',data:power});
  };
 `;
@@ -114,6 +118,14 @@ try{
  await page.evaluate(()=>{window.__fixture.nativeMode='ac';window.dispatchEvent(new Event('focus'))});await side('ac');assert.equal(await reads(),4);assert.deepEqual(await page.evaluate(()=>window.__fixture.restores),['dc','ac']);cases.push('Returning app focus performs one reliable refresh and synchronizes DC->AC for all consumers');
  const beforeEvent=await reads();await page.evaluate(()=>window.__native('power.sourceChanged',{ac:false}));await side('dc');await page.waitForFunction(()=>document.getElementById('topmon').textContent==='0');assert.equal(await reads(),beforeEvent);await page.evaluate(()=>window.__native('power.acChanged',{ac:true}));await side('ac');assert.equal(await reads(),beforeEvent);cases.push('Existing immediate/debounced plug notifications still update shared UI without any extra power query');
  await page.evaluate(()=>window.__fixture.hold=true);await sends(['window.maximized']);await page.waitForFunction(()=>window.__fixture.held.length===1);const heldCount=await reads();await sends(['window.maximized','window.restored','window.shown']);assert.equal(await reads(),heldCount);await page.evaluate(()=>{window.__native('power.sourceChanged',{ac:false});window.__fixture.hold=false;window.__release()});await side('dc');await page.waitForTimeout(70);await side('dc');cases.push('In-flight requests are single-flight; a newer native source event defeats a delayed stale AC answer');
+ await page.evaluate(()=>{window.__fixture.hold=true;window.__fixture.nativeMode='ac'});
+ await sends(['window.maximized']);await page.waitForFunction(()=>window.__fixture.held.length===1);
+ const beforeRepublish=await reads();
+ await page.evaluate(()=>{const f=window.__fixture;f.hold=false;f.nativeMode='dc';window.__republishReady()});
+ await page.waitForFunction(expected=>window.__fixture.reads===expected,beforeRepublish+1,{timeout:1000});
+ await side('dc');await page.evaluate(()=>window.__release());await side('dc');
+ assert.equal(await reads(),beforeRepublish+1);
+ cases.push('A newer Ready publication replaces an in-flight foreground read within the same suspend scope and rejects the late reply');
  for(const merged of [false,true]){
   await page.evaluate(()=>{window.__fixture.hold=true;window.__fixture.nativeMode='ac'});
   await sends(['window.maximized']);await page.waitForFunction(()=>window.__fixture.held.length===1);

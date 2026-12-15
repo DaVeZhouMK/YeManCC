@@ -25,11 +25,11 @@
   "sources": [
     {
       "path": "src/components/GyroSimulationWindow.vue",
-      "sha256": "e9deff2ad58cddb676f20db9d31a81ce018412f3588b9076cc706bbd58d7dad8"
+      "sha256": "ef175c07a87b1acd81d71b3ec01010f4d7531df161b7ef59866ce462b69a7be8"
     },
     {
       "path": "src/gyroSimulation/haptics.ts",
-      "sha256": "eec18d6216a195bd5823cac209dd550a4ce7677b7be7607ea8b26f870ff20f52"
+      "sha256": "8d275f2b0060fbd529b478b222e6cdf71ed927e5aa1a87f603dbb4848e16fab1"
     },
     {
       "path": "src/gyroSimulation/model.ts",
@@ -61,7 +61,7 @@
     },
     {
       "path": "src/bridge/uiLifecycle.ts",
-      "sha256": "276de1546be409d1785fd3688701b3273377182510d878c0302e3858a63b2401"
+      "sha256": "bbda41f11618b65850cc8a9512c59ebb1b038d316bb00cb0343700ff19eee276"
     },
     {
       "path": "src/styles/tokens.css",
@@ -69,11 +69,15 @@
     },
     {
       "path": "src/bridge/powerLifecycleState.ts",
-      "sha256": "0b06969e4898c061f8bf67b938a8dfd25305828f04f7c5d9a2583ec7fdb45b42"
+      "sha256": "b433bd33f12fa4e67c1a80b91889e6fd8729aee86781cb042424bfff2badbcf6"
+    },
+    {
+      "path": "src/bridge/simulationEditorWidth.ts",
+      "sha256": "ec4c14b50a887fb9b89259e88a7c4c2a33c7bdaa3d1a6a4aa20e7eefb5bf67fa"
     },
     {
       "path": "src/bridge/keyFeedback.ts",
-      "sha256": "75b0cdd62957ac6ba2563d300c0b91a0fe0b638c036c256318a60983b5bdcd6c"
+      "sha256": "916ed1aab4aeaf09501299931dfe27f071a7e2900587b05c6395912d5b4eb5b6"
     },
     {
       "path": "src/gamepad/activationEvidence.ts",
@@ -87,7 +91,7 @@
   "authoritySources": [
     {
       "path": "tools/ymcc_sim/global/runner.mjs",
-      "sha256": "0918dde97d39bc20377c24e6a5a8f227df504a0b7440c0ffe5bc04cefdd5c198"
+      "sha256": "b973fe291c7f4ac90e122a7747808e1ac1a226ac8fb974b1b0e1744c1396ccf4"
     },
     {
       "path": "tools/ymcc_sim/global/bundled-node-tool-authority.mjs",

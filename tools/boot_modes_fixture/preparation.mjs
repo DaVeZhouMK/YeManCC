@@ -4,7 +4,24 @@ import path from 'node:path';
 import vm from 'node:vm';
 import {createRequire} from 'node:module';
 const req=createRequire(path.resolve('package.json'));
+async function chooseWithReady(a,...args){
+ const stop=await a.ports.startAppPowerWatch();
+ try{return await a.boot.chooseBootMode(...args);}finally{stop();}
+}
 export async function runPreparationCases({test,out,runtimeBundle}) {
+ await test('platform preparation does not borrow a successor Ready for legacy cleanup',async()=>{
+  const a=await runtimeBundle(out);a.ports.reset();
+  const document=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+  a.ports.settings.extensions.bootModes=structuredClone(document);
+  a.ports.state.fx=true;a.ports.state.addon=true;
+  a.ports.hooks.steamStartupWrite=()=>a.ports.publishPreparationPower({...a.ports.defaultReceiptPower,publicationRevision:2});
+  const selected=await chooseWithReady(a,'steam',document);
+  assert.equal(selected.preparation.status,'partial');
+  assert.equal(a.ports.state.fx,true);assert.equal(a.ports.state.addon,true);
+  const retire=a.ports.calls.filter(call=>call.op==='ipc.bootMode.legacyStartup.retire');
+  assert.deepEqual(retire.map(call=>call.value.step),['legacyMouse']);
+  assert.equal(retire[0].value.powerPublicationRevision,1);
+ });
  await test('platform preparation preserves a concurrent linked file replacement or power change',async()=>{
   const a=await runtimeBundle(out);
   for(const change of ['replacement','power']){
@@ -13,14 +30,24 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
    a.ports.state.addon=true;a.ports.state.linkedToken='before';
    a.ports.hooks.steamStartupWrite=()=>{
     if(change==='replacement')a.ports.state.linkedToken='replacement';
-    else a.ports.state.powerLifecycle={...a.ports.defaultReceiptPower,generation:3};
+    else a.ports.publishPreparationPower({...a.ports.defaultReceiptPower,generation:3,publicationRevision:2});
    };
-   const selected=await a.boot.chooseBootMode('steam',document);
+   const selected=await chooseWithReady(a,'steam',document);
    assert.equal(selected.preparation.status,'partial');assert.equal(selected.preparation.steps.frameStartup.state,'failed');
    assert.equal(a.ports.state.addon,true);assert(!a.ports.calls.some(call=>call.op==='addon.set'));
    const retire=a.ports.calls.find(call=>call.op==='ipc.bootMode.legacyStartup.retire'&&call.value.step==='frameStartup');
-   assert.equal(retire.value.linkedExpected,'before');assert.deepEqual(retire.value.powerScope,[2,0,0]);
+   if(change==='power')assert.equal(retire,undefined);
+   else {assert.equal(retire.value.linkedExpected,'before');assert.deepEqual(retire.value.powerScope,[2,0,0]);assert.equal(retire.value.powerPublicationRevision,1);}
   }
+ });
+ await test('platform preparation does not begin Windows startup writes after the original permit expires',async()=>{
+  const a=await runtimeBundle(out);a.ports.reset();
+  const document=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+  a.ports.settings.extensions.bootModes=structuredClone(document);
+  a.ports.hooks.legacyStartupMutation=step=>{if(step==='legacyMouse')a.ports.publishPreparationPower({...a.ports.defaultReceiptPower,publicationRevision:2});};
+  const selected=await chooseWithReady(a,'xbox-steam',document);
+  assert.equal(selected.preparation.status,'partial');assert.equal(selected.preparation.steps.windows.state,'failed');
+  assert(!a.ports.calls.some(call=>call.op==='startup.xbox'));
  });
  await test('platform preparation records explicit readbacks for all four modes enabled and disabled without runtime writes',async()=>{
   const a=await runtimeBundle(out),rows=[];
@@ -32,7 +59,7 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
    a.ports.settings.extensions.bootModes=structuredClone(document);
    const input=structuredClone(a.ports.settings.input),games=structuredClone(a.ports.settings.gameProfiles);
    const before={device:a.ports.state.deviceForm,home:a.ports.state.homeApp,flag:a.ports.state.xbox};
-   const result=await a.boot.chooseBootMode(mode,document,enabled),receipt=result.preparation;
+   const result=await chooseWithReady(a,mode,document,enabled),receipt=result.preparation;
    assert.equal(receipt.schema,1);assert.equal(receipt.mode,mode);assert.equal(receipt.enabled,enabled);
    assert.equal(receipt.revision,result.revision);assert.equal(receipt.observedBoot,'fixture-windows-boot-1');
    assert.equal(receipt.status,'prepared');assert.equal(result.bootNotice,undefined);
@@ -74,11 +101,11 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
    if(fault==='audio-read'){a.ports.hooks.audioStartupRead=()=>{throw Error('fixture access denied');};step='audioStartup';state='waiting';}
    if(fault==='audio-leftover'){a.ports.hooks.audioStartupRead=()=>{a.ports.state.fx=true;};step='audioStartup';state='waiting';}
    if(fault==='frame-leftover'){a.ports.hooks.frameStartupRead=()=>{a.ports.state.addon=true;};step='frameStartup';state='waiting';}
-   const failed=await a.boot.chooseBootMode(mode,document),original=structuredClone(failed.preparation);
+   const failed=await chooseWithReady(a,mode,document),original=structuredClone(failed.preparation);
    assert.equal(original.status,'partial');assert.equal(original.steps[step].state,state);assert(failed.bootNotice);
    const reopened=await a.boot.loadBootModes({overviewOnly:true});assert.deepEqual(reopened.document.preparation,original);
    for(const hook of ['gamingHomeRead','audioStartupRead','frameStartupRead'])delete a.ports.hooks[hook];delete a.ports.state.earlyService;delete a.ports.state.earlyFile;
-   const retry=await a.boot.chooseBootMode(mode,failed);assert.equal(retry.preparation.status,'prepared');assert.equal(retry.bootNotice,undefined);
+   const retry=await chooseWithReady(a,mode,failed);assert.equal(retry.preparation.status,'prepared');assert.equal(retry.bootNotice,undefined);
    assert.equal(retry.preparation.revision,original.revision+1);assert.equal(original.status,'partial');
    rows.push({fault,step,state,partialPreserved:true,explicitRetry:true});
   }
@@ -93,7 +120,7 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
     replacement.preparation.steps[step]={state:'failed',detail:'replacement readback'};
     a.ports.settings.extensions.bootModes=structuredClone(replacement);
    };
-   const result=await a.boot.chooseBootMode(mode,document).then(value=>({value}),error=>({error}));
+   const result=await chooseWithReady(a,mode,document).then(value=>({value}),error=>({error}));
    assert(replacement,`${mode}: final readback not observed`);
    assert.deepEqual(a.ports.settings.extensions.bootModes,replacement,`${mode}: late completion overwrote a replacement receipt with the same revision`);
    assert.match(String(result.error),/变化|过期|失效/);
@@ -105,7 +132,7 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
   const a=await runtimeBundle(out);a.ports.reset();const document=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());a.ports.settings.extensions.bootModes=structuredClone(document);
   let enter,release;const entered=new Promise(resolve=>{enter=resolve;}),hold=new Promise(resolve=>{release=resolve;});
   a.ports.hooks.steamStartupWrite=async()=>{enter();await hold;};
-  const task=a.boot.chooseBootMode('steam',document);await entered;
+  const task=chooseWithReady(a,'steam',document);await entered;
   const during=await a.boot.loadBootModes({overviewOnly:true});assert.equal(during.document.preparation.status,'preparing');assert(during.document.bootNotice);
   assert.equal(during.document.preparation.steps.windows.state,'confirmed');assert.equal(during.document.preparation.steps.steam.state,'waiting');
   const newer=structuredClone(a.ports.settings.extensions.bootModes);newer.revision++;newer.global.background={ui:{theme:'red-black'}};a.ports.settings.extensions.bootModes=newer;
@@ -119,7 +146,7 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
  });
  await test('platform preparation validates mode revision step semantics and missing boot identity never becomes boot proof',async()=>{
   const a=await runtimeBundle(out);a.ports.reset();const document=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());a.ports.settings.extensions.bootModes=structuredClone(document);
-  a.ports.hooks.bootIdentity=()=>'';const selected=await a.boot.chooseBootMode('steam',document);assert.equal(selected.preparation.observedBoot,null);assert.equal(selected.preparation.status,'prepared');
+  a.ports.hooks.bootIdentity=()=>'';const selected=await chooseWithReady(a,'steam',document);assert.equal(selected.preparation.observedBoot,null);assert.equal(selected.preparation.status,'prepared');
   const mutations=[r=>r.schema=2,r=>r.revision=Number.MAX_SAFE_INTEGER,r=>r.mode='unknown',r=>r.enabled='yes',r=>delete r.steps.windows,
    r=>r.steps.unexpected={state:'confirmed',observed:{anything:true}},r=>r.steps.windows.state='skipped',r=>r.steps.windows.observed.startupValue=1,
    r=>r.steps.windows.observed.deviceForm=3,r=>r.steps.steam.observed.enabled=false,r=>r.steps.steam.observed.service.running=false,
@@ -133,18 +160,23 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
   assert.equal(a.model.normalizeBootModeDocument(legacy,selected.global).preparation.revision,0);
   return {malformedReceipts:mutations.length,unknownBootPreserved:true,notStartupConsumptionProof:true};
  });
- await test('platform preparation actual native reader and strict audio startup reader reject unknown observation',async()=>{
-  const directory=path.join(out,'actual-preparation-platform');fs.mkdirSync(directory,{recursive:true});
-  const a=await runtimeBundle(directory,{actualDisplayPlatform:true});a.ports.reset();
+ await test('platform preparation actual native reader and strict audio startup reader reject unknown observation',async ready=>{
+  const a=await runtimeBundle(out,{actualDisplayPlatform:true});a.ports.reset();
+  await ready({ports:a.ports,boot:a.boot});
+  const permit=a.ports.captureSharedPowerPublicationPermit();
+  assert(permit);
   for(const reply of [null,{}, {known:false,enabled:false,conflict:false},{known:true,enabled:0,conflict:false},{known:true,enabled:false,conflict:'no'}]){
-   a.ports.state.nativeStartupReply=reply;await assert.rejects(a.platform.readBootSteamStartup(),/未确认/);
+   a.ports.state.nativeStartupReply=reply;await assert.rejects(a.platform.readBootSteamStartup(permit),/未确认/);
   }
-  a.ports.state.nativeStartupReply={known:true,enabled:true,conflict:false};const missing=await a.platform.readBootSteamStartup();assert.equal(missing.service.known,false);
+  a.ports.state.nativeStartupReply={known:true,enabled:true,conflict:false};const missing=await a.platform.readBootSteamStartup(permit);assert.equal(missing.service.known,false);
   a.ports.state.nativeStartupReply={known:true,enabled:false,conflict:false,service:{known:true,installed:true,automatic:true,running:true}};
-  const off=await a.platform.readBootSteamStartup();assert.equal(off.command,'empty-or-absent');assert.equal(off.file.known,false);
+  const off=await a.platform.readBootSteamStartup(permit);assert.equal(off.command,'empty-or-absent');assert.equal(off.file.known,false);
   a.ports.state.nativeStartupReply.file={known:true,exists:false,bytes:0,canonical:false,encoding:'unknown'};
-  assert.deepEqual((await a.platform.readBootSteamStartup()).file,a.ports.state.nativeStartupReply.file);
-  assert(a.ports.calls.every(row=>row.op==='ipc.steam.startup.get'));
+  assert.deepEqual((await a.platform.readBootSteamStartup(permit)).file,a.ports.state.nativeStartupReply.file);
+  assert(a.ports.calls.every(row=>row.op==='ipc.steam.startup.get'||row.op==='ipc.power.lifecycle'));
+  a.ports.hooks.steamStartupRead=()=>{a.ports.state.powerLifecycle={...a.ports.defaultReceiptPower,publicationRevision:2,hardwareWritesAllowed:false};};
+  delete a.ports.state.nativeStartupReply;
+  await assert.rejects(a.platform.readBootSteamStartup(permit),/电源状态已变化/);
   const {createSourceFile,ScriptTarget,ScriptKind,isFunctionDeclaration}=req('typescript'),text=fs.readFileSync('src/bridge/yeman.ts','utf8');
   const tree=createSourceFile('yeman.ts',text,ScriptTarget.Latest,true,ScriptKind.TS),fn=tree.statements.find(row=>isFunctionDeclaration(row)&&row.name?.text==='fxExists');assert(fn);
   const {transformSync}=req('esbuild'),module={exports:{}};let directoryValue='',failed=false;
@@ -218,10 +250,13 @@ export async function runBootIdentityHandoff(out,{native,seed,model}){
     assert.equal(disk.read().input.outputTarget.persona,'elite');
     const later=await disk.moduleAt('later');later.ports.hooks.bootIdentity=()=>nextBoot;
     Object.assign(later.ports.settings,await later.repository.loadSettings());
-    await later.boot.restoreSelectedBootMode();
+    const stopPower=await later.ports.startAppPowerWatch();
+    try { await later.boot.restoreSelectedBootMode(); }
+    finally { try { later.boot.cancelBootModeLaunches(); } finally { stopPower(); } }
     const appliedLater=disk.read();
     assert.equal(appliedLater.extensions.bootModes.current,'global');
     assert.equal(appliedLater.extensions.bootModes.activeSnapshot.background.ui.backgroundOpacity,.46);
+    assert.equal(later.ports.state.ui.backgroundOpacity,.46);
     assert.equal(appliedLater.extensions.bootModesStartupResult.boot,nextBoot);
     assert.deepEqual(appliedLater.extensions.bootModes.scenes,doc.scenes);
     assert.deepEqual(appliedLater.extensions.peer,{keep:true});

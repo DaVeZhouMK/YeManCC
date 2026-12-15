@@ -629,7 +629,10 @@ static void tick(const InputCaptureGamepadSnapshot& sample) noexcept {
             retireStaleReceipt();
             appendNativeLifecycleLog("controller-axis-calibration-center",receipt);
             retireStaleReceipt();
-            gamepadSerialPostOwnedEvent("controller.axisCalibration.changed",std::move(receipt));
+            std::function<bool()> deliveryCurrent;
+            if(receipt.value("ok",false)&&receiptPower)
+                deliveryCurrent=[power=std::move(*receiptPower)]{return power.current();};
+            gamepadSerialPostOwnedEvent("controller.axisCalibration.changed",std::move(receipt),std::move(deliveryCurrent));
         }
         if(observedWatch){
             auto output=snapshot();

@@ -11,6 +11,18 @@ namespace ymcc::steamlink::logpolicy {
 using Json = nlohmann::json;
 inline constexpr unsigned bindingStageExtraReportLimit = 16;
 
+inline bool knownRunningLossHintV1(const Json& value) {
+    if (!value.is_string()) return false;
+    const auto& label = value.get_ref<const std::string&>();
+    for (const auto* known : {"power-changed", "owner-unavailable", "active-observe-requested",
+        "startup-pending", "scope-refused", "selection-changed", "worker-busy", "binding-refused",
+        "no-deferred-wake", "relay-already-used", "wake-not-current", "wake-not-admitted",
+        "wake-operation-refused", "wake-proof-unavailable", "capture-or-selection-changed",
+        "wake-relay-requested", "loss-pending", "queue-full", "loss-queued", "hint-exception"})
+        if (label == known) return true;
+    return false;
+}
+
 inline bool knownBindingStageV1(const Json& value) {
     if (!value.is_string()) return false;
     const auto& stage = value.get_ref<const std::string&>();
@@ -118,6 +130,10 @@ inline Json compact(const Json& detail) {
         "gameIdentitySame", "steamIdentitySame", "accountMatched", "trackerExact", "nativePrimaryExact",
         "ymccSinglePidAccepted", "nativeOverviewAssociated"});
     exactString(detail, out, "trackerGameIdExactString");
+    const auto hint = detail.find("runningLossHintV1");
+    if (hint != detail.end() && knownRunningLossHintV1(*hint)) {
+        try { out.emplace("runningLossHintV1", *hint); } catch (...) {}
+    }
     const auto binding = detail.find("binding");
     if (binding != detail.end() && binding->is_object()) {
         const auto stage = binding->find("stageV1");
