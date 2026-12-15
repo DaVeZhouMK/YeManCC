@@ -1,9 +1,13 @@
 {
-  "version": "0.0.50",
-  "notes": "改进升级断点续传、启动检查与异常回滚，更新手柄输入、风扇控制和 Steam 壁纸相关处理。",
-  "sha256": "",
-  "publishedAt": "",
-  "package": "Packages/YeManCC.zip",
-  "releaseMode": "fast",
-  "fixtureValidation": "NOT_RUN"
+    "version":  "0.0.50",
+    "notes":  "改进升级断点续传、启动检查与异常回滚，更新手柄输入、风扇控制和 Steam 壁纸相关处理。",
+    "sha256":  "6C82DAE8F36A6ED1A5511CDEB8D8B5EEECCF7A0482F71FEAA59C97B28DB80050",
+    "packageBytes":  117791448,
+    "publishedAt":  "2026-12-15",
+    "buildId":  "b8994b3fdb7e4d7208eea2553bd8b7c00e6b5f35bdf878fc0e68f0888c5fa82f",
+    "nativeSha256":  "e86247f4e7c4316f3168a4429a1d2084feb0dfc48a95158ba3f5d9ccb48e6c89",
+    "pluginSha256":  "7bc367c7037b4d11c38cfa5e1b6cf69fc4bdb66dcd5b1f0409aea3b9469e0d09",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
