@@ -101,7 +101,7 @@ template<class Emit>bool tryRun(const Json& request,HANDLE cancel,Emit&& emit,in
         std::unique_ptr<PortLease> receiptLease;
         const auto mayMigrate=[&]{if(!current()||!options.allowRepair)return false;if(!receiptLease)receiptLease=std::make_unique<PortLease>(options.backendPort);return receiptLease->acquired()&&current();};
         progress("receipt");
-        const auto migration=ymcc::deckysetup::migrateLegacyManagedReceipt(home,mayMigrate);
+        const auto migration=ymcc::deckysetup::migrateLegacyManagedReceipt(home,mayMigrate,manifest);
         receiptLease.reset(); // Cache obtains its own lease after the atomic move completes.
         if(!migration.empty())detail={{"ready",false},{"reason",migration}};
         else {

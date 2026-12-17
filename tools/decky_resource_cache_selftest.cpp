@@ -172,7 +172,65 @@ int wmain(int argc,wchar_t** argv){try{
     check("cache rotation stays within two slots and preserves user plugin settings",[&]{Fixture f(base,"rotate");f.seeded();put(f.home/L"settings"/L"loader.json","KEEP");put(f.home/L"plugins"/L"other"/L"main.py","KEEP-OTHER");for(unsigned i=0;i<4;++i){put(f.home/managedFiles[2],"generation-"+std::to_string(i));f.refreshManifest();f.seeded();}unsigned directories=0;for(const auto& item:fs::directory_iterator(f.cache))if(item.is_directory())++directories;need(directories==2,"cache grew beyond two slots");need(text(f.home/L"settings"/L"loader.json")=="KEEP"&&text(f.home/L"plugins"/L"other"/L"main.py")=="KEEP-OTHER","user data changed");});
     check("unknown cache slot content is preserved while valid live code remains usable",[&]{Fixture f(base,"unknown");put(f.cache/L"a"/L"user.txt","KEEP-A");put(f.cache/L"b"/L"user.txt","KEEP-B");auto state=f.prepare();need(state.value("ready",false)&&!state.value("resourceCacheAvailable",true),"optional cache blocked valid resources or overwrote foreign slots");need(text(f.cache/L"a"/L"user.txt")=="KEEP-A"&&text(f.cache/L"b"/L"user.txt")=="KEEP-B","unknown cache content removed");});
     check("reparse cache slot cannot redirect recovery writes",[&]{Fixture f(base,"reparse",true);need(fs::exists(f.cache/L"a"),"runner did not provide junction");auto state=f.prepare();need(state.value("ready",false)&&!state.value("resourceCacheAvailable",true),"cache followed junction");need(text(base/L"outside"/L"KEEP.txt")=="OUTSIDE"&&!fs::exists(base/L"outside"/L"manifest.json"),"cache escaped managed home");});
-    check("first old-updater install seeds cache through program package identity",[&]{Fixture f(base,"first");const auto program=f.root/L"Program"/L"decky-package.json";put(program,f.manifest.dump());fs::remove(f.receipt);ymcc::deckyresources::Options options;options.backendPort=0;auto state=ymcc::deckysetup::prepare(f.steam,f.home,f.hash,false,{},program,options);need(state.value("ready",false)&&state.value("resourceCacheAvailable",false)&&state["managedPackageSource"]=="package","first-upgrade cache missing");fs::remove(f.home/managedFiles[2]);state=ymcc::deckysetup::prepare(f.steam,f.home,f.hash,false,{},program,options);need(state.value("ready",false)&&state.value("resourcesRepaired",0u)==1,"first-upgrade cache did not repair");});
+    check("first old-updater install seeds cache through program package identity",[&]{Fixture f(base,"first");const auto program=f.root/L"Program"/L"decky-package.json";put(program,f.manifest.dump());
+        // Win5 retained the previous install receipt across a whole-package overlay.
+        auto previous=f.manifest;
+        previous["loaderVersion"]="v3.3.1";
+        previous["loaderSha256"]="8b7a36146591a3d3b54ba69c986dc508e2aea21f56652520b21e1126deebe65b";
+        previous["files"][0]["sha256"]=previous.at("loaderSha256");
+        put(f.receipt,previous.dump());
+        const auto recovered=inspect(f.steam,f.home,f.hash,program);
+        need(recovered.value("ready",false)&&recovered.value("managedPackageVerified",false)&&recovered["managedPackageSource"]=="package-after-stale-receipt","Win5 current package blocked by previous Loader receipt");
+        need(text(f.receipt)==previous.dump(),"read-only inspection rewrote receipt");
+        need(!inspect(f.steam,f.home,f.hash).value("ready",false),"stale receipt without package accepted");
+        put(program,previous.dump());
+        need(!inspect(f.steam,f.home,f.hash,program).value("ready",false),"old package admitted");
+        put(program,f.manifest.dump());
+        put(f.receipt,"{");
+        need(!inspect(f.steam,f.home,f.hash,program).value("ready",false),"corrupt receipt bypassed");
+        put(f.receipt,previous.dump());
+        const auto saved=text(f.home/managedFiles[2]);
+        put(f.home/managedFiles[2],saved+"!");
+        need(!inspect(f.steam,f.home,f.hash,program).value("ready",false),"mixed package admitted");
+        put(f.home/managedFiles[2],saved);
+        {
+            Fixture same(base,"same-loader-new-sidebar");
+            same.seeded();
+            const auto oldReceipt=text(same.receipt);
+            const auto sidebar=same.home/managedFiles[2];
+            const auto oldSidebar=text(sidebar);
+            const auto nextSidebar=oldSidebar+"-new-build";
+            put(sidebar,nextSidebar);
+            same.refreshManifest();
+            const auto next=same.root/L"Program"/L"decky-package.json";
+            put(next,same.manifest.dump());
+            put(same.receipt,oldReceipt);
+            ymcc::deckyresources::Options repair;repair.backendPort=0;
+            auto updated=ymcc::deckysetup::prepare(same.steam,same.home,same.hash,false,{},next,repair);
+            need(text(sidebar)==nextSidebar,"old same-Loader cache rolled back a new sidebar");
+            need(updated.value("ready",false)&&updated.value("managedPackageVerified",false),"new sidebar not admitted");
+            need(text(same.receipt)==oldReceipt,"inspection mutated receipt");
+            fs::remove(sidebar);
+            updated=ymcc::deckysetup::prepare(same.steam,same.home,same.hash,false,{},next,repair);
+            need(updated.value("ready",false)&&text(sidebar)==nextSidebar,"missing sidebar restored from wrong generation");
+            put(next,"{");fs::remove(sidebar);
+            updated=ymcc::deckysetup::prepare(same.steam,same.home,same.hash,false,{},next,repair);
+            need(!updated.value("ready",true)&&!fs::exists(sidebar),"corrupt bundled manifest allowed cache write");
+        }
+        {
+            Fixture legacy(base,"v3-root-json");
+            const auto json=legacy.home/L".ymcc-managed.json";
+            fs::remove(legacy.receipt);put(json,previous.dump());
+            ymcc::deckyresources::Options repair;repair.backendPort=0;
+            need(migrateLegacyManagedReceipt(legacy.home,[]{return false;},program)=="preparation-cancelled"&&text(json)==previous.dump()&&!fs::exists(legacy.receipt),"canceled migration changed legacy files");
+            put(program,"{");
+            need(!migrateLegacyManagedReceipt(legacy.home,{},program).empty()&&text(json)==previous.dump(),"invalid bundle permitted migration");
+            put(program,f.manifest.dump());
+            auto migrated=ymcc::deckysetup::prepare(legacy.steam,legacy.home,legacy.hash,false,{},program,repair);
+            need(migrated.value("ready",false)&&!fs::exists(json)&&text(legacy.receipt)==previous.dump(),"v3 root JSON prevented upgrade");
+            need(ymcc::deckysetup::prepare(legacy.steam,legacy.home,legacy.hash,false,{},program,repair).value("ready",false),"second legacy start failed");
+        }
+        fs::remove(f.receipt);ymcc::deckyresources::Options options;options.backendPort=0;auto state=ymcc::deckysetup::prepare(f.steam,f.home,f.hash,false,{},program,options);need(state.value("ready",false)&&state.value("resourceCacheAvailable",false)&&state["managedPackageSource"]=="package","first-upgrade cache missing");fs::remove(f.home/managedFiles[2]);state=ymcc::deckysetup::prepare(f.steam,f.home,f.hash,false,{},program,options);need(state.value("ready",false)&&state.value("resourcesRepaired",0u)==1,"first-upgrade cache did not repair");});
     check("cache read and replacement handles are returned after failed repair",[&]{Fixture f(base,"handles");f.seeded();fs::remove(f.home/managedFiles[2]);DWORD before=0,after=0;need(GetProcessHandleCount(GetCurrentProcess(),&before),"handle baseline missing");ymcc::deckyresources::Options options;options.mayWrite=[]{return false;};for(unsigned i=0;i<3;++i)f.prepare({},options);need(GetProcessHandleCount(GetCurrentProcess(),&after)&&after==before,"failed repair leaked own handles");});
     check("unmodified public Windows Loader bytes cache and restore within original preparation budget",[&]{
         Fixture f(base,"official");f.hash=realDigest;fs::copy_file(argv[3],f.home/managedFiles[0],fs::copy_options::overwrite_existing);need(realDigest((f.home/managedFiles[0]).wstring())==loaderSha,"official source identity mismatch");f.refreshManifest();

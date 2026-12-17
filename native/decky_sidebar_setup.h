@@ -85,7 +85,15 @@ inline std::string readManagedContract(const std::filesystem::path& home,Json& r
         manifest=ymcc::deckyresources::readDocument(receipt,131072);
         if(!ymcc::deckyresources::schemaOne(manifest)||manifest.value("owner",std::string{})!="YMCC"||manifest.value("origin",std::string{})!="official-release"||
             !manifest.contains("files")||!manifest["files"].is_array()||manifest["files"].size()!=managedFiles.size())return "resource-package-invalid";
-        if(manifest.value("loaderVersion",std::string{})!=ymcc::deckyidentity::version||manifest.value("loaderSha256",std::string{})!=loaderSha)return "resource-upgrade-required";
+        const auto version=manifest.value("loaderVersion",std::string{});
+        const auto pin=manifest.value("loaderSha256",std::string{});
+        const bool stale=version!=ymcc::deckyidentity::version||pin!=loaderSha;
+        // A previous updater can leave its receipt behind after installing the new
+        // files. Only a well-formed previous receipt may defer to the program's
+        // own manifest. Explicit migration reads can resolve known v3 records only. The package read has no fallback.
+        if(stale&&(bundledManifest.empty()||receipt==bundledManifest||
+            version!="v3.3.1"||pin!="8b7a36146591a3d3b54ba69c986dc508e2aea21f56652520b21e1126deebe65b"))
+            return "resource-upgrade-required";
         std::array<bool,managedFiles.size()> seen{};
         for(const auto& entry:manifest["files"]){
             const auto& name=entry.at("path").get_ref<const std::string&>();
@@ -100,24 +108,36 @@ inline std::string readManagedContract(const std::filesystem::path& home,Json& r
             duplicate=true;
             const auto& expected=entry.at("sha256").get_ref<const std::string&>();
             if(expected.size()!=64||expected.find_first_not_of("0123456789abcdef")!=std::string::npos||!entry.contains("bytes")||!entry["bytes"].is_number_integer()||entry["bytes"]<=0||entry["bytes"]>134217728)return "resource-package-invalid";
-            if(name=="PluginLoader_noconsole.exe"&&expected!=loaderSha)return "resource-package-invalid";
+            if(name=="PluginLoader_noconsole.exe"&&expected!=pin)return "resource-package-invalid";
+        }
+        // The Loader can stay unchanged while the sidebar changes. Check the
+        // program contract before selecting a cache generation, including when
+        // inspection stopped early on a missing live file.
+        if(!bundledManifest.empty()&&receipt!=bundledManifest&&(explicitReceipt.empty()||stale)){
+            Json current,description;
+            const auto failure=readManagedContract(home,description,current,{},bundledManifest);
+            if(!failure.empty())return failure;
+            if(current!=manifest){
+                manifest=std::move(current);
+                result["managedPackageSource"]="package-after-stale-receipt";
+            }
         }
         return {};
     }catch(...){return "resource-package-invalid";}
 }
 // One bounded startup migration, before any official Loader launch. No settings
 // cleanup: only a validated YMCC root receipt is moved, without overwriting.
-inline std::string migrateLegacyManagedReceipt(const std::filesystem::path& home,const std::function<bool()>& current={}) {
+inline std::string migrateLegacyManagedReceipt(const std::filesystem::path& home,const std::function<bool()>& current={},const std::filesystem::path& bundledManifest={}) {
     const auto legacy=home/L".ymcc-managed.json",receipt=home/L".ymcc-managed.receipt";
     if(!safeManagedPath(legacy)||!safeManagedPath(receipt))return "resource-unsafe-path";
     const auto attributes=GetFileAttributesW(legacy.c_str());
     if(attributes==INVALID_FILE_ATTRIBUTES){const auto error=GetLastError();return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND?"":"resource-package-invalid";}
     Json description,oldContract;
-    auto failure=readManagedContract(home,description,oldContract,{},legacy);if(!failure.empty())return failure;
+    auto failure=readManagedContract(home,description,oldContract,bundledManifest,legacy);if(!failure.empty())return failure;
     auto destination=receipt;
     if(GetFileAttributesW(receipt.c_str())!=INVALID_FILE_ATTRIBUTES){
         Json canonical;
-        failure=readManagedContract(home,description,canonical,{},receipt);if(!failure.empty())return failure;
+        failure=readManagedContract(home,description,canonical,bundledManifest,receipt);if(!failure.empty())return failure;
         if(canonical!=oldContract)return "resource-receipt-conflict";
         destination=home/(L".ymcc-managed-legacy-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L".receipt");
         if(!safeManagedPath(destination))return "resource-unsafe-path";
@@ -212,7 +232,7 @@ inline Json prepare(const std::filesystem::path& steam, const std::filesystem::p
     if(mayPrepare&&!mayPrepare())return {{"ready",false},{"reason","preparation-cancelled"},{"createdSteamDebugMarker",false}};
     if(!resourceOptions.isolatedPreparation){
         const auto allowed=[&]{return (!mayPrepare||mayPrepare())&&(!resourceOptions.mayWrite||resourceOptions.mayWrite());};
-        const auto migration=migrateLegacyManagedReceipt(home,allowed);
+        const auto migration=migrateLegacyManagedReceipt(home,allowed,bundledManifest);
         if(!migration.empty())return {{"ready",false},{"reason",migration},{"createdSteamDebugMarker",false}};
     }
     const auto readEnvironment=[&]{return resourceOptions.isolatedPreparation?resourceOptions.isolatedPreparation():inspect(steam,home,digest,bundledManifest);};

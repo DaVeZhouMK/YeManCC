@@ -1066,7 +1066,7 @@ static void fixtureLegacyEval(WORD w, ULONGLONG now) {
 const msiExtraPrelude=source.includes('static std::atomic<bool> g_msiNativeRearDemand') ? `
 #define YMCC_MSI_NATIVE_ONLY_REAR_SOURCE
 #include "msi_rear_protocol.h"
-static std::atomic<bool> g_msiNativeRearDemand{false};
+static std::atomic<bool> g_oneXRearRuleDemand{false},g_msiNativeRearDemand{false};
 static bool fixtureMsiKnownBoard=true;
 static bool msiClawKnownBoardAuthority(){return fixtureMsiKnownBoard&&g_oemBackProfileId.load()==static_cast<int>(OemChordProfileId::Msi);}
 static bool msiTargetIntentEvidenceEnabled() noexcept{return false;}
