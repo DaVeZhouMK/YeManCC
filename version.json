@@ -1,9 +1,13 @@
 {
-  "version": "0.0.52",
-  "notes": "修复 Decky v4 升级后旧安装记录和缓存导致的连接异常，改进 OneX 背键映射保留。",
-  "sha256": "",
-  "publishedAt": "",
-  "package": "Packages/YeManCC.zip",
-  "releaseMode": "fast",
-  "fixtureValidation": "NOT_RUN"
+    "version":  "0.0.52",
+    "notes":  "修复 Decky v4 升级后旧安装记录和缓存导致的连接异常，改进 OneX 背键映射保留。",
+    "sha256":  "9F4FD6E4ABC33454A45DA2E2EDDD531A642F44FC27E0EF050E154651B255CA3E",
+    "packageBytes":  118010169,
+    "publishedAt":  "2026-12-17",
+    "buildId":  "758bc9d80bb192343e49b4318e23fde76e614690d4be08cc46a42fb71099458c",
+    "nativeSha256":  "d1e2f5e6d9171c4280992d71ca0197ef282713ecd1140abce7072b87ef388292",
+    "pluginSha256":  "8d9177a8f1c4c089442437a33a990eb67fdda0c9d3d2782df4f01dfbc0fd8ff7",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
