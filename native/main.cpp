@@ -15945,6 +15945,8 @@ static bool g_realStickTestAdmissionLogged = false;
 static HHOOK g_oemBackHook;                                     // 主 UI 线程挂
 static HHOOK g_oemMouseHook;                                    // 鼠标和弦（L2 2026-09-16）
 static std::atomic<int> g_oemBackState{0};                      // bit0=left bit1=right
+// Capture/recording alone must never replace an official controller preset.
+static std::atomic<bool> g_oneXRearRuleDemand{false};
 static std::atomic<bool> g_oemBackMappingEnabled{false};        // 门控结果（配置对拍）
 // 采集 hook 挂载标志（L2 2026-09-16）：键盘/鼠标 chord 采集独立于背键映射门控
 // ——只要机型有 chord（profile 非空）即常驻，保证「专用键」快捷方式不依赖
@@ -20765,6 +20767,10 @@ static void onexBackApplyDescriptor(const std::string& cls, const OnexCapDescrip
 // 等待），终态由 pump 的 onexBackServiceWrite 零等待推进；取消申请不是完成通知，
 // 回收完成前保留在途所有权、不复用缓冲/事件。槽被占用（在途/回收中/已退役）时
 // 拒绝新写，保证容量有界、旧代不可触及新代。
+static bool oneXRearRemapRequested() {
+    return g_oemBackMappingEnabled.load(std::memory_order_acquire) ||
+           g_oneXRearRuleDemand.load(std::memory_order_acquire);
+}
 static OnexWriteSubmit onexBackSubmitWrite(BYTE cmd, const BYTE* payload, size_t n,
                                            uint64_t& tokenOut) {
     tokenOut = 0;
@@ -20786,6 +20792,7 @@ static OnexWriteSubmit onexBackSubmitWrite(BYTE cmd, const BYTE* payload, size_t
     const uint64_t gen = g_onexBack.bindGeneration;
     const ULONGLONG now = GetTickCount64();
     DWORD wrote = 0;
+    if (!oneXRearRemapRequested()) return OnexWriteSubmit::Failed;
     if (WriteFile(g_onexBack.device, buf, reportBytes, &wrote, &g_onexBack.writeOv)) {
         // 同步到达终态（本代内）。
         if (g_onexBack.bindGeneration != gen) return OnexWriteSubmit::Failed;
@@ -20847,6 +20854,7 @@ static void onexBackInitPump() {
     }
     ymcc::sleeppower::SharedPowerV1 power;
     const bool admitted = captureSharedPowerLifecycle(power);
+    if (!g_onexBack.initAwaiting && !oneXRearRemapRequested()) return;
     if (g_onexBack.initDone) {
         if (!admitted || !g_onexBack.reinitRequested || g_onexBack.writeInFlight ||
             g_onexBack.initAwaiting || now < g_onexBack.reinitDue) return;
@@ -21309,7 +21317,12 @@ static bool legacyLightSetterStopRetire(std::uint64_t deadline) noexcept {
 static bool oxp3OwnerDenyWrite() { return false; }
 static bool oxp3OwnerDenyBind(const std::wstring&) { return false; }
 static bool onexX2OwnerWriteAllowed() {
-    return ymcc::oxp3_owner::writeAllowed(hardwareWriteAllowed(), g_oxp3OwnerLease);
+    return oneXRearRemapRequested() && ymcc::oxp3_owner::writeAllowed(hardwareWriteAllowed(), g_oxp3OwnerLease);
+}
+// A passive reader can lend the idle endpoint to lighting. A partial
+// configuration or outstanding write still requires the original drain.
+static bool oneXOwnerRemapSettled(const ymcc::onex_x2::Snapshot& state) {
+    return state.initialized || (!oneXRearRemapRequested() && !state.writePending && state.initIndex == 0);
 }
 static bool onexX2OwnerBindAllowed(const std::wstring& path) {
     return ymcc::oxp3_owner::bindAllowed(onexX2BindingPathAllowed(path), g_oxp3OwnerLease);
@@ -21522,7 +21535,7 @@ static bool oxp3OwnerAdmit(std::uint64_t deadline, std::string& reason) {
             before.requested != expectedModel || !g_onexX2Transport.hasDevice())) {
             reason = "owner-quiesce-not-live"; return false;
         }
-        if (!before.initialized && before.phase == ymcc::onex_x2::Phase::Live &&
+        if (!oneXOwnerRemapSettled(before) && before.phase == ymcc::onex_x2::Phase::Live &&
             before.bound == expectedModel && before.requested == expectedModel &&
             g_onexX2Transport.hasDevice() && !g_oxp3OwnerLease.active.load(std::memory_order_acquire)) {
             waitingGeneration = before.generation;
@@ -21615,7 +21628,7 @@ static bool oxp3OwnerAdmit(std::uint64_t deadline, std::string& reason) {
         reason = "owner-pending-write-debt";
         return false;
     }
-    if (!state.initialized) {
+    if (!oneXOwnerRemapSettled(state)) {
         oxp3OwnerAbandonReservation();
         reason = "owner-initialization-not-complete"; return false;
     }
@@ -21650,7 +21663,7 @@ static bool oxp3OwnerAdmit(std::uint64_t deadline, std::string& reason) {
         finalObserved = observeLocked(GetTickCount64());
         const auto& finalState = finalObserved.state;
         matched = finalState.phase == ymcc::onex_x2::Phase::Live && finalObserved.live &&
-            !finalState.writePending && finalState.initialized &&
+            !finalState.writePending && oneXOwnerRemapSettled(finalState) &&
             finalState.requested == expectedModel && finalState.bound == expectedModel &&
             g_machineIdentity.family == YmccFamily::OneXPlayer &&
             ymcc::onex_x2::modelForClass(g_machineIdentity.deviceClass) == expectedModel &&
@@ -21696,7 +21709,7 @@ static bool oxp3OwnerSequenceCurrent() {
     const auto expectedModel = ymcc::onex_x2::modelForClass(g_machineIdentity.deviceClass);
     if (g_machineIdentity.family != YmccFamily::OneXPlayer ||
         !ymcc::lighting::usesOneXVendorOwner(g_machineIdentity.deviceClass) ||
-        state.phase != ymcc::onex_x2::Phase::Live || !state.initialized ||
+        state.phase != ymcc::onex_x2::Phase::Live || !oneXOwnerRemapSettled(state) ||
         state.requested != expectedModel || state.bound != expectedModel ||
         g_oxp3OwnerLease.modelTag.load(std::memory_order_acquire) != static_cast<std::uint32_t>(expectedModel)) return false;
     return ymcc::oxp3_owner::sequenceCurrent(g_oxp3OwnerLease,
@@ -21968,6 +21981,8 @@ static void onexX2LogOwner(const char* reason, bool force = false) {
     signature = signature * 131 + g_onexX2HomeGeneration;
     signature = signature * 131 + static_cast<unsigned>(state.reason);
     signature = signature * 131 + state.initIndex;
+    const bool rearRemapRequested = oneXRearRemapRequested();
+    signature = signature * 131 + rearRemapRequested;
     signature = signature * 131 + state.initialized;
     signature = signature * 131 + state.retainedNotice;
     signature = signature * 131 + state.reportIdObserved;
@@ -21989,6 +22004,7 @@ static void onexX2LogOwner(const char* reason, bool force = false) {
         {"publicationCurrent", oemProducerContextCurrent(OemProducerId::OneXX2Home)},
         {"rearGeneration", g_onexX2RearGeneration}, {"homeGeneration", g_onexX2HomeGeneration}, {"rearReleaseFence", g_onexX2RearReleaseFence},
         {"readPending", state.readPending}, {"writePending", state.writePending}, {"retained", state.retainedNotice},
+        {"rearRemapRequested", rearRemapRequested},
         {"initializedWritesComplete", state.initialized}, {"initNextPage", state.initIndex}, {"reinitializations", state.reinitializations},
         {"inputBytes", state.inputBytes}, {"outputBytes", state.outputBytes}, {"inputLayout", static_cast<int>(state.inputLayout)},
         {"validFramesThisBinding", state.validFrames}, {"invalidFramesThisBinding", state.invalidFrames},
@@ -70090,6 +70106,10 @@ static void nativeOemKeyboardConsumePublish() {
             if(rule.requiredMask&(kOemBitM1|kOemBitM2)){nativeRearWanted=true;break;}
     }
     g_msiNativeRearDemand.store(nativeRearWanted,std::memory_order_release);
+    // Use configured rules, including combinations awaiting neutral. Recording
+    // masks and unrelated front keys are deliberately excluded.
+    g_oneXRearRuleDemand.store(std::any_of(g_nativeKeyboardShortcuts.begin(),g_nativeKeyboardShortcuts.end(),
+        [](const auto& rule){return (rule.requiredMask & (kOemBitL4 | kOemBitR4)) != 0;}),std::memory_order_release);
     g_oemConsumePolicyMask.store(mask, std::memory_order_release);
     g_oemConsumePolicyProfile.store(g_oemBackProfileId.load(std::memory_order_acquire), std::memory_order_release);
     g_oemConsumePolicyEpoch.store(g_oemShortcutEdgeEpoch.load(std::memory_order_acquire), std::memory_order_release);

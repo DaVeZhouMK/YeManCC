@@ -1,0 +1,6 @@
+[
+ {"name":"aok-a1","family":"Aokzoe","cls":"HandheldCompanion.Devices.AOKZOEA1"},
+ {"name":"aok-a1pro","family":"Aokzoe","cls":"HandheldCompanion.Devices.AOKZOEA1Pro"},
+ {"name":"aok-a2","family":"Aokzoe","cls":"HandheldCompanion.Devices.AOKZOEA2"},
+ {"name":"onex-air","family":"OneXPlayer","cls":"YeManCC.SourceDevices.OneXPlayerApexAir"}
+]

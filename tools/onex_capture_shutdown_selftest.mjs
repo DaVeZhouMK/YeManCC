@@ -23,7 +23,7 @@ const environmentPath=path.join(fixtureDir,'environment.h'),harnessPath=path.joi
 const harness=fs.readFileSync(harnessPath,'utf8');
 const caseNames=[...harness.matchAll(/^\s*test\("([^"]+)"/gm)].map(match=>match[1]);
 assert(caseNames.length&&new Set(caseNames).size===caseNames.length,'Missing or duplicate harness cases');
-const fixedRoot=path.resolve(repo,'../../../Testing/YMCC/Evidence/HC-Code-Capability-Upgrade-20261031/upstream/source/HandheldCompanion');
+const fixedRoot=process.env.YMCC_ONEX_FIXED_HC_ROOT || path.resolve(repo,'../../../Testing/YMCC/Evidence/HC-Code-Capability-Upgrade-20261031/upstream/source/HandheldCompanion');
 const oracle=fixedOracle(fixedRoot);
 fs.writeFileSync(path.join(out,'ORACLE.json'),JSON.stringify(oracle,null,2)+'\n');
 // Copy the actual recursively included quoted-header closure. Mutations alter only
@@ -39,10 +39,10 @@ function captureHeader(file){
 }
 captureHeader(path.join(repo,'capabilities/HcOemInputCapabilityBinding.h'));
 captureHeader(path.join(repo,'native/sleep_power_state.h'));
-const producerHeaders=['input_frame_submission.h','desktop_function_shortcut.h','win5_menu_shortcut_policy.h'];
+const producerHeaders=['oem_shortcut_trace.h','input_frame_submission.h','desktop_function_shortcut.h','win5_menu_shortcut_policy.h'];
 for(const name of producerHeaders)captureHeader(path.join(repo,'native',name));
 assert(headerInputs.some(x=>x.file.replaceAll('\\','/')==='capabilities/HcOneXVendorInputContract.h'),'OneX contract must be in compiled closure');
-const names=['oemProducerName','oemProducerCurrent','oemProducerBegin','oemProducerCancel','oemProducerPublish','onexCapDescriptorFor','onexBackFinalizeClose','onexBackSettleWrite','onexBackRetireStuck','onexBackRetireReadStuck','onexBackServiceWrite','onexBackServiceRead','onexBackIoQuiescent','onexBackServiceIo','onexBackClose','onexBackReadFaultRevoke','oemHidClear','onexBackApplyDescriptor','onexBackSubmitWrite','onexInitStepAt','onexBackInitPump','onexBackRequestReinit','onexBackReadHidCaps','onexBackBind','onexBackParse','onexBackStartRead','onexBackSetEnabled','onexBackPump','oemVendorHidShutdown'];
+const names=['oemProducerName','oemProducerCurrent','oemProducerBegin','oemProducerCancel','oemProducerPublish','onexCapDescriptorFor','onexBackFinalizeClose','onexBackSettleWrite','onexBackRetireStuck','onexBackRetireReadStuck','onexBackServiceWrite','onexBackServiceRead','onexBackIoQuiescent','onexBackServiceIo','onexBackClose','onexBackReadFaultRevoke','oemHidClear','onexBackApplyDescriptor','oneXRearRemapRequested','onexBackSubmitWrite','onexInitStepAt','onexBackInitPump','onexBackRequestReinit','onexBackReadHidCaps','onexBackBind','onexBackParse','onexBackStartRead','onexBackSetEnabled','onexBackPump','oemVendorHidShutdown'];
 const fn=name=>extract(main,'function',name,sourcePath,bindings);
 names.splice(names.indexOf('oemProducerPublish'),0,'oemProducerPhysicalMask','oemProducerActionMask');
 names.push('oemHidReadCanBegin','oemHidReadTakeCompletion','gpdBackParse','gpdBackStartRead','gpdBackPump');
@@ -82,7 +82,9 @@ const cpp=[fs.readFileSync(environmentPath,'utf8'),
  'static ymcc::sleeppower::SharedPowerV1 fixtureReadPower; static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& output) noexcept { output=fixtureReadPower; return ymcc::sleeppower::powerAdmitted(output); } static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power) noexcept { return ymcc::sleeppower::samePowerRevocation(power,fixtureReadPower); }',
  'namespace contract=ymcc::capabilities::oem::onex;',
  `static const json fixtureOracle=json::parse(R"ORACLE(${JSON.stringify(oracle.plans)})ORACLE");`,
- canonicalBits,compiledProducerState,
+ exact(/^enum class OemChordProfileId : int \{[\s\S]*?^\};/m,'OemChordProfileId'),
+ 'static ymcc::oemShortcutTrace::Buffer g_oemShortcutTrace;',
+ canonicalBits,compiledProducerState,'static std::atomic<bool> g_oemBackMappingEnabled{true},g_oneXRearRuleDemand{false};',
  'static bool oemProducerContextCurrent(OemProducerId source){return source!=OemProducerId::OneXX2Rear&&source!=OemProducerId::OneXX2Home;}',
  'static void oemVirtualCaptureLocked(OemProducerTokens&,const std::shared_ptr<const OemVirtualKeyboardSample>&,ULONGLONG) {}',
  'static void modelAdaptationOnexReport(const BYTE*,size_t,bool) noexcept {}',

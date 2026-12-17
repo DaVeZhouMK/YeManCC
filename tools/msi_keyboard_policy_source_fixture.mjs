@@ -24,7 +24,7 @@ ${constants}
 enum class OemChordProfileId:int {Rog=0,Msi=1,Other=3,GpdWin5=4};
 std::atomic<int> g_oemBackProfileId{1},g_oemConsumePolicyProfile{1};
 std::atomic<uint32_t> g_oemShortcutEdgeEpoch{7},g_oemConsumePolicyEpoch{7};
-std::atomic<bool> g_oemHooksWanted{true},g_oemKeyHooksActive{true},g_exitRequested{false},g_shortcutRecordingActive{false},g_gpdBackIfaceReady{true},g_msiNativeRearDemand{false};
+std::atomic<bool> g_oemHooksWanted{true},g_oemKeyHooksActive{true},g_exitRequested{false},g_shortcutRecordingActive{false},g_gpdBackIfaceReady{true},g_oneXRearRuleDemand{false},g_msiNativeRearDemand{false};
 std::atomic<uint64_t> g_oemConsumePolicyMask{0},g_oemKeyMaskMsiDinput{0};
 struct {bool replayFault=false;}g_oemKeyboardConsume;
 struct Rule {bool needsNeutral=false;std::vector<int>desktopKeys;uint64_t requiredMask=0;};

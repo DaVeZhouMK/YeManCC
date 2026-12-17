@@ -15,7 +15,7 @@ struct Item {
     RECT rect{};UINT32 contact=0;bool pressed=false,feedbackOnly=false;
     ymcc::touchhaptic::Motion haptic;
     int artworkTemplate=-1,artworkScale=0,artworkKind=-1,padding=0;std::string artworkLabel;
-    bool artworkReady=false;float x=0,y=0;unsigned long long generation=0;bool retiring=false;
+    bool artworkReady=false;float x=0,y=0;unsigned long long generation=0;bool retiring=false,bindingStale=false;
 #ifdef YMCC_SCREEN_NATIVE_INPUT_CANDIDATE
     ymcc::screeninput::Surface surface;
 #endif
@@ -158,6 +158,7 @@ inline bool visible(){for(const auto& item:items)if(item->window&&IsWindowVisibl
 inline bool itemWanted(const Item& item){
     using namespace ymcc::screenpads;
     if(!live.load()||inputTeardown||displayTransitionFence.pending||presentationSuspended.load())return false;
+    if(item.retiring||item.bindingStale||!config.at(item.kind==13?"enabled":"gamepad").get<bool>())return false;
     if(editing.load())return true;
     if(!inheritedMasterEnabled.load()||activeProfile.load()!=appliedProfile.load())return false;
     return item.kind==13||(controlTargetEnabled.load()&&activeProfile.load()>0);
@@ -208,7 +209,7 @@ inline bool layoutPointer(HWND h,const char* id,UINT message,UINT32 contact,floa
 inline bool itemWanted(const Item&);
 inline void input(Item& item,UINT message,UINT32 contact,float x,float y,bool canceled=false,DWORD sourceTime=0,bool timeKnown=false){
     using namespace ymcc::screenpads;
-    if(item.retiring||!live.load()||inputTeardown||!std::isfinite(x)||!std::isfinite(y)||!contact)return;
+    if(item.retiring||item.bindingStale||!live.load()||inputTeardown||!std::isfinite(x)||!std::isfinite(y)||!contact)return;
     if(layoutPointer(item.window,item.id.c_str(),message,contact,x,y,canceled))return;
     if(!outputAllowed()){release();return;}
     RECT r{};if(!GetClientRect(item.window,&r))return;const float width=(float)r.right,height=(float)r.bottom;
@@ -292,7 +293,7 @@ inline void refresh(){
     const auto anchor=buttonRects(monitor,native.scale,&mi.rcWork,position)[0];const LONG ox=monitor.left,oy=monitor.top;
     const int buttons=MulDiv(native.scale,config["buttonScale"].get<int>(),100),sticks=MulDiv(native.scale,config["stickScale"].get<int>(),100);std::vector<std::shared_ptr<Item>> next;
     auto add=[&](const std::string& id,const std::string& label,int kind,LONG x,LONG y,int width,int height,const std::vector<WORD>& keys=std::vector<WORD>{}){
-        auto found=std::find_if(old.begin(),old.end(),[&](const auto& item){return item->id==id&&!item->retiring;});auto item=found==old.end()?std::make_shared<Item>():*found;item->id=id;item->label=label;item->kind=kind;item->keys=keys;item->rect=place(id.c_str(),monitor,{x,y,x+width,y+height});next.push_back(item);};
+        auto found=std::find_if(old.begin(),old.end(),[&](const auto& item){return item->id==id&&!item->retiring&&!item->bindingStale;});auto item=found==old.end()?std::make_shared<Item>():*found;item->id=id;item->label=label;item->kind=kind;item->keys=keys;item->bindingStale=false;item->rect=place(id.c_str(),monitor,{x,y,x+width,y+height});next.push_back(item);};
     if(config["enabled"].get<bool>()){size_t index=0;for(const auto& key:config["keys"]){std::vector<WORD> keys;for(const auto& entry:key["keys"]){WORD vk=0;bool shift=false;resolveKey(entry["actionId"].get<std::string>(),entry["code"].get<std::string>(),vk,shift);if(shift&&std::find(keys.begin(),keys.end(),VK_LSHIFT)==keys.end())keys.push_back(VK_LSHIFT);if(std::find(keys.begin(),keys.end(),vk)==keys.end())keys.push_back(vk);}
             const int width=MulDiv(66,buttons,100),height=MulDiv(54,buttons,100),gap=10;const LONG x=position==SummonPosition::Left?anchor.right+gap+(LONG)(index%4)*(width+gap):anchor.left-gap-width-(LONG)(index%4)*(width+gap);
             add(key["id"].get<std::string>(),key["label"].get<std::string>(),13,std::clamp(x,ox,std::max(ox,monitor.right-width)),std::min(anchor.top+(LONG)(index/4)*(height+gap),std::max(oy,monitor.bottom-height)),width,height,keys);++index;}}
@@ -327,7 +328,11 @@ inline void refresh(){
 #endif
         if(refreshEpoch!=epoch||!live.load()||displayTransitionFence.pending)return;const bool visualReady=draw(*item);
         if(show&&(!ready||!visualReady)){if(!error)error=ERROR_NOT_READY;windowError=error;}
-        ShowWindow(item->window,show&&ready?SW_SHOWNOACTIVATE:SW_HIDE);if(item->outline)ShowWindow(item->outline,show&&ready&&visualReady&&(!autoHide.hidden||editing.load())?SW_SHOWNOACTIVATE:SW_HIDE);
+        const auto current=[&]{return refreshEpoch==epoch&&live.load()&&!displayTransitionFence.pending;};
+        if(!current())return;
+        ShowWindow(item->window,show&&ready&&itemWanted(*item)?SW_SHOWNOACTIVATE:SW_HIDE);
+        if(!current())return;
+        if(item->outline)ShowWindow(item->outline,show&&ready&&visualReady&&itemWanted(*item)&&(!autoHide.hidden||editing.load())?SW_SHOWNOACTIVATE:SW_HIDE);
     }
 }
 inline unsigned openSources(){unsigned n=0;
@@ -337,6 +342,7 @@ inline unsigned openSources(){unsigned n=0;
     return n;}
 inline bool needsRefresh(){
     if(!wantsInput())return false;
+    if(std::any_of(items.begin(),items.end(),[](const auto& item){return item->bindingStale;}))return true;
     if(items.empty())return inheritedMasterEnabled.load()&&!ymcc::screenpads::presentationSuspended.load()&&
         ((config["enabled"].get<bool>()&&!config["keys"].empty())||ymcc::screenpads::controlTargetEnabled.load());
     for(const auto& item:items)if(itemWanted(*item)){
@@ -543,7 +549,30 @@ inline Json state(){const bool target=targetAllowed();bool ready=false;{std::loc
 inline bool configure(const Json& value){
     if(!live.load()||ymcc::screenpads::inputTeardown||editing.load())return false;Json next;if(!parse(value,defaults(),next))return false;
     Json appearance=next;appearance["template"]=config["template"];if(next["template"]!=config["template"]&&appearance==config){config=std::move(next);error=0;for(auto& item:items)draw(*item);return true;}
-    release();config=std::move(next);error=0;gamepadEnabled.store(config["gamepad"].get<bool>(),std::memory_order_release);refresh();ymcc::screenpads::autoHideSync(true);if(ymcc::screenpads::visibilityRefreshObserver)ymcc::screenpads::visibilityRefreshObserver();return true;
+    const bool turningOff=(config["enabled"]==true&&next["enabled"]==false)||
+        (config["gamepad"]==true&&next["gamepad"]==false);
+    const bool turningOn=(config["enabled"]==false&&next["enabled"]==true)||
+        (config["gamepad"]==false&&next["gamepad"]==true);
+    const bool keysChanged=config["keys"]!=next["keys"];
+    const bool changedSettings=next!=config;
+    release();
+    ++refreshEpoch;
+    config=std::move(next);error=0;gamepadEnabled.store(config["gamepad"].get<bool>(),std::memory_order_release);
+    for(auto& item:items)if((keysChanged&&item->kind==13)||!config.at(item->kind==13?"enabled":"gamepad").get<bool>())
+        item->bindingStale=true;
+    refresh();
+    // A display transition can defer the rebuild. Retire stale hit targets immediately.
+    if(turningOff||keysChanged){
+        const auto remaining=items;
+        for(const auto& item:remaining)if(item->bindingStale){
+            if(item->window)ShowWindow(item->window,SW_HIDE);
+            if(item->outline)ShowWindow(item->outline,SW_HIDE);
+        }
+    }
+    // Closing one group must not wake the other idle overlays.
+    ymcc::screenpads::autoHideSync(changedSettings&&(!turningOff||turningOn));
+    if(ymcc::screenpads::visibilityRefreshObserver)ymcc::screenpads::visibilityRefreshObserver();
+    return true;
 }
 inline void initialize(const Json& value){
     WNDCLASSW wc{};wc.lpfnWndProc=windowProc;wc.hInstance=ymcc::screenpads::instance;wc.lpszClassName=L"YeManCustomTouch";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);

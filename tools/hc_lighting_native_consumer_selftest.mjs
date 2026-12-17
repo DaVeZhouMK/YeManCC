@@ -122,9 +122,10 @@ const ownerFakes=String.raw`
 static std::function<bool()> ownerGetterLockProbe;
 static int ownerGettersOutsideLock=0,ownerGettersInsideLock=0;
 static void observeOwnerGetter(){if(ownerGetterLockProbe){if(ownerGetterLockProbe())++ownerGettersInsideLock;else ++ownerGettersOutsideLock;}}
+static std::atomic<bool> g_oemBackMappingEnabled{true},g_oneXRearRuleDemand{false};
 namespace ymcc { namespace onex_x2 {
 enum class Phase {Detached,Requested,Live};
-struct Snapshot {Phase phase;std::uint64_t generation;bool writePending;Model requested=Model::OneXPlayer3,bound=Model::OneXPlayer3;bool initialized=true;};
+struct Snapshot {Phase phase;std::uint64_t generation;bool writePending;Model requested=Model::OneXPlayer3,bound=Model::OneXPlayer3;bool initialized=true;std::size_t initIndex=0;};
 class WindowsTransport {
 public: Snapshot state{Phase::Live,7,true};bool has=true;bool clearPending=true;int pendingTicks=0;std::wstring path=L"path";int ticks=0;std::function<void(int)> afterTick;
 Snapshot snapshot()const{observeOwnerGetter();return state;}bool hasDevice()const{observeOwnerGetter();return has;}const std::wstring& devicePath()const{observeOwnerGetter();return path;}
@@ -216,7 +217,7 @@ static json ymccLightSetterApply(bool enabled,const std::string& mode,BYTE r,BYT
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&) noexcept;
 `+ownerFakes+[
  'static bool legacyLightSetterDebtClass(', 'static bool legacyLightSetterReapReturned()', 'static bool legacyLightSetterHasDebt()',
- 'static bool onexX2OwnerWriteAllowed()','static bool onexX2OwnerBindAllowed('
+ 'static bool oneXRearRemapRequested()', 'static bool oneXOwnerRemapSettled(', 'static bool onexX2OwnerWriteAllowed()','static bool onexX2OwnerBindAllowed('
 ].map(signature=>{const code=block(signature);return signature.startsWith('static bool legacyLightSetter')?code.replaceAll('nullptr','0'):code;}).join('\n')+'\n'+
 [
  'static std::wstring oxp3OwnerEventNameFor(',
@@ -611,6 +612,14 @@ static json actualAdmissionAndCommand(bool enabled,const std::string& mode,BYTE 
  }
 `;
  const snapshotChecks=String.raw`
+ modelReset();g_oemBackMappingEnabled=false;
+ g_onexX2Transport.state.initialized=false;g_onexX2Transport.state.writePending=false;
+ check(!onexX2OwnerWriteAllowed()&&oxp3OwnerAdmit(100,ownerReason)&&oxp3OwnerSequenceCurrent(),"owner:passive reader permits lighting without remap");
+ g_onexX2Transport.state.initIndex=1;
+ check(!oxp3OwnerSequenceCurrent(),"owner:partial remap not passive");
+ g_onexX2Transport.state.initIndex=0;g_oneXRearRuleDemand=true;
+ check(!oxp3OwnerSequenceCurrent(),"owner:new demand invalidates passive lease");
+ g_oneXRearRuleDemand=false;g_oemBackMappingEnabled=true;
  modelReset();g_onexX2Transport.state.initialized=false;g_onexX2Transport.state.writePending=false;
  check(!oxp3OwnerAdmit(3,ownerReason)&&ownerReason=="owner-initialization-not-complete"&&
        !g_oxp3OwnerLease.active.load()&&eventCreates==0,"owner:init-timeout-no-reservation");
@@ -778,7 +787,7 @@ int main(){
 }
 `;
 const ownerParentBlocks=[
- 'static bool onexX2OwnerWriteAllowed()','static bool onexX2OwnerBindAllowed(',
+ 'static bool oneXRearRemapRequested()', 'static bool oneXOwnerRemapSettled(', 'static bool onexX2OwnerWriteAllowed()','static bool onexX2OwnerBindAllowed(',
  'static std::wstring oxp3OwnerEventNameFor(','static bool oxp3OwnerEnsureHandoff()',
  'static void oxp3OwnerPublishHandoff(','static void oxp3OwnerPublishLeaseState(',
  'static void oxp3OwnerHeartbeat(','static void oxp3OwnerRetainRetiredProcess(',
@@ -853,9 +862,10 @@ static MachineIdentity g_machineIdentity;
 `+machineIdentityResolver+String.raw`
 static std::string W2U(const std::wstring& w){if(w.empty())return{};int n=WideCharToMultiByte(CP_UTF8,0,w.data(),(int)w.size(),nullptr,0,nullptr,nullptr);std::string s((size_t)n,'\0');WideCharToMultiByte(CP_UTF8,0,w.data(),(int)w.size(),s.data(),n,nullptr,nullptr);return s;}
 static std::wstring U2W(const std::string& s){if(s.empty())return{};int n=MultiByteToWideChar(CP_UTF8,0,s.data(),(int)s.size(),nullptr,0);std::wstring w((size_t)n,L'\0');MultiByteToWideChar(CP_UTF8,0,s.data(),(int)s.size(),w.data(),n);return w;}
+static std::atomic<bool> g_oemBackMappingEnabled{true},g_oneXRearRuleDemand{false};
 namespace ymcc{namespace onex_x2{
 enum class Phase{Detached,Requested,Live};
-struct Snapshot{Phase phase;std::uint64_t generation;bool writePending;Model requested=Model::OneXPlayer3,bound=Model::OneXPlayer3;bool initialized=true;};
+struct Snapshot{Phase phase;std::uint64_t generation;bool writePending;Model requested=Model::OneXPlayer3,bound=Model::OneXPlayer3;bool initialized=true;std::size_t initIndex=0;};
 class WindowsTransport{public:Snapshot state{Phase::Live,7,false};bool has=true;bool clearPending=true;int pendingTicks=0;std::wstring path=L"path";
  Snapshot snapshot()const{return state;}bool hasDevice()const{return has;}const std::wstring& devicePath()const{return path;}
  void tick(std::uint64_t,bool(*)(),bool(*)(const std::wstring&)){if(clearPending)state.writePending=false;else if(pendingTicks>0&&--pendingTicks==0)state.writePending=false;}};

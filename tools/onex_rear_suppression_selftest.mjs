@@ -44,6 +44,8 @@ std::atomic<uint64_t> g_oemKeyMask{0};
 enum class PowerLifecycle { Ready, Sleeping };
 std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 int edges=0, back=0;
+static uint64_t currentPowerGeneration(){return 1;}
+struct Win5DiagnosticSink {void chord(uint64_t,uint64_t,bool,bool){}} g_win5HomeEvidence;
 using namespace ymcc::capabilities::oem::onex;
 MiniRearPair g_miniRearRoute;
 MiniRearSelector g_x2TurboSource,g_x2KeyboardSource;
