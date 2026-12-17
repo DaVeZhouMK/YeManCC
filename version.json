@@ -1,13 +1,9 @@
 {
-    "version":  "0.0.51",
-    "notes":  "升级至 Decky Loader v4.0.0，改善旧版侧边栏缓存与升级恢复，优化弱网下载。",
-    "sha256":  "187A60D63B652C9A5F60F26710078CA2CBB588C401F3C75D781BF6BF02A2B7E1",
-    "packageBytes":  118009333,
-    "publishedAt":  "2026-12-17",
-    "buildId":  "23469cc1931e2cd8b11f0be63f735b3a8649dbb18b4ad1d9318dabaafb1f5692",
-    "nativeSha256":  "0d99d094c56fbd02ec7e3dc8652889485ecb38bf3d4da993f9814daae1c9d96d",
-    "pluginSha256":  "8d9177a8f1c4c089442437a33a990eb67fdda0c9d3d2782df4f01dfbc0fd8ff7",
-    "package":  "Packages/YeManCC.zip",
-    "releaseMode":  "fast",
-    "fixtureValidation":  "NOT_RUN"
+  "version": "0.0.52",
+  "notes": "修复 Decky v4 升级后旧安装记录和缓存导致的连接异常，改进 OneX 背键映射保留。",
+  "sha256": "",
+  "publishedAt": "",
+  "package": "Packages/YeManCC.zip",
+  "releaseMode": "fast",
+  "fixtureValidation": "NOT_RUN"
 }

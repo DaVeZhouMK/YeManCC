@@ -121,6 +121,16 @@ static void collectionAndInitialRead(){
   check(fixtureWrites[0].bytes==outputReport(fixtureOracle.at("X1")[0],output),"actual submit uses independent report output size");
  }
  for(const auto* model:{"X1","X1AMD","X1Intel","X1Mini","X1Pro","Apex"}){
+  fresh();g_oemBackMappingEnabled=false;g_oneXRearRuleDemand=false;
+  g_onexBack.desc=onexCapDescriptorFor(std::string("HandheldCompanion.Devices.OneXPlayer")+model);
+  check(onexBackBind(),"passive family bind");
+  fixtureTick+=4000;onexBackPump();fixtureTick+=8000;onexBackPump();
+  check(fixtureWrites.empty()&&g_onexBack.readPending,"passive family keeps official preset and reads");
+  g_oneXRearRuleDemand=true;finishInit();
+  check(fixtureWrites.size()==fixtureOracle.at(profileName(g_onexBack.desc.initProfile)).size(),"rear rule activates correct plan");
+  g_oneXRearRuleDemand=false;g_oemBackMappingEnabled=true;
+ }
+ for(const auto* model:{"X1","X1AMD","X1Intel","X1Mini","X1Pro","Apex"}){
   fresh();g_onexBack.desc=onexCapDescriptorFor(std::string("HandheldCompanion.Devices.OneXPlayer")+model);const auto start=fixtureTick;
   check(onexBackBind()&&g_onexBack.initStepDue==start+4000,"all six original descriptors have initial4000");
   fixtureTick=start+3999;onexBackPump();check(fixtureWrites.empty(),"no model bypasses initial wait");

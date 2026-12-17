@@ -23,11 +23,11 @@ function gh {
     $endpoint = [string]$args[-1]
     Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
     if ($args[3] -ceq '--paginate' -and $args[4] -ceq '--slurp') {
-        if ($endpoint -ceq "repos/$repo/actions/workflows/release-prepare.yml/runs?event=workflow_dispatch&status=success&head_sha=$ExpectedCommit&per_page=100") {
+        if ($endpoint -ceq "repos/$repo/actions/workflows/release-prepare.yml/runs?event=workflow_dispatch&head_sha=$ExpectedCommit&per_page=100") {
             $run = @{id=42;event='workflow_dispatch';status='completed';conclusion='success';head_sha=$ExpectedCommit}
             if ($case -eq 'wrong-run') { $run.head_sha = $other }
             if ($case -eq 'push-only') { $run.event = 'push' }
-            return ConvertTo-Json -Depth 6 -InputObject @(@{workflow_runs=@()},@{workflow_runs=@($run)})
+            return ConvertTo-Json -Depth 6 -InputObject @(@{workflow_runs=@(@{id=40;event='workflow_dispatch';status='completed';conclusion='failure';head_sha=$ExpectedCommit},@{id=41;event='workflow_dispatch';status='in_progress';conclusion=$null;head_sha=$ExpectedCommit})},@{workflow_runs=@($run)})
         }
         if ($endpoint -ceq "repos/$repo/actions/runs/42/artifacts?per_page=100") {
             $item = @{name="release-preparation-$tag-42";id=123;expired=($case -eq 'expired');size_in_bytes=400}

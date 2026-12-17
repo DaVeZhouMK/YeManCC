@@ -53,6 +53,84 @@ static void run(HDESK desktop){
         if(retireAfterCommit)++power.publicationRevision;
         return true;
     };
+    {
+        // Preserve an old input window through a deferred display rebuild.
+        auto item=std::make_shared<ct::Item>();item->window=sample(30,30);
+        auto other=std::make_shared<ct::Item>();other->kind=0;other->window=sample(50,50);
+        ct::items={item,other};ct::config["enabled"]=true;ct::config["gamepad"]=true;
+        pads::initialized=true;pads::autoHide.visibleMask=32u;pads::autoHide.hidden=true;
+        pads::displayTransitionFence.pending=true;
+        auto off=durable;off["enabled"]=false;off["keys"]=Json::array();off["gamepad"]=true;
+        check("disable-during-deferred-refresh",ct::configure(off));
+        pads::displayTransitionFence.pending=false;
+        check("disabled-item-ineligible-after-refresh",!ct::itemWanted(*item));
+        check("disable-does-not-reveal-idle-group",pads::autoHide.hidden);
+        check("disabled-hit-target-hidden",!IsWindowVisible(item->window)&&IsWindowVisible(other->window));
+        pads::displayTransitionFence.pending=true;
+        off["enabled"]=true;
+        check("reenable-reveals",ct::configure(off)&&!pads::autoHide.hidden);
+        pads::displayTransitionFence.pending=false;
+        check("old-binding-not-reused-before-rebuild",!ct::itemWanted(*item));
+        ct::input(*item,WM_POINTERDOWN,17,20,20);
+        ct::input(*item,WM_POINTERUP,17,20,20);
+        check("old-input-ignored",!item->contact&&!item->pressed&&!ct::heldKeys());
+        pads::displayTransitionFence.pending=true;
+        item->bindingStale=false; // Model the replacement key for the reverse direction.
+        ShowWindow(item->window,SW_SHOWNOACTIVATE);pads::autoHide.hidden=true;
+        off["gamepad"]=false;
+        check("gamepad-off-preserves-idle-keys",ct::configure(off)&&pads::autoHide.hidden&&
+            !IsWindowVisible(other->window)&&IsWindowVisible(item->window));
+        pads::displayTransitionFence.pending=false;
+        check("gamepad-disabled-unavailable",!ct::itemWanted(*other));
+        pads::displayTransitionFence.pending=true;
+        check("repeated-off-stays-hidden",ct::configure(off)&&pads::autoHide.hidden);
+        pads::displayTransitionFence.pending=false;
+        DestroyWindow(other->window);other->window=nullptr;
+        DestroyWindow(item->window);item->window=nullptr;ct::items.clear();
+        pads::autoHideStop();pads::initialized=false;ct::config=durable;
+    }
+    {
+        WNDCLASSW outline{};outline.lpfnWndProc=DefWindowProcW;outline.hInstance=pads::instance;
+        outline.lpszClassName=L"YeManScreenTouchpadOutline";
+        check("register-test-outline",RegisterClassW(&outline)!=0);
+        ct::resolveKey=[](const std::string&,const std::string&,WORD& vk,bool& shift){vk=VK_INSERT;shift=false;return true;};
+        pads::initialized=true;ct::initialize(durable);
+        const auto shown=[](){return ct::items.size()==1&&IsWindowVisible(ct::items.front()->window)&&IsWindowVisible(ct::items.front()->outline);};
+        check("real-key-created",shown());
+        auto off=durable;off["enabled"]=false;
+        bool roundTrips=true,retired=true,rebound=true;
+        for(int n=0;n<12;++n){
+            ShowWindow(owner,SW_HIDE);ShowWindow(owner,SW_SHOWNOACTIVATE);pump();
+            roundTrips&=shown()&&ct::config==durable;
+            const auto oldTimer=pads::autoHide.timer;
+            pads::displayTransitionFence.pending=true;
+            retired&=ct::configure(off)&&!ct::visible()&&!IsWindowVisible(ct::items.front()->outline);
+            pads::displayTransitionFence.pending=false;
+            ct::syncVisibility(false);
+            retired&=!ct::visible()&&!IsWindowVisible(ct::items.front()->outline);
+            ct::refresh();
+            retired&=ct::items.empty();
+            rebound&=ct::configure(durable)&&shown();
+            rebound&=oldTimer!=0&&pads::autoHide.timer!=oldTimer;
+            if(oldTimer)pads::autoHideTimerProc(owner,WM_TIMER,oldTimer,0);
+            rebound&=shown();
+        }
+        check("owner-show-hide-retains-key",roundTrips);
+        check("late-reveal-cannot-restore-disabled-window",retired);
+        check("fresh-window-survives-retired-timer",rebound);
+        if(!ct::items.empty()){
+            const auto previous=ct::items.front();
+            auto changed=durable;
+            changed["keys"][0]["keys"][0]["code"]="Delete";
+            ct::resolveKey=[](const std::string&,const std::string&,WORD& vk,bool& shift){vk=VK_DELETE;shift=false;return true;};
+            const bool saved=ct::configure(changed);
+            ct::input(*previous,WM_POINTERDOWN,19,20,20);
+            check("same-id-rebind-rejects-old-down",saved&&shown()&&ct::items.front()!=previous&&
+                previous->retiring&&!previous->contact&&!ct::items.front()->contact&&ct::items.front()->keys==std::vector<WORD>{VK_DELETE});
+        }else check("missing-key-before-rebind",false);
+        ct::configure(off);pads::autoHideStop();pads::initialized=false;
+        ct::config=durable;ct::resolveKey=nullptr;ct::monitor={0,0,1280,800};
+    }
     Power stale=power;--stale.observedNotificationSequence;
     check("stale-open-admits-business-without-sound",ct::begin(&stale)&&heard({}));
     const auto retired=ct::editorTicket;

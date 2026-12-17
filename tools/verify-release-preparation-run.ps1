@@ -15,7 +15,8 @@ function Get-ApiPages([string]$Endpoint) {
 }
 
 $endpoint = "repos/$Repository/actions/workflows/release-prepare.yml/runs"
-$pages = Get-ApiPages "${endpoint}?event=workflow_dispatch&status=success&head_sha=$ExpectedCommit&per_page=100"
+# GitHub can omit successful runs from its status index. Check status and conclusion on the returned runs below.
+$pages = Get-ApiPages "${endpoint}?event=workflow_dispatch&head_sha=$ExpectedCommit&per_page=100"
 foreach ($run in $pages.workflow_runs) {
     if ($run.head_sha -cne $ExpectedCommit -or $run.event -cne 'workflow_dispatch' -or
         $run.status -cne 'completed' -or $run.conclusion -cne 'success' -or !$run.id) { continue }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-const family = report.models.filter(m => m.family === 'OneXPlayer');
+const family = report.models.filter(m => ['OneXPlayer','Aokzoe'].includes(m.family));
 for (const model of family) {
     assert.equal(model.actualCompiledRoute, true);
     for (const key of model.keys)
@@ -46,5 +46,19 @@ for (const suffix of ['X2MiniPro', 'X2', '3']) {
             assert.equal(rule.canonicalMaskDecimal, key.canonicalMaskDecimal);
         }
     }
+}
+if (process.argv.includes('--family')) {
+    for (const suffix of ['A1', 'A1Pro', 'A1X', 'A2']) {
+        const cls = 'HandheldCompanion.Devices.AOKZOE' + suffix;
+        const device = family.find(m => m.deviceClass === cls);
+        assert.ok(device, cls);
+        assert.deepEqual(device.keys.map(k => k.keyId).sort(),
+            ['home','homekb','homelp','hometb','keyboard','turbo']);
+        assert.ok(device.keys.every(k => k.captureRoute === 'keyboard-vk' && !k.backIndex));
+        assert.deepEqual(device.ledEffects, ['solid','rainbow']);
+    }
+    const air = family.find(m => m.deviceClass === 'YeManCC.SourceDevices.OneXPlayerApexAir');
+    assert.deepEqual(air.keys.map(k => k.keyId), ['turbo','keyboard']);
+    assert.equal(air.keys[0].captureRoute, 'onex-common-raw-keyboard');
 }
 console.log(JSON.stringify({ familyCases: family.length, rearModels: 3, hardwareVerified: false }));

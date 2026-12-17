@@ -108,7 +108,7 @@ static std::atomic<bool> g_keyboardModifierRawSubscribed{false},g_shortcutRecord
 static std::atomic<uint64_t> g_shortcutRecordingOemMask{0},g_msiQsKeyboardMirrorPolicy{0},g_msiQsKeyboardMirrorSourceGeneration{0},g_msiWmiActiveGeneration{1},g_oemConsumePolicyMask{0};
 static std::atomic<int>g_oemBackProfileId{int(OemChordProfileId::None)},g_oemConsumePolicyProfile{int(OemChordProfileId::None)};
 static std::atomic<uint32_t>g_oemShortcutEdgeEpoch{1},g_oemConsumePolicyEpoch{1};
-static std::atomic<bool>g_msiNativeRearDemand{false},g_gpdBackIfaceReady{true};
+static std::atomic<bool>g_oneXRearRuleDemand{false},g_msiNativeRearDemand{false},g_gpdBackIfaceReady{true};
 static bool wmi=true;static uint64_t physicalAuthority=0,dinputAuthority=0;
 static bool msiWmiShortcutAuthoritative(){return wmi;}static bool msiClawKnownBoardAuthority(){return true;}static bool msiQsKeyboardMirrorSourceCurrent(uint64_t n){return n==1;}static int msiDinputBackAuthoritativeMask(){return int(dinputAuthority);}static uint64_t oemProducerAuthorityMask(){return physicalAuthority;}
 ${[...source.matchAll(/^static constexpr uint64_t kOemBit\w+ = [^\n]+/gm)].map(m=>m[0]).join('\n')}
